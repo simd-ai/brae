@@ -159,6 +159,14 @@ f = open(d + '/system/fvSchemes').read()
 f, n = re.subn(r'(divSchemes\s*\{\s*default\s+none;)', r'\g<1>\n    div(phi,tracer) bounded Gauss upwind;', f)
 assert n == 1
 open(d + '/system/fvSchemes', 'w').write(f)
+# its solver entry: OpenFOAM's sEqn.solve(schemesField) reads solvers/<field> and stops without one (fvMatrixSolve.C:350-353),
+# and brae declines such a tracer, which leaves nothing for the refusal to name
+s = open(d + '/system/fvSolution').read()
+s, n = re.subn(r'(\nsolvers\s*\{)', r'\g<1>\n    tracer\n    {\n        solver          smoothSolver;\n'
+               r'        smoother        GaussSeidel;\n        tolerance       1e-8;\n        relTol          0;\n    }\n', s,
+               count=1)
+assert n == 1, 'solvers'
+open(d + '/system/fvSolution', 'w').write(s)
 open(d + '/0/tracer', 'w').write(
     'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    object      tracer;\n}\n'
     'dimensions      [0 0 0 0 0 0 0];\ninternalField   uniform 0;\nboundaryField\n{\n'
