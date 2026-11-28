@@ -50,6 +50,7 @@
 #include "limitedSchemes_cpp.cuh"   // limitedLinearWeights
 #include "scheme_parse.cuh"
 #include "linear_solver_setup.cuh"  // relaxLookup
+#include "scalar_transport_spec.cuh" // TracerSpec, parseTracerSpec, tracerSolves and the gate's controls
 #include "rhoCreateFields_cpp.cuh"  // RhoSimpleFields
 #include "rhoCreateFields.cuh"      // RhoDeviceFields
 #include "device_buffer.cuh"
@@ -70,63 +71,6 @@
 
 namespace brae {
 namespace tracer {   // its own namespace: cpu::rhoSimple and gpu::rhoSimple both host a `rhoSimple` the drivers sit in
-
-// solvers/<field> and relaxationFactors/equations/<field>, as solve(schemesField) and relaxEquation read them.
-struct TracerSolverControls
-{
-    scalar tol     = 1e-8;
-    scalar relTol  = 0.0;
-    int    maxIter = 1000;   // lduMatrix::solver's default
-    int    minIter = 0;
-    bool   gs      = false;  // smoothSolver (honoured on the device arm; the host arm has no Gauss-Seidel)
-    bool   gsSym   = true;
-    scalar relax   = 0.0;    // 0 = the equation is not named under relaxationFactors: no relaxation
-};
-
-inline TracerSolverControls readTracerSolverControls(const FoamDict& fvSolution, const std::string& field)
-{
-    TracerSolverControls c;
-    const FoamDict* solvers = fvSolution.subDict("solvers");
-    const FoamDict* s = solvers ? solvers->subDict(field) : nullptr;
-    if (!s)
-        throw std::runtime_error("brae: scalarTransport '" + field + "' has no fvSolution solvers/" + field +
-                                 " entry; OpenFOAM's sEqn.solve(\"" + field + "\") would refuse the case too.");
-    c.tol     = s->scalarOr("tolerance", c.tol);
-    c.relTol  = s->scalarOr("relTol", c.relTol);
-    c.maxIter = static_cast<int>(s->scalarOr("maxIter", static_cast<scalar>(c.maxIter)));
-    c.minIter = static_cast<int>(s->scalarOr("minIter", static_cast<scalar>(c.minIter)));
-    const std::string solver = s->wordOr("solver", "");
-    if (solver == "smoothSolver")
-    {
-        const std::string sm = s->wordOr("smoother", "");
-        if (sm != "symGaussSeidel" && sm != "GaussSeidel")
-            throw std::runtime_error("brae: scalarTransport '" + field + "' asks smoothSolver smoother '" + sm +
-                                     "', which brae has not ported (symGaussSeidel, GaussSeidel).");
-        c.gs = true;
-        c.gsSym = (sm == "symGaussSeidel");
-    }
-    else if (solver != "PBiCGStab" && solver != "PBiCG")
-        throw std::runtime_error("brae: scalarTransport '" + field + "' asks solver '" + solver +
-                                 "', which brae has not ported for a scalar (PBiCGStab, PBiCG, smoothSolver).");
-    const FoamDict* rf = fvSolution.subDict("relaxationFactors");
-    const FoamDict* re = rf ? rf->subDict("equations") : nullptr;
-    scalar a = 0.0;
-    if (relaxLookup(re, field, a)) c.relax = a;
-    return c;
-}
-
-struct TracerSpec
-{
-    std::string          name;          // the functionObject's name
-    std::string          field;         // the transported field
-    std::string          schemesField;  // the name the schemes and solver are looked up under
-    scalar               D = 0.0;
-    int                  nCorr = 0;     // OpenFOAM's nCorr_: nCorr + 1 solves
-    scalar               tol = 1.0;     // the functionObject's own `tolerance`: stop the nCorr loop below it
-    FieldDivScheme       scheme;
-    FieldGradScheme      grad;          // gradSchemes grad(<field>): the limiter's and the corrected laplacian's gradient
-    TracerSolverControls sc;
-};
 
 // The parts of the run a tracer needs. Filled by the driver AFTER createFields; the objects read it at
 // their first execute(), which is after the first momentum/pressure step and so after the fill.
@@ -150,96 +94,6 @@ struct TracerCudaContext
     std::string                 caseDir;
     scalar                      rDeltaT = 0;   // as the host's
 };
-
-// The number of solves an execute makes (see the header), and whether fvm::ddt(rho, s) is dropped: both the
-// gate's controls.
-inline int tracerSolves(const TracerSpec& sp)
-{
-    static const bool asSolves = std::getenv("BRAE_CONTROL_TRACER_NCORR_AS_SOLVES") != nullptr;
-    return asSolves ? std::max(1, sp.nCorr) : sp.nCorr + 1;
-}
-inline bool tracerDdtIgnored()
-{
-    static const bool ignored = std::getenv("BRAE_CONTROL_TRACER_DDT_IGNORED") != nullptr;
-    return ignored;
-}
-// OpenFOAM's tracer is NO_WRITE (scalarTransport.C:66-67): only the object's write() writes it, s.write() into the
-// time it ran at (:379-389), right after that step's execute. The drivers wrote it beside the solved fields instead,
-// before the object had run: every intermediate <time>/<field> held the previous iteration's solve, and the first
-// time after a restart held none (gasMixing/injectorPipe from OpenFOAM's iteration 5: no 6/tracer0). The driver's
-// final write still writes it, after the last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE=1: as before.
-// BRAE_CONTROL_TRACER_GRAD_GAUSS=1: grad(<field>) as Gauss linear whatever the entry says, as before.
-inline bool tracerGradGauss()
-{
-    static const bool gauss = std::getenv("BRAE_CONTROL_TRACER_GRAD_GAUSS") != nullptr;
-    return gauss;
-}
-inline bool tracerWriteBeforeSolve()
-{
-    static const bool before = std::getenv("BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE") != nullptr;
-    return before;
-}
-
-// The dictionary half, shared by both arms. Returns false (after a notice) for a tracer brae declines.
-inline bool parseTracerSpec(const std::string& foName, const FoamDict& fd, const std::string& caseDir,
-                            const FoamDict& fvSolution, TracerSpec& out)
-{
-    if (!fd.found("D"))
-    {
-        noticeIgnored("functions/" + foName,
-                      "scalarTransport without a constant `D` (nut-based or alphaD/alphaDt diffusivity) is not "
-                      "implemented, so this tracer is NOT solved.");
-        return false;
-    }
-    out.name         = foName;
-    out.field        = fd.wordOr("field", foName);
-    out.schemesField = fd.wordOr("schemesField", out.field);
-    out.D            = fd.scalarOr("D", 0.0);
-    out.nCorr        = static_cast<int>(fd.scalarOr("nCorr", 0.0));
-    if (out.nCorr < 0)
-    {
-        throw std::runtime_error("brae: scalarTransport '" + out.field + "' asks nCorr " + std::to_string(out.nCorr) +
-                                 "; OpenFOAM solves nCorr + 1 times, and a negative count is not a case brae runs.");
-    }
-    out.tol          = fd.scalarOr("tolerance", 1.0);
-    try
-    {
-        out.scheme = parseFieldDivScheme(caseDir, out.schemesField);
-        requireUncappedLaplacian(out.scheme, out.schemesField);
-        out.sc     = readTracerSolverControls(fvSolution, out.schemesField);
-        // grad(<field>), by the FIELD's name: what limitedLinear's limiter (LimitedScheme.C:54, fvc::grad(lPhi)) and the
-        // corrected laplacian's correction (correctedSnGrad.C:52-55) take. gasMixing/injectorPipe resolves it to its
-        // `default leastSquares`; both arms took Gauss linear, 1.2e-03 in tracer0 over three iterations from OpenFOAM's
-        // iteration 5 (Arrhenius 5877691).
-        out.grad   = parseFieldGradScheme(caseDir, out.field);
-        if (!out.grad.unsupportedLimiter.empty() || !(out.grad.leastSquares || out.grad.gaussLinear))
-        {
-            throw std::runtime_error("brae: scalarTransport '" + out.field + "': gradSchemes grad(" + out.field + ") is `" +
-                                     out.grad.raw + "`; the tracer carries Gauss linear or leastSquares, optionally "
-                                     "cellLimited");
-        }
-        // linearUpwind's correction takes the gradient its entry NAMES (linearUpwind.C:61-68), a third lookup: carried
-        // here only when that and grad(<field>) are both plain Gauss linear, the one gradient both arms build for it
-        if (out.scheme.linearUpwind)
-        {
-            const FieldGradScheme lu = parseNamedGradScheme(caseDir, out.scheme.luGradName);
-            const bool plainField = out.grad.gaussLinear && !out.grad.leastSquares && out.grad.cellLimitK <= scalar(0);
-            const bool plainLu    = lu.gaussLinear && !lu.leastSquares && lu.cellLimitK <= scalar(0) && lu.unsupportedLimiter.empty();
-            if (!plainField || !plainLu)
-            {
-                throw std::runtime_error("brae: scalarTransport '" + out.field + "': linearUpwind " + out.scheme.luGradName +
-                                         " with grad(" + out.field + ") `" + out.grad.raw + "` and `" + lu.raw +
-                                         "`; the tracer's linearUpwind carries plain Gauss linear only");
-            }
-        }
-    }
-    catch (const std::exception& e)
-    {
-        noticeIgnored("functions/" + foName, std::string(e.what()) + " -- this tracer is NOT solved.");
-        return false;
-    }
-    return true;
-}
 
 inline void printSolve(const TracerSpec& sp, const SolverPerformance& p, bool gs)
 {

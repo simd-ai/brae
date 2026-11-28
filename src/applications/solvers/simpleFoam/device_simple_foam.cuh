@@ -63,6 +63,34 @@ namespace brae {
 
 // NutWall, DeviceSimpleControls, DeviceSimpleResidual now live in solver_controls.cuh (included above).
 
+// One solve of a scalarTransport object's equation, as the object sets it up from its TracerSpec
+// (common/scalar_transport_fo.cuh, common/scalar_transport_spec.cuh): OpenFOAM's sEqn.relax(relaxCoeff) and
+// sEqn.solve(schemesField_) (scalarTransport.C:325-331).
+struct PassiveScalarSolve
+{
+    scalar            relax = 0;             // relaxationFactors/equations/<schemesField>; <= 0: none (fvMatrix.C:1104-1107)
+    ScalarStopRule    stop{scalar(1e-6), scalar(0), 1000, 0};   // solvers/<schemesField>: tolerance, relTol, maxIter, minIter
+    bool              gs = false;            // smoothSolver
+    bool              gsSymmetric = true;    // symGaussSeidel, or GaussSeidel
+    int               nSweeps = 1;
+    const DeviceDilu* precon = nullptr;      // a Krylov entry's DILU, null: Jacobi
+    // BRAE_CONTROL_TRACER_SOLVE_TOL_KEY: the solve as before, the object's `tol`, k's relTol, kUnreadEntryMaxIter, BiCGStab
+    // under the turbulence fields' preconditioner and residual cadence
+    bool              asBefore = false;
+    scalar            keyTol = 1e-6;
+    // the execute's first solve rotates the old levels; the nCorr loop's later solves reuse them, as OpenFOAM's
+    // s.oldTime() is stored once in a time index
+    bool              advanceOld = true;
+    // grad(<field>) under its gradSchemes entry for the limiter and the corrected laplacian, when it is not the
+    // transport's own Gauss linear
+    bool              ownGrad = false;
+    bool              leastSquares = false;
+    scalar            cellLimitK = 0;
+    // inletOutlet / outletInlet faces switched on this flux's sign before the solve, as OpenFOAM's updateCoeffs does at
+    // the assembly; false: BRAE_CONTROL_TRACER_INLETOUTLET_STALE, the construction-time seed, as before
+    bool              switchInletOutlet = true;
+};
+
 class DeviceSimpleSolver
 {
 public:
@@ -344,13 +372,13 @@ public:
     // through -- so the tracer gets the case's own div/laplacian schemes rather than a private
     // discretisation. boundPositive is FALSE: OF's scalarTransport does not bound, and a tracer is not a
     // positive-definite turbulence quantity.
-    void solvePassiveScalar(
+    // Returns the solve's performance, taken off the turbulence report store, where it does not belong.
+    DeviceSolverPerf solvePassiveScalar(
         DeviceBuffer<scalar>& field,
-        const DeviceBoundary& db,
+        DeviceBoundary& db,         // its inletOutlet faces are switched here
         const char* fieldName,
         const DeviceBuffer<scalar>& D,   // built ONCE by the caller; a per-step H2D fill would be waste
-        scalar relax,
-        scalar tol,
+        const PassiveScalarSolve& ps,
         // The FIELD'S OWN convection scheme, from the case's div(phi,<field>) entry
         // (OF scalarTransport.C:249). Borrowing the momentum's flags instead ran a tracer through an
         // unbounded central scheme and reached 5.59 against a bound of 1.0.
@@ -369,6 +397,8 @@ public:
         DeviceBuffer<scalar>* old2 = nullptr,
         DeviceBuffer<scalar>* ddt0 = nullptr);
 
+    // a cyclicAMI interface: the tracer's own grad(<field>) has no gradient across one (deviceGradOf carries a cyclic)
+    bool hasAMI() const { return hasAMI_; }
     void setAlphatPrt(const std::vector<scalar>& prtFace);
     // Energy linear solver from fvSolution solvers.(h|e). Was hardcoded tol=1e-10, relTol=0, BiCGStab.
     void setEnergySolver(scalar tol, scalar relTol, bool useGS)

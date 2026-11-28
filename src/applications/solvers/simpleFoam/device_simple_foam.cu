@@ -5303,13 +5303,12 @@ SimplecSnGrad simplecSnGrad(
         compressible_ = true;
     }
 
-    void DeviceSimpleSolver::solvePassiveScalar(
+    DeviceSolverPerf DeviceSimpleSolver::solvePassiveScalar(
         DeviceBuffer<scalar>& field,
-        const DeviceBoundary& db,
+        DeviceBoundary& db,
         const char* fieldName,
         const DeviceBuffer<scalar>& D,
-        scalar relax,
-        scalar tol,
+        const PassiveScalarSolve& ps,
         bool   schemeBounded,
         bool   schemeLimited,
         bool   schemeLinearUpwind,
@@ -5320,12 +5319,21 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar>* ddt0)
     {
         const int nC = dm_.nCells;
-        if (static_cast<int>(field.size()) != nC) return;
+        if (static_cast<int>(field.size()) != nC)
+        {
+            return DeviceSolverPerf{};
+        }
 
         // The bounded-convection correction term needs div(phi); build it the same way every other
         // caller of deviceSolveScalarTransport does.
         DeviceBuffer<scalar> divPhi;
         deviceFaceDivSource(dm_, phiInt_, divPhi);
+        // inletOutlet / outletInlet: switched on the flux's sign at the assembly, as OpenFOAM's updateCoeffs does
+        // (inletOutletFvPatchField.C:114-127)
+        if (ps.switchInletOutlet)
+        {
+            deviceUpdateInletOutlet(db, phiBnd_);
+        }
 
         // fvm::ddt(s), from the solver's own time scheme. Old levels are advanced HERE, with the same
         // two-level rule advanceTime() uses: backward needs the coefft00 term and CrankNicolson the ddt0
@@ -5336,42 +5344,107 @@ SimplecSnGrad simplecSnGrad(
         // the transient one but a different, badly-conditioned equation, whose error then persists in
         // the field. Measured on pitzDaily: a tracer bounded by 1.0 reached 6.32. Skipping this single
         // step leaves the tracer at its initial value for one step, which is strictly smaller error.
-        if (old && ddtScheme_ != DdtScheme::steadyState && deltaT_ <= scalar(0)) return;
+        if (old && ddtScheme_ != DdtScheme::steadyState && deltaT_ <= scalar(0))
+        {
+            return DeviceSolverPerf{};
+        }
 
         ScalarDdt sDdt{};
         if (old && ddtScheme_ != DdtScheme::steadyState)
         {
             const bool cn  = (ddtScheme_ == DdtScheme::CrankNicolson);
             const bool two = (ddtScheme_ == DdtScheme::backward) || cn;
-            if (old->size() != static_cast<std::size_t>(nC)) { old->resize(nC); deviceCopy(*old, field); }
-            if (two && old2)
+            // the execute's first solve only: OpenFOAM stores s.oldTime() once in a time index, so the nCorr loop's
+            // later solves take the same levels
+            if (ps.advanceOld)
             {
-                if (old2->size() != static_cast<std::size_t>(nC)) old2->resize(nC);
-                deviceCopy(*old2, *old);       // t-2 <- t-1
+                if (old->size() != static_cast<std::size_t>(nC))
+                {
+                    old->resize(nC);
+                    deviceCopy(*old, field);
+                }
+                if (two && old2)
+                {
+                    if (old2->size() != static_cast<std::size_t>(nC))
+                    {
+                        old2->resize(nC);
+                    }
+                    deviceCopy(*old2, *old);       // t-2 <- t-1
+                }
+                deviceCopy(*old, field);           // t-1 <- current
             }
-            deviceCopy(*old, field);           // t-1 <- current
             const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
             sDdt = ScalarDdt{ ddtc, old,
                               (two && old2 && old2->size()) ? old2 : nullptr,
                               (ddtc.cn && ddt0) ? ddt0 : nullptr };
         }
 
+        // grad(<field>) under its own gradSchemes entry, from the field as this solve finds it: what limitedLinear's
+        // limiter (LimitedScheme.C:54) and the corrected laplacian (correctedSnGrad.C:52-55) take. Null: the
+        // transport's own Gauss linear, which is what every tracer took before.
+        DeviceBuffer<scalar> fgx;
+        DeviceBuffer<scalar> fgy;
+        DeviceBuffer<scalar> fgz;
+        if (ps.ownGrad)
+        {
+            DeviceBuffer<scalar> bv;
+            deviceBCValue(db, field, bv);
+            deviceGradOf(dm_, field, bv, ps.leastSquares, ps.cellLimitK, fgx, fgy, fgz, hasCyclic_ ? &cyc_ : nullptr);
+        }
+
+        // Three process-wide settings belong to other fields: simpleFoam's colour rule (U and the turbulence fields only;
+        // a tracer's smoothSolver keeps OpenFOAM's order), and the turbulence fields' preconditioner and
+        // Neumann degree (a tracer's Krylov solve takes its own entry's DILU, or Jacobi). Held aside for this solve and
+        // put back after it, the control's solve excepted, which took the turbulence fields' as before.
+        const TurbColourRule savedRule = turbColourRule();
+        const DeviceDilu* savedPrecon = turbPrecon();
+        const int savedPolyDeg = turbPolyDeg();
+        if (!ps.asBefore)
+        {
+            turbColourRule() = TurbColourRule{};
+            turbPrecon() = nullptr;
+            turbPolyDeg() = 1;
+        }
+        const ScalarStopRule stop = ps.asBefore ? ScalarStopRule{ps.keyTol, ctl_.keRelTol(), kUnreadEntryMaxIter, 0} : ps.stop;
+        const bool gs = ps.asBefore ? false : ps.gs;
+        const int checkEvery = ps.asBefore ? ctl_.bicgCheckEvery : 1;
+
         // No reaction: a passive scalar has no source. OF's fvOptions_(rho, s) is not applied -- brae
         // refuses unsupported fvOptions at start-up, so there is nothing here to drop silently.
-        //
-        // The caller's tolerance, the turbulence slot's relTol and the old cap (kUnreadEntryMaxIter): the
-        // object's own relTol, maxIter and minIter are not handed down here yet, a known gap.
-        const ScalarStopRule stop{tol, ctl_.keRelTol(), kUnreadEntryMaxIter, 0};
         deviceSolveScalarTransport(
             dm_, db, field, fieldName, D, phiInt_, phiBnd_, divPhi,
             schemeBounded, schemeLimited, schemeLinearUpwind, schemeNonOrth, schemeTwoByk,
-            relax, stop, ctl_.bicgCheckEvery, false,
+            ps.relax, stop, checkEvery, gs,
             [](DeviceBuffer<scalar>&, DeviceBuffer<scalar>&){},   // passive: no reaction
             nullptr, nullptr,
             hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr,
             sDdt,                 // steady -> default-constructed, so fvm::ddt(s) drops out
             nullptr, scalar(0),
-            false);               // OF's scalarTransport does NOT bound; a tracer is not positive-definite
+            false,                // OF's scalarTransport does NOT bound; a tracer is not positive-definite
+            nullptr, nullptr,                     // fvoSetMask, fvoSetVal
+            nullptr, nullptr, nullptr, nullptr,   // limField, limGradX/Y/Z: the field's own
+            ps.asBefore ? nullptr : ps.precon,
+            ps.asBefore ? 1 : ps.nSweeps,
+            ps.asBefore ? true : ps.gsSymmetric,
+            scalar(1e-15),        // boundFloor, unread: the field is not bounded
+            scalar(0),            // fieldGradLimitK: a cellLimited grad(<field>) comes in through ownGrad
+            nullptr,              // storedBnd
+            scalar(1),            // lapLimit: a `limited corrected` tracer laplacian is refused (requireUncappedLaplacian)
+            ps.ownGrad ? &fgx : nullptr,
+            ps.ownGrad ? &fgy : nullptr,
+            ps.ownGrad ? &fgz : nullptr);
+        turbColourRule() = savedRule;
+        turbPrecon() = savedPrecon;
+        turbPolyDeg() = savedPolyDeg;
+
+        // the solve's record, taken off the store the turbulence report prints from
+        DeviceSolverPerf perf{};
+        if (!turbStore().empty() && turbStore().back().field == fieldName)
+        {
+            perf = turbStore().back().perf;
+            turbStore().pop_back();
+        }
+        return perf;
     }
 
     void DeviceSimpleSolver::setAlphatPrt(const std::vector<scalar>& prtFace)
