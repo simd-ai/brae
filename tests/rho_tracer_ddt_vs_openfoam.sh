@@ -24,17 +24,23 @@
 # ARMS, host and CUDA, iterations DEV+1..LAST, every field (U p T k epsilon nut tracer0) by relative L2 within BOUND:
 #   T1  the tutorial's tracer
 #   T2  the same with `nCorr 1; tolerance 1e-30;`: OpenFOAM solves the tracer twice an iteration
+#   T4  T1 with tracer0's own solver entry, symGaussSeidel, relTol 0, no `tolerance`: lduMatrix::solver's default 1e-6
+#       (lduMatrix.C:45) stops it, where the mirror read 1e-8. The CUDA arm runs the entry's smoother in OpenFOAM's order
+#       and is held; the host arm runs PBiCGStab on it (its notice says so) and is reported
 # PREMISES (OpenFOAM against itself): `ddt(tracer0) steadyState` moves tracer0 off T1's; T2's tracer0 is off T1's.
 # CONTROLS, each on tracer0, both arms, a control that writes no tracer0 to judge being a FAIL:
 #   BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE=1 (a, as before) red on T1 at DEV+2..LAST, where both codes write the field;
 #   BRAE_CONTROL_TRACER_DDT_IGNORED=1 (b, as before) red on T1;
 #   BRAE_CONTROL_TRACER_NCORR_AS_SOLVES=1 (c, as before) red on T2;
-#   BRAE_CONTROL_TRACER_GRAD_GAUSS=1 (d, as before) red on T1.
+#   BRAE_CONTROL_TRACER_GRAD_GAUSS=1 (d, as before) red on T1;
+#   BRAE_CONTROL_TRACER_TOL_DEFAULT_OLD=1 (the 1e-8 default, as before) red on T4, the CUDA arm.
 # MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-11-28, jobs 5877691, 5877983), worst field at 6-8:
 #   develop ca5451a5: no tracer0 at 6; tracer0 at 7 and 8, T1 1.3e-01 and 1.2e-03, T2 3.3e-01 and 2.8e-01, both arms
 #   this change: T1 1.8e-11 host, 1.5e-11 CUDA (U at 8; tracer0 2.1e-12, 1.9e-12); T2 the same fields, tracer0 7.8e-12,
 #   2.6e-12. So BOUND 1e-10, the bound tests/rho_gasmixing_vs_openfoam.sh holds the same protocol to.
 #   controls: write 1.3e-01 (at 7), ddt 2.4e-06, nCorr 2.8e-01, gradient 1.2e-03; premises 2.4e-06 (the ddt) and 3.3e-01.
+#   T4 (job 5883716): develop's CUDA arm 2.5e-05 (tracer0 at 7, its 1e-8 default), this change 1.5e-11 (U at 8); the host arm,
+#   PBiCGStab on the entry, 2.8e-05, reported. Premise (the default tolerance against 1e-14) 2.5e-05; control 2.5e-05.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -108,6 +114,9 @@ s = open(p).read()
 s = re.sub(r'\btolerance\s+[0-9.eE+-]+\s*;', 'tolerance 1e-14;', s)
 s = re.sub(r'\brelTol\s+[0-9.eE+-]+\s*;', 'relTol 0;', s)
 s = re.sub(r'residualControl\s*\{[^}]*\}', '', s)
+if arm == 'T4':
+    s, n = re.subn(r'(solvers\s*\{)', r'\g<1>\n    tracer0 { solver smoothSolver; smoother symGaussSeidel; relTol 0; maxIter 10000; }', s, count=1)
+    assert n == 1, 'solvers'
 open(p, 'w').write(s)
 if arm == 'T1steady':
     p = os.path.join(d, 'system/fvSchemes')
@@ -126,7 +135,7 @@ grep -q nonuniform "$W/dev/$DEV/tracer0" && grep -q nonuniform "$W/dev/$DEV/k" \
     || { echo "FAIL: the restart state is uniform -- this protocol cannot discriminate"; exit 1; }
 restart() { stage "$1" "$LAST" "$2"; rm -rf "$1/0"; cp -r "$W/dev/$DEV" "$1/$DEV"; }
 ofrun() { ( cd "$1" && rhoSimpleFoam > log 2>&1 ); [ -f "$1/$LAST/tracer0" ] || { echo "FAIL: OpenFOAM in $1"; tail -5 "$1/log"; exit 1; }; }
-for a in T1 T2 T1steady; do
+for a in T1 T2 T4 T1steady; do
     restart "$W/of-$a" "$a"
     ofrun "$W/of-$a"
 done
@@ -185,14 +194,14 @@ brrun()   # brrun <case> <arm: 1 | cuda> [VAR=value ...]
     return 1
 }
 
-for a in T1 T2; do
+for a in T1 T2 T4; do
     for mode in 1 cuda; do
         lab=$([ $mode = 1 ] && echo host || echo CUDA)
         restart "$W/br-$a-$lab" "$a"
         brrun "$W/br-$a-$lab" "$mode"
         w=$(worst "$W/br-$a-$lab" "$W/of-$a")
         wt=$(worst "$W/br-$a-$lab" "$W/of-$a" tracer0)
-        if [ "$BOUND" = report ]; then
+        if [ "$BOUND" = report ] || [ "$a$lab" = T4host ]; then
             say "$a $lab: worst field $w; tracer0 $wt" INFO
         else
             le "${w%% *}" "$BOUND" && say "$a $lab: every field at $((DEV + 1))-$LAST within $BOUND (worst $w)" PASS \
@@ -208,6 +217,9 @@ gt "${w%% *}" "$PREMISE" && say "premise: OpenFOAM's tracer0 under ddt(rho,trace
 w=$(worst "$W/of-T2" "$W/of-T1" tracer0)
 gt "${w%% *}" "$PREMISE" && say "premise: OpenFOAM's tracer0 with nCorr 1 differs from nCorr 0 ($w)" PASS \
                          || say "premise: OpenFOAM's tracer0 with nCorr 1 differs from nCorr 0 ($w)" FAIL
+w=$(worst "$W/of-T4" "$W/of-T1" tracer0)
+gt "${w%% *}" 1e-9 && say "premise: OpenFOAM's tracer0 under the default tolerance differs from 1e-14 ($w)" PASS \
+                   || say "premise: OpenFOAM's tracer0 under the default tolerance differs from 1e-14 ($w)" FAIL
 
 # CONTROLS
 CB=$BOUND
@@ -215,12 +227,17 @@ CB=$BOUND
 # each control on tracer0 over the iterations it is judged at: the write control from DEV+2, where both codes write
 # the field (its red is the previous iteration's solve, not the missing first directory)
 for c in T1:BRAE_CONTROL_TRACER_DDT_IGNORED:$((DEV + 1)) T2:BRAE_CONTROL_TRACER_NCORR_AS_SOLVES:$((DEV + 1)) \
-         T1:BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE:$((DEV + 2)) T1:BRAE_CONTROL_TRACER_GRAD_GAUSS:$((DEV + 1)); do
+         T1:BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE:$((DEV + 2)) T1:BRAE_CONTROL_TRACER_GRAD_GAUSS:$((DEV + 1)) \
+         T4:BRAE_CONTROL_TRACER_TOL_DEFAULT_OLD:$((DEV + 1)):cuda; do
     a=${c%%:*}
     v=${c#*:}
     first=${v#*:}
     v=${v%%:*}
-    for mode in 1 cuda; do
+    modes="1 cuda"
+    case "$first" in
+        *:cuda) modes=cuda; first=${first%:cuda} ;;
+    esac
+    for mode in $modes; do
         lab=$([ $mode = 1 ] && echo host || echo CUDA)
         cd_=$W/ctl-$a-$lab-${v##*_}
         restart "$cd_" "$a"
