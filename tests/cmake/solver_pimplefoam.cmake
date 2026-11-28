@@ -193,3 +193,10 @@ set_tests_properties(pimple_cranknicolson_vs_openfoam PROPERTIES SKIP_RETURN_COD
 add_test(NAME pimple_wall_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_wall_nut_vs_openfoam.sh)
 set_tests_properties(pimple_wall_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# scalarTransport on the default device path, pimpleFoam laminar and simpleFoam on pitzDaily: its write after its
+# execute, patch values, nCorr, relaxation, linear solver and grad(s) as OpenFOAM's; every entry against OpenFOAM, three
+# premises, nine controls; CrankNicolson's refusal and its witness.
+add_test(NAME tracer_default_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/tracer_default_vs_openfoam.sh)
+set_tests_properties(tracer_default_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
+                     ENVIRONMENT "BRAE_PIMPLE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

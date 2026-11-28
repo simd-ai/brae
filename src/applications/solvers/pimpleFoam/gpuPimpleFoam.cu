@@ -883,31 +883,16 @@ try
         "scalarTransport",
         [&](const std::string& foName, const FoamDict& fd) -> std::unique_ptr<FunctionObject>
         {
-            // Only OF's constant-D branch is implemented; nut-based and alphaD/alphaDt are refused by
-            // name rather than quietly replaced by a constant (scalarTransport.C D()).
-            if (!fd.found("D"))
+            // tracer::parseTracerSpec, the builder the OF-mirror's tracer shares (scalar_transport_spec.cuh): a
+            // non-constant D, a scheme or gradient the tracer does not carry, or a solver brae has not ported is
+            // declined by name, and the tracer is not solved
+            tracer::TracerSpec spec;
+            if (!tracer::parseTracerSpec(foName, fd, caseDir, fvSolution, spec))
             {
-                noticeIgnored("functions/" + foName,
-                              "scalarTransport without a constant `D` (nut-based or alphaD/alphaDt "
-                              "diffusivity) is not implemented, so this tracer is NOT solved.");
                 return nullptr;
             }
-            const std::string fld = fd.wordOr("field", foName);
-            // OF: schemesField defaults to the field name, and the scheme is looked up as
-            // div(phi,<schemesField>). Absent under `default none` is fatal in OF, so it is here too --
-            // reported and declined rather than run with a substituted discretisation.
-            const std::string schemesField = fd.wordOr("schemesField", fld);
-            FieldDivScheme scheme;
-            try { scheme = parseFieldDivScheme(caseDir, schemesField); requireUncappedLaplacian(scheme, schemesField); }
-            catch (const std::exception& e)
-            {
-                noticeIgnored("functions/" + foName, std::string(e.what()) + " -- this tracer is NOT solved.");
-                return nullptr;
-            }
-            auto fo = std::make_unique<ScalarTransportFO>(
-                foName, fld, fieldDir + "/" + fld, timeRegistry,
-                fd.scalarOr("D", 0.0), fd.scalarOr("relaxCoeff", 1.0), fd.scalarOr("tol", 1e-6),
-                scheme);
+            const std::string fieldPath = fieldDir + "/" + spec.field;
+            auto fo = std::make_unique<ScalarTransportFO>(std::move(spec), fieldPath, caseDir, timeRegistry);
             scalarTransports.push_back(fo.get());
             return fo;
         });
@@ -927,6 +912,16 @@ try
             return ForcesFO::make(foName, fd, true, forcesCtx);
         });
     Time time(controlDict, nullptr, 0, foTypes);
+    // OpenFOAM's tracer takes fvm::ddt(s) under the case's own scheme (scalarTransport.C:341). Under CrankNicolson that
+    // carries the stored ddt0(s), evaluated once a time step (CrankNicolsonDdtScheme.C:176-185); ScalarTransportFO keeps
+    // a ddt0 level nothing evaluates, so the pairing is refused by name. BRAE_CONTROL_TRACER_CN_UNREFUSED=1 runs it, the
+    // gate's witness that the refusal is needed (tests/tracer_default_vs_openfoam.sh).
+    if (ddtScheme == DdtScheme::CrankNicolson && !scalarTransports.empty() &&
+        std::getenv("BRAE_CONTROL_TRACER_CN_UNREFUSED") == nullptr)
+    {
+        throw std::runtime_error("ddtSchemes default CrankNicolson with a scalarTransport function object: the tracer's "
+                                 "CrankNicolson ddt0 is not carried, so brae does not run the pairing");
+    }
     time.setRunStart(startStr, startTime);
     if (!clock)
     {
@@ -946,17 +941,24 @@ try
     scalar tDone = startTime;
     long indexDone = startIndex;
 
-    auto writeTimeDirBody = [&](const std::string& tname) {
+    auto writeTimeDirBody = [&](const std::string& tname, bool finalWrite) {
         const std::string outDir = caseDir + "/" + tname;
         std::filesystem::create_directories(outDir);
-        // scalarTransport tracers: OF's transported field is AUTO_WRITE (scalarTransport.C
-        // transportedField()), so it appears in every written time directory. AFTER the directory
-        // exists, and pulled from the device only here -- on the write cadence, which is the reason OF
-        // splits write() from execute().
-        for (ScalarTransportFO* st : scalarTransports)
-            if (st->ready())
-                writeVolField(fieldDir + "/" + st->fieldName(), outDir + "/" + st->fieldName(),
-                              st->hostField(), fvp, 12);
+        // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's write()
+        // writes it, after its execute (:379-389), which ScalarTransportFO::write does: each step's tracer is solved at
+        // the next Time::loop(), after this write. Here only at the final write, after Time::end()'s last execute.
+        // BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, the previous step's tracer, as before.
+        if (finalWrite || tracer::tracerWriteBeforeSolve())
+        {
+            for (ScalarTransportFO* st : scalarTransports)
+            {
+                if (st->ready())
+                {
+                    writeVolField(st->fieldPath(), outDir + "/" + st->fieldName(), st->hostField(), fvp, 12,
+                                  st->hostBoundary());
+                }
+            }
+        }
         std::error_code ec;
         if (std::filesystem::exists(fieldDir + "/include"))
             std::filesystem::copy(fieldDir + "/include", outDir + "/include",
@@ -1094,7 +1096,7 @@ try
 
     const bool timingMaster = true;
 
-    auto writeTimeDir = [&](const std::string& tname)
+    auto writeTimeDir = [&](const std::string& tname, bool finalWrite)
 
     {
 
@@ -1102,7 +1104,7 @@ try
 
         {
 
-            writeTimeDirBody(tname);
+            writeTimeDirBody(tname, finalWrite);
 
             return;
 
@@ -1112,7 +1114,7 @@ try
 
         const double w0 = RunTiming::now();
 
-        writeTimeDirBody(tname);
+        writeTimeDirBody(tname, finalWrite);
 
         RunTiming::drain();
 
@@ -1306,7 +1308,7 @@ try
         }
         // writeControl timeStep counts OpenFOAM's absolute index (Time.C:1112: timeIndex_ % writeInterval)
         const bool isWrite = clock ? clock->writeTime() : time.writeControl().isWriteTime(static_cast<int>(indexDone), t);
-        if (isWrite) { writeTimeDir(tn); lastWritten = tn; time.write(); }
+        if (isWrite) { writeTimeDir(tn, false); lastWritten = tn; time.write(); }
     }
     // brae writes the final state below when the cadence did not; OpenFOAM does not, so it is not noted as a write time
     // named from the last completed step's accumulated time, which the cadence wrote under: startTime + deltaT*steps is
@@ -1322,7 +1324,7 @@ try
         if (timingMaster) std::printf("brae-timing loop %.6f %ld\n", RunTiming::now() - loopStart, static_cast<long>(timeIndex));
     }
     // ...only once a step has been taken: a run that took none writes nothing, as OpenFOAM's
-    if (timeIndex > 0 && finalName != lastWritten) writeTimeDir(finalName);
+    if (timeIndex > 0 && finalName != lastWritten) writeTimeDir(finalName, true);
     return 0;
 }
 catch (const std::exception& e)

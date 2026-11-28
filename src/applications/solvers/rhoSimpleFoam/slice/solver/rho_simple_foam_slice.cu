@@ -701,35 +701,16 @@ int main(int argc, char** argv)
             "scalarTransport",
             [&](const std::string& foName, const FoamDict& fd) -> std::unique_ptr<FunctionObject>
             {
-                // OF picks D from constantD_ / nutName_ / alphaD*nu + alphaDt*nut. Only the constant
-                // branch is implemented; the others are REFUSED by name rather than quietly replaced by
-                // a constant, which would change the answer while appearing to work.
-                if (!fd.found("D"))
+                // tracer::parseTracerSpec, the builder the OF-mirror's tracer shares (scalar_transport_spec.cuh): a
+                // non-constant D, a scheme or gradient the tracer does not carry, or a solver brae has not ported is
+                // declined by name, and the tracer is not solved
+                tracer::TracerSpec spec;
+                if (!tracer::parseTracerSpec(foName, fd, caseDir, fvSolution, spec))
                 {
-                    noticeIgnored("functions/" + foName,
-                                  "scalarTransport without a constant `D` (nut-based or alphaD/alphaDt "
-                                  "diffusivity) is not implemented, so this tracer is NOT solved.");
                     return nullptr;
                 }
-                const std::string fld = fd.wordOr("field", foName);
-                // OF: schemesField defaults to the field name, and the scheme is looked up as
-                // div(phi,<schemesField>). Absent under `default none` is fatal in OF, so it is here
-                // too -- reported and declined rather than run with a substituted discretisation.
-                const std::string schemesField = fd.wordOr("schemesField", fld);
-                FieldDivScheme scheme;
-                try { scheme = parseFieldDivScheme(caseDir, schemesField); requireUncappedLaplacian(scheme, schemesField); }
-                catch (const std::exception& e)
-                {
-                    noticeIgnored("functions/" + foName, std::string(e.what()) +
-                                  " -- this tracer is NOT solved.");
-                    return nullptr;
-                }
-                // No field read here: the object resolves mesh, patches, geometry and solver from the
-                // registry on its first execute(), so Time need not be constructed after the solver.
-                auto fo = std::make_unique<ScalarTransportFO>(
-                    foName, fld, t0 + "/" + fld, timeRegistry,
-                    fd.scalarOr("D", 0.0), fd.scalarOr("relaxCoeff", 1.0), fd.scalarOr("tol", 1e-6),
-                    scheme);
+                const std::string fieldPath = t0 + "/" + spec.field;
+                auto fo = std::make_unique<ScalarTransportFO>(std::move(spec), fieldPath, caseDir, timeRegistry);
                 scalarTransports.push_back(fo.get());
                 return fo;
             });
@@ -737,18 +718,24 @@ int main(int argc, char** argv)
         // can make different from controlDict's startTime.
         wc.setStartTime(tStart);
         const std::string wsrc = t0 + "/";
-        auto writeTimeDir = [&](const std::string& tname)
+        auto writeTimeDir = [&](const std::string& tname, bool finalWrite)
         {
             const std::string outDir = caseDir + "/" + tname;
             std::filesystem::create_directories(outDir);
-            // scalarTransport tracers. OF constructs its transported field with AUTO_WRITE
-            // (scalarTransport.C transportedField()), so it appears in every written time directory
-            // alongside the solved fields. Pulled from the device only HERE -- on the write cadence,
-            // not every iteration.
-            for (ScalarTransportFO* st : scalarTransports)
+            // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's
+            // write() writes it, after its execute (:379-389), which ScalarTransportFO::write does. Here only at the
+            // final write, after Time::end()'s last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, before
+            // the object has run, as before.
+            if (finalWrite || tracer::tracerWriteBeforeSolve())
             {
-                writeVolField(wsrc + st->fieldName(), outDir + "/" + st->fieldName(),
-                              st->hostField(), fvp, 12);
+                for (ScalarTransportFO* st : scalarTransports)
+                {
+                    if (st->ready())
+                    {
+                        writeVolField(st->fieldPath(), outDir + "/" + st->fieldName(), st->hostField(), fvp, 12,
+                                      st->hostBoundary());
+                    }
+                }
             }
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary());
             writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary());
@@ -852,7 +839,7 @@ int main(int argc, char** argv)
             if (resControl.converged(achieved)) { converged = true; nIter = iter; time.stop(); break; }
             // Intermediate write. Skipped on the last iteration, which the final write below covers.
             const scalar tval = wc.timeValue(iter);
-            if (time.writeTime()) writeTimeDir(WriteControl::timeName(tval));
+            if (time.writeTime()) writeTimeDir(WriteControl::timeName(tval), false);
         }
         time.end();   // OF Time.C:801 -- final time step
         std::printf(converged ? "SIMPLE solution converged in %d iterations\n"
@@ -861,7 +848,7 @@ int main(int argc, char** argv)
         // Always write the final (converged / endTime) state, as OF's writeAndEnd does. Named from the
         // TIME VALUE, not the iteration count, so a case with deltaT != 1 gets OF's directory names.
         const std::string finalName = WriteControl::timeName(wc.timeValue(nIter));
-        writeTimeDir(finalName);
+        writeTimeDir(finalName, true);
         std::printf("brae_rhoSimpleFoam: wrote %s\n", (caseDir + "/" + finalName).c_str());
         return 0;
     }
