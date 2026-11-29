@@ -413,11 +413,25 @@ inline void readTurbulenceModel(
                         + "' (Smagorinsky, WALE, SpalartAllmarasDDES/DES/IDDES or kOmegaSSTDDES/DES/IDDES)");
                 ctl.modelName = model;
                 const std::string delta = les->wordOr("delta", "cubeRootVol");
+                // Each delta reads its deltaCoeff from optionalSubDict(type() + "Coeffs"): the sub-dictionary when the case
+                // has one, else the LES dictionary itself (maxDeltaxyz.C:114-121, cubeRootVolDelta.C:101-108). cubeRootVol's
+                // was never read: the device took cbrt(V), deltaCoeff 1, whatever the case said -- LES/vortexShed and
+                // periodicPlaneChannel say 2.
                 if (delta == "maxDeltaxyz")
                 {
+                    // Under the algebraic sub-grid models the device took cbrt(V) for it: only the SA and SST families
+                    // read maxDeltaxyz's width. The width is ported, but these models' nut on a `calculated` patch is not
+                    // yet OpenFOAM's (Ck*sqrt(k_b)*delta_b with LESdelta's boundary at SMALL, i.e. nu + ~1e-35 in nuEff),
+                    // so their gate cannot pass and the pair is refused rather than run unvalidated.
+                    if (smag || wale)
+                        throw std::runtime_error("brae: LES delta 'maxDeltaxyz' under " + model + " is not ported on "
+                                                 "pimpleFoam's device path (it ran cubeRootVol's cbrt(V)); refusing.");
                     ctl.lesDeltaMax = true;
-                    if (const FoamDict* mc = les->subDict("maxDeltaxyzCoeffs"))
-                        ctl.lesDeltaCoeff = mc->scalarOr("deltaCoeff", ctl.lesDeltaCoeff);
+                    ctl.lesDeltaCoeff = les->optionalSubDict("maxDeltaxyzCoeffs")->scalarOr("deltaCoeff", 2.0);
+                }
+                else if (delta == "cubeRootVol")
+                {
+                    ctl.lesCubeRootCoeff = les->optionalSubDict("cubeRootVolCoeffs")->scalarOr("deltaCoeff", 1.0);
                 }
                 else if (!saIddes && !sstIddes && delta != "cubeRootVol")   // IDDES computes its own (maxDeltaxyz-based) length scale internally
                     // Refused, not substituted: the filter width IS the model on an LES, and this used to
