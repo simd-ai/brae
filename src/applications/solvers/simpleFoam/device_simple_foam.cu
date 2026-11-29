@@ -2,6 +2,7 @@
 // SIMPLE solver bodies ONCE (every consumer TU used to re-parse ~1000 lines of inline CUDA). Bodies are verbatim;
 // the class declaration (members + method signatures) stays in the header. Prerequisite for the PIMPLE solver,
 // which reuses solveMomentumPredictor / correctPressureVelocity / correctTurbulence under a transient loop.
+#include "les_delta_cpp.cuh"   // cubeRootVol (3-D and 2-D) for the device LES width
 #include "device_simple_foam.cuh"
 #include "swept_volume.cuh"   // meshPhi + makeRelative (OF fvcMeshPhi)
 #include "device_scalar_transport.cuh"   // deviceSolveScalarTransport: shared with k/epsilon/omega/energy
@@ -971,6 +972,28 @@ SimplecSnGrad simplecSnGrad(
             phiBnd_.copyFrom(o);
         }
         std::vector<scalar> nv(nC_, 0.0);
+        // The case's `delta`, for every model that reads one -- the sub-grid models (Smagorinsky, WALE), the DES length
+        // scale and DEShybrid -- computed once (a static mesh). An empty lesDelta_ is cbrt(V), which IS cubeRootVol only
+        // at deltaCoeff 1 on a 3-D mesh: OpenFOAM's takes deltaCoeff*cbrt(V), and on a 2-D mesh deltaCoeff*sqrt(V/thickness)
+        // (cubeRootVolDelta.C:48-75), so either is the host port's (les_delta_cpp). maxDeltaxyz is read by the SA and SST
+        // families (and refused under Smagorinsky and WALE, turbulence_setup). CONTROL BRAE_CONTROL_LES_DELTA_CBRT=1: cbrt(V)
+        // under cubeRootVol whatever the coefficient and the mesh, as before.
+        if (ctl_.turbulent && (ctl_.les || ctl_.des))
+        {
+            static const bool deltaCbrt = std::getenv("BRAE_CONTROL_LES_DELTA_CBRT") != nullptr;
+            if (ctl_.lesDeltaMax)
+            {
+                lesDelta_.copyFrom(cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff));
+            }
+            else if (!ctl_.lesDeltaMax && !deltaCbrt && !ctl_.iddes)   // IDDES builds its own width (IDDESDelta)
+            {
+                const cpu::LESdelta::GeometricDirections gd = cpu::LESdelta::geometricDirections(m, fvp);
+                if (ctl_.lesCubeRootCoeff != scalar(1) || gd.nD == 2)
+                {
+                    lesDelta_.copyFrom(cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff));
+                }
+            }
+        }
         if (ctl_.turbulent)
         {
             nv = nut->internal;   // nut is the ONLY turbulence field for pure LES (Smagorinsky); read it for every model.
@@ -994,7 +1017,6 @@ SimplecSnGrad simplecSnGrad(
                     std::vector<vector> wallNormal;
                     // `delta maxDeltaxyz`: OF's face-normal hmax, computed once (static geometry) and
                     // shared by the sub-grid model, the DES length scale and DEShybrid.
-                    if (ctl_.lesDeltaMax) lesDelta_.copyFrom(cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff));
                     ctorMark("pre-wallDist");
                     // OF wallDist: `meshWave` (the default) or `exactDistance`. IDDES additionally needs
                     // the wall ORIGIN, which only the wave carries, so exactDistance is not offered there.

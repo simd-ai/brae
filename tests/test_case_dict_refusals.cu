@@ -106,8 +106,20 @@ int main()
             && msg.find("vanDriest") != std::string::npos, "LES `delta vanDriest` is refused by name");
         say(!throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(turb(base + "/e2", "cubeRootVol"), ctl, {"test", true, true}); }),
             "LES `delta cubeRootVol` still accepted");
-        say(!throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(turb(base + "/e3", "maxDeltaxyz"), ctl, {"test", true, true}); }),
-            "LES `delta maxDeltaxyz` still accepted");
+        // maxDeltaxyz is read by the SA and SST families and refused under the algebraic sub-grid models, whose nut on a
+        // `calculated` patch is not yet OpenFOAM's (turbulence_setup.cuh)
+        auto turbDdes = [&](const std::string& dir, const std::string& delta)
+        {
+            write(dir + "/constant/turbulenceProperties",
+                  "simulationType LES;\nLES\n{\n    LESModel SpalartAllmarasDDES;\n    turbulence on;\n    delta " + delta + ";\n}\n");
+            return readDict(dir + "/constant/turbulenceProperties");
+        };
+        say(!throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(turbDdes(base + "/e3", "maxDeltaxyz"), ctl, {"test", true, true}); }),
+            "LES `delta maxDeltaxyz` still accepted under SpalartAllmarasDDES");
+        msg.clear();
+        say(throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(turb(base + "/e4", "maxDeltaxyz"), ctl, {"test", true, true}); }, &msg)
+            && msg.find("maxDeltaxyz") != std::string::npos && msg.find("Smagorinsky") != std::string::npos,
+            "LES `delta maxDeltaxyz` under Smagorinsky is refused by name");
     }
 
     // ---- (d) Spalart-Allmaras coefficients ---------------------------------------------------
