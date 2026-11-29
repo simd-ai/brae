@@ -510,6 +510,7 @@ int main(int argc, char** argv)
         U.evaluateBoundary();
         const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
+        refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
         p.evaluateBoundary();
         // pressure needs a reference iff NO p patch fixes the value (singular all-Neumann system, e.g. closed

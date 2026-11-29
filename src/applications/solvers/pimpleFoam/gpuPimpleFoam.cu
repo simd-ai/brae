@@ -361,6 +361,7 @@ try
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
     GeometricField<vector> U = buildField<vector>(readField<vector>(fieldDir + "/U"), fvp, nC); U.evaluateBoundary();
     const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC); p.evaluateBoundary();
     // THE PRESSURE REFERENCE, which this driver never set. pimpleFoam/createFields.H:34-36 runs
     // setRefCell(p, pimple.dict(), pRefCell, pRefValue) and pEqn.H:13-16,46 then drives adjustPhi and

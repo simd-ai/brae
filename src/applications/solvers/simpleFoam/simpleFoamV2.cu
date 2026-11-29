@@ -1342,15 +1342,18 @@ int runSimpleFoamV2(const std::string& caseDir)
         // types here, where they still exist; buildField erases them (frozen_bc_guard.cuh).
         const FieldData<scalar> kFd = readField<scalar>(caseDir + "/" + startTime + "/" + firstField);
         refuseFrozenPerStepBC(kFd, firstField, "simpleFoamV2", false);
+        refuseFrozenExpressionBC(kFd, firstField, "simpleFoamV2");
         kF   = buildField<scalar>(kFd, fvp, nC);
         if (!saModel)
         {
             const FieldData<scalar> eFd = readField<scalar>(caseDir + "/" + startTime + "/" + secondField);
             refuseFrozenPerStepBC(eFd, secondField, "simpleFoamV2", false);
+            refuseFrozenExpressionBC(eFd, secondField, "simpleFoamV2");
             epsF = buildField<scalar>(eFd, fvp, nC);
         }
         const FieldData<scalar> nutFd = readField<scalar>(caseDir + "/" + startTime + "/nut");
         refuseFrozenPerStepBC(nutFd, "nut", "simpleFoamV2", false);
+        refuseFrozenExpressionBC(nutFd, "nut", "simpleFoamV2");
         nutF = buildField<scalar>(nutFd, fvp, nC);
         // atmNutkWallFunction: the ATMOSPHERIC rough-wall nut, nut = nu*(y+*kappa/log(max(Edash,1+1e-4)) - 1)
         // with Edash built from the surface roughness z0. Running it as the smooth nutkWallFunction is not a
