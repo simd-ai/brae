@@ -388,7 +388,10 @@ void assembleEpsEqn(
     // epsilon0`). correct() builds it; null evaluates dbEps live, the pre-H3.5 behaviour.
     const DeviceBuffer<scalar>*  epsBndValues = nullptr,
     // epsilon.oldTime() for fvm::ddt: the field at correct()'s entry. Null with in.rDeltaT > 0 throws.
-    const DeviceBuffer<scalar>*  epsOld       = nullptr);
+    const DeviceBuffer<scalar>*  epsOld       = nullptr,
+    // k's STORED patch values, what turbulentMixingLengthDissipationRateInlet reads (correct() captures them
+    // before anything moves); null takes k's refValue, the same number only on a face that was an inflow
+    const DeviceBuffer<scalar>*  kBndStored   = nullptr);
 
 // Stage 4: the k system. No wall setValues and no boundaryManipulate -- see the header.
 void assembleKEqn(

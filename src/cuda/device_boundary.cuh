@@ -394,6 +394,14 @@ void deviceUpdateTurbulentInletK(const DeviceBuffer<scalar>& Ubx, const DeviceBu
                                  const DeviceBuffer<scalar>& intensity, DeviceBoundary& dbK);
 void deviceUpdateTurbulentInletSecond(const DeviceBuffer<scalar>& kb, const DeviceBuffer<label>& mask,
                                       const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond);
+// BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue form above where a caller has the patch values, as before (the
+// simpleFoam path, tests/pimple_tjunction_boundary_vs_openfoam.sh; the device kEpsilon and kOmegaSST closures,
+// tests/interfoam_write/turb_inlet/)
+inline bool turbInletRefValueControl()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_TURB_INLET_REFVALUE") != nullptr;
+    return on;
+}
 
 // The last three are the caller's STORED boundary-value arrays, written on the masked faces alongside
 // the refValue. OpenFOAM's flowRateInletVelocity assigns its patch VALUE inside updateCoeffs
