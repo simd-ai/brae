@@ -97,7 +97,14 @@ inline std::vector<scalar> cellWallDist(
     // device wave carries neither). BRAE_CONTROL_PATCH_WAVE_CHECK=1 runs the host's wave too and compares.
     const PatchWaveRunner* waveRunner = nullptr,
     // the near-wall correction's topology, kept between calls (CellWallDistCache); null builds it here
-    CellWallDistCache* cache = nullptr)
+    CellWallDistCache* cache = nullptr,
+    // optional: per cell, the wall face whose data wallDistAddressing maps onto it (wallDistAddressing.C:133-300), as an
+    // index into the wall faces in patch order then face order (-1: the wave never reached it). The wave carries the
+    // seed face's index with its origin (wallPointAddressing); a cell the near-wall correction rewrites takes the data
+    // of the face that correction names instead -- in its first pass the face index OpenFOAM stores is nWalls + minFacei
+    // (cellDistFuncs.C, correctBoundaryCells: two wall-patch indices added, read back as a MESH face of allFaceInfo), and
+    // Map::insert keeps a cell's first; in its second pass, the nearest wall face itself. Last, so no caller moves.
+    std::vector<label>* wallIndex = nullptr)
 {
     const std::vector<vector>& C   = g.C();
     const std::vector<vector>& Cf  = g.Cf();
@@ -109,6 +116,7 @@ inline std::vector<scalar> cellWallDist(
 
     std::vector<scalar> y(nCells, nwdGreat);                  // OF wallDist: y initialised to GREAT
     if (wallOrigin) *wallOrigin = C;                          // default: cell centre (degenerate -> IDDES hwn falls back to hmax)
+    if (wallIndex) wallIndex->assign(nCells, label(-1));     // no wall reached: every cell unvisited
     if (wallNormal) wallNormal->assign(nCells, vector{0, 0, 0});   // cells the wave never reaches: no wall direction
 
     // the wave seed: every wall-patch face (patchWave::setChangedFaces)
@@ -128,7 +136,9 @@ inline std::vector<scalar> cellWallDist(
         std::vector<char>& cellSet,
         std::vector<scalar>& cellD2,
         std::vector<vector>& cellOrg,
-        std::vector<vector>& cellNrm)
+        std::vector<vector>& cellNrm,
+        std::vector<label>& cellSrc,
+        std::vector<label>& faceSrcOut)
     {
         // cell -> faces adjacency (OF mesh_.cells()), CSR built from owner/neighbour
         interPhase::Nested timedWave("wallDist: the cell-to-face lists and the wave (host)");
@@ -152,18 +162,20 @@ inline std::vector<scalar> cellWallDist(
         const scalar tol = 0.01;                                  // OF FaceCellWave::propagationTol_
         std::vector<vector> faceOrg(nFaces);
         std::vector<vector> faceNrm(nFaces);                      // the wall normal riding along with the origin
+        std::vector<label> faceSrc(nFaces, label(-1));            // ...and the seed face's wall index (wallPointAddressing)
         std::vector<scalar> faceD2(nFaces, 0.0);
         std::vector<char> faceSet(nFaces, 0);
         cellOrg.assign(nCells, vector{0, 0, 0});
         cellNrm.assign(nCells, vector{0, 0, 0});
+        cellSrc.assign(nCells, label(-1));
         cellD2.assign(nCells, 0.0);
         cellSet.assign(nCells, 0);
         // already-in-changed-list flags (OF changedFace_/changedCell_)
         std::vector<char> faceQ(nFaces, 0), cellQ(nCells, 0);
 
         // wallPoint::update (wallPointI.H): first visit accepts any value; else accept iff strictly closer by > tol.
-        auto update = [&](char& set, scalar& d2cur, vector& orgcur, vector& nrmcur,
-                          const vector& pt, const vector& org, const vector& nrm) -> bool
+        auto update = [&](char& set, scalar& d2cur, vector& orgcur, vector& nrmcur, label& srccur,
+                          const vector& pt, const vector& org, const vector& nrm, label src) -> bool
         {
             const scalar d2 = magSqr(pt - org);
             if (!set)
@@ -171,6 +183,7 @@ inline std::vector<scalar> cellWallDist(
                 d2cur = d2;
                 orgcur = org;
                 nrmcur = nrm;
+                srccur = src;
                 set = 1;
                 return true;
             }
@@ -182,15 +195,27 @@ inline std::vector<scalar> cellWallDist(
             d2cur = d2;
             orgcur = org;
             nrmcur = nrm;
+            srccur = src;
             return true;
         };
 
         std::vector<label> changedFaces, changedCells;
         changedFaces.reserve(nFaces / 8 + 1);
+        label wallSeed = 0;   // the seed's wall index: wall faces in patch order then face order
+        std::vector<label> seedIndex(nFaces, label(-1));
+        for (const FvPatch& p : patches)
+        {
+            if (p.type != "wall") continue;
+            for (label i = 0; i < p.size; ++i)
+            {
+                seedIndex[p.start + i] = wallSeed++;
+            }
+        }
         for (label f = 0; f < nFaces; ++f)
             if (isWallFace[f])
             {
                 faceOrg[f] = Cf[f];
+                faceSrc[f] = seedIndex[f];
                 {   // the seed datum: this wall face's OUTWARD unit normal (OF patch.nf())
                     const vector& sf = g.Sf()[f];
                     const scalar a = g.magSf()[f];
@@ -210,8 +235,9 @@ inline std::vector<scalar> cellWallDist(
                 faceQ[f] = 0;
                 const vector org = faceOrg[f];
                 const vector nrm = faceNrm[f];
+                const label src = faceSrc[f];
                 const label o = own[f];
-                if (update(cellSet[o], cellD2[o], cellOrg[o], cellNrm[o], C[o], org, nrm) && !cellQ[o])
+                if (update(cellSet[o], cellD2[o], cellOrg[o], cellNrm[o], cellSrc[o], C[o], org, nrm, src) && !cellQ[o])
                 {
                     cellQ[o] = 1;
                     changedCells.push_back(o);
@@ -219,7 +245,7 @@ inline std::vector<scalar> cellWallDist(
                 if (f < nIntF)
                 {
                     const label n = nei[f];
-                    if (update(cellSet[n], cellD2[n], cellOrg[n], cellNrm[n], C[n], org, nrm) && !cellQ[n])
+                    if (update(cellSet[n], cellD2[n], cellOrg[n], cellNrm[n], cellSrc[n], C[n], org, nrm, src) && !cellQ[n])
                     {
                         cellQ[n] = 1;
                         changedCells.push_back(n);
@@ -232,10 +258,11 @@ inline std::vector<scalar> cellWallDist(
                 cellQ[c] = 0;
                 const vector org = cellOrg[c];
                 const vector nrm = cellNrm[c];
+                const label src = cellSrc[c];
                 for (label k = cfOff[c]; k < cfOff[c + 1]; ++k)
                 {
                     const label f = cfList[k];
-                    if (update(faceSet[f], faceD2[f], faceOrg[f], faceNrm[f], Cf[f], org, nrm) && !faceQ[f])
+                    if (update(faceSet[f], faceD2[f], faceOrg[f], faceNrm[f], faceSrc[f], Cf[f], org, nrm, src) && !faceQ[f])
                     {
                         faceQ[f] = 1;
                         changedFaces.push_back(f);
@@ -243,14 +270,20 @@ inline std::vector<scalar> cellWallDist(
                 }
             }
         }
+        faceSrcOut = std::move(faceSrc);
     };
     std::vector<char> cellSet;
     std::vector<scalar> cellD2;
     std::vector<vector> cellOrg;
     std::vector<vector> cellNrm;
+    std::vector<label> cellSrc;
+    std::vector<label> faceSrc;
+    // the face whose data the near-wall correction gives a cell (wallIndex), and whether it gave one
+    std::vector<label> corrFace;
+    std::vector<char> corrSet;
     // a runner that returns false did not run the wave at this call: the host's runs (patch_wave_cpp.cuh)
     bool ranElsewhere = false;
-    if (waveRunner && *waveRunner && !wallOrigin && !wallNormal)
+    if (waveRunner && *waveRunner && !wallOrigin && !wallNormal && !wallIndex)
     {
         // patchWave::setChangedFaces: the wall faces, ascending
         std::vector<label> seeds;
@@ -280,7 +313,9 @@ inline std::vector<scalar> cellWallDist(
             std::vector<scalar> hostD2;
             std::vector<vector> hostOrg;
             std::vector<vector> hostNrm;
-            hostWave(hostSet, hostD2, hostOrg, hostNrm);
+            std::vector<label> hostSrc;
+            std::vector<label> hostFaceSrc;
+            hostWave(hostSet, hostD2, hostOrg, hostNrm, hostSrc, hostFaceSrc);
             for (label c = 0; c < nCells; ++c)
             {
                 const bool same = cellSet[c] == hostSet[c]
@@ -297,7 +332,7 @@ inline std::vector<scalar> cellWallDist(
     }
     else
     {
-        hostWave(cellSet, cellD2, cellOrg, cellNrm);
+        hostWave(cellSet, cellD2, cellOrg, cellNrm, cellSrc, faceSrc);
     }
     for (label c = 0; c < nCells; ++c)
         if (cellSet[c]) y[c] = std::sqrt(cellD2[c]);
@@ -490,6 +525,41 @@ inline std::vector<scalar> cellWallDist(
             }
         }
 
+        // pass 1's face for wallIndex: smallestDist's minFacei over the face's candidates (strict `<`, the face itself
+        // first) and nearestFace.insert(celli, nWalls + minFacei), which keeps a cell's FIRST. OpenFOAM's candidates after
+        // the face itself are getPointNeighbours' (edge neighbours, then point-only ones) and these are the faces around
+        // each of its points in turn: the minimum is the same, and the index differs only where two candidates other
+        // than the face itself tie below it.
+        if (wallIndex)
+        {
+            corrFace.assign(nCells, label(-1));
+            corrSet.assign(nCells, 0);
+            for (std::size_t i = 0; i < wf.size(); ++i)
+            {
+                const label c = wfCell[i];
+                const vector& Cc = C[c];
+                scalar best = distTo(Cc, (label)i);
+                label arg = (label)i;
+                for (label j = fo[wf[i]]; j < fo[wf[i] + 1]; ++j)
+                {
+                    for (const label nb : k.pointFaces[k.pointSlot[fv[j]]])
+                    {
+                        if (nb == (label)i) continue;
+                        const scalar d = distTo(Cc, nb);
+                        if (d < best)
+                        {
+                            best = d;
+                            arg = nb;
+                        }
+                    }
+                }
+                if (!corrSet[c])
+                {
+                    corrFace[c] = (label)i + arg;
+                    corrSet[c] = 1;
+                }
+            }
+        }
         // pass 2 -- cells with only a point on the wall; first meshPoint to reach one wins and locks it
         timedPart.emplace("wallDist correction: pass 2, the cells with a point on the wall");
         for (std::size_t pi = 0; pi < k.meshPoints.size(); ++pi)
@@ -499,9 +569,23 @@ inline std::vector<scalar> cellWallDist(
             {
                 if (claimed[c]) continue;
                 scalar best = nwdGreat;
-                for (const label nb : faces) best = std::fmin(best, distTo(C[c], nb));
+                label arg = -1;
+                for (const label nb : faces)
+                {
+                    const scalar d = distTo(C[c], nb);
+                    if (d < best)
+                    {
+                        best = d;
+                        arg = nb;
+                    }
+                }
                 y[c] = best;
                 claimed[c] = 1;
+                if (wallIndex && !corrSet[c] && arg >= 0)
+                {
+                    corrFace[c] = wf[arg];   // nearestFace.insert(celli, wallPatch.addressing()[minFacei]): a mesh face
+                    corrSet[c] = 1;
+                }
             }
         }
     }
@@ -516,6 +600,30 @@ inline std::vector<scalar> cellWallDist(
     if (wallNormal)
         for (label c = 0; c < nCells; ++c)
             if (cellSet[c]) (*wallNormal)[c] = cellNrm[c];
+    if (wallIndex)
+    {
+        wallIndex->assign(nCells, label(-1));
+        for (label c = 0; c < nCells; ++c)
+        {
+            if (!corrSet.empty() && corrSet[c])
+            {
+                const label f = corrFace[c];
+                if (f < 0 || f >= nFaces)
+                {
+                    throw std::runtime_error("brae cellWallDist: the near-wall correction names face " + std::to_string(f)
+                                             + " for cell " + std::to_string(c) + ", outside the mesh's "
+                                             + std::to_string(nFaces) + " faces (OpenFOAM's first pass adds two wall-patch "
+                                             "indices, nWalls + minFacei, and reads the sum as a mesh face); refused "
+                                             "rather than read past the face list.");
+                }
+                (*wallIndex)[c] = faceSrc[static_cast<std::size_t>(f)];
+            }
+            else if (cellSet[c])
+            {
+                (*wallIndex)[c] = cellSrc[c];
+            }
+        }
+    }
     return y;
 }
 
