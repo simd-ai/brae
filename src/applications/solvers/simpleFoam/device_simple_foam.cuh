@@ -940,6 +940,12 @@ private:
     // byte-for-byte unchanged. Shared by the sub-grid model, the DES length scale AND the convection
     // scheme, which must all agree about the resolved scale.
     DeviceBuffer<scalar> lesDelta_;
+    // pure LES (Smagorinsky, WALE): the model's nut on every boundary face as its correctNut assigns it, which a
+    // `calculated` patch keeps. LESdelta's field has calculated patches at SMALL that cubeRootVol and maxDeltaxyz never
+    // set (LESdelta.C constructor; their calcDelta assigns the cells), so this is the expression at delta_b = SMALL with
+    // fvc::grad(U)'s boundary values: ~1e-35, nu + nut_b = nu. Empty until the first correctNut (or the start-up one).
+    DeviceBuffer<scalar> lesNutCalcB_;
+    void lesCalculatedNut(const DeviceBuffer<scalar>& gradU);
     // vanDriest (vanDriestDelta.C): the geometric delta it wraps, wallDistAddressing's y (meshWave with correctWalls,
     // whatever the case's wallDist method), each cell's wall index in that object's map, and each wall index's place in
     // the boundary arrays. Empty unless the case names `delta vanDriest`.
