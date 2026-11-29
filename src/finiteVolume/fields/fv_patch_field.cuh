@@ -63,6 +63,80 @@ struct WallFunctionCoeffs
     }
 };
 
+// fan (OF fanFvPatchField<scalar>, a uniformJump cyclic): a fan of zero thickness, its pressure rise read off the jump
+// curve at every pressure assembly (fanFvPatchFields.C:45-161, calcFanJump, on the OWNER side only):
+//     q = max(phi_p, 0)                                   (a mass flux is divided by rho first: not ported, refused)
+//     velocity (default)   jump = jumpTable(q/magSf)                           per face
+//     uniformVelocity      jump = jumpTable(sum((q/magSf)*magSf)/sum(magSf))   on every face
+//     volumeFlowRate       jump = jumpTable(sum(q))                            on every face
+// then setJump (the other side reads its negative) and fixedJump's relax, off unless `relax` is set (refused).
+// nonDimensional (rpm, dm) is refused by name. The jump starts at ZERO, whatever the file's `jump` says: fan's dictionary
+// constructor hands needValue = false down to fixedJump (fanFvPatchField.C:63, uniformJumpFvPatchField.C:72), which then
+// never reads `jump` and starts at Zero (fixedJumpFvPatchField.C:84-101).
+struct FanCurve
+{
+    enum class Mode { Velocity, UniformVelocity, VolFlowRate };
+
+    Function1           table;
+    bool                hasTable = false;   // OpenFOAM reads `jumpTable` on the owner side only
+    Mode                mode = Mode::Velocity;
+    // the file's `jump`, which OpenFOAM does not read for a fan; kept for BRAE_CONTROL_FAN_FILE_JUMP alone
+    std::vector<scalar> fileJump;
+
+    std::vector<scalar> jump(
+        const FvPatch& p,
+        const std::vector<scalar>& phip) const
+    {
+        const std::size_t n = static_cast<std::size_t>(p.size);
+        if (!hasTable)
+        {
+            throw std::runtime_error("brae: fan on patch '" + p.name + "' has no `jumpTable`, which OpenFOAM's uniformJump "
+                                     "reads on the owner side.");
+        }
+        if (phip.size() < n)
+        {
+            throw std::runtime_error("brae: fan on patch '" + p.name + "' needs phi on every face of the patch; it was "
+                                     "handed fewer.");
+        }
+        std::vector<scalar> q(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            q[i] = std::max(phip[i], scalar(0));
+        }
+        std::vector<scalar> out(n);
+        if (mode == Mode::Velocity)
+        {
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                out[i] = table.value(q[i]/p.magSf[i]);
+            }
+        }
+        else if (mode == Mode::UniformVelocity)
+        {
+            scalar area = 0;
+            scalar sumUnA = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                area += p.magSf[i];
+                sumUnA += (q[i]/p.magSf[i])*p.magSf[i];
+            }
+            const scalar v = table.value(sumUnA/area);
+            std::fill(out.begin(), out.end(), v);
+        }
+        else
+        {
+            scalar sumQ = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                sumQ += q[i];
+            }
+            const scalar v = table.value(sumQ);
+            std::fill(out.begin(), out.end(), v);
+        }
+        return out;
+    }
+};
+
 template <typename T>
 class fvPatchField
 {
@@ -485,6 +559,9 @@ public:
     {
         return {};
     }
+    // fan: its jump curve (FanCurve), from which the driver computes the OWNER's jump at every pressure assembly and hands
+    // the other side its negative; null on every other patch field
+    virtual const FanCurve* fanCurve() const { return nullptr; }
     const FvPatch&        patch() const { return patch_; }
 
     std::vector<T> patchInternalField(const std::vector<T>& internal) const
@@ -3721,6 +3798,48 @@ private:
     bool uniformJump_;
 };
 
+// fan on a COUPLED patch (a driver that called attachCyclicCoupling): the coupled cyclic, carrying its curve (FanCurve).
+// No such driver maintains a fan's jump, and each refuses one at its read site (refuseFrozenPerStepBC).
+class FanPatchField : public CoupledCyclicPatchField<scalar>
+{
+public:
+    FanPatchField(
+        const FvPatch& p,
+        FanCurve curve)
+        : CoupledCyclicPatchField<scalar>(p),
+          curve_(std::move(curve))
+    {
+        this->setOwnerJump(std::vector<scalar>(static_cast<std::size_t>(p.size), scalar(0)));
+    }
+
+    const FanCurve* fanCurve() const override { return &curve_; }
+    // FALSE, as porousBafflePressure's: the blocker is the coupled base's map, not this class's state
+    bool autoMapComplete() const override { return false; }
+
+private:
+    FanCurve curve_;
+};
+
+// fan on a patch the driver does NOT couple on the host -- gpuPimpleFoam's, whose device solver carries every cyclic pair
+// (CyclicInterface) and the fan's jump with it (DeviceSimpleSolver::computeFanJump): the host placeholder a plain cyclic
+// gets there (zeroGradient, isCoupledInterfaceType), carrying the curve
+class FanPlaceholderPatchField : public ZeroGradientPatchField<scalar>
+{
+public:
+    FanPlaceholderPatchField(
+        const FvPatch& p,
+        FanCurve curve)
+        : ZeroGradientPatchField<scalar>(p),
+          curve_(std::move(curve))
+    {
+    }
+
+    const FanCurve* fanCurve() const override { return &curve_; }
+
+private:
+    FanCurve curve_;
+};
+
 // inletOutlet / totalPressure take their operating value from the inletValue slot, falling back to the plain `value`
 // when inletValue is omitted. One accessor for that choice (returns a view; the referenced vector outlives the call).
 template <typename T>
@@ -3837,7 +3956,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
-        "cyclicPeriodicAMI", "empty", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fanPressure", "fixedEnergy",
+        "cyclicPeriodicAMI", "empty", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy",
         "fixedFluxPressure", "fixedGradient", "fixedMean", "fixedValue", "flowRateInletVelocity", "freestream",
         "freestreamPressure", "freestreamVelocity", "gradientEnergy", "inletOutlet", "kqRWallFunction", "mixed", "mixedEnergy",
         "movingWallVelocity", "noSlip", "nutkRoughWallFunction", "nutkWallFunction", "nutLowReWallFunction",
@@ -4102,6 +4221,58 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         {
             throw std::runtime_error("brae: permeableAlphaPressureInletOutletVelocity on patch " + p.name +
                                      " is a VELOCITY condition and the field is not a vector.");
+        }
+    }
+    if (d.type == "fan")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: fan on patch " + p.name;
+            if (!d.fanUnsupported.empty())
+                throw std::runtime_error(who + " has " + d.fanUnsupported + ", which is not ported.");
+            if (p.coupled && p.owner && !d.hasFanJumpTable)
+                throw std::runtime_error(
+                    who + " has no `jumpTable`, which OpenFOAM's uniformJump reads on the owner side.");
+            if (d.fanNonDimensional || d.fanMode == "nonDimensional")
+                throw std::runtime_error(
+                    who + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not ported.");
+            FanCurve c;
+            c.mode = d.uniformJump ? FanCurve::Mode::UniformVelocity : FanCurve::Mode::Velocity;
+            if (d.fanMode == "uniformVelocity")
+                c.mode = FanCurve::Mode::UniformVelocity;
+            else if (d.fanMode == "volumeFlowRate")
+                c.mode = FanCurve::Mode::VolFlowRate;
+            else if (!d.fanMode.empty() && d.fanMode != "velocity")
+                throw std::runtime_error(
+                    who + " names `mode " + d.fanMode + "`; OpenFOAM's are velocity, uniformVelocity, volumeFlowRate and "
+                    "nonDimensional (fanFvPatchField.C:34-41).");
+            if (d.hasJumpRelax || d.hasMinJump)
+                throw std::runtime_error(
+                    who + " sets `relax` or `minJump`. fixedJump's relaxation of the jump, and its floor, are not ported.");
+            if (d.phiName != "phi")
+                throw std::runtime_error(
+                    who + " names `phi " + d.phiName + "`. A MASS flux is divided by rho before the curve is read "
+                    "(fanFvPatchFields.C:60-64); only the volumetric `phi` is ported.");
+            // without `value` OpenFOAM's constructor evaluates the patch (fanFvPatchField.C:84-87), and the fan's jump
+            // looks up `phi`, which the solver creates after p: OpenFOAM stops there
+            if (!d.hasValue)
+                throw std::runtime_error(who + " has no `value`. OpenFOAM's constructor then evaluates the patch before "
+                                         "`phi` exists and stops.");
+            c.table = d.fanJumpTable;
+            c.hasTable = d.hasFanJumpTable;
+            const std::size_t nf = static_cast<std::size_t>(p.size);
+            c.fileJump.assign(nf, scalar(0));
+            if (d.hasJump && d.jumpIsUniform)
+                c.fileJump.assign(nf, d.jumpUniform);
+            else if (d.hasJump && d.jumpValues.size() == nf)
+                c.fileJump = d.jumpValues;
+            if (p.coupled)
+                return std::make_unique<FanPatchField>(p, std::move(c));
+            return std::make_unique<FanPlaceholderPatchField>(p, std::move(c));
+        }
+        else
+        {
+            throw std::runtime_error("brae: fan on patch " + p.name + " is ported for a SCALAR field (p) only.");
         }
     }
     if (d.type == "porousBafflePressure")

@@ -671,6 +671,11 @@ public:
         return b.host();
     }
     std::vector<scalar> phiBoundary() const { return phiBnd_.host(); }
+    // A fan pair's written entries (fanFvPatchField::write): per patch name its `value` -- the jump cyclic's evaluate,
+    // w*p_own + (1 - w)*(p_nbr - jump) (jumpCyclicFvPatchField.C:95-129) -- and, on the owner side, its jump (empty on
+    // the neighbour, which writes none). Empty without a fan.
+    std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> fanPatchValues(
+        const std::vector<FvPatch>& fvp) const;
 
     // THE INTERFACE FLUX, per coupled patch, for the phi write. A cyclic/AMI patch's flux is NOT in
     // phiBoundary -- it lives on the interface object (cyc_.phi / ami_.phi), because that is what the
@@ -1123,6 +1128,34 @@ private:
     DdtScheme steadyTurbDdt_ = DdtScheme::steadyState;   // setSteadyTurbulenceDdt
     scalar    steadyTurbDeltaT_ = 0;
     bool   hasCyclic_ = false;                                 // any cyclic (periodic) interface -> Jacobi-PCG pressure (no AMG)
+    // fan on p, a jump cyclic. Per pair whose OWNER patch is a fan: its curve (a copy of the patch field's FanCurve), the two
+    // sides' runs in cyc_'s face order, and their cells and weights for the written value.
+    // pJump_ is the SIGNED jump on every cyc_ face -- the owner's +, the neighbour's - (jumpCyclicFvPatchField.C:104-108)
+    // -- empty without a fan, so every kernel then takes the plain neighbour.
+    struct FanPair
+    {
+        FanCurve            curve;
+        label               ownPatch = -1;
+        label               nbrPatch = -1;
+        label               ownStart = 0;
+        label               nbrStart = 0;
+        label               n = 0;
+        std::vector<label>  ownCells;
+        std::vector<label>  nbrCells;
+        std::vector<scalar> ownW;
+        std::vector<scalar> nbrW;
+    };
+    std::vector<FanPair>  fanPairs_;
+    std::vector<scalar>   pJumpHost_;          // the jump every p crossing of the pair reads (OpenFOAM's jump_)
+    std::vector<scalar>   pJumpPending_;       // calcFanJump's result for this corrector, not yet applied
+    DeviceBuffer<scalar>  pJump_;
+    const DeviceBuffer<scalar>* pJumpPtr() const { return pJump_.size() ? &pJump_ : nullptr; }
+    // calcFanJump (fanFvPatchFields.C:45-161) reads `phi` as the pressure assembly finds it -- the previous corrector's
+    // flux -- which brae's cyc_.phi holds only until phiHbyA replaces it. So it is computed at the corrector's top ...
+    void computeFanJump();
+    // ... and applied where OpenFOAM's fvm::laplacian(rAtU, p) runs p's updateCoeffs (fvMatrix.C:396): the momentum
+    // predictor's grad(p) and the SIMPLEC snGrad(p) before it read the previous jump. True when a value moved.
+    bool applyFanJump();
     DeviceCyclic cyc_;                                          // periodic interface coupling (OF updateInterfaceMatrix)
     // (fvPatch index, face count) of each side stacked into cyc_.phi / ami_.phi, in the order
     // buildDeviceCyclic / buildDeviceAMI concatenated them -- the map interfacePatchFlux() needs.

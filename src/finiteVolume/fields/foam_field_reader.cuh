@@ -306,6 +306,15 @@ struct PatchFieldData
     bool           hasJumpRelax = false;
     bool           hasMinJump = false;
     std::string    baffleUnsupported;
+    // fan (fanFvPatchField, a uniformJump cyclic): `jumpTable`, the jump as a Function1 of the face velocity or the flow
+    // rate (fanFvPatchFields.C:45-161), read as `polynomial N((c e) ...)`, an inline `table`, `constant <v>` or a bare
+    // value; `mode` (fanFvPatchField.C:82-110: velocity by default; `nonDimensional yes` and `uniformJump yes` are its
+    // two older spellings). Anything else is named in fanUnsupported and refused where the patch is built.
+    Function1      fanJumpTable;
+    bool           hasFanJumpTable = false;
+    std::string    fanMode;
+    bool           fanNonDimensional = false;
+    std::string    fanUnsupported;
     bool           hasPrghP     = false;
     scalar         prghP        = 0.0;
     std::string    prghPUnsupported;
@@ -1467,6 +1476,69 @@ inline FieldData<T> readField(const std::string& path)
                             p.baffleUnsupported = "a `jump` that is neither `uniform <value>` nor a `nonuniform` list";
                             if (!skipToSemicolon(ts)) ts.expect(";");
                         }
+                    }
+                    else if (key == "jumpTable")   // fan's jump curve
+                    {
+                        std::string w = ts.next();
+                        if (w == "{")
+                        {
+                            p.fanUnsupported = "`jumpTable` given as a dictionary (a file table, say), which is not read";
+                            int depth = 1;
+                            while (depth > 0)
+                            {
+                                const std::string t = ts.next();
+                                depth += (t == "{") ? 1 : (t == "}") ? -1 : 0;
+                            }
+                        }
+                        else if (w == "polynomial" || w == "table")
+                        {
+                            std::string q = ts.next();
+                            if (q != "(")
+                            {
+                                ts.expect("(");   // a leading count
+                            }
+                            std::vector<std::pair<scalar, scalar>> pts;
+                            while (ts.peek() != ")")
+                            {
+                                ts.expect("(");
+                                const scalar a = ts.nextScalar();
+                                const scalar b = ts.nextScalar();
+                                ts.expect(")");
+                                pts.emplace_back(a, b);
+                            }
+                            ts.expect(")");
+                            ts.expect(";");
+                            p.fanJumpTable = (w == "polynomial") ? Function1::polynomial(std::move(pts))
+                                                                 : Function1::table(std::move(pts));
+                            p.hasFanJumpTable = true;
+                        }
+                        else
+                        {
+                            if (w == "constant") w = ts.next();
+                            if (isFoamNumber(w))
+                            {
+                                p.fanJumpTable = Function1::constant(std::stod(w));
+                                p.hasFanJumpTable = true;
+                                ts.expect(";");
+                            }
+                            else
+                            {
+                                p.fanUnsupported = "`jumpTable " + w + " ...`, a Function1 other than polynomial, an inline "
+                                                   "table or a constant";
+                                if (!skipToSemicolon(ts)) ts.expect(";");
+                            }
+                        }
+                    }
+                    else if (key == "mode")   // fan's operating mode
+                    {
+                        p.fanMode = ts.next();
+                        ts.expect(";");
+                    }
+                    else if (key == "nonDimensional")   // fan's older spelling of `mode nonDimensional`
+                    {
+                        const std::string w = ts.next();
+                        p.fanNonDimensional = ofSwitchToken(w, "nonDimensional");
+                        ts.expect(";");
                     }
                     else if (key == "relax" || key == "minJump")   // fixedJump's own two
                     {

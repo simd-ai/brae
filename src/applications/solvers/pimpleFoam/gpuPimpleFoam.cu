@@ -965,7 +965,10 @@ try
             std::filesystem::copy(fieldDir + "/include", outDir + "/include",
                 std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
         writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary());
-        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary());
+        // a fan pair's patches carry their own jump and evaluated value (writeFanPatchEntry)
+        const auto fanP = solver.fanPatchValues(fvp);
+        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr, nullptr, nullptr,
+                      fanP.empty() ? nullptr : &fanP);
         // phi is the restart-critical conservative flux -> write it LOSSLESS (>=17 = double max_digits10) so its
         // write->read round-trip is bit-identical (16 sig figs loses the last bit) and a restart resumes the EXACT flux
         // with no continuity transient. The viz fields (U/p/turbulence) keep the user's writePrecision.

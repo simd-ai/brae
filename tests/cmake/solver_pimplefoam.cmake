@@ -125,6 +125,13 @@ add_test(NAME pimple_tjunction_boundary_vs_openfoam COMMAND bash ${PROJECT_SOURC
 set_tests_properties(pimple_tjunction_boundary_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# The fan on p (a jump cyclic) on RAS/TJunctionFan: the jump from the previous corrector's flux at every pressure assembly, in
+# each mode, read across the pair by every p crossing; a restart starts from zero; brae's write read back by OpenFOAM; and
+# fvc::ddtCorr across a plain cyclic. Every entry of p and U at steps 1-3 against OpenFOAM, five controls.
+add_test(NAME pimple_fan_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fan_vs_openfoam.sh)
+set_tests_properties(pimple_fan_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # The same for the kOmegaSST family: k and omega switched at the turbulence correction with stored values in their gradients,
 # the frequency inlet's and the wall function's own Cmu, DDES coefficients from kOmegaSSTDDESCoeffs. RAS/TJunction under
 # kOmegaSST and kOmegaSSTDDES, fixed and adaptive deltaT and a restart, every entry at steps 1-3; seven controls.
