@@ -2154,6 +2154,16 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::refreshNutBoundary()
     {
         static const bool lag = std::getenv("BRAE_CONTROL_NUT_BOUNDARY_LAG") != nullptr;
+        // `turbulence off`: correct() returns before correctNut (Smagorinsky.C:145, kOmegaSSTBase.C:502, ...), so nut's patch
+        // values stay what validate() made, which the first assembly holds (nuEffBndHeld_). Evaluated again here, a wall
+        // function that depends on U moved every step: LES/vortexShed's cylinder under Smagorinsky had its Spalding nut
+        // 2.8e-13 where OpenFOAM's stays 0, 6.3e-08 on nut's scale (Arrhenius 5905712). CONTROL
+        // BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED=1: evaluated again, as before.
+        static const bool frozenRefreshed = std::getenv("BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED") != nullptr;
+        if (!ctl_.turbulenceOn && nuEffBndHeldValid_ && !frozenRefreshed)
+        {
+            return;
+        }
         nuEffBndHeldValid_ = false;
         if (!ctl_.turbulent || compressible_ || ctl_.maxwell || lag) return;
         DeviceBuffer<scalar> nuEff;

@@ -13,7 +13,9 @@
 #     3.0e-06 (1.2e-11 with the outlet zeroGradient);
 #   - nutUSpaldingWallFunction's first Newton starts from the patch's nut as read (`nutw = *this`); brae's started from zero;
 #   - a `wall` whose nut is not a wall function takes its type's value; brae took the cells' nut on every wall (2.5e-01, L5);
-#   - LES{}'s `turbulence off` freezes the model after validate(); brae read the switch from RAS{} only (9.9e-01, L4).
+#   - LES{}'s `turbulence off` freezes the model after validate(); brae read the switch from RAS{} only (9.9e-01, L4), and
+#     then still evaluated nut's patches after every step: the cylinder's Spalding nut 2.8e-13 where OpenFOAM's stays 0
+#     (6.3e-08 on nut's scale, Arrhenius 5905712).
 #
 # THE CASE. As tests/pimple_les_delta_vs_openfoam.sh stages it (deltaT 0.001, 3 steps, every solve tight, relaxationFactors
 # removed with nOuterCorrectors 1, U's outlet value set to its cells').
@@ -29,6 +31,7 @@
 #   BRAE_CONTROL_LES_START_EVALUATE=1           L1 (the start-up gradient on the outlet's inletValue, as before)
 #   BRAE_CONTROL_WALL_NUT_ZERO_SEED=1           L1 (the Spalding wall's first Newton from zero, as before)
 #   BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED=1  L4 (nut corrected every step, as before)
+#   BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED=1  L4 (nut's patches evaluated after every step, as before)
 #   BRAE_CONTROL_WALL_NUT_BY_PATCH_TYPE=1       L5 (the cells' nut on every wall, as before)
 # MEASURED: see the first run's log; the bound is set from it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
@@ -232,6 +235,7 @@ controlWorst()   # <name> <arm>: the arm's worst entry by the gate's measure
 controlWorst LES_START_EVALUATE L1
 controlWorst WALL_NUT_ZERO_SEED L1
 controlWorst LES_TURBULENCE_SWITCH_IGNORED L4
+controlWorst FROZEN_NUT_BOUNDARY_REFRESHED L4
 controlWorst WALL_NUT_BY_PATCH_TYPE L5
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
