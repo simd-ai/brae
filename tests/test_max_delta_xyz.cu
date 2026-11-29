@@ -157,15 +157,34 @@ int main()
 
     // ---- Leg 5: the parser reaches those controls ---------------------------------------------------
     {
+        // the SA and SST families read it (Smagorinsky and WALE refuse it: the next leg)
         const FoamDict d = dictFromString(
             "simulationType LES;\n"
-            "LES { LESModel Smagorinsky; turbulence on; printCoeffs on; delta maxDeltaxyz;\n"
+            "LES { LESModel SpalartAllmarasDDES; turbulence on; printCoeffs on; delta maxDeltaxyz;\n"
             "      maxDeltaxyzCoeffs { deltaCoeff 1.5; } }\n");
         DeviceSimpleControls ctl;
         ctl.turbulent = true;
         readTurbulenceModel(d, ctl, {"test", true, true});
         check(ctl.lesDeltaMax, "parser: `delta maxDeltaxyz` sets lesDeltaMax");
         check(std::fabs(ctl.lesDeltaCoeff - 1.5) < 1e-14, "parser: maxDeltaxyzCoeffs/deltaCoeff is honoured");
+    }
+    {
+        // under Smagorinsky the device took cbrt(V) for it; refused by name until those models' patch nut is OpenFOAM's
+        const FoamDict d = dictFromString(
+            "simulationType LES;\n"
+            "LES { LESModel Smagorinsky; turbulence on; printCoeffs on; delta maxDeltaxyz; }\n");
+        DeviceSimpleControls ctl;
+        ctl.turbulent = true;
+        bool refused = false;
+        try
+        {
+            readTurbulenceModel(d, ctl, {"test", true, true});
+        }
+        catch (const std::exception& e)
+        {
+            refused = std::string(e.what()).find("maxDeltaxyz") != std::string::npos;
+        }
+        check(refused, "parser: `delta maxDeltaxyz` under Smagorinsky is refused by name");
     }
     {
         const FoamDict d = dictFromString("simulationType LES;\nLES { LESModel Smagorinsky; turbulence on; delta cubeRootVol; }\n");
