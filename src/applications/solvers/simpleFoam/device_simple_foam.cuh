@@ -1106,6 +1106,9 @@ private:
     DeviceBuffer<scalar> pbStored_;
     DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
     DeviceBuffer<scalar> pbPrev_;
+    // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
+    // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result
+    DeviceBuffer<scalar> pPrevIter_;
     bool freestreamStored() const { return UbStored_[0].size() > 0; }
     // U's patch values as read, for kOmegaSST's validate() alone: empty once the first iteration begins
     DeviceBuffer<scalar> UbRead_[3];

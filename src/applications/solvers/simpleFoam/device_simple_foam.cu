@@ -2139,7 +2139,9 @@ SimplecSnGrad simplecSnGrad(
                 deviceUpdateInletOutlet(dbGammaInt_, phiBnd_);
             }
         }
-        // simple.loop()'s storePrevIterFields: p's prevIter, boundary included
+        // simple.loop()'s storePrevIterFields: p's prevIter, boundary included (pimpleControl.C:243, 259: once an outer
+        // iteration, before the momentum predictor)
+        deviceCopy(pPrevIter_, dp_);
         if (freestreamStored()) deviceCopy(pbPrev_, pbStored_);
         if (hasTotalP_) deviceCopy(tpPrev_, dbP_.refValue);
         // mixed freestreamVelocity: updateCoeffs inside the momentum fvMatrix constructor rebuilds its
@@ -3866,8 +3868,23 @@ SimplecSnGrad simplecSnGrad(
 
         // pressure matrix buffers are PERSISTENT members: their addresses stay fixed across SIMPLE steps (only the
         // values change), so the V-cycle CUDA graph (keyed on diagCp_) is captured once and replayed every step.
+        // p.relax() blends with prevIter() (GeometricField::relax, GeometricField.C:1099-1114), which storePrevIterFields
+        // stores once an outer iteration (pimpleControl.C:243, 259), before the momentum predictor: pPrevIter_. It was p
+        // as this corrector found it, which is the same thing with one corrector an iteration and not with two, where
+        // the second relaxed toward the first's result. MEASURED on incompressible/pimpleFoam/LES/vortexShed laminar,
+        // relaxationFactors { p 0.8; }, nOuterCorrectors 5: brae's U 1.7e+02 off OpenFOAM's after one step with
+        // nCorrectors 2, 6.6e-10 with nCorrectors 1 (Arrhenius 5899188). A path that did not pass the momentum predictor
+        // first keeps the corrector's own p. CONTROL BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE=1: that baseline everywhere
+        static const bool pRelaxCorrectorBaseline = std::getenv("BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE") != nullptr;
         DeviceBuffer<scalar> pPrev;
-        deviceCopy(pPrev, dp_);   // p entering the pressure step (for relaxation), captured once
+        if (!pRelaxCorrectorBaseline && pPrevIter_.size() == dp_.size())
+        {
+            deviceCopy(pPrev, pPrevIter_);
+        }
+        else
+        {
+            deviceCopy(pPrev, dp_);
+        }
         // nNonOrthogonalCorrectors (OF SIMPLE, pEqn.H `while (simple.correctNonOrthogonal())`): re-solve
         // laplacian(rAtU,p) == div(phiHbyA) (nNonOrth+1) times, recomputing the EXPLICIT non-orthogonal correction
         // (corrVec.grad(p)) from the UPDATED p each pass; the conservative flux is committed only on the final pass.
