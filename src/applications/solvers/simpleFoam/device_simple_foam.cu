@@ -78,6 +78,61 @@ void amgFineCoeffKernel(
     up[i] = amiIf[amiSrc[j]] * amiW[j];
     lo[i] = 0;
 }
+// vanDriestDelta::calcDelta (vanDriestDelta.C:39-135), its two halves. On each wall face: ystar = nu/sqrt((nu + nuSgs_w)*
+// |snGrad(U)_w| + VSMALL), snGrad of the wall's fixed value (U_b - U_P)*deltaCoeffs. On each cell: the ystar of the wall face
+// wallDistAddressing maps onto it, yPlus = y/ystar, GREAT where y is unvisited or yPlus > 500, and
+// delta = min(geometric, (kappa/Cdelta)*((1 + SMALL) - exp(-yPlus/Aplus))*y).
+__global__
+void vanDriestYstarKernel(
+    int nWall,
+    const label* __restrict__ wallBnd,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ dc,
+    const scalar* __restrict__ ubx,
+    const scalar* __restrict__ uby,
+    const scalar* __restrict__ ubz,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ nutB,
+    scalar nu,
+    scalar* __restrict__ ystar)
+{
+    const int w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= nWall) return;
+    const label b = wallBnd[w];
+    const label c = faceCell[b];
+    const scalar gx = dc[b]*(ubx[b] - Ux[c]);
+    const scalar gy = dc[b]*(uby[b] - Uy[c]);
+    const scalar gz = dc[b]*(ubz[b] - Uz[c]);
+    const scalar magSnGrad = sqrt(gx*gx + gy*gy + gz*gz);
+    ystar[w] = nu/sqrt((nu + nutB[b])*magSnGrad + scalar(1e-300));   // VSMALL
+}
+
+__global__
+void vanDriestDeltaKernel(
+    int nCells,
+    const label* __restrict__ cellWall,
+    const scalar* __restrict__ ystarW,
+    const scalar* __restrict__ y,
+    const scalar* __restrict__ geom,
+    scalar kappa,
+    scalar Cdelta,
+    scalar Aplus,
+    scalar* __restrict__ delta)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= nCells) return;
+    const scalar great = scalar(1e15);        // GREAT
+    const scalar fuzzyGreat = scalar(0.5)*great;
+    const label w = cellWall[c];
+    const scalar ystar = (w >= 0) ? ystarW[w] : great;   // unvisited: the GREAT the ystar field starts at
+    const scalar yPlus = y[c]/ystar;
+    const scalar yp = (y[c] > fuzzyGreat || yPlus > scalar(500)) ? great : yPlus;
+    const scalar vd = (kappa/Cdelta)*((scalar(1) + scalar(1e-15)) - exp(-yp/Aplus))*y[c];
+    delta[c] = fmin(geom[c], vd);
+}
+
 // THE COLOUR RULE's mesh floor. On a small mesh OpenFOAM's sweep on one core is microseconds and the colour
 // order's launches cost more; interFoam's rule measured the crossover between 2,268 and 9,072 cells
 // (device_inter_turbulence.cu) and this driver starts from its number. BRAE_SIMPLE_COLOUR_MIN_CELLS sets it.
@@ -978,7 +1033,43 @@ SimplecSnGrad simplecSnGrad(
         // (cubeRootVolDelta.C:48-75), so either is the host port's (les_delta_cpp). maxDeltaxyz is read by the SA and SST
         // families (and refused under Smagorinsky and WALE, turbulence_setup). CONTROL BRAE_CONTROL_LES_DELTA_CBRT=1: cbrt(V)
         // under cubeRootVol whatever the coefficient and the mesh, as before.
-        if (ctl_.turbulent && (ctl_.les || ctl_.des))
+        if (ctl_.turbulent && ctl_.lesVanDriest)
+        {
+            // the geometric delta it wraps, whatever its coefficient and the mesh (lesDelta_ is that until the first
+            // turbulence correction: vanDriestDelta's constructor sets delta_ = geometricDelta_(), :129)
+            if (ctl_.lesDeltaMax)
+            {
+                vdGeom_.copyFrom(cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff));
+            }
+            else
+            {
+                vdGeom_.copyFrom(cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff));
+            }
+            deviceCopy(lesDelta_, vdGeom_);
+            // wallDistAddressing::New(mesh): every wall patch, meshWave with correctWalls on, the map it keeps
+            std::vector<label> cellWall;
+            vdY_.copyFrom(cellWallDist(m, g, fvp, nullptr, nullptr, true, nullptr, nullptr, &cellWall));
+            vdCellWall_.copyFrom(cellWall);
+            std::vector<label> wallBnd;
+            label off = 0;
+            for (const FvPatch& p : fvp)
+            {
+                if (isCoupledInterfaceType(p.type))
+                {
+                    continue;
+                }
+                if (p.type == "wall")
+                {
+                    for (label i = 0; i < p.size; ++i)
+                    {
+                        wallBnd.push_back(off + i);
+                    }
+                }
+                off += p.size;
+            }
+            vdWallBnd_.copyFrom(wallBnd);
+        }
+        else if (ctl_.turbulent && (ctl_.les || ctl_.des))
         {
             static const bool deltaCbrt = std::getenv("BRAE_CONTROL_LES_DELTA_CBRT") != nullptr;
             if (ctl_.lesDeltaMax)
@@ -1569,6 +1660,11 @@ SimplecSnGrad simplecSnGrad(
             turbGradLim.eField = ctl_.gradEpsLimitK;
             turbGradLim.kLU    = ctl_.gradKLULimitK;
             turbGradLim.eLU    = ctl_.gradEpsLULimitK;
+            // LESModel::correct() runs delta_().correct() FIRST (vanDriestDelta::correct: every calcInterval-th time index)
+            if (ctl_.lesVanDriest)
+            {
+                updateVanDriestDelta();
+            }
             if (ctl_.sa)    // one-equation: dk_ slot holds nuTilda; relaxK/limitedK/twoBykK carry the nuTilda settings
                 deviceSpalartAllmarasCorrect(dm, dbU_, dbK_, Uk_[0], Uk_[1], Uk_[2], dk_, dnut_, y_, phiInt_, phiBnd_,
                                              ctl_.nu, ctl_.kRelaxEqn(), kStopRule(ctl_), ctl_.boundedK, ctl_.limitedK, ctl_.twoBykK,
@@ -6039,6 +6135,60 @@ SimplecSnGrad simplecSnGrad(
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
         return res;
+    }
+
+    void DeviceSimpleSolver::updateVanDriestDelta()
+    {
+        if (ctl_.vdCalcInterval <= 0)
+        {
+            return;
+        }
+        if (ctl_.vdCalcInterval > 1)
+        {
+            if (timeIndex_ < 0)
+            {
+                throw std::runtime_error("brae: vanDriest's calcInterval reads the run's time index, which the driver did "
+                                         "not set (setTimeIndex)");
+            }
+            if (timeIndex_ % ctl_.vdCalcInterval != 0)
+            {
+                return;
+            }
+        }
+        // CONTROL BRAE_CONTROL_VANDRIEST_GEOMETRIC=1: the geometric delta it wraps, never damped
+        static const bool geometricOnly = std::getenv("BRAE_CONTROL_VANDRIEST_GEOMETRIC") != nullptr;
+        if (geometricOnly)
+        {
+            deviceCopy(lesDelta_, vdGeom_);
+            return;
+        }
+        const int nWall = static_cast<int>(vdWallBnd_.size());
+        if (nutBndAll_.size() != nuBndConst_.size())
+        {
+            throw std::logic_error("brae: vanDriest needs nut's boundary values, which no assembly has made yet");
+        }
+        DeviceBuffer<scalar> ub[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
+        }
+        DeviceBuffer<scalar> ystar;
+        ystar.resize(static_cast<std::size_t>(nWall > 0 ? nWall : 1));
+        if (nWall > 0)
+        {
+            vanDriestYstarKernel<<<nBlocks(nWall), TPB>>>(nWall, vdWallBnd_.data(), dbU_.comp[0].faceCell.data(),
+                                                          dbU_.comp[0].deltaCoeffs.data(), ub[0].data(), ub[1].data(),
+                                                          ub[2].data(), Uk_[0].data(), Uk_[1].data(), Uk_[2].data(),
+                                                          nutBndAll_.data(), ctl_.nu, ystar.data());
+            cudaCheck(cudaGetLastError(), "vanDriestYstar");
+        }
+        if (lesDelta_.size() != static_cast<std::size_t>(nC_))
+        {
+            lesDelta_.resize(static_cast<std::size_t>(nC_));
+        }
+        vanDriestDeltaKernel<<<nBlocks(nC_), TPB>>>(nC_, vdCellWall_.data(), ystar.data(), vdY_.data(), vdGeom_.data(),
+                                                     ctl_.vdKappa, ctl_.vdCdelta, ctl_.vdAplus, lesDelta_.data());
+        cudaCheck(cudaGetLastError(), "vanDriestDelta");
     }
 
     void DeviceSimpleSolver::computeFanJump()
