@@ -29,6 +29,13 @@
 // Both arms keep those two levels here rather than in the drivers. BRAE_CONTROL_TRACER_DDT_IGNORED=1 drops the term,
 // as before; BRAE_CONTROL_TRACER_NCORR_AS_SOLVES=1 takes nCorr as the number of solves (default 1), as before.
 //
+// Each assembly runs the tracer's updateCoeffs first (fvMatrix.C:396), so an inletOutlet face takes valueFraction =
+// neg(phi) from the mass flux every solve (inletOutletFvPatchField.C:114-127); both arms tell it before assembling
+// (BRAE_CONTROL_TRACER_INLETOUTLET_STALE=1: never, as before). The CUDA arm solves under the whole of
+// solvers/<schemesField>: tolerance, relTol, maxIter, minIter, nSweeps, the smoother, and a Krylov entry's DILU
+// (BRAE_CONTROL_TRACER_MIRROR_SOLVE_OLD=1: tolerance and relTol alone, as before). The host arm runs PBiCGStab on any
+// entry, and its notice says so.
+//
 // The mirror reads controlDict.functions at Time's construction and reported every entry as skipped
 // (item 15). This registers a factory for `scalarTransport`, so the entry is BUILT, solved every
 // iteration from the mirror's own corrected mass flux, and written on the write cadence beside the
@@ -134,6 +141,17 @@ public:
         const int nSolves = tracerSolves(spec_);
         for (int corr = 0; corr < nSolves; ++corr)
         {
+            // inletOutlet's updateCoeffs (inletOutletFvPatchField.C:114-127), which the fvMatrix constructor runs at
+            // every assembly (fvMatrix.C:396): valueFraction = neg(phi), from the mass flux this object solves with,
+            // the `phi` the patch looks up. Only the fraction: the value the gradient below reads stays the last
+            // evaluate's, as OpenFOAM's does. BRAE_CONTROL_TRACER_INLETOUTLET_STALE=1: never told, as before.
+            if (!tracerInletOutletStale())
+            {
+                for (std::size_t pi = 0; pi < patches.size(); ++pi)
+                {
+                    s_.boundary[pi]->updateFromFlux(phi.boundary[pi]);
+                }
+            }
             std::vector<std::vector<scalar>> sb(patches.size());
             for (std::size_t pi = 0; pi < patches.size(); ++pi) sb[pi] = s_.boundary[pi]->value();
             const bool needGrad = spec_.scheme.limited || spec_.scheme.linearUpwind || spec_.scheme.nonOrth;
@@ -259,9 +277,13 @@ public:
         const gpu::rhoSimple::RhoSolverFields& f = ctx_.dev->f;
         DeviceBuffer<scalar> divPhi;
         deviceDiv(dm, f.phiInt, f.phiBnd, divPhi);   // fvc::div(phi) of the mass flux: the `bounded` Sp term
-        // the object's own tolerance and relTol, and the old cap: no maxIter or minIter is handed down here yet
-        // (kUnreadEntryMaxIter)
-        const ScalarStopRule stop{spec_.sc.tol, spec_.sc.relTol, kUnreadEntryMaxIter, 0};
+        // solvers/<schemesField> as lduMatrix::solver reads it (lduMatrixSolver.C:179-207): tolerance, relTol, maxIter,
+        // minIter; with nSweeps and the smoother below. BRAE_CONTROL_TRACER_MIRROR_SOLVE_OLD=1: the tolerance and relTol
+        // alone, as before
+        const bool solveOld = tracerMirrorSolveOld();
+        const ScalarStopRule stop = solveOld
+            ? ScalarStopRule{spec_.sc.tol, spec_.sc.relTol, kUnreadEntryMaxIter, 0}
+            : ScalarStopRule{spec_.sc.tol, spec_.sc.relTol, spec_.sc.maxIter, spec_.sc.minIter};
         // fvm::ddt(rho, s)'s two old levels (see the header): s as this execute found it, and rho as the previous
         // execute found it (rho itself on this process's first)
         const bool ddt = (ctx_.rDeltaT > scalar(0)) && !tracerDdtIgnored();
@@ -289,6 +311,13 @@ public:
                               (spec_.grad.leastSquares || spec_.grad.cellLimitK > scalar(0));
         for (int corr = 0; corr < nSolves; ++corr)
         {
+            // inletOutlet's switch, as the host arm's: each face fixedValue(inletValue) or zeroGradient on the mass
+            // flux's sign. buildDeviceBoundary seeds it fixedValue(inletValue) until this call, so without it an
+            // outflow face held inletValue in the solve and the file. BRAE_CONTROL_TRACER_INLETOUTLET_STALE=1: as before.
+            if (!tracerInletOutletStale())
+            {
+                deviceUpdateInletOutlet(db_, f.phiBnd);
+            }
             // grad(<field>) under its own entry, from the field as this solve finds it (null: the transport's Gauss)
             DeviceBuffer<scalar> fgx, fgy, fgz;
             if (ownGrad)
@@ -297,6 +326,15 @@ public:
                 deviceBCValue(db_, field_, bv);
                 deviceGradOf(dm, field_, bv, spec_.grad.leastSquares, spec_.grad.cellLimitK, fgx, fgy, fgz);
             }
+            // The transport's three process-wide settings belong to other fields (simpleFoam's colour rule, the
+            // turbulence fields' preconditioner and Neumann degree): held aside for this solve, so the smoother sweeps in
+            // OpenFOAM's cell order and a Krylov entry takes its own DILU or Jacobi, as on the default path
+            const TurbColourRule savedRule = turbColourRule();
+            const DeviceDilu* savedPrecon = turbPrecon();
+            const int savedPolyDeg = turbPolyDeg();
+            turbColourRule() = TurbColourRule{};
+            turbPrecon() = nullptr;
+            turbPolyDeg() = 1;
             deviceSolveScalarTransport(
                 dm, db_, field_, spec_.field.c_str(), D_, f.phiInt, f.phiBnd, divPhi,
                 spec_.scheme.bounded, spec_.scheme.limited, spec_.scheme.linearUpwind, spec_.scheme.nonOrth,
@@ -307,11 +345,17 @@ public:
                 nullptr, scalar(0),
                 false,                  // scalarTransport does not bound its field
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,   // fvoSetMask .. limGradZ: none
-                // precon, nSweeps, gsSymmetric, boundFloor, fieldGradLimitK, storedBnd, lapLimit: the defaults this call
-                // has always taken. The entry's nSweeps and smoother are not handed down, as its minIter and maxIter are
-                // not (the stop rule above); that gap is this arm's, unchanged here.
-                nullptr, 1, true, scalar(1e-15), scalar(0), nullptr, scalar(1),
+                // the entry's preconditioner (DILU, or null for Jacobi), its nSweeps (smoothSolver.C:78, one sweep
+                // between residual checks by default) and its smoother; boundFloor, fieldGradLimitK, storedBnd and
+                // lapLimit as before
+                solveOld ? nullptr : (dilu_.valid ? &dilu_ : nullptr),
+                solveOld ? 1 : spec_.sc.nSweeps,
+                solveOld ? true : spec_.sc.gsSym,
+                scalar(1e-15), scalar(0), nullptr, scalar(1),
                 ownGrad ? &fgx : nullptr, ownGrad ? &fgy : nullptr, ownGrad ? &fgz : nullptr);
+            turbColourRule() = savedRule;
+            turbPrecon() = savedPrecon;
+            turbPolyDeg() = savedPolyDeg;
             // deviceSolveScalarTransport records its solve in the closure store for the device closures'
             // report; the mirror driver prints that store for the turbulence fields only, so the tracer's
             // line is printed here (and taken off the store, where it does not belong). Its initial residual
@@ -383,6 +427,24 @@ private:
         field_.copyFrom(sf.internal);
         D_.copyFrom(std::vector<scalar>(static_cast<std::size_t>(nC), spec_.D));
         db_ = buildDeviceBoundary(sf, *ctx_.patches, *ctx_.g);
+        if (!spec_.sc.gs)
+        {
+            if (spec_.sc.preconditioner == "DILU")
+            {
+                dilu_ = buildDeviceDilu(ctx_.m->owner(), ctx_.m->neighbour(), nC);
+            }
+            // the device's Krylov solve is BiCGStab under DILU or Jacobi (the diagonal preconditioner): converged, any
+            // entry agrees with it; stopped by a relTol or maxIter, another method or preconditioner stops elsewhere
+            const bool sameMethod = spec_.sc.solver == "PBiCGStab";
+            const bool samePrecon = dilu_.valid || spec_.sc.preconditioner == "diagonal";
+            if (!sameMethod || !samePrecon)
+            {
+                noticeApproximated("solvers/" + spec_.schemesField,
+                                   "scalarTransport '" + spec_.field + "' asks " + spec_.sc.solver + " with preconditioner '" +
+                                   spec_.sc.preconditioner + "'; the CUDA mirror arm solves it with BiCGStab under " +
+                                   (dilu_.valid ? "DILU" : "Jacobi") + ", which stops elsewhere under a relTol or maxIter");
+            }
+        }
         ready_ = true;
         return true;
     }
@@ -390,6 +452,7 @@ private:
     const TracerCudaContext& ctx_;
     DeviceBuffer<scalar>     field_, D_;
     DeviceBuffer<scalar>     rhoPrev_;   // as the host arm's
+    DeviceDilu               dilu_;      // a Krylov entry's DILU (OpenFOAM's DILUPreconditioner), built once
     DeviceBoundary           db_;
     bool                     ready_ = false, failed_ = false;
 };
