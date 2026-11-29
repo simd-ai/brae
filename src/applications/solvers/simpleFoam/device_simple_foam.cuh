@@ -940,6 +940,15 @@ private:
     // byte-for-byte unchanged. Shared by the sub-grid model, the DES length scale AND the convection
     // scheme, which must all agree about the resolved scale.
     DeviceBuffer<scalar> lesDelta_;
+    // vanDriest (vanDriestDelta.C): the geometric delta it wraps, wallDistAddressing's y (meshWave with correctWalls,
+    // whatever the case's wallDist method), each cell's wall index in that object's map, and each wall index's place in
+    // the boundary arrays. Empty unless the case names `delta vanDriest`.
+    DeviceBuffer<scalar> vdGeom_;
+    DeviceBuffer<scalar> vdY_;
+    DeviceBuffer<label>  vdCellWall_;
+    DeviceBuffer<label>  vdWallBnd_;
+    // vanDriestDelta::calcDelta into lesDelta_, at LESModel::correct's delta().correct() (every calcInterval-th time index)
+    void updateVanDriestDelta();
     // Maxwell viscoelastic stress: the six components of sigma with their own boundaries, plus the
     // per-outer-corrector production. Empty on every other case, and every Maxwell branch is gated on
     // ctl_.maxwell, so a Newtonian run is untouched.

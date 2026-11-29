@@ -456,7 +456,15 @@ struct DeviceSimpleControls
     // Every consumer of the filter width (Smagorinsky, WALE, the SA/SST DES length scale, DEShybrid)
     // must use the SAME one, or the scheme and the model disagree about the resolved scale.
     bool   lesDeltaMax = false;
-    scalar lesDeltaCoeff = 2.0;
+    scalar lesDeltaCoeff = 2.0;      // maxDeltaxyz's deltaCoeff (maxDeltaxyz.C:114-121, default 2)
+    scalar lesCubeRootCoeff = 1.0;   // cubeRootVol's deltaCoeff (cubeRootVolDelta.C:101-108, default 1)
+    // `delta vanDriest` (vanDriestDelta.C): the geometric delta above is the one it wraps (vanDriestCoeffs' own `delta`);
+    // kappa from the LES dictionary, Aplus/Cdelta/calcInterval from vanDriestCoeffs (:96-140)
+    bool   lesVanDriest = false;
+    scalar vdKappa = 0.41;
+    scalar vdAplus = 26.0;
+    scalar vdCdelta = 0.158;
+    int    vdCalcInterval = 1;
     bool desHybrid = false;
     DesHybridCoeffs desCoeffs;
     WaleCoeffs waleCoeffs;
