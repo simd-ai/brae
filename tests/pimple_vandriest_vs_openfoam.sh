@@ -20,7 +20,10 @@
 # theirs and nut's internal one): rel <= BOUND. Control, which must make V1's nut exceed the bound:
 #   BRAE_CONTROL_VANDRIEST_GEOMETRIC=1   the geometric delta, never damped
 # On V2 the same control is reported, not asserted.
-# MEASURED: see the first run's log; the bound is set from it.
+# MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-11-29, job 5899955): worst entry over steps 1-3 V1 1.7e-09,
+# V2 1.7e-09, so BOUND 1e-8 is six times above; develop b739ee0a refuses `delta vanDriest`. Control on V1 4.2e-02. On V2 the
+# control reads 1.1e-13: under DDES the shielding keeps the cells vanDriest damps on d, so at these steps the tutorial's own
+# model does not see it -- which is why V1 exists.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
