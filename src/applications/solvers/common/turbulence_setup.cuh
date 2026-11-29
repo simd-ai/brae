@@ -416,6 +416,9 @@ inline void readTurbulenceModel(
                 // (Smagorinsky.C:145, WALE.C:176, SpalartAllmarasBase.C:442, kOmegaSSTBase.C:502) while validate() has
                 // already made nut (eddyViscosity.C:119-122). Read only from RAS{} before, so LES/vortexShed under
                 // Smagorinsky with `turbulence off` corrected nut every step: 9.9e-01 off OpenFOAM (Arrhenius 5904933).
+                // CONTROL BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED=1: the switch unread, as before.
+                static const bool lesSwitchIgnored = std::getenv("BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED") != nullptr;
+                if (!lesSwitchIgnored)
                 {
                     const std::string sw = les->wordOr("turbulence", "true");
                     ctl.turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");

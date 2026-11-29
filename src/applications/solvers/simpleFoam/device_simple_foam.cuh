@@ -945,7 +945,9 @@ private:
     // set (LESdelta.C constructor; their calcDelta assigns the cells), so this is the expression at delta_b = SMALL with
     // fvc::grad(U)'s boundary values: ~1e-35, nu + nut_b = nu. Empty until the first correctNut (or the start-up one).
     DeviceBuffer<scalar> lesNutCalcB_;
-    void lesCalculatedNut(const DeviceBuffer<scalar>& gradU);
+    void lesCalculatedNut(
+        const DeviceBuffer<scalar>& gradU,
+        const DeviceBuffer<scalar>* const* UbStored = nullptr);   // U's patch values as validate() finds them
     // vanDriest (vanDriestDelta.C): the geometric delta it wraps, wallDistAddressing's y (meshWave with correctWalls,
     // whatever the case's wallDist method), each cell's wall index in that object's map, and each wall index's place in
     // the boundary arrays. Empty unless the case names `delta vanDriest`.

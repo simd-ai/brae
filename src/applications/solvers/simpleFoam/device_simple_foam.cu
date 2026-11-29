@@ -719,7 +719,14 @@ SimplecSnGrad simplecSnGrad(
         // OpenFOAM's iteration 50, outlet inletOutlet with inletValue 0: nut in the outlet column 19x low for iteration 1, reproduced from OpenFOAM's own grad(U) with the
         // outlet at 0 to 6.9e-16, U 3.8e-04 from corrected OpenFOAM after one iteration against 7.2e-15 with the outlet zeroGradient. Released at the first iteration.
         // BRAE_CONTROL_SST_START_EVALUATE=1 takes the old value, the gate's control.
-        if (ctl_.turbulent && ctl_.sst && !std::getenv("BRAE_CONTROL_SST_START_EVALUATE"))
+        // Pure LES's validate() is the same correctNut on fvc::grad(U) (eddyViscosity.C:119-122, Smagorinsky.C/WALE.C correctNut),
+        // so it reads the same values. It took the inletValue: on LES/vortexShed under Smagorinsky, its outlet `inletOutlet` with
+        // value (0.025 0 0) and inletValue (0 0 0), nut 1.0e-05 in the outlet cells where OpenFOAM's is 1.8e-22, and the whole
+        // of the gate's 3.0e-06 (1.2e-11 with the outlet zeroGradient, Arrhenius 5905184). BRAE_CONTROL_LES_START_EVALUATE=1
+        // takes the old value.
+        static const bool sstStartEvaluate = std::getenv("BRAE_CONTROL_SST_START_EVALUATE") != nullptr;
+        static const bool lesStartEvaluate = std::getenv("BRAE_CONTROL_LES_START_EVALUATE") != nullptr;
+        if (ctl_.turbulent && ((ctl_.sst && !sstStartEvaluate) || (ctl_.les && !lesStartEvaluate)))
         {
             std::vector<scalar> ub[3];
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -1379,11 +1386,14 @@ SimplecSnGrad simplecSnGrad(
         const DeviceMesh& dm = dm_;
         if (ctl_.les)   // pure LES Smagorinsky: nut is algebraic (no bound(k)/bound(omega)); seed it from the initial U.
         {
+            // ...with U's patch values as read (UbRead_), what validate()'s fvc::grad(U) finds
+            const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
+            const DeviceBuffer<scalar>* const* asRead = UbRead_[0].size() ? read : nullptr;
             DeviceBuffer<scalar> gradU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead);
             if (ctl_.wale) deviceWaleNut(nC_, gradU, dm.V, ctl_.waleCoeffs, dnut_, &lesDelta_);
             else           deviceSmagorinskyNut(nC_, gradU, dm.V, ctl_.smagCoeffs, dnut_, &lesDelta_);   // nut = Ck*delta*sqrt(k_sgs)
-            lesCalculatedNut(gradU);   // ...and its calculated patches (lesNutCalcB_)
+            lesCalculatedNut(gradU, asRead);   // ...and its calculated patches (lesNutCalcB_)
             deviceAlphat(th_, dnut_, tc_);                                    // EddyDiffusivity::correctNut() tail
             return;
         }
@@ -6272,7 +6282,9 @@ SimplecSnGrad simplecSnGrad(
         return res;
     }
 
-    void DeviceSimpleSolver::lesCalculatedNut(const DeviceBuffer<scalar>& gradU)
+    void DeviceSimpleSolver::lesCalculatedNut(
+        const DeviceBuffer<scalar>& gradU,
+        const DeviceBuffer<scalar>* const* UbStored)
     {
         const int nB = dbU_.comp[0].n;
         if (nB == 0)
@@ -6280,7 +6292,7 @@ SimplecSnGrad simplecSnGrad(
             return;
         }
         DeviceBuffer<scalar> gradB;
-        deviceBoundaryGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, gradB);
+        deviceBoundaryGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, gradB, UbStored);
         DeviceBuffer<scalar> smallB;
         smallB.copyFrom(std::vector<scalar>(static_cast<std::size_t>(nB), scalar(1e-15)));   // SMALL, LESdelta's boundary
         if (ctl_.wale)

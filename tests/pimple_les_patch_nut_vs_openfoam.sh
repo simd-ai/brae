@@ -6,17 +6,30 @@
 # (their calcDelta assigns the cells), so there the value is the expression at delta_b = SMALL with fvc::grad(U)'s boundary
 # values, ~1e-35, and nuEff_b is nu. brae took the cells' nuEff on every patch but a Spalding wall, and wrote the file's value
 # there: on this case's fixed-value inlet that was nu + nut_P. Now each patch takes its nut type's value, a calculated one the
-# model's expression (lesCalculatedNut). With that, vanDriest is no longer refused under these models.
+# model's expression (lesCalculatedNut). With that, vanDriest is no longer refused under these models. And four more on the
+# same path, each found by one-switch variants of L1 (Arrhenius 5904212, 5904933, 5905184):
+#   - validate()'s correctNut reads fvc::grad(U) with U's patch values as read; brae took the outlet inletOutlet's inletValue
+#     (0 0 0) where the file says (0.025 0 0): nut 1.0e-05 in the outlet cells against OpenFOAM's 1.8e-22, the whole of L1's
+#     3.0e-06 (1.2e-11 with the outlet zeroGradient);
+#   - nutUSpaldingWallFunction's first Newton starts from the patch's nut as read (`nutw = *this`); brae's started from zero;
+#   - a `wall` whose nut is not a wall function takes its type's value; brae took the cells' nut on every wall (2.5e-01, L5);
+#   - LES{}'s `turbulence off` freezes the model after validate(); brae read the switch from RAS{} only (9.9e-01, L4).
 #
 # THE CASE. As tests/pimple_les_delta_vs_openfoam.sh stages it (deltaT 0.001, 3 steps, every solve tight, relaxationFactors
 # removed with nOuterCorrectors 1, U's outlet value set to its cells').
 #   L1  Smagorinsky, cubeRootVol deltaCoeff 2         L2  WALE, cubeRootVol deltaCoeff 2
 #   L3  Smagorinsky with vortexShed's vanDriest (around cubeRootVol, deltaCoeff 2)
+#   L4  L1 with `turbulence off`                      L5  L1 with the cylinder's nut `calculated` (no wall function)
 #
 # CHECKS, each entry of p, U and nut at 0.001, 0.002, 0.003 on its own scale (nut's patch entries on the larger of theirs and
 # nut's internal one): rel <= BOUND. Controls, which must exceed it:
 #   BRAE_CONTROL_LES_PATCH_NUT_EXTRAPOLATED=1   L1, nut internal at 0.003 (the cells' nuEff on every patch, as before)
 #   BRAE_CONTROL_VANDRIEST_GEOMETRIC=1          L3, nut internal at 0.001 (the geometric delta, never damped)
+# and, held on the arm's worst entry by the measure above (each a fix the arm cannot see otherwise):
+#   BRAE_CONTROL_LES_START_EVALUATE=1           L1 (the start-up gradient on the outlet's inletValue, as before)
+#   BRAE_CONTROL_WALL_NUT_ZERO_SEED=1           L1 (the Spalding wall's first Newton from zero, as before)
+#   BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED=1  L4 (nut corrected every step, as before)
+#   BRAE_CONTROL_WALL_NUT_BY_PATCH_TYPE=1       L5 (the cells' nut on every wall, as before)
 # MEASURED: see the first run's log; the bound is set from it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
 set -u
@@ -125,6 +138,21 @@ stage "$W/L2"
 les "$W/L2" WALE cubeRootVol '    cubeRootVolCoeffs { deltaCoeff 2.0; }'
 stage "$W/L3"
 les "$W/L3" Smagorinsky vanDriest '    vanDriestCoeffs { delta cubeRootVol; cubeRootVolCoeffs { deltaCoeff 2.0; } }'
+stage "$W/L4"
+les "$W/L4" Smagorinsky cubeRootVol '    cubeRootVolCoeffs { deltaCoeff 2.0; }'
+sed -i -E 's/^(\s*turbulence\s+)on;/\1off;/' "$W/L4/constant/turbulenceProperties"
+grep -Eq '^\s*turbulence\s+off;' "$W/L4/constant/turbulenceProperties" || { echo "FAIL: L4 staging (turbulence off)"; exit 1; }
+stage "$W/L5"
+les "$W/L5" Smagorinsky cubeRootVol '    cubeRootVolCoeffs { deltaCoeff 2.0; }'
+python3 - "$W/L5/0/nut" <<'EOF'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s, n = re.subn(r'(\n\s*cylinder\s*\{\s*type\s+)nutUSpaldingWallFunction;', r'\g<1>calculated;', s)
+assert n == 1
+open(p, 'w').write(s)
+EOF
+[ $? = 0 ] || { echo "FAIL: L5 staging (the cylinder's nut)"; exit 1; }
 grep -q '^simulationType\s*LES;' "$W/base/constant/turbulenceProperties" || { echo "FAIL: the case is not LES"; exit 1; }
 ! grep -q relaxationFactors "$W/base/system/fvSolution" || { echo "FAIL: relaxationFactors still there"; exit 1; }
 ofrun() { ( cd "$1" && nice -n 10 pimpleFoam > log 2>&1 ); }
@@ -134,16 +162,10 @@ TIMES=0.001,0.002,0.003
 
 fields() { echo "p U nut"; }
 
-for a in L1 L2 L3; do
-    cp -r "$W/$a" "$W/$a-of"
-    cp -r "$W/$a" "$W/$a-br"
-    ofrun "$W/$a-of" || { echo "FAIL: OpenFOAM $a"; tail -5 "$W/$a-of/log"; exit 1; }
-    brrun "$W/$a-br" || { say "$a: brae runs" FAIL; grep -v NOTICE "$W/$a-br/log" | tail -3 | sed 's/^/      /'; continue; }
-    # shellcheck disable=SC2046
-    python3 "$CMP" "$W/$a-of" "$W/$a-br" "$TIMES" $(fields $a) > "$W/$a.cmp"
-    sed 's/^/      /' "$W/$a.cmp"
-    # nut's patch entries on the larger of their own scale and nut's internal one (header)
-    m=$(python3 - "$W/$a.cmp" <<'EOF'
+# the gate's measure over a comparison file: nut's patch entries on the larger of their own scale and nut's internal one
+worst()
+{
+    python3 - "$1" <<'EOF'
 import sys
 lines = [l for l in open(sys.argv[1]) if l.strip() and not l.startswith('MAX')]
 rows = [l.split() for l in lines if ' rel ' in l]
@@ -159,7 +181,18 @@ for r in rows:
     worst = max(worst, rel)
 print('%.3e' % worst)
 EOF
-)
+}
+
+for a in L1 L2 L3 L4 L5; do
+    cp -r "$W/$a" "$W/$a-of"
+    cp -r "$W/$a" "$W/$a-br"
+    ofrun "$W/$a-of" || { echo "FAIL: OpenFOAM $a"; tail -5 "$W/$a-of/log"; exit 1; }
+    brrun "$W/$a-br" || { say "$a: brae runs" FAIL; grep -v NOTICE "$W/$a-br/log" | tail -3 | sed 's/^/      /'; continue; }
+    # shellcheck disable=SC2046
+    python3 "$CMP" "$W/$a-of" "$W/$a-br" "$TIMES" $(fields $a) > "$W/$a.cmp"
+    sed 's/^/      /' "$W/$a.cmp"
+    # nut's patch entries on the larger of their own scale and nut's internal one (header)
+    m=$(worst "$W/$a.cmp")
     if [ "$BOUND" = report ]; then
         say "$a: worst entry over steps 1-3, rel $m (report only)" INFO
     else
@@ -182,6 +215,24 @@ control()   # <name> <arm> <time> <field> <entry>
 }
 control LES_PATCH_NUT_EXTRAPOLATED L1 0.003 nut internal
 control VANDRIEST_GEOMETRIC L3 0.001 nut internal
+
+controlWorst()   # <name> <arm>: the arm's worst entry by the gate's measure
+{
+    local name=$1 arm=$2
+    rm -rf "$W/$arm-$name"
+    cp -r "$W/$arm" "$W/$arm-$name"
+    brrun "$W/$arm-$name" "BRAE_CONTROL_$name=1" || { say "control $name: brae ran" FAIL; return; }
+    # shellcheck disable=SC2046
+    python3 "$CMP" "$W/$arm-of" "$W/$arm-$name" "$TIMES" $(fields "$arm") > "$W/$arm-$name.cmp"
+    local r
+    r=$(worst "$W/$arm-$name.cmp")
+    over "$r" && say "control $name: $arm's worst entry goes red (rel $r)" PASS \
+              || say "control $name: $arm's worst entry goes red (rel ${r:-none})" FAIL
+}
+controlWorst LES_START_EVALUATE L1
+controlWorst WALL_NUT_ZERO_SEED L1
+controlWorst LES_TURBULENCE_SWITCH_IGNORED L4
+controlWorst WALL_NUT_BY_PATCH_TYPE L5
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
