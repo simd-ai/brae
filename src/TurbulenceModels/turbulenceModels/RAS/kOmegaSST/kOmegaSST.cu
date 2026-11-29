@@ -593,9 +593,20 @@ void correct(
     // The Cmu is turbulentMixingLengthFrequencyInletFvPatchScalarField.C:137-138's
     // `turbModel.coeffDict().getOrDefault("Cmu", 0.09)`, which for kOmegaSST is 0.09 unless the case
     // wrote a Cmu into kOmegaSSTCoeffs -- betaStar is a different key the inlet never reads.
-    if (in.turbInletOmegaMask && in.turbInletOmegaLen)
+    // k is the PATCH FIELD the inlet looks up (`lookupPatchField(kName_)`,
+    // turbulentMixingLengthFrequencyInletFvPatchScalarField.C:142-143): the values k's last evaluate left, captured
+    // above before anything moved (kBndLast). k's refValue is that number only on a face that was an inflow at that
+    // evaluate. BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue, as before.
+    if (in.turbInletOmegaMask && in.turbInletOmegaLen && kBndLast.size() && !turbInletRefValueControl())
+    {
+        deviceUpdateTurbulentInletSecond(kBndLast, *in.turbInletOmegaMask, *in.turbInletOmegaLen,
+                                         in.co.Cmu, dbOmega);
+    }
+    else if (in.turbInletOmegaMask && in.turbInletOmegaLen)
+    {
         deviceUpdateTurbulentInletSecond(dbK, *in.turbInletOmegaMask, *in.turbInletOmegaLen,
                                          in.co.Cmu, dbOmega);
+    }
     if (in.phiBnd) deviceUpdateInletOutlet(dbOmega, *in.phiBnd);
 
     // nutWallFace is the STORED nut boundary, which is what omegaWallFunction's G0 reads; with it the
@@ -912,9 +923,22 @@ void correct(
 
         // k_'s own boundary refresh, at OpenFOAM's point for it: the fvMatrix constructor at
         // kOmegaSSTBase.C:600, i.e. AFTER the gradients and F1 were taken from the previous iteration's
-        // k boundary. turbulentIntensityKineticEnergyInlet reads U's CURRENT patch values.
-        if (in.turbInletKMask && in.turbInletKInt)
+        // k boundary. turbulentIntensityKineticEnergyInlet reads U's PATCH FIELD
+        // (turbulentIntensityKineticEnergyInletFvPatchScalarField.C:136-137), the values U's last evaluate left,
+        // rebuilt from U's coefficients and cells; U's refValue is that number only on a fixedValue face.
+        // BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue, as before.
+        if (in.turbInletKMask && in.turbInletKInt && in.Ux && in.Uy && in.Uz && !turbInletRefValueControl())
+        {
+            DeviceBuffer<scalar> ub[3];
+            deviceBCValue(dbU.comp[0], *in.Ux, ub[0]);
+            deviceBCValue(dbU.comp[1], *in.Uy, ub[1]);
+            deviceBCValue(dbU.comp[2], *in.Uz, ub[2]);
+            deviceUpdateTurbulentInletK(ub[0], ub[1], ub[2], *in.turbInletKMask, *in.turbInletKInt, dbK);
+        }
+        else if (in.turbInletKMask && in.turbInletKInt)
+        {
             deviceUpdateTurbulentInletK(dbU, *in.turbInletKMask, *in.turbInletKInt, dbK);
+        }
         if (in.phiBnd) deviceUpdateInletOutlet(dbK, *in.phiBnd);
 
         PressureMatrix M;

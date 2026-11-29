@@ -601,6 +601,21 @@ InterTurbulence readInterTurbulence(
         t.lesCoeffs.limitedLinearCoeff = fk.coeff;
 
         t.k = readTurbulenceField(startDir, "k", patches, nCells);
+        {
+            // turbulentIntensityKineticEnergyInlet recomputes its refValue from U's patch values at every assembly
+            // (turbulentIntensityKineticEnergyInletFvPatchScalarField.C:129-145, from kEqn.C:162's fvMatrix). The LES
+            // closure switches k's patches on the flux and nothing else, on both arms, so the inlet would hold the
+            // value it was built with for the whole run.
+            const FieldData<scalar> kRaw = readField<scalar>(startDir + "/k");
+            for (const auto& b : kRaw.boundary)
+            {
+                if (b.type == "turbulentIntensityKineticEnergyInlet")
+                    throw std::runtime_error(
+                        std::string(WHO) + "k patch `" + b.name + "` is `turbulentIntensityKineticEnergyInlet` under "
+                        "LES kEqn. OpenFOAM recomputes it from U's patch values at every k assembly; the LES closure "
+                        "does not, so it would stay at the value it was built with. Refused rather than run it frozen.");
+            }
+        }
         t.nut = readTurbulenceField(startDir, "nut", patches, nCells);
         {
             // nothing on a kEqn case is a wall function: nut is Ck*sqrt(k)*delta everywhere, and its

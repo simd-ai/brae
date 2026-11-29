@@ -1198,8 +1198,10 @@ void volPatch(
         listEntry(os, 8, "value", value, precision);
     }
     // turbulentMixingLengthDissipationRateInletFvPatchScalarField.C:166-176: the type, then mixingLength,
-    // phi and k ALWAYS, then value. Its constructor never runs readDict (:84-99), so no patchType.
-    else if (type == "turbulentMixingLengthDissipationRateInlet")
+    // phi and k ALWAYS, then value. Its constructor never runs readDict (:84-99), so no patchType. The frequency
+    // inlet writes the same four (turbulentMixingLengthFrequencyInletFvPatchScalarField.C:155-165), and its
+    // constructor (:73-92) does not run readDict either.
+    else if (type == "turbulentMixingLengthDissipationRateInlet" || type == "turbulentMixingLengthFrequencyInlet")
     {
         scalar mixingLength = 0;
         if (!leafScalar(*pd, "mixingLength", mixingLength) || mixingLength != bc.turbulentInletCoefficient())
