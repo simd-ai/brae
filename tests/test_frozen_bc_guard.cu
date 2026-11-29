@@ -1,6 +1,6 @@
 // refuseFrozenPerStepBC: the guard for boundaries that need a per-step driver update.
 //
-// The factory accepts fixedMean, fanPressure and the coded pair on the strength of a per-step update
+// The factory accepts fixedMean, fanPressure, fan and the coded pair on the strength of a per-step update
 // only some drivers perform. Drivers that do not (simpleFoamV2, the mirror createFields, gpuSimpleFoam
 // for the non-coded pair) call this at their read sites. Parse level on purpose: the claim is about
 // what the guard refuses and what it lets through, and that is deterministic.
@@ -65,6 +65,11 @@ int main()
     {
         const R r = run("    outlet { type fanPressure; value uniform (0 0 0); }", false);
         check("fanPressure is refused", r.threw);
+    }
+    // fan: the factory builds it now, and only gpuPimpleFoam's device path recomputes its jump
+    {
+        const R r = run("    baffle { type fan; patchType cyclic; jumpTable polynomial 1((100 0)); value uniform (0 0 0); }", false);
+        check("fan is refused", r.threw);
     }
     {
         const R off = run("    inlet { type codedFixedValue; value uniform (1 0 0); name swirl; }", false);
