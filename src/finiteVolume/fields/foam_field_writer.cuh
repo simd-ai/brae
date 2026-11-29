@@ -755,6 +755,79 @@ inline void writePatchEntry(
     os << "    }\n";
 }
 
+// A fan pair's patch entry, in fanFvPatchField::write's order (fanFvPatchField.C:197-210 over uniformJumpFvPatchField.C:
+// 129-137 over fixedJumpFvPatchField.C:244-271): type and patchType; on the OWNER side its `jump` (uniform where every
+// face has the same); `value`, the jump cyclic's evaluate; on the owner side the jump curve; `mode`. `phi` and `rho`
+// are written only where they differ from their defaults, and the fan is built only with the defaults.
+inline void writeFanPatchEntry(
+    std::ostream& os,
+    const std::string& name,
+    const PatchFieldData<scalar>& d,
+    bool owner,
+    const std::vector<scalar>& value,
+    const std::vector<scalar>& jump)
+{
+    using T = scalar;
+    // Field::writeEntry's choice (Field.C:737): `uniform` when every element is equal
+    auto list = [&](const std::vector<T>& v)
+    {
+        bool same = !v.empty();
+        for (const T& x : v)
+        {
+            same = same && (x == v.front());
+        }
+        if (same)
+        {
+            os << "uniform ";
+            formatFoamValue(os, v.front());
+            os << ";\n";
+        }
+        else
+        {
+            os << "nonuniform " << foamListType(T{}) << " \n" << v.size() << "\n(\n";
+            writeFoamValues(os, v.data(), v.size(), '\n');
+            os << ")\n;\n";
+        }
+    };
+    os << "    " << name << "\n    {\n";
+    os << "        type            fan;\n";
+    os << "        patchType       cyclic;\n";
+    if (owner)
+    {
+        os << "        jump            ";
+        list(jump);
+    }
+    os << "        value           ";
+    list(value);
+    if (owner && d.hasFanJumpTable)
+    {
+        const Function1& f = d.fanJumpTable;
+        if (f.isPolynomial() || f.entries().size() > 1)
+        {
+            const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+            os << "        jumpTable       " << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size() << "(";
+            for (std::size_t i = 0; i < pts.size(); ++i)
+            {
+                os << (i ? " (" : "(");
+                formatFoamValue(os, pts[i].first);
+                os << ' ';
+                formatFoamValue(os, pts[i].second);
+                os << ')';
+            }
+            os << ");\n";
+        }
+        else
+        {
+            os << "        jumpTable       constant ";
+            formatFoamValue(os, f.value(0));
+            os << ";\n";
+        }
+    }
+    const std::string mode = d.fanMode.empty() ? (d.uniformJump ? "uniformVelocity" : "velocity") : d.fanMode;
+    os << "        mode            " << mode << ";\n";
+    os << "    }\n";
+}
+
 // Splice the solved internalField into a fully-resolved OpenFOAM field written for `patches`.
 // A DERIVED field -- one brae computes but the case has no 0/ file for, e.g. rho. It still needs a
 // template for the FoamFile header, but taking the template's identity with it is wrong: rho written from
@@ -883,7 +956,10 @@ inline void writeVolField(
     const std::map<std::string, std::string>* patchExtra = nullptr,
     // the file's `object` where it is not the template's (an old-time level, U_0, written from U's template): written so, rather
     // than the file rewritten after it is written
-    const char* objectName = nullptr)
+    const char* objectName = nullptr,
+    // per fan patch name, its (value, signed jump) as the solver holds them (DeviceSimpleSolver::fanPatchValues): a fan's
+    // coupled patch is written with them rather than echoed from the template
+    const std::map<std::string, std::pair<std::vector<T>, std::vector<T>>>* fanEntries = nullptr)
 {
     const FieldWriteFormat& wf = fieldWriteFormat();
     FieldWriteStats& stats = fieldWriteStats();
@@ -1019,9 +1095,26 @@ inline void writeVolField(
             const auto it = patchExtra->find(p.name);
             if (it != patchExtra->end()) extra = &it->second;
         }
-        writePatchEntry(out, p.name, *d,
-                        haveComputed ? &computedBoundary[bndOff] : nullptr,
-                        haveComputed ? static_cast<std::size_t>(p.size) : 0, extra);
+        bool wroteFan = false;
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            if (fanEntries && coupled && d->type == "fan")
+            {
+                const auto it = fanEntries->find(p.name);
+                if (it != fanEntries->end())
+                {
+                    // the owner side carries the jump; the neighbour's entry has none (fixedJumpFvPatchField.C:254-263)
+                    writeFanPatchEntry(out, p.name, *d, !it->second.second.empty(), it->second.first, it->second.second);
+                    wroteFan = true;
+                }
+            }
+        }
+        if (!wroteFan)
+        {
+            writePatchEntry(out, p.name, *d,
+                            haveComputed ? &computedBoundary[bndOff] : nullptr,
+                            haveComputed ? static_cast<std::size_t>(p.size) : 0, extra);
+        }
         if (!coupled) bndOff += static_cast<std::size_t>(p.size);
     }
     out << "}\n\n\n// ************************************************************************* //\n";

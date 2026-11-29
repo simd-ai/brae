@@ -278,6 +278,100 @@ SimplecSnGrad simplecSnGrad(
         ami_  = buildDeviceAMI(amis);
         for (const auto& c : cyclics) cycRuns_.push_back({c.patch, (label)c.faceCells.size()});
         for (const auto& a : amis)    amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
+        // fan pairs (FanPatchField on p): the owner patch, both sides' runs in cyc_'s face order, the two sides' cells and
+        // weights, and the file's jump, which stands until the first pressure assembly. BRAE_CONTROL_FAN_JUMP_IGNORED=1:
+        // no jump anywhere, the plain cyclic (tests/pimple_fan_vs_openfoam.sh's control).
+        {
+            std::vector<label> start(fvp.size(), -1);
+            std::vector<const CyclicInterface*> byPatch(fvp.size(), nullptr);
+            label off = 0;
+            for (const auto& c : cyclics)
+            {
+                start[static_cast<std::size_t>(c.patch)] = off;
+                byPatch[static_cast<std::size_t>(c.patch)] = &c;
+                off += static_cast<label>(c.faceCells.size());
+            }
+            for (const auto& c : cyclics)
+            {
+                const std::size_t pi = static_cast<std::size_t>(c.patch);
+                const std::size_t ni = static_cast<std::size_t>(c.nbrPatch);
+                const bool fanHere = p.boundary[pi]->fanCurve() != nullptr;
+                const bool fanThere = p.boundary[ni]->fanCurve() != nullptr;
+                if (fanHere != fanThere)
+                {
+                    throw std::runtime_error(
+                        "brae: patch '" + fvp[fanHere ? pi : ni].name + "' of p is a fan and its cyclic neighbour '"
+                        + fvp[fanHere ? ni : pi].name + "' is not. A jump cyclic carries its jump on both sides "
+                        "(jumpCyclicFvPatchField.C:104-108); refused rather than apply it to one.");
+                }
+                // the OWNER side, as cyclicPolyPatch::owner(): index() < neighbPatchID(). This driver does not couple its
+                // host patches (FvPatch::owner stays unset), so it is read off the pair
+                if (!fanHere || c.patch > c.nbrPatch)
+                {
+                    continue;
+                }
+                if (!p.boundary[pi]->fanCurve()->hasTable)
+                {
+                    throw std::runtime_error("brae: fan on patch '" + fvp[pi].name + "' has no `jumpTable`, which OpenFOAM's "
+                                             "uniformJump reads on the owner side.");
+                }
+                const CyclicInterface* nc = byPatch[ni];
+                if (!nc || nc->faceCells.size() != c.faceCells.size() || c.ami || !c.amiOffsets.empty())
+                {
+                    throw std::runtime_error(
+                        "brae: fan on patch '" + fvp[pi].name + "': its neighbour is not a one-to-one cyclic of the same "
+                        "size, and the device carries a jump across a one-to-one pair only.");
+                }
+                FanPair f;
+                f.curve = *p.boundary[pi]->fanCurve();
+                f.ownPatch = static_cast<label>(pi);
+                f.nbrPatch = static_cast<label>(ni);
+                f.ownStart = start[pi];
+                f.nbrStart = start[ni];
+                f.n = static_cast<label>(c.faceCells.size());
+                f.ownCells = c.faceCells;
+                f.nbrCells = c.nbrFaceCells;
+                f.ownW = c.weights;
+                f.nbrW = nc->weights;
+                fanPairs_.push_back(std::move(f));
+            }
+            if (!fanPairs_.empty())
+            {
+                if (!amis.empty())
+                {
+                    throw std::runtime_error(
+                        "brae: a fan on a mesh that also carries a cyclicAMI pair. The pressure operator built for both "
+                        "(deviceLduViewCyclicAmi) carries no jump; refused rather than solve the plain cyclic.");
+                }
+                // zero until the first pressure assembly: OpenFOAM's fan never reads the file's `jump` (FanPatchField).
+                // CONTROL BRAE_CONTROL_FAN_FILE_JUMP=1: the file's jump instead
+                pJumpHost_.assign(static_cast<std::size_t>(off), scalar(0));
+                if (std::getenv("BRAE_CONTROL_FAN_FILE_JUMP") != nullptr)
+                {
+                    for (const FanPair& f : fanPairs_)
+                    {
+                        for (label i = 0; i < f.n; ++i)
+                        {
+                            const scalar J = f.curve.fileJump[static_cast<std::size_t>(i)];
+                            pJumpHost_[static_cast<std::size_t>(f.ownStart + i)] = J;
+                            pJumpHost_[static_cast<std::size_t>(f.nbrStart + i)] = -J;
+                        }
+                    }
+                    std::printf("  *** CONTROL MODE (BRAE_CONTROL_FAN_FILE_JUMP): the fan starts from the file's jump. "
+                                "This run is deliberately wrong. ***\n");
+                }
+                pJumpPending_ = pJumpHost_;
+                if (std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") == nullptr)
+                {
+                    pJump_.copyFrom(pJumpHost_);
+                }
+                else
+                {
+                    std::printf("  *** CONTROL MODE (BRAE_CONTROL_FAN_JUMP_IGNORED): the fan's jump is never applied. "
+                                "This run is deliberately wrong. ***\n");
+                }
+            }
+        }
         dbU_  = buildDeviceVectorBoundary(U, fvp, g);
         dbP_  = buildDeviceBoundary(p, fvp, g);
         // fixedFluxPressure needs constrainPressure every assembly (constrainPressure.C:60-77), and
@@ -2243,7 +2337,7 @@ SimplecSnGrad simplecSnGrad(
         if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv);
         // gx/gy/gz are members (shared with the pressure phase).
         deviceGaussGrad(dm, dp_, pbv, gx, gy, gz);
-        if (hasCyclic_) interfaceAddGrad(cyc_, dp_, dm.V, gx, gy, gz);   // cyclic-face contribution to grad(p) in the momentum source
+        if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
         if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);       // AMI-face contribution to grad(p)
         detail::devicePool().phase("mom:matrix");
         DeviceBuffer<scalar> mDiag, lD, lU, lL;   // mUp/mLo are now members (shared with the pressure phase)
@@ -2956,6 +3050,15 @@ SimplecSnGrad simplecSnGrad(
         // assembly leaves the LAPLACIAN coefficient in the same buffer (see solveMomentumPredictor).
         if (hasCyclic_ && cycIfCoeffMom_.size() == cyc_.ifCoeff.size()) deviceCopy(cyc_.ifCoeff, cycIfCoeffMom_);
         if (hasAMI_    && amiIfCoeffMom_.size() == ami_.ifCoeff.size()) deviceCopy(ami_.ifCoeff, amiIfCoeffMom_);
+        // the fan's jump, as p's updateCoeffs at this corrector's assembly will compute it: from `phi` as the corrector
+        // finds it (the previous corrector's, or the previous step's), before phiHbyA takes the pair's flux below
+        computeFanJump();
+        // CONTROL BRAE_CONTROL_FAN_JUMP_AT_TOP=1: applied here, so the SIMPLEC snGrad(p) reads it too
+        static const bool fanJumpAtTop = std::getenv("BRAE_CONTROL_FAN_JUMP_AT_TOP") != nullptr;
+        if (fanJumpAtTop)
+        {
+            applyFanJump();
+        }
         const DeviceMesh& dm = dm_;
         // P0 of the pressure stage trace (BRAE_PTRACE): p as it ENTERS the pressure correction. The
         // counter advances once per SIMPLE iteration here and is read (not advanced) by the pre-limit
@@ -3586,7 +3689,7 @@ SimplecSnGrad simplecSnGrad(
                 DeviceBuffer<scalar> pbvS;
                 deviceBCValue(dbP_, dp_, pbvS);
                 deviceGaussGrad(dm, dp_, pbvS, gx, gy, gz);
-                if (hasCyclic_) interfaceAddGrad(cyc_, dp_, dm.V, gx, gy, gz);
+                if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
                 if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
             }
             // phiHbyA += interpolate(rAtU-rAU)*snGrad(p)*magSf = laplacian(interp(drAtU), p).flux()  (NOT via HbyA flux)
@@ -3654,7 +3757,7 @@ SimplecSnGrad simplecSnGrad(
                     DeviceBuffer<scalar> keep;
                     deviceCopy(keep, cyc_.ifCoeff);
                     interfaceAssembleLaplacian(cyc_, negDrAtU, scratch, false);
-                    interfaceCorrectFlux(cyc_, dp_);
+                    deviceCyclicCorrectFlux(cyc_, dp_, pJumpPtr());
                     if (sg.corrected)   // a corrected snGrad(p): its non-orth half too
                     {
                         // ...capped as an internal face's under `limited corrected <psi>`, and none at all at psi = 0
@@ -3663,7 +3766,7 @@ SimplecSnGrad simplecSnGrad(
                         if (snCap >= scalar(1))
                             interfaceLapCorrP(cyc_, negDrAtU, gx, gy, gz, scratch, ffcS);
                         else if (snCap > scalar(0))
-                            deviceCyclicLapCorrFlux(cyc_, negDrAtU, dp_, gx, gy, gz, snCap, nullptr, ffcS);
+                            deviceCyclicLapCorrFlux(cyc_, negDrAtU, dp_, gx, gy, gz, snCap, pJumpPtr(), ffcS);
                         if (ffcS.size())
                             deviceAxpy(-1.0, ffcS, cyc_.phi);
                     }
@@ -3790,6 +3893,8 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM=1: the momentum assembly's point, as before.
         static const bool totalPAtMomentum = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM") != nullptr;
         if (hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) updateTotalPressure();
+        // ...and a fan's jump, in the same constructor (fanFvPatchField.C:182-193)
+        const bool fanJumpMoved = applyFanJump();
         // ...and the gradient the first corrector's non-orthogonal correction reads. OpenFOAM takes fvc::grad(p) for it inside
         // fvm::laplacian(rAtU, p), after this constructor's updateCoeffs, and totalPressure's updateCoeffs writes its face
         // value at once (operator==), while a mixed patch's only moves its valueFraction. Pass 0 of the first corrector
@@ -3801,7 +3906,9 @@ SimplecSnGrad simplecSnGrad(
         // 7.4e-08); exact (9.7e-12) once those stored values are zero (Arrhenius 5872167, 5872277). CONTROL
         // BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE=1: the momentum predictor's gradient, as before.
         static const bool pass0GradBeforeTp = std::getenv("BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE") != nullptr;
-        if (hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
+        // a fan's new jump moves the gradient on the pair's cells the same way
+        if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved)
+            && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;
             deviceBCValue(dbP_, dp_, pbvTp);
@@ -3812,7 +3919,7 @@ SimplecSnGrad simplecSnGrad(
             deviceGaussGrad(dm, dp_, pbvTp, gx, gy, gz);
             if (hasCyclic_)
             {
-                interfaceAddGrad(cyc_, dp_, dm.V, gx, gy, gz);
+                deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
             }
             if (hasAMI_)
             {
@@ -3873,7 +3980,7 @@ SimplecSnGrad simplecSnGrad(
                     deviceStoredFreestreamValues(dbP_, pbStored_, pbvN);
                 }
                 deviceGaussGrad(dm, dp_, pbvN, gx, gy, gz);
-                if (hasCyclic_) interfaceAddGrad(cyc_, dp_, dm.V, gx, gy, gz);
+                if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
                 if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
             }
             if (pSymmetric)
@@ -4049,7 +4156,7 @@ SimplecSnGrad simplecSnGrad(
                 {
                     if (pIfCap > scalar(0))
                     {
-                        deviceCyclicLapCorrFlux(cyc_, rAtU, dp_, gx, gy, gz, pIfCap, nullptr, ffcPcyc);
+                        deviceCyclicLapCorrFlux(cyc_, rAtU, dp_, gx, gy, gz, pIfCap, pJumpPtr(), ffcPcyc);
                         deviceCyclicAddToOwner(cyc_, ffcPcyc, -1.0, bp_);
                     }
                 }
@@ -4083,7 +4190,8 @@ SimplecSnGrad simplecSnGrad(
                                              ami_.n, ami_.ownCell.data(), ami_.off.data(), ami_.nbrCell.data(),
                                              ami_.weight.data(), ami_.ifCoeff.data())
                     : hasCyclic_
-                    ? deviceLduViewCyclic(dm,diagCp_,pU_,pLower, cyc_.n, cyc_.ownCell.data(), cyc_.nbrCell.data(), cyc_.ifCoeff.data())
+                    ? deviceLduViewCyclic(dm,diagCp_,pU_,pLower, cyc_.n, cyc_.ownCell.data(), cyc_.nbrCell.data(), cyc_.ifCoeff.data(),
+                                          pJump_.size() ? pJump_.data() : nullptr)
                     : deviceLduViewAmi(dm,diagCp_,pU_,pLower, ami_.n, ami_.ownCell.data(), ami_.off.data(), ami_.nbrCell.data(), ami_.weight.data(), ami_.ifCoeff.data());
                 const scalar nfp = deviceNormFactor(pvc, dp_, bp_, ones_);
                 // A NON-CONFORMING AMI makes this operator non-self-adjoint (see the constructor), and CG
@@ -4158,7 +4266,7 @@ SimplecSnGrad simplecSnGrad(
         deviceMatrixFluxBoundary(dbP_, pIC, pBC, dp_, pfb);
         deviceCopy(phiBnd_, phiHb);
         deviceAxpy(-1.0, pfb, phiBnd_);
-        if (hasCyclic_) interfaceCorrectFlux(cyc_, dp_);   // cyc_.phi -= ifCoeff*(p_nbr - p_own) : conservative periodic flux (pre-relax dp_)
+        if (hasCyclic_) deviceCyclicCorrectFlux(cyc_, dp_, pJumpPtr());   // cyc_.phi -= ifCoeff*(p_nbr - p_own) : conservative periodic flux (pre-relax dp_)
         if (hasAMI_)    interfaceCorrectFlux(ami_, dp_);       // ami_.phi -= ifCoeff*(interp(p_nbr) - p_own)
         if (hasCyclic_ && ctl_.nonOrth && ffcPcyc.size()) deviceAxpy(-1.0, ffcPcyc, cyc_.phi);   // cyclic-face non-orth flux correction (matches phiInt_ -= ffcP)
         if (hasAMI_ && ctl_.nonOrth && ffcPami.size()) deviceAxpy(-1.0, ffcPami, ami_.phi);       // AMI-face non-orth flux correction
@@ -4215,7 +4323,7 @@ SimplecSnGrad simplecSnGrad(
         if (pTraceActive()) pTraceDump("P5_pBoundary", pTraceIt_, pbv2);   // after BC evaluation
         DeviceBuffer<scalar> gnx,gny,gnz;
         deviceGaussGrad(dm, dp_, pbv2, gnx,gny,gnz);
-        if (hasCyclic_) interfaceAddGrad(cyc_, dp_, dm.V, gnx,gny,gnz);   // + cyclic-face contribution to grad(p)
+        if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gnx, gny, gnz, pJumpPtr());   // + cyclic-face contribution to grad(p)
         if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gnx,gny,gnz);       // + AMI-face contribution to grad(p)
         DeviceBuffer<scalar>* gn[3]={&gnx,&gny,&gnz};
         // SIMPLEC: rAtU. Into U's own block: the corrector reads HbyA, rAtU and grad(p), never U, and a solver
@@ -4702,6 +4810,13 @@ SimplecSnGrad simplecSnGrad(
     {
         const DeviceMesh& dm = dm_;
         if (!ufActive_ || dm.nCells <= 0) return 0;
+        // pcorr takes p's patch types (CorrectPhi.C:56-70), so a fan pair's pcorr is a jump cyclic too; this path builds it
+        // as a plain cyclic. No fan case reaches here on a static mesh; refused rather than correct the flux without it.
+        if (!fanPairs_.empty())
+        {
+            throw std::runtime_error(
+                "brae: correctPhi on a mesh with a fan: the pcorr equation here carries no jump across the fan's pair.");
+        }
 
         // ---- phi = Sf & Uf, on every face family the mesh has ---------------------------------------
         deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
@@ -5902,6 +6017,74 @@ SimplecSnGrad simplecSnGrad(
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
         return res;
+    }
+
+    void DeviceSimpleSolver::computeFanJump()
+    {
+        if (fanPairs_.empty() || !pJump_.size())
+        {
+            return;
+        }
+        const std::vector<scalar> phiCyc = cyc_.phi.host();
+        for (const FanPair& f : fanPairs_)
+        {
+            const std::vector<scalar> phip(phiCyc.begin() + f.ownStart, phiCyc.begin() + f.ownStart + f.n);
+            const std::vector<scalar> J = f.curve.jump(fvp_[static_cast<std::size_t>(f.ownPatch)], phip);
+            for (label i = 0; i < f.n; ++i)
+            {
+                pJumpPending_[static_cast<std::size_t>(f.ownStart + i)] = J[static_cast<std::size_t>(i)];
+                pJumpPending_[static_cast<std::size_t>(f.nbrStart + i)] = -J[static_cast<std::size_t>(i)];
+            }
+        }
+    }
+
+    bool DeviceSimpleSolver::applyFanJump()
+    {
+        // CONTROL BRAE_CONTROL_FAN_JUMP_FROM_PHIHBYA=1: the jump from the pair's flux as it stands here, phiHbyA's
+        static const bool fromPhiHbyA = std::getenv("BRAE_CONTROL_FAN_JUMP_FROM_PHIHBYA") != nullptr;
+        if (fromPhiHbyA)
+        {
+            computeFanJump();
+        }
+        if (fanPairs_.empty() || !pJump_.size() || pJumpPending_ == pJumpHost_)
+        {
+            return false;
+        }
+        pJumpHost_ = pJumpPending_;
+        // same size, so the same device block: a captured graph that reads pJump_ reads the new values
+        pJump_.copyFrom(pJumpHost_);
+        return true;
+    }
+
+    std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> DeviceSimpleSolver::fanPatchValues(
+        const std::vector<FvPatch>& fvp) const
+    {
+        std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> out;
+        if (fanPairs_.empty())
+        {
+            return out;
+        }
+        const std::vector<scalar> pc = dp_.host();
+        const bool applied = pJump_.size() > 0;
+        for (const FanPair& f : fanPairs_)
+        {
+            const std::size_t n = static_cast<std::size_t>(f.n);
+            std::vector<scalar> vo(n);
+            std::vector<scalar> vn(n);
+            std::vector<scalar> jo(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar J = applied ? pJumpHost_[static_cast<std::size_t>(f.ownStart) + i] : scalar(0);
+                const scalar po = pc[static_cast<std::size_t>(f.ownCells[i])];
+                const scalar pn = pc[static_cast<std::size_t>(f.nbrCells[i])];
+                vo[i] = f.ownW[i]*po + (scalar(1) - f.ownW[i])*(pn - J);
+                vn[i] = f.nbrW[i]*pn + (scalar(1) - f.nbrW[i])*(po + J);
+                jo[i] = J;
+            }
+            out[fvp[static_cast<std::size_t>(f.ownPatch)].name] = {vo, jo};
+            out[fvp[static_cast<std::size_t>(f.nbrPatch)].name] = {vn, {}};   // the neighbour writes no jump
+        }
+        return out;
     }
 
     void DeviceSimpleSolver::setMRF(
