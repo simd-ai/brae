@@ -120,6 +120,18 @@ int main()
         say(throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(turb(base + "/e4", "maxDeltaxyz"), ctl, {"test", true, true}); }, &msg)
             && msg.find("maxDeltaxyz") != std::string::npos && msg.find("Smagorinsky") != std::string::npos,
             "LES `delta maxDeltaxyz` under Smagorinsky is refused by name");
+        // vanDriest: read under the SA and SST families, around the geometric delta its vanDriestCoeffs names
+        write(base + "/e5/constant/turbulenceProperties",
+              "simulationType LES;\nLES\n{\n    LESModel SpalartAllmarasDDES;\n    turbulence on;\n    delta vanDriest;\n"
+              "    vanDriestCoeffs { delta cubeRootVol; cubeRootVolCoeffs { deltaCoeff 2; } Aplus 25; }\n}\n");
+        {
+            DeviceSimpleControls ctl;
+            ctl.turbulent = true;
+            const bool ok = !throws([&] { readTurbulenceModel(readDict(base + "/e5/constant/turbulenceProperties"), ctl, {"test", true, true}); });
+            say(ok && ctl.lesVanDriest && ctl.lesCubeRootCoeff == scalar(2) && ctl.vdAplus == scalar(25)
+                && ctl.vdCdelta == scalar(0.158) && ctl.vdCalcInterval == 1,
+                "LES `delta vanDriest` under SpalartAllmarasDDES reads its geometric delta and coefficients");
+        }
     }
 
     // ---- (d) Spalart-Allmaras coefficients ---------------------------------------------------
