@@ -59,7 +59,10 @@ GeometricField<scalar> readTurbulenceField(
             std::string(WHO) + "the case is RAS and " + path + " does not exist. OpenFOAM reads k, "
             "the model's second scalar and nut MUST_READ when the model is constructed and stops "
             "without them.");
-    GeometricField<scalar> f = buildField<scalar>(readField<scalar>(path), patches, nCells);
+    const FieldData<scalar> fd = readField<scalar>(path);
+    // interFoam evaluates no `expression` uniformValue on its turbulence fields (frozen_bc_guard.cuh)
+    refuseFrozenExpressionBC(fd, name, "interFoam");
+    GeometricField<scalar> f = buildField<scalar>(fd, patches, nCells);
     f.evaluateBoundary();
     return f;
 }

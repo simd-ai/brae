@@ -781,6 +781,8 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
     {
         if (frozenGuardDriver)
             refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained);
+        // no driver that reads its turbulence fields here evaluates an `expression` uniformValue
+        refuseFrozenExpressionBC(fd, nm, frozenGuardDriver ? frozenGuardDriver : "this solver's device path");
     };
     TurbulentInletMasks masks;
         // Wall-function fidelity guard -- fail loud on a nut/epsilon/omega wall-function BC placed on a patch NOT typed

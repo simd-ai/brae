@@ -1716,6 +1716,7 @@ InterFields buildInterFields(const std::string&          caseDir,
     // at their read sites for exactly this reason; interFoam was the driver that did not.
     // `codedMaintained = false`: interFoam has no NVRTC coded path of its own.
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
+    refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false);
     f.waves = readInterWaves(caseDir, startDir, alphaData, UData, patches, f.g, f.alphaName);
     const std::vector<ClaimedTangentialVelocity> tvClaims = claimTangentialVelocity(UData, patches, caseDir);
@@ -1757,6 +1758,7 @@ InterFields buildInterFields(const std::string&          caseDir,
     }
     const FieldData<scalar> prghData = readField<scalar>(startDir + "/p_rgh");
     refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false);
+    refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
     f.p_rgh  = buildField<scalar>(prghData, patches, nC);
     f.alpha1.evaluateBoundary();
     // alpha2 IS CONSTRUCTED HERE, as 1.0 - alpha1 (twoPhaseMixture.C:55-64): its patch values are alpha1's as
