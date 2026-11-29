@@ -125,6 +125,12 @@ add_test(NAME pimple_tjunction_boundary_vs_openfoam COMMAND bash ${PROJECT_SOURC
 set_tests_properties(pimple_tjunction_boundary_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# The outer loop's p relaxation toward the iteration's prevIter, and fvc::grad(U) at the momentum assembly on an
+# inletOutlet's stored value, on LES/vortexShed run laminar: every entry of p and U at steps 1-3 against OpenFOAM, two controls.
+add_test(NAME pimple_vortexshed_laminar_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_vortexshed_laminar_vs_openfoam.sh)
+set_tests_properties(pimple_vortexshed_laminar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # The fan on p (a jump cyclic) on RAS/TJunctionFan: the jump from the previous corrector's flux at every pressure assembly, in
 # each mode, read across the pair by every p crossing; a restart starts from zero; brae's write read back by OpenFOAM; and
 # fvc::ddtCorr across a plain cyclic. Every entry of p and U at steps 1-3 against OpenFOAM, five controls.
