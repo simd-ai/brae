@@ -3466,6 +3466,28 @@ SimplecSnGrad simplecSnGrad(
                     ifDdtCorr(amiPhiOld_, amiFluxUold_, rAUfAmi, ami_.phi);
                     if (dumpDdt) stageDump("stage_ddtCorr_amiPost", ami_.phi);
                 }
+                // ...and across a CYCLIC pair, where OpenFOAM's coefficient is the internal faces' own: fvcDdtPhiCoeff
+                // zeroes it on a patch whose U fixesValue and on a cyclicAMI only (ddtScheme.C:175-184), and a cyclic's U
+                // does not fix its value. phi.oldTime() and flux(U.oldTime()) on the pair are built in advanceTime
+                // (cycPhiOld_, cycFluxUold_; from Uf.oldTime() on a moving mesh); interpolate(rAU) is the pair's
+                // weighted value. Both were built and never applied: on RAS/TJunctionFan with p a plain cyclic, U was
+                // 5.4e-02 from OpenFOAM's at step 2, and within 2.1e-10 with `ddtCorr no` in both codes (Arrhenius
+                // 5893993). backward's form needs the pair's second old flux, which is not carried: refused. CONTROL
+                // BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED=1: omitted, as before
+                static const bool cycDdtOmitted = std::getenv("BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED") != nullptr;
+                if (hasCyclic_ && !cycDdtOmitted)
+                {
+                    if (ddtScheme_ == DdtScheme::backward)
+                    {
+                        throw std::runtime_error(
+                            "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair. backward's correction reads the "
+                            "pair's flux two time levels back (backwardDdtScheme.C:738-776), which brae does not carry; "
+                            "refused rather than apply Euler's form there. `ddtCorr no;` in PIMPLE, or Euler, runs.");
+                    }
+                    DeviceBuffer<scalar> rAUfCyc;
+                    deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);    // fvc::interpolate(rAU) on the pair
+                    ifDdtCorr(cycPhiOld_, cycFluxUold_, rAUfCyc, cyc_.phi);
+                }
                 if (dumpDdt)
                 {
                     stageDump("stage_ddtCorr_post", phiHi);
