@@ -684,6 +684,36 @@ SimplecSnGrad simplecSnGrad(
                 throw std::runtime_error("brae: p's stored patch values do not span the device boundary");
             pbStored_.copyFrom(pb);
         }
+        // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
+        // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
+        // re-derived from the valueFraction the assembly has just switched, as before.
+        if (hasInletOutletU_ && std::getenv("BRAE_CONTROL_IO_GRAD_REDERIVED") == nullptr)
+        {
+            std::vector<scalar> ub[3];
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const std::vector<vector>& v = U.boundary[pi]->value();
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    const vector u = static_cast<std::size_t>(i) < v.size() ? v[static_cast<std::size_t>(i)] : vector{0, 0, 0};
+                    ub[0].push_back(u.x);
+                    ub[1].push_back(u.y);
+                    ub[2].push_back(u.z);
+                }
+            }
+            if (static_cast<int>(ub[0].size()) != dbU_.comp[0].n)
+            {
+                throw std::runtime_error("brae: U's inletOutlet stored values do not span the device boundary");
+            }
+            for (int k = 0; k < 3; ++k)
+            {
+                UbIo_[k].copyFrom(ub[k]);
+            }
+        }
         // kOmegaSST's first correctNut reads fvc::grad(U) with U's patch values as read, what kOmegaSST::validate() finds: nothing has evaluated them yet. deviceBCValue
         // does not give those on an inletOutlet patch before the first deviceUpdateInletOutlet: its faces are still at their inletValue. MEASURED on the 3-D duct from
         // OpenFOAM's iteration 50, outlet inletOutlet with inletValue 0: nut in the outlet column 19x low for iteration 1, reproduced from OpenFOAM's own grad(U) with the
@@ -2257,7 +2287,9 @@ SimplecSnGrad simplecSnGrad(
                 deviceUpdateInletOutlet(dbGammaInt_, phiBnd_);
             }
         }
-        // simple.loop()'s storePrevIterFields: p's prevIter, boundary included
+        // simple.loop()'s storePrevIterFields: p's prevIter, boundary included (pimpleControl.C:243, 259: once an outer
+        // iteration, before the momentum predictor)
+        deviceCopy(pPrevIter_, dp_);
         if (freestreamStored()) deviceCopy(pbPrev_, pbStored_);
         if (hasTotalP_) deviceCopy(tpPrev_, dbP_.refValue);
         // mixed freestreamVelocity: updateCoeffs inside the momentum fvMatrix constructor rebuilds its
@@ -2398,24 +2430,37 @@ SimplecSnGrad simplecSnGrad(
         // fvc::grad(U) at this assembly reads U's patch values as the last evaluate left them. Re-deriving
         // them is the same number everywhere but on the freestream faces, whose valueFraction the assembly
         // has just rebuilt (above), so those faces take their stored value (gradUBnd).
+        // ...and so are the inletOutlet faces, whose valueFraction the assembly switched at the top of this function: they
+        // take the value the last evaluate left (UbIo_). MEASURED on incompressible/pimpleFoam/LES/vortexShed laminar,
+        // nOuterCorrectors 1, its outlet `inletOutlet` with value (0 0 0) over cells at 0.025: U 3.7e-03 from OpenFOAM's
+        // after one step, 1.2e-12 with that value set to the cells' or the patch zeroGradient (Arrhenius 5899218, 5899286).
         DeviceBuffer<scalar> gradUBnd[3];
         const DeviceBuffer<scalar>* gradUBndP[3] = {nullptr, nullptr, nullptr};
-        if (freestreamStored())
+        const bool gradUStored = freestreamStored() || ioStoredU();
+        if (gradUStored)
         {
             for (int k = 0; k < 3; ++k)
             {
                 deviceBCValue(dbU_.comp[k], Uk_[k], gradUBnd[k]);
                 gradUBndP[k] = &gradUBnd[k];
             }
-            const DeviceBuffer<scalar>* stored[3] = {&UbStored_[0], &UbStored_[1], &UbStored_[2]};
-            deviceStoredFreestreamValues(dbU_, stored, gradUBnd);
+            if (freestreamStored())
+            {
+                const DeviceBuffer<scalar>* stored[3] = {&UbStored_[0], &UbStored_[1], &UbStored_[2]};
+                deviceStoredFreestreamValues(dbU_, stored, gradUBnd);
+            }
+            if (ioStoredU())
+            {
+                const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
+                deviceStoredInletOutletValues(dbU_, io, gradUBnd);
+            }
         }
         deviceDivDevReff(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], ddrNuCell, ctl_.maxwell ? ddrNuBnd : nuEffBnd,
                          ddrX, ddrY, ddrZ,
                          hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, nullptr,
                          // null without a freestream patch: this driver evaluates U's boundary before the
                          // assembly, so re-deriving it here is the same number. See the header (item 30).
-                         freestreamStored() ? gradUBndP : nullptr, ctl_.gradULimitK);
+                         gradUStored ? gradUBndP : nullptr, ctl_.gradULimitK);
         // The stress term's workspace is dead from here to the next assembly, and this driver captures no
         // phase in a graph. Its nine gradient blocks are of the cell-field class, which peaks in mom:sources:
         // back in the pool they serve that part's own temporaries (the lifetime audit, 2026-10-17: dead at
@@ -2719,7 +2764,7 @@ SimplecSnGrad simplecSnGrad(
             for (int l = 0; l < 3; ++l)
             {
                 DeviceBuffer<scalar> ubv;
-                if (freestreamStored()) deviceCopy(ubv, gradUBnd[l]);   // the stored freestream values, as above
+                if (gradUStored) deviceCopy(ubv, gradUBnd[l]);   // the stored freestream and inletOutlet values, as above
                 else                    deviceBCValue(dbU_.comp[l], Uk_[l], ubv);
                 deviceGaussGrad(dm, Uk_[l], ubv, gUx[l], gUy[l], gUz[l]);
                 if (hasCyclic_)
@@ -3147,6 +3192,14 @@ SimplecSnGrad simplecSnGrad(
         if (freestreamStored() && ctl_.momentumPredictor)
         {
             for (int k = 0; k < 3; ++k) deviceBCValue(dbU_.comp[k], Uk_[k], UbStored_[k]);
+        }
+        // ...and the inletOutlet faces': the blend under the valueFraction this assembly switched
+        if (ioStoredU() && ctl_.momentumPredictor)
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceBCValue(dbU_.comp[k], Uk_[k], UbIo_[k]);
+            }
         }
         // meanVelocityForce CONSTRAIN -- OF meanVelocityForce::constrain (meanVelocityForce.C:246-247):
         //     gradP0_ += dGradP_;  dGradP_ = 0.0;
@@ -3984,8 +4037,23 @@ SimplecSnGrad simplecSnGrad(
 
         // pressure matrix buffers are PERSISTENT members: their addresses stay fixed across SIMPLE steps (only the
         // values change), so the V-cycle CUDA graph (keyed on diagCp_) is captured once and replayed every step.
+        // p.relax() blends with prevIter() (GeometricField::relax, GeometricField.C:1099-1114), which storePrevIterFields
+        // stores once an outer iteration (pimpleControl.C:243, 259), before the momentum predictor: pPrevIter_. It was p
+        // as this corrector found it, which is the same thing with one corrector an iteration and not with two, where
+        // the second relaxed toward the first's result. MEASURED on incompressible/pimpleFoam/LES/vortexShed laminar,
+        // relaxationFactors { p 0.8; }, nOuterCorrectors 5: brae's U 1.7e+02 off OpenFOAM's after one step with
+        // nCorrectors 2, 6.6e-10 with nCorrectors 1 (Arrhenius 5899188). A path that did not pass the momentum predictor
+        // first keeps the corrector's own p. CONTROL BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE=1: that baseline everywhere
+        static const bool pRelaxCorrectorBaseline = std::getenv("BRAE_CONTROL_P_RELAX_CORRECTOR_BASELINE") != nullptr;
         DeviceBuffer<scalar> pPrev;
-        deviceCopy(pPrev, dp_);   // p entering the pressure step (for relaxation), captured once
+        if (!pRelaxCorrectorBaseline && pPrevIter_.size() == dp_.size())
+        {
+            deviceCopy(pPrev, pPrevIter_);
+        }
+        else
+        {
+            deviceCopy(pPrev, dp_);
+        }
         // nNonOrthogonalCorrectors (OF SIMPLE, pEqn.H `while (simple.correctNonOrthogonal())`): re-solve
         // laplacian(rAtU,p) == div(phiHbyA) (nNonOrth+1) times, recomputing the EXPLICIT non-orthogonal correction
         // (corrVec.grad(p)) from the UPDATED p each pass; the conservative flux is committed only on the final pass.
@@ -4507,6 +4575,15 @@ SimplecSnGrad simplecSnGrad(
         if (!ioRefreshOff && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
         {
             deviceUpdateInletOutlet(dbU_, phiBnd_);
+        }
+        // pEqn.H's U.correctBoundaryConditions() is an evaluate whatever the switch did: the inletOutlet faces' stored
+        // value is now the blend of the corrected cells, what the next momentum assembly's grad(U) reads
+        if (ioStoredU())
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceBCValue(dbU_.comp[k], Uk_[k], UbIo_[k]);
+            }
         }
         // pressureInletOutletVelocity moves here too, on pimpleStep and step(). Its updateCoeffs ends in its own
         // evaluate (pressureInletOutletVelocityFvPatchVectorField.C:180-183), which clears updated(), so
