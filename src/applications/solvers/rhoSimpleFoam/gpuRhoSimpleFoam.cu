@@ -165,10 +165,26 @@ int main(int argc, char** argv)
         // The ABSOLUTE time this run begins at. endTime is absolute too (OF's Time::run() tests
         // value() < endTime - 0.5*deltaT), so the run length is endTime - startTime -- see the loop.
         const scalar tStart = static_cast<scalar>(start.value);
-        GeometricField<vector> U = buildField<vector>(readField<vector>(t0 + "/U"), fvp, nC);
+        // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure, the coded pair:
+        // gpuPimpleFoam's collect* and setupCodedBCs are not wired here) or evaluates an `expression` uniformValue (only
+        // the OF-mirror does, on T); each would hold its file `value` for the whole run. Refused by name where the type
+        // still exists (frozen_bc_guard.cuh). BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before.
+        const bool perStepGuard = std::getenv("BRAE_CONTROL_RHO_PER_STEP_UNGUARDED") == nullptr;
+        const char* const frozenWho = "rhoSimpleFoam's default device path";
+        const FieldData<vector> UFd = readField<vector>(t0 + "/U");
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
+        const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
+        if (perStepGuard)
+        {
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, false);
+            refuseFrozenPerStepBC(pFd, "p", frozenWho, false);
+            refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
+        }
+        refuseFrozenExpressionBC(pFd, "p", frozenWho);
+        refuseFrozenExpressionBC(TFd, "T", frozenWho);
+        GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
-        GeometricField<scalar> T = buildField<scalar>(readField<scalar>(t0 + "/T"), fvp, nC);
+        GeometricField<scalar> T = buildField<scalar>(TFd, fvp, nC);
         U.evaluateBoundary();
         p.evaluateBoundary();
         T.evaluateBoundary();
@@ -511,7 +527,7 @@ int main(int argc, char** argv)
         const EnergySolverControls eSolve = readEnergySolverControls(fvSolution, tc.internalEnergy);
 
         TurbulenceFields tf;
-        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U);
+        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr, false);
 
         // Per-boundary-face Prt from 0/alphat. OF keeps two DIFFERENT turbulent Prandtl numbers in one
         // case: alphatWallFunction reads its own from the patch (default 0.85) while the turbulence model
