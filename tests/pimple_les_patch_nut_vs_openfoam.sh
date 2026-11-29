@@ -33,7 +33,10 @@
 #   BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED=1  L4 (nut corrected every step, as before)
 #   BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED=1  L4 (nut's patches evaluated after every step, as before)
 #   BRAE_CONTROL_WALL_NUT_BY_PATCH_TYPE=1       L5 (the cells' nut on every wall, as before)
-# MEASURED: see the first run's log; the bound is set from it.
+# MEASURED (one GH200 on Arrhenius, job 5907419): L1 3.4e-10, L2 3.3e-10, L3 3.3e-10, L4 3.4e-10, L5 3.3e-10, each at p
+# internal at 0.003 -- OpenFOAM's own spread there, GAMG against PCG with DIC, is 3.3e-10 (job 5903927). develop 7674152f:
+# L1 2.5e+01, L2 5.2e+01, L3 refused, L4 1.7, L5 2.5e+01 (job 5905712). The controls: 2.4e-05, 8.1e-01, 3.0e-06, 3.2e-07,
+# 1.0, 6.3e-08, 9.2e-01.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
