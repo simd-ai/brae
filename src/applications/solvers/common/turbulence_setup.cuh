@@ -420,9 +420,10 @@ inline void readTurbulenceModel(
                 if (delta == "maxDeltaxyz")
                 {
                     // Under the algebraic sub-grid models the device took cbrt(V) for it: only the SA and SST families
-                    // read maxDeltaxyz's width. The width is ported, but these models' nut on a `calculated` patch is not
-                    // yet OpenFOAM's (Ck*sqrt(k_b)*delta_b with LESdelta's boundary at SMALL, i.e. nu + ~1e-35 in nuEff),
-                    // so their gate cannot pass and the pair is refused rather than run unvalidated.
+                    // read maxDeltaxyz's width. The width is ported and so is these models' patch nut, but no case holds
+                    // the pair against OpenFOAM yet: on LES/vortexShed (2-D, where hmax spans the empty direction) OpenFOAM's
+                    // own Smagorinsky run runs away (p 2.7e+06 by step 3 at deltaT 1e-3, Arrhenius 5899516). Refused
+                    // rather than run unvalidated.
                     if (smag || wale)
                         throw std::runtime_error("brae: LES delta 'maxDeltaxyz' under " + model + " is not ported on "
                                                  "pimpleFoam's device path (it ran cubeRootVol's cbrt(V)); refusing.");
@@ -435,13 +436,9 @@ inline void readTurbulenceModel(
                 }
                 // vanDriest (vanDriestDelta.C:96-140): a geometric delta read from vanDriestCoeffs, its own `delta` and
                 // coefficient sub-dictionary there; kappa from this dictionary; Aplus, Cdelta and calcInterval (or its
-                // older name updateInterval) from optionalSubDict("vanDriestCoeffs"). The algebraic sub-grid models are
-                // refused with it for the reason maxDeltaxyz is.
+                // older name updateInterval) from optionalSubDict("vanDriestCoeffs").
                 else if (delta == "vanDriest" && !saIddes && !sstIddes)
                 {
-                    if (smag || wale)
-                        throw std::runtime_error("brae: LES delta 'vanDriest' under " + model + " is not ported on "
-                                                 "pimpleFoam's device path; refusing.");
                     const FoamDict* vc = les->subDict("vanDriestCoeffs");
                     if (!vc)
                         throw std::runtime_error("brae: LES delta 'vanDriest' without `vanDriestCoeffs`, the dictionary "
