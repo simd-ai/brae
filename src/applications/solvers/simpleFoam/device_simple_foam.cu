@@ -1885,6 +1885,16 @@ SimplecSnGrad simplecSnGrad(
             if (ctl_.nutWall == NutWall::Spalding)
             {
                 deviceCopy(nuEffBnd, nuBndConst_);
+                // The first Newton starts from the patch's nut as read (nutUSpaldingWallFunction calcUTau: `nutw = *this`),
+                // as the RAS branch's does. It started from zero: under the case's default tolerance 0.01 that stops at
+                // another uTau, U 4.6e-08 off OpenFOAM at LES/vortexShed's first step where starting both from zero gives
+                // 3.3e-08 (Arrhenius 5904933). Seeded here rather than by passing the file to the kernel, which would also
+                // put the file's nut on the non-wall faces the control below reads. CONTROL BRAE_CONTROL_WALL_NUT_ZERO_SEED=1.
+                static const bool zeroSeed = std::getenv("BRAE_CONTROL_WALL_NUT_ZERO_SEED") != nullptr;
+                if (dnutBndWall_.size() != nuBndConst_.size() && nutBndFile_.size() == nuBndConst_.size() && !zeroSeed)
+                {
+                    deviceCopy(dnutBndWall_, nutBndFile_);
+                }
                 deviceBoundaryNutSpalding(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu, ctl_.saCoeffs, dnutBndWall_, spaldingControls_,
                                           compressible_ ? &nuWallBnd_ : nullptr);
                 if (lesExtrapolated)

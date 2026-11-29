@@ -412,6 +412,21 @@ inline void readTurbulenceModel(
                     throw std::runtime_error("brae: unsupported LESModel '" + model
                         + "' (Smagorinsky, WALE, SpalartAllmarasDDES/DES/IDDES or kOmegaSSTDDES/DES/IDDES)");
                 ctl.modelName = model;
+                // LESModel.C:70 reads `turbulence` (default on), and every model listed returns from correct() on `off`
+                // (Smagorinsky.C:145, WALE.C:176, SpalartAllmarasBase.C:442, kOmegaSSTBase.C:502) while validate() has
+                // already made nut (eddyViscosity.C:119-122). Read only from RAS{} before, so LES/vortexShed under
+                // Smagorinsky with `turbulence off` corrected nut every step: 9.9e-01 off OpenFOAM (Arrhenius 5904933).
+                {
+                    const std::string sw = les->wordOr("turbulence", "true");
+                    ctl.turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+                    if (!ctl.turbulenceOn)
+                    {
+                        noticeApplied("turbulenceProperties LES/turbulence",
+                                      "'" + sw + "' -- the model is FROZEN: nut and the model's fields keep the values "
+                                      "validate() made at start-up (OF LESModel correct() returns immediately). This is "
+                                      "not the same as simulationType laminar.");
+                    }
+                }
                 const std::string delta = les->wordOr("delta", "cubeRootVol");
                 // Each delta reads its deltaCoeff from optionalSubDict(type() + "Coeffs"): the sub-dictionary when the case
                 // has one, else the LES dictionary itself (maxDeltaxyz.C:114-121, cubeRootVolDelta.C:101-108). cubeRootVol's
@@ -923,6 +938,12 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                         "as plain extrapolation under the case's name. Refusing rather than running "
                         "without the wall model the case asked for.");
             }
+            // Which walls carry a nut wall function, and each other patch's nut by its type, as the RAS and SA readers do.
+            // Not called here before, so ctl.nutWallFnPatch stayed empty and every `wall` counted as a wall-function patch: a
+            // wall whose nut is `calculated` took the cells' nut where OpenFOAM's correctNut leaves Ck*delta_b*sqrt(k_b), ~1e-35
+            // (LESdelta's boundary is SMALL), 2.5e-01 off OpenFOAM on LES/vortexShed's cylinder under Smagorinsky (Arrhenius
+            // 5904212). CONTROL BRAE_CONTROL_WALL_NUT_BY_PATCH_TYPE=1 (device_simple_foam.cu, nutWallPatch).
+            guardNonWallNut(nutFD);
             setNutWall(nutFD);   // honour a velocity-based nut wall function (nutUSpaldingWallFunction) if the case uses one
             nut = buildField<scalar>(nutFD, fvp, nC);
             nut.evaluateBoundary();
