@@ -293,6 +293,12 @@ void deviceUpdateMixedFreestream(DeviceVectorBoundary& dbU, DeviceBoundary& dbP,
 void deviceStoredFreestreamValues(const DeviceVectorBoundary& dbU,
                                   const DeviceBuffer<scalar>* const* UbStored,
                                   DeviceBuffer<scalar>* ub);
+// ...and U's inletOutlet faces the same way (comp[0].ioMask replaced by UbIo): OpenFOAM's fvc::grad(U) inside the
+// momentum assembly reads the value the last evaluate left -- the file's at the first assembly after a read -- while
+// the assembly's updateCoeffs has already switched the valueFraction that a re-derivation would blend with
+void deviceStoredInletOutletValues(const DeviceVectorBoundary& dbU,
+                                   const DeviceBuffer<scalar>* const* UbIo,
+                                   DeviceBuffer<scalar>* ub);
 // ...and p's: pb arrives holding deviceBCValue's evaluation and leaves with the freestream pressure faces
 // (dbP.mixedMask) replaced by pbStored -- what the last evaluate, and p.relax() after it, left there.
 void deviceStoredFreestreamValues(const DeviceBoundary& dbP,

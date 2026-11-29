@@ -938,6 +938,34 @@ void storedFreestreamValuesKernel(
     u2[i] = s2[i];
 }
 
+void deviceStoredInletOutletValues(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>* const* UbIo,
+    DeviceBuffer<scalar>* ub)
+{
+    const int n = dbU.comp[0].n;
+    if (n == 0)
+    {
+        return;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        if (UbIo[k]->size() != static_cast<std::size_t>(n) || ub[k].size() != static_cast<std::size_t>(n))
+        {
+            throw std::runtime_error("brae: deviceStoredInletOutletValues was handed boundary arrays of the wrong size");
+        }
+    }
+    storedFreestreamValuesKernel<<<nBlocks(n), TPB>>>(n,
+                                                      dbU.comp[0].ioMask.data(),
+                                                      UbIo[0]->data(),
+                                                      UbIo[1]->data(),
+                                                      UbIo[2]->data(),
+                                                      ub[0].data(),
+                                                      ub[1].data(),
+                                                      ub[2].data());
+    cudaCheck(cudaGetLastError(), "storedInletOutletValues");
+}
+
 void deviceStoredFreestreamValues(
     const DeviceVectorBoundary& dbU,
     const DeviceBuffer<scalar>* const* UbStored,
