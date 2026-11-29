@@ -47,6 +47,14 @@ inline bool tracerTolDefaultOld()
     static const bool on = std::getenv("BRAE_CONTROL_TRACER_TOL_DEFAULT_OLD") != nullptr;
     return on;
 }
+// BRAE_CONTROL_TRACER_MIRROR_SOLVE_OLD=1: the OF-mirror's CUDA arm solves as it did before, under the entry's tolerance
+// and relTol only: maxIter at kUnreadEntryMaxIter, no minIter, one sweep between residual checks, symGaussSeidel whatever
+// the smoother, and Jacobi whatever the preconditioner (tests/rho_tracer_ddt_vs_openfoam.sh arm T6)
+inline bool tracerMirrorSolveOld()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_TRACER_MIRROR_SOLVE_OLD") != nullptr;
+    return on;
+}
 
 inline TracerSolverControls readTracerSolverControls(const FoamDict& fvSolution, const std::string& field)
 {
@@ -160,7 +168,9 @@ inline bool tracerSolveTolKey()
 // (inletOutletFvPatchField.C:114-127), so an outflow face is zeroGradient. buildDeviceBoundary seeds the face as
 // fixedValue(inletValue) until the first deviceUpdateInletOutlet, and the default path's tracer never called it: an
 // outflow outlet held the tracer at inletValue for the whole run, and the file was written with it (pitzDaily's outlet,
-// tests/tracer_default_vs_openfoam.sh). BRAE_CONTROL_TRACER_INLETOUTLET_STALE=1: as before, no switch.
+// tests/tracer_default_vs_openfoam.sh). The OF-mirror's two arms never switched it either: the host arm never told the
+// patch its flux, so it kept the value it was read with, and the CUDA arm held inletValue as the default path did.
+// BRAE_CONTROL_TRACER_INLETOUTLET_STALE=1: as before, no switch, on every arm.
 inline bool tracerInletOutletStale()
 {
     static const bool on = std::getenv("BRAE_CONTROL_TRACER_INLETOUTLET_STALE") != nullptr;
