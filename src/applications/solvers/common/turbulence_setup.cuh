@@ -433,11 +433,43 @@ inline void readTurbulenceModel(
                 {
                     ctl.lesCubeRootCoeff = les->optionalSubDict("cubeRootVolCoeffs")->scalarOr("deltaCoeff", 1.0);
                 }
+                // vanDriest (vanDriestDelta.C:96-140): a geometric delta read from vanDriestCoeffs, its own `delta` and
+                // coefficient sub-dictionary there; kappa from this dictionary; Aplus, Cdelta and calcInterval (or its
+                // older name updateInterval) from optionalSubDict("vanDriestCoeffs"). The algebraic sub-grid models are
+                // refused with it for the reason maxDeltaxyz is.
+                else if (delta == "vanDriest" && !saIddes && !sstIddes)
+                {
+                    if (smag || wale)
+                        throw std::runtime_error("brae: LES delta 'vanDriest' under " + model + " is not ported on "
+                                                 "pimpleFoam's device path; refusing.");
+                    const FoamDict* vc = les->subDict("vanDriestCoeffs");
+                    if (!vc)
+                        throw std::runtime_error("brae: LES delta 'vanDriest' without `vanDriestCoeffs`, the dictionary "
+                                                 "OpenFOAM reads its geometric delta from (vanDriestDelta.C:105-110).");
+                    const std::string geo = vc->wordOr("delta", "");
+                    if (geo == "cubeRootVol")
+                        ctl.lesCubeRootCoeff = vc->optionalSubDict("cubeRootVolCoeffs")->scalarOr("deltaCoeff", 1.0);
+                    else if (geo == "maxDeltaxyz")
+                    {
+                        ctl.lesDeltaMax = true;
+                        ctl.lesDeltaCoeff = vc->optionalSubDict("maxDeltaxyzCoeffs")->scalarOr("deltaCoeff", 2.0);
+                    }
+                    else
+                        throw std::runtime_error("brae: vanDriest around the geometric delta '" + geo + "' is not ported "
+                                                 "(cubeRootVol, maxDeltaxyz).");
+                    ctl.lesVanDriest = true;
+                    ctl.vdKappa = les->scalarOr("kappa", 0.41);
+                    ctl.vdAplus = vc->scalarOr("Aplus", 26.0);
+                    ctl.vdCdelta = vc->scalarOr("Cdelta", 0.158);
+                    ctl.vdCalcInterval = static_cast<int>(vc->scalarOr("calcInterval", vc->scalarOr("updateInterval", 1.0)));
+                    std::printf("  LES delta vanDriest around %s: kappa=%.4g Aplus=%.4g Cdelta=%.4g calcInterval=%d\n",
+                                geo.c_str(), ctl.vdKappa, ctl.vdAplus, ctl.vdCdelta, ctl.vdCalcInterval);
+                }
                 else if (!saIddes && !sstIddes && delta != "cubeRootVol")   // IDDES computes its own (maxDeltaxyz-based) length scale internally
                     // Refused, not substituted: the filter width IS the model on an LES, and this used to
                     // print a warning and run cubeRootVol under the case's own `delta` (item 16e).
                     throw std::runtime_error("brae: LES delta '" + delta + "' is not ported (cubeRootVol, "
-                                             "maxDeltaxyz); refusing rather than running cubeRootVol under it.");
+                                             "maxDeltaxyz, vanDriest); refusing rather than running cubeRootVol under it.");
                 const FoamDict* dc = les->subDict(model + "Coeffs");
                 if (wale)   // WALE: the other ALGEBRAIC sub-grid nut. Same slot as Smagorinsky -- no transport
                 {           // scalar, no DES limiter -- only the velocity scale differs (see WaleCoeffs).
