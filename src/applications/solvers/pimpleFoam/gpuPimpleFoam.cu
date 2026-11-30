@@ -967,8 +967,27 @@ try
         writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary());
         // a fan pair's patches carry their own jump and evaluated value (writeFanPatchEntry)
         const auto fanP = solver.fanPatchValues(fvp);
-        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr, nullptr, nullptr,
-                      fanP.empty() ? nullptr : &fanP);
+        // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
+        // fixedGradientFvPatchField::write orders them. Without it a restart (OpenFOAM's or brae's) begins from a zero
+        // gradient: the dictionary constructor takes the file's gradient only beside its value
+        // (fixedFluxPressureFvPatchScalarField.C, readGradientEntry/readValueEntry).
+        std::map<std::string, std::string> pExtra;
+        for (const auto& fg : solver.fixedFluxPressureGradients(fvp))
+        {
+            const std::vector<scalar>& g = fg.second;
+            bool uniform = !g.empty();
+            for (const scalar v : g)
+            {
+                uniform = uniform && v == g.front();
+            }
+            std::ostringstream os;
+            os << std::setprecision(precision);
+            os << "        gradient        ";
+            writeFieldValue(os, uniform, uniform ? g.front() : scalar(0), g);
+            pExtra[fg.first] = os.str();
+        }
+        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
+                      pExtra.empty() ? nullptr : &pExtra, nullptr, fanP.empty() ? nullptr : &fanP);
         // phi is the restart-critical conservative flux -> write it LOSSLESS (>=17 = double max_digits10) so its
         // write->read round-trip is bit-identical (16 sig figs loses the last bit) and a restart resumes the EXACT flux
         // with no continuity transient. The viz fields (U/p/turbulence) keep the user's writePrecision.
