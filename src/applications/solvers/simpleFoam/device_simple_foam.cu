@@ -719,7 +719,14 @@ SimplecSnGrad simplecSnGrad(
         // OpenFOAM's iteration 50, outlet inletOutlet with inletValue 0: nut in the outlet column 19x low for iteration 1, reproduced from OpenFOAM's own grad(U) with the
         // outlet at 0 to 6.9e-16, U 3.8e-04 from corrected OpenFOAM after one iteration against 7.2e-15 with the outlet zeroGradient. Released at the first iteration.
         // BRAE_CONTROL_SST_START_EVALUATE=1 takes the old value, the gate's control.
-        if (ctl_.turbulent && ctl_.sst && !std::getenv("BRAE_CONTROL_SST_START_EVALUATE"))
+        // Pure LES's validate() is the same correctNut on fvc::grad(U) (eddyViscosity.C:119-122, Smagorinsky.C/WALE.C correctNut),
+        // so it reads the same values. It took the inletValue: on LES/vortexShed under Smagorinsky, its outlet `inletOutlet` with
+        // value (0.025 0 0) and inletValue (0 0 0), nut 1.0e-05 in the outlet cells where OpenFOAM's is 1.8e-22, and the whole
+        // of the gate's 3.0e-06 (1.2e-11 with the outlet zeroGradient, Arrhenius 5905184). BRAE_CONTROL_LES_START_EVALUATE=1
+        // takes the old value.
+        static const bool sstStartEvaluate = std::getenv("BRAE_CONTROL_SST_START_EVALUATE") != nullptr;
+        static const bool lesStartEvaluate = std::getenv("BRAE_CONTROL_LES_START_EVALUATE") != nullptr;
+        if (ctl_.turbulent && ((ctl_.sst && !sstStartEvaluate) || (ctl_.les && !lesStartEvaluate)))
         {
             std::vector<scalar> ub[3];
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -1379,10 +1386,14 @@ SimplecSnGrad simplecSnGrad(
         const DeviceMesh& dm = dm_;
         if (ctl_.les)   // pure LES Smagorinsky: nut is algebraic (no bound(k)/bound(omega)); seed it from the initial U.
         {
+            // ...with U's patch values as read (UbRead_), what validate()'s fvc::grad(U) finds
+            const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
+            const DeviceBuffer<scalar>* const* asRead = UbRead_[0].size() ? read : nullptr;
             DeviceBuffer<scalar> gradU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead);
             if (ctl_.wale) deviceWaleNut(nC_, gradU, dm.V, ctl_.waleCoeffs, dnut_, &lesDelta_);
             else           deviceSmagorinskyNut(nC_, gradU, dm.V, ctl_.smagCoeffs, dnut_, &lesDelta_);   // nut = Ck*delta*sqrt(k_sgs)
+            lesCalculatedNut(gradU, asRead);   // ...and its calculated patches (lesNutCalcB_)
             deviceAlphat(th_, dnut_, tc_);                                    // EddyDiffusivity::correctNut() tail
             return;
         }
@@ -1663,9 +1674,15 @@ SimplecSnGrad simplecSnGrad(
         if (ctl_.les)   // pure LES Smagorinsky: algebraic sub-grid nut = Ck*delta*sqrt(k_sgs) from the current U. No
         {              // transport solve (report stays empty -> no "Solving for k/omega" lines), so no ddt(k/omega) either.
             DeviceBuffer<scalar> gradU;
+            // LESModel::correct() corrects the delta first (vanDriestDelta::correct), then the model's correctNut reads it
+            if (ctl_.lesVanDriest)
+            {
+                updateVanDriestDelta();
+            }
             deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
             if (ctl_.wale) deviceWaleNut(nC_, gradU, dm.V, ctl_.waleCoeffs, dnut_, &lesDelta_);
             else           deviceSmagorinskyNut(nC_, gradU, dm.V, ctl_.smagCoeffs, dnut_, &lesDelta_);
+            lesCalculatedNut(gradU);   // ...and its calculated patches (lesNutCalcB_)
             return;
         }
         if (ctl_.turbulent)
@@ -1869,15 +1886,53 @@ SimplecSnGrad simplecSnGrad(
             // function (nutUSpaldingWallFunction) if the 0/nut BC selects it; otherwise extrapolate the cell nuEff
             // (nu+nut) to the boundary (calculated/zeroGradient/fixedValue nut -> adjacent-cell sub-grid nut), exactly
             // as the laminar path does.
+            // ...and every other patch by its nut type, as the RAS closures do (nonWallNutPatches): a `calculated` one
+            // holds the model's expression, ~1e-35 (lesNutCalcB_), so its nuEff is nu. Extrapolating the cells' nuEff there
+            // put nu + nut_P on LES/vortexShed's fixed-value inlet under Smagorinsky, 2.4e-05 off OpenFOAM by step 3
+            // (Arrhenius 5899516). CONTROL BRAE_CONTROL_LES_PATCH_NUT_EXTRAPOLATED=1: the cells' nuEff on every patch
+            // but the Spalding wall, as before.
+            static const bool lesExtrapolated = std::getenv("BRAE_CONTROL_LES_PATCH_NUT_EXTRAPOLATED") != nullptr;
             if (ctl_.nutWall == NutWall::Spalding)
             {
                 deviceCopy(nuEffBnd, nuBndConst_);
+                // The first Newton starts from the patch's nut as read (nutUSpaldingWallFunction calcUTau: `nutw = *this`),
+                // as the RAS branch's does. It started from zero: under the case's default tolerance 0.01 that stops at
+                // another uTau, U 4.6e-08 off OpenFOAM at LES/vortexShed's first step where starting both from zero gives
+                // 3.3e-08 (Arrhenius 5904933). Seeded here rather than by passing the file to the kernel, which would also
+                // put the file's nut on the non-wall faces the control below reads. CONTROL BRAE_CONTROL_WALL_NUT_ZERO_SEED=1.
+                static const bool zeroSeed = std::getenv("BRAE_CONTROL_WALL_NUT_ZERO_SEED") != nullptr;
+                if (dnutBndWall_.size() != nuBndConst_.size() && nutBndFile_.size() == nuBndConst_.size() && !zeroSeed)
+                {
+                    deviceCopy(dnutBndWall_, nutBndFile_);
+                }
                 deviceBoundaryNutSpalding(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu, ctl_.saCoeffs, dnutBndWall_, spaldingControls_,
                                           compressible_ ? &nuWallBnd_ : nullptr);
-                deviceAxpy(1.0, dnutBndWall_, nuEffBnd);
+                if (lesExtrapolated)
+                {
+                    deviceAxpy(1.0, dnutBndWall_, nuEffBnd);
+                }
+                else
+                {
+                    DeviceBuffer<scalar> nutB;
+                    deviceCopy(nutB, dnutBndWall_);
+                    nonWallNutPatches(nutB, /*calculatedDone=*/false);
+                    deviceAxpy(1.0, nutB, nuEffBnd);
+                    deviceCopy(nutBndAll_, nutB);
+                }
+            }
+            else if (lesExtrapolated)
+            {
+                deviceBCValue(dbExtrap_, nuEff, nuEffBnd);
             }
             else
-                deviceBCValue(dbExtrap_, nuEff, nuEffBnd);
+            {
+                DeviceBuffer<scalar> nutB;
+                deviceBCValue(dbExtrap_, dnut_, nutB);
+                nonWallNutPatches(nutB, /*calculatedDone=*/false);
+                deviceCopy(nuEffBnd, nuBndConst_);
+                deviceAxpy(1.0, nutB, nuEffBnd);
+                deviceCopy(nutBndAll_, nutB);
+            }
         }
         else if (ctl_.turbulent)
         {
@@ -2052,7 +2107,15 @@ SimplecSnGrad simplecSnGrad(
         bool haveCalc = false;
         if (hasNutCalc_ && !calculatedDone)
         {
-            if (ctl_.sa)
+            if (ctl_.les)
+            {
+                if (lesNutCalcB_.size())
+                {
+                    deviceCopy(calc, lesNutCalcB_);
+                    haveCalc = true;
+                }
+            }
+            else if (ctl_.sa)
             {
                 DeviceBuffer<scalar> ntB;
                 deviceBCValue(dbK_, dk_, ntB);   // nuTilda's own patch values (dk_ is nuTilda for SA)
@@ -2091,6 +2154,16 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::refreshNutBoundary()
     {
         static const bool lag = std::getenv("BRAE_CONTROL_NUT_BOUNDARY_LAG") != nullptr;
+        // `turbulence off`: correct() returns before correctNut (Smagorinsky.C:145, kOmegaSSTBase.C:502, ...), so nut's patch
+        // values stay what validate() made, which the first assembly holds (nuEffBndHeld_). Evaluated again here, a wall
+        // function that depends on U moved every step: LES/vortexShed's cylinder under Smagorinsky had its Spalding nut
+        // 2.8e-13 where OpenFOAM's stays 0, 6.3e-08 on nut's scale (Arrhenius 5905712). CONTROL
+        // BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED=1: evaluated again, as before.
+        static const bool frozenRefreshed = std::getenv("BRAE_CONTROL_FROZEN_NUT_BOUNDARY_REFRESHED") != nullptr;
+        if (!ctl_.turbulenceOn && nuEffBndHeldValid_ && !frozenRefreshed)
+        {
+            return;
+        }
         nuEffBndHeldValid_ = false;
         if (!ctl_.turbulent || compressible_ || ctl_.maxwell || lag) return;
         DeviceBuffer<scalar> nuEff;
@@ -2126,9 +2199,14 @@ SimplecSnGrad simplecSnGrad(
         deviceCopy(nuEffB, nuBndConst_);
         if (ctl_.turbulent && ctl_.les)
         {
-            // boundaryNuEff's LES branch, its inputs as the step left them: the Spalding wall nut it last made, else the cells'
+            // boundaryNuEff's LES branch, its inputs as the step left them: the patch nut it last made (nutBndAll_: the Spalding
+            // wall's and every other patch's by its type), else -- under its control -- the Spalding wall nut, else the cells'
             // nuEff extrapolated to the faces
-            if (ctl_.nutWall == NutWall::Spalding && dnutBndWall_.size() == nuBndConst_.size())
+            if (nutBndAll_.size() == nuBndConst_.size())
+            {
+                deviceAxpy(1.0, nutBndAll_, nuEffB);
+            }
+            else if (ctl_.nutWall == NutWall::Spalding && dnutBndWall_.size() == nuBndConst_.size())
             {
                 deviceAxpy(1.0, dnutBndWall_, nuEffB);
             }
@@ -6212,6 +6290,29 @@ SimplecSnGrad simplecSnGrad(
             res.contGlobal = deviceDot(R, ones_) / sumV;
         }
         return res;
+    }
+
+    void DeviceSimpleSolver::lesCalculatedNut(
+        const DeviceBuffer<scalar>& gradU,
+        const DeviceBuffer<scalar>* const* UbStored)
+    {
+        const int nB = dbU_.comp[0].n;
+        if (nB == 0)
+        {
+            return;
+        }
+        DeviceBuffer<scalar> gradB;
+        deviceBoundaryGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, gradB, UbStored);
+        DeviceBuffer<scalar> smallB;
+        smallB.copyFrom(std::vector<scalar>(static_cast<std::size_t>(nB), scalar(1e-15)));   // SMALL, LESdelta's boundary
+        if (ctl_.wale)
+        {
+            deviceWaleNut(nB, gradB, smallB, ctl_.waleCoeffs, lesNutCalcB_, &smallB);
+        }
+        else
+        {
+            deviceSmagorinskyNut(nB, gradB, smallB, ctl_.smagCoeffs, lesNutCalcB_, &smallB);
+        }
     }
 
     void DeviceSimpleSolver::updateVanDriestDelta()

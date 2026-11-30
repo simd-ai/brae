@@ -412,6 +412,24 @@ inline void readTurbulenceModel(
                     throw std::runtime_error("brae: unsupported LESModel '" + model
                         + "' (Smagorinsky, WALE, SpalartAllmarasDDES/DES/IDDES or kOmegaSSTDDES/DES/IDDES)");
                 ctl.modelName = model;
+                // LESModel.C:70 reads `turbulence` (default on), and every model listed returns from correct() on `off`
+                // (Smagorinsky.C:145, WALE.C:176, SpalartAllmarasBase.C:442, kOmegaSSTBase.C:502) while validate() has
+                // already made nut (eddyViscosity.C:119-122). Read only from RAS{} before, so LES/vortexShed under
+                // Smagorinsky with `turbulence off` corrected nut every step: 9.9e-01 off OpenFOAM (Arrhenius 5904933).
+                // CONTROL BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED=1: the switch unread, as before.
+                static const bool lesSwitchIgnored = std::getenv("BRAE_CONTROL_LES_TURBULENCE_SWITCH_IGNORED") != nullptr;
+                if (!lesSwitchIgnored)
+                {
+                    const std::string sw = les->wordOr("turbulence", "true");
+                    ctl.turbulenceOn = !(sw == "off" || sw == "no" || sw == "false" || sw == "0");
+                    if (!ctl.turbulenceOn)
+                    {
+                        noticeApplied("turbulenceProperties LES/turbulence",
+                                      "'" + sw + "' -- the model is FROZEN: nut and the model's fields keep the values "
+                                      "validate() made at start-up (OF LESModel correct() returns immediately). This is "
+                                      "not the same as simulationType laminar.");
+                    }
+                }
                 const std::string delta = les->wordOr("delta", "cubeRootVol");
                 // Each delta reads its deltaCoeff from optionalSubDict(type() + "Coeffs"): the sub-dictionary when the case
                 // has one, else the LES dictionary itself (maxDeltaxyz.C:114-121, cubeRootVolDelta.C:101-108). cubeRootVol's
@@ -420,9 +438,10 @@ inline void readTurbulenceModel(
                 if (delta == "maxDeltaxyz")
                 {
                     // Under the algebraic sub-grid models the device took cbrt(V) for it: only the SA and SST families
-                    // read maxDeltaxyz's width. The width is ported, but these models' nut on a `calculated` patch is not
-                    // yet OpenFOAM's (Ck*sqrt(k_b)*delta_b with LESdelta's boundary at SMALL, i.e. nu + ~1e-35 in nuEff),
-                    // so their gate cannot pass and the pair is refused rather than run unvalidated.
+                    // read maxDeltaxyz's width. The width is ported and so is these models' patch nut, but no case holds
+                    // the pair against OpenFOAM yet: on LES/vortexShed (2-D, where hmax spans the empty direction) OpenFOAM's
+                    // own Smagorinsky run runs away (p 2.7e+06 by step 3 at deltaT 1e-3, Arrhenius 5899516). Refused
+                    // rather than run unvalidated.
                     if (smag || wale)
                         throw std::runtime_error("brae: LES delta 'maxDeltaxyz' under " + model + " is not ported on "
                                                  "pimpleFoam's device path (it ran cubeRootVol's cbrt(V)); refusing.");
@@ -435,13 +454,9 @@ inline void readTurbulenceModel(
                 }
                 // vanDriest (vanDriestDelta.C:96-140): a geometric delta read from vanDriestCoeffs, its own `delta` and
                 // coefficient sub-dictionary there; kappa from this dictionary; Aplus, Cdelta and calcInterval (or its
-                // older name updateInterval) from optionalSubDict("vanDriestCoeffs"). The algebraic sub-grid models are
-                // refused with it for the reason maxDeltaxyz is.
+                // older name updateInterval) from optionalSubDict("vanDriestCoeffs").
                 else if (delta == "vanDriest" && !saIddes && !sstIddes)
                 {
-                    if (smag || wale)
-                        throw std::runtime_error("brae: LES delta 'vanDriest' under " + model + " is not ported on "
-                                                 "pimpleFoam's device path; refusing.");
                     const FoamDict* vc = les->subDict("vanDriestCoeffs");
                     if (!vc)
                         throw std::runtime_error("brae: LES delta 'vanDriest' without `vanDriestCoeffs`, the dictionary "
@@ -926,6 +941,12 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                         "as plain extrapolation under the case's name. Refusing rather than running "
                         "without the wall model the case asked for.");
             }
+            // Which walls carry a nut wall function, and each other patch's nut by its type, as the RAS and SA readers do.
+            // Not called here before, so ctl.nutWallFnPatch stayed empty and every `wall` counted as a wall-function patch: a
+            // wall whose nut is `calculated` took the cells' nut where OpenFOAM's correctNut leaves Ck*delta_b*sqrt(k_b), ~1e-35
+            // (LESdelta's boundary is SMALL), 2.5e-01 off OpenFOAM on LES/vortexShed's cylinder under Smagorinsky (Arrhenius
+            // 5904212). CONTROL BRAE_CONTROL_WALL_NUT_BY_PATCH_TYPE=1 (device_simple_foam.cu, nutWallPatch).
+            guardNonWallNut(nutFD);
             setNutWall(nutFD);   // honour a velocity-based nut wall function (nutUSpaldingWallFunction) if the case uses one
             nut = buildField<scalar>(nutFD, fvp, nC);
             nut.evaluateBoundary();

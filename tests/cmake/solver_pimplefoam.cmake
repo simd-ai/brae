@@ -131,6 +131,13 @@ add_test(NAME pimple_vortexshed_laminar_vs_openfoam COMMAND bash ${PROJECT_SOURC
 set_tests_properties(pimple_vortexshed_laminar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# Pure LES (Smagorinsky, WALE) on LES/vortexShed: each patch's nut by its type, a calculated one the model's expression at
+# LESdelta's SMALL boundary, and vanDriest under Smagorinsky. Every entry of p, U and nut at steps 1-3 against OpenFOAM, two
+# controls.
+add_test(NAME pimple_les_patch_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_les_patch_nut_vs_openfoam.sh)
+set_tests_properties(pimple_les_patch_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # The vanDriest delta on LES/vortexShed, SpalartAllmarasDES and the tutorial's DDES: every entry of p, U, nut and nuTilda at
 # steps 1-3 against OpenFOAM, a control.
 add_test(NAME pimple_vandriest_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_vandriest_vs_openfoam.sh)
