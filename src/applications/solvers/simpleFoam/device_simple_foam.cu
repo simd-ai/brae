@@ -430,20 +430,10 @@ SimplecSnGrad simplecSnGrad(
         }
         dbU_  = buildDeviceVectorBoundary(U, fvp, g);
         dbP_  = buildDeviceBoundary(p, fvp, g);
-        // fixedFluxPressure needs constrainPressure every assembly (constrainPressure.C:60-77), and
-        // this engine never runs it -- the patch would keep its construction-time gradient:
-        // zeroGradient under fixedFluxPressure's name, on every legacy driver built on this solver
-        // (brae non-V2, brae_pimpleFoam, brae_rhoSimpleFoam and its slice/legacy siblings). OpenFOAM
-        // fatals identically when the gradient is never set
-        // (fixedFluxPressureFvPatchScalarField.C:150-163). nSnGradFaces counts exactly the
-        // updateable-snGrad faces, so plain fixedGradient (legitimately construction-frozen) does
-        // not trip this.
-        if (dbP_.nSnGradFaces > 0)
-            throw std::runtime_error(
-                "brae: p carries a fixedFluxPressure patch, but this driver never runs "
-                "constrainPressure, so the patch would keep its construction-time gradient -- "
-                "zeroGradient under fixedFluxPressure's name. Run the case through the V2/mirror "
-                "path (BRAE_SIMPLEFOAM_V2=1) or change the boundary condition.");
+        // fixedFluxPressure: the pressure corrector runs constrainPressure on every assembly (constrainPressure.C:60-77),
+        // incompressible only -- setCompressible refuses it, where the compressible drivers' divisor and mass flux differ.
+        // nSnGradFaces counts exactly the updateable-snGrad faces, so a plain fixedGradient (legitimately
+        // construction-frozen) is not one.
         // pcorr's boundary, for CorrectPhi. OF builds it as zeroGradient EVERYWHERE except the patches
         // where p itself fixes a value, which become fixedValue 0 (CorrectPhi.C:56-70). It is p's
         // geometry with p's types thrown away, so it is built here beside dbP_ rather than derived at
@@ -4113,6 +4103,55 @@ SimplecSnGrad simplecSnGrad(
             }
         }
 
+        // constrainPressure(p, U, phiHbyA, rAtU(), MRF) -- pimpleFoam's and simpleFoam's pEqn.H, after adjustPhi and the
+        // SIMPLEC flux, before the pressure equation: each fixedFluxPressure face's gradient becomes
+        //     (phiHbyA_b - (Sf_b & U_b)) / (magSf_b * rAtU_b)
+        // (constrainPressure.C:60-77), rAtU_b the owner cell's (rAtU is calculated, from 1/A's extrapolatedCalculated).
+        // The driver refused the patch before: run without this it would keep its construction-time gradient, zeroGradient
+        // under the boundary's name. Where U fixes the value the two fluxes are the same number (constrainHbyA puts U_b in
+        // HbyA_b, ddtCorr is zero there), so the gradient is zero and only another U condition moves it. U's patch values
+        // are the stored ones, as U.boundaryField() holds them. CONTROL BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1: the
+        // file's gradient, never updated.
+        if (dbP_.nSnGradFaces > 0)
+        {
+            static const bool fixedFluxFrozen = std::getenv("BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN") != nullptr;
+            if (compressible_)
+            {
+                throw std::logic_error("brae: fixedFluxPressure reached the compressible corrector (setCompressible refuses it)");
+            }
+            // MRF.relative belongs inside constrainPressure (constrainPressure.C:70) and is not in the kernel: on a
+            // rotating zone the relative flux at a wall does not cancel
+            if (mrf_.active)
+            {
+                throw std::runtime_error(
+                    "brae: fixedFluxPressure together with MRF needs MRF.relative inside constrainPressure "
+                    "(constrainPressure.C:70), which is not ported. Refusing rather than setting the gradient from the "
+                    "absolute flux.");
+            }
+            if (!fixedFluxFrozen)
+            {
+                DeviceBuffer<scalar> ub[3];
+                for (int k = 0; k < 3; ++k)
+                {
+                    deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
+                }
+                if (freestreamStored())
+                {
+                    const DeviceBuffer<scalar>* stored[3] = {&UbStored_[0], &UbStored_[1], &UbStored_[2]};
+                    deviceStoredFreestreamValues(dbU_, stored, ub);
+                }
+                if (ioStoredU())
+                {
+                    const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
+                    deviceStoredInletOutletValues(dbU_, io, ub);
+                }
+                DeviceBuffer<scalar> sfUBnd;
+                DeviceBuffer<scalar> rAtUBnd;
+                deviceBoundaryFlux(dm, ub[0], ub[1], ub[2], sfUBnd);
+                deviceOwnerGather(dm, rAtU, rAtUBnd);
+                deviceConstrainPressure(dbP_, phiHb, sfUBnd, nullptr, rAtUBnd);
+            }
+        }
         // pressure matrix buffers are PERSISTENT members: their addresses stay fixed across SIMPLE steps (only the
         // values change), so the V-cycle CUDA graph (keyed on diagCp_) is captured once and replayed every step.
         // p.relax() blends with prevIter() (GeometricField::relax, GeometricField.C:1099-1114), which storePrevIterFields
@@ -5711,6 +5750,15 @@ SimplecSnGrad simplecSnGrad(
         dbHe_ = std::move(dbHe);
         th_.allocate(dm_.nCells);
         compressible_ = true;
+        // The corrector's constrainPressure is the incompressible one (pEqn.H). rhoSimpleFoam's divides by rho*rAtU or
+        // rhorAUf and takes the mass flux (pEqn.H:12, pcEqn.H:16), which this driver does not hand it.
+        if (dbP_.nSnGradFaces > 0)
+        {
+            throw std::runtime_error(
+                "brae: p carries a fixedFluxPressure patch, and this compressible driver does not run constrainPressure "
+                "(rhoSimpleFoam pEqn.H/pcEqn.H divide by rho*rAtU or rhorAUf). Run the case through the OF-mirror path "
+                "(BRAE_RHOSIMPLEFOAM_MIRROR) or change the boundary condition.");
+        }
     }
 
     DeviceSolverPerf DeviceSimpleSolver::solvePassiveScalar(
