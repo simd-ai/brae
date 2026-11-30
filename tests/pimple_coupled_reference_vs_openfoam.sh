@@ -17,8 +17,9 @@
 #       1e-3. ONLY the first step: from the second, the rotating AMI is off OpenFOAM by its own gap (U 6e-03 at step 2 with
 #       the reference right or wrong), which is not this one's and is open.
 #
-# CHECKS: each entry of p (its level included), U and nut on its own scale (nut's patch entries on nut's internal one),
-# rel <= BOUND, but for the cyclicAMI patches' own entries: brae writes those as its input template gives them (`uniform 0`)
+# CHECKS: each entry of p (its level included), U and nut on the larger of its own scale and its field's internal one (a patch
+# whose own values are round-off -- mixerVesselAMI2D's static `stator`, a movingWallVelocity at 1.7e-14 in OpenFOAM and 0 in
+# brae -- reads 1.0 on its own scale; 5e-14 on U's), rel <= BOUND, but for the cyclicAMI patches' own entries: brae writes those as its input template gives them (`uniform 0`)
 # where OpenFOAM writes the evaluated values, a writer gap of its own (open). CONTROL, which must exceed it on p: BRAE_CONTROL_REFERENCE_DIAGONAL_SHIFT=1 (the shift, as before), on both
 # arms. MEASURED (Arrhenius 5960906, 5960972): C1 p 8.5e-05, U 9.6e-06, nut 3.3e-05, p at cell 1001 1e-16 against OpenFOAM's
 # 1e-13; A1 p 1.6e-06, U 3.5e-06. The controls: C1 p 1.7e-01, A1 p 4.1. BOUND is one decade over the worst.
@@ -117,8 +118,8 @@ brrun() { local d=$1; shift; ( cd "$d" && env "$@" "$BIN" -case . > log 2>&1 ); 
 fields() { case $1 in C1) echo "p U nut";; *) echo "p U";; esac; }
 times() { ( cd "$1" && ls -d [0-9]* | grep -E '^[0-9.e+-]+$' | grep -v '^0$' | sort -g | paste -sd, ); }
 
-# the gate's measure over a comparison file, "<all> <p>": nut's patch entries on the larger of their own scale and nut's
-# internal one; the AMI patches' entries left out (both codes evaluate them; brae writes the template's value there)
+# the gate's measure over a comparison file, "<all> <p>": each patch entry on the larger of its own scale and its field's
+# internal one (header); the AMI patches' entries left out (brae writes the template's value there; header)
 worst()
 {
     python3 - "$1" <<'EOF'
@@ -134,8 +135,8 @@ for r in rows:
         continue
     d = float(r[r.index('max|a-b|') + 1])
     sc = float(r[r.index('max|ref|') + 1])
-    if r[1] == 'nut' and r[2] != 'internal':
-        sc = max(sc, internal.get((r[0], 'nut'), 0.0))
+    if r[2] != 'internal':
+        sc = max(sc, internal.get((r[0], r[1]), 0.0))
     rel = d / sc if sc > 0 else (0.0 if d == 0 else float('inf'))
     worst = max(worst, rel)
     if r[1] == 'p':
