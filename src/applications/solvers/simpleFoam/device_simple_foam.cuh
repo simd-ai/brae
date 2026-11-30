@@ -674,6 +674,10 @@ public:
     // A fan pair's written entries (fanFvPatchField::write): per patch name its `value` -- the jump cyclic's evaluate,
     // w*p_own + (1 - w)*(p_nbr - jump) (jumpCyclicFvPatchField.C:95-129) -- and, on the owner side, its jump (empty on
     // the neighbour, which writes none). Empty without a fan.
+    // per fixedFluxPressure patch name, the gradient the last constrainPressure set (dbP_.refGrad), which OpenFOAM writes as the
+    // patch's `gradient` (fixedGradientFvPatchField::write) and reads back on a restart; empty without such a patch
+    std::map<std::string, std::vector<scalar>> fixedFluxPressureGradients(
+        const std::vector<FvPatch>& fvp) const;
     std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> fanPatchValues(
         const std::vector<FvPatch>& fvp) const;
 

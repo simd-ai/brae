@@ -622,8 +622,11 @@ inline void writePatchEntry(
     }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's
-    // output back. The gradient is an input that the solve does not change, so echo what was read.
-    if (d.hasGradient && !mixed)
+    // output back. The gradient is an input that the solve does not change, so echo what was read --
+    // but for fixedFluxPressure, whose gradient the solver sets (constrainPressure), the solver hands the
+    // entry over in `extra` and the file's is stale.
+    const bool solvedGradient = extra && d.type == "fixedFluxPressure";
+    if (d.hasGradient && !mixed && !solvedGradient)
     {
         os << "        gradient        ";
         writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);

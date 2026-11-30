@@ -6454,6 +6454,33 @@ SimplecSnGrad simplecSnGrad(
         return true;
     }
 
+    std::map<std::string, std::vector<scalar>> DeviceSimpleSolver::fixedFluxPressureGradients(
+        const std::vector<FvPatch>& fvp) const
+    {
+        std::map<std::string, std::vector<scalar>> out;
+        if (dbP_.nSnGradFaces == 0)
+        {
+            return out;
+        }
+        const std::vector<label> mask = dbP_.snGradMask.host();
+        const std::vector<scalar> g = dbP_.refGrad.host();
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type) || fvp[pi].size == 0)
+            {
+                continue;
+            }
+            const std::size_t st = static_cast<std::size_t>(patchStart_[pi]);
+            if (!mask[st])
+            {
+                continue;
+            }
+            out[fvp[pi].name] = std::vector<scalar>(g.begin() + static_cast<std::ptrdiff_t>(st),
+                                                    g.begin() + static_cast<std::ptrdiff_t>(st + static_cast<std::size_t>(fvp[pi].size)));
+        }
+        return out;
+    }
+
     std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> DeviceSimpleSolver::fanPatchValues(
         const std::vector<FvPatch>& fvp) const
     {
