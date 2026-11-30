@@ -303,32 +303,16 @@ int main(int argc, char** argv)
             "scalarTransport",
             [&](const std::string& foName, const FoamDict& fd) -> std::unique_ptr<FunctionObject>
             {
-                // Only OF's constant-D branch is implemented; nut-based and alphaD/alphaDt are refused
-                // by name rather than quietly replaced by a constant (scalarTransport.C D()).
-                if (!fd.found("D"))
+                // tracer::parseTracerSpec, the builder the OF-mirror's tracer shares (scalar_transport_spec.cuh): a
+                // non-constant D, a scheme or gradient the tracer does not carry, or a solver brae has not ported is
+                // declined by name, and the tracer is not solved
+                tracer::TracerSpec spec;
+                if (!tracer::parseTracerSpec(foName, fd, caseDir, fvSolution, spec))
                 {
-                    noticeIgnored("functions/" + foName,
-                                  "scalarTransport without a constant `D` (nut-based or alphaD/alphaDt "
-                                  "diffusivity) is not implemented, so this tracer is NOT solved.");
                     return nullptr;
                 }
-                const std::string fld = fd.wordOr("field", foName);
-                // OF: schemesField defaults to the field name, and the scheme is looked up as
-                // div(phi,<schemesField>). Absent under `default none` is fatal in OF, so it is here
-                // too -- reported and declined rather than run with a substituted discretisation.
-                const std::string schemesField = fd.wordOr("schemesField", fld);
-                FieldDivScheme scheme;
-                try { scheme = parseFieldDivScheme(caseDir, schemesField); requireUncappedLaplacian(scheme, schemesField); }
-                catch (const std::exception& e)
-                {
-                    noticeIgnored("functions/" + foName, std::string(e.what()) +
-                                  " -- this tracer is NOT solved.");
-                    return nullptr;
-                }
-                auto fo = std::make_unique<ScalarTransportFO>(
-                    foName, fld, fieldDir + "/" + fld, timeRegistry,
-                    fd.scalarOr("D", 0.0), fd.scalarOr("relaxCoeff", 1.0), fd.scalarOr("tol", 1e-6),
-                    scheme);
+                const std::string fieldPath = fieldDir + "/" + spec.field;
+                auto fo = std::make_unique<ScalarTransportFO>(std::move(spec), fieldPath, caseDir, timeRegistry);
                 scalarTransports.push_back(fo.get());
                 return fo;
             });
@@ -526,6 +510,7 @@ int main(int argc, char** argv)
         U.evaluateBoundary();
         const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
+        refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
         p.evaluateBoundary();
         // pressure needs a reference iff NO p patch fixes the value (singular all-Neumann system, e.g. closed
@@ -712,6 +697,65 @@ int main(int argc, char** argv)
         const scalar writeInterval = controlDict.scalarOr("writeInterval", 1e30);   // OF default GREAT -> only the final state
         const int    purgeWrite    = std::max(0, controlDict.intOr("purgeWrite", 0));
         const scalar deltaT        = controlDict.scalarOr("deltaT", 1.0);
+        // ddtSchemes on this steady solver. simpleFoam's UEqn has no ddt, but OpenFOAM's turbulence models construct
+        // fvm::ddt of every field they transport whatever the solver, so `default Euler` is a real term in those equations
+        // (DeviceSimpleSolver::setSteadyTurbulenceDdt), with controlDict's deltaT -- which OpenFOAM requires (TimeIO.C:274).
+        // Any other scheme, or a per-field entry, is refused by name rather than run as a different equation.
+        {
+            const std::string fvs = caseDir + "/system/fvSchemes";
+            const std::string ddtWord = readDdtSchemeWord(fvs);
+            std::string block;
+            try
+            {
+                const std::string text = readFileExpanded(fvs);
+                const std::size_t b = text.find("ddtSchemes");
+                const std::size_t o = (b == std::string::npos) ? b : text.find('{', b);
+                const std::size_t c = (o == std::string::npos) ? o : text.find('}', o);
+                if (c != std::string::npos)
+                {
+                    block = text.substr(o + 1, c - o - 1);
+                }
+            }
+            catch (...)
+            {
+            }
+            if (block.find("ddt(") != std::string::npos)
+            {
+                throw std::runtime_error("brae: fvSchemes ddtSchemes names a per-field entry on the steady solver simpleFoam; only "
+                                         "its `default` is read here (steadyState, or Euler for the turbulence equations). "
+                                         "Refusing rather than give that field another scheme.");
+            }
+            if (ddtWord == "Euler")
+            {
+                if (!controlDict.found("deltaT"))
+                {
+                    throw std::runtime_error("brae: fvSchemes ddtSchemes default Euler on simpleFoam needs controlDict's deltaT: "
+                                             "it is the turbulence equations' time step, and OpenFOAM requires the entry.");
+                }
+                if (ctl.maxwell)
+                {
+                    throw std::runtime_error("brae: fvSchemes ddtSchemes default Euler with the laminar Maxwell model on "
+                                             "simpleFoam: OpenFOAM's stress equation takes fvm::ddt(sigma), which this steady "
+                                             "step does not carry. Refusing rather than run it steady.");
+                }
+                // OpenFOAM's scalarTransport solves fvm::ddt(s) + fvm::div(phi, s) - fvm::laplacian(D, s) under the same
+                // default (scalarTransport.C:341); the steady step's solvePassiveScalar drops the ddt.
+                if (!scalarTransports.empty())
+                {
+                    throw std::runtime_error("brae: fvSchemes ddtSchemes default Euler with a scalarTransport function "
+                                             "object on simpleFoam: OpenFOAM's tracer equation takes fvm::ddt(s) under it, "
+                                             "which this steady step does not carry for the tracer. Refusing rather than "
+                                             "solve the tracer steady.");
+                }
+                solver.setSteadyTurbulenceDdt(DdtScheme::Euler, deltaT);
+            }
+            else if (!ddtWord.empty() && ddtWord != "steadyState")
+            {
+                throw std::runtime_error("brae: fvSchemes ddtSchemes default '" + ddtWord + "' on the steady solver simpleFoam: "
+                                         "OpenFOAM's turbulence equations take it (fvm::ddt), and this steady step carries "
+                                         "steadyState and Euler only. Refusing rather than run them as another equation.");
+            }
+        }
         // The RESOLVED start, not controlDict's startTime: `startFrom latestTime` can make them differ,
         // and every time value below is measured from the start. Taking the dict's value made a run
         // restarted from 10 name its output 1, 2, 3... -- overwriting the case's own early history.
@@ -721,18 +765,25 @@ int main(int argc, char** argv)
         // measured identical to the shared one over 8 controlDict cases x 40 steps (including
         // runTime float accumulation and a non-zero-startTime restart) before being removed.
         const std::string wsrc = fieldDir + "/";
-        auto writeTimeDirBody = [&](const std::string& tname)   // reconstruct + write one time directory
+        auto writeTimeDirBody = [&](const std::string& tname, bool finalWrite)   // reconstruct + write one time directory
         {
             const std::string outDir = caseDir + "/" + tname;
             std::filesystem::create_directories(outDir);
-            // scalarTransport tracers. OF builds its transported field with AUTO_WRITE
-            // (scalarTransport.C transportedField()), so it appears in every written time directory
-            // alongside the solved fields. Pulled from the device only HERE -- on the write cadence,
-            // not every iteration -- which is why OF splits write() from execute().
-            for (ScalarTransportFO* st : scalarTransports)
-                if (st->ready())
-                    writeVolField(fieldDir + "/" + st->fieldName(), outDir + "/" + st->fieldName(),
-                                  st->hostField(), fvp, 12);
+            // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's
+            // write() writes it, after its execute (:379-389), which ScalarTransportFO::write does. Here only at the
+            // final write, after Time::end()'s last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, before
+            // the object has run, as before.
+            if (finalWrite || tracer::tracerWriteBeforeSolve())
+            {
+                for (ScalarTransportFO* st : scalarTransports)
+                {
+                    if (st->ready())
+                    {
+                        writeVolField(st->fieldPath(), outDir + "/" + st->fieldName(), st->hostField(), fvp, 12,
+                                      st->hostBoundary());
+                    }
+                }
+            }
             // The written fields keep the source field's `#include "include/..."` directives (resolved relative to the
             // time dir). Copy the startTime include/ dir alongside so OpenFOAM readers (paraFoam, postProcess, foamToVTK)
             // resolve them, otherwise the field points at a nonexistent <time>/include/ and fails to load.
@@ -777,16 +828,16 @@ int main(int argc, char** argv)
         };
         // BRAE_PHASE_TIME: each time directory's write, the benchmark protocol's E (run_timing.cuh)
         const bool timingMaster = true;
-        auto writeTimeDir = [&](const std::string& tname)
+        auto writeTimeDir = [&](const std::string& tname, bool finalWrite)
         {
             if (!RunTiming::on())
             {
-                writeTimeDirBody(tname);
+                writeTimeDirBody(tname, finalWrite);
                 return;
             }
             RunTiming::drain();
             const double w0 = RunTiming::now();
-            writeTimeDirBody(tname);
+            writeTimeDirBody(tname, finalWrite);
             RunTiming::drain();
             if (timingMaster) std::printf("brae-timing write %s %.6f\n", tname.c_str(), RunTiming::now() - w0);
         };
@@ -1042,7 +1093,7 @@ int main(int argc, char** argv)
             const scalar tval = startTimeVal + (scalar)iter * deltaT;               // OF time value at this step
             if (!converged && iter != nSteps && time.writeControl().isWriteTime(iter, tval))
             {
-                writeTimeDir(WriteControl::timeName(tval));
+                writeTimeDir(WriteControl::timeName(tval), false);
                 time.write();   // OF splits write() from execute(); this driver owns its own cadence
             }
             memProbe.iteration(iter);
@@ -1150,7 +1201,7 @@ int main(int argc, char** argv)
         }
 
         // always write the final (converged / endTime) state; matches OF's writeAndEnd, and feeds purgeWrite
-        writeTimeDir(WriteControl::timeName(startTimeVal + (scalar)nIter * deltaT));
+        writeTimeDir(WriteControl::timeName(startTimeVal + (scalar)nIter * deltaT), true);
         const std::vector<vector> Ug = solver.U();   // converged fields, reused by the force calculation below
         const std::vector<scalar> pg = solver.p();
 

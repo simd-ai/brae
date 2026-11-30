@@ -968,6 +968,10 @@ arm les_cellLimitedGradU    refused "the LES closure computes plain \`Gauss line
 # width BEFORE that gate (LESModel.C:251) -- which nothing reads again once the model is frozen.
 arm les_turbulenceOff       runs    -                                  "" "sed -i 's/^\\( *\\)turbulence  *on;/\\1turbulence      off;/' $TP"
 arm les_turbulenceTypo      refused "Unknown switch nope"              "" "sed -i 's/^\\( *\\)turbulence  *on;/\\1turbulence      nope;/' $TP"
+# a k turbulentIntensityKineticEnergyInlet: OpenFOAM recomputes it from U's patch values at every k assembly
+# (turbulentIntensityKineticEnergyInletFvPatchScalarField.C:129-145, kEqn.C:162), and the LES closure carries the flux
+# switch alone on both arms, so the shared reader refuses it (its device arm is below)
+arm les_kTurbIntensityInlet refused "turbulentIntensityKineticEnergyInlet\` under LES kEqn" "" "sed -i '/^    inlet/,/}/ s/type  *fixedValue;/type            turbulentIntensityKineticEnergyInlet;\n        intensity       0.05;/' 0/k; grep -q 'intensity       0.05;' 0/k"
 BASE="$B"
 
 # the mangrove fvOptions: they run under kEpsilon with PBiCG; each coefficient OpenFOAM reads with
@@ -1351,6 +1355,8 @@ if [ $HAVE_GPU = 1 ]; then
     # is for p_rgh's and alpha's (tests/interfoam_dambreak_vs_openfoam.sh `rhophiU`, device U 8.5e-12)
     arm device_Uflux_rhoPhi runs    -                        "-device" "sed -i '/pressureInletOutletVelocity/a\        phi             rhoPhi;' 0/U"
     arm host_Uflux_rhoPhi   runs    -                        "" "sed -i '/pressureInletOutletVelocity/a\        phi             rhoPhi;' 0/U"
+    BASE="$BL"
+    arm les_kTurbIntensityInlet_device refused "turbulentIntensityKineticEnergyInlet\` under LES kEqn" "-device" "sed -i '/^    inlet/,/}/ s/type  *fixedValue;/type            turbulentIntensityKineticEnergyInlet;\n        intensity       0.05;/' 0/k; grep -q 'intensity       0.05;' 0/k"
     BASE="$BR"
     arm device_ras          runs    -                        "-device" true
     arm device_ras_uniform  runs    -                        "-device" "sed -i 's/^density .*/density uniform;/' constant/turbulenceProperties; sed -i 's/div(rhoPhi,k) /div(phi,k) /; s/div(rhoPhi,epsilon) /div(phi,epsilon) /' system/fvSchemes"

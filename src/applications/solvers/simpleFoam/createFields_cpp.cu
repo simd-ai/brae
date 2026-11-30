@@ -44,6 +44,7 @@ SimpleFields createFields(
     // building one would freeze it at the file `value` -- see frozen_bc_guard.cuh.
     const FieldData<scalar> pFd = readField<scalar>(timeDir + "/p");
     refuseFrozenPerStepBC(pFd, "p", "simpleFoam (mirror createFields)", false);
+    refuseFrozenExpressionBC(pFd, "p", "simpleFoam (mirror createFields)");
     f.p = buildField<scalar>(pFd, patches, nC);
     f.p.evaluateBoundary();
     const FieldData<vector> UFd = readField<vector>(timeDir + "/U");

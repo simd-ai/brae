@@ -29,6 +29,16 @@
 // correction -- which is what defect 2 amounted to, since the corrector overwrote it -- sends the mean
 // to 238 against Ubar = 0.5, and Leg 2's excursion goes 1.4e-03 -> 4.2e+02.
 //
+// THE DRIVEN RUN STARTS OFF Ubar, UNDER A RELAXATION OF 0.5. With meanVelocityForce's default relaxation
+// of 1 each correction closes the whole gap (dGradP = (Ubar - mean)/rAUave, then U += rAU*dGradP), so a
+// run started at Ubar sits there to round-off from its first step and "the excursion shrinks" compared
+// 7.8e-16 with 1.2e-15: the order of two OpenFOAM-correct fixes on develop (ddtCorr across the cyclic
+// pair, p relaxed toward the iteration's prevIter) was enough to flip it (gpu-full 46286291795). Started
+// at 0.8 Ubar under `relaxation 0.5` (meanVelocityForce.C:91, default 1; :170), the excursion is
+// 5.0e-02 in the first half and 7.2e-06 in the second (ratio 1.4e-04); with the velocity correction
+// suppressed it is 1.06e-01 and 1.02e-01 (ratio 0.96), and Legs 1 and 2's second check fail with it
+// (Arrhenius 5931883). The check is a hundredfold shrink, two decades from each.
+//
 // WHAT THIS FIXTURE DOES NOT COVER, stated plainly rather than implied. It pins defect 2. It does NOT
 // discriminate defect 1: reinstating the accumulate leaves every leg passing, and not because the legs
 // are weak. In a laminar duct that settles, each correction closes the gap exactly, so dGradP -> 0 and
@@ -92,7 +102,9 @@ Run march(bool withSource, int nSteps)
 
     FieldData<vector> Ufd;
     Ufd.internalUniform = true;
-    Ufd.internalUniformValue = vector{UBAR, 0, 0};   // start AT Ubar: any drift is the controller's doing
+    // the driven run starts at 0.8 Ubar, so the controller has a real gap to close (header); the undriven one at
+    // Ubar, so that Leg 3 measures its decay
+    Ufd.internalUniformValue = vector{withSource ? scalar(0.8)*UBAR : UBAR, 0, 0};
     FieldData<scalar> pfd;
     pfd.internalUniform = true; pfd.internalUniformValue = 0;
     for (const FvPatch& q : fvp)
@@ -119,7 +131,7 @@ Run march(bool withSource, int nSteps)
     {
         FvOptionsData fo;
         fo.mvfActive = true;
-        fo.mvfRelax  = 1.0;
+        fo.mvfRelax  = 0.5;
         fo.mvfUbar   = vector{UBAR, 0, 0};
         s.setFvOptions(fo);                          // selectionMode all -> empty mvfCells
     }
@@ -211,8 +223,8 @@ int main(
             if (i < N/2) first = std::fmax(first, e);
             else         second = std::fmax(second, e);
         }
-        check(second <= first,
-              "the excursion from Ubar SHRINKS over the run -- the loop settles, it does not wind up");
+        check(second < scalar(1e-2)*first,
+              "the excursion from Ubar SHRINKS a hundredfold over the run -- the loop settles, it does not wind up");
         check(second < scalar(0.05)*UBAR, "...and the late-run mean stays within 5% of Ubar");
         std::printf("        (worst |mean-Ubar|: first half %.3e, second half %.3e)\n",
                     (double)first, (double)second);
@@ -234,13 +246,19 @@ int main(
     // This solver's hierarchy is agglomerated over its interface edges and its coarse matrices hold the
     // pair (device_simple_foam.cu); the pressure solver's own way of carrying a pair on every grid, made for
     // interFoam, must then add nothing (AMGData::pairInCoarseMatrices). CONTROL, this binary again with
-    // BRAE_CONTROL_AMG_PAIR_TWICE=1: the pair on the coarse grids twice, two pressure solves diverge, and
-    // the undriven mean leaves the band above. MEASURED 2026-10-08: 0.436919 as it is, 11116.38 twice.
+    // BRAE_CONTROL_AMG_PAIR_TWICE=1: the pair on the coarse grids twice. MEASURED 2026-10-08, when each
+    // corrector relaxed p toward the one before it: two pressure solves diverged and the undriven mean left
+    // the band above (0.436919 as it is, 11116.38 twice). Since p relaxes toward the iteration's prevIter, as
+    // OpenFOAM's p.relax() does, the doubled pair no longer drives the solves apart: it moves the undriven mean
+    // from 0.43691863160481542 (the same to the last digit in 8 runs) to 0.437201, 2.8e-04, inside that band
+    // (Arrhenius 5922670, 5931883). So the control is held against this run's own undriven mean: a move of
+    // more than 1e-8.
     {
         const scalar twice = childUndrivenMean(argv[0], "BRAE_CONTROL_AMG_PAIR_TWICE");
-        check(std::isfinite(twice) && !(twice > scalar(0) && twice < scalar(0.9)*UBAR),
-              "CONTROL: with the pair carried on the coarse grids a second time the undriven flow does NOT decay");
-        std::printf("        (undriven mean with the pair twice: %.6f)\n", (double)twice);
+        const scalar clean = off.meanUx.back();
+        check(std::isfinite(twice) && std::fabs(twice - clean) > scalar(1e-8),
+              "CONTROL: with the pair carried on the coarse grids a second time the undriven flow moves");
+        std::printf("        (undriven mean %.17g, with the pair twice %.17g)\n", (double)clean, (double)twice);
     }
 
     std::printf(failures ? "== FAILED (%d) ==\n" : "== PASSED ==\n", failures);

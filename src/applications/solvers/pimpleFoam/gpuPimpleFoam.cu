@@ -57,6 +57,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
@@ -127,14 +128,45 @@ try
     const DdtScheme ddtScheme  = parsePimpleDdtScheme(caseDir + "/system/fvSchemes", ddtOcCoeff);
 
     scalar       startTime     = controlDict.scalarOr("startTime", 0.0);   // resolved below for startFrom latestTime (restart)
-    scalar deltaT              = controlDict.scalarOr("deltaT", 1e-3);   // varies when adjustTimeStep
-    const scalar endTime       = controlDict.scalarOr("endTime", 1.0);
+    // deltaT and the end of the run as OpenFOAM's Time reads them. deltaT is required (TimeIO.C:274, readEntry). Under
+    // `stopAt endTime` so is endTime (:342-346); with no stopAt the end is endTime if present, else 0 (:353-356), a run that
+    // takes no step; any other stopAt sets GREAT (:350) and stops the run through Time::operator++ (Time.C:1166-1180), which
+    // brae does not port. brae ran deltaT 1e-3 and endTime 1 in their place: without deltaT OpenFOAM stops where brae ran,
+    // and without stopAt and endTime OpenFOAM runs nothing where brae ran to its 120 s limit (Arrhenius 5811282).
+    // CONTROL BRAE_CONTROL_CONTROLDICT_DEFAULTS=1: those substitutions, as before
+    static const bool oldTimeDefaults = std::getenv("BRAE_CONTROL_CONTROLDICT_DEFAULTS") != nullptr;
+    if (!oldTimeDefaults && !controlDict.found("deltaT"))
+    {
+        throw std::runtime_error("controlDict has no deltaT, which OpenFOAM requires (TimeIO.C:274)");
+    }
+    const auto openFoamEndTime = [&controlDict]() -> scalar
+    {
+        if (!controlDict.found("stopAt"))
+        {
+            return controlDict.scalarOr("endTime", scalar(0));
+        }
+        const std::string stopAt = controlDict.wordOr("stopAt", "endTime");
+        if (stopAt != "endTime")
+        {
+            throw std::runtime_error("controlDict says `stopAt " + stopAt + "`: OpenFOAM then ignores endTime and stops through "
+                                     "Time::operator++ (writeNow and noWriteNow after the first step, nextWrite at the next "
+                                     "write; Time.C:1166-1180), which brae does not port");
+        }
+        if (!controlDict.found("endTime"))
+        {
+            throw std::runtime_error("controlDict says `stopAt endTime` and has no endTime, which OpenFOAM then requires "
+                                     "(TimeIO.C:346)");
+        }
+        return controlDict.scalarOr("endTime", scalar(0));
+    };
+    scalar deltaT              = controlDict.scalarOr("deltaT", 1e-3);   // varies when adjustTimeStep; 1e-3 the control's
+    const scalar endTime       = oldTimeDefaults ? controlDict.scalarOr("endTime", 1.0) : openFoamEndTime();
     const std::string writeControl = controlDict.wordOr("writeControl", "timeStep");
     const scalar writeInterval = controlDict.scalarOr("writeInterval", 1e30);
     const int    purgeWrite    = std::max(0, controlDict.intOr("purgeWrite", 0));
     const int    precision     = controlDict.intOr("writePrecision", 16);
     if (deltaT <= 0)          throw std::runtime_error("controlDict deltaT must be > 0.");
-    if (endTime <= startTime) throw std::runtime_error("controlDict endTime must be > startTime.");
+    if (oldTimeDefaults && endTime <= startTime) throw std::runtime_error("controlDict endTime must be > startTime.");
 
     // Physics the STEADY driver applies and this one does not yet: refuse the case rather than march it with the
     // source terms quietly missing (an MRF rotation or an fvOptions source dropped is wrong physics that still
@@ -254,6 +286,16 @@ try
     std::string startStr = start.name;
     startTime = static_cast<scalar>(start.value);
     const std::string fieldDir = caseDir + "/" + startStr;
+    // An end that is not after the resolved start (no endTime and no stopAt, or a restart from past the end): OpenFOAM's
+    // Time::run() is false from the start (Time.C:784-791), so the run takes no step, executes no functionObject and writes
+    // nothing. brae refused it (`endTime must be > startTime`), and a restart past the end rewrote its start directory.
+    if (!oldTimeDefaults && !(startTime < endTime - 0.5 * deltaT))
+    {
+        std::printf("gpuPimpleFoam: the end (%g) is not after the start (%g): no time step to take, as OpenFOAM's Time::run()\n",
+                    static_cast<double>(endTime), static_cast<double>(startTime));
+        std::printf("End\n");
+        return 0;
+    }
     // UNDER adjustTimeStep THE LOOP RUNS ON OpenFOAM's CLOCK (work package M4, issue #53): Foam::Time as RunClock carries it
     // (run_clock.cuh, shared with rhoCentralFoam) -- the accumulated value, Time::run, Time::setDeltaT with adjustDeltaT's
     // trimming to the write times, operator++'s write flag and time name -- with deltaT from the start's uniform/time on a
@@ -319,6 +361,7 @@ try
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
     GeometricField<vector> U = buildField<vector>(readField<vector>(fieldDir + "/U"), fvp, nC); U.evaluateBoundary();
     const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC); p.evaluateBoundary();
     // THE PRESSURE REFERENCE, which this driver never set. pimpleFoam/createFields.H:34-36 runs
     // setRefCell(p, pimple.dict(), pRefCell, pRefValue) and pEqn.H:13-16,46 then drives adjustPhi and
@@ -564,8 +607,182 @@ try
                 if (std::filesystem::exists(fieldDir + "/ddt0(gammaInt)")) solver.setGammaIntddt0(buildField<scalar>(readField<scalar>(fieldDir + "/ddt0(gammaInt)"), fvp, nC).internal);
             }
         }
-        solver.setCnRestart(deltaT);
+        // deltaT0 at the first restarted step is Time's deltaTSave_: controlDict's deltaT, or uniform/time's under
+        // adjustTimeStep (Time.C:196, 294-299, 1059)
+        solver.setCnRestart(clock ? clock->deltaT() : deltaT);
         std::printf("gpuPimpleFoam: read CrankNicolson ddt0 from %s (seamless CN restart)\n", fieldDir.c_str());
+    }
+    // backward RESTART. The first restarted step's time index is 2 or more, so backwardDdtScheme takes its full form there
+    // (deltaT0_(vf) is GREAT only while timeIndex < 2, backwardDdtScheme.C:62-71), with the old-old levels OpenFOAM read:
+    // <field>_0 from the start directory, or copies of the fields as read without it (DeviceSimpleSolver::setOldLevelsRestart).
+    // brae took Euler's form on that step with no ddtCorr: 0.32 (U) from OpenFOAM's continuous run at the first restarted
+    // step of pimpleFoam/RAS/pitzDaily, from OpenFOAM's own write as from brae's (Arrhenius 5811282). A start whose index is 0
+    // (no uniform/time) is a cold start for OpenFOAM too, and is left to the first-step bootstrap.
+    // ...and the same for CrankNicolson, whose fvmDdt asks for the old-old level unconditionally, when the start carries its
+    // state (ddt0(U)): OpenFOAM then evaluates ddt0 on the first restarted step from the levels it read. Without ddt0(U) the
+    // DDt0Fields are created zero on that step (CrankNicolsonDdtScheme::ddt0_) and the restart is a cold CrankNicolson start.
+    // CONTROL BRAE_CONTROL_BACKWARD_NO_OLD_READ=1 (either scheme): no old levels and no deltaT0, as before
+    {
+        const long firstIndex = clock ? static_cast<long>(clock->startTimeIndex()) : startIndex;
+        static const bool noOldRead = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_READ") != nullptr;
+        const auto present = [&fieldDir](const std::string& name)
+        {
+            const std::string path = fieldDir + "/" + name;
+            return std::filesystem::exists(path) || std::filesystem::exists(path + ".gz");
+        };
+        const bool cnState = ddtScheme == DdtScheme::CrankNicolson && present("ddt0(U)");
+        if ((ddtScheme == DdtScheme::backward || cnState) && firstIndex >= 1 && !noOldRead)
+        {
+            // the levels carried across, and a refusal for any other: OpenFOAM's first restarted step reads every <field>_0 in
+            // the start (a tracer's, kOmegaSSTLM's, sigma's, a moving mesh's Uf_0), and brae would run those from copies
+            std::set<std::string> carried = {"U_0", "phi_0"};
+            const std::string turbName = ctl.sa ? std::string("nuTilda") : std::string("k");
+            const bool turbLevels = ctl.turbulent && !ctl.les;
+            if (turbLevels)
+            {
+                carried.insert(turbName + "_0");
+                if (!ctl.sa)
+                {
+                    carried.insert(secondName + "_0");
+                }
+            }
+            std::vector<std::string> uncarried;
+            for (const auto& e : std::filesystem::directory_iterator(fieldDir))
+            {
+                std::string n = e.path().filename().string();
+                if (n.size() > 3 && n.compare(n.size() - 3, 3, ".gz") == 0)
+                {
+                    n.resize(n.size() - 3);
+                }
+                if (n.size() > 2 && n.compare(n.size() - 2, 2, "_0") == 0 && !carried.count(n))
+                {
+                    uncarried.push_back(n);
+                }
+            }
+            if (!uncarried.empty())
+            {
+                std::string names;
+                for (const std::string& n : uncarried)
+                {
+                    names += (names.empty() ? "" : ", ") + n;
+                }
+                throw std::runtime_error("gpuPimpleFoam: the start " + fieldDir + " holds " + names + ", the old time level of a "
+                                         "field brae does not carry across a backward restart; OpenFOAM's first restarted step "
+                                         "reads it");
+            }
+            DeviceSimpleSolver::OldLevelsRestart r;
+            std::string read;
+            if (present("U_0"))
+            {
+                r.U0 = buildField<vector>(readField<vector>(fieldDir + "/U_0"), fvp, nC).internal;
+                read += " U_0";
+            }
+            if (present("phi_0"))
+            {
+                const SurfaceScalarField phi0 = readSurfaceField(fieldDir + "/phi_0", fvp, m.nInternalFaces());
+                r.phi0Internal = phi0.internal;
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (!isCoupledInterfaceType(fvp[pi].type) && pi < phi0.boundary.size())
+                    {
+                        r.phi0Boundary.insert(r.phi0Boundary.end(), phi0.boundary[pi].begin(), phi0.boundary[pi].end());
+                    }
+                }
+                read += " phi_0";
+            }
+            if (turbLevels && present(turbName + "_0"))
+            {
+                r.k0 = buildField<scalar>(readField<scalar>(fieldDir + "/" + turbName + "_0"), fvp, nC).internal;
+                read += " " + turbName + "_0";
+            }
+            if (turbLevels && !ctl.sa && present(secondName + "_0"))
+            {
+                r.e20 = buildField<scalar>(readField<scalar>(fieldDir + "/" + secondName + "_0"), fvp, nC).internal;
+                read += " " + secondName + "_0";
+            }
+            // runTime.deltaT0() at the first restarted step: deltaTSave_, which is controlDict's deltaT, or uniform/time's deltaT
+            // under adjustTimeStep (Time.C:196, 294-299, 1059); the deltaT0 uniform/time holds is overwritten before it is read
+            r.deltaT0 = clock ? clock->deltaT() : deltaT;
+            r.startIndex = firstIndex;
+            // CONTROL BRAE_CONTROL_BACKWARD_RESTART_DELTAT0_STORED=1: uniform/time's deltaT0, which Time::operator++ overwrites
+            static const bool storedDeltaT0 = std::getenv("BRAE_CONTROL_BACKWARD_RESTART_DELTAT0_STORED") != nullptr;
+            if (storedDeltaT0 && (std::filesystem::exists(fieldDir + "/uniform/time")
+                                  || std::filesystem::exists(fieldDir + "/uniform/time.gz")))
+            {
+                std::printf("  *** CONTROL MODE: the restart's deltaT0 from uniform/time. This run is deliberately wrong. ***\n");
+                r.deltaT0 = readDict(fieldDir + "/uniform/time").scalarOr("deltaT0", r.deltaT0);
+            }
+            solver.setOldLevelsRestart(r);
+            // CrankNicolson's ddtCorr fields, read as a pair (OpenFOAM writes them together): a field read so is evaluated on
+            // the first restarted step with both coefficients 1 + ocCoeff (DeviceSimpleSolver::setCnCorrRestart)
+            static const bool cnNoCorrRestart = std::getenv("BRAE_CONTROL_CN_NO_CORR_RESTART") != nullptr;
+            if (cnState && !cnNoCorrRestart)
+            {
+                const bool hasU = present("ddtCorrDdt0(U)");
+                const bool hasPhi = present("ddtCorrDdt0(phi)");
+                if (hasU != hasPhi)
+                {
+                    throw std::runtime_error("gpuPimpleFoam: the start " + fieldDir + " holds " +
+                                             (hasU ? "ddtCorrDdt0(U) without ddtCorrDdt0(phi)" : "ddtCorrDdt0(phi) without ddtCorrDdt0(U)") +
+                                             "; OpenFOAM writes them together");
+                }
+                if (hasU)
+                {
+                    const FieldData<vector> fdU = readField<vector>(fieldDir + "/ddtCorrDdt0(U)");
+                    const std::vector<vector> cells = buildField<vector>(fdU, fvp, nC).internal;
+                    std::vector<vector> bnd;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        if (isCoupledInterfaceType(fvp[pi].type))
+                        {
+                            continue;
+                        }
+                        const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+                        const PatchFieldData<vector>* pd = nullptr;
+                        for (const auto& b : fdU.boundary)
+                        {
+                            if (b.name == fvp[pi].name)
+                            {
+                                pd = &b;
+                            }
+                        }
+                        if (!pd || !pd->hasValue)
+                        {
+                            bnd.insert(bnd.end(), n, vector{0, 0, 0});
+                        }
+                        else if (pd->valueUniform)
+                        {
+                            bnd.insert(bnd.end(), n, pd->uniformValue);
+                        }
+                        else if (pd->values.size() == n)
+                        {
+                            bnd.insert(bnd.end(), pd->values.begin(), pd->values.end());
+                        }
+                        else
+                        {
+                            throw std::runtime_error("gpuPimpleFoam: ddtCorrDdt0(U)'s patch " + fvp[pi].name + " has " +
+                                                     std::to_string(pd->values.size()) + " values for " + std::to_string(n) +
+                                                     " faces");
+                        }
+                    }
+                    const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
+                    std::vector<scalar> dphiBnd;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        if (!isCoupledInterfaceType(fvp[pi].type) && pi < dphi.boundary.size())
+                        {
+                            dphiBnd.insert(dphiBnd.end(), dphi.boundary[pi].begin(), dphi.boundary[pi].end());
+                        }
+                    }
+                    solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, firstIndex);
+                    std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(phi)\n");
+                }
+            }
+            std::printf("gpuPimpleFoam: %s restart at time index %ld: old-old levels from%s%s, deltaT0 %g\n",
+                        cnState ? "CrankNicolson" : "backward", firstIndex,
+                        read.empty() ? " the fields as read" : read.c_str(), read.empty() ? "" : " (the rest copies of the fields)",
+                        static_cast<double>(r.deltaT0));
+        }
     }
     // codedFixedValue / codedMixed on U / p / turbulence scalars -> NVRTC device kernel per coded patch (compiled once;
     // applied each step in the momentum predictor). Runs fully on the GPU -- no host-side per-step BC evaluation.
@@ -667,31 +884,16 @@ try
         "scalarTransport",
         [&](const std::string& foName, const FoamDict& fd) -> std::unique_ptr<FunctionObject>
         {
-            // Only OF's constant-D branch is implemented; nut-based and alphaD/alphaDt are refused by
-            // name rather than quietly replaced by a constant (scalarTransport.C D()).
-            if (!fd.found("D"))
+            // tracer::parseTracerSpec, the builder the OF-mirror's tracer shares (scalar_transport_spec.cuh): a
+            // non-constant D, a scheme or gradient the tracer does not carry, or a solver brae has not ported is
+            // declined by name, and the tracer is not solved
+            tracer::TracerSpec spec;
+            if (!tracer::parseTracerSpec(foName, fd, caseDir, fvSolution, spec))
             {
-                noticeIgnored("functions/" + foName,
-                              "scalarTransport without a constant `D` (nut-based or alphaD/alphaDt "
-                              "diffusivity) is not implemented, so this tracer is NOT solved.");
                 return nullptr;
             }
-            const std::string fld = fd.wordOr("field", foName);
-            // OF: schemesField defaults to the field name, and the scheme is looked up as
-            // div(phi,<schemesField>). Absent under `default none` is fatal in OF, so it is here too --
-            // reported and declined rather than run with a substituted discretisation.
-            const std::string schemesField = fd.wordOr("schemesField", fld);
-            FieldDivScheme scheme;
-            try { scheme = parseFieldDivScheme(caseDir, schemesField); requireUncappedLaplacian(scheme, schemesField); }
-            catch (const std::exception& e)
-            {
-                noticeIgnored("functions/" + foName, std::string(e.what()) + " -- this tracer is NOT solved.");
-                return nullptr;
-            }
-            auto fo = std::make_unique<ScalarTransportFO>(
-                foName, fld, fieldDir + "/" + fld, timeRegistry,
-                fd.scalarOr("D", 0.0), fd.scalarOr("relaxCoeff", 1.0), fd.scalarOr("tol", 1e-6),
-                scheme);
+            const std::string fieldPath = fieldDir + "/" + spec.field;
+            auto fo = std::make_unique<ScalarTransportFO>(std::move(spec), fieldPath, caseDir, timeRegistry);
             scalarTransports.push_back(fo.get());
             return fo;
         });
@@ -711,6 +913,16 @@ try
             return ForcesFO::make(foName, fd, true, forcesCtx);
         });
     Time time(controlDict, nullptr, 0, foTypes);
+    // OpenFOAM's tracer takes fvm::ddt(s) under the case's own scheme (scalarTransport.C:341). Under CrankNicolson that
+    // carries the stored ddt0(s), evaluated once a time step (CrankNicolsonDdtScheme.C:176-185); ScalarTransportFO keeps
+    // a ddt0 level nothing evaluates, so the pairing is refused by name. BRAE_CONTROL_TRACER_CN_UNREFUSED=1 runs it, the
+    // gate's witness that the refusal is needed (tests/tracer_default_vs_openfoam.sh).
+    if (ddtScheme == DdtScheme::CrankNicolson && !scalarTransports.empty() &&
+        std::getenv("BRAE_CONTROL_TRACER_CN_UNREFUSED") == nullptr)
+    {
+        throw std::runtime_error("ddtSchemes default CrankNicolson with a scalarTransport function object: the tracer's "
+                                 "CrankNicolson ddt0 is not carried, so brae does not run the pairing");
+    }
     time.setRunStart(startStr, startTime);
     if (!clock)
     {
@@ -730,23 +942,33 @@ try
     scalar tDone = startTime;
     long indexDone = startIndex;
 
-    auto writeTimeDirBody = [&](const std::string& tname) {
+    auto writeTimeDirBody = [&](const std::string& tname, bool finalWrite) {
         const std::string outDir = caseDir + "/" + tname;
         std::filesystem::create_directories(outDir);
-        // scalarTransport tracers: OF's transported field is AUTO_WRITE (scalarTransport.C
-        // transportedField()), so it appears in every written time directory. AFTER the directory
-        // exists, and pulled from the device only here -- on the write cadence, which is the reason OF
-        // splits write() from execute().
-        for (ScalarTransportFO* st : scalarTransports)
-            if (st->ready())
-                writeVolField(fieldDir + "/" + st->fieldName(), outDir + "/" + st->fieldName(),
-                              st->hostField(), fvp, 12);
+        // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's write()
+        // writes it, after its execute (:379-389), which ScalarTransportFO::write does: each step's tracer is solved at
+        // the next Time::loop(), after this write. Here only at the final write, after Time::end()'s last execute.
+        // BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, the previous step's tracer, as before.
+        if (finalWrite || tracer::tracerWriteBeforeSolve())
+        {
+            for (ScalarTransportFO* st : scalarTransports)
+            {
+                if (st->ready())
+                {
+                    writeVolField(st->fieldPath(), outDir + "/" + st->fieldName(), st->hostField(), fvp, 12,
+                                  st->hostBoundary());
+                }
+            }
+        }
         std::error_code ec;
         if (std::filesystem::exists(fieldDir + "/include"))
             std::filesystem::copy(fieldDir + "/include", outDir + "/include",
                 std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
         writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary());
-        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary());
+        // a fan pair's patches carry their own jump and evaluated value (writeFanPatchEntry)
+        const auto fanP = solver.fanPatchValues(fvp);
+        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr, nullptr, nullptr,
+                      fanP.empty() ? nullptr : &fanP);
         // phi is the restart-critical conservative flux -> write it LOSSLESS (>=17 = double max_digits10) so its
         // write->read round-trip is bit-identical (16 sig figs loses the last bit) and a restart resumes the EXACT flux
         // with no continuity transient. The viz fields (U/p/turbulence) keep the user's writePrecision.
@@ -788,12 +1010,66 @@ try
             writeVolFieldRaw(outDir + "/ddt0(U)", "ddt0(U)", "[0 1 -2 0 0 0 0]", solver.Uddt0(), fvp, p17);
             if (ctl.turbulent && !ctl.les) {
                 const std::string kn = ctl.sa ? "nuTilda" : "k";
-                writeVolFieldRaw(outDir + "/ddt0(" + kn + ")", "ddt0(" + kn + ")", "[0 0 0 0 0 0 0]", solver.kddt0(), fvp, p17);
+                // a ddt0 field carries its field's dimensions over time (DDt0Field, dims/dimTime): written dimensionless, OpenFOAM
+                // could not restart from brae's write ("Different dimensions for '(a - b)'", pitzDaily, Arrhenius 5865894)
+                const char* kDims = ctl.sa ? "[0 2 -2 0 0 0 0]" : "[0 2 -3 0 0 0 0]";
+                const char* sDims = secondName == "omega" ? "[0 0 -2 0 0 0 0]" : "[0 2 -4 0 0 0 0]";
+                writeVolFieldRaw(outDir + "/ddt0(" + kn + ")", "ddt0(" + kn + ")", kDims, solver.kddt0(), fvp, p17);
                 if (!ctl.sa)
-                    writeVolFieldRaw(outDir + "/ddt0(" + secondName + ")", "ddt0(" + secondName + ")", "[0 0 0 0 0 0 0]", solver.e2ddt0(), fvp, p17);
+                    writeVolFieldRaw(outDir + "/ddt0(" + secondName + ")", "ddt0(" + secondName + ")", sDims, solver.e2ddt0(), fvp, p17);
                 if (ctl.lm) {
-                    writeVolFieldRaw(outDir + "/ddt0(ReThetat)", "ddt0(ReThetat)", "[0 0 0 0 0 0 0]", solver.reThetatddt0(), fvp, p17);
-                    writeVolFieldRaw(outDir + "/ddt0(gammaInt)", "ddt0(gammaInt)", "[0 0 0 0 0 0 0]", solver.gammaIntddt0(), fvp, p17);
+                    writeVolFieldRaw(outDir + "/ddt0(ReThetat)", "ddt0(ReThetat)", "[0 0 -1 0 0 0 0]", solver.reThetatddt0(), fvp, p17);
+                    writeVolFieldRaw(outDir + "/ddt0(gammaInt)", "ddt0(gammaInt)", "[0 0 -1 0 0 0 0]", solver.gammaIntddt0(), fvp, p17);
+                }
+            }
+            // CrankNicolson's ddtCorr fields, AUTO_WRITE from their creation (CrankNicolsonDdtScheme::ddt0_): a restart reads
+            // them and evaluates them on its first step. CONTROL BRAE_CONTROL_CN_NO_CORR_RESTART=1: neither written nor read
+            static const bool cnNoCorrRestart = std::getenv("BRAE_CONTROL_CN_NO_CORR_RESTART") != nullptr;
+            if (solver.cnCorrCreated() && !cnNoCorrRestart)
+            {
+                writeVolFieldRaw(outDir + "/ddtCorrDdt0(U)", "ddtCorrDdt0(U)", "[0 1 -2 0 0 0 0]", solver.cnCorrDdt0U(), fvp, p17,
+                                 solver.cnCorrDdt0UBoundary());
+                writeSurfaceField(outDir + "/ddtCorrDdt0(phi)", solver.cnCorrDphidt0Internal(), solver.cnCorrDphidt0Boundary(),
+                                  fvp, p17, "[0 3 -2 0 0 0 0]", {}, "ddtCorrDdt0(phi)");
+            }
+        }
+        if (solver.twoOldLevels())
+        {
+            // backward's and CrankNicolson's old time levels, written as OpenFOAM writes them (DeviceSimpleSolver::isBackward):
+            // U_0, phi_0 (backward: asked for by fvc::ddtCorr alone on a static mesh, so only with it on; CrankNicolson: from the
+            // step after ddtCorr creates phi's old-old level, cnPhiOldWritten), and the transported turbulence fields' _0.
+            // Without them a restart cannot continue the run: brae restarted against brae continuous was 0.32 (U) at the
+            // first restarted step on pimpleFoam/RAS/pitzDaily, and OpenFOAM's own restart is exact (Arrhenius 5811282).
+            // CONTROL BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1: none written, as before
+            static const bool noOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
+            if (!noOldWrite)
+            {
+                writeVolField(fieldDir + "/U", outDir + "/U_0", solver.Uold(), fvp, precision, solver.UoldBoundary(),
+                              nullptr, nullptr, "U_0");
+                if (solver.isBackward() ? solver.ddtCorrOn() : solver.cnPhiOldWritten())
+                {
+                    std::map<std::string, std::vector<scalar>> ifPhi0;
+                    for (auto& b : solver.interfacePatchFluxOld())
+                    {
+                        if (b.first >= 0 && b.first < (label)fvp.size())
+                        {
+                            ifPhi0[fvp[b.first].name] = std::move(b.second);
+                        }
+                    }
+                    writeSurfaceField(outDir + "/phi_0", solver.phiOldInternal(), solver.phiOldBoundary(), fvp,
+                                      std::max(precision, 17), "[0 3 -1 0 0 0 0]", ifPhi0, "phi_0");
+                }
+                if (ctl.sa)
+                {
+                    writeVolField(fieldDir + "/nuTilda", outDir + "/nuTilda_0", solver.kOld(), fvp, precision,
+                                  solver.kOldBoundary(), nullptr, nullptr, "nuTilda_0");
+                }
+                else if (ctl.turbulent && !ctl.les)
+                {
+                    writeVolField(fieldDir + "/k", outDir + "/k_0", solver.kOld(), fvp, precision, solver.kOldBoundary(),
+                                  nullptr, nullptr, "k_0");
+                    writeVolField(fieldDir + "/" + secondName, outDir + "/" + secondName + "_0", solver.e2Old(), fvp, precision,
+                                  solver.e2OldBoundary(), nullptr, nullptr, (secondName + "_0").c_str());
                 }
             }
         }
@@ -824,7 +1100,7 @@ try
 
     const bool timingMaster = true;
 
-    auto writeTimeDir = [&](const std::string& tname)
+    auto writeTimeDir = [&](const std::string& tname, bool finalWrite)
 
     {
 
@@ -832,7 +1108,7 @@ try
 
         {
 
-            writeTimeDirBody(tname);
+            writeTimeDirBody(tname, finalWrite);
 
             return;
 
@@ -842,7 +1118,7 @@ try
 
         const double w0 = RunTiming::now();
 
-        writeTimeDirBody(tname);
+        writeTimeDirBody(tname, finalWrite);
 
         RunTiming::drain();
 
@@ -929,6 +1205,8 @@ try
         if (!time.loop()) break;
         ++timeIndex;
         solver.setTime(t);   // feed the current time to any codedFixedValue snippet's `t`
+        // runTime.timeIndex() of this step, which backward's first-step fvc::ddtCorr reads (DeviceSimpleSolver::setTimeIndex)
+        solver.setTimeIndex(clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex);
         // OF pimpleFoam.C:139-160 -- the mesh update is INSIDE the PIMPLE outer loop, guarded by
         // `pimple.firstIter() || moveMeshOuterCorrectors`. So it is a callback handed to pimpleStep
         // rather than a block that runs before it: with moveMeshOuterCorrectors set, every outer
@@ -1024,9 +1302,17 @@ try
             tDone = t;
             indexDone = startIndex + timeIndex;
         }
+        // the step just solved, which the functionObjects execute on at the next Time::loop() (or Time::end()): under
+        // adjustTimeStep the clock's value, deltaT and absolute index (Time::setStep).
+        // CONTROL BRAE_CONTROL_FO_STEP_ESTIMATED=1: the start plus steps times controlDict's deltaT, as before
+        static const bool foStepEstimated = std::getenv("BRAE_CONTROL_FO_STEP_ESTIMATED") != nullptr;
+        if (clock && !foStepEstimated)
+        {
+            time.setStep(clock->value(), clock->deltaT(), static_cast<long>(clock->timeIndex()));
+        }
         // writeControl timeStep counts OpenFOAM's absolute index (Time.C:1112: timeIndex_ % writeInterval)
         const bool isWrite = clock ? clock->writeTime() : time.writeControl().isWriteTime(static_cast<int>(indexDone), t);
-        if (isWrite) { writeTimeDir(tn); lastWritten = tn; time.write(); }
+        if (isWrite) { writeTimeDir(tn, false); lastWritten = tn; time.write(); }
     }
     // brae writes the final state below when the cadence did not; OpenFOAM does not, so it is not noted as a write time
     // named from the last completed step's accumulated time, which the cadence wrote under: startTime + deltaT*steps is
@@ -1041,7 +1327,8 @@ try
         RunTiming::drain();
         if (timingMaster) std::printf("brae-timing loop %.6f %ld\n", RunTiming::now() - loopStart, static_cast<long>(timeIndex));
     }
-    if (finalName != lastWritten) writeTimeDir(finalName);
+    // ...only once a step has been taken: a run that took none writes nothing, as OpenFOAM's
+    if (timeIndex > 0 && finalName != lastWritten) writeTimeDir(finalName, true);
     return 0;
 }
 catch (const std::exception& e)

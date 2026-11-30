@@ -63,6 +63,34 @@ namespace brae {
 
 // NutWall, DeviceSimpleControls, DeviceSimpleResidual now live in solver_controls.cuh (included above).
 
+// One solve of a scalarTransport object's equation, as the object sets it up from its TracerSpec
+// (common/scalar_transport_fo.cuh, common/scalar_transport_spec.cuh): OpenFOAM's sEqn.relax(relaxCoeff) and
+// sEqn.solve(schemesField_) (scalarTransport.C:325-331).
+struct PassiveScalarSolve
+{
+    scalar            relax = 0;             // relaxationFactors/equations/<schemesField>; <= 0: none (fvMatrix.C:1104-1107)
+    ScalarStopRule    stop{scalar(1e-6), scalar(0), 1000, 0};   // solvers/<schemesField>: tolerance, relTol, maxIter, minIter
+    bool              gs = false;            // smoothSolver
+    bool              gsSymmetric = true;    // symGaussSeidel, or GaussSeidel
+    int               nSweeps = 1;
+    const DeviceDilu* precon = nullptr;      // a Krylov entry's DILU, null: Jacobi
+    // BRAE_CONTROL_TRACER_SOLVE_TOL_KEY: the solve as before, the object's `tol`, k's relTol, kUnreadEntryMaxIter, BiCGStab
+    // under the turbulence fields' preconditioner and residual cadence
+    bool              asBefore = false;
+    scalar            keyTol = 1e-6;
+    // the execute's first solve rotates the old levels; the nCorr loop's later solves reuse them, as OpenFOAM's
+    // s.oldTime() is stored once in a time index
+    bool              advanceOld = true;
+    // grad(<field>) under its gradSchemes entry for the limiter and the corrected laplacian, when it is not the
+    // transport's own Gauss linear
+    bool              ownGrad = false;
+    bool              leastSquares = false;
+    scalar            cellLimitK = 0;
+    // inletOutlet / outletInlet faces switched on this flux's sign before the solve, as OpenFOAM's updateCoeffs does at
+    // the assembly; false: BRAE_CONTROL_TRACER_INLETOUTLET_STALE, the construction-time seed, as before
+    bool              switchInletOutlet = true;
+};
+
 class DeviceSimpleSolver
 {
 public:
@@ -128,6 +156,8 @@ public:
     // step() asks, which drops the memo after turbulence anyway. pimpleStep and rhoSimpleStep keep it.
     void correctTurbulence(bool releaseGradUMemo = false);
     void boundaryNuEff(const DeviceBuffer<scalar>& nuEff, DeviceBuffer<scalar>& nuEffBnd);
+    void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
+    void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
@@ -146,11 +176,33 @@ public:
         DeviceSimpleResidual& res,
         bool releaseMomentumMatrix = false);
 
+    // Moves every boundary update to OpenFOAM's point for the steps that take them (ofUpdatePoints_), seeding the
+    // inletOutlet faces' stored values once.
+    void enterOpenFoamUpdatePoints();
+
     DeviceSimpleResidual step();
 
     // --- Transient (PIMPLE) interface -- reuses the three composable phases above under an outer/inner-corrector loop,
     // with the implicit fvm::ddt(U) folded into solveMomentumPredictor. setDdtScheme() switches this solver from steady
     // (SIMPLE, the default) to transient; the steady step() path is completely unaffected (ddt stays a no-op).
+    // The steady step's TURBULENCE time derivative. OpenFOAM's turbulence models construct fvm::ddt(alpha, rho, k) and
+    // fvm::ddt(alpha, rho, epsilon|omega) (nuTilda, the transition scalars) whatever the solver (kEpsilon.C:254, 275,
+    // kOmegaSSTBase.C:572, 602, SpalartAllmarasBase.C:468), so a steady case whose ddtSchemes default is Euler solves each
+    // of them with (psi - psi.oldTime())/deltaT, deltaT the solver's own time step: incompressible/simpleFoam/squareBend
+    // and lumpedPointMotion's steady cases ship it. simpleFoam's UEqn has no ddt, so the momentum assembly takes none and
+    // ddtScheme_ stays steadyState. step() takes the old level at the start of the iteration (Time::operator++).
+    void setSteadyTurbulenceDdt(DdtScheme s, scalar deltaT)
+    {
+        steadyTurbDdt_ = s;
+        steadyTurbDeltaT_ = deltaT;
+    }
+    // Set and not switched off by the control: BRAE_CONTROL_STEADY_TURBULENCE_DDT_IGNORED=1 drops the term, as before.
+    bool steadyTurbulenceDdtActive() const
+    {
+        static const bool ignored = std::getenv("BRAE_CONTROL_STEADY_TURBULENCE_DDT_IGNORED") != nullptr;
+        return steadyTurbDdt_ != DdtScheme::steadyState && steadyTurbDeltaT_ > scalar(0) && !ignored;
+    }
+
     void setDdtScheme(DdtScheme s, scalar ocCoeff = scalar(1))
     {
         ddtScheme_ = s;
@@ -235,6 +287,11 @@ public:
     // the correction deliberately turned off.
     void setDdtCorr(bool on) { ddtCorr_ = on; }
 
+    // runTime.timeIndex() of the step about to run: uniform/time's index at the start plus the steps taken. backward's
+    // fvc::ddtCorr on a step without a second old level takes Euler's form only while it is below 2
+    // (backwardDdtScheme.C:62-71), so that branch refuses to run without it.
+    void setTimeIndex(long index) { timeIndex_ = index; }
+
     // Maxwell: hand over the six components of the sigma field the driver read from 0/sigma (as six
     // scalar fields, which is how they are solved). Must be called before the first step when
     // `laminar { model Maxwell; }` is selected; the solver refuses to run the model without it.
@@ -315,13 +372,13 @@ public:
     // through -- so the tracer gets the case's own div/laplacian schemes rather than a private
     // discretisation. boundPositive is FALSE: OF's scalarTransport does not bound, and a tracer is not a
     // positive-definite turbulence quantity.
-    void solvePassiveScalar(
+    // Returns the solve's performance, taken off the turbulence report store, where it does not belong.
+    DeviceSolverPerf solvePassiveScalar(
         DeviceBuffer<scalar>& field,
-        const DeviceBoundary& db,
+        DeviceBoundary& db,         // its inletOutlet faces are switched here
         const char* fieldName,
         const DeviceBuffer<scalar>& D,   // built ONCE by the caller; a per-step H2D fill would be waste
-        scalar relax,
-        scalar tol,
+        const PassiveScalarSolve& ps,
         // The FIELD'S OWN convection scheme, from the case's div(phi,<field>) entry
         // (OF scalarTransport.C:249). Borrowing the momentum's flags instead ran a tracer through an
         // unbounded central scheme and reached 5.59 against a bound of 1.0.
@@ -340,6 +397,8 @@ public:
         DeviceBuffer<scalar>* old2 = nullptr,
         DeviceBuffer<scalar>* ddt0 = nullptr);
 
+    // a cyclicAMI interface: the tracer's own grad(<field>) has no gradient across one (deviceGradOf carries a cyclic)
+    bool hasAMI() const { return hasAMI_; }
     void setAlphatPrt(const std::vector<scalar>& prtFace);
     // Energy linear solver from fvSolution solvers.(h|e). Was hardcoded tol=1e-10, relTol=0, BiCGStab.
     void setEnergySolver(scalar tol, scalar relTol, bool useGS)
@@ -596,8 +655,27 @@ public:
     std::vector<scalar> nuTildaBoundary() const { return boundaryOf(dbK_, dk_); }
     std::vector<scalar> kBoundary()   const { return boundaryOf(dbK_,   dk_); }
     std::vector<scalar> epsBoundary() const { return boundaryOf(dbEps_, de_); }
-    std::vector<scalar> pBoundary()   const { return boundaryOf(dbP_,   dp_); }
+    // p's patch values as OpenFOAM writes them. p.relax() is operator==(prevIter() + alpha*(*this - prevIter())), which relaxes
+    // the PATCH values with the cells (GeometricField::relax), and nothing evaluates p again before the write: a freestream face
+    // holds the relaxed value the pressure corrector kept (pbStored_), not a blend of the relaxed cells under the valueFraction,
+    // which is another number wherever the valueFraction moved. airFoil2D under the tutorial's p relaxation 0.3: p's
+    // freestreamPressure entries 1.2e-01 from OpenFOAM's, every other entry as with 1 (Arrhenius 5846805). CONTROL
+    // BRAE_CONTROL_P_WRITE_EVALUATED=1: the evaluated blend, as before
+    std::vector<scalar> pBoundary() const
+    {
+        static const bool evaluated = std::getenv("BRAE_CONTROL_P_WRITE_EVALUATED") != nullptr;
+        if (!dbP_.n || !dp_.size()) return {};
+        DeviceBuffer<scalar> b;
+        deviceBCValue(dbP_, dp_, b);
+        if (freestreamStored() && !evaluated) deviceStoredFreestreamValues(dbP_, pbStored_, b);
+        return b.host();
+    }
     std::vector<scalar> phiBoundary() const { return phiBnd_.host(); }
+    // A fan pair's written entries (fanFvPatchField::write): per patch name its `value` -- the jump cyclic's evaluate,
+    // w*p_own + (1 - w)*(p_nbr - jump) (jumpCyclicFvPatchField.C:95-129) -- and, on the owner side, its jump (empty on
+    // the neighbour, which writes none). Empty without a fan.
+    std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> fanPatchValues(
+        const std::vector<FvPatch>& fvp) const;
 
     // THE INTERFACE FLUX, per coupled patch, for the phi write. A cyclic/AMI patch's flux is NOT in
     // phiBoundary -- it lives on the interface object (cyc_.phi / ami_.phi), because that is what the
@@ -624,6 +702,66 @@ public:
     // Prime the CrankNicolson time state on restart: deltaT_=deltaT0 makes the FIRST advanceTime set deltaT0_=deltaT0
     // (so the first post-restart step is full CN, not the Euler bootstrap), and the ddt0 recurrence is already warm.
     void setCnRestart(scalar deltaT0) { deltaT_ = deltaT0; cnWarm_ = true; }
+
+    // backward's and CrankNicolson's old time levels as OpenFOAM writes them, U_0, phi_0, k_0 and epsilon_0/omega_0/nuTilda_0:
+    // under either scheme every transported field holds a second old level (CrankNicolsonDdtScheme::fvmDdt asks for it
+    // unconditionally), so its first one is written (GeometricField::storeOldTime hands the field's writeOpt to field0 once
+    // field0 has an old level of its own, GeometricField.C:923-940). The cells are the level at this step's top; the patch values
+    // are what the previous step left, snapshot in advanceTime (storeOldTime's operator==).
+    bool isBackward() const { return ddtScheme_ == DdtScheme::backward; }
+    bool twoOldLevels() const { return ddtScheme_ == DdtScheme::backward || ddtScheme_ == DdtScheme::CrankNicolson; }
+    std::vector<vector> Uold() const;
+    std::vector<vector> UoldBoundary() const;
+    std::vector<scalar> phiOldInternal() const { return phiOldInt_.host(); }
+    std::vector<scalar> phiOldBoundary() const { return phiOldBnd_.host(); }
+    // phi_0 on the coupled patches: the interface flux at this step's top (cycPhiOld_, amiPhiOld_)
+    std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxOld() const;
+    std::vector<scalar> kOld() const { return kOld_.host(); }
+    std::vector<scalar> kOldBoundary() const { return kbOld_.host(); }
+    std::vector<scalar> e2Old() const { return e2Old_.host(); }
+    std::vector<scalar> e2OldBoundary() const { return e2bOld_.host(); }
+    // fvSolution PIMPLE/ddtCorr as set: under backward phi.oldTime() is asked for by fvc::ddtCorr alone on a static mesh, so
+    // phi_0 exists (and is written) only with it on
+    bool ddtCorrOn() const { return ddtCorr_; }
+    // ...under CrankNicolson phi's old-old level is created at ddtCorr's first evaluation (or read with phi_0), so phi_0 is
+    // written from the step after that: whether this step's write carries it
+    bool cnPhiOldWritten() const { return cnPhiOld2At_ >= 0 && timeIndex_ > cnPhiOld2At_; }
+
+    // CrankNicolson's ddtCorr fields, ddtCorrDdt0(U) and ddtCorrDdt0(phi), as OpenFOAM writes them (AUTO_WRITE from their
+    // creation, CrankNicolsonDdtScheme::ddt0_): whether they exist yet, and their values
+    bool cnCorrCreated() const { return cnCorrStart_ != -1; }
+    std::vector<vector> cnCorrDdt0U() const;
+    std::vector<vector> cnCorrDdt0UBoundary() const;
+    std::vector<scalar> cnCorrDphidt0Internal() const { return cnCorrDphidt0Int_.host(); }
+    std::vector<scalar> cnCorrDphidt0Boundary() const { return cnCorrDphidt0Bnd_.host(); }
+    // A CrankNicolson restart's ddtCorr fields read from the start: a DDt0Field read so has startTimeIndex_ -2 (both of its
+    // coefficients 1 + ocCoeff at once) and is evaluated on the first restarted step (its timeIndex the start's,
+    // CrankNicolsonDdtScheme.C:48-61, 170-180)
+    void setCnCorrRestart(
+        const std::vector<vector>& ddt0U,
+        const std::vector<vector>& ddt0UBoundary,
+        const std::vector<scalar>& dphidt0Internal,
+        const std::vector<scalar>& dphidt0Boundary,
+        long startIndex);
+
+    // A backward or CrankNicolson restart: the old levels OpenFOAM holds at the first restarted step. GeometricField::readOldTimeIfPresent reads
+    // <field>_0 and makes its own old level a copy of it (GeometricField.C:130-166), so at that step's storeOldTime the
+    // old-old level is the file's <field>_0 and the old level the field as read. Without the file the level is created as a
+    // copy of the field when first asked for (oldTime(), :945-975) and its own old level a copy of that, which is what an
+    // entry left empty here gives (advanceTime copies the field). deltaT0 is runTime.deltaT0() at that step: Time::operator++
+    // sets it to deltaTSave_ (Time.C:1059), which is controlDict's deltaT, or uniform/time's deltaT under adjustTimeStep
+    // (Time.C:196, 294-299); uniform/time's own deltaT0 is overwritten before any ddt reads it.
+    struct OldLevelsRestart
+    {
+        std::vector<vector> U0;             // empty: U as read
+        std::vector<scalar> phi0Internal;   // empty: phi as read (boundary likewise)
+        std::vector<scalar> phi0Boundary;
+        std::vector<scalar> k0;             // k or nuTilda; empty: as read
+        std::vector<scalar> e20;            // epsilon or omega; empty: as read
+        scalar deltaT0 = -1;                // runTime.deltaT0() at the first restarted step; <= 0 is refused
+        long   startIndex = -1;             // the start's time index (uniform/time); the first restarted step is the next
+    };
+    void setOldLevelsRestart(const OldLevelsRestart& r);
 
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
@@ -802,6 +940,15 @@ private:
     // byte-for-byte unchanged. Shared by the sub-grid model, the DES length scale AND the convection
     // scheme, which must all agree about the resolved scale.
     DeviceBuffer<scalar> lesDelta_;
+    // vanDriest (vanDriestDelta.C): the geometric delta it wraps, wallDistAddressing's y (meshWave with correctWalls,
+    // whatever the case's wallDist method), each cell's wall index in that object's map, and each wall index's place in
+    // the boundary arrays. Empty unless the case names `delta vanDriest`.
+    DeviceBuffer<scalar> vdGeom_;
+    DeviceBuffer<scalar> vdY_;
+    DeviceBuffer<label>  vdCellWall_;
+    DeviceBuffer<label>  vdWallBnd_;
+    // vanDriestDelta::calcDelta into lesDelta_, at LESModel::correct's delta().correct() (every calcInterval-th time index)
+    void updateVanDriestDelta();
     // Maxwell viscoelastic stress: the six components of sigma with their own boundaries, plus the
     // per-outer-corrector production. Empty on every other case, and every Maxwell branch is gated on
     // ctl_.maxwell, so a Newtonian run is untouched.
@@ -829,6 +976,15 @@ private:
     DeviceBuffer<scalar> Uold_[3], Uold2_[3];
     // Turbulence old-time levels for the URANS fvm::ddt(k/eps/omega/nuTilda): dk_ (k or nuTilda) + de_ (epsilon or omega).
     DeviceBuffer<scalar> kOld_, kOld2_, e2Old_, e2Old2_;
+    // under backward, the patch values U, k and epsilon|omega held at this step's top: the old levels' patch values as
+    // OpenFOAM writes them (U_0, k_0, ...), snapshot in advanceTime
+    DeviceBuffer<scalar> UbOld_[3], kbOld_, e2bOld_;
+    // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
+    // first step bootstraps to Euler as backwardDdtScheme does while timeIndex < 2)
+    scalar restartDeltaT0_ = 0;
+    // setOldLevelsRestart was called and the first advanceTime has not run: a level it was not given is copied from the field
+    // there
+    bool   restartSeedPending_ = false;
     DeviceBuffer<scalar> ReThetatOld_, ReThetatOld2_, gammaIntOld_, gammaIntOld2_;   // kOmegaSSTLM transition old-time
     DeviceBuffer<scalar> Uddt0_[3], kddt0_, e2ddt0_, ReThetatddt0_, gammaIntddt0_;   // CrankNicolson stored old ddt (per variable); allocated only for CN
     // Momentum-predictor outputs, shared with the pressure-velocity phase (PIMPLE foundation: solveMomentumPredictor()
@@ -865,6 +1021,12 @@ private:
     bool hasNutFixed_ = false;
     DeviceBuffer<label> nutCalcSel_;   // complement of nutCalcMask_ (0 on calc faces), for deviceSelectFixedFlux
     DeviceBuffer<label> nutFixedMask_;   // 0 where nut's BC fixes a value on a non-wall patch
+    // nut's own condition on every boundary face of a patch that is not a wall (NutPatchKind, NutPatchUntouched on a wall's
+    // faces), and the value that condition holds there (the fixedValue's value, the inletOutlet's inletValue, the
+    // freestream's freestreamValue): what correctNut's nut_.correctBoundaryConditions() evaluates (nonWallNutPatches).
+    // Empty without a nut field
+    DeviceBuffer<label> nutPatchKind_;
+    DeviceBuffer<scalar> nutPatchRef_;
     DeviceBuffer<scalar> bndY_, nuBndConst_;                    // nearWallDist y per boundary face; nu over bnd faces
     // Compressible only: per-boundary-face rho and laminar mu, refreshed each outer iteration from the
     // boundary p/he. OF gets these from rho.boundaryField()[patchi] and transport_.mu(patchi); they feed
@@ -951,8 +1113,17 @@ private:
     // The momentum assembly's grad(p) and the velocity correction's read it. pbPrev_ is prevIter()'s, taken
     // where simple.loop() stores it, at the top of the iteration.
     DeviceBuffer<scalar> pbStored_;
+    DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
     DeviceBuffer<scalar> pbPrev_;
+    // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
+    // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result
+    DeviceBuffer<scalar> pPrevIter_;
     bool freestreamStored() const { return UbStored_[0].size() > 0; }
+    // U's inletOutlet faces as the last evaluate left them -- the file's value until the first momentum solve -- for the
+    // momentum assembly's fvc::grad(U), which reads them after the assembly's updateCoeffs has switched the valueFraction
+    // (the freestream faces' UbStored_, for the flux-switched family). Empty without an inletOutlet U patch.
+    DeviceBuffer<scalar> UbIo_[3];
+    bool ioStoredU() const { return UbIo_[0].size() > 0; }
     // U's patch values as read, for kOmegaSST's validate() alone: empty once the first iteration begins
     DeviceBuffer<scalar> UbRead_[3];
     bool   hasWedge_ = false;   // any wedge (axisymmetric constraint) U patch -> per-step rotated value                                  // any freestreamVelocity/Pressure (mixed) patch present
@@ -967,12 +1138,41 @@ private:
     // tests/simple_piov_vs_openfoam.sh's header for the measurement that named it.
     bool   hasCmptBC_ = false;
     bool   hasTotalP_ = false;                                 // any totalPressure p patch present (per-step refValue)
-    // Set by pimpleStep: the boundary updates run where OpenFOAM's pimpleFoam runs them, each in the
-    // constructor or evaluate of its own field's equation -- totalPressure at every pressure assembly, for
-    // one. The steady drivers keep their earlier points; their gates hold recorded numbers that were not
-    // re-measured with the change.
-    bool   pimpleUpdatePoints_ = false;
+    // Set by pimpleStep and step() (enterOpenFoamUpdatePoints): the boundary updates run where OpenFOAM's pimpleFoam and
+    // simpleFoam run them, each in the constructor or evaluate of its own field's equation -- totalPressure at every
+    // pressure assembly, for one. rhoSimpleStep keeps the momentum assembly's points.
+    bool   ofUpdatePoints_ = false;
+    DdtScheme steadyTurbDdt_ = DdtScheme::steadyState;   // setSteadyTurbulenceDdt
+    scalar    steadyTurbDeltaT_ = 0;
     bool   hasCyclic_ = false;                                 // any cyclic (periodic) interface -> Jacobi-PCG pressure (no AMG)
+    // fan on p, a jump cyclic. Per pair whose OWNER patch is a fan: its curve (a copy of the patch field's FanCurve), the two
+    // sides' runs in cyc_'s face order, and their cells and weights for the written value.
+    // pJump_ is the SIGNED jump on every cyc_ face -- the owner's +, the neighbour's - (jumpCyclicFvPatchField.C:104-108)
+    // -- empty without a fan, so every kernel then takes the plain neighbour.
+    struct FanPair
+    {
+        FanCurve            curve;
+        label               ownPatch = -1;
+        label               nbrPatch = -1;
+        label               ownStart = 0;
+        label               nbrStart = 0;
+        label               n = 0;
+        std::vector<label>  ownCells;
+        std::vector<label>  nbrCells;
+        std::vector<scalar> ownW;
+        std::vector<scalar> nbrW;
+    };
+    std::vector<FanPair>  fanPairs_;
+    std::vector<scalar>   pJumpHost_;          // the jump every p crossing of the pair reads (OpenFOAM's jump_)
+    std::vector<scalar>   pJumpPending_;       // calcFanJump's result for this corrector, not yet applied
+    DeviceBuffer<scalar>  pJump_;
+    const DeviceBuffer<scalar>* pJumpPtr() const { return pJump_.size() ? &pJump_ : nullptr; }
+    // calcFanJump (fanFvPatchFields.C:45-161) reads `phi` as the pressure assembly finds it -- the previous corrector's
+    // flux -- which brae's cyc_.phi holds only until phiHbyA replaces it. So it is computed at the corrector's top ...
+    void computeFanJump();
+    // ... and applied where OpenFOAM's fvm::laplacian(rAtU, p) runs p's updateCoeffs (fvMatrix.C:396): the momentum
+    // predictor's grad(p) and the SIMPLEC snGrad(p) before it read the previous jump. True when a value moved.
+    bool applyFanJump();
     DeviceCyclic cyc_;                                          // periodic interface coupling (OF updateInterfaceMatrix)
     // (fvPatch index, face count) of each side stacked into cyc_.phi / ami_.phi, in the order
     // buildDeviceCyclic / buildDeviceAMI concatenated them -- the map interfacePatchFlux() needs.
@@ -993,6 +1193,16 @@ private:
     DeviceBuffer<scalar> amiPhiOld_, cycPhiOld_, amiFluxUold_, cycFluxUold_, ddtCorrIfOnes_;
     bool   ddtCorr_ = true;         // fvSolution PIMPLE/ddtCorr (OF pimpleControl.C:55, default true)
     bool   ddtCorrNoticed_ = false; // say once if the scheme is one brae has no ddtCorr form for
+    long   timeIndex_ = -1;         // setTimeIndex; -1 = not set, which backward's first-step ddtCorr refuses
+    // CrankNicolson's fvc::ddtCorr state, CrankNicolsonDdtScheme's two DDt0Fields: ddtCorrDdt0(U) (cells and patch values)
+    // and ddtCorrDdt0(phi) (internal and boundary faces), with the time index they were created at and last evaluated at;
+    // -1 = not created yet
+    DeviceBuffer<scalar> cnCorrDdt0U_[3], cnCorrDdt0Ub_[3], cnCorrDphidt0Int_, cnCorrDphidt0Bnd_;
+    long   cnCorrStart_ = -1;
+    long   cnCorrEvaluated_ = -1;
+    // the time index from which phi's old-old level exists (CrankNicolson): ddtCorr's first evaluation, or before the first
+    // restarted step when phi_0 was read; -1 = not yet. phi_0 is written from the step after it.
+    long   cnPhiOld2At_ = -1;
 
     // mesh.phi() from the last move (per mesh face, internal then boundary). Held rather than applied at
     // the move: fvc::makeRelative belongs at the end of the pressure corrector. See makeFluxRelative.

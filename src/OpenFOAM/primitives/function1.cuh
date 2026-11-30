@@ -29,6 +29,7 @@
 #include "cf_types.cuh"
 #include "codedFunction1.cuh"
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -60,6 +61,16 @@ public:
         return f;
     }
 
+    // OpenFOAM's Polynomial (PolynomialEntry.C:147-160): sum_i coeffs[i].first * pow(x, coeffs[i].second), read as
+    // `polynomial N((c e) ...)` (:76-89)
+    static Function1 polynomial(std::vector<std::pair<scalar, scalar>> coeffs)
+    {
+        Function1 f;
+        f.poly_ = std::move(coeffs);
+        f.isPoly_ = true;
+        return f;
+    }
+
     static Function1 coded(CodedFunction1Spec spec)
     {
         Function1 f;
@@ -68,12 +79,17 @@ public:
         return f;
     }
 
-    bool empty() const { return entries_.empty() && !coded_; }
+    bool empty() const { return entries_.empty() && !coded_ && !isPoly_; }
     bool isCoded() const { return static_cast<bool>(coded_); }
     // The coded function's dictionary, for the writer to echo -- null for the other kinds.
     const CodedFunction1Spec* codedSpec() const { return coded_ ? &coded_->spec : nullptr; }
     // OpenFOAM's type name, for refusals.
-    const char* typeName() const { return coded_ ? "coded" : (entries_.size() > 1 ? "table" : "constant"); }
+    const char* typeName() const
+    {
+        return coded_ ? "coded" : (isPoly_ ? "polynomial" : (entries_.size() > 1 ? "table" : "constant"));
+    }
+    bool isPolynomial() const { return isPoly_; }
+    const std::vector<std::pair<scalar, scalar>>& polynomialCoeffs() const { return poly_; }
     // The (t, value) pairs, ascending in t, for a writer to echo the table (empty for a coded function).
     const std::vector<std::pair<scalar, scalar>>& entries() const { return entries_; }
 
@@ -84,6 +100,14 @@ public:
     {
         // What a coded body returns is not known without running it at every time -- never constant.
         if (coded_) return false;
+        if (isPoly_)
+        {
+            for (const auto& c : poly_)
+            {
+                if (c.second != scalar(0) && c.first != scalar(0)) return false;
+            }
+            return true;
+        }
         for (const auto& e : entries_)
         {
             if (e.second != entries_.front().second) return false;
@@ -98,6 +122,15 @@ public:
         {
             if (!coded_->fn) coded_->fn = std::make_unique<CodedFunction1>(coded_->spec);
             return coded_->fn->value(t);
+        }
+        if (isPoly_)
+        {
+            scalar y = 0;
+            for (const auto& c : poly_)
+            {
+                y += c.first*std::pow(t, c.second);
+            }
+            return y;
         }
         if (entries_.empty()) return 0;
         if (entries_.size() == 1) return entries_.front().second;
@@ -124,6 +157,8 @@ private:
         std::unique_ptr<CodedFunction1> fn;   // built on the first value()
     };
     std::vector<std::pair<scalar, scalar>> entries_;   // (t, value), ascending in t
+    std::vector<std::pair<scalar, scalar>> poly_;      // (coefficient, exponent), a polynomial's terms in order
+    bool isPoly_ = false;
     std::shared_ptr<CodedHolder>           coded_;
 };
 

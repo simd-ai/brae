@@ -816,7 +816,8 @@ void assembleEpsEqn(
     const DeviceBuffer<scalar>& nut,
     const KEpsilonInput&        in,
     const DeviceBuffer<scalar>* epsBndValues,
-    const DeviceBuffer<scalar>* epsOld)
+    const DeviceBuffer<scalar>* epsOld,
+    const DeviceBuffer<scalar>* kBndStored)
 {
     const int nC = dm.nCells;
     if (in.rDeltaT > scalar(0) && !(epsOld && epsOld->size() == static_cast<std::size_t>(nC)))
@@ -860,7 +861,16 @@ void assembleEpsEqn(
     // case named one (kEpsilon.C:102-108 getOrAddToDict; dimensionedType.C:389), so the patch's own
     // entry never reaches the inlet under this model -- measured on rhoKE with a patch `Cmu 0.12;`:
     // OpenFOAM's output is bit-identical to the run without it (rho_turbinlet_cmu_vs_openfoam).
-    if (in.turbInletEpsMask && in.turbInletEpsLen)
+    // k is the PATCH FIELD the inlet looks up (`lookupPatchField(kName_)`,
+    // turbulentMixingLengthDissipationRateInletFvPatchScalarField.C:153-154): the values k's last evaluate left,
+    // which correct() captured before anything moved (kBndStored). k's refValue is that number only on a face
+    // that was an inflow at that evaluate. BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue, as before.
+    if (in.turbInletEpsMask && in.turbInletEpsLen && kBndStored && !turbInletRefValueControl())
+    {
+        deviceUpdateTurbulentInletSecond(*kBndStored, *in.turbInletEpsMask, *in.turbInletEpsLen,
+                                         in.co.Cmu, dbEps);
+    }
+    else if (in.turbInletEpsMask && in.turbInletEpsLen)
     {
         deviceUpdateTurbulentInletSecond(dbK, *in.turbInletEpsMask, *in.turbInletEpsLen,
                                          in.co.Cmu, dbEps);
@@ -928,8 +938,20 @@ void assembleKEqn(
     // the scheme's moving branch, unless the gate's control puts the static one in its place
     const bool cnMoving = in.V0 && std::getenv("BRAE_CONTROL_DEVICE_CN_CLOSURE_STATIC") == nullptr;
 
-    // k_'s own boundary refresh: turbulentIntensityKineticEnergyInlet reads U's CURRENT patch values.
-    if (in.turbInletKMask && in.turbInletKInt)
+    // k_'s own boundary refresh: turbulentIntensityKineticEnergyInlet reads U's PATCH FIELD
+    // (`lookupPatchField(UName_)`, turbulentIntensityKineticEnergyInletFvPatchScalarField.C:136-137), the values
+    // U's last evaluate left, rebuilt here from U's coefficients and cells. U's refValue is that number only on a
+    // fixedValue face: on a pressureInletOutletVelocity inflow face it is the tangential velocity, zero, where the
+    // patch value carries the normal component. BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue, as before.
+    if (in.turbInletKMask && in.turbInletKInt && in.Ux && in.Uy && in.Uz && !turbInletRefValueControl())
+    {
+        DeviceBuffer<scalar> ub[3];
+        deviceBCValue(dbU.comp[0], *in.Ux, ub[0]);
+        deviceBCValue(dbU.comp[1], *in.Uy, ub[1]);
+        deviceBCValue(dbU.comp[2], *in.Uz, ub[2]);
+        deviceUpdateTurbulentInletK(ub[0], ub[1], ub[2], *in.turbInletKMask, *in.turbInletKInt, dbK);
+    }
+    else if (in.turbInletKMask && in.turbInletKInt)
     {
         deviceUpdateTurbulentInletK(dbU, *in.turbInletKMask, *in.turbInletKInt, dbK);
     }
@@ -1313,7 +1335,7 @@ void correct(
         // overwritten by the assembly, as it was when the object was a local.
         PressureMatrix& E = turbulenceMatrix(dm, 0);
         assembleEpsEqn(E, st, dm, dbEps, dbK, epsilon, k, nut, in, dbEps.n ? &epsBndLast : nullptr,
-                       epsOld.size() ? &epsOld : nullptr);
+                       epsOld.size() ? &epsOld : nullptr, dbK.n ? &kBndLast : nullptr);
         // + fvOptions(alpha, rho, epsilon_), kEpsilon.C:258: the last term on the right, ahead of relax()
         // ONE PASS PER OPTION, in the list's order: the sum over the list, added the way the host's
         // loop adds it (one diag += V*coeff per option, never V*(sum of coeffs))

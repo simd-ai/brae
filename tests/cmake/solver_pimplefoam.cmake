@@ -125,6 +125,31 @@ add_test(NAME pimple_tjunction_boundary_vs_openfoam COMMAND bash ${PROJECT_SOURC
 set_tests_properties(pimple_tjunction_boundary_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# The outer loop's p relaxation toward the iteration's prevIter, and fvc::grad(U) at the momentum assembly on an
+# inletOutlet's stored value, on LES/vortexShed run laminar: every entry of p and U at steps 1-3 against OpenFOAM, two controls.
+add_test(NAME pimple_vortexshed_laminar_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_vortexshed_laminar_vs_openfoam.sh)
+set_tests_properties(pimple_vortexshed_laminar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The vanDriest delta on LES/vortexShed, SpalartAllmarasDES and the tutorial's DDES: every entry of p, U, nut and nuTilda at
+# steps 1-3 against OpenFOAM, a control.
+add_test(NAME pimple_vandriest_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_vandriest_vs_openfoam.sh)
+set_tests_properties(pimple_vandriest_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The LES filter width: cubeRootVol's deltaCoeff and its 2-D form on LES/vortexShed under SpalartAllmarasDDES, every entry of
+# p, U, nut and nuTilda at steps 1-3 against OpenFOAM, a control; maxDeltaxyz under Smagorinsky refused by name.
+add_test(NAME pimple_les_delta_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_les_delta_vs_openfoam.sh)
+set_tests_properties(pimple_les_delta_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The fan on p (a jump cyclic) on RAS/TJunctionFan: the jump from the previous corrector's flux at every pressure assembly, in
+# each mode, read across the pair by every p crossing; a restart starts from zero; brae's write read back by OpenFOAM; and
+# fvc::ddtCorr across a plain cyclic. Every entry of p and U at steps 1-3 against OpenFOAM, five controls.
+add_test(NAME pimple_fan_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fan_vs_openfoam.sh)
+set_tests_properties(pimple_fan_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # The same for the kOmegaSST family: k and omega switched at the turbulence correction with stored values in their gradients,
 # the frequency inlet's and the wall function's own Cmu, DDES coefficients from kOmegaSSTDDESCoeffs. RAS/TJunction under
 # kOmegaSST and kOmegaSSTDDES, fixed and adaptive deltaT and a restart, every entry at steps 1-3; seven controls.
@@ -132,9 +157,71 @@ add_test(NAME pimple_tjunction_sst_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR
 set_tests_properties(pimple_tjunction_sst_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# The same for the SpalartAllmaras family: nuTilda switched at the turbulence correction with its stored patch values in the
+# gradients, DnuTildaEff and the limiter. RAS/TJunction under SpalartAllmaras, SpalartAllmarasDDES and SpalartAllmarasIDDES,
+# fixed and adaptive deltaT and a restart against OpenFOAM's restart, every entry at steps 1-3; three controls, four checks.
+add_test(NAME pimple_tjunction_sa_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_tjunction_sa_vs_openfoam.sh)
+set_tests_properties(pimple_tjunction_sa_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# nut on the patches that are not walls, as correctNut's nut_.correctBoundaryConditions() evaluates them: calculated,
+# fixedValue, zeroGradient and inletOutlet/freestream under kEpsilon, kOmegaSST and SpalartAllmaras, the k-based and the
+# velocity-based wall functions; every entry at steps 1-3 against OpenFOAM, a control per arm.
+add_test(NAME pimple_tjunction_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_tjunction_nut_vs_openfoam.sh)
+set_tests_properties(pimple_tjunction_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# Relaxation of an equation the case names no factor for: OpenFOAM does not relax it, and relax(1) is not the identity
+# (fvMatrix.C:1250-1263, 1150-1245). TJunction with k/epsilon, k/omega or nuTilda unnamed and zeroGradient outlets that take
+# backflow, the named premise, and `default`; every entry at steps 1-3 against OpenFOAM, a control per arm.
+add_test(NAME pimple_unnamed_relaxation_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_unnamed_relaxation_vs_openfoam.sh)
+set_tests_properties(pimple_unnamed_relaxation_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The DES family's length scales on a 3-D backward-facing step whose shear layer leaves OpenFOAM's DDES unshielded:
+# kOmegaSSTDES and kOmegaSSTDDES (dTilda, CDESkom/CDESkeps, the delay function, after the omega solve), SpalartAllmarasDES
+# and DDES, the wall nut held across outer correctors, and backward's first-step fvc::ddtCorr from a start whose phi is not
+# flux(U) (SRP); every entry at steps 1-5 against OpenFOAM, six controls.
+add_test(NAME pimple_des_step_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_des_step_vs_openfoam.sh)
+set_tests_properties(pimple_des_step_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+
 # A fixed-deltaT restart's time state against OpenFOAM on RAS/TJunction: restarted = continuous at timePrecision 18, the
 # runTime writes from the resolved start, timeStep writes and functionObject steps on uniform/time's index (0 without one),
 # the final write under the time reached; three controls.
 add_test(NAME pimple_fixed_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_restart_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# A restart under backward on RAS/pitzDaily: U_0, phi_0, k_0 and epsilon_0 written and read as OpenFOAM does, the levels copies
+# without them, and deltaT0 Time's deltaTSave_; brae from its own write, from OpenFOAM's and OpenFOAM from brae's against
+# OpenFOAM's continuous run, an uncarried _0 refused by name, three controls.
+add_test(NAME pimple_backward_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_restart_vs_openfoam.sh)
+set_tests_properties(pimple_backward_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# controlDict's deltaT and end of run on RAS/pitzDaily: deltaT required, endTime by OpenFOAM's stopAt rule, a run with nothing to
+# do ends cleanly and writes nothing (a restart from past the end included), an unported stopAt refused; each arm against
+# OpenFOAM's own behaviour, one control.
+add_test(NAME pimple_controldict_defaults_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_controldict_defaults_vs_openfoam.sh)
+set_tests_properties(pimple_controldict_defaults_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# CrankNicolson's fvc::ddtCorr on RAS/pitzDaily from rest, six steps, at off-centring 0.9 and 1, every entry against OpenFOAM;
+# a premise that the term moves OpenFOAM, one control.
+add_test(NAME pimple_cranknicolson_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cranknicolson_vs_openfoam.sh)
+set_tests_properties(pimple_cranknicolson_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# nut on a WALL patch that carries no nut wall function, RAS/pitzDaily: a slip ground with nut calculated or zeroGradient
+# (kEpsilon) and a low-Re wall with nut fixedValue 0 (SpalartAllmaras), every entry against OpenFOAM; a premise, one control.
+add_test(NAME pimple_wall_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_wall_nut_vs_openfoam.sh)
+set_tests_properties(pimple_wall_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# scalarTransport on the default device path, pimpleFoam laminar and simpleFoam on pitzDaily: its write after its
+# execute, patch values, nCorr, relaxation, linear solver and grad(s) as OpenFOAM's; every entry against OpenFOAM, three
+# premises, nine controls; CrankNicolson's refusal and its witness.
+add_test(NAME tracer_default_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/tracer_default_vs_openfoam.sh)
+set_tests_properties(tracer_default_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
+                     ENVIRONMENT "BRAE_PIMPLE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

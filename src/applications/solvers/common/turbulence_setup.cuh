@@ -413,17 +413,63 @@ inline void readTurbulenceModel(
                         + "' (Smagorinsky, WALE, SpalartAllmarasDDES/DES/IDDES or kOmegaSSTDDES/DES/IDDES)");
                 ctl.modelName = model;
                 const std::string delta = les->wordOr("delta", "cubeRootVol");
+                // Each delta reads its deltaCoeff from optionalSubDict(type() + "Coeffs"): the sub-dictionary when the case
+                // has one, else the LES dictionary itself (maxDeltaxyz.C:114-121, cubeRootVolDelta.C:101-108). cubeRootVol's
+                // was never read: the device took cbrt(V), deltaCoeff 1, whatever the case said -- LES/vortexShed and
+                // periodicPlaneChannel say 2.
                 if (delta == "maxDeltaxyz")
                 {
+                    // Under the algebraic sub-grid models the device took cbrt(V) for it: only the SA and SST families
+                    // read maxDeltaxyz's width. The width is ported, but these models' nut on a `calculated` patch is not
+                    // yet OpenFOAM's (Ck*sqrt(k_b)*delta_b with LESdelta's boundary at SMALL, i.e. nu + ~1e-35 in nuEff),
+                    // so their gate cannot pass and the pair is refused rather than run unvalidated.
+                    if (smag || wale)
+                        throw std::runtime_error("brae: LES delta 'maxDeltaxyz' under " + model + " is not ported on "
+                                                 "pimpleFoam's device path (it ran cubeRootVol's cbrt(V)); refusing.");
                     ctl.lesDeltaMax = true;
-                    if (const FoamDict* mc = les->subDict("maxDeltaxyzCoeffs"))
-                        ctl.lesDeltaCoeff = mc->scalarOr("deltaCoeff", ctl.lesDeltaCoeff);
+                    ctl.lesDeltaCoeff = les->optionalSubDict("maxDeltaxyzCoeffs")->scalarOr("deltaCoeff", 2.0);
+                }
+                else if (delta == "cubeRootVol")
+                {
+                    ctl.lesCubeRootCoeff = les->optionalSubDict("cubeRootVolCoeffs")->scalarOr("deltaCoeff", 1.0);
+                }
+                // vanDriest (vanDriestDelta.C:96-140): a geometric delta read from vanDriestCoeffs, its own `delta` and
+                // coefficient sub-dictionary there; kappa from this dictionary; Aplus, Cdelta and calcInterval (or its
+                // older name updateInterval) from optionalSubDict("vanDriestCoeffs"). The algebraic sub-grid models are
+                // refused with it for the reason maxDeltaxyz is.
+                else if (delta == "vanDriest" && !saIddes && !sstIddes)
+                {
+                    if (smag || wale)
+                        throw std::runtime_error("brae: LES delta 'vanDriest' under " + model + " is not ported on "
+                                                 "pimpleFoam's device path; refusing.");
+                    const FoamDict* vc = les->subDict("vanDriestCoeffs");
+                    if (!vc)
+                        throw std::runtime_error("brae: LES delta 'vanDriest' without `vanDriestCoeffs`, the dictionary "
+                                                 "OpenFOAM reads its geometric delta from (vanDriestDelta.C:105-110).");
+                    const std::string geo = vc->wordOr("delta", "");
+                    if (geo == "cubeRootVol")
+                        ctl.lesCubeRootCoeff = vc->optionalSubDict("cubeRootVolCoeffs")->scalarOr("deltaCoeff", 1.0);
+                    else if (geo == "maxDeltaxyz")
+                    {
+                        ctl.lesDeltaMax = true;
+                        ctl.lesDeltaCoeff = vc->optionalSubDict("maxDeltaxyzCoeffs")->scalarOr("deltaCoeff", 2.0);
+                    }
+                    else
+                        throw std::runtime_error("brae: vanDriest around the geometric delta '" + geo + "' is not ported "
+                                                 "(cubeRootVol, maxDeltaxyz).");
+                    ctl.lesVanDriest = true;
+                    ctl.vdKappa = les->scalarOr("kappa", 0.41);
+                    ctl.vdAplus = vc->scalarOr("Aplus", 26.0);
+                    ctl.vdCdelta = vc->scalarOr("Cdelta", 0.158);
+                    ctl.vdCalcInterval = static_cast<int>(vc->scalarOr("calcInterval", vc->scalarOr("updateInterval", 1.0)));
+                    std::printf("  LES delta vanDriest around %s: kappa=%.4g Aplus=%.4g Cdelta=%.4g calcInterval=%d\n",
+                                geo.c_str(), ctl.vdKappa, ctl.vdAplus, ctl.vdCdelta, ctl.vdCalcInterval);
                 }
                 else if (!saIddes && !sstIddes && delta != "cubeRootVol")   // IDDES computes its own (maxDeltaxyz-based) length scale internally
                     // Refused, not substituted: the filter width IS the model on an LES, and this used to
                     // print a warning and run cubeRootVol under the case's own `delta` (item 16e).
                     throw std::runtime_error("brae: LES delta '" + delta + "' is not ported (cubeRootVol, "
-                                             "maxDeltaxyz); refusing rather than running cubeRootVol under it.");
+                                             "maxDeltaxyz, vanDriest); refusing rather than running cubeRootVol under it.");
                 const FoamDict* dc = les->subDict(model + "Coeffs");
                 if (wale)   // WALE: the other ALGEBRAIC sub-grid nut. Same slot as Smagorinsky -- no transport
                 {           // scalar, no DES limiter -- only the velocity scale differs (see WaleCoeffs).
@@ -458,6 +504,11 @@ inline void readTurbulenceModel(
                     // refusal keyed on it was never reached.
                     const FoamDict* sc = les->optionalSubDict(model + "Coeffs");
                     ctl.saCoeffs.CDES = sc->scalarOr("CDES", ctl.saCoeffs.CDES);
+                    // SpalartAllmarasDES has no delay function: dTilda = min(psi CDES delta, y) (SpalartAllmarasDES.C:120-132).
+                    // It ran DDES's shielded dTilda under its own name. See tests/pimple_des_step_vs_openfoam.sh. CONTROL
+                    // BRAE_CONTROL_DES_AS_DDES=1: DDES's, as before.
+                    static const bool saDesAsDdes = std::getenv("BRAE_CONTROL_DES_AS_DDES") != nullptr;
+                    ctl.saCoeffs.plainDES = (model == "SpalartAllmarasDES") && !saDesAsDdes;
                     // fwStar is SpalartAllmarasDES's (SpalartAllmarasDES.C:220-228) and feeds psi, which every
                     // model of the family multiplies its LES length by
                     ctl.saCoeffs.fwStar = sc->scalarOr("fwStar", ctl.saCoeffs.fwStar);
@@ -568,6 +619,45 @@ inline void readTurbulenceModel(
                     readKOmegaSSTCoeffs(les, ctl.ksstCoeffs, desCoeffsRasName ? std::string("kOmegaSSTCoeffs") : model + "Coeffs");
                     if (dc) { ctl.ksstCoeffs.CDES1 = dc->scalarOr("CDES1", ctl.ksstCoeffs.CDES1);
                               ctl.ksstCoeffs.CDES2 = dc->scalarOr("CDES2", ctl.ksstCoeffs.CDES2); }
+                    // useSigma rebuilds S2 and GbyNu0 from the sigma invariant and moves DDES's Cd1 to 22 (kOmegaSSTDES.C:193-200,
+                    // kOmegaSSTDDES.C:57-86, 163-176): not carried, so refused rather than run without it
+                    const FoamDict* sdc = les->optionalSubDict(model + "Coeffs");
+                    if (sdc->switchOr("useSigma", false))
+                        throw std::runtime_error("brae: " + model + " with `useSigma true` is not ported (the sigma invariant "
+                                                 "in S2 and GbyNu0, kOmegaSSTDDES.C:57-86); refusing rather than running "
+                                                 "without it");
+                    if (!sstIddes)
+                    {
+                        // kOmegaSSTDES and kOmegaSSTDDES as OpenFOAM v2412 reads them, from LES.optionalSubDict(type() + "Coeffs")
+                        // (LESModel.C:72): CDESkom 0.82 and CDESkeps 0.60 (kOmegaSSTDES.C:211-225), the model's kappa 0.41
+                        // (:202-206), DDES's Cd1 20 and Cd2 3 (kOmegaSSTDDES.C:163-187); plain DES has no delay function. This
+                        // reader took CDES1 and CDES2 at 0.78 and 0.61, keys OpenFOAM never reads, and handed the model's kappa
+                        // (and an E it never reads) to the omega wall function, which in OpenFOAM takes the wall patch's own
+                        // (omegaWallFunctionFvPatchScalarField.C:191-193): that is the patch default here, a patch's own
+                        // non-default value being announced and not honoured. See tests/pimple_des_step_vs_openfoam.sh.
+                        // CONTROL BRAE_CONTROL_SST_DES_OLD_COEFFS=1: CDES1/CDES2 at 0.78/0.61 and the dictionary's kappa and E
+                        // on the walls, as before. CONTROL BRAE_CONTROL_DES_AS_DDES=1: plain DES with DDES's delay function.
+                        static const bool oldCoeffs = std::getenv("BRAE_CONTROL_SST_DES_OLD_COEFFS") != nullptr;
+                        static const bool desAsDdes = std::getenv("BRAE_CONTROL_DES_AS_DDES") != nullptr;
+                        KOmegaSSTCoeffs& c = ctl.ksstCoeffs;
+                        const KOmegaSSTCoeffs def;
+                        c.desKappa = c.kappa;   // readKOmegaSSTCoeffs above read the model dictionary's kappa
+                        c.Cd1 = sdc->scalarOr("Cd1", def.Cd1);
+                        c.Cd2 = sdc->scalarOr("Cd2", def.Cd2);
+                        c.desShielded = (model == "kOmegaSSTDDES") || desAsDdes;
+                        if (oldCoeffs)
+                        {
+                            c.CDESkom = c.CDES1;
+                            c.CDESkeps = c.CDES2;
+                        }
+                        else
+                        {
+                            c.CDESkom = sdc->scalarOr("CDESkom", def.CDESkom);
+                            c.CDESkeps = sdc->scalarOr("CDESkeps", def.CDESkeps);
+                            c.kappa = def.kappa;
+                            c.E = def.E;
+                        }
+                    }
                     if (sstIddes && dc)   // IDDES blending-constant overrides (defaults = Gritskevich et al. 2012)
                     {
                         ctl.ksstCoeffs.Cdt1 = dc->scalarOr("Cdt1", ctl.ksstCoeffs.Cdt1);
@@ -579,8 +669,13 @@ inline void readTurbulenceModel(
                         std::printf("  %s (kOmegaSST-IDDES, delta=IDDESDelta [maxDeltaxyz+hwn]): CDES1=%.4g CDES2=%.4g Cdt1=%.4g Cl=%.4g Ct=%.4g Cw=%.4g betaStar=%.4g\n",
                                     model.c_str(), ctl.ksstCoeffs.CDES1, ctl.ksstCoeffs.CDES2, ctl.ksstCoeffs.Cdt1, ctl.ksstCoeffs.Cl, ctl.ksstCoeffs.Ct, ctl.ksstCoeffs.Cw, ctl.ksstCoeffs.betaStar);
                     else
-                        std::printf("  %s (kOmegaSST-DES, delta=%s): CDES1=%.4g CDES2=%.4g betaStar=%.4g a1=%.4g\n",
-                                    model.c_str(), ctl.lesDeltaMax ? "maxDeltaxyz" : "cubeRootVol", ctl.ksstCoeffs.CDES1, ctl.ksstCoeffs.CDES2, ctl.ksstCoeffs.betaStar, ctl.ksstCoeffs.a1);
+                        std::printf("  %s (kOmegaSST-%s, delta=%s): CDESkom=%.4g CDESkeps=%.4g kappa=%.4g%s betaStar=%.4g a1=%.4g\n",
+                                    model.c_str(), ctl.ksstCoeffs.desShielded ? "DDES" : "DES",
+                                    ctl.lesDeltaMax ? "maxDeltaxyz" : "cubeRootVol", ctl.ksstCoeffs.CDESkom, ctl.ksstCoeffs.CDESkeps,
+                                    ctl.ksstCoeffs.desKappa,
+                                    ctl.ksstCoeffs.desShielded ? (" Cd1=" + std::to_string(ctl.ksstCoeffs.Cd1) + " Cd2="
+                                                                  + std::to_string(ctl.ksstCoeffs.Cd2)).c_str() : "",
+                                    ctl.ksstCoeffs.betaStar, ctl.ksstCoeffs.a1);
                 }
                 // The DES arms reuse the kOmegaSST/SA transport and bound with it, and their floors
                 // come from LES{} rather than RAS{} (LESModel.C:82-111). This return is why a RAS-only
@@ -732,6 +827,8 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
     {
         if (frozenGuardDriver)
             refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained);
+        // no driver that reads its turbulence fields here evaluates an `expression` uniformValue
+        refuseFrozenExpressionBC(fd, nm, frozenGuardDriver ? frozenGuardDriver : "this solver's device path");
     };
     TurbulentInletMasks masks;
         // Wall-function fidelity guard -- fail loud on a nut/epsilon/omega wall-function BC placed on a patch NOT typed
@@ -761,6 +858,40 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                             " 'wall'). brae applies the near-wall model only on 'wall' patches, so"
                             " it would be SILENTLY inert (no wall shear / near-wall constraint). Retype the patch as 'wall'"
                             " in constant/polyMesh/boundary.");
+            }
+        };
+        // nut on a patch that is not a wall takes what correctNut's nut_.correctBoundaryConditions() evaluates there, by that
+        // patch's own type (DeviceSimpleSolver::nonWallNutPatches: calculated, fixedValue, the cell's value, the inletOutlet
+        // family's switch). Any other type is refused by name: under a velocity-based wall function every non-wall face kept
+        // the value the file gave it, which no type but fixedValue does in OpenFOAM
+        auto guardNonWallNut = [&](const FieldData<scalar>& fd) {
+            auto carried = [](const std::string& t) {
+                return t == "calculated" || t == "fixedValue" || t == "zeroGradient" || t == "slip" || t == "symmetry"
+                    || t == "symmetryPlane" || t == "wedge" || t == "empty" || t == "inletOutlet" || t == "freestream"
+                    || t == "outletInlet";
+            };
+            // ...which includes a `wall` patch whose nut condition is not a wall function (ctl.nutWallFnPatch): its faces are
+            // evaluated the same way
+            ctl.nutWallFnPatch.assign(fvp.size(), 0);
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const auto* e = findPatchEntry(fd.boundary, fvp[pi]);
+                if (fvp[pi].type == "wall" && e && isNutWallFnType(e->type))
+                {
+                    ctl.nutWallFnPatch[pi] = 1;
+                }
+            }
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const FvPatch& q = fvp[pi];
+                if (ctl.nutWallFnPatch[pi] || isCoupledInterfaceType(q.type)) continue;
+                const auto* e = findPatchEntry(fd.boundary, q);
+                if (e && !carried(e->type))
+                    throw std::runtime_error(
+                        "brae: patch '" + q.name + "' resolves its nut BC to key '" + e->name + "' of type '" + e->type
+                        + "', which this driver does not evaluate on a patch without a nut wall function (it carries calculated, "
+                        "fixedValue, zeroGradient, slip, symmetry, symmetryPlane, wedge, empty, inletOutlet, freestream and "
+                        "outletInlet there). Refusing rather than keeping the file's value.");
             }
         };
         // Pick the nut wall function from the 0/nut wall-patch BC TYPE (OpenFOAM does this per-BC, not by model):
@@ -806,6 +937,7 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             const FieldData<scalar> nutFD = readField<scalar>(fieldDir + "/nut");
             guardFrozen(nutFD, "nut");
             guardWallFn(nutFD, "nut");
+            guardNonWallNut(nutFD);
             // The SA device path used to hard-force Spalding (`ctl_.sa || ...` in device_simple_foam.cu)
             // whatever 0/nut asked for -- the audit's finding #15. bump2D:SpalartAllmaras ships
             // nutLowReWallFunction, whose calcNut() returns Zero UNCONDITIONALLY on every model
@@ -838,24 +970,15 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                     saWallFn = pb.type;
                 }
             }
-            // The plain-BC-on-a-wall check runs PATCH-DRIVEN, resolving each wall patch's entry the way
-            // buildField does -- an entry keyed `"wal.*"` used to be invisible to the exact-name compare
-            // here (audit finding #16), so a regex-keyed plain fixedValue on the walls still got the
-            // Spalding hard-force. A wall patch with NO entry at all is left to buildField's own fatal.
-            for (const auto& q : fvp)
-            {
-                if (q.type != "wall") continue;
-                const auto* e = findPatchEntry(nutFD.boundary, q);
-                if (e && !isNutWallFn(e->type))
-                    throw std::runtime_error(
-                        "brae: wall patch '" + q.name + "' resolves its nut BC to key '" + e->name +
-                        "' of type '" + e->type + "' (no wall function) on SpalartAllmaras. The SA "
-                        "path writes its wall function on every wall face and would overwrite this "
-                        "BC; OpenFOAM evaluates it. Refusing rather than substituting Spalding.");
-            }
+            // A wall patch whose nut condition is not a wall function was refused here ("the SA path writes its wall
+            // function on every wall face"). It no longer does: the wall function is written on the patches whose nut
+            // condition is one (ctl.nutWallFnPatch, set by guardNonWallNut above, which also refuses any type it does not
+            // evaluate), and every other wall's nut takes its own condition, as OpenFOAM's correctNut does. A low-Re wall,
+            // nut and nuTilda fixedValue 0 beside a nutUSpaldingWallFunction wall on pimpleFoam/RAS/pitzDaily: brae could
+            // not run it. A wall patch with NO entry at all is left to buildField's own fatal.
             ctl.nutWall = (saWallFn == "nutLowReWallFunction") ? NutWall::LowRe : NutWall::Spalding;
             std::printf("  nut wall function: %s (honoured on %s per the BC)\n",
-                        saWallFn.empty() ? "nutUSpaldingWallFunction (no wall BC named one; SA default)"
+                        saWallFn.empty() ? "none (no wall's nut condition names one; each wall takes its own)"
                                          : saWallFn.c_str(),
                         ctl.modelName.c_str());
             nut = buildField<scalar>(nutFD, fvp, nC);
@@ -874,6 +997,7 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             const FieldData<scalar> nutFD = readField<scalar>(fieldDir + "/nut");
             guardFrozen(nutFD, "nut");
             guardWallFn(nutFD, "nut");
+            guardNonWallNut(nutFD);
             guardWallFn(sFD, secondName);
             setNutWall(nutFD);   // honour the BC-specified velocity-based nut wall function (nutUSpalding/nutUBlended)
             // WHICH PATCHES THE TURBULENCE WALL FUNCTION ACTUALLY APPLIES TO. OpenFOAM's

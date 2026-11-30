@@ -546,8 +546,29 @@ inline void writePatchEntry(
     }
     else if (d.hasInletValue)
     {
-        os << "        " << ((totalPsi && !d.totalRefKey.empty()) ? d.totalRefKey + std::string(14 - d.totalRefKey.size(), ' ')
-                                                                   : std::string("inletValue      "));
+        // The slot under the key the type's own write() uses: outletInletFvPatchField.C:135 `outletValue`,
+        // freestreamFvPatchField.C:202, freestreamPressureFvPatchScalarField.C:129 and freestreamVelocityFvPatchVectorField.C:115
+        // `freestreamValue`, inletOutletFvPatchField.C:135 `inletValue`. Written as `inletValue` for all of them, OpenFOAM
+        // could not start from brae's write of airFoil2D ("Required entry 'freestreamValue' missing") or of an outletInlet nut
+        // on TJunction ("... 'outletValue' missing"; Arrhenius 5853257). CONTROL BRAE_CONTROL_INLET_SLOT_KEY_INLETVALUE=1:
+        // `inletValue` for every type, as before
+        static const bool inletKeyAlways = std::getenv("BRAE_CONTROL_INLET_SLOT_KEY_INLETVALUE") != nullptr;
+        if (totalPsi && !d.totalRefKey.empty())
+        {
+            os << "        " << d.totalRefKey + std::string(14 - d.totalRefKey.size(), ' ');
+        }
+        else if (!inletKeyAlways && (d.type == "freestream" || d.type == "freestreamPressure" || d.type == "freestreamVelocity"))
+        {
+            os << "        freestreamValue ";
+        }
+        else if (!inletKeyAlways && d.type == "outletInlet")
+        {
+            os << "        outletValue     ";
+        }
+        else
+        {
+            os << "        inletValue      ";
+        }
         writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
     }
     if (d.type == "fanPressure")
@@ -734,6 +755,79 @@ inline void writePatchEntry(
     os << "    }\n";
 }
 
+// A fan pair's patch entry, in fanFvPatchField::write's order (fanFvPatchField.C:197-210 over uniformJumpFvPatchField.C:
+// 129-137 over fixedJumpFvPatchField.C:244-271): type and patchType; on the OWNER side its `jump` (uniform where every
+// face has the same); `value`, the jump cyclic's evaluate; on the owner side the jump curve; `mode`. `phi` and `rho`
+// are written only where they differ from their defaults, and the fan is built only with the defaults.
+inline void writeFanPatchEntry(
+    std::ostream& os,
+    const std::string& name,
+    const PatchFieldData<scalar>& d,
+    bool owner,
+    const std::vector<scalar>& value,
+    const std::vector<scalar>& jump)
+{
+    using T = scalar;
+    // Field::writeEntry's choice (Field.C:737): `uniform` when every element is equal
+    auto list = [&](const std::vector<T>& v)
+    {
+        bool same = !v.empty();
+        for (const T& x : v)
+        {
+            same = same && (x == v.front());
+        }
+        if (same)
+        {
+            os << "uniform ";
+            formatFoamValue(os, v.front());
+            os << ";\n";
+        }
+        else
+        {
+            os << "nonuniform " << foamListType(T{}) << " \n" << v.size() << "\n(\n";
+            writeFoamValues(os, v.data(), v.size(), '\n');
+            os << ")\n;\n";
+        }
+    };
+    os << "    " << name << "\n    {\n";
+    os << "        type            fan;\n";
+    os << "        patchType       cyclic;\n";
+    if (owner)
+    {
+        os << "        jump            ";
+        list(jump);
+    }
+    os << "        value           ";
+    list(value);
+    if (owner && d.hasFanJumpTable)
+    {
+        const Function1& f = d.fanJumpTable;
+        if (f.isPolynomial() || f.entries().size() > 1)
+        {
+            const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+            os << "        jumpTable       " << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size() << "(";
+            for (std::size_t i = 0; i < pts.size(); ++i)
+            {
+                os << (i ? " (" : "(");
+                formatFoamValue(os, pts[i].first);
+                os << ' ';
+                formatFoamValue(os, pts[i].second);
+                os << ')';
+            }
+            os << ");\n";
+        }
+        else
+        {
+            os << "        jumpTable       constant ";
+            formatFoamValue(os, f.value(0));
+            os << ";\n";
+        }
+    }
+    const std::string mode = d.fanMode.empty() ? (d.uniformJump ? "uniformVelocity" : "velocity") : d.fanMode;
+    os << "        mode            " << mode << ";\n";
+    os << "    }\n";
+}
+
 // Splice the solved internalField into a fully-resolved OpenFOAM field written for `patches`.
 // A DERIVED field -- one brae computes but the case has no 0/ file for, e.g. rho. It still needs a
 // template for the FoamFile header, but taking the template's identity with it is wrong: rho written from
@@ -862,7 +956,10 @@ inline void writeVolField(
     const std::map<std::string, std::string>* patchExtra = nullptr,
     // the file's `object` where it is not the template's (an old-time level, U_0, written from U's template): written so, rather
     // than the file rewritten after it is written
-    const char* objectName = nullptr)
+    const char* objectName = nullptr,
+    // per fan patch name, its (value, signed jump) as the solver holds them (DeviceSimpleSolver::fanPatchValues): a fan's
+    // coupled patch is written with them rather than echoed from the template
+    const std::map<std::string, std::pair<std::vector<T>, std::vector<T>>>* fanEntries = nullptr)
 {
     const FieldWriteFormat& wf = fieldWriteFormat();
     FieldWriteStats& stats = fieldWriteStats();
@@ -998,9 +1095,26 @@ inline void writeVolField(
             const auto it = patchExtra->find(p.name);
             if (it != patchExtra->end()) extra = &it->second;
         }
-        writePatchEntry(out, p.name, *d,
-                        haveComputed ? &computedBoundary[bndOff] : nullptr,
-                        haveComputed ? static_cast<std::size_t>(p.size) : 0, extra);
+        bool wroteFan = false;
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            if (fanEntries && coupled && d->type == "fan")
+            {
+                const auto it = fanEntries->find(p.name);
+                if (it != fanEntries->end())
+                {
+                    // the owner side carries the jump; the neighbour's entry has none (fixedJumpFvPatchField.C:254-263)
+                    writeFanPatchEntry(out, p.name, *d, !it->second.second.empty(), it->second.first, it->second.second);
+                    wroteFan = true;
+                }
+            }
+        }
+        if (!wroteFan)
+        {
+            writePatchEntry(out, p.name, *d,
+                            haveComputed ? &computedBoundary[bndOff] : nullptr,
+                            haveComputed ? static_cast<std::size_t>(p.size) : 0, extra);
+        }
         if (!coupled) bndOff += static_cast<std::size_t>(p.size);
     }
     out << "}\n\n\n// ************************************************************************* //\n";
@@ -1030,7 +1144,9 @@ inline void writeSurfaceField(
     // as a bare `type <patchType>;` with no value -- and a restart had nothing to resume from. OF writes
     // the values; see DeviceSimpleSolver::interfacePatchFlux for what the missing round-trip cost.
     // Absent/empty keeps the old value-less form, which is still right for a solver with no interface.
-    const std::map<std::string, std::vector<scalar>>& coupledValues = {})
+    const std::map<std::string, std::vector<scalar>>& coupledValues = {},
+    // the header's `object`: phi, or an old time level of it (phi_0, written under backward)
+    const std::string& objectName = "phi")
 {
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
@@ -1045,7 +1161,8 @@ inline void writeSurfaceField(
     std::ostream& out = inMemory ? mem : static_cast<std::ostream&>(file);
     out << std::setprecision(precision);
     out << foamHeaderInFormat("FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       surfaceScalarField;\n"
-                              "    location    \"" + timeDirName(outPath) + "\";\n    object      phi;\n}", fieldWriteFormat().binary)
+                              "    location    \"" + timeDirName(outPath) + "\";\n    object      " + objectName + ";\n}",
+                              fieldWriteFormat().binary)
         << "\n\n";
     out << "dimensions      " << dimensions << ";\n\n";
     out << "internalField   nonuniform List<scalar>";
@@ -1134,19 +1251,36 @@ inline void writeVolFieldRaw(
         out << ")\n;\n\n";
     }
     out << "boundaryField\n{\n";
+    // computedBoundary, when given, is the flat list in DeviceBoundary's order (every patch but cyclic/cyclicAMI): its values
+    // are written on the calculated patches. It was ignored, so a field with real patch values (CrankNicolson's
+    // ddtCorrDdt0(U), whose outlet values enter the correction's boundary flux) was written zero there and a restart from
+    // brae's write was 0.37 from OpenFOAM's continuous run (pitzDaily, Arrhenius 5866005)
+    std::size_t off = 0;
     for (const Patch& p : patches)
     {
+        const bool coupled = isCoupledInterfaceType(p.type);
+        const std::size_t n = static_cast<std::size_t>(p.size);
         out << "    " << p.name << "\n    {\n";
         if (isConstraintPatchType(p.type))
             out << "        type            " << p.type << ";\n";
+        else if (!computedBoundary.empty() && !coupled && off + n <= computedBoundary.size())
+        {
+            out << "        type            calculated;\n        value           nonuniform " << foamListType(T{});
+            writeFoamListEntry(out, computedBoundary.data() + off, n);
+        }
         else
         {
             out << "        type            calculated;\n        value           uniform ";
             formatFoamValue(out, T{});
             out << ";\n";
         }
+        if (!coupled)
+            off += n;
         out << "    }\n";
     }
+    if (!computedBoundary.empty() && off != computedBoundary.size())
+        throw std::runtime_error("writeVolFieldRaw: " + objectName + " was handed " + std::to_string(computedBoundary.size()) +
+                                 " boundary values for " + std::to_string(off) + " faces");
     out << "}\n\n\n// ************************************************************************* //\n";
     finishFoamFile(outPath, inMemory, buffer, file, t0);
 }

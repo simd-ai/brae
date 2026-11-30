@@ -371,6 +371,21 @@ void tpUpdateKernel(
     const scalar rw = rhoBnd ? rhoBnd[i] : scalar(1);
     refValue[i] = p0[i] - 0.5 * rw * (phiB[i] < 0.0 ? 1.0 : 0.0) * u2;   // neg(phi)=inflow -> static = total - dynamic head
 }
+
+__global__
+void tpRelaxKernel(
+    int n,
+    const label* __restrict__ tpMask,
+    const scalar* __restrict__ prevIter,
+    scalar alpha,
+    scalar* __restrict__ refValue)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || !tpMask[i]) return;
+
+    // GeometricField::relax: prevIter + alpha*(value - prevIter), the same order of operations
+    refValue[i] = prevIter[i] + alpha * (refValue[i] - prevIter[i]);
+}
 } // namespace
 
 
@@ -591,7 +606,10 @@ void deviceUpdateMixedFreestream(
     const scalar* pub1 = stored ? UbY->data() : ub1.data();
     const scalar* pub2 = stored ? UbZ->data() : ub2.data();
     if (n == 0) return;   // a rank with no physical boundary face (deviceBCValue)
-    mixedUpdateKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].mixedMask.data(), dbP.mixedMask.data(), dbP.faceCell.data(),
+    // only the freestream family's faces: a plain mixed keeps the valueFraction its dictionary gave (DeviceBoundary::freestreamMask)
+    if (dbU.comp[0].freestreamMask.size() != static_cast<std::size_t>(n) || dbP.freestreamMask.size() != static_cast<std::size_t>(n))
+        throw std::runtime_error("brae: deviceUpdateMixedFreestream was handed a boundary built without its freestream mask");
+    mixedUpdateKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].freestreamMask.data(), dbP.freestreamMask.data(), dbP.faceCell.data(),
                                            phiBnd.data(), dbP.magSf.data(),
                                            (rhoBnd && rhoBnd->size() == static_cast<std::size_t>(n)) ? rhoBnd->data() : nullptr,
                                            Ux.data(), Uy.data(), Uz.data(),
@@ -920,6 +938,34 @@ void storedFreestreamValuesKernel(
     u2[i] = s2[i];
 }
 
+void deviceStoredInletOutletValues(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>* const* UbIo,
+    DeviceBuffer<scalar>* ub)
+{
+    const int n = dbU.comp[0].n;
+    if (n == 0)
+    {
+        return;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        if (UbIo[k]->size() != static_cast<std::size_t>(n) || ub[k].size() != static_cast<std::size_t>(n))
+        {
+            throw std::runtime_error("brae: deviceStoredInletOutletValues was handed boundary arrays of the wrong size");
+        }
+    }
+    storedFreestreamValuesKernel<<<nBlocks(n), TPB>>>(n,
+                                                      dbU.comp[0].ioMask.data(),
+                                                      UbIo[0]->data(),
+                                                      UbIo[1]->data(),
+                                                      UbIo[2]->data(),
+                                                      ub[0].data(),
+                                                      ub[1].data(),
+                                                      ub[2].data());
+    cudaCheck(cudaGetLastError(), "storedInletOutletValues");
+}
+
 void deviceStoredFreestreamValues(
     const DeviceVectorBoundary& dbU,
     const DeviceBuffer<scalar>* const* UbStored,
@@ -1011,6 +1057,15 @@ void deviceGatherPatchInternal(const DeviceBoundary& db, const DeviceBuffer<scal
     cudaCheck(cudaGetLastError(), "gatherPatchInternal");
 }
 
+
+void deviceRelaxTotalPressure(
+    DeviceBoundary& db,
+    const DeviceBuffer<scalar>& prevIter,
+    scalar alpha)
+{
+    if (db.n == 0 || prevIter.size() != static_cast<std::size_t>(db.n)) return;
+    tpRelaxKernel<<<nBlocks(db.n), TPB>>>(db.n, db.tpMask.data(), prevIter.data(), alpha, db.refValue.data());
+}
 
 void deviceUpdateTotalPressure(
     DeviceBoundary& db,

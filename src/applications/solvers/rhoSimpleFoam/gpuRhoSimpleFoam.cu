@@ -26,6 +26,7 @@
 #include "foam_field_reader.cuh"
 #include "foam_field_writer.cuh"
 #include "foam_dict.cuh"
+#include "../common/solver_dispatch.cuh"   // readDdtSchemeWord
 #include "fvc.cuh"
 #include "device_simple_foam.cuh"
 #include "thermo_parse.cuh"
@@ -164,10 +165,26 @@ int main(int argc, char** argv)
         // The ABSOLUTE time this run begins at. endTime is absolute too (OF's Time::run() tests
         // value() < endTime - 0.5*deltaT), so the run length is endTime - startTime -- see the loop.
         const scalar tStart = static_cast<scalar>(start.value);
-        GeometricField<vector> U = buildField<vector>(readField<vector>(t0 + "/U"), fvp, nC);
+        // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure, the coded pair:
+        // gpuPimpleFoam's collect* and setupCodedBCs are not wired here) or evaluates an `expression` uniformValue (only
+        // the OF-mirror does, on T); each would hold its file `value` for the whole run. Refused by name where the type
+        // still exists (frozen_bc_guard.cuh). BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before.
+        const bool perStepGuard = std::getenv("BRAE_CONTROL_RHO_PER_STEP_UNGUARDED") == nullptr;
+        const char* const frozenWho = "rhoSimpleFoam's default device path";
+        const FieldData<vector> UFd = readField<vector>(t0 + "/U");
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
+        const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
+        if (perStepGuard)
+        {
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, false);
+            refuseFrozenPerStepBC(pFd, "p", frozenWho, false);
+            refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
+        }
+        refuseFrozenExpressionBC(pFd, "p", frozenWho);
+        refuseFrozenExpressionBC(TFd, "T", frozenWho);
+        GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
-        GeometricField<scalar> T = buildField<scalar>(readField<scalar>(t0 + "/T"), fvp, nC);
+        GeometricField<scalar> T = buildField<scalar>(TFd, fvp, nC);
         U.evaluateBoundary();
         p.evaluateBoundary();
         T.evaluateBoundary();
@@ -388,6 +405,22 @@ int main(int argc, char** argv)
         // COMPRESSIBLE legacy: rhoSimpleStep applies the generalized-Newtonian nu
         // (device_simple_foam.cu:3540) and the boundary muEff arm at :1319 is its compressible half.
         readTurbulenceModel(turbProps, ctl, {"rhoSimpleFoam (legacy)", true, true});
+        // A RAS model's equations take fvm::ddt(alpha, rho, k) (kEpsilon.C:254, 275) whatever the solver, so a ddtSchemes
+        // default other than steadyState makes them pseudo-transient (gasMixing/injectorPipe ships Euler). This path's
+        // rhoSimpleStep carries no time derivative; the OF-mirror arms do (BRAE_RHOSIMPLEFOAM_MIRROR, the closures' ddt
+        // with rho.oldTime()). Refused here rather than run steady with a notice.
+        if (ctl.turbulent)
+        {
+            const std::string ddtWord = readDdtSchemeWord(caseDir + "/system/fvSchemes");
+            if (!ddtWord.empty() && ddtWord != "steadyState")
+            {
+                throw std::runtime_error("brae: fvSchemes ddtSchemes default '" + ddtWord + "' with a RAS model on "
+                                         "rhoSimpleFoam's default device path: OpenFOAM's turbulence equations take "
+                                         "fvm::ddt(alpha, rho, k|epsilon|omega) under it, which this path does not carry. "
+                                         "The OF-mirror arms do (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda). Refusing rather "
+                                         "than run them steady.");
+            }
+        }
         // kOmegaSST and kEpsilon are both rho-weighted (every RHS term, the diffusivity, the volumetric
         // divU and the per-face wall nu). SA and the kOmegaSST variants are not, so they stay refused:
         // running one down the incompressible path converges to a wrong answer rather than failing.
@@ -494,7 +527,7 @@ int main(int argc, char** argv)
         const EnergySolverControls eSolve = readEnergySolverControls(fvSolution, tc.internalEnergy);
 
         TurbulenceFields tf;
-        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U);
+        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr, false);
 
         // Per-boundary-face Prt from 0/alphat. OF keeps two DIFFERENT turbulent Prandtl numbers in one
         // case: alphatWallFunction reads its own from the patch (default 0.85) while the turbulence model
@@ -729,35 +762,16 @@ int main(int argc, char** argv)
             "scalarTransport",
             [&](const std::string& foName, const FoamDict& fd) -> std::unique_ptr<FunctionObject>
             {
-                // OF picks D from constantD_ / nutName_ / alphaD*nu + alphaDt*nut. Only the constant
-                // branch is implemented; the others are REFUSED by name rather than quietly replaced by
-                // a constant, which would change the answer while appearing to work.
-                if (!fd.found("D"))
+                // tracer::parseTracerSpec, the builder the OF-mirror's tracer shares (scalar_transport_spec.cuh): a
+                // non-constant D, a scheme or gradient the tracer does not carry, or a solver brae has not ported is
+                // declined by name, and the tracer is not solved
+                tracer::TracerSpec spec;
+                if (!tracer::parseTracerSpec(foName, fd, caseDir, fvSolution, spec))
                 {
-                    noticeIgnored("functions/" + foName,
-                                  "scalarTransport without a constant `D` (nut-based or alphaD/alphaDt "
-                                  "diffusivity) is not implemented, so this tracer is NOT solved.");
                     return nullptr;
                 }
-                const std::string fld = fd.wordOr("field", foName);
-                // OF: schemesField defaults to the field name, and the scheme is looked up as
-                // div(phi,<schemesField>). Absent under `default none` is fatal in OF, so it is here
-                // too -- reported and declined rather than run with a substituted discretisation.
-                const std::string schemesField = fd.wordOr("schemesField", fld);
-                FieldDivScheme scheme;
-                try { scheme = parseFieldDivScheme(caseDir, schemesField); requireUncappedLaplacian(scheme, schemesField); }
-                catch (const std::exception& e)
-                {
-                    noticeIgnored("functions/" + foName, std::string(e.what()) +
-                                  " -- this tracer is NOT solved.");
-                    return nullptr;
-                }
-                // No field read here: the object resolves mesh, patches, geometry and solver from the
-                // registry on its first execute(), so Time need not be constructed after the solver.
-                auto fo = std::make_unique<ScalarTransportFO>(
-                    foName, fld, t0 + "/" + fld, timeRegistry,
-                    fd.scalarOr("D", 0.0), fd.scalarOr("relaxCoeff", 1.0), fd.scalarOr("tol", 1e-6),
-                    scheme);
+                const std::string fieldPath = t0 + "/" + spec.field;
+                auto fo = std::make_unique<ScalarTransportFO>(std::move(spec), fieldPath, caseDir, timeRegistry);
                 scalarTransports.push_back(fo.get());
                 return fo;
             });
@@ -765,18 +779,24 @@ int main(int argc, char** argv)
         // can make different from controlDict's startTime.
         wc.setStartTime(tStart);
         const std::string wsrc = t0 + "/";
-        auto writeTimeDir = [&](const std::string& tname)
+        auto writeTimeDir = [&](const std::string& tname, bool finalWrite)
         {
             const std::string outDir = caseDir + "/" + tname;
             std::filesystem::create_directories(outDir);
-            // scalarTransport tracers. OF constructs its transported field with AUTO_WRITE
-            // (scalarTransport.C transportedField()), so it appears in every written time directory
-            // alongside the solved fields. Pulled from the device only HERE -- on the write cadence,
-            // not every iteration.
-            for (ScalarTransportFO* st : scalarTransports)
+            // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's
+            // write() writes it, after its execute (:379-389), which ScalarTransportFO::write does. Here only at the
+            // final write, after Time::end()'s last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, before
+            // the object has run, as before.
+            if (finalWrite || tracer::tracerWriteBeforeSolve())
             {
-                writeVolField(wsrc + st->fieldName(), outDir + "/" + st->fieldName(),
-                              st->hostField(), fvp, 12);
+                for (ScalarTransportFO* st : scalarTransports)
+                {
+                    if (st->ready())
+                    {
+                        writeVolField(st->fieldPath(), outDir + "/" + st->fieldName(), st->hostField(), fvp, 12,
+                                      st->hostBoundary());
+                    }
+                }
             }
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary());
             writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary());
@@ -835,6 +855,20 @@ int main(int argc, char** argv)
                 + startName + "): there is nothing to run. endTime is an ABSOLUTE time, not a number of "
                 "iterations -- on a restart set it past the time you are restarting from.");
         Time time(controlDict, &wc, static_cast<int>(nSteps), foTypes);
+        // OpenFOAM's scalarTransport on a mass flux solves fvm::ddt(rho, s) + fvm::div(phi, s) - fvm::laplacian(D, s)
+        // (scalarTransport.C:319) under the case's ddt default; rhoSimpleStep's solvePassiveScalar carries none. The RAS
+        // refusal above covers a turbulent case; this covers a laminar one.
+        if (!scalarTransports.empty())
+        {
+            const std::string ddtWord = readDdtSchemeWord(caseDir + "/system/fvSchemes");
+            if (!ddtWord.empty() && ddtWord != "steadyState")
+            {
+                throw std::runtime_error("brae: fvSchemes ddtSchemes default '" + ddtWord + "' with a scalarTransport "
+                                         "function object on rhoSimpleFoam's default device path: OpenFOAM's tracer "
+                                         "equation takes fvm::ddt(rho, s) under it, which this path does not carry. "
+                                         "Refusing rather than solve the tracer steady.");
+            }
+        }
 
         int nIter = static_cast<int>(nSteps);
         bool converged = false;
@@ -882,7 +916,7 @@ int main(int argc, char** argv)
             if (resControl.converged(achieved)) { converged = true; nIter = iter; time.stop(); break; }
             // Intermediate write. Skipped on the last iteration, which the final write below covers.
             const scalar tval = wc.timeValue(iter);
-            if (time.writeTime()) writeTimeDir(WriteControl::timeName(tval));
+            if (time.writeTime()) writeTimeDir(WriteControl::timeName(tval), false);
         }
         time.end();   // OF Time.C:801 -- final time step
         std::printf(converged ? "SIMPLE solution converged in %d iterations\n"
@@ -891,7 +925,7 @@ int main(int argc, char** argv)
         // Always write the final (converged / endTime) state, as OF's writeAndEnd does. Named from the
         // TIME VALUE, not the iteration count, so a case with deltaT != 1 gets OF's directory names.
         const std::string finalName = WriteControl::timeName(wc.timeValue(nIter));
-        writeTimeDir(finalName);
+        writeTimeDir(finalName, true);
         std::printf("brae_rhoSimpleFoam: wrote %s\n", (caseDir + "/" + finalName).c_str());
         return 0;
     }

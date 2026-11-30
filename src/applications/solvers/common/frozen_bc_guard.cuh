@@ -11,6 +11,7 @@
 // drivers that needed it. So those drivers call this at their READ sites -- the last place the
 // dictionary type still exists -- and refuse by name.
 #include "foam_field_reader.cuh"
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -25,18 +26,50 @@ inline void refuseFrozenPerStepBC(
 {
     for (const auto& b : fd.boundary)
     {
+        // fan: its jump is recomputed from the curve at every pressure assembly (fanFvPatchFields.C:45-161), which only
+        // gpuPimpleFoam's device path does (DeviceSimpleSolver::updateFanJump); no caller of this guard maintains it
         const bool frozen =
             b.type == "fixedMean"
          || b.type == "fanPressure"
+         || b.type == "fan"
          || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"));
         if (frozen)
             throw std::runtime_error(
                 std::string("brae: ") + driver + " builds " + fieldName + " patch '" + b.name
                 + "' of type '" + b.type + "' from its file `value` and never updates it, where "
                 "OpenFOAM recomputes it every updateCoeffs (fixedMeanFvPatchField / "
-                "fanPressureFvPatchScalarField / codedFixedValueFvPatchField). gpuPimpleFoam "
+                "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField). gpuPimpleFoam "
                 "maintains these per step, and gpuSimpleFoam maintains the coded pair; this driver "
                 "does not. Refusing rather than freezing the boundary.");
+    }
+}
+
+// An `expression` PatchFunction1 -- uniformFixedValue's `uniformValue { type expression; ... }` -- is evaluated by
+// uniformFixedValueFvPatchField::updateCoeffs at every assembly of its field (uniformFixedValueFvPatchField.C:171-182,
+// `operator==(refValueFunc_->value(t))`). The factory builds the patch (UniformFixedValueExprPatchField), and only the
+// rhoSimpleFoam OF-mirror evaluates it, on T (rhoSimpleFoam_cpp.cu, rhoCreateFields.cu); every other driver held the
+// patch at its file `value` for the whole run. So those drivers call this at their read sites and refuse by name.
+// BRAE_CONTROL_EXPRESSION_FROZEN=1: unrefused, as before (tests/frozen_bc_refusals_vs_openfoam.sh).
+template<class T>
+inline void refuseFrozenExpressionBC(
+    const FieldData<T>&  fd,
+    const std::string&   fieldName,
+    const char*          driver)
+{
+    if (std::getenv("BRAE_CONTROL_EXPRESSION_FROZEN") != nullptr)
+    {
+        return;
+    }
+    for (const auto& b : fd.boundary)
+    {
+        if (b.hasPatchExpr)
+        {
+            throw std::runtime_error(
+                std::string("brae: ") + driver + " builds " + fieldName + " patch '" + b.name + "' of type '" + b.type
+                + "' with an `expression` uniformValue and never evaluates it, where OpenFOAM evaluates it at every "
+                "updateCoeffs (uniformFixedValueFvPatchField.C:171-182). Only the rhoSimpleFoam OF-mirror evaluates an "
+                "expression, on T. Refusing rather than holding the patch at its `value`.");
+        }
     }
 }
 
