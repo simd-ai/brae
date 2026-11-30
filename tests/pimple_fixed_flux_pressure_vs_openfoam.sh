@@ -9,7 +9,7 @@
 # U condition that lets HbyA through -- zeroGradient, an inletOutlet's outflow -- makes it move: there HbyA_b = rAU_P*H_P and
 # U_b = U_P.
 #
-# THE ARMS. pimpleFoam/RAS/pitzDaily (kEpsilon), fixed deltaT 1e-5 for 3 steps, every solve tight:
+# THE ARMS. pimpleFoam/RAS/pitzDaily (kEpsilon), its own deltaT 1e-4 fixed for 3 steps, every solve tight:
 #   F1  p fixedFluxPressure on the outlet, where U is zeroGradient; p fixedValue 0 at the inlet takes the reference
 #   F2  p fixedFluxPressure on both walls (noSlip U): the gradient is zero, as zeroGradient
 #
@@ -17,9 +17,13 @@
 # its gradient is zero). brae now runs it, and it is 1e-2 (p) to 2.4e-1 (nut) off OpenFOAM by its second step, with its cyclicAMI
 # patch values written `uniform 0` (Arrhenius 5952489): a rotating-AMI kOmegaSST gap of its own, not this boundary condition's.
 #
-# CHECKS, each entry of p, U, k, epsilon and nut at each step on its own scale, the patches' written `gradient` included (nut's patch entries on nut's internal one):
-# rel <= BOUND. CONTROL, which must exceed it: BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1 on F1 (the file's gradient, never
-# updated). MEASURED: see the first run's log; the bound is set from it.
+# CHECKS, each entry of p, U, k, epsilon and nut at each step on its own scale (nut's patch entries on nut's internal one):
+# rel <= BOUND; and each patch's written `gradient` on its own scale: rel <= GBOUND. The gradient is a difference of two fluxes
+# about a million times its size, so it carries their round-off: OpenFOAM against itself (p by GAMG and by PCG with DIC) differs
+# there by 1.5e-02 at this deltaT and 8.5e-02 at 1e-5, where every field agrees to 1e-10 (Arrhenius 5954595). CONTROL, which
+# must exceed GBOUND on F1's outlet gradient: BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1 (the file's gradient, never updated).
+# MEASURED (Arrhenius 5954595, deltaT 1e-4): F1 fields 7.1e-11, outlet gradient 1.3e-02; the control 1.0. F2 at 1e-5:
+# 2.7e-09, its gradients zero in both codes (5954350).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,6 +31,7 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_FFP_BOUND:-1e-8}
+GBOUND=${BRAE_FFP_GRADIENT_BOUND:-1e-1}
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
@@ -44,9 +49,6 @@ W=${BRAE_FFP_KEEP:-$(mktemp -d)}
 mkdir -p "$W"
 fail=0
 say() { printf '  %-96s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
-CB=$BOUND
-[ "$CB" = report ] && CB=1e-8
-over() { python3 -c "import sys; sys.exit(0 if '$1' and float('$1') > float('$CB') else 1)"; }
 
 # controlDict: fixed deltaT, three steps written at full precision, no function objects; fvSolution: every solve tight
 tighten()   # <case> <deltaT>
@@ -102,7 +104,7 @@ cp -r "$PITZ/0" "$PITZ/constant" "$PITZ/system" "$W/pitz/"
 grep -q 'type            zeroGradient;' "$W/pitz/0/U" && grep -A2 '^    outlet' "$W/pitz/0/p" | grep -q fixedValue \
     || { echo "FAIL: pitzDaily's outlet moved -- the gate's premise moved"; exit 1; }
 ( cd "$W/pitz" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh"; tail -5 "$W/pitz/log.blockMesh"; exit 1; }
-tighten "$W/pitz" 1e-5
+tighten "$W/pitz" 1e-4
 for a in F1 F2; do cp -r "$W/pitz" "$W/$a"; done
 setpatch "$W/F1/0/p" inlet 'type            fixedValue;
         value           uniform 0;'
@@ -121,7 +123,8 @@ brrun() { local d=$1; shift; ( cd "$d" && env "$@" "$BIN" -case . > log 2>&1 ); 
 fields() { echo "p U k epsilon nut"; }
 times() { ( cd "$1" && ls -d [0-9]* | grep -E '^[0-9.e+-]+$' | grep -v '^0$' | sort -g | head -3 | paste -sd, ); }
 
-# the gate's measure over a comparison file: nut's patch entries on the larger of their own scale and nut's internal one
+# the gate's measure over a comparison file, printed as "<fields> <gradients>": nut's patch entries on the larger of their own
+# scale and nut's internal one; a written `gradient` on its own
 worst()
 {
     python3 - "$1" <<'EOF'
@@ -131,14 +134,18 @@ rows = [l.split() for l in lines if ' rel ' in l]
 internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2] == 'internal'}
 # a missing file, an entry written on one side only, sizes that differ: no rel, and never a pass
 worst = float('inf') if len(rows) != len(lines) or not rows else 0.0
+gworst = 0.0
 for r in rows:
     d = float(r[r.index('max|a-b|') + 1])
     sc = float(r[r.index('max|ref|') + 1])
     if r[1] == 'nut' and r[2] != 'internal':
         sc = max(sc, internal.get((r[0], 'nut'), 0.0))
     rel = d / sc if sc > 0 else (0.0 if d == 0 else float('inf'))
-    worst = max(worst, rel)
-print('%.3e' % worst)
+    if r[2].endswith('.gradient'):
+        gworst = max(gworst, rel)
+    else:
+        worst = max(worst, rel)
+print('%.3e %.3e' % (worst, gworst))
 EOF
 }
 
@@ -151,13 +158,16 @@ for a in F1 F2; do
     # shellcheck disable=SC2046
     python3 "$CMP" "$W/$a-of" "$W/$a-br" "$T" $(fields $a) > "$W/$a.cmp"
     sed 's/^/      /' "$W/$a.cmp"
-    m=$(worst "$W/$a.cmp")
+    read -r m mg < <(worst "$W/$a.cmp")
     if [ "$BOUND" = report ]; then
-        say "$a: worst entry over steps $T, rel $m (report only)" INFO
+        say "$a: worst entry over steps $T, rel $m; worst gradient $mg (report only)" INFO
     else
         python3 -c "import sys; sys.exit(0 if float('$m') <= float('$BOUND') else 1)" \
             && say "$a: every entry of $(fields $a | tr ' ' ',') at $T within $BOUND (worst $m)" PASS \
             || say "$a: every entry of $(fields $a | tr ' ' ',') at $T within $BOUND (worst $m)" FAIL
+        python3 -c "import sys; sys.exit(0 if float('$mg') <= float('$GBOUND') else 1)" \
+            && say "$a: every written p gradient at $T within $GBOUND (worst $mg)" PASS \
+            || say "$a: every written p gradient at $T within $GBOUND (worst $mg)" FAIL
     fi
 done
 
@@ -169,10 +179,11 @@ controlWorst()   # <name> <arm>: the arm's worst entry by the gate's measure
     brrun "$W/$arm-$name" "BRAE_CONTROL_$name=1" || { say "control $name: brae ran" FAIL; return; }
     # shellcheck disable=SC2046
     python3 "$CMP" "$W/$arm-of" "$W/$arm-$name" "$(times "$W/$arm-of")" $(fields $arm) > "$W/$arm-$name.cmp"
-    local r
-    r=$(worst "$W/$arm-$name.cmp")
-    over "$r" && say "control $name: $arm's worst entry goes red (rel $r)" PASS \
-              || say "control $name: $arm's worst entry goes red (rel ${r:-none})" FAIL
+    local r rg
+    read -r r rg < <(worst "$W/$arm-$name.cmp")
+    python3 -c "import sys; sys.exit(0 if '$rg' and float('$rg') > float('$GBOUND') else 1)" \
+        && say "control $name: $arm's written p gradient goes red (rel $rg; fields $r)" PASS \
+        || say "control $name: $arm's written p gradient goes red (rel ${rg:-none}; fields $r)" FAIL
 }
 controlWorst FIXED_FLUX_PRESSURE_FROZEN F1
 
