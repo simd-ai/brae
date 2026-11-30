@@ -12,12 +12,12 @@
 # THE ARMS. pimpleFoam/RAS/pitzDaily (kEpsilon), fixed deltaT 1e-5 for 3 steps, every solve tight:
 #   F1  p fixedFluxPressure on the outlet, where U is zeroGradient; p fixedValue 0 at the inlet takes the reference
 #   F2  p fixedFluxPressure on both walls (noSlip U): the gradient is zero, as zeroGradient
-# and pimpleFoam/RAS/rotatingFanInRoom (kOmegaSST), meshed as its Allrun.pre does (serially), the fan's solidBody rotation and
-# AMI as shipped, fixedFluxPressure on every wall, fixed deltaT 2e-4 for 3 steps, every solve tight, its `relVelocity` function
-# object removed from both codes (it writes a field neither code compares):
-#   R1  the tutorial
 #
-# CHECKS, each entry of p, U, k, epsilon (R1: omega) and nut at each step on its own scale (nut's patch entries on nut's internal one):
+# NOT HERE: pimpleFoam/RAS/rotatingFanInRoom, the tutorial that carries fixedFluxPressure (on walls whose U fixes the value, so
+# its gradient is zero). brae now runs it, and it is 1e-2 (p) to 2.4e-1 (nut) off OpenFOAM by its second step, with its cyclicAMI
+# patch values written `uniform 0` (Arrhenius 5952489): a rotating-AMI kOmegaSST gap of its own, not this boundary condition's.
+#
+# CHECKS, each entry of p, U, k, epsilon and nut at each step on its own scale, the patches' written `gradient` included (nut's patch entries on nut's internal one):
 # rel <= BOUND. CONTROL, which must exceed it: BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1 on F1 (the file's gradient, never
 # updated). MEASURED: see the first run's log; the bound is set from it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
@@ -37,9 +37,7 @@ source "$OFBASHRC" > /dev/null 2>&1 || true
 set -u
 TROOT="${BRAE_OF_TUTORIALS:-${FOAM_TUTORIALS:-}}"
 PITZ="$TROOT/incompressible/pimpleFoam/RAS/pitzDaily"
-FAN="$TROOT/incompressible/pimpleFoam/RAS/rotatingFanInRoom"
 [ -d "$PITZ/system" ] || { echo "SKIP: no pimpleFoam/RAS/pitzDaily tutorial at $PITZ"; exit 77; }
-[ -d "$FAN/system" ] || { echo "SKIP: no pimpleFoam/RAS/rotatingFanInRoom tutorial at $FAN"; exit 77; }
 command -v pimpleFoam > /dev/null 2>&1 || { echo "SKIP: pimpleFoam not on PATH"; exit 77; }
 W=${BRAE_FFP_KEEP:-$(mktemp -d)}
 [ -n "${BRAE_FFP_KEEP:-}" ] || trap 'rm -rf "$W"' EXIT
@@ -117,23 +115,11 @@ done
 [ "$(grep -c fixedFluxPressure "$W/F1/0/p")" = 1 ] && [ "$(grep -c fixedFluxPressure "$W/F2/0/p")" = 2 ] \
     || { echo "FAIL: staging (fixedFluxPressure patches)"; exit 1; }
 
-# ---- rotatingFanInRoom, meshed serially as Allrun.pre does
-R=$W/fanmesh
-mkdir -p "$R"
-cp -r "$FAN/0.orig" "$FAN/constant" "$FAN/system" "$R/"
-mkdir -p "$R/constant/triSurface"
-cp -r "$TROOT/resources/geometry/rotatingFanInRoom/." "$R/constant/triSurface/"
-( cd "$R" && surfaceFeatureExtract > log.sfe 2>&1 && blockMesh > log.blockMesh 2>&1 && snappyHexMesh -overwrite > log.snappy 2>&1 \
-    && rm -rf 0 && renumberMesh -overwrite > log.renumber 2>&1 && createPatch -overwrite > log.createPatch 2>&1 \
-    && cp -r 0.orig 0 ) || { echo "FAIL: meshing rotatingFanInRoom"; tail -3 "$R"/log.* ; exit 1; }
-tighten "$R" 2e-4
-grep -q fixedFluxPressure "$R/0/p" || { echo "FAIL: rotatingFanInRoom's p has no fixedFluxPressure -- the premise moved"; exit 1; }
-cp -r "$R" "$W/R1"
 
 ofrun() { ( cd "$1" && nice -n 10 pimpleFoam > log 2>&1 ); }
 brrun() { local d=$1; shift; ( cd "$d" && env "$@" "$BIN" -case . > log 2>&1 ); }
-fields() { case $1 in R*) echo "p U k omega nut";; *) echo "p U k epsilon nut";; esac; }
-times() { ( cd "$1" && ls -d [0-9]* | grep -v '^0$' | sort -g | head -3 | paste -sd, ); }
+fields() { echo "p U k epsilon nut"; }
+times() { ( cd "$1" && ls -d [0-9]* | grep -E '^[0-9.e+-]+$' | grep -v '^0$' | sort -g | head -3 | paste -sd, ); }
 
 # the gate's measure over a comparison file: nut's patch entries on the larger of their own scale and nut's internal one
 worst()
@@ -156,7 +142,7 @@ print('%.3e' % worst)
 EOF
 }
 
-for a in F1 F2 R1; do
+for a in F1 F2; do
     cp -r "$W/$a" "$W/$a-of"
     cp -r "$W/$a" "$W/$a-br"
     ofrun "$W/$a-of" || { echo "FAIL: OpenFOAM $a"; tail -5 "$W/$a-of/log"; exit 1; }

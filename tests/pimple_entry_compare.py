@@ -9,7 +9,8 @@ rel is the entry's largest |a - b| over the largest |a| of the SAME entry, so a 
 next to the internal field's is judged on its own numbers (tools/foam_time_compare.py takes one scale a
 file). A `uniform` entry is expanded against the other side's list. An entry the reference writes without
 a `value` (zeroGradient, ...) is skipped; one written on one side only is reported and counts as rel inf.
-A patch that writes a `jump` (a fan's owner side, fixedJumpFvPatchField::write) adds the entry <patch>.jump.
+A patch that writes a `jump` (a fan's owner side, fixedJumpFvPatchField::write) adds the entry <patch>.jump, and one
+that writes a `gradient` (fixedGradientFvPatchField::write: fixedGradient, fixedFluxPressure) <patch>.gradient.
 The last line is `MAX <rel> <time> <field> <entry>` over everything printed. Measurement only: the
 caller holds the bound.
 """
@@ -86,6 +87,9 @@ def read_field(path):
         mj = re.search(r'(?:^|[\s;])jump\s', pb)
         if mj:
             out[m.group(1) + '.jump'] = value_of(pb[mj.end():])
+        mg = re.search(r'(?:^|[\s;])gradient\s', pb)
+        if mg:
+            out[m.group(1) + '.gradient'] = value_of(pb[mg.end():])
         k = be
     return out
 
