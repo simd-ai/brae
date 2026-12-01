@@ -442,6 +442,14 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
             else if (key == "transform")      { pi.transform = ts.next();      ts.expect(";"); }
             else if (key == "rotationAxis")   { ts.expect("("); pi.rotationAxis   = {ts.nextScalar(), ts.nextScalar(), ts.nextScalar()}; ts.expect(")"); ts.expect(";"); }
             else if (key == "rotationCentre") { ts.expect("("); pi.rotationCentre = {ts.nextScalar(), ts.nextScalar(), ts.nextScalar()}; ts.expect(")"); ts.expect(";"); }
+            else if (key == "separationVector")
+            {
+                ts.expect("(");
+                pi.separationVector = {ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                ts.expect(")");
+                ts.expect(";");
+                pi.hasSeparationVector = true;
+            }
             else if (key == "inGroups")   // wordList: "N(g1 g2 ...)" or "(g1 ...)"
             {
                 if (ts.peek() != "(") ts.next();                          // optional leading count token
