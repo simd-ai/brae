@@ -1203,6 +1203,10 @@ private:
     // so phiCorr is identically zero there. Measured on oscillatingInletACMI2D at t=0.01, OF's term is
     // 0 on inlet/outlet/walls/blockage and max 1.07e-04 on the two coupled patches.
     DeviceBuffer<scalar> amiPhiOld_, cycPhiOld_, amiFluxUold_, cycFluxUold_, ddtCorrIfOnes_;
+    // the interface ddtCorr's mask, per source face of ami_: 1 on a cyclicACMI's, 0 on a plain cyclicAMI's (the note above)
+    DeviceBuffer<scalar> amiDdtMask_;
+    void setAmiDdtMask(
+        const std::vector<AMIInterface>& amis);
     bool   ddtCorr_ = true;         // fvSolution PIMPLE/ddtCorr (OF pimpleControl.C:55, default true)
     bool   ddtCorrNoticed_ = false; // say once if the scheme is one brae has no ddtCorr form for
     long   timeIndex_ = -1;         // setTimeIndex; -1 = not set, which backward's first-step ddtCorr refuses
