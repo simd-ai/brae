@@ -332,6 +332,7 @@ SimplecSnGrad simplecSnGrad(
         ctorMark("deviceMesh built");
         cyc_  = buildDeviceCyclic(cyclics, g, fvp);
         ami_  = buildDeviceAMI(amis);
+        setAmiDdtMask(amis);
         for (const auto& c : cyclics) cycRuns_.push_back({c.patch, (label)c.faceCells.size()});
         for (const auto& a : amis)    amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
         // fan pairs (FanPatchField on p): the owner patch, both sides' runs in cyc_'s face order, the two sides' cells and
@@ -3792,20 +3793,28 @@ SimplecSnGrad simplecSnGrad(
                 // it serves here with an all-ones mask and no internal part.
                 DeviceBuffer<scalar> noInt;
                 auto ifDdtCorr = [&](const DeviceBuffer<scalar>& phiOld, const DeviceBuffer<scalar>& fUo,
-                                     const DeviceBuffer<scalar>& rAUface, DeviceBuffer<scalar>& phi)
+                                     const DeviceBuffer<scalar>& rAUface, DeviceBuffer<scalar>& phi,
+                                     const DeviceBuffer<scalar>* mask)
                 {
                     if (phi.size() == 0 || phiOld.size() != phi.size() || fUo.size() != phi.size()) return;
                     if (ddtCorrIfOnes_.size() != phi.size())
                         ddtCorrIfOnes_.copyFrom(std::vector<scalar>(phi.size(), scalar(1)));
                     deviceDdtCorrFlux(0, noInt, phiOld, noInt, fUo, noInt, rAUface,
-                                      ddtCorrIfOnes_, scalar(1)/deltaT_, noInt, phi);
+                                      mask && mask->size() == phi.size() ? *mask : ddtCorrIfOnes_, scalar(1)/deltaT_, noInt, phi);
                 };
+                // ...on a cyclicACMI's faces only: fvcDdtPhiCoeff zeroes the coupling coefficient on isA<cyclicAMIFvPatch>
+                // (ddtScheme.C:175-184), which a cyclicACMIFvPatch is not (it derives from coupledFvPatch), so the note on
+                // amiPhiOld_ holds -- but the correction was applied on every face of the interface, a plain cyclicAMI's
+                // too: pimpleFoam/RAS/rotatingFanInRoom run laminar on a static mesh had p 4.2e-02 from OpenFOAM's at step
+                // 2, and 1.3e-03 with `ddtCorr no` in both codes (Arrhenius 5960641). amiDdtMask_ is 1 on an ACMI's faces
+                // and 0 on a plain cyclicAMI's. CONTROL BRAE_CONTROL_AMI_DDTCORR_APPLIED=1: every face, as before.
+                static const bool amiDdtApplied = std::getenv("BRAE_CONTROL_AMI_DDTCORR_APPLIED") != nullptr;
                 if (hasAMI_)
                 {
                     DeviceBuffer<scalar> rAUfAmi;
                     deviceAmiFaceValue(ami_, rAU, rAUfAmi);       // fvc::interpolate(rAU) on the interface
                     if (dumpDdt) stageDump("stage_ddtCorr_amiPre", ami_.phi);
-                    ifDdtCorr(amiPhiOld_, amiFluxUold_, rAUfAmi, ami_.phi);
+                    ifDdtCorr(amiPhiOld_, amiFluxUold_, rAUfAmi, ami_.phi, amiDdtApplied ? nullptr : &amiDdtMask_);
                     if (dumpDdt) stageDump("stage_ddtCorr_amiPost", ami_.phi);
                 }
                 // ...and across a CYCLIC pair, where OpenFOAM's coefficient is the internal faces' own: fvcDdtPhiCoeff
@@ -3828,7 +3837,7 @@ SimplecSnGrad simplecSnGrad(
                     }
                     DeviceBuffer<scalar> rAUfCyc;
                     deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);    // fvc::interpolate(rAU) on the pair
-                    ifDdtCorr(cycPhiOld_, cycFluxUold_, rAUfCyc, cyc_.phi);
+                    ifDdtCorr(cycPhiOld_, cycFluxUold_, rAUfCyc, cyc_.phi, nullptr);
                 }
                 if (dumpDdt)
                 {
@@ -4970,6 +4979,7 @@ SimplecSnGrad simplecSnGrad(
             DeviceBuffer<scalar> phiKeep = std::move(ami_.phi);
             const std::vector<AMIInterface> amis = buildAMIInterfaces(m, g, fvp);
             ami_ = buildDeviceAMI(amis);
+            setAmiDdtMask(amis);
             if (phiKeep.size() == ami_.phi.size()) ami_.phi = std::move(phiKeep);
             amiRuns_.clear();
             for (const auto& a : amis) amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
@@ -6477,6 +6487,17 @@ SimplecSnGrad simplecSnGrad(
         // same size, so the same device block: a captured graph that reads pJump_ reads the new values
         pJump_.copyFrom(pJumpHost_);
         return true;
+    }
+
+    void DeviceSimpleSolver::setAmiDdtMask(
+        const std::vector<AMIInterface>& amis)
+    {
+        std::vector<scalar> mask;
+        for (const AMIInterface& a : amis)
+        {
+            mask.insert(mask.end(), a.ownCell.size(), a.acmi ? scalar(1) : scalar(0));
+        }
+        amiDdtMask_.copyFrom(mask);
     }
 
     std::map<std::string, std::vector<scalar>> DeviceSimpleSolver::fixedFluxPressureGradients(

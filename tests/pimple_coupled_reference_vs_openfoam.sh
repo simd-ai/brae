@@ -14,8 +14,8 @@
 #       shipped, three steps at its deltaT 0.2. STAGED: ddtSchemes Euler, because the shipped backward with ddtCorr across a
 #       cyclic pair is refused by name (brae does not carry the pair's flux two levels back).
 #   A1  pimpleFoam/laminar/mixerVesselAMI2D (rotating rotor, cyclicAMI, closed vessel, pRefCell 0), its first step at deltaT
-#       1e-3. ONLY the first step: from the second, the rotating AMI is off OpenFOAM by its own gap (U 6e-03 at step 2 with
-#       the reference right or wrong), which is not this one's and is open.
+#       1e-3. ONLY the first step: from the second, brae applied ddtCorr across the plain cyclicAMI, which OpenFOAM does not
+#       (U 6e-03 at step 2 with the reference right or wrong); that is held by tests/pimple_ami_coupling_vs_openfoam.sh.
 #
 # CHECKS: each entry of p (its level included), U and nut on the larger of its own scale and its field's internal one (a patch
 # whose own values are round-off -- mixerVesselAMI2D's static `stator`, a movingWallVelocity at 1.7e-14 in OpenFOAM and 0 in
