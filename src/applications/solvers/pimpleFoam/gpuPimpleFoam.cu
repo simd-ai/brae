@@ -617,6 +617,24 @@ try
         solver.setAdvectiveDdtScheme(advDdt);
         std::printf("  advective U patch(es): ddt scheme `%s` (the entry `U` looks up)\n", advDdt.c_str());
     }
+    // turbulentDigitalFilterInlet U patches: FSM's correlation coefficients follow deltaT under adjustTimeStep; the digital
+    // filter's do not, which OpenFOAM's constructor warns about and runs (turbulentDigitalFilterInletFvPatchField.C:277-283).
+    // On a moving mesh the patch the box was built on moves: not ported, refused by name
+    if (solver.hasDfmInlet())
+    {
+        if (meshMotion.active || vclMotion.active)
+        {
+            throw std::runtime_error("brae: a turbulentDigitalFilterInlet U patch on a moving mesh is not ported (its "
+                                     "virtual plane and AMI are built once on the patch as it is).");
+        }
+        solver.setDfmAdjustTimeStep(clock.has_value());
+        if (clock.has_value())
+        {
+            std::printf("  NOTICE turbulentDigitalFilterInlet: under adjustTimeStep the digital filter keeps the kernels of "
+                        "its first step; OpenFOAM warns \"Varying time-step computations are not supported by the digital "
+                        "filter method\" and runs the same (the forward-stepwise method recomputes its coefficients)\n");
+        }
+    }
     // CrankNicolson RESTART: if the previous run wrote the ddt0 fields (present in the restart time dir), reload them and
     // prime the time state so the FIRST resumed step is full CN using the exact stored old ddt -> seamless (like OF's
     // DDt0Field). Fresh start / no ddt0 file -> ddt0 stays 0 and the first step Euler-bootstraps, exactly as before.

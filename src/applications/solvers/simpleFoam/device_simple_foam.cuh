@@ -804,6 +804,12 @@ public:
     bool hasAdvective() const { return hasAdvective_; }
     void setAdvectiveDdtScheme(const std::string& entry);
 
+    // turbulentDigitalFilterInlet U patches. Their updateCoeffs draws a new value at each time index
+    // (turbulentDigitalFilterInletFvPatchField.C:376-403), the first one initialising the box and its AMI with that step's
+    // deltaT; FSM's C1 and C2 follow deltaT under adjustTimeStep (IntegralScaleBox.C:466-473), which the caller says.
+    bool hasDfmInlet() const { return !dfm_.empty(); }
+    void setDfmAdjustTimeStep(bool on) { dfmAdjustTimeStep_ = on; }
+
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
     // patch's dbU_ refValue on the device). setTime feeds the current time to the snippet's `t`.
@@ -1041,6 +1047,19 @@ private:
     DeviceBuffer<scalar> UbOld2_[3];
     int advScheme_ = -1;
     void updateAdvective();
+    // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
+    // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
+    struct DfmInlet
+    {
+        std::shared_ptr<cpu::dfm::Generator> gen;
+        label offset = 0;
+        label count = 0;
+        cpu::dfm::PatchData data;
+        long lastIndex = -1;
+    };
+    std::vector<DfmInlet> dfm_;
+    bool dfmAdjustTimeStep_ = false;
+    void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
     // first step bootstraps to Euler as backwardDdtScheme does while timeIndex < 2)
     scalar restartDeltaT0_ = 0;

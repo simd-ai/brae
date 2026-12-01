@@ -283,3 +283,25 @@ set_tests_properties(pimple_ami_translational_vs_openfoam PROPERTIES SKIP_RETURN
 add_test(NAME pimple_advective_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_advective_vs_openfoam.sh)
 set_tests_properties(pimple_advective_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# OpenFOAM's Random (of_random.cuh), bit for bit against libOpenFOAM's own sample01 and GaussNormal; a control.
+add_executable(test_of_random ${PROJECT_SOURCE_DIR}/tests/test_of_random.cu)
+target_include_directories(test_of_random PRIVATE ${BRAE_HEADER_DIRS})
+add_test(NAME random_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/random_vs_openfoam.sh)
+set_tests_properties(random_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+                     ENVIRONMENT "BRAE_TEST_OF_RANDOM=$<TARGET_FILE:test_of_random>")
+
+# The digital-filter inlet's statistics over 20000 steps (mean, stresses, time and lateral correlations), DFM and FSM; three
+# controls. Host only.
+add_executable(test_dfm_statistics ${PROJECT_SOURCE_DIR}/tests/test_dfm_statistics.cu)
+target_include_directories(test_dfm_statistics PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_dfm_statistics PRIVATE brae_core)
+add_test(NAME dfm_statistics COMMAND bash ${PROJECT_SOURCE_DIR}/tests/dfm_statistics.sh)
+set_tests_properties(dfm_statistics PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_TEST_DFM_STATISTICS=$<TARGET_FILE:test_dfm_statistics>")
+
+# The digital-filter inlet (DFM, FSM) against OpenFOAM, instantaneously, time() pinned in both: planeChannel's setups on the
+# coarsened fixture, a restart; five controls.
+add_test(NAME pimple_dfm_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_dfm_inlet_vs_openfoam.sh)
+set_tests_properties(pimple_dfm_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

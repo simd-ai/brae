@@ -725,6 +725,52 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
+        // DIGITAL-FILTER INLETS: each patch's faces on the mesh points (the AMI's source), the points they use (the box's
+        // bounding box), and its normals and areas, on the layout of dbU_
+        {
+            label offset = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const auto* dfm = dynamic_cast<const TurbulentDigitalFilterInletPatchField*>(U.boundary[pi].get());
+                if (dfm)
+                {
+                    DfmInlet in;
+                    in.gen = dfm->generator();
+                    in.offset = offset;
+                    in.count = fvp[pi].size;
+                    in.data.faces.points = &m.points();
+                    std::vector<char> used(m.points().size(), 0);
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        const label f = fvp[pi].start + i;
+                        std::vector<label> face(static_cast<std::size_t>(m.faceSize(f)));
+                        for (label k = 0; k < m.faceSize(f); ++k)
+                        {
+                            face[static_cast<std::size_t>(k)] = m.faceVert(f, k);
+                            if (!used[static_cast<std::size_t>(face[static_cast<std::size_t>(k)])])
+                            {
+                                used[static_cast<std::size_t>(face[static_cast<std::size_t>(k)])] = 1;
+                                in.data.points.push_back(m.points()[static_cast<std::size_t>(face[static_cast<std::size_t>(k)])]);
+                            }
+                        }
+                        in.data.faces.faces.push_back(std::move(face));
+                        in.data.nf.push_back(fvp[pi].nf[i]);
+                        in.data.Sf.push_back(g.Sf()[f]);
+                        in.data.magSf.push_back(g.magSf()[f]);
+                    }
+                    dfm_.push_back(std::move(in));
+                }
+                offset += fvp[pi].size;
+            }
+            if (!dfm_.empty() && offset != dbU_.comp[0].n)
+            {
+                throw std::runtime_error("brae: the digital-filter inlets' faces do not span the device boundary");
+            }
+        }
         // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
         // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
         // re-derived from the valueFraction the assembly has just switched, as before.
@@ -2393,6 +2439,12 @@ SimplecSnGrad simplecSnGrad(
             else
                 deviceUpdateMixedFreestream(dbU_, dbP_, phiBnd_, Uk_[0], Uk_[1], Uk_[2],
                                             compressible_ ? &rhoBnd_ : nullptr);   // phiBnd_ is a MASS flux
+        }
+        // turbulentDigitalFilterInlet: updateCoeffs inside this assembly's fvMatrix constructor draws the step's value, once a
+        // time index; fvc::grad(U) and the flux the correctors build read it from here on
+        if (!dfm_.empty())
+        {
+            updateDfmInlets();
         }
         // advective: its updateCoeffs runs inside this assembly's fvMatrix constructor, on the flux the last corrector left and
         // this step's old-time patch values (advectiveFvPatchField.C:171-319). The assembly's fvc::grad(U) then reads the
@@ -5624,6 +5676,41 @@ SimplecSnGrad simplecSnGrad(
             v[i] = vector{x[i], y[i], z[i]};
         }
         return v;
+    }
+
+    void DeviceSimpleSolver::updateDfmInlets()
+    {
+        if (timeIndex_ < 0)
+        {
+            throw std::runtime_error("brae: a digital-filter inlet reached its update with no time index set (setTimeIndex)");
+        }
+        for (DfmInlet& in : dfm_)
+        {
+            if (in.lastIndex == timeIndex_)
+            {
+                continue;
+            }
+            // curTimeIndex_ == -1: initialisePatch() first (turbulentDigitalFilterInletFvPatchField.C:383-386), with the
+            // deltaT of the step that asks
+            if (!in.gen->initialised())
+            {
+                in.gen->initialise(in.data, deltaT_);
+            }
+            const std::vector<vector> v = in.gen->values(deltaT_, dfmAdjustTimeStep_);
+            std::vector<scalar> c(static_cast<std::size_t>(in.count));
+            for (int k = 0; k < 3; ++k)
+            {
+                for (label i = 0; i < in.count; ++i)
+                {
+                    const vector& u = v[static_cast<std::size_t>(i)];
+                    c[static_cast<std::size_t>(i)] = k == 0 ? u.x : (k == 1 ? u.y : u.z);
+                }
+                cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
+                                     static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
+                          "digital-filter inlet values");
+            }
+            in.lastIndex = timeIndex_;
+        }
     }
 
     void DeviceSimpleSolver::setAdvectiveDdtScheme(const std::string& entry)
