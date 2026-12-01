@@ -360,10 +360,10 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
     // BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1: the projected-polygon overlap for every pair, as before.
     static const bool projectedWeightsControl = std::getenv("BRAE_CONTROL_AMI_PROJECTED_WEIGHTS") != nullptr;
     std::map<label, cpu::ami::Weights> portedByOwner;
-    auto portedPatch = [&](const FvPatch& P) -> cpu::ami::Patch
+    auto portedPatch = [&](const FvPatch& P, const std::vector<vector>* points) -> cpu::ami::Patch
     {
         cpu::ami::Patch a;
-        a.points = &m.points();
+        a.points = points;
         a.faces.resize(static_cast<std::size_t>(P.size));
         for (label i = 0; i < P.size; ++i)
         {
@@ -402,9 +402,8 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             const scalar angle = std::atan2(dot(cross(perpN, perpO), axis), dot(perpN, perpO));
             ai.forwardT = rotationTensor(axis, angle);
         }
-        // translational period = mean(Cf_tgt) - mean(Cf_src). Robust for NON-conforming patches (faces are not
-        // ordered to match, so a face-0 difference is wrong): = the period vector for translational periodicity, ~=0
-        // for coincident non-conformal joins. (A dict separationVector would override this; not yet read.)
+        // The centroid difference, mean(Cf_tgt) - mean(Cf_src), is what a plain cyclicAMI took before it read its own
+        // separationVector (below); it remains the control's, and a rotational pair's unused separation.
         // cyclicACMI carries NO transform: the two patches are CO-LOCATED (OF's blockMeshDict gives
         // them the same faces) and any offset between their centroids is the physical slide of the
         // moving zone, not a period. Inferring a period there is catastrophic and silent -- measured on
@@ -431,15 +430,32 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
         // faceted surfaces is not zero: pimpleFoam/RAS/rotatingFanInRoom's AMI cylinder (noOrdering, 6984 and 7096 faces)
         // was shifted by it, and every face within 5% of its top and bottom edges took overlaps across the edge --
         // coverage 0.934..1.151 where OpenFOAM's is 0.9998..1.0256 -- and the flux across the interface 2-2.5% off
-        // (Arrhenius 5967591, 5967713). (Under translational the centroid difference still stands in for the
-        // dictionary's separationVector, which is not read: open.) CONTROL BRAE_CONTROL_AMI_INFERRED_SEPARATION=1: the
-        // centroid difference for every plain cyclicAMI, as before.
+        // (Arrhenius 5967591, 5967713). CONTROL BRAE_CONTROL_AMI_INFERRED_SEPARATION=1: the centroid difference for every
+        // plain cyclicAMI, as before.
         static const bool inferredSeparation = std::getenv("BRAE_CONTROL_AMI_INFERRED_SEPARATION") != nullptr;
         const bool colocated = pinfo[pi].transform != "translational" && pinfo[pi].transform != "rotational";
         // (under BRAE_CONTROL_AMI_INFERRED_SEPARATION the pair is not colocated, and takes this file's overlap with the shift,
         // as before both changes)
-        const bool faceAreaWeightPort = !projectedWeightsControl && !ai.acmi && !isPeriodic && colocated && !inferredSeparation;
-        if (!ai.acmi && !isPeriodic && (!colocated || inferredSeparation))
+        // A TRANSLATIONAL pair takes the dictionary's separationVector, as cyclicAMIPolyPatch does (it reads it MUST_READ,
+        // cyclicAMIPolyPatch.C:733-735, and transformPosition subtracts it from the neighbour's points): brae took the difference
+        // of the two patches' mean face centres, which is the period only where both sides are faceted alike -- two sides graded
+        // differently put a cross-stream component in it, and every face was matched against shifted partners. A translational
+        // pair without the entry is refused, as OpenFOAM refuses it. It then takes OpenFOAM's weights too, built on the owner's
+        // neighbour points shifted by the owner's separationVector (resetAMI). CONTROL BRAE_CONTROL_AMI_INFERRED_SEPARATION=1:
+        // the centroid difference, as before.
+        const bool translationalPair = pinfo[pi].transform == "translational";
+        if (!ai.acmi && !isPeriodic && translationalPair && !inferredSeparation && !pinfo[pi].hasSeparationVector)
+        {
+            throw std::runtime_error("brae AMI: patch `" + pinfo[pi].name + "` is a cyclicAMI with `transform translational` and no "
+                                     "separationVector; OpenFOAM reads it MUST_READ (cyclicAMIPolyPatch.C:733-735).");
+        }
+        const bool faceAreaWeightPort = !projectedWeightsControl && !ai.acmi && !isPeriodic && !inferredSeparation
+                                     && (colocated || translationalPair);
+        if (!ai.acmi && !isPeriodic && translationalPair && !inferredSeparation)
+        {
+            ai.separation = pinfo[pi].separationVector;
+        }
+        else if (!ai.acmi && !isPeriodic && (!colocated || inferredSeparation))
         {
             vector cS{0,0,0}, cT{0,0,0};
             for (label i = 0; i < S.size; ++i) cS += g.Cf()[S.start+i];
@@ -805,7 +821,22 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             auto w = portedByOwner.find(own);
             if (w == portedByOwner.end())
             {
-                w = portedByOwner.emplace(own, cpu::ami::faceAreaWeight(portedPatch(fvp[own]), portedPatch(fvp[nbr]))).first;
+                // a translational pair's neighbour points moved onto the owner by the OWNER's separationVector
+                // (cyclicAMIPolyPatch::resetAMI, transformPosition: point - separation)
+                std::vector<vector> shifted;
+                const std::vector<vector>* nbrPoints = &m.points();
+                if (pinfo[own].transform == "translational")
+                {
+                    const vector sep = pinfo[own].separationVector;
+                    shifted = m.points();
+                    for (vector& q : shifted)
+                    {
+                        q = vector{q.x - sep.x, q.y - sep.y, q.z - sep.z};
+                    }
+                    nbrPoints = &shifted;
+                }
+                w = portedByOwner.emplace(own, cpu::ami::faceAreaWeight(portedPatch(fvp[own], &m.points()),
+                                                                         portedPatch(fvp[nbr], nbrPoints))).first;
             }
             const bool isOwner = ai.patch == own;
             const auto& addr = isOwner ? w->second.srcAddress : w->second.tgtAddress;

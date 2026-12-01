@@ -36,6 +36,10 @@ struct PatchInfo
     std::string transform;       // cyclic: "translational" / "rotational" / "unknown"
     vector      rotationAxis{0, 0, 1};    // cyclic rotational: axis direction
     vector      rotationCentre{0, 0, 0};  // cyclic rotational: a point on the axis
+    // cyclicAMI translational: the dictionary's separationVector (cyclicAMIPolyPatch.C:733-735 reads it, MUST_READ), which
+    // transformPosition subtracts from the neighbour's points; hasSeparationVector says it was given
+    vector      separationVector{0, 0, 0};
+    bool        hasSeparationVector = false;
     // cyclicACMI `scale` (OF cyclicACMIPolyPatch: PatchFunction1<scalar>::NewIfPresent(*this, "scale")):
     // a PRESCRIBED open-area fraction multiplying the geometric overlap mask, re-evaluated every step:
     //     scaledMask = min(1 - tol, max(tol, scale(t)*mask))
