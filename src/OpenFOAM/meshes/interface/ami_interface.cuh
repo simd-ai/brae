@@ -436,7 +436,9 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
         // centroid difference for every plain cyclicAMI, as before.
         static const bool inferredSeparation = std::getenv("BRAE_CONTROL_AMI_INFERRED_SEPARATION") != nullptr;
         const bool colocated = pinfo[pi].transform != "translational" && pinfo[pi].transform != "rotational";
-        const bool faceAreaWeightPort = !projectedWeightsControl && !ai.acmi && !isPeriodic && colocated;
+        // (under BRAE_CONTROL_AMI_INFERRED_SEPARATION the pair is not colocated, and takes this file's overlap with the shift,
+        // as before both changes)
+        const bool faceAreaWeightPort = !projectedWeightsControl && !ai.acmi && !isPeriodic && colocated && !inferredSeparation;
         if (!ai.acmi && !isPeriodic && (!colocated || inferredSeparation))
         {
             vector cS{0,0,0}, cT{0,0,0};
