@@ -3791,21 +3791,55 @@ SimplecSnGrad simplecSnGrad(
                 // (cycPhiOld_, cycFluxUold_; from Uf.oldTime() on a moving mesh); interpolate(rAU) is the pair's
                 // weighted value. Both were built and never applied: on RAS/TJunctionFan with p a plain cyclic, U was
                 // 5.4e-02 from OpenFOAM's at step 2, and within 2.1e-10 with `ddtCorr no` in both codes (Arrhenius
-                // 5893993). backward's form needs the pair's second old flux, which is not carried: refused. CONTROL
-                // BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED=1: omitted, as before
+                // 5893993). CONTROL BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED=1: omitted, as before.
+                //
+                // UNDER `backward`, from its second step, the pair takes backward's own form, as the internal faces do:
+                // (coefft0*phi_o - coefft00*phi_oo) - (Sf & interpolate(coefft0*U_o - coefft00*U_oo)) with the coefficient
+                // on the single old level (backwardDdtScheme.C:738-776); the pair's second levels (cycPhiOld2_,
+                // cycFluxUold2_) are aged in advanceTime. On its first step it takes Euler's form, as the internal faces
+                // do (deltaT0_ GREAT while the time index is below 2). It was refused at every step: periodicPlaneChannel
+                // as shipped (backward, cyclic both ways) did not run. Still refused by name: a moving mesh (the pair's Uf
+                // two levels back is not carried) and a restart whose first step has no second level on the pair.
+                // CONTROL BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1: Euler's form across the pair at every step.
                 static const bool cycDdtOmitted = std::getenv("BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED") != nullptr;
+                static const bool cycBackwardEulerForm = std::getenv("BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM") != nullptr;
                 if (hasCyclic_ && !cycDdtOmitted)
                 {
-                    if (ddtScheme_ == DdtScheme::backward)
-                    {
-                        throw std::runtime_error(
-                            "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair. backward's correction reads the "
-                            "pair's flux two time levels back (backwardDdtScheme.C:738-776), which brae does not carry; "
-                            "refused rather than apply Euler's form there. `ddtCorr no;` in PIMPLE, or Euler, runs.");
-                    }
                     DeviceBuffer<scalar> rAUfCyc;
                     deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);    // fvc::interpolate(rAU) on the pair
-                    ifDdtCorr(cycPhiOld_, cycFluxUold_, rAUfCyc, cyc_.phi, nullptr);
+                    if (backwardCorr && !cycBackwardEulerForm)
+                    {
+                        if (ufActive_)
+                        {
+                            throw std::runtime_error(
+                                "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair on a moving mesh. backward's "
+                                "correction reads the pair's face velocity two time levels back (backwardDdtScheme.C, "
+                                "fvcDdtUfCorr), which brae does not carry; refused rather than apply another form.");
+                        }
+                        if (cycPhiOld2_.size() != cycPhiOld_.size() || cycFluxUold2_.size() != cycFluxUold_.size())
+                        {
+                            throw std::runtime_error(
+                                "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair on a step with no second old "
+                                "level on the pair (a restart's first step); refused rather than apply another form.");
+                        }
+                        const DdtCoeffs dc = ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
+                        DeviceBuffer<scalar> eff;
+                        deviceCopy(eff, cycPhiOld_);
+                        deviceScale(eff, dc.coefft0);
+                        deviceAxpy(-dc.coefft00, cycPhiOld2_, eff);
+                        deviceAxpy(-dc.coefft0, cycFluxUold_, eff);
+                        deviceAxpy(+dc.coefft00, cycFluxUold2_, eff);
+                        if (ddtCorrIfOnes_.size() != cyc_.phi.size())
+                        {
+                            ddtCorrIfOnes_.copyFrom(std::vector<scalar>(cyc_.phi.size(), scalar(1)));
+                        }
+                        deviceDdtCorrFlux(0, noInt, cycPhiOld_, noInt, cycFluxUold_, noInt, rAUfCyc, ddtCorrIfOnes_,
+                                          scalar(1)/deltaT_, noInt, cyc_.phi, nullptr, &eff);
+                    }
+                    else
+                    {
+                        ifDdtCorr(cycPhiOld_, cycFluxUold_, rAUfCyc, cyc_.phi, nullptr);
+                    }
                 }
                 if (dumpDdt)
                 {
@@ -5753,9 +5787,20 @@ SimplecSnGrad simplecSnGrad(
         // that IS the flux buffer -- so it is saved and put back around the call.
         if (hasCyclic_ && cyc_.phi.size())
         {
+            // ...and the pair's second levels, backward's: phi.oldTime().oldTime() aged as the internal faces' is, and
+            // flux(U.oldTime().oldTime()) rebuilt from U_oo as the internal faces' fUo2 is
+            if (cycPhiOld_.size() == cyc_.phi.size())
+            {
+                deviceCopy(cycPhiOld2_, cycPhiOld_);
+            }
             deviceCopy(cycPhiOld_, cyc_.phi);
             interfaceFlux(cyc_, Uold_[0], Uold_[1], Uold_[2]);
             deviceCopy(cycFluxUold_, cyc_.phi);
+            if (Uold2_[0].size() == Uold_[0].size() && Uold2_[0].size() > 0)
+            {
+                interfaceFlux(cyc_, Uold2_[0], Uold2_[1], Uold2_[2]);
+                deviceCopy(cycFluxUold2_, cyc_.phi);
+            }
             deviceCopy(cyc_.phi, cycPhiOld_);
         }
         if (hasAMI_ && ami_.phi.size())
