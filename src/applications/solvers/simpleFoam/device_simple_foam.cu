@@ -4469,16 +4469,30 @@ SimplecSnGrad simplecSnGrad(
                 }
                 if (hasAMI_)    interfaceLapCorrP(ami_, rAtU, gx, gy, gz, bp_, ffcPami);
             }
-            // No fixedValue-p patch -> singular all-Neumann pressure. cyclic/AMI use a tiny SYMMETRIC diagonal shift
-            // (the periodic RHS is zero-mean); non-cyclic keeps the OF single-cell setReference (doubles a fresh diag).
+            // No fixedValue-p patch -> singular all-Neumann pressure: pEqn.setReference(pRefCell, pRefValue), which adds
+            // diag()[ref] to the reference cell's diagonal and diag()[ref]*pRefValue to its source. diag() is the internal
+            // faces' sum (pD_); here diagCp_ already holds the interface coefficients a cyclic or AMI pair folds in above,
+            // so the increment is taken from pD_. The cyclic/AMI path instead shifted every diagonal by -1e-10 mean|diag|,
+            // which leaves the level free: on pimpleFoam/laminar/mixerVesselAMI2D brae's p at the reference cell went
+            // -26, -6875, -20564 over three steps where OpenFOAM's stays -1e-05 (Arrhenius 5960846). Without a coupled pair
+            // the two increments are the same number (a zeroGradient or fixedGradient wall folds nothing into the
+            // diagonal). CONTROL BRAE_CONTROL_REFERENCE_DIAGONAL_SHIFT=1: the shift, as before.
             if (ctl_.needRef)
             {
-                if (hasCyclic_ || hasAMI_)
+                static const bool diagonalShift = std::getenv("BRAE_CONTROL_REFERENCE_DIAGONAL_SHIFT") != nullptr;
+                if ((hasCyclic_ || hasAMI_) && diagonalShift)
                 {
                     const scalar eps = -1e-10 * (deviceSumMag(diagCp_) / nC_);
                     deviceAxpy(eps, ones_, diagCp_);
                 }
-                else deviceSetReference(diagCp_, bp_, ctl_.pRefCell, ctl_.pRefValue);
+                else if (hasCyclic_ || hasAMI_)
+                {
+                    deviceSetReferenceFrom(diagCp_, bp_, ctl_.pRefCell, ctl_.pRefValue, pD_);
+                }
+                else
+                {
+                    deviceSetReference(diagCp_, bp_, ctl_.pRefCell, ctl_.pRefValue);
+                }
             }
             if (hasCyclic_ || hasAMI_)
             {
@@ -5216,14 +5230,25 @@ SimplecSnGrad simplecSnGrad(
             }
             // pcorr inherits p's reference requirement exactly: its patches are fixedValue wherever p's
             // fix a value, so it is singular in precisely the cases p is.
+            // ...and pcorr's the same way, at the cell CorrectPhi names, pcorrEqn.setReference(0, 0) (CorrectPhi.C:106), its
+            // increment the internal faces' sum. (The path without a coupled pair takes pRefCell there: the same cell unless
+            // the case moves pRefCell off 0; open, ungated.)
             if (ctl_.needRef)
             {
-                if (hasCyclic_ || hasAMI_)
+                static const bool diagonalShift = std::getenv("BRAE_CONTROL_REFERENCE_DIAGONAL_SHIFT") != nullptr;
+                if ((hasCyclic_ || hasAMI_) && diagonalShift)
                 {
                     const scalar eps = -1e-10 * (deviceSumMag(diagC) / nC_);
                     deviceAxpy(eps, ones_, diagC);
                 }
-                else deviceSetReference(diagC, b, ctl_.pRefCell, scalar(0));
+                else if (hasCyclic_ || hasAMI_)
+                {
+                    deviceSetReferenceFrom(diagC, b, 0, scalar(0), pcD);
+                }
+                else
+                {
+                    deviceSetReference(diagC, b, ctl_.pRefCell, scalar(0));
+                }
             }
             // Jacobi-PCG, not the AMG path p uses: amgGalerkin re-coarsens the shared hierarchy in place,
             // and pcorr is a unit-diffusivity Poisson solved to a loose tolerance once per mesh move --

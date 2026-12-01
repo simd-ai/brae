@@ -104,6 +104,15 @@ scalar deviceAdjustPhi(const DeviceBuffer<label>& adjustable,
 // fvMatrix::setReference (no-pressure-reference cases): pin the singular pressure system at refCell.
 // OF: source[ref] += diag[ref]*refValue; diag[ref] += diag[ref]. Call BEFORE the AMG coarsening + normFactor.
 void deviceSetReference(DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& b, label refCell, scalar refValue);
+// fvMatrix::setReference where the folded diagonal holds more than OpenFOAM's diag(): source[ref] += rawDiag[ref]*refValue,
+// diag[ref] += rawDiag[ref], rawDiag the matrix's own diagonal (fvMatrixSolve.C setReference reads diag(), which holds the
+// internal faces' sum; the boundary and interface coefficients are added only when the system is solved)
+void deviceSetReferenceFrom(
+    DeviceBuffer<scalar>& diag,
+    DeviceBuffer<scalar>& b,
+    label refCell,
+    scalar refValue,
+    const DeviceBuffer<scalar>& rawDiag);
 
 // fvMatrix::relax, relaxedDiag[c] = max(|diag + sum|ic||, sumOff)/alpha - sum(ic) ; delta = relaxedDiag-diag.
 // iCbnd = the (isotropic) boundary internalCoeffs scalar; the per-component source gains delta*psi (caller).
