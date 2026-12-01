@@ -69,8 +69,8 @@ The turbulence scalars' gradients come from each field's own `grad(k)`, `grad(ep
 `default` as OpenFOAM's lookup does: kOmegaSST's CDkOmega, the corrected laplacian's non-orthogonal correction and
 limitedLinear's limiter take them, and each `linearUpwind` takes the gradient its own div entry names. A two-equation
 case whose `grad(k)` or `grad(epsilon|omega)` resolves to anything but Gauss linear, optionally `cellLimited` (minmod),
-is refused. Open: CDkOmega's two gradients do not include the coupled faces of a cyclic or AMI patch (the transport
-equations' gradients do); no gated case has both.
+is refused. CDkOmega's two gradients include the coupled faces of a cyclic or AMI patch, as the transport equations' do
+(gated on pimpleFoam/RAS/rotatingFanInRoom, `tests/pimple_ami_coupling_vs_openfoam.sh`).
 
 ## Physics & function objects
 
