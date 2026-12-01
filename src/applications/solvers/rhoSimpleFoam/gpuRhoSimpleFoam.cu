@@ -444,6 +444,28 @@ int main(int argc, char** argv)
                 "brae: rhoSimpleFoam supports kOmegaSST and kEpsilon so far. SpalartAllmaras and "
                 "realizableKE are not rho-weighted, and running one down the incompressible path gives a "
                 "converged wrong answer, so they are refused instead.");
+        // A gradient this path takes, resolved to leastSquares, is refused: rhoSimpleStep computes every gradient as a Gauss
+        // one (refuseDeviceDriverLeastSquares). It ran Gauss linear there with a warning. Beyond grad(p), grad(U) and the
+        // turbulence fields, the energy's gradient is taken by its limitedLinear limiter and its corrected laplacian, the
+        // kinetic term's by its own limitedLinear limiter (EEqn.H: K for h, Ekp for e). The OF-mirror arms compute it.
+        {
+            std::vector<std::string> taken;
+            if (ctl.turbulent)
+            {
+                taken = {"k", ctl.sst ? "omega" : "epsilon"};
+            }
+            if (ctl.limitedHe || ctl.nonOrth)   // the correction flux, not the coefficients (solver_controls.cuh)
+            {
+                taken.push_back(tc.internalEnergy ? "e" : "h");
+            }
+            if (ctl.limitedKin)
+            {
+                taken.push_back(tc.internalEnergy ? "Ekp" : "K");
+            }
+            refuseDeviceDriverLeastSquares(caseDir, taken,
+                                           "rhoSimpleFoam (default path; the OF-mirror, BRAE_RHOSIMPLEFOAM_MIRROR=1 or "
+                                           "cuda, computes leastSquares)");
+        }
 
         // div(phi,h|e) linearUpwind is HONOURED: measured against OF on the heated duct it agrees to
         // 8.2e-7, i.e. as well as upwind does. An earlier measurement said otherwise (7.1e-2) and was

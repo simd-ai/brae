@@ -181,11 +181,11 @@ inline std::string fvSchemesBlock(const std::string& all, const std::string& nam
 // turbulence field's gradient or a linearUpwind/LUST/DEShybrid gradient resolves to leastSquares -- the named entry, a
 // quoted (regex) entry it matches, else `default` (schemesLookupDetail.C:76-89) -- would run the Gauss gradient in its
 // place. Returns each such name with the scheme it resolved to (`grad(k) resolves to \`leastSquares\``, the form the
-// closures' own refusal takes); the drivers refuse them. `turbulence` lists the
-// transported turbulence fields of the case's model.
+// closures' own refusal takes); the drivers refuse them. `fields` lists the other fields whose gradient the driver
+// takes for this case: the transported turbulence fields, and on rhoSimpleFoam the energy and kinetic terms.
 inline std::vector<std::string> deviceDriverLeastSquaresGrads(
     const std::string& caseDir,
-    const std::vector<std::string>& turbulence)
+    const std::vector<std::string>& fields)
 {
     const std::string all = readFvSchemesText(caseDir);
     auto statements = [&all](const char* block)
@@ -223,7 +223,7 @@ inline std::vector<std::string> deviceDriverLeastSquaresGrads(
     };
     const auto grads = statements("gradSchemes");
     std::vector<std::string> names = {"grad(p)", "grad(U)"};
-    for (const std::string& f : turbulence)
+    for (const std::string& f : fields)
     {
         names.push_back("grad(" + f + ")");
     }
@@ -319,10 +319,10 @@ inline std::vector<std::string> deviceDriverLeastSquaresGrads(
 // The refusal for deviceDriverLeastSquaresGrads, one message for both drivers and `brae check`
 inline void refuseDeviceDriverLeastSquares(
     const std::string& caseDir,
-    const std::vector<std::string>& turbulence,
+    const std::vector<std::string>& fields,
     const char* driver)
 {
-    const std::vector<std::string> hit = deviceDriverLeastSquaresGrads(caseDir, turbulence);
+    const std::vector<std::string> hit = deviceDriverLeastSquaresGrads(caseDir, fields);
     if (hit.empty())
     {
         return;
@@ -1295,8 +1295,9 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 }
                 // #14: brae computes gradients via Gauss linear only. These are valid ALTERNATIVE discretisations
                 // (not wrong answers), so warn-once rather than fail -- the user should know brae is approximating.
-                // leastSquares: the drivers built on DeviceSimpleSolver refuse it where their own gradients would take it
-                // (refuseDeviceDriverLeastSquares); the rhoSimpleFoam drivers that share this parse resolve it themselves
+                // leastSquares: every driver built on DeviceSimpleSolver -- simpleFoam, pimpleFoam and rhoSimpleFoam's
+                // default path -- refuses it where its own gradients would take it (refuseDeviceDriverLeastSquares). The
+                // rhoSimpleFoam OF-mirror arms, which share this parse, compute it (parseFieldGradScheme there).
                 (void)warnedLeastSq;
                 if (inGrad && !warnedCellMD && ln.find("cellMDLimited") != std::string::npos)
                 { warnedCellMD = true; std::fprintf(stderr, "brae WARNING: grad limiter 'cellMDLimited' is not applied (runs unlimited)\n"); }
