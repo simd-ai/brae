@@ -29,9 +29,12 @@
 #include "near_wall_dist.cuh"   // closestPointOnTriangle, pointToFaceDist, nwdGreat (= OF correctWalls)
 #include "inter_phase_time.cuh"
 #include "patch_wave_cpp.cuh"   // PatchWaveRunner: the wave run elsewhere
+#include "face_area_weight_ami_cpp.cuh"   // the AMI a cyclicAMI carries the wave across
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -131,6 +134,113 @@ inline std::vector<scalar> cellWallDist(
         }
     if (!anyWall) return y;                                   // no walls -> all GREAT (no SST near-wall branch)
 
+    // THE WAVE CROSSES A COUPLED PAIR, as FaceCellWave's does: handleCyclicPatches, then handleAMICyclicPatches
+    // (FaceCellWave.C:665-858), at the top of iterate() and at the end of every cellToFace() (:1185-1245). Without it the
+    // wave stopped at the pair and a cell took the nearest wall on its own side: on pimpleFoam/RAS/rotatingFanInRoom, whose
+    // fan sits inside a cyclicAMI cylinder, y differed from OpenFOAM's on 17,511 of 134,820 cells, up to 6x (0.957 where
+    // OpenFOAM has 0.159, beside the room side of the AMI), and omega in those cells was 0.165 where OpenFOAM's is 0.100
+    // (Arrhenius 5970242, 5969958). Ported: a plain cyclic whose transform is not rotational, and a cyclicAMI with no
+    // transform (colocated, cyclicAMIPolyPatch.C:262-275), through OpenFOAM's own weights (cpu::ami::faceAreaWeight, the
+    // owner's AMI, read transposed by the neighbour). Refused by name: a rotational cyclic (the origin is rotated,
+    // wallPoint::transform), a transformed cyclicAMI, a cyclicACMI (its AMI does not require a match, and faces under half
+    // covered are skipped) and a cyclicPeriodicAMI. CONTROL BRAE_CONTROL_WALL_DIST_UNCOUPLED=1: the wave stops at every
+    // coupled patch, as before, and nothing is refused.
+    struct WaveCoupled
+    {
+        label patch = -1;
+        label nbr = -1;
+        bool ami = false;
+        // cyclicAMIPolyPatch::owner(): index() < neighbPatchID()
+        bool owner = false;
+        // the pair's AMI, built once on the owner
+        std::shared_ptr<const cpu::ami::Weights> weights;
+    };
+    std::vector<WaveCoupled> coupled;
+    static const bool uncoupledControl = std::getenv("BRAE_CONTROL_WALL_DIST_UNCOUPLED") != nullptr;
+    if (!uncoupledControl)
+    {
+        const std::vector<PatchInfo>& pinfo = m.patches();
+        auto refuse = [&](const FvPatch& p, const std::string& why)
+        {
+            throw std::runtime_error("brae cellWallDist: patch `" + p.name + "` is " + p.type + ": " + why
+                                     + " OpenFOAM's wave crosses it (FaceCellWave.C:665-858); brae's does not, so it "
+                                     "refuses rather than give the cells beyond it the nearest wall on their own side.");
+        };
+        auto nbrOf = [&](label pi) -> label
+        {
+            if (pinfo.size() != patches.size() || pinfo[(std::size_t)pi].name != patches[(std::size_t)pi].name)
+            {
+                throw std::runtime_error("brae cellWallDist: the mesh's patch list and the finite-volume patches differ.");
+            }
+            for (std::size_t q = 0; q < patches.size(); ++q)
+            {
+                if (patches[q].name == pinfo[(std::size_t)pi].neighbourPatch)
+                {
+                    return static_cast<label>(q);
+                }
+            }
+            throw std::runtime_error("brae cellWallDist: patch `" + patches[(std::size_t)pi].name + "` names the "
+                                     "neighbourPatch `" + pinfo[(std::size_t)pi].neighbourPatch + "`, which is not a patch.");
+        };
+        auto facesOf = [&](const FvPatch& P) -> cpu::ami::Patch
+        {
+            cpu::ami::Patch a;
+            a.points = &m.points();
+            a.faces.resize(static_cast<std::size_t>(P.size));
+            for (label i = 0; i < P.size; ++i)
+            {
+                const label f = P.start + i;
+                a.faces[static_cast<std::size_t>(i)].assign(m.faceVerts().begin() + m.faceOffsets()[f],
+                                                            m.faceVerts().begin() + m.faceOffsets()[f + 1]);
+            }
+            return a;
+        };
+        std::map<label, std::shared_ptr<const cpu::ami::Weights>> amiByOwner;
+        for (label pi = 0; pi < static_cast<label>(patches.size()); ++pi)
+        {
+            const FvPatch& p = patches[(std::size_t)pi];
+            const std::string& tr = pinfo.size() == patches.size() ? pinfo[(std::size_t)pi].transform : std::string();
+            if (p.type == "cyclic")
+            {
+                if (tr == "rotational")
+                {
+                    refuse(p, "a rotational cyclic, whose wave rotates the wall origin (wallPoint::transform), is not ported.");
+                }
+                WaveCoupled c;
+                c.patch = pi;
+                c.nbr = nbrOf(pi);
+                c.owner = pi < c.nbr;
+                coupled.push_back(c);
+            }
+            else if (p.type == "cyclicAMI")
+            {
+                if (tr == "translational" || tr == "rotational")
+                {
+                    refuse(p, "a transformed cyclicAMI (`transform " + tr + "`) is not ported; only a colocated pair is.");
+                }
+                WaveCoupled c;
+                c.patch = pi;
+                c.nbr = nbrOf(pi);
+                c.ami = true;
+                c.owner = pi < c.nbr;
+                const label o = std::min(c.patch, c.nbr);
+                const label n = std::max(c.patch, c.nbr);
+                auto w = amiByOwner.find(o);
+                if (w == amiByOwner.end())
+                {
+                    w = amiByOwner.emplace(o, std::make_shared<const cpu::ami::Weights>(
+                            cpu::ami::faceAreaWeight(facesOf(patches[(std::size_t)o]), facesOf(patches[(std::size_t)n])))).first;
+                }
+                c.weights = w->second;
+                coupled.push_back(c);
+            }
+            else if (p.type == "cyclicACMI" || p.type == "cyclicPeriodicAMI")
+            {
+                refuse(p, "the wave across a " + p.type + " is not ported.");
+            }
+        }
+    }
+
     // the host's wave: FaceCellWave<wallPoint> from the wall faces, what it leaves in every cell
     auto hostWave = [&](
         std::vector<char>& cellSet,
@@ -201,6 +311,109 @@ inline std::vector<scalar> cellWallDist(
 
         std::vector<label> changedFaces, changedCells;
         changedFaces.reserve(nFaces / 8 + 1);
+        // FaceCellWave::updateFace(facei, neighbourInfo, tol, faceInfo): the face takes the datum if wallPoint::update says
+        // so, and joins the changed faces once
+        auto updateFaceFrom = [&](label f, const vector& org, const vector& nrm, label src)
+        {
+            if (update(faceSet[f], faceD2[f], faceOrg[f], faceNrm[f], faceSrc[f], Cf[f], org, nrm, src) && !faceQ[f])
+            {
+                faceQ[f] = 1;
+                changedFaces.push_back(f);
+            }
+        };
+        // wallPoint::equal: the origins are the same point (an unset face's origin is point::max, equal to no wall's)
+        auto sameOrigin = [&](label f, const vector& org) -> bool
+        {
+            return faceSet[f] && faceOrg[f].x == org.x && faceOrg[f].y == org.y && faceOrg[f].z == org.z;
+        };
+        auto handleCoupled = [&]()
+        {
+            // handleCyclicPatches: each cyclic patch in boundary order takes its neighbour's CHANGED faces
+            // (getChangedPatchFaces), each origin leaving the domain at the neighbour's face centre and entering at
+            // this face's (wallPoint::leaveDomain, enterDomain), merged where the origin differs (mergeFaceInfo)
+            for (const WaveCoupled& c : coupled)
+            {
+                if (c.ami) continue;
+                const FvPatch& P = patches[(std::size_t)c.patch];
+                const FvPatch& N = patches[(std::size_t)c.nbr];
+                std::vector<label> recvFace;
+                std::vector<vector> recvOrg;
+                std::vector<vector> recvNrm;
+                std::vector<label> recvSrc;
+                for (label i = 0; i < N.size && i < P.size; ++i)
+                {
+                    const label nf = N.start + i;
+                    if (!faceQ[nf]) continue;
+                    vector o = faceOrg[nf];
+                    o = vector{o.x - Cf[nf].x, o.y - Cf[nf].y, o.z - Cf[nf].z};
+                    recvFace.push_back(i);
+                    recvOrg.push_back(o);
+                    recvNrm.push_back(faceNrm[nf]);
+                    recvSrc.push_back(faceSrc[nf]);
+                }
+                for (std::size_t k = 0; k < recvFace.size(); ++k)
+                {
+                    const label pf = P.start + recvFace[k];
+                    vector& o = recvOrg[k];
+                    o = vector{o.x + Cf[pf].x, o.y + Cf[pf].y, o.z + Cf[pf].z};
+                }
+                for (std::size_t k = 0; k < recvFace.size(); ++k)
+                {
+                    const label pf = P.start + recvFace[k];
+                    if (!sameOrigin(pf, recvOrg[k]))
+                    {
+                        updateFaceFrom(pf, recvOrg[k], recvNrm[k], recvSrc[k]);
+                    }
+                }
+            }
+            // handleAMICyclicPatches: each cyclicAMI patch in boundary order takes EVERY face of its neighbour through the
+            // AMI (the owner's addressing, or its transpose on the neighbour) with FaceCellWave's combine (FaceCellWave.C:
+            // 47-100): per partner, in addressing order, the received datum is updated from a valid partner's at the face
+            // centre of mesh face `owner ? start + i : neighbPatch().start() + i` -- on the neighbour side that is the
+            // OWNER patch's face of the same local index, OpenFOAM's, reproduced -- and then merged where valid and of
+            // another origin, at this patch's own face
+            for (const WaveCoupled& c : coupled)
+            {
+                if (!c.ami) continue;
+                const FvPatch& P = patches[(std::size_t)c.patch];
+                const FvPatch& N = patches[(std::size_t)c.nbr];
+                const std::vector<std::vector<label>>& addr = c.owner ? c.weights->srcAddress : c.weights->tgtAddress;
+                if (static_cast<label>(addr.size()) != P.size)
+                {
+                    throw std::runtime_error("brae cellWallDist: patch `" + P.name + "`'s AMI addresses another patch's faces.");
+                }
+                std::vector<char> xSet(static_cast<std::size_t>(P.size), 0);
+                std::vector<scalar> xD2(static_cast<std::size_t>(P.size), scalar(0));
+                std::vector<vector> xOrg(static_cast<std::size_t>(P.size), vector{0, 0, 0});
+                std::vector<vector> xNrm(static_cast<std::size_t>(P.size), vector{0, 0, 0});
+                std::vector<label> xSrc(static_cast<std::size_t>(P.size), label(-1));
+                for (label i = 0; i < P.size; ++i)
+                {
+                    const std::size_t ui = static_cast<std::size_t>(i);
+                    const label at = c.owner ? P.start + i : N.start + i;
+                    if (at >= nFaces)
+                    {
+                        throw std::runtime_error("brae cellWallDist: the AMI combine's face " + std::to_string(at)
+                                                 + " is past the mesh's faces.");
+                    }
+                    for (const label j : addr[ui])
+                    {
+                        const label nf = N.start + j;
+                        if (!faceSet[nf]) continue;
+                        update(xSet[ui], xD2[ui], xOrg[ui], xNrm[ui], xSrc[ui], Cf[at], faceOrg[nf], faceNrm[nf], faceSrc[nf]);
+                    }
+                }
+                for (label i = 0; i < P.size; ++i)
+                {
+                    const std::size_t ui = static_cast<std::size_t>(i);
+                    const label pf = P.start + i;
+                    if (xSet[ui] && !sameOrigin(pf, xOrg[ui]))
+                    {
+                        updateFaceFrom(pf, xOrg[ui], xNrm[ui], xSrc[ui]);
+                    }
+                }
+            }
+        };
         label wallSeed = 0;   // the seed's wall index: wall faces in patch order then face order
         std::vector<label> seedIndex(nFaces, label(-1));
         for (const FvPatch& p : patches)
@@ -227,6 +440,10 @@ inline std::vector<scalar> cellWallDist(
                 changedFaces.push_back(f);
             }
 
+        if (!coupled.empty())
+        {
+            handleCoupled();                                     // iterate(): the pairs before the first iteration
+        }
         while (!changedFaces.empty())
         {
             changedCells.clear();                                // faceToCell
@@ -269,6 +486,11 @@ inline std::vector<scalar> cellWallDist(
                     }
                 }
             }
+            // cellToFace() ends with the pairs; iterate() runs it only when faceToCell() changed a cell
+            if (!coupled.empty() && !changedCells.empty())
+            {
+                handleCoupled();
+            }
         }
         faceSrcOut = std::move(faceSrc);
     };
@@ -283,7 +505,8 @@ inline std::vector<scalar> cellWallDist(
     std::vector<char> corrSet;
     // a runner that returns false did not run the wave at this call: the host's runs (patch_wave_cpp.cuh)
     bool ranElsewhere = false;
-    if (waveRunner && *waveRunner && !wallOrigin && !wallNormal && !wallIndex)
+    // the wave run elsewhere (the device's) does not cross a coupled pair: with one, the host's runs
+    if (waveRunner && *waveRunner && !wallOrigin && !wallNormal && !wallIndex && coupled.empty())
     {
         // patchWave::setChangedFaces: the wall faces, ascending
         std::vector<label> seeds;
