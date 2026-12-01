@@ -396,7 +396,19 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
         // raw overlap then comes out fully covered, the tiling loop runs ZERO images because it has
         // nothing left to do, and the interface silently couples the wrong faces to each other. That is
         // exactly what the first run showed: `images:0 srcSum:1` on a patch pair that needs images.
-        if (!ai.acmi && !isPeriodic)
+        // ...and a plain cyclicAMI takes a separation only under `transform translational` (cyclicAMIPolyPatch.C:242-260,
+        // where it is the dictionary's separationVector). Every other transform but rotational -- noOrdering, unknown,
+        // coincidentFullMatch -- is the default branch, "Assuming cyclic AMI pairs are colocated" (:262-275): no
+        // separation at all. The centroid difference was taken for those too, which on two coincident but differently
+        // faceted surfaces is not zero: pimpleFoam/RAS/rotatingFanInRoom's AMI cylinder (noOrdering, 6984 and 7096 faces)
+        // was shifted by it, and every face within 5% of its top and bottom edges took overlaps across the edge --
+        // coverage 0.934..1.151 where OpenFOAM's is 0.9998..1.0256 -- and the flux across the interface 2-2.5% off
+        // (Arrhenius 5967591, 5967713). (Under translational the centroid difference still stands in for the
+        // dictionary's separationVector, which is not read: open.) CONTROL BRAE_CONTROL_AMI_INFERRED_SEPARATION=1: the
+        // centroid difference for every plain cyclicAMI, as before.
+        static const bool inferredSeparation = std::getenv("BRAE_CONTROL_AMI_INFERRED_SEPARATION") != nullptr;
+        const bool colocated = pinfo[pi].transform != "translational" && pinfo[pi].transform != "rotational";
+        if (!ai.acmi && !isPeriodic && (!colocated || inferredSeparation))
         {
             vector cS{0,0,0}, cT{0,0,0};
             for (label i = 0; i < S.size; ++i) cS += g.Cf()[S.start+i];
@@ -947,6 +959,8 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             std::fprintf(stderr,
                          "AMI: source:%s pairs with overlap/|Sf| in (1e-14, 1e-6]: %ld, kept %ld\n",
                          S.name.c_str(), bandPairs[0], bandPairs[1]);
+            std::fprintf(stderr, "AMI: source:%s transform %s separation (%.6g %.6g %.6g)\n", S.name.c_str(),
+                         pinfo[pi].transform.c_str(), (double)ai.separation.x, (double)ai.separation.y, (double)ai.separation.z);
         }
         // ...and the same coverage face by face, for a diff against OpenFOAM's AMIWeights function object (writeFields): one
         // line per source face, its index in the patch, its coverage and its number of partners
