@@ -697,6 +697,28 @@ public:
     // nothing else in the mesh.
     // Returns (fvPatch index, per-face flux in patch face order); empty when there is no interface.
     std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFlux() const;
+    // A CYCLICAMI PATCH'S WRITTEN VALUE, per patch name: cyclicAMIFvPatchField::write writes `value`, the patch field as its last
+    // evaluate left it -- coupledFvPatchField::evaluate, w*psi_own + (1 - w)*patchNeighbourField(), the neighbour cells
+    // AMI-interpolated (and rotated, for a vector across a rotational pair). Every field brae writes was last evaluated on its
+    // final cells: U after the last corrector, p after its solve, k/omega/epsilon/nuTilda after theirs, nut after correctNut.
+    // brae wrote the input template instead (`uniform 0`, where OpenFOAM's omega on rotatingFanInRoom's AMI1 reaches 27.6).
+    // A plain cyclicAMI only: a cyclicACMI's and a cyclicPeriodicAMI's keep the template (open). Written by pimpleFoam's driver;
+    // simpleFoam's keeps the template (open): its p is field-relaxed, and p.relax() relaxes the patch values with their own
+    // history (GeometricField::relax, operator==), which equals the evaluate of the relaxed cells only once the first patch
+    // value is itself an evaluate -- the same holds for pimpleFoam under a final-iteration p relaxation below 1 (none of its
+    // gated cases). CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: nothing returned, the template written, as before.
+    enum class AmiValueField
+    {
+        p,
+        k,
+        eps,
+        nut
+    };
+    std::map<std::string, std::vector<scalar>> amiPatchValues(
+        AmiValueField field,
+        const std::vector<FvPatch>& fvp) const;
+    std::map<std::string, std::vector<vector>> amiPatchValuesU(
+        const std::vector<FvPatch>& fvp) const;
     // The inverse, for a restart: seed cyc_.phi / ami_.phi from the values just read out of phi's file.
     void setInterfacePatchFlux(const std::vector<std::pair<label, std::vector<scalar>>>& byPatch);
     // rho on the boundary -- the EOS result the solve actually used, already maintained per face by the

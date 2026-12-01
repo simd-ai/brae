@@ -5329,6 +5329,98 @@ SimplecSnGrad simplecSnGrad(
     // Split the flattened interface flux back out per coupled patch, and put it back. Both directions use
     // the SAME (patch, count) runs recorded where the interface was built, so a layout change cannot make
     // the write and the read disagree silently.
+    std::map<std::string, std::vector<scalar>> DeviceSimpleSolver::amiPatchValues(
+        AmiValueField field,
+        const std::vector<FvPatch>& fvp) const
+    {
+        std::map<std::string, std::vector<scalar>> out;
+        static const bool templateValues = std::getenv("BRAE_CONTROL_AMI_TEMPLATE_VALUES") != nullptr;
+        if (templateValues || !hasAMI_ || ami_.n == 0)
+        {
+            return out;
+        }
+        const DeviceBuffer<scalar>& cell = field == AmiValueField::p ? dp_
+                                         : field == AmiValueField::k ? dk_
+                                         : field == AmiValueField::eps ? de_
+                                         : dnut_;
+        if (cell.size() != static_cast<std::size_t>(nC_))
+        {
+            return out;
+        }
+        DeviceBuffer<scalar> fv;
+        deviceAmiFaceValue(ami_, cell, fv);
+        const std::vector<scalar> h = fv.host();
+        std::size_t off = 0;
+        for (const auto& r : amiRuns_)
+        {
+            const std::size_t n = static_cast<std::size_t>(r.second);
+            if (off + n > h.size())
+            {
+                break;
+            }
+            if (r.first >= 0 && r.first < static_cast<label>(fvp.size()) && fvp[r.first].type == "cyclicAMI")
+            {
+                out[fvp[r.first].name] = std::vector<scalar>(h.begin() + off, h.begin() + off + n);
+            }
+            off += n;
+        }
+        return out;
+    }
+
+    std::map<std::string, std::vector<vector>> DeviceSimpleSolver::amiPatchValuesU(
+        const std::vector<FvPatch>& fvp) const
+    {
+        std::map<std::string, std::vector<vector>> out;
+        static const bool templateValues = std::getenv("BRAE_CONTROL_AMI_TEMPLATE_VALUES") != nullptr;
+        if (templateValues || !hasAMI_ || ami_.n == 0)
+        {
+            return out;
+        }
+        // the neighbour's cells AMI-interpolated, rotated across a rotational pair (patchNeighbourField's transform)
+        DeviceBuffer<scalar> nx, ny, nz;
+        if (ami_.rotational)
+        {
+            deviceAmiInterpolateVec(ami_, Uk_[0], Uk_[1], Uk_[2], nx, ny, nz);
+        }
+        else
+        {
+            deviceAmiInterpolate(ami_, Uk_[0], nx);
+            deviceAmiInterpolate(ami_, Uk_[1], ny);
+            deviceAmiInterpolate(ami_, Uk_[2], nz);
+        }
+        const std::vector<scalar> hx = nx.host();
+        const std::vector<scalar> hy = ny.host();
+        const std::vector<scalar> hz = nz.host();
+        const std::vector<scalar> w = ami_.weights.host();
+        const std::vector<label> own = ami_.ownCell.host();
+        const std::vector<scalar> ux = Uk_[0].host();
+        const std::vector<scalar> uy = Uk_[1].host();
+        const std::vector<scalar> uz = Uk_[2].host();
+        std::size_t off = 0;
+        for (const auto& r : amiRuns_)
+        {
+            const std::size_t n = static_cast<std::size_t>(r.second);
+            if (off + n > hx.size() || off + n > w.size() || off + n > own.size())
+            {
+                break;
+            }
+            if (r.first >= 0 && r.first < static_cast<label>(fvp.size()) && fvp[r.first].type == "cyclicAMI")
+            {
+                std::vector<vector>& v = out[fvp[r.first].name];
+                v.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const std::size_t f = off + i;
+                    const label c = own[f];
+                    const scalar a = w[f];
+                    v[i] = vector{a*ux[c] + (scalar(1) - a)*hx[f], a*uy[c] + (scalar(1) - a)*hy[f], a*uz[c] + (scalar(1) - a)*hz[f]};
+                }
+            }
+            off += n;
+        }
+        return out;
+    }
+
     std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFlux() const
     {
         std::vector<std::pair<label, std::vector<scalar>>> out;
