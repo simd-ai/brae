@@ -1208,6 +1208,8 @@ private:
     // so phiCorr is identically zero there. Measured on oscillatingInletACMI2D at t=0.01, OF's term is
     // 0 on inlet/outlet/walls/blockage and max 1.07e-04 on the two coupled patches.
     DeviceBuffer<scalar> amiPhiOld_, cycPhiOld_, amiFluxUold_, cycFluxUold_, ddtCorrIfOnes_;
+    // backward's second levels on a cyclic pair: phi.oldTime().oldTime() and flux(U.oldTime().oldTime()) (advanceTime)
+    DeviceBuffer<scalar> cycPhiOld2_, cycFluxUold2_;
     // the interface ddtCorr's mask, per source face of ami_: 1 on a cyclicACMI's, 0 on a plain cyclicAMI's (the note above)
     DeviceBuffer<scalar> amiDdtMask_;
     // y_ and what rides on it (wallN_, hmax_, hwn_), at construction and on every move (refreshWallDistance)
