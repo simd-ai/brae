@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A plain cyclicAMI on pimpleFoam's device driver, coupled as OpenFOAM couples it, against OpenFOAM v2412.
 #
-# WHAT IT HOLDS. Three things OpenFOAM does at a cyclicAMI that brae did not:
+# WHAT IT HOLDS. Four things OpenFOAM does at a cyclicAMI that brae did not:
 #   - an untransformed pair is colocated: cyclicAMIPolyPatch takes a separation only under `transform translational` (its
 #     separationVector), and every other transform but rotational -- noOrdering, unknown -- is "Assuming cyclic AMI pairs are
 #     colocated" (cyclicAMIPolyPatch.C:240-275). brae shifted the target by the difference of the two patches' mean face
@@ -12,7 +12,10 @@
 #     (ddtScheme.C:175-184); a cyclicACMI, which is not one, keeps it. brae applied it on every interface face;
 #   - OpenFOAM's weights: an untransformed pair takes cpu::ami::faceAreaWeight, the transcribed faceAreaWeightAMI, in place of
 #     ami_interface.cuh's projected-polygon overlap, which was off OpenFOAM's AMIWeights by up to 3.0e-02 on rotatingFanInRoom
-#     (the port: 6e-08, OpenFOAM's Float32).
+#     (the port: 6e-08, OpenFOAM's Float32);
+#   - kOmegaSST's CDkOmega takes grad(k) and grad(omega) across the pair (fvc::grad interpolates a coupled face from both sides'
+#     cells). brae's two gradients stopped at it, so beside the AMI a uniform field read a gradient of order value/h, F1 fell
+#     to ~0 and omega took a source: 0.165 after one step where OpenFOAM's is 0.100.
 #
 # THE ARMS, every solve tight, three steps at each case's own deltaT, fixed:
 #   M1  pimpleFoam/laminar/mixerVesselAMI2D (rotating rotor, matching AMI faces), as shipped
@@ -22,15 +25,15 @@
 #
 # CHECKS: each entry on the larger of its own scale and its field's internal one, rel <= the bound of its field's group, but
 # for the cyclicAMI patches' own entries (brae writes them as its input template gives them; open). Each bound is about one
-# decade over the worst measured: M1 p, U 1e-4; F1 p, U 3e-5; F2 p, U 1e-5. F1's k, omega and nut are held at 1e-2 only:
-# omega is 1.7e-03 and k 5.5e-05 off with OpenFOAM's weights and with the projected ones alike, so that gap is not the
-# AMI's coupling (open); nut is 1.4e-04.
+# decade over the worst measured: M1 p, U 1e-4; F1 p, U 3e-5 and k, omega, nut 2e-4; F2 p, U 1e-5.
 # CONTROLS, each of which must exceed a bound of its arm: BRAE_CONTROL_AMI_DDTCORR_APPLIED=1 on M1 and F2 (ddtCorr on every
 # interface face, as before), BRAE_CONTROL_AMI_INFERRED_SEPARATION=1 on F1 (the centroid shift, as before),
-# BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1 on F1 and F2 (the projected-polygon weights, as before).
+# BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1 on F1 and F2 (the projected-polygon weights, as before), BRAE_CONTROL_SST_CD_UNCOUPLED=1
+# on F1 (CDkOmega's gradients without the pair, as before).
 # MEASURED (Arrhenius 5969958, with the weights opt-in): M1 U 8.4e-06, p 6.5e-06; F1 U 3.0e-06, p 2.6e-06, nut 1.4e-04, omega
 # 1.7e-03; F2 U 1.3e-06, p 6.2e-07. With the projected weights: F1 U 1.0e-04, F2 U 6.3e-04 (also 5969958). Develop 28b7e6db
-# (both earlier defects): M1 2.2e-01 (p), F1 2.5e-01 (nut) (5969609).
+# (both earlier defects): M1 2.2e-01 (p), F1 2.5e-01 (nut) (5969609). With CDkOmega across the pair (Arrhenius 5970966): F1 nut
+# 2.1e-05, omega 9.8e-06, k 5.2e-08; without (the control), omega 1.7e-03, nut 6.0e-04.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -159,7 +162,7 @@ EOF
 
 ofrun() { ( cd "$1" && nice -n 10 pimpleFoam > log 2>&1 ); }
 brrun() { local d=$1; shift; ( cd "$d" && env "$@" "$BIN" -case . > log 2>&1 ); }
-groups() { case $1 in M1) echo "p,U:1e-4";; F1) echo "p,U:3e-5 k,omega,nut:1e-2";; F2) echo "p,U:1e-5";; esac; }
+groups() { case $1 in M1) echo "p,U:1e-4";; F1) echo "p,U:3e-5 k,omega,nut:2e-4";; F2) echo "p,U:1e-5";; esac; }
 fields() { groups "$1" | tr ' ' '\n' | cut -d: -f1 | tr ',' ' ' | paste -sd' '; }
 times() { ( cd "$1" && ls -d [0-9]* | grep -E '^[0-9.e+-]+$' | grep -v '^0$' | sort -g | paste -sd, ); }
 # exceeds <cmp> <arm>: prints each group over its bound as "<fields> <rel>"; nothing when every group is within
@@ -216,6 +219,7 @@ control AMI_DDTCORR_APPLIED F2
 control AMI_INFERRED_SEPARATION F1
 control AMI_PROJECTED_WEIGHTS F1
 control AMI_PROJECTED_WEIGHTS F2
+control SST_CD_UNCOUPLED F1
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
