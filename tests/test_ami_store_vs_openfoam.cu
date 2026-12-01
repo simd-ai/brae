@@ -227,18 +227,32 @@ int main(int argc, char** argv)
                 acmi ? "mask" : "sum-of-weights", c.worstMask, B_MASK);
     fails += values ? 0 : 1;
 
-    // the CONTROLS: each one alone, then cleared
-    const char* controls[2] = {"BRAE_CONTROL_AMI_OVERLAP_1E14",
-                               acmi ? "BRAE_CONTROL_AMI_OWN_FACE_AREA" : "BRAE_CONTROL_AMI_AREA_NORMALISED"};
+    // the CONTROLS: each one alone, then cleared. The overlap threshold acts in the projected-polygon overlap, which a
+    // cyclicAMI's untransformed pair no longer takes (it takes the faceAreaWeightAMI port): for it the control is that old
+    // path with its old threshold, BRAE_CONTROL_AMI_PROJECTED_WEIGHTS beside BRAE_CONTROL_AMI_OVERLAP_1E14. A cyclicACMI
+    // takes the projected overlap still. On its own the threshold control read 0 partner sets differ and a weight gap of
+    // 0 against this fixture's cyclicAMI: it no longer reached the code it guarded (gpu-full 46648015712)
+    const std::vector<std::vector<const char*>> controls = {
+        acmi ? std::vector<const char*>{"BRAE_CONTROL_AMI_OVERLAP_1E14"}
+             : std::vector<const char*>{"BRAE_CONTROL_AMI_PROJECTED_WEIGHTS", "BRAE_CONTROL_AMI_OVERLAP_1E14"},
+        {acmi ? "BRAE_CONTROL_AMI_OWN_FACE_AREA" : "BRAE_CONTROL_AMI_AREA_NORMALISED"}};
     bool allMiss = true;
-    for (const char* name : controls)
+    for (const std::vector<const char*>& names : controls)
     {
-        setenv(name, "1", 1);
+        std::string name;
+        for (const char* n : names)
+        {
+            setenv(n, "1", 1);
+            name += (name.empty() ? "" : "+") + std::string(n);
+        }
         const Compared k = build(m, g, fvp, ownerName, nbrName, src, tgt, acmi);
-        unsetenv(name);
+        for (const char* n : names)
+        {
+            unsetenv(n);
+        }
         const bool misses = k.setsDiffer > 0 || k.uncoveredNotZero > 0 || k.worstWeight > B_WEIGHT;
         std::printf("        CONTROL %s: %ld partner sets differ, entries %ld (OpenFOAM %ld), %ld uncovered faces "
-                    "not 0, widest weight gap %.3e -- %s\n", name, k.setsDiffer, k.entriesBrae, k.entriesOf,
+                    "not 0, widest weight gap %.3e -- %s\n", name.c_str(), k.setsDiffer, k.entriesBrae, k.entriesOf,
                     k.uncoveredNotZero, k.worstWeight, misses ? "misses, as it must" : "DOES NOT MISS");
         allMiss = allMiss && misses;
     }
