@@ -31,7 +31,7 @@
 #   RW  OpenFOAM restarted from BRAE's J2 write at 0.001, against OpenFOAM restarted from its own (RS): brae's fan entries
 #       (`jump`, `value`, `jumpTable`, `mode`) are what OpenFOAM reads back
 #   C0  J1 with p a plain cyclic on the pair: ddtCorr across a cyclic, no fan
-#   C0b C0 under `backward`: brae refuses ddtCorr across a cyclic by name (the pair's second old flux is not carried)
+#   C0b C0 under `backward`: backward's ddtCorr across the cyclic, Euler's form at step 1 and backward's at 2 and 3
 #
 # CHECKS, each entry of p and U (the internal field, every patch's value, the fan owner's `jump`) at 0.001, 0.002, 0.003 on
 # its own scale (tests/pimple_entry_compare.py): rel <= BOUND. Premises:
@@ -44,11 +44,14 @@
 #   BRAE_CONTROL_FAN_JUMP_AT_TOP=1         J5, U internal at 0.001 (the SIMPLEC terms read the new jump)
 #   BRAE_CONTROL_FAN_FILE_JUMP=1           RS, U internal at 0.002 (the restart from the file's jump)
 #   BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED=1  C0, U internal at 0.002 (no ddtCorr across the cyclic)
+#   BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1  C0b, U internal at 0.003 (Euler's form across the cyclic under backward)
 # MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-11-29, job 5894033): worst entry over steps 1-3 J1 3.8e-10,
 # J2 9.0e-11, J3 8.1e-11, J4 1.5e-10, J5 8.4e-11, C0 2.1e-10, RS 7.0e-11, RW 7.2e-11 (the master's p value, |p| ~ 1, at step 1
 # in every fan arm; the jump itself within 2.9e-12), so BOUND 1e-8 is 26x above. Premises: J3 3.5e-01, J4 4.9e-03, RS 7.9e-02.
 # Controls: FAN_JUMP_IGNORED 6.5e-01, FAN_JUMP_FROM_PHIHBYA 7.1e-02, FAN_JUMP_AT_TOP 6.5e-04, FAN_FILE_JUMP 7.3e-02,
 # CYCLIC_DDTCORR_OMITTED 5.4e-02. develop 7707e2e4 refuses every fan arm by name, is 8.3e-02 off on C0 and runs C0b. 25 s.
+# C0b (Arrhenius 5977624): 2.1e-10, its worst at step 1 (Euler's form, as C0's); CYCLIC_BACKWARD_EULER_FORM 5.0e-02 at 0.003.
+# Until develop 50b54880 C0b was refused by name.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -209,7 +212,7 @@ judge()   # <label> <reference> <other> <times>
 entry() { python3 "$CMP" "$1" "$2" "$3" "$4" | awk -v e="$5" '$3 == e {print $10}'; }
 TIMES=0.001,0.002,0.003
 
-for a in J1 J2 J3 J4 J5 C0; do
+for a in J1 J2 J3 J4 J5 C0 C0b; do
     cp -r "$W/$a" "$W/$a-of"
     cp -r "$W/$a" "$W/$a-br"
     ofrun "$W/$a-of" || { echo "FAIL: OpenFOAM $a"; tail -5 "$W/$a-of/log"; exit 1; }
@@ -234,18 +237,6 @@ for a in J3 J4; do
     over "$r" && say "premise $a: mode velocity's jump is off OpenFOAM's at 0.001 (rel $r)" PASS \
               || say "premise $a: mode velocity's jump is off OpenFOAM's at 0.001 (rel ${r:-none})" FAIL
 done
-
-# C0b: backward across a cyclic is refused by name, before anything is written
-rm -rf "$W/C0b-br"
-cp -r "$W/C0b" "$W/C0b-br"
-if brrun "$W/C0b-br"; then
-    say "C0b: brae refuses ddtCorr under backward across a cyclic" FAIL
-elif grep -q "PIMPLE/ddtCorr under \`backward\` across a cyclic pair" "$W/C0b-br/log" && [ ! -d "$W/C0b-br/0.001" ]; then
-    say "C0b: brae refuses ddtCorr under backward across a cyclic, writing nothing" PASS
-else
-    say "C0b: brae refuses ddtCorr under backward across a cyclic, writing nothing" FAIL
-    grep -v NOTICE "$W/C0b-br/log" | tail -3 | sed 's/^/      /'
-fi
 
 # RS: both codes from OpenFOAM's J2 write at 0.001
 restaged()   # <dir> <source case>: the source's 0.001 alone, started from it
@@ -299,6 +290,7 @@ control FAN_JUMP_AT_TOP J5 0.001 U internal
 restaged "$W/RS-src" "$W/J2-of"
 control FAN_FILE_JUMP RS 0.002 U internal "$W/RS-src"
 control CYCLIC_DDTCORR_OMITTED C0 0.002 U internal
+control CYCLIC_BACKWARD_EULER_FORM C0b 0.003 U internal
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

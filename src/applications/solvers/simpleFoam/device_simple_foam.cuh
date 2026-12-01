@@ -319,6 +319,11 @@ public:
     // from the second step on. Call after the mesh has moved AND after any movingWallVelocity patch has
     // been assigned, since the wall velocities are read back out of the device boundary.
     void refreshWallData(const PrimitiveMesh& m, const FvGeometry& g, const std::vector<FvPatch>& fvp);
+    // The wall distance on the moved mesh, as OpenFOAM's wallDist::movePoints (device_simple_foam.cu, refreshWallDistance)
+    void refreshWallDistance(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
     // Read-only view of that data, so a test can assert the refresh actually happened.
     const DeviceWallData& wallData() const { return wall_; }
     // Read-only view of the pressure boundary, so a test can check a per-step BC's contract (fixedMean's
@@ -674,6 +679,10 @@ public:
     // A fan pair's written entries (fanFvPatchField::write): per patch name its `value` -- the jump cyclic's evaluate,
     // w*p_own + (1 - w)*(p_nbr - jump) (jumpCyclicFvPatchField.C:95-129) -- and, on the owner side, its jump (empty on
     // the neighbour, which writes none). Empty without a fan.
+    // per fixedFluxPressure patch name, the gradient the last constrainPressure set (dbP_.refGrad), which OpenFOAM writes as the
+    // patch's `gradient` (fixedGradientFvPatchField::write) and reads back on a restart; empty without such a patch
+    std::map<std::string, std::vector<scalar>> fixedFluxPressureGradients(
+        const std::vector<FvPatch>& fvp) const;
     std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> fanPatchValues(
         const std::vector<FvPatch>& fvp) const;
 
@@ -688,6 +697,28 @@ public:
     // nothing else in the mesh.
     // Returns (fvPatch index, per-face flux in patch face order); empty when there is no interface.
     std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFlux() const;
+    // A CYCLICAMI PATCH'S WRITTEN VALUE, per patch name: cyclicAMIFvPatchField::write writes `value`, the patch field as its last
+    // evaluate left it -- coupledFvPatchField::evaluate, w*psi_own + (1 - w)*patchNeighbourField(), the neighbour cells
+    // AMI-interpolated (and rotated, for a vector across a rotational pair). Every field brae writes was last evaluated on its
+    // final cells: U after the last corrector, p after its solve, k/omega/epsilon/nuTilda after theirs, nut after correctNut.
+    // brae wrote the input template instead (`uniform 0`, where OpenFOAM's omega on rotatingFanInRoom's AMI1 reaches 27.6).
+    // A plain cyclicAMI only: a cyclicACMI's and a cyclicPeriodicAMI's keep the template (open). Written by pimpleFoam's driver;
+    // simpleFoam's keeps the template (open): its p is field-relaxed, and p.relax() relaxes the patch values with their own
+    // history (GeometricField::relax, operator==), which equals the evaluate of the relaxed cells only once the first patch
+    // value is itself an evaluate -- the same holds for pimpleFoam under a final-iteration p relaxation below 1 (none of its
+    // gated cases). CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: nothing returned, the template written, as before.
+    enum class AmiValueField
+    {
+        p,
+        k,
+        eps,
+        nut
+    };
+    std::map<std::string, std::vector<scalar>> amiPatchValues(
+        AmiValueField field,
+        const std::vector<FvPatch>& fvp) const;
+    std::map<std::string, std::vector<vector>> amiPatchValuesU(
+        const std::vector<FvPatch>& fvp) const;
     // The inverse, for a restart: seed cyc_.phi / ami_.phi from the values just read out of phi's file.
     void setInterfacePatchFlux(const std::vector<std::pair<label, std::vector<scalar>>>& byPatch);
     // rho on the boundary -- the EOS result the solve actually used, already maintained per face by the
@@ -940,6 +971,14 @@ private:
     // byte-for-byte unchanged. Shared by the sub-grid model, the DES length scale AND the convection
     // scheme, which must all agree about the resolved scale.
     DeviceBuffer<scalar> lesDelta_;
+    // pure LES (Smagorinsky, WALE): the model's nut on every boundary face as its correctNut assigns it, which a
+    // `calculated` patch keeps. LESdelta's field has calculated patches at SMALL that cubeRootVol and maxDeltaxyz never
+    // set (LESdelta.C constructor; their calcDelta assigns the cells), so this is the expression at delta_b = SMALL with
+    // fvc::grad(U)'s boundary values: ~1e-35, nu + nut_b = nu. Empty until the first correctNut (or the start-up one).
+    DeviceBuffer<scalar> lesNutCalcB_;
+    void lesCalculatedNut(
+        const DeviceBuffer<scalar>& gradU,
+        const DeviceBuffer<scalar>* const* UbStored = nullptr);   // U's patch values as validate() finds them
     // vanDriest (vanDriestDelta.C): the geometric delta it wraps, wallDistAddressing's y (meshWave with correctWalls,
     // whatever the case's wallDist method), each cell's wall index in that object's map, and each wall index's place in
     // the boundary arrays. Empty unless the case names `delta vanDriest`.
@@ -1191,6 +1230,17 @@ private:
     // so phiCorr is identically zero there. Measured on oscillatingInletACMI2D at t=0.01, OF's term is
     // 0 on inlet/outlet/walls/blockage and max 1.07e-04 on the two coupled patches.
     DeviceBuffer<scalar> amiPhiOld_, cycPhiOld_, amiFluxUold_, cycFluxUold_, ddtCorrIfOnes_;
+    // backward's second levels on a cyclic pair: phi.oldTime().oldTime() and flux(U.oldTime().oldTime()) (advanceTime)
+    DeviceBuffer<scalar> cycPhiOld2_, cycFluxUold2_;
+    // the interface ddtCorr's mask, per source face of ami_: 1 on a cyclicACMI's, 0 on a plain cyclicAMI's (the note above)
+    DeviceBuffer<scalar> amiDdtMask_;
+    // y_ and what rides on it (wallN_, hmax_, hwn_), at construction and on every move (refreshWallDistance)
+    void computeWallDistance(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
+    void setAmiDdtMask(
+        const std::vector<AMIInterface>& amis);
     bool   ddtCorr_ = true;         // fvSolution PIMPLE/ddtCorr (OF pimpleControl.C:55, default true)
     bool   ddtCorrNoticed_ = false; // say once if the scheme is one brae has no ddtCorr form for
     long   timeIndex_ = -1;         // setTimeIndex; -1 = not set, which backward's first-step ddtCorr refuses

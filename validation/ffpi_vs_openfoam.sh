@@ -12,7 +12,7 @@ BUILD=${BUILD:-$(cd "$(dirname "$0")/../build" && pwd)}
 WORK=${WORK:-/tmp/brae_ffpi_vs_of}
 if [ ! -f "$OFBASHRC" ]; then echo "OpenFOAM not found at $OFBASHRC -- skipping"; exit 77; fi
 source "$OFBASHRC" 2>/dev/null || true
-rm -rf "$WORK" "$WORK.brae"; mkdir -p "$WORK"
+rm -rf "$WORK" "$WORK.brae" "$WORK.legacy" "$WORK.legacy-frozen"; mkdir -p "$WORK"
 cp -r "$SRC"/* "$WORK/"
 mkdir -p "$WORK/0" && cp "$WORK"/0.orig/* "$WORK/0/"
 ( cd "$WORK" && simpleFoam > log.simpleFoam 2>&1 )
@@ -25,17 +25,26 @@ cp -r "$WORK" "$WORK.brae"; ( cd "$WORK.brae" && rm -rf [1-9]* log.simpleFoam )
 BRLAST=$(cd "$WORK.brae" && ls -d [0-9]* | grep -vx 0 | sort -g | tail -1)
 [ -n "$BRLAST" ] || { echo "FAIL: brae produced no output"; exit 1; }
 
-# LEGACY ARM: the DeviceSimpleSolver drivers never run constrainPressure, so they must REFUSE this
-# case by name rather than keep the construction-time gradient (zeroGradient under ffp's name). The
-# refusal fires in the solver constructor, before any iteration.
-lout=$(cd "$WORK.brae" && "$BUILD/brae" -case . 2>&1) && { echo "FAIL(legacy): ran with an unmaintained fixedFluxPressure"; exit 1; }
-echo "$lout" | grep -q "zeroGradient under fixedFluxPressure" \
-    && echo "PASS(legacy-refused)" \
-    || { echo "$lout" | tail -4; echo "FAIL(legacy): refusal does not name the substitution"; exit 1; }
+# LEGACY ARM: the default driver (DeviceSimpleSolver) runs constrainPressure since it was ported there, so this arm is the
+# same comparison, converged against converged: it REFUSED the case before, and asserted the refusal. CONTROL
+# BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1 (the gradient kept at construction, the substitution the refusal guarded) must
+# exceed the arm's bounds. BRAE_FFPI_REPORT=1 prints the legacy arm's numbers without judging them.
+legacy()   # <dir> [env...]: the default driver on a fresh copy of the case, its last write's directory echoed
+{
+    local d=$1
+    shift
+    rm -rf "$d"
+    cp -r "$WORK" "$d"
+    ( cd "$d" && rm -rf [1-9]* log.simpleFoam && env "$@" "$BUILD/brae" -case . > log.brae 2>&1 ) \
+        || { tail -5 "$d/log.brae"; echo "FAIL(legacy): the default driver refused or died"; exit 1; }
+    echo "$d/$(cd "$d" && ls -d [0-9]* | grep -vx 0 | sort -g | tail -1)"
+}
+LG=$(legacy "$WORK.legacy") || { echo "$LG"; exit 1; }
+LC=$(legacy "$WORK.legacy-frozen" BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1) || { echo "$LC"; exit 1; }
 
-python3 - "$WORK/$OFLAST" "$WORK.brae/$BRLAST" <<'PYEOF'
+python3 - "$WORK/$OFLAST" "$WORK.brae/$BRLAST" "$LG" "$LC" "${BRAE_FFPI_REPORT:-}" <<'PYEOF'
 import re, math, sys
-of, br = sys.argv[1], sys.argv[2]
+of, br, lg, lc, report = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 def internal(path, vec=False):
     t = open(path).read()
     m = re.search(r'internalField\s+nonuniform[^(]*\(\n(.*?)\n\)\s*;', t, re.S)
@@ -66,6 +75,19 @@ g = [abs(float(r)) for r in m.group(1).strip().split('\n')] if m else []
 gmax = max(g) if g else 0.0
 print(f"  {'OF vent gradient max|g| (non-vacuity)':44s} {gmax:.6e}   {'ok' if gmax > 0.01 else 'FAIL'}")
 if gmax <= 0.01: fails += 1
+# the legacy arm, and its control. MEASURED (Arrhenius 6006441): U 3.9e-09, p 4.7e-05, the V2 arm's own converged state, so
+# its bounds, 13x and 11x over; the control FIXED_FLUX_PRESSURE_FROZEN U 2.9e-03, p 3.1e+01
+LEG_U, LEG_P = 5e-8, 5e-4
+lu, lp = rel(internal(lg+"/U", True), internal(of+"/U", True)), rel(internal(lg+"/p"), internal(of+"/p"))
+cu, cp = rel(internal(lc+"/U", True), internal(of+"/U", True)), rel(internal(lc+"/p"), internal(of+"/p"))
+if report:
+    print(f"  legacy U {lu:.6e} p {lp:.6e}; CONTROL FIXED_FLUX_PRESSURE_FROZEN U {cu:.6e} p {cp:.6e} (report only)")
+else:
+    check("legacy driver: U vs OpenFOAM (converged)", lu, LEG_U)
+    check("legacy driver: p vs OpenFOAM (converged)", lp, LEG_P)
+    red = cu > LEG_U or cp > LEG_P
+    print(f"  {'CONTROL FIXED_FLUX_PRESSURE_FROZEN goes red':44s} U {cu:.6e} p {cp:.6e}   {'ok' if red else 'FAIL'}")
+    if not red: fails += 1
 print("PASS" if fails == 0 else f"FAIL ({fails})")
 sys.exit(0 if fails == 0 else 1)
 PYEOF

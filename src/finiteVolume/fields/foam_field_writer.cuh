@@ -622,8 +622,11 @@ inline void writePatchEntry(
     }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's
-    // output back. The gradient is an input that the solve does not change, so echo what was read.
-    if (d.hasGradient && !mixed)
+    // output back. The gradient is an input that the solve does not change, so echo what was read --
+    // but for fixedFluxPressure, whose gradient the solver sets (constrainPressure), the solver hands the
+    // entry over in `extra` and the file's is stale.
+    const bool solvedGradient = extra && d.type == "fixedFluxPressure";
+    if (d.hasGradient && !mixed && !solvedGradient)
     {
         os << "        gradient        ";
         writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
@@ -940,6 +943,13 @@ inline const VolFieldTemplate<T>& volFieldTemplate(
     return it->second.t;
 }
 
+// T named in a parameter that must not take part in deducing it: a caller passes nullptr there, which deduces nothing
+template <class T>
+struct FieldWriterNoDeduce
+{
+    using type = T;
+};
+
 template <typename T, typename Patch>
 inline void writeVolField(
     const std::string& origPath,
@@ -959,7 +969,11 @@ inline void writeVolField(
     const char* objectName = nullptr,
     // per fan patch name, its (value, signed jump) as the solver holds them (DeviceSimpleSolver::fanPatchValues): a fan's
     // coupled patch is written with them rather than echoed from the template
-    const std::map<std::string, std::pair<std::vector<T>, std::vector<T>>>* fanEntries = nullptr)
+    const std::map<std::string, std::pair<std::vector<typename FieldWriterNoDeduce<T>::type>,
+                                          std::vector<typename FieldWriterNoDeduce<T>::type>>>* fanEntries = nullptr,
+    // per coupled patch name, the `value` it is written with: a cyclicAMI's evaluated value (DeviceSimpleSolver::
+    // amiPatchValues), which cyclicAMIFvPatchField::write writes; a coupled patch not named keeps the template's, as before
+    const std::map<std::string, std::vector<typename FieldWriterNoDeduce<T>::type>>* coupledValues = nullptr)
 {
     const FieldWriteFormat& wf = fieldWriteFormat();
     FieldWriteStats& stats = fieldWriteStats();
@@ -1109,7 +1123,20 @@ inline void writeVolField(
                 }
             }
         }
-        if (!wroteFan)
+        const std::vector<T>* coupledValue = nullptr;
+        if (coupled && coupledValues)
+        {
+            const auto it = coupledValues->find(p.name);
+            if (it != coupledValues->end() && it->second.size() == static_cast<std::size_t>(p.size) && p.size > 0)
+            {
+                coupledValue = &it->second;
+            }
+        }
+        if (!wroteFan && coupledValue)
+        {
+            writePatchEntry(out, p.name, *d, coupledValue->data(), coupledValue->size(), extra);
+        }
+        else if (!wroteFan)
         {
             writePatchEntry(out, p.name, *d,
                             haveComputed ? &computedBoundary[bndOff] : nullptr,

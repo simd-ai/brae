@@ -103,7 +103,15 @@ int main()
         };
         std::string msg;
         say(throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(turb(base + "/e1", "vanDriest"), ctl, {"test", true, true}); }, &msg)
-            && msg.find("vanDriest") != std::string::npos, "LES `delta vanDriest` is refused by name");
+            && msg.find("vanDriestCoeffs") != std::string::npos,
+            "LES `delta vanDriest` without vanDriestCoeffs is refused by name");
+        // ...and accepted under Smagorinsky with them: its patch nut is OpenFOAM's (lesCalculatedNut)
+        write(base + "/e6/constant/turbulenceProperties",
+              "simulationType LES;\nLES\n{\n    LESModel Smagorinsky;\n    turbulence on;\n    delta vanDriest;\n"
+              "    vanDriestCoeffs { delta cubeRootVol; cubeRootVolCoeffs { deltaCoeff 2; } }\n"
+              "    SmagorinskyCoeffs { Ck 0.094; Ce 1.048; }\n}\n");
+        say(!throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(readDict(base + "/e6/constant/turbulenceProperties"), ctl, {"test", true, true}); }),
+            "LES `delta vanDriest` under Smagorinsky with vanDriestCoeffs is accepted");
         say(!throws([&] { DeviceSimpleControls ctl; ctl.turbulent = true; readTurbulenceModel(turb(base + "/e2", "cubeRootVol"), ctl, {"test", true, true}); }),
             "LES `delta cubeRootVol` still accepted");
         // maxDeltaxyz is read by the SA and SST families and refused under the algebraic sub-grid models, whose nut on a

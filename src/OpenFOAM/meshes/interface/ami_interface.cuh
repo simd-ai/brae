@@ -8,7 +8,9 @@
 //   result[ownCell[srcFace]] -= coeff[srcFace] * pnf[srcFace]
 // i.e. the single cyclic (own,nbr) pair becomes a weighted STENCIL (own, list of (tgtCell, weight)).
 //
-// Weights (faceAreaWeightAMI): map the target faces to the source side via the transform, project each src/tgt
+// Weights: an untransformed plain cyclicAMI pair takes OpenFOAM's own, cpu::ami::faceAreaWeight (the note at
+// faceAreaWeightPort in buildAMIInterfaces). A cyclicACMI, a cyclicPeriodicAMI and a transformed pair take this file's:
+// map the target faces to the source side via the transform, project each src/tgt
 // polygon pair onto the plane perpendicular to the pair's own normal, and clip (Sutherland-Hodgman) -> overlap
 // area. A pair is stored when overlap/|Sf of the OWNER patch's face| > 1e-6 (faceAreaWeightAMI.C:228).
 //   coverage[i]      = sum_j overlap_ij / srcMagSf[i]              (OpenFOAM's wghtSum)
@@ -25,6 +27,7 @@
 #include "fv_patch.cuh"
 #include "cf_types.cuh"
 #include "interface/cyclic_interface.cuh"   // rotationTensor + transform conventions
+#include "face_area_weight_ami_cpp.cuh"      // OpenFOAM's faceAreaWeightAMI, transcribed
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -345,6 +348,32 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
     const bool overlapControl = std::getenv("BRAE_CONTROL_AMI_OVERLAP_1E14") != nullptr;
     const bool areaNormalisedControl = std::getenv("BRAE_CONTROL_AMI_AREA_NORMALISED") != nullptr;
     const bool ownFaceControl = std::getenv("BRAE_CONTROL_AMI_OWN_FACE_AREA") != nullptr;
+    // AN UNTRANSFORMED PLAIN cyclicAMI PAIR TAKES OpenFOAM's OWN WEIGHTS, cpu::ami::faceAreaWeight
+    // (face_area_weight_ami_cpp.cuh: triangles clipped against triangles, the advancing front, the restart of faces
+    // left under 95% covered), in place of this file's projected-polygon overlap below, which is not OpenFOAM's
+    // algorithm: on pimpleFoam/RAS/rotatingFanInRoom's AMI cylinder (6984 and 7096 faces) its coverage was off
+    // OpenFOAM's AMIWeights by up to 3.0e-02 on 3672 faces over 1e-6, and the port's is within 6e-08 on every face
+    // (OpenFOAM's file holds Float32); run laminar on a static mesh, U went 6.3e-04 -> 1.3e-06 off OpenFOAM after three
+    // steps (Arrhenius 5969958). Built once a pair, on the owner (the lower patch index, cyclicAMIPolyPatch::owner()),
+    // and read transposed by the neighbour, as OpenFOAM's neighbour reads its owner's AMI. NOT a cyclicACMI, a
+    // cyclicPeriodicAMI or a transformed pair, which the port refuses; those keep the overlap below. CONTROL
+    // BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1: the projected-polygon overlap for every pair, as before.
+    // read at each build, as the two controls above are, so a test can take the old path within one process
+    const bool projectedWeightsControl = std::getenv("BRAE_CONTROL_AMI_PROJECTED_WEIGHTS") != nullptr;
+    std::map<label, cpu::ami::Weights> portedByOwner;
+    auto portedPatch = [&](const FvPatch& P, const std::vector<vector>* points) -> cpu::ami::Patch
+    {
+        cpu::ami::Patch a;
+        a.points = points;
+        a.faces.resize(static_cast<std::size_t>(P.size));
+        for (label i = 0; i < P.size; ++i)
+        {
+            const label f = P.start + i;
+            a.faces[static_cast<std::size_t>(i)].assign(m.faceVerts().begin() + m.faceOffsets()[f],
+                                                        m.faceVerts().begin() + m.faceOffsets()[f + 1]);
+        }
+        return a;
+    };
     std::vector<AMIInterface> out;
     for (label pi = 0; pi < (label)fvp.size(); ++pi)
     {
@@ -374,9 +403,8 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             const scalar angle = std::atan2(dot(cross(perpN, perpO), axis), dot(perpN, perpO));
             ai.forwardT = rotationTensor(axis, angle);
         }
-        // translational period = mean(Cf_tgt) - mean(Cf_src). Robust for NON-conforming patches (faces are not
-        // ordered to match, so a face-0 difference is wrong): = the period vector for translational periodicity, ~=0
-        // for coincident non-conformal joins. (A dict separationVector would override this; not yet read.)
+        // The centroid difference, mean(Cf_tgt) - mean(Cf_src), is what a plain cyclicAMI took before it read its own
+        // separationVector (below); it remains the control's, and a rotational pair's unused separation.
         // cyclicACMI carries NO transform: the two patches are CO-LOCATED (OF's blockMeshDict gives
         // them the same faces) and any offset between their centroids is the physical slide of the
         // moving zone, not a period. Inferring a period there is catastrophic and silent -- measured on
@@ -396,7 +424,39 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
         // raw overlap then comes out fully covered, the tiling loop runs ZERO images because it has
         // nothing left to do, and the interface silently couples the wrong faces to each other. That is
         // exactly what the first run showed: `images:0 srcSum:1` on a patch pair that needs images.
-        if (!ai.acmi && !isPeriodic)
+        // ...and a plain cyclicAMI takes a separation only under `transform translational` (cyclicAMIPolyPatch.C:242-260,
+        // where it is the dictionary's separationVector). Every other transform but rotational -- noOrdering, unknown,
+        // coincidentFullMatch -- is the default branch, "Assuming cyclic AMI pairs are colocated" (:262-275): no
+        // separation at all. The centroid difference was taken for those too, which on two coincident but differently
+        // faceted surfaces is not zero: pimpleFoam/RAS/rotatingFanInRoom's AMI cylinder (noOrdering, 6984 and 7096 faces)
+        // was shifted by it, and every face within 5% of its top and bottom edges took overlaps across the edge --
+        // coverage 0.934..1.151 where OpenFOAM's is 0.9998..1.0256 -- and the flux across the interface 2-2.5% off
+        // (Arrhenius 5967591, 5967713). CONTROL BRAE_CONTROL_AMI_INFERRED_SEPARATION=1: the centroid difference for every
+        // plain cyclicAMI, as before.
+        static const bool inferredSeparation = std::getenv("BRAE_CONTROL_AMI_INFERRED_SEPARATION") != nullptr;
+        const bool colocated = pinfo[pi].transform != "translational" && pinfo[pi].transform != "rotational";
+        // (under BRAE_CONTROL_AMI_INFERRED_SEPARATION the pair is not colocated, and takes this file's overlap with the shift,
+        // as before both changes)
+        // A TRANSLATIONAL pair takes the dictionary's separationVector, as cyclicAMIPolyPatch does (it reads it MUST_READ,
+        // cyclicAMIPolyPatch.C:733-735, and transformPosition subtracts it from the neighbour's points): brae took the difference
+        // of the two patches' mean face centres, which is the period only where both sides are faceted alike -- two sides graded
+        // differently put a cross-stream component in it, and every face was matched against shifted partners. A translational
+        // pair without the entry is refused, as OpenFOAM refuses it. It then takes OpenFOAM's weights too, built on the owner's
+        // neighbour points shifted by the owner's separationVector (resetAMI). CONTROL BRAE_CONTROL_AMI_INFERRED_SEPARATION=1:
+        // the centroid difference, as before.
+        const bool translationalPair = pinfo[pi].transform == "translational";
+        if (!ai.acmi && !isPeriodic && translationalPair && !inferredSeparation && !pinfo[pi].hasSeparationVector)
+        {
+            throw std::runtime_error("brae AMI: patch `" + pinfo[pi].name + "` is a cyclicAMI with `transform translational` and no "
+                                     "separationVector; OpenFOAM reads it MUST_READ (cyclicAMIPolyPatch.C:733-735).");
+        }
+        const bool faceAreaWeightPort = !projectedWeightsControl && !ai.acmi && !isPeriodic && !inferredSeparation
+                                     && (colocated || translationalPair);
+        if (!ai.acmi && !isPeriodic && translationalPair && !inferredSeparation)
+        {
+            ai.separation = pinfo[pi].separationVector;
+        }
+        else if (!ai.acmi && !isPeriodic && (!colocated || inferredSeparation))
         {
             vector cS{0,0,0}, cT{0,0,0};
             for (label i = 0; i < S.size; ++i) cS += g.Cf()[S.start+i];
@@ -675,7 +735,10 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             }
         }
         };
-        accumulate(tgtW);                       // the untransformed overlap: OF's first AMI.calculate()
+        if (!faceAreaWeightPort)
+        {
+            accumulate(tgtW);                   // the untransformed overlap: OF's first AMI.calculate()
+        }
 
         // ---- the tiling loop, OF cyclicPeriodicAMIPolyPatch::resetAMI ------------------------------
         // Relative offset k means "the source displaced by k periods relative to the target"; OF gets it
@@ -752,6 +815,46 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
                             (double)srcSum, (double)tgtSum);
         }
 
+        if (faceAreaWeightPort)
+        {
+            const label own = std::min(ai.patch, ai.nbrPatch);
+            const label nbr = std::max(ai.patch, ai.nbrPatch);
+            auto w = portedByOwner.find(own);
+            if (w == portedByOwner.end())
+            {
+                // a translational pair's neighbour points moved onto the owner by the OWNER's separationVector
+                // (cyclicAMIPolyPatch::resetAMI, transformPosition: point - separation)
+                std::vector<vector> shifted;
+                const std::vector<vector>* nbrPoints = &m.points();
+                if (pinfo[own].transform == "translational")
+                {
+                    const vector sep = pinfo[own].separationVector;
+                    shifted = m.points();
+                    for (vector& q : shifted)
+                    {
+                        q = vector{q.x - sep.x, q.y - sep.y, q.z - sep.z};
+                    }
+                    nbrPoints = &shifted;
+                }
+                w = portedByOwner.emplace(own, cpu::ami::faceAreaWeight(portedPatch(fvp[own], &m.points()),
+                                                                         portedPatch(fvp[nbr], nbrPoints))).first;
+            }
+            const bool isOwner = ai.patch == own;
+            const auto& addr = isOwner ? w->second.srcAddress : w->second.tgtAddress;
+            const auto& wght = isOwner ? w->second.srcWeights : w->second.tgtWeights;
+            const auto& wsum = isOwner ? w->second.srcWeightsSum : w->second.tgtWeightsSum;
+            // the entries as this builder holds them until the normalisation below: overlap over the face's area,
+            // OpenFOAM's normalised weight times its sum
+            for (label i = 0; i < S.size; ++i)
+            {
+                const std::size_t ui = static_cast<std::size_t>(i);
+                stencil[ui].clear();
+                for (std::size_t k = 0; k < addr[ui].size(); ++k)
+                {
+                    stencil[ui].push_back({ addr[ui][k], wght[ui][k] * wsum[ui] });
+                }
+            }
+        }
         for (label i = 0; i < S.size; ++i)
         {
             scalar s = 0;
@@ -947,6 +1050,23 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             std::fprintf(stderr,
                          "AMI: source:%s pairs with overlap/|Sf| in (1e-14, 1e-6]: %ld, kept %ld\n",
                          S.name.c_str(), bandPairs[0], bandPairs[1]);
+            std::fprintf(stderr, "AMI: source:%s transform %s separation (%.6g %.6g %.6g)\n", S.name.c_str(),
+                         pinfo[pi].transform.c_str(), (double)ai.separation.x, (double)ai.separation.y, (double)ai.separation.z);
+        }
+        // ...and the same coverage face by face, for a diff against OpenFOAM's AMIWeights function object (writeFields): one
+        // line per source face, its index in the patch, its coverage and its number of partners
+        if (const char* dir = std::getenv("BRAE_AMI_COVERAGE_DIR"))
+        {
+            const std::string path = std::string(dir) + "/" + S.name + "_to_" + T.name + ".txt";
+            if (FILE* f = std::fopen(path.c_str(), "w"))
+            {
+                for (std::size_t i = 0; i < ai.coverage.size(); ++i)
+                {
+                    const label np = ai.srcOffset.size() > i + 1 ? ai.srcOffset[i + 1] - ai.srcOffset[i] : label(-1);
+                    std::fprintf(f, "%zu %.17g %ld\n", i, (double)ai.coverage[i], (long)np);
+                }
+                std::fclose(f);
+            }
         }
         out.push_back(std::move(ai));
     }

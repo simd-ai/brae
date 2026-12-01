@@ -347,6 +347,36 @@ void deviceSetReference(DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& b, lab
     cudaCheck(cudaGetLastError(), "setReference");
 }
 
+__global__
+void setRefFromKernel(
+    label ref,
+    scalar refValue,
+    const scalar* __restrict__ rawDiag,
+    scalar* __restrict__ diag,
+    scalar* __restrict__ b)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        b[ref] += rawDiag[ref]*refValue;
+        diag[ref] += rawDiag[ref];
+    }
+}
+
+void deviceSetReferenceFrom(
+    DeviceBuffer<scalar>& diag,
+    DeviceBuffer<scalar>& b,
+    label refCell,
+    scalar refValue,
+    const DeviceBuffer<scalar>& rawDiag)
+{
+    if (refCell < 0)
+    {
+        return;
+    }
+    setRefFromKernel<<<1, 1>>>(refCell, refValue, rawDiag.data(), diag.data(), b.data());
+    cudaCheck(cudaGetLastError(), "setReferenceFrom");
+}
+
 void deviceReciprocalV(const DeviceMesh& dm, const DeviceBuffer<scalar>& diagC, DeviceBuffer<scalar>& rAU)
 {
     const int nC = dm.nCells;

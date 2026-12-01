@@ -964,11 +964,35 @@ try
         if (std::filesystem::exists(fieldDir + "/include"))
             std::filesystem::copy(fieldDir + "/include", outDir + "/include",
                 std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
-        writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary());
+        // a cyclicAMI patch's evaluated value, as cyclicAMIFvPatchField::write writes it (DeviceSimpleSolver::amiPatchValues)
+        using AmiF = DeviceSimpleSolver::AmiValueField;
+        const auto amiU = solver.amiPatchValuesU(fvp);
+        writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr, nullptr, nullptr,
+                      nullptr, amiU.empty() ? nullptr : &amiU);
         // a fan pair's patches carry their own jump and evaluated value (writeFanPatchEntry)
         const auto fanP = solver.fanPatchValues(fvp);
-        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr, nullptr, nullptr,
-                      fanP.empty() ? nullptr : &fanP);
+        // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
+        // fixedGradientFvPatchField::write orders them. Without it a restart (OpenFOAM's or brae's) begins from a zero
+        // gradient: the dictionary constructor takes the file's gradient only beside its value
+        // (fixedFluxPressureFvPatchScalarField.C, readGradientEntry/readValueEntry).
+        std::map<std::string, std::string> pExtra;
+        for (const auto& fg : solver.fixedFluxPressureGradients(fvp))
+        {
+            const std::vector<scalar>& g = fg.second;
+            bool uniform = !g.empty();
+            for (const scalar v : g)
+            {
+                uniform = uniform && v == g.front();
+            }
+            std::ostringstream os;
+            os << std::setprecision(precision);
+            os << "        gradient        ";
+            writeFieldValue(os, uniform, uniform ? g.front() : scalar(0), g);
+            pExtra[fg.first] = os.str();
+        }
+        const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
+        writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
+                      pExtra.empty() ? nullptr : &pExtra, nullptr, fanP.empty() ? nullptr : &fanP, amiP.empty() ? nullptr : &amiP);
         // phi is the restart-critical conservative flux -> write it LOSSLESS (>=17 = double max_digits10) so its
         // write->read round-trip is bit-identical (16 sig figs loses the last bit) and a restart resumes the EXACT flux
         // with no continuity transient. The viz fields (U/p/turbulence) keep the user's writePrecision.
@@ -989,15 +1013,27 @@ try
                 sig[c] = symmTensor{sc[0][c], sc[1][c], sc[2][c], sc[3][c], sc[4][c], sc[5][c]};
             writeVolField(fieldDir + "/sigma", outDir + "/sigma", sig, fvp, precision);
         }
+        const auto amiK = solver.amiPatchValues(AmiF::k, fvp);
+        const auto amiE = solver.amiPatchValues(AmiF::eps, fvp);
+        const auto amiN = solver.amiPatchValues(AmiF::nut, fvp);
+        const std::map<std::string, std::vector<scalar>>* amiKp = amiK.empty() ? nullptr : &amiK;
+        const std::map<std::string, std::vector<scalar>>* amiEp = amiE.empty() ? nullptr : &amiE;
+        const std::map<std::string, std::vector<scalar>>* amiNp = amiN.empty() ? nullptr : &amiN;
         if (ctl.les) {   // pure LES Smagorinsky: only the algebraic sub-grid nut (no k/epsilon/omega/nuTilda field)
-            writeVolField(fieldDir + "/nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary());
+            writeVolField(fieldDir + "/nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary(),
+                          nullptr, nullptr, nullptr, nullptr, amiNp);
         } else if (ctl.sa) {
-            writeVolField(fieldDir + "/nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary());
-            writeVolField(fieldDir + "/nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary());
+            writeVolField(fieldDir + "/nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary(),
+                          nullptr, nullptr, nullptr, nullptr, amiKp);
+            writeVolField(fieldDir + "/nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary(),
+                          nullptr, nullptr, nullptr, nullptr, amiNp);
         } else if (ctl.turbulent) {
-            writeVolField(fieldDir + "/k",          outDir + "/k",          solver.k(),   fvp, precision, solver.kBoundary());
-            writeVolField(fieldDir + "/" + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary());
-            writeVolField(fieldDir + "/nut",        outDir + "/nut",        solver.nut(), fvp, precision, solver.nutBoundary());
+            writeVolField(fieldDir + "/k",          outDir + "/k",          solver.k(),   fvp, precision, solver.kBoundary(),
+                          nullptr, nullptr, nullptr, nullptr, amiKp);
+            writeVolField(fieldDir + "/" + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary(),
+                          nullptr, nullptr, nullptr, nullptr, amiEp);
+            writeVolField(fieldDir + "/nut",        outDir + "/nut",        solver.nut(), fvp, precision, solver.nutBoundary(),
+                          nullptr, nullptr, nullptr, nullptr, amiNp);
             if (ctl.lm) {
                 writeVolField(fieldDir + "/ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision);
                 writeVolField(fieldDir + "/gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision);
@@ -1245,6 +1281,8 @@ try
                 solver.setPatchVelocity(static_cast<label>(pi), Uw);
             }
 
+            // ...and the wall distance, recomputed on the moved mesh as OpenFOAM's wallDist::movePoints does
+            solver.refreshWallDistance(m, g, fvp);
             // ...and the wall-function geometry, which is a function of the mesh just as much as the AMI
             // weights are. It is rebuilt LAST so it picks up the movingWallVelocity assignment above.
             solver.refreshWallData(m, g, fvp);
@@ -1271,6 +1309,7 @@ try
                 solver.setPatchVelocity(static_cast<label>(pi), Uw);
             }
             vpi.build(m, g, fvp);          // the weights are geometry: the mesh just changed
+            solver.refreshWallDistance(m, g, fvp);   // OF wallDist::movePoints
             solver.refreshWallData(m, g, fvp);
             // OF pimpleFoam.C: correctPhi runs AFTER the mesh move and after U's boundary has been
             // refreshed -- correctUphiBCs reads the moving-wall velocity this step just assigned.
@@ -1289,6 +1328,14 @@ try
         }
         };   // meshUpdate
         const bool anyMotion = meshMotion.active || vclMotion.active || acmiTimeScale;
+        // wallDist updateInterval other than 1 (the default) or 0 on a moving mesh: refused here, before the first step
+        // (DeviceSimpleSolver::refreshWallDistance)
+        if ((meshMotion.active || vclMotion.active) && (ctl.sst || ctl.sa)
+            && ctl.wallDistUpdateInterval != 0 && ctl.wallDistUpdateInterval != 1)
+        {
+            throw std::runtime_error("brae: fvSchemes wallDist updateInterval " + std::to_string(ctl.wallDistUpdateInterval)
+                                     + " on a moving mesh is not ported (1, the default, and 0 are).");
+        }
         const DeviceSimpleResidual r =
             solver.pimpleStep(deltaT, nOuter, nCorr, anyMotion ? meshUpdate : std::function<void(int)>());
         const std::string tn = clock ? clock->timeName() : timeName(t);

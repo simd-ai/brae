@@ -131,6 +131,25 @@ add_test(NAME pimple_vortexshed_laminar_vs_openfoam COMMAND bash ${PROJECT_SOURC
 set_tests_properties(pimple_vortexshed_laminar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# Pure LES (Smagorinsky, WALE) on LES/vortexShed: each patch's nut by its type, a calculated one the model's expression at
+# LESdelta's SMALL boundary, and vanDriest under Smagorinsky. Every entry of p, U and nut at steps 1-3 against OpenFOAM, two
+# controls.
+add_test(NAME pimple_les_patch_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_les_patch_nut_vs_openfoam.sh)
+set_tests_properties(pimple_les_patch_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The pressure reference of a closed domain with a cyclic or AMI pair: periodicPlaneChannel (Euler) and mixerVesselAMI2D's first
+# step, every entry of p (its level included), U and nut against OpenFOAM, a control.
+add_test(NAME pimple_coupled_reference_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_coupled_reference_vs_openfoam.sh)
+set_tests_properties(pimple_coupled_reference_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# fixedFluxPressure on pimpleFoam's device driver: constrainPressure's gradient on pitzDaily's outlet (a zeroGradient U) and
+# walls, every entry of p, U and the turbulence fields at steps 1-3, the written gradient included, against OpenFOAM, a control.
+add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
+set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # The vanDriest delta on LES/vortexShed, SpalartAllmarasDES and the tutorial's DDES: every entry of p, U, nut and nuTilda at
 # steps 1-3 against OpenFOAM, a control.
 add_test(NAME pimple_vandriest_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_vandriest_vs_openfoam.sh)
@@ -225,3 +244,35 @@ set_tests_properties(pimple_wall_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 
 add_test(NAME tracer_default_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/tracer_default_vs_openfoam.sh)
 set_tests_properties(tracer_default_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
                      ENVIRONMENT "BRAE_PIMPLE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# A plain cyclicAMI coupled as OpenFOAM couples it: an untransformed pair colocated, no ddtCorr across it. mixerVesselAMI2D and
+# rotatingFanInRoom (meshed serially) as shipped, three steps, every entry of p, U and the turbulence fields against OpenFOAM,
+# controls for both.
+add_test(NAME pimple_ami_coupling_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_coupling_vs_openfoam.sh)
+set_tests_properties(pimple_ami_coupling_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The wall distance across a cyclic and a cyclicAMI pair, and recomputed after a move, cell by cell against OpenFOAM's
+# (checkMesh -writeFields '(wallDistance)'): rotatingFanInRoom at the start and after one step, a periodic channel with an
+# obstacle; controls for both.
+add_test(NAME pimple_walldist_coupled_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_walldist_coupled_vs_openfoam.sh)
+set_tests_properties(pimple_walldist_coupled_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# A PIMPLE correctPhi entry on a static mesh, read and left unused as OpenFOAM leaves it: TJunction with `correctPhi yes;`, every
+# entry of p, U, k, epsilon and nut against OpenFOAM over three steps; the control refuses it by name.
+add_test(NAME pimple_correctphi_static_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_correctphi_static_vs_openfoam.sh)
+set_tests_properties(pimple_correctphi_static_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# fvc::ddtCorr under backward across a cyclic pair: periodicPlaneChannel as shipped, four steps (Euler's form, then backward's),
+# every entry of p, U and nut against OpenFOAM, a control.
+add_test(NAME pimple_cyclic_backward_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_ddtcorr_vs_openfoam.sh)
+set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# A translational cyclicAMI, its separationVector read: a channel graded differently at its inlet and outlet, every entry of p
+# and U (the AMI patches' own included) against OpenFOAM over three steps; the control (the centroid difference) is refused.
+add_test(NAME pimple_ami_translational_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_translational_vs_openfoam.sh)
+set_tests_properties(pimple_ami_translational_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
