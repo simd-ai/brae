@@ -358,7 +358,8 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
     // and read transposed by the neighbour, as OpenFOAM's neighbour reads its owner's AMI. NOT a cyclicACMI, a
     // cyclicPeriodicAMI or a transformed pair, which the port refuses; those keep the overlap below. CONTROL
     // BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1: the projected-polygon overlap for every pair, as before.
-    static const bool projectedWeightsControl = std::getenv("BRAE_CONTROL_AMI_PROJECTED_WEIGHTS") != nullptr;
+    // read at each build, as the two controls above are, so a test can take the old path within one process
+    const bool projectedWeightsControl = std::getenv("BRAE_CONTROL_AMI_PROJECTED_WEIGHTS") != nullptr;
     std::map<label, cpu::ami::Weights> portedByOwner;
     auto portedPatch = [&](const FvPatch& P, const std::vector<vector>* points) -> cpu::ami::Patch
     {

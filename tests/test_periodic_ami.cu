@@ -148,7 +148,11 @@ int main()
     }
 
     // ---- Leg 2: the period is NOT inferred from the centroids --------------------------------------
-    // Same geometry, two types, opposite answers -- which is the whole point.
+    // Neither type infers one. A cyclicAMI whose transform is unknown (noOrdering) is co-located: OpenFOAM's
+    // cyclicAMIPolyPatch::calcTransforms applies no separation for it (cyclicAMIPolyPatch.C:262-275), and a translational
+    // one READS its separationVector (:733-735). This leg asserted the opposite for the cyclicAMI -- the centroid difference
+    // taken as its period -- which brae did until the pair was made co-located; the periodic AMI's own tiling (Leg 3) is
+    // what makes the two types differ.
     {
         std::vector<AMIInterface> ami, per;
         const std::string e1 = build(rigged(base, {"cyclicAMI", "", 36, 0.0}), ami);
@@ -157,11 +161,11 @@ int main()
         FvGeometry g; g.build(base);
         const std::vector<FvPatch> fvp = buildPatches(base, g);
 
-        // cyclicAMI: the x-separated pair gets a period inferred, which re-aligns them
+        // cyclicAMI, transform unknown: co-located, no period inferred from the x-separated centroids
         const AMIInterface* a = e1.empty() ? find(ami, fvp, "inlet") : nullptr;
         check(a != nullptr, "vacuity guard: the cyclicAMI control built an interface");
-        if (a) check(mag(a->separation) > 0.5,
-                     "cyclicAMI DOES infer a translational period from the centroid difference");
+        if (a) check(mag(a->separation) == scalar(0),
+                     "cyclicAMI with no transform infers NO period either -- co-located, as OpenFOAM's is");
 
         const AMIInterface* b = e2.empty() ? find(per, fvp, "inlet") : nullptr;
         if (!e2.empty()) std::printf("        (refused: %s)\n", e2.c_str());

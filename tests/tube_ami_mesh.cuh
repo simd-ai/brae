@@ -132,11 +132,17 @@ inline PrimitiveMesh tubeMesh(
                  "outBot", "outTop");
 
     // The pairing. The patches are geometrically coincident, so this is a plain (zero) translational
-    // transform -- brae derives the separation from the two patch centroids.
+    // transform, its separationVector stated: OpenFOAM reads a translational pair's separationVector MUST_READ
+    // (cyclicAMIPolyPatch.C:733-735), and so does brae. It was left out, for brae to take the centroid difference.
     for (PatchInfo& p : patches)
     {
-        if (p.name == "AMI_in")  { p.neighbourPatch = "AMI_out"; p.transform = "translational"; }
-        if (p.name == "AMI_out") { p.neighbourPatch = "AMI_in";  p.transform = "translational"; }
+        if (p.name == "AMI_in" || p.name == "AMI_out")
+        {
+            p.neighbourPatch = (p.name == "AMI_in") ? "AMI_out" : "AMI_in";
+            p.transform = "translational";
+            p.separationVector = vector{0, 0, 0};
+            p.hasSeparationVector = true;
+        }
     }
 
     PrimitiveMesh m;
