@@ -251,3 +251,10 @@ set_tests_properties(tracer_default_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 L
 add_test(NAME pimple_ami_coupling_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_coupling_vs_openfoam.sh)
 set_tests_properties(pimple_ami_coupling_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The wall distance across a cyclic and a cyclicAMI pair, and recomputed after a move, cell by cell against OpenFOAM's
+# (checkMesh -writeFields '(wallDistance)'): rotatingFanInRoom at the start and after one step, a periodic channel with an
+# obstacle; controls for both.
+add_test(NAME pimple_walldist_coupled_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_walldist_coupled_vs_openfoam.sh)
+set_tests_properties(pimple_walldist_coupled_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

@@ -1127,40 +1127,8 @@ SimplecSnGrad simplecSnGrad(
                 }
                 if (ctl_.sst || ctl_.sa)
                 {
-                    std::vector<vector> wallOrigin;                              // nearest wall-face centre (IDDES wall-normal source)
-                    // ZDES2020 shielding reads OF's wallDist::n(), the nearest wall face's OUTWARD unit
-                    // normal, and it must come from the SAME method that produced y -- the wave carries
-                    // the seed face's normal, exactDistance takes the normal at the hit point. A case
-                    // that asks for it writes `nRequired yes` under wallDist (NACA4412 does).
-                    const bool needWallN = ctl_.sa && ctl_.saCoeffs.zdes;
-                    std::vector<vector> wallNormal;
-                    // `delta maxDeltaxyz`: OF's face-normal hmax, computed once (static geometry) and
-                    // shared by the sub-grid model, the DES length scale and DEShybrid.
                     ctorMark("pre-wallDist");
-                    // OF wallDist: `meshWave` (the default) or `exactDistance`. IDDES additionally needs
-                    // the wall ORIGIN, which only the wave carries, so exactDistance is not offered there.
-                    if (ctl_.exactWallDist && !ctl_.iddes)
-                        y_.copyFrom(exactCellWallDist(m, g, fvp, needWallN ? &wallNormal : nullptr));
-                    else
-                        y_.copyFrom(cellWallDist(m, g, fvp, ctl_.iddes ? &wallOrigin : nullptr,
-                                                 needWallN ? &wallNormal : nullptr));   // wall distance (SST F1/F2/F3; SA dTilda)
-                    if (needWallN && wallNormal.size() == static_cast<std::size_t>(nC_))
-                    {
-                        std::vector<scalar> packed(3*static_cast<std::size_t>(nC_));
-                        for (label c = 0; c < nC_; ++c)
-                        {
-                            packed[c]            = wallNormal[c].x;
-                            packed[nC_ + c]      = wallNormal[c].y;
-                            packed[2*nC_ + c]    = wallNormal[c].z;
-                        }
-                        wallN_.copyFrom(packed);
-                    }
-                    if (ctl_.iddes)   // IDDES filter widths (maxDeltaxyz + wall-normal spacing), uploaded once at setup
-                    {
-                        const std::vector<scalar> hmax = cellMaxDeltaXYZ(m);
-                        hmax_.copyFrom(hmax);
-                        hwn_.copyFrom(cellWallNormalSpacing(m, g, wallOrigin, hmax));
-                    }
+                    computeWallDistance(m, g, fvp);
                 }
                 if (ctl_.lm && ReThetat && gammaInt)   // kOmegaSSTLM transition fields
                 {
@@ -5573,6 +5541,81 @@ SimplecSnGrad simplecSnGrad(
     // See the header for why. The wall velocities are taken from dbU_ rather than from a host U field
     // because on a moving mesh those two disagree: movingWallVelocity is assigned straight into the
     // device boundary by setPatchVelocity, so dbU_ is what the solver actually imposes.
+    // kOmegaSST's and Spalart-Allmaras' wall distance y, with what rides on it: the nearest wall's outward normal (ZDES2020) and
+    // IDDES's filter widths. OpenFOAM's wallDist builds it with the turbulence model and again at every mesh motion
+    // (wallDist::movePoints); refreshWallDistance is the second.
+    void DeviceSimpleSolver::computeWallDistance(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp)
+    {
+        std::vector<vector> wallOrigin;                              // nearest wall-face centre (IDDES wall-normal source)
+        // ZDES2020 shielding reads OF's wallDist::n(), the nearest wall face's OUTWARD unit
+        // normal, and it must come from the SAME method that produced y -- the wave carries
+        // the seed face's normal, exactDistance takes the normal at the hit point. A case
+        // that asks for it writes `nRequired yes` under wallDist (NACA4412 does).
+        const bool needWallN = ctl_.sa && ctl_.saCoeffs.zdes;
+        std::vector<vector> wallNormal;
+        // `delta maxDeltaxyz`: OF's face-normal hmax, computed once (static geometry) and
+        // shared by the sub-grid model, the DES length scale and DEShybrid.
+        // OF wallDist: `meshWave` (the default) or `exactDistance`. IDDES additionally needs
+        // the wall ORIGIN, which only the wave carries, so exactDistance is not offered there.
+        if (ctl_.exactWallDist && !ctl_.iddes)
+            y_.copyFrom(exactCellWallDist(m, g, fvp, needWallN ? &wallNormal : nullptr));
+        else
+            y_.copyFrom(cellWallDist(m, g, fvp, ctl_.iddes ? &wallOrigin : nullptr,
+                                     needWallN ? &wallNormal : nullptr));   // wall distance (SST F1/F2/F3; SA dTilda)
+        if (needWallN && wallNormal.size() == static_cast<std::size_t>(nC_))
+        {
+            std::vector<scalar> packed(3*static_cast<std::size_t>(nC_));
+            for (label c = 0; c < nC_; ++c)
+            {
+                packed[c]            = wallNormal[c].x;
+                packed[nC_ + c]      = wallNormal[c].y;
+                packed[2*nC_ + c]    = wallNormal[c].z;
+            }
+            wallN_.copyFrom(packed);
+        }
+        if (ctl_.iddes)   // IDDES filter widths (maxDeltaxyz + wall-normal spacing), uploaded once at setup
+        {
+            const std::vector<scalar> hmax = cellMaxDeltaXYZ(m);
+            hmax_.copyFrom(hmax);
+            hwn_.copyFrom(cellWallNormalSpacing(m, g, wallOrigin, hmax));
+        }
+    }
+
+    // OF wallDist::movePoints (wallDist.C:193-215), from fvMesh::movePoints: when updateInterval (fvSchemes wallDist, default 1)
+    // is positive and divides the time index, the distance is recomputed on the moved mesh (meshWave::movePoints returns true,
+    // patchDistMethod.H:150). brae built it once, in the constructor: on a mesh whose walls move relative to one another --
+    // pimpleFoam/RAS/rotatingFanInRoom's fan turns inside a cyclicAMI cylinder, and the wave crosses the cylinder -- every
+    // later step read the distance of the starting mesh. updateInterval 0 never recomputes; any other interval is refused at
+    // start-up on a moving mesh (the global time index is not carried here). CONTROL BRAE_CONTROL_WALL_DIST_FROZEN=1: not
+    // recomputed, as before.
+    void DeviceSimpleSolver::refreshWallDistance(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp)
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_WALL_DIST_FROZEN") != nullptr;
+        if (!(ctl_.sst || ctl_.sa) || ctl_.wallDistUpdateInterval == 0)
+        {
+            return;
+        }
+        if (ctl_.wallDistUpdateInterval != 1)
+        {
+            throw std::runtime_error("brae: fvSchemes wallDist updateInterval " + std::to_string(ctl_.wallDistUpdateInterval)
+                                     + " on a moving mesh is not ported (1, the default, and 0 are).");
+        }
+        if (!frozen)
+        {
+            computeWallDistance(m, g, fvp);
+        }
+        if (stageDumpActive())
+        {
+            stageDump("stage_y_moved", y_);   // the last move's (tests/pimple_walldist_coupled_vs_openfoam.sh, Y2)
+        }
+    }
+
     void DeviceSimpleSolver::refreshWallData(
         const PrimitiveMesh& m,
         const FvGeometry& g,

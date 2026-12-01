@@ -1276,8 +1276,35 @@ void deviceKOmegaSSTCorrect(
     // the case without them, while OpenFOAM's omega moved 3.4e-02 and k 6.1e-03 at iteration 1; without the entries the two
     // codes agree to 1.9e-13. cellLimitedGrad then evaluates the gradient's patch values from the LIMITED cell gradient
     // (cellLimitedGrad.C, correctBoundaryConditions after limitGradient), which is what F1's patch half reads below.
-    // The coupled faces of a cyclic or AMI are in neither the sum nor the limiter's range here, as before: an open gap of
-    // its own, recorded in docs/solvers/simplefoam.md, not part of this change.
+    // ...AND ACROSS A COUPLED PAIR: fvc::grad interpolates a cyclic's or AMI's face from the two sides' cells, as any coupled
+    // patch's (surfaceInterpolationScheme.C, `coupled()`), and cellLimitedGrad folds the neighbour into the limiter's range.
+    // These two gradients stopped at the pair, so a cell beside it summed its other faces alone: a uniform field read a
+    // gradient of order value/h, CDkOmega came out large, F1 fell to ~0 and omega took a source the case does not have. On
+    // pimpleFoam/RAS/rotatingFanInRoom omega in the cells beside the cyclicAMI was 0.165 after one step where OpenFOAM's is
+    // 0.100, with k 1e-05 off (its source is capped), whatever the convection scheme, the outer correctors or the stored
+    // patch values (Arrhenius 5970782, 5970876). The scalar transport's gradient has carried the pair since its own fix
+    // (device_scalar_transport.cuh, interfaceAddGrad). CONTROL BRAE_CONTROL_SST_CD_UNCOUPLED=1: the pair left out, as before.
+    static const bool cdUncoupled = std::getenv("BRAE_CONTROL_SST_CD_UNCOUPLED") != nullptr;
+    const bool cdCyc = !cdUncoupled && cyc && cyc->n > 0;
+    const bool cdAmi = !cdUncoupled && ami && ami->n > 0;
+    // the limiter's range across the pair: the neighbour's (AMI-interpolated) cell value, a scalar not being transformed
+    auto cdInterfaces = [&](const DeviceBuffer<scalar>& f, DeviceBuffer<scalar>& cycNbr, DeviceBuffer<scalar>& amiNbr,
+                            CellLimitInterface* ifs) -> int
+    {
+        int n = 0;
+        DeviceBuffer<scalar> empty;
+        if (cdCyc)
+        {
+            deviceCyclicNbrValue(*cyc, f, empty, empty, empty, 0, cycNbr);
+            ifs[n++] = { cyc->n, cyc->ownCell.data(), cycNbr.data(), cyc->dOwnX.data(), cyc->dOwnY.data(), cyc->dOwnZ.data() };
+        }
+        if (cdAmi)
+        {
+            deviceAmiInterpolate(*ami, f, amiNbr);
+            ifs[n++] = { ami->n, ami->ownCell.data(), amiNbr.data(), ami->dOwnX.data(), ami->dOwnY.data(), ami->dOwnZ.data() };
+        }
+        return n;
+    };
     const scalar kCdLimit = turbGradControl().cd ? scalar(0) : gradLim.kField;
     const scalar oCdLimit = turbGradControl().cd ? scalar(0) : gradLim.eField;
     DeviceBuffer<scalar> kbv;
@@ -1291,14 +1318,30 @@ void deviceKOmegaSSTCorrect(
     }
     DeviceBuffer<scalar> kgx, kgy, kgz;
     deviceGaussGrad(dm, k, kbv, kgx, kgy, kgz);
-    if (kCdLimit > scalar(0)) deviceCellLimitGrad(dm, k, kbv, kgx, kgy, kgz, kCdLimit, nullptr, 0);
+    if (cdCyc) interfaceAddGrad(*cyc, k, dm.V, kgx, kgy, kgz);
+    if (cdAmi) interfaceAddGrad(*ami, k, dm.V, kgx, kgy, kgz);
+    if (kCdLimit > scalar(0))
+    {
+        CellLimitInterface ifs[2];
+        DeviceBuffer<scalar> cycNbr, amiNbr;
+        const int nIfs = cdInterfaces(k, cycNbr, amiNbr, ifs);
+        deviceCellLimitGrad(dm, k, kbv, kgx, kgy, kgz, kCdLimit, nIfs ? ifs : nullptr, nIfs);
+    }
     DeviceBuffer<scalar> obv;
     deviceBCValue(dbOmega, omega, obv);
     static const bool omegaLive = std::getenv("BRAE_CONTROL_SST_OMEGA_LIVE") != nullptr;
     if (!omegaLive) deviceBCKeepStored(dbOmega, obvStored, obv);
     DeviceBuffer<scalar> ogx, ogy, ogz;
     deviceGaussGrad(dm, omega, obv, ogx, ogy, ogz);
-    if (oCdLimit > scalar(0)) deviceCellLimitGrad(dm, omega, obv, ogx, ogy, ogz, oCdLimit, nullptr, 0);
+    if (cdCyc) interfaceAddGrad(*cyc, omega, dm.V, ogx, ogy, ogz);
+    if (cdAmi) interfaceAddGrad(*ami, omega, dm.V, ogx, ogy, ogz);
+    if (oCdLimit > scalar(0))
+    {
+        CellLimitInterface ifs[2];
+        DeviceBuffer<scalar> cycNbr, amiNbr;
+        const int nIfs = cdInterfaces(omega, cycNbr, amiNbr, ifs);
+        deviceCellLimitGrad(dm, omega, obv, ogx, ogy, ogz, oCdLimit, nIfs ? ifs : nullptr, nIfs);
+    }
     if (stageDumpActive() && stageDumpFirstOnly("sstGradKOmega"))
     {
         stageDump3("stage_sstGradKfield", kgx, kgy, kgz);

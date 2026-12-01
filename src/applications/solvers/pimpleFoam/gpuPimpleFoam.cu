@@ -1264,6 +1264,8 @@ try
                 solver.setPatchVelocity(static_cast<label>(pi), Uw);
             }
 
+            // ...and the wall distance, recomputed on the moved mesh as OpenFOAM's wallDist::movePoints does
+            solver.refreshWallDistance(m, g, fvp);
             // ...and the wall-function geometry, which is a function of the mesh just as much as the AMI
             // weights are. It is rebuilt LAST so it picks up the movingWallVelocity assignment above.
             solver.refreshWallData(m, g, fvp);
@@ -1290,6 +1292,7 @@ try
                 solver.setPatchVelocity(static_cast<label>(pi), Uw);
             }
             vpi.build(m, g, fvp);          // the weights are geometry: the mesh just changed
+            solver.refreshWallDistance(m, g, fvp);   // OF wallDist::movePoints
             solver.refreshWallData(m, g, fvp);
             // OF pimpleFoam.C: correctPhi runs AFTER the mesh move and after U's boundary has been
             // refreshed -- correctUphiBCs reads the moving-wall velocity this step just assigned.
@@ -1308,6 +1311,14 @@ try
         }
         };   // meshUpdate
         const bool anyMotion = meshMotion.active || vclMotion.active || acmiTimeScale;
+        // wallDist updateInterval other than 1 (the default) or 0 on a moving mesh: refused here, before the first step
+        // (DeviceSimpleSolver::refreshWallDistance)
+        if ((meshMotion.active || vclMotion.active) && (ctl.sst || ctl.sa)
+            && ctl.wallDistUpdateInterval != 0 && ctl.wallDistUpdateInterval != 1)
+        {
+            throw std::runtime_error("brae: fvSchemes wallDist updateInterval " + std::to_string(ctl.wallDistUpdateInterval)
+                                     + " on a moving mesh is not ported (1, the default, and 0 are).");
+        }
         const DeviceSimpleResidual r =
             solver.pimpleStep(deltaT, nOuter, nCorr, anyMotion ? meshUpdate : std::function<void(int)>());
         const std::string tn = clock ? clock->timeName() : timeName(t);
