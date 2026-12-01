@@ -8,7 +8,9 @@
 //   result[ownCell[srcFace]] -= coeff[srcFace] * pnf[srcFace]
 // i.e. the single cyclic (own,nbr) pair becomes a weighted STENCIL (own, list of (tgtCell, weight)).
 //
-// Weights (faceAreaWeightAMI): map the target faces to the source side via the transform, project each src/tgt
+// Weights: an untransformed plain cyclicAMI pair takes OpenFOAM's own, cpu::ami::faceAreaWeight (the note at
+// faceAreaWeightPort in buildAMIInterfaces). A cyclicACMI, a cyclicPeriodicAMI and a transformed pair take this file's:
+// map the target faces to the source side via the transform, project each src/tgt
 // polygon pair onto the plane perpendicular to the pair's own normal, and clip (Sutherland-Hodgman) -> overlap
 // area. A pair is stored when overlap/|Sf of the OWNER patch's face| > 1e-6 (faceAreaWeightAMI.C:228).
 //   coverage[i]      = sum_j overlap_ij / srcMagSf[i]              (OpenFOAM's wghtSum)
@@ -25,6 +27,7 @@
 #include "fv_patch.cuh"
 #include "cf_types.cuh"
 #include "interface/cyclic_interface.cuh"   // rotationTensor + transform conventions
+#include "face_area_weight_ami_cpp.cuh"      // OpenFOAM's faceAreaWeightAMI, transcribed
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -345,6 +348,31 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
     const bool overlapControl = std::getenv("BRAE_CONTROL_AMI_OVERLAP_1E14") != nullptr;
     const bool areaNormalisedControl = std::getenv("BRAE_CONTROL_AMI_AREA_NORMALISED") != nullptr;
     const bool ownFaceControl = std::getenv("BRAE_CONTROL_AMI_OWN_FACE_AREA") != nullptr;
+    // AN UNTRANSFORMED PLAIN cyclicAMI PAIR TAKES OpenFOAM's OWN WEIGHTS, cpu::ami::faceAreaWeight
+    // (face_area_weight_ami_cpp.cuh: triangles clipped against triangles, the advancing front, the restart of faces
+    // left under 95% covered), in place of this file's projected-polygon overlap below, which is not OpenFOAM's
+    // algorithm: on pimpleFoam/RAS/rotatingFanInRoom's AMI cylinder (6984 and 7096 faces) its coverage was off
+    // OpenFOAM's AMIWeights by up to 3.0e-02 on 3672 faces over 1e-6, and the port's is within 6e-08 on every face
+    // (OpenFOAM's file holds Float32); run laminar on a static mesh, U went 6.3e-04 -> 1.3e-06 off OpenFOAM after three
+    // steps (Arrhenius 5969958). Built once a pair, on the owner (the lower patch index, cyclicAMIPolyPatch::owner()),
+    // and read transposed by the neighbour, as OpenFOAM's neighbour reads its owner's AMI. NOT a cyclicACMI, a
+    // cyclicPeriodicAMI or a transformed pair, which the port refuses; those keep the overlap below. CONTROL
+    // BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1: the projected-polygon overlap for every pair, as before.
+    static const bool projectedWeightsControl = std::getenv("BRAE_CONTROL_AMI_PROJECTED_WEIGHTS") != nullptr;
+    std::map<label, cpu::ami::Weights> portedByOwner;
+    auto portedPatch = [&](const FvPatch& P) -> cpu::ami::Patch
+    {
+        cpu::ami::Patch a;
+        a.points = &m.points();
+        a.faces.resize(static_cast<std::size_t>(P.size));
+        for (label i = 0; i < P.size; ++i)
+        {
+            const label f = P.start + i;
+            a.faces[static_cast<std::size_t>(i)].assign(m.faceVerts().begin() + m.faceOffsets()[f],
+                                                        m.faceVerts().begin() + m.faceOffsets()[f + 1]);
+        }
+        return a;
+    };
     std::vector<AMIInterface> out;
     for (label pi = 0; pi < (label)fvp.size(); ++pi)
     {
@@ -408,6 +436,7 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
         // centroid difference for every plain cyclicAMI, as before.
         static const bool inferredSeparation = std::getenv("BRAE_CONTROL_AMI_INFERRED_SEPARATION") != nullptr;
         const bool colocated = pinfo[pi].transform != "translational" && pinfo[pi].transform != "rotational";
+        const bool faceAreaWeightPort = !projectedWeightsControl && !ai.acmi && !isPeriodic && colocated;
         if (!ai.acmi && !isPeriodic && (!colocated || inferredSeparation))
         {
             vector cS{0,0,0}, cT{0,0,0};
@@ -687,7 +716,10 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             }
         }
         };
-        accumulate(tgtW);                       // the untransformed overlap: OF's first AMI.calculate()
+        if (!faceAreaWeightPort)
+        {
+            accumulate(tgtW);                   // the untransformed overlap: OF's first AMI.calculate()
+        }
 
         // ---- the tiling loop, OF cyclicPeriodicAMIPolyPatch::resetAMI ------------------------------
         // Relative offset k means "the source displaced by k periods relative to the target"; OF gets it
@@ -764,6 +796,31 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
                             (double)srcSum, (double)tgtSum);
         }
 
+        if (faceAreaWeightPort)
+        {
+            const label own = std::min(ai.patch, ai.nbrPatch);
+            const label nbr = std::max(ai.patch, ai.nbrPatch);
+            auto w = portedByOwner.find(own);
+            if (w == portedByOwner.end())
+            {
+                w = portedByOwner.emplace(own, cpu::ami::faceAreaWeight(portedPatch(fvp[own]), portedPatch(fvp[nbr]))).first;
+            }
+            const bool isOwner = ai.patch == own;
+            const auto& addr = isOwner ? w->second.srcAddress : w->second.tgtAddress;
+            const auto& wght = isOwner ? w->second.srcWeights : w->second.tgtWeights;
+            const auto& wsum = isOwner ? w->second.srcWeightsSum : w->second.tgtWeightsSum;
+            // the entries as this builder holds them until the normalisation below: overlap over the face's area,
+            // OpenFOAM's normalised weight times its sum
+            for (label i = 0; i < S.size; ++i)
+            {
+                const std::size_t ui = static_cast<std::size_t>(i);
+                stencil[ui].clear();
+                for (std::size_t k = 0; k < addr[ui].size(); ++k)
+                {
+                    stencil[ui].push_back({ addr[ui][k], wght[ui][k] * wsum[ui] });
+                }
+            }
+        }
         for (label i = 0; i < S.size; ++i)
         {
             scalar s = 0;
