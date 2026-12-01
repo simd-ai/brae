@@ -258,3 +258,9 @@ set_tests_properties(pimple_ami_coupling_vs_openfoam PROPERTIES SKIP_RETURN_CODE
 add_test(NAME pimple_walldist_coupled_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_walldist_coupled_vs_openfoam.sh)
 set_tests_properties(pimple_walldist_coupled_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# A PIMPLE correctPhi entry on a static mesh, read and left unused as OpenFOAM leaves it: TJunction with `correctPhi yes;`, every
+# entry of p, U, k, epsilon and nut against OpenFOAM over three steps; the control refuses it by name.
+add_test(NAME pimple_correctphi_static_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_correctphi_static_vs_openfoam.sh)
+set_tests_properties(pimple_correctphi_static_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

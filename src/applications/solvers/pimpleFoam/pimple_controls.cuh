@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -125,7 +126,14 @@ inline PimpleAlgorithm readPimpleAlgorithm(
     if (const FoamDict* rc = pimple->subDict("residualControl"))
         for (const auto& e : rc->subs)
             a.residualControl.push_back({e.first, e.second.scalarOr("tolerance", 0.0), e.second.scalarOr("relTol", 0.0)});
-    a.correctPhi = dynamicMesh && yes(pimple->wordOr("correctPhi", dynamicMesh ? "yes" : "no"));
+    // READ WHATEVER THE MESH, used only when it changes: createDyMControls.H:4-7 reads it as
+    // pimple.dict().getOrDefault("correctPhi", mesh.dynamic()), and pimpleFoam.C:148-160 acts on it only under
+    // mesh.changing(). Read only on a dynamic mesh, the entry on a static one went unread and the dictionary audit refused the
+    // case (pimpleFoam/laminar/mixerVesselAMI2D staged with staticFvMesh, Arrhenius 5960836), which OpenFOAM runs. CONTROL
+    // BRAE_CONTROL_CORRECTPHI_STATIC_UNREAD=1: read on a dynamic mesh only, as before.
+    static const bool unreadControl = std::getenv("BRAE_CONTROL_CORRECTPHI_STATIC_UNREAD") != nullptr;
+    const bool correctPhiEntry = (dynamicMesh || !unreadControl) && yes(pimple->wordOr("correctPhi", dynamicMesh ? "yes" : "no"));
+    a.correctPhi = dynamicMesh && correctPhiEntry;
     return a;
 }
 
