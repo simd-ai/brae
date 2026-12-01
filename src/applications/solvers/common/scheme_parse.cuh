@@ -674,6 +674,28 @@ inline void checkWallDistMethod(const std::string& caseDir, DeviceSimpleControls
     const std::string all = readFvSchemesText(caseDir);
     const std::string blk = fvSchemesBlock(all, "wallDist");
     if (blk.empty()) return;                       // no entry -> OF's default, which is what brae runs
+    // updateInterval (wallDist.C:127, default 1): how often a moving mesh recomputes the distance
+    // (DeviceSimpleSolver::refreshWallDistance)
+    const std::size_t ui = blk.find("updateInterval");
+    if (ui != std::string::npos)
+    {
+        const std::size_t ue = blk.find(';', ui);
+        const std::string v = blk.substr(ui + 14, ue == std::string::npos ? std::string::npos : ue - ui - 14);
+        try
+        {
+            std::size_t used = 0;
+            const long n = std::stol(v, &used);
+            if (v.find_first_not_of(" \t\n\r", used) != std::string::npos)
+            {
+                throw std::invalid_argument(v);
+            }
+            ctl.wallDistUpdateInterval = static_cast<int>(n);
+        }
+        catch (const std::exception&)
+        {
+            throw std::runtime_error("brae: fvSchemes wallDist updateInterval '" + v + "' is not a label.");
+        }
+    }
     const std::size_t m = blk.find("method");
     if (m == std::string::npos) return;
     const std::size_t e = blk.find(';', m);

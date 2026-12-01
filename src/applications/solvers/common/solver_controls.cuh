@@ -450,6 +450,8 @@ struct DeviceSimpleControls
     // fvSchemes wallDist `method exactDistance`: the true Euclidean distance to the wall surface, rather
     // than OF's default connectivity-propagated meshWave. Different y => a different F1/F2/dTilda.
     bool exactWallDist = false;
+    // fvSchemes wallDist updateInterval (wallDist.C:127, default 1): recompute the distance on every n-th mesh motion; 0 never
+    int wallDistUpdateInterval = 1;
     // div(phi,U) `Gauss DEShybrid <s1> <s2> <delta> ...`: a per-face blend of a low-dissipation scheme
     // and an upwind-biased one, driven by a DES sensor. See deshybrid_coeffs.cuh.
     // LES `delta maxDeltaxyz`: the filter width is OF's face-normal hmax rather than cubeRootVol.

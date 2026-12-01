@@ -319,6 +319,11 @@ public:
     // from the second step on. Call after the mesh has moved AND after any movingWallVelocity patch has
     // been assigned, since the wall velocities are read back out of the device boundary.
     void refreshWallData(const PrimitiveMesh& m, const FvGeometry& g, const std::vector<FvPatch>& fvp);
+    // The wall distance on the moved mesh, as OpenFOAM's wallDist::movePoints (device_simple_foam.cu, refreshWallDistance)
+    void refreshWallDistance(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
     // Read-only view of that data, so a test can assert the refresh actually happened.
     const DeviceWallData& wallData() const { return wall_; }
     // Read-only view of the pressure boundary, so a test can check a per-step BC's contract (fixedMean's
@@ -1205,6 +1210,11 @@ private:
     DeviceBuffer<scalar> amiPhiOld_, cycPhiOld_, amiFluxUold_, cycFluxUold_, ddtCorrIfOnes_;
     // the interface ddtCorr's mask, per source face of ami_: 1 on a cyclicACMI's, 0 on a plain cyclicAMI's (the note above)
     DeviceBuffer<scalar> amiDdtMask_;
+    // y_ and what rides on it (wallN_, hmax_, hwn_), at construction and on every move (refreshWallDistance)
+    void computeWallDistance(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
     void setAmiDdtMask(
         const std::vector<AMIInterface>& amis);
     bool   ddtCorr_ = true;         // fvSolution PIMPLE/ddtCorr (OF pimpleControl.C:55, default true)
