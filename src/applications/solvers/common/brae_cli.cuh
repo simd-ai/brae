@@ -666,6 +666,7 @@ inline int checkCommand(int argc, char** argv)
 
     // the turbulence model, through readTurbulenceModel, as the solver's main calls it
     std::string second = "epsilon";
+    std::vector<std::string> turbFields;   // the transported turbulence fields, for the leastSquares refusal below
     if (legacyFamily)
     {
         checkStep(r, "turbulence", [&]() {
@@ -679,6 +680,10 @@ inline int checkCommand(int argc, char** argv)
             checkCtl.turbulent = (simType == "RAS" || simType == "LES");
             readTurbulenceModel(tp, checkCtl, {app.c_str(), app == "rhoSimpleFoam", true});
             if (checkCtl.sst) second = "omega";
+            if (checkCtl.turbulent && !checkCtl.les)
+            {
+                turbFields = checkCtl.sa ? std::vector<std::string>{"nuTilda"} : std::vector<std::string>{"k", second};
+            }
             return simType + (checkCtl.modelName.empty() ? std::string() : " " + checkCtl.modelName);
         });
     }
@@ -690,6 +695,10 @@ inline int checkCommand(int argc, char** argv)
             DeviceSimpleControls checkCtl;
             checkCtl.caseDir = caseDir;
             parseFvSchemesControls(caseDir, checkCtl);
+            if (app == "pimpleFoam" || app == "simpleFoam")
+            {
+                refuseDeviceDriverLeastSquares(caseDir, turbFields, app.c_str());
+            }
             if (app == "pimpleFoam")
             {
                 scalar oc = 1.0;

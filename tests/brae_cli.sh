@@ -12,7 +12,8 @@
 #   NEGATIVE CONTROLS, each a copy of the steady case with one setting changed, each must exit 2 and name what it refuses:
 #     an application brae has no solver for; a boundary condition the factory has no branch for; a named but never implemented
 #     one (externalWallHeatFluxTemperature); div(phi,U) vanLeerV; an snGrad scheme brae does not implement (faceCorrected); a RAS
-#     model brae does not implement (v2f); `bounded backward` on pimpleFoam; a PIMPLE control pimpleFoam does not read; and a
+#     model brae does not implement (v2f); `bounded backward` on pimpleFoam; `default leastSquares` on the device driver's
+#     gradients (its pair, `grad(T) leastSquares`, is accepted); a PIMPLE control pimpleFoam does not read; and a
 #     directory that is no case (exit 3)
 #   command words beside case directories: a case directory called run, check, solvers or capabilities still runs as that case
 #   on `brae <word>` (and brae says so), while `brae <word> -case ...` / `--json` is the command; `brae run -case D` refuses an
@@ -165,6 +166,26 @@ python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'ddtSc
 rc=$?
 [ $rc = 2 ] && grep -q "bounded backward" "$WORK/ctl-ddt.log" && ok "CONTROL ddt 'bounded backward' refused (exit 2)" \
     || bad "CONTROL ddt" "exit $rc: $(tail -n 3 "$WORK/ctl-ddt.log" | tr '\n' ' ')"
+# `leastSquares` on a gradient the device driver takes is refused by name: the driver computes every gradient of its step as
+# a Gauss one and ran Gauss linear in its place, with a warning. Its pair: leastSquares on a gradient the driver never takes
+# (`grad(T)`) is accepted, so the refusal is the driver's own gradients and not the word
+d=$WORK/ctl-lsq
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'gradSchemes\s*\{[^}]*\}','gradSchemes { default leastSquares; }',s);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/ctl-lsq.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "grad(p) resolves to \`leastSquares\`" "$WORK/ctl-lsq.log" && ok "CONTROL gradSchemes 'default leastSquares' refused on the driver's gradients (exit 2)" \
+    || bad "CONTROL leastSquares" "exit $rc: $(tail -n 3 "$WORK/ctl-lsq.log" | tr '\n' ' ')"
+d=$WORK/arm-lsq-unused
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'(gradSchemes\s*\{)',r'\1 grad(T) leastSquares;',s,count=1);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/arm-lsq-unused.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-lsq-unused.log" \
+    && ok "gradSchemes 'grad(T) leastSquares' (no gradient of the driver's) accepted (exit $rc, SUPPORTED)" \
+    || bad "leastSquares unused" "exit $rc: $(tail -n 3 "$WORK/arm-lsq-unused.log" | tr '\n' ' ')"
 # a PIMPLE control pimpleFoam does not read is refused by name; the transient arm above (the controls it does read) is this
 # control's pair: check refused that arm too while it audited the block without pimpleFoam's own reads of it (lc5, 2026-11-09)
 d=$WORK/ctl-pimplekey

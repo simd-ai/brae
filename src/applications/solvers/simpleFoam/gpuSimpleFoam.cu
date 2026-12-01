@@ -544,6 +544,15 @@ int main(int argc, char** argv)
                                                   fvc::flux(U, m, g, fvp), &phiWasRead);
 
         const std::string secondName = ctl.sst ? "omega" : "epsilon";   // the 2nd turbulence scalar
+        // a gradient this driver takes, resolved to leastSquares, is refused (refuseDeviceDriverLeastSquares)
+        {
+            std::vector<std::string> turb;
+            if (ctl.turbulent)
+            {
+                turb = ctl.sa ? std::vector<std::string>{"nuTilda"} : std::vector<std::string>{"k", secondName};
+            }
+            refuseDeviceDriverLeastSquares(caseDir, turb, "simpleFoam");
+        }
         TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
                                                    "gpuSimpleFoam", true);
 
