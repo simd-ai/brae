@@ -948,6 +948,21 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
                          "AMI: source:%s pairs with overlap/|Sf| in (1e-14, 1e-6]: %ld, kept %ld\n",
                          S.name.c_str(), bandPairs[0], bandPairs[1]);
         }
+        // ...and the same coverage face by face, for a diff against OpenFOAM's AMIWeights function object (writeFields): one
+        // line per source face, its index in the patch, its coverage and its number of partners
+        if (const char* dir = std::getenv("BRAE_AMI_COVERAGE_DIR"))
+        {
+            const std::string path = std::string(dir) + "/" + S.name + "_to_" + T.name + ".txt";
+            if (FILE* f = std::fopen(path.c_str(), "w"))
+            {
+                for (std::size_t i = 0; i < ai.coverage.size(); ++i)
+                {
+                    const label np = ai.srcOffset.size() > i + 1 ? ai.srcOffset[i + 1] - ai.srcOffset[i] : label(-1);
+                    std::fprintf(f, "%zu %.17g %ld\n", i, (double)ai.coverage[i], (long)np);
+                }
+                std::fclose(f);
+            }
+        }
         out.push_back(std::move(ai));
     }
     return out;
