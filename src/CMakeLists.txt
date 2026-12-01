@@ -31,6 +31,7 @@ add_library(brae_core STATIC
     OpenFOAM/matrices/pbicg.cu
     meshTools/AMIInterpolation/faceAreaWeightAMI/face_area_weight_ami_cpp.cu
     finiteVolume/fields/fvPatchFields/derived/turbulentDigitalFilterInlet/turbulent_digital_filter_inlet_cpp.cu
+    finiteVolume/fields/fvPatchFields/derived/turbulentDFSEMInlet/turbulent_dfsem_inlet_cpp.cu
     finiteVolume/fvMesh/fvPatches/constraint/cyclicAMI/cyclic_ami_cpp.cu
     OpenFOAM/matrices/smooth_solver_cpp.cu
     matrices/lduMatrix/solvers/GAMG/GAMGAgglomerations/pair_gamg_agglomeration_cpp.cu

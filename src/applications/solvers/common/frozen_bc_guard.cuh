@@ -32,13 +32,15 @@ inline void refuseFrozenPerStepBC(
         // updateCoeffs (advectiveFvPatchField.C:171-319), which only gpuPimpleFoam's device path does, on U
         // (DeviceSimpleSolver::updateAdvective); on a steady driver OpenFOAM itself stops at that updateCoeffs.
         // turbulentDigitalFilterInlet: a new value at each time index (turbulentDigitalFilterInletFvPatchField.C:376-403),
-        // which only gpuPimpleFoam's device path draws (DeviceSimpleSolver::updateDfmInlets)
+        // which only gpuPimpleFoam's device path draws (DeviceSimpleSolver::updateDfmInlets); turbulentDFSEMInlet the same
+        // (turbulentDFSEMInletFvPatchVectorField.C:870-953)
         const bool frozen =
             b.type == "fixedMean"
          || b.type == "fanPressure"
          || b.type == "fan"
          || b.type == "advective"
          || b.type == "turbulentDigitalFilterInlet"
+         || b.type == "turbulentDFSEMInlet"
          || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"));
         if (frozen)
             throw std::runtime_error(
@@ -46,8 +48,8 @@ inline void refuseFrozenPerStepBC(
                 + "' of type '" + b.type + "' from its file `value` and never updates it, where "
                 "OpenFOAM recomputes it every updateCoeffs (fixedMeanFvPatchField / "
                 "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField / "
-                "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField). gpuPimpleFoam maintains these per step (the last two "
-                "on U only), and "
+                "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField). "
+                "gpuPimpleFoam maintains these per step (the last three on U only), and "
                 "gpuSimpleFoam maintains the coded pair; this driver does not. Refusing rather than freezing the "
                 "boundary.");
     }

@@ -601,6 +601,62 @@ inline void writePatchEntry(
             }
         }
     }
+    // turbulentDFSEMInletFvPatchVectorField::write (.C:957-984): delta, the scalars that differ from their defaults, the U,
+    // R and L PatchFunction1s, then the value; re-emitted from the entry they were read from, as the digital filter's are
+    if (d.type == "turbulentDFSEMInlet" && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        if (e)
+        {
+            auto tokens = [](const std::vector<std::string>& v)
+            {
+                std::string out;
+                for (const std::string& t : v)
+                {
+                    out += (out.empty() ? "" : " ") + t;
+                }
+                return out;
+            };
+            auto pad = [](const std::string& k)
+            {
+                return std::string(k).append(k.size() < 15 ? 15 - k.size() : 0, ' ');
+            };
+            for (const char* key : {"delta", "d", "kappa", "Uref", "Lref", "scale", "m", "nCellPerEddy", "writeEddies"})
+            {
+                if (const std::vector<std::string>* v = e->find(key))
+                {
+                    os << "        " << pad(key) << " " << tokens(*v) << ";\n";
+                }
+            }
+            auto subOut = [&](const std::string& name, const FoamDict& sd)
+            {
+                os << "        " << name << "\n        {\n";
+                for (const auto& l : sd.leaves)
+                {
+                    os << "            " << pad(l.first) << " " << tokens(l.second) << ";\n";
+                }
+                os << "        }\n";
+            };
+            for (const std::string sub : {std::string("U"), std::string("R"), std::string("L")})
+            {
+                if (const FoamDict* sd = e->subDict(sub))
+                {
+                    subOut(sub, *sd);
+                    continue;
+                }
+                if (const std::vector<std::string>* v = e->find(sub))
+                {
+                    os << "        " << pad(sub) << " " << tokens(*v) << ";\n";
+                }
+                if (const FoamDict* c = e->subDict(sub + "Coeffs"))
+                {
+                    subOut(sub + "Coeffs", *c);
+                }
+            }
+        }
+    }
     // advectiveFvPatchField::write (advectiveFvPatchField.C:323-338): phi and rho where they are not the defaults, then
     // fieldInf and lInf only when the relaxation is on (lInf > 0), then the value. Not its mixed base's refValue,
     // refGradient or valueFraction: it writes through fvPatchField::write, so a restart starts from the dictionary

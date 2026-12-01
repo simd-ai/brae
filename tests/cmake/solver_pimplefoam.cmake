@@ -305,3 +305,9 @@ set_tests_properties(dfm_statistics PROPERTIES SKIP_RETURN_CODE 77 LABELS slow T
 add_test(NAME pimple_dfm_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_dfm_inlet_vs_openfoam.sh)
 set_tests_properties(pimple_dfm_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The DFSEM inlet against OpenFOAM, instantaneously (its Random has a fixed seed): planeChannel's DFSEM setup on the coarsened
+# fixture, a restart; four controls.
+add_test(NAME pimple_dfsem_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_dfsem_inlet_vs_openfoam.sh)
+set_tests_properties(pimple_dfsem_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

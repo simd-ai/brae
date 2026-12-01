@@ -764,9 +764,34 @@ SimplecSnGrad simplecSnGrad(
                     }
                     dfm_.push_back(std::move(in));
                 }
+                const auto* dfsem = dynamic_cast<const TurbulentDFSEMInletPatchField*>(U.boundary[pi].get());
+                if (dfsem)
+                {
+                    DfsemInlet in;
+                    in.gen = dfsem->generator();
+                    in.offset = offset;
+                    in.count = fvp[pi].size;
+                    in.data.faces.points = &m.points();
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        const label f = fvp[pi].start + i;
+                        std::vector<label> face(static_cast<std::size_t>(m.faceSize(f)));
+                        for (label k = 0; k < m.faceSize(f); ++k)
+                        {
+                            face[static_cast<std::size_t>(k)] = m.faceVert(f, k);
+                        }
+                        in.data.faces.faces.push_back(std::move(face));
+                        in.data.nf.push_back(fvp[pi].nf[i]);
+                        in.data.Sf.push_back(g.Sf()[f]);
+                        in.data.magSf.push_back(g.magSf()[f]);
+                        in.data.Cf.push_back(fvp[pi].Cf[i]);
+                        in.data.deltaCoeffs.push_back(fvp[pi].deltaCoeffs[i]);
+                    }
+                    dfsem_.push_back(std::move(in));
+                }
                 offset += fvp[pi].size;
             }
-            if (!dfm_.empty() && offset != dbU_.comp[0].n)
+            if ((!dfm_.empty() || !dfsem_.empty()) && offset != dbU_.comp[0].n)
             {
                 throw std::runtime_error("brae: the digital-filter inlets' faces do not span the device boundary");
             }
@@ -2442,7 +2467,7 @@ SimplecSnGrad simplecSnGrad(
         }
         // turbulentDigitalFilterInlet: updateCoeffs inside this assembly's fvMatrix constructor draws the step's value, once a
         // time index; fvc::grad(U) and the flux the correctors build read it from here on
-        if (!dfm_.empty())
+        if (!dfm_.empty() || !dfsem_.empty())
         {
             updateDfmInlets();
         }
@@ -5708,6 +5733,33 @@ SimplecSnGrad simplecSnGrad(
                 cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
                                      static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
                           "digital-filter inlet values");
+            }
+            in.lastIndex = timeIndex_;
+        }
+        // the DFSEM inlets: the first draw seeds the eddies (initialisePatch, initialiseEddyBox, initialiseEddies), each
+        // new time index convects them by the step's deltaT and sums their fluctuations
+        for (DfsemInlet& in : dfsem_)
+        {
+            if (in.lastIndex == timeIndex_)
+            {
+                continue;
+            }
+            if (!in.gen->initialised())
+            {
+                in.gen->initialise(in.data);
+            }
+            const std::vector<vector> v = in.gen->values(deltaT_);
+            std::vector<scalar> c(static_cast<std::size_t>(in.count));
+            for (int k = 0; k < 3; ++k)
+            {
+                for (label i = 0; i < in.count; ++i)
+                {
+                    const vector& u = v[static_cast<std::size_t>(i)];
+                    c[static_cast<std::size_t>(i)] = k == 0 ? u.x : (k == 1 ? u.y : u.z);
+                }
+                cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
+                                     static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
+                          "DFSEM inlet values");
             }
             in.lastIndex = timeIndex_;
         }
