@@ -5,6 +5,9 @@
 - [`simpleFoam`](solvers/simplefoam.md) — steady incompressible
 - [`pimpleFoam`](solvers/pimplefoam.md) — transient incompressible, URANS / DES / LES
 - [`rhoSimpleFoam`](solvers/rhosimplefoam.md) — steady compressible, subsonic and transonic
+- [`interFoam`](solvers/interfoam.md) — two-phase VoF
+- [`rhoCentralFoam`](../src/applications/solvers/rhoCentralFoam/RELEASE.md) — transient compressible, density-based
+  (**experimental**)
 
 Single GPU, single region. All six rhoSimpleFoam tutorials OpenFOAM v2412 ships run **as shipped**.
 
@@ -17,21 +20,43 @@ Ordered by value against cost, not by ambition.
 2. **`rhoPimpleFoam`** — transient compressible. Reuses `rhoSimpleFoam`'s thermo, energy equation and turbulence
    closure on `pimpleFoam`'s time loop. No new numerics.
 3. ~~**`interFoam`** — two-phase VoF.~~ Shipped in 0.4.1: see [the solver page](solvers/interfoam.md).
-4. **Adaptive time stepping** — `adjustTimeStep` / `maxCo`. Refused today; needed by `interFoam` anyway.
-5. **MRF and `fvOptions` in the transient solver** — the steady solvers have both.
-6. **A general functionObject framework** — `forceCoeffs` is hard-wired today; probes, `fieldAverage`, sampling and
-   surfaces are silently ignored.
+4. ~~**Adaptive time stepping**~~ — shipped: `pimpleFoam`, `interFoam` and `rhoCentralFoam` take `adjustTimeStep` /
+   `maxCo`, restarts included.
+5. **MRF in the transient solver** — `pimpleFoam` refuses an active MRF zone by name; `interFoam` runs it, and
+   `simpleFoam` in part. `pimpleFoam`'s `fvOptions` are done for `actuationDiskSource`, `explicitPorositySource`,
+   `limitVelocity`, `meanVelocityForce`, `rotorDisk`, `scalarFixedValueConstraint`, `vectorSemiImplicitSource` and
+   `velocityDampingConstraint`; any other source is refused by name.
+6. **A general functionObject framework** — in `simpleFoam` and `pimpleFoam`, `forces`, `forceCoeffs` and
+   `scalarTransport` run; every other function object (probes, `fieldAverage`, sampling, surfaces, ...) is not run,
+   and a start-up notice names each one. `interFoam`'s set is on its solver page.
 
 ## Open defects
 
 - **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
   OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
-- **`uniform_function1`** — a non-constant `uniformValue` is accepted and then frozen at its file value. A silent
-  substitution; the highest-priority open item.
-- **`mean_velocity_force`** — illegal memory access in the scalar read-back path.
-- **`pimple_loop_contract`** — `residualControl` does not cut the outer loop where OpenFOAM's does.
-- **`eval_scoped`** — `#eval{ 2*$R }` cannot resolve `$variable` references. Refuses rather than guessing.
-- **`linear_solver_setup`** — the refusal is correct; the test does not catch it, so the binary aborts.
+- **`CrankNicolson` across coupled pairs** — `pimpleFoam` omits `ddtCorr` across cyclic and cyclicAMI pairs under
+  CrankNicolson and says so in a notice. Euler and backward apply it across a cyclic pair as OpenFOAM does
+  (OpenFOAM applies none across a plain cyclicAMI; `cyclicACMI` is refused by default).
+- **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
+  OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
+  input file's value there. The solve itself does not read those entries.
+- **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
+  (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
+- **`pcorr`'s reference cell without a coupled pair** — `pRefCell`, where OpenFOAM's `CorrectPhi` uses cell 0. It moves
+  only the level of `pcorr`, so the corrected flux differs at the solver's tolerance.
+
+### Resolved
+
+- **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
+  relaxation the PIMPLE corrector now applies. It passes in the release gate.
+- **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
+  evaluate (`table`, for one) is refused by name instead of being frozen at a stale `value`.
+- **`pimple_loop_contract`** — `residualControl` ends the outer loop as OpenFOAM's does; an entry on a field other
+  than U or p is refused by name rather than read as a zero residual.
+- **`eval_scoped`** — `${/name}` and other single-level scoped references are expanded; a deeper scope
+  (`${../x}`, `${a/b/c}`) is still refused.
+- **`linear_solver_setup`** — the reader takes every control from the algorithm's own dictionary (`SIMPLE` or
+  `PIMPLE`), asserted with a negative control.
 
 ## Not scheduled
 
@@ -58,8 +83,9 @@ Ordered by value against cost, not by ambition.
 - **End to end** — both codes running their own iteration from the same start: under 1% on the fields, ~8e-03 on p
   at iteration 100 for squareBend. Differences compound through the nonlinear iteration; this is two nearby
   trajectories to the same fixed point, not a discretisation error.
-- **Run to run** — byte-identical. Reductions are deterministic (atomic-free per-cell gather), gated by
-  `rho_run_to_run_identity`.
+- **Run to run** — `rhoSimpleFoam` is byte-identical (deterministic reductions, gated by `rho_run_to_run_identity`).
+  A `pimpleFoam` case that needs a pressure reference is not: with the pressure preconditioner's default
+  single-precision hierarchy two runs differ by up to 1.4e-08 in U (6e-15 with it in double, `BRAE_AMG_FP32=0`).
 - **Near-wall (low y+)** — near-wall turbulence quantities can differ ~10–15% on flat plates; bulk fields and forces
   still track OpenFOAM.
 - **Extreme aspect ratio (AR ≳ 1000)** — the steady solve can settle differently on sliver cells; use the same
@@ -67,4 +93,7 @@ Ordered by value against cost, not by ambition.
 - On hard steady cases (bluff-body aero), brae plateaus its residual exactly as OpenFOAM does.
 
 **Brae never guesses.** If a model, boundary condition or scheme is not supported it stops at start-up naming
-exactly what it found, so you never get a silently wrong result.
+exactly what it found, so you never get a silently wrong result. The exceptions are deliberate and announced in a
+notice at start-up: the pressure equation's linear solver (brae's AMG-preconditioned PCG in place of the case's
+GAMG or PCG), Gauss-Seidel smoothers swept in colour order where the solver pages say so, `CrankNicolson`'s
+`ddtCorr` across coupled pairs (above), and function objects that are not run.
