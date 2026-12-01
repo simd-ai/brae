@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A plain cyclicAMI on pimpleFoam's device driver, coupled as OpenFOAM couples it, against OpenFOAM v2412.
 #
-# WHAT IT HOLDS. Four things OpenFOAM does at a cyclicAMI that brae did not:
+# WHAT IT HOLDS. Five things OpenFOAM does at a cyclicAMI that brae did not:
 #   - an untransformed pair is colocated: cyclicAMIPolyPatch takes a separation only under `transform translational` (its
 #     separationVector), and every other transform but rotational -- noOrdering, unknown -- is "Assuming cyclic AMI pairs are
 #     colocated" (cyclicAMIPolyPatch.C:240-275). brae shifted the target by the difference of the two patches' mean face
@@ -15,7 +15,10 @@
 #     (the port: 6e-08, OpenFOAM's Float32);
 #   - kOmegaSST's CDkOmega takes grad(k) and grad(omega) across the pair (fvc::grad interpolates a coupled face from both sides'
 #     cells). brae's two gradients stopped at it, so beside the AMI a uniform field read a gradient of order value/h, F1 fell
-#     to ~0 and omega took a source: 0.165 after one step where OpenFOAM's is 0.100.
+#     to ~0 and omega took a source: 0.165 after one step where OpenFOAM's is 0.100;
+#   - the patch's written `value` is its evaluated one (cyclicAMIFvPatchField::write, the last coupledFvPatchField::evaluate:
+#     w*psi_own + (1 - w)*the AMI-interpolated neighbour). brae wrote the input template, `uniform 0`, where OpenFOAM's omega
+#     on rotatingFanInRoom's AMI1 reaches 27.6.
 #
 # THE ARMS, every solve tight, three steps at each case's own deltaT, fixed:
 #   M1  pimpleFoam/laminar/mixerVesselAMI2D (rotating rotor, matching AMI faces), as shipped
@@ -23,13 +26,14 @@
 #       Allrun.pre does (serially); its `relVelocity` function object removed from both codes (a field neither compares)
 #   F2  F1's mesh laminar on a static mesh (staticFvMesh): the coupling with nothing else in the way
 #
-# CHECKS: each entry on the larger of its own scale and its field's internal one, rel <= the bound of its field's group, but
-# for the cyclicAMI patches' own entries (brae writes them as its input template gives them; open). Each bound is about one
+# CHECKS: each entry on the larger of its own scale and its field's internal one, rel <= the bound of its field's group, the
+# cyclicAMI patches' own entries included. Each bound is about one
 # decade over the worst measured: M1 p, U 1e-4; F1 p, U 3e-5 and k, omega, nut 2e-4; F2 p, U 1e-5.
 # CONTROLS, each of which must exceed a bound of its arm: BRAE_CONTROL_AMI_DDTCORR_APPLIED=1 on M1 and F2 (ddtCorr on every
 # interface face, as before), BRAE_CONTROL_AMI_INFERRED_SEPARATION=1 on F1 (the centroid shift, as before),
 # BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1 on F1 and F2 (the projected-polygon weights, as before), BRAE_CONTROL_SST_CD_UNCOUPLED=1
-# on F1 (CDkOmega's gradients without the pair, as before).
+# on F1 (CDkOmega's gradients without the pair, as before), BRAE_CONTROL_AMI_TEMPLATE_VALUES=1 on M1 (the template written, as
+# before: U 2.0e-01, p 5.4e-01 on the AMI patches, Arrhenius 5974706).
 # MEASURED (Arrhenius 5969958, with the weights opt-in): M1 U 8.4e-06, p 6.5e-06; F1 U 3.0e-06, p 2.6e-06, nut 1.4e-04, omega
 # 1.7e-03; F2 U 1.3e-06, p 6.2e-07. With the projected weights: F1 U 1.0e-04, F2 U 6.3e-04 (also 5969958). Develop 28b7e6db
 # (both earlier defects): M1 2.2e-01 (p), F1 2.5e-01 (nut) (5969609). With CDkOmega across the pair (Arrhenius 5970966): F1 nut
@@ -100,7 +104,7 @@ EOF
 }
 
 # the gate's measure over a comparison file and a set of fields, "<worst> <worst p>": each patch entry on the larger of its own
-# scale and its field's internal one (header); the AMI patches' entries left out (brae writes the template's value there)
+# scale and its field's internal one (header), the AMI patches' own entries included
 worst()
 {
     python3 - "$@" <<'EOF'
@@ -113,7 +117,7 @@ internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2
 worst = float('inf') if len(rows) != len(lines) or not rows else 0.0
 pw = 0.0
 for r in rows:
-    if r[2].startswith('AMI') or r[1] not in want:
+    if r[1] not in want:
         continue
     d = float(r[r.index('max|a-b|') + 1])
     sc = float(r[r.index('max|ref|') + 1])
@@ -220,6 +224,7 @@ control AMI_INFERRED_SEPARATION F1
 control AMI_PROJECTED_WEIGHTS F1
 control AMI_PROJECTED_WEIGHTS F2
 control SST_CD_UNCOUPLED F1
+control AMI_TEMPLATE_VALUES M1
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
