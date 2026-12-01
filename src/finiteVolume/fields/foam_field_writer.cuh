@@ -516,6 +516,22 @@ inline void writePatchEntry(
             if (d.advLInf > -1e299) os << "        lInf            " << d.advLInf << ";\n";
         }
     }
+    // advectiveFvPatchField::write (advectiveFvPatchField.C:323-338): phi and rho where they are not the defaults, then
+    // fieldInf and lInf only when the relaxation is on (lInf > 0), then the value. Not its mixed base's refValue,
+    // refGradient or valueFraction: it writes through fvPatchField::write, so a restart starts from the dictionary
+    // constructor's state, as OpenFOAM's does
+    if (d.type == "advective")
+    {
+        if (d.phiName != "phi") os << "        phi             " << d.phiName << ";\n";
+        if (d.flowRateRhoName != "rho") os << "        rho             " << d.flowRateRhoName << ";\n";
+        if (d.advLInf > 0)
+        {
+            os << "        fieldInf        ";
+            formatFoamValue(os, d.advFieldInfT);
+            os << ";\n";
+            os << "        lInf            " << d.advLInf << ";\n";
+        }
+    }
     // surfaceNormalFixedValue's scalar refValue (U_b = refValue * n): OpenFOAM REQUIRES it (surfaceNormalFixedValueFvPatchVectorField.C
     // reads it with the patch dictionary's get, and writes it before value), and so does brae's reader ("surfaceNormalFixedValue without
     // the refValue entry OpenFOAM requires"). It is an input the solve does not change, so it is echoed as read. Without it neither code

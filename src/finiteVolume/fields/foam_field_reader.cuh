@@ -244,6 +244,9 @@ struct PatchFieldData
     bool           hasAdvFieldInf = false;
     scalar         advFieldInf  = 0;
     scalar         advLInf      = -1.0e300;
+    // ...and `fieldInf` as the field's own Type (advectiveFvPatchField.C:105, `dict.readEntry("fieldInf", fieldInf_)`):
+    // a vector field's `( x y z )`, which the scalar slot above cannot hold. Set with hasAdvFieldInf.
+    T              advFieldInfT{};
     // `phi <name>;` -- the flux a flux-conditional condition looks up (totalPressure, inletOutlet,
     // pressureInletOutletVelocity and their relatives all carry a phiName_, default "phi"). It is a
     // FIELD NAME, not a number, and a solver with more than one flux can be asked for the other:
@@ -1654,18 +1657,37 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "fieldInf")   // advective/waveTransmissive far-field value
                     {
-                        // a scalar's is read; a vector's or tensor's `( ... )` is skipped as it was before this key
-                        // was read, so the patch type is still refused by name where it is not ported
-                        if (ts.peek() == "(")
+                        // read as the field's Type: a scalar into both slots, a vector or tensor `( ... )` into
+                        // advFieldInfT. A `( ... )` on a scalar field is not a value OpenFOAM reads; it is skipped as
+                        // before, and the patch then has no fieldInf (the factory names what is missing)
+                        if constexpr (std::is_same_v<T, scalar>)
                         {
-                            skipToSemicolon(ts);
+                            if (ts.peek() == "(")
+                            {
+                                skipToSemicolon(ts);
+                            }
+                            else
+                            {
+                                p.advFieldInf = ts.nextScalar();
+                                p.advFieldInfT = p.advFieldInf;
+                                p.hasAdvFieldInf = true;
+                            }
+                            ts.expect(";");
                         }
                         else
                         {
-                            p.advFieldInf = ts.nextScalar();
-                            p.hasAdvFieldInf = true;
+                            if (ts.peek() == "(")
+                            {
+                                p.advFieldInfT = readFoamValue<T>(ts);
+                                p.hasAdvFieldInf = true;
+                                ts.expect(";");
+                            }
+                            else
+                            {
+                                skipToSemicolon(ts);
+                                ts.expect(";");
+                            }
                         }
-                        ts.expect(";");
                     }
                     else if (key == "lInf")       // advective/waveTransmissive relaxation length
                     {

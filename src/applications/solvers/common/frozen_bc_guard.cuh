@@ -28,19 +28,24 @@ inline void refuseFrozenPerStepBC(
     {
         // fan: its jump is recomputed from the curve at every pressure assembly (fanFvPatchFields.C:45-161), which only
         // gpuPimpleFoam's device path does (DeviceSimpleSolver::updateFanJump); no caller of this guard maintains it
+        // advective: its refValue and valueFraction are rebuilt from the old-time patch values and the flux at every
+        // updateCoeffs (advectiveFvPatchField.C:171-319), which only gpuPimpleFoam's device path does, on U
+        // (DeviceSimpleSolver::updateAdvective); on a steady driver OpenFOAM itself stops at that updateCoeffs
         const bool frozen =
             b.type == "fixedMean"
          || b.type == "fanPressure"
          || b.type == "fan"
+         || b.type == "advective"
          || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"));
         if (frozen)
             throw std::runtime_error(
                 std::string("brae: ") + driver + " builds " + fieldName + " patch '" + b.name
                 + "' of type '" + b.type + "' from its file `value` and never updates it, where "
                 "OpenFOAM recomputes it every updateCoeffs (fixedMeanFvPatchField / "
-                "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField). gpuPimpleFoam "
-                "maintains these per step, and gpuSimpleFoam maintains the coded pair; this driver "
-                "does not. Refusing rather than freezing the boundary.");
+                "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField / "
+                "advectiveFvPatchField). gpuPimpleFoam maintains these per step (advective on U only), and "
+                "gpuSimpleFoam maintains the coded pair; this driver does not. Refusing rather than freezing the "
+                "boundary.");
     }
 }
 

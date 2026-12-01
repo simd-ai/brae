@@ -785,6 +785,9 @@ public:
     struct OldLevelsRestart
     {
         std::vector<vector> U0;             // empty: U as read
+        // U_0's patch values on the uncoupled boundary layout (empty: U as read): an advective patch's old-old level at the
+        // first restarted step under backward is the U_0 the start holds (readOldTimeIfPresent, then storeOldTime ages it)
+        std::vector<vector> U0Boundary;
         std::vector<scalar> phi0Internal;   // empty: phi as read (boundary likewise)
         std::vector<scalar> phi0Boundary;
         std::vector<scalar> k0;             // k or nuTilda; empty: as read
@@ -793,6 +796,13 @@ public:
         long   startIndex = -1;             // the start's time index (uniform/time); the first restarted step is the next
     };
     void setOldLevelsRestart(const OldLevelsRestart& r);
+
+    // advective U patches (AdvectivePatchField). The ddt scheme advectiveFvPatchField::updateCoeffs reads is the one the
+    // FIELD's name looks up, mesh.ddtScheme("U") (advectiveFvPatchField.C:180-183), which the caller resolves from
+    // fvSchemes: Euler and CrankNicolson take one form, backward the other, and anything else is refused here as OpenFOAM
+    // stops on it (:259, :309). Required before the first step when hasAdvective().
+    bool hasAdvective() const { return hasAdvective_; }
+    void setAdvectiveDdtScheme(const std::string& entry);
 
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
@@ -1018,6 +1028,19 @@ private:
     // under backward, the patch values U, k and epsilon|omega held at this step's top: the old levels' patch values as
     // OpenFOAM writes them (U_0, k_0, ...), snapshot in advanceTime
     DeviceBuffer<scalar> UbOld_[3], kbOld_, e2bOld_;
+    // ADVECTIVE U PATCHES. advMask_ is 1 on each face of one, on the uncoupled boundary layout; advLInf_ and advFInf_ their
+    // patch's lInf (-GREAT without one) and fieldInf. Their old-time patch values are UbOld_, taken at every step's top
+    // when an advective patch exists (whatever the scheme), with these faces from the stored values (UbStored_, the last
+    // evaluate: what OpenFOAM's U_0 copies), and under backward UbOld2_, the old-old ones. advScheme_ is the form
+    // updateCoeffs takes: 0 Euler or CrankNicolson, 1 backward, -1 not set (refused at the first update). Empty and false
+    // without an advective patch. See updateAdvective.
+    bool hasAdvective_ = false;
+    DeviceBuffer<label>  advMask_;
+    DeviceBuffer<scalar> advLInf_;
+    DeviceBuffer<scalar> advFInf_[3];
+    DeviceBuffer<scalar> UbOld2_[3];
+    int advScheme_ = -1;
+    void updateAdvective();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
     // first step bootstraps to Euler as backwardDdtScheme does while timeIndex < 2)
     scalar restartDeltaT0_ = 0;

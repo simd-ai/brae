@@ -276,3 +276,10 @@ set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_
 add_test(NAME pimple_ami_translational_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_translational_vs_openfoam.sh)
 set_tests_properties(pimple_ami_translational_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The advective outflow condition on U: planeChannel's common setup coarsened, under backward, Euler, lInf, a restart from
+# OpenFOAM's own write and a ddt entry named for U, every entry of p, U and nut against OpenFOAM; eight controls; advective
+# on p refused by name.
+add_test(NAME pimple_advective_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_advective_vs_openfoam.sh)
+set_tests_properties(pimple_advective_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
