@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A plain cyclicAMI on pimpleFoam's device driver, coupled as OpenFOAM couples it, against OpenFOAM v2412.
 #
-# WHAT IT HOLDS. Two things OpenFOAM does at a cyclicAMI that brae did not:
+# WHAT IT HOLDS. Three things OpenFOAM does at a cyclicAMI that brae did not:
 #   - an untransformed pair is colocated: cyclicAMIPolyPatch takes a separation only under `transform translational` (its
 #     separationVector), and every other transform but rotational -- noOrdering, unknown -- is "Assuming cyclic AMI pairs are
 #     colocated" (cyclicAMIPolyPatch.C:240-275). brae shifted the target by the difference of the two patches' mean face
@@ -9,23 +9,28 @@
 #     within 5% of the cylinder's top and bottom edges took overlaps across the edge (coverage 0.934..1.151 against OpenFOAM's
 #     0.9998..1.0256);
 #   - no ddtCorr across a plain cyclicAMI: fvcDdtPhiCoeff zeroes the coupling coefficient on isA<cyclicAMIFvPatch>
-#     (ddtScheme.C:175-184); a cyclicACMI, which is not one, keeps it. brae applied it on every interface face.
+#     (ddtScheme.C:175-184); a cyclicACMI, which is not one, keeps it. brae applied it on every interface face;
+#   - OpenFOAM's weights: an untransformed pair takes cpu::ami::faceAreaWeight, the transcribed faceAreaWeightAMI, in place of
+#     ami_interface.cuh's projected-polygon overlap, which was off OpenFOAM's AMIWeights by up to 3.0e-02 on rotatingFanInRoom
+#     (the port: 6e-08, OpenFOAM's Float32).
 #
 # THE ARMS, every solve tight, three steps at each case's own deltaT, fixed:
 #   M1  pimpleFoam/laminar/mixerVesselAMI2D (rotating rotor, matching AMI faces), as shipped
 #   F1  pimpleFoam/RAS/rotatingFanInRoom (rotating fan in a cylinder AMI, kOmegaSST, fixedFluxPressure walls), meshed as its
 #       Allrun.pre does (serially); its `relVelocity` function object removed from both codes (a field neither compares)
+#   F2  F1's mesh laminar on a static mesh (staticFvMesh): the coupling with nothing else in the way
 #
-# CHECKS: each entry of p, U (and k, omega, nut on F1) on the larger of its own scale and its field's internal one, rel <= the
-# arm's bound, but for the cyclicAMI patches' own entries (brae writes them as its input template gives them; open). M1's bound
-# is 1e-4, one decade over its worst. F1's is 1e-2: what is left there is the AMI weights brae's builder computes, which still
-# differ from OpenFOAM's on 95 of 6984 faces by up to 3e-02 (its overlap is a projected polygon, not OpenFOAM's clipped
-# triangles; open) -- nut 4.0e-03 at most.
-# CONTROLS, which must exceed the arm's bound: BRAE_CONTROL_AMI_DDTCORR_APPLIED=1 on M1 and F1 (ddtCorr on every interface
-# face, as before), BRAE_CONTROL_AMI_INFERRED_SEPARATION=1 on F1 (the centroid shift, as before).
-# MEASURED (Arrhenius 5969609): M1 1.3e-05 (p), F1 4.0e-03 (nut; U 1.0e-04, k 5.5e-05, omega 1.7e-03, p 7.1e-05). Develop 28b7e6db:
-# M1 2.2e-01 (p at step 3; U 6.2e-03 at step 2), F1 2.5e-01 (nut; 7.7e-02 at step 1). Controls: AMI_DDTCORR_APPLIED M1 2.2e-01,
-# F1 2.5e-01; AMI_INFERRED_SEPARATION F1 7.7e-02.
+# CHECKS: each entry on the larger of its own scale and its field's internal one, rel <= the bound of its field's group, but
+# for the cyclicAMI patches' own entries (brae writes them as its input template gives them; open). Each bound is about one
+# decade over the worst measured: M1 p, U 1e-4; F1 p, U 3e-5; F2 p, U 1e-5. F1's k, omega and nut are held at 1e-2 only:
+# omega is 1.7e-03 and k 5.5e-05 off with OpenFOAM's weights and with the projected ones alike, so that gap is not the
+# AMI's coupling (open); nut is 1.4e-04.
+# CONTROLS, each of which must exceed a bound of its arm: BRAE_CONTROL_AMI_DDTCORR_APPLIED=1 on M1 and F2 (ddtCorr on every
+# interface face, as before), BRAE_CONTROL_AMI_INFERRED_SEPARATION=1 on F1 (the centroid shift, as before),
+# BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1 on F1 and F2 (the projected-polygon weights, as before).
+# MEASURED (Arrhenius 5969958, with the weights opt-in): M1 U 8.4e-06, p 6.5e-06; F1 U 3.0e-06, p 2.6e-06, nut 1.4e-04, omega
+# 1.7e-03; F2 U 1.3e-06, p 6.2e-07. With the projected weights: F1 U 1.0e-04, F2 U 6.3e-04 (also 5969958). Develop 28b7e6db
+# (both earlier defects): M1 2.2e-01 (p), F1 2.5e-01 (nut) (5969609).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -91,12 +96,13 @@ open(f, 'w').write(t[:i] + blk + t[j:])
 EOF
 }
 
-# the gate's measure over a comparison file, "<all> <p>": each patch entry on the larger of its own scale and its field's
-# internal one (header); the AMI patches' entries left out (brae writes the template's value there; header)
+# the gate's measure over a comparison file and a set of fields, "<worst> <worst p>": each patch entry on the larger of its own
+# scale and its field's internal one (header); the AMI patches' entries left out (brae writes the template's value there)
 worst()
 {
-    python3 - "$1" <<'EOF'
+    python3 - "$@" <<'EOF'
 import sys
+want = set(sys.argv[2:])
 lines = [l for l in open(sys.argv[1]) if l.strip() and not l.startswith('MAX')]
 rows = [l.split() for l in lines if ' rel ' in l]
 internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2] == 'internal'}
@@ -104,7 +110,7 @@ internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2
 worst = float('inf') if len(rows) != len(lines) or not rows else 0.0
 pw = 0.0
 for r in rows:
-    if r[2].startswith('AMI'):
+    if r[2].startswith('AMI') or r[1] not in want:
         continue
     d = float(r[r.index('max|a-b|') + 1])
     sc = float(r[r.index('max|ref|') + 1])
@@ -136,13 +142,39 @@ sed -n '/^    AMI1$/,/^    }$/p' "$W/F1/constant/polyMesh/boundary" | grep -q 't
     || { echo "FAIL: rotatingFanInRoom's AMI1 is not 'transform noOrdering' -- the premise moved"; exit 1; }
 tighten "$W/F1" 3
 
+# ---- F2: F1's staged case, laminar on a static mesh
+cp -r "$W/F1" "$W/F2"
+python3 - "$W/F2" <<'EOF'
+import re, sys
+c = sys.argv[1]
+p = c + '/constant/dynamicMeshDict'
+s, n = re.subn(r'(?m)^dynamicFvMesh\s+[^;]+;', 'dynamicFvMesh   staticFvMesh;', open(p).read())
+assert n == 1
+open(p, 'w').write(s)
+p = c + '/constant/turbulenceProperties'
+s, n = re.subn(r'(?m)^simulationType\s+[^;]+;', 'simulationType  laminar;', open(p).read())
+assert n == 1
+open(p, 'w').write(s)
+EOF
+
 ofrun() { ( cd "$1" && nice -n 10 pimpleFoam > log 2>&1 ); }
 brrun() { local d=$1; shift; ( cd "$d" && env "$@" "$BIN" -case . > log 2>&1 ); }
-fields() { case $1 in F1) echo "p U k omega nut";; *) echo "p U";; esac; }
-bound() { case $1 in F1) echo 1e-2;; *) echo 1e-4;; esac; }
+groups() { case $1 in M1) echo "p,U:1e-4";; F1) echo "p,U:3e-5 k,omega,nut:1e-2";; F2) echo "p,U:1e-5";; esac; }
+fields() { groups "$1" | tr ' ' '\n' | cut -d: -f1 | tr ',' ' ' | paste -sd' '; }
 times() { ( cd "$1" && ls -d [0-9]* | grep -E '^[0-9.e+-]+$' | grep -v '^0$' | sort -g | paste -sd, ); }
+# exceeds <cmp> <arm>: prints each group over its bound as "<fields> <rel>"; nothing when every group is within
+exceeds()
+{
+    local g f b m mp
+    for g in $(groups "$2"); do
+        f=${g%%:*}; b=${g##*:}
+        # shellcheck disable=SC2046
+        read -r m mp < <(worst "$1" $(echo "$f" | tr ',' ' '))
+        python3 -c "import sys; sys.exit(0 if float('$m') <= float('$b') else 1)" || echo "$f $m"
+    done
+}
 
-for a in M1 F1; do
+for a in M1 F1 F2; do
     cp -r "$W/$a" "$W/$a-of"
     cp -r "$W/$a" "$W/$a-br"
     ofrun "$W/$a-of" || { echo "FAIL: OpenFOAM $a"; tail -5 "$W/$a-of/log"; exit 1; }
@@ -151,14 +183,18 @@ for a in M1 F1; do
     # shellcheck disable=SC2046
     python3 "$CMP" "$W/$a-of" "$W/$a-br" "$T" $(fields $a) > "$W/$a.cmp"
     sed 's/^/      /' "$W/$a.cmp"
-    read -r m mp < <(worst "$W/$a.cmp")
-    if [ -n "$REPORT" ]; then
-        say "$a: worst entry at $T, rel $m (report only)" INFO
-    else
-        python3 -c "import sys; sys.exit(0 if float('$m') <= float('$(bound $a)') else 1)" \
-            && say "$a: every entry of $(fields $a | tr ' ' ',') at $T within $(bound $a) (worst $m)" PASS \
-            || say "$a: every entry of $(fields $a | tr ' ' ',') at $T within $(bound $a) (worst $m)" FAIL
-    fi
+    for g in $(groups $a); do
+        f=${g%%:*}; b=${g##*:}
+        # shellcheck disable=SC2046
+        read -r m mp < <(worst "$W/$a.cmp" $(echo "$f" | tr ',' ' '))
+        if [ -n "$REPORT" ]; then
+            say "$a: worst entry of $f at $T, rel $m (report only)" INFO
+        else
+            python3 -c "import sys; sys.exit(0 if float('$m') <= float('$b') else 1)" \
+                && say "$a: every entry of $f at $T within $b (worst $m)" PASS \
+                || say "$a: every entry of $f at $T within $b (worst $m)" FAIL
+        fi
+    done
 done
 
 control()   # <name> <arm>
@@ -169,15 +205,17 @@ control()   # <name> <arm>
     brrun "$W/$arm-$name" "BRAE_CONTROL_$name=1" || { say "control $name on $arm: brae ran" FAIL; return; }
     # shellcheck disable=SC2046
     python3 "$CMP" "$W/$arm-of" "$W/$arm-$name" "$(times "$W/$arm-of")" $(fields $arm) > "$W/$arm-$name.cmp"
-    local r rp
-    read -r r rp < <(worst "$W/$arm-$name.cmp")
-    python3 -c "import sys; sys.exit(0 if '$r' and float('$r') > float('$(bound $arm)') else 1)" \
-        && say "control $name: $arm's worst entry goes red (rel $r)" PASS \
-        || say "control $name: $arm's worst entry goes red (rel ${r:-none})" FAIL
+    local over
+    over=$(exceeds "$W/$arm-$name.cmp" "$arm" | paste -sd';')
+    [ -n "$over" ] \
+        && say "control $name: $arm goes red ($over)" PASS \
+        || say "control $name: $arm goes red (every group within its bound)" FAIL
 }
 control AMI_DDTCORR_APPLIED M1
-control AMI_DDTCORR_APPLIED F1
+control AMI_DDTCORR_APPLIED F2
 control AMI_INFERRED_SEPARATION F1
+control AMI_PROJECTED_WEIGHTS F1
+control AMI_PROJECTED_WEIGHTS F2
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
