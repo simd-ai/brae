@@ -645,6 +645,9 @@ struct DeviceDriverLeastSquares
     bool fitNone = false;
     // a model whose sites take the fit but which no least-squares gate runs: every gradient refused, named for it
     std::string ungatedModel;
+    // the mesh moves: the fit's inverse dd tensor is built once per mesh (lsqInvDdFor), where OpenFOAM's
+    // leastSquaresVectors::movePoints rebuilds it after every move -- every gradient refused
+    bool movingMesh = false;
 };
 
 // A coupled interface's patch type: cyclic, cyclicAMI, cyclicACMI, cyclicPeriodicAMI, and every other cyclic kind.
@@ -654,11 +657,11 @@ inline bool coupledPatchType(
     return type.rfind("cyclic", 0) == 0;
 }
 
-// The scope of DeviceSimpleSolver's step under `ctl`, its parsed schemes and turbulence model. `pimple` is the transient
-// step, whose correctPhi takes grad(pcorr) (CorrectPhi.C, the pcorr laplacian's non-orthogonal correction).
+// The scope of DeviceSimpleSolver's step under `ctl`, its parsed schemes and turbulence model. `correctPhi`: the run solves
+// pcorr, whose laplacian's non-orthogonal correction takes grad(pcorr) (CorrectPhi.C) -- pimpleFoam on a moving mesh.
 inline DeviceDriverLeastSquares deviceDriverLeastSquares(
     const DeviceSimpleControls& ctl,
-    bool pimple,
+    bool correctPhi,
     bool coupled)
 {
     DeviceDriverLeastSquares d;
@@ -666,7 +669,9 @@ inline DeviceDriverLeastSquares deviceDriverLeastSquares(
     // grad(p) at every site (the momentum source, the SIMPLEC terms, the non-orthogonal passes, U's correction) and
     // grad(pcorr) take no limiter here
     d.unlimited.push_back("grad(p)");
-    if (pimple)
+    // grad(pcorr) only where the run solves pcorr: pimpleFoam's correctPhi after a mesh move. On a static mesh OpenFOAM's
+    // pimpleFoam reads correctPhi and never calls it (pimpleFoam.C, `if (mesh.changing())`), and neither does this driver
+    if (correctPhi)
     {
         d.computed.push_back("grad(pcorr)");
         d.unlimited.push_back("grad(pcorr)");
@@ -804,6 +809,11 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
         if (d.fitNone)
         {
             why = "this path takes every gradient as Gauss; the OF-mirror arms, BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda, fit it";
+        }
+        else if (d.movingMesh)
+        {
+            why = "the mesh moves, and this driver builds the fit's vectors once per mesh where OpenFOAM rebuilds them after "
+                  "every move";
         }
         else if (!d.ungatedModel.empty())
         {

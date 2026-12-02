@@ -277,7 +277,10 @@ try
         {
             coupled = coupled || coupledPatchType(pi.type);
         }
-        refuseDeviceDriverLeastSquares(caseDir, deviceDriverLeastSquares(ctl, true, coupled), "pimpleFoam");
+        const bool moving = meshMotion.active || vclMotion.active;
+        DeviceDriverLeastSquares scope = deviceDriverLeastSquares(ctl, moving && pimpleAlg.correctPhi, coupled);
+        scope.movingMesh = moving;
+        refuseDeviceDriverLeastSquares(caseDir, scope, "pimpleFoam");
     }
     // cyclicACMI needs the face areas split by the overlap mask BEFORE cell volumes are computed --
     // the interface's faces are in the mesh twice. buildGeometryPatchesAndAMI is exactly g.build +

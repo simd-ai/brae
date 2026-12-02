@@ -22,6 +22,7 @@
 #include "dict_audit.cuh"
 #include "start_time.cuh"
 #include "solid_body_motion.cuh"   // readMeshMotion: what pimpleFoam refuses of a dynamicMeshDict
+#include "velocity_component_laplacian.cuh"   // readVelocityComponentLaplacian: pimpleFoam's other motion solver
 #include "mrf_read.cuh"            // readMRFProperties: the zones simpleFoam rotates
 #include "fv_options.cuh"          // readFvOptions: what every solver here refuses of an fvOptions
 #include "patch_entry_lookup.cuh"  // findPatchEntry: the entry a patch takes, the solver's rule
@@ -705,7 +706,28 @@ inline int checkCommand(int argc, char** argv)
                 {
                     coupled = coupled || coupledPatchType(p.type);
                 }
-                refuseDeviceDriverLeastSquares(caseDir, deviceDriverLeastSquares(checkCtl, app == "pimpleFoam", coupled),
+                // pcorr is solved by pimpleFoam's correctPhi on a moving mesh only, as gpuPimpleFoam decides it
+                bool solvesPcorr = false;
+                bool moving = false;
+                if (app == "pimpleFoam")
+                {
+                    const std::string dmd = caseDir + "/constant/dynamicMeshDict";
+                    moving = readMeshMotion(caseDir).active
+                        || (std::filesystem::exists(dmd) && readVelocityComponentLaplacian(readDict(dmd)).active);
+                    bool correctPhi = moving;
+                    try
+                    {
+                        correctPhi = readPimpleAlgorithm(readDict(caseDir + "/system/fvSolution"), moving).correctPhi;
+                    }
+                    catch (const std::exception&)
+                    {
+                        // the fvSolution step names what is wrong there; the default stands here
+                    }
+                    solvesPcorr = moving && correctPhi;
+                }
+                DeviceDriverLeastSquares scope = deviceDriverLeastSquares(checkCtl, solvesPcorr, coupled);
+                scope.movingMesh = moving;
+                refuseDeviceDriverLeastSquares(caseDir, scope,
                                                app.c_str());
             }
             if (app == "pimpleFoam")

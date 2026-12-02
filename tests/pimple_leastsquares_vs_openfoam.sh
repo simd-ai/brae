@@ -14,7 +14,8 @@
 #   L1  kEpsilon, gradSchemes `default leastSquares`
 #   L2  kEpsilon, `default cellLimited leastSquares 1` with `grad(p) leastSquares` (no limiter follows grad(p) here), and
 #       div(phi,k|epsilon) `Gauss limitedLinear 1`, whose limiter takes grad(k) and grad(epsilon)
-#   L3  SpalartAllmaras (nutUSpaldingWallFunction on the walls), `default leastSquares`: the Cb2 term's grad(nuTilda)
+#   L3  SpalartAllmaras (nutUSpaldingWallFunction on the walls, `wallDist meshWave`), `default leastSquares`: the Cb2 term's
+#       grad(nuTilda)
 # REFUSALS, at start-up and by name: R1 L1 with `grad(p) cellLimited leastSquares 1` (this driver limits no grad(p)); R2
 # pimpleFoam/LES/periodicPlaneChannel, whose cyclic pairs no least-squares fit here carries, through `brae check`, and its
 # pair: the same case on its own Gauss schemes is not refused for a gradient.
@@ -130,6 +131,9 @@ grep -q 'turbulence *Gauss limitedLinear 1;' "$W/L2/system/fvSchemes" || { echo 
 setgrad "$W/L3" '    default         leastSquares;'
 sed -i 's/^\( *RASModel *\)kEpsilon;/\1SpalartAllmaras;/' "$W/L3/constant/turbulenceProperties"
 grep -q 'RASModel *SpalartAllmaras;' "$W/L3/constant/turbulenceProperties" || { echo "FAIL: staging (L3 model)"; exit 1; }
+# SpalartAllmaras takes the wall distance, whose method fvSchemes names (wallDist.C); pitzDaily's kEpsilon needs none
+grep -q wallDist "$W/L3/system/fvSchemes" && { echo "FAIL: staging (pitzDaily now names a wallDist)"; exit 1; }
+printf '\nwallDist\n{\n    method          meshWave;\n}\n' >> "$W/L3/system/fvSchemes"
 for w in upperWall lowerWall; do
     setpatch "$W/L3/0/nut" "$w" 'type            nutUSpaldingWallFunction;
         value           uniform 0;'
