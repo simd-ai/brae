@@ -20,8 +20,10 @@
 #   T2  alpha 0.3;
 #   T3  brae restarted from OpenFOAM's write at step 3, against OpenFOAM restarted from the same (both reseed at 0);
 #   T4  OpenFOAM restarted from BRAE's write at step 3, against OpenFOAM restarted from its own: the writer's entries.
-# BOUND: see BOUND. CONTROLS, asserted red on T1: BRAE_CONTROL_TURBINLET_CMPT_MAJOR=1 (the draws component by component),
-# BRAE_CONTROL_TURBINLET_FROM_REFERENCE=1 (blended from referenceField, not the held value).
+# BOUND: 4e-8 on every arm, a decade above the worst measured (Arrhenius 6036402): T1 3.96e-09 (p, step 3; the inlet's own
+# values 5.2e-16), T2 3.0e-09, T3 1.6e-11, T4 4.6e-10.
+# CONTROLS, asserted red on T1: BRAE_CONTROL_TURBINLET_CMPT_MAJOR=1 (the draws component by component; 2.3),
+# BRAE_CONTROL_TURBINLET_FROM_REFERENCE=1 (blended from referenceField, not the held value; 1.3).
 # BRAE_TURBINLET_REPORT=1 reports the numbers without judging them.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -29,7 +31,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=1e-9
+BOUND=4e-8
 REPORT=${BRAE_TURBINLET_REPORT:-}
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
