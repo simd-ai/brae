@@ -3257,6 +3257,20 @@ SimplecSnGrad simplecSnGrad(
             DeviceBuffer<scalar> dIC,dBC,lIC,lBC;
             deviceBCDivCoeffs(dbU_.comp[kk],phiBnd_,dIC,dBC);
             deviceBCLaplacianCoeffsFace(dbU_.comp[kk],nuEffBnd,lIC,lBC);
+            // ...and the wedge's OWN gradientBoundaryCoeffs on its faces, 0.5*deltaCoeffs*((cellT & U_c)_k - cellT_kk*U_c,k)
+            // (transformFvPatchField.C, wedgeFvPatchField.C snGrad), which the mixed slot's refValue cannot carry: it is
+            // spent on the wedge's VALUE, faceT & U_c. The SIMPLE mirror's UEqn and rhoCentralFoam's viscous term call it;
+            // this assembly did not, so the explicit half of laplacian(nuEff, U) on the wedge planes was the mixed form,
+            // equal to OpenFOAM's to first order in the wedge angle. It reads U as it stands, so a first outer corrector
+            // from rest cannot see it. MEASURED (pimpleFoam/laminar/movingCone on a static mesh, the far end fixed, one
+            // step, nOuterCorrectors 2): U 2.1e-04 from OpenFOAM, 4.1e-09 with symmetry planes for the wedge, 4.5e-08 with
+            // one outer corrector (Arrhenius 6034831); see tests/pimple_wedge_laplacian_vs_openfoam.sh.
+            // CONTROL BRAE_CONTROL_WEDGE_LAPLACIAN_MIXED=1: the mixed form, as before.
+            static const bool wedgeMixed = std::getenv("BRAE_CONTROL_WEDGE_LAPLACIAN_MIXED") != nullptr;
+            if (hasWedge_ && !wedgeMixed)
+            {
+                deviceWedgeLaplacianBC(dbU_, kk, nuEffBnd, Uk_[0], Uk_[1], Uk_[2], lBC);
+            }
             if (kk == 0 && stageDumpActive() && stageDumpFirstOnly("nuEffBnd")) stageDump("stage_nuEffBnd", nuEffBnd);
             deviceAxpy(-1.0,lIC,dIC);
             deviceAxpy(-1.0,lBC,dBC);
