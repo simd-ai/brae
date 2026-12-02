@@ -450,6 +450,30 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                 ts.expect(";");
                 pi.hasSeparationVector = true;
             }
+            else if (key == "sampleMode")   { pi.mappedSampleMode = ts.next();   ts.expect(";"); }
+            else if (key == "sampleRegion") { pi.mappedSampleRegion = ts.next(); ts.expect(";"); }
+            else if (key == "samplePatch")  { pi.mappedSamplePatch = ts.next();  ts.expect(";"); }
+            else if (key == "offsetMode")   { pi.mappedOffsetMode = ts.next();   ts.expect(";"); }
+            else if (key == "offset")
+            {
+                ts.expect("(");
+                pi.mappedOffset = {ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                ts.expect(")");
+                ts.expect(";");
+                pi.hasMappedOffset = true;
+            }
+            else if ((key == "offsets" || key == "distance" || key == "sampleDatabase" || key == "sampleWorld")
+                     && ts.peek() != "{")
+            {
+                pi.mappedOther = key;
+                for (int depth = 0; !(depth == 0 && ts.peek() == ";"); )
+                {
+                    const std::string t = ts.next();
+                    if (t == "(") ++depth;
+                    else if (t == ")") --depth;
+                }
+                ts.expect(";");
+            }
             else if (key == "inGroups")   // wordList: "N(g1 g2 ...)" or "(g1 ...)"
             {
                 if (ts.peek() != "(") ts.next();                          // optional leading count token

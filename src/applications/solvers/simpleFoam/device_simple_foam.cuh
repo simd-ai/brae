@@ -811,7 +811,7 @@ public:
     // turbulentDigitalFilterInlet U patches. Their updateCoeffs draws a new value at each time index
     // (turbulentDigitalFilterInletFvPatchField.C:376-403), the first one initialising the box and its AMI with that step's
     // deltaT; FSM's C1 and C2 follow deltaT under adjustTimeStep (IntegralScaleBox.C:466-473), which the caller says.
-    bool hasDfmInlet() const { return !dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty(); }
+    bool hasDfmInlet() const { return !dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty() || !mapped_.empty(); }
     void setDfmAdjustTimeStep(bool on) { dfmAdjustTimeStep_ = on; }
 
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
@@ -1084,6 +1084,25 @@ private:
         std::vector<vector> value;
     };
     std::vector<TurbInlet> turbInlet_;
+    // ...and the mapped (nearestCell) U patches: each face's sampled cell, found once on the start's mesh
+    struct MappedInlet
+    {
+        label offset = 0;
+        label count = 0;
+        DeviceBuffer<label> cells;
+        std::vector<scalar> magSf;
+        bool setAverage = false;
+        vector average{0, 0, 0};
+    };
+    std::vector<MappedInlet> mapped_;
+    void updateMappedInlets();
+    static MappedInlet mappedInletOf(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const FvPatch& p,
+        const PatchInfo& info,
+        const MappedFixedValuePatchField& field,
+        label offset);
     bool dfmAdjustTimeStep_ = false;
     void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose

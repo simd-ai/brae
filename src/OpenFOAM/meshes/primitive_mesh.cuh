@@ -40,6 +40,16 @@ struct PatchInfo
     // transformPosition subtracts from the neighbour's points; hasSeparationVector says it was given
     vector      separationVector{0, 0, 0};
     bool        hasSeparationVector = false;
+    // mappedPatch (mappedPatchBase's dictionary, mappedPatchBase.C:1015-1140): how the patch samples. Empty strings are
+    // keys the file does not give; mappedOther names a key this reader does not interpret (offsets, distance, ...), so a
+    // consumer can refuse it by name
+    std::string mappedSampleMode;
+    std::string mappedSampleRegion;
+    std::string mappedSamplePatch;
+    std::string mappedOffsetMode;
+    vector      mappedOffset{0, 0, 0};
+    bool        hasMappedOffset = false;
+    std::string mappedOther;
     // cyclicACMI `scale` (OF cyclicACMIPolyPatch: PatchFunction1<scalar>::NewIfPresent(*this, "scale")):
     // a PRESCRIBED open-area fraction multiplying the geometric overlap mask, re-evaluated every step:
     //     scaledMask = min(1 - tol, max(tol, scale(t)*mask))

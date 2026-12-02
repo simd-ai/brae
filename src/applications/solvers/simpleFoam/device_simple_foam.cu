@@ -20,6 +20,36 @@
 namespace brae {
 
 namespace {
+// out[i] = f[cells[i]]: a mapped inlet's sampled cell values
+__global__
+void gatherCellsK(
+    int n,
+    const label* __restrict__ cells,
+    const scalar* __restrict__ f,
+    scalar* __restrict__ out)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        out[i] = f[cells[i]];
+    }
+}
+
+void deviceGatherCells(
+    const DeviceBuffer<scalar>& f,
+    const DeviceBuffer<label>& cells,
+    DeviceBuffer<scalar>& out)
+{
+    const int n = static_cast<int>(cells.size());
+    out.resize(static_cast<std::size_t>(n));
+    if (n == 0)
+    {
+        return;
+    }
+    gatherCellsK<<<(n + 255)/256, 256>>>(n, cells.data(), f.data(), out.data());
+    cudaCheck(cudaGetLastError(), "mapped inlet gather");
+}
+
 // The closures whose k and second-field flux switches pimpleStep makes at the turbulence correction, with the stored patch
 // values handed to their gradients: kEpsilon (kEpsilon.C:247, 273), the kOmegaSST family, whose DES, DDES and IDDES
 // variants run kOmegaSSTBase::correct as it is (kOmegaSSTBase.C:541, 600; kOmegaSSTDES overrides correctNut only), and the
@@ -849,9 +879,14 @@ SimplecSnGrad simplecSnGrad(
                     in.value = U.boundary[pi]->value();
                     turbInlet_.push_back(std::move(in));
                 }
+                const auto* mp = dynamic_cast<const MappedFixedValuePatchField*>(U.boundary[pi].get());
+                if (mp)
+                {
+                    mapped_.push_back(mappedInletOf(m, g, fvp[pi], m.patches()[pi], *mp, offset));
+                }
                 offset += fvp[pi].size;
             }
-            if ((!dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty()) && offset != dbU_.comp[0].n)
+            if ((!dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty() || !mapped_.empty()) && offset != dbU_.comp[0].n)
             {
                 throw std::runtime_error("brae: the digital-filter inlets' faces do not span the device boundary");
             }
@@ -2615,6 +2650,11 @@ SimplecSnGrad simplecSnGrad(
         if (!dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty())
         {
             updateDfmInlets();
+        }
+        // mapped: its updateCoeffs inside this assembly's fvMatrix constructor samples the U the iteration starts from
+        if (!mapped_.empty())
+        {
+            updateMappedInlets();
         }
         // advective: its updateCoeffs runs inside this assembly's fvMatrix constructor, on the flux the last corrector left and
         // this step's old-time patch values (advectiveFvPatchField.C:171-319). The assembly's fvc::grad(U) then reads the
@@ -5020,6 +5060,14 @@ SimplecSnGrad simplecSnGrad(
         // momentum predictor keeps the assembly's coefficients, as inletOutlet's switch below does.
         // CONTROL BRAE_CONTROL_ADVECTIVE_ASSEMBLY_ONLY=1: the assembly's coefficients for the whole pass
         static const bool advAssemblyOnly = std::getenv("BRAE_CONTROL_ADVECTIVE_ASSEMBLY_ONLY") != nullptr;
+        // mapped, at the same evaluate and by the same rule: it samples the corrected U unless the patch is still updated()
+        // from the assembly (mappedFixedValueFvPatchField.C:114-135). CONTROL BRAE_CONTROL_MAPPED_ASSEMBLY_ONLY=1: the
+        // assembly's sample for the whole pass
+        static const bool mappedAssemblyOnly = std::getenv("BRAE_CONTROL_MAPPED_ASSEMBLY_ONLY") != nullptr;
+        if (!mapped_.empty() && !mappedAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updateMappedInlets();
+        }
         if (hasAdvective_ && !advAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
         {
             updateAdvective();
@@ -5990,6 +6038,209 @@ SimplecSnGrad simplecSnGrad(
                 cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
                                      static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
                           "turbulentInlet values");
+            }
+        }
+    }
+
+    // mappedPatchBase's NEARESTCELL sampling (mappedPatchBase.C:309-349): every face centre plus the patch's offset, and the
+    // cell the cell tree finds it inside (indexedOctree<treeDataCell>::findInside over polyMesh::CELL_TETS). Ported as the
+    // face-plane test (primitiveMesh::pointInCell, FACE_PLANES), which is the tet test's answer on a convex cell with planar
+    // faces; a sampled cell with a face off its plane, a sample in no cell and a sample in two (on a shared face, where the
+    // tree's traversal order would decide) are refused by name. The rest of the mappedPatch dictionary brae reads is
+    // refused unless it is that mode: another sampleMode, another region or patch, an offsetMode other than uniform.
+    DeviceSimpleSolver::MappedInlet DeviceSimpleSolver::mappedInletOf(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const FvPatch& p,
+        const PatchInfo& info,
+        const MappedFixedValuePatchField& field,
+        label offset)
+    {
+        const std::string who = "brae: mapped patch '" + p.name + "': ";
+        if (info.type != "mappedPatch")
+        {
+            throw std::runtime_error(who + "the mesh patch is `" + info.type + "`, not a mappedPatch; OpenFOAM's mapped "
+                                     "condition needs one (mappedPatchFieldBase's mapper).");
+        }
+        if (info.mappedSampleMode != "nearestCell")
+        {
+            throw std::runtime_error(who + "sampleMode `" + info.mappedSampleMode + "` is not ported: only nearestCell.");
+        }
+        if (!info.mappedSampleRegion.empty() && info.mappedSampleRegion != "region0")
+        {
+            throw std::runtime_error(who + "it samples region `" + info.mappedSampleRegion + "`; only the patch's own mesh is "
+                                     "ported.");
+        }
+        if (!info.mappedSamplePatch.empty() && info.mappedSamplePatch != "none")
+        {
+            throw std::runtime_error(who + "samplePatch `" + info.mappedSamplePatch + "` under nearestCell (OpenFOAM stops "
+                                     "on it too, mappedPatchBase.C:311-316).");
+        }
+        if (!info.mappedOther.empty() || (!info.mappedOffsetMode.empty() && info.mappedOffsetMode != "uniform"))
+        {
+            throw std::runtime_error(who + "`" + (info.mappedOther.empty() ? "offsetMode " + info.mappedOffsetMode
+                                                                            : info.mappedOther)
+                                     + "` is not ported: only a uniform `offset`.");
+        }
+        if (!info.hasMappedOffset)
+        {
+            throw std::runtime_error(who + "no `offset` (offsetMode uniform reads it, mappedPatchBase.C).");
+        }
+        // cell -> faces, for the face-plane test
+        std::vector<std::vector<label>> cellFaces(static_cast<std::size_t>(m.nCells()));
+        for (label f = 0; f < m.nFaces(); ++f)
+        {
+            cellFaces[static_cast<std::size_t>(m.owner()[f])].push_back(f);
+            if (f < m.nInternalFaces())
+            {
+                cellFaces[static_cast<std::size_t>(m.neighbour()[f])].push_back(f);
+            }
+        }
+        auto inside = [&](const vector& x, label c)
+        {
+            for (const label f : cellFaces[static_cast<std::size_t>(c)])
+            {
+                const vector proj = x - g.Cf()[f];
+                vector normal = g.Sf()[f];
+                if (m.owner()[f] != c)
+                {
+                    normal = scalar(-1)*normal;
+                }
+                if (dot(normal, proj) > 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto planarCell = [&](label c)
+        {
+            for (const label f : cellFaces[static_cast<std::size_t>(c)])
+            {
+                const scalar magSf = std::sqrt(dot(g.Sf()[f], g.Sf()[f]));
+                const vector n = scalar(1)/magSf*g.Sf()[f];
+                const scalar size = std::sqrt(magSf);
+                for (label k = 0; k < m.faceSize(f); ++k)
+                {
+                    if (std::fabs(dot(n, m.points()[static_cast<std::size_t>(m.faceVert(f, k))] - g.Cf()[f])) > 1e-8*size)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        MappedInlet in;
+        in.offset = offset;
+        in.count = p.size;
+        in.setAverage = field.setAverage();
+        in.average = field.average();
+        std::vector<label> cells(static_cast<std::size_t>(p.size), -1);
+        for (label i = 0; i < p.size; ++i)
+        {
+            const label f = p.start + i;
+            const vector x = g.Cf()[f] + info.mappedOffset;
+            label found = -1;
+            int hits = 0;
+            for (label c = 0; c < m.nCells(); ++c)
+            {
+                if (inside(x, c))
+                {
+                    found = found < 0 ? c : found;
+                    ++hits;
+                }
+            }
+            if (hits == 0)
+            {
+                throw std::runtime_error(who + "face " + std::to_string(i) + "'s sample point lies in no cell; OpenFOAM "
+                                         "would leave it unmapped (and warn); refused.");
+            }
+            if (hits > 1)
+            {
+                throw std::runtime_error(who + "face " + std::to_string(i) + "'s sample point lies on the boundary of "
+                                         + std::to_string(hits) + " cells, where the cell tree's traversal order decides "
+                                         "in OpenFOAM; refused rather than pick one.");
+            }
+            if (!planarCell(found))
+            {
+                throw std::runtime_error(who + "face " + std::to_string(i) + " samples cell " + std::to_string(found)
+                                         + ", which has a face off its plane: there the face-plane test brae ports and "
+                                         "OpenFOAM's tet test can disagree; refused.");
+            }
+            cells[static_cast<std::size_t>(i)] = found;
+            in.magSf.push_back(g.magSf()[f]);
+        }
+        in.cells.copyFrom(cells);
+        return in;
+    }
+
+    void DeviceSimpleSolver::updateMappedInlets()
+    {
+        for (MappedInlet& in : mapped_)
+        {
+            // mappedPatchFieldBase::mappedField (.C:630-690, NEARESTCELL with interpolationScheme cell): each face takes
+            // the sampled cell's value
+            DeviceBuffer<scalar> s[3];
+            std::vector<vector> v(static_cast<std::size_t>(in.count));
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceGatherCells(Uk_[k], in.cells, s[k]);
+                const std::vector<scalar> h = s[k].host();
+                for (label i = 0; i < in.count; ++i)
+                {
+                    (k == 0 ? v[static_cast<std::size_t>(i)].x : (k == 1 ? v[static_cast<std::size_t>(i)].y : v[static_cast<std::size_t>(i)].z))
+                        = h[static_cast<std::size_t>(i)];
+                }
+            }
+            // ...and setAverage (.C:788-802): averagePsi = gSum(magSf*newValues)/gSum(magSf), in face order; the values
+            // scaled to |average| when |averagePsi| is more than half of it, else shifted by the difference
+            if (in.setAverage)
+            {
+                vector num{0, 0, 0};
+                scalar den = 0;
+                for (std::size_t i = 0; i < v.size(); ++i)
+                {
+                    num = vector{num.x + in.magSf[i]*v[i].x, num.y + in.magSf[i]*v[i].y, num.z + in.magSf[i]*v[i].z};
+                }
+                for (std::size_t i = 0; i < v.size(); ++i)
+                {
+                    den += in.magSf[i];
+                }
+                const vector avg{num.x/den, num.y/den, num.z/den};
+                const scalar magAvg = std::sqrt(avg.x*avg.x + avg.y*avg.y + avg.z*avg.z);
+                const scalar magTarget = std::sqrt(in.average.x*in.average.x + in.average.y*in.average.y
+                                                   + in.average.z*in.average.z);
+                // CONTROL BRAE_CONTROL_MAPPED_SHIFT_ONLY=1: always the shift, never the scaling (for
+                // tests/pimple_mapped_inlet_vs_openfoam.sh)
+                static const bool shiftOnly = std::getenv("BRAE_CONTROL_MAPPED_SHIFT_ONLY") != nullptr;
+                if (magAvg > 0.5*magTarget && !shiftOnly)
+                {
+                    const scalar f = magTarget/magAvg;
+                    for (vector& x : v)
+                    {
+                        x = vector{x.x*f, x.y*f, x.z*f};
+                    }
+                }
+                else
+                {
+                    const vector d{in.average.x - avg.x, in.average.y - avg.y, in.average.z - avg.z};
+                    for (vector& x : v)
+                    {
+                        x = vector{x.x + d.x, x.y + d.y, x.z + d.z};
+                    }
+                }
+            }
+            std::vector<scalar> c(static_cast<std::size_t>(in.count));
+            for (int k = 0; k < 3; ++k)
+            {
+                for (label i = 0; i < in.count; ++i)
+                {
+                    const vector& u = v[static_cast<std::size_t>(i)];
+                    c[static_cast<std::size_t>(i)] = k == 0 ? u.x : (k == 1 ? u.y : u.z);
+                }
+                cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
+                                     static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
+                          "mapped inlet values");
             }
         }
     }
