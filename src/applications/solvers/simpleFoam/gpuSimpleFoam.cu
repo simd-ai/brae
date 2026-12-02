@@ -6,6 +6,7 @@
 // dev2(T(grad U))); the pressure uses the device AMG-PCG. Mirrors the host brae_simpleFoam control flow.
 //
 //   brae -case <caseDir>
+#include <iomanip>
 #include "io_precision.cuh"   // setIOPrecision: OF ties every Info line to writePrecision
 #include "bound_report.cuh"   // printBounding: Foam::bound's message, one formatter for both arms
 #include "primitive_mesh.cuh"
@@ -817,7 +818,32 @@ int main(int argc, char** argv)
             writeSurfaceField(outDir + "/phi", solver.phiInternal(), solver.phiBoundary(), fvp,
                               17, "[0 3 -1 0 0 0 0]");
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary());
-            writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary());
+            // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
+            // fixedGradientFvPatchField::write orders them and as the transient driver writes it (#126). Without it a
+            // restart, OpenFOAM's or brae's, begins from the face cells' value and a zero gradient: the dictionary
+            // constructor takes the file's gradient only beside its value (fixedFluxPressureFvPatchScalarField.C).
+            // CONTROL BRAE_CONTROL_STEADY_FFP_NO_GRADIENT=1: no gradient written, as before
+            static const bool ffpNoGradient = std::getenv("BRAE_CONTROL_STEADY_FFP_NO_GRADIENT") != nullptr;
+            std::map<std::string, std::string> pExtra;
+            if (!ffpNoGradient)
+            {
+                for (const auto& fg : solver.fixedFluxPressureGradients(fvp))
+                {
+                    const std::vector<scalar>& gr = fg.second;
+                    bool uniform = !gr.empty();
+                    for (const scalar v : gr)
+                    {
+                        uniform = uniform && v == gr.front();
+                    }
+                    std::ostringstream os;
+                    os << std::setprecision(precision);
+                    os << "        gradient        ";
+                    writeFieldValue(os, uniform, uniform ? gr.front() : scalar(0), gr);
+                    pExtra[fg.first] = os.str();
+                }
+            }
+            writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
+                          pExtra.empty() ? nullptr : &pExtra);
             if (ctl.sa)   // one-equation: the k slot holds nuTilda
             {
                 writeVolField(wsrc + "nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary());

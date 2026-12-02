@@ -117,6 +117,10 @@ set_tests_properties(simple_second_scalar_scheme PROPERTIES SKIP_RETURN_CODE 77 
 add_test(NAME simple_colour_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_colour_vs_openfoam.sh)
 set_tests_properties(simple_colour_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
 # kOmegaSST's first correctNut with U's patch values as read: one iteration on a 3-D duct, both outlets, cold and restarted, against real OpenFOAM. It sets its own BRAE_SIMPLE_CASE_SOLVER.
+# fixedFluxPressure's gradient in simpleFoam's writes: brae's written gradient against OpenFOAM's, and OpenFOAM restarted from
+# brae's write against OpenFOAM restarted from its own; the write without the gradient as the control.
+add_test(NAME simple_fixed_flux_pressure_write_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_fixed_flux_pressure_write_vs_openfoam.sh)
+set_tests_properties(simple_fixed_flux_pressure_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 add_test(NAME simple_sst_start_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_sst_start_vs_openfoam.sh)
 set_tests_properties(simple_sst_start_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
 # kOmegaSST's first iteration on squareBend, whose k inlet is a turbulentIntensityKineticEnergyInlet: k's updateCoeffs at kEqn's
