@@ -318,3 +318,9 @@ set_tests_properties(pimple_dfm_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77
 add_test(NAME pimple_dfsem_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_dfsem_inlet_vs_openfoam.sh)
 set_tests_properties(pimple_dfsem_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# pimpleFoam/LES/surfaceMountedCube against OpenFOAM: its DFSEM inlet fed by OpenFOAM's own boundaryFoam precursor, SA-IDDES,
+# DEShybrid, on the full case coarsened four times; three steps, every entry; two controls.
+add_test(NAME pimple_surfacemountedcube_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_surfacemountedcube_vs_openfoam.sh)
+set_tests_properties(pimple_surfacemountedcube_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
