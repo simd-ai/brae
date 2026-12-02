@@ -245,6 +245,168 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
     return off;
 }
 
+// THE DEVICE DRIVER'S GRADIENTS THAT A CASE RESOLVES TO leastSquares. DeviceSimpleSolver (gpuSimpleFoam, gpuPimpleFoam)
+// computes every fvc::grad of its step as a Gauss gradient, a cellLimited pass after it where the case names one; it has
+// no least-squares fit (the interFoam device path and the rhoSimpleFoam OF-mirror do). A case whose grad(p), grad(U), a
+// turbulence field's gradient or a linearUpwind/LUST/DEShybrid gradient resolves to leastSquares -- the named entry, a
+// quoted (regex) entry it matches, else `default` (schemesLookupDetail.C:76-89) -- would run the Gauss gradient in its
+// place. Returns each such name with the scheme it resolved to (`grad(k) resolves to \`leastSquares\``, the form the
+// closures' own refusal takes); the drivers refuse them. `fields` lists the other fields whose gradient the driver
+// takes for this case: the transported turbulence fields, and on rhoSimpleFoam the energy and kinetic terms.
+inline std::vector<std::string> deviceDriverLeastSquaresGrads(
+    const std::string& caseDir,
+    const std::vector<std::string>& fields)
+{
+    const std::string all = readFvSchemesText(caseDir);
+    auto statements = [&all](const char* block)
+    {
+        std::string body = fvSchemesBlock(all, block);
+        if (!body.empty() && body[0] == '{')
+        {
+            body.erase(0, 1);
+        }
+        std::vector<std::pair<std::string, std::string>> out;
+        std::size_t a = 0;
+        while (a < body.size())
+        {
+            const std::size_t e = body.find(';', a);
+            const std::string raw = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
+            a = (e == std::string::npos) ? body.size() : e + 1;
+            std::istringstream in(raw);
+            std::vector<std::string> t;
+            for (std::string w; in >> w; )
+            {
+                t.push_back(w);
+            }
+            if (t.size() < 2)
+            {
+                continue;
+            }
+            std::string val;
+            for (std::size_t k = 1; k < t.size(); ++k)
+            {
+                val += (k > 1 ? " " : "") + t[k];
+            }
+            out.emplace_back(t[0], val);
+        }
+        return out;
+    };
+    const auto grads = statements("gradSchemes");
+    std::vector<std::string> names = {"grad(p)", "grad(U)"};
+    for (const std::string& f : fields)
+    {
+        names.push_back("grad(" + f + ")");
+    }
+    // the gradient a linearUpwind, linearUpwindV, LUST or DEShybrid scheme names, the word after it (linearUpwind.H:
+    // `linearUpwind grad(U)`)
+    for (const auto& d : statements("divSchemes"))
+    {
+        std::istringstream in(d.second);
+        std::vector<std::string> t;
+        for (std::string w; in >> w; )
+        {
+            t.push_back(w);
+        }
+        for (std::size_t k = 0; k + 1 < t.size(); ++k)
+        {
+            if (t[k] == "linearUpwind" || t[k] == "linearUpwindV" || t[k] == "LUST")
+            {
+                names.push_back(t[k + 1]);
+            }
+        }
+    }
+    auto hasWord = [](const std::string& v, const char* w)
+    {
+        std::istringstream in(v);
+        for (std::string x; in >> x; )
+        {
+            if (x == w)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<std::string> hit;
+    for (const std::string& n : names)
+    {
+        std::string val;
+        bool found = false;
+        for (const auto& g : grads)
+        {
+            if (g.first == n)
+            {
+                val = g.second;
+                found = true;
+            }
+        }
+        if (!found)
+        {
+            for (const auto& g : grads)
+            {
+                if (g.first.size() > 1 && g.first.front() == '"' && g.first.back() == '"')
+                {
+                    try
+                    {
+                        if (std::regex_match(n, compileFoamRegex(g.first.substr(1, g.first.size() - 2))))
+                        {
+                            val = g.second;
+                            found = true;
+                        }
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            }
+        }
+        if (!found)
+        {
+            for (const auto& g : grads)
+            {
+                if (g.first == "default")
+                {
+                    val = g.second;
+                }
+            }
+        }
+        if (hasWord(val, "leastSquares"))
+        {
+            bool dup = false;
+            for (const std::string& h : hit)
+            {
+                dup = dup || h.rfind(n + " ", 0) == 0;
+            }
+            if (!dup)
+            {
+                hit.push_back(n + " resolves to `" + val + "`");
+            }
+        }
+    }
+    return hit;
+}
+
+// The refusal for deviceDriverLeastSquaresGrads, one message for both drivers and `brae check`
+inline void refuseDeviceDriverLeastSquares(
+    const std::string& caseDir,
+    const std::vector<std::string>& fields,
+    const char* driver)
+{
+    const std::vector<std::string> hit = deviceDriverLeastSquaresGrads(caseDir, fields);
+    if (hit.empty())
+    {
+        return;
+    }
+    std::string names;
+    for (const std::string& h : hit)
+    {
+        names += (names.empty() ? "" : "; ") + h;
+    }
+    throw std::runtime_error(std::string("brae: ") + driver + ": fvSchemes gradSchemes: " + names + ". This driver "
+                             "computes every gradient of its step as a Gauss one and has no least-squares fit, so it "
+                             "refuses rather than run Gauss linear in its place (it ran it before, with a warning).");
+}
+
 // One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block, the keyword's own entry if any,
 // else `default` (whitespace normalised, a quoted keyword unquoted). Keys such as `laplacian(diffusivity,cellMotionU)`
 // and `div(phi,k)` are matched as written, which FoamDict's key lookup does not do for them. Empty: neither found.
@@ -1203,8 +1365,10 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 }
                 // #14: brae computes gradients via Gauss linear only. These are valid ALTERNATIVE discretisations
                 // (not wrong answers), so warn-once rather than fail -- the user should know brae is approximating.
-                if (inGrad && !warnedLeastSq && ln.find("leastSquares") != std::string::npos)
-                { warnedLeastSq = true; std::fprintf(stderr, "brae WARNING: gradScheme 'leastSquares' is approximated as Gauss linear (differs on skewed meshes)\n"); }
+                // leastSquares: every driver built on DeviceSimpleSolver -- simpleFoam, pimpleFoam and rhoSimpleFoam's
+                // default path -- refuses it where its own gradients would take it (refuseDeviceDriverLeastSquares). The
+                // rhoSimpleFoam OF-mirror arms, which share this parse, compute it (parseFieldGradScheme there).
+                (void)warnedLeastSq;
                 if (inGrad && !warnedCellMD && ln.find("cellMDLimited") != std::string::npos)
                 { warnedCellMD = true; std::fprintf(stderr, "brae WARNING: grad limiter 'cellMDLimited' is not applied (runs unlimited)\n"); }
                 if (std::getenv("BRAE_SCHEME_DEBUG") && ln.find("div(phi,") != std::string::npos) std::fprintf(stderr, "[scheme] %s\n", ln.c_str());

@@ -258,6 +258,15 @@ try
         readTurbulenceModel(turbProps, ctl, {"pimpleFoam", false, true});
         secondName = ctl.sst ? "omega" : "epsilon";
     }
+    // a gradient this driver takes, resolved to leastSquares, is refused (refuseDeviceDriverLeastSquares)
+    {
+        std::vector<std::string> turb;
+        if (ctl.turbulent && !ctl.les)
+        {
+            turb = ctl.sa ? std::vector<std::string>{"nuTilda"} : std::vector<std::string>{"k", secondName};
+        }
+        refuseDeviceDriverLeastSquares(caseDir, turb, "pimpleFoam");
+    }
 
     // fvSolution -> ctl, through the SHARED reader. Must come AFTER the turbulence model is read: it
     // branches on ctl.turbulent/sa/sst to pick which scalar solver dicts to look at. "PIMPLE" is the

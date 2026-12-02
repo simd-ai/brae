@@ -169,5 +169,35 @@ else
     compareArm "$W/cuda" CUDA "$CUDABOUND" || fail=1
 fi
 
+# 5. rhoSimpleFoam's DEFAULT path (no BRAE_RHOSIMPLEFOAM_MIRROR) computes every gradient as a Gauss one and ran
+#    Gauss linear under this case's `default leastSquares`, with a warning. It now refuses by name. The staging
+#    sets ddtSchemes to steadyState, or the path's own refusal of a RAS model under Euler stops it first (gpuRhoSimpleFoam.cu);
+#    BRAE_CHECK_SETUP stops it before its first step. The PAIR, the same staging with gradSchemes Gauss linear,
+#    gets through start-up: the refusal is the gradient scheme and nothing else in the case.
+dflt() {   # dflt <dest> <gradSchemes body>
+    restart "$1"
+    GS="$2" python3 - "$1" <<'PYEOF2'
+import os, re, sys
+p = os.path.join(sys.argv[1], 'system/fvSchemes'); s = open(p).read()
+s2 = re.sub(r'ddtSchemes\s*\{[^}]*\}', 'ddtSchemes\n{\n    default steadyState;\n}', s)
+s2 = re.sub(r'gradSchemes\s*\{[^}]*\}', 'gradSchemes\n{\n' + os.environ['GS'] + '\n}', s2)
+assert s2 != s
+open(p, 'w').write(s2)
+PYEOF2
+    ( cd "$1" && BRAE_CHECK_SETUP=1 "$BRAE" -case "$1" > "$1/log" 2>&1 ); echo $? > "$1/rc"
+}
+dflt "$W/dflt" "    default leastSquares;"
+if [ "$(cat "$W/dflt/rc")" != 0 ] && grep -q 'resolves to `leastSquares`' "$W/dflt/log" && [ ! -d "$W/dflt/$((DEV + 1))" ]; then
+    echo "     default path: leastSquares refused by name, nothing run   ok"
+else
+    echo "     default path: leastSquares NOT refused by name (rc $(cat "$W/dflt/rc")): $(grep -a -m1 'brae:' "$W/dflt/log" | cut -c1-160)   FAIL"; fail=1
+fi
+dflt "$W/dfltG" "    default Gauss linear;"
+if [ "$(cat "$W/dfltG/rc")" = 0 ] && ! grep -q 'resolves to `leastSquares`' "$W/dfltG/log"; then
+    echo "     default path, pair (Gauss linear): through start-up   ok"
+else
+    echo "     default path, pair (Gauss linear): stopped (rc $(cat "$W/dfltG/rc")): $(grep -a -m1 'brae:' "$W/dfltG/log" | cut -c1-160)   FAIL"; fail=1
+fi
+
 [ $fail = 0 ] && echo "== PASSED ==" || echo "== FAILED =="
 exit $fail
