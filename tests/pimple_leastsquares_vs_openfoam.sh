@@ -20,7 +20,9 @@
 # pimpleFoam/LES/periodicPlaneChannel, whose cyclic pairs no least-squares fit here carries, through `brae check`, and its
 # pair: the same case on its own Gauss schemes is not refused for a gradient.
 #
-# CHECKS. Each entry of every field at each step on its own scale (nut's patch entries on nut's internal one): rel <= BOUND.
+# CHECKS. Each entry of every field at each step on its own scale (nut's patch entries on nut's internal one): rel <= BOUND,
+# 2e-9, a decade above the worst measured (Arrhenius 6020033: L1 1.98e-10, L2 1.82e-10; L3 below). BRAE_LSQ_BOUND=report
+# reports without judging.
 # CONTROL, each arm: BRAE_CONTROL_LSQ_AS_GAUSS=1 (every leastSquares gradient taken as Gauss, its limiter kept -- the driver
 # before the fit) must exceed BOUND.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binaries.
@@ -30,7 +32,7 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 CLI="${BRAE_CLI_BIN:-$ROOT/build/brae}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_LSQ_BOUND:-report}
+BOUND=${BRAE_LSQ_BOUND:-2e-9}
 
 [ -x "$BIN" ] || { echo "SKIP: no brae_pimpleFoam at $BIN"; exit 77; }
 [ -x "$CLI" ] || { echo "SKIP: no brae at $CLI"; exit 77; }
@@ -134,6 +136,9 @@ grep -q 'RASModel *SpalartAllmaras;' "$W/L3/constant/turbulenceProperties" || { 
 # SpalartAllmaras takes the wall distance, whose method fvSchemes names (wallDist.C); pitzDaily's kEpsilon needs none
 grep -q wallDist "$W/L3/system/fvSchemes" && { echo "FAIL: staging (pitzDaily now names a wallDist)"; exit 1; }
 printf '\nwallDist\n{\n    method          meshWave;\n}\n' >> "$W/L3/system/fvSchemes"
+# ...and nuTilda's solve: pitzDaily's entries cover (U|k|epsilon)
+sed -i 's/"(U|k|epsilon)"/"(U|k|epsilon|nuTilda)"/; s/"(U|k|epsilon)Final"/"(U|k|epsilon|nuTilda)Final"/' "$W/L3/system/fvSolution"
+grep -q '"(U|k|epsilon|nuTilda)Final"' "$W/L3/system/fvSolution" || { echo "FAIL: staging (L3 nuTilda solver)"; exit 1; }
 for w in upperWall lowerWall; do
     setpatch "$W/L3/0/nut" "$w" 'type            nutUSpaldingWallFunction;
         value           uniform 0;'
