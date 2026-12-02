@@ -6181,6 +6181,10 @@ SimplecSnGrad simplecSnGrad(
                 dI[c] = std::min(std::max(std::max(Cw*yh[c], Cw*hmax[c]), hwn[c]), hmax[c]);
             }
             iddesDelta_.copyFrom(dI);
+            if (stageDumpActive())
+            {
+                stageDump("stage_iddes_delta", iddesDelta_);
+            }
             // the IDDESDelta inputs, beside stage_y, for a comparison with OpenFOAM's (tools/dumpSAIDDES writes y, hmax, delta)
             if (stageDumpActive())
             {
