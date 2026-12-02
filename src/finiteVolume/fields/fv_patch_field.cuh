@@ -1115,7 +1115,8 @@ private:
 
 // timeVaryingMappedFixedValue: a fixedValue whose per-face value is the external boundaryData profile
 // MAPPED onto the faces. The DEFAULT mapping is OF's PLANAR Delaunay interpolation
-// (pointToPointPlanarInterpolation -- planar_interpolation.cuh carries the pipeline and its bounds);
+// (pointToPointPlanarInterpolation -- planar_interpolation.cuh transcribes the pipeline: the perturbation
+// by the entry's `perturb`, geompack's triangulation, the nearest-feature weights);
 // `mapMethod nearest` selects the matchPoints copy this class used to run for EVERYTHING. That
 // substitution's old justification ("exact when the data is finer than the mesh") was FALSE on the
 // case it named: pitzDailyExptInlet's 70 points are 35 y-stations duplicated at two z, OF
@@ -1136,21 +1137,25 @@ public:
     // hold the file's value for good. A solver that does -- DeviceSimpleSolver, at each field's first update
     // (applyMappedStart) -- calls startFromValue() on the fields it builds, before anything reads them.
     // CONTROL BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1: startFromValue does nothing, the mapping at construction as before.
+    // perturb: the entry's `perturb` (MappedFile.C:48; planarInterp::defaultPerturb when absent), which the planar
+    // mapping perturbs the boundaryData points by before triangulating them
     TimeVaryingMappedPatchField(
         const FvPatch& p,
         const std::vector<vector>& pts,
         const std::vector<T>& vals,
         bool nearest,
+        scalar perturb,
         bool hasOffset,
         const T& offset,
         const std::vector<T>& startValue = {})
         : FixedValuePatchField<T>(p, false, T{},
                                   applyOffset(nearest ? mapNearest(p, pts, vals)
-                                                      : mapPlanar(p, pts, vals),
+                                                      : mapPlanar(p, pts, vals, perturb),
                                               hasOffset, offset)),
           pts_(pts),
           vals_(vals),
           nearest_(nearest),
+          perturb_(perturb),
           hasOffset_(hasOffset),
           offset_(offset),
           startValue_(startValue.size() == static_cast<std::size_t>(p.size) ? startValue : std::vector<T>())
@@ -1210,7 +1215,7 @@ public:
             // new patch geometry before it maps the carried fields
             this->setStoredValues(
                 applyOffset(nearest_ ? mapNearest(this->patch_, pts_, vals_)
-                                     : mapPlanar(this->patch_, pts_, vals_),
+                                     : mapPlanar(this->patch_, pts_, vals_, perturb_),
                             hasOffset_,
                             offset_));
             return;   // setStoredValues evaluated already
@@ -1224,23 +1229,18 @@ private:
         if (has) for (T& x : v) x = x + off;
         return v;
     }
+    // MappedFile.C:537-549 (the boundaryData branch of checkTable, :491-562) builds the interpolator on the
+    // patch's face centres; interpolate is pointToPointPlanarInterpolationTemplates.C:51-80, which reads one,
+    // two or three stencil entries
     static std::vector<T> mapPlanar(
         const FvPatch& p,
         const std::vector<vector>& pts,
-        const std::vector<T>& vals)
+        const std::vector<T>& vals,
+        scalar perturb)
     {
         const std::vector<vector> dst(p.Cf.begin(), p.Cf.begin() + p.size);
-        const std::vector<planarInterp::Weights> W = planarInterp::planarWeights(pts, dst);
-        std::vector<T> v(p.size);
-        for (label i = 0; i < p.size; ++i)
-        {
-            const planarInterp::Weights& w = W[static_cast<std::size_t>(i)];
-            T acc{};
-            for (int k = 0; k < 3; ++k)
-                acc = acc + vals[static_cast<std::size_t>(w.j[k])] * w.w[k];
-            v[static_cast<std::size_t>(i)] = acc;
-        }
-        return v;
+        const std::vector<planarInterp::Weights> W = planarInterp::planarWeights(pts, dst, perturb);
+        return planarInterp::interpolate(W, vals);
     }
     static std::vector<T> mapNearest(
         const FvPatch& p,
@@ -1273,6 +1273,7 @@ private:
     std::vector<vector> pts_;
     std::vector<T>      vals_;
     bool                nearest_;
+    scalar              perturb_;
     bool                hasOffset_;
     T                   offset_;
     std::vector<T>      startValue_;           // the dictionary's `value`, empty when it has none
@@ -4700,7 +4701,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 startValue = d.values;
             }
             return std::make_unique<TimeVaryingMappedPatchField<T>>(
-                p, d.mapPoints, d.mapValues, d.mapMethodNearest, d.hasMapOffset, d.mapOffsetValue, startValue);
+                p, d.mapPoints, d.mapValues, d.mapMethodNearest, d.mapPerturb, d.hasMapOffset, d.mapOffsetValue,
+                startValue);
         }
         // No mapped data: OF would FATAL here (the `value` entry is only the initial field, not a substitute for
         // boundaryData). Throw rather than silently degrade to fixedValue/zeroGradient -- masks a misconfigured case.

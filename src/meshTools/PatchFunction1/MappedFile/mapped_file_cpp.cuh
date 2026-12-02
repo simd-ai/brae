@@ -11,9 +11,10 @@
 //                 distance from the source points' mean, stably, the strict minimum kept)
 //   brae:     planar_interpolation.cuh (the planar mapping, timeVaryingMappedFixedValue's)
 //
-// Ported: one boundaryData time directory, at or before the run's time; mapMethod nearest or planar; points and
-// fieldTable names. Refused by name: more than one time directory (the value interpolates in time), offset, setAverage,
-// a median filter, a surfaceReader (sampleFormat), a run time before the sample time (OpenFOAM stops there).
+// Ported: one boundaryData time directory, at or before the run's time; mapMethod nearest or planar, the planar one
+// with the entry's perturb; points and fieldTable names. Refused by name: more than one time directory (the value
+// interpolates in time), offset, setAverage, a median filter, a surfaceReader (sampleFormat), a run time before the
+// sample time (OpenFOAM stops there).
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
 #include "foam_field_reader.cuh"
@@ -224,6 +225,10 @@ std::vector<T> faceValues(
         throw std::runtime_error(who + "the points and " + fieldTable + " hold different counts ("
                                  + std::to_string(points.size()) + ", " + std::to_string(vals.size()) + ")");
     }
+    // MappedFile.C:48, getOrDefault("perturb", 1e-5), read by the constructor whatever the mapMethod: the fraction of
+    // the bounding box the planar mapping perturbs the points by before it triangulates them
+    // (pointToPointPlanarInterpolation.C:215-221)
+    const scalar perturb = entry.scalarOr("perturb", planarInterp::defaultPerturb);
     std::vector<T> out(faceCentres.size());
     if (nearest)
     {
@@ -234,21 +239,9 @@ std::vector<T> faceValues(
         }
         return out;
     }
-    if (entry.found("perturb"))
-    {
-        throw std::runtime_error(who + "`perturb` is not ported for the planar mapping; refusing rather than ignoring it.");
-    }
-    const std::vector<planarInterp::Weights> W = planarInterp::planarWeights(points, faceCentres);
-    for (std::size_t i = 0; i < out.size(); ++i)
-    {
-        T acc{};
-        for (int k = 0; k < 3; ++k)
-        {
-            acc = acc + W[i].w[k]*vals[static_cast<std::size_t>(W[i].j[k])];
-        }
-        out[i] = acc;
-    }
-    return out;
+    // MappedFile.C:537-549 on the face centres, then pointToPointPlanarInterpolationTemplates.C:51-80
+    const std::vector<planarInterp::Weights> W = planarInterp::planarWeights(points, faceCentres, perturb);
+    return planarInterp::interpolate(W, vals);
 }
 
 } // namespace mappedFile
