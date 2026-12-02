@@ -245,166 +245,108 @@ inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& cas
     return off;
 }
 
-// THE DEVICE DRIVER'S GRADIENTS THAT A CASE RESOLVES TO leastSquares. DeviceSimpleSolver (gpuSimpleFoam, gpuPimpleFoam)
-// computes every fvc::grad of its step as a Gauss gradient, a cellLimited pass after it where the case names one; it has
-// no least-squares fit (the interFoam device path and the rhoSimpleFoam OF-mirror do). A case whose grad(p), grad(U), a
-// turbulence field's gradient or a linearUpwind/LUST/DEShybrid gradient resolves to leastSquares -- the named entry, a
-// quoted (regex) entry it matches, else `default` (schemesLookupDetail.C:76-89) -- would run the Gauss gradient in its
-// place. Returns each such name with the scheme it resolved to (`grad(k) resolves to \`leastSquares\``, the form the
-// closures' own refusal takes); the drivers refuse them. `fields` lists the other fields whose gradient the driver
-// takes for this case: the transported turbulence fields, and on rhoSimpleFoam the energy and kinetic terms.
-inline std::vector<std::string> deviceDriverLeastSquaresGrads(
+// The statements of one fvSchemes block as (keyword, value) pairs, the value's tokens joined by single spaces, in the
+// order the file gives them. A quoted keyword keeps its quotes: it is a regex in OpenFOAM (resolveGradSchemeEntry).
+inline std::vector<std::pair<std::string, std::string>> fvSchemesStatements(
     const std::string& caseDir,
-    const std::vector<std::string>& fields)
+    const char* block)
 {
-    const std::string all = readFvSchemesText(caseDir);
-    auto statements = [&all](const char* block)
+    std::string body = fvSchemesBlock(readFvSchemesText(caseDir), block);
+    if (!body.empty() && body[0] == '{')
     {
-        std::string body = fvSchemesBlock(all, block);
-        if (!body.empty() && body[0] == '{')
-        {
-            body.erase(0, 1);
-        }
-        std::vector<std::pair<std::string, std::string>> out;
-        std::size_t a = 0;
-        while (a < body.size())
-        {
-            const std::size_t e = body.find(';', a);
-            const std::string raw = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
-            a = (e == std::string::npos) ? body.size() : e + 1;
-            std::istringstream in(raw);
-            std::vector<std::string> t;
-            for (std::string w; in >> w; )
-            {
-                t.push_back(w);
-            }
-            if (t.size() < 2)
-            {
-                continue;
-            }
-            std::string val;
-            for (std::size_t k = 1; k < t.size(); ++k)
-            {
-                val += (k > 1 ? " " : "") + t[k];
-            }
-            out.emplace_back(t[0], val);
-        }
-        return out;
-    };
-    const auto grads = statements("gradSchemes");
-    std::vector<std::string> names = {"grad(p)", "grad(U)"};
-    for (const std::string& f : fields)
-    {
-        names.push_back("grad(" + f + ")");
+        body.erase(0, 1);
     }
-    // the gradient a linearUpwind, linearUpwindV, LUST or DEShybrid scheme names, the word after it (linearUpwind.H:
-    // `linearUpwind grad(U)`)
-    for (const auto& d : statements("divSchemes"))
+    std::vector<std::pair<std::string, std::string>> out;
+    std::size_t a = 0;
+    while (a < body.size())
     {
-        std::istringstream in(d.second);
+        const std::size_t e = body.find(';', a);
+        const std::string raw = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
+        a = (e == std::string::npos) ? body.size() : e + 1;
+        std::istringstream in(raw);
         std::vector<std::string> t;
         for (std::string w; in >> w; )
         {
             t.push_back(w);
         }
-        for (std::size_t k = 0; k + 1 < t.size(); ++k)
+        if (t.size() < 2)
         {
-            if (t[k] == "linearUpwind" || t[k] == "linearUpwindV" || t[k] == "LUST")
-            {
-                names.push_back(t[k + 1]);
-            }
+            continue;
         }
-    }
-    auto hasWord = [](const std::string& v, const char* w)
-    {
-        std::istringstream in(v);
-        for (std::string x; in >> x; )
-        {
-            if (x == w)
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-    std::vector<std::string> hit;
-    for (const std::string& n : names)
-    {
         std::string val;
-        bool found = false;
-        for (const auto& g : grads)
+        for (std::size_t k = 1; k < t.size(); ++k)
         {
-            if (g.first == n)
-            {
-                val = g.second;
-                found = true;
-            }
+            val += (k > 1 ? " " : "") + t[k];
         }
-        if (!found)
-        {
-            for (const auto& g : grads)
-            {
-                if (g.first.size() > 1 && g.first.front() == '"' && g.first.back() == '"')
-                {
-                    try
-                    {
-                        if (std::regex_match(n, compileFoamRegex(g.first.substr(1, g.first.size() - 2))))
-                        {
-                            val = g.second;
-                            found = true;
-                        }
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-            }
-        }
-        if (!found)
-        {
-            for (const auto& g : grads)
-            {
-                if (g.first == "default")
-                {
-                    val = g.second;
-                }
-            }
-        }
-        if (hasWord(val, "leastSquares"))
-        {
-            bool dup = false;
-            for (const std::string& h : hit)
-            {
-                dup = dup || h.rfind(n + " ", 0) == 0;
-            }
-            if (!dup)
-            {
-                hit.push_back(n + " resolves to `" + val + "`");
-            }
-        }
+        out.emplace_back(t[0], val);
     }
-    return hit;
+    return out;
 }
 
-// The refusal for deviceDriverLeastSquaresGrads, one message for both drivers and `brae check`
-inline void refuseDeviceDriverLeastSquares(
-    const std::string& caseDir,
-    const std::vector<std::string>& fields,
-    const char* driver)
+// mesh.gradScheme(name): the value of the gradSchemes entry schemesLookupDetail.C:76-89 resolves `name` to -- the entry
+// of that name, else a quoted (regex) entry it matches, the last one written (dictionary::found searches patterns),
+// else `default`. Empty when none applies, where OpenFOAM's lookup is fatal.
+inline std::string resolveGradSchemeEntry(
+    const std::vector<std::pair<std::string, std::string>>& grads,
+    const std::string& name)
 {
-    const std::vector<std::string> hit = deviceDriverLeastSquaresGrads(caseDir, fields);
-    if (hit.empty())
+    std::string val;
+    bool found = false;
+    for (const auto& g : grads)
     {
-        return;
+        if (g.first == name)
+        {
+            val = g.second;
+            found = true;
+        }
     }
-    std::string names;
-    for (const std::string& h : hit)
+    if (!found)
     {
-        names += (names.empty() ? "" : "; ") + h;
+        for (const auto& g : grads)
+        {
+            if (g.first.size() > 1 && g.first.front() == '"' && g.first.back() == '"')
+            {
+                try
+                {
+                    if (std::regex_match(name, compileFoamRegex(g.first.substr(1, g.first.size() - 2))))
+                    {
+                        val = g.second;
+                        found = true;
+                    }
+                }
+                catch (...)
+                {
+                }
+            }
+        }
     }
-    throw std::runtime_error(std::string("brae: ") + driver + ": fvSchemes gradSchemes: " + names + ". This driver "
-                             "computes every gradient of its step as a Gauss one and has no least-squares fit, so it "
-                             "refuses rather than run Gauss linear in its place (it ran it before, with a warning).");
+    if (!found)
+    {
+        for (const auto& g : grads)
+        {
+            if (g.first == "default")
+            {
+                val = g.second;
+            }
+        }
+    }
+    return val;
+}
+
+// A gradSchemes value whose base scheme is leastSquares: the token itself, bare or under a limiter (`cellLimited
+// leastSquares 1`). EXACT token: pointCellsLeastSquares and LeastSquares are other schemes.
+inline bool gradEntryIsLeastSquares(
+    const std::string& v)
+{
+    std::istringstream in(v);
+    for (std::string x; in >> x; )
+    {
+        if (x == "leastSquares")
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block, the keyword's own entry if any,
@@ -681,6 +623,258 @@ inline FieldGradScheme parseNamedGradScheme(const std::string& caseDir, const st
         fg.raw.erase(fg.raw.begin());
     classifyGradScheme(fg);
     return fg;
+}
+
+
+// WHAT DeviceSimpleSolver FITS BY LEAST SQUARES. The device driver (gpuSimpleFoam, gpuPimpleFoam, rhoSimpleFoam's
+// default path) computes a gradient of its step as leastSquares (leastSquaresGrad.C) where the case's entry resolves to
+// it: grad(p), grad(U), the gradient div(phi,U)'s linearUpwind/LUST/DEShybrid names, and for the transported turbulence
+// fields its closures carry, grad(<f>) and the gradient div(phi,<f>)'s linearUpwind names. Each is then limited where
+// and as its Gauss gradient is, `cellLimited <k>` (cellLimitedGrad.C:86 computes the base scheme first). Everything
+// else it takes is a Gauss gradient. parseFvSchemesControls sets the driver's flags through resolveGradSchemeEntry,
+// the lookup refuseDeviceDriverLeastSquares makes, so what is refused here and what is computed cannot disagree.
+struct DeviceDriverLeastSquares
+{
+    std::vector<std::string> fields;      // the transported turbulence fields whose closure fits them
+    std::vector<std::string> computed;    // further gradient NAMES fitted (pimpleFoam's grad(pcorr))
+    std::vector<std::string> gaussOnly;   // gradient names taken as Gauss only: refused even where fitted elsewhere
+    std::vector<std::string> unlimited;   // fitted names taken where no limiter follows: a limited entry is refused
+    bool coupled = false;                 // a cyclic, cyclicAMI or cyclicACMI interface: no fit here carries one
+    // every gradient refused, for a path whose fit no gate holds: rhoSimpleFoam's default path, where the OF-mirror arms
+    // (BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda) are the gated ones
+    bool fitNone = false;
+    // a model whose sites take the fit but which no least-squares gate runs: every gradient refused, named for it
+    std::string ungatedModel;
+};
+
+// A coupled interface's patch type: cyclic, cyclicAMI, cyclicACMI, cyclicPeriodicAMI, and every other cyclic kind.
+inline bool coupledPatchType(
+    const std::string& type)
+{
+    return type.rfind("cyclic", 0) == 0;
+}
+
+// The scope of DeviceSimpleSolver's step under `ctl`, its parsed schemes and turbulence model. `pimple` is the transient
+// step, whose correctPhi takes grad(pcorr) (CorrectPhi.C, the pcorr laplacian's non-orthogonal correction).
+inline DeviceDriverLeastSquares deviceDriverLeastSquares(
+    const DeviceSimpleControls& ctl,
+    bool pimple,
+    bool coupled)
+{
+    DeviceDriverLeastSquares d;
+    d.coupled = coupled;
+    // grad(p) at every site (the momentum source, the SIMPLEC terms, the non-orthogonal passes, U's correction) and
+    // grad(pcorr) take no limiter here
+    d.unlimited.push_back("grad(p)");
+    if (pimple)
+    {
+        d.computed.push_back("grad(pcorr)");
+        d.unlimited.push_back("grad(pcorr)");
+    }
+    if (ctl.turbulent && !ctl.les)
+    {
+        if (ctl.sa)
+        {
+            d.fields = {"nuTilda"};
+            // the Cb2 term's grad(nuTilda) and ZDES2020's take no limiter here (device_spalart.cu)
+            d.unlimited.push_back("grad(nuTilda)");
+        }
+        else
+        {
+            d.fields = {"k", ctl.sst ? "omega" : "epsilon"};
+        }
+    }
+    // grad(U) where no limiter follows it: the LES models' nut, kOmegaSSTLM's transition terms, the generalized-
+    // Newtonian strain rate
+    if (ctl.les || ctl.lm || ctl.gnPowerLaw)
+    {
+        d.unlimited.push_back("grad(U)");
+    }
+    // kOmegaSSTLM's two transported fields: Gauss in their equations
+    if (ctl.lm)
+    {
+        d.gaussOnly.push_back("grad(ReThetat)");
+        d.gaussOnly.push_back("grad(gammaInt)");
+    }
+    // ZDES2020 shielding takes fvc::grad(mag(fvc::curl(U))) (SpalartAllmarasDDES.C:89), and curl(U) is a gradient of its
+    // own name (fvcCurl.C:51-59). brae forms that curl from the grad(U) tensor and takes the outer gradient as Gauss, so a
+    // fitted grad(U) would reach curl(U) whatever curl(U)'s entry says: all three are Gauss here
+    if (ctl.sa && ctl.des && !ctl.iddes && ctl.saCoeffs.zdes)
+    {
+        d.gaussOnly.push_back("grad(U)");
+        d.gaussOnly.push_back("curl(U)");
+        d.gaussOnly.push_back("grad(mag(curl(U)))");
+    }
+    // The fit is gated with kEpsilon, kOmegaSST, SpalartAllmaras and SpalartAllmarasIDDES (tests/pimple_leastsquares_vs_
+    // openfoam.sh, tests/pimple_surfacemountedcube_vs_openfoam.sh, tests/simple_turb_gradlimit_vs_openfoam.sh). These models
+    // reach sites of their own that no gate has run under leastSquares: refused until one does
+    if (ctl.les)
+    {
+        d.ungatedModel = "pure LES (Smagorinsky, WALE)";
+    }
+    else if (ctl.lm)
+    {
+        d.ungatedModel = "kOmegaSSTLM";
+    }
+    else if (ctl.maxwell)
+    {
+        d.ungatedModel = "the Maxwell laminar model";
+    }
+    else if (ctl.gnPowerLaw)
+    {
+        d.ungatedModel = "a generalized-Newtonian viscosity";
+    }
+    // vanAlbada on Maxwell's sigma builds its limiter from fvc::grad of limitFuncs::magSqr<symmTensor>, tr(sigma)
+    // (LimitedScheme.C:54-57, LimitFuncs.C:55-62)
+    if (ctl.maxwell && ctl.divSigmaVanAlbada)
+    {
+        d.gaussOnly.push_back("grad(tr(sigma))");
+    }
+    return d;
+}
+
+// Every gradient the driver takes that the case resolves to leastSquares and the driver does not fit as the entry asks,
+// each `<name> resolves to `<entry>` (<why>)`.
+inline std::vector<std::string> deviceDriverLeastSquaresRefused(
+    const std::string& caseDir,
+    const DeviceDriverLeastSquares& d)
+{
+    const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
+    std::vector<std::string> computed = {"grad(p)", "grad(U)"};
+    computed.insert(computed.end(), d.computed.begin(), d.computed.end());
+    std::vector<std::string> portedDiv = {"div(phi,U)"};
+    for (const std::string& f : d.fields)
+    {
+        computed.push_back("grad(" + f + ")");
+        portedDiv.push_back("div(phi," + f + ")");
+    }
+    std::vector<std::string> gauss = d.gaussOnly;
+    // the gradient a linearUpwind, linearUpwindV, LUST or DEShybrid scheme names, the word after it (linearUpwind.H:
+    // `linearUpwind grad(U)`): fitted for the entries above, Gauss for every other one (a `default`, a quoted entry,
+    // the energy's, a tracer's)
+    for (const auto& st : fvSchemesStatements(caseDir, "divSchemes"))
+    {
+        std::istringstream in(st.second);
+        std::vector<std::string> t;
+        for (std::string w; in >> w; )
+        {
+            t.push_back(w);
+        }
+        bool ported = false;
+        for (const std::string& k : portedDiv)
+        {
+            ported = ported || st.first == k;
+        }
+        for (std::size_t k = 0; k + 1 < t.size(); ++k)
+        {
+            if (t[k] == "linearUpwind" || t[k] == "linearUpwindV" || t[k] == "LUST")
+            {
+                (ported ? computed : gauss).push_back(t[k + 1]);
+            }
+        }
+    }
+    auto has = [](const std::vector<std::string>& v, const std::string& n)
+    {
+        for (const std::string& x : v)
+        {
+            if (x == n)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<std::string> names = computed;
+    names.insert(names.end(), gauss.begin(), gauss.end());
+    std::vector<std::string> seen;
+    std::vector<std::string> hit;
+    for (const std::string& n : names)
+    {
+        if (has(seen, n))
+        {
+            continue;
+        }
+        seen.push_back(n);
+        const std::string val = resolveGradSchemeEntry(grads, n);
+        if (!gradEntryIsLeastSquares(val))
+        {
+            continue;
+        }
+        std::string why;
+        if (d.fitNone)
+        {
+            why = "this path takes every gradient as Gauss; the OF-mirror arms, BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda, fit it";
+        }
+        else if (!d.ungatedModel.empty())
+        {
+            why = "no gate holds this driver's least-squares fit with " + d.ungatedModel + " yet";
+        }
+        else if (d.coupled)
+        {
+            why = "the mesh has a cyclic, cyclicAMI or cyclicACMI interface, which no least-squares fit here carries";
+        }
+        else if (has(gauss, n) || !has(computed, n))
+        {
+            why = "this driver takes that gradient as Gauss";
+        }
+        else
+        {
+            // its limiter: none, or the minmod cellLimited the Gauss gradient takes at the same sites
+            std::istringstream in(val);
+            int nLimiter = 0;
+            bool plainCellLimited = false;
+            for (std::string x; in >> x; )
+            {
+                for (const char* l : {"cellLimited", "cellMDLimited", "faceLimited", "faceMDLimited"})
+                {
+                    if (x.rfind(l, 0) == 0)
+                    {
+                        ++nLimiter;
+                        plainCellLimited = (x == "cellLimited");
+                        break;
+                    }
+                }
+            }
+            FieldGradScheme fg;
+            fg.raw = val;
+            classifyGradScheme(fg);
+            if (nLimiter > 0 && has(d.unlimited, n))
+            {
+                why = "this driver applies no limiter to that gradient";
+            }
+            else if (nLimiter > 1 || (nLimiter == 1 && (!plainCellLimited || fg.cellLimitK < 0.0 || fg.cellLimitK > 1.0)))
+            {
+                why = "this driver limits a least-squares gradient with `cellLimited <k>`, 0 <= k <= 1, alone";
+            }
+        }
+        if (!why.empty())
+        {
+            hit.push_back(n + " resolves to `" + val + "` (" + why + ")");
+        }
+    }
+    return hit;
+}
+
+// The refusal, one message for the three drivers and `brae check`
+inline void refuseDeviceDriverLeastSquares(
+    const std::string& caseDir,
+    const DeviceDriverLeastSquares& d,
+    const char* driver)
+{
+    const std::vector<std::string> hit = deviceDriverLeastSquaresRefused(caseDir, d);
+    if (hit.empty())
+    {
+        return;
+    }
+    std::string names;
+    for (const std::string& h : hit)
+    {
+        names += (names.empty() ? "" : "; ") + h;
+    }
+    throw std::runtime_error(std::string("brae: ") + driver + ": fvSchemes gradSchemes: " + names + ". This driver fits "
+                             "grad(p), grad(U), its turbulence fields' gradients and the gradients their linearUpwind "
+                             "entries name by least squares, each limited only where its Gauss gradient is, on a mesh with "
+                             "no coupled interface; it refuses the rest rather than run another gradient in its place.");
 }
 
 
@@ -1176,7 +1370,8 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
             // ran on the UNLIMITED gradient with nothing said. Measured by brae-mgpu's DDES gate on a 3-D
             // step with `grad(U) cellLimited Gauss linear 1`: brae against OpenFOAM serial U 3.7e-03 after
             // four steps, 4.1e-02 after forty; 9.4e-14 with the named gradient taken.
-            auto luGradLimit = [&](const std::string& s) -> scalar
+            // ...the NAME it reads, empty when the statement is neither linearUpwind nor LUST
+            auto luGradName = [](const std::string& s) -> std::string
             {
                 std::size_t p = s.find("linearUpwind");
                 std::size_t len = 12;
@@ -1185,18 +1380,29 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     p = s.find("LUST");
                     len = 4;
                 }
-                if (p == std::string::npos) return -1.0;
+                if (p == std::string::npos) return std::string();
                 const char* c = s.c_str() + p + len;
                 while (*c && (std::isalpha((unsigned char)*c)))  ++c;   // skip the V of linearUpwindV
                 while (*c && std::isspace((unsigned char)*c))    ++c;
                 std::string name;
                 while (*c && !std::isspace((unsigned char)*c) && *c != ';') name += *c++;
                 if (name.empty()) name = "default";
+                return name;
+            };
+            auto luGradLimit = [&](const std::string& s) -> scalar
+            {
+                const std::string name = luGradName(s);
+                if (name.empty()) return -1.0;
                 const auto it = gradLimitByName.find(name);
                 if (it != gradLimitByName.end()) return it->second;
                 const auto d = gradLimitByName.find("default");
                 return d != gradLimitByName.end() ? d->second : 0.0;
             };
+            // the gradient each convection entry's linearUpwind names, for its base scheme below, set where the entry's
+            // cellLimited coefficient is (luGradLimit); empty where none names one
+            std::string uLUName;
+            std::string kLUName;
+            std::string epsLUName;
             bool sawSnGradBlock = false;
             std::set<std::string> lapSnGrads;
             for (const Stmt& st : stmts)
@@ -1234,6 +1440,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                                 "OpenFOAM DES tutorials use. This case asks for something else:\n  " + ln);
                         ctl.linearUpwind = true;   // scheme 2 supplies the gradient reconstruction
                         { const scalar g = luGradLimit(rest); if (g >= 0.0) ctl.gradULULimitK = g; }
+                        { const std::string n = luGradName(rest); if (!n.empty()) uLUName = n; }
                         // the numbers, in OF's read order: CDES U0 L0 sigmaMin sigmaMax OmegaLim [nutLim]
                         std::vector<scalar> num;
                         for (const char* c = rest.c_str(); *c; )
@@ -1287,6 +1494,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                         ctl.divUTwoBykV = 2.0/std::max(k, scalar(1e-15));   // OF twoByk_ = 2/max(k_, SMALL)
                     }
                     { const scalar g = luGradLimit(ln); if (g >= 0.0) ctl.gradULULimitK = g; }   // linearUpwind's named grad(U)
+                    { const std::string n = luGradName(ln); if (!n.empty()) uLUName = n; }
                 }
                 // div(phi,sigma) -- the Maxwell viscoelastic stress transport. Both Maxwell tutorials
                 // write `Gauss vanAlbada`, and brae HAS that limiter, but nothing ever SET the flag that
@@ -1380,6 +1588,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     if (ln.find("linearUpwind") != std::string::npos) ctl.luK = true;
                     if (hasWord(ln, "bounded")) ctl.boundedK = true;
                     { const scalar g = luGradLimit(ln); if (g >= 0.0) ctl.gradKLULimitK = g; }   // linearUpwind's named grad(k|eps)
+                    { const std::string n = luGradName(ln); if (!n.empty()) kLUName = n; }
                 }
                 if (inDiv && ((ln.find("div(phi,epsilon)") != std::string::npos && secondField != "omega")
                               || (ln.find("div(phi,omega)") != std::string::npos && secondField != "epsilon")))
@@ -1392,6 +1601,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     // the gradient THIS entry's linearUpwind names. It went into gradKLimitK, the gradSchemes
                     // slot, under a comment that said EXPERIMENT, and omega's linearUpwind took k's.
                     { const scalar g = luGradLimit(ln); if (g >= 0.0) ctl.gradEpsLULimitK = g; }
+                    { const std::string n = luGradName(ln); if (!n.empty()) epsLUName = n; }
                 }
                 // Energy: OF names the field "h" for sensibleEnthalpy and "e" for sensibleInternalEnergy,
                 // and the kinetic term "K" or "Ekp" to match. Any of them sets the same flags.
@@ -1428,6 +1638,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     if (hasWord(ln, "bounded")) ctl.boundedK = true;   // SA: nuTilda uses the k slot
                     // ...and linearUpwind's NAMED gradient, as div(phi,k) reads it: the SA path ran it unlimited
                     { const scalar g = luGradLimit(ln); if (g >= 0.0) ctl.gradKLULimitK = g; }
+                    { const std::string n = luGradName(ln); if (!n.empty()) kLUName = n; }
                 }
                 // One reader for both blocks, because the scheme VOCABULARY is shared -- a laplacian
                 // entry builds its snGrad through the same snGradScheme<Type>::New the snGradSchemes
@@ -1543,22 +1754,36 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 const bool usedFirst  = !tf.first.empty() && (sstFamily || saFamily || ctl.nonOrth || ctl.limitedK);
                 const bool usedSecond = !tf.second.empty() && (sstFamily || ctl.nonOrth || ctl.limitedEps);
                 std::string uncomputed;
-                auto resolve = [&](const std::string& field, scalar& limitK)
+                const auto gradStmts = fvSchemesStatements(caseDir, "gradSchemes");
+                auto resolve = [&](const std::string& field, scalar& limitK, bool& leastSq)
                 {
                     const FieldGradScheme g = parseFieldGradScheme(caseDir, field);
                     limitK = g.cellLimitK;
+                    // ...and its BASE scheme through the start-up refusal's lookup (refuseDeviceDriverLeastSquares),
+                    // which a quoted (regex) entry reaches too: a leastSquares entry is fitted, and limited by that
+                    // same entry's coefficient (cellLimitedGrad.C:86). A Gauss one keeps the lookup above, unchanged.
+                    FieldGradScheme r;
+                    r.raw = resolveGradSchemeEntry(gradStmts, "grad(" + field + ")");
+                    classifyGradScheme(r);
+                    leastSq = gradEntryIsLeastSquares(r.raw);
+                    const FieldGradScheme& c = leastSq ? r : g;
+                    if (leastSq)
+                    {
+                        limitK = r.cellLimitK;
+                    }
                     // cellLimited<cubic> and cellLimited<Venkatakrishnan> carry their own parameter first, which
                     // the coefficient scan above would read as minmod's k; and OpenFOAM refuses k outside [0, 1].
-                    const bool otherLimiter = g.raw.find("cellLimited<") != std::string::npos;
-                    if (!g.gaussLinear || g.leastSquares || !g.unsupportedLimiter.empty() || otherLimiter
-                        || g.cellLimitK < 0.0 || g.cellLimitK > 1.0)
+                    // A leastSquares entry the first lookup sees and the second does not is refused, not guessed at.
+                    const bool otherLimiter = c.raw.find("cellLimited<") != std::string::npos;
+                    if ((!c.gaussLinear && !leastSq) || (g.leastSquares && !leastSq) || !c.unsupportedLimiter.empty()
+                        || otherLimiter || c.cellLimitK < 0.0 || c.cellLimitK > 1.0)
                     {
                         uncomputed += uncomputed.empty() ? "" : "; ";
-                        uncomputed += "grad(" + field + ") resolves to `" + g.raw + "`";
+                        uncomputed += "grad(" + field + ") resolves to `" + c.raw + "`";
                     }
                 };
-                if (usedFirst)  resolve(tf.first, ctl.gradKLimitK);
-                if (usedSecond) resolve(tf.second, ctl.gradEpsLimitK);
+                if (usedFirst)  resolve(tf.first, ctl.gradKLimitK, ctl.gradKLeastSq);
+                if (usedSecond) resolve(tf.second, ctl.gradEpsLimitK, ctl.gradEpsLeastSq);
                 // A gate's CONTROL, deliberately wrong: the second scalar takes the first's entry, one slot for both.
                 if (usedSecond && std::getenv("BRAE_CONTROL_TURB_GRAD_ONE_SLOT"))
                 {
@@ -1572,10 +1797,60 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 if (!uncomputed.empty() && !saFamily)
                     ctl.gradTurbUncomputed =
                         uncomputed + ". The legacy " + std::string(sstFamily ? "kOmegaSST" : "kEpsilon")
-                        + " closure takes these gradients as Gauss linear, optionally cellLimited (minmod), for "
+                        + " closure takes these gradients as Gauss linear or leastSquares, optionally cellLimited (minmod), for "
                         + std::string(sstFamily ? "CDkOmega, " : "") + "the corrected laplacian and limitedLinear's "
                         "limiter, and computes nothing else; running would substitute another gradient under the "
                         "case's name.";
+            }
+            // grad(p), grad(pcorr), grad(U) and the gradients the convection entries' linearUpwind names: the base scheme
+            // each resolves to through the start-up refusal's lookup (resolveGradSchemeEntry: named, a quoted entry, else
+            // `default`, schemesLookupDetail.C:76-89). Where it is leastSquares the device driver fits it (leastSquaresGrad.C)
+            // and takes the cellLimited coefficient from that same entry, which also covers a grad(U) given by `default`
+            // alone; a Gauss entry keeps the coefficient the statements above set.
+            {
+                const auto gradStmts = fvSchemesStatements(caseDir, "gradSchemes");
+                auto leastSquaresEntry = [&gradStmts](const std::string& name,
+                                                      bool& leastSq,
+                                                      scalar& limitK)
+                {
+                    FieldGradScheme g;
+                    g.raw = resolveGradSchemeEntry(gradStmts, name);
+                    classifyGradScheme(g);
+                    leastSq = gradEntryIsLeastSquares(g.raw);
+                    if (leastSq)
+                    {
+                        limitK = g.cellLimitK;
+                    }
+                };
+                // no coefficient slot: no site limits grad(p) or grad(pcorr), and the refusal stops a limited entry there
+                ctl.gradPLeastSq = gradEntryIsLeastSquares(resolveGradSchemeEntry(gradStmts, "grad(p)"));
+                ctl.gradPcorrLeastSq = gradEntryIsLeastSquares(resolveGradSchemeEntry(gradStmts, "grad(pcorr)"));
+                leastSquaresEntry("grad(U)", ctl.gradULeastSq, ctl.gradULimitK);
+                if (!uLUName.empty())
+                {
+                    leastSquaresEntry(uLUName, ctl.gradULULeastSq, ctl.gradULULimitK);
+                }
+                if (!kLUName.empty())
+                {
+                    leastSquaresEntry(kLUName, ctl.gradKLULeastSq, ctl.gradKLULimitK);
+                }
+                if (!epsLUName.empty())
+                {
+                    leastSquaresEntry(epsLUName, ctl.gradEpsLULeastSq, ctl.gradEpsLULimitK);
+                }
+            }
+            // The control of the least-squares gates: every gradient the case resolves to leastSquares taken as Gauss, its
+            // limiter kept -- what this driver ran before the fit (tests/pimple_leastsquares_vs_openfoam.sh)
+            if (std::getenv("BRAE_CONTROL_LSQ_AS_GAUSS"))
+            {
+                ctl.gradPLeastSq = false;
+                ctl.gradPcorrLeastSq = false;
+                ctl.gradULeastSq = false;
+                ctl.gradULULeastSq = false;
+                ctl.gradKLeastSq = false;
+                ctl.gradEpsLeastSq = false;
+                ctl.gradKLULeastSq = false;
+                ctl.gradEpsLULeastSq = false;
             }
             // No explicit div(phi,K|Ekp): OF would fall through to the divSchemes `default`. brae keeps its
             // previous behaviour (the energy scheme) rather than inventing one, but says so, because that is

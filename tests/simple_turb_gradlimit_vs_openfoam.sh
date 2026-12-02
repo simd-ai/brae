@@ -44,7 +44,10 @@
 #   arm BRAE_CONTROL_TURB_GRAD_ONE_SLOT=1 (omega takes k's entry).
 # ARM noF1: the production path, F1 patch half as shipped; the limited arm may sit no further from OpenFOAM than
 #   NOF1_RATIO times the plain arm does, which is what the production path holds unlimited.
-# ARM refusal (2d): grad(k) leastSquares must be refused by name, not run as Gauss linear.
+# ARM lsq (2d): grad(k) leastSquares and grad(omega) cellLimited leastSquares 1, the least-squares fit (leastSquaresGrad.C)
+#   at all three places, limited after it where the entry says so (cellLimitedGrad.C). It was refused by name; the fields and
+#   intermediates are held to the same bound as every arm, its premise is OpenFOAM's lsq answer against its plain one, and
+#   its CONTROL, asserted red, is BRAE_CONTROL_LSQ_AS_GAUSS=1 (each leastSquares gradient taken as Gauss, the limiter kept).
 # The bit-identity of the plain arms to the binary before this change is checked by the job that runs this gate
 # against both binaries; a gate cannot hold an old binary.
 set -u
@@ -96,7 +99,7 @@ then
     NUTB=1e-10
     MESH="$ROOT/validation/pitzDailySST"
     [ -d "$MESH/2000" ] || { echo "SKIP: fixture $MESH/2000 missing"; exit 77; }
-    ARMS="plain limited split widened default"
+    ARMS="plain limited split widened default lsq"
 else
     echo "usage: $0 2d|3d"
     exit 2
@@ -136,8 +139,8 @@ def grads(case, arm):
             if not gu:
                 body += '    grad(U)         Gauss linear;\n'
             body += '    grad(p)         Gauss linear;\n'
-        elif arm == 'refusal':
-            body += '    grad(k)         leastSquares;\n'
+        elif arm == 'lsq':
+            body += '    grad(k)         leastSquares;\n    grad(omega)     cellLimited leastSquares 1;\n'
         assert re.search(r'default\s', body)
         return s[:m.start(1)] + body + s[m.end(1):]
     edit(case + '/system/fvSchemes', f)
@@ -336,7 +339,13 @@ want_line limited 1 1   && say "PREMISE brae read limited: grad(k)=1 grad(omega)
 want_line split 0 1     && say "PREMISE brae read split: grad(k)=0 grad(omega)=1" ok       || say "PREMISE brae read split: grad(k)=0 grad(omega)=1" FAIL
 want_line widened 0.9 0.9 && say "PREMISE brae read widened: grad(k)=0.9 grad(omega)=0.9" ok || say "PREMISE brae read widened: grad(k)=0.9 grad(omega)=0.9" FAIL
 want_line default 1 1   && say "PREMISE brae read default: grad(k)=1 grad(omega)=1" ok     || say "PREMISE brae read default: grad(k)=1 grad(omega)=1" FAIL
-for pair in limited:plain split:plain widened:plain default:plain split:limited widened:limited
+if [ "$MODE" = 2d ]
+then
+    want_line lsq 0 1   && say "PREMISE brae read lsq: grad(k)=0 grad(omega)=1" ok         || say "PREMISE brae read lsq: grad(k)=0 grad(omega)=1" FAIL
+fi
+PAIRS="limited:plain split:plain widened:plain default:plain split:limited widened:limited"
+[ "$MODE" = 2d ] && PAIRS="$PAIRS lsq:plain lsq:limited"
+for pair in $PAIRS
 do
     a=${pair%%:*}
     b=${pair##*:}
@@ -379,15 +388,11 @@ r=$(python3 -B "$W/gate.py" ratio "$W/of-limited" "$W/nof1-limited" "$W/of-plain
 say "noF1 limited within ${NOF1_RATIO}x of plain: $r" "$v"
 if [ "$MODE" = 2d ]
 then
-    # grad(k) leastSquares: refused by name, never run.
-    stage "$W/refusal" br refusal
-    if runbr "$W/refusal"
-    then
-        say "REFUSAL grad(k) leastSquares ran instead of refusing" FAIL
-    else
-        grep -q "grad(k) resolves to \`leastSquares\`" "$W/refusal/run.log" && say "REFUSAL grad(k) leastSquares refused by name" ok \
-            || say "REFUSAL grad(k) leastSquares failed without naming the entry: $(grep -a -m1 'brae' "$W/refusal/run.log" | cut -c1-100)" FAIL
-    fi
+    # the lsq arm with every leastSquares gradient taken as Gauss, its limiter kept: must miss
+    stage "$W/ctl-lsq" br lsq
+    brok "$W/ctl-lsq" BRAE_CONTROL_LSQ_AS_GAUSS=1
+    r=$(python3 -B "$W/gate.py" fields "$W/of-lsq" "$W/ctl-lsq" "$END" "$FB" "$NUTB" red) && v=ok || v=FAIL
+    say "CONTROL lsq, leastSquares taken as Gauss is red: $r" "$v"
 fi
 [ "$fail" = 0 ] && echo "== PASSED ==" || echo "== FAILED =="
 exit "$fail"

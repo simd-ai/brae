@@ -526,10 +526,12 @@ __global__ void fpDecideK(const unsigned long long* __restrict__ acc, unsigned l
     *valid = 1;
     if (h) ++(*nHit); else ++(*nMiss);
 }
-// the memos, one a mesh (deviceGradUShared has why the key is the mesh)
-std::map<const void*, GradUMemo>& gradUMemos()
+// the memos, one a mesh and a scheme (deviceGradUShared has why the key is the mesh). The scheme is in the key, not
+// in the fingerprint: a Gauss and a leastSquares request on one U state would otherwise overwrite each other's
+// stored fingerprint and buffers, and a hit on either must be the bits of the scheme it asked for.
+std::map<std::pair<const void*, bool>, GradUMemo>& gradUMemos()
 {
-    static auto& cache = *new std::map<const void*, GradUMemo>();
+    static auto& cache = *new std::map<std::pair<const void*, bool>, GradUMemo>();
     return cache;
 }
 int gradUMemoMode()
@@ -553,7 +555,8 @@ const GradUMemo& deviceGradUShared(
     const DeviceBuffer<scalar>& Ux,
     const DeviceBuffer<scalar>& Uy,
     const DeviceBuffer<scalar>& Uz,
-    const DeviceBuffer<scalar>* const* UbStored)
+    const DeviceBuffer<scalar>* const* UbStored,
+    bool leastSquares)
 {
     // Keyed on the MESH, never on the field. What makes a reuse legal is the device fingerprint below,
     // not the key; and the legacy driver hands this a U whose address MOVES every outer iteration, so a
@@ -563,7 +566,7 @@ const GradUMemo& deviceGradUShared(
     // the mesh; the device pool can hand a freed mesh's block back, so the entry is rebuilt whenever the
     // cell count disagrees and the fingerprint carries V to witness the rest.
     auto& cache = gradUMemos();
-    GradUMemo& m = cache[dm.owner.data()];
+    GradUMemo& m = cache[std::make_pair(static_cast<const void*>(dm.owner.data()), leastSquares)];
     cacheStat("gradu-memo", cache.size());
     const int nC = dm.nCells;
     const DeviceBuffer<scalar>* Uc[3] = { &Ux, &Uy, &Uz };
@@ -682,7 +685,16 @@ const GradUMemo& deviceGradUShared(
     {
         const DeviceBuffer<scalar>* vol[3] = {Uc[0], Uc[1], Uc[2]};
         const DeviceBuffer<scalar>* bv[3]  = {&m.ub[0], &m.ub[1], &m.ub[2]};
-        deviceGaussGradFused(dm, 3, vol, bv, m.gx, m.gy, m.gz, skip);
+        // leastSquaresGrad.C:88-133 on each component, the fit vectors' sum over the same faces with the same
+        // boundary values; its own memo, so `skip` is this scheme's hit
+        if (leastSquares)
+        {
+            deviceLeastSquaresGradFused(dm, 3, vol, bv, m.gx, m.gy, m.gz, skip);
+        }
+        else
+        {
+            deviceGaussGradFused(dm, 3, vol, bv, m.gx, m.gy, m.gz, skip);
+        }
     }
     m.valid = true;
     return m;
@@ -694,8 +706,11 @@ void deviceGradUSharedRelease(const DeviceMesh& dm)
     // count of 0, starts the device state invalid and computes -- where a hit returns the bits that computation
     // would give
     auto& cache = gradUMemos();
-    const auto it = cache.find(dm.owner.data());
-    if (it != cache.end()) it->second = GradUMemo();
+    for (const bool leastSquares : {false, true})
+    {
+        const auto it = cache.find(std::make_pair(static_cast<const void*>(dm.owner.data()), leastSquares));
+        if (it != cache.end()) it->second = GradUMemo();
+    }
 }
 
 void deviceGradU(
@@ -707,12 +722,20 @@ void deviceGradU(
     DeviceBuffer<scalar>& gradU,
     DeviceAMI* ami,
     DeviceCyclic* cyc,
-    const DeviceBuffer<scalar>* const* UbStored)
+    const DeviceBuffer<scalar>* const* UbStored,
+    bool leastSquares)
 {
     const int nC = dm.nCells;
     const DeviceBuffer<scalar>* Uc[3] = { &Ux, &Uy, &Uz };
+    // leastSquaresGrad.C:108-119 folds a coupled patch's neighbour value through the coupled fit vector, and for a
+    // vector across a rotational pair that value is transformed; neither is in deviceLeastSquaresGradFused
+    if (leastSquares && ((ami && ami->n) || (cyc && cyc->n)))
+    {
+        throw std::runtime_error("brae: grad(U) resolves to `leastSquares` on a mesh with a cyclic or cyclicAMI interface, "
+                                 "which the least-squares fit of a vector does not carry here.");
+    }
     gradU.resize(static_cast<std::size_t>(9) * nC);
-    const GradUMemo& memo = deviceGradUShared(dm, dbU, Ux, Uy, Uz, UbStored);
+    const GradUMemo& memo = deviceGradUShared(dm, dbU, Ux, Uy, Uz, UbStored, leastSquares);
 
     // interface (cyclic/cyclicAMI) face contribution to grad(U): without it the gradient at interface cells is
     // ONE-SIDED -> wrong turbulence production G=nut*(gradU&&devTwoSymm(gradU)) there (the divDevReff x-invariance
@@ -1207,10 +1230,11 @@ void deviceKEpsilonCorrect(
     // an UNLIMITED production gradient is larger exactly where the limiter would have bitten. Measured
     // on pimpleFoam/RAS/oscillatingInletACMI2D, step 1: GbyNu peaked at 1.9e+04 against OpenFOAM's
     // 3.6e+03 in the inlet channel, a factor of 5 on the production term itself.
-    if (co.realizable || gradULimitK > scalar(0))
+    // ...and its base scheme: a leastSquares grad(U) takes this branch too, deviceGbyNu below being Gauss
+    if (co.realizable || gradULimitK > scalar(0) || gradLim.uLeastSq)
     {
         DeviceBuffer<scalar> gradU;
-        deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc);
+        deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradLim.uLeastSq);
         if (gradULimitK > scalar(0)) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami);
         deviceGByNuFromGradU(gradU, nC, gByNu);
         if (co.realizable) deviceRealizableStrain(gradU, k, eps, co.A0, nC, rCmu, magS);
@@ -1233,7 +1257,7 @@ void deviceKEpsilonCorrect(
         // gradient or a gradient that is nearly antisymmetric (pure rotation contracts to ~0 legitimately).
         // Only the components separate those two.
         DeviceBuffer<scalar> gradUd;
-        deviceGradU(dm, dbU, Ux, Uy, Uz, gradUd, ami, cyc);
+        deviceGradU(dm, dbU, Ux, Uy, Uz, gradUd, ami, cyc, nullptr, gradLim.uLeastSq);
         if (gradULimitK > scalar(0)) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradUd, gradULimitK, cyc, ami);
         const std::vector<scalar> hT = gradUd.host();
         go << "# cell gByNu k eps nut g0..g8 (OF-convention gradU, column i = grad(U_i))\n";
@@ -1342,7 +1366,8 @@ void deviceKEpsilonCorrect(
                                // (Jacobi), then nSweeps -- the case's own smoothSolver sweep count.
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
-                               /*boundFloor*/co.epsilonMin, eEqnGradLimit, gradLive ? nullptr : &ebv, lapLimit);
+                               /*boundFloor*/co.epsilonMin, eEqnGradLimit, gradLive ? nullptr : &ebv, lapLimit,
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq);
 
     // k equation (loose solve)
     DeviceBuffer<scalar> Dk(static_cast<std::size_t>(nC));
@@ -1359,7 +1384,8 @@ void deviceKEpsilonCorrect(
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
                                /*boundFloor*/co.kMin, kEqnGradLimit,
                                (kBndStored && kBndStored->size() == static_cast<std::size_t>(dbK.n)) ? kBndStored : nullptr,
-                               lapLimit);
+                               lapLimit,
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.kLULeastSq, gradLim.kFieldLeastSq);
 
     // correctNut (cell): nut = Cmu k^2 / eps (realizableKE: rCmu k^2 / eps with the variable Cmu).
     if (co.realizable) deviceRealizableNut(rCmu, k, eps, nut);

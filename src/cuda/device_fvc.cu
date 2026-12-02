@@ -481,10 +481,12 @@ void lsqGradFusedKernel(
     const label* __restrict__ bndGFace,
     const scalar* __restrict__ dBndX, const scalar* __restrict__ dBndY, const scalar* __restrict__ dBndZ,
     const scalar* __restrict__ idd,
-    LsqFusedFields<N> fld)
+    LsqFusedFields<N> fld,
+    const int* __restrict__ skipIf)     // device flag: when set, this launch is a no-op (the grad(U) memo hit), as gradKernel's
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nC) return;
+    if (skipIf && *skipIf) return;
 
     const symmTensor iv{idd[0*nC+c], idd[1*nC+c], idd[2*nC+c], idd[3*nC+c], idd[4*nC+c], idd[5*nC+c]};
     scalar vc[N];
@@ -547,7 +549,8 @@ void launchLsqFused(
     const scalar* const* bval,
     scalar* const* gx,
     scalar* const* gy,
-    scalar* const* gz)
+    scalar* const* gz,
+    const int* skipIf)
 {
     LsqFusedFields<N> fld;
     for (int i = 0; i < N; ++i)
@@ -565,7 +568,7 @@ void launchLsqFused(
         dm.Sfx.data(), dm.Sfy.data(), dm.Sfz.data(),
         faceOffsets(dm),
         dm.bndCellStart.data(), dm.bndPerm.data(), dm.bndIsEmpty.data(), dm.bndGFace.data(),
-        dm.dBndX.data(), dm.dBndY.data(), dm.dBndZ.data(), lsqInvDdFor(dm), fld);
+        dm.dBndX.data(), dm.dBndY.data(), dm.dBndZ.data(), lsqInvDdFor(dm), fld, skipIf);
     cudaCheck(cudaGetLastError(), "lsqGradFused");
 }
 } // namespace
@@ -663,7 +666,8 @@ void deviceGradOf(const DeviceMesh& dm, const DeviceBuffer<scalar>& vol, const D
 
 void deviceLeastSquaresGradFusedRaw(const DeviceMesh& dm, int n,
                                     const scalar* const* vol, const scalar* const* bval,
-                                    scalar* const* gx, scalar* const* gy, scalar* const* gz)
+                                    scalar* const* gx, scalar* const* gy, scalar* const* gz,
+                                    const int* skipIf)
 {
     // Refuse rather than truncate, as deviceGaussGradFused does.
     if (n < 1 || n > 3)
@@ -674,13 +678,13 @@ void deviceLeastSquaresGradFusedRaw(const DeviceMesh& dm, int n,
     switch (n)
     {
         case 1:
-            launchLsqFused<1>(dm, vol, bval, gx, gy, gz);
+            launchLsqFused<1>(dm, vol, bval, gx, gy, gz, skipIf);
             break;
         case 2:
-            launchLsqFused<2>(dm, vol, bval, gx, gy, gz);
+            launchLsqFused<2>(dm, vol, bval, gx, gy, gz, skipIf);
             break;
         default:
-            launchLsqFused<3>(dm, vol, bval, gx, gy, gz);
+            launchLsqFused<3>(dm, vol, bval, gx, gy, gz, skipIf);
             break;
     }
 }
@@ -688,7 +692,8 @@ void deviceLeastSquaresGradFusedRaw(const DeviceMesh& dm, int n,
 
 void deviceLeastSquaresGradFused(const DeviceMesh& dm, int n,
                                  const DeviceBuffer<scalar>* const* vol, const DeviceBuffer<scalar>* const* bval,
-                                 DeviceBuffer<scalar>* gx, DeviceBuffer<scalar>* gy, DeviceBuffer<scalar>* gz)
+                                 DeviceBuffer<scalar>* gx, DeviceBuffer<scalar>* gy, DeviceBuffer<scalar>* gz,
+                                 const int* skipIf)
 {
     if (n < 1 || n > 3)
     {
@@ -711,7 +716,7 @@ void deviceLeastSquaresGradFused(const DeviceMesh& dm, int n,
         y[i] = gy[i].data();
         z[i] = gz[i].data();
     }
-    deviceLeastSquaresGradFusedRaw(dm, n, v, b, x, y, z);
+    deviceLeastSquaresGradFusedRaw(dm, n, v, b, x, y, z, skipIf);
 }
 
 
