@@ -3148,6 +3148,39 @@ private:
     std::shared_ptr<cpu::turbulentInlet::State> state_;
 };
 
+// mapped (mappedFixedValueFvPatchField, TypeName "mapped"): a fixedValue whose updateCoeffs sets the value to mappedField()
+// (mappedPatchFieldBase.C:615-805) -- on a nearestCell mappedPatch the field's value in the cell holding each face centre
+// plus the patch's offset, then, with setAverage, scaled (or shifted) to `average` over the patch's area. The sampling is
+// the mesh patch's (polyMesh/boundary), which gpuPimpleFoam reads and drives on U; refused elsewhere (frozen_bc_guard.cuh).
+class MappedFixedValuePatchField : public FixedValuePatchField<vector>
+{
+public:
+    MappedFixedValuePatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals,
+        bool setAverage,
+        vector average)
+        : FixedValuePatchField<vector>(p, uniform, uval, std::move(vals)),
+          setAverage_(setAverage),
+          average_(average)
+    {
+    }
+    bool setAverage() const
+    {
+        return setAverage_;
+    }
+    const vector& average() const
+    {
+        return average_;
+    }
+
+private:
+    bool setAverage_ = false;
+    vector average_{0, 0, 0};
+};
+
 // The two RAS inlets that derive from inletOutlet in OpenFOAM and recompute their refValue every
 // updateCoeffs. They differ from a plain inletOutlet in exactly that: the flux switch is the base's, the
 // inflow VALUE is not read from the case file but computed from the current U (for k) or the current k
@@ -4189,7 +4222,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
         "cyclicPeriodicAMI", "empty", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy",
         "fixedFluxPressure", "fixedGradient", "fixedMean", "fixedValue", "flowRateInletVelocity", "freestream",
-        "freestreamPressure", "freestreamVelocity", "gradientEnergy", "inletOutlet", "kqRWallFunction", "mixed", "mixedEnergy",
+        "freestreamPressure", "freestreamVelocity", "gradientEnergy", "inletOutlet", "kqRWallFunction", "mapped", "mixed", "mixedEnergy",
         "movingWallVelocity", "noSlip", "nutkRoughWallFunction", "nutkWallFunction", "nutLowReWallFunction",
         "nutUBlendedWallFunction", "nutUSpaldingWallFunction", "nutUWallFunction", "omegaWallFunction", "outletInlet",
         "outletPhaseMeanVelocity", "permeableAlphaPressureInletOutletVelocity", "porousBafflePressure",
@@ -4979,6 +5012,88 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 return std::make_unique<TurbulentFluctuationInletPatchField>(p, false, vector{0, 0, 0}, std::move(ref), std::move(state));
             }
             return std::make_unique<TurbulentFluctuationInletPatchField>(p, d.valueUniform, d.uniformValue, d.values, std::move(state));
+        }
+    }
+    // mapped: mappedFixedValueFvPatchField's dictionary constructor reads the value (fixedValue's, required), and
+    // mappedPatchFieldBase's (.C:340-390) `field` (default the field's own name), setAverage (default false), `average`
+    // (required with setAverage) and, on a nearestCell patch, `interpolationScheme`
+    if (d.type == "mapped")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error("brae: patch '" + p.name + "' is `mapped` on a field that is not a velocity: OpenFOAM "
+                                     "defines it for every field type, brae ports it on U only.");
+        }
+        else
+        {
+            const std::string who = "brae: mapped patch '" + p.name + "': ";
+            if (d.sourcePath.empty())
+            {
+                throw std::runtime_error(who + "its field file is not known");
+            }
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            if (!e)
+            {
+                throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
+            }
+            // the patch's own keys, literally: FoamDict::find falls back to a regex key, and a written file's leaves (the
+            // nonuniform lists) can match one -- a restart from OpenFOAM's write found a `field` that is not there
+            auto literal = [&](const char* key) -> const std::vector<std::string>*
+            {
+                const std::vector<std::string>* hit = nullptr;
+                for (const auto& l : e->leaves)
+                {
+                    if (l.first == key)
+                    {
+                        hit = &l.second;
+                    }
+                }
+                return hit;
+            };
+            // the field's name, an old-time level's as its field's: OpenFOAM writes U_0's mapped patch with `field U`
+            // (mappedPatchFieldBase.C:998-1003, writeEntryIfDifferent against the level's own name), which a backward
+            // restart reads beside U
+            std::string fieldName = d.sourcePath.substr(d.sourcePath.rfind('/') + 1);
+            while (fieldName.size() > 2 && fieldName.compare(fieldName.size() - 2, 2, "_0") == 0)
+            {
+                fieldName.resize(fieldName.size() - 2);
+            }
+            const std::vector<std::string>* fieldKey = literal("field");
+            if (fieldKey && !fieldKey->empty() && fieldKey->front() != fieldName)
+            {
+                throw std::runtime_error(who + "it samples another field (`field " + fieldKey->front() + "`), which is "
+                                         "not ported: only the patch's own field.");
+            }
+            const std::vector<std::string>* schemeKey = literal("interpolationScheme");
+            const std::string scheme = (schemeKey && !schemeKey->empty()) ? schemeKey->front() : std::string("cell");
+            if (scheme != "cell")
+            {
+                throw std::runtime_error(who + "`interpolationScheme " + scheme + "` is not ported: only `cell`, the sampled "
+                                         "cell's own value.");
+            }
+            const bool setAverage = literal("setAverage") ? e->switchOr("setAverage", false) : false;
+            vector average{0, 0, 0};
+            if (setAverage)
+            {
+                if (!literal("average"))
+                {
+                    throw std::runtime_error(who + "Required entry 'average' missing (getAverage, mappedPatchFieldBase.C:42-45).");
+                }
+                const std::vector<scalar> a = e->scalarListOr("average", {});
+                if (a.size() != 3)
+                {
+                    throw std::runtime_error(who + "`average` is not a vector of three components.");
+                }
+                average = vector{a[0], a[1], a[2]};
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' : missing (fixedValueFvPatchField reads it).");
+            }
+            return std::make_unique<MappedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
+                                                                average);
         }
     }
     // turbulentDFSEMInlet: the dictionary constructor (turbulentDFSEMInletFvPatchVectorField.C:655-698) reads the U, R and L

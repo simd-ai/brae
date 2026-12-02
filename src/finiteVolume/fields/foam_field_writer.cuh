@@ -762,6 +762,45 @@ inline void writePatchEntry(
         }
         writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
     }
+    // mappedFixedValueFvPatchField::write (.C:139-144): mappedPatchFieldBase::write (.C:995-1015) -- `field` only when it is not
+    // the field's own (brae refuses that), setAverage and average when set, interpolationScheme on a nearestCell patch (the
+    // only mode brae reads) -- then the value. The inputs are echoed from the entry they were read from
+    if (d.type == "mapped" && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        // literal keys only (see the factory's mapped branch: a written file's leaves can match a regex lookup)
+        auto literal = [&](const char* key) -> const std::vector<std::string>*
+        {
+            const std::vector<std::string>* hit = nullptr;
+            if (e)
+            {
+                for (const auto& l : e->leaves)
+                {
+                    if (l.first == key)
+                    {
+                        hit = &l.second;
+                    }
+                }
+            }
+            return hit;
+        };
+        if (e && literal("setAverage") && e->switchOr("setAverage", false))
+        {
+            std::string avg;
+            if (const std::vector<std::string>* v = literal("average"))
+            {
+                for (const std::string& t : *v)
+                {
+                    avg += (avg.empty() ? "" : " ") + t;
+                }
+            }
+            os << "        setAverage      true;\n";
+            os << "        average         " << avg << ";\n";
+        }
+        os << "        interpolationScheme cell;\n";
+    }
     if (d.type == "fanPressure")
     {
         // fanCurve_->writeData (`fanCurve table;` + `fanCurveCoeffs`) and `direction`, which pimpleFoam reads back from
