@@ -39,6 +39,8 @@
 #include "coded_bc_setup.cuh"       // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuSimpleFoam)
 #include "acmi_area_scaling.cuh"
 #include "solid_body_motion.cuh"
+#include "stage_dump.cuh"
+#include "pimple_vcl_motion.cuh"   // ...solved through the shared port of OpenFOAM's solver (below)
 #include "velocity_component_laplacian.cuh"   // the SOLVED (Laplace) mesh motion   // OF dynamicMeshDict + solidBody transform
 #include "swept_volume.cuh"        // OF meshPhi / makeRelative / movingWallVelocity
 #include "time_controls.cuh"   // OF readTimeControls/CourantNo/setInitialDeltaT/setDeltaT
@@ -288,7 +290,36 @@ try
     FvGeometry g;
     std::vector<FvPatch> fvpBuilt;
     { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime); }
-    const std::vector<FvPatch> fvp = std::move(fvpBuilt);
+    // not const: a moving mesh rebuilds the patches' geometry in place after every move (rebuildMovedPatches below), and the
+    // patch fields hold references to these elements
+    std::vector<FvPatch> fvp = std::move(fvpBuilt);
+    // fvMesh::movePoints moves the boundary mesh's geometry with the points: the patches' face centres, normals and
+    // deltaCoeffs are the moved mesh's from the move on (polyBoundaryMesh::movePoints, fvBoundaryMesh::movePoints). This
+    // driver rebuilt the cell and face geometry after a move and kept every patch at the start's, which the next motion
+    // solve, the wall distance, the wall functions and the boundary coefficients read. buildPatches is what the start ran
+    // after the geometry (buildGeometryPatchesAndAMI's pass 2 on a cyclicACMI mesh), and what the shared mesh runs after a
+    // move (dynamic_motion_solver_fv_mesh_cpp.cu). MEASURED (pimpleFoam/laminar/movingCone staged under kOmegaSST, the
+    // shared motion solver): the moved points exact at step 1 (1.7e-18) and 4.3e-09 off at step 2, meshPhi 2.5e-04 of its
+    // scale, the wall distance after the third move 3.6e-04 per cell; rebuilt, 5.2e-18, 5.3e-13 and 4.9e-14 (Arrhenius
+    // 6036789, 6037211); see tests/pimple_moving_mesh_motion_vs_openfoam.sh. CONTROL BRAE_CONTROL_MOVING_PATCHES_STALE=1: the
+    // start's patches, as before.
+    const auto rebuildMovedPatches = [&]()
+    {
+        static const bool stale = std::getenv("BRAE_CONTROL_MOVING_PATCHES_STALE") != nullptr;
+        if (stale)
+        {
+            return;
+        }
+        const std::vector<FvPatch> rebuilt = buildPatches(m, g);
+        if (rebuilt.size() != fvp.size())
+        {
+            throw std::runtime_error("brae: the patch list changed size under a point motion.");
+        }
+        for (std::size_t pi = 0; pi < rebuilt.size(); ++pi)
+        {
+            fvp[pi] = rebuilt[pi];
+        }
+    };
     const label nC = m.nCells();
     // startFrom, via the shared resolver -- the same one the other drivers use, and the behaviour OF
     // puts in Time::setControls() (Time.C:149-188).
@@ -499,6 +530,25 @@ try
     // ignored algorithm control is a different algorithm, not a smaller one. See
     // preflightAlgorithmControls: this is the check that would have caught turbOnFinalIterOnly.
     preflightAlgorithmControls(fvSolution, "PIMPLE");
+    // the start's geometry, against OpenFOAM's writeCellVolumes / writeCellCentres and the face weights (diagnosis)
+    if (stageDumpActive())
+    {
+        std::vector<scalar> cx(g.C().size());
+        std::vector<scalar> cy(g.C().size());
+        std::vector<scalar> cz(g.C().size());
+        for (std::size_t i = 0; i < g.C().size(); ++i)
+        {
+            cx[i] = g.C()[i].x;
+            cy[i] = g.C()[i].y;
+            cz[i] = g.C()[i].z;
+        }
+        stageDump("stage_geom_V", g.V());
+        stageDump("stage_geom_Cx", cx);
+        stageDump("stage_geom_Cy", cy);
+        stageDump("stage_geom_Cz", cz);
+        stageDump("stage_geom_magSf", g.magSf());
+        stageDump("stage_geom_weights", g.weights());
+    }
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                               (ctl.turbulent && !ctl.les) ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa && !ctl.les) ? &tf.eps : nullptr,
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
@@ -902,6 +952,7 @@ try
     GeometricField<scalar> cellMotionU;
     VolPointInterpolation vpi;
     std::vector<std::pair<label, scalar>> vclConstraints;
+    std::unique_ptr<PimpleVclMotion> vclSolver;
     if (vclMotion.active)
     {
         const std::string mpPath = fieldDir + "/" + vclMotion.fieldName;
@@ -914,6 +965,20 @@ try
         cellMotionU = buildCellMotionField(pmFd, fvp, nC);
         vclConstraints = pointMotionConstraints(m, fvp, pmFd);
         vpi.build(m, g, fvp);
+        // The motion itself is the shared port of OpenFOAM's solver (fvMotionSolver/.../componentVelocity/laplacian, gated
+        // against OpenFOAM on movingCone by tests/rho_central_moving_vs_openfoam.sh): cellMotionU<c> solved with the case's
+        // own fvSolution entry and laplacian scheme, cellMotion's face average of the point field, the point patches written
+        // back in patch order, twoDCorrectPoints on a wedge. This driver ran a copy of its own (velocity_component_laplacian.cuh)
+        // that solved at a fixed tolerance 1e-9 whatever the entry said, and never put a wedge's points back on its planes.
+        // MEASURED (pimpleFoam/laminar/movingCone staged under kOmegaSST, every laplacian uncorrected, every solve at 1e-12):
+        // with the driver's copy the moved points were 9.4e-09 from OpenFOAM's after the first step (it moves 5e-06) and
+        // meshPhi 1.9e-03 of its scale; with this one 1.7e-18 and 2.1e-13 (Arrhenius 6036789); see
+        // tests/pimple_moving_mesh_motion_vs_openfoam.sh. CONTROL BRAE_CONTROL_VCL_MOTION_OWN=1: the driver's own copy, as before.
+        static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
+        if (!ownMotion)
+        {
+            vclSolver = std::make_unique<PimpleVclMotion>(caseDir, fieldDir, m, g, fvp);
+        }
         std::printf("  mesh motion: velocityComponentLaplacian, component %c, diffusivity (%g %g %g)\n",
                     "xyz"[vclMotion.cmpt], vclMotion.diffusivity.x, vclMotion.diffusivity.y,
                     vclMotion.diffusivity.z);
@@ -1341,6 +1406,7 @@ try
                 curPoints(points0, oldPoints, movingPts, meshMotion.motion, t);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);        // host geometry (+ACMI split at time t), then device
+            rebuildMovedPatches();
             const std::vector<scalar> mp =
                 solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
 
@@ -1366,11 +1432,33 @@ try
             // OF pimpleFoam calls mesh.update() at the same place: the motion is SOLVED on the mesh as
             // it stands, then the points move, then everything geometric is rebuilt.
             const std::vector<vector> oldPoints = m.points();
-            const std::vector<vector> newPoints =
-                velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
+            const std::vector<vector> newPoints = vclSolver
+                ? vclSolver->newPoints(t, deltaT, m, g, fvp)
+                : velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);
+            rebuildMovedPatches();
             const std::vector<scalar> mp = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            // the moved points and the mesh flux, against OpenFOAM's <time>/polyMesh/points and meshPhi (diagnosis)
+            if (stageDumpActive())
+            {
+                // one set per move, numbered from 1, so a run of several steps keeps each step's
+                static int vclMove = 0;
+                const std::string sfx = "_" + std::to_string(++vclMove);
+                std::vector<scalar> px(newPoints.size());
+                std::vector<scalar> py(newPoints.size());
+                std::vector<scalar> pz(newPoints.size());
+                for (std::size_t i = 0; i < newPoints.size(); ++i)
+                {
+                    px[i] = newPoints[i].x;
+                    py[i] = newPoints[i].y;
+                    pz[i] = newPoints[i].z;
+                }
+                stageDump("stage_points_x" + sfx, px);
+                stageDump("stage_points_y" + sfx, py);
+                stageDump("stage_points_z" + sfx, pz);
+                stageDump("stage_meshPhi" + sfx, mp);
+            }
             // movingWallVelocity: the wall's own velocity comes from how far ITS faces moved, and on
             // this solver that is the whole driving force -- movingCone has no inlet, the piston IS the
             // flow. Same call the solidBody branch makes, for the same reason.

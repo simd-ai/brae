@@ -40,7 +40,7 @@ target_compile_definitions(brae PRIVATE BRAE_VERSION_STRING="${PROJECT_VERSION}"
 
 # The single-GPU device-resident TRANSIENT solver app (PIMPLE): brae_pimpleFoam <caseDir>. Reuses DeviceSimpleSolver's
 # three composable phases via pimpleStep, with implicit fvm::ddt(U). v1 laminar.
-add_executable(brae_pimpleFoam pimpleFoam/gpuPimpleFoam.cu)
+add_executable(brae_pimpleFoam pimpleFoam/gpuPimpleFoam.cu pimpleFoam/pimple_vcl_motion.cu)
 target_include_directories(brae_pimpleFoam PRIVATE ${BRAE_HEADER_DIRS} simpleFoam)
 target_link_libraries(brae_pimpleFoam PRIVATE brae_core)
 
