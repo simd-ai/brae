@@ -6105,7 +6105,9 @@ SimplecSnGrad simplecSnGrad(
         // normal, and it must come from the SAME method that produced y -- the wave carries
         // the seed face's normal, exactDistance takes the normal at the hit point. A case
         // that asks for it writes `nRequired yes` under wallDist (NACA4412 does).
-        const bool needWallN = ctl_.sa && ctl_.saCoeffs.zdes;
+        // ...and so does IDDESDelta's wall-normal spacing (IDDESDelta.C:54, `wallDist::New(mesh).n()`)
+        static const bool hwnVertex = std::getenv("BRAE_CONTROL_IDDES_HWN_VERTEX") != nullptr;
+        const bool needWallN = (ctl_.sa && ctl_.saCoeffs.zdes) || (ctl_.iddes && !hwnVertex);
         std::vector<vector> wallNormal;
         // `delta maxDeltaxyz`: OF's face-normal hmax, computed once (static geometry) and
         // shared by the sub-grid model, the DES length scale and DEShybrid.
@@ -6127,11 +6129,28 @@ SimplecSnGrad simplecSnGrad(
             }
             wallN_.copyFrom(packed);
         }
-        if (ctl_.iddes)   // IDDES filter widths (maxDeltaxyz + wall-normal spacing), uploaded once at setup
+        if (ctl_.iddes)   // IDDESDelta's hmax and wall-normal spacing, uploaded once at setup and after a move
         {
-            const std::vector<scalar> hmax = cellMaxDeltaXYZ(m);
+            // hmax as the case names it (readIddesDelta): maxDeltaxyz's face-normal width (maxDeltaxyz.C:44-79), or the larger
+            // of it and cubeRootVol (maxDeltaxyzCubeRootLESDelta.C:50-64). It was the cell's axis-aligned vertex extent,
+            // whatever the entry -- the same width on an axis-aligned hex, not on any other cell.
+            // CONTROL BRAE_CONTROL_IDDES_HMAX_BBOX=1: that extent, as before.
+            static const bool hmaxBBox = std::getenv("BRAE_CONTROL_IDDES_HMAX_BBOX") != nullptr;
+            std::vector<scalar> hmax = hmaxBBox ? cellMaxDeltaXYZ(m) : cellMaxDeltaFaceNormal(m, g, ctl_.iddesHmaxDeltaCoeff);
+            if (ctl_.iddesHmaxCubeRoot && !hmaxBBox)
+            {
+                const std::vector<scalar> cbrt = cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.iddesCubeRootDeltaCoeff);
+                for (std::size_t c = 0; c < hmax.size(); ++c)
+                {
+                    hmax[c] = std::max(hmax[c], cbrt[c]);
+                }
+            }
             hmax_.copyFrom(hmax);
-            hwn_.copyFrom(cellWallNormalSpacing(m, g, wallOrigin, hmax));
+            // the wall-normal spacing as OpenFOAM takes it (cellFaceToFaceNormalMax). It was the vertex extent along the
+            // direction from the nearest wall point, which near a corner or an edge is a diagonal: MEASURED on
+            // pimpleFoam/LES/surfaceMountedCube on Gauss gradients, nut 2.1e-04 from OpenFOAM at step 1 under IDDES and
+            // exact under SA-RAS (Arrhenius 6020725, 6020932). CONTROL BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
+            hwn_.copyFrom(hwnVertex ? cellWallNormalSpacing(m, g, wallOrigin, hmax) : cellFaceToFaceNormalMax(m, g, wallNormal));
         }
     }
 

@@ -378,6 +378,58 @@ inline bool listHas(const std::vector<std::string>& list, const std::string& w)
     return std::find(list.begin(), list.end(), w) != list.end();
 }
 
+// IDDESDelta's own entries (IDDESDelta.C:135-175). Read from the LES dictionary's IDDESDeltaCoeffs, or from the LES dictionary
+// itself when there is none (optionalSubDict) -- not from the model's coefficients, which neither SpalartAllmarasIDDES nor
+// kOmegaSSTIDDES reads Cw from. Returns Cw (default 0.15) and sets the hmax choice; any hmax but maxDeltaxyz and
+// maxDeltaxyzCubeRoot is refused by name. CONTROL BRAE_CONTROL_IDDES_CW_MODEL_DICT=1: Cw from the model's coefficients.
+inline scalar readIddesDelta(
+    const FoamDict& les,
+    const FoamDict* modelCoeffs,
+    scalar CwDefault,
+    DeviceSimpleControls& ctl)
+{
+    const FoamDict* sub = les.subDict("IDDESDeltaCoeffs");
+    const FoamDict& ic = sub ? *sub : les;
+    scalar Cw = ic.scalarOr("Cw", CwDefault);
+    if (std::getenv("BRAE_CONTROL_IDDES_CW_MODEL_DICT") != nullptr)
+    {
+        Cw = modelCoeffs ? modelCoeffs->scalarOr("Cw", CwDefault) : CwDefault;
+    }
+    const std::string hmax = ic.found("hmax") ? ic.wordOr("hmax", "") : std::string("maxDeltaxyz");
+    // maxDeltaxyz built on the dictionary it is handed: its deltaCoeff from that dictionary's maxDeltaxyzCoeffs, or the
+    // dictionary itself (optionalSubDict), default 2 (maxDeltaxyz.C:114-120)
+    auto maxDeltaxyzCoeff = [](const FoamDict& d)
+    {
+        const FoamDict* c = d.subDict("maxDeltaxyzCoeffs");
+        return (c ? *c : d).scalarOr("deltaCoeff", scalar(2));
+    };
+    if (hmax == "maxDeltaxyz")
+    {
+        ctl.iddesHmaxCubeRoot = false;
+        ctl.iddesHmaxDeltaCoeff = maxDeltaxyzCoeff(ic);
+    }
+    else if (hmax == "maxDeltaxyzCubeRoot")
+    {
+        // its two deltas on maxDeltaxyzCubeRootCoeffs, which OpenFOAM requires (dict.subDict, a FatalIOError without it)
+        const FoamDict* mc = ic.subDict("maxDeltaxyzCubeRootCoeffs");
+        if (!mc)
+        {
+            throw std::runtime_error("brae: IDDESDelta's hmax maxDeltaxyzCubeRoot needs a maxDeltaxyzCubeRootCoeffs "
+                                     "sub-dictionary, as OpenFOAM does (maxDeltaxyzCubeRootLESDelta.C:80-88).");
+        }
+        ctl.iddesHmaxCubeRoot = true;
+        ctl.iddesHmaxDeltaCoeff = maxDeltaxyzCoeff(*mc);
+        const FoamDict* cc = mc->subDict("cubeRootVolCoeffs");
+        ctl.iddesCubeRootDeltaCoeff = (cc ? *cc : *mc).scalarOr("deltaCoeff", scalar(1));
+    }
+    else
+    {
+        throw std::runtime_error("brae: IDDESDelta's hmax '" + hmax + "' is not ported (maxDeltaxyz, maxDeltaxyzCubeRoot); "
+                                 "refusing rather than running another filter width under it.");
+    }
+    return Cw;
+}
+
 inline void readTurbulenceModel(
     const FoamDict&        turbProps,
     DeviceSimpleControls&  ctl,
@@ -603,17 +655,14 @@ inline void readTurbulenceModel(
                         ctl.saCoeffs.Cl = sc->scalarOr("Cl", ctl.saCoeffs.Cl);
                         ctl.saCoeffs.Ct = sc->scalarOr("Ct", ctl.saCoeffs.Ct);
                         ctl.saCoeffs.fe = sc->switchOr("fe", ctl.saCoeffs.fe);
-                        // (Cw is IDDESDelta's, read from IDDESDeltaCoeffs in OpenFOAM; here it is still taken
-                        // from the model's sub-dictionary alone, as before -- its own item)
-                        if (dc)
-                        {
-                            ctl.saCoeffs.Cw = dc->scalarOr("Cw", ctl.saCoeffs.Cw);
-                        }
+                        // Cw and hmax are IDDESDelta's (readIddesDelta)
+                        ctl.saCoeffs.Cw = readIddesDelta(*les, dc, ctl.saCoeffs.Cw, ctl);
                     }
                     if (saIddes)
-                        std::printf("  %s (SA-IDDES, delta=IDDESDelta [maxDeltaxyz+hwn]): CDES=%.4g Cdt1=%.4g "
+                        std::printf("  %s (SA-IDDES, delta=IDDESDelta [hmax %s, hwn]): CDES=%.4g Cdt1=%.4g "
                                     "Cdt2=%.4g Cl=%.4g Ct=%.4g fe=%s fwStar=%.4g Cw=%.4g kappa=%.4g Cv1=%.3g\n",
-                                    model.c_str(), ctl.saCoeffs.CDES, ctl.saCoeffs.Cdt1, ctl.saCoeffs.Cdt2,
+                                    model.c_str(), ctl.iddesHmaxCubeRoot ? "maxDeltaxyzCubeRoot" : "maxDeltaxyz",
+                                    ctl.saCoeffs.CDES, ctl.saCoeffs.Cdt1, ctl.saCoeffs.Cdt2,
                                     ctl.saCoeffs.Cl, ctl.saCoeffs.Ct, ctl.saCoeffs.fe ? "true" : "false",
                                     ctl.saCoeffs.fwStar, ctl.saCoeffs.Cw, ctl.saCoeffs.kappa, ctl.saCoeffs.Cv1);
                     else
@@ -678,7 +727,11 @@ inline void readTurbulenceModel(
                         ctl.ksstCoeffs.Cdt1 = dc->scalarOr("Cdt1", ctl.ksstCoeffs.Cdt1);
                         ctl.ksstCoeffs.Cl   = dc->scalarOr("Cl",   ctl.ksstCoeffs.Cl);
                         ctl.ksstCoeffs.Ct   = dc->scalarOr("Ct",   ctl.ksstCoeffs.Ct);
-                        ctl.ksstCoeffs.Cw   = dc->scalarOr("Cw",   ctl.ksstCoeffs.Cw);
+                    }
+                    if (sstIddes)
+                    {
+                        // Cw and hmax are IDDESDelta's (readIddesDelta)
+                        ctl.ksstCoeffs.Cw = readIddesDelta(*les, dc, ctl.ksstCoeffs.Cw, ctl);
                     }
                     if (sstIddes)
                         std::printf("  %s (kOmegaSST-IDDES, delta=IDDESDelta [maxDeltaxyz+hwn]): CDES1=%.4g CDES2=%.4g Cdt1=%.4g Cl=%.4g Ct=%.4g Cw=%.4g betaStar=%.4g\n",

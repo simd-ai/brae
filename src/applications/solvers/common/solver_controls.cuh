@@ -454,6 +454,12 @@ struct DeviceSimpleControls
     bool   sa = false;                             // RASModel SpalartAllmaras (one-equation: the "k" slot holds nuTilda; no 2nd scalar).
     bool   des = false;                            // SpalartAllmarasDDES/kOmegaSSTDDES (simulationType LES): DES length-scale limiter; needs sa/sst=true.
     bool   iddes = false;                          // SpalartAllmarasIDDES: the improved (WMLES-capable) length scale on the SA DES path; implies des+sa.
+    // IDDESDelta's hmax (IDDESDelta.C:150-175): `maxDeltaxyz` when the case names none, its deltaCoeff from maxDeltaxyzCoeffs
+    // (maxDeltaxyz.C:114-120, default 2); `maxDeltaxyzCubeRoot`, the larger of maxDeltaxyz and cubeRootVol, both from
+    // maxDeltaxyzCubeRootCoeffs (maxDeltaxyzCubeRootLESDelta.C:52-60, 77-89). Its Cw is in saCoeffs/ksstCoeffs.
+    bool   iddesHmaxCubeRoot = false;
+    scalar iddesHmaxDeltaCoeff = 2.0;
+    scalar iddesCubeRootDeltaCoeff = 1.0;
     SpalartAllmarasCoeffs saCoeffs;                // SA coeffs (default = OF) + nutUSpaldingWallFunction E/kappa + CDES (DES) + IDDES blending constants.
     bool   les = false;                            // pure LES Smagorinsky (simulationType LES): ALGEBRAIC sub-grid nut,
                                                    // NO transport scalar (no k/epsilon/omega/nuTilda). Mutually exclusive with sa/sst/des.
