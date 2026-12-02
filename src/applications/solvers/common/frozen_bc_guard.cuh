@@ -41,6 +41,7 @@ inline void refuseFrozenPerStepBC(
          || b.type == "advective"
          || b.type == "turbulentDigitalFilterInlet"
          || b.type == "turbulentDFSEMInlet"
+         || b.type == "turbulentInlet"
          || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"));
         if (frozen)
             throw std::runtime_error(

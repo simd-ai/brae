@@ -14,6 +14,7 @@
 #include "mapped_file_cpp.cuh"   // turbulentDigitalFilterInlet's mean and R
 #include "turbulent_digital_filter_inlet_cpp.cuh"
 #include "turbulent_dfsem_inlet_cpp.cuh"
+#include "turbulent_inlet_cpp.cuh"
 #include <ctime>
 #include <optional>
 #include <limits>
@@ -3116,6 +3117,37 @@ private:
     std::shared_ptr<cpu::dfsem::Generator> generator_;
 };
 
+// turbulentInlet on a vector field (turbulentInletFvPatchField.C; named apart from TurbulentInletPatchField, brae's class for
+// the RAS intensity and mixing-length inlets): a fixedValue whose updateCoeffs, once a time index, blends
+// the value it holds towards referenceField plus a random fluctuation (cpu::turbulentInlet::State). Driven by gpuPimpleFoam
+// at the momentum assembly, as the DFSEM inlet is; refused elsewhere (frozen_bc_guard.cuh).
+class TurbulentFluctuationInletPatchField : public FixedValuePatchField<vector>
+{
+public:
+    TurbulentFluctuationInletPatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals,
+        std::shared_ptr<cpu::turbulentInlet::State> state)
+        : FixedValuePatchField<vector>(p, uniform, uval, std::move(vals)),
+          state_(std::move(state))
+    {
+    }
+    const std::shared_ptr<cpu::turbulentInlet::State>& state() const
+    {
+        return state_;
+    }
+    // the mapping constructor maps referenceField_ (.C:84-112): a refinement would have to as well
+    bool autoMapComplete() const override
+    {
+        return false;
+    }
+
+private:
+    std::shared_ptr<cpu::turbulentInlet::State> state_;
+};
+
 // The two RAS inlets that derive from inletOutlet in OpenFOAM and recompute their refValue every
 // updateCoeffs. They differ from a plain inletOutlet in exactly that: the flux switch is the base's, the
 // inflow VALUE is not read from the case file but computed from the current U (for k) or the current k
@@ -4163,7 +4195,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "outletPhaseMeanVelocity", "permeableAlphaPressureInletOutletVelocity", "porousBafflePressure",
         "pressureInletOutletVelocity", "prghPermeableAlphaTotalPressure", "rotatingWallVelocity", "slip",
         "surfaceNormalFixedValue", "symmetry", "symmetryPlane", "timeVaryingMappedFixedValue", "totalPressure",
-        "turbulentDFSEMInlet", "turbulentDigitalFilterInlet", "turbulentIntensityKineticEnergyInlet", "turbulentMixingLengthDissipationRateInlet",
+        "turbulentDFSEMInlet", "turbulentDigitalFilterInlet", "turbulentInlet", "turbulentIntensityKineticEnergyInlet", "turbulentMixingLengthDissipationRateInlet",
         "turbulentMixingLengthFrequencyInlet", "uniformFixedValue", "uniformNormalFixedValue", "uniformTotalPressure",
         "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "wedge", "zeroGradient",
     };
@@ -4894,6 +4926,59 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             return std::make_unique<TurbulentDigitalFilterInletPatchField>(p, d.valueUniform, d.uniformValue, d.values,
                                                                            std::move(gen));
+        }
+    }
+    // turbulentInlet: the dictionary constructor (turbulentInletFvPatchField.C:49-67) reads fluctuationScale (required, of the
+    // field's type), referenceField (a Field entry, required) and alpha (default 0.1), seeds its Random at 0, and keeps the
+    // file's value, or referenceField when there is none
+    if (d.type == "turbulentInlet")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error("brae: patch '" + p.name + "' is `turbulentInlet` on a field that is not a velocity: "
+                                     "OpenFOAM defines it for every field type, brae ports it on U only.");
+        }
+        else
+        {
+            const std::string who = "brae: turbulentInlet patch '" + p.name + "': ";
+            if (d.sourcePath.empty())
+            {
+                throw std::runtime_error(who + "its field file is not known");
+            }
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            if (!e)
+            {
+                throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
+            }
+            if (!e->found("fluctuationScale"))
+            {
+                throw std::runtime_error(who + "Required entry 'fluctuationScale' missing (dict.get, .C:59).");
+            }
+            const std::vector<scalar> fs = e->scalarListOr("fluctuationScale", {});
+            if (fs.size() != 3)
+            {
+                throw std::runtime_error(who + "`fluctuationScale` is not a vector of three components.");
+            }
+            if (!d.hasInletValue || d.inletKey != "referenceField")
+            {
+                throw std::runtime_error(who + "Required entry 'referenceField' missing (Field constructor, .C:60).");
+            }
+            std::vector<vector> ref = d.inletUniform ? std::vector<vector>(static_cast<std::size_t>(p.size), d.inletUniformValue)
+                                                     : d.inletValues;
+            if (static_cast<label>(ref.size()) != p.size)
+            {
+                throw std::runtime_error(who + "`referenceField` has " + std::to_string(ref.size()) + " values for "
+                                         + std::to_string(p.size) + " faces.");
+            }
+            const scalar alpha = e->scalarOr("alpha", 0.1);
+            auto state = std::make_shared<cpu::turbulentInlet::State>(vector{fs[0], fs[1], fs[2]}, ref, alpha);
+            if (!d.hasValue)
+            {
+                return std::make_unique<TurbulentFluctuationInletPatchField>(p, false, vector{0, 0, 0}, std::move(ref), std::move(state));
+            }
+            return std::make_unique<TurbulentFluctuationInletPatchField>(p, d.valueUniform, d.uniformValue, d.values, std::move(state));
         }
     }
     // turbulentDFSEMInlet: the dictionary constructor (turbulentDFSEMInletFvPatchVectorField.C:655-698) reads the U, R and L

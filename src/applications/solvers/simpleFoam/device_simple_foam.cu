@@ -839,9 +839,19 @@ SimplecSnGrad simplecSnGrad(
                     }
                     dfsem_.push_back(std::move(in));
                 }
+                const auto* ti = dynamic_cast<const TurbulentFluctuationInletPatchField*>(U.boundary[pi].get());
+                if (ti)
+                {
+                    TurbInlet in;
+                    in.state = ti->state();
+                    in.offset = offset;
+                    in.count = fvp[pi].size;
+                    in.value = U.boundary[pi]->value();
+                    turbInlet_.push_back(std::move(in));
+                }
                 offset += fvp[pi].size;
             }
-            if ((!dfm_.empty() || !dfsem_.empty()) && offset != dbU_.comp[0].n)
+            if ((!dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty()) && offset != dbU_.comp[0].n)
             {
                 throw std::runtime_error("brae: the digital-filter inlets' faces do not span the device boundary");
             }
@@ -2602,7 +2612,7 @@ SimplecSnGrad simplecSnGrad(
         }
         // turbulentDigitalFilterInlet: updateCoeffs inside this assembly's fvMatrix constructor draws the step's value, once a
         // time index; fvc::grad(U) and the flux the correctors build read it from here on
-        if (!dfm_.empty() || !dfsem_.empty())
+        if (!dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty())
         {
             updateDfmInlets();
         }
@@ -5960,6 +5970,27 @@ SimplecSnGrad simplecSnGrad(
                           "DFSEM inlet values");
             }
             in.lastIndex = timeIndex_;
+        }
+        // the turbulentInlet patches: updateCoeffs once a time index (turbulentInletFvPatchField.C:116-152), from the value
+        // each holds -- the last step's, on the first the file's
+        for (TurbInlet& in : turbInlet_)
+        {
+            if (!in.state->update(timeIndex_, in.value))
+            {
+                continue;
+            }
+            std::vector<scalar> c(static_cast<std::size_t>(in.count));
+            for (int k = 0; k < 3; ++k)
+            {
+                for (label i = 0; i < in.count; ++i)
+                {
+                    const vector& u = in.value[static_cast<std::size_t>(i)];
+                    c[static_cast<std::size_t>(i)] = k == 0 ? u.x : (k == 1 ? u.y : u.z);
+                }
+                cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
+                                     static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
+                          "turbulentInlet values");
+            }
         }
     }
 

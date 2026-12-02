@@ -811,7 +811,7 @@ public:
     // turbulentDigitalFilterInlet U patches. Their updateCoeffs draws a new value at each time index
     // (turbulentDigitalFilterInletFvPatchField.C:376-403), the first one initialising the box and its AMI with that step's
     // deltaT; FSM's C1 and C2 follow deltaT under adjustTimeStep (IntegralScaleBox.C:466-473), which the caller says.
-    bool hasDfmInlet() const { return !dfm_.empty() || !dfsem_.empty(); }
+    bool hasDfmInlet() const { return !dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty(); }
     void setDfmAdjustTimeStep(bool on) { dfmAdjustTimeStep_ = on; }
 
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
@@ -1075,6 +1075,15 @@ private:
         long lastIndex = -1;
     };
     std::vector<DfsemInlet> dfsem_;
+    // ...and the turbulentInlet patches, the same way: the value each holds, blended once a time index
+    struct TurbInlet
+    {
+        std::shared_ptr<cpu::turbulentInlet::State> state;
+        label offset = 0;
+        label count = 0;
+        std::vector<vector> value;
+    };
+    std::vector<TurbInlet> turbInlet_;
     bool dfmAdjustTimeStep_ = false;
     void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
