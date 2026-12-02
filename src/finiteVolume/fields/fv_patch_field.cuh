@@ -383,6 +383,9 @@ public:
     // (freestreamVelocityFvPatchVectorField.C:106, freestreamPressureFvPatchScalarField.C:119). A plain `mixed` keeps the
     // valueFraction its dictionary gave (mixedFvPatchField.C, updateCoeffs changes nothing)
     virtual bool freestreamValueFraction() const { return false; }
+    // advective (AdvectivePatchField): a mixed patch whose refValue and valueFraction the driver rebuilds from the old-time
+    // patch values and the flux at every updateCoeffs. A driver that does not is refused by name (frozen_bc_guard.cuh)
+    virtual bool isAdvective() const { return false; }
     virtual const tensor* wedgeCellT() const { return nullptr; }
     // flowRateInletVelocity: the dict flow rate AS ONE NUMBER, for the drivers that take it once. A rate
     // that depends on time (a `coded` Function1) has no one number, and the patch refuses by name here --
@@ -2917,6 +2920,80 @@ private:
     bool extrapolatePending_ = false;
 };
 
+// advective (advectiveFvPatchField.C): a mixed condition whose refValue and valueFraction updateCoeffs rebuilds at every
+// assembly and at every evaluate that finds it not updated() (mixedFvPatchField.C:234-237), from the field's OLD-TIME
+// patch values, the outflow speed w = max(phi_b/|Sf|, 0) (advectionSpeed, .C:151-166, :195) and the ddt scheme named for
+// the FIELD (.C:180-183: mesh.ddtScheme(<field name>), the bare name, not ddt(<field>)):
+//     alpha = w*deltaT*deltaCoeffs
+//     Euler, CrankNicolson: refValue = U_0,                     valueFraction = 1/(1 + alpha)
+//     backward:             refValue = (2*U_0 - 0.5*U_00)/1.5,  valueFraction = 1.5/(1.5 + alpha)
+// and, with lInf > 0, a relaxation towards fieldInf with k = w*deltaT/lInf (.C:204-264). Any other scheme is fatal there
+// (.C:259, :309). The device recomputes both (deviceUpdateAdvective, called by DeviceSimpleSolver); this class holds the
+// dictionary constructor's state (.C:77-115): the value read, or the face cells without one, refValue = that value, refGrad 0 and
+// valueFraction 0. A velocity on gpuPimpleFoam is the one ported use; the factory refuses it on any other field, and the
+// drivers that do not maintain it refuse it by name (frozen_bc_guard.cuh).
+template <typename T>
+class AdvectivePatchField : public MixedPatchField<T>
+{
+public:
+    AdvectivePatchField(
+        const FvPatch& p,
+        std::vector<T> readValue,
+        scalar lInf,
+        T fieldInf)
+        : MixedPatchField<T>(p, /*uniform=*/false, T{}, readValue, /*velocitySign=*/true, /*freestream=*/false, readValue),
+          lInf_(lInf),
+          fieldInf_(fieldInf),
+          extrapolatePending_(readValue.size() != static_cast<std::size_t>(p.size))
+    {
+        this->vf_.assign(p.size, 0.0);
+    }
+    // -GREAT (-1e+15, doubleScalar.H:58) when the entry is absent (.C:89), which is no relaxation (`if (lInf_ > 0)`)
+    scalar lInf() const
+    {
+        return lInf_;
+    }
+    const T& fieldInf() const
+    {
+        return fieldInf_;
+    }
+    bool isAdvective() const override
+    {
+        return true;
+    }
+    // extrapolateInternal() for a `value`-less entry (.C:92-95), at the first evaluate that carries the cells: refValue is
+    // then the extrapolated value too (`this->refValue() = *this`)
+    bool evaluateRepeats() const override
+    {
+        return !extrapolatePending_;
+    }
+    void evaluate(const std::vector<T>& internal) override
+    {
+        if (extrapolatePending_ && !internal.empty())
+        {
+            extrapolatePending_ = false;
+            if (!this->valueFractionComputed())
+            {
+                this->value_ = this->patchInternalField(internal);
+                this->setRefValues(this->value_);
+                return;
+            }
+        }
+        MixedPatchField<T>::evaluate(internal);
+    }
+    // lInf_ and fieldInf_ are uniform; refValue and valueFraction are rebuilt at the next updateCoeffs. The old-time patch
+    // values the device keeps are not mapped, so a topological change is refused rather than run on unmapped levels
+    bool autoMapComplete() const override
+    {
+        return false;
+    }
+
+private:
+    scalar lInf_;
+    T      fieldInf_;
+    bool   extrapolatePending_ = false;
+};
+
 // The two RAS inlets that derive from inletOutlet in OpenFOAM and recompute their refValue every
 // updateCoeffs. They differ from a plain inletOutlet in exactly that: the flux switch is the base's, the
 // inflow VALUE is not read from the case file but computed from the current U (for k) or the current k
@@ -3952,7 +4029,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
 inline const std::vector<std::string>& patchFieldTypeNames()
 {
     static const std::vector<std::string> names = {
-        "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
+        "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
@@ -4519,6 +4596,36 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 + "`, but it gives `" + d.inletKey + "`. OpenFOAM refuses that (Required entry '" + want + "' missing); "
                 "refusing rather than reading it as the other key.");
     };
+    // advective: the dictionary constructor (advectiveFvPatchField.C:77-115) reads lInf if present, then REQUIRES fieldInf and
+    // stops on a negative lInf
+    if (d.type == "advective")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' is `advective` on a field that is not a velocity. brae ports "
+                "advectiveFvPatchField for U under gpuPimpleFoam only; refusing rather than running it as a mixed "
+                "condition whose valueFraction nothing updates.");
+        }
+        else
+        {
+            const bool hasLInf = d.advLInf > -1e299;
+            if (hasLInf && !d.hasAdvFieldInf)
+            {
+                throw std::runtime_error(
+                    "brae: advective patch '" + p.name + "' has `lInf` and no `fieldInf`. OpenFOAM requires fieldInf "
+                    "whenever lInf is given (advectiveFvPatchField.C:101-103, readEntry).");
+            }
+            if (hasLInf && d.advLInf < 0)
+            {
+                throw std::runtime_error(
+                    "brae: advective patch '" + p.name + "' has lInf < 0, which OpenFOAM stops on (\"unphysical lInf "
+                    "specified (lInf < 0)\", advectiveFvPatchField.C:106-114).");
+            }
+            return std::make_unique<AdvectivePatchField<T>>(p, readValueOf(), hasLInf ? d.advLInf : scalar(-1.0e+15),
+                                                            d.advFieldInfT);
+        }
+    }
     if (d.type == "inletOutlet")   // refValue = inletValue (fall back to value if inletValue omitted)
     {
         requireInletKey("inletValue");

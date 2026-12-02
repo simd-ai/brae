@@ -293,6 +293,22 @@ void deviceUpdateMixedFreestream(DeviceVectorBoundary& dbU, DeviceBoundary& dbP,
 void deviceStoredFreestreamValues(const DeviceVectorBoundary& dbU,
                                   const DeviceBuffer<scalar>* const* UbStored,
                                   DeviceBuffer<scalar>* ub);
+// advectiveFvPatchField::updateCoeffs on the faces of `mask` (U's advective patches): refValue and valueFraction from
+// the old-time patch values (Uold, and Uold2 under backward), the boundary flux and deltaT; lInf and fieldInf per face.
+// See advectiveUpdateKernel.
+void deviceUpdateAdvective(DeviceVectorBoundary& dbU,
+                           const DeviceBuffer<label>& mask,
+                           const DeviceBuffer<scalar>& phiBnd,
+                           const DeviceBuffer<scalar>* const* Uold,
+                           const DeviceBuffer<scalar>* const* Uold2,
+                           scalar deltaT,
+                           bool backward,
+                           const DeviceBuffer<scalar>& lInf,
+                           const DeviceBuffer<scalar>* const* fieldInf);
+// ub = stored on the faces of mask, unchanged elsewhere
+void deviceStoredMaskedValues(const DeviceBuffer<label>& mask,
+                              const DeviceBuffer<scalar>* const* stored,
+                              DeviceBuffer<scalar>* ub);
 // ...and U's inletOutlet faces the same way (comp[0].ioMask replaced by UbIo): OpenFOAM's fvc::grad(U) inside the
 // momentum assembly reads the value the last evaluate left -- the file's at the first assembly after a read -- while
 // the assembly's updateCoeffs has already switched the valueFraction that a re-derivation would blend with

@@ -14,6 +14,7 @@
 #include "linear_solver_setup.cuh"   // noticeNuTildaCaseOrder: the colour rule owns nuTilda's line when asked
 #include <chrono>
 #include <cstring>   // std::strcmp: the limited laplacian control's site
+#include <sstream>   // setAdvectiveDdtScheme: the first token of a ddt entry
 
 namespace brae {
 
@@ -674,6 +675,55 @@ SimplecSnGrad simplecSnGrad(
             if (static_cast<int>(pb.size()) != dbP_.n)
                 throw std::runtime_error("brae: p's stored patch values do not span the device boundary");
             pbStored_.copyFrom(pb);
+        }
+        // ADVECTIVE U patches: which faces, and each patch's lInf and fieldInf, on the layout of the stored values above. Their
+        // refValue and valueFraction are rebuilt by updateAdvective at every updateCoeffs OpenFOAM runs (the momentum
+        // assembly and the evaluates after it); the construction state the device builder took from the host field is
+        // the dictionary constructor's (AdvectivePatchField).
+        {
+            std::vector<label> am;
+            std::vector<scalar> al;
+            std::vector<scalar> af[3];
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const auto* adv = dynamic_cast<const AdvectivePatchField<vector>*>(U.boundary[pi].get());
+                if (adv)
+                {
+                    hasAdvective_ = true;
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    am.push_back(adv ? 1 : 0);
+                    al.push_back(adv ? adv->lInf() : scalar(0));
+                    af[0].push_back(adv ? adv->fieldInf().x : scalar(0));
+                    af[1].push_back(adv ? adv->fieldInf().y : scalar(0));
+                    af[2].push_back(adv ? adv->fieldInf().z : scalar(0));
+                }
+            }
+            if (hasAdvective_)
+            {
+                if (static_cast<int>(am.size()) != dbU_.comp[0].n)
+                {
+                    throw std::runtime_error("brae: U's advective faces do not span the device boundary");
+                }
+                // the old-time patch values come from the stored ones, which the control below turns off
+                if (!freestreamStored())
+                {
+                    throw std::runtime_error(
+                        "brae: an advective U patch needs U's stored patch values, which BRAE_CONTROL_FREESTREAM_REEVALUATE "
+                        "turns off. Refusing the combination.");
+                }
+                advMask_.copyFrom(am);
+                advLInf_.copyFrom(al);
+                for (int k = 0; k < 3; ++k)
+                {
+                    advFInf_[k].copyFrom(af[k]);
+                }
+            }
         }
         // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
         // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
@@ -2343,6 +2393,13 @@ SimplecSnGrad simplecSnGrad(
             else
                 deviceUpdateMixedFreestream(dbU_, dbP_, phiBnd_, Uk_[0], Uk_[1], Uk_[2],
                                             compressible_ ? &rhoBnd_ : nullptr);   // phiBnd_ is a MASS flux
+        }
+        // advective: its updateCoeffs runs inside this assembly's fvMatrix constructor, on the flux the last corrector left and
+        // this step's old-time patch values (advectiveFvPatchField.C:171-319). The assembly's fvc::grad(U) then reads the
+        // stored values on its faces (they are in the mixed mask), not the new blend
+        if (hasAdvective_)
+        {
+            updateAdvective();
         }
         if (hasPiov_)  deviceUpdatePressureInletOutletVelocity(dbU_, phiBnd_, Uk_[0], Uk_[1], Uk_[2], /*directionMixed=*/true);
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
@@ -4677,6 +4734,16 @@ SimplecSnGrad simplecSnGrad(
         }
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // pEqn.H's U.correctBoundaryConditions()
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]); // ...for the symmetry patches too (item 13)
+        // advective, before the stored values below take the blend: that same evaluate finds the patch not updated() whenever
+        // U was evaluated since the assembly -- by the momentum solve, or by the corrector before -- and runs updateCoeffs on
+        // the flux this corrector made before it blends (mixedFvPatchField.C:234-237). The first corrector of a pass with no
+        // momentum predictor keeps the assembly's coefficients, as inletOutlet's switch below does.
+        // CONTROL BRAE_CONTROL_ADVECTIVE_ASSEMBLY_ONLY=1: the assembly's coefficients for the whole pass
+        static const bool advAssemblyOnly = std::getenv("BRAE_CONTROL_ADVECTIVE_ASSEMBLY_ONLY") != nullptr;
+        if (hasAdvective_ && !advAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updateAdvective();
+        }
         // ...and the freestream faces: that evaluate finds them not updated() (the momentum solve's evaluate
         // cleared the flag), so it runs updateCoeffs first -- the valueFraction from the stored Up the momentum
         // solve left -- and then blends the corrected cells. The closures read U's boundary after this.
@@ -5559,6 +5626,68 @@ SimplecSnGrad simplecSnGrad(
         return v;
     }
 
+    void DeviceSimpleSolver::setAdvectiveDdtScheme(const std::string& entry)
+    {
+        // advectiveFvPatchField.C:180-183 makes a word of the entry: its first token
+        std::istringstream in(entry);
+        std::string word;
+        in >> word;
+        if (word == "Euler" || word == "CrankNicolson")
+        {
+            advScheme_ = 0;
+        }
+        else if (word == "backward")
+        {
+            advScheme_ = 1;
+        }
+        else
+        {
+            throw std::runtime_error(
+                "brae: an advective U patch under the ddt scheme `" + entry + "` (the fvSchemes entry U's name looks up). "
+                "OpenFOAM's advectiveFvPatchField forms Euler, CrankNicolson, backward and localEuler, and stops on any "
+                "other (advectiveFvPatchField.C:259, :309); brae ports the first three and refuses the rest.");
+        }
+    }
+
+    void DeviceSimpleSolver::updateAdvective()
+    {
+        if (!hasAdvective_)
+        {
+            return;
+        }
+        if (advScheme_ < 0)
+        {
+            throw std::runtime_error("brae: an advective U patch reached its first update with no ddt scheme set "
+                                     "(setAdvectiveDdtScheme)");
+        }
+        if (UbOld_[0].size() != static_cast<std::size_t>(dbU_.comp[0].n))
+        {
+            throw std::runtime_error("brae: an advective U patch reached its first update before the step's old-time patch "
+                                     "values were taken (advanceTime)");
+        }
+        // CONTROL BRAE_CONTROL_ADVECTIVE_EULER_FORM=1: backward's case takes Euler's form. CONTROL
+        // BRAE_CONTROL_ADVECTIVE_LINF_IGNORED=1: no relaxation towards fieldInf. CONTROL BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT=1:
+        // valueFraction 0, the patch a zeroGradient one (the update skipped, the construction coefficients kept)
+        static const bool eulerForm = std::getenv("BRAE_CONTROL_ADVECTIVE_EULER_FORM") != nullptr;
+        static const bool lInfIgnored = std::getenv("BRAE_CONTROL_ADVECTIVE_LINF_IGNORED") != nullptr;
+        static const bool zeroGradient = std::getenv("BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT") != nullptr;
+        if (zeroGradient)
+        {
+            return;
+        }
+        const bool backward = advScheme_ == 1 && !eulerForm;
+        const DeviceBuffer<scalar>* o[3] = {&UbOld_[0], &UbOld_[1], &UbOld_[2]};
+        const DeviceBuffer<scalar>* oo[3] = {&UbOld2_[0], &UbOld2_[1], &UbOld2_[2]};
+        const DeviceBuffer<scalar>* f[3] = {&advFInf_[0], &advFInf_[1], &advFInf_[2]};
+        DeviceBuffer<scalar> noLInf;
+        if (lInfIgnored)
+        {
+            noLInf.copyFrom(std::vector<scalar>(advLInf_.size(), scalar(-1.0e+15)));
+        }
+        deviceUpdateAdvective(dbU_, advMask_, phiBnd_, o, backward ? oo : nullptr, deltaT_, backward,
+                              lInfIgnored ? noLInf : advLInf_, f);
+    }
+
     void DeviceSimpleSolver::setOldLevelsRestart(const OldLevelsRestart& r)
     {
         if (ddtScheme_ != DdtScheme::backward && ddtScheme_ != DdtScheme::CrankNicolson)
@@ -5609,6 +5738,26 @@ SimplecSnGrad simplecSnGrad(
             if (!ctl_.sa)
             {
                 seed(e2Old_, r.e20, de_, "epsilon_0 or omega_0");
+            }
+        }
+        // an advective patch's old-old values at the first restarted step: U_0's patch values as read, which advanceTime ages
+        // out of UbOld_ (above). Without U_0 they are a copy of the old ones, as at a first step.
+        // CONTROL BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY=1: the copy, whatever the start holds
+        static const bool advOld2Copy = std::getenv("BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY") != nullptr;
+        if (hasAdvective_ && !r.U0Boundary.empty() && !advOld2Copy)
+        {
+            if (static_cast<int>(r.U0Boundary.size()) != dbU_.comp[0].n)
+            {
+                throw std::runtime_error("brae: the backward restart's U_0 patch values do not span the device boundary");
+            }
+            for (int k = 0; k < 3; ++k)
+            {
+                std::vector<scalar> c(r.U0Boundary.size());
+                for (std::size_t i = 0; i < c.size(); ++i)
+                {
+                    c[i] = k == 0 ? r.U0Boundary[i].x : (k == 1 ? r.U0Boundary[i].y : r.U0Boundary[i].z);
+                }
+                UbOld_[k].copyFrom(c);
             }
         }
         restartDeltaT0_ = r.deltaT0;
@@ -5798,8 +5947,21 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
-        if (twoOldLevels())
+        if (twoOldLevels() || hasAdvective_)
         {
+            // an advective patch's old-old values under backward: the old ones of the step before, which storeOldTime ages
+            // into U_0_0 before U_0 takes U (GeometricField.C:923-950) -- a restart's are U_0's as read, seeded by
+            // setOldLevelsRestart. At a first step there are none, and they are a copy of the old ones (below), as
+            // oldTime().oldTime() makes them when first asked for
+            const bool advBackward = hasAdvective_ && advScheme_ == 1;
+            const bool advAge = advBackward && UbOld_[0].size() == static_cast<std::size_t>(dbU_.comp[0].n);
+            if (advAge)
+            {
+                for (int k = 0; k < 3; ++k)
+                {
+                    deviceCopy(UbOld2_[k], UbOld_[k]);
+                }
+            }
             // the patch values the old levels take over (storeOldTime's operator==): what OpenFOAM writes in U_0, k_0, ...
             for (int k = 0; k < 3; ++k)
             {
@@ -5808,6 +5970,25 @@ SimplecSnGrad simplecSnGrad(
                     deviceBCValue(dbU_.comp[k], Uk_[k], UbOld_[k]);
                 }
             }
+            // ...which on an advective face is the value its last evaluate left, the stored one: re-deriving it blends the cells
+            // under the construction valueFraction 0 at a first step, the face cells where OpenFOAM's U_0 copies the value
+            // read. CONTROL BRAE_CONTROL_ADVECTIVE_OLD_REDERIVED=1: re-derived
+            static const bool advOldRederived = std::getenv("BRAE_CONTROL_ADVECTIVE_OLD_REDERIVED") != nullptr;
+            if (hasAdvective_ && !advOldRederived)
+            {
+                const DeviceBuffer<scalar>* stored[3] = {&UbStored_[0], &UbStored_[1], &UbStored_[2]};
+                deviceStoredMaskedValues(advMask_, stored, UbOld_);
+            }
+            if (advBackward && !advAge)
+            {
+                for (int k = 0; k < 3; ++k)
+                {
+                    deviceCopy(UbOld2_[k], UbOld_[k]);
+                }
+            }
+        }
+        if (twoOldLevels())
+        {
             if (ctl_.turbulent && !ctl_.les)
             {
                 if (dbK_.n && dk_.size())
