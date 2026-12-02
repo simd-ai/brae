@@ -3166,7 +3166,26 @@ SimplecSnGrad simplecSnGrad(
             // delta = the LES filter width the turbulence model itself uses -- lesDelta_ when the case
             // named one (maxDeltaxyz), else empty and every kernel falls back to cubeRootVol (V^(1/3)).
             // The scheme must agree with the model rather than pick a second, different width.
-            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, &lesDelta_);
+            // the delta field the entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
+            // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_
+            // (empty: cubeRootVol, as the kernel takes it). CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever
+            // the entry names, as before
+            static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
+            const DeviceBuffer<scalar>* dd = &lesDelta_;
+            if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
+            {
+                if (!ctl_.iddes)
+                {
+                    throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
+                                             "registers; OpenFOAM's lookup fails without it, and so does brae.");
+                }
+                dd = &hmax_;
+            }
+            else if (!lesDeltaOnly && ctl_.iddes)
+            {
+                dd = &iddesDelta_;
+            }
+            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
         }
         if (ctl_.linearUpwindV) deviceLinearUpwindVCorr(dm, phiInt_, LUx, LUy, LUz, Uk_[0], Uk_[1], Uk_[2], corrV[0], corrV[1], corrV[2]);
         // THE COLOUR RULE's systems (colourU_): each solved component's folded diagonal, source, view and
@@ -6150,7 +6169,18 @@ SimplecSnGrad simplecSnGrad(
             // direction from the nearest wall point, which near a corner or an edge is a diagonal. NOT the cause of
             // surfaceMountedCube's IDDES gap: there both this and hmax leave the fields unchanged (Arrhenius 6025961, the
             // controls identical to four digits). CONTROL BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
-            hwn_.copyFrom(hwnVertex ? cellWallNormalSpacing(m, g, wallOrigin, hmax) : cellFaceToFaceNormalMax(m, g, wallNormal));
+            const std::vector<scalar> hwn = hwnVertex ? cellWallNormalSpacing(m, g, wallOrigin, hmax)
+                                                      : cellFaceToFaceNormalMax(m, g, wallNormal);
+            hwn_.copyFrom(hwn);
+            // IDDESDelta's delta itself (IDDESDelta.C:92-104), for DEShybrid's `delta`
+            const scalar Cw = ctl_.sa ? ctl_.saCoeffs.Cw : ctl_.ksstCoeffs.Cw;
+            const std::vector<scalar> yh = y_.host();
+            std::vector<scalar> dI(hmax.size());
+            for (std::size_t c = 0; c < hmax.size(); ++c)
+            {
+                dI[c] = std::min(std::max(std::max(Cw*yh[c], Cw*hmax[c]), hwn[c]), hmax[c]);
+            }
+            iddesDelta_.copyFrom(dI);
             // the IDDESDelta inputs, beside stage_y, for a comparison with OpenFOAM's (tools/dumpSAIDDES writes y, hmax, delta)
             if (stageDumpActive())
             {

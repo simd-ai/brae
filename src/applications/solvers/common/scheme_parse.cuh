@@ -1452,6 +1452,42 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                         ctl.linearUpwind = true;   // scheme 2 supplies the gradient reconstruction
                         { const scalar g = luGradLimit(rest); if (g >= 0.0) ctl.gradULULimitK = g; }
                         { const std::string n = luGradName(rest); if (!n.empty()) uLUName = n; }
+                        // the delta field's name, positionally after scheme 2 and its gradient (DEShybrid.H's Istream
+                        // constructor: tScheme1_, tScheme2_, deltaName_, then the numbers). It was not read: sigma took the
+                        // LES delta whatever the entry named (on surfaceMountedCube, under IDDES, a delta the driver never
+                        // built where the entry says hmax; Arrhenius 6028280 localises it to this scheme)
+                        {
+                            std::istringstream in(rest);
+                            std::vector<std::string> t;
+                            for (std::string w; in >> w; )
+                            {
+                                t.push_back(w);
+                            }
+                            std::string deltaName;
+                            for (std::size_t k = 0; k + 2 < t.size(); ++k)
+                            {
+                                if (t[k] == "linearUpwind")
+                                {
+                                    deltaName = t[k + 2];
+                                    break;
+                                }
+                            }
+                            if (deltaName == "delta")
+                            {
+                                ctl.desCoeffs.deltaField = 0;
+                            }
+                            else if (deltaName == "hmax")
+                            {
+                                ctl.desCoeffs.deltaField = 1;
+                            }
+                            else
+                            {
+                                throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names the delta field '" + deltaName
+                                                         + "'; brae carries `delta` (the LES model's) and `hmax` "
+                                                         "(IDDESDelta's), and refuses another rather than blend with a "
+                                                         "different length scale:\n  " + ln);
+                            }
+                        }
                         // the numbers, in OF's read order: CDES U0 L0 sigmaMin sigmaMax OmegaLim [nutLim]
                         std::vector<scalar> num;
                         for (const char* c = rest.c_str(); *c; )
