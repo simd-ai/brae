@@ -306,7 +306,11 @@ inline std::vector<Capability> capabilities()
         std::string note = "one factory for every solver (fv_patch_field.cuh)";
         if (t == "fixedMean" || t == "fanPressure") note = "refused by simpleFoam (built once, never updated per step)";
         if (refused) note = "named so its refusal can say why; not implemented";
-        v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented", refused ? "" : "all", "1 GPU", note));
+        // advective: rebuilt every updateCoeffs from the old-time patch values, which only gpuPimpleFoam's device path does
+        const bool advective = t == "advective";
+        if (advective) note = "on U only; refused by the other solvers and on any other field";
+        v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
+                        refused ? "" : (advective ? "pimpleFoam" : "all"), "1 GPU", note));
     }
     // div schemes: parseFvSchemesControls' rules
     for (const DivSchemeRule& r : divSchemeRules())
@@ -833,10 +837,12 @@ inline int checkCommand(int argc, char** argv)
                 const bool known = isPatchFieldTypeName(t.second);
                 const bool always = listHas(patchFieldTypesAlwaysRefused(), t.second);
                 const bool frozen = (app == "simpleFoam") && (t.second == "fixedMean" || t.second == "fanPressure");
-                if (!known || always || frozen)
+                const bool advective = t.second == "advective" && (app != "pimpleFoam" || field != "U");
+                if (!known || always || frozen || advective)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
+                                              : advective ? " is ported for U under pimpleFoam only"
                                                        : " is built once and never updated by simpleFoam"));
             }
         }

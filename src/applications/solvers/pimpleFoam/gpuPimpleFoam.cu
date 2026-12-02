@@ -600,6 +600,23 @@ try
     solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
                               tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength);
     solver.setDdtScheme(ddtScheme, ddtOcCoeff);
+    // an advective U patch forms its coefficients by the scheme U's own name looks up -- mesh.ddtScheme("U"), not the
+    // ddt(U) the momentum equation's term asks for (advectiveFvPatchField.C:180-183) -- so it is resolved apart. On a moving
+    // mesh the flux it reads and its patch geometry move with the mesh, which is not ported: refused by name
+    if (solver.hasAdvective())
+    {
+        if (meshMotion.active || vclMotion.active)
+        {
+            throw std::runtime_error("brae: an advective U patch on a moving mesh is not ported (the flux it reads and its "
+                                     "patch geometry move with the mesh). Refusing rather than running it on the static "
+                                     "form.");
+        }
+        // CONTROL BRAE_CONTROL_ADVECTIVE_DDT_DEFAULT=1: the default entry, whatever U's name finds
+        static const bool advDdtDefault = std::getenv("BRAE_CONTROL_ADVECTIVE_DDT_DEFAULT") != nullptr;
+        const std::string advDdt = ddtSchemeFor(caseDir, advDdtDefault ? "default" : "U");
+        solver.setAdvectiveDdtScheme(advDdt);
+        std::printf("  advective U patch(es): ddt scheme `%s` (the entry `U` looks up)\n", advDdt.c_str());
+    }
     // CrankNicolson RESTART: if the previous run wrote the ddt0 fields (present in the restart time dir), reload them and
     // prime the time state so the FIRST resumed step is full CN using the exact stored old ddt -> seamless (like OF's
     // DDt0Field). Fresh start / no ddt0 file -> ddt0 stays 0 and the first step Euler-bootstraps, exactly as before.
@@ -683,7 +700,25 @@ try
             std::string read;
             if (present("U_0"))
             {
-                r.U0 = buildField<vector>(readField<vector>(fieldDir + "/U_0"), fvp, nC).internal;
+                const GeometricField<vector> U0f = buildField<vector>(readField<vector>(fieldDir + "/U_0"), fvp, nC);
+                r.U0 = U0f.internal;
+                // ...and its patch values, which an advective patch's old-old level is at the first restarted step
+                if (solver.hasAdvective())
+                {
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        if (isCoupledInterfaceType(fvp[pi].type))
+                        {
+                            continue;
+                        }
+                        const std::vector<vector>& v = U0f.boundary[pi]->value();
+                        for (label i = 0; i < fvp[pi].size; ++i)
+                        {
+                            r.U0Boundary.push_back(static_cast<std::size_t>(i) < v.size() ? v[static_cast<std::size_t>(i)]
+                                                                                           : vector{0, 0, 0});
+                        }
+                    }
+                }
                 read += " U_0";
             }
             if (present("phi_0"))
