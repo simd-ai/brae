@@ -20,8 +20,10 @@
 #     that reads a moving U.
 # ARM W1: every entry of U, p and phi at each step (pimple_entry_compare.py), each on the larger of its own scale and its
 # field's internal one (phi on the wedge planes and walls is round-off beside the internal flux).
-# BOUND: see BOUND. CONTROL, asserted red: BRAE_CONTROL_WEDGE_LAPLACIAN_MIXED=1, the mixed form. MEASURED (one step, the
-# far end fixed too; Arrhenius 6035188): 3.6e-09 with the fix, 2.1e-04 under the control.
+# BOUND: 6e-6, a decade above the worst measured. MEASURED (Arrhenius 6035581, 6037474): step 1 3.6e-09 (the case's own floor:
+# 4.1e-09 with symmetry planes for the wedge), the worst 6.3e-07 at step 2's p, on its own scale -- after the impulsive start
+# p's scale falls from ~739 to ~10, so step 1's difference reads larger there; the same with the far end fixed (6.4e-07).
+# CONTROL, asserted red: BRAE_CONTROL_WEDGE_LAPLACIAN_MIXED=1, the mixed form: 8.4e-04 (2.1e-04 at step 1).
 # BRAE_WEDGE_REPORT=1 reports the numbers without judging them.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -29,7 +31,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=1e-7
+BOUND=6e-6
 REPORT=${BRAE_WEDGE_REPORT:-}
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
