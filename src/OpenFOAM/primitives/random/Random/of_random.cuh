@@ -4,7 +4,8 @@
 //
 // provenance:
 //   openfoam: src/OpenFOAM/primitives/random/Random/Rand48.H (the engine), Random.H/RandomI.H (scalar01: a
-//             std::uniform_real_distribution<scalar> over the engine), Random.C:33-40 (constructor), :73-99 (GaussNormal)
+//             std::uniform_real_distribution<scalar> over the engine), Random.C:33-40 (constructor), :73-99 (GaussNormal),
+//             RandomTemplates.C:60-71 (position, the vector form)
 //   libstdc++: std::uniform_real_distribution<double>::operator() is generate_canonical<double, 53>(engine)*(b - a) + a
 //             (bits/random.h), generate_canonical as libstdc++ 13 writes it (bits/random.tcc:3349-3381). Transcribed, not
 //             called: the host compiler's own library is not the one OpenFOAM was built against, and the standard leaves
@@ -59,6 +60,21 @@ public:
             ret = std::nextafter(1.0, 0.0);
         }
         return ret*(1.0 - 0.0) + 0.0;
+    }
+
+    // RandomTemplates.C:60-71, Random::position<Type>(start, end) for Type = vector (point): no specialisation exists
+    // for it (Random.H:182-186 specialises scalar and label only), so the template runs -- value = start, then per
+    // component in the order x, y, z, value[c] += scalar01()*(end[c] - start[c]): one scalar01 (two engine draws)
+    // per component. pointToPointPlanarInterpolation.C:215-221 perturbs the boundaryData points with it.
+    vector position(
+        const vector& start,
+        const vector& end)
+    {
+        vector value = start;
+        value.x += scalar01()*(end.x - start.x);
+        value.y += scalar01()*(end.y - start.y);
+        value.z += scalar01()*(end.z - start.z);
+        return value;
     }
 
     // Random.C:73-99, the polar method; the second value is cached for the next call
