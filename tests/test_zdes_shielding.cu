@@ -172,6 +172,11 @@ int main()
     // ---- Leg 4: wallDist carries the OUTWARD normal, on a real mesh ---------------------------------
     // boxMesh's Zmin/Zmax patches are the walls here; a cell in the lower half must inherit the Zmin
     // face normal (0,0,-1), i.e. pointing OUT of the domain, and one in the upper half (0,0,+1).
+    // NOT IN THE WALL LAYER. A cell the near-wall correction rewrites takes the wave's data of the face that
+    // correction names (patchDataWave.C:299-307), and OpenFOAM names nWalls + minFacei, an index already in the
+    // combined wall list, read as a mesh face (cellDistFuncs.C:301-315): not, in general, the nearest wall face.
+    // brae takes the same face; tests/pimple_surfacemountedcube_vs_openfoam.sh holds the result against OpenFOAM's own
+    // IDDESDelta cell by cell (arm D1). Here the wall layer is held to a unit +-z normal, some face's wave datum.
     {
         PrimitiveMesh m = boxtest::boxMesh(3, 3, 6);
         FvGeometry gg; gg.build(m);
@@ -190,16 +195,26 @@ int main()
         const scalar zMid = 3.0;   // unit-spaced cells, 6 deep
         scalar worst = 0;
         int checked = 0;
+        scalar worstLayer = 0;
+        int layer = 0;
         for (label c = 0; c < m.nCells(); ++c)
         {
             const vector& n = wn[c];
+            // the wall layer: the cells with a face or a point on Zmin (z 0..1) or Zmax (z 5..6)
+            if (C[c].z < 1.0 || C[c].z > 5.0)
+            {
+                worstLayer = std::max(worstLayer, std::fabs(std::fabs(n.z) - scalar(1)) + std::fabs(n.x) + std::fabs(n.y));
+                ++layer;
+                continue;
+            }
             const scalar want = (C[c].z < zMid) ? scalar(-1) : scalar(1);
             worst = std::max(worst, std::fabs(n.z - want));
             worst = std::max(worst, std::fabs(n.x) + std::fabs(n.y));
             ++checked;
         }
-        check(checked == m.nCells() && worst < 1e-12,
-              "cellWallDist: every cell inherits the nearest wall face's OUTWARD normal");
+        check(checked == 36 && worst < 1e-12,
+              "cellWallDist: every cell beyond the wall layer inherits the nearest wall face's OUTWARD normal");
+        check(layer == 18 && worstLayer < 1e-12, "...and every wall-layer cell a unit wall normal, some face's wave datum");
         check(yy[0] > 0, "vacuity guard: the wall distance is non-degenerate");
     }
 
