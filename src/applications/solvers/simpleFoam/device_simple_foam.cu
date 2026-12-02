@@ -6151,6 +6151,12 @@ SimplecSnGrad simplecSnGrad(
             // surfaceMountedCube's IDDES gap: there both this and hmax leave the fields unchanged (Arrhenius 6025961, the
             // controls identical to four digits). CONTROL BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
             hwn_.copyFrom(hwnVertex ? cellWallNormalSpacing(m, g, wallOrigin, hmax) : cellFaceToFaceNormalMax(m, g, wallNormal));
+            // the IDDESDelta inputs, beside stage_y, for a comparison with OpenFOAM's (tools/dumpSAIDDES writes y, hmax, delta)
+            if (stageDumpActive())
+            {
+                stageDump("stage_hmax", hmax_);
+                stageDump("stage_hwn", hwn_);
+            }
         }
     }
 
