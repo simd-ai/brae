@@ -159,6 +159,10 @@ set_tests_properties(mapped_start_value_vs_openfoam PROPERTIES SKIP_RETURN_CODE 
 
 # fixedFluxPressure on pimpleFoam's device driver: constrainPressure's gradient on pitzDaily's outlet (a zeroGradient U) and
 # walls, every entry of p, U and the turbulence fields at steps 1-3, the written gradient included, against OpenFOAM, a control.
+# laplacian(nuEff, U)'s explicit half on the wedge planes, OpenFOAM's own gradient coefficients: movingCone's wedge on a static
+# mesh, three steps, every entry; the mixed form as the control.
+add_test(NAME pimple_wedge_laplacian_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_wedge_laplacian_vs_openfoam.sh)
+set_tests_properties(pimple_wedge_laplacian_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
