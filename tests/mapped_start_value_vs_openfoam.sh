@@ -13,7 +13,12 @@
 #   T1  pimpleFoam/RAS/pitzDaily (kEpsilon), deltaT 1e-4 fixed, 3 steps: U, k and epsilon on the inlet mapped from
 #       simpleFoam/pitzDailyExptInlet's boundaryData, each with `value $internalField` (U's is zero, the profile ~10 m/s)
 #   T2  T1 without the `value` entries: OpenFOAM maps at construction, the path brae already ran
-#   S1  simpleFoam/pitzDailyExptInlet itself with the `value $internalField` entries added, 3 iterations
+#   S1  simpleFoam/pitzDailyExptInlet itself with the `value $internalField` entries added (and `mapMethod nearest`),
+#       3 iterations
+# Every mapped entry says `mapMethod nearest`. The default, planar, differs from OpenFOAM on this boundaryData on its own
+# (its 35 y-stations at two z 0.173 apart: OpenFOAM's first inlet faces read epsilon 9635.5, 8539.8, 3886.0 and brae's
+# 9813.8, 8629.2, 2008.5, the start-up value aside; Arrhenius 6021717) -- an open defect of brae's planar triangulation with
+# a gate of its own to come, which would otherwise swamp what this gate holds.
 # PREMISE: OpenFOAM's T1 and T2 differ, so the start-up value is visible at all.
 # CHECKS: each entry of every field at each written step/iteration on its own scale (nut's patch entries on nut's internal one):
 # rel <= BOUND. CONTROL, on T1 and S1: BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1 (the mapping at construction) must exceed BOUND.
@@ -93,7 +98,8 @@ s = open(p).read()
 m = re.search(r'\n(\s*)inlet\s*\{[^}]*\}', s)
 assert m
 ind = m.group(1)
-body = ['type            timeVaryingMappedFixedValue;', 'offset          %s;' % off, 'setAverage      off;']
+body = ['type            timeVaryingMappedFixedValue;', 'offset          %s;' % off, 'setAverage      off;',
+        'mapMethod       nearest;']
 if wv == '1':
     body.append('value           $internalField;')
 s = s[:m.start()] + '\n' + ind + 'inlet\n' + ind + '{\n' + ''.join(ind + '    ' + b + '\n' for b in body) + ind + '}' + s[m.end():]
@@ -110,7 +116,7 @@ s = open(p).read()
 m = re.search(r'\n(\s*)inlet\s*\{([^}]*)\}', s)
 assert m and 'timeVaryingMappedFixedValue' in m.group(2) and 'value ' not in m.group(2)
 ind = m.group(1)
-s = s[:m.end() - 1] + ind + '    value           $internalField;\n' + ind + s[m.end() - 1:]
+s = s[:m.end() - 1] + ind + '    mapMethod       nearest;\n' + ind + '    value           $internalField;\n' + ind + s[m.end() - 1:]
 open(p, 'w').write(s)
 EOF
 }
