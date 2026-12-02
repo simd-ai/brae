@@ -13,8 +13,9 @@
 #     an application brae has no solver for; a boundary condition the factory has no branch for; a named but never implemented
 #     one (externalWallHeatFluxTemperature); div(phi,U) vanLeerV; an snGrad scheme brae does not implement (faceCorrected); a RAS
 #     model brae does not implement (v2f); `bounded backward` on pimpleFoam; `ddt(U) backward` beside `default Euler` on
-#     pimpleFoam (its pair, `ddt(U) Euler`, is accepted); `default leastSquares` on the device driver's gradients (its pair,
-#     `grad(T) leastSquares`, is accepted); a PIMPLE control pimpleFoam does not read; and a
+#     pimpleFoam (its pair, `ddt(U) Euler`, is accepted); `grad(p) cellLimited leastSquares 1`, a limiter no grad(p) site
+#     applies (its pairs, `default leastSquares` and `grad(T) leastSquares`, are accepted); a PIMPLE control pimpleFoam does
+#     not read; and a
 #     directory that is no case (exit 3)
 #   command words beside case directories: a case directory called run, check, solvers or capabilities still runs as that case
 #   on `brae <word>` (and brae says so), while `brae <word> -case ...` / `--json` is the command; `brae run -case D` refuses an
@@ -187,17 +188,26 @@ rc=$?
 { [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-ddtnamed-equal.log" \
     && ok "ddt 'ddt(U) Euler' beside 'default Euler' accepted (exit $rc, SUPPORTED)" \
     || bad "ddt named equal" "exit $rc: $(tail -n 3 "$WORK/arm-ddtnamed-equal.log" | tr '\n' ' ')"
-# `leastSquares` on a gradient the device driver takes is refused by name: the driver computes every gradient of its step as
-# a Gauss one and ran Gauss linear in its place, with a warning. Its pair: leastSquares on a gradient the driver never takes
-# (`grad(T)`) is accepted, so the refusal is the driver's own gradients and not the word
+# a least-squares gradient the device driver does not fit as the entry asks is refused by name: no site limits grad(p) here,
+# so `grad(p) cellLimited leastSquares 1` is refused. Its pairs: `default leastSquares`, which the driver fits, is accepted, and
+# so is leastSquares on a gradient the driver never takes (`grad(T)`)
 d=$WORK/ctl-lsq
 rm -rf "$d"
 cp -r "$transient" "$d"
-python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'gradSchemes\s*\{[^}]*\}','gradSchemes { default leastSquares; }',s);assert s2!=s;open(p,'w').write(s2)"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'gradSchemes\s*\{[^}]*\}','gradSchemes { default leastSquares; grad(p) cellLimited leastSquares 1; }',s);assert s2!=s;open(p,'w').write(s2)"
 "$BIN" check -case "$d" > "$WORK/ctl-lsq.log" 2>&1
 rc=$?
-[ $rc = 2 ] && grep -q "grad(p) resolves to \`leastSquares\`" "$WORK/ctl-lsq.log" && ok "CONTROL gradSchemes 'default leastSquares' refused on the driver's gradients (exit 2)" \
+[ $rc = 2 ] && grep -q "grad(p) resolves to \`cellLimited leastSquares 1\`" "$WORK/ctl-lsq.log" && ok "CONTROL gradSchemes 'grad(p) cellLimited leastSquares 1' refused (exit 2)" \
     || bad "CONTROL leastSquares" "exit $rc: $(tail -n 3 "$WORK/ctl-lsq.log" | tr '\n' ' ')"
+d=$WORK/arm-lsq-default
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'gradSchemes\s*\{[^}]*\}','gradSchemes { default leastSquares; }',s);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/arm-lsq-default.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-lsq-default.log" \
+    && ok "gradSchemes 'default leastSquares' accepted (exit $rc, SUPPORTED)" \
+    || bad "leastSquares default" "exit $rc: $(tail -n 3 "$WORK/arm-lsq-default.log" | tr '\n' ' ')"
 d=$WORK/arm-lsq-unused
 rm -rf "$d"
 cp -r "$transient" "$d"

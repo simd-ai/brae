@@ -544,14 +544,15 @@ int main(int argc, char** argv)
                                                   fvc::flux(U, m, g, fvp), &phiWasRead);
 
         const std::string secondName = ctl.sst ? "omega" : "epsilon";   // the 2nd turbulence scalar
-        // a gradient this driver takes, resolved to leastSquares, is refused (refuseDeviceDriverLeastSquares)
+        // a gradient this driver takes that resolves to leastSquares: fitted where DeviceSimpleSolver fits it, on a mesh
+        // with no coupled interface, and refused by name everywhere else (refuseDeviceDriverLeastSquares)
         {
-            std::vector<std::string> turb;
-            if (ctl.turbulent)
+            bool coupled = false;
+            for (const auto& pi : m.patches())
             {
-                turb = ctl.sa ? std::vector<std::string>{"nuTilda"} : std::vector<std::string>{"k", secondName};
+                coupled = coupled || coupledPatchType(pi.type);
             }
-            refuseDeviceDriverLeastSquares(caseDir, turb, "simpleFoam");
+            refuseDeviceDriverLeastSquares(caseDir, deviceDriverLeastSquares(ctl, false, coupled), "simpleFoam");
         }
         TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
                                                    "gpuSimpleFoam", true);

@@ -342,7 +342,14 @@ void deviceSolveScalarTransport(
     // names (gx/lgx). Trailing, so every existing call is unchanged.
     const DeviceBuffer<scalar>* fieldGradX = nullptr,
     const DeviceBuffer<scalar>* fieldGradY = nullptr,
-    const DeviceBuffer<scalar>* fieldGradZ = nullptr)
+    const DeviceBuffer<scalar>* fieldGradZ = nullptr,
+    // The BASE scheme of the two gradients above when their entry resolves to leastSquares (leastSquaresGrad.C):
+    // luLeastSquares for the gradient linearUpwind names (gradLimitK's), fieldLeastSquares for grad(<field>)
+    // (fieldGradLimitK's). Each cellLimited pass then limits the least-squares gradient, as cellLimitedGrad limits
+    // what its base scheme returns (cellLimitedGrad.C:86). No coupled interface is carried by the fit, so either is
+    // refused beside one. Trailing, so every existing call is unchanged (both Gauss).
+    bool luLeastSquares = false,
+    bool fieldLeastSquares = false)
 {
     const int nC = dm.nCells;
     DeviceBuffer<scalar> Df;
@@ -361,24 +368,45 @@ void deviceSolveScalarTransport(
     // Gauss linear 1`, also what its linearUpwind names). The same limited buffer when the two coefficients
     // agree, a separate one when they do not.
     const bool limitField = (fieldGradLimitK > 0.0) && (nonOrth || limited);
-    const bool fieldSharesLU = limitField && limitLU && fieldGradLimitK == gradLimitK;
+    // the consumers whose entry is leastSquares; the same limited buffer serves both only when their bases agree too
+    const bool luLsq = luLeastSquares && linearUpwind;
+    const bool fieldLsq = fieldLeastSquares && (nonOrth || limited);
+    const bool fieldSharesLU = limitField && limitLU && fieldGradLimitK == gradLimitK && luLsq == fieldLsq;
+    // Gauss is built where a consumer takes it, which is every call that names no leastSquares
+    const bool gaussTaken = (linearUpwind && !luLsq) || ((nonOrth || limited) && !fieldLsq);
     DeviceBuffer<scalar> ngx, ngy, ngz;      // grad(<field>), when it is limited apart
+    DeviceBuffer<scalar> sgx, sgy, sgz;      // the leastSquares gradient, when an entry resolves to it
     if (limited || linearUpwind || nonOrth)
     {
         DeviceBuffer<scalar> bv;
         if (storedBnd) deviceCopy(bv, *storedBnd);
         else           deviceBCValue(db, field, bv);
-        deviceGaussGrad(dm, field, bv, gx, gy, gz);
-        // THE COUPLED FACES, which this gradient never had. deviceGaussGrad sums over the internal and
-        // non-coupled boundary faces; a cyclic/AMI/ACMI face is in neither list, so the gradient of k,
-        // epsilon, omega, nuTilda and he simply stopped at the interface -- while the MOMENTUM predictor
-        // has added them all along. All three consumers below read this buffer: limitedLinear's weight,
-        // linearUpwind's deferred correction and the non-orthogonal laplacian correction.
-        if (cyc && cyc->n > 0) interfaceAddGrad(*cyc, field, dm.V, gx, gy, gz);
-        if (ami && ami->n > 0) interfaceAddGrad(*ami, field, dm.V, gx, gy, gz);
+        if (gaussTaken)
+        {
+            deviceGaussGrad(dm, field, bv, gx, gy, gz);
+            // THE COUPLED FACES, which this gradient never had. deviceGaussGrad sums over the internal and
+            // non-coupled boundary faces; a cyclic/AMI/ACMI face is in neither list, so the gradient of k,
+            // epsilon, omega, nuTilda and he simply stopped at the interface -- while the MOMENTUM predictor
+            // has added them all along. All three consumers below read this buffer: limitedLinear's weight,
+            // linearUpwind's deferred correction and the non-orthogonal laplacian correction.
+            if (cyc && cyc->n > 0) interfaceAddGrad(*cyc, field, dm.V, gx, gy, gz);
+            if (ami && ami->n > 0) interfaceAddGrad(*ami, field, dm.V, gx, gy, gz);
+        }
+        if (luLsq || fieldLsq)
+        {
+            if ((cyc && cyc->n > 0) || (ami && ami->n > 0))
+            {
+                throw std::runtime_error(std::string("brae: grad(") + fieldName + ") or the gradient its linearUpwind names "
+                                         "resolves to `leastSquares` on a mesh with a cyclic or cyclicAMI interface, which "
+                                         "this transport's least-squares fit does not carry.");
+            }
+            deviceLeastSquaresGrad(dm, field, bv, sgx, sgy, sgz);
+        }
         if (limitLU)
         {
-            deviceCopy(lgx, gx); deviceCopy(lgy, gy); deviceCopy(lgz, gz);
+            deviceCopy(lgx, luLsq ? sgx : gx);
+            deviceCopy(lgy, luLsq ? sgy : gy);
+            deviceCopy(lgz, luLsq ? sgz : gz);
             // ...and the limiter has to see them too: OF's cellLimitedGrad folds a coupled patch's
             // patchNeighbourField into its range and clips the extrapolation to that face. A SCALAR is
             // never rotated across the interface, so the neighbour value is the raw (AMI-interpolated)
@@ -402,7 +430,9 @@ void deviceSolveScalarTransport(
         }
         if (limitField && !fieldSharesLU)
         {
-            deviceCopy(ngx, gx); deviceCopy(ngy, gy); deviceCopy(ngz, gz);
+            deviceCopy(ngx, fieldLsq ? sgx : gx);
+            deviceCopy(ngy, fieldLsq ? sgy : gy);
+            deviceCopy(ngz, fieldLsq ? sgz : gz);
             CellLimitInterface ifs[2];
             int nIfs = 0;
             DeviceBuffer<scalar> cycNbr, amiNbr, empty;
@@ -427,9 +457,12 @@ void deviceSolveScalarTransport(
         throw std::runtime_error(std::string("deviceSolveScalarTransport(") + fieldName + "): the caller gave grad(<field>) "
                                  "and a cellLimited coefficient for this function to apply to its own; one or the other.");
     }
-    const DeviceBuffer<scalar>& fieldGx = fieldGradGiven ? *fieldGradX : (!limitField ? gx : (fieldSharesLU ? lgx : ngx));
-    const DeviceBuffer<scalar>& fieldGy = fieldGradGiven ? *fieldGradY : (!limitField ? gy : (fieldSharesLU ? lgy : ngy));
-    const DeviceBuffer<scalar>& fieldGz = fieldGradGiven ? *fieldGradZ : (!limitField ? gz : (fieldSharesLU ? lgz : ngz));
+    const DeviceBuffer<scalar>& fieldBx = fieldLsq ? sgx : gx;
+    const DeviceBuffer<scalar>& fieldBy = fieldLsq ? sgy : gy;
+    const DeviceBuffer<scalar>& fieldBz = fieldLsq ? sgz : gz;
+    const DeviceBuffer<scalar>& fieldGx = fieldGradGiven ? *fieldGradX : (!limitField ? fieldBx : (fieldSharesLU ? lgx : ngx));
+    const DeviceBuffer<scalar>& fieldGy = fieldGradGiven ? *fieldGradY : (!limitField ? fieldBy : (fieldSharesLU ? lgy : ngy));
+    const DeviceBuffer<scalar>& fieldGz = fieldGradGiven ? *fieldGradZ : (!limitField ? fieldBz : (fieldSharesLU ? lgz : ngz));
     const bool sharedLim = limField && limGradX && limGradY && limGradZ;
     if (limited)
     {
@@ -445,13 +478,14 @@ void deviceSolveScalarTransport(
         deviceDivUpwindCoeffs(dm, phiInt, aD, aU, aL);
         if (linearUpwind)
         {
-            deviceLinearUpwindCorr(dm, phiInt, limitLU ? lgx : gx, limitLU ? lgy : gy, limitLU ? lgz : gz, luCorr);   // Gauss linearUpwind: upwind matrix + deferred corr
+            // the gradient linearUpwind names: limited, else its base (leastSquares where its entry says so)
+            const DeviceBuffer<scalar>& lx = limitLU ? lgx : (luLsq ? sgx : gx);
+            const DeviceBuffer<scalar>& ly = limitLU ? lgy : (luLsq ? sgy : gy);
+            const DeviceBuffer<scalar>& lz = limitLU ? lgz : (luLsq ? sgz : gz);
+            deviceLinearUpwindCorr(dm, phiInt, lx, ly, lz, luCorr);   // Gauss linearUpwind: upwind matrix + deferred corr
             // ...and at the interface, which OF's linearUpwind::correction() reaches through its
             // `if (pSfCorr.coupled())` boundary loop. The momentum predictor has done this since the
             // interface work; the scalar path never did. rotate=false: a scalar is not transformed.
-            const DeviceBuffer<scalar>& lx = limitLU ? lgx : gx;
-            const DeviceBuffer<scalar>& ly = limitLU ? lgy : gy;
-            const DeviceBuffer<scalar>& lz = limitLU ? lgz : gz;
             if (cyc && cyc->n > 0) interfaceAddLinUpwindCorr(*cyc, lx, ly, lz, luCorr);
             if (ami && ami->n > 0) interfaceAddLinUpwindCorr(*ami, lx, ly, lz, luCorr);
         }

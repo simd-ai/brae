@@ -447,12 +447,15 @@ void deviceGaussGradFused(const DeviceMesh& dm, int n,
 // the addressing, the d vectors and the cell's inverted dd tensor once. Bit-identical per field to
 // deviceLeastSquaresGrad (tests/test_lsq_grad_fused.cu, memcmp). The raw form writes into slices the
 // caller owns (a 9*nC grad(U) tensor), so the vector gradient needs no copies and no stream sync.
+// skipIf behaves as deviceGaussGradFused's: the grad(U) memo's hit flag, the launch a no-op when it is set.
 void deviceLeastSquaresGradFused(const DeviceMesh& dm, int n,
                                  const DeviceBuffer<scalar>* const* vol, const DeviceBuffer<scalar>* const* bval,
-                                 DeviceBuffer<scalar>* gx, DeviceBuffer<scalar>* gy, DeviceBuffer<scalar>* gz);
+                                 DeviceBuffer<scalar>* gx, DeviceBuffer<scalar>* gy, DeviceBuffer<scalar>* gz,
+                                 const int* skipIf = nullptr);
 void deviceLeastSquaresGradFusedRaw(const DeviceMesh& dm, int n,
                                     const scalar* const* vol, const scalar* const* bval,
-                                    scalar* const* gx, scalar* const* gy, scalar* const* gz);
+                                    scalar* const* gx, scalar* const* gy, scalar* const* gz,
+                                    const int* skipIf = nullptr);
 // The mesh's inverted dd tensor, built on the first request and cached on the mesh (see DeviceMesh).
 // BRAE_LSQ_INVDD=recompute rebuilds it at every request: the control that restores the old path.
 // `cyc` non-null folds the periodic pair's faces into the tensor, as leastSquaresVectors.C:131-140

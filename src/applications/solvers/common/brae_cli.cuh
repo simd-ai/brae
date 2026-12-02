@@ -22,6 +22,7 @@
 #include "dict_audit.cuh"
 #include "start_time.cuh"
 #include "solid_body_motion.cuh"   // readMeshMotion: what pimpleFoam refuses of a dynamicMeshDict
+#include "velocity_component_laplacian.cuh"   // readVelocityComponentLaplacian: pimpleFoam's other motion solver
 #include "mrf_read.cuh"            // readMRFProperties: the zones simpleFoam rotates
 #include "fv_options.cuh"          // readFvOptions: what every solver here refuses of an fvOptions
 #include "patch_entry_lookup.cuh"  // findPatchEntry: the entry a patch takes, the solver's rule
@@ -670,7 +671,7 @@ inline int checkCommand(int argc, char** argv)
 
     // the turbulence model, through readTurbulenceModel, as the solver's main calls it
     std::string second = "epsilon";
-    std::vector<std::string> turbFields;   // the transported turbulence fields, for the leastSquares refusal below
+    DeviceSimpleControls turbCtl;   // the model as read, for the leastSquares refusal below
     if (legacyFamily)
     {
         checkStep(r, "turbulence", [&]() {
@@ -684,10 +685,7 @@ inline int checkCommand(int argc, char** argv)
             checkCtl.turbulent = (simType == "RAS" || simType == "LES");
             readTurbulenceModel(tp, checkCtl, {app.c_str(), app == "rhoSimpleFoam", true});
             if (checkCtl.sst) second = "omega";
-            if (checkCtl.turbulent && !checkCtl.les)
-            {
-                turbFields = checkCtl.sa ? std::vector<std::string>{"nuTilda"} : std::vector<std::string>{"k", second};
-            }
+            turbCtl = checkCtl;
             return simType + (checkCtl.modelName.empty() ? std::string() : " " + checkCtl.modelName);
         });
     }
@@ -696,12 +694,41 @@ inline int checkCommand(int argc, char** argv)
     if (legacyFamily)
     {
         checkStep(r, "fvSchemes", [&]() {
-            DeviceSimpleControls checkCtl;
+            // the turbulence model read above, which says which gradients the driver takes (parseFvSchemesControls reads
+            // none of it, so the order is the drivers' in effect)
+            DeviceSimpleControls checkCtl = turbCtl;
             checkCtl.caseDir = caseDir;
             parseFvSchemesControls(caseDir, checkCtl);
             if (app == "pimpleFoam" || app == "simpleFoam")
             {
-                refuseDeviceDriverLeastSquares(caseDir, turbFields, app.c_str());
+                bool coupled = false;
+                for (const CheckPatch& p : meshPatches)
+                {
+                    coupled = coupled || coupledPatchType(p.type);
+                }
+                // pcorr is solved by pimpleFoam's correctPhi on a moving mesh only, as gpuPimpleFoam decides it
+                bool solvesPcorr = false;
+                bool moving = false;
+                if (app == "pimpleFoam")
+                {
+                    const std::string dmd = caseDir + "/constant/dynamicMeshDict";
+                    moving = readMeshMotion(caseDir).active
+                        || (std::filesystem::exists(dmd) && readVelocityComponentLaplacian(readDict(dmd)).active);
+                    bool correctPhi = moving;
+                    try
+                    {
+                        correctPhi = readPimpleAlgorithm(readDict(caseDir + "/system/fvSolution"), moving).correctPhi;
+                    }
+                    catch (const std::exception&)
+                    {
+                        // the fvSolution step names what is wrong there; the default stands here
+                    }
+                    solvesPcorr = moving && correctPhi;
+                }
+                DeviceDriverLeastSquares scope = deviceDriverLeastSquares(checkCtl, solvesPcorr, coupled);
+                scope.movingMesh = moving;
+                refuseDeviceDriverLeastSquares(caseDir, scope,
+                                               app.c_str());
             }
             if (app == "pimpleFoam")
             {

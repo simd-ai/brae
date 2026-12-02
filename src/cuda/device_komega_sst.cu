@@ -1192,7 +1192,7 @@ void deviceKOmegaSSTCorrect(
     const int nC = dm.nCells;
     // production (raw GbyNu0) + G = nut*GbyNu0, divU, S2 (shared gradU = OF tgradU = grad(U) scheme).
     DeviceBuffer<scalar> gradU;
-    deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc);   // interface-aware grad(U)
+    deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradLim.uLeastSq);   // interface-aware grad(U), the case's base scheme
     if (gradULimitK > 0.0) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami);   // grad(U) cellLimited (OF)
     DeviceBuffer<scalar> GbyNu0;
     deviceGByNuFromGradU(gradU, nC, GbyNu0);
@@ -1316,8 +1316,22 @@ void deviceKOmegaSSTCorrect(
     {
         deviceBCValue(dbK, k, kbv);
     }
+    // CDkOmega's fvc::grad(k) and fvc::grad(omega) (kOmegaSSTBase.C:557) under their own entries: leastSquares where it
+    // resolves so (leastSquaresGrad.C), the cellLimited pass below then limiting it; the fit carries no coupled face
+    if ((gradLim.kFieldLeastSq || gradLim.eFieldLeastSq) && ((cyc && cyc->n > 0) || (ami && ami->n > 0)))
+    {
+        throw std::runtime_error("brae: kOmegaSST's grad(k) or grad(omega) resolves to `leastSquares` on a mesh with a cyclic "
+                                 "or cyclicAMI interface, which the least-squares fit does not carry here.");
+    }
     DeviceBuffer<scalar> kgx, kgy, kgz;
-    deviceGaussGrad(dm, k, kbv, kgx, kgy, kgz);
+    if (gradLim.kFieldLeastSq)
+    {
+        deviceLeastSquaresGrad(dm, k, kbv, kgx, kgy, kgz);
+    }
+    else
+    {
+        deviceGaussGrad(dm, k, kbv, kgx, kgy, kgz);
+    }
     if (cdCyc) interfaceAddGrad(*cyc, k, dm.V, kgx, kgy, kgz);
     if (cdAmi) interfaceAddGrad(*ami, k, dm.V, kgx, kgy, kgz);
     if (kCdLimit > scalar(0))
@@ -1332,7 +1346,14 @@ void deviceKOmegaSSTCorrect(
     static const bool omegaLive = std::getenv("BRAE_CONTROL_SST_OMEGA_LIVE") != nullptr;
     if (!omegaLive) deviceBCKeepStored(dbOmega, obvStored, obv);
     DeviceBuffer<scalar> ogx, ogy, ogz;
-    deviceGaussGrad(dm, omega, obv, ogx, ogy, ogz);
+    if (gradLim.eFieldLeastSq)
+    {
+        deviceLeastSquaresGrad(dm, omega, obv, ogx, ogy, ogz);
+    }
+    else
+    {
+        deviceGaussGrad(dm, omega, obv, ogx, ogy, ogz);
+    }
     if (cdCyc) interfaceAddGrad(*cyc, omega, dm.V, ogx, ogy, ogz);
     if (cdAmi) interfaceAddGrad(*ami, omega, dm.V, ogx, ogy, ogz);
     if (oCdLimit > scalar(0))
@@ -1448,7 +1469,8 @@ void deviceKOmegaSSTCorrect(
                                // (Jacobi), then nSweeps -- the case's own smoothSolver sweep count.
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
-                               /*boundFloor*/co.omegaMin, oEqnGradLimit, luStored ? &obv : nullptr, lapLimit);
+                               /*boundFloor*/co.omegaMin, oEqnGradLimit, luStored ? &obv : nullptr, lapLimit,
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq);
 
     // deviceSolveScalarTransport just bound omega, as it binds every transported field here: a second bound would find
     // nothing below the floor and forget bound.C:59's patch half (deviceBoundCap).
@@ -1470,7 +1492,8 @@ void deviceKOmegaSSTCorrect(
                                // (Jacobi), then nSweeps -- the case's own smoothSolver sweep count.
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
-                               /*boundFloor*/co.kMin, kEqnGradLimit, kStoredGiven ? &kbv : nullptr, lapLimit);
+                               /*boundFloor*/co.kMin, kEqnGradLimit, kStoredGiven ? &kbv : nullptr, lapLimit,
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.kLULeastSq, gradLim.kFieldLeastSq);
 
     // correctNut (Bradshaw): nut = a1*k / max(a1*omega, b1*F2*sqrt(S2)).
     //
@@ -1824,7 +1847,8 @@ void deviceKOmegaSSTLMCorrect(
     bool limitedLinear,
     bool linearUpwind,
     bool gsSymmetric,
-    scalar lapLimit)
+    scalar lapLimit,
+    bool gradULeastSq)
 {
     const int nC = dm.nCells;
     // ReThetat and gammaInt solve under the pair's tolerance and relTol that the caller hands in, not their own
@@ -1832,7 +1856,7 @@ void deviceKOmegaSSTLMCorrect(
     const ScalarStopRule transitionStop{tol, relTolKE, kUnreadEntryMaxIter, 0};
     const LMCoeffs lm;
     DeviceBuffer<scalar> gradU;
-    deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc);
+    deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradULeastSq);   // kOmegaSSTLM.C:517, the case's base scheme
     DeviceBuffer<scalar> divU;
     deviceDiv(dm, phiInt, phiBnd, divU);
     if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);

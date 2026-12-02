@@ -144,6 +144,13 @@ add_test(NAME pimple_coupled_reference_vs_openfoam COMMAND bash ${PROJECT_SOURCE
 set_tests_properties(pimple_coupled_reference_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# leastSquares gradients on the device driver: pitzDaily kEpsilon (default leastSquares; cellLimited leastSquares with
+# limitedLinear turbulence) and SpalartAllmaras, every entry of every field at three steps against OpenFOAM, a control per arm;
+# a limited grad(p) and a cyclic mesh refused by name
+add_test(NAME pimple_leastsquares_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_leastsquares_vs_openfoam.sh)
+set_tests_properties(pimple_leastsquares_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_CLI_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # fixedFluxPressure on pimpleFoam's device driver: constrainPressure's gradient on pitzDaily's outlet (a zeroGradient U) and
 # walls, every entry of p, U and the turbulence fields at steps 1-3, the written gradient included, against OpenFOAM, a control.
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
@@ -310,4 +317,11 @@ set_tests_properties(pimple_dfm_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77
 # fixture, a restart; four controls.
 add_test(NAME pimple_dfsem_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_dfsem_inlet_vs_openfoam.sh)
 set_tests_properties(pimple_dfsem_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# pimpleFoam/LES/surfaceMountedCube against OpenFOAM: its DFSEM inlet fed by OpenFOAM's own boundaryFoam precursor, SA-IDDES,
+# DEShybrid, leastSquares gradients, on the full case coarsened four times; three steps, every entry, held to the same staging
+# on Gauss gradients in both codes (an open 2e-4 gap of its own); three controls.
+add_test(NAME pimple_surfacemountedcube_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_surfacemountedcube_vs_openfoam.sh)
+set_tests_properties(pimple_surfacemountedcube_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

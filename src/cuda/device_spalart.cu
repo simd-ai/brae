@@ -398,11 +398,34 @@ void deviceSpalartAllmarasCorrect(
     scalar gradNuTildaLapLimitK,
     bool releaseGradUMemo,   // see the declaration
     scalar lapLimit,
-    const DeviceBuffer<scalar>* nuTildaBndStored)   // see the declaration
+    const DeviceBuffer<scalar>* nuTildaBndStored,   // see the declaration
+    bool gradULeastSq,
+    bool gradNuTildaLULeastSq,
+    bool gradNuTildaLeastSq)
 {
     const int nC = dm.nCells;
+    if (gradNuTildaLeastSq && ((ami && ami->n) || (cyc && cyc->n)))
+    {
+        throw std::runtime_error("brae: grad(nuTilda) resolves to `leastSquares` on a mesh with a cyclic or cyclicAMI "
+                                 "interface, which the least-squares fit does not carry here.");
+    }
+    // fvc::grad(nuTilda) under its own entry (fvcGrad.C:143-149): the Cb2 term's and ZDES2020's below
+    auto gradNuTilda = [&](const DeviceBuffer<scalar>& bv,
+                           DeviceBuffer<scalar>& gx,
+                           DeviceBuffer<scalar>& gy,
+                           DeviceBuffer<scalar>& gz)
+    {
+        if (gradNuTildaLeastSq)
+        {
+            deviceLeastSquaresGrad(dm, nuTilda, bv, gx, gy, gz);
+        }
+        else
+        {
+            deviceGaussGrad(dm, nuTilda, bv, gx, gy, gz);
+        }
+    };
     DeviceBuffer<scalar> gradU;
-    deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc);   // interface-aware grad(U) for vorticity/production
+    deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradULeastSq);   // interface-aware grad(U) for vorticity/production
     // nuTilda's patch values as every reader below takes them. OpenFOAM's nuTildaEqn switches the inletOutlet faces in its
     // first fvMatrix's constructor (fvMatrix.C:396), which moves refValue and valueFraction, never the stored value: the Cb2
     // term's fvc::grad(nuTilda), DnuTildaEff's patch half (SpalartAllmarasBase.C:470-471) and the limitedLinear limiter's
@@ -447,7 +470,7 @@ void deviceSpalartAllmarasCorrect(
         {
             DeviceBuffer<scalar> nbv0, gx0, gy0, gz0;
             nuTildaBnd(nbv0);
-            deviceGaussGrad(dm, nuTilda, nbv0, gx0, gy0, gz0);          // fvc::grad(nuTilda)
+            gradNuTilda(nbv0, gx0, gy0, gz0);                           // fvc::grad(nuTilda)
 
             DeviceBuffer<scalar> mc(static_cast<std::size_t>(nC)), mcb, ox, oy, oz;
             saMagCurlKernel<<<nBlocks(nC), TPB>>>(nC, gradU.data(), mc.data());
@@ -499,7 +522,7 @@ void deviceSpalartAllmarasCorrect(
     DeviceBuffer<scalar> nbv;
     nuTildaBnd(nbv);   // |grad nuTilda|^2
     DeviceBuffer<scalar> gnx, gny, gnz;
-    deviceGaussGrad(dm, nuTilda, nbv, gnx, gny, gnz);
+    gradNuTilda(nbv, gnx, gny, gnz);
     DeviceBuffer<scalar> gradNt2(static_cast<std::size_t>(nC));
     saMagSqrKernel<<<nBlocks(nC), TPB>>>(nC, gnx.data(), gny.data(), gnz.data(), gradNt2.data());
     // grad(nuTilda) has no reader past |grad nuTilda|^2. Back in the pool here, its three cell fields serve the
@@ -576,7 +599,8 @@ void deviceSpalartAllmarasCorrect(
                                /*fvoSetMask*/nullptr, /*fvoSetVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
-                               /*boundFloor*/scalar(0.0), gradNuTildaLapLimitK, ntStoredGiven ? nuTildaBndStored : nullptr, lapLimit);
+                               /*boundFloor*/scalar(0.0), gradNuTildaLapLimitK, ntStoredGiven ? nuTildaBndStored : nullptr, lapLimit,
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradNuTildaLULeastSq, gradNuTildaLeastSq);
     // deviceSolveScalarTransport has bounded nuTilda at 0 (bound(nuTilda_, 0), SpalartAllmarasBase.C:487), whose patch half
     // holds a face at the floor where its cell went below it (bound.C:59, deviceBoundCap). SpalartAllmaras then evaluates the
     // patches again (nuTilda_.correctBoundaryConditions(), :488), which kEpsilon and kOmegaSST do not: an outflow face takes

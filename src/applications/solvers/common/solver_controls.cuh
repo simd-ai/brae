@@ -428,6 +428,20 @@ struct DeviceSimpleControls
     // gradHeLimitK because fvSchemes gives div(phi,K|Ekp) its own entry, which may name a different
     // gradient from div(phi,h|e); it falls back to the energy's when the case omits it.
     scalar gradKinLimitK = 0.0;                    // grad(K) / grad(Ekp)
+    // THE BASE SCHEME of each gradient DeviceSimpleSolver's step takes, true where its gradSchemes entry -- the named one,
+    // else a quoted (regex) entry it matches, else `default` (schemesLookupDetail.C:76-89) -- is leastSquares
+    // (leastSquaresGrad.C), `cellLimited leastSquares <k>` included: cellLimitedGrad computes its base first
+    // (cellLimitedGrad.C:86). Resolved by parseFvSchemesControls through the lookup refuseDeviceDriverLeastSquares
+    // makes, so the two cannot disagree; a slot set here takes its cellLimited coefficient (the *LimitK above) from that
+    // same entry. False is Gauss linear, every case's gradient before; the energy's two have none and are refused.
+    bool gradPLeastSq     = false;                 // grad(p)
+    bool gradPcorrLeastSq = false;                 // grad(pcorr): correctPhi's non-orthogonal correction (CorrectPhi.C)
+    bool gradULeastSq     = false;                 // grad(U)
+    bool gradULULeastSq   = false;                 // the gradient div(phi,U)'s linearUpwind/LUST/DEShybrid names
+    bool gradKLeastSq     = false;                 // grad(k), grad(nuTilda) under SA
+    bool gradEpsLeastSq   = false;                 // grad(epsilon|omega)
+    bool gradKLULeastSq   = false;                 // the gradient div(phi,k|nuTilda)'s linearUpwind names
+    bool gradEpsLULeastSq = false;                 // the gradient div(phi,epsilon|omega)'s linearUpwind names
     KEpsilonCoeffs keCoeffs;                       // k-eps model coeffs (default = OF); read from turbulenceProperties RAS.kEpsilonCoeffs.
     bool   sst = false;                            // RASModel kOmegaSST (the "second turbulence scalar" eps slot holds omega).
     bool   lm = false;                             // RASModel kOmegaSSTLM (sst + Langtry-Menter gamma-ReThetat transition).

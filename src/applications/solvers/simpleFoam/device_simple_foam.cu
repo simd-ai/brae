@@ -318,6 +318,16 @@ SimplecSnGrad simplecSnGrad(
             if (a.nbrCell.size() > a.ownCell.size()) { amiNonConforming_ = true; break; }
         if (std::getenv("BRAE_AMI_PCG")) amiNonConforming_ = false;   // attribution escape hatch
         if (hasCyclic_ || hasAMI_) ctl_.useGraph = false;   // V-cycle graph replay not interface-safe; minor perf only.
+        // A leastSquares gradient of the step beside a coupled interface: no least-squares fit here carries a cyclic,
+        // cyclicAMI or cyclicACMI face (leastSquaresGrad.C:108-119 folds the neighbour in). The drivers refuse it by name
+        // at start-up (refuseDeviceDriverLeastSquares); this stops any other caller. grad(pcorr): correctPhi's own.
+        const bool anyLeastSq = ctl_.gradPLeastSq || ctl_.gradULeastSq || ctl_.gradULULeastSq || ctl_.gradKLeastSq
+                             || ctl_.gradEpsLeastSq || ctl_.gradKLULeastSq || ctl_.gradEpsLULeastSq;
+        if ((hasCyclic_ || hasAMI_) && anyLeastSq)
+        {
+            throw std::runtime_error("brae: a gradient of this step resolves to `leastSquares` on a mesh with a cyclic, "
+                                     "cyclicAMI or cyclicACMI interface, which no least-squares fit here carries.");
+        }
         decideColourRule(m);
         // The DILU level schedule: mesh addressing only, so once per solver. Skipped entirely when the
         // case did not ask for DILU, so no case pays for it unasked.
@@ -1470,7 +1480,7 @@ SimplecSnGrad simplecSnGrad(
             const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
             const DeviceBuffer<scalar>* const* asRead = UbRead_[0].size() ? read : nullptr;
             DeviceBuffer<scalar> gradU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead);
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead, ctl_.gradULeastSq);
             if (ctl_.wale) deviceWaleNut(nC_, gradU, dm.V, ctl_.waleCoeffs, dnut_, &lesDelta_);
             else           deviceSmagorinskyNut(nC_, gradU, dm.V, ctl_.smagCoeffs, dnut_, &lesDelta_);   // nut = Ck*delta*sqrt(k_sgs)
             lesCalculatedNut(gradU, asRead);   // ...and its calculated patches (lesNutCalcB_)
@@ -1512,7 +1522,7 @@ SimplecSnGrad simplecSnGrad(
             const DeviceBuffer<scalar>* const* asRead = UbRead_[0].size() ? read : nullptr;
             DeviceBuffer<scalar> gradU;
             deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU,
-                        hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead);
+                        hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead, ctl_.gradULeastSq);
             if (ctl_.gradULimitK > 0.0) deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
                                                           hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, asRead);   // OF grad(U) cellLimited (validate correctNut)
             DeviceBuffer<scalar> S2;
@@ -1568,7 +1578,7 @@ SimplecSnGrad simplecSnGrad(
                 "without it would silently solve a Newtonian fluid.");
 
         DeviceBuffer<scalar> gradU;
-        deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+        deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
         if (ctl_.gradULimitK > 0.0)
             deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
                                  hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
@@ -1759,7 +1769,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 updateVanDriestDelta();
             }
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
             if (ctl_.wale) deviceWaleNut(nC_, gradU, dm.V, ctl_.waleCoeffs, dnut_, &lesDelta_);
             else           deviceSmagorinskyNut(nC_, gradU, dm.V, ctl_.smagCoeffs, dnut_, &lesDelta_);
             lesCalculatedNut(gradU);   // ...and its calculated patches (lesNutCalcB_)
@@ -1787,6 +1797,12 @@ SimplecSnGrad simplecSnGrad(
             turbGradLim.eField = ctl_.gradEpsLimitK;
             turbGradLim.kLU    = ctl_.gradKLULimitK;
             turbGradLim.eLU    = ctl_.gradEpsLULimitK;
+            // ...each one's base scheme, and grad(U)'s (scheme_parse.cuh resolves them where it resolves the limits)
+            turbGradLim.kFieldLeastSq = ctl_.gradKLeastSq;
+            turbGradLim.eFieldLeastSq = ctl_.gradEpsLeastSq;
+            turbGradLim.kLULeastSq    = ctl_.gradKLULeastSq;
+            turbGradLim.eLULeastSq    = ctl_.gradEpsLULeastSq;
+            turbGradLim.uLeastSq      = ctl_.gradULeastSq;
             // LESModel::correct() runs delta_().correct() FIRST (vanDriestDelta::correct: every calcInterval-th time index)
             if (ctl_.lesVanDriest)
             {
@@ -1810,7 +1826,10 @@ SimplecSnGrad simplecSnGrad(
                                              saGradLimit(ctl_.gradKLimitK),     // gradSchemes grad(nuTilda), the non-orth correction's
                                              releaseGradUMemo,
                                              lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on nuTilda
-                                             storedGrad ? &kStored : nullptr);   // nuTilda's stored patch values (above)
+                                             storedGrad ? &kStored : nullptr,   // nuTilda's stored patch values (above)
+                                             ctl_.gradULeastSq,     // the base schemes of grad(U), linearUpwind's named
+                                             ctl_.gradKLULeastSq,   // grad(nuTilda) and gradSchemes grad(nuTilda)
+                                             ctl_.gradKLeastSq);
             else if (ctl_.sst)   // de_ slot holds omega; relaxEps/limitedEps/twoBykEps carry the omega-equation settings
             {
                 deviceKOmegaSSTCorrect(dm, wall_, dbEps_, dbK_, dbU_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
@@ -1849,7 +1868,8 @@ SimplecSnGrad simplecSnGrad(
                                              // not forward the case's div scheme to the two transition
                                              // scalars is a separate gap, not one this line introduces.
                                              /*limitedLinear*/false, /*linearUpwind*/false, ctl_.gsKESym,
-                                             lapLimit(ctl_, "closure"));   // `limited corrected <psi>` on the two transition scalars
+                                             lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on the two transition scalars
+                                             ctl_.gradULeastSq);          // grad(U)'s base scheme
             }
             else
                 deviceKEpsilonCorrect(dm, wall_, dbEps_, dbK_, dbU_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_,
@@ -2154,7 +2174,7 @@ SimplecSnGrad simplecSnGrad(
         deviceBCValue(dbK_, dk_, kBs);
         deviceBCValue(dbEps_, de_, omBs);
         deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUs,
-                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
         // correctNut's S2 on these faces is the model's own fvc::grad(U), so gradSchemes grad(U) here too
         // (kOmegaSSTBase.C correct(), then the patch half of nut_'s assignment). MEASURED: nuEff 4.7e-02 off
         // on a slip patch beside a wall with cellLimited (JUPITER job 2641827), and exact without it.
@@ -2263,7 +2283,7 @@ SimplecSnGrad simplecSnGrad(
         if (compressible_) throw std::runtime_error("functionObjects forces: not carried on a compressible driver");
         // fvc::grad(U) under the case's grad(U) scheme, the same two forms the turbulence model takes it in
         DeviceBuffer<scalar> gradU;
-        deviceGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+        deviceGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
         if (ctl_.gradULimitK > 0.0)
             deviceCellLimitGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK, hasCyclic_ ? &cyc_ : nullptr,
                                  hasAMI_ ? &ami_ : nullptr);
@@ -2631,7 +2651,7 @@ SimplecSnGrad simplecSnGrad(
                          hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, nullptr,
                          // null without a freestream patch: this driver evaluates U's boundary before the
                          // assembly, so re-deriving it here is the same number. See the header (item 30).
-                         gradUStored ? gradUBndP : nullptr, ctl_.gradULimitK);
+                         gradUStored ? gradUBndP : nullptr, ctl_.gradULimitK, ctl_.gradULeastSq);
         // The stress term's workspace is dead from here to the next assembly, and this driver captures no
         // phase in a graph. Its nine gradient blocks are of the cell-field class, which peaks in mom:sources:
         // back in the pool they serve that part's own temporaries (the lifetime audit, 2026-10-17: dead at
@@ -2645,7 +2665,7 @@ SimplecSnGrad simplecSnGrad(
         if (ctl_.maxwell)
         {
             DeviceBuffer<scalar> gU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
             if (ctl_.gradULimitK > 0.0)
                 deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gU, ctl_.gradULimitK,
                                      hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
@@ -2669,8 +2689,9 @@ SimplecSnGrad simplecSnGrad(
         deviceBCValue(dbP_, dp_, pbv);
         // fvc::grad(p) reads p's patch values as they stand: on the freestream faces the stored, relaxed ones
         if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv);
-        // gx/gy/gz are members (shared with the pressure phase).
-        deviceGaussGrad(dm, dp_, pbv, gx, gy, gz);
+        // gx/gy/gz are members (shared with the pressure phase). fvc::grad(p) under gradSchemes grad(p) at every site of
+        // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
+        deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
         if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);       // AMI-face contribution to grad(p)
         detail::devicePool().phase("mom:matrix");
@@ -2694,7 +2715,7 @@ SimplecSnGrad simplecSnGrad(
         if (ctl_.divULinear) deviceDivCentralCoeffs(dm, phiInt_, mDiag, mUp, mLo);
         else if (ctl_.divULimitedV)
         {
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUlv, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUlv, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
             if (ctl_.gradULimitK > 0.0)
                 deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUlv, ctl_.gradULimitK,
                                      hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
@@ -2922,12 +2943,20 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> gUx[3], gUy[3], gUz[3];
         DeviceBuffer<scalar> gLUx[3], gLUy[3], gLUz[3];
         DeviceBuffer<scalar> gNOx[3], gNOy[3], gNOz[3];
+        // gS* = the leastSquares gradient (leastSquaresGrad.C), the base of each consumer whose entry resolves to it:
+        // the gradient linearUpwind names (luLsq) and grad(U) for the non-orthogonal correction (noLsq). The limited
+        // copies above then start from it, as cellLimitedGrad limits what its base scheme returns (cellLimitedGrad.C:86).
+        DeviceBuffer<scalar> gSx[3], gSy[3], gSz[3];
         DeviceBuffer<scalar> cycNbr[3], amiNbr[3];   // interface neighbour value per face, for the limiter
         const bool limitLU = (ctl_.gradULULimitK > 0.0);
         static const bool lapCorrDefault = std::getenv("BRAE_CONTROL_LAP_CORR_DEFAULT_GRAD") != nullptr;
         const bool limitNO = ctl_.nonOrth && ctl_.gradULimitK > 0.0 && !lapCorrDefault;
-        const bool sharedNO = limitNO && limitLU && ctl_.gradULULimitK == ctl_.gradULimitK;
+        const bool luLsq = ctl_.gradULULeastSq && (ctl_.linearUpwind || ctl_.lust);
+        const bool noLsq = ctl_.gradULeastSq && ctl_.nonOrth;
+        const bool sharedNO = limitNO && limitLU && ctl_.gradULULimitK == ctl_.gradULimitK && luLsq == noLsq;
         const bool ownNO = limitNO && !sharedNO;
+        // the Gauss gradient where a consumer takes it, which is every case that names no leastSquares
+        const bool gaussU = ((ctl_.linearUpwind || ctl_.lust) && !luLsq) || (ctl_.nonOrth && !noLsq);
         DeviceBuffer<scalar> amiURot[3];   // rotated AMI-interp of the CURRENT U (gradient face value + linearUpwind/non-orth nbr)
         if ((ctl_.linearUpwind || ctl_.lust || ctl_.nonOrth) && hasAMI_ && ami_.rotational)
             deviceAmiInterpolateVec(ami_, Uk_[0], Uk_[1], Uk_[2], amiURot[0], amiURot[1], amiURot[2]);
@@ -2937,16 +2966,25 @@ SimplecSnGrad simplecSnGrad(
                 DeviceBuffer<scalar> ubv;
                 if (gradUStored) deviceCopy(ubv, gradUBnd[l]);   // the stored freestream and inletOutlet values, as above
                 else                    deviceBCValue(dbU_.comp[l], Uk_[l], ubv);
-                deviceGaussGrad(dm, Uk_[l], ubv, gUx[l], gUy[l], gUz[l]);
-                if (hasCyclic_)
+                if (gaussU)
                 {
-                    if (cyc_.rotational) deviceCyclicAddGradRot(cyc_, Uk_[0], Uk_[1], Uk_[2], l, dm.V, gUx[l], gUy[l], gUz[l]);
-                    else interfaceAddGrad(cyc_, Uk_[l], dm.V, gUx[l], gUy[l], gUz[l]);
+                    deviceGaussGrad(dm, Uk_[l], ubv, gUx[l], gUy[l], gUz[l]);
+                    if (hasCyclic_)
+                    {
+                        if (cyc_.rotational) deviceCyclicAddGradRot(cyc_, Uk_[0], Uk_[1], Uk_[2], l, dm.V, gUx[l], gUy[l], gUz[l]);
+                        else interfaceAddGrad(cyc_, Uk_[l], dm.V, gUx[l], gUy[l], gUz[l]);
+                    }
+                    if (hasAMI_)
+                    {
+                        if (ami_.rotational) deviceAmiAddGradRot(ami_, Uk_[l], amiURot[l], dm.V, gUx[l], gUy[l], gUz[l]);
+                        else interfaceAddGrad(ami_, Uk_[l], dm.V, gUx[l], gUy[l], gUz[l]);
+                    }
                 }
-                if (hasAMI_)
+                // the same boundary values; no coupled interface here (the constructor refuses one beside a leastSquares
+                // entry)
+                if (luLsq || noLsq)
                 {
-                    if (ami_.rotational) deviceAmiAddGradRot(ami_, Uk_[l], amiURot[l], dm.V, gUx[l], gUy[l], gUz[l]);
-                    else interfaceAddGrad(ami_, Uk_[l], dm.V, gUx[l], gUy[l], gUz[l]);
+                    deviceLeastSquaresGrad(dm, Uk_[l], ubv, gSx[l], gSy[l], gSz[l]);
                 }
                 // grad(U) cellLimited Gauss linear <k>, into a SEPARATE buffer.
                 //
@@ -2985,17 +3023,17 @@ SimplecSnGrad simplecSnGrad(
                     }
                     if (limitLU)
                     {
-                        deviceCopy(gLUx[l], gUx[l]);
-                        deviceCopy(gLUy[l], gUy[l]);
-                        deviceCopy(gLUz[l], gUz[l]);
+                        deviceCopy(gLUx[l], luLsq ? gSx[l] : gUx[l]);
+                        deviceCopy(gLUy[l], luLsq ? gSy[l] : gUy[l]);
+                        deviceCopy(gLUz[l], luLsq ? gSz[l] : gUz[l]);
                         deviceCellLimitGrad(dm, Uk_[l], ubv, gLUx[l], gLUy[l], gLUz[l], ctl_.gradULULimitK,
                                             ifs, nIfs);
                     }
                     if (ownNO)
                     {
-                        deviceCopy(gNOx[l], gUx[l]);
-                        deviceCopy(gNOy[l], gUy[l]);
-                        deviceCopy(gNOz[l], gUz[l]);
+                        deviceCopy(gNOx[l], noLsq ? gSx[l] : gUx[l]);
+                        deviceCopy(gNOy[l], noLsq ? gSy[l] : gUy[l]);
+                        deviceCopy(gNOz[l], noLsq ? gSz[l] : gUz[l]);
                         deviceCellLimitGrad(dm, Uk_[l], ubv, gNOx[l], gNOy[l], gNOz[l], ctl_.gradULimitK,
                                             ifs, nIfs);
                     }
@@ -3019,9 +3057,13 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> corrV[3];
         // The linearUpwind family reads the NAMED (possibly limited) gradient; the non-orth laplacian
         // correction below keeps gU* (gradSchemes `default`). See the split at the gradient build above.
-        const DeviceBuffer<scalar>* LUx = limitLU ? gLUx : gUx;
-        const DeviceBuffer<scalar>* LUy = limitLU ? gLUy : gUy;
-        const DeviceBuffer<scalar>* LUz = limitLU ? gLUz : gUz;
+        const DeviceBuffer<scalar>* LUx = limitLU ? gLUx : (luLsq ? gSx : gUx);
+        const DeviceBuffer<scalar>* LUy = limitLU ? gLUy : (luLsq ? gSy : gUy);
+        const DeviceBuffer<scalar>* LUz = limitLU ? gLUz : (luLsq ? gSz : gUz);
+        // ...and the non-orthogonal correction's: the limited buffer it shares or owns, else grad(U)'s base
+        DeviceBuffer<scalar>* NOx = sharedNO ? gLUx : ownNO ? gNOx : (noLsq ? gSx : gUx);
+        DeviceBuffer<scalar>* NOy = sharedNO ? gLUy : ownNO ? gNOy : (noLsq ? gSy : gUy);
+        DeviceBuffer<scalar>* NOz = sharedNO ? gLUz : ownNO ? gNOz : (noLsq ? gSz : gUz);
         // DEShybrid: the DES sensor is a function of the CURRENT velocity gradient, nut and the filter
         // width, so sigma is rebuilt once per assembly and shared by the three components. Its gradient is
         // OF's fvc::grad(U), i.e. the gradSchemes `grad(U)` entry -- the same one kEpsilon's production
@@ -3030,7 +3072,7 @@ SimplecSnGrad simplecSnGrad(
         if (ctl_.desHybrid)
         {
             DeviceBuffer<scalar> gradU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
             if (ctl_.gradULimitK > 0.0)
                 deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
                                      hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
@@ -3066,9 +3108,6 @@ SimplecSnGrad simplecSnGrad(
                 throw std::runtime_error("brae: laplacianSchemes `limited corrected " + std::to_string(lapLimitU)
                                          + "` on the momentum laplacian across a cyclicAMI: the capped correction is not "
                                            "carried on an AMI face; refused rather than run the unlimited one");
-            DeviceBuffer<scalar>* NOx = sharedNO ? gLUx : ownNO ? gNOx : gUx;
-            DeviceBuffer<scalar>* NOy = sharedNO ? gLUy : ownNO ? gNOy : gUy;
-            DeviceBuffer<scalar>* NOz = sharedNO ? gLUz : ownNO ? gNOz : gUz;
             deviceLaplacianCorrFluxLimitedVec(dm, nuEff_f, Uk_[0], Uk_[1], Uk_[2], NOx, NOy, NOz, lapLimitU, lapFfcU);
             // ...but for psi = 0, whose cap is zero on a cyclic face as everywhere: deviceCyclicLapCorrFluxVec reads 0 as
             // `corrected`, the whole correction
@@ -3131,10 +3170,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 DeviceBuffer<scalar> lc;
                 // MEASURED: this took the unlimited gradient under `grad(U) cellLimited`, and the source then differed in
-                // 84,098 of 307,645 interior cells of the tutorial's coarse motorBike (JUPITER job 2641827).
-                DeviceBuffer<scalar>* NOx = sharedNO ? gLUx : ownNO ? gNOx : gUx;
-                DeviceBuffer<scalar>* NOy = sharedNO ? gLUy : ownNO ? gNOy : gUy;
-                DeviceBuffer<scalar>* NOz = sharedNO ? gLUz : ownNO ? gNOz : gUz;
+                // 84,098 of 307,645 interior cells of the tutorial's coarse motorBike (JUPITER job 2641827). The gradient
+                // is NOx/NOy/NOz, chosen before the loop.
                 if (lapLimitedU)
                 {
                     // the capped face fluxes made before the loop, a cyclic face's one-sided as interfaceAddLapCorr's
@@ -3164,6 +3201,9 @@ SimplecSnGrad simplecSnGrad(
                 gNOx[kk].resize(0);
                 gNOy[kk].resize(0);
                 gNOz[kk].resize(0);
+                gSx[kk].resize(0);
+                gSy[kk].resize(0);
+                gSz[kk].resize(0);
             }
             // constant body force (drives periodic channels) is an explicit momentum SOURCE: it must go into relaxSrc
             // so it feeds BOTH the predictor AND H()/HbyA (OF UEqn.H() includes fvOptions sources). Adding it only to
@@ -3321,6 +3361,9 @@ SimplecSnGrad simplecSnGrad(
             gNOx[l].resize(0);
             gNOy[l].resize(0);
             gNOz[l].resize(0);
+            gSx[l].resize(0);
+            gSy[l].resize(0);
+            gSz[l].resize(0);
         }
         if (nColour > 0)
         {
@@ -4072,7 +4115,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 DeviceBuffer<scalar> pbvS;
                 deviceBCValue(dbP_, dp_, pbvS);
-                deviceGaussGrad(dm, dp_, pbvS, gx, gy, gz);
+                deviceGradOf(dm, dp_, pbvS, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
                 if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
             }
@@ -4364,7 +4407,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceStoredFreestreamValues(dbP_, pbStored_, pbvTp);
             }
-            deviceGaussGrad(dm, dp_, pbvTp, gx, gy, gz);
+            deviceGradOf(dm, dp_, pbvTp, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
             if (hasCyclic_)
             {
                 deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
@@ -4427,7 +4470,7 @@ SimplecSnGrad simplecSnGrad(
                 {
                     deviceStoredFreestreamValues(dbP_, pbStored_, pbvN);
                 }
-                deviceGaussGrad(dm, dp_, pbvN, gx, gy, gz);
+                deviceGradOf(dm, dp_, pbvN, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
                 if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
             }
@@ -4784,7 +4827,7 @@ SimplecSnGrad simplecSnGrad(
         if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv2);
         if (pTraceActive()) pTraceDump("P5_pBoundary", pTraceIt_, pbv2);   // after BC evaluation
         DeviceBuffer<scalar> gnx,gny,gnz;
-        deviceGaussGrad(dm, dp_, pbv2, gnx,gny,gnz);
+        deviceGradOf(dm, dp_, pbv2, ctl_.gradPLeastSq, scalar(0), gnx, gny, gnz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gnx, gny, gnz, pJumpPtr());   // + cyclic-face contribution to grad(p)
         if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gnx,gny,gnz);       // + AMI-face contribution to grad(p)
         DeviceBuffer<scalar>* gn[3]={&gnx,&gny,&gnz};
@@ -5373,9 +5416,14 @@ SimplecSnGrad simplecSnGrad(
             DeviceBuffer<scalar> ffcCyc, ffcAmi;
             if (ctl_.nonOrth && pass > 0)   // pass 0 has pcorr == 0, so its gradient contributes nothing
             {
+                if (ctl_.gradPcorrLeastSq && (hasCyclic_ || hasAMI_))
+                {
+                    throw std::runtime_error("brae: correctPhi: grad(pcorr) resolves to `leastSquares` on a mesh with a "
+                                             "cyclic or cyclicAMI interface, which no least-squares fit here carries.");
+                }
                 DeviceBuffer<scalar> gx, gy, gz, pbv, sc;
                 deviceBCValue(dbPcorr_, pcorr, pbv);
-                deviceGaussGrad(dm, pcorr, pbv, gx, gy, gz);
+                deviceGradOf(dm, pcorr, pbv, ctl_.gradPcorrLeastSq, scalar(0), gx, gy, gz);   // gradSchemes grad(pcorr)
                 if (hasCyclic_) interfaceAddGrad(cyc_, pcorr, dm.V, gx, gy, gz);
                 if (hasAMI_)    interfaceAddGrad(ami_, pcorr, dm.V, gx, gy, gz);
                 deviceLaplacianCorrFlux(dm, onesF, gx, gy, gz, ffc);
@@ -6466,7 +6514,7 @@ SimplecSnGrad simplecSnGrad(
         {
             DeviceBuffer<scalar> gradU, S2;
             deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU,
-                        hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+                        hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
             deviceS2(gradU, nC_, S2);            // 2*magSqr(symm(gradU)); sqrt(S2) = OF's strainRate
             deviceGeneralizedNewtonianPowerLawMu(S2, th_.rho, ctl_.gnNuMin, ctl_.gnNuMax, ctl_.gnN, nuConst_);
             if (std::getenv("BRAE_GN_DEBUG"))

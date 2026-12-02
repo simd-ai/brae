@@ -593,7 +593,7 @@ public:
     {
         DeviceBuffer<scalar> g;
         deviceGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], g,
-                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
         return g.host();
     }
     std::vector<scalar> TBoundary() const

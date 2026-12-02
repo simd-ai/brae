@@ -258,15 +258,6 @@ try
         readTurbulenceModel(turbProps, ctl, {"pimpleFoam", false, true});
         secondName = ctl.sst ? "omega" : "epsilon";
     }
-    // a gradient this driver takes, resolved to leastSquares, is refused (refuseDeviceDriverLeastSquares)
-    {
-        std::vector<std::string> turb;
-        if (ctl.turbulent && !ctl.les)
-        {
-            turb = ctl.sa ? std::vector<std::string>{"nuTilda"} : std::vector<std::string>{"k", secondName};
-        }
-        refuseDeviceDriverLeastSquares(caseDir, turb, "pimpleFoam");
-    }
 
     // fvSolution -> ctl, through the SHARED reader. Must come AFTER the turbulence model is read: it
     // branches on ctl.turbulent/sa/sst to pick which scalar solver dicts to look at. "PIMPLE" is the
@@ -277,6 +268,20 @@ try
 
     // ---- mesh + start fields ----
     PrimitiveMesh m; m.read(caseDir + "/constant/polyMesh");
+    // a gradient this driver takes that resolves to leastSquares: fitted where DeviceSimpleSolver fits it, on a mesh with
+    // no coupled interface, and refused by name everywhere else (refuseDeviceDriverLeastSquares). After the mesh read,
+    // whose patch types say whether there is one.
+    {
+        bool coupled = false;
+        for (const auto& pi : m.patches())
+        {
+            coupled = coupled || coupledPatchType(pi.type);
+        }
+        const bool moving = meshMotion.active || vclMotion.active;
+        DeviceDriverLeastSquares scope = deviceDriverLeastSquares(ctl, moving && pimpleAlg.correctPhi, coupled);
+        scope.movingMesh = moving;
+        refuseDeviceDriverLeastSquares(caseDir, scope, "pimpleFoam");
+    }
     // cyclicACMI needs the face areas split by the overlap mask BEFORE cell volumes are computed --
     // the interface's faces are in the mesh twice. buildGeometryPatchesAndAMI is exactly g.build +
     // buildPatches on a mesh without one.
