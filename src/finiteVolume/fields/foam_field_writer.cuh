@@ -701,6 +701,40 @@ inline void writePatchEntry(
             os << ";\n";
         }
     }
+    else if (d.type == "turbulentInlet" && d.hasInletValue)
+    {
+        // turbulentInletFvPatchField::write (.C:156-163): fluctuationScale, referenceField, alpha (always), then the value.
+        // fluctuationScale and alpha are inputs the solve does not change, echoed from the entry they were read from
+        std::string fs = "(0 0 0)";
+        std::string alpha = "0.1";
+        if (!d.sourcePath.empty())
+        {
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+            auto joined = [](const std::vector<std::string>& v)
+            {
+                std::string out;
+                for (const std::string& t : v)
+                {
+                    out += (out.empty() ? "" : " ") + t;
+                }
+                return out;
+            };
+            if (e && e->find("fluctuationScale"))
+            {
+                fs = joined(*e->find("fluctuationScale"));
+            }
+            if (e && e->find("alpha"))
+            {
+                alpha = joined(*e->find("alpha"));
+            }
+        }
+        os << "        fluctuationScale " << fs << ";\n";
+        os << "        referenceField  ";
+        writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
+        os << "        alpha           " << alpha << ";\n";
+    }
     else if (d.hasInletValue)
     {
         // The slot under the key the type's own write() uses: outletInletFvPatchField.C:135 `outletValue`,

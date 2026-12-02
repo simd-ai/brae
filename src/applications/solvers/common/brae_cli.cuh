@@ -308,7 +308,8 @@ inline std::vector<Capability> capabilities()
         if (t == "fixedMean" || t == "fanPressure") note = "refused by simpleFoam (built once, never updated per step)";
         if (refused) note = "named so its refusal can say why; not implemented";
         // advective: rebuilt every updateCoeffs from the old-time patch values, which only gpuPimpleFoam's device path does
-        const bool advective = t == "advective" || t == "turbulentDigitalFilterInlet" || t == "turbulentDFSEMInlet";
+        const bool advective = t == "advective" || t == "turbulentDigitalFilterInlet" || t == "turbulentDFSEMInlet"
+                            || t == "turbulentInlet";
         if (advective) note = "on U only; refused by the other solvers and on any other field";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
                         refused ? "" : (advective ? "pimpleFoam" : "all"), "1 GPU", note));
@@ -865,7 +866,7 @@ inline int checkCommand(int argc, char** argv)
                 const bool always = listHas(patchFieldTypesAlwaysRefused(), t.second);
                 const bool frozen = (app == "simpleFoam") && (t.second == "fixedMean" || t.second == "fanPressure");
                 const bool advective = (t.second == "advective" || t.second == "turbulentDigitalFilterInlet"
-                                     || t.second == "turbulentDFSEMInlet")
+                                     || t.second == "turbulentDFSEMInlet" || t.second == "turbulentInlet")
                                     && (app != "pimpleFoam" || field != "U");
                 if (!known || always || frozen || advective)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +

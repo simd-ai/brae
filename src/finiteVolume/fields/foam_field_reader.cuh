@@ -1153,6 +1153,7 @@ inline FieldData<T> readField(const std::string& path)
                         ts.expect(";");
                     }
                     else if (key == "inletValue"     // inletOutlet inflow value (may be $internalField)
+                          || key == "referenceField" // turbulentInlet's mean (a Field entry of the patch's size)
                           || key == "outletValue")   // outletInlet OUTflow value -- the same slot, the
                     {                                // opposite flux branch (see OutletInletPatchField)
                         readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
