@@ -163,6 +163,10 @@ set_tests_properties(mapped_start_value_vs_openfoam PROPERTIES SKIP_RETURN_CODE 
 # mesh, three steps, every entry; the mixed form as the control.
 add_test(NAME pimple_wedge_laplacian_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_wedge_laplacian_vs_openfoam.sh)
 set_tests_properties(pimple_wedge_laplacian_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# movingCone's velocityComponentLaplacian motion, step by step: the moved points, meshPhi and the wall distance against
+# OpenFOAM's; the driver's own motion copy and the start's patches as the controls.
+add_test(NAME pimple_moving_mesh_motion_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_mesh_motion_vs_openfoam.sh)
+set_tests_properties(pimple_moving_mesh_motion_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
