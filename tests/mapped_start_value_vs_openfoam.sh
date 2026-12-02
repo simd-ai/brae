@@ -21,7 +21,9 @@
 # a gate of its own to come, which would otherwise swamp what this gate holds.
 # PREMISE: OpenFOAM's T1 and T2 differ, so the start-up value is visible at all.
 # CHECKS: each entry of every field at each written step/iteration on its own scale (nut's patch entries on nut's internal one):
-# rel <= BOUND. CONTROL, on T1 and S1: BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1 (the mapping at construction) must exceed BOUND.
+# rel <= BOUND, 2e-9, a decade above the worst measured (Arrhenius 6021759: T1 1.37e-10, T2 1.35e-10, S1 1.20e-10).
+# CONTROL, on T1 and S1: BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1 (the mapping at construction) must exceed BOUND: 3.5e-01 and
+# 6.3e-01 (6021759); the premise 3.5e-01. BRAE_MAPPED_START_BOUND=report reports without judging.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binaries.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,7 +31,7 @@ PBIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 SBIN="${BRAE_SIMPLE_BIN:-$ROOT/build/brae}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_MAPPED_START_BOUND:-report}
+BOUND=${BRAE_MAPPED_START_BOUND:-2e-9}
 
 [ -x "$PBIN" ] || { echo "SKIP: no brae_pimpleFoam at $PBIN"; exit 77; }
 [ -x "$SBIN" ] || { echo "SKIP: no brae at $SBIN"; exit 77; }
