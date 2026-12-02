@@ -15,10 +15,9 @@
 #   T2  T1 without the `value` entries: OpenFOAM maps at construction, the path brae already ran
 #   S1  simpleFoam/pitzDailyExptInlet itself with the `value $internalField` entries added (and `mapMethod nearest`),
 #       3 iterations
-# Every mapped entry says `mapMethod nearest`. The default, planar, differs from OpenFOAM on this boundaryData on its own
-# (its 35 y-stations at two z 0.173 apart: OpenFOAM's first inlet faces read epsilon 9635.5, 8539.8, 3886.0 and brae's
-# 9813.8, 8629.2, 2008.5, the start-up value aside; Arrhenius 6021717) -- an open defect of brae's planar triangulation with
-# a gate of its own to come, which would otherwise swamp what this gate holds.
+# Every mapped entry says `mapMethod nearest`, so this gate holds the start-up value alone. The default, planar, mapping is
+# held by tests/tvm_planar_vs_openfoam.sh: it differed from OpenFOAM on this boundaryData (epsilon 2008.5 for 3886.0 on the
+# third inlet face, Arrhenius 6021717) until OpenFOAM's pointToPointPlanarInterpolation was transcribed.
 # PREMISE: OpenFOAM's T1 and T2 differ, so the start-up value is visible at all.
 # CHECKS: each entry of every field at each written step/iteration on its own scale (nut's patch entries on nut's internal one):
 # rel <= BOUND, 2e-9, a decade above the worst measured (Arrhenius 6021759: T1 1.37e-10, T2 1.35e-10, S1 1.20e-10).

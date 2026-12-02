@@ -355,6 +355,10 @@ struct PatchFieldData
     T           mapOffsetValue{};
     std::string mapUnsupported;
     scalar      mapFilterRadius = 0; label mapFilterSweeps = 0;   // refused only as the ENGAGED pair
+    // `perturb`: the fraction of the bounding box the planar mapping perturbs the boundaryData points by before it
+    // triangulates them (pointToPointPlanarInterpolation.C:215-221). OpenFOAM's default when the entry is absent,
+    // MappedFile.C:48 getOrDefault 1e-5.
+    scalar      mapPerturb = 1.0e-5;
     scalar ablUref = 0, ablZref = 0, ablZ0 = 0.1, ablD = 0, ablKappa = 0.41, ablCmu = 0.09;
     // YGCJ curve-fit coefficients (atmBoundaryLayer.C:70-71 getOrDefault; .H:178-179). The DEFAULTS
     // make sqrt(C1*log(..)+C2) exactly 1, which is the only profile brae computed before these were
@@ -1093,7 +1097,9 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "perturb" && p.type == "timeVaryingMappedFixedValue")
                     {
-                        (void)ts.nextScalar();   // triangulation tie-break only; brae triangulates unperturbed
+                        // MappedFile.C:48; the planar mapping perturbs the points by it before triangulating
+                        // (pointToPointPlanarInterpolation.C:215-221), so it decides which triangle a face takes
+                        p.mapPerturb = ts.nextScalar();
                         ts.expect(";");
                     }
                     else if (key == "filterRadius" && p.type == "timeVaryingMappedFixedValue")
