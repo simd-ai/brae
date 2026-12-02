@@ -1018,6 +1018,9 @@ private:
     // ZDES2020 shielding, which is the only consumer; empty otherwise.
     DeviceBuffer<scalar> wallN_;
     DeviceBuffer<scalar> hwn_;    // per-cell wall-normal grid spacing (IDDES delta 3rd term); built only when ctl_.iddes
+    // IDDESDelta's delta field, min(max(max(Cw y, Cw hmax), hwn), hmax) (IDDESDelta.C:92-104), for a DEShybrid entry that
+    // names `delta` under IDDES; built with hmax_ and hwn_
+    DeviceBuffer<scalar> iddesDelta_;
     // Transient (PIMPLE) state: ddt scheme + time steps + old-time velocity levels (U.oldTime()[.oldTime()]), rotated by
     // advanceTime(). steadyState + empty old-time buffers in the default steady SIMPLE path, where ddt is a no-op.
     DdtScheme ddtScheme_ = DdtScheme::steadyState;

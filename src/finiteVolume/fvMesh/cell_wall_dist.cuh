@@ -248,7 +248,8 @@ inline std::vector<scalar> cellWallDist(
         std::vector<vector>& cellOrg,
         std::vector<vector>& cellNrm,
         std::vector<label>& cellSrc,
-        std::vector<label>& faceSrcOut)
+        std::vector<label>& faceSrcOut,
+        std::vector<vector>& faceNrmOut)
     {
         // cell -> faces adjacency (OF mesh_.cells()), CSR built from owner/neighbour
         interPhase::Nested timedWave("wallDist: the cell-to-face lists and the wave (host)");
@@ -493,6 +494,7 @@ inline std::vector<scalar> cellWallDist(
             }
         }
         faceSrcOut = std::move(faceSrc);
+        faceNrmOut = std::move(faceNrm);
     };
     std::vector<char> cellSet;
     std::vector<scalar> cellD2;
@@ -500,7 +502,8 @@ inline std::vector<scalar> cellWallDist(
     std::vector<vector> cellNrm;
     std::vector<label> cellSrc;
     std::vector<label> faceSrc;
-    // the face whose data the near-wall correction gives a cell (wallIndex), and whether it gave one
+    std::vector<vector> faceNrmAll;   // the wave's normal per mesh face (allFaceInfo's data), for the near-wall cells' n
+    // the face whose data the near-wall correction gives a cell (wallIndex, wallNormal), and whether it gave one
     std::vector<label> corrFace;
     std::vector<char> corrSet;
     // a runner that returns false did not run the wave at this call: the host's runs (patch_wave_cpp.cuh)
@@ -538,7 +541,8 @@ inline std::vector<scalar> cellWallDist(
             std::vector<vector> hostNrm;
             std::vector<label> hostSrc;
             std::vector<label> hostFaceSrc;
-            hostWave(hostSet, hostD2, hostOrg, hostNrm, hostSrc, hostFaceSrc);
+            std::vector<vector> hostFaceNrm;
+            hostWave(hostSet, hostD2, hostOrg, hostNrm, hostSrc, hostFaceSrc, hostFaceNrm);
             for (label c = 0; c < nCells; ++c)
             {
                 const bool same = cellSet[c] == hostSet[c]
@@ -555,7 +559,7 @@ inline std::vector<scalar> cellWallDist(
     }
     else
     {
-        hostWave(cellSet, cellD2, cellOrg, cellNrm, cellSrc, faceSrc);
+        hostWave(cellSet, cellD2, cellOrg, cellNrm, cellSrc, faceSrc, faceNrmAll);
     }
     for (label c = 0; c < nCells; ++c)
         if (cellSet[c]) y[c] = std::sqrt(cellD2[c]);
@@ -753,7 +757,7 @@ inline std::vector<scalar> cellWallDist(
         // the face itself are getPointNeighbours' (edge neighbours, then point-only ones) and these are the faces around
         // each of its points in turn: the minimum is the same, and the index differs only where two candidates other
         // than the face itself tie below it.
-        if (wallIndex)
+        if (wallIndex || wallNormal)
         {
             corrFace.assign(nCells, label(-1));
             corrSet.assign(nCells, 0);
@@ -804,7 +808,7 @@ inline std::vector<scalar> cellWallDist(
                 }
                 y[c] = best;
                 claimed[c] = 1;
-                if (wallIndex && !corrSet[c] && arg >= 0)
+                if ((wallIndex || wallNormal) && !corrSet[c] && arg >= 0)
                 {
                     corrFace[c] = wf[arg];   // nearestFace.insert(celli, wallPatch.addressing()[minFacei]): a mesh face
                     corrSet[c] = 1;
@@ -820,9 +824,34 @@ inline std::vector<scalar> cellWallDist(
     if (wallOrigin)
         for (label c = 0; c < nCells; ++c)
             if (cellSet[c]) (*wallOrigin)[c] = cellOrg[c];
+    // ...and wallDist::n(): the wave's normal, except on a cell the near-wall correction rewrote, which takes the data of
+    // the face that correction names (patchDataWave.C correct(): `cellData_[celli] = faceInfo[nearestFace[celli]].data()`)
+    // -- the same face wallIndex reads below, nWalls + minFacei read as a mesh face in the first pass. MEASURED on
+    // pimpleFoam/LES/surfaceMountedCube: with the wave's own normal there, IDDESDelta's delta differed from OpenFOAM's in
+    // 961 of 19,800 cells (a floor cell beside the cube took the floor's normal where OpenFOAM's took another face's;
+    // Arrhenius 6026722). CONTROL BRAE_CONTROL_WALL_NORMAL_WAVE_ONLY=1: the wave's normal everywhere, as before.
     if (wallNormal)
+    {
+        static const bool waveOnly = std::getenv("BRAE_CONTROL_WALL_NORMAL_WAVE_ONLY") != nullptr;
         for (label c = 0; c < nCells; ++c)
-            if (cellSet[c]) (*wallNormal)[c] = cellNrm[c];
+        {
+            if (!waveOnly && !corrSet.empty() && corrSet[c])
+            {
+                const label f = corrFace[c];
+                if (f < 0 || f >= nFaces || static_cast<std::size_t>(f) >= faceNrmAll.size())
+                {
+                    throw std::runtime_error("brae cellWallDist: the near-wall correction names face " + std::to_string(f)
+                                             + " for cell " + std::to_string(c) + ", outside the mesh's faces; refused "
+                                             "rather than read past the face list.");
+                }
+                (*wallNormal)[c] = faceNrmAll[static_cast<std::size_t>(f)];
+            }
+            else if (cellSet[c])
+            {
+                (*wallNormal)[c] = cellNrm[c];
+            }
+        }
+    }
     if (wallIndex)
     {
         wallIndex->assign(nCells, label(-1));

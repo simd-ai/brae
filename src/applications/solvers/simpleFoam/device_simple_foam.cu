@@ -3166,7 +3166,26 @@ SimplecSnGrad simplecSnGrad(
             // delta = the LES filter width the turbulence model itself uses -- lesDelta_ when the case
             // named one (maxDeltaxyz), else empty and every kernel falls back to cubeRootVol (V^(1/3)).
             // The scheme must agree with the model rather than pick a second, different width.
-            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, &lesDelta_);
+            // the delta field the entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
+            // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_
+            // (empty: cubeRootVol, as the kernel takes it). CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever
+            // the entry names, as before
+            static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
+            const DeviceBuffer<scalar>* dd = &lesDelta_;
+            if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
+            {
+                if (!ctl_.iddes)
+                {
+                    throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
+                                             "registers; OpenFOAM's lookup fails without it, and so does brae.");
+                }
+                dd = &hmax_;
+            }
+            else if (!lesDeltaOnly && ctl_.iddes)
+            {
+                dd = &iddesDelta_;
+            }
+            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
         }
         if (ctl_.linearUpwindV) deviceLinearUpwindVCorr(dm, phiInt_, LUx, LUy, LUz, Uk_[0], Uk_[1], Uk_[2], corrV[0], corrV[1], corrV[2]);
         // THE COLOUR RULE's systems (colourU_): each solved component's folded diagonal, source, view and
@@ -6105,7 +6124,9 @@ SimplecSnGrad simplecSnGrad(
         // normal, and it must come from the SAME method that produced y -- the wave carries
         // the seed face's normal, exactDistance takes the normal at the hit point. A case
         // that asks for it writes `nRequired yes` under wallDist (NACA4412 does).
-        const bool needWallN = ctl_.sa && ctl_.saCoeffs.zdes;
+        // ...and so does IDDESDelta's wall-normal spacing (IDDESDelta.C:54, `wallDist::New(mesh).n()`)
+        static const bool hwnVertex = std::getenv("BRAE_CONTROL_IDDES_HWN_VERTEX") != nullptr;
+        const bool needWallN = (ctl_.sa && ctl_.saCoeffs.zdes) || (ctl_.iddes && !hwnVertex);
         std::vector<vector> wallNormal;
         // `delta maxDeltaxyz`: OF's face-normal hmax, computed once (static geometry) and
         // shared by the sub-grid model, the DES length scale and DEShybrid.
@@ -6127,11 +6148,51 @@ SimplecSnGrad simplecSnGrad(
             }
             wallN_.copyFrom(packed);
         }
-        if (ctl_.iddes)   // IDDES filter widths (maxDeltaxyz + wall-normal spacing), uploaded once at setup
+        if (ctl_.iddes)   // IDDESDelta's hmax and wall-normal spacing, uploaded once at setup and after a move
         {
-            const std::vector<scalar> hmax = cellMaxDeltaXYZ(m);
+            // hmax as the case names it (readIddesDelta): maxDeltaxyz's face-normal width (maxDeltaxyz.C:44-79), or the larger
+            // of it and cubeRootVol (maxDeltaxyzCubeRootLESDelta.C:50-64). It was the cell's axis-aligned vertex extent,
+            // whatever the entry -- the same width on an axis-aligned hex, not on any other cell.
+            // CONTROL BRAE_CONTROL_IDDES_HMAX_BBOX=1: that extent, as before.
+            static const bool hmaxBBox = std::getenv("BRAE_CONTROL_IDDES_HMAX_BBOX") != nullptr;
+            std::vector<scalar> hmax = hmaxBBox ? cellMaxDeltaXYZ(m) : cellMaxDeltaFaceNormal(m, g, ctl_.iddesHmaxDeltaCoeff);
+            if (ctl_.iddesHmaxCubeRoot && !hmaxBBox)
+            {
+                const std::vector<scalar> cbrt = cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.iddesCubeRootDeltaCoeff);
+                for (std::size_t c = 0; c < hmax.size(); ++c)
+                {
+                    hmax[c] = std::max(hmax[c], cbrt[c]);
+                }
+            }
             hmax_.copyFrom(hmax);
-            hwn_.copyFrom(cellWallNormalSpacing(m, g, wallOrigin, hmax));
+            // the wall-normal spacing as OpenFOAM takes it (cellFaceToFaceNormalMax). It was the vertex extent along the
+            // direction from the nearest wall point, which near a corner or an edge is a diagonal. Witnessed cell by cell
+            // against OpenFOAM's IDDESDelta in tests/pimple_surfacemountedcube_vs_openfoam.sh (arm D1): under the control the
+            // delta moves in 1484 of 19,800 cells, and hmax in 18,600 under HMAX_BBOX once the mesh is rotated (Arrhenius
+            // 6030271). Neither was what put that case's fields off OpenFOAM's (6025961). CONTROL
+            // BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
+            const std::vector<scalar> hwn = hwnVertex ? cellWallNormalSpacing(m, g, wallOrigin, hmax)
+                                                      : cellFaceToFaceNormalMax(m, g, wallNormal);
+            hwn_.copyFrom(hwn);
+            // IDDESDelta's delta itself (IDDESDelta.C:92-104), for DEShybrid's `delta`
+            const scalar Cw = ctl_.sa ? ctl_.saCoeffs.Cw : ctl_.ksstCoeffs.Cw;
+            const std::vector<scalar> yh = y_.host();
+            std::vector<scalar> dI(hmax.size());
+            for (std::size_t c = 0; c < hmax.size(); ++c)
+            {
+                dI[c] = std::min(std::max(std::max(Cw*yh[c], Cw*hmax[c]), hwn[c]), hmax[c]);
+            }
+            iddesDelta_.copyFrom(dI);
+            if (stageDumpActive())
+            {
+                stageDump("stage_iddes_delta", iddesDelta_);
+            }
+            // the IDDESDelta inputs, beside stage_y, for a comparison with OpenFOAM's (tools/dumpSAIDDES writes y, hmax, delta)
+            if (stageDumpActive())
+            {
+                stageDump("stage_hmax", hmax_);
+                stageDump("stage_hwn", hwn_);
+            }
         }
     }
 

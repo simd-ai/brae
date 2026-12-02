@@ -16,13 +16,28 @@
 # THE ARM: every entry of p, U, nut and nuTilda at each step, on the larger of its own and its field's internal scale. The
 # case's gradSchemes say `default leastSquares`, so every gradient the step takes -- grad(p), grad(U) through SA-IDDES,
 # DEShybrid's linearUpwind grad(U) and its sigma, grad(nuTilda) -- is the least-squares fit (leastSquaresGrad.C).
-# THE OPEN GAP, and why the arm is judged against a second one. With gradSchemes `default Gauss linear` in BOTH codes (arm
-# G1, one switch) the case is still 2.1e-04 (nut, step 1) from OpenFOAM: a gap of the SA-IDDES / DEShybrid / IDDESDelta path
-# on this case, present without leastSquares and not localised yet (Arrhenius 6020033). A bound at round-off cannot hold
-# while it is open, and a bound at 1e-4 would hide it. So M1 is held to G1: the least-squares fit may add nothing beyond the
-# Gauss path's own distance, M1 <= RATIO x G1. MEASURED (6020033): M1 1.19e-04, G1 2.11e-04, a ratio of 0.56.
-# CONTROLS, each must exceed RATIO x G1: BRAE_CONTROL_DFSEM_EPSILON_LAST_FIRST (3.4e-01), BRAE_CONTROL_DFSEM_NO_FCORR
-# (4.8e-03), and BRAE_CONTROL_LSQ_AS_GAUSS (3.6e-01: every leastSquares gradient taken as Gauss, the driver before the fit).
+# G1, the same staging on `default Gauss linear` in both codes, holds the Gauss path on its own.
+# WHAT CLOSED THE GAP. With Gauss gradients the case was 2.1e-04 (nut, step 1) from OpenFOAM, and the leastSquares arm 6.0e-05
+# beyond that, until three defects were found here, each by one-switch variants and OpenFOAM's own SpalartAllmarasIDDES
+# dumped cell by cell (tools/dumpSAIDDES):
+#   - timeVaryingMappedFixedValue's start-up value (the nuTilda inlet's `value`), a gate of its own;
+#   - IDDESDelta's wall normal: a near-wall cell the distance correction rewrites takes the data of the face it names
+#     (patchDataWave.C), where brae took the wave's own -- delta off in 961 of 19,800 cells, G1 2.1e-04 -> 3.6e-10;
+#   - DEShybrid's delta field, which the entry names (`hmax` here) and brae did not read -- M1 6.0e-05 -> 2.0e-09.
+# CHECKS: M1 and G1, every entry at each step, rel <= BOUND, 2e-8 -- a decade above the worst measured (Arrhenius 6028733: M1
+# 1.97e-09, G1 3.63e-10).
+# CONTROLS, each must exceed BOUND: on M1 BRAE_CONTROL_DFSEM_EPSILON_LAST_FIRST (3.4e-01), BRAE_CONTROL_DFSEM_NO_FCORR (4.8e-03),
+# BRAE_CONTROL_LSQ_AS_GAUSS (3.6e-01), BRAE_CONTROL_DESHYBRID_LES_DELTA (6.0e-05); on G1 BRAE_CONTROL_WALL_NORMAL_WAVE_ONLY
+# (2.1e-04).
+# ARM D1, IDDESDelta cell by cell, when tools/dumpSAIDDES is built (libdumpSAIDDES.so; skipped otherwise): one step of the
+# Gauss staging with fixed inlets, OpenFOAM's SpalartAllmarasIDDESDump against brae's stage dumps.
+#   - As staged: y, hmax and delta in every cell within 1e-12 of OpenFOAM's (0 cells differ, 6030010). Controls, each must
+#     move delta: BRAE_CONTROL_WALL_NORMAL_WAVE_ONLY (961 cells), BRAE_CONTROL_IDDES_HWN_VERTEX (1484 cells; the wall spacing
+#     from the cell's vertices along the direction to the wall, not OpenFOAM's face-centre pairs along the wall normal).
+#   - Rotated 30 degrees about z (transformPoints, both codes on the same points), where a cell's axes are no longer the
+#     coordinate axes: hmax in every cell within 1e-12; control BRAE_CONTROL_IDDES_HMAX_BBOX (hmax from the vertex bounding
+#     box) must move it (18600 cells). Delta is not judged there: one cell of 19,800 takes another face's normal at a tie
+#     the rotation's round-off breaks differently (y to 6.8e-16, delta 2.2e-02 in that cell; 6030010).
 # BRAE_SMC_REPORT=1 reports the numbers without judging them.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -30,7 +45,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-RATIO=1.5
+BOUND=2e-8
 REPORT=${BRAE_SMC_REPORT:-}
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -182,26 +197,25 @@ arm()
     fi
 }
 
-check()   # <label> <worst> <G1's worst>
+check()   # <label> <worst>
 {
     case "$2" in RUN:*) say "$1: brae runs (${2#RUN: })" FAIL; return;; esac
-    case "$3" in RUN:*) say "G1: brae runs (${3#RUN: })" FAIL; return;; esac
     if [ -n "$REPORT" ]; then
-        say "$1, rel $2 (G1 $3; report only)" INFO
+        say "$1, rel $2 (report only)" INFO
     else
-        python3 -c "import sys; sys.exit(0 if float('$2') <= float('$RATIO') * float('$3') else 1)" \
-            && say "$1 within ${RATIO}x G1 (rel $2, G1 $3)" PASS || say "$1 within ${RATIO}x G1 (rel $2, G1 $3)" FAIL
+        python3 -c "import sys; sys.exit(0 if float('$2') <= float('$BOUND') else 1)" \
+            && say "$1 within $BOUND (worst $2)" PASS || say "$1 within $BOUND (worst $2)" FAIL
     fi
 }
 
-control()   # <label> <worst> <G1's worst>
+control()   # <label> <worst>
 {
     case "$2" in RUN:*) say "control $1: brae ran (${2#RUN: })" FAIL; return;; esac
     if [ -n "$REPORT" ]; then
         say "control $1: rel $2 (report only)" INFO
     else
-        python3 -c "import sys; sys.exit(0 if float('$2') > float('$RATIO') * float('$3') else 1)" \
-            && say "control $1 goes red (rel $2 > ${RATIO}x G1 $3)" PASS || say "control $1 goes red (rel $2, G1 $3)" FAIL
+        python3 -c "import sys; sys.exit(0 if float('$2') > float('$BOUND') else 1)" \
+            && say "control $1 goes red (rel $2)" PASS || say "control $1 goes red (rel $2)" FAIL
     fi
 }
 
@@ -254,16 +268,117 @@ cp -r "$G" "$G-of"
 runof "$G-of"
 rm -rf "$G-br"
 cp -r "$G" "$G-br"
-if ( cd "$G-br" && timeout 1800 "$BIN" -case . > log 2>&1 ); then
-    g1=$(judge4 "$G-of" "$G-br" "$T")
+g1run()   # [env...]: G1 by brae, its worst entry
+{
+    rm -rf "$G-br"
+    cp -r "$G" "$G-br"
+    if ( cd "$G-br" && env "$@" timeout 1800 "$BIN" -case . > log 2>&1 ); then
+        judge4 "$G-of" "$G-br" "$T"
+    else
+        echo "RUN: $(grep -v NOTICE "$G-br/log" | tail -1)"
+    fi
+}
+check "G1: the same staging on Gauss gradients, every entry of p,U,nut,nuTilda at $T" "$(g1run)"
+control "WALL_NORMAL_WAVE_ONLY: G1" "$(g1run BRAE_CONTROL_WALL_NORMAL_WAVE_ONLY=1)"
+check "M1: surfaceMountedCube, every entry of p,U,nut,nuTilda at $T" "$(arm4)"
+control "DFSEM_EPSILON_LAST_FIRST: M1" "$(arm4 BRAE_CONTROL_DFSEM_EPSILON_LAST_FIRST=1)"
+control "DFSEM_NO_FCORR: M1" "$(arm4 BRAE_CONTROL_DFSEM_NO_FCORR=1)"
+control "LSQ_AS_GAUSS: M1" "$(arm4 BRAE_CONTROL_LSQ_AS_GAUSS=1)"
+control "DESHYBRID_LES_DELTA: M1" "$(arm4 BRAE_CONTROL_DESHYBRID_LES_DELTA=1)"
+
+# ---- D1: IDDESDelta cell by cell against OpenFOAM's own SpalartAllmarasIDDES, dumped (tools/dumpSAIDDES)
+if [ ! -f "${FOAM_USER_LIBBIN:-/nonexistent}/libdumpSAIDDES.so" ]; then
+    say "D1: skipped -- libdumpSAIDDES.so not built (wmake libso in tools/dumpSAIDDES)" INFO
 else
-    g1="RUN: $(grep -v NOTICE "$G-br/log" | tail -1)"
+    d1stage()   # <dest> <rotate 0|1>
+    {
+        rm -rf "$1"
+        cp -r "$G" "$1"
+        python3 - "$1" <<'EOF'
+import re, sys
+c = sys.argv[1]
+p = c + '/system/controlDict'
+s = open(p).read()
+dt = re.search(r'(?m)^deltaT\s+([^;]+);', s).group(1)
+s = re.sub(r'(?m)^endTime\s[^;]*;', 'endTime         %s;' % dt, s)
+open(p, 'w').write(s)
+# fixed inlets: only the geometry is judged, and a rotated mesh would take the precursor's profile off its patch
+for f, v in (('U', 'uniform (1 0 0)'), ('nuTilda', 'uniform 1e-4')):
+    p = c + '/0/' + f
+    s = open(p).read()
+    m = re.search(r'\n(\s*)inlet\s*\{', s)
+    k = m.end()
+    d = 1
+    while d:
+        d += {'{': 1, '}': -1}.get(s[k], 0)
+        k += 1
+    ind = m.group(1)
+    s = s[:m.start()] + '\n' + ind + 'inlet\n' + ind + '{\n' + ind + '    type            fixedValue;\n' + ind + '    value           ' + v + ';\n' + ind + '}' + s[k:]
+    open(p, 'w').write(s)
+EOF
+        if [ "$2" = 1 ]; then
+            ( cd "$1" && transformPoints -rotate-angle '((0 0 1) 30)' > log.transform 2>&1 ) || { echo "FAIL: transformPoints"; exit 1; }
+        fi
+        cp -r "$1" "$1-of"
+        sed -i 's/^\( *LESModel *\)SpalartAllmarasIDDES;/\1SpalartAllmarasIDDESDump;/' "$1-of/constant/turbulenceProperties"
+        python3 - "$1-of/system/controlDict" <<'EOF'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+m = re.search(r'(?m)^libs\s*\(([^)]*)\);', s)
+s = (s[:m.start()] + 'libs (' + m.group(1).rstrip() + ' "libdumpSAIDDES.so");' + s[m.end():]) if m else s + '\nlibs ("libdumpSAIDDES.so");\n'
+open(p, 'w').write(s)
+EOF
+        ( cd "$1-of" && BRAE_DUMP_ITER=1 pimpleFoam > log 2>&1 ) || { echo "FAIL: OpenFOAM (D1)"; tail -5 "$1-of/log"; exit 1; }
+    }
+    d1run()   # <staged> <which y|hmax|delta> [env...]: "<worst rel> <cells off>" of brae's against OpenFOAM's dump
+    {
+        local c=$1 which=$2
+        shift 2
+        rm -rf "$c-br"
+        cp -r "$c" "$c-br"
+        mkdir -p "$c-br/stage"
+        ( cd "$c-br" && env "$@" BRAE_DUMP_STAGE="$c-br/stage" "$BIN" -case . > log 2>&1 ) || { echo "RUN"; return; }
+        python3 - "$c-of/saIddes_dump.txt" "$c-br/stage" "$which" <<'EOF'
+import sys
+d = [l.split() for l in open(sys.argv[1]) if not l.startswith('#') and l.strip()]
+col, name = {'y': (0, 'stage_y'), 'hmax': (1, 'stage_hmax'), 'delta': (2, 'stage_iddes_delta')}[sys.argv[3]]
+br = [float(x) for x in open(sys.argv[2] + '/' + name).read().split('\n')[1:] if x.strip()]
+of = [float(r[col]) for r in d]
+if len(br) != len(of):
+    print('inf %d' % len(of))
+    sys.exit(0)
+sc = max(abs(x) for x in of)
+rel = [abs(a - b) / sc for a, b in zip(of, br)]
+print('%.3e %d' % (max(rel), sum(1 for x in rel if x > 1e-12)))
+EOF
+    }
+    d1check()   # <label> <"rel n">: within 1e-12 in every cell
+    {
+        set -- "$1" $2
+        [ "$2" = RUN ] && { say "$1: brae runs" FAIL; return; }
+        [ "$3" = 0 ] && say "$1: every cell within 1e-12 of OpenFOAM's (worst $2)" PASS \
+            || say "$1: $3 cells off OpenFOAM's (worst $2)" FAIL
+    }
+    d1control()   # <label> <"rel n">: some cell must move
+    {
+        set -- "$1" $2
+        [ "$2" = RUN ] && { say "control $1: brae runs" FAIL; return; }
+        [ "$3" != 0 ] && say "control $1 goes red ($3 cells, worst $2)" PASS \
+            || say "control $1 goes red (no cell moved)" FAIL
+    }
+    D=$W/D1
+    d1stage "$D" 0
+    for q in y hmax delta; do
+        d1check "D1 $q, as staged" "$(d1run "$D" $q)"
+    done
+    d1control "WALL_NORMAL_WAVE_ONLY: D1 delta" "$(d1run "$D" delta BRAE_CONTROL_WALL_NORMAL_WAVE_ONLY=1)"
+    d1control "IDDES_HWN_VERTEX: D1 delta" "$(d1run "$D" delta BRAE_CONTROL_IDDES_HWN_VERTEX=1)"
+    DR=$W/D1r
+    d1stage "$DR" 1
+    d1check "D1 hmax, rotated 30 degrees" "$(d1run "$DR" hmax)"
+    d1control "IDDES_HMAX_BBOX: D1 hmax rotated" "$(d1run "$DR" hmax BRAE_CONTROL_IDDES_HMAX_BBOX=1)"
 fi
-say "G1: the Gauss path's own distance from OpenFOAM, rel $g1 (the open gap)" INFO
-check "M1: surfaceMountedCube, every entry of p,U,nut,nuTilda at $T" "$(arm4)" "$g1"
-control "DFSEM_EPSILON_LAST_FIRST: M1" "$(arm4 BRAE_CONTROL_DFSEM_EPSILON_LAST_FIRST=1)" "$g1"
-control "DFSEM_NO_FCORR: M1" "$(arm4 BRAE_CONTROL_DFSEM_NO_FCORR=1)" "$g1"
-control "LSQ_AS_GAUSS: M1" "$(arm4 BRAE_CONTROL_LSQ_AS_GAUSS=1)" "$g1"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

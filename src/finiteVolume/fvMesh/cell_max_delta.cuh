@@ -104,6 +104,52 @@ inline std::vector<scalar> cellWallNormalSpacing(
 // (maxDeltaxyz.C:118). On a Cartesian hex that is exactly max(dx, dy, dz) and agrees with the vertex
 // bounding box above; on a curvilinear or skewed cell it does not, which is why this is a separate
 // function rather than a rename. cellMaxDeltaXYZ stays the IDDES hmax it has always been.
+// IDDESDelta's wall-normal spacing, faceToFacenMax (IDDESDelta.C:56-90): per cell, the largest n & (fc_j - fc_i) over every
+// ordered pair of the cell's face centres, n the cell's wall-normal vector wallDist::n() -- the nearest wall face's unit
+// normal, which brae's wave carries (cellWallDist's wallNormal). A cell the wave never reaches has n = 0 there, and so 0.
+inline std::vector<scalar> cellFaceToFaceNormalMax(
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    const std::vector<vector>& n)
+{
+    const label nCells = m.nCells();
+    const label nFaces = m.nFaces();
+    const label nIntF  = m.nInternalFaces();
+    const std::vector<label>& own = m.owner();
+    const std::vector<label>& nei = m.neighbour();
+    const std::vector<vector>& Cf = g.Cf();
+    // each cell's faces, in mesh order (cells[celli] lists them so, owner faces and neighbour faces alike)
+    std::vector<std::vector<label>> cellFaces(static_cast<std::size_t>(nCells));
+    for (label f = 0; f < nFaces; ++f)
+    {
+        cellFaces[static_cast<std::size_t>(own[f])].push_back(f);
+    }
+    for (label f = 0; f < nIntF; ++f)
+    {
+        cellFaces[static_cast<std::size_t>(nei[f])].push_back(f);
+    }
+    std::vector<scalar> h(static_cast<std::size_t>(nCells), scalar(0));
+    for (label c = 0; c < nCells; ++c)
+    {
+        const vector& nc = n[static_cast<std::size_t>(c)];
+        scalar maxDelta = 0.0;
+        const std::vector<label>& cf = cellFaces[static_cast<std::size_t>(c)];
+        for (const label fi : cf)
+        {
+            for (const label fj : cf)
+            {
+                const scalar ndfc = nc.x*(Cf[fj].x - Cf[fi].x) + nc.y*(Cf[fj].y - Cf[fi].y) + nc.z*(Cf[fj].z - Cf[fi].z);
+                if (ndfc > maxDelta)
+                {
+                    maxDelta = ndfc;
+                }
+            }
+        }
+        h[static_cast<std::size_t>(c)] = maxDelta;
+    }
+    return h;
+}
+
 inline std::vector<scalar> cellMaxDeltaFaceNormal(
     const PrimitiveMesh& m,
     const FvGeometry& g,
