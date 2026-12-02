@@ -15,8 +15,12 @@
 #       gradient. The gradient is a difference of two fluxes far larger than it, so it carries their round-off: OpenFOAM against
 #       itself differs there by ~1e-2 (tests/pimple_fixed_flux_pressure_vs_openfoam.sh).
 #   R1  OpenFOAM restarted from brae's write against OpenFOAM restarted from its own, one iteration on: every entry of U, p, k,
-#       epsilon and nut within BOUND.
-# CONTROL, asserted red on both: BRAE_CONTROL_STEADY_FFP_NO_GRADIENT=1 (no gradient written, as before).
+#       epsilon and nut within BOUND on the larger of its own and its field's scale; and the outlet gradient that restart writes,
+#       on its own scale, within GBOUND (a missing gradient is ~1e-6 against p's ~48, so on p's scale it would read as small).
+# MEASURED (Arrhenius 6048330): W1 1.3e-04; R1 1.9e-11 (nut), its gradient 7.8e-05. BOUND 2e-10, a decade above R1; GBOUND
+# 1e-1 holds the gradient to OpenFOAM's own round-off on it (1.5e-02 against itself, above).
+# CONTROL, asserted red on all three: BRAE_CONTROL_STEADY_FFP_NO_GRADIENT=1 (no gradient written, as before): W1 missing, R1
+# 3.0e-09 (nut), its gradient 0.98.
 # BRAE_FFPW_REPORT=1 reports the numbers without judging them.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -24,7 +28,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=1e-6
+BOUND=2e-10
 GBOUND=1e-1
 REPORT=${BRAE_FFPW_REPORT:-}
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -128,9 +132,10 @@ print('%.3e %s %s' % worst)
 EOF
 }
 
-gradient()   # <oracle case> <brae case>: the outlet gradient's rel on its own scale, inf when brae wrote none
+gradient()   # <oracle case> <other case> <time>: the outlet gradient's rel on its own scale, inf when the other wrote none
 {
-    python3 "$CMP" "$1" "$2" 5 p | awk '$3 == "outlet.gradient" { print $10; found = 1 } END { if (!found) print "inf" }'
+    python3 "$CMP" "$1" "$2" "$3" p | awk '$3 == "outlet.gradient" { found = 1; print (/only/ || $10 == "") ? "inf" : $10 }
+                                         END { if (!found) print "inf" }'
 }
 
 judge()   # <label> <value> <bound> <hold|red> [where]
@@ -163,21 +168,25 @@ arm()   # <tag> [env...]: brae's five iterations, then W1 and R1 for that write
         return
     fi
     local g
-    g=$(gradient "$C-of" "$b")
+    g=$(gradient "$C-of" "$b" 5)
     if ! restart "$b" "$W/R-$tag"; then
-        echo "$g RUN"
+        echo "$g RUN RUN"
         return
     fi
+    local rg
+    rg=$(gradient "$W/R-of" "$W/R-$tag" 6)
     set -- $(worst "$W/R-of" "$W/R-$tag" 6 U p k epsilon nut)
-    echo "$g $1 $2:$3"
+    echo "$g $1 $2:$3 $rg"
 }
 
 set -- $(arm br)
 judge "W1: brae's written outlet gradient against OpenFOAM's" "$1" $GBOUND hold
 judge "R1: OpenFOAM restarted from brae's write, every entry one iteration on" "$2" $BOUND hold "${3:-}"
+judge "R1: the outlet gradient that restart writes, on its own scale" "${4:-RUN}" $GBOUND hold
 set -- $(arm nog BRAE_CONTROL_STEADY_FFP_NO_GRADIENT=1)
 judge "STEADY_FFP_NO_GRADIENT: W1" "$1" $GBOUND red
 judge "STEADY_FFP_NO_GRADIENT: R1" "$2" $BOUND red "${3:-}"
+judge "STEADY_FFP_NO_GRADIENT: R1's outlet gradient" "${4:-RUN}" $GBOUND red
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
