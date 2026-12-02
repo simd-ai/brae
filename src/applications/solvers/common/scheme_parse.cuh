@@ -175,6 +175,76 @@ inline std::string fvSchemesBlock(const std::string& all, const std::string& nam
 // Whole-word match, so "uncorrected" does not match "corrected" and "linearUpwind" does not match
 // "linear". Hoisted out of parseFvSchemesControls, where it was a local lambda, so the limiter-gradient
 // resolver below uses the SAME predicate rather than a second copy that could drift from it.
+// The ddtSchemes entries a ddt term could take that are not the default's, as `keyword scheme` pairs. OpenFOAM resolves a
+// term's scheme by the term's own name before `default` (schemesLookupDetail.C:76-89): fvm::ddt(U) and fvc::ddtCorr(U, phi)
+// ask for `ddt(U)`, a closure's fvm::ddt(k) for `ddt(k)` (fvmDdt.C:83, fvcDdt.C:180), and a quoted keyword is a regex any of
+// them may match. A keyword of neither kind names no ddt term: `U` is what an advective patch looks up
+// (advectiveFvPatchField.C:180-183), read where it is used. Whitespace is normalised, so two spellings of one scheme agree.
+inline std::vector<std::string> namedDdtEntriesOffDefault(const std::string& caseDir)
+{
+    std::string body = fvSchemesBlock(readFvSchemesText(caseDir), "ddtSchemes");
+    if (!body.empty() && body[0] == '{') body.erase(0, 1);
+    std::vector<std::pair<std::string, std::string>> st;
+    std::string def;
+    std::size_t a = 0;
+    while (a < body.size())
+    {
+        const std::size_t e = body.find(';', a);
+        const std::string raw = body.substr(a, e == std::string::npos ? std::string::npos : e - a);
+        a = (e == std::string::npos) ? body.size() : e + 1;
+        std::string norm;
+        for (char ch : raw)
+        {
+            const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
+            if (ws)
+            {
+                if (!norm.empty() && norm.back() != ' ')
+                {
+                    norm += ' ';
+                }
+            }
+            else
+            {
+                norm += ch;
+            }
+        }
+        while (!norm.empty() && norm.front() == ' ')
+        {
+            norm.erase(0, 1);
+        }
+        while (!norm.empty() && norm.back() == ' ')
+        {
+            norm.pop_back();
+        }
+        const std::size_t k = norm.find(' ');
+        if (k == std::string::npos)
+        {
+            continue;
+        }
+        const std::string kw = norm.substr(0, k);
+        const std::string val = norm.substr(k + 1);
+        if (kw == "default")
+        {
+            def = val;
+        }
+        else
+        {
+            st.emplace_back(kw, val);
+        }
+    }
+    std::vector<std::string> off;
+    for (const auto& e : st)
+    {
+        const bool quoted = e.first.size() > 1 && e.first.front() == '"' && e.first.back() == '"';
+        const bool term = e.first.rfind("ddt(", 0) == 0;
+        if ((quoted || term) && e.second != def)
+        {
+            off.push_back(e.first + " " + e.second);
+        }
+    }
+    return off;
+}
+
 // One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block, the keyword's own entry if any,
 // else `default` (whitespace normalised, a quoted keyword unquoted). Keys such as `laplacian(diffusivity,cellMotionU)`
 // and `div(phi,k)` are matched as written, which FoamDict's key lookup does not do for them. Empty: neither found.
