@@ -6166,9 +6166,11 @@ SimplecSnGrad simplecSnGrad(
             }
             hmax_.copyFrom(hmax);
             // the wall-normal spacing as OpenFOAM takes it (cellFaceToFaceNormalMax). It was the vertex extent along the
-            // direction from the nearest wall point, which near a corner or an edge is a diagonal. NOT the cause of
-            // surfaceMountedCube's IDDES gap: there both this and hmax leave the fields unchanged (Arrhenius 6025961, the
-            // controls identical to four digits). CONTROL BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
+            // direction from the nearest wall point, which near a corner or an edge is a diagonal. Witnessed cell by cell
+            // against OpenFOAM's IDDESDelta in tests/pimple_surfacemountedcube_vs_openfoam.sh (arm D1): under the control the
+            // delta moves in 1484 of 19,800 cells, and hmax in 18,600 under HMAX_BBOX once the mesh is rotated (Arrhenius
+            // 6030271). Neither was what put that case's fields off OpenFOAM's (6025961). CONTROL
+            // BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
             const std::vector<scalar> hwn = hwnVertex ? cellWallNormalSpacing(m, g, wallOrigin, hmax)
                                                       : cellFaceToFaceNormalMax(m, g, wallNormal);
             hwn_.copyFrom(hwn);
