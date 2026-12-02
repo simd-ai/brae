@@ -162,6 +162,10 @@ public:
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
+    // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
+    // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
+    // 2, the epsilon|omega slot 3) -- once
+    void applyMappedStart(int field);
     // PIMPLE-foundation composable phase 1: the momentum predictor -- assemble div(phi,U) - laplacian(nuEff,U)
     // - fvc::div(nuEff dev2(grad U)^T) + fvOptions/MRF/limiters + body force, relax, and solve each U component
     // (BiCGStab/GaussSeidel). Fills Uk_ + the shared members mDiagR/mUp/mLo/iC/bCb/relaxSrc (the relaxed matrix
@@ -1199,6 +1203,11 @@ private:
     // after the momentum solve and after the velocity correction. Empty without a freestream patch, and
     // under the control BRAE_CONTROL_FREESTREAM_REEVALUATE=1 (the re-derivation this replaced).
     DeviceBuffer<scalar> UbStored_[3];
+    // applyMappedStart's data: per field, the device boundary faces of its timeVaryingMappedFixedValue patches that started
+    // from the file's value, and their mapped values per component
+    std::vector<label> mappedStartIdx_[4];
+    std::vector<scalar> mappedStartVal_[4][3];
+    bool mappedStartPending_[4] = {false, false, false, false};
     // ...and p's, for freestreamPressure: what p's last evaluate left and p.relax() then relaxed with the field
     // (GeometricField::relax assigns the boundary too, `operator==(prevIter() + alpha*(*this - prevIter()))`).
     // The momentum assembly's grad(p) and the velocity correction's read it. pbPrev_ is prevIter()'s, taken

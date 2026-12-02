@@ -151,6 +151,12 @@ add_test(NAME pimple_leastsquares_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}
 set_tests_properties(pimple_leastsquares_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_CLI_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# timeVaryingMappedFixedValue's start-up value (the dictionary's `value` until the field's first update), on pimpleFoam and
+# simpleFoam: pitzDaily with the experimental inlet, with and without the entries, and pitzDailyExptInlet; a control
+add_test(NAME mapped_start_value_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/mapped_start_value_vs_openfoam.sh)
+set_tests_properties(mapped_start_value_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # fixedFluxPressure on pimpleFoam's device driver: constrainPressure's gradient on pitzDaily's outlet (a zeroGradient U) and
 # walls, every entry of p, U and the turbulence fields at steps 1-3, the written gradient included, against OpenFOAM, a control.
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)

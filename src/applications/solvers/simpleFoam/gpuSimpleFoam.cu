@@ -508,11 +508,15 @@ int main(int argc, char** argv)
         refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true);
         GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
         U.evaluateBoundary();
+        // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update
+        // (DeviceSimpleSolver::applyMappedStart); the start-up flux reads it, as OpenFOAM's createPhi does
+        startMappedFromValue<vector>(U.boundary);
         const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
         refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
         p.evaluateBoundary();
+        startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
         // pressure needs a reference iff NO p patch fixes the value (singular all-Neumann system, e.g. closed
         // lid-driven cavity / fixedFluxPressure-walled domains). Then adjustPhi + pEqn.setReference (OF needReference).
         ctl.needRef = true;
@@ -556,6 +560,8 @@ int main(int argc, char** argv)
         }
         TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
                                                    "gpuSimpleFoam", true);
+        startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
+        startMappedFromValue<scalar>(tf.eps.boundary);
 
         // MRF rotating zone (constant/MRFProperties + polyMesh/cellZones), if present
         const MRFConfig mrfCfg = readMRFProperties(caseDir + "/constant");

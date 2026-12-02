@@ -1125,13 +1125,25 @@ template <typename T>
 class TimeVaryingMappedPatchField : public FixedValuePatchField<T>
 {
 public:
+    // `startValue` is the dictionary's `value`, empty when it has none. OpenFOAM's dictionary constructor takes it when
+    // present and maps only at the first updateCoeffs (timeVaryingMappedFixedValueFvPatchField.C:69-76, `if
+    // (!this->readValueEntry(dict)) evaluate()`), so until the field's first assembly every reader -- createPhi's flux, a
+    // turbulence model's validate(), a `calculated` nut built from it, grad(p) in the first UEqn -- sees the file's
+    // value. MEASURED on pimpleFoam/LES/surfaceMountedCube: its nuTilda inlet says `value $internalField`; mapping at
+    // construction put the start-up inlet nut and so the first UEqn 2.2e-05 (U) from OpenFOAM, exact with the entry
+    // removed (Arrhenius 6020932).
+    // The patch is still CONSTRUCTED mapped, as before: a solver that never hands the mapped values over would otherwise
+    // hold the file's value for good. A solver that does -- DeviceSimpleSolver, at each field's first update
+    // (applyMappedStart) -- calls startFromValue() on the fields it builds, before anything reads them.
+    // CONTROL BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1: startFromValue does nothing, the mapping at construction as before.
     TimeVaryingMappedPatchField(
         const FvPatch& p,
         const std::vector<vector>& pts,
         const std::vector<T>& vals,
         bool nearest,
         bool hasOffset,
-        const T& offset)
+        const T& offset,
+        const std::vector<T>& startValue = {})
         : FixedValuePatchField<T>(p, false, T{},
                                   applyOffset(nearest ? mapNearest(p, pts, vals)
                                                       : mapPlanar(p, pts, vals),
@@ -1140,7 +1152,33 @@ public:
           vals_(vals),
           nearest_(nearest),
           hasOffset_(hasOffset),
-          offset_(offset) {}
+          offset_(offset),
+          startValue_(startValue.size() == static_cast<std::size_t>(p.size) ? startValue : std::vector<T>())
+    {
+    }
+
+    // the file's value, standing until the first update, for a solver that hands the mapped values over then
+    void startFromValue()
+    {
+        static const bool atConstruction = std::getenv("BRAE_CONTROL_MAPPED_AT_CONSTRUCTION") != nullptr;
+        if (atConstruction || startValue_.empty() || startPending_)
+        {
+            return;
+        }
+        mapped_ = this->value();
+        this->setStoredValues(startValue_);
+        startPending_ = true;
+    }
+    bool startPending() const { return startPending_; }
+    const std::vector<T>& mappedValues() const { return startPending_ ? mapped_ : this->value(); }
+    void takeMapped()
+    {
+        if (startPending_)
+        {
+            this->setStoredValues(mapped_);
+            startPending_ = false;
+        }
+    }
 
     // THE SAMPLE TABLE IS KEPT so the profile can be re-interpolated at the CHILDREN's face centres,
     // which is what OpenFOAM's own autoMap achieves by throwing the interpolator away:
@@ -1237,7 +1275,24 @@ private:
     bool                nearest_;
     bool                hasOffset_;
     T                   offset_;
+    std::vector<T>      startValue_;           // the dictionary's `value`, empty when it has none
+    std::vector<T>      mapped_;               // the mapped values while the file's value stands (startPending_)
+    bool                startPending_ = false;
 };
+
+// startFromValue on every timeVaryingMappedFixedValue patch of a field's patch list (see the class)
+template <typename T, typename PatchList>
+inline void startMappedFromValue(PatchList& boundary)
+{
+    for (auto& pf : boundary)
+    {
+        auto* tvm = dynamic_cast<TimeVaryingMappedPatchField<T>*>(pf.get());
+        if (tvm)
+        {
+            tvm->startFromValue();
+        }
+    }
+}
 
 // zeroGradient: boundary value == adjacent internal cell value.
 template <typename T>
@@ -4633,8 +4688,20 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 "brae: timeVaryingMappedFixedValue on patch '" + p.name + "' engages the "
                 "filterRadius/filterSweeps smoothing pair, which brae does not implement.");
         if (d.hasMapData)
+        {
+            // the dictionary's `value`, the start-up value OpenFOAM keeps until the first update (see the class)
+            std::vector<T> startValue;
+            if (d.hasValue && d.valueUniform)
+            {
+                startValue.assign(static_cast<std::size_t>(p.size), d.uniformValue);
+            }
+            else if (d.hasValue && d.values.size() == static_cast<std::size_t>(p.size))
+            {
+                startValue = d.values;
+            }
             return std::make_unique<TimeVaryingMappedPatchField<T>>(
-                p, d.mapPoints, d.mapValues, d.mapMethodNearest, d.hasMapOffset, d.mapOffsetValue);
+                p, d.mapPoints, d.mapValues, d.mapMethodNearest, d.hasMapOffset, d.mapOffsetValue, startValue);
+        }
         // No mapped data: OF would FATAL here (the `value` entry is only the initial field, not a substitute for
         // boundaryData). Throw rather than silently degrade to fixedValue/zeroGradient -- masks a misconfigured case.
         throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + p.name +

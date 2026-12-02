@@ -263,6 +263,43 @@ SimplecSnGrad simplecSnGrad(
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), what);
     }
 
+    namespace
+    {
+    // the device boundary faces (uncoupled patches in order, the device boundary's layout) of `f`'s
+    // timeVaryingMappedFixedValue patches that start from the file's value, and their mapped values per component
+    template <typename T>
+    bool collectMappedStart(
+        const GeometricField<T>& f,
+        const std::vector<FvPatch>& fvp,
+        std::vector<label>& idx,
+        std::vector<scalar> (&vals)[3])
+    {
+        label off = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const auto* tvm = dynamic_cast<const TimeVaryingMappedPatchField<T>*>(f.boundary[pi].get());
+            if (tvm && tvm->startPending())
+            {
+                const std::vector<T>& mv = tvm->mappedValues();
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    idx.push_back(off + i);
+                    for (int c = 0; c < (std::is_same<T, vector>::value ? 3 : 1); ++c)
+                    {
+                        vals[c].push_back(component(mv[static_cast<std::size_t>(i)], c));
+                    }
+                }
+            }
+            off += fvp[pi].size;
+        }
+        return !idx.empty();
+    }
+    }   // namespace
+
     DeviceSimpleSolver::DeviceSimpleSolver(
         const PrimitiveMesh& m,
         const FvGeometry& g,
@@ -442,6 +479,8 @@ SimplecSnGrad simplecSnGrad(
         }
         dbU_  = buildDeviceVectorBoundary(U, fvp, g);
         dbP_  = buildDeviceBoundary(p, fvp, g);
+        mappedStartPending_[0] = collectMappedStart(U, fvp, mappedStartIdx_[0], mappedStartVal_[0]);
+        mappedStartPending_[1] = collectMappedStart(p, fvp, mappedStartIdx_[1], mappedStartVal_[1]);
         // fixedFluxPressure: the pressure corrector runs constrainPressure on every assembly (constrainPressure.C:60-77),
         // incompressible only -- setCompressible refuses it, where the compressible drivers' divisor and mass flux differ.
         // nSnGradFaces counts exactly the updateable-snGrad faces, so a plain fixedGradient (legitimately
@@ -1251,10 +1290,12 @@ SimplecSnGrad simplecSnGrad(
             {
                 dbK_   = buildDeviceBoundary(*k, fvp, g);        // SA: the "k" slot holds nuTilda
                 dk_.copyFrom(k->internal);
+                mappedStartPending_[2] = collectMappedStart(*k, fvp, mappedStartIdx_[2], mappedStartVal_[2]);
                 if (!ctl_.sa)
                 {
                     dbEps_ = buildDeviceBoundary(*eps, fvp, g);
                     de_.copyFrom(eps->internal);   // 2nd scalar (omega/eps); SA has none
+                    mappedStartPending_[3] = collectMappedStart(*eps, fvp, mappedStartIdx_[3], mappedStartVal_[3]);
                 }
                 if (ctl_.sst || ctl_.sa)
                 {
@@ -1647,6 +1688,9 @@ SimplecSnGrad simplecSnGrad(
         // (kEpsilon.C:216, and every other model does the same). The report stays empty, which is also
         // what OF prints: no "Solving for k" lines.
         if (!ctl_.turbulenceOn) return;
+        // a mapped k|nuTilda or epsilon|omega patch takes its mapped values at its own equation's first assembly
+        applyMappedStart(2);
+        applyMappedStart(3);
         // TURBULENT INLETS, refreshed HERE and not in the momentum predictor.
         //
         // OF's rule is structural, not per-case: a boundary condition updates when ITS OWN equation is
@@ -2351,6 +2395,46 @@ SimplecSnGrad simplecSnGrad(
         return deviceForcePatchSums(faces, fl);
     }
 
+    void DeviceSimpleSolver::applyMappedStart(int field)
+    {
+        if (!mappedStartPending_[field])
+        {
+            return;
+        }
+        mappedStartPending_[field] = false;
+        const std::vector<label>& idx = mappedStartIdx_[field];
+        auto put = [&idx](DeviceBuffer<scalar>& buf, const std::vector<scalar>& v)
+        {
+            if (buf.size() == 0)
+            {
+                return;
+            }
+            std::vector<scalar> h = buf.host();
+            for (std::size_t i = 0; i < idx.size(); ++i)
+            {
+                h[static_cast<std::size_t>(idx[i])] = v[i];
+            }
+            buf.copyFrom(h);
+        };
+        if (field == 0)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                put(dbU_.comp[c].refValue, mappedStartVal_[0][c]);
+                put(UbStored_[c], mappedStartVal_[0][c]);
+            }
+        }
+        else if (field == 1)
+        {
+            put(dbP_.refValue, mappedStartVal_[1][0]);
+            put(pbStored_, mappedStartVal_[1][0]);
+        }
+        else
+        {
+            put(field == 2 ? dbK_.refValue : dbEps_.refValue, mappedStartVal_[field][0]);
+        }
+    }
+
     void DeviceSimpleSolver::updateTotalPressure()
     {
         // p0(t) BEFORE p_b, as uniformTotalPressure's updateCoeffs samples it (uniformTotalPressureFvPatchScalarField.C:151)
@@ -2411,6 +2495,9 @@ SimplecSnGrad simplecSnGrad(
         // fail-proof has to be able to see. It also matches OpenFOAM when the momentum predictor is off
         // -- solve() is never called, so there are no `Solving for U` lines at all.
         for (int kk = 0; kk < 3; ++kk) res.solvedU[kk] = 0;
+        // a mapped U patch's first update: UEqn's first fvm term constructs an fvMatrix, whose constructor runs U's
+        // updateCoeffs before anything here reads U's patch values (timeVaryingMappedFixedValue: the file's value until here)
+        applyMappedStart(0);
         // The flux this outer iteration INHERITS. OF's dumpPEqn writes the same quantity at the top of
         // pEqn.H, and the momentum predictor does not touch phi, so the two are directly comparable.
         if (stageDumpActive() && stageDumpFirstOnly("phiIn")) stageDump("stage_phiIn", phiInt_);
@@ -4384,6 +4471,8 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM=1: the momentum assembly's point, as before.
         static const bool totalPAtMomentum = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM") != nullptr;
         if (hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) updateTotalPressure();
+        // ...and a mapped p patch's first update (timeVaryingMappedFixedValue: the file's value until here)
+        applyMappedStart(1);
         // ...and a fan's jump, in the same constructor (fanFvPatchField.C:182-193)
         const bool fanJumpMoved = applyFanJump();
         // ...and the gradient the first corrector's non-orthogonal correction reads. OpenFOAM takes fvc::grad(p) for it inside

@@ -374,9 +374,13 @@ try
     // carry the case's digits
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
     GeometricField<vector> U = buildField<vector>(readField<vector>(fieldDir + "/U"), fvp, nC); U.evaluateBoundary();
+    // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update (DeviceSimpleSolver::applyMappedStart):
+    // createPhi's flux below reads it, as OpenFOAM's does
+    startMappedFromValue<vector>(U.boundary);
     const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC); p.evaluateBoundary();
+    startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
     // THE PRESSURE REFERENCE, which this driver never set. pimpleFoam/createFields.H:34-36 runs
     // setRefCell(p, pimple.dict(), pRefCell, pRefValue) and pEqn.H:13-16,46 then drives adjustPhi and
     // pEqn.setReference off p.needReference() -- exactly as simpleFoam does. DeviceSimpleSolver, which
@@ -426,6 +430,8 @@ try
         phi = fvc::flux(U, m, g, fvp);
 
     TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U);
+    startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
+    startMappedFromValue<scalar>(tf.eps.boundary);
 
     // Whether the coupled-patch flux above survives into the solver: the ctor rebuilds cyc_/ami_ phi from
     // U (right for a fresh start), so a restart has to put the stored values back over the top of it.
