@@ -6147,9 +6147,9 @@ SimplecSnGrad simplecSnGrad(
             }
             hmax_.copyFrom(hmax);
             // the wall-normal spacing as OpenFOAM takes it (cellFaceToFaceNormalMax). It was the vertex extent along the
-            // direction from the nearest wall point, which near a corner or an edge is a diagonal: MEASURED on
-            // pimpleFoam/LES/surfaceMountedCube on Gauss gradients, nut 2.1e-04 from OpenFOAM at step 1 under IDDES and
-            // exact under SA-RAS (Arrhenius 6020725, 6020932). CONTROL BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
+            // direction from the nearest wall point, which near a corner or an edge is a diagonal. NOT the cause of
+            // surfaceMountedCube's IDDES gap: there both this and hmax leave the fields unchanged (Arrhenius 6025961, the
+            // controls identical to four digits). CONTROL BRAE_CONTROL_IDDES_HWN_VERTEX=1: as before.
             hwn_.copyFrom(hwnVertex ? cellWallNormalSpacing(m, g, wallOrigin, hmax) : cellFaceToFaceNormalMax(m, g, wallNormal));
         }
     }
