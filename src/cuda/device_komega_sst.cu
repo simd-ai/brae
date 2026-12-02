@@ -1186,7 +1186,8 @@ void deviceKOmegaSSTCorrect(
     bool gsSymmetric,
     scalar lapLimit,                         // see the declaration
     const DeviceBuffer<scalar>* kBndStored,
-    const DeviceBuffer<scalar>* omegaBndStored)
+    const DeviceBuffer<scalar>* omegaBndStored,
+    const std::function<void()>* kUpdateAtKEqn)
 {
     requireTurbGradLimits(gradLim, "deviceKOmegaSSTCorrect");
     const int nC = dm.nCells;
@@ -1478,6 +1479,13 @@ void deviceKOmegaSSTCorrect(
     // kOmegaSSTDES / kOmegaSSTDDES: kEqn's epsilonByk = sqrt(k)/dTilda, from the omega just solved (kOmegaSSTBase.C:600)
     if (des && !iddesHere && !desF2Shielding)
         deviceKOmegaSSTDESdTildaFactor(nC, k, omega, dm.V, F1, gradU, nut, y, nu, co, FDES, lesDelta);
+
+    // k's updateCoeffs, where kEqn's fvMatrix constructor runs it (kOmegaSSTBase.C:600), after F1's patch half and the omega
+    // equation read k's boundary as the last updateCoeffs left it
+    if (kUpdateAtKEqn && *kUpdateAtKEqn)
+    {
+        (*kUpdateAtKEqn)();
+    }
 
     // k equation (loose solve)
     DeviceBuffer<scalar> DkEff;

@@ -3,6 +3,8 @@
 // devTwoSymm(gradU) and the eddy viscosity nut = Cmu k^2/eps. The transport equations (eps/k) reuse the
 // existing device assembly (div + laplacian, G4) + reaction terms + the scalar BiCGStab (G6); the wall
 // functions + setValues constraint are the remaining wiring.
+#include <functional>
+
 #include "cf_types.cuh"
 #include "kepsilon_coeffs.cuh"
 #include "device_buffer.cuh"
@@ -623,7 +625,11 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             // take the wall cell's new value. Null keeps the closure's own: both evaluated from the
                             // coefficients as they stand at entry.
                             const DeviceBuffer<scalar>* kBndStored = nullptr,
-                            const DeviceBuffer<scalar>* omegaBndStored = nullptr);
+                            const DeviceBuffer<scalar>* omegaBndStored = nullptr,
+                            // Run where kEqn is constructed, after omega is solved: k's updateCoeffs, which OpenFOAM's
+                            // fvMatrix constructor runs there (kOmegaSSTBase.C:600), so F1's patch half (:560) reads k's
+                            // boundary as the last updateCoeffs left it. Null: the caller has updated k already.
+                            const std::function<void()>* kUpdateAtKEqn = nullptr);
 
 // nuWall[i] = nuBnd[wfBndIdx[i]] -- OF nu(patchi) re-indexed from boundary-face into wall-face ordering.
 void deviceGatherWallNu(const DeviceBuffer<label>& wfBndIdx, const DeviceBuffer<scalar>& nuBnd,
