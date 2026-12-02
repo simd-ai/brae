@@ -119,6 +119,10 @@ set_tests_properties(simple_colour_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TI
 # kOmegaSST's first correctNut with U's patch values as read: one iteration on a 3-D duct, both outlets, cold and restarted, against real OpenFOAM. It sets its own BRAE_SIMPLE_CASE_SOLVER.
 add_test(NAME simple_sst_start_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_sst_start_vs_openfoam.sh)
 set_tests_properties(simple_sst_start_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
+# kOmegaSST's first iteration on squareBend, whose k inlet is a turbulentIntensityKineticEnergyInlet: k's updateCoeffs at kEqn's
+# construction, after F1 (kOmegaSSTBase.C:556-600); the fixed-inlet pair and the old order as the control.
+add_test(NAME simple_sst_inlet_order_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_sst_inlet_order_vs_openfoam.sh)
+set_tests_properties(simple_sst_inlet_order_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS slow)
 add_test(NAME simple_scalar_uncorrected_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_scalar_uncorrected_vs_openfoam.sh)
 set_tests_properties(simple_scalar_uncorrected_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 # Each transported turbulence field (k, epsilon, omega, nuTilda) stops on its OWN fvSolution entry --

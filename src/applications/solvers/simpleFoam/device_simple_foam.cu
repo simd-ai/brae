@@ -2,6 +2,7 @@
 // SIMPLE solver bodies ONCE (every consumer TU used to re-parse ~1000 lines of inline CUDA). Bodies are verbatim;
 // the class declaration (members + method signatures) stays in the header. Prerequisite for the PIMPLE solver,
 // which reuses solveMomentumPredictor / correctPressureVelocity / correctTurbulence under a transient loop.
+#include <functional>
 #include "les_delta_cpp.cuh"   // cubeRootVol (3-D and 2-D) for the device LES width
 #include "device_simple_foam.cuh"
 #include "swept_volume.cuh"   // meshPhi + makeRelative (OF fvcMeshPhi)
@@ -1764,14 +1765,40 @@ SimplecSnGrad simplecSnGrad(
         if (patchValues)
             deviceUpdateTurbulentInletSecond(kb, mlMask_, mlLength_,
                                              mixingLengthInletCmu(ctl_), dbEps_);
-        if (switchHere) deviceUpdateInletOutlet(dbK_, phiBnd_);
-        if (patchValues)
+        // k's own updateCoeffs: its flux switch and its turbulentIntensityKineticEnergyInlet, from U's patch values (which the
+        // turbulence correction does not move). The kOmegaSST family runs them where kEqn is constructed, after omega is solved
+        // (kOmegaSSTBase.C:600), handing them to the closure: CDkOmega and F1 are taken before that (:556-560), and F1's patch
+        // half reads k's snGrad under the coefficients the LAST updateCoeffs left -- on the first iteration the constructor's,
+        // valueFraction 0, so snGrad 0 on an intensity inlet. Switched first, it read (refValue - k_c)*deltaCoeffs there. MEASURED
+        // (incompressible/simpleFoam/squareBend under kOmegaSST from rest, tight solves, iteration 1): F1 on the inlet faces
+        // 0.033 where OpenFOAM's is 0.996, k 2.1e-04 from OpenFOAM through the two equations' boundary diffusivities; see
+        // tests/simple_sst_inlet_order_vs_openfoam.sh. The other closures read nothing of k's boundary before their k (or
+        // nuTilda) equation and keep the switch here. CONTROL BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1=1: the switch here, as before.
+        static const bool kUpdateBeforeF1 = std::getenv("BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1") != nullptr;
+        const std::function<void()> kUpdate = [&]()
         {
-            DeviceBuffer<scalar> ub[3];
-            for (int k = 0; k < 3; ++k) deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
-            deviceUpdateTurbulentInletK(ub[0], ub[1], ub[2], tiMask_, tiIntensity_, dbK_);
+            if (switchHere)
+            {
+                deviceUpdateInletOutlet(dbK_, phiBnd_);
+            }
+            if (patchValues)
+            {
+                DeviceBuffer<scalar> ub[3];
+                for (int k = 0; k < 3; ++k)
+                {
+                    deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
+                }
+                deviceUpdateTurbulentInletK(ub[0], ub[1], ub[2], tiMask_, tiIntensity_, dbK_);
+            }
+        };
+        // (not under BRAE_CONTROL_TURB_INLET_REFVALUE, whose refValue form below updates k's inlet and reads it at once)
+        const bool kUpdateAtKEqn = ctl_.turbulent && !ctl_.les && ctl_.sst && !ctl_.lm && !kUpdateBeforeF1
+                                   && (patchValues || !hasTurbInlet_);
+        if (!kUpdateAtKEqn)
+        {
+            kUpdate();
         }
-        else if (hasTurbInlet_)
+        if (!patchValues && hasTurbInlet_)
         {
             deviceUpdateTurbulentInletK(dbU_, tiMask_, tiIntensity_, dbK_);
             deviceUpdateTurbulentInletSecond(dbK_, mlMask_, mlLength_,
@@ -1900,7 +1927,8 @@ SimplecSnGrad simplecSnGrad(
                                        /*nSweeps*/1, ctl_.gsKESym,   // ...and WHICH GaussSeidel the case named
                                        lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on k and omega
                                        storedGrad ? &kStored : nullptr,     // k's and omega's patch values before the switches above
-                                       storedGrad ? &epsStored : nullptr);
+                                       storedGrad ? &epsStored : nullptr,
+                                       kUpdateAtKEqn ? &kUpdate : nullptr);   // k's updateCoeffs at kEqn (above)
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
                                              ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.epsRelax(),
