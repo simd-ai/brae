@@ -943,3 +943,9 @@ add_executable(test_gpu_driver ${PROJECT_SOURCE_DIR}/tests/test_gpu_driver.cu)
 target_include_directories(test_gpu_driver PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/src/applications/solvers/simpleFoam)
 target_link_libraries(test_gpu_driver PRIVATE brae_core)
 add_test(NAME gpu_driver COMMAND test_gpu_driver ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
+
+# timeVaryingMappedFixedValue's default (planar) mapping against OpenFOAM: pitzDailyExptInlet as shipped and pimpleFoam's
+# pitzDaily on the same inlet, every entry including the mapped inlet values; a control (the points unperturbed)
+add_test(NAME tvm_planar_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/tvm_planar_vs_openfoam.sh)
+set_tests_properties(tvm_planar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

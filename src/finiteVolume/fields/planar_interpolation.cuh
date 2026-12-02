@@ -47,6 +47,7 @@
 #include "geompack.cuh"
 #include "of_random.cuh"
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -658,10 +659,16 @@ inline std::vector<Weights> planarWeights(
     // :215-221, the perturbation that breaks ties on regular point sets: one Random(123456) per interpolator, three
     // scalar01 draws per point (x, y, z, of_random.cuh position), all of the 3-D local vector perturbed although only
     // x and y are triangulated
+    // CONTROL BRAE_CONTROL_PLANAR_PERTURB_OFF=1: the points triangulated unperturbed, as brae's former port did -- the gate
+    // holding the mapped values to OpenFOAM's must see it (tests/tvm_planar_vs_openfoam.sh)
+    static const bool perturbOff = std::getenv("BRAE_CONTROL_PLANAR_PERTURB_OFF") != nullptr;
     OFRandom rndGen(123456);
     for (std::size_t i = 0; i < localVertices.size(); ++i)
     {
-        localVertices[i] += perturb*(rndGen.position(bbMin, bbMax) - bbMid);
+        if (!perturbOff)
+        {
+            localVertices[i] += perturb*(rndGen.position(bbMin, bbMax) - bbMid);
+        }
     }
 
     // :224-231, the triangulation of the perturbed local x and y
