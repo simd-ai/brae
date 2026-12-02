@@ -810,6 +810,11 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
         {
             why = "this path takes every gradient as Gauss; the OF-mirror arms, BRAE_RHOSIMPLEFOAM_MIRROR=1 or cuda, fit it";
         }
+        // the mesh's own reasons first, which hold whatever the model
+        else if (d.coupled)
+        {
+            why = "the mesh has a cyclic, cyclicAMI or cyclicACMI interface, which no least-squares fit here carries";
+        }
         else if (d.movingMesh)
         {
             why = "the mesh moves, and this driver builds the fit's vectors once per mesh where OpenFOAM rebuilds them after "
@@ -818,10 +823,6 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
         else if (!d.ungatedModel.empty())
         {
             why = "no gate holds this driver's least-squares fit with " + d.ungatedModel + " yet";
-        }
-        else if (d.coupled)
-        {
-            why = "the mesh has a cyclic, cyclicAMI or cyclicACMI interface, which no least-squares fit here carries";
         }
         else if (has(gauss, n) || !has(computed, n))
         {

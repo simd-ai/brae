@@ -18,7 +18,9 @@
 #       grad(nuTilda)
 # REFUSALS, at start-up and by name: R1 L1 with `grad(p) cellLimited leastSquares 1` (this driver limits no grad(p)); R2
 # pimpleFoam/LES/periodicPlaneChannel, whose cyclic pairs no least-squares fit here carries, through `brae check`, and its
-# pair: the same case on its own Gauss schemes is not refused for a gradient.
+# pair: the same case on its own Gauss schemes is not refused for a gradient. R2's case is also pure LES (WALE), which the
+# fit is refused under too; the mesh's reason is the one named, which is what R2 checks (Arrhenius 6020346 named the model's
+# before the order was fixed).
 #
 # CHECKS. Each entry of every field at each step on its own scale (nut's patch entries on nut's internal one): rel <= BOUND,
 # 2e-9, a decade above the worst measured (Arrhenius 6020033: L1 1.98e-10, L2 1.82e-10; L3 below). BRAE_LSQ_BOUND=report
