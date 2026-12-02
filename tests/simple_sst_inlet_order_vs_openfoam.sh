@@ -23,9 +23,8 @@
 #   S1  k's inlet as shipped;
 #   SK  k's inlet a fixedValue at its intensity value 0.375: nothing to switch, so both orders hold it.
 # Judged at iteration 1: from rest this case grows any difference about 100-fold an iteration.
-# BOUND: 2e-10 on both arms, a decade above the worst measured (see MEASURED).
-# CONTROL, asserted red: BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1=1 on S1, the old order (predicted 2.1e-04, k).
-# MEASURED: see the bound's line.
+# BOUND: 2e-10 on both arms, a decade above the worst measured. MEASURED (Arrhenius 6030523): S1 1.23e-11 (k), SK 1.74e-11
+# (nut). CONTROL, asserted red: BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1=1 on S1, the old order: 2.08e-04 (k).
 # BRAE_SST_ORDER_REPORT=1 reports the numbers without judging them.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
