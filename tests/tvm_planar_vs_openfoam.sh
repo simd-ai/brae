@@ -15,8 +15,10 @@
 #   P1  simpleFoam/pitzDailyExptInlet as shipped (U, k, epsilon mapped, no `value`), 3 iterations
 #   P2  pimpleFoam/RAS/pitzDaily with the same inlet (U, k, epsilon mapped from pitzDailyExptInlet's boundaryData, no `value`),
 #       deltaT 1e-4 fixed, 3 steps
-# CHECKS: each entry of every field at each step on its own scale (nut's patch entries on nut's internal one): rel <= BOUND.
-# CONTROL, on P1 and P2: BRAE_CONTROL_PLANAR_PERTURB_OFF=1 (the points triangulated unperturbed) must exceed BOUND.
+# CHECKS: each entry of every field at each step on its own scale (nut's patch entries on nut's internal one): rel <= BOUND,
+# 2e-9, a decade above the worst measured (Arrhenius 6023307: P1 4.67e-11, P2 1.36e-10). BRAE_TVM_PLANAR_BOUND=report reports.
+# CONTROL, on P1 and P2: BRAE_CONTROL_PLANAR_PERTURB_OFF=1 (the points triangulated unperturbed) must exceed BOUND: 2.7e-01
+# and 2.6e-01 (6023307) -- the perturbation is what makes geompack's answer OpenFOAM's on this ladder of cocircular quads.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binaries.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,7 +26,7 @@ PBIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 SBIN="${BRAE_SIMPLE_BIN:-$ROOT/build/brae}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_TVM_PLANAR_BOUND:-report}
+BOUND=${BRAE_TVM_PLANAR_BOUND:-2e-9}
 
 [ -x "$PBIN" ] || { echo "SKIP: no brae_pimpleFoam at $PBIN"; exit 77; }
 [ -x "$SBIN" ] || { echo "SKIP: no brae at $SBIN"; exit 77; }
