@@ -516,6 +516,91 @@ inline void writePatchEntry(
             if (d.advLInf > -1e299) os << "        lInf            " << d.advLInf << ";\n";
         }
     }
+    // turbulentDigitalFilterInletFvPatchField::write (turbulentDigitalFilterInletFvPatchField.C:407-431): the `mean` and `R`
+    // PatchFunction1s, the AMI's entries, the box's (fsm, n, L, kernelType), then the value. brae keeps no copy of the first
+    // two, so the entry is read again from the field it came from and its own keys written back, token for token; the
+    // AMI's are its defaults, which a restart rebuilds without them. The values are the input's: none of these changes in a
+    // run.
+    if (d.type == "turbulentDigitalFilterInlet" && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        if (e)
+        {
+            auto tokens = [](const std::vector<std::string>& v)
+            {
+                std::string out;
+                for (const std::string& t : v)
+                {
+                    out += (out.empty() ? "" : " ") + t;
+                }
+                return out;
+            };
+            // `mean` and `R` in the form they were read: a sub-dictionary, or OpenFOAM's `mean mappedFile;` and its
+            // `meanCoeffs`
+            auto subOut = [&](const std::string& name, const FoamDict& sd)
+            {
+                os << "        " << name << "\n        {\n";
+                for (const auto& l : sd.leaves)
+                {
+                    os << "            " << std::string(l.first).append(l.first.size() < 15 ? 15 - l.first.size() : 0, ' ')
+                       << " " << tokens(l.second) << ";\n";
+                }
+                os << "        }\n";
+            };
+            for (const std::string sub : {std::string("mean"), std::string("R")})
+            {
+                if (const FoamDict* sd = e->subDict(sub))
+                {
+                    subOut(sub, *sd);
+                    continue;
+                }
+                if (const std::vector<std::string>* v = e->find(sub))
+                {
+                    os << "        " << std::string(sub).append(sub.size() < 15 ? 15 - sub.size() : 0, ' ') << " "
+                       << tokens(*v) << ";\n";
+                }
+                if (const FoamDict* c = e->subDict(sub + "Coeffs"))
+                {
+                    subOut(sub + "Coeffs", *c);
+                }
+            }
+            // a coordinateSystem the input gave, nested as it was (brae writes none it computed; OpenFOAM writes that one,
+            // and either code computes the same again from the patch)
+            if (const FoamDict* cs = e->subDict("coordinateSystem"))
+            {
+                os << "        coordinateSystem\n        {\n";
+                for (const auto& l : cs->leaves)
+                {
+                    os << "            " << std::string(l.first).append(l.first.size() < 15 ? 15 - l.first.size() : 0, ' ')
+                       << " " << tokens(l.second) << ";\n";
+                }
+                for (const auto& sub : cs->subs)
+                {
+                    os << "            " << sub.first << "\n            {\n";
+                    for (const auto& l : sub.second.leaves)
+                    {
+                        os << "                "
+                           << std::string(l.first).append(l.first.size() < 15 ? 15 - l.first.size() : 0, ' ')
+                           << " " << tokens(l.second) << ";\n";
+                    }
+                    os << "            }\n";
+                }
+                os << "        }\n";
+            }
+            for (const char* key : {"AMIMethod", "requireMatch", "reverseTarget", "lowWeightCorrection",
+                                    "restartUncoveredSourceFace", "fsm", "n", "L", "kernelType"})
+            {
+                const std::vector<std::string>* v = e->find(key);
+                if (v)
+                {
+                    os << "        " << std::string(key).append(std::string(key).size() < 15 ? 15 - std::string(key).size() : 0, ' ')
+                       << " " << tokens(*v) << ";\n";
+                }
+            }
+        }
+    }
     // advectiveFvPatchField::write (advectiveFvPatchField.C:323-338): phi and rho where they are not the defaults, then
     // fieldInf and lInf only when the relaxation is on (lInf > 0), then the value. Not its mixed base's refValue,
     // refGradient or valueFraction: it writes through fvPatchField::write, so a restart starts from the dictionary

@@ -247,6 +247,9 @@ struct PatchFieldData
     // ...and `fieldInf` as the field's own Type (advectiveFvPatchField.C:105, `dict.readEntry("fieldInf", fieldInf_)`):
     // a vector field's `( x y z )`, which the scalar slot above cannot hold. Set with hasAdvFieldInf.
     T              advFieldInfT{};
+    // The field file this entry was read from. A condition whose dictionary holds sub-dictionaries brae's token reader
+    // does not keep (turbulentDigitalFilterInlet's `mean` and `R`) re-reads its own entry from it
+    std::string    sourcePath;
     // `phi <name>;` -- the flux a flux-conditional condition looks up (totalPressure, inletOutlet,
     // pressureInletOutletVelocity and their relatives all carry a phiName_, default "phi"). It is a
     // FIELD NAME, not a number, and a solver with more than one flux can be asked for the other:
@@ -896,6 +899,7 @@ inline FieldData<T> readField(const std::string& path)
                 }
                 PatchFieldData<T> p;
                 p.name = pname;
+                p.sourcePath = path;
                 ts.expect("{");
                 while (ts.peek() != "}")
                 {

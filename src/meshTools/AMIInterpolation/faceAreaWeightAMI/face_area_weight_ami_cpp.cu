@@ -441,14 +441,18 @@ PatchGeom geometry(
     return g;
 }
 
-// faceAreaWeightAMI::calcInterArea with reverseTarget false
+// faceAreaWeightAMI::calcInterArea (faceAreaWeightAMI.C:470-510). reverseTarget is the AMI's own flag: false for a
+// cyclicAMI (cyclicAMIPolyPatch.C:671-676, flipNormals default false), true for the virtual plane of a digital-filter
+// inlet (turbulentDigitalFilterInletFvPatchField.C:246-251). It turns the crude resultant normal and the order the
+// target triangle is handed to triangleIntersect (faceAreaIntersect.C:474-498)
 scalar interArea(
     const Patch& src,
     const PatchGeom& sg,
     label s,
     const Patch& tgt,
     const PatchGeom& tg,
-    label t)
+    label t,
+    bool reverseTarget)
 {
     // advancingFrontAMI::isCandidate, maxDistance2 and minCosAngle at their defaults
     if (sg.magSf[s] < ROOTVSMALL || tg.magSf[t] < ROOTVSMALL)
@@ -456,7 +460,14 @@ scalar interArea(
         return 0;
     }
     vector n = scalar(-1)*sg.normals[s];
-    n = n + tg.normals[t];
+    if (reverseTarget)
+    {
+        n = n - tg.normals[t];
+    }
+    else
+    {
+        n = n + tg.normals[t];
+    }
     const scalar magN = mag(n);
     // faceAreaWeightAMI.C calcInterArea: a pair with no resultant normal is warned about and has no
     // area. The advancing front meets such pairs as it walks, so this is its answer, not a substitute.
@@ -469,7 +480,7 @@ scalar interArea(
     const std::vector<vector>& tp = *tgt.points;
     scalar area = 0;
     // faceAreaIntersect::calc: every source triangle against every target triangle, the target's
-    // vertices taken 2, 1, 0 when reverseB is false
+    // vertices taken 2, 1, 0 when reverseB is false and 0, 1, 2 when it is true
     for (const std::vector<label>& a : sg.tris[s])
     {
         Tri tA;
@@ -478,7 +489,14 @@ scalar interArea(
         tA.p[2] = sp[a[2]];
         for (const std::vector<label>& b : tg.tris[t])
         {
-            triangleIntersect(tA, tp[b[2]], tp[b[1]], tp[b[0]], nHat, area);
+            if (reverseTarget)
+            {
+                triangleIntersect(tA, tp[b[0]], tp[b[1]], tp[b[2]], nHat, area);
+            }
+            else
+            {
+                triangleIntersect(tA, tp[b[2]], tp[b[1]], tp[b[0]], nHat, area);
+            }
         }
     }
     return area;
@@ -725,12 +743,14 @@ public:
         const Patch& src,
         const Patch& tgt,
         PatchTopology* srcKept,
-        PatchTopology* tgtKept)
+        PatchTopology* tgtKept,
+        bool reverseTarget)
         : src_(src),
           tgt_(tgt),
           sg_(geometry(src, srcKept)),
           tg_(geometry(tgt, tgtKept)),
-          areas_(src.faces.size())
+          areas_(src.faces.size()),
+          reverse_(reverseTarget)
     {}
 
     const PatchGeom& sg() const { return sg_; }
@@ -855,7 +875,7 @@ public:
                                 if (e.first == t) have = true;
                             }
                             if (have) continue;
-                            kept.emplace_back(t, interArea(src_, sg_, static_cast<label>(si), tgt_, tg_, t));
+                            kept.emplace_back(t, interArea(src_, sg_, static_cast<label>(si), tgt_, tg_, t, reverse_));
                         }
                     }
                 }
@@ -919,7 +939,7 @@ public:
         static const bool bySource = std::getenv("BRAE_CONTROL_AMI_AREA_BY_SOURCE") != nullptr;
         if (recomputed)
         {
-            return interArea(src_, sg_, s, tgt_, tg_, t);
+            return interArea(src_, sg_, s, tgt_, tg_, t, reverse_);
         }
         std::vector<std::pair<label, scalar>>& kept = areas_[static_cast<std::size_t>(s)];
         for (const std::pair<label, scalar>& e : kept)
@@ -927,7 +947,7 @@ public:
             if (e.first != t && !bySource) continue;
             if (check)
             {
-                const scalar now = interArea(src_, sg_, s, tgt_, tg_, t);
+                const scalar now = interArea(src_, sg_, s, tgt_, tg_, t, reverse_);
                 if (std::memcmp(&now, &e.second, sizeof(scalar)) != 0)
                 {
                     char buf[240];
@@ -940,7 +960,7 @@ public:
             }
             return e.second;
         }
-        const scalar a = interArea(src_, sg_, s, tgt_, tg_, t);
+        const scalar a = interArea(src_, sg_, s, tgt_, tg_, t, reverse_);
         kept.emplace_back(t, a);
         return a;
     }
@@ -1191,6 +1211,8 @@ private:
     const Patch& tgt_;
     PatchGeom sg_;
     PatchGeom tg_;
+    // the AMI's reverseTarget (interArea)
+    bool reverse_;
     // area(): the areas computed so far, a source face each -- (target face, area) in the order asked
     mutable std::vector<std::vector<std::pair<label, scalar>>> areas_;
 
@@ -1227,11 +1249,12 @@ Weights faceAreaWeight(
     const Patch& src,
     const Patch& tgt,
     PatchTopology* srcKept,
-    PatchTopology* tgtKept)
+    PatchTopology* tgtKept,
+    bool reverseTarget)
 {
     std::optional<interPhase::Nested> part;
     part.emplace("ami weights: the walk's set-up (geometry, the patches' face neighbours)");
-    Walk walk(src, tgt, srcKept, tgtKept);
+    Walk walk(src, tgt, srcKept, tgtKept, reverseTarget);
     part.emplace("ami weights: the faces' overlap areas computed ahead (host threads)");
     walk.computeAhead();
     part.emplace("ami weights: the advancing front (every source face's overlaps)");
