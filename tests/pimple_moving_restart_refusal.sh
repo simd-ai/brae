@@ -10,10 +10,12 @@
 # mix of `corrected` with cellMotionU's `uncorrected` is refused by name), two steps written at each, ASCII.
 # ARMS:
 #   S0  the initial start runs;
-#   R1  brae restarted from its own first write: refused, naming the restart;
-#   R2  brae restarted from OpenFOAM's first write (which carries polyMesh/points): refused;
+#   R1  brae restarted from its own first write: refused, naming the restart (before, it stopped on another message: brae writes
+#       no point-motion field, which velocityComponentLaplacian reads at its start);
+#   R2  brae restarted from OpenFOAM's first write (which carries polyMesh/points and pointMotionUx): refused -- the case that
+#       ran, on constant/polyMesh, with nothing said;
 #   R3  the same case on a static mesh (staticFvMesh, the cone a fixedValue (1 0 0)) restarted from brae's write: runs.
-# CONTROL, asserted to run: BRAE_CONTROL_MOVING_RESTART_ALLOWED=1 on R1 (no refusal, as before).
+# CONTROL, asserted to run: BRAE_CONTROL_MOVING_RESTART_ALLOWED=1 on R2 (no refusal: it runs on the original mesh, as before).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -116,8 +118,6 @@ ran()   # <label> <case> [env...]: the run must complete
 
 restartFrom "$M" 5e-06 "$W/R1"
 refused "R1: brae restarted from its own moving-mesh write" "$W/R1"
-restartFrom "$M" 5e-06 "$W/R1c"
-ran "control MOVING_RESTART_ALLOWED: R1 (no refusal, as before)" "$W/R1c" BRAE_CONTROL_MOVING_RESTART_ALLOWED=1
 
 O=$W/moving-of
 rm -rf "$O"
@@ -126,6 +126,8 @@ stage "$O" moving
 [ -f "$O/5e-06/polyMesh/points" ] || { echo "FAIL: OpenFOAM wrote no 5e-06/polyMesh/points; the premise moved"; exit 1; }
 restartFrom "$O" 5e-06 "$W/R2"
 refused "R2: brae restarted from OpenFOAM's moving-mesh write (with polyMesh/points)" "$W/R2"
+restartFrom "$O" 5e-06 "$W/R2c"
+ran "control MOVING_RESTART_ALLOWED: R2 (no refusal: it runs on the original mesh, as before)" "$W/R2c" BRAE_CONTROL_MOVING_RESTART_ALLOWED=1
 
 S=$W/static
 stage "$S" static
