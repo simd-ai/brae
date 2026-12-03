@@ -137,6 +137,10 @@ struct PatchFieldData
     // replacing it by the constraint (pointPatchFieldNew.C:143-161, fvPatchFieldNew.C). Recorded so the
     // readers that honour the constraint can refuse it.
     std::string    patchType;
+    // `useImplicit`, which fvPatchFieldBase::readDict reads for every patch field (readIfPresent<bool>,
+    // fvPatchFieldBase.C:109): a coupled patch then joins its field's matrix implicitly (lduPrimitiveMeshAssembly)
+    // instead of coupling through the interface. Recorded so the drivers that do not assemble it can refuse it.
+    bool           useImplicit = false;
     // fixedGradient (and the heat-flux BCs derived from it): the prescribed normal gradient.
     // Plain `mixed` (Robin) carries refValue + refGradient + valueFraction. refGradient shares the
     // gradient* slots below; these two are its own. Distinct from inletValue*, which inletOutlet and the
@@ -1830,6 +1834,13 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "patchType")
                     {
                         p.patchType = ts.next();
+                        ts.expect(";");
+                    }
+                    else if (key == "useImplicit")
+                    {
+                        // an OpenFOAM Switch (Switch.C): true/false, on/off, yes/no, y/n, t/f, 1/0
+                        const std::string v = ts.next();
+                        p.useImplicit = (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1");
                         ts.expect(";");
                     }
                     else if (key == "tangentialVelocity")   // pressureInletOutletVelocity, optional

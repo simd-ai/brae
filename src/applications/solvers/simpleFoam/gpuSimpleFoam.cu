@@ -506,6 +506,7 @@ int main(int argc, char** argv)
         // fanPressure -- collectFixedMean/collectFanPressure are wired in gpuPimpleFoam only -- so
         // those two would freeze at the file `value`. Refuse them here, where the type still exists.
         const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
+        refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
         refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true);
         GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
         U.evaluateBoundary();
@@ -515,6 +516,7 @@ int main(int argc, char** argv)
         const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
         refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
+        refuseUseImplicit(pFd, "p", "gpuSimpleFoam");
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
         p.evaluateBoundary();
         startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
@@ -815,9 +817,41 @@ int main(int argc, char** argv)
             // falling back to fvc::flux(U), which is the very field the read exists to avoid.
             // INCOMPRESSIBLE dimensions: volumetric flux [0 3 -1 0 0 0 0], not the compressible
             // driver's mass flux [1 0 -1 0 0 0 0].
+            // ...and that includes the cyclicAMI patches' face fluxes, which phi's cyclicAMI patch writes and which live
+            // on the interface, not in phiBoundary. Without them a restart, brae's or OpenFOAM's, began from a flux
+            // rebuilt from U on those faces (the constructor restores them when the file carries them). CONTROL
+            // BRAE_CONTROL_SIMPLE_AMI_PHI_UNWRITTEN=1: phi written without them, as before.
+            static const bool amiPhiUnwritten = std::getenv("BRAE_CONTROL_SIMPLE_AMI_PHI_UNWRITTEN") != nullptr;
+            std::map<std::string, std::vector<scalar>> ifPhi;
+            if (!amiPhiUnwritten)
+            {
+                for (auto& b : solver.interfacePatchFlux())
+                {
+                    if (b.first >= 0 && b.first < static_cast<label>(fvp.size()) && fvp[b.first].type == "cyclicAMI")
+                    {
+                        ifPhi[fvp[b.first].name] = std::move(b.second);
+                    }
+                }
+            }
             writeSurfaceField(outDir + "/phi", solver.phiInternal(), solver.phiBoundary(), fvp,
-                              17, "[0 3 -1 0 0 0 0]");
-            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary());
+                              17, "[0 3 -1 0 0 0 0]", ifPhi);
+            // A cyclicAMI patch's `value`, as cyclicAMIFvPatchField::write writes it: the patch evaluated on the field's
+            // final cells (DeviceSimpleSolver::amiPatchValues). p is field-relaxed here, and that is the same value:
+            // GeometricField::relax is operator==(prevIter() + alpha*(*this - prevIter())), and every field operator ends
+            // in correctLocalBoundaryConditions (GeometricFieldFunctionsM.C), which with localConsistency on, v2412's
+            // default (etc/controlDict), re-evaluates a coupled patch from the result's cells (coupledFvPatchField.H,
+            // evaluateLocal). CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: the template written, as before.
+            using AmiF = DeviceSimpleSolver::AmiValueField;
+            const auto amiU = solver.amiPatchValuesU(fvp);
+            const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
+            const auto amiK = solver.amiPatchValues(AmiF::k, fvp);
+            const auto amiE = solver.amiPatchValues(AmiF::eps, fvp);
+            const auto amiN = solver.amiPatchValues(AmiF::nut, fvp);
+            const std::map<std::string, std::vector<scalar>>* amiKp = amiK.empty() ? nullptr : &amiK;
+            const std::map<std::string, std::vector<scalar>>* amiEp = amiE.empty() ? nullptr : &amiE;
+            const std::map<std::string, std::vector<scalar>>* amiNp = amiN.empty() ? nullptr : &amiN;
+            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr, nullptr, nullptr,
+                          nullptr, amiU.empty() ? nullptr : &amiU);
             // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
             // fixedGradientFvPatchField::write orders them and as the transient driver writes it (#126). Without it a
             // restart, OpenFOAM's or brae's, begins from the face cells' value and a zero gradient: the dictionary
@@ -843,17 +877,22 @@ int main(int argc, char** argv)
                 }
             }
             writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
-                          pExtra.empty() ? nullptr : &pExtra);
+                          pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
             if (ctl.sa)   // one-equation: the k slot holds nuTilda
             {
-                writeVolField(wsrc + "nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary());
-                writeVolField(wsrc + "nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary());
+                writeVolField(wsrc + "nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary(),
+                              nullptr, nullptr, nullptr, nullptr, amiKp);
+                writeVolField(wsrc + "nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary(),
+                              nullptr, nullptr, nullptr, nullptr, amiNp);
             }
             else if (ctl.turbulent)
             {
-                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, precision, solver.kBoundary());
-                writeVolField(wsrc + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary());
-                writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, precision, solver.nutBoundary());
+                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, precision, solver.kBoundary(),
+                              nullptr, nullptr, nullptr, nullptr, amiKp);
+                writeVolField(wsrc + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary(),
+                              nullptr, nullptr, nullptr, nullptr, amiEp);
+                writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, precision, solver.nutBoundary(),
+                              nullptr, nullptr, nullptr, nullptr, amiNp);
                 if (ctl.lm)   // kOmegaSSTLM transition fields
                 {
                     writeVolField(wsrc + "ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision);

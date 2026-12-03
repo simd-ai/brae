@@ -174,6 +174,9 @@ set_tests_properties(pimple_moving_mesh_motion_vs_openfoam PROPERTIES SKIP_RETUR
 # restart each way; two controls.
 add_test(NAME pimple_mapped_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mapped_inlet_vs_openfoam.sh)
 set_tests_properties(pimple_mapped_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# a misspelled PIMPLE keyword (nCOrrectors) ignored with a warning, as OpenFOAM ignores it; read as an alias as the control.
+add_test(NAME pimple_ncorrectors_typo_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ncorrectors_typo_vs_openfoam.sh)
+set_tests_properties(pimple_ncorrectors_typo_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 # a moving mesh's restart refused by name (brae's write and OpenFOAM's), a static one's allowed; the old behaviour as the control.
 add_test(NAME pimple_moving_restart_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_refusal.sh)
 set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)

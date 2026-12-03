@@ -608,6 +608,8 @@ add_test(NAME coupledinterfacescheme_vs_openfoam
                  ${PROJECT_SOURCE_DIR}/validation/pipeCyclic)
 set_tests_properties(coupledinterfacescheme_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
+# Its bounds are a decade above the measured with p's useImplicit off in both codes (Arrhenius 6100341: U 4.8e-07, p 1.5e-07);
+# they were 4e-02 and 8e-02 while OpenFOAM coupled p implicitly and brae did not.
 # The SAME gate on the other blend, `bounded Gauss linear`, which at a coupled face is the patch's own
 # interpolation weight -- w ~ 0.5, the furthest a weight can get from upwind's 0 or 1, so this is the widest
 # of the three gaps and the one a wrong interface assembly distorts most. OpenFOAM's implicitAMI is the only
@@ -615,7 +617,7 @@ set_tests_properties(coupledinterfacescheme_vs_openfoam PROPERTIES SKIP_RETURN_C
 # bounds name only U and p and the gate checks the fields the case actually wrote.
 add_test(NAME linearinterfacescheme_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/coupledinterfacescheme_vs_openfoam.sh
-                 ${PROJECT_SOURCE_DIR}/validation/implicitAMI U=4e-02,p=8e-02)
+                 ${PROJECT_SOURCE_DIR}/validation/implicitAMI U=5e-06,p=2e-06)
 set_tests_properties(linearinterfacescheme_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
 # SIMPLEC (`consistent true`) across a coupled interface, on OpenFOAM's basic/simpleFoam/implicitAMI.
@@ -957,3 +959,17 @@ add_test(NAME gpu_driver COMMAND test_gpu_driver ${PROJECT_SOURCE_DIR}/validatio
 add_test(NAME tvm_planar_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/tvm_planar_vs_openfoam.sh)
 set_tests_properties(tvm_planar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# realizableKE's nut (rCmu at construction and with the solved k and epsilon) against OpenFOAM on validation/pitzDailyRKE, and
+# a restart against the continuous run; Cmu at construction and the production's rCmu as the controls.
+add_test(NAME simple_realizableke_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_realizableke_nut_vs_openfoam.sh)
+set_tests_properties(simple_realizableke_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# simpleFoam's written cyclicAMI patch values and phi's AMI face fluxes against OpenFOAM's evaluate of the written cells, and
+# restarts from those writes in both directions, on validation/pipeCyclicAMI.
+add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
+set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+
+# `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p).
+add_test(NAME use_implicit_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/use_implicit_refusal.sh)
+set_tests_properties(use_implicit_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>")

@@ -1618,6 +1618,22 @@ SimplecSnGrad simplecSnGrad(
             deviceF2(dk_, de_, y_, ctl_.nu, ctl_.ksstCoeffs, F2);
             deviceNutSST(dk_, de_, F2, S2, ctl_.ksstCoeffs, dnut_);   // nut = a1*k/max(a1*omega, b1*F2*sqrt(S2))
         }
+        else if (ctl_.keCoeffs.realizable && std::getenv("BRAE_CONTROL_REALIZABLE_CTOR_CONSTANT_CMU") == nullptr)
+        {
+            // realizableKE's correctNut(): nut = rCmu*k^2/eps, rCmu from grad(U) and the bounded k and epsilon
+            // (realizableKE.C:92-98, 83) -- not kEpsilon's constant Cmu, which this took. A restart's first momentum solve,
+            // and a cold start's, read it. CONTROL BRAE_CONTROL_REALIZABLE_CTOR_CONSTANT_CMU=1: Cmu*k^2/eps, as before.
+            const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
+            const DeviceBuffer<scalar>* const* asRead = UbRead_[0].size() ? read : nullptr;
+            DeviceBuffer<scalar> gradU;
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU,
+                        hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead, ctl_.gradULeastSq);
+            if (ctl_.gradULimitK > 0.0) deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
+                                                          hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, asRead);
+            DeviceBuffer<scalar> rCmu, magS;
+            deviceRealizableStrain(gradU, dk_, de_, ctl_.keCoeffs.A0, nC_, rCmu, magS);
+            deviceRealizableNut(rCmu, dk_, de_, dnut_);
+        }
         else
         {
             deviceNut(dk_, de_, dnut_, ctl_.keCoeffs);               // nut = Cmu*k^2/eps
@@ -2240,6 +2256,27 @@ SimplecSnGrad simplecSnGrad(
                 // expression from kEpsilon's, needing boundary F2 and S2. Overwrites those faces only.
                 if (hasNutCalc_ && ctl_.sst)
                     sstCalculatedNut(nutBnd);
+                // realizableKE: the 'calculated' patches carry rCmu*k_b^2/eps_b, rCmu from the patch's own grad(U), k and
+                // epsilon (realizableKE.C:46-71, 83: correctNut's nut_ assignment is field arithmetic). They were left at the
+                // cell's value: MEASURED on validation/pitzDailyRKE, nut on the inlet 2.2 from OpenFOAM's after two iterations
+                // with the cells' nut fixed (Arrhenius 6099961). CONTROL BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL=1: as before.
+                static const bool rkeCalcNutCell = std::getenv("BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL") != nullptr;
+                if (hasNutCalc_ && !ctl_.sst && !ctl_.sa && ctl_.keCoeffs.realizable && !rkeCalcNutCell)
+                {
+                    const DeviceMesh& dmR = dm_;
+                    DeviceBuffer<scalar> kBr, eBr, gradUr;
+                    deviceBCValue(dbK_, dk_, kBr);
+                    deviceBCValue(dbEps_, de_, eBr);
+                    deviceGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr,
+                                hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
+                    if (ctl_.gradULimitK > 0.0)
+                    {
+                        deviceCellLimitGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr, ctl_.gradULimitK,
+                                             hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+                    }
+                    deviceRealizableNutBoundary(dbU_, kBr, eBr, gradUr, nC_, Uk_[0], Uk_[1], Uk_[2], nutCalcMask_,
+                                                ctl_.keCoeffs.A0, nutBnd);
+                }
                 // nutLowReWallFunction: calcNut() is Zero UNCONDITIONALLY
                 // (nutLowReWallFunctionFvPatchScalarField.C:38-42 is the whole function). It differs from
                 // the k-based branch ONLY in the wall value, so the branch above runs in full -- the
@@ -2262,7 +2299,7 @@ SimplecSnGrad simplecSnGrad(
                 // whatever the wall/calculated evaluation left there.
                 if (hasNutFixed_ && nutBndFile_.size() == nutBnd.size())
                     deviceSelectFixedFlux(nutFixedMask_, nutBndFile_, nutBnd);
-                // the calculated faces are made above, but for realizableKE's, whose rCmu on a face is not ported
+                // the calculated faces are made above (kEpsilon, kOmegaSST and realizableKE each by its own expression)
                 nonWallNutPatches(nutBnd, true);
                 deviceCopy(dnutBndWall_, nutBnd);   // materialised: gpuSimpleFoam reads it for wallForces
                 addWallNutToMuEff(nutBnd, nuEffBnd);
@@ -2311,7 +2348,7 @@ SimplecSnGrad simplecSnGrad(
     // value (under the velocity-based wall functions), at zero (SpalartAllmaras under nutLowReWallFunction) or at the cell's
     // value (the k-based one, an inletOutlet's inflow faces included). The inletOutlet family switches on phiBnd_ as it stands:
     // the last corrector's flux after the turbulence correction (refreshNutBoundary), as correctNut's own evaluate does.
-    // realizableKE's calculated faces stay as the branch made them: its rCmu on a face is not ported.
+    // realizableKE's calculated faces are the branch's own too (deviceRealizableNutBoundary).
     // MEASURED (pimpleFoam/RAS/TJunction, every entry against OpenFOAM v2412 serial at steps 1-3, Arrhenius 5845340, before):
     // kEpsilon under nutkWallFunction with an inletOutlet outlet 9.0e-01 (nut), under nutUSpaldingWallFunction 1.0 (the
     // calculated inlet held at the file's 0), kOmegaSST the same 9.2e-01 and 1.0, SpalartAllmaras with a zeroGradient outlet

@@ -894,7 +894,10 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
     auto guardFrozen = [&](const FieldData<scalar>& fd, const std::string& nm)
     {
         if (frozenGuardDriver)
+        {
             refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained);
+            refuseUseImplicit(fd, nm, frozenGuardDriver);
+        }
         // no driver that reads its turbulence fields here evaluates an `expression` uniformValue
         refuseFrozenExpressionBC(fd, nm, frozenGuardDriver ? frozenGuardDriver : "this solver's device path");
     };

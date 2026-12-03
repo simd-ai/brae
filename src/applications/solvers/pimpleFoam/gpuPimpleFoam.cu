@@ -477,12 +477,15 @@ try
     // Info's precision: Time sets IOstream::defaultPrecision from writePrecision (Time.C readDict), so OpenFOAM's log lines
     // carry the case's digits
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
-    GeometricField<vector> U = buildField<vector>(readField<vector>(fieldDir + "/U"), fvp, nC); U.evaluateBoundary();
+    const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
+    refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
+    GeometricField<vector> U = buildField<vector>(UFd, fvp, nC); U.evaluateBoundary();
     // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update (DeviceSimpleSolver::applyMappedStart):
     // createPhi's flux below reads it, as OpenFOAM's does
     startMappedFromValue<vector>(U.boundary);
     const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
+    refuseUseImplicit(pFd, "p", "gpuPimpleFoam");
     GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC); p.evaluateBoundary();
     startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
     // THE PRESSURE REFERENCE, which this driver never set. pimpleFoam/createFields.H:34-36 runs
