@@ -32,6 +32,9 @@
 # measures that instead. The first run of this investigation reported a bogus interface-coefficient
 # mismatch for exactly that reason -- with phi seeded, brae's interface off-diagonal matches OpenFOAM's
 # boundaryCoeffs to every digit.
+# `useImplicit` IS STAGED OFF in both codes: implicitAMI's 0/p sets `useImplicit true` on its cyclicAMI patches, which OpenFOAM
+# assembles implicitly and brae refuses by name (frozen_bc_guard.cuh, refuseUseImplicit); with the entry, OpenFOAM's iteration
+# differs from brae's by ~1e-2 on that case (Arrhenius 6099438), which this gate's bounds had been absorbing.
 set -u
 SRC="${1:?implicitAMI case dir}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -59,6 +62,7 @@ mkcase()
 {
     cp -r "$SRC" "$1"
     rm -rf "$1"/[1-9]* "$1"/0.[0-9]* "$1"/log.* "$1"/postProcessing
+    sed -i '/useImplicit/d' "$1"/0/*
     python3 - "$1" "$2" <<'PY'
 import re, sys
 d, simplec = sys.argv[1], sys.argv[2]

@@ -962,3 +962,8 @@ set_tests_properties(tvm_planar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABEL
 # restarts from those writes in both directions, on validation/pipeCyclicAMI.
 add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
 set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+
+# `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p).
+add_test(NAME use_implicit_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/use_implicit_refusal.sh)
+set_tests_properties(use_implicit_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>")

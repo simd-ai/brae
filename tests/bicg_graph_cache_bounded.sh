@@ -26,6 +26,7 @@ say() { printf '  %-90s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
 prep() {   # prep <dir> <endTime>
     mkdir -p "$1"; cp -r "$ROOT/validation/implicitAMI/constant" "$ROOT/validation/implicitAMI/system" "$1/"
     cp -r "$ROOT/validation/implicitAMI/0" "$1/0"
+    sed -i '/useImplicit/d' "$1"/0/*   # brae refuses useImplicit by name (refuseUseImplicit)
     python3 - "$1" "$2" <<'PY'
 import re, sys
 d, n = sys.argv[1:3]

@@ -506,6 +506,7 @@ int main(int argc, char** argv)
         // fanPressure -- collectFixedMean/collectFanPressure are wired in gpuPimpleFoam only -- so
         // those two would freeze at the file `value`. Refuse them here, where the type still exists.
         const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
+        refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
         refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true);
         GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
         U.evaluateBoundary();
@@ -515,6 +516,7 @@ int main(int argc, char** argv)
         const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
         refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
+        refuseUseImplicit(pFd, "p", "gpuSimpleFoam");
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
         p.evaluateBoundary();
         startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
