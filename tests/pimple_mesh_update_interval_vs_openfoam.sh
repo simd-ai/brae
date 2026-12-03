@@ -6,7 +6,8 @@
 # (timeControl.C:190-191), the GLOBAL time index, which a restart continues from uniform/time. On a step it does not move, the
 # mesh is still moving to OpenFOAM: mesh.phi() is zero there (fvMeshGeometry.C:426-431), the old volumes stay the last move's
 # (fvMesh.C:164-203), and movingWallVelocity evaluates the last move's face displacement against Un = 0 -- the wall's
-# tangential velocity. A restart from a write carrying meshPhi is moving from its start with V0 = V and its old points the
+# tangential velocity; and mesh.changing() stays true (dynamicMotionSolverFvMesh never clears the moving flag), so pimpleFoam
+# runs correctPhi there too. A restart from a write carrying meshPhi is moving from its start with V0 = V and its old points the
 # current ones (fvMesh.C:327-368, polyMesh.C:1135-1153), so its first non-moving step has no wall velocity at all: OpenFOAM's
 # own restart does not reproduce its continuous run here, and each code is judged against OpenFOAM's run of the same kind.
 # brae counted its own steps, and kept the last move's mesh flux and wall velocity on a step it did not move: continuous, 1.5e+02
@@ -22,7 +23,11 @@
 #   R0  OpenFOAM restarted at index 2 against its continuous run (reported: it differs, by OpenFOAM's own semantics).
 # CONTROLS, asserted red: BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1 on I1 (the last move's mesh flux and wall velocity kept);
 # BRAE_CONTROL_LOCAL_UPDATE_INDEX=1 on I3 (this run's steps counted).
-# BOUNDS: see below. BRAE_MUI_REPORT=1 reports every number without judging it.
+# BOUNDS, a decade above the worst measured (Arrhenius 6098734): I1 7e-7 (6.4e-08, Uf on the wedge), I2 5e-7 (4.2e-08, phi),
+# I3 7e-8 (6.9e-09, Uf). Controls: NONUPDATE_STEP_AS_BEFORE keeps a mesh flux where OpenFOAM's is zero (inf on its scale; phi
+# 6.2e-02 and U 2.9e-02 off before correctPhi ran on those steps too, 24 and 4.7 with the old handling); LOCAL_UPDATE_INDEX moves
+# the mesh on the wrong steps (inf; U 0.96). R0, OpenFOAM against itself, is 1.0 (the wall's velocity at the restart's first
+# non-moving step). BRAE_MUI_REPORT=1 reports every number without judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,7 +35,9 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 REPORT=${BRAE_MUI_REPORT:-}
-B_X=1e-5
+B_I1=7e-7
+B_I2=5e-7
+B_I3=7e-8
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
@@ -186,7 +193,7 @@ for t in 1e-05 1.5e-05; do
     of "$W/ofr-$t"
 done
 judge "R0: OpenFOAM restarted at index 2 against its continuous run" \
-    "$(worst "$W/ofc" "$W/ofr-1e-05" 1.5e-05,2e-05,2.5e-05,3e-05 $FIELDS)" "$B_X" info
+    "$(worst "$W/ofc" "$W/ofr-1e-05" 1.5e-05,2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I2" info
 
 # ---- I1: brae's continuous run, and its control
 for v in c old; do
@@ -197,14 +204,14 @@ for v in c old; do
     esac || { echo "FAIL: brae's continuous run ($v): $(grep -v NOTICE "$W/br-$v/log" | tail -1)"; exit 1; }
 done
 ALL=5e-06,1e-05,1.5e-05,2e-05,2.5e-05,3e-05
-judge "I1: brae's continuous run against OpenFOAM's, steps 1-6" "$(worst "$W/ofc" "$W/br-c" "$ALL" $FIELDS)" "$B_X" hold
-judge "NONUPDATE_STEP_AS_BEFORE: I1" "$(worst "$W/ofc" "$W/br-old" "$ALL" $FIELDS)" "$B_X" red
+judge "I1: brae's continuous run against OpenFOAM's, steps 1-6" "$(worst "$W/ofc" "$W/br-c" "$ALL" $FIELDS)" "$B_I1" hold
+judge "NONUPDATE_STEP_AS_BEFORE: I1" "$(worst "$W/ofc" "$W/br-old" "$ALL" $FIELDS)" "$B_I1" red
 
 # ---- I2, I3: brae restarted from OpenFOAM's writes against OpenFOAM restarted from them
 restartFrom "$W/ofc" 1e-05 "$W/bfo2"
 brae "$W/bfo2" || { echo "FAIL: brae restarted at index 2: $(grep -v NOTICE "$W/bfo2/log" | tail -1)"; exit 1; }
 judge "I2: brae restarted at index 2 against OpenFOAM restarted there, steps 3-6" \
-    "$(worst "$W/ofr-1e-05" "$W/bfo2" 1.5e-05,2e-05,2.5e-05,3e-05 $FIELDS)" "$B_X" hold
+    "$(worst "$W/ofr-1e-05" "$W/bfo2" 1.5e-05,2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I2" hold
 for v in r loc; do
     restartFrom "$W/ofc" 1.5e-05 "$W/bfo3-$v"
     case $v in
@@ -213,8 +220,8 @@ for v in r loc; do
     esac || { echo "FAIL: brae restarted at index 3 ($v): $(grep -v NOTICE "$W/bfo3-$v/log" | tail -1)"; exit 1; }
 done
 judge "I3: brae restarted at index 3 against OpenFOAM restarted there, steps 4-6" \
-    "$(worst "$W/ofr-1.5e-05" "$W/bfo3-r" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_X" hold
-judge "LOCAL_UPDATE_INDEX: I3" "$(worst "$W/ofr-1.5e-05" "$W/bfo3-loc" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_X" red
+    "$(worst "$W/ofr-1.5e-05" "$W/bfo3-r" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I3" hold
+judge "LOCAL_UPDATE_INDEX: I3" "$(worst "$W/ofr-1.5e-05" "$W/bfo3-loc" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I3" red
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
