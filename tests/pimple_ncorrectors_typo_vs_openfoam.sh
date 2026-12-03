@@ -6,7 +6,8 @@
 # runs. surfaceMountedCube's own PIMPLE dictionary carries `nCOrrectors 1;`. brae refused it as an entry it never read
 # (dict_audit.cuh's consume-or-refuse rule); it now warns, naming the spelling, and runs what OpenFOAM runs.
 #
-# THE FIXTURE: pimpleFoam/RAS/pitzDaily as shipped (PIMPLE `nCorrectors 2;`), three steps at its deltaT 1e-4, every solve tight
+# THE FIXTURE: pimpleFoam/RAS/pitzDaily (PIMPLE `nCorrectors 2;`), three steps at its deltaT 1e-4 with adjustTimeStep off (on, its
+# steps grow and the written times are not the ones compared), every solve tight
 # (tolerance 1e-12, relTol 0), written at each step, ASCII at writePrecision 17. ARMS, every entry of p, U, k, epsilon and nut at
 # each step on the larger of its own and its field's scale:
 #   T1  `nCorrectors` removed, `nCOrrectors 3;` added: OpenFOAM runs its default, 1 corrector; brae must too, and warn;
@@ -63,7 +64,7 @@ if i >= 0:
             break
     c = c[:i] + '\n' + c[k:]
 for key, v in (('endTime', '0.0003'), ('writeControl', 'timeStep'), ('writeInterval', '1'), ('writeFormat', 'ascii'),
-               ('writePrecision', '17')):
+               ('writePrecision', '17'), ('adjustTimeStep', 'no')):
     c, n = re.subn(r'(?m)^%s\s[^;]*;' % key, key.ljust(15) + ' ' + v + ';', c)
     assert n == 1, key
 open(p, 'w').write(c)
