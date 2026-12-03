@@ -14,14 +14,15 @@
 #   T2  `nCorrectors 2;` kept and `nCOrrectors 3;` added: both run 2.
 # A value other than the default and other than the written one, so reading the misspelling would run a different number of
 # correctors in both arms. CONTROL, asserted red on both: BRAE_CONTROL_NCORRECTORS_ALIAS=1 (`nCOrrectors` read as nCorrectors).
-# BOUND: see BOUND. BRAE_NCORR_REPORT=1 reports the numbers without judging them.
+# BOUND 2e-9, a decade above the worst measured (Arrhenius 6093288): T1 9.4e-12, T2 1.8e-10 (p); the control 1.1 on both.
+# BRAE_NCORR_REPORT=1 reports the numbers without judging them.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=1e-8
+BOUND=2e-9
 REPORT=${BRAE_NCORR_REPORT:-}
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
