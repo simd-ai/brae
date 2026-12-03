@@ -1618,6 +1618,22 @@ SimplecSnGrad simplecSnGrad(
             deviceF2(dk_, de_, y_, ctl_.nu, ctl_.ksstCoeffs, F2);
             deviceNutSST(dk_, de_, F2, S2, ctl_.ksstCoeffs, dnut_);   // nut = a1*k/max(a1*omega, b1*F2*sqrt(S2))
         }
+        else if (ctl_.keCoeffs.realizable && std::getenv("BRAE_CONTROL_REALIZABLE_CTOR_CONSTANT_CMU") == nullptr)
+        {
+            // realizableKE's correctNut(): nut = rCmu*k^2/eps, rCmu from grad(U) and the bounded k and epsilon
+            // (realizableKE.C:92-98, 83) -- not kEpsilon's constant Cmu, which this took. A restart's first momentum solve,
+            // and a cold start's, read it. CONTROL BRAE_CONTROL_REALIZABLE_CTOR_CONSTANT_CMU=1: Cmu*k^2/eps, as before.
+            const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
+            const DeviceBuffer<scalar>* const* asRead = UbRead_[0].size() ? read : nullptr;
+            DeviceBuffer<scalar> gradU;
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU,
+                        hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead, ctl_.gradULeastSq);
+            if (ctl_.gradULimitK > 0.0) deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
+                                                          hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, asRead);
+            DeviceBuffer<scalar> rCmu, magS;
+            deviceRealizableStrain(gradU, dk_, de_, ctl_.keCoeffs.A0, nC_, rCmu, magS);
+            deviceRealizableNut(rCmu, dk_, de_, dnut_);
+        }
         else
         {
             deviceNut(dk_, de_, dnut_, ctl_.keCoeffs);               // nut = Cmu*k^2/eps

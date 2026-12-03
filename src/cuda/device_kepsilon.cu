@@ -1224,6 +1224,8 @@ void deviceKEpsilonCorrect(
     const int nC = dm.nCells;
     // production + divU, wall functions + near-wall override.
     DeviceBuffer<scalar> gByNu, rCmu, magS;
+    // realizableKE: the correct's grad(U), kept for correctNut below
+    DeviceBuffer<scalar> gradURealizable;
     // THE NAMED grad(U) SCHEME. OF's kEpsilon::correct() opens with `tmp<volTensorField> tgradU =
     // fvc::grad(U)`, which resolves gradSchemes `grad(U)` -- `cellLimited Gauss linear 1` on any case
     // that says so. kOmegaSST's brae path has honoured that for a long time; kEpsilon's never did, and
@@ -1237,7 +1239,11 @@ void deviceKEpsilonCorrect(
         deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradLim.uLeastSq);
         if (gradULimitK > scalar(0)) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami);
         deviceGByNuFromGradU(gradU, nC, gByNu);
-        if (co.realizable) deviceRealizableStrain(gradU, k, eps, co.A0, nC, rCmu, magS);
+        if (co.realizable)
+        {
+            deviceRealizableStrain(gradU, k, eps, co.A0, nC, rCmu, magS);
+            deviceCopy(gradURealizable, gradU);
+        }
     }
     else deviceGbyNu(dm, dbU, Ux, Uy, Uz, gByNu, ami, cyc);   // interface-aware grad(U) for production
     DeviceBuffer<scalar> G;
@@ -1388,8 +1394,26 @@ void deviceKEpsilonCorrect(
                                /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.kLULeastSq, gradLim.kFieldLeastSq);
 
     // correctNut (cell): nut = Cmu k^2 / eps (realizableKE: rCmu k^2 / eps with the variable Cmu).
-    if (co.realizable) deviceRealizableNut(rCmu, k, eps, nut);
-    else               deviceNut(k, eps, nut, co);
+    // realizableKE's rCmu is 1/(A0 + As*Us*k/epsilon) evaluated INSIDE correctNut(gradU, S2, magS), with the k and epsilon
+    // just solved and the correct's own grad(U) (realizableKE.C:71, 83, 331); the one taken above, for the production, held
+    // the old k and epsilon. MEASURED on validation/pipeCyclicAMI (realizableKE): brae restarted after five iterations
+    // against its continuous run, one iteration on, k 8.3e-02 and p 3.6e-01; kEpsilon and laminar bit-identical (Arrhenius
+    // 6098402). The host reference (realizableKE_cpp.cu) does it this way. CONTROL BRAE_CONTROL_REALIZABLE_STALE_RCMU=1: the
+    // production's rCmu, as before.
+    if (co.realizable)
+    {
+        static const bool staleRCmu = std::getenv("BRAE_CONTROL_REALIZABLE_STALE_RCMU") != nullptr;
+        if (!staleRCmu && gradURealizable.size())
+        {
+            DeviceBuffer<scalar> magSNow;
+            deviceRealizableStrain(gradURealizable, k, eps, co.A0, nC, rCmu, magSNow);
+        }
+        deviceRealizableNut(rCmu, k, eps, nut);
+    }
+    else
+    {
+        deviceNut(k, eps, nut, co);
+    }
 }
 
 
