@@ -16,7 +16,9 @@
 # CONTROLS, asserted red: BRAE_CONTROL_REALIZABLE_CTOR_CONSTANT_CMU=1 on K1 and K2 (Cmu*k^2/eps at construction);
 # BRAE_CONTROL_REALIZABLE_STALE_RCMU=1 on K1 (the production's rCmu in correctNut); BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL=1 on K1
 # (the calculated patches at the cell's nut).
-# BOUNDS: see below. BRAE_RKE_REPORT=1 reports every number without judging it.
+# BOUNDS, a decade above the worst measured (Arrhenius 6100330): K1 4e-9 (4.0e-10, nut), K2 1e-14 (0: the restart is
+# bit-identical). Controls: K1 0.93 (Cmu at construction), 1.5 (the production's rCmu), 0.52 (the calculated patches); K2 1.5.
+# BRAE_RKE_REPORT=1 reports every number without judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,8 +27,8 @@ OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 SRC="$ROOT/validation/pitzDailyRKE"
 REPORT=${BRAE_RKE_REPORT:-}
-B_K1=1e-6
-B_K2=1e-12
+B_K1=4e-9
+B_K2=1e-14
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
