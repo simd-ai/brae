@@ -5348,6 +5348,61 @@ SimplecSnGrad simplecSnGrad(
 
         // 1. geometry: only the geometric buffers, addressing untouched (OF clearGeom + clearOut).
         refreshDeviceMeshGeometry(dm_, m, g, fvp);
+        // 1a. ...and each field's boundary, which holds its own copy of the patches' deltaCoeffs, magSf and normals
+        //     (buildDeviceBoundary / buildDeviceVectorBoundary at construction). OF's fvPatch::deltaCoeffs, magSf and
+        //     nf ARE the mesh's, recomputed by movePoints, so every boundary coefficient, boundary snGrad and gradient
+        //     correction after a move reads the moved geometry. Here they kept the start's. fvp is the caller's rebuilt
+        //     patch list (rebuildMovedPatches), and deviceBoundaryGeometry gives the arrays a fresh build would.
+        //     MEASURED on pimpleFoam/laminar/movingCone, step 1 against OpenFOAM's instrumented pimpleFoam
+        //     (tools/dumpPimpleFoam, every solve tight, laplacians uncorrected): the momentum source 2.9e-02 off on
+        //     the cone's cells (the stress term's boundary gradient) and the relaxed diagonal 1.3e-04 on the cells at
+        //     `left`, while the same case held static matched to 2e-15 (Arrhenius 6092881).
+        //     CONTROL BRAE_CONTROL_MOVING_BOUNDARY_GEOMETRY_STALE=1: the start's geometry kept, as before.
+        static const bool boundaryGeometryStale = std::getenv("BRAE_CONTROL_MOVING_BOUNDARY_GEOMETRY_STALE") != nullptr;
+        if (!boundaryGeometryStale)
+        {
+            const DeviceBoundaryGeometryHost bg = deviceBoundaryGeometry(fvp, g);
+            const int nB = static_cast<int>(bg.dc.size());
+            if (dbU_.comp[0].n == nB)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    dbU_.comp[c].deltaCoeffs.copyFrom(bg.dc);
+                    dbU_.comp[c].magSf.copyFrom(bg.ms);
+                    dbU_.comp[c].gradSymN.copyFrom(bg.gsn);
+                }
+                dbU_.nx.copyFrom(bg.nrm[0]);
+                dbU_.ny.copyFrom(bg.nrm[1]);
+                dbU_.nz.copyFrom(bg.nrm[2]);
+            }
+            DeviceBoundary* scalarBoundaries[] =
+            {
+                &dbP_,
+                &dbK_,
+                &dbEps_,
+                &dbExtrap_,
+                &dbReThetat_,
+                &dbGammaInt_,
+                &dbPcorr_,
+                &dbHe_,
+                &dbSig_[0],
+                &dbSig_[1],
+                &dbSig_[2],
+                &dbSig_[3],
+                &dbSig_[4],
+                &dbSig_[5],
+            };
+            for (DeviceBoundary* d : scalarBoundaries)
+            {
+                // a boundary this case never built (n 0) has nothing to refresh
+                if (d->n != nB)
+                {
+                    continue;
+                }
+                d->deltaCoeffs.copyFrom(bg.dc);
+                d->magSf.copyFrom(bg.ms);
+            }
+        }
 
         // 1b. AMI weights. A sliding interface maps source faces to target faces by OVERLAP, so its
         //     weights are a function of the current geometry -- once the rotor turns they address the
