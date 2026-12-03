@@ -154,6 +154,14 @@ public:
                                      "is not supported (OF polyMesh::movePoints keeps topology fixed).");
         points_ = std::move(newPoints);
     }
+    // The points alone, from <dir>/points (or points.gz): a moved mesh restarts from the start time's own polyMesh/points
+    // (OF polyMesh's pointsInstance) and reads its faces and patches from constant/polyMesh.
+    static std::vector<vector> readPointsAt(const std::string& dir)
+    {
+        PrimitiveMesh tmp;
+        tmp.readPoints(dir);
+        return tmp.points_;
+    }
     const std::vector<label>&     faceVerts()   const { return faceVerts_; }
     const std::vector<label>&     faceOffsets() const { return faceOffsets_; }
     const std::vector<label>&     owner()       const { return owner_; }

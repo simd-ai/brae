@@ -356,3 +356,9 @@ set_tests_properties(pimple_surfacemountedcube_vs_openfoam PROPERTIES SKIP_RETUR
 # movingCone's flow on the moving mesh, U, p and phi at three steps against OpenFOAM; the boundaries' start geometry as the control.
 add_test(NAME pimple_moving_cone_flow_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_cone_flow_vs_openfoam.sh)
 set_tests_properties(pimple_moving_cone_flow_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
+
+# a moving mesh's restart in every direction against OpenFOAM (movingCone, velocityComponentLaplacian, Euler): brae from its own
+# write and from OpenFOAM's, OpenFOAM from brae's, and brae's written moving state; the unread points, the unread Uf and the
+# unwritten state as the controls.
+add_test(NAME pimple_moving_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_vs_openfoam.sh)
+set_tests_properties(pimple_moving_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)

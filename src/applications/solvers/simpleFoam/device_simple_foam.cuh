@@ -255,6 +255,17 @@ public:
     // before the time loop rather than letting the first mesh move trigger it. No mesh motion, no Uf,
     // and fvc::ddtCorr falls back to its phi.oldTime() form exactly as OF's does.
     void enableUf();
+    // A RESTART'S Uf: the face velocity read from the start time (OF createUfIfPresent.H, READ_IF_PRESENT), in place of
+    // enableUf's interpolation, and its old level a copy of it -- OF's Uf.oldTime(), created as a copy of the field as it
+    // stands on its first call, as the continuous run's is the step before's Uf. Call after enableUf. `Uf` is laid out as
+    // the mesh's surface fields are (internal faces, then each patch's faces); an `empty` patch carries none.
+    void setFaceVelocity(
+        const SurfaceVectorField& Uf,
+        const std::vector<FvPatch>& fvp);
+    // ...and the two as OpenFOAM writes them at a write time: Uf, and mesh.phi() from the last move. Empty when the mesh
+    // has not moved (no Uf, no meshPhi).
+    SurfaceVectorField faceVelocity(const std::vector<FvPatch>& fvp) const;
+    SurfaceScalarField meshPhiField(const std::vector<FvPatch>& fvp) const;
     // OF CorrectPhi (finiteVolume/cfdTools/general/CorrectPhi) + the pimpleFoam.C lines that wrap it.
     // Call after the mesh has moved and U's boundary has been refreshed, before the momentum predictor.
     // Returns the initial continuity residual of the pcorr solve (div(phi) before the projection).
