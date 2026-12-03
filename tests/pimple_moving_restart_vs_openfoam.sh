@@ -219,10 +219,8 @@ brae "$W/brc-off" BRAE_CONTROL_MOVING_WRITE_STATE_OFF=1 || { echo "FAIL: brae's 
 [ -f "$W/brc-off/1e-05/polyMesh/points" ] && { echo "FAIL: the control wrote polyMesh/points"; exit 1; }
 restartFrom "$W/brc-off" "$W/ofb-off"
 mkdir -p "$W/ofb-off/1e-05"
-for f in pointMotionUx cellMotionUx; do
-    # OpenFOAM's motion solver needs pointMotionUx (MUST_READ); the control's write lacks it, so the start's is copied in
-    [ -f "$W/ofb-off/1e-05/$f" ] || cp "$C/0/$f" "$W/ofb-off/1e-05/$f"
-done
+# OpenFOAM's motion solver needs pointMotionUx (MUST_READ); the control's write lacks it, so the start's is copied in
+[ -f "$W/ofb-off/1e-05/pointMotionUx" ] || cp "$C/0/pointMotionUx" "$W/ofb-off/1e-05/pointMotionUx"
 of "$W/ofb-off"
 judge "MOVING_WRITE_STATE_OFF: R3" "$(worst "$W/br-r" "$W/ofb-off" "$TR" U p phi Uf meshPhi)" "$B_X" red
 
