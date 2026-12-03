@@ -18,16 +18,17 @@
 #   E0  the oracle's own check: OpenFOAM's written AMI entries of U, p, k, epsilon, nut against its evaluate of its own cells;
 #   E1  brae's written AMI entries against OpenFOAM's evaluate of brae's written cells;
 #   I   OpenFOAM restarted from brae's write runs (it refused brae's phi before: no value on the cyclicAMI patch);
-# and on validation/implicitAMI (laminar, U and p, SIMPLEC across a cyclicAMI pair), where the AMI's state is all a restart
+# and on validation/implicitAMI (laminar, U and p, SIMPLEC across a cyclicAMI pair; its p's `useImplicit` staged off in both
+# codes, as brae refuses it by name), where the AMI's state is all a restart
 # restores (pipeCyclicAMI's realizableKE restart is off by itself, a separate defect):
 #   R1  brae restarted from its own write, one iteration, against its continuous run;
-#   R2  brae restarted from OpenFOAM's write, one iteration, against OpenFOAM restarted from it (OPEN, reported: 1.2e-02);
+#   R2  brae restarted from OpenFOAM's write, one iteration, against OpenFOAM restarted from it;
 #   R3  OpenFOAM restarted from brae's write, one iteration, against brae restarted from it (R1's run).
 # CONTROLS, asserted red: BRAE_CONTROL_AMI_TEMPLATE_VALUES=1 on E1 (the template written); BRAE_CONTROL_SIMPLE_AMI_PHI_UNWRITTEN=1
 # on I (OpenFOAM refuses the write) and on R1 (phi written without its AMI faces; the restart rebuilds them from U).
 # BOUNDS, a decade above the worst measured (Arrhenius 6097862): E 3e-15 (2.5e-16, epsilon on side2), R1 1e-14 (0: the restart
 # is bit-identical), R3 2e-11 (1.8e-12, phi). Controls: E1 1.03 (k), R1 0.25 (phi), I refused by OpenFOAM ("Required entry
-# 'value' : missing for patch side1"). OPEN: R2, reported (see the arm). BRAE_SAW_REPORT=1 reports every number without judging it.
+# 'value' : missing for patch side1"). R2: measured with useImplicit off, see the arm. BRAE_SAW_REPORT=1 reports every number without judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -63,6 +64,7 @@ stage()   # <dir> <endTime>
 {
     mkdir -p "$1"
     cp -r "$SRC/0" "$SRC/constant" "$SRC/system" "$1/"
+    [ -n "${USE_IMPLICIT_OFF:-}" ] && sed -i '/useImplicit/d' "$1"/0/*
     python3 - "$1" "$2" "$SRC/100/U" <<'EOF'
 import os, re, sys
 d, end, ref = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -285,6 +287,7 @@ done
 # the AMI flux restored or not), a separate defect that would hide what these arms hold.
 SRC="$ROOT/validation/implicitAMI"
 FIELDS="U p"
+USE_IMPLICIT_OFF=1
 stage "$W/L-of" 5
 ( cd "$W/L-of" && simpleFoam > log 2>&1 ) || { echo "FAIL: OpenFOAM on implicitAMI"; tail -5 "$W/L-of/log"; exit 1; }
 for v in br phi; do
@@ -312,10 +315,9 @@ restartFrom "$W/L-of" 5 "$W/L-of-r"
 restartFrom "$W/L-of" 5 "$W/L-bfo"
 brae "$W/L-bfo"
 python3 "$CMP" "$W/L-of-r" "$W/L-bfo" 6 $FIELDS phi > "$W/L-R2.cmp"
-# OPEN, reported and not held: brae restarted from OpenFOAM's write is 1.2e-02 from OpenFOAM's own restart (phi on AMI2), while
-# R3 shows the two iterations identical from brae's state. Not this change's (brae reads OpenFOAM's files as before); stripping
-# the AMI flux from OpenFOAM's phi makes it 2.4e-01, so the read flux is needed and not the cause (Arrhenius 6098050).
-judge "R2 (open defect, reported): brae restarted from OpenFOAM's write against OpenFOAM restarted from it, one iteration on" "$(worst "$W/L-R2.cmp")" "$B_R" info
+# implicitAMI's p sets `useImplicit true`, which OpenFOAM assembles implicitly and brae refuses by name: staged off in both codes
+# (USE_IMPLICIT_OFF). With it, OpenFOAM restarted from its own write (which carries it) was 1.2e-02 from brae restarted from it.
+judge "R2: brae restarted from OpenFOAM's write against OpenFOAM restarted from it, one iteration on" "$(worst "$W/L-R2.cmp")" "$B_R" hold
 # R3: OpenFOAM restarted from brae's write against brae restarted from it
 restartFrom "$W/L-br" 5 "$W/L-ofb"
 ( cd "$W/L-ofb" && simpleFoam > log 2>&1 ) || { echo "FAIL: OpenFOAM restarted from brae's implicitAMI write"; tail -5 "$W/L-ofb/log"; exit 1; }
