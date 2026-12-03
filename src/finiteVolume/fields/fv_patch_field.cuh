@@ -4220,7 +4220,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
-        "cyclicPeriodicAMI", "empty", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy",
+        "cyclicPeriodicAMI", "empty", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy", "freeSurfacePressure", "freeSurfaceVelocity",
         "fixedFluxPressure", "fixedGradient", "fixedMean", "fixedValue", "flowRateInletVelocity", "freestream",
         "freestreamPressure", "freestreamVelocity", "gradientEnergy", "inletOutlet", "kqRWallFunction", "mapped", "mixed", "mixedEnergy",
         "movingWallVelocity", "noSlip", "nutkRoughWallFunction", "nutkWallFunction", "nutLowReWallFunction",
@@ -4239,7 +4239,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
 inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"externalWallHeatFluxTemperature",
-                                                   "compressible::externalWallHeatFluxTemperature"};
+                                                   "compressible::externalWallHeatFluxTemperature",
+                                                   "freeSurfacePressure", "freeSurfaceVelocity"};
     return names;
 }
 
@@ -5477,6 +5478,19 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         else throw std::runtime_error("brae: atmBoundaryLayerInlet{K,Epsilon,Omega} is a scalar BC");
     }
     // codedFixedValue is handled above (seeded as fixedValue; the NVRTC device kernel overwrites its refValue per step).
+    // freeSurfacePressure (pa + interfaceTrackingFvMesh::freeSurfacePressureJump) and freeSurfaceVelocity (its gradient
+    // freeSurfaceSnGradU): each only forwards to the interface-tracking mesh, and on any other mesh OpenFOAM's error branch is
+    // an empty comment (freeSurfacePressureFvPatchScalarField.C:156, freeSurfaceVelocityFvPatchVectorField.C:107), so it runs
+    // as a plain fixedValue or a zero gradient with nothing said. Refused by name on every mesh: brae has no interface tracking
+    if (d.type == "freeSurfacePressure" || d.type == "freeSurfaceVelocity")
+    {
+        throw std::runtime_error(
+            "brae: patch " + p.name + " uses " + d.type + ", OpenFOAM's interface-tracking free-surface condition: its "
+            "value comes from interfaceTrackingFvMesh (the free surface moved with the mesh on the finite-area method), which "
+            "brae does not implement. On another mesh OpenFOAM runs it as a plain "
+            + std::string(d.type == "freeSurfacePressure" ? "fixedValue" : "zero gradient")
+            + " without saying so; brae refuses it instead.");
+    }
     if (d.type == "externalWallHeatFluxTemperature" || d.type == "compressible::externalWallHeatFluxTemperature")
     {
         // The other half of B5, and deliberately still a refusal. In `flux`/`power` mode this BC is
