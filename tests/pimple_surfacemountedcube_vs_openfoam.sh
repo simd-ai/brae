@@ -10,8 +10,8 @@
 #     Allrun copies it: an input, not something either code is judged on;
 #   - the full case's blocks coarsened four times in each direction (nx 40 40 80 -> 10 10 20, ny 30 -> 8, nz 40 -> 10:
 #     about 20,000 cells for 1.2 M);
-#   - its PIMPLE dictionary misspells `nCOrrectors 1;`, which OpenFOAM ignores (it runs its default, 1 corrector) and brae
-#     refuses as an entry it does not read: the staged case says `nCorrectors 1;`, what OpenFOAM runs;
+#   - its PIMPLE dictionary misspells `nCOrrectors 1;`, left as shipped: OpenFOAM ignores it (its default, 1 corrector) and so
+#     does brae, with a warning (tests/pimple_ncorrectors_typo_vs_openfoam.sh);
 #   - three steps at the tutorial's deltaT, every solve tight, the function objects removed.
 # THE ARM: every entry of p, U, nut and nuTilda at each step, on the larger of its own and its field's internal scale. The
 # case's gradSchemes say `default leastSquares`, so every gradient the step takes -- grad(p), grad(U) through SA-IDDES,
@@ -98,9 +98,7 @@ for key, old, new in (('nx1', '40', '10'), ('nx2', '40', '10'), ('nx3', '80', '2
 open(b, 'w').write(s)
 f = c + '/system/fvSolution'
 s = open(f).read()
-s, k = re.subn(r'(?m)^(\s*)nCOrrectors(\s+)1;', r'\1nCorrectors\g<2>1;', s)
-assert k == 1, 'the tutorial no longer misspells nCorrectors'
-open(f, 'w').write(s)
+assert re.search(r'(?m)^\s*nCOrrectors\s+1;', s), 'the tutorial no longer misspells nCorrectors (the stock dictionary is run as is)'
 u = open(c + '/0/U').read()
 assert re.search(r'type\s+turbulentDFSEMInlet;', u), 'surfaceMountedCube has no DFSEM inlet'
 EOF
