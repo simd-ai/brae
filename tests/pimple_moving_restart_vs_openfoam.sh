@@ -22,7 +22,10 @@
 # CONTROLS, asserted red: BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1 on R1 and R2 (constant/polyMesh's points);
 # BRAE_CONTROL_MOVING_RESTART_UF_UNREAD=1 on R1 (Uf interpolated from U); BRAE_CONTROL_MOVING_WRITE_STATE_OFF=1 on R3 (none
 # of the moving state written).
-# BOUNDS: see below. BRAE_MR_REPORT=1 reports every number without judging it.
+# BOUNDS, a decade above the worst measured (Arrhenius 6097977): W 4e-6 (3.1e-07, p), R1 2e-6 (2.0e-07, p; OpenFOAM's own
+# restart R0 is 2.0e-07), R2 4e-5 (3.3e-06, p at the fourth step), R3 4e-5 (3.3e-06; Arrhenius 6098154). Controls: points 2.0
+# (of a step's displacement), Uf 2.5 (p), the unwritten state 2.0 (points). BRAE_MR_REPORT=1 reports every number without
+# judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,8 +33,10 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 REPORT=${BRAE_MR_REPORT:-}
-B_R1=1e-6
-B_X=1e-5
+B_W=4e-6
+B_R1=2e-6
+B_R2=4e-5
+B_R3=4e-5
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
@@ -178,13 +183,13 @@ of "$W/ofc"
 [ -f "$W/ofc/1e-05/polyMesh/points" ] && [ -f "$W/ofc/1e-05/Uf" ] || { echo "FAIL: OpenFOAM's 1e-05 has no points or Uf; the premise moved"; exit 1; }
 restartFrom "$W/ofc" "$W/ofr"
 of "$W/ofr"
-judge "R0: OpenFOAM restarted from its own write against its continuous run" "$(worst "$W/ofc" "$W/ofr" "$TR" $FIELDS)" "$B_X" info
+judge "R0: OpenFOAM restarted from its own write against its continuous run" "$(worst "$W/ofc" "$W/ofr" "$TR" $FIELDS)" "$B_R2" info
 
 # ---- brae: continuous; W, its written state against OpenFOAM's
 cp -r "$C" "$W/brc"
 brae "$W/brc" || { echo "FAIL: brae's continuous run: $(grep -v NOTICE "$W/brc/log" | tail -1)"; exit 1; }
 judge "W: brae's written state at 1e-05 against OpenFOAM's" \
-    "$(worst "$W/ofc" "$W/brc" 1e-05 U p phi Uf meshPhi cellMotionUx pointMotionUx)" "$B_X" hold
+    "$(worst "$W/ofc" "$W/brc" 1e-05 U p phi Uf meshPhi cellMotionUx pointMotionUx)" "$B_W" hold
 
 # ---- R1: brae restarted from its own write against its continuous run, and its two controls
 for v in r pts uf; do
@@ -207,24 +212,24 @@ for v in r pts; do
         pts) brae "$W/bfo-$v" BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1 ;;
     esac || { echo "FAIL: brae restarted from OpenFOAM's write ($v): $(grep -v NOTICE "$W/bfo-$v/log" | tail -1)"; exit 1; }
 done
-judge "R2: brae restarted from OpenFOAM's write against OpenFOAM restarted from it" "$(worst "$W/ofr" "$W/bfo-r" "$TR" $FIELDS)" "$B_X" hold
-judge "MOVING_RESTART_POINTS_UNREAD: R2" "$(worst "$W/ofr" "$W/bfo-pts" "$TR" $FIELDS)" "$B_X" red
+judge "R2: brae restarted from OpenFOAM's write against OpenFOAM restarted from it" "$(worst "$W/ofr" "$W/bfo-r" "$TR" $FIELDS)" "$B_R2" hold
+judge "MOVING_RESTART_POINTS_UNREAD: R2" "$(worst "$W/ofr" "$W/bfo-pts" "$TR" $FIELDS)" "$B_R2" red
 
 # ---- R3: OpenFOAM restarted from brae's write against brae restarted from it; the control writes no moving state
 restartFrom "$W/brc" "$W/ofb-r"
 of "$W/ofb-r"
-judge "R3: OpenFOAM restarted from brae's write against brae restarted from it" "$(worst "$W/br-r" "$W/ofb-r" "$TR" $FIELDS)" "$B_X" hold
+# OpenFOAM's run is the reference: brae writes a `value` on patches (noSlip, slip, wedge, zeroGradient) where OpenFOAM writes
+# none and reads none, which the comparer would count as written on one side only
+judge "R3: OpenFOAM restarted from brae's write against brae restarted from it" "$(worst "$W/ofb-r" "$W/br-r" "$TR" $FIELDS)" "$B_R3" hold
 cp -r "$C" "$W/brc-off"
 brae "$W/brc-off" BRAE_CONTROL_MOVING_WRITE_STATE_OFF=1 || { echo "FAIL: brae's continuous run without the moving state"; exit 1; }
 [ -f "$W/brc-off/1e-05/polyMesh/points" ] && { echo "FAIL: the control wrote polyMesh/points"; exit 1; }
 restartFrom "$W/brc-off" "$W/ofb-off"
 mkdir -p "$W/ofb-off/1e-05"
-for f in pointMotionUx cellMotionUx; do
-    # OpenFOAM's motion solver needs pointMotionUx (MUST_READ); the control's write lacks it, so the start's is copied in
-    [ -f "$W/ofb-off/1e-05/$f" ] || cp "$C/0/$f" "$W/ofb-off/1e-05/$f"
-done
+# OpenFOAM's motion solver needs pointMotionUx (MUST_READ); the control's write lacks it, so the start's is copied in
+[ -f "$W/ofb-off/1e-05/pointMotionUx" ] || cp "$C/0/pointMotionUx" "$W/ofb-off/1e-05/pointMotionUx"
 of "$W/ofb-off"
-judge "MOVING_WRITE_STATE_OFF: R3" "$(worst "$W/br-r" "$W/ofb-off" "$TR" U p phi Uf meshPhi)" "$B_X" red
+judge "MOVING_WRITE_STATE_OFF: R3" "$(worst "$W/ofb-off" "$W/br-r" "$TR" U p phi Uf meshPhi)" "$B_R3" red
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
