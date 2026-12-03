@@ -58,23 +58,27 @@ command -v simpleFoam > /dev/null 2>&1 || { echo "SKIP: simpleFoam not on PATH";
 # <dir> <on|off>. div(phi,U) is forced to upwind in every run: the interface's div-scheme weight is a
 # SEPARATE concern with its own gate (coupledinterfacescheme_vs_openfoam), and leaving the case's
 # `Gauss linear` in would mix the two.
-mkcase()
+mkcase()   # <dir> <on|off> [iterations: a fixed count, every solve tight; default the 20000 to a steady state]
 {
     cp -r "$SRC" "$1"
     rm -rf "$1"/[1-9]* "$1"/0.[0-9]* "$1"/log.* "$1"/postProcessing
     sed -i '/useImplicit/d' "$1"/0/*
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "${3:-}" <<'PY'
 import re, sys
-d, simplec = sys.argv[1], sys.argv[2]
+d, simplec, iters = sys.argv[1], sys.argv[2], sys.argv[3]
 p = d + '/system/fvSchemes'; s = open(p).read()
 s = re.sub(r'div\(phi,U\)\s+[^;]+;', 'div(phi,U)      bounded Gauss upwind;', s)
 open(p, 'w').write(s)
 p = d + '/system/fvSolution'; s = open(p).read()
 s = re.sub(r'consistent\s+\w+;', 'consistent      %s;' % ('true' if simplec == 'on' else 'false'), s)
+if iters:
+    s = re.sub(r'(\btolerance\s+)[^;]+;', r'\g<1>1e-12;', s)
+    s = re.sub(r'(\brelTol\s+)[^;]+;', r'\g<1>0;', s)
 open(p, 'w').write(s)
 c = d + '/system/controlDict'; s = open(c).read()
-s = re.sub(r'^endTime .*',        'endTime         20000;', s, flags=re.M)
-s = re.sub(r'^writeInterval .*',  'writeInterval   20000;', s, flags=re.M)
+n = iters if iters else '20000'
+s = re.sub(r'^endTime .*',        'endTime         %s;' % n, s, flags=re.M)
+s = re.sub(r'^writeInterval .*',  'writeInterval   %s;' % n, s, flags=re.M)
 s = re.sub(r'^writeFormat .*',    'writeFormat     ascii;', s, flags=re.M)
 s = re.sub(r'^writePrecision .*', 'writePrecision  15;', s, flags=re.M)
 open(c, 'w').write(s)
@@ -82,12 +86,14 @@ PY
 }
 
 for s in on off; do
-    mkcase "$W/of_$s" "$s"
-    ( cd "$W/of_$s" && timeout 1800 simpleFoam > log.of 2>&1 ) \
-        || { echo "FAIL: OpenFOAM did not run with SIMPLEC $s"; tail -5 "$W/of_$s/log.of"; exit 1; }
-    mkcase "$W/brae_$s" "$s"
-    ( cd "$W/brae_$s" && "$BRAE" . > run.log 2>&1 ) \
-        || { echo "FAIL: brae refused or crashed with SIMPLEC $s"; tail -15 "$W/brae_$s/run.log"; exit 1; }
+    for it in "" 20; do
+        mkcase "$W/of_$s$it" "$s" "$it"
+        ( cd "$W/of_$s$it" && timeout 1800 simpleFoam > log.of 2>&1 ) \
+            || { echo "FAIL: OpenFOAM did not run with SIMPLEC $s $it"; tail -5 "$W/of_$s$it/log.of"; exit 1; }
+        mkcase "$W/brae_$s$it" "$s" "$it"
+        ( cd "$W/brae_$s$it" && "$BRAE" . > run.log 2>&1 ) \
+            || { echo "FAIL: brae refused or crashed with SIMPLEC $s $it"; tail -15 "$W/brae_$s$it/run.log"; exit 1; }
+    done
 done
 
 # CHECK 3's case: brae seeded with OpenFOAM's converged state, ONE iteration, SIMPLEC on.
@@ -129,17 +135,18 @@ def rel(a, b):
     return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-300))
 
 dirs = {}
-for k in ('of_on', 'of_off', 'brae_on', 'brae_off'):
+for k in ('of_on', 'of_off', 'brae_on', 'brae_off', 'of_on20', 'of_off20', 'brae_on20', 'brae_off20'):
     t = lastTime(os.path.join(W, k))
     if t is None:
         print("  FAIL: %s wrote no result" % k); sys.exit(1)
     dirs[k] = os.path.join(W, k, t)
 
 rc = 0
-# 1. SIMPLEC ON -- the path that was broken. The bound is loose because this is a coarse 24-cell case run
-#    to steady state by two different codes, but the pre-fix run sat at U 8.253e-02 and fails it 2.5x over.
+# 1. SIMPLEC ON -- the path that was broken. Bounds a decade above the measured (Arrhenius 6100341, useImplicit off in both
+#    codes): U 2.4e-06, p 6.6e-08; the pre-fix run sat at U 8.253e-02. Check 2: U 1.1e-07, p 4.6e-08. Check 3: momentum
+#    1.9e-07, pressure 8.6e-08, continuity 7.1e-05. With p's useImplicit left on in OpenFOAM, U was 1.7e-02 here.
 print("  1. brae vs OpenFOAM, SIMPLEC on")
-for f, bnd in (('U', 3.5e-02), ('p', 8e-02)):
+for f, bnd in (('U', 3e-05), ('p', 7e-07)):
     e = rel(read(dirs['brae_on'], f), read(dirs['of_on'], f))
     ok = e < bnd
     print("     %-8s L2 rel %.3e   %s" % (f, e, "ok" if ok else "FAIL (> %.0e)" % bnd))
@@ -147,17 +154,28 @@ for f, bnd in (('U', 3.5e-02), ('p', 8e-02)):
 # 2. SIMPLEC OFF -- untouched by this work and already agreed. Keeps a regression in the shared SIMPLE
 #    path from being read as a SIMPLEC result.
 print("  2. brae vs OpenFOAM, SIMPLEC off (the path that was never broken)")
-for f, bnd in (('U', 5e-03), ('p', 1e-02)):
+for f, bnd in (('U', 2e-06), ('p', 5e-07)):
     e = rel(read(dirs['brae_off'], f), read(dirs['of_off'], f))
     ok = e < bnd
     print("     %-8s L2 rel %.3e   %s" % (f, e, "ok" if ok else "FAIL (> %.0e)" % bnd))
     if not ok: rc = 1
-# 2b. ...and OpenFOAM's own two runs must DIFFER, or checks 1 and 2 are the same measurement twice.
-e = rel(read(dirs['of_on'], 'U'), read(dirs['of_off'], 'U'))
+# 2b. ...and SIMPLEC must change what the iterations do, or checks 1 and 2 measure one algorithm twice. Two converged runs
+#     cannot show it: SIMPLE and SIMPLEC share their steady state, and on this case the converged U differs by 1.1e-06 once
+#     p's `useImplicit` is off in both (the 1e-04 that held before was the implicit coupling's). So at a fixed 20 iterations,
+#     every solve tight, where the two algorithms take different paths -- and brae is held to OpenFOAM there too.
+e = rel(read(dirs['of_on20'], 'U'), read(dirs['of_off20'], 'U'))
 ok = e > 1e-04
-print("  2b. OpenFOAM SIMPLEC on vs off: U L2 rel %.3e   %s"
+print("  2b. OpenFOAM SIMPLEC on vs off after 20 iterations: U L2 rel %.3e   %s"
       % (e, "ok" if ok else "FAIL: identical, so SIMPLEC is not exercised"))
 if not ok: rc = 1
+for lab, a, b, bnds in (('1i. brae vs OpenFOAM after 20 iterations, SIMPLEC on', 'brae_on20', 'of_on20', (('U', 1e-06), ('p', 1e-06))),
+                        ('2i. brae vs OpenFOAM after 20 iterations, SIMPLEC off', 'brae_off20', 'of_off20', (('U', 1e-06), ('p', 1e-06)))):
+    print("  " + lab)
+    for f, bnd in bnds:
+        e = rel(read(dirs[a], f), read(dirs[b], f))
+        ok = e < bnd
+        print("     %-8s L2 rel %.3e   %s" % (f, e, "ok" if ok else "FAIL (> %.0e)" % bnd))
+        if not ok: rc = 1
 sys.exit(rc)
 PY
 rc=$?
@@ -174,11 +192,11 @@ mom, pres, cont = float('$MOM'), float('$PRES'), float('$CONT')
 ok = True
 # The momentum equation was never the problem and must stay that way -- if it drifts, checks 1-2 would
 # blame SIMPLEC for something that is not SIMPLEC.
-if not mom < 1e-05:  print('     FAIL: momentum residual %.3e -- the UEqn no longer matches OpenFOAM' % mom); ok = False
+if not mom < 2e-06:  print('     FAIL: momentum residual %.3e -- the UEqn no longer matches OpenFOAM' % mom); ok = False
 else:                print('     momentum   %.3e  ok  (brae is at OpenFOAM steady state)' % mom)
-if not pres < 5e-03: print('     FAIL: pressure residual %.3e (>5e-03; it was 3.4e-02 before this work)' % pres); ok = False
+if not pres < 9e-07: print('     FAIL: pressure residual %.3e (>9e-07; it was 3.4e-02 before this work)' % pres); ok = False
 else:                print('     pressure   %.3e  ok' % pres)
-if not cont < 1e-02: print('     FAIL: continuity error %.3e (>1e-02; it was 1.3e-01 before this work)' % cont); ok = False
+if not cont < 8e-04: print('     FAIL: continuity error %.3e (>8e-04; it was 1.3e-01 before this work)' % cont); ok = False
 else:                print('     continuity %.3e  ok' % cont)
 sys.exit(0 if ok else 1)
 " || rc=1
