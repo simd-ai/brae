@@ -958,6 +958,10 @@ add_test(NAME tvm_planar_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/tv
 set_tests_properties(tvm_planar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# realizableKE's nut (rCmu at construction and with the solved k and epsilon) against OpenFOAM on validation/pitzDailyRKE, and
+# a restart against the continuous run; Cmu at construction and the production's rCmu as the controls.
+add_test(NAME simple_realizableke_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_realizableke_nut_vs_openfoam.sh)
+set_tests_properties(simple_realizableke_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 # simpleFoam's written cyclicAMI patch values and phi's AMI face fluxes against OpenFOAM's evaluate of the written cells, and
 # restarts from those writes in both directions, on validation/pipeCyclicAMI.
 add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
