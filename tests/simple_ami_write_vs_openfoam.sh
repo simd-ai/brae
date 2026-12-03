@@ -278,11 +278,18 @@ judge "R2: brae restarted from OpenFOAM's write against OpenFOAM restarted from 
 # ---- R3: OpenFOAM restarted from brae's write against brae restarted from it
 for v in br phi; do
     restartFrom "$W/$v" 5 "$W/ofb-$v"
-    ( cd "$W/ofb-$v" && simpleFoam > log 2>&1 ) || { echo "FAIL: OpenFOAM restarted from brae's $v write"; tail -5 "$W/ofb-$v/log"; exit 1; }
-    python3 "$CMP" "$W/ofb-$v" "$W/$v-r" 6 $FIELDS phi > "$W/R3-$v.cmp"
+    if ( cd "$W/ofb-$v" && simpleFoam > log 2>&1 ); then
+        python3 "$CMP" "$W/ofb-$v" "$W/$v-r" 6 $FIELDS phi > "$W/R3-$v.cmp"
+    elif [ $v = phi ]; then
+        # OpenFOAM cannot read a cyclicAMI phi entry without its value (fvsPatchField::readValueEntry): that is the defect
+        echo "MAX inf 6 phi OpenFOAM-cannot-read-brae's-phi" > "$W/R3-$v.cmp"
+        echo "6 phi side1 OpenFOAM refused brae's phi" >> "$W/R3-$v.cmp"
+    else
+        echo "FAIL: OpenFOAM restarted from brae's write"; tail -5 "$W/ofb-$v/log"; exit 1
+    fi
 done
 judge "R3: OpenFOAM restarted from brae's write against brae restarted from it, one iteration on" "$(worst "$W/R3-br.cmp")" "$B_R" hold
-judge "SIMPLE_AMI_PHI_UNWRITTEN: R3" "$(worst "$W/R3-phi.cmp")" "$B_R" red
+judge "SIMPLE_AMI_PHI_UNWRITTEN: R3 (OpenFOAM restarted from the write without the AMI flux)" "$(worst "$W/R3-phi.cmp")" "$B_R" red
 
 if [ -n "$REPORT" ]; then
     for f in E0 E1 R1-br R2 R3-br; do
