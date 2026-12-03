@@ -243,6 +243,16 @@ public:
         const std::vector<vector>& newPoints,
         scalar deltaT);
 
+    // A time step that does not update a moving mesh (dynamicMeshDict updateInterval): mesh.phi() is zero there --
+    // fvMesh::phi() sets it to zero the first time it is asked for in a time index that has not moved the mesh
+    // (fvMeshGeometry.C:426-431) -- so the flux is made relative to nothing. The old volumes stay the last move's
+    // (storeOldVol runs in movePoints only, fvMesh.C:164-203), as Vold_ does here.
+    void zeroMeshPhi(label nFaces)
+    {
+        meshPhi_.assign(static_cast<std::size_t>(nFaces), scalar(0));
+        meshPhiValid_ = true;
+    }
+
     // fvc::makeRelative(phi, U) -- subtract mesh.phi() from every stored flux, INCLUDING the coupled
     // patches (cyc_/ami_.phi), which brae never reached. Called at the end of each pressure corrector,
     // where OF's pEqn.H calls it; a no-op until moveMesh has supplied a meshPhi. See the definition.
@@ -255,6 +265,17 @@ public:
     // before the time loop rather than letting the first mesh move trigger it. No mesh motion, no Uf,
     // and fvc::ddtCorr falls back to its phi.oldTime() form exactly as OF's does.
     void enableUf();
+    // A RESTART'S Uf: the face velocity read from the start time (OF createUfIfPresent.H, READ_IF_PRESENT), in place of
+    // enableUf's interpolation, and its old level a copy of it -- OF's Uf.oldTime(), created as a copy of the field as it
+    // stands on its first call, as the continuous run's is the step before's Uf. Call after enableUf. `Uf` is laid out as
+    // the mesh's surface fields are (internal faces, then each patch's faces); an `empty` patch carries none.
+    void setFaceVelocity(
+        const SurfaceVectorField& Uf,
+        const std::vector<FvPatch>& fvp);
+    // ...and the two as OpenFOAM writes them at a write time: Uf, and mesh.phi() from the last move. Empty when the mesh
+    // has not moved (no Uf, no meshPhi).
+    SurfaceVectorField faceVelocity(const std::vector<FvPatch>& fvp) const;
+    SurfaceScalarField meshPhiField(const std::vector<FvPatch>& fvp) const;
     // OF CorrectPhi (finiteVolume/cfdTools/general/CorrectPhi) + the pimpleFoam.C lines that wrap it.
     // Call after the mesh has moved and U's boundary has been refreshed, before the momentum predictor.
     // Returns the initial continuity residual of the pcorr solve (div(phi) before the projection).

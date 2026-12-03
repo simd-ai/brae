@@ -5591,6 +5591,162 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    void DeviceSimpleSolver::setFaceVelocity(
+        const SurfaceVectorField& Uf,
+        const std::vector<FvPatch>& fvp)
+    {
+        if (!ufActive_)
+        {
+            return;
+        }
+        if (Uf.internal.size() != static_cast<std::size_t>(dm_.nInternalFaces) || Uf.boundary.size() != fvp.size())
+        {
+            throw std::runtime_error("brae: the start's Uf does not match the mesh (internal faces or patches).");
+        }
+        auto cmpt = [](const vector& v, int k)
+        {
+            return k == 0 ? v.x : (k == 1 ? v.y : v.z);
+        };
+        // the interfaces' faces, in the order their runs concatenate them
+        auto onInterface = [&](const std::vector<std::pair<label, label>>& runs, int k)
+        {
+            std::vector<scalar> h;
+            for (const auto& r : runs)
+            {
+                const std::vector<vector>& b = Uf.boundary[static_cast<std::size_t>(r.first)];
+                if (b.size() != static_cast<std::size_t>(r.second))
+                {
+                    throw std::runtime_error("brae: the start's Uf carries no value on the coupled patch "
+                                             + fvp[static_cast<std::size_t>(r.first)].name + ".");
+                }
+                for (const vector& v : b)
+                {
+                    h.push_back(cmpt(v, k));
+                }
+            }
+            return h;
+        };
+        for (int k = 0; k < 3; ++k)
+        {
+            std::vector<scalar> in(Uf.internal.size());
+            for (std::size_t f = 0; f < in.size(); ++f)
+            {
+                in[f] = cmpt(Uf.internal[f], k);
+            }
+            UfInt_[k].copyFrom(in);
+            // the uncoupled patches in order, an `empty` one's faces zero (it holds no value, and no flux crosses it)
+            std::vector<scalar> bn;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const std::vector<vector>& b = Uf.boundary[pi];
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    bn.push_back(i < static_cast<label>(b.size()) ? cmpt(b[static_cast<std::size_t>(i)], k) : scalar(0));
+                }
+            }
+            UfBnd_[k].copyFrom(bn);
+            if (hasAMI_)
+            {
+                UfAmi_[k].copyFrom(onInterface(amiRuns_, k));
+            }
+            if (hasCyclic_)
+            {
+                UfCyc_[k].copyFrom(onInterface(cycRuns_, k));
+            }
+            deviceCopy(UfOldInt_[k], UfInt_[k]);
+            deviceCopy(UfOldBnd_[k], UfBnd_[k]);
+            if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
+            if (hasCyclic_) deviceCopy(UfOldCyc_[k], UfCyc_[k]);
+        }
+    }
+
+    SurfaceVectorField DeviceSimpleSolver::faceVelocity(const std::vector<FvPatch>& fvp) const
+    {
+        SurfaceVectorField out;
+        if (!ufActive_)
+        {
+            return out;
+        }
+        std::vector<scalar> in[3], bn[3], am[3], cy[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            in[k] = UfInt_[k].host();
+            bn[k] = UfBnd_[k].host();
+            if (hasAMI_)    am[k] = UfAmi_[k].host();
+            if (hasCyclic_) cy[k] = UfCyc_[k].host();
+        }
+        out.internal.resize(in[0].size());
+        for (std::size_t f = 0; f < in[0].size(); ++f)
+        {
+            out.internal[f] = vector{in[0][f], in[1][f], in[2][f]};
+        }
+        out.boundary.resize(fvp.size());
+        std::size_t b = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+            if (fvp[pi].type != "empty")
+            {
+                out.boundary[pi].resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    out.boundary[pi][i] = vector{bn[0][b + i], bn[1][b + i], bn[2][b + i]};
+                }
+            }
+            b += n;
+        }
+        auto fromInterface = [&](const std::vector<std::pair<label, label>>& runs, const std::vector<scalar>* h)
+        {
+            std::size_t off = 0;
+            for (const auto& r : runs)
+            {
+                const std::size_t n = static_cast<std::size_t>(r.second);
+                std::vector<vector>& v = out.boundary[static_cast<std::size_t>(r.first)];
+                v.resize(n);
+                for (std::size_t i = 0; i < n && off + i < h[0].size(); ++i)
+                {
+                    v[i] = vector{h[0][off + i], h[1][off + i], h[2][off + i]};
+                }
+                off += n;
+            }
+        };
+        if (hasAMI_)    fromInterface(amiRuns_, am);
+        if (hasCyclic_) fromInterface(cycRuns_, cy);
+        return out;
+    }
+
+    SurfaceScalarField DeviceSimpleSolver::meshPhiField(const std::vector<FvPatch>& fvp) const
+    {
+        SurfaceScalarField out;
+        if (!meshPhiValid_)
+        {
+            return out;
+        }
+        const std::size_t nIF = static_cast<std::size_t>(dm_.nInternalFaces);
+        out.internal.assign(meshPhi_.begin(), meshPhi_.begin() + static_cast<std::ptrdiff_t>(std::min(nIF, meshPhi_.size())));
+        out.boundary.resize(fvp.size());
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            const std::size_t st = static_cast<std::size_t>(fvp[pi].start);
+            const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+            if (fvp[pi].type == "empty" || st + n > meshPhi_.size())
+            {
+                continue;
+            }
+            out.boundary[pi].assign(meshPhi_.begin() + static_cast<std::ptrdiff_t>(st),
+                                    meshPhi_.begin() + static_cast<std::ptrdiff_t>(st + n));
+        }
+        return out;
+    }
+
     void DeviceSimpleSolver::correctUf()
     {
         if (!ufActive_) return;

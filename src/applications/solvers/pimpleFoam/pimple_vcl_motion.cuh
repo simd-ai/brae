@@ -34,6 +34,13 @@ public:
         const FvGeometry& g,
         const std::vector<FvPatch>& patches);
 
+    // its AUTO_WRITE fields at a write time, as OpenFOAM writes them: cellMotionU<c> and pointMotionU<c> in <out>
+    void writeFields(
+        const std::string& out,
+        const std::string& timeName,
+        int prec,
+        const std::vector<FvPatch>& patches) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

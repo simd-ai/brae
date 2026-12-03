@@ -1463,6 +1463,65 @@ inline void writeSurfaceField(
     finishFoamFile(outPath, inMemory, buffer, file, t0);
 }
 
+// A surfaceVectorField -- a moving mesh's face velocity Uf -- as OpenFOAM writes it: the internal faces, then every patch with
+// its values: a constraint or coupled patch keeps its type (fvsPatchField::New), every other is `calculated`, an `empty` one
+// is bare. `boundary` holds one list per patch in patch order (an empty patch's list empty).
+template <typename Patch>
+inline void writeSurfaceVectorField(
+    const std::string& outPath,
+    const std::vector<vector>& internal,
+    const std::vector<std::vector<vector>>& boundary,
+    const std::vector<Patch>& patches,
+    int precision,
+    const std::string& dimensions,
+    const std::string& objectName)
+{
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
+    FoamFileBuffer buffer;
+    std::ofstream file;
+    std::ostream mem(&buffer);
+    if (!inMemory)
+    {
+        file.open(outPath);
+        if (!file) throw std::runtime_error("writeSurfaceVectorField: cannot write " + outPath);
+    }
+    std::ostream& out = inMemory ? mem : static_cast<std::ostream&>(file);
+    out << std::setprecision(precision);
+    out << foamHeaderInFormat("FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       surfaceVectorField;\n"
+                              "    location    \"" + timeDirName(outPath) + "\";\n    object      " + objectName + ";\n}",
+                              fieldWriteFormat().binary)
+        << "\n\n";
+    out << "dimensions      " << dimensions << ";\n\n";
+    out << "internalField   nonuniform List<vector>";
+    writeFoamListEntry(out, internal.data(), internal.size());
+    out << "\n";
+    out << "boundaryField\n{\n";
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        const auto& p = patches[pi];
+        out << "    " << p.name << "\n    {\n";
+        if (p.type == "empty")
+        {
+            out << "        type            empty;\n";
+        }
+        else
+        {
+            const bool kept = isCoupledInterfaceType(p.type) || isConstraintPatchType(p.type);
+            out << "        type            " << (kept ? p.type : std::string("calculated")) << ";\n";
+            const std::vector<vector>& v = pi < boundary.size() ? boundary[pi] : std::vector<vector>();
+            if (v.size() == static_cast<std::size_t>(p.size))
+            {
+                out << "        value           nonuniform List<vector>";
+                writeFoamListEntry(out, v.data(), v.size());
+            }
+        }
+        out << "    }\n";
+    }
+    out << "}\n\n\n// ************************************************************************* //\n";
+    finishFoamFile(outPath, inMemory, buffer, file, t0);
+}
+
 // Write a vol field with NO template (the CrankNicolson ddt0 fields, which have no 0/ prototype): a constructed OF header
 // (class from T, the given object name + dimensions), the internalField, and a minimal boundaryField (constraint patches
 // keep their type; every other patch is `calculated` with a zero uniform value). Loads in any OF reader; on a brae

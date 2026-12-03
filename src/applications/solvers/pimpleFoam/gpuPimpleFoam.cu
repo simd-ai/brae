@@ -18,6 +18,7 @@
 #include "primitive_mesh.cuh"
 #include "../common/start_time.cuh"   // OF Time::setControls() startFrom, shared
 #include "../common/read_surface_field.cuh"   // readSurfaceField / readPhiIfPresent (OF READ_IF_PRESENT)
+#include "moving_mesh_write_cpp.cuh"
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "geometric_field.cuh"
@@ -270,6 +271,8 @@ try
 
     // ---- mesh + start fields ----
     PrimitiveMesh m; m.read(caseDir + "/constant/polyMesh");
+    // constant/polyMesh's points: a solid body's points0 (points0MotionSolver), whatever time the run starts from
+    const std::vector<vector> constantPoints = m.points();
     // a gradient this driver takes that resolves to leastSquares: fitted where DeviceSimpleSolver fits it, on a mesh with
     // no coupled interface, and refused by name everywhere else (refuseDeviceDriverLeastSquares). After the mesh read,
     // whose patch types say whether there is one.
@@ -401,30 +404,74 @@ try
             std::printf("  time index %ld at the start (%s/uniform/time)\n", startIndex, startStr.c_str());
         }
     }
-    // A MOVING MESH IS NOT RESTARTED. OpenFOAM starts a moved mesh from the start time's polyMesh/points and restores the
-    // state written beside them (meshPhi, V0, Uf and its old level, the motion solver's fields); this driver reads the mesh
-    // from constant/polyMesh and restores none of it, so a restart would continue on the original mesh with nothing said.
-    // Refused until that state is written and read (a restart is a time index past 0, or a start time with its own points).
-    // CONTROL BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run it anyway, as before (to measure the defect).
+    // A MOVED MESH'S RESTART. OpenFOAM reads the mesh's points from the start time's own polyMesh/points (polyMesh's
+    // pointsInstance), its faces and patches from constant/polyMesh, and the motion solver's fields and Uf beside them
+    // (createUfIfPresent.H); this driver writes them at every write of a moving mesh (writeTimeDirBody). The mesh starts here
+    // from those points, its geometry and patches rebuilt before any field is read, as a move would; points0, which a solid
+    // body transforms, stays constant/polyMesh's (points0MotionSolver's points0IO without a points0 file).
+    // MEASURED on pimpleFoam/laminar/movingCone restarted at step 2 of 4 (Arrhenius 6094537): brae restarted from its own write,
+    // or from OpenFOAM's, ran on constant/polyMesh -- the points 1.0e-05 (two steps' displacement) off, meshPhi 1.7e-03, U
+    // 5.2e-02 -- and OpenFOAM restarted from brae's write likewise. CONTROL BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1: the
+    // start's points not read (constant/polyMesh's), as before.
+    // STILL REFUSED, by name: a restart with no polyMesh/points at its start (a write from before brae wrote them, which
+    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart and a backward one (V0, Uf_0 and
+    // the old-old levels a moving mesh carries are not restored), until each is validated. CONTROL
+    // BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
+    bool movingRestartPoints = false;
+    // OF polyMesh::moving() and oldPoints(): a mesh is moving from its first move, or from a start that carries meshPhi or V0
+    // (fvMesh.C:307-368, which then takes V0 as the current volumes); oldPoints is the last move's, or the current points
+    // when it has not moved in this run (polyMesh.C:1135-1153). A step that does not update the mesh reads both (meshUpdate).
+    bool meshMoving = false;
+    std::vector<vector> lastOldPoints;
     {
         static const bool allowMovingRestart = std::getenv("BRAE_CONTROL_MOVING_RESTART_ALLOWED") != nullptr;
+        static const bool pointsUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD") != nullptr;
         const bool moving = meshMotion.active || vclMotion.active;
         const long restartIndex = clock ? static_cast<long>(clock->startTimeIndex()) : startIndex;
         const bool ownPoints = std::filesystem::exists(fieldDir + "/polyMesh/points")
                             || std::filesystem::exists(fieldDir + "/polyMesh/points.gz");
-        if (moving && (restartIndex >= 1 || ownPoints) && !allowMovingRestart)
+        const bool restart = moving && (restartIndex >= 1 || ownPoints);
+        if (restart && !allowMovingRestart)
         {
-            throw std::runtime_error(
-                "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
-                + (ownPoints ? ", with its own polyMesh/points" : "") + "). OpenFOAM starts from that time's polyMesh/points "
-                "and restores the meshPhi, V0, Uf and motion-solver fields written beside them; brae reads the mesh from "
-                "constant/polyMesh and restores none of it, so it would continue on the original mesh. Refused: start a "
-                "moving mesh from its initial time.");
+            std::string why;
+            if (!ownPoints)
+            {
+                why = "it has no polyMesh/points (written before brae wrote a moved mesh's points; OpenFOAM would take an "
+                      "earlier time's, or constant/polyMesh's)";
+            }
+            else if (meshMotion.active)
+            {
+                why = "a solid body's restart is not validated yet";
+            }
+            else if (ddtScheme == DdtScheme::backward)
+            {
+                why = "a backward restart of a moving mesh needs V0, Uf_0 and the old-old levels, which brae does not restore";
+            }
+            if (!why.empty())
+            {
+                throw std::runtime_error(
+                    "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
+                    + "): " + why + ". Refused: start the moving mesh from its initial time, or from a brae or OpenFOAM "
+                    "write of a velocityComponentLaplacian mesh under Euler.");
+            }
         }
-        if (moving)
+        if (moving && ownPoints && !pointsUnread)
         {
-            std::printf("  NOTICE moving mesh: brae's writes carry no polyMesh/points, meshPhi, V0 or Uf, so a restart from "
-                        "them (OpenFOAM's or brae's) would start from the original mesh; brae refuses its own.\n");
+            m.movePoints(PrimitiveMesh::readPointsAt(fieldDir + "/polyMesh"));
+            rebuildGeometryWithACMI(m, g, fvp, startTime);
+            rebuildMovedPatches();
+            movingRestartPoints = true;
+            std::printf("  moving mesh: the points from %s/polyMesh/points (a restart; faces and patches from "
+                        "constant/polyMesh)\n", startStr.c_str());
+        }
+        auto present = [&](const std::string& f)
+        {
+            return std::filesystem::exists(fieldDir + "/" + f) || std::filesystem::exists(fieldDir + "/" + f + ".gz");
+        };
+        if (moving && (present("meshPhi") || present("V0")))
+        {
+            meshMoving = true;
+            lastOldPoints = m.points();
         }
     }
     // Info's precision: Time sets IOstream::defaultPrecision from writePrecision (Time.C readDict), so OpenFOAM's log lines
@@ -654,6 +701,20 @@ try
     // before any motion. fvc::ddtCorr's Uf form needs it; without motion there is no Uf and OF uses the
     // phi.oldTime() form instead.
     if (meshMotion.active || vclMotion.active) solver.enableUf();
+    // ...and READ_IF_PRESENT: the start time's Uf when it has one, which a moving mesh's write carries -- correctPhi's flux after
+    // the first restarted move is Sf & Uf, and ddtCorr's Uf form reads its old level. CONTROL
+    // BRAE_CONTROL_MOVING_RESTART_UF_UNREAD=1: Uf interpolated from U, as before.
+    if (meshMotion.active || vclMotion.active)
+    {
+        static const bool ufUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_UF_UNREAD") != nullptr;
+        bool ufRead = false;
+        const SurfaceVectorField Uf = readUfIfPresent(fieldDir, fvp, m.nInternalFaces(), SurfaceVectorField{}, &ufRead);
+        if (ufRead && !ufUnread)
+        {
+            solver.setFaceVelocity(Uf, fvp);
+            std::printf("  Uf read from %s/Uf\n", startStr.c_str());
+        }
+    }
     if (phiHadCoupledValues)
     {
         std::vector<std::pair<label, std::vector<scalar>>> ifPhi;
@@ -962,7 +1023,7 @@ try
     timeRegistry.store("patches", &fvp);
     timeRegistry.store("solver", &solver);
 
-    const std::vector<vector> points0 = m.points();   // OF points0: transformed absolutely each step
+    const std::vector<vector> points0 = constantPoints;   // OF points0: transformed absolutely each step
     std::vector<label> movingPts;                     // empty => whole mesh (OF moveAllCells_)
     if (meshMotion.active)
     {
@@ -1171,6 +1232,49 @@ try
                 if (b.first >= 0 && b.first < (label)fvp.size()) ifPhi[fvp[b.first].name] = std::move(b.second);
             writeSurfaceField(outDir + "/phi", solver.phiInternal(), solver.phiBoundary(), fvp,
                               std::max(precision, 17), "[0 3 -1 0 0 0 0]", ifPhi);
+        }
+        // A MOVING MESH'S STATE, as OpenFOAM writes it at every write (fvMesh::writeObject, the motion solver's AUTO_WRITE
+        // fields, createUfIfPresent's Uf): polyMesh/points, meshPhi, Uf, and velocityComponentLaplacian's cellMotionU<c> and
+        // pointMotionU<c>. A restart -- brae's (the start above) or OpenFOAM's -- starts from them; without them both ran on
+        // constant/polyMesh. CONTROL BRAE_CONTROL_MOVING_WRITE_STATE_OFF=1: none written, as before.
+        if (meshMotion.active || vclMotion.active)
+        {
+            static const bool stateOff = std::getenv("BRAE_CONTROL_MOVING_WRITE_STATE_OFF") != nullptr;
+            if (!stateOff)
+            {
+                writeMovedPoints(outDir, tname, precision, m.points());
+                const SurfaceScalarField mp = solver.meshPhiField(fvp);
+                if (!mp.internal.empty())
+                {
+                    std::vector<scalar> flat;
+                    std::map<std::string, std::vector<scalar>> coupledMp;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        const std::vector<scalar>& b = mp.boundary[pi];
+                        if (isCoupledInterfaceType(fvp[pi].type))
+                        {
+                            coupledMp[fvp[pi].name] = b;
+                            continue;
+                        }
+                        // an empty patch holds no value; its slots keep writeSurfaceField's layout
+                        for (label i = 0; i < fvp[pi].size; ++i)
+                        {
+                            flat.push_back(i < static_cast<label>(b.size()) ? b[static_cast<std::size_t>(i)] : scalar(0));
+                        }
+                    }
+                    writeSurfaceField(outDir + "/meshPhi", mp.internal, flat, fvp, precision, "[0 3 -1 0 0 0 0]", coupledMp,
+                                      "meshPhi");
+                }
+                const SurfaceVectorField uf = solver.faceVelocity(fvp);
+                if (!uf.internal.empty())
+                {
+                    writeSurfaceVectorField(outDir + "/Uf", uf.internal, uf.boundary, fvp, precision, "[0 1 -1 0 0 0 0]", "Uf");
+                }
+                if (vclSolver)
+                {
+                    vclSolver->writeFields(outDir, tname, precision, fvp);
+                }
+            }
         }
         if (ctl.maxwell)
         {
@@ -1421,11 +1525,49 @@ try
         // the default `always` this fires every step, which is what every brae case has used so far.
         const auto meshUpdate = [&](int /*outerIter*/)
         {
+        // timeControl's timeStep counts runTime.timeIndex(), which a restart continues from its uniform/time index
+        // (timeControl.C:190-191: intInterval_ <= 1 || !(time_.timeIndex() % intInterval_)); counting this run's own steps
+        // moved the mesh on other steps than OpenFOAM's after a restart from an index the interval does not divide, and an
+        // interval of 0 never moved it. CONTROL BRAE_CONTROL_LOCAL_UPDATE_INDEX=1: this run's steps, as before.
+        static const bool localUpdateIndex = std::getenv("BRAE_CONTROL_LOCAL_UPDATE_INDEX") != nullptr;
+        const long updateIndex = localUpdateIndex ? static_cast<long>(timeIndex)
+                               : (clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex);
         const bool doUpdate =
             (ctl.meshUpdateControl == "always")
          || (ctl.meshUpdateControl == "timeStep"
-             && ctl.meshUpdateInterval > 0 && (timeIndex % ctl.meshUpdateInterval) == 0);
-        if (!doUpdate) return;
+             && (ctl.meshUpdateInterval <= 1 || (updateIndex % ctl.meshUpdateInterval) == 0));
+        if (!doUpdate)
+        {
+            // A STEP THAT DOES NOT UPDATE A MOVING MESH. OpenFOAM's mesh is still moving there: mesh.phi() is zero
+            // (fvMesh::phi, the time index moved without a move), the old volumes are the last move's, and
+            // movingWallVelocity::updateCoeffs evaluates Up from the last move's old points against the current ones with
+            // Un = 0 -- the wall's tangential velocity from that move (zero after a restart, whose old points are the
+            // current ones). And mesh.changing() is still true -- dynamicMotionSolverFvMesh never clears polyMesh's moving
+            // flag (only its AMI and refining variants call moving(false)) -- so pimpleFoam.C runs its changing-mesh block:
+            // phi = Sf & Uf, CorrectPhi, makeRelative. This driver kept the last move's mesh flux and wall velocity and ran
+            // no correctPhi. MEASURED on pimpleFoam/laminar/movingCone with updateInterval 2: see
+            // tests/pimple_mesh_update_interval_vs_openfoam.sh. CONTROL BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1: the last
+            // move's mesh flux and wall velocity kept and no correctPhi, as before.
+            static const bool nonUpdateAsBefore = std::getenv("BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE") != nullptr;
+            if (meshMoving && !nonUpdateAsBefore && (meshMotion.active || vclMotion.active))
+            {
+                solver.zeroMeshPhi(m.nFaces());
+                const std::vector<scalar> zeroPhi(static_cast<std::size_t>(m.nFaces()), scalar(0));
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (!mwvPatch[pi]) continue;
+                    const std::vector<vector> Uw = movingWallVelocity(
+                        m, fvp[pi].start, fvp[pi].size, lastOldPoints, m.points(), zeroPhi, g.Sf(), g.magSf(), deltaT);
+                    solver.setPatchVelocity(static_cast<label>(pi), Uw);
+                }
+                solver.refreshWallData(m, g, fvp);
+                if (ctl.correctPhi)
+                {
+                    solver.correctPhi(fvp, ctl.nNonOrth);   // pimpleFoam.C: mesh.changing(), after U's boundary
+                }
+            }
+            return;
+        }
         if (meshMotion.active)
         {
             const std::vector<vector> oldPoints = m.points();
@@ -1438,6 +1580,8 @@ try
             rebuildMovedPatches();
             const std::vector<scalar> mp =
                 solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            meshMoving = true;
+            lastOldPoints = oldPoints;
 
             // movingWallVelocity: Uwall from the motion, written into the patch refValue. OF assigns it
             // in updateCoeffs() at the same point -- after the move, before assembly.
@@ -1468,6 +1612,8 @@ try
             rebuildGeometryWithACMI(m, g, fvp, t);
             rebuildMovedPatches();
             const std::vector<scalar> mp = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            meshMoving = true;
+            lastOldPoints = oldPoints;
             // the moved points and the mesh flux, against OpenFOAM's <time>/polyMesh/points and meshPhi (diagnosis)
             if (stageDumpActive())
             {

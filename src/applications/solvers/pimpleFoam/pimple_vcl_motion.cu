@@ -1,5 +1,6 @@
 #include "pimple_vcl_motion.cuh"
 #include "foam_dict.cuh"
+#include "moving_mesh_write_cpp.cuh"
 #include "velocity_component_laplacian_fv_motion_solver_cpp.cuh"
 
 namespace brae {
@@ -34,6 +35,15 @@ std::vector<vector> PimpleVclMotion::newPoints(
     const std::vector<FvPatch>& patches)
 {
     return impl_->solver->newPoints(time, deltaT, m, g, patches);
+}
+
+void PimpleVclMotion::writeFields(
+    const std::string& out,
+    const std::string& timeName,
+    int prec,
+    const std::vector<FvPatch>& patches) const
+{
+    writeVelocityComponentMotion(out, timeName, prec, patches, *impl_->solver);
 }
 
 } // namespace brae
