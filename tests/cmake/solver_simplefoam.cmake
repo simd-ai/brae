@@ -973,3 +973,16 @@ set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77
 add_test(NAME use_implicit_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/use_implicit_refusal.sh)
 set_tests_properties(use_implicit_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>")
+
+# The rebuilt simpleFoam's envelope refuses, by name, a transported turbulence field's gradient it does not compute:
+# grad(k) leastSquares, a linearUpwind gradient limited otherwise than grad(k), a limited grad(nuTilda) under
+# SpalartAllmaras. The default audit's ledger cites this refusal for TurbScalarGradLimits' least-squares flags at
+# simpleFoamV2.cu's v2GradLim.
+add_test(NAME v2_turb_grad_refusal
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/v2_turb_grad_refusal.sh)
+set_tests_properties(v2_turb_grad_refusal PROPERTIES
+                     ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR}"
+                     SKIP_RETURN_CODE 77
+                     DEPENDS brae
+                     RESOURCE_LOCK brae_gpu
+                     TIMEOUT 900)
