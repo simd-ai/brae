@@ -401,6 +401,32 @@ try
             std::printf("  time index %ld at the start (%s/uniform/time)\n", startIndex, startStr.c_str());
         }
     }
+    // A MOVING MESH IS NOT RESTARTED. OpenFOAM starts a moved mesh from the start time's polyMesh/points and restores the
+    // state written beside them (meshPhi, V0, Uf and its old level, the motion solver's fields); this driver reads the mesh
+    // from constant/polyMesh and restores none of it, so a restart would continue on the original mesh with nothing said.
+    // Refused until that state is written and read (a restart is a time index past 0, or a start time with its own points).
+    // CONTROL BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run it anyway, as before (to measure the defect).
+    {
+        static const bool allowMovingRestart = std::getenv("BRAE_CONTROL_MOVING_RESTART_ALLOWED") != nullptr;
+        const bool moving = meshMotion.active || vclMotion.active;
+        const long restartIndex = clock ? static_cast<long>(clock->startTimeIndex()) : startIndex;
+        const bool ownPoints = std::filesystem::exists(fieldDir + "/polyMesh/points")
+                            || std::filesystem::exists(fieldDir + "/polyMesh/points.gz");
+        if (moving && (restartIndex >= 1 || ownPoints) && !allowMovingRestart)
+        {
+            throw std::runtime_error(
+                "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
+                + (ownPoints ? ", with its own polyMesh/points" : "") + "). OpenFOAM starts from that time's polyMesh/points "
+                "and restores the meshPhi, V0, Uf and motion-solver fields written beside them; brae reads the mesh from "
+                "constant/polyMesh and restores none of it, so it would continue on the original mesh. Refused: start a "
+                "moving mesh from its initial time.");
+        }
+        if (moving)
+        {
+            std::printf("  NOTICE moving mesh: brae's writes carry no polyMesh/points, meshPhi, V0 or Uf, so a restart from "
+                        "them (OpenFOAM's or brae's) would start from the original mesh; brae refuses its own.\n");
+        }
+    }
     // Info's precision: Time sets IOstream::defaultPrecision from writePrecision (Time.C readDict), so OpenFOAM's log lines
     // carry the case's digits
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
