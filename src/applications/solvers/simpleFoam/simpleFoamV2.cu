@@ -142,6 +142,7 @@ struct TurbDivScheme
     scalar      coeff = 1.0;     // its coefficient, `limitedLinear 1` -> 1
     bool        bounded = false; // the `bounded` prefix -> -fvm::Sp(fvc::div(phi), var)
     bool        found = false;
+    std::string gradName;        // the word straight after `linearUpwind`: the gradient it names (linearUpwind.H:105)
 };
 
 TurbDivScheme divTurbScheme(const std::string& caseDir, const std::string& key)
@@ -184,7 +185,15 @@ TurbDivScheme divTurbScheme(const std::string& caseDir, const std::string& key)
             if (!out.scheme.empty()) out.coeff = std::atof(w.c_str());
             continue;
         }
-        if (out.scheme.empty()) out.scheme = w;
+        if (out.scheme.empty())
+        {
+            out.scheme = w;
+            continue;
+        }
+        if (out.scheme == "linearUpwind" && out.gradName.empty())
+        {
+            out.gradName = w;
+        }
     }
     return out;
 }
@@ -622,7 +631,9 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
             }
             else
             {
-                const std::string second = (model == "kOmegaSST") ? "omega" : "epsilon";
+                // kOmegaSSTLM transports omega, as the driver below takes it (sstModel = lmModel || ...); keyed
+                // to `epsilon` here, an LM case's div(phi,omega) was never checked
+                const std::string second = (model == "kOmegaSST" || model == "kOmegaSSTLM") ? "omega" : "epsilon";
                 keys.push_back("div(phi,k)");
                 keys.push_back("div(phi," + second + ")");
             }
@@ -639,6 +650,81 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                                          "transport implements `upwind`, `limitedLinear` and "
                                          "`linearUpwind` only. Running a different scheme's matrix under "
                                          "this name would be wrong, not merely slower.");
+            }
+
+            // The transported fields' own gradients. The driver computes `Gauss linear` or `cellLimited Gauss
+            // linear <k>` for grad(<field>), with ONE coefficient for the pair (TurbScalarGradLimits below, its
+            // least-squares flags left false), and takes that coefficient for the gradient a `linearUpwind` on
+            // the field names; its SpalartAllmaras takes no limiter at all (gradNuTildaLULimitK and
+            // gradNuTildaLapLimitK 0). Nothing checked these entries: `grad(k) leastSquares` ran as Gauss
+            // linear, and a named gradient limited otherwise than grad(<field>) ran with grad(<field>)'s
+            // coefficient, each under the case's name for it (found by default_audit, 2026-12-03).
+            // Control BRAE_CONTROL_V2_TURB_GRAD_UNCHECKED=1: the check skipped, as before.
+            static const bool turbGradUnchecked = std::getenv("BRAE_CONTROL_V2_TURB_GRAD_UNCHECKED") != nullptr;
+            std::string schemesText;
+            try
+            {
+                schemesText = readFvSchemesText(caseDir);
+            }
+            catch (...)
+            {
+                schemesText.clear();
+            }
+            if (!turbGradUnchecked && !schemesText.empty())
+            {
+                const bool sa = (model == "SpalartAllmaras");
+                for (const std::string& key : keys)
+                {
+                    const std::string field = key.substr(8, key.size() - 9);   // div(phi,<field>)
+                    const std::string gradField = "grad(" + field + ")";
+                    scalar kField = 0.0;
+                    const std::string badField = gradSchemeUnsupported(schemesText,
+                                                                       gradField,
+                                                                       &kField);
+                    if (!badField.empty())
+                    {
+                        r.blockers.push_back("gradSchemes resolves `" + gradField + "` to `" + badField + "`; the "
+                                             "rebuilt turbulence transport computes `Gauss linear` and "
+                                             "`cellLimited Gauss linear <k>` only. Running it as Gauss linear "
+                                             "would be another gradient under the case's name.");
+                    }
+                    else if (sa && kField > 0.0)
+                    {
+                        r.blockers.push_back("gradSchemes limits `" + gradField + "` (cellLimited " +
+                                             std::to_string((double)kField) + "); the rebuilt SpalartAllmaras "
+                                             "computes grad(nuTilda) unlimited.");
+                    }
+                    const TurbDivScheme ts = divTurbScheme(caseDir, key);
+                    if (ts.scheme != "linearUpwind")
+                    {
+                        continue;
+                    }
+                    const std::string named = ts.gradName.empty() ? "default" : ts.gradName;
+                    scalar kNamed = 0.0;
+                    const std::string badNamed = gradSchemeUnsupported(schemesText,
+                                                                       named,
+                                                                       &kNamed);
+                    if (!badNamed.empty())
+                    {
+                        r.blockers.push_back("`" + key + "` is linearUpwind on `" + named + "`, which gradSchemes "
+                                             "resolves to `" + badNamed + "`; the rebuilt turbulence transport "
+                                             "computes `Gauss linear` and `cellLimited Gauss linear <k>` only.");
+                    }
+                    else if (sa && kNamed > 0.0)
+                    {
+                        r.blockers.push_back("`" + key + "` is linearUpwind on `" + named + "`, limited (cellLimited " +
+                                             std::to_string((double)kNamed) + "); the rebuilt SpalartAllmaras "
+                                             "computes that gradient unlimited.");
+                    }
+                    else if (!sa && badField.empty() && std::fabs(kNamed - kField) > 1e-12)
+                    {
+                        r.blockers.push_back("`" + key + "` is linearUpwind on `" + named + "` (cellLimited "
+                                             "coefficient " + std::to_string((double)kNamed) + ") while `" +
+                                             gradField + "` resolves to " + std::to_string((double)kField) +
+                                             "; the rebuilt turbulence transport applies grad(" + field +
+                                             ")'s coefficient to both.");
+                    }
+                }
             }
         }
     }
