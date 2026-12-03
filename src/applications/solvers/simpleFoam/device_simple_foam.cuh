@@ -243,6 +243,15 @@ public:
         const std::vector<vector>& newPoints,
         scalar deltaT);
 
+    // A time step that does not update a moving mesh (dynamicMeshDict updateInterval): mesh.phi() is zero there --
+    // fvMesh::phi() sets it to zero the first time it is asked for in a time index that has not moved the mesh
+    // (fvMeshGeometry.C:426-431) -- so the flux is made relative to nothing. The old volumes stay the last move's
+    // (storeOldVol runs in movePoints only, fvMesh.C:164-203), as Vold_ does here.
+    void zeroMeshPhi()
+    {
+        std::fill(meshPhi_.begin(), meshPhi_.end(), scalar(0));
+    }
+
     // fvc::makeRelative(phi, U) -- subtract mesh.phi() from every stored flux, INCLUDING the coupled
     // patches (cyc_/ami_.phi), which brae never reached. Called at the end of each pressure corrector,
     // where OF's pEqn.H calls it; a no-op until moveMesh has supplied a meshPhi. See the definition.
