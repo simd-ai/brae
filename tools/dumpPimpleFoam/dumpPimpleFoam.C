@@ -210,7 +210,12 @@ int main(int argc, char *argv[])
             if (pimple.firstIter() && dumpPimple::active(runTime))
             {
                 dumpPimple::scalars(runTime, "of_phiIn", phi.primitiveField());
-                dumpPimple::scalars(runTime, "of_meshPhi", mesh.phi().primitiveField());
+                dumpPimple::scalars(runTime, "of_V", mesh.V().field());
+                if (mesh.moving())
+                {
+                    dumpPimple::scalars(runTime, "of_meshPhi", mesh.phi().primitiveField());
+                    dumpPimple::scalars(runTime, "of_V0", mesh.V0().field());
+                }
             }
 
             #include "UEqn.H"

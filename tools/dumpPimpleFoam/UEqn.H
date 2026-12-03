@@ -12,7 +12,22 @@ tmp<fvVectorMatrix> tUEqn
 );
 fvVectorMatrix& UEqn = tUEqn.ref();
 
+static bool mDumped = false;
+const bool mDumpHere = !mDumped && pimple.firstIter() && dumpPimple::active(runTime);
+if (mDumpHere)
+{
+    dumpPimple::scalars(runTime, "of_D0", UEqn.diag());
+    dumpPimple::vectors(runTime, "of_S0", UEqn.source());
+}
+
 UEqn.relax();
+
+if (mDumpHere)
+{
+    dumpPimple::scalars(runTime, "of_DR", UEqn.diag());
+    dumpPimple::vectors(runTime, "of_SR", UEqn.source());
+    mDumped = true;
+}
 
 fvOptions.constrain(UEqn);
 
