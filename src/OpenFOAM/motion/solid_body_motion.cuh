@@ -114,6 +114,14 @@ inline MeshMotion readMeshMotion(const std::string& caseDir)
     // rather than to omit dynamicMeshDict, so it is ACCEPTED as no motion -- refusing it would reject a
     // case brae handles perfectly, which is the opposite failure to the one the refusals exist for.
     if (type == "staticFvMesh") return mm;
+    // interface tracking (interfaceTrackingFvMesh, src/dynamicFaMesh): a boundary-fitted free surface moved with the mesh, on
+    // OpenFOAM's finite-area method, which brae does not have -- not interFoam's volume of fluid
+    if (type == "interfaceTrackingFvMesh")
+        throw std::runtime_error(
+            "brae: constant/dynamicMeshDict dynamicFvMesh 'interfaceTrackingFvMesh' is not implemented: OpenFOAM's "
+            "interface tracking moves a boundary-fitted free surface with the mesh, on its finite-area method "
+            "(src/dynamicFaMesh, src/finiteArea), which brae does not have. It is not the volume-of-fluid method brae's "
+            "interFoam runs. Refused.");
     if (type != "dynamicMotionSolverFvMesh")
         throw std::runtime_error(
             "brae: constant/dynamicMeshDict dynamicFvMesh '" + type + "' is not implemented (brae has "
