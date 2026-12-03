@@ -21,7 +21,7 @@
 # BOUNDS, a decade above the worst measured (Arrhenius 6037211): points 1e-11 of the step's displacement (5.2e-18 of 5e-6),
 # meshPhi 5e-12 of its scale (5.3e-13), the wall distance 5e-13 per cell (4.9e-14). MEASURED under the controls: the old
 # copy 1.9e-03 (meshPhi, step 1); stale patches 8.6e-04 (points, step 2), 3.6e-04 (y per cell).
-# The flow on this case is NOT held here: it is an open gap of its own (U 2.1e-03 over three steps with this motion).
+# The flow on this case is held by pimple_moving_cone_flow_vs_openfoam.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

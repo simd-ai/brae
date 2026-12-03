@@ -137,6 +137,12 @@ inline PimpleAlgorithm readPimpleAlgorithm(
     };
     a.nOuter = std::max(1, pimple->intOr("nOuterCorrectors", 1));
     a.nCorr = std::max(1, pimple->intOr("nCorrectors", 1));
+    // CONTROL BRAE_CONTROL_NCORRECTORS_ALIAS=1: `nCOrrectors` read as nCorrectors, over it -- the alias OpenFOAM does not make
+    // (tests/pimple_ncorrectors_typo_vs_openfoam.sh)
+    if (std::getenv("BRAE_CONTROL_NCORRECTORS_ALIAS") != nullptr && pimple->found("nCOrrectors"))
+    {
+        a.nCorr = std::max(1, pimple->intOr("nCOrrectors", 1));
+    }
     // OF pimpleControl.C:55, default true. pEqn.H guards the whole fvc::ddtCorr term with it.
     a.ddtCorr = yes(pimple->wordOr("ddtCorr", "yes"));
     a.nNonOrth = pimple->intOr("nNonOrthogonalCorrectors", 0);

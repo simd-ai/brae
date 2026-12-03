@@ -17,6 +17,7 @@
 // audit point. Treating it as fatal would make it useless. Silence is the thing being fixed.
 //
 // On by default so it is visible during development. BRAE_DICT_AUDIT=0 silences it.
+#include <cctype>
 #include "foam_dict.cuh"
 #include "scheme_parse.cuh"   // divSchemesConsumed(): recorded on the consumption path
 #include <cstdio>
@@ -109,9 +110,47 @@ inline void preflightAlgorithmControls(const FoamDict& fvSolution, const std::st
         //                       it in OpenFOAM either -- a case that sets it is setting a no-op.
         return k == "pRefCell" || k == "pRefValue" || k == "transonic";
     };
+    // A key that is one brae looked up spelled with another case (`nCOrrectors` for `nCorrectors`) is one OpenFOAM does not
+    // read either: its dictionary lookups are exact (pimpleControl.C:49, getOrDefault("nCorrectors", 1)), so the misspelling is
+    // inert in both codes and the correctly spelled key, present or defaulted, is what runs. Warned, naming the spelling, not
+    // refused -- and never read as an alias (surfaceMountedCube's own PIMPLE dictionary carries `nCOrrectors 1;`).
+    auto misspelled = [&](const std::string& k) -> std::string
+    {
+        auto lower = [](std::string x)
+        {
+            for (char& ch : x)
+            {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            return x;
+        };
+        for (const std::string& q : alg->queried)
+        {
+            if (q != k && lower(q) == lower(k))
+            {
+                return q;
+            }
+        }
+        return std::string();
+    };
     std::vector<std::string> unread;
     for (const auto& l : alg->leaves)
-        if (!alg->queried.count(l.first) && !conditional(l.first)) unread.push_back(l.first);
+    {
+        if (alg->queried.count(l.first) || conditional(l.first))
+        {
+            continue;
+        }
+        const std::string meant = misspelled(l.first);
+        if (!meant.empty())
+        {
+            std::printf("  WARNING system/fvSolution %s/%s is not a keyword OpenFOAM reads (did you mean `%s`?); OpenFOAM "
+                        "ignores it, and so does brae: `%s` %s.\n",
+                        dictName.c_str(), l.first.c_str(), meant.c_str(), meant.c_str(),
+                        alg->found(meant) ? "runs as written" : "takes its default");
+            continue;
+        }
+        unread.push_back(l.first);
+    }
     for (const auto& sb : alg->subs)
         if (!alg->queried.count(sb.first)) unread.push_back(sb.first + " (sub-dictionary)");
     if (unread.empty()) return;
