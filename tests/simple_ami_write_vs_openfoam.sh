@@ -229,6 +229,7 @@ restartFrom()   # <source case> <time> <dest>: the staged case to 6, started fro
     rm -rf "$3/0"
     cp -r "$1/$2" "$3/"
     rm -rf "$3/$2/uniform"
+    sed -i 's/^\(startFrom *\)[^;]*;/\1latestTime;/' "$3/system/controlDict"
 }
 
 # ---- OpenFOAM, five iterations, and its oracle check
