@@ -123,7 +123,8 @@ worst()   # <reference case> <case> <times> <fields...>
     python3 - "$b.cmp" "$a" "$b" "$t" <<'EOF'
 import re, sys
 cmp, a, b, times = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split(',')
-lines = [l for l in open(cmp) if l.strip() and not l.startswith('MAX')]
+# a file neither run wrote (meshPhi before the mesh has moved) is not a difference
+lines = [l for l in open(cmp) if l.strip() and not l.startswith('MAX') and 'missing: reference False other False' not in l]
 rows = [l.split() for l in lines if ' rel ' in l]
 internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2] == 'internal'}
 worst = (float('inf'), '-', '-', '-') if len(rows) != len(lines) or not rows else (0.0, '-', '-', '-')
@@ -143,8 +144,9 @@ def pts(p):
 
 import os
 for t in times:
-    # a step that did not move the mesh may carry no points of OpenFOAM's (their instance is the last move's time)
-    if not os.path.exists(a + '/' + t + '/polyMesh/points'):
+    # a step that did not move the mesh may carry no points (OpenFOAM writes them at the first write after a move, and its
+    # restart not before its first move; brae at every write of a moving mesh): compared where both have them
+    if not os.path.exists(a + '/' + t + '/polyMesh/points') or not os.path.exists(b + '/' + t + '/polyMesh/points'):
         continue
     try:
         x, y = pts(a + '/' + t + '/polyMesh/points'), pts(b + '/' + t + '/polyMesh/points')

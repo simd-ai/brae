@@ -1539,13 +1539,16 @@ try
             // (fvMesh::phi, the time index moved without a move), the old volumes are the last move's, and
             // movingWallVelocity::updateCoeffs evaluates Up from the last move's old points against the current ones with
             // Un = 0 -- the wall's tangential velocity from that move (zero after a restart, whose old points are the
-            // current ones). This driver kept the last move's mesh flux and wall velocity. MEASURED on
-            // pimpleFoam/laminar/movingCone with updateInterval 2: see tests/pimple_mesh_update_interval_vs_openfoam.sh.
-            // CONTROL BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1: the last move's mesh flux and wall velocity kept, as before.
+            // current ones). And mesh.changing() is still true -- dynamicMotionSolverFvMesh never clears polyMesh's moving
+            // flag (only its AMI and refining variants call moving(false)) -- so pimpleFoam.C runs its changing-mesh block:
+            // phi = Sf & Uf, CorrectPhi, makeRelative. This driver kept the last move's mesh flux and wall velocity and ran
+            // no correctPhi. MEASURED on pimpleFoam/laminar/movingCone with updateInterval 2: see
+            // tests/pimple_mesh_update_interval_vs_openfoam.sh. CONTROL BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1: the last
+            // move's mesh flux and wall velocity kept and no correctPhi, as before.
             static const bool nonUpdateAsBefore = std::getenv("BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE") != nullptr;
             if (meshMoving && !nonUpdateAsBefore && (meshMotion.active || vclMotion.active))
             {
-                solver.zeroMeshPhi();
+                solver.zeroMeshPhi(m.nFaces());
                 const std::vector<scalar> zeroPhi(static_cast<std::size_t>(m.nFaces()), scalar(0));
                 for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                 {
@@ -1555,6 +1558,10 @@ try
                     solver.setPatchVelocity(static_cast<label>(pi), Uw);
                 }
                 solver.refreshWallData(m, g, fvp);
+                if (ctl.correctPhi)
+                {
+                    solver.correctPhi(fvp, ctl.nNonOrth);   // pimpleFoam.C: mesh.changing(), after U's boundary
+                }
             }
             return;
         }

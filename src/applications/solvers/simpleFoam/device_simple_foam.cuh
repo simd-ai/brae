@@ -247,9 +247,10 @@ public:
     // fvMesh::phi() sets it to zero the first time it is asked for in a time index that has not moved the mesh
     // (fvMeshGeometry.C:426-431) -- so the flux is made relative to nothing. The old volumes stay the last move's
     // (storeOldVol runs in movePoints only, fvMesh.C:164-203), as Vold_ does here.
-    void zeroMeshPhi()
+    void zeroMeshPhi(label nFaces)
     {
-        std::fill(meshPhi_.begin(), meshPhi_.end(), scalar(0));
+        meshPhi_.assign(static_cast<std::size_t>(nFaces), scalar(0));
+        meshPhiValid_ = true;
     }
 
     // fvc::makeRelative(phi, U) -- subtract mesh.phi() from every stored flux, INCLUDING the coupled
