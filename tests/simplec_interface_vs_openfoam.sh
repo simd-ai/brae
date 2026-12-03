@@ -168,8 +168,9 @@ ok = e > 1e-04
 print("  2b. OpenFOAM SIMPLEC on vs off after 20 iterations: U L2 rel %.3e   %s"
       % (e, "ok" if ok else "FAIL: identical, so SIMPLEC is not exercised"))
 if not ok: rc = 1
-for lab, a, b, bnds in (('1i. brae vs OpenFOAM after 20 iterations, SIMPLEC on', 'brae_on20', 'of_on20', (('U', 1e-06), ('p', 1e-06))),
-                        ('2i. brae vs OpenFOAM after 20 iterations, SIMPLEC off', 'brae_off20', 'of_off20', (('U', 1e-06), ('p', 1e-06)))):
+# bounds a decade above the measured (Arrhenius 6101260): on U 2.6e-12, p 3.7e-12; off U 2.4e-12, p 8.3e-12; 2b 0.23
+for lab, a, b, bnds in (('1i. brae vs OpenFOAM after 20 iterations, SIMPLEC on', 'brae_on20', 'of_on20', (('U', 9e-11), ('p', 9e-11))),
+                        ('2i. brae vs OpenFOAM after 20 iterations, SIMPLEC off', 'brae_off20', 'of_off20', (('U', 9e-11), ('p', 9e-11)))):
     print("  " + lab)
     for f, bnd in bnds:
         e = rel(read(dirs[a], f), read(dirs[b], f))
