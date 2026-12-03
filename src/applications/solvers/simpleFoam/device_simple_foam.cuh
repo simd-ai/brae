@@ -706,11 +706,12 @@ public:
     // AMI-interpolated (and rotated, for a vector across a rotational pair). Every field brae writes was last evaluated on its
     // final cells: U after the last corrector, p after its solve, k/omega/epsilon/nuTilda after theirs, nut after correctNut.
     // brae wrote the input template instead (`uniform 0`, where OpenFOAM's omega on rotatingFanInRoom's AMI1 reaches 27.6).
-    // A plain cyclicAMI only: a cyclicACMI's and a cyclicPeriodicAMI's keep the template (open). Written by pimpleFoam's driver;
-    // simpleFoam's keeps the template (open): its p is field-relaxed, and p.relax() relaxes the patch values with their own
-    // history (GeometricField::relax, operator==), which equals the evaluate of the relaxed cells only once the first patch
-    // value is itself an evaluate -- the same holds for pimpleFoam under a final-iteration p relaxation below 1 (none of its
-    // gated cases). CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: nothing returned, the template written, as before.
+    // A plain cyclicAMI only: a cyclicACMI's and a cyclicPeriodicAMI's keep the template (open). Written by both drivers. A
+    // field-relaxed p is no exception: GeometricField::relax is operator==(prevIter() + alpha*(*this - prevIter())), and every
+    // field operator ends in correctLocalBoundaryConditions, which with localConsistency on (v2412's default) re-evaluates a
+    // coupled patch from the result's cells -- so the relaxed p's patch is the evaluate of its relaxed cells, with no history
+    // (tests/simple_ami_write_vs_openfoam.sh, arm E0). CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: nothing returned, the
+    // template written, as before.
     enum class AmiValueField
     {
         p,

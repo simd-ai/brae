@@ -957,3 +957,8 @@ add_test(NAME gpu_driver COMMAND test_gpu_driver ${PROJECT_SOURCE_DIR}/validatio
 add_test(NAME tvm_planar_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/tvm_planar_vs_openfoam.sh)
 set_tests_properties(tvm_planar_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# simpleFoam's written cyclicAMI patch values and phi's AMI face fluxes against OpenFOAM's evaluate of the written cells, and
+# restarts from those writes in both directions, on validation/pipeCyclicAMI.
+add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
+set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
