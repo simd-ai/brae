@@ -92,7 +92,16 @@ public:
         {
             v1 = 2*scalar01() - 1;
             v2 = 2*scalar01() - 1;
+            // Random.C writes sqr(v1) + sqr(v2). Where the compiler fuses a multiply into an add (GCC on aarch64,
+            // -ffp-contract=fast by default), libOpenFOAM v2412 on the GB10 computes fma(v1, v1, v2*v2) (objdump of its
+            // GaussNormal<scalar>), while this expression written plainly compiled to fma(v2, v2, v1*v1), with
+            // sqr() too: one ulp in rsq, both Gaussians of that pair off (random_vs_openfoam's first run: g 6 and g 7).
+            // Without fused multiply-add both are the plain sum.
+#if defined(__FP_FAST_FMA)
+            rsq = std::fma(v1, v1, v2*v2);
+#else
             rsq = v1*v1 + v2*v2;
+#endif
         } while (rsq >= 1 || rsq == 0);
         const scalar fac = std::sqrt(-2*std::log(rsq)/rsq);
         gaussSample_ = v1*fac;
