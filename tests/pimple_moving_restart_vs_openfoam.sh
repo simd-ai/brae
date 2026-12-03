@@ -23,8 +23,9 @@
 # BRAE_CONTROL_MOVING_RESTART_UF_UNREAD=1 on R1 (Uf interpolated from U); BRAE_CONTROL_MOVING_WRITE_STATE_OFF=1 on R3 (none
 # of the moving state written).
 # BOUNDS, a decade above the worst measured (Arrhenius 6097977): W 4e-6 (3.1e-07, p), R1 2e-6 (2.0e-07, p; OpenFOAM's own
-# restart R0 is 2.0e-07), R2 4e-5 (3.3e-06, p at the fourth step). R3: see B_R3. Controls: points 2.0 (of a step's
-# displacement), Uf 2.5 (p). BRAE_MR_REPORT=1 reports every number without judging it.
+# restart R0 is 2.0e-07), R2 4e-5 (3.3e-06, p at the fourth step), R3 4e-5 (3.3e-06; Arrhenius 6098154). Controls: points 2.0
+# (of a step's displacement), Uf 2.5 (p), the unwritten state 2.0 (points). BRAE_MR_REPORT=1 reports every number without
+# judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
