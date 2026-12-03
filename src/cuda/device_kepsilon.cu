@@ -872,6 +872,135 @@ void deviceRealizableStrain(
 }
 
 
+// realizableKE's nut on a 'calculated' patch: nut_ = rCmu(gradU, S2, magS)*sqr(k_)/epsilon_ is field arithmetic, so the patch
+// takes it from the patch values -- fvc::grad(U)'s boundary value (the cell's, its normal component replaced by the patch's
+// snGrad, gaussGrad::correctBoundaryConditions), S2 and magS from it, and the patch's k and epsilon (realizableKE.C:46-71, 83).
+// Wall and other patches keep what the caller set.
+__global__
+void rkeNutBoundaryK(
+    int nB,
+    const label* __restrict__ fc,
+    const scalar* __restrict__ kBnd,
+    const scalar* __restrict__ eBnd,
+    const scalar* __restrict__ gradU,
+    int nC,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    const scalar* __restrict__ uxb,
+    const scalar* __restrict__ uyb,
+    const scalar* __restrict__ uzb,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ dc,
+    const label*  __restrict__ calcMask,
+    scalar A0,
+    scalar small,
+    scalar* __restrict__ nutBnd)
+{
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= nB || !calcMask || !calcMask[bi])
+    {
+        return;
+    }
+    const int c = fc[bi];
+    scalar gc[9];
+    for (int q = 0; q < 9; ++q)
+    {
+        gc[q] = gradU[q*nC + c];
+    }
+    const scalar nv[3] = { nx[bi], ny[bi], nz[bi] };
+    const scalar sn[3] = { (uxb[bi] - Ux[c])*dc[bi], (uyb[bi] - Uy[c])*dc[bi], (uzb[bi] - Uz[c])*dc[bi] };
+    scalar ngc[3];
+    for (int j = 0; j < 3; ++j)
+    {
+        ngc[j] = nv[0]*gc[0*3 + j] + nv[1]*gc[1*3 + j] + nv[2]*gc[2*3 + j];
+    }
+    scalar t[9];
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            t[i*3 + j] = gc[i*3 + j] + nv[i]*(sn[j] - ngc[j]);
+        }
+    }
+    // rkeStrainKernel's arithmetic on the patch gradient
+    const scalar third = (t[0] + t[4] + t[8]) / 3.0;
+    scalar S[9];
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            S[i*3 + j] = 0.5*(t[i*3 + j] + t[j*3 + i]) - ((i == j) ? third : 0.0);
+        }
+    }
+    scalar magSqrS = 0.0;
+    scalar skSq = 0.0;
+    scalar tr3 = 0.0;
+    for (int q = 0; q < 9; ++q)
+    {
+        magSqrS += S[q]*S[q];
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            const scalar sk = 0.5*(t[i*3 + j] - t[j*3 + i]);
+            skSq += sk*sk;
+        }
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            for (int m = 0; m < 3; ++m)
+            {
+                tr3 += S[i*3 + j]*S[j*3 + m]*S[m*3 + i];
+            }
+        }
+    }
+    const scalar S2 = 2.0*magSqrS;
+    const scalar mS = sqrt(S2);
+    scalar arg = sqrt(6.0) * (2.0*sqrt(2.0)*tr3 / (mS*S2 + small));
+    arg = fmin(fmax(arg, -1.0), 1.0);
+    const scalar As = sqrt(6.0)*cos((1.0/3.0)*acos(arg));
+    const scalar Us = sqrt(0.5*S2 + skSq);
+    const scalar kb = kBnd[bi];
+    const scalar eb = eBnd[bi];
+    const scalar rc = 1.0/(A0 + As*Us*kb/eb);
+    nutBnd[bi] = rc*kb*kb/eb;
+}
+
+void deviceRealizableNutBoundary(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& kBnd,
+    const DeviceBuffer<scalar>& eBnd,
+    const DeviceBuffer<scalar>& gradU,
+    int nC,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<label>& calcMask,
+    scalar A0,
+    DeviceBuffer<scalar>& nutBnd)
+{
+    const int nB = dbU.comp[0].n;
+    if (nB == 0 || nutBnd.size() != static_cast<std::size_t>(nB))
+    {
+        return;
+    }
+    DeviceBuffer<scalar> uxb, uyb, uzb;
+    deviceBCValue(dbU.comp[0], Ux, uxb);
+    deviceBCValue(dbU.comp[1], Uy, uyb);
+    deviceBCValue(dbU.comp[2], Uz, uzb);
+    rkeNutBoundaryK<<<nBlocks(nB), TPB>>>(nB, dbU.comp[0].faceCell.data(), kBnd.data(), eBnd.data(), gradU.data(), nC,
+                                          dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), uxb.data(), uyb.data(), uzb.data(),
+                                          Ux.data(), Uy.data(), Uz.data(), dbU.comp[0].deltaCoeffs.data(), calcMask.data(),
+                                          A0, scalar(1.0e-15), nutBnd.data());
+    cudaCheck(cudaGetLastError(), "rkeNutBoundary");
+}
+
 void deviceRealizableNut(
     const DeviceBuffer<scalar>& rCmu,
     const DeviceBuffer<scalar>& k,

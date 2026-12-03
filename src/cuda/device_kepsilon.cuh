@@ -404,6 +404,13 @@ void deviceRealizableStrain(const DeviceBuffer<scalar>& gradU, const DeviceBuffe
                             DeviceBuffer<scalar>& rCmu, DeviceBuffer<scalar>& magS);
 void deviceRealizableNut(const DeviceBuffer<scalar>& rCmu, const DeviceBuffer<scalar>& k,
                          const DeviceBuffer<scalar>& eps, DeviceBuffer<scalar>& nut);
+// ...and on the 'calculated' patches calcMask marks: rCmu from the patch's own grad(U) (the cell's with the patch's snGrad as
+// its normal component), k and epsilon, as the field arithmetic in correctNut gives it there
+void deviceRealizableNutBoundary(const DeviceVectorBoundary& dbU, const DeviceBuffer<scalar>& kBnd,
+                                 const DeviceBuffer<scalar>& eBnd, const DeviceBuffer<scalar>& gradU, int nC,
+                                 const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy,
+                                 const DeviceBuffer<scalar>& Uz, const DeviceBuffer<label>& calcMask, scalar A0,
+                                 DeviceBuffer<scalar>& nutBnd);
 void deviceEpsReactionRealizable(const DeviceMesh& dm, const DeviceBuffer<scalar>& eps, const DeviceBuffer<scalar>& k,
                                  const DeviceBuffer<scalar>& magS, scalar nu, scalar C2,
                                  DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& source);

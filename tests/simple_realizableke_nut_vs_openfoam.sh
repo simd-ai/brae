@@ -4,8 +4,8 @@
 # WHAT IT HOLDS. realizableKE's nut is rCmu*k^2/epsilon, rCmu = 1/(A0 + As*Us*k/epsilon) evaluated inside
 # correctNut(gradU, S2, magS): at the constructor from grad(U) and the bounded k and epsilon (realizableKE.C:92-98), and at the
 # end of correct() with the k and epsilon just solved and the correct's own grad(U) (:331, 83, 71). brae's device driver took
-# kEpsilon's constant Cmu at construction, and at the end of each correct an rCmu computed before the two solves, with the old
-# k and epsilon. The two errors differ, so a restart -- which constructs the model again -- did not continue the run either:
+# kEpsilon's constant Cmu at construction, at the end of each correct an rCmu computed before the two solves, with the old
+# k and epsilon, and on a 'calculated' patch (pitzDailyRKE's inlet and outlet) the cell's nut, its rCmu on a face unported. The two errors differ, so a restart -- which constructs the model again -- did not continue the run either:
 # on validation/pipeCyclicAMI, brae restarted after five iterations against its continuous run, one iteration on, k 8.3e-02 and
 # p 3.6e-01, with kEpsilon and laminar bit-identical (Arrhenius 6098402).
 # THE FIXTURE: validation/pitzDailyRKE from its 0/, every solve tight (tolerance 1e-12, relTol 0), residualControl removed,
@@ -14,7 +14,8 @@
 #   K1  three iterations against OpenFOAM's;
 #   K2  brae restarted after two iterations against its continuous run, the third iteration.
 # CONTROLS, asserted red: BRAE_CONTROL_REALIZABLE_CTOR_CONSTANT_CMU=1 on K1 and K2 (Cmu*k^2/eps at construction);
-# BRAE_CONTROL_REALIZABLE_STALE_RCMU=1 on K1 (the production's rCmu in correctNut).
+# BRAE_CONTROL_REALIZABLE_STALE_RCMU=1 on K1 (the production's rCmu in correctNut); BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL=1 on K1
+# (the calculated patches at the cell's nut).
 # BOUNDS: see below. BRAE_RKE_REPORT=1 reports every number without judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -134,18 +135,20 @@ stage "$W/of" 3
 ( cd "$W/of" && simpleFoam > log 2>&1 ) || { echo "FAIL: OpenFOAM"; tail -5 "$W/of/log"; exit 1; }
 
 # K1: three iterations against OpenFOAM's, and both controls
-for v in br ctor stale; do
+for v in br ctor stale calc; do
     stage "$W/$v" 3
     case $v in
         br)    brae "$W/$v" ;;
         ctor)  brae "$W/$v" BRAE_CONTROL_REALIZABLE_CTOR_CONSTANT_CMU=1 ;;
         stale) brae "$W/$v" BRAE_CONTROL_REALIZABLE_STALE_RCMU=1 ;;
+        calc)  brae "$W/$v" BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL=1 ;;
     esac
     python3 "$CMP" "$W/of" "$W/$v" 1,2,3 $FIELDS > "$W/K1-$v.cmp"
 done
 judge "K1: three iterations against OpenFOAM's" "$(worst "$W/K1-br.cmp")" "$B_K1" hold
 judge "REALIZABLE_CTOR_CONSTANT_CMU: K1" "$(worst "$W/K1-ctor.cmp")" "$B_K1" red
 judge "REALIZABLE_STALE_RCMU: K1" "$(worst "$W/K1-stale.cmp")" "$B_K1" red
+judge "REALIZABLE_CALC_NUT_CELL: K1" "$(worst "$W/K1-calc.cmp")" "$B_K1" red
 
 # K2: restarted after two iterations against the continuous run, and the construction control
 for v in br ctor; do
