@@ -8,7 +8,11 @@
 # its own (CrankNicolsonDdtScheme.C). The driver ran Euler's forms under both names, ungated.
 #   B   ddtSchemes backward on movingCone: refused by name before the first step
 #   C   ddtSchemes CrankNicolson 0.9 on movingCone: refused by name
-#   E   Euler on the same case: runs (a pair: the refusal is the scheme's, not the motion's)
+#   S   backward on the same case with a STATIC mesh (staticFvMesh, the cone driven at (1 0 0)): runs -- the refusal is the
+#       moving mesh's, and backward and CrankNicolson on a static mesh are gated elsewhere
+#   SB  backward under a solid body's motion (oscillatingLinearMotion): refused too -- no change of volume, but backward's mesh
+#       flux differs from Euler's wherever the motion is not steady, and no gate holds it
+#   E   Euler on the moving case: runs, within 4e-6 of OpenFOAM (a pair: the refusal is the scheme's, not the motion's)
 #   WITNESS (the control BRAE_CONTROL_MOVING_DDT_ALLOWED=1, no refusal): backward and CrankNicolson run, and are far from
 #       OpenFOAM's runs of the same dictionaries over three steps -- asserted ABOVE 1e-3, what the refusal prevents (measured
 #       on movingCone moving every step, Arrhenius 6147444, 6148418: backward 2.6e-02 at step 3, CrankNicolson 8.8 at step 2,
@@ -302,6 +306,57 @@ for spec in "B:backward" "C:CrankNicolson 0.9"; do
     variant "$W/$name" 'updateControl   always;' "ddt:default:$sch"
     refused "$name: ddtSchemes $sch on a moving mesh" "$W/$name" "on a moving mesh is not ported"
 done
+# S: the same case on a STATIC mesh (staticFvMesh, the cone a fixedValue (1 0 0) so the flow is driven) under backward: runs.
+# The refusal is the moving mesh's, not the scheme's.
+rm -rf "$W/S"
+cp -r "$C" "$W/S"
+python3 - "$W/S" <<'EOF' || { echo "FAIL: staging S"; exit 1; }
+import re, sys
+d = sys.argv[1]
+open(d + '/constant/dynamicMeshDict', 'w').write(
+    'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      dynamicMeshDict;\n}\n\n'
+    'dynamicFvMesh   staticFvMesh;\n')
+p = d + '/0/U'
+s = open(p).read()
+s2, n = re.subn(r'type\s+movingWallVelocity;\s*value\s+\$internalField;', 'type            fixedValue;\n        value           uniform (1 0 0);', s)
+assert n == 1
+open(p, 'w').write(s2)
+p = d + '/system/fvSchemes'
+s = open(p).read()
+s2, n = re.subn(r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>backward;', s)
+assert n == 1
+open(p, 'w').write(s2)
+EOF
+if ( cd "$W/S" && timeout 600 "$BIN" -case . > log 2>&1 ) \
+    && python3 -c "import re,sys; sys.exit(0 if any(float(x) > 0 for x in re.findall(r'[Ii]nitial residual = ([0-9.eE+-]+)', open('$W/S/log').read())) else 1)"; then
+    say "S: backward on the same case with a static mesh runs (and solves something)" PASS
+else
+    say "S: backward on the same case with a static mesh runs ($(grep -v NOTICE "$W/S/log" | tail -1 | cut -c1-80))" FAIL
+fi
+# SB: a solid body's motion (the whole mesh as one cellZone, oscillatingLinearMotion) under backward: refused too. Its volumes do
+# not change, but backward's mesh flux differs from Euler's wherever the motion is not steady, and no gate holds it.
+rm -rf "$W/SB"
+cp -r "$C" "$W/SB"
+python3 - "$W/SB" <<'EOF' || { echo "FAIL: staging SB"; exit 1; }
+import re, sys
+d = sys.argv[1]
+open(d + '/constant/dynamicMeshDict', 'w').write(
+    'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      dynamicMeshDict;\n}\n\n'
+    'dynamicFvMesh   dynamicMotionSolverFvMesh;\nmotionSolverLibs (fvMotionSolvers);\nmotionSolver    solidBody;\n'
+    'solidBodyCoeffs\n{\n    cellZone        all;\n    solidBodyMotionFunction oscillatingLinearMotion;\n'
+    '    oscillatingLinearMotionCoeffs\n    {\n        amplitude       (1e-4 0 0);\n        omega           100;\n    }\n}\n')
+open(d + '/system/topoSetDict', 'w').write(
+    'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      topoSetDict;\n}\n\n'
+    'actions\n(\n    {\n        name    all;\n        type    cellZoneSet;\n        action  new;\n'
+    '        source  boxToCell;\n        box     (-1 -1 -1) (1 1 1);\n    }\n);\n')
+p = d + '/system/fvSchemes'
+s = open(p).read()
+s2, n = re.subn(r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>backward;', s)
+assert n == 1
+open(p, 'w').write(s2)
+EOF
+( cd "$W/SB" && topoSet > log.topoSet 2>&1 ) || { echo "FAIL: topoSet SB"; exit 1; }
+refused "SB: backward under a solid body's motion" "$W/SB" "on a moving mesh is not ported"
 variant "$W/E" 'updateControl   always;'
 both "$W/E"
 judge "E: Euler on the moving mesh runs, against OpenFOAM's Euler, steps 1-3" "$(worst "$W/E_of" "$W/E_b" "$(times "$W/E_of")" $FIELDS)" 4e-6 hold
