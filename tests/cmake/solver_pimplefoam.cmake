@@ -377,3 +377,8 @@ set_tests_properties(pimple_moving_restart_vs_openfoam PROPERTIES SKIP_RETURN_CO
 # the last move's mesh flux and wall velocity kept, and this run's own step count, as the controls.
 add_test(NAME pimple_mesh_update_interval_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_interval_vs_openfoam.sh)
 set_tests_properties(pimple_mesh_update_interval_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# the moving mesh's update controls (runTime, adjustableRunTime, writeTime, none, onEnd) against OpenFOAM, continuous and
+# restarted, with the step sequence that moves the mesh read from each code's points.
+add_test(NAME pimple_mesh_update_controls_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_controls_vs_openfoam.sh)
+set_tests_properties(pimple_mesh_update_controls_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
+                     RESOURCE_LOCK brae_gpu ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")

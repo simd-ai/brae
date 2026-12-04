@@ -253,6 +253,9 @@ try
     const scalar nu = transport.scalarOr("nu", 1e-5);
 
     DeviceSimpleControls ctl;
+    // dynamicFvMesh's timeControl_ (prefix `update`, dynamicFvMesh.C:50-76): the same port the function objects use
+    // (FoTimeControl, timeControl.C read/execute), asked once per mesh.update() call as controlledUpdate asks it
+    FoTimeControl meshTimeControl;
     ctl.nu = nu;
     // relaxationFactors come from readRelaxationFactors BELOW (with the turbulence model known). Read here
     // it took epsilon/omega's factor from "k" -- `omega 0.4` was ignored -- skipped the legacy flat form,
@@ -446,6 +449,10 @@ try
     // when it has not moved in this run (polyMesh.C:1135-1153). A step that does not update the mesh reads both (meshUpdate).
     bool meshMoving = false;
     std::vector<vector> lastOldPoints;
+    // the global time index of the last move (-1: none in this run). A later mesh.update() call in the SAME step that does not
+    // move (moveMeshOuterCorrectors under a control that latches, runTime or writeTime) leaves OpenFOAM's mesh flux and wall
+    // velocity this step's: fvMesh::phi zeroes only when the time index moved (fvMeshGeometry.C:426-431)
+    long lastMoveIndex = -1;
     {
         static const bool allowMovingRestart = std::getenv("BRAE_CONTROL_MOVING_RESTART_ALLOWED") != nullptr;
         static const bool pointsUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD") != nullptr;
@@ -595,31 +602,39 @@ try
             ctl.meshUpdateControl = dmd.wordOr("updateControl", updateDefaultAlways ? "always" : "timeStep");
             const scalar interval = dmd.scalarOr("updateInterval", 0.0);
             ctl.meshUpdateInterval = static_cast<int>(interval);
-            // The mesh moves on `always` and on `timeStep`; any other control OpenFOAM names (none, writeTime/outputTime,
-            // runTime, adjustable/adjustableRunTime, clockTime, cpuTime, onEnd; timeControl.C:40-52) fell through the
-            // step's test as false, so the mesh never moved and nothing said so (found by the private port of #160).
-            // CONTROL BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1: no refusal, as before.
+            // Every control OpenFOAM names (timeControl.C:40-52) is read and executed by FoTimeControl but clockTime and
+            // cpuTime, which fire on the machine's elapsed time and are refused by name. Before, only `always` and
+            // `timeStep` moved the mesh, and any other word fell through the step's test as false: the mesh never moved
+            // and nothing said so (found by the private port of #160; refused by name from #164).
+            // CONTROL BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1: no refusal, the mesh moved under always/timeStep only.
             static const bool updateControlUnchecked = std::getenv("BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED") != nullptr;
             if ((meshMotion.active || vclMotion.active) && !updateControlUnchecked)
             {
-                if (ctl.meshUpdateControl != "always" && ctl.meshUpdateControl != "timeStep")
-                {
-                    throw std::runtime_error("brae: dynamicMeshDict updateControl '" + ctl.meshUpdateControl
-                                             + "' is not ported: pimpleFoam moves a mesh under `always` and `timeStep` "
-                                             "(timeControl.C:180-195) only; refusing rather than never moving it.");
-                }
-                if (ctl.meshUpdateControl == "timeStep" && interval != std::floor(interval))
+                const bool labelInterval = ctl.meshUpdateControl == "timeStep" || ctl.meshUpdateControl == "writeTime"
+                                        || ctl.meshUpdateControl == "outputTime";
+                if (labelInterval && interval != std::floor(interval))
                 {
                     throw std::runtime_error("brae: dynamicMeshDict updateInterval " + std::to_string((double)interval)
-                                             + " under updateControl timeStep is not a whole number of steps; OpenFOAM "
-                                             "reads it as a label (timeControl.C:147) and stops on it.");
+                                             + " under updateControl " + ctl.meshUpdateControl + " is not a whole number; "
+                                             "OpenFOAM reads it as a label (timeControl.C:147) and stops on it.");
+                }
+                FoamDict updateDict = dmd;
+                if (updateDefaultAlways && !dmd.found("updateControl"))
+                {
+                    updateDict.leaves.push_back({"updateControl", {"always"}});
+                }
+                const std::string why = meshTimeControl.read(updateDict, "update");
+                if (!why.empty())
+                {
+                    throw std::runtime_error("brae: dynamicMeshDict " + why + "; refusing rather than moving the mesh on "
+                                             "other steps than OpenFOAM's.");
                 }
             }
             // timeControl::always(): `always`, or timeStep with an interval of at most one
             if (ctl.meshUpdateControl != "always"
                 && !(ctl.meshUpdateControl == "timeStep" && ctl.meshUpdateInterval <= 1))
-                std::printf("  dynamicMeshDict updateControl %s interval %d\n",
-                            ctl.meshUpdateControl.c_str(), ctl.meshUpdateInterval);
+                std::printf("  dynamicMeshDict updateControl %s interval %g\n",
+                            ctl.meshUpdateControl.c_str(), (double)interval);
         }
         if (!ctl.turbOnFinalIterOnly)
             std::printf("  PIMPLE turbOnFinalIterOnly off: turbulence corrected on EVERY outer corrector\n");
@@ -1565,6 +1580,12 @@ try
         solver.setTime(t);   // feed the current time to any codedFixedValue snippet's `t`
         // runTime.timeIndex() of this step, which backward's first-step fvc::ddtCorr reads (DeviceSimpleSolver::setTimeIndex)
         solver.setTimeIndex(clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex);
+        // This step's write decision, taken once (Time::operator++ sets writeTime_ before the step): the mesh's
+        // `updateControl writeTime` reads it before the solve, the write after it, and the fixed-step path's runTime
+        // branch latches its index, so it must not be asked twice.
+        // writeControl timeStep counts OpenFOAM's absolute index (Time.C:1112: timeIndex_ % writeInterval)
+        const bool stepWrites = clock ? clock->writeTime()
+                                      : time.writeControl().isWriteTime(static_cast<int>(startIndex + timeIndex), t);
         // OF pimpleFoam.C:139-160 -- the mesh update is INSIDE the PIMPLE outer loop, guarded by
         // `pimple.firstIter() || moveMeshOuterCorrectors`. So it is a callback handed to pimpleStep
         // rather than a block that runs before it: with moveMeshOuterCorrectors set, every outer
@@ -1583,10 +1604,44 @@ try
         static const bool localUpdateIndex = std::getenv("BRAE_CONTROL_LOCAL_UPDATE_INDEX") != nullptr;
         const long updateIndex = localUpdateIndex ? static_cast<long>(timeIndex)
                                : (clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex);
-        const bool doUpdate =
-            (ctl.meshUpdateControl == "always")
-         || (ctl.meshUpdateControl == "timeStep"
-             && (ctl.meshUpdateInterval <= 1 || (updateIndex % ctl.meshUpdateInterval) == 0));
+        // dynamicFvMesh::controlledUpdate: timeControl_.execute() on THIS call (timeControl.C:169-268), so under
+        // moveMeshOuterCorrectors a control that latches (runTime, writeTime) fires on the first corrector only.
+        static const bool updateControlUnchecked = std::getenv("BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED") != nullptr;
+        bool doUpdate = false;
+        if (updateControlUnchecked)
+        {
+            doUpdate = (ctl.meshUpdateControl == "always")
+                    || (ctl.meshUpdateControl == "timeStep"
+                        && (ctl.meshUpdateInterval <= 1 || (updateIndex % ctl.meshUpdateInterval) == 0));
+        }
+        else
+        {
+            // CONTROL BRAE_CONTROL_UPDATE_RUNTIME_GLOBAL_ORIGIN=1: runTime's interval counted from time 0, not from this
+            // run's start time (timeControl.C:210-225 takes time_.startTime(), which a restart moves).
+            // CONTROL BRAE_CONTROL_UPDATE_ONCE_PER_STEP=1: the control asked once a step and its answer reused for every
+            // corrector, where controlledUpdate asks it on every mesh.update() call.
+            static const bool runTimeGlobalOrigin = std::getenv("BRAE_CONTROL_UPDATE_RUNTIME_GLOBAL_ORIGIN") != nullptr;
+            static const bool oncePerStep = std::getenv("BRAE_CONTROL_UPDATE_ONCE_PER_STEP") != nullptr;
+            static long askedIndex = -1;
+            static bool askedAnswer = false;
+            if (oncePerStep && askedIndex == updateIndex)
+            {
+                doUpdate = askedAnswer;
+            }
+            else
+            {
+                FoStep step;
+                step.timeIndex = static_cast<int>(updateIndex);
+                step.time = t;
+                step.startTime = runTimeGlobalOrigin ? scalar(0) : startTime;
+                step.endTime = endTime;
+                step.deltaT = deltaT;
+                step.writeTime = stepWrites;
+                doUpdate = meshTimeControl.fires(step);
+                askedIndex = updateIndex;
+                askedAnswer = doUpdate;
+            }
+        }
         if (!doUpdate)
         {
             // A STEP THAT DOES NOT UPDATE A MOVING MESH. OpenFOAM's mesh is still moving there: mesh.phi() is zero
@@ -1600,6 +1655,19 @@ try
             // tests/pimple_mesh_update_interval_vs_openfoam.sh. CONTROL BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1: the last
             // move's mesh flux and wall velocity kept and no correctPhi, as before.
             static const bool nonUpdateAsBefore = std::getenv("BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE") != nullptr;
+            // A later corrector of a step that has moved: the flux and wall velocity stay the move's, and pimpleFoam.C's
+            // changing-mesh block runs again (mesh.changing() is true). CONTROL BRAE_CONTROL_NONUPDATE_SAME_STEP_ZEROED=1:
+            // that corrector handled as a new step without a move (the mesh flux zeroed, Un = 0).
+            static const bool sameStepZeroed = std::getenv("BRAE_CONTROL_NONUPDATE_SAME_STEP_ZEROED") != nullptr;
+            if (meshMoving && !nonUpdateAsBefore && !sameStepZeroed && lastMoveIndex == updateIndex
+                && (meshMotion.active || vclMotion.active))
+            {
+                if (ctl.correctPhi)
+                {
+                    solver.correctPhi(fvp, ctl.nNonOrth);
+                }
+                return;
+            }
             if (meshMoving && !nonUpdateAsBefore && (meshMotion.active || vclMotion.active))
             {
                 solver.zeroMeshPhi(m.nFaces());
@@ -1633,6 +1701,7 @@ try
                 solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
             meshMoving = true;
             lastOldPoints = oldPoints;
+            lastMoveIndex = updateIndex;
 
             // movingWallVelocity: Uwall from the motion, written into the patch refValue. OF assigns it
             // in updateCoeffs() at the same point -- after the move, before assembly.
@@ -1665,6 +1734,7 @@ try
             const std::vector<scalar> mp = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
             meshMoving = true;
             lastOldPoints = oldPoints;
+            lastMoveIndex = updateIndex;
             // the moved points and the mesh flux, against OpenFOAM's <time>/polyMesh/points and meshPhi (diagnosis)
             if (stageDumpActive())
             {
@@ -1744,8 +1814,7 @@ try
         {
             time.setStep(clock->value(), clock->deltaT(), static_cast<long>(clock->timeIndex()));
         }
-        // writeControl timeStep counts OpenFOAM's absolute index (Time.C:1112: timeIndex_ % writeInterval)
-        const bool isWrite = clock ? clock->writeTime() : time.writeControl().isWriteTime(static_cast<int>(indexDone), t);
+        const bool isWrite = stepWrites;   // taken before the step; indexDone == startIndex + timeIndex here
         if (isWrite) { writeTimeDir(tn, false); lastWritten = tn; time.write(); }
     }
     // brae writes the final state below when the cadence did not; OpenFOAM does not, so it is not noted as a write time
