@@ -162,7 +162,15 @@ std::vector<FvPatch> buildPatches(const PrimitiveMesh& m, const FvGeometry& g, b
             p.magSf[i] = g.magSf()[f];
             p.Cf[i] = g.Cf()[f];
             const scalar normalDelta = dot(g.Cf()[f] - g.C()[c], nHat);
-            p.deltaCoeffs[i] = 1.0 / (patchDeltaSigned ? normalDelta : std::fabs(normalDelta));
+            // OpenFOAM's arithmetic: 1/mag(nHat*(nHat & (Cf - Cn))), the magnitude of the projected VECTOR. 1/|nHat & (Cf - Cn)|
+            // is the same number in exact arithmetic and an ulp off on a tilted face: 6 of movingCone's 85 cone faces, whose
+            // cellMotionUx diagonal and source then moved its PCG's stopping iteration at 1e-14 (with the laplacian's order).
+            // CONTROL BRAE_CONTROL_PATCH_DELTA_DIRECT=1: 1/|nHat & (Cf - Cn)|, as before.
+            static const bool patchDeltaDirect = std::getenv("BRAE_CONTROL_PATCH_DELTA_DIRECT") != nullptr;
+            const vector patchDelta = nHat * normalDelta;
+            p.deltaCoeffs[i] = patchDeltaSigned ? 1.0 / normalDelta
+                             : patchDeltaDirect ? 1.0 / std::fabs(normalDelta)
+                             : 1.0 / mag(patchDelta);
             if (normalDelta < scalar(0))
             {
                 ++behind;

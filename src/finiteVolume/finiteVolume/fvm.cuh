@@ -7,6 +7,7 @@
 //   div(phi, vf): Gauss upwind convection
 //     w=pos0(phi); lower=-w*phi; upper=lower+phi; diag=negSumDiag;
 //     internalCoeffs = phi_pf * valueInternalCoeffs;  boundaryCoeffs = -phi_pf * valueBoundaryCoeffs
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include "cf_types.cuh"
@@ -21,6 +22,14 @@
 
 namespace brae {
 namespace fvm {
+
+// CONTROL BRAE_CONTROL_LAPLACIAN_PRODUCT_ORDER=1: the internal faces' laplacian coefficient multiplied as (dc*gamma)*magSf,
+// as before, where OpenFOAM multiplies dc*(gamma*magSf)
+inline bool laplacianProductOrderControl()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_LAPLACIAN_PRODUCT_ORDER") != nullptr;
+    return on;
+}
 
 // corrVec & grad(vf), the contraction OpenFOAM writes as `nonOrthCorrectionVectors() & interpolate(grad)`.
 // scalar field -> grad is a vector -> result scalar; vector field -> grad is a tensor -> result vector.
@@ -143,7 +152,12 @@ FvMatrix<T> laplacian(
     M.lower.resize(nIf);
     for (label f = 0; f < nIf; ++f)
     {
-        const scalar coeff = dc[f] * gammaf.internal[f] * magSf[f];
+        // OpenFOAM's order: gammaMagSf = gamma*magSf (gaussLaplacianSchemes.C:47-50), then upper = deltaCoeffs*gammaMagSf
+        // (gaussLaplacianScheme.C:65). (dc*gamma)*magSf rounds otherwise on some faces: 589 of 3,665 of movingCone's
+        // cellMotionUx coefficients one ulp off, enough to move its PCG's stopping iteration at 1e-14.
+        // CONTROL BRAE_CONTROL_LAPLACIAN_PRODUCT_ORDER=1: (dc*gamma)*magSf, as before.
+        const scalar gammaMagSf = gammaf.internal[f] * magSf[f];
+        const scalar coeff = laplacianProductOrderControl() ? dc[f] * gammaf.internal[f] * magSf[f] : dc[f] * gammaMagSf;
         M.upper[f] = coeff;
         M.lower[f] = coeff;
         M.diag[own[f]] -= coeff;
@@ -344,7 +358,9 @@ FvMatrix<T> laplacian(
 
     for (label f = 0; f < nIf; ++f)
     {
-        const scalar coeff = dc[f] * gamma * magSf[f];
+        // OpenFOAM's order, as above: fvm::laplacian(dimensionedScalar, vf) builds a uniform surface gamma, then gamma*magSf
+        const scalar gammaMagSf = gamma * magSf[f];
+        const scalar coeff = laplacianProductOrderControl() ? dc[f] * gamma * magSf[f] : dc[f] * gammaMagSf;
         M.upper[f] = coeff;
         M.lower[f] = coeff;
         M.diag[own[f]] -= coeff;
