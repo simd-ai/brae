@@ -6,10 +6,11 @@
 # none, always, timeStep, writeTime/outputTime, runTime, adjustable/adjustableRunTime, clockTime, cpuTime, onEnd). The driver
 # moved the mesh under `always` and `timeStep` only, and any other word made the step's test false on every step: the mesh
 # stayed where it started, with nothing said (found by the private port of #160). Now:
-#   R1-R7  each other control on movingCone: refused by name before the first step;
+#   R1-R2  clockTime and cpuTime on movingCone: refused by name before the first step (they fire on the machine's elapsed
+#          time); the other controls run since the update controls were ported (pimple_mesh_update_controls_vs_openfoam);
 #   R8     `timeStep` with updateInterval 2.5: refused (OpenFOAM reads the interval as a label and stops on it);
 #   P1     `timeStep` with updateInterval 1: runs, and the cone moves (a pair, so the refusal is the control's word);
-#   CONTROL BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1 on R1 (runTime): runs, and its points at the last write are
+#   CONTROL BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1 on runTime: runs, and its points at the last write are
 #          constant/polyMesh's -- the mesh never moved, the defect this refusal replaces.
 # The default without updateControl (timeStep, not always) is held against OpenFOAM by pimple_mesh_update_interval_vs_openfoam,
 # arm I4.
@@ -122,20 +123,20 @@ EOF
 }
 
 n=1
-for ctrl in runTime adjustableRunTime writeTime clockTime cpuTime none onEnd; do
+for ctrl in clockTime cpuTime; do
     variant "$W/r$n" "$ctrl" 5e-06
-    refused "R$n: updateControl $ctrl on a moving mesh" "$W/r$n" "updateControl '$ctrl' is not ported"
+    refused "R$n: updateControl $ctrl on a moving mesh" "$W/r$n" "updateControl $ctrl: fires on the machine's elapsed time"
     n=$((n + 1))
 done
 variant "$W/r8" timeStep 2.5
-refused "R8: updateControl timeStep with updateInterval 2.5" "$W/r8" "is not a whole number of steps"
+refused "R8: updateControl timeStep with updateInterval 2.5" "$W/r8" "is not a whole number"
 
 variant "$W/p1" timeStep 1
 ran "P1: updateControl timeStep, updateInterval 1" "$W/p1"
 unmoved "$W/p1" && say "P1: ...and the cone moved" FAIL || say "P1: ...and the cone moved" PASS
 
 variant "$W/ctl" runTime 5e-06
-ran "control UPDATE_CONTROL_UNCHECKED: R1 (no refusal, as before)" "$W/ctl" BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1
+ran "control UPDATE_CONTROL_UNCHECKED on runTime (no refusal, as before)" "$W/ctl" BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1
 unmoved "$W/ctl" && say "control: ...and its mesh never moved (the defect the refusal replaces)" PASS \
     || say "control: ...and its mesh never moved (the defect the refusal replaces)" FAIL
 
