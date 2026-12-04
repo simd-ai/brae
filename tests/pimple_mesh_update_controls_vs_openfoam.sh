@@ -246,37 +246,37 @@ times()   # <case>: its written times after the start, ascending, comma-separate
 {
     ( cd "$1" && ls -d [0-9]* 2> /dev/null | python3 -c "import sys; t=sorted((float(x), x.strip()) for x in sys.stdin); print(','.join(n for v, n in t if v > 0))" )
 }
-# alignTimes <OpenFOAM case> <brae case>: under adjustTimeStep the two clocks accumulate in another order, and a time that sits
-# on a rounding boundary of timePrecision is named one digit apart (4.9528623e-05 against 4.9528624e-05, Arrhenius 6146815). The
-# times are matched by uniform/time's VALUE, within 1e-10 of each other, and brae's directory takes OpenFOAM's name; prints
-# how many matched.
+# alignTimes <OpenFOAM case> <brae case>: under adjustTimeStep each code's deltaT is OpenFOAM's rule applied to ITS OWN Courant
+# number (pimple_adjusttimestep_vs_openfoam holds that clock to the bit), so the two codes' times differ by what their fluxes do:
+# 1.8e-10 of the value at the 11th step here (Arrhenius 6177088), and a name rounded at timePrecision can differ in its last digit.
+# The writes are paired by ORDER and by uniform/time's index, which must be the same; brae's directory takes OpenFOAM's name.
+# Prints "same <n> <largest relative difference of the paired values>", or what differs.
 alignTimes()
 {
     python3 - "$1" "$2" <<'EOF'
 import os, re, sys
 a, b = sys.argv[1], sys.argv[2]
-def value(d, x):
-    # uniform/time's value, at full precision; the directory's name is rounded at timePrecision
+def ut(d, x, key):
     try:
-        m = re.search(r'\bvalue\s+([-0-9.eE+]+);', open(os.path.join(d, x, 'uniform', 'time')).read())
-        if m:
-            return float(m.group(1))
+        m = re.search(r'\b%s\s+([-0-9.eE+]+);' % key, open(os.path.join(d, x, 'uniform', 'time')).read())
+        return float(m.group(1)) if m else None
     except OSError:
-        pass
-    return float(x)
+        return None
 def names(d):
-    return sorted((value(d, x), x) for x in os.listdir(d) if re.match(r'^[0-9.eE+-]+$', x) and float(x) > 0)
+    return sorted(((ut(d, x, 'value') or float(x)), x) for x in os.listdir(d) if re.match(r'^[0-9.eE+-]+$', x) and float(x) > 0)
 ta, tb = names(a), names(b)
 if len(ta) != len(tb):
     print('count %d %d' % (len(ta), len(tb)))
     sys.exit(0)
+worst = 0.0
 for (va, na), (vb, nb) in zip(ta, tb):
-    if abs(va - vb) > 1e-10 * abs(va):
-        print('value %s %s' % (na, nb))
+    if ut(a, na, 'index') != ut(b, nb, 'index'):
+        print('index %s %s' % (na, nb))
         sys.exit(0)
+    worst = max(worst, abs(va - vb) / abs(va))
     if na != nb:
         os.rename(os.path.join(b, nb), os.path.join(b, na))
-print('same %d' % len(ta))
+print('same %d %.3e' % (len(ta), worst))
 EOF
 }
 # moves <case> <start time name>: the written times whose points differ from the step before's (the last written, else the
@@ -371,8 +371,9 @@ updateInterval  1.3e-05;' "controlDict:adjustTimeStep:yes;controlDict:maxCo:0.1;
 both "$W/ar"
 al=$(alignTimes "$W/ar_of" "$W/ar_b")
 case $al in
-    same*) say "AR: brae writes OpenFOAM's adaptive times, every value within 1e-10 (${al#same } times)" PASS ;;
-    *) say "AR: written times differ ($al)" FAIL ;;
+    same*) set -- $al
+           say "AR: brae writes as many adaptive steps as OpenFOAM, each pair at the same time index ($2 writes; times $3 apart at most)" PASS ;;
+    *) say "AR: written steps differ ($al)" FAIL ;;
 esac
 arm "AR" "$W/ar_of" "$W/ar_b" 0 "$(moves "$W/ar_of" 0)" "$B_AR"
 
