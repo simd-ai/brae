@@ -24,14 +24,25 @@
 #   I4  updateInterval 2 with NO updateControl, brae's continuous run against OpenFOAM's on the same dictionary, steps 1-6:
 #       timeControl::read defaults the control to timeStep (timeControl.C:118-122), not always, so OpenFOAM moves every second
 #       step; that run must equal OpenFOAM's with timeStep named (asserted, the premise);
+#   I5  updateInterval 6 to index 10, brae's continuous run against OpenFOAM's: one move at index 6, then four steps without
+#       one, on which the flow settles. There Euler's fvc::ddtCorr coefficient, 1 - min(|phiCorr|/(|phi| + SMALL), 1), opens on
+#       the wedge faces, where both fluxes are round-off, so the correction reads U.oldTime()'s patch values as OpenFOAM stores
+#       them; brae re-blended the old cells through U's wedge descriptor as the last evaluate left it, a refValue of the NEW U,
+#       and from index 9 put 1e-16 of flux through faces where OpenFOAM's is 1e-19: p 2.4e-4 off (Arrhenius 6179748);
 # CONTROLS, asserted red: BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1 on I1 (the last move's mesh flux and wall velocity kept);
 # BRAE_CONTROL_LOCAL_UPDATE_INDEX=1 on I3 (this run's steps counted); BRAE_CONTROL_UPDATE_DEFAULT_ALWAYS=1 on I4 (the absent
-# control read as always: the mesh moves on every step).
-# BOUNDS, a decade above the worst measured (Arrhenius 6098734): I1 7e-7 (6.4e-08, Uf on the wedge), I2 5e-7 (4.2e-08, phi),
-# I3 7e-8 (6.9e-09, Uf). Controls: NONUPDATE_STEP_AS_BEFORE keeps a mesh flux where OpenFOAM's is zero (inf on its scale; phi
-# 6.2e-02 and U 2.9e-02 off before correctPhi ran on those steps too, 24 and 4.7 with the old handling); LOCAL_UPDATE_INDEX moves
-# the mesh on the wrong steps (inf; U 0.96). R0, OpenFOAM against itself, is 1.0 (the wall's velocity at the restart's first
-# non-moving step). BRAE_MUI_REPORT=1 reports every number without judging it.
+# control read as always: the mesh moves on every step); BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1 on I5 (the old patch
+# values re-blended); BRAE_CONTROL_WEDGE_START_BLEND=1 on I3 (the wedges at the start the blend of the value read and the
+# cell, where OpenFOAM's wedge constructor evaluates the rotated cell: the restart's first old level takes it).
+# BOUNDS, a decade above the worst measured on one GH200 (Arrhenius 6182033; 6180128, 6180316 and 6181740, with the wedges
+# rotated at the first old level alone, the same to two digits): I1 3e-9 (2.6e-10, phi), I2 4e-9 (3.9e-10, phi), I3 3e-9
+# (2.7e-10, phi), I5 2e-8 (1.4e-09, p). Before fvc::ddtCorr read
+# the stored old patch values they were 6.4e-08 (Uf on the wedge), 4.2e-08 (phi) and 6.9e-09 (Uf) (Arrhenius 6098734). Controls:
+# DDTCORR_OLD_BOUNDARY_REDERIVED 2.4e-04 (p) on I5, WEDGE_START_BLEND 1.3e-07 (Uf) on I3; NONUPDATE_STEP_AS_BEFORE
+# keeps a mesh flux where OpenFOAM's is zero (inf on its scale; phi 6.2e-02 and U 2.9e-02 off before correctPhi ran on those
+# steps too, 24 and 4.7 with the old handling); LOCAL_UPDATE_INDEX moves the mesh on the wrong steps (inf; U 0.96). R0,
+# OpenFOAM against itself, is 1.0 (the wall's velocity at the restart's first non-moving step). BRAE_MUI_REPORT=1 reports every
+# number without judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,9 +50,10 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 REPORT=${BRAE_MUI_REPORT:-}
-B_I1=7e-7
-B_I2=5e-7
-B_I3=7e-8
+B_I1=3e-9
+B_I2=4e-9
+B_I3=3e-9
+B_I5=2e-8
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
@@ -216,16 +228,18 @@ restartFrom "$W/ofc" 1e-05 "$W/bfo2"
 brae "$W/bfo2" || { echo "FAIL: brae restarted at index 2: $(grep -v NOTICE "$W/bfo2/log" | tail -1)"; exit 1; }
 judge "I2: brae restarted at index 2 against OpenFOAM restarted there, steps 3-6" \
     "$(worst "$W/ofr-1e-05" "$W/bfo2" 1.5e-05,2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I2" hold
-for v in r loc; do
+for v in r loc ev; do
     restartFrom "$W/ofc" 1.5e-05 "$W/bfo3-$v"
     case $v in
         r)   brae "$W/bfo3-$v" ;;
         loc) brae "$W/bfo3-$v" BRAE_CONTROL_LOCAL_UPDATE_INDEX=1 ;;
+        ev)  brae "$W/bfo3-$v" BRAE_CONTROL_WEDGE_START_BLEND=1 ;;
     esac || { echo "FAIL: brae restarted at index 3 ($v): $(grep -v NOTICE "$W/bfo3-$v/log" | tail -1)"; exit 1; }
 done
 judge "I3: brae restarted at index 3 against OpenFOAM restarted there, steps 4-6" \
     "$(worst "$W/ofr-1.5e-05" "$W/bfo3-r" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I3" hold
 judge "LOCAL_UPDATE_INDEX: I3" "$(worst "$W/ofr-1.5e-05" "$W/bfo3-loc" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I3" red
+judge "WEDGE_START_BLEND: I3" "$(worst "$W/ofr-1.5e-05" "$W/bfo3-ev" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I3" red
 
 # ---- I4: updateInterval 2 without updateControl (OpenFOAM's default control is timeStep)
 D=$W/default
@@ -254,6 +268,38 @@ for v in d alw; do
 done
 judge "I4: brae without updateControl against OpenFOAM without it, steps 1-6" "$(worst "$W/ofd" "$W/brd-d" "$ALL" $FIELDS)" "$B_I1" hold
 judge "UPDATE_DEFAULT_ALWAYS: I4" "$(worst "$W/ofd" "$W/brd-alw" "$ALL" $FIELDS)" "$B_I1" red
+
+# ---- I5: updateInterval 6 to index 10 (one move, then four steps without one), and its control
+L=$W/long
+rm -rf "$L"
+cp -r "$C" "$L"
+python3 - "$L" <<'EOF'
+import re, sys
+d = sys.argv[1]
+for p, pat, rep in ((d + '/constant/dynamicMeshDict', r'(?m)^updateInterval  2;$', 'updateInterval  6;'),
+                    (d + '/system/controlDict', r'(?m)^endTime\s[^;]*;', 'endTime'.ljust(15) + ' 5e-05;')):
+    s = open(p).read()
+    s2, n = re.subn(pat, rep, s)
+    assert n == 1, (p, pat)
+    open(p, 'w').write(s2)
+EOF
+[ $? = 0 ] || { echo "FAIL: staging I5"; exit 1; }
+rm -rf "$W/ofl"
+cp -r "$L" "$W/ofl"
+of "$W/ofl"
+[ "$(grep -c "Mesh update triggered" "$W/ofl/log")" = 1 ] \
+    || { echo "FAIL: OpenFOAM did not move the mesh once in I5; the premise moved"; exit 1; }
+for v in l reb; do
+    rm -rf "$W/brl-$v"
+    cp -r "$L" "$W/brl-$v"
+    case $v in
+        l)   brae "$W/brl-$v" ;;
+        reb) brae "$W/brl-$v" BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1 ;;
+    esac || { echo "FAIL: brae with updateInterval 6 ($v): $(grep -v NOTICE "$W/brl-$v/log" | tail -1)"; exit 1; }
+done
+LONG=$ALL,3.5e-05,4e-05,4.5e-05,5e-05
+judge "I5: brae against OpenFOAM, updateInterval 6, steps 1-10" "$(worst "$W/ofl" "$W/brl-l" "$LONG" $FIELDS)" "$B_I5" hold
+judge "DDTCORR_OLD_BOUNDARY_REDERIVED: I5" "$(worst "$W/ofl" "$W/brl-reb" "$LONG" $FIELDS)" "$B_I5" red
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

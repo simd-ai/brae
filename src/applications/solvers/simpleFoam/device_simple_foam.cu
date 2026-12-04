@@ -1204,6 +1204,17 @@ SimplecSnGrad simplecSnGrad(
             Uk_[1].copyFrom(uy);
             Uk_[2].copyFrom(uz);
         }
+        // a wedge's value as its constructor leaves it: wedgeFvPatchField's dictionary constructor never reads `value` (NO_READ)
+        // and evaluates the rotated cell (wedgeFvPatchField.C). The descriptor comes with refValue the value read, whose blend
+        // with the cell is not that, and every reader before the first momentum assembly's update took the blend: the start's
+        // Uf, fvc::interpolate(U) (enableUf), and the old level the first step stores (advanceTime), both of which fvc::ddtCorr
+        // reads. MEASURED on movingCone restarted at index 3 (Arrhenius 6179748): the first step's U 7.4e-8 from OpenFOAM's
+        // restart on the blend. CONTROL BRAE_CONTROL_WEDGE_START_BLEND=1: the blend
+        static const bool wedgeStartBlend = std::getenv("BRAE_CONTROL_WEDGE_START_BLEND") != nullptr;
+        if (hasWedge_ && !wedgeStartBlend)
+        {
+            deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);
+        }
         dp_.copyFrom(p.internal);
         phiInt_.copyFrom(phi.internal);             // internal-face flux (cyclic flux is held separately in cyc_.phi)
         // initialise the persistent cyclic-face flux. The host phi was built with the cyclic patch as a zeroGradient
@@ -4134,8 +4145,31 @@ SimplecSnGrad simplecSnGrad(
             {
                 DeviceBuffer<scalar> fUoInt, fUoBnd, rAUfDdt, rAUbDdt;
                 deviceVectorFlux(dm, Uold_[0], Uold_[1], Uold_[2], fUoInt);   // interpolate(U_old) & Sf
+                // ...and on the boundary U.oldTime()'s patch values (EulerDdtScheme.C fvcDdtUfCorr/fvcDdtPhiCorr:
+                // fvc::dotInterpolate(Sf, U.oldTime())), the ones stored when the old level was taken (advanceTime), not the old
+                // cells re-blended through U's descriptor as it stands. A wedge's refValue is rebuilt from the NEW U at every
+                // evaluate, so from the second outer corrector on the re-blend gave the wedge faces a normal velocity: on
+                // movingCone under adjustableRunTime 1.2e-16 to 2.5e-16 of ddtCorr flux through faces where OpenFOAM's is
+                // round-off (1e-19), once the coefficient opened on the second or third step without a move, and p 1.5e-3 off
+                // OpenFOAM's. CONTROL BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1: re-blended, as before
+                static const bool oldBoundaryRederived = std::getenv("BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED") != nullptr;
                 DeviceBuffer<scalar> uob[3];
-                for (int kk = 0; kk < 3; ++kk) deviceBCValue(dbU_.comp[kk], Uold_[kk], uob[kk]);
+                for (int kk = 0; kk < 3; ++kk)
+                {
+                    if (oldBoundaryRederived)
+                    {
+                        deviceBCValue(dbU_.comp[kk], Uold_[kk], uob[kk]);
+                    }
+                    else if (UbOld_[kk].size() == static_cast<std::size_t>(dbU_.comp[kk].n))
+                    {
+                        deviceCopy(uob[kk], UbOld_[kk]);
+                    }
+                    else
+                    {
+                        throw std::runtime_error("brae: fvc::ddtCorr reached before the step's old-time patch values of U were "
+                                                 "taken (advanceTime)");
+                    }
+                }
                 deviceBoundaryFlux(dm, uob[0], uob[1], uob[2], fUoBnd);
                 deviceInterpolate(dm, rAU, rAUfDdt);        // fvc::interpolate(rAU) -- rAU, not rAtU
                 deviceBCValue(dbExtrap_, rAU, rAUbDdt);     // adjacent-cell value on the boundary
@@ -6856,7 +6890,7 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
-        if (twoOldLevels() || hasAdvective_)
+        // under every scheme: Euler's fvc::ddtCorr reads U.oldTime()'s patch values too (the pressure corrector's)
         {
             // an advective patch's old-old values under backward: the old ones of the step before, which storeOldTime ages
             // into U_0_0 before U_0 takes U (GeometricField.C:923-950) -- a restart's are U_0's as read, seeded by
@@ -6871,7 +6905,8 @@ SimplecSnGrad simplecSnGrad(
                     deviceCopy(UbOld2_[k], UbOld_[k]);
                 }
             }
-            // the patch values the old levels take over (storeOldTime's operator==): what OpenFOAM writes in U_0, k_0, ...
+            // the patch values the old levels take over (storeOldTime's operator==): what OpenFOAM writes in U_0, k_0, ..., and
+            // what fvc::ddtCorr's Sf & U.oldTime() reads on the boundary
             for (int k = 0; k < 3; ++k)
             {
                 if (dbU_.comp[k].n)
