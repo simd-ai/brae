@@ -21,8 +21,12 @@
 #       does not move the mesh);
 #   I3  the same from index 3, steps 4-6 (a restart from an index the interval does not divide);
 #   R0  OpenFOAM restarted at index 2 against its continuous run (reported: it differs, by OpenFOAM's own semantics).
+#   I4  updateInterval 2 with NO updateControl, brae's continuous run against OpenFOAM's on the same dictionary, steps 1-6:
+#       timeControl::read defaults the control to timeStep (timeControl.C:118-122), not always, so OpenFOAM moves every second
+#       step; that run must equal OpenFOAM's with timeStep named (asserted, the premise);
 # CONTROLS, asserted red: BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1 on I1 (the last move's mesh flux and wall velocity kept);
-# BRAE_CONTROL_LOCAL_UPDATE_INDEX=1 on I3 (this run's steps counted).
+# BRAE_CONTROL_LOCAL_UPDATE_INDEX=1 on I3 (this run's steps counted); BRAE_CONTROL_UPDATE_DEFAULT_ALWAYS=1 on I4 (the absent
+# control read as always: the mesh moves on every step).
 # BOUNDS, a decade above the worst measured (Arrhenius 6098734): I1 7e-7 (6.4e-08, Uf on the wedge), I2 5e-7 (4.2e-08, phi),
 # I3 7e-8 (6.9e-09, Uf). Controls: NONUPDATE_STEP_AS_BEFORE keeps a mesh flux where OpenFOAM's is zero (inf on its scale; phi
 # 6.2e-02 and U 2.9e-02 off before correctPhi ran on those steps too, 24 and 4.7 with the old handling); LOCAL_UPDATE_INDEX moves
@@ -222,6 +226,34 @@ done
 judge "I3: brae restarted at index 3 against OpenFOAM restarted there, steps 4-6" \
     "$(worst "$W/ofr-1.5e-05" "$W/bfo3-r" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I3" hold
 judge "LOCAL_UPDATE_INDEX: I3" "$(worst "$W/ofr-1.5e-05" "$W/bfo3-loc" 2e-05,2.5e-05,3e-05 $FIELDS)" "$B_I3" red
+
+# ---- I4: updateInterval 2 without updateControl (OpenFOAM's default control is timeStep)
+D=$W/default
+cp -r "$C" "$D"
+python3 - "$D/constant/dynamicMeshDict" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+assert s.count('updateControl   timeStep;\n') == 1
+open(p, 'w').write(s.replace('updateControl   timeStep;\n', ''))
+EOF
+[ $? = 0 ] || { echo "FAIL: staging I4"; exit 1; }
+grep -q "updateControl" "$D/constant/dynamicMeshDict" && { echo "FAIL: I4 still names updateControl"; exit 1; }
+rm -rf "$W/ofd"
+cp -r "$D" "$W/ofd"
+of "$W/ofd"
+judge "I4 premise: OpenFOAM without updateControl against OpenFOAM with timeStep, steps 1-6" \
+    "$(worst "$W/ofc" "$W/ofd" "$ALL" $FIELDS)" 1e-300 hold
+for v in d alw; do
+    rm -rf "$W/brd-$v"
+    cp -r "$D" "$W/brd-$v"
+    case $v in
+        d)   brae "$W/brd-$v" ;;
+        alw) brae "$W/brd-$v" BRAE_CONTROL_UPDATE_DEFAULT_ALWAYS=1 ;;
+    esac || { echo "FAIL: brae without updateControl ($v): $(grep -v NOTICE "$W/brd-$v/log" | tail -1)"; exit 1; }
+done
+judge "I4: brae without updateControl against OpenFOAM without it, steps 1-6" "$(worst "$W/ofd" "$W/brd-d" "$ALL" $FIELDS)" "$B_I1" hold
+judge "UPDATE_DEFAULT_ALWAYS: I4" "$(worst "$W/ofd" "$W/brd-alw" "$ALL" $FIELDS)" "$B_I1" red
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

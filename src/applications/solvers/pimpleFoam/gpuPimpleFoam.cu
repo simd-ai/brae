@@ -564,9 +564,37 @@ try
         if (std::filesystem::exists(caseDir + "/constant/dynamicMeshDict"))
         {
             const FoamDict dmd = readDict(caseDir + "/constant/dynamicMeshDict");
-            ctl.meshUpdateControl  = dmd.wordOr("updateControl", "always");
-            ctl.meshUpdateInterval = (int)dmd.scalarOr("updateInterval", 1.0);
-            if (ctl.meshUpdateControl != "always")
+            // timeControl::read (timeControl.C:118-160): an absent updateControl is `timeStep`, not `always`, and
+            // timeStep's interval is a label, default 0 (every step). Defaulted to `always`, a dictionary giving
+            // updateInterval 2 alone moved the mesh on every step where OpenFOAM moves it on every second.
+            // CONTROL BRAE_CONTROL_UPDATE_DEFAULT_ALWAYS=1: the absent control read as `always`, as before.
+            static const bool updateDefaultAlways = std::getenv("BRAE_CONTROL_UPDATE_DEFAULT_ALWAYS") != nullptr;
+            ctl.meshUpdateControl = dmd.wordOr("updateControl", updateDefaultAlways ? "always" : "timeStep");
+            const scalar interval = dmd.scalarOr("updateInterval", 0.0);
+            ctl.meshUpdateInterval = static_cast<int>(interval);
+            // The mesh moves on `always` and on `timeStep`; any other control OpenFOAM names (none, writeTime/outputTime,
+            // runTime, adjustable/adjustableRunTime, clockTime, cpuTime, onEnd; timeControl.C:40-52) fell through the
+            // step's test as false, so the mesh never moved and nothing said so (found by the private port of #160).
+            // CONTROL BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1: no refusal, as before.
+            static const bool updateControlUnchecked = std::getenv("BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED") != nullptr;
+            if ((meshMotion.active || vclMotion.active) && !updateControlUnchecked)
+            {
+                if (ctl.meshUpdateControl != "always" && ctl.meshUpdateControl != "timeStep")
+                {
+                    throw std::runtime_error("brae: dynamicMeshDict updateControl '" + ctl.meshUpdateControl
+                                             + "' is not ported: pimpleFoam moves a mesh under `always` and `timeStep` "
+                                             "(timeControl.C:180-195) only; refusing rather than never moving it.");
+                }
+                if (ctl.meshUpdateControl == "timeStep" && interval != std::floor(interval))
+                {
+                    throw std::runtime_error("brae: dynamicMeshDict updateInterval " + std::to_string((double)interval)
+                                             + " under updateControl timeStep is not a whole number of steps; OpenFOAM "
+                                             "reads it as a label (timeControl.C:147) and stops on it.");
+                }
+            }
+            // timeControl::always(): `always`, or timeStep with an interval of at most one
+            if (ctl.meshUpdateControl != "always"
+                && !(ctl.meshUpdateControl == "timeStep" && ctl.meshUpdateInterval <= 1))
                 std::printf("  dynamicMeshDict updateControl %s interval %d\n",
                             ctl.meshUpdateControl.c_str(), ctl.meshUpdateInterval);
         }
