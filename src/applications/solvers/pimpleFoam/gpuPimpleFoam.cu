@@ -217,6 +217,29 @@ try
     if (std::filesystem::exists(caseDir + "/constant/dynamicMeshDict"))
         vclMotion = readVelocityComponentLaplacian(readDict(caseDir + "/constant/dynamicMeshDict"));
 
+    // backward and CrankNicolson on a moving mesh are refused by name. OpenFOAM's backward weights the old-old level by the
+    // old-old volumes, rDeltaT*(coefft0*psi0*V0 - coefft00*psi00*V00) (backwardDdtScheme.C fvmDdt, mesh().moving()), and makes
+    // the flux relative with its own mesh flux, (1 + dt/(dt + dt0))*phi - dt/(dt + dt0)*phi.oldTime() (backwardDdtScheme::
+    // meshPhi); this driver weights both levels by V0 and takes the mesh flux as it is. CrankNicolson's moving-mesh forms
+    // (V0 in its ddt0 and its own meshPhi, CrankNicolsonDdtScheme.C) are not ported either. Measured on movingCone, every solve
+    // tight, against OpenFOAM v2412 serial (Arrhenius 6147444, 6148418): moving every step, backward 2.6e-02 at step 3 and
+    // CrankNicolson 0.9 8.8 at step 2 (Euler 3.8e-07); every second step, 1.09 and 0.83. Neither was gated before.
+    // CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: no refusal, as before.
+    {
+        static const bool movingDdtAllowed = std::getenv("BRAE_CONTROL_MOVING_DDT_ALLOWED") != nullptr;
+        if ((meshMotion.active || vclMotion.active) && !movingDdtAllowed
+            && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson))
+        {
+            throw std::runtime_error(std::string("brae: ddtSchemes ")
+                                     + (ddtScheme == DdtScheme::backward ? "backward" : "CrankNicolson")
+                                     + " on a moving mesh is not ported: OpenFOAM weights the old levels by their own "
+                                       "volumes (V0, V00) and makes the flux relative with the scheme's own mesh flux "
+                                       "(backwardDdtScheme.C, CrankNicolsonDdtScheme.C); this driver runs Euler's forms "
+                                       "there. Refusing rather than running another scheme (movingCone: 2.6e-02 to 8.8 "
+                                       "from OpenFOAM within three steps). Euler is ported on a moving mesh.");
+        }
+    }
+
 
     // ---- PIMPLE + solver controls (fvSolution) ----
     // the PIMPLE block, every control the run takes from it (pRefCell/pRefValue apart, read below where a reference is needed),
