@@ -33,16 +33,18 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 REPORT=${BRAE_MUC_REPORT:-}
-# BOUNDS, about a decade above the worst measured in two runs on one GH200 (Arrhenius 6176869; the two runs identical to the
-# digit): RT 6.4e-08 (Uf), RTr 1.0e-06 (Uf; each code restarted from its own write, which differ by ~3e-07), WT and WTr 1.1e-07
-# (phi), NO 3.8e-06 and OE 4.7e-06 (p: the flow started at U (1 0 0) runs an impulsive pressure transient), MO 6.4e-08 (Uf).
-B_RT=7e-7
-B_RTR=1e-5
-B_WT=2e-6
-B_NO=4e-5
-B_OE=5e-5
-B_MO=7e-7
-B_AR=${BRAE_MUC_AR_BOUND:-1e-5}   # placeholder until measured (the AR arm's times now matched on uniform/time)
+# BOUNDS, about a decade above the worst measured on one GH200 (Arrhenius 6182033, and 6180128, 6180316 and 6181740 on all
+# but NO and OE, the same to the digit): RT 1.5e-09, RTr 1.2e-09, AR 1.4e-09, WT 1.7e-09 and WTr 1.4e-09, MO 1.5e-09, NO and
+# OE 2.2e-09 (p in every arm; NO and OE start the flow at U (1 0 0), an impulsive pressure transient). Before fvc::ddtCorr read
+# U.oldTime()'s stored patch values and the wedges were evaluated at the start they were RT 6.4e-08, RTr 1.0e-06, WT 1.1e-07,
+# NO 3.8e-06, OE 4.7e-06, MO 6.4e-08 (Arrhenius 6176869) and AR 1.5e-03 (6177232).
+B_RT=2e-8
+B_RTR=2e-8
+B_WT=2e-8
+B_NO=3e-8
+B_OE=3e-8
+B_MO=2e-8
+B_AR=2e-8
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
