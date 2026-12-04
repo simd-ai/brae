@@ -99,17 +99,25 @@ ran()   # <label> <case> [env...]
         || say "$label: runs ($(grep -v NOTICE "$c/log" | tail -1 | cut -c1-80))" FAIL
 }
 
-# 0 when the points at the last write are constant/polyMesh's to the last bit
+# 0 when the points at the last write are constant/polyMesh's at the write's precision: blockMesh wrote constant's at 10
+# significant digits (-0.007466666667), brae writes at the case's writePrecision (6: -0.00746667), so each coordinate is held
+# within half a unit in its last written digit. Measured (Arrhenius 6139489): the unmoved mesh differs by 4.8e-09 at most, all
+# rounding; one step of the cone's motion moves points by 5e-06.
 unmoved()   # <case>
 {
     python3 - "$1" <<'EOF'
 import re, sys
+d = sys.argv[1]
 def pts(p):
     s = open(p).read()
     s = s[s.index('}', s.index('FoamFile')):]
     return [tuple(map(float, x.split())) for x in re.findall(r'\(([-0-9.eE+ ]+)\)', s)]
-a, b = pts(sys.argv[1] + '/constant/polyMesh/points'), pts(sys.argv[1] + '/1e-05/polyMesh/points')
-sys.exit(0 if len(a) == len(b) and a == b else 1)
+m = re.search(r'(?m)^writePrecision\s+([0-9]+);', open(d + '/system/controlDict').read())
+prec = int(m.group(1)) if m else 6
+half = 0.5 * 10.0 ** (1 - prec)
+a, b = pts(d + '/constant/polyMesh/points'), pts(d + '/1e-05/polyMesh/points')
+same = len(a) == len(b) and all(abs(p[i] - q[i]) <= half * abs(p[i]) for p, q in zip(a, b) for i in range(3))
+sys.exit(0 if same else 1)
 EOF
 }
 
