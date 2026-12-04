@@ -25,7 +25,7 @@
 # CONTROLS, asserted red: UPDATE_CONTROL_UNCHECKED on RT (the mesh never moves, as before #164's refusal);
 # UPDATE_RUNTIME_GLOBAL_ORIGIN on RTr (the interval counted from 0); UPDATE_ONCE_PER_STEP on MO (the step's answer reused for the
 # second corrector); NONUPDATE_SAME_STEP_ZEROED on MO (the second corrector of a moving step handled as a new step without one).
-# BOUNDS: placeholder until measured (BRAE_MUC_REPORT=1 reports every number without judging it).
+# BRAE_MUC_REPORT=1 reports every number without judging it.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +33,16 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 REPORT=${BRAE_MUC_REPORT:-}
-B=${BRAE_MUC_BOUND:-7e-7}   # placeholder until measured: the interval gate's continuous bound
+# BOUNDS, about a decade above the worst measured in two runs on one GH200 (Arrhenius 6176869; the two runs identical to the
+# digit): RT 6.4e-08 (Uf), RTr 1.0e-06 (Uf; each code restarted from its own write, which differ by ~3e-07), WT and WTr 1.1e-07
+# (phi), NO 3.8e-06 and OE 4.7e-06 (p: the flow started at U (1 0 0) runs an impulsive pressure transient), MO 6.4e-08 (Uf).
+B_RT=7e-7
+B_RTR=1e-5
+B_WT=2e-6
+B_NO=4e-5
+B_OE=5e-5
+B_MO=7e-7
+B_AR=${BRAE_MUC_AR_BOUND:-1e-5}   # placeholder until measured (the AR arm's times now matched on uniform/time)
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
@@ -239,14 +248,24 @@ times()   # <case>: its written times after the start, ascending, comma-separate
 }
 # alignTimes <OpenFOAM case> <brae case>: under adjustTimeStep the two clocks accumulate in another order, and a time that sits
 # on a rounding boundary of timePrecision is named one digit apart (4.9528623e-05 against 4.9528624e-05, Arrhenius 6146815). The
-# times are matched by VALUE, within 1e-10 of each other, and brae's directory takes OpenFOAM's name; prints how many matched.
+# times are matched by uniform/time's VALUE, within 1e-10 of each other, and brae's directory takes OpenFOAM's name; prints
+# how many matched.
 alignTimes()
 {
     python3 - "$1" "$2" <<'EOF'
 import os, re, sys
 a, b = sys.argv[1], sys.argv[2]
+def value(d, x):
+    # uniform/time's value, at full precision; the directory's name is rounded at timePrecision
+    try:
+        m = re.search(r'\bvalue\s+([-0-9.eE+]+);', open(os.path.join(d, x, 'uniform', 'time')).read())
+        if m:
+            return float(m.group(1))
+    except OSError:
+        pass
+    return float(x)
 def names(d):
-    return sorted((float(x), x) for x in os.listdir(d) if re.match(r'^[0-9.eE+-]+$', x) and float(x) > 0)
+    return sorted((value(d, x), x) for x in os.listdir(d) if re.match(r'^[0-9.eE+-]+$', x) and float(x) > 0)
 ta, tb = names(a), names(b)
 if len(ta) != len(tb):
     print('count %d %d' % (len(ta), len(tb)))
@@ -291,10 +310,10 @@ for v, n in names:
 print(' '.join(out) if out else '-')
 EOF
 }
-# arm <label> <OpenFOAM case> <brae case> <start time name> <expected OpenFOAM moves>
+# arm <label> <OpenFOAM case> <brae case> <start time name> <expected OpenFOAM moves> <bound>
 arm()
 {
-    local label=$1 o=$2 b=$3 st=$4 want=$5
+    local label=$1 o=$2 b=$3 st=$4 want=$5 bound=$6
     local mo mb
     mo=$(moves "$o" "$st")
     mb=$(moves "$b" "$st")
@@ -302,10 +321,11 @@ arm()
     if [ -n "$REPORT" ]; then say "$label: brae moves on $mb" INFO
     elif [ "$mb" = "$mo" ]; then say "$label: brae moves the mesh on the same steps ($mb)" PASS
     else say "$label: brae moves on $mb, OpenFOAM on $mo" FAIL; fi
-    judge "$label: brae against OpenFOAM, every written step" "$(worst "$o" "$b" "$(times "$o")" $FIELDS)" "$B" hold
+    judge "$label: brae against OpenFOAM, every written step" "$(worst "$o" "$b" "$(times "$o")" $FIELDS)" "$bound" hold
 }
-ctlred()   # <label> <OpenFOAM case> <brae control case> <start time name>
+ctlred()   # <label> <OpenFOAM case> <brae control case> <start time name> <the arm's bound>
 {
+    local B=$5
     local mo mb
     mo=$(moves "$2" "$4")
     mb=$(moves "$3" "$4")
@@ -332,18 +352,18 @@ updateInterval  1.3e-05;'
 # ---- RT, RTr ----------------------------------------------------------------------------------------------------------
 variant "$W/rt" "$RT"
 both "$W/rt"
-arm "RT" "$W/rt_of" "$W/rt_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05"
+arm "RT" "$W/rt_of" "$W/rt_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05" "$B_RT"
 cp -r "$W/rt" "$W/rt_ctl"
 brae "$W/rt_ctl" BRAE_CONTROL_UPDATE_CONTROL_UNCHECKED=1 || { echo "FAIL: control run"; exit 1; }
-ctlred "UPDATE_CONTROL_UNCHECKED: RT" "$W/rt_of" "$W/rt_ctl" 0
+ctlred "UPDATE_CONTROL_UNCHECKED: RT" "$W/rt_of" "$W/rt_ctl" 0 "$B_RT"
 restartOwn "$W/rt_of" 2e-05 "$W/rtr_of"
 restartOwn "$W/rt_b" 2e-05 "$W/rtr_b"
 restartOwn "$W/rt_b" 2e-05 "$W/rtr_ctl"
 of "$W/rtr_of"
 brae "$W/rtr_b" || { echo "FAIL: brae RTr: $(grep -v NOTICE "$W/rtr_b/log" | tail -1)"; exit 1; }
 brae "$W/rtr_ctl" BRAE_CONTROL_UPDATE_RUNTIME_GLOBAL_ORIGIN=1 || { echo "FAIL: control RTr"; exit 1; }
-arm "RTr" "$W/rtr_of" "$W/rtr_b" 2e-05 "3.5e-05 4.5e-05"
-ctlred "UPDATE_RUNTIME_GLOBAL_ORIGIN: RTr" "$W/rtr_of" "$W/rtr_ctl" 2e-05
+arm "RTr" "$W/rtr_of" "$W/rtr_b" 2e-05 "3.5e-05 4.5e-05" "$B_RTR"
+ctlred "UPDATE_RUNTIME_GLOBAL_ORIGIN: RTr" "$W/rtr_of" "$W/rtr_ctl" 2e-05 "$B_RTR"
 
 # ---- AR -----------------------------------------------------------------------------------------------------------------
 variant "$W/ar" 'updateControl   adjustableRunTime;
@@ -354,39 +374,39 @@ case $al in
     same*) say "AR: brae writes OpenFOAM's adaptive times, every value within 1e-10 (${al#same } times)" PASS ;;
     *) say "AR: written times differ ($al)" FAIL ;;
 esac
-arm "AR" "$W/ar_of" "$W/ar_b" 0 "$(moves "$W/ar_of" 0)"
+arm "AR" "$W/ar_of" "$W/ar_b" 0 "$(moves "$W/ar_of" 0)" "$B_AR"
 
 # ---- WT, WTr ----------------------------------------------------------------------------------------------------------
 variant "$W/wt" 'updateControl   writeTime;
 updateInterval  2;' "controlDict:writeControl:timeStep;controlDict:writeInterval:2"
 both "$W/wt"
-arm "WT" "$W/wt_of" "$W/wt_b" 0 "2e-05 4e-05"
+arm "WT" "$W/wt_of" "$W/wt_b" 0 "2e-05 4e-05" "$B_WT"
 restartOwn "$W/wt_of" 1e-05 "$W/wtr_of"
 restartOwn "$W/wt_b" 1e-05 "$W/wtr_b"
 of "$W/wtr_of"
 brae "$W/wtr_b" || { echo "FAIL: brae WTr: $(grep -v NOTICE "$W/wtr_b/log" | tail -1)"; exit 1; }
-arm "WTr" "$W/wtr_of" "$W/wtr_b" 1e-05 "3e-05 5e-05"
+arm "WTr" "$W/wtr_of" "$W/wtr_b" 1e-05 "3e-05 5e-05" "$B_WT"
 
 # ---- NO, OE -----------------------------------------------------------------------------------------------------------
 variant "$W/no" 'updateControl   none;' "U0:internalField:(1 0 0)"
 both "$W/no"
-arm "NO" "$W/no_of" "$W/no_b" 0 "-"
+arm "NO" "$W/no_of" "$W/no_b" 0 "-" "$B_NO"
 variant "$W/oe" 'updateControl   onEnd;' "U0:internalField:(1 0 0)"
 both "$W/oe"
-arm "OE" "$W/oe_of" "$W/oe_b" 0 "5e-05"
+arm "OE" "$W/oe_of" "$W/oe_b" 0 "5e-05" "$B_OE"
 
 # ---- MO -----------------------------------------------------------------------------------------------------------
 variant "$W/mo" "$RT" "fvSolution:nOuterCorrectors:2;fvSolution:moveMeshOuterCorrectors:yes"
 both "$W/mo"
-arm "MO" "$W/mo_of" "$W/mo_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05"
+arm "MO" "$W/mo_of" "$W/mo_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05" "$B_MO"
 for v in once zeroed; do
     rm -rf "$W/mo_$v"
     cp -r "$W/mo" "$W/mo_$v"
 done
 brae "$W/mo_once" BRAE_CONTROL_UPDATE_ONCE_PER_STEP=1 || { echo "FAIL: control MO once"; exit 1; }
 brae "$W/mo_zeroed" BRAE_CONTROL_NONUPDATE_SAME_STEP_ZEROED=1 || { echo "FAIL: control MO zeroed"; exit 1; }
-ctlred "UPDATE_ONCE_PER_STEP: MO" "$W/mo_of" "$W/mo_once" 0
-ctlred "NONUPDATE_SAME_STEP_ZEROED: MO" "$W/mo_of" "$W/mo_zeroed" 0
+ctlred "UPDATE_ONCE_PER_STEP: MO" "$W/mo_of" "$W/mo_once" 0 "$B_MO"
+ctlred "NONUPDATE_SAME_STEP_ZEROED: MO" "$W/mo_of" "$W/mo_zeroed" 0 "$B_MO"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
