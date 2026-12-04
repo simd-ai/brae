@@ -46,6 +46,11 @@
 # CONTROLS (rhoCentralState.cuh), red against OpenFOAM by more than 100 x the bound, on mc_tight:
 #   motionFluxAbsolute (no meshPhi in the fluxes), motionDdtStatic (ddt on V, not V0), motionWallStatic
 #   (movingWallVelocity's Uwall 0), motionNoSnap (no twoDCorrectPoints)
+# ORDERING CONTROLS, on mc_tight's SOLVES check: the laplacian's internal coefficient multiplied (dc*gamma)*magSf where
+#   OpenFOAM multiplies dc*(gamma*magSf) (BRAE_CONTROL_LAPLACIAN_PRODUCT_ORDER=1), and a patch's delta coefficient taken as
+#   1/|nHat & (Cf - Cn)| where OpenFOAM takes 1/mag(nHat*(nHat & (Cf - Cn))) (BRAE_CONTROL_PATCH_DELTA_DIRECT=1). Each is an
+#   ulp on some cellMotionUx coefficients, and each alone moved the PCG's stopping iteration at 1e-14 (solve 1: 43264 of
+#   43265 iteration counts OpenFOAM serial's, Arrhenius 6176398): asserted to part from OpenFOAM serial's iteration counts
 # REFUSED (tests/rho_central_refusals.sh): other dynamicFvMesh and motionSolver types, LTS with motion, a
 #   pointMotionU<c> condition or Function1 not ported; here: the host reference arm with motion
 # NOT CLAIMED  other motion solvers in rhoCentralFoam, multi-GPU, binary output, performance.
@@ -120,6 +125,8 @@ for c in mc_shipped mc_tight; do copy "$W/$c" "$W/b_$c"; braerun "$W/b_$c"; done
 copyr "$W/mc_restart" "$W/b_mc_restart"; braerun "$W/b_mc_restart"
 control() { copy "$W/mc_tight" "$W/c$1_mc_tight"; ctlrun "$W/c$1_mc_tight" BRAE_CONTROL_RCF="$1"; }
 for k in motionFluxAbsolute motionDdtStatic motionWallStatic motionPiovStatic; do control "$k"; done
+ordering() { copy "$W/mc_tight" "$W/o$1_mc_tight"; ctlrun "$W/o$1_mc_tight" "BRAE_CONTROL_$1=1"; }
+for k in LAPLACIAN_PRODUCT_ORDER PATCH_DELTA_DIRECT; do ordering "$k"; done
 copy "$W/mc_tight" "$W/h_mc_tight"
 (cd "$W/h_mc_tight" && BRAE_RHOCENTRALFOAM_ARM=cpu "$BIN" -case . > log 2>&1 < /dev/null; echo $? > rc)
 if [ "$(cat "$W/h_mc_tight/rc")" != 0 ] && grep -q "host reference arm .* does not move a mesh" "$W/h_mc_tight/log"
@@ -196,6 +203,14 @@ done
 # ---- controls ---------------------------------------------------------------------------------------------------------
 for k in motionFluxAbsolute motionDdtStatic motionWallStatic motionPiovStatic; do
     red "$k, mc_tight" "$W/c${k}_mc_tight" "$W/of_mc_tight" "$(spread mc_tight)"
+done
+for k in LAPLACIAN_PRODUCT_ORDER PATCH_DELTA_DIRECT; do
+    o=$W/o${k}_mc_tight
+    read -r nb no same <<< "$(python3 "$STEPS" solves "$o/log" "$W/of_mc_tight/log" 2> /dev/null | sed -n 's/^solves //p')"
+    read -r iok ifirst <<< "$(python3 "$STEPS" solves "$o/log" "$W/of_mc_tight/log" 2> /dev/null | sed -n 's/^iterations //p')"
+    if [ "$(cat "$o/rc" 2> /dev/null)" = 0 ] && [ -n "$nb" ] && [ "$nb" = "$no" ] && [ "${iok:-$nb}" != "$nb" ]
+    then ok "control BRAE_CONTROL_$k, mc_tight: iteration counts part from OpenFOAM serial's from solve ${ifirst:-?} (${iok:-?} of $nb the same)"
+    else fail "control BRAE_CONTROL_$k, mc_tight: exit $(cat "$o/rc" 2> /dev/null), ${iok:-?} of ${nb:-?} iteration counts OpenFOAM serial's"; fi
 done
 opensummary
 echo "rho_central_moving_vs_openfoam: $passes passed, $fails failed (work in $W)"
