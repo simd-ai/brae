@@ -328,7 +328,7 @@ assert n == 1
 open(p, 'w').write(s2)
 EOF
 if ( cd "$W/S" && timeout 600 "$BIN" -case . > log 2>&1 ) \
-    && python3 -c "import re,sys; sys.exit(0 if any(float(x) > 0 for x in re.findall(r'[Ii]nitial residual = ([0-9.eE+-]+)', open('$W/S/log').read())) else 1)"; then
+    && python3 -c "import re,sys; sys.exit(0 if any(float(x) > 0 for x in re.findall(r'\bUx ([0-9.eE+-]+)', open('$W/S/log').read())) else 1)"; then
     say "S: backward on the same case with a static mesh runs (and solves something)" PASS
 else
     say "S: backward on the same case with a static mesh runs ($(grep -v NOTICE "$W/S/log" | tail -1 | cut -c1-80))" FAIL
