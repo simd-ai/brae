@@ -20,7 +20,8 @@
 #   NO   none (never moves: the mesh is dynamic and still), the flow started at U (1 0 0) so it has something to carry
 #   OE   onEnd (moves on step 10 only), the flow started at U (1 0 0)
 #   MO   RT with nOuterCorrectors 2 and moveMeshOuterCorrectors (the second corrector of a moving step does not move)
-#   BK   RT under ddtSchemes backward
+# NOT HERE: backward and CrankNicolson on a moving mesh, refused by name (tests/pimple_moving_ddt_refusal.sh) until their
+#   moving-mesh forms are ported; an arm under backward returns with that port.
 # CONTROLS, asserted red: UPDATE_CONTROL_UNCHECKED on RT (the mesh never moves, as before #164's refusal);
 # UPDATE_RUNTIME_GLOBAL_ORIGIN on RTr (the interval counted from 0); UPDATE_ONCE_PER_STEP on MO (the step's answer reused for the
 # second corrector); NONUPDATE_SAME_STEP_ZEROED on MO (the second corrector of a moving step handled as a new step without one).
@@ -374,7 +375,7 @@ variant "$W/oe" 'updateControl   onEnd;' "U0:internalField:(1 0 0)"
 both "$W/oe"
 arm "OE" "$W/oe_of" "$W/oe_b" 0 "5e-05"
 
-# ---- MO, BK -----------------------------------------------------------------------------------------------------------
+# ---- MO -----------------------------------------------------------------------------------------------------------
 variant "$W/mo" "$RT" "fvSolution:nOuterCorrectors:2;fvSolution:moveMeshOuterCorrectors:yes"
 both "$W/mo"
 arm "MO" "$W/mo_of" "$W/mo_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05"
@@ -386,9 +387,6 @@ brae "$W/mo_once" BRAE_CONTROL_UPDATE_ONCE_PER_STEP=1 || { echo "FAIL: control M
 brae "$W/mo_zeroed" BRAE_CONTROL_NONUPDATE_SAME_STEP_ZEROED=1 || { echo "FAIL: control MO zeroed"; exit 1; }
 ctlred "UPDATE_ONCE_PER_STEP: MO" "$W/mo_of" "$W/mo_once" 0
 ctlred "NONUPDATE_SAME_STEP_ZEROED: MO" "$W/mo_of" "$W/mo_zeroed" 0
-variant "$W/bk" "$RT" "ddt:default:backward"
-both "$W/bk"
-arm "BK" "$W/bk_of" "$W/bk_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
