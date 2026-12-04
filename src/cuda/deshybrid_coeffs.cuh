@@ -48,6 +48,9 @@ struct DesHybridCoeffs
     scalar nutLim   = 1.0;    // > 1 activates OF's GAM extension
     // Fixed in OF's constructor; not readable from the scheme entry.
     scalar CH1 = 3.0, CH2 = 1.0, CH3 = 2.0, Cs = 0.18;
+    // the delta field the scheme looks up by name (DEShybrid.H's Istream constructor reads it after the two sub-schemes;
+    // calcBlendingFactor's lookupObject<volScalarField>(deltaName_)): `delta`, the LES model's, or `hmax`, IDDESDelta's
+    int deltaField = 0;   // 0 delta, 1 hmax
 };
 
 } // namespace brae

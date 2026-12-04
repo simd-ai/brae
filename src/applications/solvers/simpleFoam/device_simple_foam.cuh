@@ -162,6 +162,10 @@ public:
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
+    // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
+    // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
+    // 2, the epsilon|omega slot 3) -- once
+    void applyMappedStart(int field);
     // PIMPLE-foundation composable phase 1: the momentum predictor -- assemble div(phi,U) - laplacian(nuEff,U)
     // - fvc::div(nuEff dev2(grad U)^T) + fvOptions/MRF/limiters + body force, relax, and solve each U component
     // (BiCGStab/GaussSeidel). Fills Uk_ + the shared members mDiagR/mUp/mLo/iC/bCb/relaxSrc (the relaxed matrix
@@ -239,6 +243,16 @@ public:
         const std::vector<vector>& newPoints,
         scalar deltaT);
 
+    // A time step that does not update a moving mesh (dynamicMeshDict updateInterval): mesh.phi() is zero there --
+    // fvMesh::phi() sets it to zero the first time it is asked for in a time index that has not moved the mesh
+    // (fvMeshGeometry.C:426-431) -- so the flux is made relative to nothing. The old volumes stay the last move's
+    // (storeOldVol runs in movePoints only, fvMesh.C:164-203), as Vold_ does here.
+    void zeroMeshPhi(label nFaces)
+    {
+        meshPhi_.assign(static_cast<std::size_t>(nFaces), scalar(0));
+        meshPhiValid_ = true;
+    }
+
     // fvc::makeRelative(phi, U) -- subtract mesh.phi() from every stored flux, INCLUDING the coupled
     // patches (cyc_/ami_.phi), which brae never reached. Called at the end of each pressure corrector,
     // where OF's pEqn.H calls it; a no-op until moveMesh has supplied a meshPhi. See the definition.
@@ -251,6 +265,17 @@ public:
     // before the time loop rather than letting the first mesh move trigger it. No mesh motion, no Uf,
     // and fvc::ddtCorr falls back to its phi.oldTime() form exactly as OF's does.
     void enableUf();
+    // A RESTART'S Uf: the face velocity read from the start time (OF createUfIfPresent.H, READ_IF_PRESENT), in place of
+    // enableUf's interpolation, and its old level a copy of it -- OF's Uf.oldTime(), created as a copy of the field as it
+    // stands on its first call, as the continuous run's is the step before's Uf. Call after enableUf. `Uf` is laid out as
+    // the mesh's surface fields are (internal faces, then each patch's faces); an `empty` patch carries none.
+    void setFaceVelocity(
+        const SurfaceVectorField& Uf,
+        const std::vector<FvPatch>& fvp);
+    // ...and the two as OpenFOAM writes them at a write time: Uf, and mesh.phi() from the last move. Empty when the mesh
+    // has not moved (no Uf, no meshPhi).
+    SurfaceVectorField faceVelocity(const std::vector<FvPatch>& fvp) const;
+    SurfaceScalarField meshPhiField(const std::vector<FvPatch>& fvp) const;
     // OF CorrectPhi (finiteVolume/cfdTools/general/CorrectPhi) + the pimpleFoam.C lines that wrap it.
     // Call after the mesh has moved and U's boundary has been refreshed, before the momentum predictor.
     // Returns the initial continuity residual of the pcorr solve (div(phi) before the projection).
@@ -593,7 +618,7 @@ public:
     {
         DeviceBuffer<scalar> g;
         deviceGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], g,
-                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr);
+                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
         return g.host();
     }
     std::vector<scalar> TBoundary() const
@@ -702,11 +727,12 @@ public:
     // AMI-interpolated (and rotated, for a vector across a rotational pair). Every field brae writes was last evaluated on its
     // final cells: U after the last corrector, p after its solve, k/omega/epsilon/nuTilda after theirs, nut after correctNut.
     // brae wrote the input template instead (`uniform 0`, where OpenFOAM's omega on rotatingFanInRoom's AMI1 reaches 27.6).
-    // A plain cyclicAMI only: a cyclicACMI's and a cyclicPeriodicAMI's keep the template (open). Written by pimpleFoam's driver;
-    // simpleFoam's keeps the template (open): its p is field-relaxed, and p.relax() relaxes the patch values with their own
-    // history (GeometricField::relax, operator==), which equals the evaluate of the relaxed cells only once the first patch
-    // value is itself an evaluate -- the same holds for pimpleFoam under a final-iteration p relaxation below 1 (none of its
-    // gated cases). CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: nothing returned, the template written, as before.
+    // A plain cyclicAMI only: a cyclicACMI's and a cyclicPeriodicAMI's keep the template (open). Written by both drivers. A
+    // field-relaxed p is no exception: GeometricField::relax is operator==(prevIter() + alpha*(*this - prevIter())), and every
+    // field operator ends in correctLocalBoundaryConditions, which with localConsistency on (v2412's default) re-evaluates a
+    // coupled patch from the result's cells -- so the relaxed p's patch is the evaluate of its relaxed cells, with no history
+    // (tests/simple_ami_write_vs_openfoam.sh, arm E0). CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: nothing returned, the
+    // template written, as before.
     enum class AmiValueField
     {
         p,
@@ -785,6 +811,9 @@ public:
     struct OldLevelsRestart
     {
         std::vector<vector> U0;             // empty: U as read
+        // U_0's patch values on the uncoupled boundary layout (empty: U as read): an advective patch's old-old level at the
+        // first restarted step under backward is the U_0 the start holds (readOldTimeIfPresent, then storeOldTime ages it)
+        std::vector<vector> U0Boundary;
         std::vector<scalar> phi0Internal;   // empty: phi as read (boundary likewise)
         std::vector<scalar> phi0Boundary;
         std::vector<scalar> k0;             // k or nuTilda; empty: as read
@@ -793,6 +822,19 @@ public:
         long   startIndex = -1;             // the start's time index (uniform/time); the first restarted step is the next
     };
     void setOldLevelsRestart(const OldLevelsRestart& r);
+
+    // advective U patches (AdvectivePatchField). The ddt scheme advectiveFvPatchField::updateCoeffs reads is the one the
+    // FIELD's name looks up, mesh.ddtScheme("U") (advectiveFvPatchField.C:180-183), which the caller resolves from
+    // fvSchemes: Euler and CrankNicolson take one form, backward the other, and anything else is refused here as OpenFOAM
+    // stops on it (:259, :309). Required before the first step when hasAdvective().
+    bool hasAdvective() const { return hasAdvective_; }
+    void setAdvectiveDdtScheme(const std::string& entry);
+
+    // turbulentDigitalFilterInlet U patches. Their updateCoeffs draws a new value at each time index
+    // (turbulentDigitalFilterInletFvPatchField.C:376-403), the first one initialising the box and its AMI with that step's
+    // deltaT; FSM's C1 and C2 follow deltaT under adjustTimeStep (IntegralScaleBox.C:466-473), which the caller says.
+    bool hasDfmInlet() const { return !dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty() || !mapped_.empty(); }
+    void setDfmAdjustTimeStep(bool on) { dfmAdjustTimeStep_ = on; }
 
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
@@ -998,6 +1040,9 @@ private:
     // ZDES2020 shielding, which is the only consumer; empty otherwise.
     DeviceBuffer<scalar> wallN_;
     DeviceBuffer<scalar> hwn_;    // per-cell wall-normal grid spacing (IDDES delta 3rd term); built only when ctl_.iddes
+    // IDDESDelta's delta field, min(max(max(Cw y, Cw hmax), hwn), hmax) (IDDESDelta.C:92-104), for a DEShybrid entry that
+    // names `delta` under IDDES; built with hmax_ and hwn_
+    DeviceBuffer<scalar> iddesDelta_;
     // Transient (PIMPLE) state: ddt scheme + time steps + old-time velocity levels (U.oldTime()[.oldTime()]), rotated by
     // advanceTime(). steadyState + empty old-time buffers in the default steady SIMPLE path, where ddt is a no-op.
     DdtScheme ddtScheme_ = DdtScheme::steadyState;
@@ -1018,6 +1063,70 @@ private:
     // under backward, the patch values U, k and epsilon|omega held at this step's top: the old levels' patch values as
     // OpenFOAM writes them (U_0, k_0, ...), snapshot in advanceTime
     DeviceBuffer<scalar> UbOld_[3], kbOld_, e2bOld_;
+    // ADVECTIVE U PATCHES. advMask_ is 1 on each face of one, on the uncoupled boundary layout; advLInf_ and advFInf_ their
+    // patch's lInf (-GREAT without one) and fieldInf. Their old-time patch values are UbOld_, taken at every step's top
+    // when an advective patch exists (whatever the scheme), with these faces from the stored values (UbStored_, the last
+    // evaluate: what OpenFOAM's U_0 copies), and under backward UbOld2_, the old-old ones. advScheme_ is the form
+    // updateCoeffs takes: 0 Euler or CrankNicolson, 1 backward, -1 not set (refused at the first update). Empty and false
+    // without an advective patch. See updateAdvective.
+    bool hasAdvective_ = false;
+    DeviceBuffer<label>  advMask_;
+    DeviceBuffer<scalar> advLInf_;
+    DeviceBuffer<scalar> advFInf_[3];
+    DeviceBuffer<scalar> UbOld2_[3];
+    int advScheme_ = -1;
+    void updateAdvective();
+    // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
+    // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
+    struct DfmInlet
+    {
+        std::shared_ptr<cpu::dfm::Generator> gen;
+        label offset = 0;
+        label count = 0;
+        cpu::dfm::PatchData data;
+        long lastIndex = -1;
+    };
+    std::vector<DfmInlet> dfm_;
+    // ...and the DFSEM inlets, the same way (turbulentDFSEMInlet): their eddies seeded at the first draw
+    struct DfsemInlet
+    {
+        std::shared_ptr<cpu::dfsem::Generator> gen;
+        label offset = 0;
+        label count = 0;
+        cpu::dfsem::PatchData data;
+        long lastIndex = -1;
+    };
+    std::vector<DfsemInlet> dfsem_;
+    // ...and the turbulentInlet patches, the same way: the value each holds, blended once a time index
+    struct TurbInlet
+    {
+        std::shared_ptr<cpu::turbulentInlet::State> state;
+        label offset = 0;
+        label count = 0;
+        std::vector<vector> value;
+    };
+    std::vector<TurbInlet> turbInlet_;
+    // ...and the mapped (nearestCell) U patches: each face's sampled cell, found once on the start's mesh
+    struct MappedInlet
+    {
+        label offset = 0;
+        label count = 0;
+        DeviceBuffer<label> cells;
+        std::vector<scalar> magSf;
+        bool setAverage = false;
+        vector average{0, 0, 0};
+    };
+    std::vector<MappedInlet> mapped_;
+    void updateMappedInlets();
+    static MappedInlet mappedInletOf(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const FvPatch& p,
+        const PatchInfo& info,
+        const MappedFixedValuePatchField& field,
+        label offset);
+    bool dfmAdjustTimeStep_ = false;
+    void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
     // first step bootstraps to Euler as backwardDdtScheme does while timeIndex < 2)
     scalar restartDeltaT0_ = 0;
@@ -1147,6 +1256,11 @@ private:
     // after the momentum solve and after the velocity correction. Empty without a freestream patch, and
     // under the control BRAE_CONTROL_FREESTREAM_REEVALUATE=1 (the re-derivation this replaced).
     DeviceBuffer<scalar> UbStored_[3];
+    // applyMappedStart's data: per field, the device boundary faces of its timeVaryingMappedFixedValue patches that started
+    // from the file's value, and their mapped values per component
+    std::vector<label> mappedStartIdx_[4];
+    std::vector<scalar> mappedStartVal_[4][3];
+    bool mappedStartPending_[4] = {false, false, false, false};
     // ...and p's, for freestreamPressure: what p's last evaluate left and p.relax() then relaxed with the field
     // (GeometricField::relax assigns the boundary too, `operator==(prevIter() + alpha*(*this - prevIter()))`).
     // The momentum assembly's grad(p) and the velocity correction's read it. pbPrev_ is prevIter()'s, taken

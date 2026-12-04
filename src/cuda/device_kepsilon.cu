@@ -526,10 +526,12 @@ __global__ void fpDecideK(const unsigned long long* __restrict__ acc, unsigned l
     *valid = 1;
     if (h) ++(*nHit); else ++(*nMiss);
 }
-// the memos, one a mesh (deviceGradUShared has why the key is the mesh)
-std::map<const void*, GradUMemo>& gradUMemos()
+// the memos, one a mesh and a scheme (deviceGradUShared has why the key is the mesh). The scheme is in the key, not
+// in the fingerprint: a Gauss and a leastSquares request on one U state would otherwise overwrite each other's
+// stored fingerprint and buffers, and a hit on either must be the bits of the scheme it asked for.
+std::map<std::pair<const void*, bool>, GradUMemo>& gradUMemos()
 {
-    static auto& cache = *new std::map<const void*, GradUMemo>();
+    static auto& cache = *new std::map<std::pair<const void*, bool>, GradUMemo>();
     return cache;
 }
 int gradUMemoMode()
@@ -553,7 +555,8 @@ const GradUMemo& deviceGradUShared(
     const DeviceBuffer<scalar>& Ux,
     const DeviceBuffer<scalar>& Uy,
     const DeviceBuffer<scalar>& Uz,
-    const DeviceBuffer<scalar>* const* UbStored)
+    const DeviceBuffer<scalar>* const* UbStored,
+    bool leastSquares)
 {
     // Keyed on the MESH, never on the field. What makes a reuse legal is the device fingerprint below,
     // not the key; and the legacy driver hands this a U whose address MOVES every outer iteration, so a
@@ -563,7 +566,7 @@ const GradUMemo& deviceGradUShared(
     // the mesh; the device pool can hand a freed mesh's block back, so the entry is rebuilt whenever the
     // cell count disagrees and the fingerprint carries V to witness the rest.
     auto& cache = gradUMemos();
-    GradUMemo& m = cache[dm.owner.data()];
+    GradUMemo& m = cache[std::make_pair(static_cast<const void*>(dm.owner.data()), leastSquares)];
     cacheStat("gradu-memo", cache.size());
     const int nC = dm.nCells;
     const DeviceBuffer<scalar>* Uc[3] = { &Ux, &Uy, &Uz };
@@ -682,7 +685,16 @@ const GradUMemo& deviceGradUShared(
     {
         const DeviceBuffer<scalar>* vol[3] = {Uc[0], Uc[1], Uc[2]};
         const DeviceBuffer<scalar>* bv[3]  = {&m.ub[0], &m.ub[1], &m.ub[2]};
-        deviceGaussGradFused(dm, 3, vol, bv, m.gx, m.gy, m.gz, skip);
+        // leastSquaresGrad.C:88-133 on each component, the fit vectors' sum over the same faces with the same
+        // boundary values; its own memo, so `skip` is this scheme's hit
+        if (leastSquares)
+        {
+            deviceLeastSquaresGradFused(dm, 3, vol, bv, m.gx, m.gy, m.gz, skip);
+        }
+        else
+        {
+            deviceGaussGradFused(dm, 3, vol, bv, m.gx, m.gy, m.gz, skip);
+        }
     }
     m.valid = true;
     return m;
@@ -694,8 +706,11 @@ void deviceGradUSharedRelease(const DeviceMesh& dm)
     // count of 0, starts the device state invalid and computes -- where a hit returns the bits that computation
     // would give
     auto& cache = gradUMemos();
-    const auto it = cache.find(dm.owner.data());
-    if (it != cache.end()) it->second = GradUMemo();
+    for (const bool leastSquares : {false, true})
+    {
+        const auto it = cache.find(std::make_pair(static_cast<const void*>(dm.owner.data()), leastSquares));
+        if (it != cache.end()) it->second = GradUMemo();
+    }
 }
 
 void deviceGradU(
@@ -707,12 +722,20 @@ void deviceGradU(
     DeviceBuffer<scalar>& gradU,
     DeviceAMI* ami,
     DeviceCyclic* cyc,
-    const DeviceBuffer<scalar>* const* UbStored)
+    const DeviceBuffer<scalar>* const* UbStored,
+    bool leastSquares)
 {
     const int nC = dm.nCells;
     const DeviceBuffer<scalar>* Uc[3] = { &Ux, &Uy, &Uz };
+    // leastSquaresGrad.C:108-119 folds a coupled patch's neighbour value through the coupled fit vector, and for a
+    // vector across a rotational pair that value is transformed; neither is in deviceLeastSquaresGradFused
+    if (leastSquares && ((ami && ami->n) || (cyc && cyc->n)))
+    {
+        throw std::runtime_error("brae: grad(U) resolves to `leastSquares` on a mesh with a cyclic or cyclicAMI interface, "
+                                 "which the least-squares fit of a vector does not carry here.");
+    }
     gradU.resize(static_cast<std::size_t>(9) * nC);
-    const GradUMemo& memo = deviceGradUShared(dm, dbU, Ux, Uy, Uz, UbStored);
+    const GradUMemo& memo = deviceGradUShared(dm, dbU, Ux, Uy, Uz, UbStored, leastSquares);
 
     // interface (cyclic/cyclicAMI) face contribution to grad(U): without it the gradient at interface cells is
     // ONE-SIDED -> wrong turbulence production G=nut*(gradU&&devTwoSymm(gradU)) there (the divDevReff x-invariance
@@ -848,6 +871,135 @@ void deviceRealizableStrain(
     cudaCheck(cudaGetLastError(), "rkeStrain");
 }
 
+
+// realizableKE's nut on a 'calculated' patch: nut_ = rCmu(gradU, S2, magS)*sqr(k_)/epsilon_ is field arithmetic, so the patch
+// takes it from the patch values -- fvc::grad(U)'s boundary value (the cell's, its normal component replaced by the patch's
+// snGrad, gaussGrad::correctBoundaryConditions), S2 and magS from it, and the patch's k and epsilon (realizableKE.C:46-71, 83).
+// Wall and other patches keep what the caller set.
+__global__
+void rkeNutBoundaryK(
+    int nB,
+    const label* __restrict__ fc,
+    const scalar* __restrict__ kBnd,
+    const scalar* __restrict__ eBnd,
+    const scalar* __restrict__ gradU,
+    int nC,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    const scalar* __restrict__ uxb,
+    const scalar* __restrict__ uyb,
+    const scalar* __restrict__ uzb,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ dc,
+    const label*  __restrict__ calcMask,
+    scalar A0,
+    scalar small,
+    scalar* __restrict__ nutBnd)
+{
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= nB || !calcMask || !calcMask[bi])
+    {
+        return;
+    }
+    const int c = fc[bi];
+    scalar gc[9];
+    for (int q = 0; q < 9; ++q)
+    {
+        gc[q] = gradU[q*nC + c];
+    }
+    const scalar nv[3] = { nx[bi], ny[bi], nz[bi] };
+    const scalar sn[3] = { (uxb[bi] - Ux[c])*dc[bi], (uyb[bi] - Uy[c])*dc[bi], (uzb[bi] - Uz[c])*dc[bi] };
+    scalar ngc[3];
+    for (int j = 0; j < 3; ++j)
+    {
+        ngc[j] = nv[0]*gc[0*3 + j] + nv[1]*gc[1*3 + j] + nv[2]*gc[2*3 + j];
+    }
+    scalar t[9];
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            t[i*3 + j] = gc[i*3 + j] + nv[i]*(sn[j] - ngc[j]);
+        }
+    }
+    // rkeStrainKernel's arithmetic on the patch gradient
+    const scalar third = (t[0] + t[4] + t[8]) / 3.0;
+    scalar S[9];
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            S[i*3 + j] = 0.5*(t[i*3 + j] + t[j*3 + i]) - ((i == j) ? third : 0.0);
+        }
+    }
+    scalar magSqrS = 0.0;
+    scalar skSq = 0.0;
+    scalar tr3 = 0.0;
+    for (int q = 0; q < 9; ++q)
+    {
+        magSqrS += S[q]*S[q];
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            const scalar sk = 0.5*(t[i*3 + j] - t[j*3 + i]);
+            skSq += sk*sk;
+        }
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+        {
+            for (int m = 0; m < 3; ++m)
+            {
+                tr3 += S[i*3 + j]*S[j*3 + m]*S[m*3 + i];
+            }
+        }
+    }
+    const scalar S2 = 2.0*magSqrS;
+    const scalar mS = sqrt(S2);
+    scalar arg = sqrt(6.0) * (2.0*sqrt(2.0)*tr3 / (mS*S2 + small));
+    arg = fmin(fmax(arg, -1.0), 1.0);
+    const scalar As = sqrt(6.0)*cos((1.0/3.0)*acos(arg));
+    const scalar Us = sqrt(0.5*S2 + skSq);
+    const scalar kb = kBnd[bi];
+    const scalar eb = eBnd[bi];
+    const scalar rc = 1.0/(A0 + As*Us*kb/eb);
+    nutBnd[bi] = rc*kb*kb/eb;
+}
+
+void deviceRealizableNutBoundary(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& kBnd,
+    const DeviceBuffer<scalar>& eBnd,
+    const DeviceBuffer<scalar>& gradU,
+    int nC,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<label>& calcMask,
+    scalar A0,
+    DeviceBuffer<scalar>& nutBnd)
+{
+    const int nB = dbU.comp[0].n;
+    if (nB == 0 || nutBnd.size() != static_cast<std::size_t>(nB))
+    {
+        return;
+    }
+    DeviceBuffer<scalar> uxb, uyb, uzb;
+    deviceBCValue(dbU.comp[0], Ux, uxb);
+    deviceBCValue(dbU.comp[1], Uy, uyb);
+    deviceBCValue(dbU.comp[2], Uz, uzb);
+    rkeNutBoundaryK<<<nBlocks(nB), TPB>>>(nB, dbU.comp[0].faceCell.data(), kBnd.data(), eBnd.data(), gradU.data(), nC,
+                                          dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), uxb.data(), uyb.data(), uzb.data(),
+                                          Ux.data(), Uy.data(), Uz.data(), dbU.comp[0].deltaCoeffs.data(), calcMask.data(),
+                                          A0, scalar(1.0e-15), nutBnd.data());
+    cudaCheck(cudaGetLastError(), "rkeNutBoundary");
+}
 
 void deviceRealizableNut(
     const DeviceBuffer<scalar>& rCmu,
@@ -1201,19 +1353,26 @@ void deviceKEpsilonCorrect(
     const int nC = dm.nCells;
     // production + divU, wall functions + near-wall override.
     DeviceBuffer<scalar> gByNu, rCmu, magS;
+    // realizableKE: the correct's grad(U), kept for correctNut below
+    DeviceBuffer<scalar> gradURealizable;
     // THE NAMED grad(U) SCHEME. OF's kEpsilon::correct() opens with `tmp<volTensorField> tgradU =
     // fvc::grad(U)`, which resolves gradSchemes `grad(U)` -- `cellLimited Gauss linear 1` on any case
     // that says so. kOmegaSST's brae path has honoured that for a long time; kEpsilon's never did, and
     // an UNLIMITED production gradient is larger exactly where the limiter would have bitten. Measured
     // on pimpleFoam/RAS/oscillatingInletACMI2D, step 1: GbyNu peaked at 1.9e+04 against OpenFOAM's
     // 3.6e+03 in the inlet channel, a factor of 5 on the production term itself.
-    if (co.realizable || gradULimitK > scalar(0))
+    // ...and its base scheme: a leastSquares grad(U) takes this branch too, deviceGbyNu below being Gauss
+    if (co.realizable || gradULimitK > scalar(0) || gradLim.uLeastSq)
     {
         DeviceBuffer<scalar> gradU;
-        deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc);
+        deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradLim.uLeastSq);
         if (gradULimitK > scalar(0)) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami);
         deviceGByNuFromGradU(gradU, nC, gByNu);
-        if (co.realizable) deviceRealizableStrain(gradU, k, eps, co.A0, nC, rCmu, magS);
+        if (co.realizable)
+        {
+            deviceRealizableStrain(gradU, k, eps, co.A0, nC, rCmu, magS);
+            deviceCopy(gradURealizable, gradU);
+        }
     }
     else deviceGbyNu(dm, dbU, Ux, Uy, Uz, gByNu, ami, cyc);   // interface-aware grad(U) for production
     DeviceBuffer<scalar> G;
@@ -1233,7 +1392,7 @@ void deviceKEpsilonCorrect(
         // gradient or a gradient that is nearly antisymmetric (pure rotation contracts to ~0 legitimately).
         // Only the components separate those two.
         DeviceBuffer<scalar> gradUd;
-        deviceGradU(dm, dbU, Ux, Uy, Uz, gradUd, ami, cyc);
+        deviceGradU(dm, dbU, Ux, Uy, Uz, gradUd, ami, cyc, nullptr, gradLim.uLeastSq);
         if (gradULimitK > scalar(0)) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradUd, gradULimitK, cyc, ami);
         const std::vector<scalar> hT = gradUd.host();
         go << "# cell gByNu k eps nut g0..g8 (OF-convention gradU, column i = grad(U_i))\n";
@@ -1342,7 +1501,8 @@ void deviceKEpsilonCorrect(
                                // (Jacobi), then nSweeps -- the case's own smoothSolver sweep count.
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
-                               /*boundFloor*/co.epsilonMin, eEqnGradLimit, gradLive ? nullptr : &ebv, lapLimit);
+                               /*boundFloor*/co.epsilonMin, eEqnGradLimit, gradLive ? nullptr : &ebv, lapLimit,
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq);
 
     // k equation (loose solve)
     DeviceBuffer<scalar> Dk(static_cast<std::size_t>(nC));
@@ -1359,11 +1519,30 @@ void deviceKEpsilonCorrect(
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
                                /*boundFloor*/co.kMin, kEqnGradLimit,
                                (kBndStored && kBndStored->size() == static_cast<std::size_t>(dbK.n)) ? kBndStored : nullptr,
-                               lapLimit);
+                               lapLimit,
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.kLULeastSq, gradLim.kFieldLeastSq);
 
     // correctNut (cell): nut = Cmu k^2 / eps (realizableKE: rCmu k^2 / eps with the variable Cmu).
-    if (co.realizable) deviceRealizableNut(rCmu, k, eps, nut);
-    else               deviceNut(k, eps, nut, co);
+    // realizableKE's rCmu is 1/(A0 + As*Us*k/epsilon) evaluated INSIDE correctNut(gradU, S2, magS), with the k and epsilon
+    // just solved and the correct's own grad(U) (realizableKE.C:71, 83, 331); the one taken above, for the production, held
+    // the old k and epsilon. MEASURED on validation/pipeCyclicAMI (realizableKE): brae restarted after five iterations
+    // against its continuous run, one iteration on, k 8.3e-02 and p 3.6e-01; kEpsilon and laminar bit-identical (Arrhenius
+    // 6098402). The host reference (realizableKE_cpp.cu) does it this way. CONTROL BRAE_CONTROL_REALIZABLE_STALE_RCMU=1: the
+    // production's rCmu, as before.
+    if (co.realizable)
+    {
+        static const bool staleRCmu = std::getenv("BRAE_CONTROL_REALIZABLE_STALE_RCMU") != nullptr;
+        if (!staleRCmu && gradURealizable.size())
+        {
+            DeviceBuffer<scalar> magSNow;
+            deviceRealizableStrain(gradURealizable, k, eps, co.A0, nC, rCmu, magSNow);
+        }
+        deviceRealizableNut(rCmu, k, eps, nut);
+    }
+    else
+    {
+        deviceNut(k, eps, nut, co);
+    }
 }
 
 

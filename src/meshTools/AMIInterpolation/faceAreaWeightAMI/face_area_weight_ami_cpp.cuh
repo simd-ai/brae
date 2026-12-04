@@ -34,7 +34,7 @@
 // neighbours in, the 89-degree neighbour filter, the seeds the walk leaves for the next source face,
 // the octree's nearest face (found here by brute force over the same distance) when it stalls, and the
 // restart of faces left under 95% covered. What the front could add beyond that is refused rather than
-// reproduced: requireMatch false, a transform, lowWeightCorrection, a distributed patch.
+// reproduced: requireMatch false, a transform, lowWeightCorrection, a distributed patch. reverseTarget is taken.
 #include "cf_types.cuh"
 #include <vector>
 
@@ -86,11 +86,14 @@ vector faceAreaNormal(
 // normaliseWeights(conformal = true)
 // `srcKept`, `tgtKept`: each side's PatchTopology from the last update of this pair, read where it is this
 // patch's and written where it is not; null builds the face neighbours and keeps nothing.
+// `reverseTarget`: AMIInterpolation's flag (AMIInterpolation.C:563), false for a cyclicAMI, true for a digital-filter
+// inlet's virtual plane, whose faces point the way the patch's do
 Weights faceAreaWeight(
     const Patch& src,
     const Patch& tgt,
     PatchTopology* srcKept = nullptr,
-    PatchTopology* tgtKept = nullptr);
+    PatchTopology* tgtKept = nullptr,
+    bool reverseTarget = false);
 
 } // namespace ami
 } // namespace cpu

@@ -428,6 +428,20 @@ struct DeviceSimpleControls
     // gradHeLimitK because fvSchemes gives div(phi,K|Ekp) its own entry, which may name a different
     // gradient from div(phi,h|e); it falls back to the energy's when the case omits it.
     scalar gradKinLimitK = 0.0;                    // grad(K) / grad(Ekp)
+    // THE BASE SCHEME of each gradient DeviceSimpleSolver's step takes, true where its gradSchemes entry -- the named one,
+    // else a quoted (regex) entry it matches, else `default` (schemesLookupDetail.C:76-89) -- is leastSquares
+    // (leastSquaresGrad.C), `cellLimited leastSquares <k>` included: cellLimitedGrad computes its base first
+    // (cellLimitedGrad.C:86). Resolved by parseFvSchemesControls through the lookup refuseDeviceDriverLeastSquares
+    // makes, so the two cannot disagree; a slot set here takes its cellLimited coefficient (the *LimitK above) from that
+    // same entry. False is Gauss linear, every case's gradient before; the energy's two have none and are refused.
+    bool gradPLeastSq     = false;                 // grad(p)
+    bool gradPcorrLeastSq = false;                 // grad(pcorr): correctPhi's non-orthogonal correction (CorrectPhi.C)
+    bool gradULeastSq     = false;                 // grad(U)
+    bool gradULULeastSq   = false;                 // the gradient div(phi,U)'s linearUpwind/LUST/DEShybrid names
+    bool gradKLeastSq     = false;                 // grad(k), grad(nuTilda) under SA
+    bool gradEpsLeastSq   = false;                 // grad(epsilon|omega)
+    bool gradKLULeastSq   = false;                 // the gradient div(phi,k|nuTilda)'s linearUpwind names
+    bool gradEpsLULeastSq = false;                 // the gradient div(phi,epsilon|omega)'s linearUpwind names
     KEpsilonCoeffs keCoeffs;                       // k-eps model coeffs (default = OF); read from turbulenceProperties RAS.kEpsilonCoeffs.
     bool   sst = false;                            // RASModel kOmegaSST (the "second turbulence scalar" eps slot holds omega).
     bool   lm = false;                             // RASModel kOmegaSSTLM (sst + Langtry-Menter gamma-ReThetat transition).
@@ -440,6 +454,12 @@ struct DeviceSimpleControls
     bool   sa = false;                             // RASModel SpalartAllmaras (one-equation: the "k" slot holds nuTilda; no 2nd scalar).
     bool   des = false;                            // SpalartAllmarasDDES/kOmegaSSTDDES (simulationType LES): DES length-scale limiter; needs sa/sst=true.
     bool   iddes = false;                          // SpalartAllmarasIDDES: the improved (WMLES-capable) length scale on the SA DES path; implies des+sa.
+    // IDDESDelta's hmax (IDDESDelta.C:150-175): `maxDeltaxyz` when the case names none, its deltaCoeff from maxDeltaxyzCoeffs
+    // (maxDeltaxyz.C:114-120, default 2); `maxDeltaxyzCubeRoot`, the larger of maxDeltaxyz and cubeRootVol, both from
+    // maxDeltaxyzCubeRootCoeffs (maxDeltaxyzCubeRootLESDelta.C:52-60, 77-89). Its Cw is in saCoeffs/ksstCoeffs.
+    bool   iddesHmaxCubeRoot = false;
+    scalar iddesHmaxDeltaCoeff = 2.0;
+    scalar iddesCubeRootDeltaCoeff = 1.0;
     SpalartAllmarasCoeffs saCoeffs;                // SA coeffs (default = OF) + nutUSpaldingWallFunction E/kappa + CDES (DES) + IDDES blending constants.
     bool   les = false;                            // pure LES Smagorinsky (simulationType LES): ALGEBRAIC sub-grid nut,
                                                    // NO transport scalar (no k/epsilon/omega/nuTilda). Mutually exclusive with sa/sst/des.

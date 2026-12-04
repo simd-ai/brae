@@ -516,6 +516,163 @@ inline void writePatchEntry(
             if (d.advLInf > -1e299) os << "        lInf            " << d.advLInf << ";\n";
         }
     }
+    // turbulentDigitalFilterInletFvPatchField::write (turbulentDigitalFilterInletFvPatchField.C:407-431): the `mean` and `R`
+    // PatchFunction1s, the AMI's entries, the box's (fsm, n, L, kernelType), then the value. brae keeps no copy of the first
+    // two, so the entry is read again from the field it came from and its own keys written back, token for token; the
+    // AMI's are its defaults, which a restart rebuilds without them. The values are the input's: none of these changes in a
+    // run.
+    if (d.type == "turbulentDigitalFilterInlet" && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        if (e)
+        {
+            auto tokens = [](const std::vector<std::string>& v)
+            {
+                std::string out;
+                for (const std::string& t : v)
+                {
+                    out += (out.empty() ? "" : " ") + t;
+                }
+                return out;
+            };
+            // `mean` and `R` in the form they were read: a sub-dictionary, or OpenFOAM's `mean mappedFile;` and its
+            // `meanCoeffs`
+            auto subOut = [&](const std::string& name, const FoamDict& sd)
+            {
+                os << "        " << name << "\n        {\n";
+                for (const auto& l : sd.leaves)
+                {
+                    os << "            " << std::string(l.first).append(l.first.size() < 15 ? 15 - l.first.size() : 0, ' ')
+                       << " " << tokens(l.second) << ";\n";
+                }
+                os << "        }\n";
+            };
+            for (const std::string sub : {std::string("mean"), std::string("R")})
+            {
+                if (const FoamDict* sd = e->subDict(sub))
+                {
+                    subOut(sub, *sd);
+                    continue;
+                }
+                if (const std::vector<std::string>* v = e->find(sub))
+                {
+                    os << "        " << std::string(sub).append(sub.size() < 15 ? 15 - sub.size() : 0, ' ') << " "
+                       << tokens(*v) << ";\n";
+                }
+                if (const FoamDict* c = e->subDict(sub + "Coeffs"))
+                {
+                    subOut(sub + "Coeffs", *c);
+                }
+            }
+            // a coordinateSystem the input gave, nested as it was (brae writes none it computed; OpenFOAM writes that one,
+            // and either code computes the same again from the patch)
+            if (const FoamDict* cs = e->subDict("coordinateSystem"))
+            {
+                os << "        coordinateSystem\n        {\n";
+                for (const auto& l : cs->leaves)
+                {
+                    os << "            " << std::string(l.first).append(l.first.size() < 15 ? 15 - l.first.size() : 0, ' ')
+                       << " " << tokens(l.second) << ";\n";
+                }
+                for (const auto& sub : cs->subs)
+                {
+                    os << "            " << sub.first << "\n            {\n";
+                    for (const auto& l : sub.second.leaves)
+                    {
+                        os << "                "
+                           << std::string(l.first).append(l.first.size() < 15 ? 15 - l.first.size() : 0, ' ')
+                           << " " << tokens(l.second) << ";\n";
+                    }
+                    os << "            }\n";
+                }
+                os << "        }\n";
+            }
+            for (const char* key : {"AMIMethod", "requireMatch", "reverseTarget", "lowWeightCorrection",
+                                    "restartUncoveredSourceFace", "fsm", "n", "L", "kernelType"})
+            {
+                const std::vector<std::string>* v = e->find(key);
+                if (v)
+                {
+                    os << "        " << std::string(key).append(std::string(key).size() < 15 ? 15 - std::string(key).size() : 0, ' ')
+                       << " " << tokens(*v) << ";\n";
+                }
+            }
+        }
+    }
+    // turbulentDFSEMInletFvPatchVectorField::write (.C:957-984): delta, the scalars that differ from their defaults, the U,
+    // R and L PatchFunction1s, then the value; re-emitted from the entry they were read from, as the digital filter's are
+    if (d.type == "turbulentDFSEMInlet" && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        if (e)
+        {
+            auto tokens = [](const std::vector<std::string>& v)
+            {
+                std::string out;
+                for (const std::string& t : v)
+                {
+                    out += (out.empty() ? "" : " ") + t;
+                }
+                return out;
+            };
+            auto pad = [](const std::string& k)
+            {
+                return std::string(k).append(k.size() < 15 ? 15 - k.size() : 0, ' ');
+            };
+            for (const char* key : {"delta", "d", "kappa", "Uref", "Lref", "scale", "m", "nCellPerEddy", "writeEddies"})
+            {
+                if (const std::vector<std::string>* v = e->find(key))
+                {
+                    os << "        " << pad(key) << " " << tokens(*v) << ";\n";
+                }
+            }
+            auto subOut = [&](const std::string& name, const FoamDict& sd)
+            {
+                os << "        " << name << "\n        {\n";
+                for (const auto& l : sd.leaves)
+                {
+                    os << "            " << pad(l.first) << " " << tokens(l.second) << ";\n";
+                }
+                os << "        }\n";
+            };
+            for (const std::string sub : {std::string("U"), std::string("R"), std::string("L")})
+            {
+                if (const FoamDict* sd = e->subDict(sub))
+                {
+                    subOut(sub, *sd);
+                    continue;
+                }
+                if (const std::vector<std::string>* v = e->find(sub))
+                {
+                    os << "        " << pad(sub) << " " << tokens(*v) << ";\n";
+                }
+                if (const FoamDict* c = e->subDict(sub + "Coeffs"))
+                {
+                    subOut(sub + "Coeffs", *c);
+                }
+            }
+        }
+    }
+    // advectiveFvPatchField::write (advectiveFvPatchField.C:323-338): phi and rho where they are not the defaults, then
+    // fieldInf and lInf only when the relaxation is on (lInf > 0), then the value. Not its mixed base's refValue,
+    // refGradient or valueFraction: it writes through fvPatchField::write, so a restart starts from the dictionary
+    // constructor's state, as OpenFOAM's does
+    if (d.type == "advective")
+    {
+        if (d.phiName != "phi") os << "        phi             " << d.phiName << ";\n";
+        if (d.flowRateRhoName != "rho") os << "        rho             " << d.flowRateRhoName << ";\n";
+        if (d.advLInf > 0)
+        {
+            os << "        fieldInf        ";
+            formatFoamValue(os, d.advFieldInfT);
+            os << ";\n";
+            os << "        lInf            " << d.advLInf << ";\n";
+        }
+    }
     // surfaceNormalFixedValue's scalar refValue (U_b = refValue * n): OpenFOAM REQUIRES it (surfaceNormalFixedValueFvPatchVectorField.C
     // reads it with the patch dictionary's get, and writes it before value), and so does brae's reader ("surfaceNormalFixedValue without
     // the refValue entry OpenFOAM requires"). It is an input the solve does not change, so it is echoed as read. Without it neither code
@@ -544,6 +701,40 @@ inline void writePatchEntry(
             os << ";\n";
         }
     }
+    else if (d.type == "turbulentInlet" && d.hasInletValue)
+    {
+        // turbulentInletFvPatchField::write (.C:156-163): fluctuationScale, referenceField, alpha (always), then the value.
+        // fluctuationScale and alpha are inputs the solve does not change, echoed from the entry they were read from
+        std::string fs = "(0 0 0)";
+        std::string alpha = "0.1";
+        if (!d.sourcePath.empty())
+        {
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+            auto joined = [](const std::vector<std::string>& v)
+            {
+                std::string out;
+                for (const std::string& t : v)
+                {
+                    out += (out.empty() ? "" : " ") + t;
+                }
+                return out;
+            };
+            if (e && e->find("fluctuationScale"))
+            {
+                fs = joined(*e->find("fluctuationScale"));
+            }
+            if (e && e->find("alpha"))
+            {
+                alpha = joined(*e->find("alpha"));
+            }
+        }
+        os << "        fluctuationScale " << fs << ";\n";
+        os << "        referenceField  ";
+        writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
+        os << "        alpha           " << alpha << ";\n";
+    }
     else if (d.hasInletValue)
     {
         // The slot under the key the type's own write() uses: outletInletFvPatchField.C:135 `outletValue`,
@@ -570,6 +761,45 @@ inline void writePatchEntry(
             os << "        inletValue      ";
         }
         writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
+    }
+    // mappedFixedValueFvPatchField::write (.C:139-144): mappedPatchFieldBase::write (.C:995-1015) -- `field` only when it is not
+    // the field's own (brae refuses that), setAverage and average when set, interpolationScheme on a nearestCell patch (the
+    // only mode brae reads) -- then the value. The inputs are echoed from the entry they were read from
+    if (d.type == "mapped" && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        // literal keys only (see the factory's mapped branch: a written file's leaves can match a regex lookup)
+        auto literal = [&](const char* key) -> const std::vector<std::string>*
+        {
+            const std::vector<std::string>* hit = nullptr;
+            if (e)
+            {
+                for (const auto& l : e->leaves)
+                {
+                    if (l.first == key)
+                    {
+                        hit = &l.second;
+                    }
+                }
+            }
+            return hit;
+        };
+        if (e && literal("setAverage") && e->switchOr("setAverage", false))
+        {
+            std::string avg;
+            if (const std::vector<std::string>* v = literal("average"))
+            {
+                for (const std::string& t : *v)
+                {
+                    avg += (avg.empty() ? "" : " ") + t;
+                }
+            }
+            os << "        setAverage      true;\n";
+            os << "        average         " << avg << ";\n";
+        }
+        os << "        interpolationScheme cell;\n";
     }
     if (d.type == "fanPressure")
     {
@@ -1227,6 +1457,65 @@ inline void writeSurfaceField(
             writeFoamListEntry(out, phiBoundary.data() + off, n);
         }
         off += n;
+        out << "    }\n";
+    }
+    out << "}\n\n\n// ************************************************************************* //\n";
+    finishFoamFile(outPath, inMemory, buffer, file, t0);
+}
+
+// A surfaceVectorField -- a moving mesh's face velocity Uf -- as OpenFOAM writes it: the internal faces, then every patch with
+// its values: a constraint or coupled patch keeps its type (fvsPatchField::New), every other is `calculated`, an `empty` one
+// is bare. `boundary` holds one list per patch in patch order (an empty patch's list empty).
+template <typename Patch>
+inline void writeSurfaceVectorField(
+    const std::string& outPath,
+    const std::vector<vector>& internal,
+    const std::vector<std::vector<vector>>& boundary,
+    const std::vector<Patch>& patches,
+    int precision,
+    const std::string& dimensions,
+    const std::string& objectName)
+{
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
+    FoamFileBuffer buffer;
+    std::ofstream file;
+    std::ostream mem(&buffer);
+    if (!inMemory)
+    {
+        file.open(outPath);
+        if (!file) throw std::runtime_error("writeSurfaceVectorField: cannot write " + outPath);
+    }
+    std::ostream& out = inMemory ? mem : static_cast<std::ostream&>(file);
+    out << std::setprecision(precision);
+    out << foamHeaderInFormat("FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       surfaceVectorField;\n"
+                              "    location    \"" + timeDirName(outPath) + "\";\n    object      " + objectName + ";\n}",
+                              fieldWriteFormat().binary)
+        << "\n\n";
+    out << "dimensions      " << dimensions << ";\n\n";
+    out << "internalField   nonuniform List<vector>";
+    writeFoamListEntry(out, internal.data(), internal.size());
+    out << "\n";
+    out << "boundaryField\n{\n";
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        const auto& p = patches[pi];
+        out << "    " << p.name << "\n    {\n";
+        if (p.type == "empty")
+        {
+            out << "        type            empty;\n";
+        }
+        else
+        {
+            const bool kept = isCoupledInterfaceType(p.type) || isConstraintPatchType(p.type);
+            out << "        type            " << (kept ? p.type : std::string("calculated")) << ";\n";
+            const std::vector<vector>& v = pi < boundary.size() ? boundary[pi] : std::vector<vector>();
+            if (v.size() == static_cast<std::size_t>(p.size))
+            {
+                out << "        value           nonuniform List<vector>";
+                writeFoamListEntry(out, v.data(), v.size());
+            }
+        }
         out << "    }\n";
     }
     out << "}\n\n\n// ************************************************************************* //\n";

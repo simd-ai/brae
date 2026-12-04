@@ -513,3 +513,16 @@ Flow fv rDeltaT                # validate: no ddt term in correctNut
 Flow fv rDeltaTCells           # same, under localEuler
 Flow fv rhoOld                 # same: rho.oldTime() is fvm::ddt's, in correct() only
 Flow fv controlPhiUndivided    # a negative control of correct()'s phi(); validate reads no phi
+
+# ---- TurbScalarGradLimits at the rebuilt simpleFoam (simpleFoamV2.cu, v2GradLim) ----------------------------
+# The least-squares flags stay false, Gauss linear, because the rebuilt driver's envelope refuses by name every
+# case that would set one: a transported field's grad(<field>), or the gradient its linearUpwind names, resolving
+# to anything but `Gauss linear` / `cellLimited Gauss linear <k>` ("gradSchemes resolves `grad(k)` to
+# `leastSquares`; the rebuilt turbulence transport computes ...", "`div(phi,k)` is linearUpwind on `<name>`, which
+# gradSchemes resolves to ..."), and grad(U) likewise ("gradSchemes resolves `grad(U)` to ..."). Arms A-C of
+# tests/v2_turb_grad_refusal.sh.
+TurbScalarGradLimits v2GradLim kFieldLeastSq  # refused by the envelope's grad(<field>) check
+TurbScalarGradLimits v2GradLim eFieldLeastSq  # refused by the envelope's grad(<field>) check
+TurbScalarGradLimits v2GradLim kLULeastSq  # refused by the envelope's linearUpwind named-gradient check
+TurbScalarGradLimits v2GradLim eLULeastSq  # refused by the envelope's linearUpwind named-gradient check
+TurbScalarGradLimits v2GradLim uLeastSq  # refused by the envelope's grad(U) check (gradUSchemeUnsupported)

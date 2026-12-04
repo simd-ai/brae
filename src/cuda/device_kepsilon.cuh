@@ -3,6 +3,8 @@
 // devTwoSymm(gradU) and the eddy viscosity nut = Cmu k^2/eps. The transport equations (eps/k) reuse the
 // existing device assembly (div + laplacian, G4) + reaction terms + the scalar BiCGStab (G6); the wall
 // functions + setValues constraint are the remaining wiring.
+#include <functional>
+
 #include "cf_types.cuh"
 #include "kepsilon_coeffs.cuh"
 #include "device_buffer.cuh"
@@ -89,21 +91,30 @@ void deviceGbyNu(const DeviceMesh& dm, const DeviceVectorBoundary& dbU,
 // there evaluates a patch OpenFOAM has not. Null re-derives (deviceBCValue), which is the same number
 // wherever the caller evaluates U's boundary before the call. The stored values are part of the
 // fingerprint, so a stored call and a re-derived one never share a result.
+// leastSquares: the gradient of the case's `grad(U)` entry when it resolves to leastSquares (leastSquaresGrad.C)
+// rather than Gauss linear. Each scheme keeps its OWN memo -- its own buffers, fingerprint and hit flag, keyed on
+// the mesh AND the scheme -- so a request is only ever answered by the scheme it asked for; the Gauss memo is the
+// one every caller had before. No coupled interface is carried by the least-squares fit (the caller refuses).
 const GradUMemo& deviceGradUShared(const DeviceMesh& dm, const DeviceVectorBoundary& dbU,
                                    const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
-                                   const DeviceBuffer<scalar>* const* UbStored = nullptr);
+                                   const DeviceBuffer<scalar>* const* UbStored = nullptr,
+                                   bool leastSquares = false);
 
-// Hands the mesh's memo back to the pool until the next call re-takes and recomputes it: for a driver whose U
-// moves between the phases that read the memo, so that no hit is lost (the steady simpleFoam step, after its
-// turbulence phase).
+// Hands the mesh's memos (both schemes') back to the pool until the next call re-takes and recomputes it: for a
+// driver whose U moves between the phases that read the memo, so that no hit is lost (the steady simpleFoam step,
+// after its turbulence phase).
 void deviceGradUSharedRelease(const DeviceMesh& dm);
 
 // gradU tensor (9*nC, OF convention column i = gaussGrad(U_i)) + GbyNu from a prebuilt gradU. Shared by k-eps
 // (GbyNu) and kOmegaSST (which also needs gradU for S2 = 2 magSqr(symm(gradU))).
+// leastSquares: the case's `grad(U)` resolves to leastSquares; the tensor is then the least-squares one from its
+// own memo (deviceGradUShared), the same packing. Refused beside a cyclic or cyclicAMI pair, whose faces the
+// least-squares fit of a vector does not carry.
 void deviceGradU(const DeviceMesh& dm, const DeviceVectorBoundary& dbU,
                  const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
                  DeviceBuffer<scalar>& gradU, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,
-                 const DeviceBuffer<scalar>* const* UbStored = nullptr);
+                 const DeviceBuffer<scalar>* const* UbStored = nullptr,
+                 bool leastSquares = false);
 void deviceGByNuFromGradU(const DeviceBuffer<scalar>& gradU, int nC, DeviceBuffer<scalar>& gByNu);
 // The same 9*nC tensor from OpenFOAM's least-squares fit: leastSquaresGrad.C's calcGrad on a vector
 // is lsGrad += ownLs*deltaVsf (an outer product), so column j is the SCALAR least-squares gradient of
@@ -393,6 +404,13 @@ void deviceRealizableStrain(const DeviceBuffer<scalar>& gradU, const DeviceBuffe
                             DeviceBuffer<scalar>& rCmu, DeviceBuffer<scalar>& magS);
 void deviceRealizableNut(const DeviceBuffer<scalar>& rCmu, const DeviceBuffer<scalar>& k,
                          const DeviceBuffer<scalar>& eps, DeviceBuffer<scalar>& nut);
+// ...and on the 'calculated' patches calcMask marks: rCmu from the patch's own grad(U) (the cell's with the patch's snGrad as
+// its normal component), k and epsilon, as the field arithmetic in correctNut gives it there
+void deviceRealizableNutBoundary(const DeviceVectorBoundary& dbU, const DeviceBuffer<scalar>& kBnd,
+                                 const DeviceBuffer<scalar>& eBnd, const DeviceBuffer<scalar>& gradU, int nC,
+                                 const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy,
+                                 const DeviceBuffer<scalar>& Uz, const DeviceBuffer<label>& calcMask, scalar A0,
+                                 DeviceBuffer<scalar>& nutBnd);
 void deviceEpsReactionRealizable(const DeviceMesh& dm, const DeviceBuffer<scalar>& eps, const DeviceBuffer<scalar>& k,
                                  const DeviceBuffer<scalar>& magS, scalar nu, scalar C2,
                                  DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& source);
@@ -461,6 +479,15 @@ struct TurbScalarGradLimits
     scalar eField = -1.0;   // gradSchemes grad(epsilon) or grad(omega)
     scalar kLU    = -1.0;   // the gradient div(phi,k)'s linearUpwind names
     scalar eLU    = -1.0;   // the gradient div(phi,epsilon|omega)'s linearUpwind names
+    // ...and the BASE scheme of each of the four, true where its entry resolves to leastSquares (leastSquaresGrad.C),
+    // the coefficient above then limiting the least-squares gradient (cellLimitedGrad.C:86). uLeastSq is the closure's
+    // own fvc::grad(U) (kEpsilon.C:237, kOmegaSSTBase.C:522), whose coefficient the closure takes separately. False is
+    // Gauss linear, what every caller had before; no coupled interface is carried by the least-squares fit.
+    bool kFieldLeastSq = false;
+    bool eFieldLeastSq = false;
+    bool kLULeastSq    = false;
+    bool eLULeastSq    = false;
+    bool uLeastSq      = false;
 };
 
 // BRAE_CONTROL_TURB_GRAD_UNLIMITED, a gate's CONTROL and deliberately wrong: the closures take grad(k) and
@@ -605,7 +632,11 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             // take the wall cell's new value. Null keeps the closure's own: both evaluated from the
                             // coefficients as they stand at entry.
                             const DeviceBuffer<scalar>* kBndStored = nullptr,
-                            const DeviceBuffer<scalar>* omegaBndStored = nullptr);
+                            const DeviceBuffer<scalar>* omegaBndStored = nullptr,
+                            // Run where kEqn is constructed, after omega is solved: k's updateCoeffs, which OpenFOAM's
+                            // fvMatrix constructor runs there (kOmegaSSTBase.C:600), so F1's patch half (:560) reads k's
+                            // boundary as the last updateCoeffs left it. Null: the caller has updated k already.
+                            const std::function<void()>* kUpdateAtKEqn = nullptr);
 
 // nuWall[i] = nuBnd[wfBndIdx[i]] -- OF nu(patchi) re-indexed from boundary-face into wall-face ordering.
 void deviceGatherWallNu(const DeviceBuffer<label>& wfBndIdx, const DeviceBuffer<scalar>& nuBnd,
@@ -639,7 +670,10 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               bool gsSymmetric = true,
                               // laplacianSchemes `limited corrected <psi>` on ReThetat's and gammaInt's
                               // non-orthogonal correction (deviceSolveScalarTransport's lapLimit).
-                              scalar lapLimit = 1);
+                              scalar lapLimit = 1,
+                              // the case's `grad(U)` resolves to leastSquares: the model's fvc::grad(U)
+                              // (kOmegaSSTLM.C:517) is then the least-squares tensor (deviceGradU). False is Gauss.
+                              bool gradULeastSq = false);
 
 // Spalart-Allmaras (one-equation): solve the nuTilda transport (div - laplacian(DnuTildaEff) + Sp(destruction) ==
 // production + Cb2 grad^2) via the shared scaffold, then nut = nuTilda*fv1. Mirrors SpalartAllmarasBase::correct()
@@ -697,7 +731,16 @@ void deviceSpalartAllmarasCorrect(const DeviceMesh& dm, const DeviceVectorBounda
                                   // switches the inletOutlet coefficients before the call: the gradients, DnuTildaEff's
                                   // patch half and the transport's limiter read them (SpalartAllmarasBase.C:470-471).
                                   // null: evaluated from the coefficients, as before.
-                                  const DeviceBuffer<scalar>* nuTildaBndStored = nullptr);
+                                  const DeviceBuffer<scalar>* nuTildaBndStored = nullptr,
+                                  // The BASE scheme of three of the gradients above, true where the case's entry
+                                  // resolves to leastSquares (leastSquaresGrad.C), each limited after it as before:
+                                  // grad(U) (SpalartAllmarasBase.C:461), the gradient div(phi,nuTilda)'s linearUpwind
+                                  // names, and grad(nuTilda) -- the Cb2 term's (SpalartAllmarasBase.C:471), ZDES2020's
+                                  // (SpalartAllmarasDDES.C:82), the non-orthogonal correction's and limitedLinear's
+                                  // limiter's. False is Gauss linear, as before. No coupled interface is carried.
+                                  bool gradULeastSq = false,
+                                  bool gradNuTildaLULeastSq = false,
+                                  bool gradNuTildaLeastSq = false);
 
 // Standalone SA correctNut (nut = nuTilda*fv1(nuTilda)) for the solver startup validate().
 void deviceNutSA(const DeviceBuffer<scalar>& nuTilda, scalar nu, scalar Cv1, DeviceBuffer<scalar>& nut);

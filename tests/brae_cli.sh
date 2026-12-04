@@ -12,7 +12,10 @@
 #   NEGATIVE CONTROLS, each a copy of the steady case with one setting changed, each must exit 2 and name what it refuses:
 #     an application brae has no solver for; a boundary condition the factory has no branch for; a named but never implemented
 #     one (externalWallHeatFluxTemperature); div(phi,U) vanLeerV; an snGrad scheme brae does not implement (faceCorrected); a RAS
-#     model brae does not implement (v2f); `bounded backward` on pimpleFoam; a PIMPLE control pimpleFoam does not read; and a
+#     model brae does not implement (v2f); `bounded backward` on pimpleFoam; `ddt(U) backward` beside `default Euler` on
+#     pimpleFoam (its pair, `ddt(U) Euler`, is accepted); `grad(p) cellLimited leastSquares 1`, a limiter no grad(p) site
+#     applies (its pairs, `default leastSquares` and `grad(T) leastSquares`, are accepted); a PIMPLE control pimpleFoam does
+#     not read; and a
 #     directory that is no case (exit 3)
 #   command words beside case directories: a case directory called run, check, solvers or capabilities still runs as that case
 #   on `brae <word>` (and brae says so), while `brae <word> -case ...` / `--json` is the command; `brae run -case D` refuses an
@@ -165,6 +168,55 @@ python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'ddtSc
 rc=$?
 [ $rc = 2 ] && grep -q "bounded backward" "$WORK/ctl-ddt.log" && ok "CONTROL ddt 'bounded backward' refused (exit 2)" \
     || bad "CONTROL ddt" "exit $rc: $(tail -n 3 "$WORK/ctl-ddt.log" | tr '\n' ' ')"
+# a ddt term's own entry other than the default (`ddt(U) backward` beside `default Euler`) is refused by name: OpenFOAM runs
+# that term on it (schemesLookupDetail.C:76-89) and pimpleFoam ran it on the default, reading past the entry. Its pair: the
+# same entry equal to the default is accepted, so the refusal is the entry's scheme and not its presence
+d=$WORK/ctl-ddtnamed
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'ddtSchemes\s*\{[^}]*\}','ddtSchemes { default Euler; ddt(U) backward; }',s);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/ctl-ddtnamed.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "ddt(U) backward" "$WORK/ctl-ddtnamed.log" && ok "CONTROL ddt 'ddt(U) backward' beside 'default Euler' refused (exit 2)" \
+    || bad "CONTROL ddt named" "exit $rc: $(tail -n 3 "$WORK/ctl-ddtnamed.log" | tr '\n' ' ')"
+d=$WORK/arm-ddtnamed-equal
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'ddtSchemes\s*\{[^}]*\}','ddtSchemes { default Euler; ddt(U) Euler; }',s);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/arm-ddtnamed-equal.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-ddtnamed-equal.log" \
+    && ok "ddt 'ddt(U) Euler' beside 'default Euler' accepted (exit $rc, SUPPORTED)" \
+    || bad "ddt named equal" "exit $rc: $(tail -n 3 "$WORK/arm-ddtnamed-equal.log" | tr '\n' ' ')"
+# a least-squares gradient the device driver does not fit as the entry asks is refused by name: no site limits grad(p) here,
+# so `grad(p) cellLimited leastSquares 1` is refused. Its pairs: `default leastSquares`, which the driver fits, is accepted, and
+# so is leastSquares on a gradient the driver never takes (`grad(T)`)
+d=$WORK/ctl-lsq
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'gradSchemes\s*\{[^}]*\}','gradSchemes { default leastSquares; grad(p) cellLimited leastSquares 1; }',s);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/ctl-lsq.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "grad(p) resolves to \`cellLimited leastSquares 1\`" "$WORK/ctl-lsq.log" && ok "CONTROL gradSchemes 'grad(p) cellLimited leastSquares 1' refused (exit 2)" \
+    || bad "CONTROL leastSquares" "exit $rc: $(tail -n 3 "$WORK/ctl-lsq.log" | tr '\n' ' ')"
+d=$WORK/arm-lsq-default
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'gradSchemes\s*\{[^}]*\}','gradSchemes { default leastSquares; }',s);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/arm-lsq-default.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-lsq-default.log" \
+    && ok "gradSchemes 'default leastSquares' accepted (exit $rc, SUPPORTED)" \
+    || bad "leastSquares default" "exit $rc: $(tail -n 3 "$WORK/arm-lsq-default.log" | tr '\n' ' ')"
+d=$WORK/arm-lsq-unused
+rm -rf "$d"
+cp -r "$transient" "$d"
+python3 -c "import re;p='$d/system/fvSchemes';s=open(p).read();s2=re.sub(r'(gradSchemes\s*\{)',r'\1 grad(T) leastSquares;',s,count=1);assert s2!=s;open(p,'w').write(s2)"
+"$BIN" check -case "$d" > "$WORK/arm-lsq-unused.log" 2>&1
+rc=$?
+{ [ $rc = 0 ] || [ $rc = 1 ]; } && grep -q "verdict: SUPPORTED" "$WORK/arm-lsq-unused.log" \
+    && ok "gradSchemes 'grad(T) leastSquares' (no gradient of the driver's) accepted (exit $rc, SUPPORTED)" \
+    || bad "leastSquares unused" "exit $rc: $(tail -n 3 "$WORK/arm-lsq-unused.log" | tr '\n' ' ')"
 # a PIMPLE control pimpleFoam does not read is refused by name; the transient arm above (the controls it does read) is this
 # control's pair: check refused that arm too while it audited the block without pimpleFoam's own reads of it (lc5, 2026-11-09)
 d=$WORK/ctl-pimplekey

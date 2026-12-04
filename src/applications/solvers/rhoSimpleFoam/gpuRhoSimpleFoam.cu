@@ -444,6 +444,33 @@ int main(int argc, char** argv)
                 "brae: rhoSimpleFoam supports kOmegaSST and kEpsilon so far. SpalartAllmaras and "
                 "realizableKE are not rho-weighted, and running one down the incompressible path gives a "
                 "converged wrong answer, so they are refused instead.");
+        // A gradient this path takes that resolves to leastSquares is refused by name (refuseDeviceDriverLeastSquares,
+        // fitNone below): it ran Gauss linear there with a warning. Beyond grad(p), grad(U), the turbulence fields' and the
+        // gradients linearUpwind entries name, the energy's gradient is taken by its limitedLinear limiter and its corrected
+        // laplacian, the kinetic term's by its own limitedLinear limiter (EEqn.H: K for h, Ekp for e). The OF-mirror arms
+        // fit them all.
+        {
+            bool coupled = false;
+            for (const auto& pi : m.patches())
+            {
+                coupled = coupled || coupledPatchType(pi.type);
+            }
+            DeviceDriverLeastSquares scope = deviceDriverLeastSquares(ctl, false, coupled);
+            // DeviceSimpleSolver's least-squares fit is gated on pimpleFoam and simpleFoam, not on rhoSimpleStep: this path
+            // refuses every gradient that resolves to leastSquares, and the OF-mirror arms, which are gated, fit them
+            scope.fitNone = true;
+            if (ctl.limitedHe || ctl.nonOrth)   // the correction flux, not the coefficients (solver_controls.cuh)
+            {
+                scope.gaussOnly.push_back(tc.internalEnergy ? "grad(e)" : "grad(h)");
+            }
+            if (ctl.limitedKin)
+            {
+                scope.gaussOnly.push_back(tc.internalEnergy ? "grad(Ekp)" : "grad(K)");
+            }
+            refuseDeviceDriverLeastSquares(caseDir, scope,
+                                           "rhoSimpleFoam (default path; the OF-mirror, BRAE_RHOSIMPLEFOAM_MIRROR=1 or "
+                                           "cuda, computes leastSquares)");
+        }
 
         // div(phi,h|e) linearUpwind is HONOURED: measured against OF on the heated duct it agrees to
         // 8.2e-7, i.e. as well as upwind does. An earlier measurement said otherwise (7.1e-2) and was

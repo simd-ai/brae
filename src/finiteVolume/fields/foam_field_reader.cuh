@@ -137,6 +137,10 @@ struct PatchFieldData
     // replacing it by the constraint (pointPatchFieldNew.C:143-161, fvPatchFieldNew.C). Recorded so the
     // readers that honour the constraint can refuse it.
     std::string    patchType;
+    // `useImplicit`, which fvPatchFieldBase::readDict reads for every patch field (readIfPresent<bool>,
+    // fvPatchFieldBase.C:109): a coupled patch then joins its field's matrix implicitly (lduPrimitiveMeshAssembly)
+    // instead of coupling through the interface. Recorded so the drivers that do not assemble it can refuse it.
+    bool           useImplicit = false;
     // fixedGradient (and the heat-flux BCs derived from it): the prescribed normal gradient.
     // Plain `mixed` (Robin) carries refValue + refGradient + valueFraction. refGradient shares the
     // gradient* slots below; these two are its own. Distinct from inletValue*, which inletOutlet and the
@@ -244,6 +248,12 @@ struct PatchFieldData
     bool           hasAdvFieldInf = false;
     scalar         advFieldInf  = 0;
     scalar         advLInf      = -1.0e300;
+    // ...and `fieldInf` as the field's own Type (advectiveFvPatchField.C:105, `dict.readEntry("fieldInf", fieldInf_)`):
+    // a vector field's `( x y z )`, which the scalar slot above cannot hold. Set with hasAdvFieldInf.
+    T              advFieldInfT{};
+    // The field file this entry was read from. A condition whose dictionary holds sub-dictionaries brae's token reader
+    // does not keep (turbulentDigitalFilterInlet's `mean` and `R`) re-reads its own entry from it
+    std::string    sourcePath;
     // `phi <name>;` -- the flux a flux-conditional condition looks up (totalPressure, inletOutlet,
     // pressureInletOutletVelocity and their relatives all carry a phiName_, default "phi"). It is a
     // FIELD NAME, not a number, and a solver with more than one flux can be asked for the other:
@@ -349,6 +359,10 @@ struct PatchFieldData
     T           mapOffsetValue{};
     std::string mapUnsupported;
     scalar      mapFilterRadius = 0; label mapFilterSweeps = 0;   // refused only as the ENGAGED pair
+    // `perturb`: the fraction of the bounding box the planar mapping perturbs the boundaryData points by before it
+    // triangulates them (pointToPointPlanarInterpolation.C:215-221). OpenFOAM's default when the entry is absent,
+    // MappedFile.C:48 getOrDefault 1e-5.
+    scalar      mapPerturb = 1.0e-5;
     scalar ablUref = 0, ablZref = 0, ablZ0 = 0.1, ablD = 0, ablKappa = 0.41, ablCmu = 0.09;
     // YGCJ curve-fit coefficients (atmBoundaryLayer.C:70-71 getOrDefault; .H:178-179). The DEFAULTS
     // make sqrt(C1*log(..)+C2) exactly 1, which is the only profile brae computed before these were
@@ -893,6 +907,7 @@ inline FieldData<T> readField(const std::string& path)
                 }
                 PatchFieldData<T> p;
                 p.name = pname;
+                p.sourcePath = path;
                 ts.expect("{");
                 while (ts.peek() != "}")
                 {
@@ -1086,7 +1101,9 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "perturb" && p.type == "timeVaryingMappedFixedValue")
                     {
-                        (void)ts.nextScalar();   // triangulation tie-break only; brae triangulates unperturbed
+                        // MappedFile.C:48; the planar mapping perturbs the points by it before triangulating
+                        // (pointToPointPlanarInterpolation.C:215-221), so it decides which triangle a face takes
+                        p.mapPerturb = ts.nextScalar();
                         ts.expect(";");
                     }
                     else if (key == "filterRadius" && p.type == "timeVaryingMappedFixedValue")
@@ -1140,6 +1157,7 @@ inline FieldData<T> readField(const std::string& path)
                         ts.expect(";");
                     }
                     else if (key == "inletValue"     // inletOutlet inflow value (may be $internalField)
+                          || key == "referenceField" // turbulentInlet's mean (a Field entry of the patch's size)
                           || key == "outletValue")   // outletInlet OUTflow value -- the same slot, the
                     {                                // opposite flux branch (see OutletInletPatchField)
                         readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
@@ -1654,18 +1672,37 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "fieldInf")   // advective/waveTransmissive far-field value
                     {
-                        // a scalar's is read; a vector's or tensor's `( ... )` is skipped as it was before this key
-                        // was read, so the patch type is still refused by name where it is not ported
-                        if (ts.peek() == "(")
+                        // read as the field's Type: a scalar into both slots, a vector or tensor `( ... )` into
+                        // advFieldInfT. A `( ... )` on a scalar field is not a value OpenFOAM reads; it is skipped as
+                        // before, and the patch then has no fieldInf (the factory names what is missing)
+                        if constexpr (std::is_same_v<T, scalar>)
                         {
-                            skipToSemicolon(ts);
+                            if (ts.peek() == "(")
+                            {
+                                skipToSemicolon(ts);
+                            }
+                            else
+                            {
+                                p.advFieldInf = ts.nextScalar();
+                                p.advFieldInfT = p.advFieldInf;
+                                p.hasAdvFieldInf = true;
+                            }
+                            ts.expect(";");
                         }
                         else
                         {
-                            p.advFieldInf = ts.nextScalar();
-                            p.hasAdvFieldInf = true;
+                            if (ts.peek() == "(")
+                            {
+                                p.advFieldInfT = readFoamValue<T>(ts);
+                                p.hasAdvFieldInf = true;
+                                ts.expect(";");
+                            }
+                            else
+                            {
+                                skipToSemicolon(ts);
+                                ts.expect(";");
+                            }
                         }
-                        ts.expect(";");
                     }
                     else if (key == "lInf")       // advective/waveTransmissive relaxation length
                     {
@@ -1797,6 +1834,13 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "patchType")
                     {
                         p.patchType = ts.next();
+                        ts.expect(";");
+                    }
+                    else if (key == "useImplicit")
+                    {
+                        // an OpenFOAM Switch (Switch.C): true/false, on/off, yes/no, y/n, t/f, 1/0
+                        const std::string v = ts.next();
+                        p.useImplicit = (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1");
                         ts.expect(";");
                     }
                     else if (key == "tangentialVelocity")   // pressureInletOutletVelocity, optional

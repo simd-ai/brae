@@ -18,6 +18,7 @@
 #include "primitive_mesh.cuh"
 #include "../common/start_time.cuh"   // OF Time::setControls() startFrom, shared
 #include "../common/read_surface_field.cuh"   // readSurfaceField / readPhiIfPresent (OF READ_IF_PRESENT)
+#include "moving_mesh_write_cpp.cuh"
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "geometric_field.cuh"
@@ -39,6 +40,8 @@
 #include "coded_bc_setup.cuh"       // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuSimpleFoam)
 #include "acmi_area_scaling.cuh"
 #include "solid_body_motion.cuh"
+#include "stage_dump.cuh"
+#include "pimple_vcl_motion.cuh"   // ...solved through the shared port of OpenFOAM's solver (below)
 #include "velocity_component_laplacian.cuh"   // the SOLVED (Laplace) mesh motion   // OF dynamicMeshDict + solidBody transform
 #include "swept_volume.cuh"        // OF meshPhi / makeRelative / movingWallVelocity
 #include "time_controls.cuh"   // OF readTimeControls/CourantNo/setInitialDeltaT/setDeltaT
@@ -268,13 +271,58 @@ try
 
     // ---- mesh + start fields ----
     PrimitiveMesh m; m.read(caseDir + "/constant/polyMesh");
+    // constant/polyMesh's points: a solid body's points0 (points0MotionSolver), whatever time the run starts from
+    const std::vector<vector> constantPoints = m.points();
+    // a gradient this driver takes that resolves to leastSquares: fitted where DeviceSimpleSolver fits it, on a mesh with
+    // no coupled interface, and refused by name everywhere else (refuseDeviceDriverLeastSquares). After the mesh read,
+    // whose patch types say whether there is one.
+    {
+        bool coupled = false;
+        for (const auto& pi : m.patches())
+        {
+            coupled = coupled || coupledPatchType(pi.type);
+        }
+        const bool moving = meshMotion.active || vclMotion.active;
+        DeviceDriverLeastSquares scope = deviceDriverLeastSquares(ctl, moving && pimpleAlg.correctPhi, coupled);
+        scope.movingMesh = moving;
+        refuseDeviceDriverLeastSquares(caseDir, scope, "pimpleFoam");
+    }
     // cyclicACMI needs the face areas split by the overlap mask BEFORE cell volumes are computed --
     // the interface's faces are in the mesh twice. buildGeometryPatchesAndAMI is exactly g.build +
     // buildPatches on a mesh without one.
     FvGeometry g;
     std::vector<FvPatch> fvpBuilt;
     { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime); }
-    const std::vector<FvPatch> fvp = std::move(fvpBuilt);
+    // not const: a moving mesh rebuilds the patches' geometry in place after every move (rebuildMovedPatches below), and the
+    // patch fields hold references to these elements
+    std::vector<FvPatch> fvp = std::move(fvpBuilt);
+    // fvMesh::movePoints moves the boundary mesh's geometry with the points: the patches' face centres, normals and
+    // deltaCoeffs are the moved mesh's from the move on (polyBoundaryMesh::movePoints, fvBoundaryMesh::movePoints). This
+    // driver rebuilt the cell and face geometry after a move and kept every patch at the start's, which the next motion
+    // solve, the wall distance, the wall functions and the boundary coefficients read. buildPatches is what the start ran
+    // after the geometry (buildGeometryPatchesAndAMI's pass 2 on a cyclicACMI mesh), and what the shared mesh runs after a
+    // move (dynamic_motion_solver_fv_mesh_cpp.cu). MEASURED (pimpleFoam/laminar/movingCone staged under kOmegaSST, the
+    // shared motion solver): the moved points exact at step 1 (1.7e-18) and 4.3e-09 off at step 2, meshPhi 2.5e-04 of its
+    // scale, the wall distance after the third move 3.6e-04 per cell; rebuilt, 5.2e-18, 5.3e-13 and 4.9e-14 (Arrhenius
+    // 6036789, 6037211); see tests/pimple_moving_mesh_motion_vs_openfoam.sh. CONTROL BRAE_CONTROL_MOVING_PATCHES_STALE=1: the
+    // start's patches, as before.
+    const auto rebuildMovedPatches = [&]()
+    {
+        static const bool stale = std::getenv("BRAE_CONTROL_MOVING_PATCHES_STALE") != nullptr;
+        if (stale)
+        {
+            return;
+        }
+        const std::vector<FvPatch> rebuilt = buildPatches(m, g);
+        if (rebuilt.size() != fvp.size())
+        {
+            throw std::runtime_error("brae: the patch list changed size under a point motion.");
+        }
+        for (std::size_t pi = 0; pi < rebuilt.size(); ++pi)
+        {
+            fvp[pi] = rebuilt[pi];
+        }
+    };
     const label nC = m.nCells();
     // startFrom, via the shared resolver -- the same one the other drivers use, and the behaviour OF
     // puts in Time::setControls() (Time.C:149-188).
@@ -356,13 +404,90 @@ try
             std::printf("  time index %ld at the start (%s/uniform/time)\n", startIndex, startStr.c_str());
         }
     }
+    // A MOVED MESH'S RESTART. OpenFOAM reads the mesh's points from the start time's own polyMesh/points (polyMesh's
+    // pointsInstance), its faces and patches from constant/polyMesh, and the motion solver's fields and Uf beside them
+    // (createUfIfPresent.H); this driver writes them at every write of a moving mesh (writeTimeDirBody). The mesh starts here
+    // from those points, its geometry and patches rebuilt before any field is read, as a move would; points0, which a solid
+    // body transforms, stays constant/polyMesh's (points0MotionSolver's points0IO without a points0 file).
+    // MEASURED on pimpleFoam/laminar/movingCone restarted at step 2 of 4 (Arrhenius 6094537): brae restarted from its own write,
+    // or from OpenFOAM's, ran on constant/polyMesh -- the points 1.0e-05 (two steps' displacement) off, meshPhi 1.7e-03, U
+    // 5.2e-02 -- and OpenFOAM restarted from brae's write likewise. CONTROL BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1: the
+    // start's points not read (constant/polyMesh's), as before.
+    // STILL REFUSED, by name: a restart with no polyMesh/points at its start (a write from before brae wrote them, which
+    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart and a backward one (V0, Uf_0 and
+    // the old-old levels a moving mesh carries are not restored), until each is validated. CONTROL
+    // BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
+    bool movingRestartPoints = false;
+    // OF polyMesh::moving() and oldPoints(): a mesh is moving from its first move, or from a start that carries meshPhi or V0
+    // (fvMesh.C:307-368, which then takes V0 as the current volumes); oldPoints is the last move's, or the current points
+    // when it has not moved in this run (polyMesh.C:1135-1153). A step that does not update the mesh reads both (meshUpdate).
+    bool meshMoving = false;
+    std::vector<vector> lastOldPoints;
+    {
+        static const bool allowMovingRestart = std::getenv("BRAE_CONTROL_MOVING_RESTART_ALLOWED") != nullptr;
+        static const bool pointsUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD") != nullptr;
+        const bool moving = meshMotion.active || vclMotion.active;
+        const long restartIndex = clock ? static_cast<long>(clock->startTimeIndex()) : startIndex;
+        const bool ownPoints = std::filesystem::exists(fieldDir + "/polyMesh/points")
+                            || std::filesystem::exists(fieldDir + "/polyMesh/points.gz");
+        const bool restart = moving && (restartIndex >= 1 || ownPoints);
+        if (restart && !allowMovingRestart)
+        {
+            std::string why;
+            if (!ownPoints)
+            {
+                why = "it has no polyMesh/points (written before brae wrote a moved mesh's points; OpenFOAM would take an "
+                      "earlier time's, or constant/polyMesh's)";
+            }
+            else if (meshMotion.active)
+            {
+                why = "a solid body's restart is not validated yet";
+            }
+            else if (ddtScheme == DdtScheme::backward)
+            {
+                why = "a backward restart of a moving mesh needs V0, Uf_0 and the old-old levels, which brae does not restore";
+            }
+            if (!why.empty())
+            {
+                throw std::runtime_error(
+                    "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
+                    + "): " + why + ". Refused: start the moving mesh from its initial time, or from a brae or OpenFOAM "
+                    "write of a velocityComponentLaplacian mesh under Euler.");
+            }
+        }
+        if (moving && ownPoints && !pointsUnread)
+        {
+            m.movePoints(PrimitiveMesh::readPointsAt(fieldDir + "/polyMesh"));
+            rebuildGeometryWithACMI(m, g, fvp, startTime);
+            rebuildMovedPatches();
+            movingRestartPoints = true;
+            std::printf("  moving mesh: the points from %s/polyMesh/points (a restart; faces and patches from "
+                        "constant/polyMesh)\n", startStr.c_str());
+        }
+        auto present = [&](const std::string& f)
+        {
+            return std::filesystem::exists(fieldDir + "/" + f) || std::filesystem::exists(fieldDir + "/" + f + ".gz");
+        };
+        if (moving && (present("meshPhi") || present("V0")))
+        {
+            meshMoving = true;
+            lastOldPoints = m.points();
+        }
+    }
     // Info's precision: Time sets IOstream::defaultPrecision from writePrecision (Time.C readDict), so OpenFOAM's log lines
     // carry the case's digits
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
-    GeometricField<vector> U = buildField<vector>(readField<vector>(fieldDir + "/U"), fvp, nC); U.evaluateBoundary();
+    const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
+    refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
+    GeometricField<vector> U = buildField<vector>(UFd, fvp, nC); U.evaluateBoundary();
+    // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update (DeviceSimpleSolver::applyMappedStart):
+    // createPhi's flux below reads it, as OpenFOAM's does
+    startMappedFromValue<vector>(U.boundary);
     const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
+    refuseUseImplicit(pFd, "p", "gpuPimpleFoam");
     GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC); p.evaluateBoundary();
+    startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
     // THE PRESSURE REFERENCE, which this driver never set. pimpleFoam/createFields.H:34-36 runs
     // setRefCell(p, pimple.dict(), pRefCell, pRefValue) and pEqn.H:13-16,46 then drives adjustPhi and
     // pEqn.setReference off p.needReference() -- exactly as simpleFoam does. DeviceSimpleSolver, which
@@ -412,6 +537,8 @@ try
         phi = fvc::flux(U, m, g, fvp);
 
     TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U);
+    startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
+    startMappedFromValue<scalar>(tf.eps.boundary);
 
     // Whether the coupled-patch flux above survives into the solver: the ctor rebuilds cyc_/ami_ phi from
     // U (right for a fresh start), so a restart has to put the stored values back over the top of it.
@@ -479,6 +606,25 @@ try
     // ignored algorithm control is a different algorithm, not a smaller one. See
     // preflightAlgorithmControls: this is the check that would have caught turbOnFinalIterOnly.
     preflightAlgorithmControls(fvSolution, "PIMPLE");
+    // the start's geometry, against OpenFOAM's writeCellVolumes / writeCellCentres and the face weights (diagnosis)
+    if (stageDumpActive())
+    {
+        std::vector<scalar> cx(g.C().size());
+        std::vector<scalar> cy(g.C().size());
+        std::vector<scalar> cz(g.C().size());
+        for (std::size_t i = 0; i < g.C().size(); ++i)
+        {
+            cx[i] = g.C()[i].x;
+            cy[i] = g.C()[i].y;
+            cz[i] = g.C()[i].z;
+        }
+        stageDump("stage_geom_V", g.V());
+        stageDump("stage_geom_Cx", cx);
+        stageDump("stage_geom_Cy", cy);
+        stageDump("stage_geom_Cz", cz);
+        stageDump("stage_geom_magSf", g.magSf());
+        stageDump("stage_geom_weights", g.weights());
+    }
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                               (ctl.turbulent && !ctl.les) ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa && !ctl.les) ? &tf.eps : nullptr,
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
@@ -555,6 +701,20 @@ try
     // before any motion. fvc::ddtCorr's Uf form needs it; without motion there is no Uf and OF uses the
     // phi.oldTime() form instead.
     if (meshMotion.active || vclMotion.active) solver.enableUf();
+    // ...and READ_IF_PRESENT: the start time's Uf when it has one, which a moving mesh's write carries -- correctPhi's flux after
+    // the first restarted move is Sf & Uf, and ddtCorr's Uf form reads its old level. CONTROL
+    // BRAE_CONTROL_MOVING_RESTART_UF_UNREAD=1: Uf interpolated from U, as before.
+    if (meshMotion.active || vclMotion.active)
+    {
+        static const bool ufUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_UF_UNREAD") != nullptr;
+        bool ufRead = false;
+        const SurfaceVectorField Uf = readUfIfPresent(fieldDir, fvp, m.nInternalFaces(), SurfaceVectorField{}, &ufRead);
+        if (ufRead && !ufUnread)
+        {
+            solver.setFaceVelocity(Uf, fvp);
+            std::printf("  Uf read from %s/Uf\n", startStr.c_str());
+        }
+    }
     if (phiHadCoupledValues)
     {
         std::vector<std::pair<label, std::vector<scalar>>> ifPhi;
@@ -591,6 +751,41 @@ try
     solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
                               tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength);
     solver.setDdtScheme(ddtScheme, ddtOcCoeff);
+    // an advective U patch forms its coefficients by the scheme U's own name looks up -- mesh.ddtScheme("U"), not the
+    // ddt(U) the momentum equation's term asks for (advectiveFvPatchField.C:180-183) -- so it is resolved apart. On a moving
+    // mesh the flux it reads and its patch geometry move with the mesh, which is not ported: refused by name
+    if (solver.hasAdvective())
+    {
+        if (meshMotion.active || vclMotion.active)
+        {
+            throw std::runtime_error("brae: an advective U patch on a moving mesh is not ported (the flux it reads and its "
+                                     "patch geometry move with the mesh). Refusing rather than running it on the static "
+                                     "form.");
+        }
+        // CONTROL BRAE_CONTROL_ADVECTIVE_DDT_DEFAULT=1: the default entry, whatever U's name finds
+        static const bool advDdtDefault = std::getenv("BRAE_CONTROL_ADVECTIVE_DDT_DEFAULT") != nullptr;
+        const std::string advDdt = ddtSchemeFor(caseDir, advDdtDefault ? "default" : "U");
+        solver.setAdvectiveDdtScheme(advDdt);
+        std::printf("  advective U patch(es): ddt scheme `%s` (the entry `U` looks up)\n", advDdt.c_str());
+    }
+    // turbulentDigitalFilterInlet U patches: FSM's correlation coefficients follow deltaT under adjustTimeStep; the digital
+    // filter's do not, which OpenFOAM's constructor warns about and runs (turbulentDigitalFilterInletFvPatchField.C:277-283).
+    // On a moving mesh the patch the box was built on moves: not ported, refused by name
+    if (solver.hasDfmInlet())
+    {
+        if (meshMotion.active || vclMotion.active)
+        {
+            throw std::runtime_error("brae: a turbulentDigitalFilterInlet U patch on a moving mesh is not ported (its "
+                                     "virtual plane and AMI are built once on the patch as it is).");
+        }
+        solver.setDfmAdjustTimeStep(clock.has_value());
+        if (clock.has_value())
+        {
+            std::printf("  NOTICE turbulentDigitalFilterInlet: under adjustTimeStep the digital filter keeps the kernels of "
+                        "its first step; OpenFOAM warns \"Varying time-step computations are not supported by the digital "
+                        "filter method\" and runs the same (the forward-stepwise method recomputes its coefficients)\n");
+        }
+    }
     // CrankNicolson RESTART: if the previous run wrote the ddt0 fields (present in the restart time dir), reload them and
     // prime the time state so the FIRST resumed step is full CN using the exact stored old ddt -> seamless (like OF's
     // DDt0Field). Fresh start / no ddt0 file -> ddt0 stays 0 and the first step Euler-bootstraps, exactly as before.
@@ -674,7 +869,25 @@ try
             std::string read;
             if (present("U_0"))
             {
-                r.U0 = buildField<vector>(readField<vector>(fieldDir + "/U_0"), fvp, nC).internal;
+                const GeometricField<vector> U0f = buildField<vector>(readField<vector>(fieldDir + "/U_0"), fvp, nC);
+                r.U0 = U0f.internal;
+                // ...and its patch values, which an advective patch's old-old level is at the first restarted step
+                if (solver.hasAdvective())
+                {
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        if (isCoupledInterfaceType(fvp[pi].type))
+                        {
+                            continue;
+                        }
+                        const std::vector<vector>& v = U0f.boundary[pi]->value();
+                        for (label i = 0; i < fvp[pi].size; ++i)
+                        {
+                            r.U0Boundary.push_back(static_cast<std::size_t>(i) < v.size() ? v[static_cast<std::size_t>(i)]
+                                                                                           : vector{0, 0, 0});
+                        }
+                    }
+                }
                 read += " U_0";
             }
             if (present("phi_0"))
@@ -810,7 +1023,7 @@ try
     timeRegistry.store("patches", &fvp);
     timeRegistry.store("solver", &solver);
 
-    const std::vector<vector> points0 = m.points();   // OF points0: transformed absolutely each step
+    const std::vector<vector> points0 = constantPoints;   // OF points0: transformed absolutely each step
     std::vector<label> movingPts;                     // empty => whole mesh (OF moveAllCells_)
     if (meshMotion.active)
     {
@@ -829,6 +1042,7 @@ try
     GeometricField<scalar> cellMotionU;
     VolPointInterpolation vpi;
     std::vector<std::pair<label, scalar>> vclConstraints;
+    std::unique_ptr<PimpleVclMotion> vclSolver;
     if (vclMotion.active)
     {
         const std::string mpPath = fieldDir + "/" + vclMotion.fieldName;
@@ -841,6 +1055,20 @@ try
         cellMotionU = buildCellMotionField(pmFd, fvp, nC);
         vclConstraints = pointMotionConstraints(m, fvp, pmFd);
         vpi.build(m, g, fvp);
+        // The motion itself is the shared port of OpenFOAM's solver (fvMotionSolver/.../componentVelocity/laplacian, gated
+        // against OpenFOAM on movingCone by tests/rho_central_moving_vs_openfoam.sh): cellMotionU<c> solved with the case's
+        // own fvSolution entry and laplacian scheme, cellMotion's face average of the point field, the point patches written
+        // back in patch order, twoDCorrectPoints on a wedge. This driver ran a copy of its own (velocity_component_laplacian.cuh)
+        // that solved at a fixed tolerance 1e-9 whatever the entry said, and never put a wedge's points back on its planes.
+        // MEASURED (pimpleFoam/laminar/movingCone staged under kOmegaSST, every laplacian uncorrected, every solve at 1e-12):
+        // with the driver's copy the moved points were 9.4e-09 from OpenFOAM's after the first step (it moves 5e-06) and
+        // meshPhi 1.9e-03 of its scale; with this one 1.7e-18 and 2.1e-13 (Arrhenius 6036789); see
+        // tests/pimple_moving_mesh_motion_vs_openfoam.sh. CONTROL BRAE_CONTROL_VCL_MOTION_OWN=1: the driver's own copy, as before.
+        static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
+        if (!ownMotion)
+        {
+            vclSolver = std::make_unique<PimpleVclMotion>(caseDir, fieldDir, m, g, fvp);
+        }
         std::printf("  mesh motion: velocityComponentLaplacian, component %c, diffusivity (%g %g %g)\n",
                     "xyz"[vclMotion.cmpt], vclMotion.diffusivity.x, vclMotion.diffusivity.y,
                     vclMotion.diffusivity.z);
@@ -1004,6 +1232,49 @@ try
                 if (b.first >= 0 && b.first < (label)fvp.size()) ifPhi[fvp[b.first].name] = std::move(b.second);
             writeSurfaceField(outDir + "/phi", solver.phiInternal(), solver.phiBoundary(), fvp,
                               std::max(precision, 17), "[0 3 -1 0 0 0 0]", ifPhi);
+        }
+        // A MOVING MESH'S STATE, as OpenFOAM writes it at every write (fvMesh::writeObject, the motion solver's AUTO_WRITE
+        // fields, createUfIfPresent's Uf): polyMesh/points, meshPhi, Uf, and velocityComponentLaplacian's cellMotionU<c> and
+        // pointMotionU<c>. A restart -- brae's (the start above) or OpenFOAM's -- starts from them; without them both ran on
+        // constant/polyMesh. CONTROL BRAE_CONTROL_MOVING_WRITE_STATE_OFF=1: none written, as before.
+        if (meshMotion.active || vclMotion.active)
+        {
+            static const bool stateOff = std::getenv("BRAE_CONTROL_MOVING_WRITE_STATE_OFF") != nullptr;
+            if (!stateOff)
+            {
+                writeMovedPoints(outDir, tname, precision, m.points());
+                const SurfaceScalarField mp = solver.meshPhiField(fvp);
+                if (!mp.internal.empty())
+                {
+                    std::vector<scalar> flat;
+                    std::map<std::string, std::vector<scalar>> coupledMp;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        const std::vector<scalar>& b = mp.boundary[pi];
+                        if (isCoupledInterfaceType(fvp[pi].type))
+                        {
+                            coupledMp[fvp[pi].name] = b;
+                            continue;
+                        }
+                        // an empty patch holds no value; its slots keep writeSurfaceField's layout
+                        for (label i = 0; i < fvp[pi].size; ++i)
+                        {
+                            flat.push_back(i < static_cast<label>(b.size()) ? b[static_cast<std::size_t>(i)] : scalar(0));
+                        }
+                    }
+                    writeSurfaceField(outDir + "/meshPhi", mp.internal, flat, fvp, precision, "[0 3 -1 0 0 0 0]", coupledMp,
+                                      "meshPhi");
+                }
+                const SurfaceVectorField uf = solver.faceVelocity(fvp);
+                if (!uf.internal.empty())
+                {
+                    writeSurfaceVectorField(outDir + "/Uf", uf.internal, uf.boundary, fvp, precision, "[0 1 -1 0 0 0 0]", "Uf");
+                }
+                if (vclSolver)
+                {
+                    vclSolver->writeFields(outDir, tname, precision, fvp);
+                }
+            }
         }
         if (ctl.maxwell)
         {
@@ -1254,11 +1525,49 @@ try
         // the default `always` this fires every step, which is what every brae case has used so far.
         const auto meshUpdate = [&](int /*outerIter*/)
         {
+        // timeControl's timeStep counts runTime.timeIndex(), which a restart continues from its uniform/time index
+        // (timeControl.C:190-191: intInterval_ <= 1 || !(time_.timeIndex() % intInterval_)); counting this run's own steps
+        // moved the mesh on other steps than OpenFOAM's after a restart from an index the interval does not divide, and an
+        // interval of 0 never moved it. CONTROL BRAE_CONTROL_LOCAL_UPDATE_INDEX=1: this run's steps, as before.
+        static const bool localUpdateIndex = std::getenv("BRAE_CONTROL_LOCAL_UPDATE_INDEX") != nullptr;
+        const long updateIndex = localUpdateIndex ? static_cast<long>(timeIndex)
+                               : (clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex);
         const bool doUpdate =
             (ctl.meshUpdateControl == "always")
          || (ctl.meshUpdateControl == "timeStep"
-             && ctl.meshUpdateInterval > 0 && (timeIndex % ctl.meshUpdateInterval) == 0);
-        if (!doUpdate) return;
+             && (ctl.meshUpdateInterval <= 1 || (updateIndex % ctl.meshUpdateInterval) == 0));
+        if (!doUpdate)
+        {
+            // A STEP THAT DOES NOT UPDATE A MOVING MESH. OpenFOAM's mesh is still moving there: mesh.phi() is zero
+            // (fvMesh::phi, the time index moved without a move), the old volumes are the last move's, and
+            // movingWallVelocity::updateCoeffs evaluates Up from the last move's old points against the current ones with
+            // Un = 0 -- the wall's tangential velocity from that move (zero after a restart, whose old points are the
+            // current ones). And mesh.changing() is still true -- dynamicMotionSolverFvMesh never clears polyMesh's moving
+            // flag (only its AMI and refining variants call moving(false)) -- so pimpleFoam.C runs its changing-mesh block:
+            // phi = Sf & Uf, CorrectPhi, makeRelative. This driver kept the last move's mesh flux and wall velocity and ran
+            // no correctPhi. MEASURED on pimpleFoam/laminar/movingCone with updateInterval 2: see
+            // tests/pimple_mesh_update_interval_vs_openfoam.sh. CONTROL BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE=1: the last
+            // move's mesh flux and wall velocity kept and no correctPhi, as before.
+            static const bool nonUpdateAsBefore = std::getenv("BRAE_CONTROL_NONUPDATE_STEP_AS_BEFORE") != nullptr;
+            if (meshMoving && !nonUpdateAsBefore && (meshMotion.active || vclMotion.active))
+            {
+                solver.zeroMeshPhi(m.nFaces());
+                const std::vector<scalar> zeroPhi(static_cast<std::size_t>(m.nFaces()), scalar(0));
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (!mwvPatch[pi]) continue;
+                    const std::vector<vector> Uw = movingWallVelocity(
+                        m, fvp[pi].start, fvp[pi].size, lastOldPoints, m.points(), zeroPhi, g.Sf(), g.magSf(), deltaT);
+                    solver.setPatchVelocity(static_cast<label>(pi), Uw);
+                }
+                solver.refreshWallData(m, g, fvp);
+                if (ctl.correctPhi)
+                {
+                    solver.correctPhi(fvp, ctl.nNonOrth);   // pimpleFoam.C: mesh.changing(), after U's boundary
+                }
+            }
+            return;
+        }
         if (meshMotion.active)
         {
             const std::vector<vector> oldPoints = m.points();
@@ -1268,8 +1577,11 @@ try
                 curPoints(points0, oldPoints, movingPts, meshMotion.motion, t);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);        // host geometry (+ACMI split at time t), then device
+            rebuildMovedPatches();
             const std::vector<scalar> mp =
                 solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            meshMoving = true;
+            lastOldPoints = oldPoints;
 
             // movingWallVelocity: Uwall from the motion, written into the patch refValue. OF assigns it
             // in updateCoeffs() at the same point -- after the move, before assembly.
@@ -1293,11 +1605,35 @@ try
             // OF pimpleFoam calls mesh.update() at the same place: the motion is SOLVED on the mesh as
             // it stands, then the points move, then everything geometric is rebuilt.
             const std::vector<vector> oldPoints = m.points();
-            const std::vector<vector> newPoints =
-                velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
+            const std::vector<vector> newPoints = vclSolver
+                ? vclSolver->newPoints(t, deltaT, m, g, fvp)
+                : velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);
+            rebuildMovedPatches();
             const std::vector<scalar> mp = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            meshMoving = true;
+            lastOldPoints = oldPoints;
+            // the moved points and the mesh flux, against OpenFOAM's <time>/polyMesh/points and meshPhi (diagnosis)
+            if (stageDumpActive())
+            {
+                // one set per move, numbered from 1, so a run of several steps keeps each step's
+                static int vclMove = 0;
+                const std::string sfx = "_" + std::to_string(++vclMove);
+                std::vector<scalar> px(newPoints.size());
+                std::vector<scalar> py(newPoints.size());
+                std::vector<scalar> pz(newPoints.size());
+                for (std::size_t i = 0; i < newPoints.size(); ++i)
+                {
+                    px[i] = newPoints[i].x;
+                    py[i] = newPoints[i].y;
+                    pz[i] = newPoints[i].z;
+                }
+                stageDump("stage_points_x" + sfx, px);
+                stageDump("stage_points_y" + sfx, py);
+                stageDump("stage_points_z" + sfx, pz);
+                stageDump("stage_meshPhi" + sfx, mp);
+            }
             // movingWallVelocity: the wall's own velocity comes from how far ITS faces moved, and on
             // this solver that is the whole driving force -- movingCone has no inlet, the piston IS the
             // flow. Same call the solidBody branch makes, for the same reason.

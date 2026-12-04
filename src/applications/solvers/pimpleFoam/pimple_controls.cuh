@@ -4,6 +4,7 @@
 // ddt names it takes for `brae capabilities`.
 #include "device_ddt.cuh"
 #include "foam_dict.cuh"
+#include "scheme_parse.cuh"   // namedDdtEntriesOffDefault
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -26,6 +27,31 @@ inline const std::vector<std::string>& pimpleDdtSchemeNames()
 inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& ocCoeff)
 {
     ocCoeff = 1.0;                                    // CrankNicolson off-centring; default = pure CN (1)
+    // pimpleFoam runs every ddt term on `default`. A `ddt(U)`, `ddt(k)`, ... entry (or a regex one) with another scheme is
+    // one OpenFOAM would run that term on (schemesLookupDetail.C:76-89): it was read past, and the term ran on the default
+    // with nothing said. Refused by name. An entry equal to the default changes nothing and is accepted
+    {
+        const std::string suffix = "/system/fvSchemes";
+        const std::string caseDir = fvSchemesPath.size() > suffix.size()
+                                 && fvSchemesPath.compare(fvSchemesPath.size() - suffix.size(), suffix.size(), suffix) == 0
+                                  ? fvSchemesPath.substr(0, fvSchemesPath.size() - suffix.size())
+                                  : std::string();
+        if (!caseDir.empty())
+        {
+            const std::vector<std::string> off = namedDdtEntriesOffDefault(caseDir);
+            if (!off.empty())
+            {
+                std::string names;
+                for (const std::string& o : off)
+                {
+                    names += (names.empty() ? "`" : ", `") + o + "`";
+                }
+                throw std::runtime_error("fvSchemes ddtSchemes " + names + ": a ddt term's own entry, other than the "
+                                         "default. OpenFOAM runs that term on it (schemesLookupDetail.C:76-89); pimpleFoam "
+                                         "runs every ddt term on `default`, so it is refused rather than run on the default.");
+            }
+        }
+    }
     std::ifstream f(fvSchemesPath);
     if (!f) throw std::runtime_error("cannot read " + fvSchemesPath);
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -111,6 +137,12 @@ inline PimpleAlgorithm readPimpleAlgorithm(
     };
     a.nOuter = std::max(1, pimple->intOr("nOuterCorrectors", 1));
     a.nCorr = std::max(1, pimple->intOr("nCorrectors", 1));
+    // CONTROL BRAE_CONTROL_NCORRECTORS_ALIAS=1: `nCOrrectors` read as nCorrectors, over it -- the alias OpenFOAM does not make
+    // (tests/pimple_ncorrectors_typo_vs_openfoam.sh)
+    if (std::getenv("BRAE_CONTROL_NCORRECTORS_ALIAS") != nullptr && pimple->found("nCOrrectors"))
+    {
+        a.nCorr = std::max(1, pimple->intOr("nCOrrectors", 1));
+    }
     // OF pimpleControl.C:55, default true. pEqn.H guards the whole fvc::ddtCorr term with it.
     a.ddtCorr = yes(pimple->wordOr("ddtCorr", "yes"));
     a.nNonOrth = pimple->intOr("nNonOrthogonalCorrectors", 0);

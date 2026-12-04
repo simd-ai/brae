@@ -14,6 +14,7 @@
 #include "foam_dict.cuh"
 #include "foam_field_writer.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"   // milestone K
+#include "moving_mesh_write_cpp.cuh"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -104,15 +105,7 @@ void writeMotion(const Case& cs, const std::string& out, const std::string& time
         for (scalar x : v) os << x << '\n';
         os << ")\n;\n";
     };
-    std::filesystem::create_directories(out + "/polyMesh");
-    {
-        std::ofstream os(out + "/polyMesh/points");
-        os << std::setprecision(prec);
-        header(os, "vectorField", timeName + "/polyMesh", "points");
-        os << "\n" << cs.m.points().size() << "\n(\n";
-        for (const vector& q : cs.m.points()) os << '(' << q.x << ' ' << q.y << ' ' << q.z << ")\n";
-        os << ")\n\n\n// ************************************************************************* //\n";
-    }
+    writeMovedPoints(out, timeName, prec, cs.m.points());
     {
         std::ofstream os(out + "/meshPhi");
         os << std::setprecision(prec);
@@ -135,44 +128,7 @@ void writeMotion(const Case& cs, const std::string& out, const std::string& time
         os << "}\n\n\n// ************************************************************************* //\n";
     }
     if (!vc) return;
-    const std::string c = vc->cmptName();
-    {
-        std::ofstream os(out + "/cellMotionU" + c);
-        os << std::setprecision(prec);
-        header(os, "volScalarField", timeName, "cellMotionU" + c);
-        os << "dimensions      [0 1 -1 0 0 0 0];\n\n";
-        list(os, "internalField   ", vc->cellMotionU());
-        os << "\nboundaryField\n{\n";
-        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
-        {
-            os << "    " << cs.patches[pi].name << "\n    {\n        type            " << vc->cellMotionUTypes()[pi]
-               << ";\n";
-            if (vc->cellMotionUTypes()[pi] == "cellMotion")
-                list(os, "        value           ", vc->cellMotionUBoundary()[pi]);
-            os << "    }\n";
-        }
-        os << "}\n\n\n// ************************************************************************* //\n";
-    }
-    {
-        std::ofstream os(out + "/pointMotionU" + c);
-        os << std::setprecision(prec);
-        header(os, "pointScalarField", timeName, "pointMotionU" + c);
-        os << "dimensions      [0 1 -1 0 0 0 0];\n\n";
-        list(os, "internalField   ", vc->pointMotionU());
-        os << "\nboundaryField\n{\n";
-        for (const VelocityComponentLaplacianFvMotionSolver::PointPatch& pp : vc->pointPatches())
-        {
-            os << "    " << pp.name << "\n    {\n        type            " << pp.typeName << ";\n";
-            if (pp.fixesValue())
-            {
-                os << "        value           uniform " << pp.value << ";\n";
-                if (pp.typeName == "uniformFixedValue")
-                    os << "        uniformValue    constant " << pp.value << ";\n";
-            }
-            os << "    }\n";
-        }
-        os << "}\n\n\n// ************************************************************************* //\n";
-    }
+    writeVelocityComponentMotion(out, timeName, prec, cs.patches, *vc);
 }
 
 // The rarefied-gas walls' entries as OpenFOAM's write() emits them, between `type` and `value`, per patch name: without

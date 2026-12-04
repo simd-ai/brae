@@ -28,19 +28,32 @@ inline void refuseFrozenPerStepBC(
     {
         // fan: its jump is recomputed from the curve at every pressure assembly (fanFvPatchFields.C:45-161), which only
         // gpuPimpleFoam's device path does (DeviceSimpleSolver::updateFanJump); no caller of this guard maintains it
+        // advective: its refValue and valueFraction are rebuilt from the old-time patch values and the flux at every
+        // updateCoeffs (advectiveFvPatchField.C:171-319), which only gpuPimpleFoam's device path does, on U
+        // (DeviceSimpleSolver::updateAdvective); on a steady driver OpenFOAM itself stops at that updateCoeffs.
+        // turbulentDigitalFilterInlet: a new value at each time index (turbulentDigitalFilterInletFvPatchField.C:376-403),
+        // which only gpuPimpleFoam's device path draws (DeviceSimpleSolver::updateDfmInlets); turbulentDFSEMInlet the same
+        // (turbulentDFSEMInletFvPatchVectorField.C:870-953)
         const bool frozen =
             b.type == "fixedMean"
          || b.type == "fanPressure"
          || b.type == "fan"
+         || b.type == "advective"
+         || b.type == "turbulentDigitalFilterInlet"
+         || b.type == "turbulentDFSEMInlet"
+         || b.type == "turbulentInlet"
+         || b.type == "mapped"
          || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"));
         if (frozen)
             throw std::runtime_error(
                 std::string("brae: ") + driver + " builds " + fieldName + " patch '" + b.name
                 + "' of type '" + b.type + "' from its file `value` and never updates it, where "
                 "OpenFOAM recomputes it every updateCoeffs (fixedMeanFvPatchField / "
-                "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField). gpuPimpleFoam "
-                "maintains these per step, and gpuSimpleFoam maintains the coded pair; this driver "
-                "does not. Refusing rather than freezing the boundary.");
+                "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField / "
+                "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField). "
+                "gpuPimpleFoam maintains these per step (the last three on U only), and "
+                "gpuSimpleFoam maintains the coded pair; this driver does not. Refusing rather than freezing the "
+                "boundary.");
     }
 }
 
@@ -69,6 +82,35 @@ inline void refuseFrozenExpressionBC(
                 + "' with an `expression` uniformValue and never evaluates it, where OpenFOAM evaluates it at every "
                 "updateCoeffs (uniformFixedValueFvPatchField.C:171-182). Only the rhoSimpleFoam OF-mirror evaluates an "
                 "expression, on T. Refusing rather than holding the patch at its `value`.");
+        }
+    }
+}
+
+// `useImplicit true` on a patch (fvPatchFieldBase::readDict, fvPatchFieldBase.C:109): OpenFOAM assembles that coupled patch
+// into its field's matrix implicitly. basic/simpleFoam/implicitAMI sets it on p's two cyclicAMI patches. This driver couples
+// through the interface instead and read past the entry: on validation/implicitAMI, brae restarted from OpenFOAM's write was
+// 1.2e-02 from OpenFOAM's own restart, and both codes started from the same p with the entry removed agreed to 1e-12
+// (Arrhenius 6099438). Refused by name, as interFoam's writer does. BRAE_CONTROL_USE_IMPLICIT_IGNORED=1: unrefused, as before.
+template<class T>
+inline void refuseUseImplicit(
+    const FieldData<T>&  fd,
+    const std::string&   fieldName,
+    const char*          driver)
+{
+    if (std::getenv("BRAE_CONTROL_USE_IMPLICIT_IGNORED") != nullptr)
+    {
+        return;
+    }
+    for (const auto& b : fd.boundary)
+    {
+        if (b.useImplicit)
+        {
+            throw std::runtime_error(
+                std::string("brae: ") + driver + ": " + fieldName + " patch '" + b.name + "' sets `useImplicit true`, which "
+                "OpenFOAM honours by assembling the coupled patch into the matrix implicitly (fvPatchFieldBase.C:109, "
+                "lduPrimitiveMeshAssembly); brae couples it through the interface and does not port the implicit "
+                "assembly. Refusing rather than running another scheme: remove the entry from both codes' case to "
+                "compare them.");
         }
     }
 }

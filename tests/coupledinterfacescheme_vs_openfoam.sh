@@ -50,6 +50,9 @@
 # same script covers `bounded Gauss limitedLinearV 1` on pipeCyclic and `bounded Gauss linear` on
 # implicitAMI. The bounds are the caller's because they are properties of the CASE -- two independently
 # converged steady states of a turbulent 3500-cell pipe do not agree as tightly as a laminar 24-cell duct.
+# `useImplicit` IS STAGED OFF in both codes: implicitAMI's 0/p sets `useImplicit true` on its cyclicAMI patches, which OpenFOAM
+# assembles implicitly and brae refuses by name (frozen_bc_guard.cuh, refuseUseImplicit); with the entry, OpenFOAM's iteration
+# differs from brae's by ~1e-2 on that case (Arrhenius 6099438), which this gate's bounds had been absorbing.
 set -u
 SRC="${1:?case dir with a coupled interface and a non-upwind div(phi,U)}"
 BOUNDS="${2:-U=5e-03,p=2e-02,k=8e-02,epsilon=5e-02,nut=8e-02}"
@@ -92,6 +95,7 @@ mkcase()
 {
     cp -r "$SRC" "$1"
     rm -rf "$1"/[1-9]* "$1"/0.[0-9]* "$1"/postProcessing "$1"/log.* "$1"/processor*
+    sed -i '/useImplicit/d' "$1"/0/*
     python3 - "$1" "$2" <<'PY'
 import re, sys
 d, scheme = sys.argv[1], sys.argv[2]

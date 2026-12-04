@@ -966,6 +966,183 @@ void deviceStoredInletOutletValues(
     cudaCheck(cudaGetLastError(), "storedInletOutletValues");
 }
 
+// advectiveFvPatchField::updateCoeffs (advectiveFvPatchField.C:171-319) on U's advective faces, in its own arithmetic
+// order: w = max(phi_b/|Sf|, 0) (:195, advectionSpeed :151-166 for a volumetric phi), alpha = w*deltaT*deltaCoeffs
+// (:198), then refValue and valueFraction by the scheme the field's name looks up (:204-312). `Foam::max` of two scalars
+// is a comparison, so a -0 speed takes the 0. lInf is per face (its patch's, -GREAT without one).
+__global__
+void advectiveUpdateKernel(
+    int n,
+    const label* __restrict__ mask,
+    const scalar* __restrict__ phiBnd,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ deltaCoeffs,
+    const scalar* __restrict__ o0,
+    const scalar* __restrict__ o1,
+    const scalar* __restrict__ o2,
+    const scalar* __restrict__ oo0,
+    const scalar* __restrict__ oo1,
+    const scalar* __restrict__ oo2,
+    scalar deltaT,
+    int backward,
+    const scalar* __restrict__ lInf,
+    const scalar* __restrict__ f0,
+    const scalar* __restrict__ f1,
+    const scalar* __restrict__ f2,
+    scalar* __restrict__ r0,
+    scalar* __restrict__ r1,
+    scalar* __restrict__ r2,
+    scalar* __restrict__ v0,
+    scalar* __restrict__ v1,
+    scalar* __restrict__ v2)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || !mask[i])
+    {
+        return;
+    }
+    const scalar speed = phiBnd[i]/magSf[i];
+    const scalar w = (speed > scalar(0)) ? speed : scalar(0);
+    const scalar alpha = w*deltaT*deltaCoeffs[i];
+    const scalar o[3] = {o0[i], o1[i], o2[i]};
+    scalar ref[3];
+    scalar vf;
+    if (lInf[i] > 0)
+    {
+        const scalar k = w*deltaT/lInf[i];
+        const scalar fInf[3] = {f0[i], f1[i], f2[i]};
+        if (backward)
+        {
+            const scalar oo[3] = {oo0[i], oo1[i], oo2[i]};
+            for (int c = 0; c < 3; ++c)
+            {
+                ref[c] = (2.0*o[c] - 0.5*oo[c] + k*fInf[c])/(1.5 + k);
+            }
+            vf = (1.5 + k)/(1.5 + alpha + k);
+        }
+        else
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                ref[c] = (o[c] + k*fInf[c])/(1.0 + k);
+            }
+            vf = (1.0 + k)/(1.0 + alpha + k);
+        }
+    }
+    else
+    {
+        if (backward)
+        {
+            const scalar oo[3] = {oo0[i], oo1[i], oo2[i]};
+            for (int c = 0; c < 3; ++c)
+            {
+                ref[c] = (2.0*o[c] - 0.5*oo[c])/1.5;
+            }
+            vf = 1.5/(1.5 + alpha);
+        }
+        else
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                ref[c] = o[c];
+            }
+            vf = 1.0/(1.0 + alpha);
+        }
+    }
+    r0[i] = ref[0];
+    r1[i] = ref[1];
+    r2[i] = ref[2];
+    v0[i] = vf;
+    v1[i] = vf;
+    v2[i] = vf;
+}
+
+void deviceUpdateAdvective(
+    DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>& mask,
+    const DeviceBuffer<scalar>& phiBnd,
+    const DeviceBuffer<scalar>* const* Uold,
+    const DeviceBuffer<scalar>* const* Uold2,
+    scalar deltaT,
+    bool backward,
+    const DeviceBuffer<scalar>& lInf,
+    const DeviceBuffer<scalar>* const* fieldInf)
+{
+    const int n = dbU.comp[0].n;
+    if (n == 0)
+    {
+        return;
+    }
+    const std::size_t un = static_cast<std::size_t>(n);
+    bool sized = mask.size() == un && phiBnd.size() == un && lInf.size() == un;
+    for (int k = 0; k < 3; ++k)
+    {
+        sized = sized && Uold[k]->size() == un && fieldInf[k]->size() == un;
+        sized = sized && dbU.comp[k].refValue.size() == un && dbU.comp[k].valueFraction.size() == un;
+        if (backward)
+        {
+            sized = sized && Uold2 && Uold2[k]->size() == un;
+        }
+    }
+    if (!sized)
+    {
+        throw std::runtime_error("brae: deviceUpdateAdvective was handed boundary arrays of the wrong size");
+    }
+    advectiveUpdateKernel<<<nBlocks(n), TPB>>>(n,
+                                               mask.data(),
+                                               phiBnd.data(),
+                                               dbU.comp[0].magSf.data(),
+                                               dbU.comp[0].deltaCoeffs.data(),
+                                               Uold[0]->data(),
+                                               Uold[1]->data(),
+                                               Uold[2]->data(),
+                                               backward ? Uold2[0]->data() : nullptr,
+                                               backward ? Uold2[1]->data() : nullptr,
+                                               backward ? Uold2[2]->data() : nullptr,
+                                               deltaT,
+                                               backward ? 1 : 0,
+                                               lInf.data(),
+                                               fieldInf[0]->data(),
+                                               fieldInf[1]->data(),
+                                               fieldInf[2]->data(),
+                                               dbU.comp[0].refValue.data(),
+                                               dbU.comp[1].refValue.data(),
+                                               dbU.comp[2].refValue.data(),
+                                               dbU.comp[0].valueFraction.data(),
+                                               dbU.comp[1].valueFraction.data(),
+                                               dbU.comp[2].valueFraction.data());
+    cudaCheck(cudaGetLastError(), "advectiveUpdate");
+}
+
+// the stored values (what the last evaluate left) over the faces of a mask, as the two families above take theirs
+void deviceStoredMaskedValues(
+    const DeviceBuffer<label>& mask,
+    const DeviceBuffer<scalar>* const* stored,
+    DeviceBuffer<scalar>* ub)
+{
+    const int n = static_cast<int>(mask.size());
+    if (n == 0)
+    {
+        return;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        if (stored[k]->size() != static_cast<std::size_t>(n) || ub[k].size() != static_cast<std::size_t>(n))
+        {
+            throw std::runtime_error("brae: deviceStoredMaskedValues was handed boundary arrays of the wrong size");
+        }
+    }
+    storedFreestreamValuesKernel<<<nBlocks(n), TPB>>>(n,
+                                                      mask.data(),
+                                                      stored[0]->data(),
+                                                      stored[1]->data(),
+                                                      stored[2]->data(),
+                                                      ub[0].data(),
+                                                      ub[1].data(),
+                                                      ub[2].data());
+    cudaCheck(cudaGetLastError(), "storedMaskedValues");
+}
+
 void deviceStoredFreestreamValues(
     const DeviceVectorBoundary& dbU,
     const DeviceBuffer<scalar>* const* UbStored,
