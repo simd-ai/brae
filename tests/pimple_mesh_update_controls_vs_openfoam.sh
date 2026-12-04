@@ -17,8 +17,8 @@
 #   AR   adjustableRunTime 1.3e-5 under adjustTimeStep (maxCo 0.1, deltaT growing), written every step
 #   WT   writeTime, updateInterval 2, writeControl timeStep writeInterval 2 (writes on 2 4 6 8 10: moves on 4 8)
 #   WTr  WT restarted from each code's own write at step 2 (writes counted from there: moves on 6 10)
-#   NO   none (never moves: the mesh is dynamic and still)
-#   OE   onEnd (moves on step 10 only)
+#   NO   none (never moves: the mesh is dynamic and still), the flow started at U (1 0 0) so it has something to carry
+#   OE   onEnd (moves on step 10 only), the flow started at U (1 0 0)
 #   MO   RT with nOuterCorrectors 2 and moveMeshOuterCorrectors (the second corrector of a moving step does not move)
 #   BK   RT under ddtSchemes backward
 # CONTROLS, asserted red: UPDATE_CONTROL_UNCHECKED on RT (the mesh never moves, as before #164's refusal);
@@ -206,6 +206,13 @@ for e in edits.split(';'):
     if not e:
         continue
     f, k, v = e.split(':', 2)
+    if f == 'U0':
+        p = d + '/0/U'
+        s = open(p).read()
+        s2, n = re.subn(r'internalField\s+uniform\s+\([^)]*\);', 'internalField   uniform ' + v + ';', s)
+        assert n == 1
+        open(p, 'w').write(s2)
+        continue
     if f == 'ddt':
         p = d + '/system/fvSchemes'
         s = open(p).read()
@@ -228,6 +235,29 @@ restartOwn()   # <source run> <time> <dest>: the run's own case started from its
 times()   # <case>: its written times after the start, ascending, comma-separated
 {
     ( cd "$1" && ls -d [0-9]* 2> /dev/null | python3 -c "import sys; t=sorted((float(x), x.strip()) for x in sys.stdin); print(','.join(n for v, n in t if v > 0))" )
+}
+# alignTimes <OpenFOAM case> <brae case>: under adjustTimeStep the two clocks accumulate in another order, and a time that sits
+# on a rounding boundary of timePrecision is named one digit apart (4.9528623e-05 against 4.9528624e-05, Arrhenius 6146815). The
+# times are matched by VALUE, within 1e-10 of each other, and brae's directory takes OpenFOAM's name; prints how many matched.
+alignTimes()
+{
+    python3 - "$1" "$2" <<'EOF'
+import os, re, sys
+a, b = sys.argv[1], sys.argv[2]
+def names(d):
+    return sorted((float(x), x) for x in os.listdir(d) if re.match(r'^[0-9.eE+-]+$', x) and float(x) > 0)
+ta, tb = names(a), names(b)
+if len(ta) != len(tb):
+    print('count %d %d' % (len(ta), len(tb)))
+    sys.exit(0)
+for (va, na), (vb, nb) in zip(ta, tb):
+    if abs(va - vb) > 1e-10 * abs(va):
+        print('value %s %s' % (na, nb))
+        sys.exit(0)
+    if na != nb:
+        os.rename(os.path.join(b, nb), os.path.join(b, na))
+print('same %d' % len(ta))
+EOF
 }
 # moves <case> <start time name>: the written times whose points differ from the step before's (the last written, else the
 # start's polyMesh/points, else constant's)
@@ -318,8 +348,11 @@ ctlred "UPDATE_RUNTIME_GLOBAL_ORIGIN: RTr" "$W/rtr_of" "$W/rtr_ctl" 2e-05
 variant "$W/ar" 'updateControl   adjustableRunTime;
 updateInterval  1.3e-05;' "controlDict:adjustTimeStep:yes;controlDict:maxCo:0.1;controlDict:maxDeltaT:1"
 both "$W/ar"
-if [ "$(times "$W/ar_of")" = "$(times "$W/ar_b")" ]; then say "AR: brae writes the same adaptive times as OpenFOAM ($(times "$W/ar_of" | tr ',' ' ' | wc -w))" PASS
-else say "AR: written times differ: OpenFOAM $(times "$W/ar_of" | cut -c1-80), brae $(times "$W/ar_b" | cut -c1-80)" FAIL; fi
+al=$(alignTimes "$W/ar_of" "$W/ar_b")
+case $al in
+    same*) say "AR: brae writes OpenFOAM's adaptive times, every value within 1e-10 (${al#same } times)" PASS ;;
+    *) say "AR: written times differ ($al)" FAIL ;;
+esac
 arm "AR" "$W/ar_of" "$W/ar_b" 0 "$(moves "$W/ar_of" 0)"
 
 # ---- WT, WTr ----------------------------------------------------------------------------------------------------------
@@ -334,10 +367,10 @@ brae "$W/wtr_b" || { echo "FAIL: brae WTr: $(grep -v NOTICE "$W/wtr_b/log" | tai
 arm "WTr" "$W/wtr_of" "$W/wtr_b" 1e-05 "3e-05 5e-05"
 
 # ---- NO, OE -----------------------------------------------------------------------------------------------------------
-variant "$W/no" 'updateControl   none;'
+variant "$W/no" 'updateControl   none;' "U0:internalField:(1 0 0)"
 both "$W/no"
 arm "NO" "$W/no_of" "$W/no_b" 0 "-"
-variant "$W/oe" 'updateControl   onEnd;'
+variant "$W/oe" 'updateControl   onEnd;' "U0:internalField:(1 0 0)"
 both "$W/oe"
 arm "OE" "$W/oe_of" "$W/oe_b" 0 "5e-05"
 
