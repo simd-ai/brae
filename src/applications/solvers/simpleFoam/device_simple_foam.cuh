@@ -319,6 +319,9 @@ public:
     // from a converged field. Counting is the only way to test it.
     long turbCorrections()  const { return turbCorrections_; }
     long outerIterations()  const { return outerIterations_; }
+    // inside pimpleStep's moveMesh callback: whether this move runs on PIMPLE's last outer corrector, the mesh's
+    // finalIteration flag, on which the motion's solve takes its Final solver entry
+    bool motionFinalIteration() const { return motionFinalIteration_; }
     void resetLoopCounters() { turbCorrections_ = 0; outerIterations_ = 0; }
     // The momentum components OpenFOAM SOLVES on this mesh, from the EMPTY patches alone
     // (polyMesh::calcDirections, polyMesh.C:75-118). The driver reads it to print OpenFOAM's lines and
@@ -331,6 +334,7 @@ private:
     SolutionDirections sd_;
     // PIMPLE residualControl state: outer-loop convergence flag and iteration-2 reference residuals.
     bool outerConverged_ = false;
+    bool motionFinalIteration_ = false;
     std::map<std::string, scalar> outerInitialResidual_;
     bool outerCriteriaSatisfied(const DeviceSimpleResidual& res, int oc);
 public:

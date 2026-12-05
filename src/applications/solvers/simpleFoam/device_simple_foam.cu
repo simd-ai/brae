@@ -7774,12 +7774,16 @@ SimplecSnGrad simplecSnGrad(
         // 3.6e-03 -> 8.0e-03, mixerVesselAMI2D 8.8e-03 -> 1.9e-02 and oscillatingInletACMI2D
         // 1.3e-02 -> 2.0e-02. The additional moveMeshOuterCorrectors updates DO belong inside the loop:
         // by then the fields are aged and only the geometry is being re-converged.
+        const int nOuter = nOuterCorrectors > 0 ? nOuterCorrectors : 1;
+        const int nCorr  = nCorrectors      > 0 ? nCorrectors      : 1;
+        // the mesh's finalIteration flag at each move, which the motion solve's solverDict() reads: pimpleControl::loop
+        // sets it before the loop's body runs mesh.update() (pimpleControl.C:251-254), and the first corrector is the
+        // final one when there is only one (criteriaSatisfied never holds on it, pimpleControl.C:64)
+        motionFinalIteration_ = (nOuter == 1);
         if (moveMesh) moveMesh(0);
         advanceTime(deltaT);                                  // store oldTime() + set deltaT/deltaT0 for ddtCoeffs()
         enterOpenFoamUpdatePoints();
         DeviceSimpleResidual res;
-        const int nOuter = nOuterCorrectors > 0 ? nOuterCorrectors : 1;
-        const int nCorr  = nCorrectors      > 0 ? nCorrectors      : 1;
         for (int oc = 0; oc < nOuter; ++oc)
         {
             // OF pimpleControl::loop -> mesh.data().setFinalIteration(true) on the LAST outer corrector.
@@ -7795,9 +7799,15 @@ SimplecSnGrad simplecSnGrad(
             // OF pimpleFoam.C:140 -- mesh.controlledUpdate() runs on the first outer iteration, or on
             // every one when moveMeshOuterCorrectors is set. Everything geometric that follows (AMI
             // rebuild, moving-wall velocity, wall distance, correctPhi) is the callback's business.
-            if (moveMesh && oc > 0 && ctl_.moveMeshOuterCorrectors) moveMesh(oc);
+            // The criteria come first, as in pimpleControl::loop: they read the previous corrector's residuals only, and
+            // the move on this corrector solves on the Final entry when they make it the last.
             if (!ctl_.outerResidualControl.empty() && !outerConverged_)
                 outerConverged_ = outerCriteriaSatisfied(res, oc);
+            if (moveMesh && oc > 0 && ctl_.moveMeshOuterCorrectors)
+            {
+                motionFinalIteration_ = (oc == nOuter - 1) || outerConverged_;
+                moveMesh(oc);
+            }
             ctl_.finalIter = (oc == nOuter - 1) || outerConverged_;
             if (ctl_.solveFlow)
             {
@@ -7833,6 +7843,7 @@ SimplecSnGrad simplecSnGrad(
         outerConverged_ = false;
         outerInitialResidual_.clear();
         ctl_.finalIter = false;    // the steady path and anything outside the loop read the base entries
+        motionFinalIteration_ = false;
         ctl_.finalInner = false;
         // continuity errors on the corrected flux (identical to step()).
         {

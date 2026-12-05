@@ -276,6 +276,13 @@ add_test(NAME pimple_backward_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_D
 set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# The mesh motion on PIMPLE's last outer corrector solves cellMotionUx on its Final entry (movingCone, Euler): nOuterCorrectors 1
+# without one refused by name as OpenFOAM stops, every move and the second corrector's under moveMeshOuterCorrectors on a
+# two-iteration Final entry against OpenFOAM, one control.
+add_test(NAME pimple_motion_final_entry_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_motion_final_entry_vs_openfoam.sh)
+set_tests_properties(pimple_motion_final_entry_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # controlDict's deltaT and end of run on RAS/pitzDaily: deltaT required, endTime by OpenFOAM's stopAt rule, a run with nothing to
 # do ends cleanly and writes nothing (a restart from past the end included), an unported stopAt refused; each arm against
 # OpenFOAM's own behaviour, one control.

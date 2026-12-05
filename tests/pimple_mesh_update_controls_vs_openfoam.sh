@@ -225,6 +225,14 @@ for e in edits.split(';'):
         assert n == 1
         open(p, 'w').write(s2)
         continue
+    if f == 'motionFinal':
+        # the motion's entry as a pattern, so a solve on the last outer corrector finds its Final entry (fvMatrix::solverDict)
+        p = d + '/system/fvSolution'
+        s = open(p).read()
+        s2, n = re.subn(r'(?m)^(\s*)%s\s*$' % k, r'\g<1>"%s%s"' % (k, v), s)
+        assert n == 1, k
+        open(p, 'w').write(s2)
+        continue
     if f == 'ddt':
         p = d + '/system/fvSchemes'
         s = open(p).read()
@@ -399,7 +407,9 @@ both "$W/oe"
 arm "OE" "$W/oe_of" "$W/oe_b" 0 "5e-05" "$B_OE"
 
 # ---- MO -----------------------------------------------------------------------------------------------------------
-variant "$W/mo" "$RT" "fvSolution:nOuterCorrectors:2;fvSolution:moveMeshOuterCorrectors:yes"
+# cellMotionUx.*: OpenFOAM's MO never moves on its last corrector, so never reads cellMotionUxFinal; the UPDATE_ONCE_PER_STEP
+# control moves there, where brae, as OpenFOAM, solves on the Final entry and refuses by name without one
+variant "$W/mo" "$RT" "fvSolution:nOuterCorrectors:2;fvSolution:moveMeshOuterCorrectors:yes;motionFinal:cellMotionUx:.*"
 both "$W/mo"
 arm "MO" "$W/mo_of" "$W/mo_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05" "$B_MO"
 for v in once zeroed; do

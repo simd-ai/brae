@@ -30,11 +30,12 @@ PimpleVclMotion::~PimpleVclMotion() = default;
 std::vector<vector> PimpleVclMotion::newPoints(
     scalar time,
     scalar deltaT,
+    bool finalIteration,
     const PrimitiveMesh& m,
     const FvGeometry& g,
     const std::vector<FvPatch>& patches)
 {
-    return impl_->solver->newPoints(time, deltaT, m, g, patches);
+    return impl_->solver->newPoints(time, deltaT, finalIteration, m, g, patches);
 }
 
 void PimpleVclMotion::writeFields(

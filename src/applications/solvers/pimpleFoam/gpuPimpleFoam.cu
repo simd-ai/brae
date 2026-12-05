@@ -1817,7 +1817,7 @@ try
             // it stands, then the points move, then everything geometric is rebuilt.
             const std::vector<vector> oldPoints = laterMove ? lastOldPoints : m.points();
             const std::vector<vector> newPoints = vclSolver
-                ? vclSolver->newPoints(t, deltaT, m, g, fvp)
+                ? vclSolver->newPoints(t, deltaT, solver.motionFinalIteration(), m, g, fvp)
                 : velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);
