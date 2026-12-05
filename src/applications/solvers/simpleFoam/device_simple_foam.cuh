@@ -1498,9 +1498,6 @@ private:
     // phi as the previous step left it, on a moving mesh whose start held phi_0 (setPhiOldCarried)
     bool phiOldCarried_ = false;
     DeviceBuffer<scalar> phiCarriedInt_, phiCarriedBnd_, cycPhiCarried_, amiPhiCarried_;
-    std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxFrom(
-        const DeviceBuffer<scalar>& cyc,
-        const DeviceBuffer<scalar>& ami) const;
     // backward's second levels on a cyclic pair: phi.oldTime().oldTime() and flux(U.oldTime().oldTime()) (advanceTime)
     DeviceBuffer<scalar> cycPhiOld2_, cycFluxUold2_;
     // ...and a cyclicAMI's phi.oldTime().oldTime(), which CrankNicolson's ddtCorrDdt0(phi) reads on the pair's faces

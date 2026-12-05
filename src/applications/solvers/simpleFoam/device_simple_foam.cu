@@ -6734,15 +6734,6 @@ SimplecSnGrad simplecSnGrad(
         return out;
     }
 
-    // ...and the interface flux at this step's top, phi_0 on the coupled patches (cycPhiOld_ and amiPhiOld_ hold the
-    // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
-    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxFrom(
-        const DeviceBuffer<scalar>& cyc,
-        const DeviceBuffer<scalar>& ami) const
-    {
-        return interfacePatchFluxFrom(cycPhiOld_, amiPhiOld_);
-    }
-
     std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxCarried() const
     {
         return interfacePatchFluxFrom(cycPhiCarried_, amiPhiCarried_);
@@ -6821,6 +6812,8 @@ SimplecSnGrad simplecSnGrad(
         fill(amiRuns_, ami_.phi.size(), ami);
     }
 
+    // ...and the interface flux at this step's top, phi_0 on the coupled patches (cycPhiOld_ and amiPhiOld_ hold the
+    // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
     std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxOld() const
     {
         return interfacePatchFluxFrom(cycPhiOld_, amiPhiOld_);
