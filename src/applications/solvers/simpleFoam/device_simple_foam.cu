@@ -4056,7 +4056,8 @@ SimplecSnGrad simplecSnGrad(
             // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
             // Still refused by name: a moving mesh with a pair (its fvcDdtUfCorr reads the pair's face velocity two levels
             // back, which brae does not carry), a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58, and
-            // its masked areas are not ported here), and a rotational cyclic (the pair's flux of U.oldTime() is not rotated).
+            // its masked areas are not ported here), and a rotational cyclic (CrankNicolson's correction there is not held
+            // against OpenFOAM; Euler's and backward's are, tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
             static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
             const bool cnPair = hasCyclic_ || hasAMI_;
             if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
@@ -4078,8 +4079,8 @@ SimplecSnGrad simplecSnGrad(
                 if (hasCyclic_ && cyc_.rotational)
                 {
                     throw std::runtime_error(
-                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. The pair's flux of the old "
-                        "velocity takes the neighbour's value unrotated here; refused rather than apply another form.");
+                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. Its correction there is not "
+                        "validated against OpenFOAM (Euler's and backward's are); refused rather than run unvalidated.");
                 }
             }
             if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || (cnPair && cnPairOmitted) || cnNoCorr))

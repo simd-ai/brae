@@ -16,8 +16,11 @@
 #   P   premise: OpenFOAM with ddtCorr against OpenFOAM without, under Euler, past 10 x BOUND (the case can see the term)
 #   E   Euler: brae against OpenFOAM within BOUND
 #   B   backward: brae against OpenFOAM within BOUND
+#   RC  CrankNicolson 0.9: its correction across a rotational cyclic is not held against OpenFOAM here, so brae must refuse it by
+#       name before anything is written
 # CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 (the neighbour's vector unturned, as before), on E and on B: past
-# 10 x BOUND.
+# 10 x BOUND. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, the refusal bypassed), on
+# RC: brae runs.
 # MEASURED (Arrhenius 6210922, GH200), worst entry of each arm: E 2.1e-13, B 7.0e-13; develop 37.3 and 56.1 (its continuity
 # error 0.20 at the sixth step, the fix's 3e-15), the control 37.3 and 56.1; premise ddtCorr 0.52, backward against Euler 1.07.
 # BOUND ten times the worst, 8e-12. BRAE_RCD_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_RCD_KEEP keeps the
@@ -248,6 +251,21 @@ cp -r "$W/bw" "$W/b_b"
 brrun "$W/b_b" || say "B: brae runs backward ($(grep -v NOTICE "$W/b_b/log" | tail -1 | cut -c1-120))" FAIL
 judge "B: backward across the rotational cyclic, brae against OpenFOAM, six steps" "$BOUND" "$W/of_b" "$W/b_b"
 
+# ---- RC: CrankNicolson across the rotational cyclic is refused by name -------------------------------------------------------
+REFUSAL='PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic'
+cp -r "$C" "$W/cn"
+ddt "$W/cn" "CrankNicolson 0.9"
+cp -r "$W/cn" "$W/b_c"
+if brrun "$W/b_c"
+then
+    say "RC: CrankNicolson 0.9 across the rotational cyclic refused by name (it ran)" FAIL
+elif grep -q "$REFUSAL" "$W/b_c/log" && [ -z "$(tlist "$W/b_c")" ]
+then
+    say "RC: CrankNicolson 0.9 across the rotational cyclic refused by name, nothing written" PASS
+else
+    say "RC: CrankNicolson 0.9 across the rotational cyclic refused by name ($(grep -v NOTICE "$W/b_c/log" | tail -1 | cut -c1-90))" FAIL
+fi
+
 # ---- the control ---------------------------------------------------------------------------------------------------------
 cp -r "$C" "$W/k_e"
 brrun "$W/k_e" BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 || say "control on E: brae runs" FAIL
@@ -255,6 +273,13 @@ red "control ROTATIONAL_PAIR_UOLD_UNROTATED on E" "$BOUND" "$W/of_e" "$W/k_e"
 cp -r "$W/bw" "$W/k_b"
 brrun "$W/k_b" BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 || say "control on B: brae runs" FAIL
 red "control ROTATIONAL_PAIR_UOLD_UNROTATED on B" "$BOUND" "$W/of_b" "$W/k_b"
+cp -r "$W/cn" "$W/k_c"
+if brrun "$W/k_c" BRAE_CONTROL_CN_PAIR_OMITTED=1 && [ -n "$(tlist "$W/k_c")" ] && ! grep -q "$REFUSAL" "$W/k_c/log"
+then
+    say "control CN_PAIR_OMITTED on RC red: brae ran CrankNicolson 0.9, writes $(tlist "$W/k_c")" PASS
+else
+    say "control CN_PAIR_OMITTED on RC red: brae did not run ($(grep -v NOTICE "$W/k_c/log" | tail -1 | cut -c1-90))" FAIL
+fi
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
