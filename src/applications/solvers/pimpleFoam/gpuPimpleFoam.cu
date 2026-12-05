@@ -221,22 +221,10 @@ try
     // flux, a later outer corrector's move and the restart levels (CrankNicolson's ddt0 weighted by V0 and V00, meshPhiCN_0 and
     // fvcDdtUfCorr with ddtCorrDdt0(Uf), CrankNicolsonDdtScheme.C), held against OpenFOAM by
     // tests/pimple_backward_moving_vs_openfoam.sh under backward, CrankNicolson 0.9 and CrankNicolson 1 (before them, backward
-    // 2.6e-02 at step 3 and CrankNicolson 0.9 8.8 at step 2, Arrhenius 6147444, 6148418). Under a solid body's motion they run
-    // the same code, but no gate holds them there, so each is refused by name until one does.
-    // CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: no refusal.
-    {
-        static const bool movingDdtAllowed = std::getenv("BRAE_CONTROL_MOVING_DDT_ALLOWED") != nullptr;
-        if (meshMotion.active
-            && !movingDdtAllowed
-            && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson))
-        {
-            const std::string name = ddtScheme == DdtScheme::backward ? "backward" : "CrankNicolson";
-            throw std::runtime_error("brae: ddtSchemes " + name + " under a solid body's motion is not validated: " + name
-                                     + "'s moving-mesh forms are gated against OpenFOAM on a velocityComponentLaplacian "
-                                       "mesh only. Refusing rather than running it ungated. Euler runs under a solid "
-                                       "body's motion.");
-        }
-    }
+    // 2.6e-02 at step 3 and CrankNicolson 0.9 8.8 at step 2, Arrhenius 6147444, 6148418). Under a solid body's motion both run
+    // the same code, held by tests/pimple_solid_body_ddt_vs_openfoam.sh (movingCone moved whole, and mixerVesselAMI2D's rotor
+    // under backward); they were refused there until it did. CrankNicolson's ddtCorr on a moving mesh with a pair is refused by
+    // name in the solver (DeviceSimpleSolver::pimpleStep).
 
 
     // ---- PIMPLE + solver controls (fvSolution) ----
@@ -683,8 +671,8 @@ try
         if (!ctl.turbOnFinalIterOnly)
             std::printf("  PIMPLE turbOnFinalIterOnly off: turbulence corrected on EVERY outer corrector\n");
         if (!ctl.solveFlow) std::printf("  PIMPLE solveFlow off: the momentum/pressure solve is skipped\n");
-        // residualControl: outer-loop convergence. Parsed as OF does -- each entry is a field name whose
-        // sub-dict carries `tolerance` (absolute) and/or `relTol`.
+        // residualControl: outer-loop convergence (readPimpleAlgorithm: each entry a field name or pattern whose
+        // sub-dict carries both `tolerance` and `relTol`); the solver tests it (outerCriteriaSatisfied).
         {
             for (const PimpleAlgorithm::ResidualControl& e : pimpleAlg.residualControl)
             {
@@ -864,6 +852,25 @@ try
         {
             solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces()), fvp, true);
             std::printf("  Uf_0 read from %s/Uf_0\n", startStr.c_str());
+        }
+        // ...and phi_0, which phi's constructor reads whatever the scheme and the start (createPhi.H, READ_IF_PRESENT;
+        // GeometricField.C:120, 130-166) and which OpenFOAM then writes at every write, as the flux the previous step left
+        // (DeviceSimpleSolver::setPhiOldCarried). CONTROL BRAE_CONTROL_MOVING_PHI0_UNCARRIED=1: kept and written whether or
+        // not the start holds it.
+        static const bool phi0Uncarried = std::getenv("BRAE_CONTROL_MOVING_PHI0_UNCARRIED") != nullptr;
+        if (has("phi_0") || phi0Uncarried)
+        {
+            solver.setPhiOldCarried();
+            const std::string from = has("phi_0") ? "read from " + startStr + "/phi_0"
+                                                  : std::string("*** CONTROL BRAE_CONTROL_MOVING_PHI0_UNCARRIED: not in the start ***");
+            std::printf("  phi_0 %s: written at every write as the flux the previous step left\n", from.c_str());
+        }
+        for (const char* c : {"BRAE_CONTROL_MOVING_PHI0_STATIC_RULE", "BRAE_CONTROL_MOVING_PHI0_FACE_FLUX"})
+        {
+            if (std::getenv(c) != nullptr)
+            {
+                std::printf("  *** CONTROL %s: phi_0 on this moving mesh written as before. This run is deliberately wrong. ***\n", c);
+            }
         }
     }
     if (phiHadCoupledValues)
@@ -1082,6 +1089,10 @@ try
                     {
                         r.phi0Boundary.insert(r.phi0Boundary.end(), phi0.boundary[pi].begin(), phi0.boundary[pi].end());
                     }
+                    else if (pi < phi0.boundary.size() && !phi0.boundary[pi].empty())
+                    {
+                        r.phi0Interface.push_back({static_cast<label>(pi), phi0.boundary[pi]});
+                    }
                 }
                 read += " phi_0";
             }
@@ -1212,14 +1223,19 @@ try
                     {
                         const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
                         std::vector<scalar> dphiBnd;
+                        std::vector<std::pair<label, std::vector<scalar>>> dphiIf;
                         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                         {
                             if (!isCoupledInterfaceType(fvp[pi].type) && pi < dphi.boundary.size())
                             {
                                 dphiBnd.insert(dphiBnd.end(), dphi.boundary[pi].begin(), dphi.boundary[pi].end());
                             }
+                            else if (pi < dphi.boundary.size() && !dphi.boundary[pi].empty())
+                            {
+                                dphiIf.push_back({static_cast<label>(pi), dphi.boundary[pi]});
+                            }
                         }
-                        solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, firstIndex);
+                        solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, dphiIf, firstIndex);
                         std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(phi)\n");
                     }
                 }
@@ -1555,8 +1571,9 @@ try
                 {
                     writeSurfaceVectorField(outDir + "/Uf", uf.internal, uf.boundary, fvp, precision, "[0 1 -1 0 0 0 0]", "Uf");
                 }
-                // backward's restart levels on a moving mesh, written as OpenFOAM writes them: V0 once V00 has been asked for
-                // (fvMesh.C:1110-1114), Uf_0 once it has an old level of its own (GeometricField::storeOldTime). CONTROL
+                // a moving mesh's restart levels, written as OpenFOAM writes them: V0 once V00 has been asked for
+                // (fvMesh.C:1110-1114; under Euler, after a restart from a write that held V0), Uf_0 once it has an old level
+                // of its own (GeometricField::storeOldTime). CONTROL
                 // BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1 (above): neither, as before.
                 static const bool noMovingOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
                 const std::vector<scalar> v0 = solver.oldVolumesForWrite();
@@ -1644,10 +1661,41 @@ try
                 }
                 else
                 {
+                    // its cyclic and cyclicAMI patch values too: a coupled fvsPatchField writes `value` and reads it MUST_READ
+                    // (coupledFvsPatchField.C:106-110, .H:89), so a write without them is one OpenFOAM cannot restart from
+                    std::map<std::string, std::vector<scalar>> ifDphi;
+                    for (auto& b : solver.cnCorrDphidt0Interface())
+                    {
+                        if (b.first >= 0 && b.first < (label)fvp.size())
+                        {
+                            ifDphi[fvp[b.first].name] = std::move(b.second);
+                        }
+                    }
                     writeSurfaceField(outDir + "/ddtCorrDdt0(phi)", solver.cnCorrDphidt0Internal(), solver.cnCorrDphidt0Boundary(),
-                                      fvp, p17, "[0 3 -2 0 0 0 0]", {}, "ddtCorrDdt0(phi)");
+                                      fvp, p17, "[0 3 -2 0 0 0 0]", ifDphi, "ddtCorrDdt0(phi)");
                 }
             }
+        }
+        // phi_0 on a moving mesh: OpenFOAM's only when the start held it, the flux the previous step left, under every scheme
+        // (DeviceSimpleSolver::setPhiOldCarried). CONTROL BRAE_CONTROL_MOVING_PHI0_STATIC_RULE=1: the static mesh's rule below
+        // with its values (Sf & Uf_0 here), as before. CONTROL BRAE_CONTROL_MOVING_PHI0_FACE_FLUX=1: written when the start held
+        // it, with the values of before.
+        static const bool phi0StaticRule = std::getenv("BRAE_CONTROL_MOVING_PHI0_STATIC_RULE") != nullptr;
+        static const bool phi0FaceFlux = std::getenv("BRAE_CONTROL_MOVING_PHI0_FACE_FLUX") != nullptr;
+        const bool movingPhiOld = (meshMotion.active || vclMotion.active) && !phi0StaticRule;
+        if (movingPhiOld && solver.phiOldCarried())
+        {
+            std::map<std::string, std::vector<scalar>> ifPhi0;
+            for (auto& b : phi0FaceFlux ? solver.interfacePatchFluxOld() : solver.interfacePatchFluxCarried())
+            {
+                if (b.first >= 0 && b.first < (label)fvp.size())
+                {
+                    ifPhi0[fvp[b.first].name] = std::move(b.second);
+                }
+            }
+            writeSurfaceField(outDir + "/phi_0", phi0FaceFlux ? solver.phiOldInternal() : solver.phiCarriedInternal(),
+                              phi0FaceFlux ? solver.phiOldBoundary() : solver.phiCarriedBoundary(), fvp, std::max(precision, 17),
+                              "[0 3 -1 0 0 0 0]", ifPhi0, "phi_0");
         }
         if (solver.twoOldLevels())
         {
@@ -1663,7 +1711,7 @@ try
             {
                 writeVolField(fieldDir + "/U", outDir + "/U_0", solver.Uold(), fvp, precision, solver.UoldBoundary(),
                               nullptr, nullptr, "U_0");
-                if (solver.isBackward() ? solver.ddtCorrOn() : solver.cnPhiOldWritten())
+                if (!movingPhiOld && (solver.isBackward() ? solver.ddtCorrOn() : solver.cnPhiOldWritten()))
                 {
                     std::map<std::string, std::vector<scalar>> ifPhi0;
                     for (auto& b : solver.interfacePatchFluxOld())

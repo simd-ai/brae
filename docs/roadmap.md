@@ -34,18 +34,19 @@ Ordered by value against cost, not by ambition.
 
 - **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
   OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
-- **`CrankNicolson` across coupled pairs** — `pimpleFoam` omits `ddtCorr` across cyclic and cyclicAMI pairs under
-  CrankNicolson and says so in a notice. Euler and backward apply it across a cyclic pair as OpenFOAM does
-  (OpenFOAM applies none across a plain cyclicAMI; `cyclicACMI` is refused by default).
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, a `cyclicACMI`, and
+  a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI runs (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
-  input file's value there. The solve itself does not read those entries.
+  input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
+  cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
 - **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
   (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
-- **`backward` and `CrankNicolson` under a solid body's motion** — refused by name. They run the same code as on a
-  laplacian-moved mesh, but no gate holds them there yet. A moving-mesh restart from a write without the scheme's
-  levels is refused by name too: under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together or neither; under
-  CrankNicolson, `meshPhi`, `V0`, `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`.
+- **A moving mesh's restart, what remains** — refused by name: a solid body's restart under any scheme, and a
+  restart from a write without the scheme's levels: under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together
+  or neither; under CrankNicolson, `meshPhi`, `V0`, `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of
+  the solid-body motion functions brae has `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by
+  name.
 - **`rhoCentralFoam` on a moving mesh, tight solves** — `rho_central_moving_vs_openfoam` stays in the known-red set. Its
   iteration counts part from OpenFOAM serial's at the first mesh-motion solve (`cellMotionUx`, PCG to 1e-14). Two
   operation orders are localised: the laplacian coefficient's product order, and the form of the patch `deltaCoeffs`.
@@ -84,20 +85,47 @@ Ordered by value against cost, not by ambition.
   (`meshPhiCN_0`), `ddtCorr` on the face velocity (`ddtCorrDdt0(Uf)`), and the restart levels. A step that does not
   move the mesh starts the mesh flux's old level as OpenFOAM does. At off-centring 0.9 and 1, continuous runs, motion
   at intervals, later outer correctors' moves and restarts both ways, from the first write and later ones, are within
-  1.4e-9 of OpenFOAM (8.8 before); an adjustable time step within 6.2e-9 at 0.9 and 2.9e-8 at 1 (the pressure alone,
+  1.4e-9 of OpenFOAM (8.8 before); an adjustable time step within 6.2e-9 at 0.9 and 3.1e-8 at 1 (the pressure alone,
   which OpenFOAM's own run moves by 1.7e-8 with another pressure solver).
 - **`CrankNicolson` on a static wedge mesh** — `ddtCorr` reads both old levels' stored patch values, and a restart
   evaluates `ddtCorrDdt0(U)`'s wedge and symmetry values as OpenFOAM's constructors do (#175). On a static movingCone
   every arm is within 1.3e-8 of OpenFOAM, restarts against OpenFOAM's own restart (4.3e-4 before). Under CrankNicolson
   `U_0` and the turbulence fields' `_0` are written from the first step, as OpenFOAM writes them.
+- **`CrankNicolson` across coupled pairs** — `pimpleFoam` applies CrankNicolson's `ddtCorr` on every face of a static
+  mesh with a cyclic or cyclicAMI pair, but a plain cyclicAMI's, where OpenFOAM zeroes the coefficient
+  (`ddtScheme.C:174-185`). It used to omit the correction on every face of such a mesh, under a notice. The pair's
+  values of `ddtCorrDdt0(phi)` and `phi_0` are written and read as OpenFOAM writes them. On built 2-D channels,
+  continuous at off-centring 0.9 and 1, under an adjustable time step and restarted both ways, every entry is within
+  2.2e-10 of OpenFOAM (15.9 before).
+- **`backward` and `CrankNicolson` under a solid body's motion** — `pimpleFoam` runs them, with the moving-mesh forms
+  gated on a laplacian-moved mesh; they were refused by name until a gate held them. movingCone moved whole under
+  `oscillatingLinearMotion`, continuous and under an adjustable time step, is within 7.2e-10 of OpenFOAM under
+  backward and 3.3e-9 under CrankNicolson 0.9 and 1. mixerVesselAMI2D's rotor under backward is within 2.3e-5, as
+  under Euler (the cyclicAMI's weights). CrankNicolson on a moving mesh with a pair stays refused (above).
+- **Euler restart from a write that holds `V0`** — once a run holds old-old volumes (a restart from a backward or
+  CrankNicolson write), OpenFOAM writes `V0` at every write under Euler too, and a step that does not move the mesh reads
+  it. brae wrote `V0` under backward and CrankNicolson only, so a restart from its Euler write took the current volumes:
+  on movingCone with motion at intervals, 8.4e-3 from OpenFOAM's restart. Every arm, restarts both ways and an
+  adjustable time step included, is now within 5.1e-10 of OpenFOAM.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
   evaluate (`table`, for one) is refused by name instead of being frozen at a stale `value`.
-- **`pimple_loop_contract`** — `residualControl` ends the outer loop as OpenFOAM's does; an entry on a field other
-  than U or p is refused by name rather than read as a zero residual.
+- **`pimple_loop_contract`** — `residualControl` ends the outer loop as OpenFOAM's does: the INITIAL residuals of
+  each field's first and last solve of the step, every p solve recorded (each corrector, each non-orthogonal pass),
+  `tolerance` from the second outer corrector and `relTol` from the third, a `U` entry untested under
+  `momentumPredictor no` (`pimpleControl.C:61-126`). brae tested final residuals: on pitzDaily over 20 steps it ended
+  11 steps on another outer count than OpenFOAM's with `relTol` alone, 20 with `momentumPredictor no`, 10 with two
+  correctors and a non-orthogonal pass, and refused a pattern entry; now OpenFOAM's count in every step of every arm
+  (`pimple_residual_control_vs_openfoam`). Turbulence entries are never tested, as in OpenFOAM under
+  `turbOnFinalIterOnly`; another field, a turbulence entry with `turbOnFinalIterOnly off`, and a pattern or `pcorr`
+  on a moving mesh are refused by name. An `fvSolution` edited during a run is not re-read.
 - **`eval_scoped`** — `${/name}` and other single-level scoped references are expanded; a deeper scope
   (`${../x}`, `${a/b/c}`) is still refused.
+- **`phi_0` on a moving mesh** — pimpleFoam never asks for `phi`'s old level there (`ddtCorr` takes the face-velocity
+  form), so OpenFOAM writes `phi_0` only when its start held one, and then at every write as the flux the previous step
+  left. brae wrote it under backward from the face velocity (3.8e-1 off) and under Euler not at all. On movingCone under
+  Euler, backward and CrankNicolson it now writes what OpenFOAM writes, within 3.4e-10. It moves no field.
 - **`linear_solver_setup`** — the reader takes every control from the algorithm's own dictionary (`SIMPLE` or
   `PIMPLE`), asserted with a negative control.
 

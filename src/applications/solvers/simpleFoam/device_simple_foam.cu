@@ -13,8 +13,11 @@
 #include "brae_notice.cuh"   // never drop an input silently (the ddtCorr scheme gate)
 #include "stage_dump.cuh"   // Phase 0 stage harness (cudafoam/rhosimplefoam-restage-plan.md)
 #include "linear_solver_setup.cuh"   // noticeNuTildaCaseOrder: the colour rule owns nuTilda's line when asked
+#include "foam_dict.cuh"   // compileFoamRegex: PIMPLE residualControl's patterns
 #include <chrono>
 #include <cstring>   // std::strcmp: the limited laplacian control's site
+#include <algorithm>
+#include <regex>
 #include <sstream>   // setAdvectiveDdtScheme: the first token of a ddt entry
 
 namespace brae {
@@ -4047,16 +4050,45 @@ SimplecSnGrad simplecSnGrad(
             static const bool cnNoCorr = std::getenv("BRAE_CONTROL_CN_NO_DDTCORR") != nullptr;
             // CONTROL BRAE_CONTROL_CN_UF_DDTCORR_OMITTED=1: CrankNicolson's correction omitted on a moving mesh, as before
             static const bool cnUfOmitted = std::getenv("BRAE_CONTROL_CN_UF_DDTCORR_OMITTED") != nullptr;
-            if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || hasCyclic_ || hasAMI_ || cnNoCorr))
+            // On a mesh with a coupled pair the correction runs on every face, as OpenFOAM's: fvcDdtPhiCoeff zeroes the coupling
+            // coefficient where U fixes its value and on isA<cyclicAMIFvPatch> (ddtScheme.C:174-185), which a plain cyclicAMI
+            // and a cyclicPeriodicAMI are (cyclicAMIFvPatch.C:42-48) and a cyclic is not. brae omitted it on EVERY face of
+            // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
+            // Still refused by name: a moving mesh with a pair (its fvcDdtUfCorr reads the pair's face velocity two levels
+            // back, which brae does not carry), a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58, and
+            // its masked areas are not ported here), and a rotational cyclic (the pair's flux of U.oldTime() is not rotated).
+            static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
+            const bool cnPair = hasCyclic_ || hasAMI_;
+            if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
             {
-                // A coupled interface's phi.oldTime().oldTime() and Uf.oldTime().oldTime() are not carried here. Omitted with
-                // a notice rather than run under another form.
+                if (ufActive_)
+                {
+                    throw std::runtime_error(
+                        "brae: PIMPLE/ddtCorr under CrankNicolson on a moving mesh with a cyclic or cyclicAMI pair. Its "
+                        "correction (CrankNicolsonDdtScheme::fvcDdtUfCorr) reads the pair's face velocity two time levels "
+                        "back, which brae does not carry; refused rather than apply another form.");
+                }
+                if (amiHasAcmi_)
+                {
+                    throw std::runtime_error(
+                        "brae: PIMPLE/ddtCorr under CrankNicolson across a cyclicACMI. OpenFOAM applies it on the "
+                        "cyclicACMI's faces (ddtScheme.C:174-185 zeroes a cyclicAMI's only), which is not ported; refused "
+                        "rather than apply another form.");
+                }
+                if (hasCyclic_ && cyc_.rotational)
+                {
+                    throw std::runtime_error(
+                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. The pair's flux of the old "
+                        "velocity takes the neighbour's value unrotated here; refused rather than apply another form.");
+                }
+            }
+            if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || (cnPair && cnPairOmitted) || cnNoCorr))
+            {
                 if (!ddtCorrNoticed_)
                 {
                     ddtCorrNoticed_ = true;
                     noticeIgnored("PIMPLE/ddtCorr",
-                                  "brae implements CrankNicolson's fvc::ddtCorr without cyclic or AMI interfaces; this case "
-                                  "has such an interface, so the correction is omitted");
+                                  "CrankNicolson's fvc::ddtCorr is omitted on every face (a CONTROL is set)");
                 }
             }
             else if (ddtScheme_ == DdtScheme::CrankNicolson)
@@ -4152,6 +4184,10 @@ SimplecSnGrad simplecSnGrad(
                     {
                         zeros(cnCorrDphidt0Int_, phiOldInt_.size());
                         zeros(cnCorrDphidt0Bnd_, phiOldBnd_.size());
+                        // ...and on the pair's faces, which the boundary layout skips: ddtCorrDdt0(phi)'s cyclic and cyclicAMI
+                        // patch values, created zero with the rest
+                        zeros(cnCorrDphidt0Cyc_, cycPhiOld_.size());
+                        zeros(cnCorrDphidt0Ami_, amiPhiOld_.size());
                     }
                     cnCorrStart_ = n;
                     cnCorrEvaluated_ = n;
@@ -4190,6 +4226,36 @@ SimplecSnGrad simplecSnGrad(
                         }
                         update(cnCorrDphidt0Int_, rDtCoef0, phiOldInt_, firstEvaluation ? phiOldInt_ : phiOld2Int_);
                         update(cnCorrDphidt0Bnd_, rDtCoef0, phiOldBnd_, firstEvaluation ? phiOldBnd_ : phiOld2Bnd_);
+                        // the pair's faces on the same clock. cycPhiOld2_ and amiPhiOld2_ are aged in advanceTime from the
+                        // first step on, so at the first evaluation they hold the step before phi's old-old level existed:
+                        // the old level is the copy OpenFOAM makes (GeometricField::oldTime). CONTROL
+                        // BRAE_CONTROL_CN_PAIR_AGED_OLDOLD=1: the aged level at the first evaluation too
+                        static const bool pairAged = std::getenv("BRAE_CONTROL_CN_PAIR_AGED_OLDOLD") != nullptr;
+                        const bool pairFirst = firstEvaluation && !pairAged;
+                        // CONTROL BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1 (setOldLevelsRestart): a restart that left the start's
+                        // phi_0 pair values unread has no old-old flux on the pair at its first evaluation and takes the old
+                        // one, where it would otherwise refuse
+                        static const bool pairPhi0Unread = std::getenv("BRAE_CONTROL_CN_PAIR_PHI0_UNREAD") != nullptr;
+                        if (cnCorrDphidt0Cyc_.size() && cnCorrDphidt0Cyc_.size() == cycPhiOld_.size())
+                        {
+                            const bool cycOld2 = cycPhiOld2_.size() == cycPhiOld_.size();
+                            if (!pairFirst && !cycOld2 && !pairPhi0Unread)
+                            {
+                                throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr on a cyclic pair with no old-old "
+                                                         "flux on the pair");
+                            }
+                            update(cnCorrDphidt0Cyc_, rDtCoef0, cycPhiOld_, (pairFirst || !cycOld2) ? cycPhiOld_ : cycPhiOld2_);
+                        }
+                        if (cnCorrDphidt0Ami_.size() && cnCorrDphidt0Ami_.size() == amiPhiOld_.size())
+                        {
+                            const bool amiOld2 = amiPhiOld2_.size() == amiPhiOld_.size();
+                            if (!pairFirst && !amiOld2 && !pairPhi0Unread)
+                            {
+                                throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr on a cyclicAMI with no old-old "
+                                                         "flux on the pair");
+                            }
+                            update(cnCorrDphidt0Ami_, rDtCoef0, amiPhiOld_, (pairFirst || !amiOld2) ? amiPhiOld_ : amiPhiOld2_);
+                        }
                     }
                     cnCorrEvaluated_ = n;
                 }
@@ -4233,6 +4299,63 @@ SimplecSnGrad simplecSnGrad(
                 deviceAxpy(-w0, f0Bnd, effBnd);
                 deviceDdtCorrFlux(dm.nInternalFaces, phiOldInt_, phiOldBnd_, fUoInt, fUoBnd, rAUfDdt, rAUbDdt,
                                   ddtCorrBndMask_, scalar(1), phiHi, phiHb, &effInt, &effBnd);
+                // ...and across a cyclic pair, the same form on the pair's own levels: phi.oldTime() and flux(U.oldTime())
+                // (cycPhiOld_, cycFluxUold_, advanceTime), ddtCorrDdt0(phi)'s pair values, and the flux of ddtCorrDdt0(U) across
+                // the pair, which takes the neighbour's cells as dotInterpolate's patchNeighbourField does
+                // (surfaceInterpolationScheme.C:284-292); interpolate(rAU) is the pair's weighted value. A plain cyclicAMI
+                // takes none (its coefficient is zero). CONTROLS BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED=1: the pair's term
+                // omitted, the internal faces' kept; BRAE_CONTROL_CN_CYCLIC_EULER_FORM=1: Euler's form across the pair
+                static const bool cnCycOmitted = std::getenv("BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED") != nullptr;
+                static const bool cnCycEuler = std::getenv("BRAE_CONTROL_CN_CYCLIC_EULER_FORM") != nullptr;
+                if (hasCyclic_ && cyc_.phi.size() && !cnCycOmitted)
+                {
+                    if (cnCorrDphidt0Cyc_.size() != cyc_.phi.size() || cycPhiOld_.size() != cyc_.phi.size()
+                        || cycFluxUold_.size() != cyc_.phi.size())
+                    {
+                        throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr reached a cyclic pair whose old levels "
+                                                 "were not taken (advanceTime)");
+                    }
+                    DeviceBuffer<scalar> rAUfCyc, f0Cyc, effCyc, noIntCyc;
+                    deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);
+                    deviceCyclicFluxTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    const scalar rDtCyc = cnCycEuler ? scalar(1)/deltaT_ : rDtCoef;
+                    const scalar w0Cyc = cnCycEuler ? scalar(0) : w0;
+                    deviceCopy(effCyc, cycPhiOld_);
+                    deviceScale(effCyc, rDtCyc);
+                    deviceAxpy(w0Cyc, cnCorrDphidt0Cyc_, effCyc);
+                    deviceAxpy(-rDtCyc, cycFluxUold_, effCyc);
+                    deviceAxpy(-w0Cyc, f0Cyc, effCyc);
+                    if (ddtCorrIfOnes_.size() != cyc_.phi.size())
+                    {
+                        ddtCorrIfOnes_.copyFrom(std::vector<scalar>(cyc_.phi.size(), scalar(1)));
+                    }
+                    deviceDdtCorrFlux(0, noIntCyc, cycPhiOld_, noIntCyc, cycFluxUold_, noIntCyc, rAUfCyc, ddtCorrIfOnes_,
+                                      scalar(1), noIntCyc, cyc_.phi, nullptr, &effCyc);
+                }
+                // CONTROL BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1: the same form across a plain cyclicAMI, whose coefficient
+                // OpenFOAM zeroes
+                static const bool cnAmiApplied = std::getenv("BRAE_CONTROL_CN_AMI_PAIR_APPLIED") != nullptr;
+                if (cnAmiApplied && hasAMI_ && ami_.phi.size() && cnCorrDphidt0Ami_.size() == ami_.phi.size()
+                    && amiPhiOld_.size() == ami_.phi.size() && amiFluxUold_.size() == ami_.phi.size())
+                {
+                    DeviceBuffer<scalar> rAUfAmi, f0Ami, effAmi, noIntAmi, saved;
+                    deviceAmiFaceValue(ami_, rAU, rAUfAmi);
+                    deviceCopy(saved, ami_.phi);
+                    interfaceFlux(ami_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2]);
+                    deviceCopy(f0Ami, ami_.phi);
+                    deviceCopy(ami_.phi, saved);
+                    deviceCopy(effAmi, amiPhiOld_);
+                    deviceScale(effAmi, rDtCoef);
+                    deviceAxpy(w0, cnCorrDphidt0Ami_, effAmi);
+                    deviceAxpy(-rDtCoef, amiFluxUold_, effAmi);
+                    deviceAxpy(-w0, f0Ami, effAmi);
+                    if (ddtCorrIfOnes_.size() != ami_.phi.size())
+                    {
+                        ddtCorrIfOnes_.copyFrom(std::vector<scalar>(ami_.phi.size(), scalar(1)));
+                    }
+                    deviceDdtCorrFlux(0, noIntAmi, amiPhiOld_, noIntAmi, amiFluxUold_, noIntAmi, rAUfAmi, ddtCorrIfOnes_,
+                                      scalar(1), noIntAmi, ami_.phi, nullptr, &effAmi);
+                }
             }
             else if (ddtScheme_ != DdtScheme::Euler && !backwardCorr && !backwardEulerCorr(backwardFirstNoCorr))
             {
@@ -5149,6 +5272,34 @@ SimplecSnGrad simplecSnGrad(
                 pp = deviceAMGPCG(deviceLduView(dm,diagCp_,pU_,pLower), amg_, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(), ctl_.useGraph, ctl_.pcgCheckEvery, ctl_.corrScaling, ctl_.pMinIter());
             }
             if (nonOrthPass == 0) pp0 = pp;   // SIMPLE residualControl uses the FIRST pass's initial residual (OF convention)
+            // pEqn.H's solve of p, one a pass: what PIMPLE residualControl reads (pimpleStep). Every pass of every pressure
+            // corrector replaces the last one's (meshState::setSolverPerformance), so the test reads the step's last solve
+            // against its first. CONTROLS, each said once and deliberately wrong: BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS=1
+            // records a corrector's first non-orthogonal pass only, as brae's res.p did; BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_
+            // CORRECTOR_REF=1 opens p's entry again at each pressure corrector of the first outer corrector, so its first solve
+            // is that corrector's, as the reference brae stored from res.p was the last corrector's
+            static const bool pFirstPass = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS") != nullptr;
+            static const bool pLastRef = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_CORRECTOR_REF") != nullptr;
+            static bool pControlSaid = false;
+            if ((pFirstPass || pLastRef) && !pControlSaid)
+            {
+                pControlSaid = true;
+                std::printf("  *** CONTROL %s: residualControl records p %s. This run is deliberately wrong. ***\n",
+                            pFirstPass ? "BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS"
+                                       : "BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_CORRECTOR_REF",
+                            pFirstPass ? "at each corrector's first non-orthogonal pass only"
+                                       : "from the first outer corrector's last pressure corrector");
+            }
+            if (pLastRef && outerPass_ == 0 && nonOrthPass == 0)
+            {
+                outerSolves_.erase(std::remove_if(outerSolves_.begin(), outerSolves_.end(),
+                                                  [](const OuterSolve& o) { return o.field == "p"; }),
+                                   outerSolves_.end());
+            }
+            if (!pFirstPass || nonOrthPass == 0)
+            {
+                recordOuterSolve("p", pp.initialResidual, pp.finalResidual);
+            }
         }
         ctl_.finalInner = finalInnerCorrector;   // undo the per-pass narrowing (see the loop head)
         res.p = pp0.initialResidual;
@@ -5826,7 +5977,13 @@ SimplecSnGrad simplecSnGrad(
 
     std::vector<scalar> DeviceSimpleSolver::oldVolumesForWrite() const
     {
-        if (!twoOldLevels() || !Vold2_.size() || !Vold_.size())
+        // V0 once V00 exists, whatever the scheme: V00() makes V0 AUTO_WRITE (fvMeshGeometry.C:233-256) and writeObject writes
+        // it then (fvMesh.C:1110-1114). Under Euler V00 exists after a restart from a write that held V0 (fvMesh.C:306-325);
+        // brae wrote V0 under backward and CrankNicolson only, so OpenFOAM restarted from brae's later write took V0 as the
+        // current volumes, which a step without a move then reads (EulerDdtScheme.C:385-392). CONTROL
+        // BRAE_CONTROL_EULER_V0_UNWRITTEN=1: under backward and CrankNicolson only, as before.
+        static const bool eulerV0Unwritten = std::getenv("BRAE_CONTROL_EULER_V0_UNWRITTEN") != nullptr;
+        if ((eulerV0Unwritten && !twoOldLevels()) || !Vold2_.size() || !Vold_.size())
         {
             return {};
         }
@@ -6608,9 +6765,14 @@ SimplecSnGrad simplecSnGrad(
         return out;
     }
 
-    // ...and the interface flux at this step's top, phi_0 on the coupled patches (cycPhiOld_ and amiPhiOld_ hold the
-    // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
-    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxOld() const
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxCarried() const
+    {
+        return interfacePatchFluxFrom(cycPhiCarried_, amiPhiCarried_);
+    }
+
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxFrom(
+        const DeviceBuffer<scalar>& cyc,
+        const DeviceBuffer<scalar>& ami) const
     {
         std::vector<std::pair<label, std::vector<scalar>>> out;
         auto split = [&out](const std::vector<std::pair<label, label>>& runs, const DeviceBuffer<scalar>& phi)
@@ -6632,9 +6794,65 @@ SimplecSnGrad simplecSnGrad(
                 off += n;
             }
         };
-        split(cycRuns_, cycPhiOld_);
-        split(amiRuns_, amiPhiOld_);
+        split(cycRuns_, cyc);
+        split(amiRuns_, ami);
         return out;
+    }
+
+    void DeviceSimpleSolver::interfacePatchFluxInto(
+        const std::vector<std::pair<label, std::vector<scalar>>>& byPatch,
+        DeviceBuffer<scalar>& cyc,
+        DeviceBuffer<scalar>& ami,
+        const char* what) const
+    {
+        auto fill = [&byPatch, what](const std::vector<std::pair<label, label>>& runs, std::size_t total,
+                                     DeviceBuffer<scalar>& out)
+        {
+            if (runs.empty() || total == 0)
+            {
+                return;
+            }
+            std::vector<scalar> h;
+            h.reserve(total);
+            for (const auto& r : runs)
+            {
+                const std::size_t n = static_cast<std::size_t>(r.second);
+                const std::vector<scalar>* v = nullptr;
+                for (const auto& b : byPatch)
+                {
+                    if (b.first == r.first)
+                    {
+                        v = &b.second;
+                        break;
+                    }
+                }
+                if (!v || v->size() != n)
+                {
+                    throw std::runtime_error(std::string("brae: ") + what + " holds no value for coupled patch "
+                                             + std::to_string(r.first) + " (" + std::to_string(n) + " faces)");
+                }
+                h.insert(h.end(), v->begin(), v->end());
+            }
+            if (h.size() != total)
+            {
+                throw std::runtime_error(std::string("brae: ") + what + "'s coupled patch values do not span the pair");
+            }
+            out.copyFrom(h);
+        };
+        fill(cycRuns_, cyc_.phi.size(), cyc);
+        fill(amiRuns_, ami_.phi.size(), ami);
+    }
+
+    // ...and the interface flux at this step's top, phi_0 on the coupled patches (cycPhiOld_ and amiPhiOld_ hold the
+    // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxOld() const
+    {
+        return interfacePatchFluxFrom(cycPhiOld_, amiPhiOld_);
+    }
+
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::cnCorrDphidt0Interface() const
+    {
+        return interfacePatchFluxFrom(cnCorrDphidt0Cyc_, cnCorrDphidt0Ami_);
     }
 
     std::vector<vector> DeviceSimpleSolver::cnCorrDdt0U() const
@@ -6668,6 +6886,7 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<vector>& ddt0UBoundary,
         const std::vector<scalar>& dphidt0Internal,
         const std::vector<scalar>& dphidt0Boundary,
+        const std::vector<std::pair<label, std::vector<scalar>>>& dphidt0Interface,
         long startIndex)
     {
         if (ddtScheme_ != DdtScheme::CrankNicolson)
@@ -6695,6 +6914,18 @@ SimplecSnGrad simplecSnGrad(
         }
         cnCorrDphidt0Int_.copyFrom(dphidt0Internal);
         cnCorrDphidt0Bnd_.copyFrom(dphidt0Boundary);
+        // ...and its pair values, MUST_READ in OpenFOAM's coupled fvsPatchField (coupledFvsPatchField.H:89). CONTROL
+        // BRAE_CONTROL_CN_PAIR_DPHIDT0_UNREAD=1: the pair's left zero
+        static const bool pairUnread = std::getenv("BRAE_CONTROL_CN_PAIR_DPHIDT0_UNREAD") != nullptr;
+        if (pairUnread)
+        {
+            cnCorrDphidt0Cyc_.copyFrom(std::vector<scalar>(cyc_.phi.size(), scalar(0)));
+            cnCorrDphidt0Ami_.copyFrom(std::vector<scalar>(ami_.phi.size(), scalar(0)));
+        }
+        else
+        {
+            interfacePatchFluxInto(dphidt0Interface, cnCorrDphidt0Cyc_, cnCorrDphidt0Ami_, "the start's ddtCorrDdt0(phi)");
+        }
         cnCorrStart_ = -2;
         cnCorrEvaluated_ = startIndex;
     }
@@ -7121,6 +7352,14 @@ SimplecSnGrad simplecSnGrad(
         }
         seed(phiOldInt_, r.phi0Internal, phiInt_, "phi_0 (internal faces)");
         seed(phiOldBnd_, r.phi0Boundary, phiBnd_, "phi_0 (boundary faces)");
+        // ...and on the pair under CrankNicolson: phi_0's cyclic and cyclicAMI values, which advanceTime ages into the pair's
+        // old-old flux at the first restarted step (GeometricField::readOldTimeIfPresent reads every patch). CONTROL
+        // BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1: the pair's left as the copy made at that step
+        static const bool pairPhi0Unread = std::getenv("BRAE_CONTROL_CN_PAIR_PHI0_UNREAD") != nullptr;
+        if (ddtScheme_ == DdtScheme::CrankNicolson && !r.phi0Internal.empty() && (hasCyclic_ || hasAMI_) && !pairPhi0Unread)
+        {
+            interfacePatchFluxInto(r.phi0Interface, cycPhiOld_, amiPhiOld_, "the start's phi_0");
+        }
         if (ctl_.turbulent && !ctl_.les)
         {
             seed(kOld_, r.k0, dk_, ctl_.sa ? "nuTilda_0" : "k_0");
@@ -7570,6 +7809,11 @@ SimplecSnGrad simplecSnGrad(
         }
         if (hasAMI_ && ami_.phi.size())
         {
+            // ...and its second level, CrankNicolson's phi.oldTime().oldTime() on the pair (ddtCorrDdt0(phi)'s patch values)
+            if (amiPhiOld_.size() == ami_.phi.size())
+            {
+                deviceCopy(amiPhiOld2_, amiPhiOld_);
+            }
             deviceCopy(amiPhiOld_, ami_.phi);
             interfaceFlux(ami_, Uold_[0], Uold_[1], Uold_[2]);
             deviceCopy(amiFluxUold_, ami_.phi);
@@ -8058,83 +8302,182 @@ SimplecSnGrad simplecSnGrad(
         return res;
     }
 
-    // OF pimpleControl::criteriaSatisfied. Every controlled field passes if its FINAL residual is below
-    // absTol, or if final/initial is below relTol -- either alone is enough, per field, and all fields
-    // must pass. The reference for the relative test is iteration 2's INITIAL residual (OF's
-    // storeInitialResiduals() is corr_ == 2), not iteration 1's: iteration 1 starts from the previous
-    // time step's field and its residual is not comparable with the outer-loop convergence being tested.
-    bool DeviceSimpleSolver::outerCriteriaSatisfied(const DeviceSimpleResidual& res, int oc)
+    namespace
     {
-        // OF's maxResidual returns the pair (initial, final) of the LAST solve. The reference stored at
-        // corr_ == 2 is that pair's FIRST -- iteration 1's initial residual -- while the test from
-        // corr_ == 3 onward uses its LAST, the previous iteration's final residual. Two different halves
-        // of the pair; using the initial residual for both makes the relative test compare an iteration
-        // against itself and converge on step one.
-        // `U` is the FIELD, and OF's maxResidual takes cmptMax over its components with a component
-        // solveSegregated skipped left at Zero (solutionControl.C:230-232) -- so the max runs over the
-        // solved ones only. `Ux`/`Uy`/`Uz` are brae's own per-component aliases and stay literal.
-        auto maxSolved = [&](const scalar (&v)[3]) -> scalar
+    // wordRe::compile(DETECT) (wordReI.H:117-130, regExpCxx::is_meta, regExpCxxI.H:42-51): solutionControl::read keeps each
+    // residualControl name as a wordRe from a plain string (solutionControl.C:69, wordReI.H:286-290), so a name holding one of
+    // these characters is a regular expression, matched against the whole field name; any other name is a literal
+    bool residualControlIsPattern(const std::string& name)
+    {
+        return name.find_first_of(".*+?()|[]") != std::string::npos;
+    }
+
+    // wordRe::match: a literal compares equal, a pattern matches the whole name. A pattern that does not compile is kept as a
+    // literal (wordReI.H:143-147)
+    bool residualControlMatches(
+        const std::string& name,
+        const std::string& field)
+    {
+        if (!residualControlIsPattern(name)) return name == field;
+        try
         {
-            scalar m = 0;
-            for (int kk = 0; kk < 3; ++kk) if (res.solvedU[kk] > 0) m = std::max(m, v[kk]);
-            return m;
-        };
-        auto initialOf = [&](const std::string& f) -> scalar
-        {
-            const scalar u[3] = {res.Ux, res.Uy, res.Uz};
-            if (f == "U")  return maxSolved(u);
-            if (f == "Ux") return res.Ux;
-            if (f == "Uy") return res.Uy;
-            if (f == "Uz") return res.Uz;
-            if (f == "p")  return res.p;
-            return scalar(0);
-        };
-        auto residualOf = [&](const std::string& f) -> scalar
-        {
-            const scalar uf[3] = {res.UxFinal, res.UyFinal, res.UzFinal};
-            if (f == "U")  return maxSolved(uf);
-            if (f == "Ux") return res.UxFinal;
-            if (f == "Uy") return res.UyFinal;
-            if (f == "Uz") return res.UzFinal;
-            if (f == "p")  return res.pFinal;
-            // A residualControl entry naming a field brae does not track here would otherwise decide
-            // convergence off a residual of zero -- i.e. converge instantly, on every step. Refuse
-            // instead: an unimplemented control must not silently change the algorithm.
-            throw std::runtime_error(
-                "brae: PIMPLE/residualControl names field '" + f + "', whose per-outer-iteration "
-                "residual brae does not track. Only U (Ux/Uy/Uz) and p are available. Running would "
-                "test convergence against a residual of zero and leave the outer loop immediately.");
-        };
-        if (oc == 0) return false;                       // OF: corr_ == 1 never satisfies
-        if (oc == 1)                                     // corr_ == 2: STORE, do not compare
-        {
-            for (const auto& rc : ctl_.outerResidualControl)
-                outerInitialResidual_[rc.field] = initialOf(rc.field);
-            return false;
+            return std::regex_match(field, compileFoamRegex(name));
         }
-        bool achieved = true, checked = false;
-        for (const auto& rc : ctl_.outerResidualControl)
+        catch (const std::regex_error&)
         {
-            const scalar r = residualOf(rc.field);
-            // A NON-FINITE residual must not silently read as "not converged". Every comparison below
-            // is false for NaN, so the field never satisfies its criterion and the outer loop quietly
-            // runs every corrector -- the solve has already produced garbage and residualControl is
-            // simply disabled, without a word. Measured on an all-Neumann pressure system with no
-            // reference cell: p's final residual came back NaN and the loop ran all five correctors
-            // while reporting nothing.
-            if (!std::isfinite(r))
+            return name == field;
+        }
+    }
+
+    // BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL: the rule brae had before it took OpenFOAM's: the last solve's FINAL residual tested,
+    // and the second outer corrector storing the reference without testing. Deliberately wrong, said once
+    bool pimpleResidualFinalControl()
+    {
+        static const bool on = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL") != nullptr;
+        static bool said = false;
+        if (on && !said)
+        {
+            said = true;
+            std::printf("  *** CONTROL BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL: residualControl tests the final residual from the "
+                        "third outer corrector on. This run is deliberately wrong. ***\n");
+        }
+        return on;
+    }
+
+    // BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U: U recorded at every outer corrector although momentumPredictor off leaves it
+    // unsolved (its residuals then zero), so that a U entry is tested as the loop over the entries tested it before brae took
+    // OpenFOAM's rule. Deliberately wrong, said once
+    bool pimpleResidualUnsolvedUControl()
+    {
+        static const bool on = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U") != nullptr;
+        static bool said = false;
+        if (on && !said)
+        {
+            said = true;
+            std::printf("  *** CONTROL BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U: residualControl records U when the momentum "
+                        "predictor did not solve it. This run is deliberately wrong. ***\n");
+        }
+        return on;
+    }
+    }   // namespace
+
+    // meshState::setSolverPerformance (meshStateTemplates.C:33-58) as maxResidual reads it: a field's first solve of the
+    // step opens its entry, every later solve replaces the last one's residuals
+    void DeviceSimpleSolver::recordOuterSolve(
+        const std::string& field,
+        scalar initial,
+        scalar final)
+    {
+        for (OuterSolve& s : outerSolves_)
+        {
+            if (s.field != field) continue;
+            s.last = initial;
+            s.lastFinal = final;
+            return;
+        }
+        OuterSolve s;
+        s.field = field;
+        s.first = initial;
+        s.last = initial;
+        s.lastFinal = final;
+        outerSolves_.push_back(s);
+    }
+
+    // What brae records is the solves of U (the momentum predictor's) and of p (every pressure corrector's, every
+    // non-orthogonal pass). An entry is tested as OpenFOAM tests it when the fields it can match are among those, or are
+    // turbulence fields OpenFOAM never tests: with turbOnFinalIterOnly (pimpleControl.C:51-52, default true) the turbulence
+    // is solved on the final outer corrector, after the step's last test (pimpleFoam.C:179-183), and the next step's first
+    // solve empties the dictionary. Everything else is refused by name: a turbulence field solved on every corrector (brae
+    // does not record those solves), a name that is none of these, and on a moving mesh a pattern or pcorr (OpenFOAM records
+    // the correctPhi and mesh-motion solves there too).
+    void DeviceSimpleSolver::checkOuterResidualControl(bool meshMoves)
+    {
+        static const char* const turbulenceFields[] = {"k", "epsilon", "omega", "nuTilda"};
+        for (const DeviceSimpleControls::OuterResidualControl& rc : ctl_.outerResidualControl)
+        {
+            const bool flow = residualControlMatches(rc.field, "U") || residualControlMatches(rc.field, "p");
+            bool turbulence = false;
+            for (const char* f : turbulenceFields)
+            {
+                if (residualControlMatches(rc.field, f)) turbulence = true;
+            }
+            if (meshMoves && (residualControlIsPattern(rc.field) || residualControlMatches(rc.field, "pcorr")))
                 throw std::runtime_error(
-                    "brae: PIMPLE/residualControl on field '" + rc.field + "' read a non-finite "
-                    "residual (" + std::to_string((double)r) + "). The solve produced a non-finite "
-                    "value; continuing would run every outer corrector with the control silently "
-                    "disabled. Check the pressure reference (pRefCell/pRefValue) on a closed domain.");
-            const auto it = outerInitialResidual_.find(rc.field);
-            const scalar ini = (it == outerInitialResidual_.end() ? scalar(0) : it->second) + scalar(1e-300);
-            const bool abs_ = (rc.absTol > 0) && (r < rc.absTol);
-            const bool rel_ = (rc.relTol > 0) && (r / ini < rc.relTol);
-            achieved = achieved && (abs_ || rel_);
-            checked = true;
+                    "brae: PIMPLE/residualControl entry '" + rc.field + "' on a moving mesh: OpenFOAM records the pcorr and "
+                    "mesh-motion solves too, which brae does not. Name U or p.");
+            if (turbulence && ctl_.turbulent && !ctl_.turbOnFinalIterOnly)
+                throw std::runtime_error(
+                    "brae: PIMPLE/residualControl entry '" + rc.field + "' matches a turbulence field, which turbOnFinalIterOnly "
+                    "off solves on every outer corrector and OpenFOAM then tests; brae does not record those solves.");
+            if (!flow && !turbulence)
+                throw std::runtime_error(
+                    "brae: PIMPLE/residualControl names field '" + rc.field + "', whose solves brae does not record. Only U "
+                    "and p are tested (and the turbulence fields, which OpenFOAM never tests under turbOnFinalIterOnly).");
+            if (turbulence && !flow)
+                std::printf("  PIMPLE residualControl: %s is never tested: its solves come after the step's last test, as "
+                            "in OpenFOAM\n",
+                            rc.field.c_str());
         }
+    }
+
+    // OF pimpleControl::criteriaSatisfied (pimpleControl.C:61-126), called at the top of outer corrector `corr` (1-based),
+    // when the previous ones' solves are in outerSolves_. For each field solved this step, the first residualControl entry
+    // that matches it (applyToField, solutionControl.C:142-157) tests the INITIAL residual of the field's LAST solve
+    // (maxTypeResidual, solutionControl.C:230-233; a vector's components by cmptMax, an unsolved one left at Zero) against
+    // `tolerance`; from the third corrector on also its ratio to the stored reference against `relTol`. The second corrector
+    // stores the reference, the INITIAL residual of the field's FIRST solve of the step, and tests `tolerance` alone. A field
+    // passes on either test; every tested field must pass, and at least one must have been tested.
+    bool DeviceSimpleSolver::outerCriteriaSatisfied(
+        int corr,
+        int nOuter)
+    {
+        // no test on the first corrector, nor on the final one: finalIter() is converged_ || corr_ == nCorrPIMPLE_
+        // (pimpleControl.C:64, pimpleControlI.H:92-95)
+        if (corr == 1 || ctl_.outerResidualControl.empty() || corr == nOuter) return false;
+        // storeInitialResiduals(): corr_ == 2 (pimpleControlI.H:79-83)
+        const bool storeIni = corr == 2;
+        const bool control = pimpleResidualFinalControl();
+        // OpenFOAM's ROOTVSMALL in double (doubleScalar.H:65)
+        const scalar rootVSmall = 1e-150;
+        outerInitialResidual_.resize(ctl_.outerResidualControl.size(), scalar(0));
+        bool achieved = true;
+        bool checked = false;
+        for (const OuterSolve& s : outerSolves_)
+        {
+            std::size_t fieldi = 0;
+            while (fieldi < ctl_.outerResidualControl.size()
+                   && !residualControlMatches(ctl_.outerResidualControl[fieldi].field, s.field))
+            {
+                ++fieldi;
+            }
+            if (fieldi == ctl_.outerResidualControl.size()) continue;
+            const DeviceSimpleControls::OuterResidualControl& rc = ctl_.outerResidualControl[fieldi];
+            checked = true;
+            const scalar last = control ? s.lastFinal : s.last;
+            // A NON-FINITE residual must not silently read as "not converged". Every comparison below is false for NaN,
+            // so the field never satisfies its criterion and the outer loop quietly runs every corrector. Measured on an
+            // all-Neumann pressure system with no reference cell: p's final residual came back NaN and the loop ran all
+            // five correctors while reporting nothing.
+            if (!std::isfinite(last))
+                throw std::runtime_error(
+                    "brae: PIMPLE/residualControl on field '" + s.field + "' read a non-finite residual (" +
+                    std::to_string((double)last) + "). The solve produced a non-finite value; continuing would run every "
+                    "outer corrector with the control silently disabled. Check the pressure reference (pRefCell/pRefValue) "
+                    "on a closed domain.");
+            const bool absCheck = last < rc.absTol;
+            bool relCheck = false;
+            if (storeIni)
+            {
+                outerInitialResidual_[fieldi] = s.first;
+            }
+            else
+            {
+                const scalar relative = last / (outerInitialResidual_[fieldi] + rootVSmall);
+                relCheck = relative < rc.relTol;
+            }
+            achieved = achieved && (absCheck || relCheck);
+        }
+        if (control && storeIni) return false;
         return checked && achieved;
     }
 
@@ -8165,10 +8508,35 @@ SimplecSnGrad simplecSnGrad(
         // by then the fields are aged and only the geometry is being re-converged.
         const int nOuter = nOuterCorrectors > 0 ? nOuterCorrectors : 1;
         const int nCorr  = nCorrectors      > 0 ? nCorrectors      : 1;
+        if (!outerControlChecked_)
+        {
+            checkOuterResidualControl(static_cast<bool>(moveMesh));
+            outerControlChecked_ = true;
+        }
+        // the step's first solve empties OpenFOAM's solverPerformanceDict (meshStateTemplates.C:44-49); no test reads it
+        // before then
+        outerSolves_.clear();
+        int nRan = 0;
         // the mesh's finalIteration flag at each move, which the motion solve's solverDict() reads: pimpleControl::loop
         // sets it before the loop's body runs mesh.update() (pimpleControl.C:251-254), and the first corrector is the
         // final one when there is only one (criteriaSatisfied never holds on it, pimpleControl.C:64)
         motionFinalIteration_ = (nOuter == 1);
+        // phi_0 on a moving mesh whose start held it (setPhiOldCarried): the flux the previous step left, which storeOldTimes
+        // stores at phi's first change of this step -- after the move, so it is kept here, before the move's correctPhi
+        // rewrites phi
+        if (phiOldCarried_)
+        {
+            deviceCopy(phiCarriedInt_, phiInt_);
+            deviceCopy(phiCarriedBnd_, phiBnd_);
+            if (hasCyclic_ && cyc_.phi.size())
+            {
+                deviceCopy(cycPhiCarried_, cyc_.phi);
+            }
+            if (hasAMI_ && ami_.phi.size())
+            {
+                deviceCopy(amiPhiCarried_, ami_.phi);
+            }
+        }
         if (moveMesh) moveMesh(0);
         advanceTime(deltaT);                                  // store oldTime() + set deltaT/deltaT0 for ddtCoeffs()
         enterOpenFoamUpdatePoints();
@@ -8191,16 +8559,37 @@ SimplecSnGrad simplecSnGrad(
             // The criteria come first, as in pimpleControl::loop: they read the previous corrector's residuals only, and
             // the move on this corrector solves on the Final entry when they make it the last.
             if (!ctl_.outerResidualControl.empty() && !outerConverged_)
-                outerConverged_ = outerCriteriaSatisfied(res, oc);
+                outerConverged_ = outerCriteriaSatisfied(oc + 1, nOuter);
             if (moveMesh && oc > 0 && ctl_.moveMeshOuterCorrectors)
             {
                 motionFinalIteration_ = (oc == nOuter - 1) || outerConverged_;
                 moveMesh(oc);
             }
             ctl_.finalIter = (oc == nOuter - 1) || outerConverged_;
+            outerPass_ = oc;
             if (ctl_.solveFlow)
             {
             solveMomentumPredictor(res);                     // momentum incl. implicit ddt
+            // UEqn.H's solve of U, when the predictor ran: one SolverPerformance<vector>, cmptMax over the solved
+            // components (solutionControl.C:232-233; an unsolved one is Zero, fvMatrixSolve.C:142-164). With
+            // momentumPredictor off UEqn.H never calls solve (UEqn.H:19-24) and pEqn.H sets U from HbyA (pEqn.H:61-62), so
+            // nothing of U's enters the store and criteriaSatisfied, looping over the store (pimpleControl.C:75-81), never
+            // tests a U entry: p (and a turbulence field solved before a test) decide alone
+            const bool uSolved = res.solvedU[0] > 0 || res.solvedU[1] > 0 || res.solvedU[2] > 0;
+            if (pimpleResidualUnsolvedUControl() || uSolved)
+            {
+                const scalar ui[3] = {res.Ux, res.Uy, res.Uz};
+                const scalar uf[3] = {res.UxFinal, res.UyFinal, res.UzFinal};
+                scalar initial = 0;
+                scalar final = 0;
+                for (int kk = 0; kk < 3; ++kk)
+                {
+                    if (res.solvedU[kk] <= 0) continue;
+                    initial = std::max(initial, ui[kk]);
+                    final = std::max(final, uf[kk]);
+                }
+                recordOuterSolve("U", initial, final);
+            }
             for (int pc = 0; pc < nCorr; ++pc)               // PIMPLE pressure (inner) correctors
             {
                 // ...p is different: pEqn.H asks for p.select(pimple.finalInnerIter()), which is the LAST
@@ -8224,13 +8613,16 @@ SimplecSnGrad simplecSnGrad(
                 refreshNutBoundary();   // correctNut's patch nut, as OpenFOAM writes it
                 ++turbCorrections_;
             }
-            // residualControl: evaluated from the SECOND outer iteration (OF storeInitialResiduals()
-            // returns corr_ == 2), where iteration 2's initial residuals become the reference the
-            // relative test divides by. Never on the first iteration, and never once already final.
+            nRan = oc + 1;
             if (ctl_.finalIter) break;   // OF leaves the loop after running the final iteration
         }
+        // pimpleControl::loop's closing line (pimpleControl.C:213-239): converged in the correctors run, or, with a
+        // residualControl and more than one corrector asked for, not converged within them
+        if (outerConverged_)
+            std::printf("PIMPLE: converged in %d iterations\n", nRan);
+        else if (!ctl_.outerResidualControl.empty() && nOuter != 1)
+            std::printf("PIMPLE: not converged within %d iterations\n", nOuter);
         outerConverged_ = false;
-        outerInitialResidual_.clear();
         ctl_.finalIter = false;    // the steady path and anything outside the loop read the base entries
         motionFinalIteration_ = false;
         ctl_.finalInner = false;
@@ -8370,6 +8762,7 @@ SimplecSnGrad simplecSnGrad(
         for (const AMIInterface& a : amis)
         {
             mask.insert(mask.end(), a.ownCell.size(), a.acmi ? scalar(1) : scalar(0));
+            amiHasAcmi_ = amiHasAcmi_ || a.acmi;
         }
         amiDdtMask_.copyFrom(mask);
     }

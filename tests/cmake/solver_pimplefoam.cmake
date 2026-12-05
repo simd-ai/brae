@@ -71,6 +71,23 @@ add_test(NAME pimple_pressure_reference_developed
                  ${PROJECT_SOURCE_DIR}/validation/pitzDaily
                  ${PROJECT_BINARY_DIR}/pimple_pressure_reference_developed_work)
 set_tests_properties(pimple_pressure_reference_developed PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 1800)
+
+# PIMPLE residualControl against real OpenFOAM pimpleFoam: pitzDaily from simpleFoam's iteration 50, 20 steps of PIMPLE 5 x 1
+# with every solve converged, under three residualControl blocks (p with tolerance and relTol; a pattern naming U and p; and with
+# momentumPredictor off, a U entry no residual passes beside the first one's p entry: U is never solved, so never tested). Every
+# step's outer-corrector count must be OpenFOAM's serial run's, and the fields within 10x OpenFOAM's own np2/np4 spread (the
+# developed-start gate's bound). Premises: OpenFOAM's count varies, is the one pimpleControl's rule gives on its own residuals,
+# every decision at least 1 % from its tolerance, and np2 and np4 end each step alike. Control (BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL,
+# the final residual tested and no test at the second corrector) red through the count; with the predictor off also
+# BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U (U recorded although unsolved). The unread-entry audit names no residualControl entry as
+# never read, and names the one key of an entry that neither code reads.
+add_test(NAME pimple_residual_control
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_residual_control_vs_openfoam.sh
+                 $<TARGET_FILE:brae_pimpleFoam>
+                 ${PROJECT_SOURCE_DIR}/validation/pitzDaily
+                 ${PROJECT_BINARY_DIR}/pimple_residual_control_work)
+set_tests_properties(pimple_residual_control PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 1200)
+
 # DIAGNOSTIC, not a gate: the same reference from the UNIFORM start. There k[N] - k[P] = 0 on every face, so
 # limitedLinear is decided by the rounding sign of grad(k); OpenFOAM's own serial and 2-rank runs choose differently on
 # 49% of the faces, and the bounds (U 1e-3, p 5e-3, one GB10 measurement) follow the compiler and the GPU target.
@@ -182,11 +199,25 @@ set_tests_properties(pimple_ncorrectors_typo_vs_openfoam PROPERTIES SKIP_RETURN_
 # allowed; the old behaviour as the control.
 add_test(NAME pimple_moving_restart_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_refusal.sh)
 set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
-# backward and CrankNicolson under a solid body's motion refused by name, both run on a laplacian-moved mesh; the control lifts
-# the refusals.
+# backward and CrankNicolson run under a solid body's motion and on a laplacian-moved mesh.
 add_test(NAME pimple_moving_ddt_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_ddt_refusal.sh)
 set_tests_properties(pimple_moving_ddt_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800 RESOURCE_LOCK brae_gpu
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+# backward and CrankNicolson 0.9 and 1 under a solid body's motion (movingCone moved whole, fixed and adjustable deltaT;
+# mixerVesselAMI2D's rotor under backward, refused by name under CrankNicolson), against OpenFOAM within 8e-9 (backward) and
+# 4e-8 (CrankNicolson), the rotor within 3e-4, one or two controls each (Arrhenius 6210643: worst 7.2e-10, 3.3e-9, rotor 2.3e-5).
+foreach(sbd_ddt IN ITEMS "backward" "CrankNicolson 0.9" "CrankNicolson 1")
+    if(sbd_ddt STREQUAL "backward")
+        set(sbd_name pimple_solid_body_backward_vs_openfoam)
+    elseif(sbd_ddt STREQUAL "CrankNicolson 0.9")
+        set(sbd_name pimple_solid_body_cranknicolson_vs_openfoam)
+    else()
+        set(sbd_name pimple_solid_body_cranknicolson1_vs_openfoam)
+    endif()
+    add_test(NAME ${sbd_name} COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_solid_body_ddt_vs_openfoam.sh)
+    set_tests_properties(${sbd_name} PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                         ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_SBD_DDT=${sbd_ddt}")
+endforeach()
 # a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
 add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
 set_tests_properties(pimple_mesh_update_control_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
@@ -285,6 +316,13 @@ add_test(NAME pimple_cranknicolson1_wedge_vs_openfoam COMMAND bash ${PROJECT_SOU
 set_tests_properties(pimple_cranknicolson1_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BW_DDT=CrankNicolson 1")
 
+# CrankNicolson's fvc::ddtCorr on a static mesh with a cyclic or a cyclicAMI pair (built channels, continuous, adjustable
+# deltaT, restarts both ways), eight controls, every arm within 3e-9 (Arrhenius 6210051: worst 2.2e-10; omitted on every
+# face as before 15.9).
+add_test(NAME pimple_cn_coupled_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cn_coupled_ddtcorr_vs_openfoam.sh)
+set_tests_properties(pimple_cn_coupled_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+
 add_test(NAME pimple_backward_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
 set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
@@ -305,6 +343,23 @@ set_tests_properties(pimple_cranknicolson1_moving_vs_openfoam PROPERTIES SKIP_RE
 
 add_test(NAME pimple_motion_final_entry_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_motion_final_entry_vs_openfoam.sh)
 set_tests_properties(pimple_motion_final_entry_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# Euler on a moving mesh, restarted from a write that holds V0 (movingCone, updateInterval 2): OpenFOAM writes V0 at every
+# write once V00 exists, Euler included, and a step without a move reads it. brae wrote V0 under backward and CrankNicolson
+# only, so a restart from its Euler write took V0 as the current volumes: 8.4e-3 from OpenFOAM's restart, now 2.3e-10. Every
+# arm (continuous from the seed, restarts both ways, the mesh moving every step, an adjustable deltaT) within 6e-9, two
+# controls and two premises red (Arrhenius 6208789).
+add_test(NAME pimple_euler_v0_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_euler_v0_restart_vs_openfoam.sh)
+set_tests_properties(pimple_euler_v0_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# phi_0 on a moving mesh (movingCone; Euler, backward, CrankNicolson 0.9, backward at updateInterval 2): OpenFOAM writes it
+# only when the start held one, then at every write as the flux the previous step left. brae wrote it under backward from
+# Sf & Uf_0 (3.8e-1 off) and under Euler not at all; now within 3.4e-10 of OpenFOAM's, U p phi Uf within 6.8e-10 (bound
+# 7e-9), three controls red (Arrhenius 6209101).
+add_test(NAME pimple_moving_phi0_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_phi0_vs_openfoam.sh)
+set_tests_properties(pimple_moving_phi0_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # controlDict's deltaT and end of run on RAS/pitzDaily: deltaT required, endTime by OpenFOAM's stopAt rule, a run with nothing to

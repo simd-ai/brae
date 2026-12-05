@@ -380,11 +380,34 @@ private:
     // Built once in the constructor, where the patch list is: a DeviceMesh cannot recover a patch type,
     // and polyMesh::calcDirections needs the EMPTY patches' face areas.
     SolutionDirections sd_;
-    // PIMPLE residualControl state: outer-loop convergence flag and iteration-2 reference residuals.
+    // PIMPLE residualControl (pimpleControl::criteriaSatisfied, pimpleControl.C:61-126). The time step's solves as
+    // OpenFOAM's solverPerformanceDict holds them for maxResidual (solutionControl.C:216-239): one entry a field, in the
+    // order of the fields' first solves (meshStateTemplates.C:33-58 empties the dictionary at the step's first solve and
+    // appends every solve after it), each with its first and its last solve's initial residual. The last solve's final
+    // residual is read by the control BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL alone.
+    struct OuterSolve
+    {
+        std::string field;
+        scalar first = 0;
+        scalar last = 0;
+        scalar lastFinal = 0;
+    };
+    std::vector<OuterSolve> outerSolves_;
+    // fieldData::initialResidual of each residualControl entry, in the entries' order (solutionControl.H:57-63): 0 from
+    // read() (solutionControl.C:82) until the second outer corrector stores it, and kept from one step to the next
+    std::vector<scalar> outerInitialResidual_;
     bool outerConverged_ = false;
     bool motionFinalIteration_ = false;
-    std::map<std::string, scalar> outerInitialResidual_;
-    bool outerCriteriaSatisfied(const DeviceSimpleResidual& res, int oc);
+    bool outerControlChecked_ = false;
+    int outerPass_ = 0;   // the outer corrector running, from 0 (pimpleStep)
+    void recordOuterSolve(
+        const std::string& field,
+        scalar initial,
+        scalar final);
+    void checkOuterResidualControl(bool meshMoves);
+    bool outerCriteriaSatisfied(
+        int corr,
+        int nOuter);
 public:
     // phi +/- mesh.phi() applied to one set of flux buffers (internal, boundary, cyclic, AMI).
     // sign -1 = fvc::makeRelative, +1 = fvc::makeAbsolute.
@@ -858,6 +881,19 @@ public:
     std::vector<scalar> phiOldBoundary() const { return phiOldBnd_.host(); }
     // phi_0 on the coupled patches: the interface flux at this step's top (cycPhiOld_, amiPhiOld_)
     std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxOld() const;
+    // phi_0 on a MOVING mesh. pimpleFoam never asks phi.oldTime() there: fvc::ddtCorr takes the Uf form whenever the mesh is
+    // dynamic (fvcDdt.C:217-228), so OpenFOAM holds phi_0 only when the start did. readOldTimeIfPresent reads it AUTO_WRITE
+    // and gives it an old level of its own (GeometricField.C:130-166), so storeOldTime keeps it written (GeometricField.C:
+    // 923-940), whatever the scheme; and storeOldTimes fills it at phi's first change of a step (`phi = mesh.Sf() & Uf()`
+    // after mesh.update(), pimpleFoam.C:150-160, or pEqn.H's), with the flux the previous step left. brae wrote phiOldInt_
+    // there, Sf & Uf_0 (oldFluxesFromFaceVelocity), 0.37 off the previous flux on movingCone under backward, and wrote it
+    // whether or not the start held phi_0 (Arrhenius 6202465). The driver says when the start holds it; pimpleStep keeps
+    // the flux at its top, before the step's first move rewrites it (correctPhi).
+    void setPhiOldCarried() { phiOldCarried_ = true; }
+    bool phiOldCarried() const { return phiOldCarried_; }
+    std::vector<scalar> phiCarriedInternal() const { return phiCarriedInt_.host(); }
+    std::vector<scalar> phiCarriedBoundary() const { return phiCarriedBnd_.host(); }
+    std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxCarried() const;
     std::vector<scalar> kOld() const { return kOld_.host(); }
     std::vector<scalar> kOldBoundary() const { return kbOld_.host(); }
     std::vector<scalar> e2Old() const { return e2Old_.host(); }
@@ -886,6 +922,8 @@ public:
     std::vector<vector> cnCorrDdt0UBoundary() const;
     std::vector<scalar> cnCorrDphidt0Internal() const { return cnCorrDphidt0Int_.host(); }
     std::vector<scalar> cnCorrDphidt0Boundary() const { return cnCorrDphidt0Bnd_.host(); }
+    // ...and its cyclic and cyclicAMI patch values, per patch (written with a value, as OpenFOAM's coupled fvsPatchField is)
+    std::vector<std::pair<label, std::vector<scalar>>> cnCorrDphidt0Interface() const;
     // A CrankNicolson restart's ddtCorr fields read from the start: a DDt0Field read so has startTimeIndex_ -2 (both of its
     // coefficients 1 + ocCoeff at once) and is evaluated on the first restarted step (its timeIndex the start's,
     // CrankNicolsonDdtScheme.C:48-61, 170-180)
@@ -894,6 +932,7 @@ public:
         const std::vector<vector>& ddt0UBoundary,
         const std::vector<scalar>& dphidt0Internal,
         const std::vector<scalar>& dphidt0Boundary,
+        const std::vector<std::pair<label, std::vector<scalar>>>& dphidt0Interface,
         long startIndex);
 
     // A backward or CrankNicolson restart: the old levels OpenFOAM holds at the first restarted step. GeometricField::readOldTimeIfPresent reads
@@ -913,6 +952,9 @@ public:
         std::vector<scalar> phi0Boundary;
         std::vector<scalar> k0;             // k or nuTilda; empty: as read
         std::vector<scalar> e20;            // epsilon or omega; empty: as read
+        // phi_0's cyclic and cyclicAMI patch values, per patch (empty: none read). Taken under CrankNicolson only, whose
+        // ddtCorrDdt0(phi) reads the pair's old-old flux; backward's pair refuses a restart's first step on its own
+        std::vector<std::pair<label, std::vector<scalar>>> phi0Interface;
         scalar deltaT0 = -1;                // runTime.deltaT0() at the first restarted step; <= 0 is refused
         long   startIndex = -1;             // the start's time index (uniform/time); the first restarted step is the next
     };
@@ -1476,10 +1518,27 @@ private:
     // so phiCorr is identically zero there. Measured on oscillatingInletACMI2D at t=0.01, OF's term is
     // 0 on inlet/outlet/walls/blockage and max 1.07e-04 on the two coupled patches.
     DeviceBuffer<scalar> amiPhiOld_, cycPhiOld_, amiFluxUold_, cycFluxUold_, ddtCorrIfOnes_;
+    // phi as the previous step left it, on a moving mesh whose start held phi_0 (setPhiOldCarried)
+    bool phiOldCarried_ = false;
+    DeviceBuffer<scalar> phiCarriedInt_, phiCarriedBnd_, cycPhiCarried_, amiPhiCarried_;
     // backward's second levels on a cyclic pair: phi.oldTime().oldTime() and flux(U.oldTime().oldTime()) (advanceTime)
     DeviceBuffer<scalar> cycPhiOld2_, cycFluxUold2_;
+    // ...and a cyclicAMI's phi.oldTime().oldTime(), which CrankNicolson's ddtCorrDdt0(phi) reads on the pair's faces
+    DeviceBuffer<scalar> amiPhiOld2_;
+    // a coupled patch's per-face values split by patch, in the order cycRuns_ / amiRuns_ lay them out
+    std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxFrom(
+        const DeviceBuffer<scalar>& cyc,
+        const DeviceBuffer<scalar>& ami) const;
+    // ...and the reverse: per-patch values laid out as cyc_ / ami_ hold them, every patch of the pair present or a throw
+    // naming `what`
+    void interfacePatchFluxInto(
+        const std::vector<std::pair<label, std::vector<scalar>>>& byPatch,
+        DeviceBuffer<scalar>& cyc,
+        DeviceBuffer<scalar>& ami,
+        const char* what) const;
     // the interface ddtCorr's mask, per source face of ami_: 1 on a cyclicACMI's, 0 on a plain cyclicAMI's (the note above)
     DeviceBuffer<scalar> amiDdtMask_;
+    bool amiHasAcmi_ = false;   // any face of ami_ is a cyclicACMI's (setAmiDdtMask)
     // y_ and what rides on it (wallN_, hmax_, hwn_), at construction and on every move (refreshWallDistance)
     void computeWallDistance(
         const PrimitiveMesh& m,
@@ -1494,6 +1553,9 @@ private:
     // and ddtCorrDdt0(phi) (internal and boundary faces), with the time index they were created at and last evaluated at;
     // -1 = not created yet
     DeviceBuffer<scalar> cnCorrDdt0U_[3], cnCorrDdt0Ub_[3], cnCorrDphidt0Int_, cnCorrDphidt0Bnd_;
+    // ddtCorrDdt0(phi) on the pair's faces, which the boundary layout skips: the cyclic's (cyc_ order) and the cyclicAMI's
+    // (ami_ order); empty on a mesh without one
+    DeviceBuffer<scalar> cnCorrDphidt0Cyc_, cnCorrDphidt0Ami_;
     long   cnCorrStart_ = -1;
     long   cnCorrEvaluated_ = -1;
     // the time index from which phi's old-old level exists (CrankNicolson): ddtCorr's first evaluation, or before the first
