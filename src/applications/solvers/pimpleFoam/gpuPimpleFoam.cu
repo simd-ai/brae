@@ -1124,7 +1124,26 @@ try
                 if (hasU)
                 {
                     const FieldData<vector> fdU = readField<vector>(fieldDir + "/ddtCorrDdt0(U)");
-                    const std::vector<vector> cells = buildField<vector>(fdU, fvp, nC).internal;
+                    GeometricField<vector> fU = buildField<vector>(fdU, fvp, nC);
+                    const std::vector<vector> cells = fU.internal;
+                    // A constraint patch (wedge, symmetry, symmetryPlane) is written without a value and evaluated from the
+                    // field's cells by its constructor (wedgeFvPatchField.C:80-93, basicSymmetryFvPatchField.C:62-67), as U_0's
+                    // are above; fvc::ddtCorr's interpolate reads it on the patch's faces, whose coupling coefficient a
+                    // constraint patch does not zero (ddtScheme.C:173-185). brae took zeros there. CONTROL
+                    // BRAE_CONTROL_CN_RESTART_DDT0_BOUNDARY_UNEVALUATED=1: zeros, as before.
+                    static const bool ddt0Unevaluated =
+                        std::getenv("BRAE_CONTROL_CN_RESTART_DDT0_BOUNDARY_UNEVALUATED") != nullptr;
+                    const auto evaluatedOnRead = [&fvp](std::size_t pi)
+                    {
+                        const std::string& t = fvp[pi].type;
+                        return t == "wedge"
+                            || t == "symmetry"
+                            || t == "symmetryPlane";
+                    };
+                    if (!ddt0Unevaluated)
+                    {
+                        fU.evaluateBoundaryWhere(evaluatedOnRead);
+                    }
                     std::vector<vector> bnd;
                     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                     {
@@ -1141,7 +1160,18 @@ try
                                 pd = &b;
                             }
                         }
-                        if (!pd || !pd->hasValue)
+                        if ((!pd || !pd->hasValue) && !ddt0Unevaluated && evaluatedOnRead(pi))
+                        {
+                            const std::vector<vector>& v = fU.boundary[pi]->value();
+                            if (v.size() != n)
+                            {
+                                throw std::runtime_error("gpuPimpleFoam: ddtCorrDdt0(U)'s " + fvp[pi].type + " patch "
+                                                         + fvp[pi].name + " evaluated to " + std::to_string(v.size())
+                                                         + " values for " + std::to_string(n) + " faces");
+                            }
+                            bnd.insert(bnd.end(), v.begin(), v.end());
+                        }
+                        else if (!pd || !pd->hasValue)
                         {
                             bnd.insert(bnd.end(), n, vector{0, 0, 0});
                         }
