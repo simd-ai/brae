@@ -36,6 +36,11 @@
 #   BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1      A9: the term applied across the cyclicAMI
 #   BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1      O: the start's phi_0 pair values not read
 #   BRAE_CONTROL_CN_PAIR_DPHIDT0_UNREAD=1   O: the start's ddtCorrDdt0(phi) pair values not read (left zero)
+# MEASURED (Arrhenius 6210051, GH200), every arm's worst entry: C9 1.4e-11, C1 2.8e-11, A9 2.1e-10, V 3.0e-11 (write times
+# 3.7e-15), O 4.8e-12, B 1.7e-11, R 1.3e-11, AO 1.3e-11, AB 2.2e-10; BOUND 3e-9 and TIMES 4e-14, ten times the worst. Red:
+# P 15.9; CN_PAIR_OMITTED 15.9 (C9) and 13.0 (A9), as develop's binary (15.9, C1 28.3, A9 13.7); CN_CYCLIC_PAIR_OMITTED 0.10;
+# CN_CYCLIC_EULER_FORM 0.10; CN_PAIR_AGED_OLDOLD 0.15; CN_AMI_PAIR_APPLIED 0.44; CN_PAIR_PHI0_UNREAD 0.45;
+# CN_PAIR_DPHIDT0_UNREAD 0.22.
 # BRAE_CNP_BOUND=report prints every figure and judges none (how the bounds are measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -43,8 +48,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_CNP_BOUND:-report}
-TIMES=${BRAE_CNP_TIMES:-report}
+BOUND=${BRAE_CNP_BOUND:-3e-9}
+TIMES=${BRAE_CNP_TIMES:-4e-14}
 [ "$BOUND" = report ] && TIMES=report
 FIELDS='U p phi phi_0 ddt0(U) ddtCorrDdt0(U) ddtCorrDdt0(phi)'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }

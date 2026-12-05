@@ -34,12 +34,12 @@ Ordered by value against cost, not by ambition.
 
 - **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
   OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
-- **`CrankNicolson` across coupled pairs** — `pimpleFoam` omits `ddtCorr` across cyclic and cyclicAMI pairs under
-  CrankNicolson and says so in a notice. Euler and backward apply it across a cyclic pair as OpenFOAM does
-  (OpenFOAM applies none across a plain cyclicAMI; `cyclicACMI` is refused by default).
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, a `cyclicACMI`, and
+  a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI runs (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
-  input file's value there. The solve itself does not read those entries.
+  input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
+  cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
 - **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
   (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
 - **`backward` and `CrankNicolson` under a solid body's motion** — refused by name. They run the same code as on a
@@ -86,6 +86,12 @@ Ordered by value against cost, not by ambition.
   evaluates `ddtCorrDdt0(U)`'s wedge and symmetry values as OpenFOAM's constructors do (#175). On a static movingCone
   every arm is within 1.3e-8 of OpenFOAM, restarts against OpenFOAM's own restart (4.3e-4 before). Under CrankNicolson
   `U_0` and the turbulence fields' `_0` are written from the first step, as OpenFOAM writes them.
+- **`CrankNicolson` across coupled pairs** — `pimpleFoam` applies CrankNicolson's `ddtCorr` on every face of a static
+  mesh with a cyclic or cyclicAMI pair, but a plain cyclicAMI's, where OpenFOAM zeroes the coefficient
+  (`ddtScheme.C:174-185`). It used to omit the correction on every face of such a mesh, under a notice. The pair's
+  values of `ddtCorrDdt0(phi)` and `phi_0` are written and read as OpenFOAM writes them. On built 2-D channels,
+  continuous at off-centring 0.9 and 1, under an adjustable time step and restarted both ways, every entry is within
+  2.2e-10 of OpenFOAM (15.9 before).
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
