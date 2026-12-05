@@ -52,6 +52,11 @@
 #     the 20 write times within 4.0e-12; premise P 0 (RS 3: 3.5e-11). So BOUND 2e-8, BOUND_O 2e-9, TIMES 5e-11, PREMISE 4e-10,
 #     ten times each, rounded up. Controls: OLDOLD 1.0e+1, OLD 1.1e-2 (C); RESTART_OLD2_BOUNDARY_COPY 8.5e-8 (O; from step 3,
 #     where the levels hardly differ, 3.9e-9: hence RS 2), RESTART_U0_BOUNDARY_UNEVALUATED 4.1e-7 (O)
+#   CrankNicolson (job 6203747), 0.9 and 1: C 7.6e-10 and 1.1e-9, R 6.0e-10 and 6.3e-10, O 6.1e-10 and 7.2e-10, B 2.6e-10
+#     and 2.3e-10, A 4.7e-9 and 1.26e-8 (times within 4.0e-12), within the same bounds; before (job 6203270, the stored patch
+#     values not read) C 4.3e-4 and 4.1e-4. Controls: OLDOLD 2.9e+2 and 3.6e+2, OLD 4.3e-4 and 4.1e-4 (C);
+#     RESTART_OLD2_BOUNDARY_COPY 7.1e-7 and 9.8e-7, RESTART_U0_BOUNDARY_UNEVALUATED 1.0e-6 and 1.3e-6,
+#     CN_RESTART_DDT0_BOUNDARY_UNEVALUATED 4.8e-7 and 6.8e-7 (O)
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

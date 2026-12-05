@@ -68,6 +68,10 @@
 #   BRAE_CONTROL_RESTART_V00_UNSET=1                   R, as backward's
 #   BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1               B, as backward's
 #   BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1      B1: U_0 written from the second step, as backward's
+#   MEASURED (Arrhenius 6203747, 2026-12-05), CrankNicolson 0.9: C 1.3e-9, I 3.4e-10, IO 7.9e-11, M 4.7e-10, R 7.3e-10,
+#   O 6.8e-10, B 7.4e-10, R1 2.0e-10, O1 2.0e-10, B1 4.7e-11, A 6.2e-9 (times within 4.0e-12), all within BOUND; before the
+#   moving forms 8.8 at step 2 (6148418). Controls 2.9e-4 (CN_MESH_PHI_RAW on C) to 3.9e+1. CrankNicolson 1: the same order
+#   but A 2.9e-8, p alone (U, phi, Uf within 1.2e-10).
 # BRAE_BM_BOUND=report prints every figure and judges none (how the bounds above were measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u

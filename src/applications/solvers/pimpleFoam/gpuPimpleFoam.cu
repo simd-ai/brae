@@ -217,34 +217,24 @@ try
     if (std::filesystem::exists(caseDir + "/constant/dynamicMeshDict"))
         vclMotion = readVelocityComponentLaplacian(readDict(caseDir + "/constant/dynamicMeshDict"));
 
-    // CrankNicolson on a moving mesh is refused by name: its moving-mesh forms (V0 in its ddt0 and its own meshPhi,
-    // CrankNicolsonDdtScheme.C) are not ported, and this driver would run Euler's there. Measured on movingCone, every solve
-    // tight, against OpenFOAM v2412 serial (Arrhenius 6147444, 6148418): CrankNicolson 0.9 8.8 at step 2 (Euler 3.8e-07).
-    // backward is ported on a velocityComponentLaplacian mesh: the old-old volumes, its own mesh flux, a later outer
-    // corrector's move and the restart levels, held within 2e-8 of OpenFOAM by tests/pimple_backward_moving_vs_openfoam.sh
-    // (before them, 2.6e-02 at step 3). Under a solid body's motion it runs the same code, but no gate holds it there, so it is
-    // refused by name until one does.
+    // backward and CrankNicolson are ported on a velocityComponentLaplacian mesh: the old-old volumes, the scheme's own mesh
+    // flux, a later outer corrector's move and the restart levels (CrankNicolson's ddt0 weighted by V0 and V00, meshPhiCN_0 and
+    // fvcDdtUfCorr with ddtCorrDdt0(Uf), CrankNicolsonDdtScheme.C), held against OpenFOAM by
+    // tests/pimple_backward_moving_vs_openfoam.sh under backward, CrankNicolson 0.9 and CrankNicolson 1 (before them, backward
+    // 2.6e-02 at step 3 and CrankNicolson 0.9 8.8 at step 2, Arrhenius 6147444, 6148418). Under a solid body's motion they run
+    // the same code, but no gate holds them there, so each is refused by name until one does.
     // CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: no refusal.
     {
         static const bool movingDdtAllowed = std::getenv("BRAE_CONTROL_MOVING_DDT_ALLOWED") != nullptr;
-        if ((meshMotion.active || vclMotion.active)
-            && !movingDdtAllowed
-            && ddtScheme == DdtScheme::CrankNicolson)
-        {
-            throw std::runtime_error("brae: ddtSchemes CrankNicolson on a moving mesh is not ported: OpenFOAM weights its "
-                                     "old levels by their own volumes and makes the flux relative with the scheme's own "
-                                     "mesh flux (CrankNicolsonDdtScheme.C); this driver would run Euler's forms there. "
-                                     "Refusing rather than running another scheme (movingCone: 8.8 from OpenFOAM at step 2). "
-                                     "Euler and backward are ported on a moving mesh.");
-        }
         if (meshMotion.active
             && !movingDdtAllowed
-            && ddtScheme == DdtScheme::backward)
+            && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson))
         {
-            throw std::runtime_error("brae: ddtSchemes backward under a solid body's motion is not validated: backward's "
-                                     "moving-mesh forms are gated against OpenFOAM on a velocityComponentLaplacian mesh "
-                                     "only. Refusing rather than running it ungated. Euler runs under a solid body's "
-                                     "motion.");
+            const std::string name = ddtScheme == DdtScheme::backward ? "backward" : "CrankNicolson";
+            throw std::runtime_error("brae: ddtSchemes " + name + " under a solid body's motion is not validated: " + name
+                                     + "'s moving-mesh forms are gated against OpenFOAM on a velocityComponentLaplacian "
+                                       "mesh only. Refusing rather than running it ungated. Euler runs under a solid "
+                                       "body's motion.");
         }
     }
 
@@ -448,11 +438,14 @@ try
     // 5.2e-02 -- and OpenFOAM restarted from brae's write likewise. CONTROL BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1: the
     // start's points not read (constant/polyMesh's), as before.
     // A backward restart reads the levels a moving mesh carries (meshPhi, V0, Uf_0, U_0), or from a run's first write,
-    // which carries meshPhi and V0 but neither U_0 nor Uf_0, takes backward's one-level start as OpenFOAM's does; both are
-    // held against OpenFOAM's restart from the same write by tests/pimple_backward_moving_vs_openfoam.sh.
+    // which carries meshPhi and V0 but neither U_0 nor Uf_0, takes backward's one-level start as OpenFOAM's does; a
+    // CrankNicolson restart reads meshPhi, V0, U_0, meshPhiCN_0, ddtCorrDdt0(U) and ddtCorrDdt0(Uf), which its writes carry
+    // from the first step, and Uf_0 from the third; each is held against OpenFOAM's restart from the same write by
+    // tests/pimple_backward_moving_vs_openfoam.sh.
     // STILL REFUSED, by name: a restart with no polyMesh/points at its start (a write from before brae wrote them, which
-    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart, and a backward restart from a
-    // write without meshPhi or V0, or with one of U_0 and Uf_0 alone (no gate holds those), until each is validated. CONTROL
+    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart, a backward restart from a write
+    // without meshPhi or V0, or with one of U_0 and Uf_0 alone, and a CrankNicolson restart from a write without one of its
+    // levels (no gate holds those), until each is validated. CONTROL
     // BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
     bool movingRestartPoints = false;
     // OF polyMesh::moving() and oldPoints(): a mesh is moving from its first move, or from a start that carries meshPhi or V0
@@ -510,12 +503,30 @@ try
                           "second step on)";
                 }
             }
+            else if (ddtScheme == DdtScheme::CrankNicolson)
+            {
+                std::string missing;
+                for (const char* level : {"meshPhi", "V0", "U_0", "meshPhiCN_0", "ddtCorrDdt0(U)", "ddtCorrDdt0(Uf)"})
+                {
+                    const std::string f = fieldDir + "/" + level;
+                    if (!std::filesystem::exists(f) && !std::filesystem::exists(f + ".gz"))
+                    {
+                        missing += std::string(missing.empty() ? "" : ", ") + level;
+                    }
+                }
+                if (!missing.empty())
+                {
+                    why = "a CrankNicolson restart of a moving mesh from a write without " + missing
+                        + " is not validated (a write carries meshPhi, V0, U_0, meshPhiCN_0, ddtCorrDdt0(U) and "
+                          "ddtCorrDdt0(Uf) from a run's first step on)";
+                }
+            }
             if (!why.empty())
             {
                 throw std::runtime_error(
                     "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
                     + "): " + why + ". Refused: start the moving mesh from its initial time, or from a brae or OpenFOAM "
-                    "write of a velocityComponentLaplacian mesh under Euler or backward.");
+                    "write of a velocityComponentLaplacian mesh under Euler, backward or CrankNicolson.");
             }
         }
         if (moving && ownPoints && !pointsUnread)

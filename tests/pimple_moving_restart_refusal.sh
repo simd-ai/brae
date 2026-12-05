@@ -3,12 +3,15 @@
 #
 # WHAT IT HOLDS. A velocityComponentLaplacian mesh under Euler restarts from the start time's polyMesh/points and the state
 # written beside them (pimple_moving_restart_vs_openfoam), and under backward from a write carrying meshPhi and V0, with U_0
-# and Uf_0 together or neither (a run's first write; pimple_backward_moving_vs_openfoam judges both). The rest is refused
-# until validated, each by name:
+# and Uf_0 together or neither (a run's first write; pimple_backward_moving_vs_openfoam judges both), and under CrankNicolson
+# from a write carrying meshPhi, V0, U_0, meshPhiCN_0, ddtCorrDdt0(U) and ddtCorrDdt0(Uf) (every write from the first). The
+# rest is refused until validated, each by name:
 #   A  a restart whose start carries no polyMesh/points (a write from before brae wrote a moved mesh's points; OpenFOAM would
 #      take an earlier time's, or constant/polyMesh's): brae's own write with them removed;
 #   B  a backward restart from a write with U_0 but no Uf_0: the case under backward, its second write without Uf_0; B1 and
 #      B2, from its first write (neither) and its second (both), run;
+#   N  a CrankNicolson 0.9 restart from a write without meshPhiCN_0: its first write with that file removed; N1, from the
+#      first write as written, runs;
 #   C  a solid body's restart (not validated): the case's whole mesh as a solidBody zone (topoSet), oscillatingLinearMotion;
 #   D  the same case on a static mesh (staticFvMesh, the cone a fixedValue (1 0 0)) restarted from brae's write: runs.
 # THE FIXTURE: pimpleFoam/laminar/movingCone (velocityComponentLaplacian), every laplacian and snGrad `uncorrected` (the shipped
@@ -38,7 +41,7 @@ say()   # <text> <PASS|FAIL>
     return 0
 }
 
-stage()   # <dir> <moving|backward|solid|static>
+stage()   # <dir> <moving|backward|cranknicolson|solid|static>
 {
     cp -r "$ST" "$1"
     python3 - "$1" "$2" <<'EOF'
@@ -71,6 +74,8 @@ sub(fs, r'(laplacianSchemes\s*\{\s*default\s+)Gauss linear corrected;', r'\1Gaus
 sub(fs, r'(snGradSchemes\s*\{\s*default\s+)corrected;', r'\1uncorrected;')
 if kind == 'backward':
     sub(fs, r'(ddtSchemes\s*\{\s*default\s+)Euler;', r'\1backward;')
+if kind == 'cranknicolson':
+    sub(fs, r'(ddtSchemes\s*\{\s*default\s+)Euler;', r'\1CrankNicolson 0.9;')
 if kind == 'solid':
     open(d + '/constant/dynamicMeshDict', 'w').write(
         'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      dynamicMeshDict;\n}\n\n'
@@ -153,6 +158,18 @@ restartFrom "$W/backward" 1e-05 "$W/B2"
 sed -i 's/^\(endTime *\)[^;]*;/\11.5e-05;/' "$W/B2/system/controlDict"
 ran "B2: a backward restart from a write carrying meshPhi, V0, U_0 and Uf_0" "$W/B2"
 [ -d "$W/B2/1.5e-05" ] || say "B2: the backward restart wrote 1.5e-05" FAIL
+
+start cranknicolson "$W/cn"
+for f in meshPhi V0 U_0 meshPhiCN_0 "ddtCorrDdt0(U)" "ddtCorrDdt0(Uf)"; do
+    [ -f "$W/cn/5e-06/$f" ] || { echo "FAIL: the CrankNicolson start's first write holds no $f; the premise moved"; exit 1; }
+done
+restartFrom "$W/cn" 5e-06 "$W/N"
+rm -f "$W/N/5e-06/meshPhiCN_0" "$W/N/5e-06/meshPhiCN_0.gz"
+refused "N: a CrankNicolson restart from a write without meshPhiCN_0" "$W/N" \
+    "a CrankNicolson restart of a moving mesh from a write without meshPhiCN_0"
+restartFrom "$W/cn" 5e-06 "$W/N1"
+ran "N1: a CrankNicolson restart from the first write (meshPhi, V0, U_0 and its DDt0 fields)" "$W/N1"
+[ -d "$W/N1/1e-05" ] || say "N1: the CrankNicolson restart wrote 1e-05" FAIL
 
 start solid "$W/solid"
 restartFrom "$W/solid" 5e-06 "$W/C"
