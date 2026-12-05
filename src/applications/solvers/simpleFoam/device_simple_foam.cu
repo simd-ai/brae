@@ -5674,7 +5674,7 @@ SimplecSnGrad simplecSnGrad(
         // 2. meshPhi = sweptVol/deltaT, per face (OF fvMesh::movePoints stores this as mesh.phi()).
         //    KEPT, not applied here. See makeFluxRelative() for where fvc::makeRelative belongs and why
         //    doing it at the move was wrong.
-        ageMeshPhi(deltaT);
+        ageMeshPhi(deltaT, true);
         meshPhi_ = meshPhi(m, oldPoints, newPoints, deltaT);
         meshPhiValid_ = true;
         if (stageDumpActive())
@@ -5703,20 +5703,38 @@ SimplecSnGrad simplecSnGrad(
         return meshPhi_;
     }
 
-    void DeviceSimpleSolver::ageMeshPhi(scalar deltaT)
+    void DeviceSimpleSolver::ageMeshPhi(scalar deltaT, bool move)
     {
         if (timeIndex_ >= 0 && meshPhiIndex_ == timeIndex_)
         {
             return;   // a later update in the same step: mesh.phi() keeps its old level (no storeOldTimes)
         }
-        if (meshPhiValid_ && !meshPhi_.empty())
+        // A move after the flux exists asks for its old level (fvMesh::movePoints), which makes or ages it; a step without a
+        // move ages it only if it exists. brae aged it at every new index. MEASURED on movingCone under CrankNicolson 0.9, the
+        // mesh updated every second step: the move at step 2 creates mesh.phi() with no old level, and CrankNicolson's meshPhi
+        // first asks for one at step 3, after fvMesh::phi() has zeroed the flux, so OpenFOAM's is zero where brae's was step
+        // 2's flux: meshPhiCN_0 that far off at step 3, phi 1.1e+01 (Arrhenius 6203481). CONTROL
+        // BRAE_CONTROL_MESH_PHI_OLD_ALWAYS=1: aged at every new index, as before.
+        static const bool always = std::getenv("BRAE_CONTROL_MESH_PHI_OLD_ALWAYS") != nullptr;
+        if (meshPhiValid_ && !meshPhi_.empty() && (always || move || meshPhiHasOld_))
         {
             meshPhiOld_ = meshPhi_;
+            meshPhiHasOld_ = true;
         }
         meshPhiIndex_ = timeIndex_;
         // dt0 as advanceTime will take it: the last step's, or a restart's runTime.deltaT0() at its first step
         const scalar dt0 = (deltaT_ > scalar(0)) ? deltaT_ : restartDeltaT0_;
         meshPhiC_ = (ddtScheme_ == DdtScheme::backward && dt0 > scalar(0)) ? deltaT/(deltaT + dt0) : scalar(0);
+    }
+
+    void DeviceSimpleSolver::meshPhiOldAsked() const
+    {
+        static const bool always = std::getenv("BRAE_CONTROL_MESH_PHI_OLD_ALWAYS") != nullptr;
+        if (!meshPhiHasOld_ && !always && !meshPhi_.empty())
+        {
+            meshPhiOld_ = meshPhi_;
+            meshPhiHasOld_ = true;
+        }
     }
 
     std::vector<scalar> DeviceSimpleSolver::schemeMeshPhi() const
@@ -5749,6 +5767,7 @@ SimplecSnGrad simplecSnGrad(
                     throw std::runtime_error("brae: CrankNicolson's meshPhiCN_0 has " + std::to_string(cnMeshPhi0_.size())
                                              + " values where the mesh has " + std::to_string(meshPhi_.size()) + " faces");
                 }
+                meshPhiOldAsked();   // coef0*mesh.phi().oldTime()
                 const std::vector<scalar>& old = meshPhiOld_.size() == meshPhi_.size() ? meshPhiOld_ : meshPhi_;
                 const scalar coef0 = (timeIndex_ > cnMeshPhi0Start_ + 1) ? scalar(1) + oc : scalar(1);
                 for (std::size_t f = 0; f < cnMeshPhi0_.size(); ++f)
@@ -5770,6 +5789,10 @@ SimplecSnGrad simplecSnGrad(
             return out;
         }
         static const bool raw = std::getenv("BRAE_CONTROL_BACKWARD_MESH_PHI_RAW") != nullptr;
+        if (ddtScheme_ == DdtScheme::backward && !raw)
+        {
+            meshPhiOldAsked();   // backward's meshPhi asks for mesh.phi().oldTime() at every call, its coefficient 0 or not
+        }
         if (raw || meshPhiC_ == scalar(0) || meshPhi_.empty())
         {
             return meshPhi_;

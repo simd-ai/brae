@@ -249,7 +249,7 @@ public:
     // (storeOldVol runs in movePoints only, fvMesh.C:164-203), as Vold_ does here.
     void zeroMeshPhi(label nFaces, scalar deltaT)
     {
-        ageMeshPhi(deltaT);
+        ageMeshPhi(deltaT, false);
         meshPhi_.assign(static_cast<std::size_t>(nFaces), scalar(0));
         meshPhiValid_ = true;
     }
@@ -279,6 +279,7 @@ public:
         meshPhi_ = mp;
         meshPhiValid_ = true;
         meshPhiIndex_ = timeIndex_;
+        meshPhiHasOld_ = false;   // read without an old level: the constructor asks for none
     }
 
     // V0 read from a start (fvMesh.C:306-325): the old volumes, and V00 made from them ((void)V00() there, fvMeshGeometry.C)
@@ -1498,10 +1499,14 @@ private:
     // mesh.phi() from the last move (per mesh face, internal then boundary). Held rather than applied at
     // the move: fvc::makeRelative belongs at the end of the pressure corrector. See makeFluxRelative.
     std::vector<scalar> meshPhi_;
-    // mesh.phi().oldTime(): the flux meshPhi_ held when the time index last moved on (fvMesh::movePoints asks for it, and
-    // fvMesh::phi()'s zeroing at a step without a move ages it too, GeometricField::storeOldTimes). Empty until then, when
-    // OpenFOAM's oldTime() would be made from the current flux.
-    std::vector<scalar> meshPhiOld_;
+    // mesh.phi().oldTime(), and whether OpenFOAM has made it yet. GeometricField::oldTime makes it, a copy of the flux as it
+    // stands, the first time anything asks for it (GeometricField.C:945-973): fvMesh::movePoints at every move after the one
+    // that created the flux (fvMesh.C:969-979), backward's meshPhi at every call, CrankNicolson's at the first evaluation of
+    // meshPhiCN_0. From then on a new time index ages it (storeOldTimes), at a move or at fvMesh::phi()'s zeroing of a step
+    // without one; before, that zeroing ages nothing (GeometricField.C:904-919). Mutable: schemeMeshPhi makes it, as
+    // OpenFOAM's scheme does, lazily.
+    mutable std::vector<scalar> meshPhiOld_;
+    mutable bool meshPhiHasOld_ = false;
     // CrankNicolson's meshPhiCN_0 (schemeMeshPhi): its values, its startTimeIndex (-1 not created, -2 read) and the time
     // index it was last evaluated at. Mutable: OpenFOAM evaluates it lazily, at the first fvc::meshPhi of a time index
     mutable std::vector<scalar> cnMeshPhi0_;
@@ -1512,7 +1517,9 @@ private:
     // At the first mesh update of a time index: the old mesh flux aged and backward's coefficient taken. This runs before
     // advanceTime, so deltaT_ is still the last step's (dt0), or 0: a restart's dt0 then, else the first step, where
     // OpenFOAM's dt0 is GREAT.
-    void ageMeshPhi(scalar deltaT);
+    void ageMeshPhi(scalar deltaT, bool move);
+    // mesh.phi().oldTime() asked for by a ddt scheme's meshPhi: made now, from the flux as it stands, if it does not exist
+    void meshPhiOldAsked() const;
     // fvc::ddtCorr's old fluxes on the mesh's current areas, mesh.Sf() & Uf.oldTime() (and & Uf.oldTime().oldTime() under
     // backward): advanceTime's, and again after a later move in the same step
     void oldFluxesFromFaceVelocity();
