@@ -4047,16 +4047,45 @@ SimplecSnGrad simplecSnGrad(
             static const bool cnNoCorr = std::getenv("BRAE_CONTROL_CN_NO_DDTCORR") != nullptr;
             // CONTROL BRAE_CONTROL_CN_UF_DDTCORR_OMITTED=1: CrankNicolson's correction omitted on a moving mesh, as before
             static const bool cnUfOmitted = std::getenv("BRAE_CONTROL_CN_UF_DDTCORR_OMITTED") != nullptr;
-            if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || hasCyclic_ || hasAMI_ || cnNoCorr))
+            // On a mesh with a coupled pair the correction runs on every face, as OpenFOAM's: fvcDdtPhiCoeff zeroes the coupling
+            // coefficient where U fixes its value and on isA<cyclicAMIFvPatch> (ddtScheme.C:174-185), which a plain cyclicAMI
+            // and a cyclicPeriodicAMI are (cyclicAMIFvPatch.C:42-48) and a cyclic is not. brae omitted it on EVERY face of
+            // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
+            // Still refused by name: a moving mesh with a pair (its fvcDdtUfCorr reads the pair's face velocity two levels
+            // back, which brae does not carry), a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58, and
+            // its masked areas are not ported here), and a rotational cyclic (the pair's flux of U.oldTime() is not rotated).
+            static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
+            const bool cnPair = hasCyclic_ || hasAMI_;
+            if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
             {
-                // A coupled interface's phi.oldTime().oldTime() and Uf.oldTime().oldTime() are not carried here. Omitted with
-                // a notice rather than run under another form.
+                if (ufActive_)
+                {
+                    throw std::runtime_error(
+                        "brae: PIMPLE/ddtCorr under CrankNicolson on a moving mesh with a cyclic or cyclicAMI pair. Its "
+                        "correction (CrankNicolsonDdtScheme::fvcDdtUfCorr) reads the pair's face velocity two time levels "
+                        "back, which brae does not carry; refused rather than apply another form.");
+                }
+                if (amiHasAcmi_)
+                {
+                    throw std::runtime_error(
+                        "brae: PIMPLE/ddtCorr under CrankNicolson across a cyclicACMI. OpenFOAM applies it on the "
+                        "cyclicACMI's faces (ddtScheme.C:174-185 zeroes a cyclicAMI's only), which is not ported; refused "
+                        "rather than apply another form.");
+                }
+                if (hasCyclic_ && cyc_.rotational)
+                {
+                    throw std::runtime_error(
+                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. The pair's flux of the old "
+                        "velocity takes the neighbour's value unrotated here; refused rather than apply another form.");
+                }
+            }
+            if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || (cnPair && cnPairOmitted) || cnNoCorr))
+            {
                 if (!ddtCorrNoticed_)
                 {
                     ddtCorrNoticed_ = true;
                     noticeIgnored("PIMPLE/ddtCorr",
-                                  "brae implements CrankNicolson's fvc::ddtCorr without cyclic or AMI interfaces; this case "
-                                  "has such an interface, so the correction is omitted");
+                                  "CrankNicolson's fvc::ddtCorr is omitted on every face (a CONTROL is set)");
                 }
             }
             else if (ddtScheme_ == DdtScheme::CrankNicolson)
@@ -4152,6 +4181,10 @@ SimplecSnGrad simplecSnGrad(
                     {
                         zeros(cnCorrDphidt0Int_, phiOldInt_.size());
                         zeros(cnCorrDphidt0Bnd_, phiOldBnd_.size());
+                        // ...and on the pair's faces, which the boundary layout skips: ddtCorrDdt0(phi)'s cyclic and cyclicAMI
+                        // patch values, created zero with the rest
+                        zeros(cnCorrDphidt0Cyc_, cycPhiOld_.size());
+                        zeros(cnCorrDphidt0Ami_, amiPhiOld_.size());
                     }
                     cnCorrStart_ = n;
                     cnCorrEvaluated_ = n;
@@ -4190,6 +4223,30 @@ SimplecSnGrad simplecSnGrad(
                         }
                         update(cnCorrDphidt0Int_, rDtCoef0, phiOldInt_, firstEvaluation ? phiOldInt_ : phiOld2Int_);
                         update(cnCorrDphidt0Bnd_, rDtCoef0, phiOldBnd_, firstEvaluation ? phiOldBnd_ : phiOld2Bnd_);
+                        // the pair's faces on the same clock. cycPhiOld2_ and amiPhiOld2_ are aged in advanceTime from the
+                        // first step on, so at the first evaluation they hold the step before phi's old-old level existed:
+                        // the old level is the copy OpenFOAM makes (GeometricField::oldTime). CONTROL
+                        // BRAE_CONTROL_CN_PAIR_AGED_OLDOLD=1: the aged level at the first evaluation too
+                        static const bool pairAged = std::getenv("BRAE_CONTROL_CN_PAIR_AGED_OLDOLD") != nullptr;
+                        const bool pairFirst = firstEvaluation && !pairAged;
+                        if (cnCorrDphidt0Cyc_.size() && cnCorrDphidt0Cyc_.size() == cycPhiOld_.size())
+                        {
+                            if (!pairFirst && cycPhiOld2_.size() != cycPhiOld_.size())
+                            {
+                                throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr on a cyclic pair with no old-old "
+                                                         "flux on the pair");
+                            }
+                            update(cnCorrDphidt0Cyc_, rDtCoef0, cycPhiOld_, pairFirst ? cycPhiOld_ : cycPhiOld2_);
+                        }
+                        if (cnCorrDphidt0Ami_.size() && cnCorrDphidt0Ami_.size() == amiPhiOld_.size())
+                        {
+                            if (!pairFirst && amiPhiOld2_.size() != amiPhiOld_.size())
+                            {
+                                throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr on a cyclicAMI with no old-old "
+                                                         "flux on the pair");
+                            }
+                            update(cnCorrDphidt0Ami_, rDtCoef0, amiPhiOld_, pairFirst ? amiPhiOld_ : amiPhiOld2_);
+                        }
                     }
                     cnCorrEvaluated_ = n;
                 }
@@ -4233,6 +4290,63 @@ SimplecSnGrad simplecSnGrad(
                 deviceAxpy(-w0, f0Bnd, effBnd);
                 deviceDdtCorrFlux(dm.nInternalFaces, phiOldInt_, phiOldBnd_, fUoInt, fUoBnd, rAUfDdt, rAUbDdt,
                                   ddtCorrBndMask_, scalar(1), phiHi, phiHb, &effInt, &effBnd);
+                // ...and across a cyclic pair, the same form on the pair's own levels: phi.oldTime() and flux(U.oldTime())
+                // (cycPhiOld_, cycFluxUold_, advanceTime), ddtCorrDdt0(phi)'s pair values, and the flux of ddtCorrDdt0(U) across
+                // the pair, which takes the neighbour's cells as dotInterpolate's patchNeighbourField does
+                // (surfaceInterpolationScheme.C:284-292); interpolate(rAU) is the pair's weighted value. A plain cyclicAMI
+                // takes none (its coefficient is zero). CONTROLS BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED=1: the pair's term
+                // omitted, the internal faces' kept; BRAE_CONTROL_CN_CYCLIC_EULER_FORM=1: Euler's form across the pair
+                static const bool cnCycOmitted = std::getenv("BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED") != nullptr;
+                static const bool cnCycEuler = std::getenv("BRAE_CONTROL_CN_CYCLIC_EULER_FORM") != nullptr;
+                if (hasCyclic_ && cyc_.phi.size() && !cnCycOmitted)
+                {
+                    if (cnCorrDphidt0Cyc_.size() != cyc_.phi.size() || cycPhiOld_.size() != cyc_.phi.size()
+                        || cycFluxUold_.size() != cyc_.phi.size())
+                    {
+                        throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr reached a cyclic pair whose old levels "
+                                                 "were not taken (advanceTime)");
+                    }
+                    DeviceBuffer<scalar> rAUfCyc, f0Cyc, effCyc, noIntCyc;
+                    deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);
+                    deviceCyclicFluxTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    const scalar rDtCyc = cnCycEuler ? scalar(1)/deltaT_ : rDtCoef;
+                    const scalar w0Cyc = cnCycEuler ? scalar(0) : w0;
+                    deviceCopy(effCyc, cycPhiOld_);
+                    deviceScale(effCyc, rDtCyc);
+                    deviceAxpy(w0Cyc, cnCorrDphidt0Cyc_, effCyc);
+                    deviceAxpy(-rDtCyc, cycFluxUold_, effCyc);
+                    deviceAxpy(-w0Cyc, f0Cyc, effCyc);
+                    if (ddtCorrIfOnes_.size() != cyc_.phi.size())
+                    {
+                        ddtCorrIfOnes_.copyFrom(std::vector<scalar>(cyc_.phi.size(), scalar(1)));
+                    }
+                    deviceDdtCorrFlux(0, noIntCyc, cycPhiOld_, noIntCyc, cycFluxUold_, noIntCyc, rAUfCyc, ddtCorrIfOnes_,
+                                      scalar(1), noIntCyc, cyc_.phi, nullptr, &effCyc);
+                }
+                // CONTROL BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1: the same form across a plain cyclicAMI, whose coefficient
+                // OpenFOAM zeroes
+                static const bool cnAmiApplied = std::getenv("BRAE_CONTROL_CN_AMI_PAIR_APPLIED") != nullptr;
+                if (cnAmiApplied && hasAMI_ && ami_.phi.size() && cnCorrDphidt0Ami_.size() == ami_.phi.size()
+                    && amiPhiOld_.size() == ami_.phi.size() && amiFluxUold_.size() == ami_.phi.size())
+                {
+                    DeviceBuffer<scalar> rAUfAmi, f0Ami, effAmi, noIntAmi, saved;
+                    deviceAmiFaceValue(ami_, rAU, rAUfAmi);
+                    deviceCopy(saved, ami_.phi);
+                    interfaceFlux(ami_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2]);
+                    deviceCopy(f0Ami, ami_.phi);
+                    deviceCopy(ami_.phi, saved);
+                    deviceCopy(effAmi, amiPhiOld_);
+                    deviceScale(effAmi, rDtCoef);
+                    deviceAxpy(w0, cnCorrDphidt0Ami_, effAmi);
+                    deviceAxpy(-rDtCoef, amiFluxUold_, effAmi);
+                    deviceAxpy(-w0, f0Ami, effAmi);
+                    if (ddtCorrIfOnes_.size() != ami_.phi.size())
+                    {
+                        ddtCorrIfOnes_.copyFrom(std::vector<scalar>(ami_.phi.size(), scalar(1)));
+                    }
+                    deviceDdtCorrFlux(0, noIntAmi, amiPhiOld_, noIntAmi, amiFluxUold_, noIntAmi, rAUfAmi, ddtCorrIfOnes_,
+                                      scalar(1), noIntAmi, ami_.phi, nullptr, &effAmi);
+                }
             }
             else if (ddtScheme_ != DdtScheme::Euler && !backwardCorr && !backwardEulerCorr(backwardFirstNoCorr))
             {
@@ -6610,7 +6724,9 @@ SimplecSnGrad simplecSnGrad(
 
     // ...and the interface flux at this step's top, phi_0 on the coupled patches (cycPhiOld_ and amiPhiOld_ hold the
     // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
-    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxOld() const
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxFrom(
+        const DeviceBuffer<scalar>& cyc,
+        const DeviceBuffer<scalar>& ami) const
     {
         std::vector<std::pair<label, std::vector<scalar>>> out;
         auto split = [&out](const std::vector<std::pair<label, label>>& runs, const DeviceBuffer<scalar>& phi)
@@ -6632,9 +6748,63 @@ SimplecSnGrad simplecSnGrad(
                 off += n;
             }
         };
-        split(cycRuns_, cycPhiOld_);
-        split(amiRuns_, amiPhiOld_);
+        split(cycRuns_, cyc);
+        split(amiRuns_, ami);
         return out;
+    }
+
+    void DeviceSimpleSolver::interfacePatchFluxInto(
+        const std::vector<std::pair<label, std::vector<scalar>>>& byPatch,
+        DeviceBuffer<scalar>& cyc,
+        DeviceBuffer<scalar>& ami,
+        const char* what) const
+    {
+        auto fill = [&byPatch, what](const std::vector<std::pair<label, label>>& runs, std::size_t total,
+                                     DeviceBuffer<scalar>& out)
+        {
+            if (runs.empty() || total == 0)
+            {
+                return;
+            }
+            std::vector<scalar> h;
+            h.reserve(total);
+            for (const auto& r : runs)
+            {
+                const std::size_t n = static_cast<std::size_t>(r.second);
+                const std::vector<scalar>* v = nullptr;
+                for (const auto& b : byPatch)
+                {
+                    if (b.first == r.first)
+                    {
+                        v = &b.second;
+                        break;
+                    }
+                }
+                if (!v || v->size() != n)
+                {
+                    throw std::runtime_error(std::string("brae: ") + what + " holds no value for coupled patch "
+                                             + std::to_string(r.first) + " (" + std::to_string(n) + " faces)");
+                }
+                h.insert(h.end(), v->begin(), v->end());
+            }
+            if (h.size() != total)
+            {
+                throw std::runtime_error(std::string("brae: ") + what + "'s coupled patch values do not span the pair");
+            }
+            out.copyFrom(h);
+        };
+        fill(cycRuns_, cyc_.phi.size(), cyc);
+        fill(amiRuns_, ami_.phi.size(), ami);
+    }
+
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxOld() const
+    {
+        return interfacePatchFluxFrom(cycPhiOld_, amiPhiOld_);
+    }
+
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::cnCorrDphidt0Interface() const
+    {
+        return interfacePatchFluxFrom(cnCorrDphidt0Cyc_, cnCorrDphidt0Ami_);
     }
 
     std::vector<vector> DeviceSimpleSolver::cnCorrDdt0U() const
@@ -6668,6 +6838,7 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<vector>& ddt0UBoundary,
         const std::vector<scalar>& dphidt0Internal,
         const std::vector<scalar>& dphidt0Boundary,
+        const std::vector<std::pair<label, std::vector<scalar>>>& dphidt0Interface,
         long startIndex)
     {
         if (ddtScheme_ != DdtScheme::CrankNicolson)
@@ -6695,6 +6866,18 @@ SimplecSnGrad simplecSnGrad(
         }
         cnCorrDphidt0Int_.copyFrom(dphidt0Internal);
         cnCorrDphidt0Bnd_.copyFrom(dphidt0Boundary);
+        // ...and its pair values, MUST_READ in OpenFOAM's coupled fvsPatchField (coupledFvsPatchField.H:89). CONTROL
+        // BRAE_CONTROL_CN_PAIR_DPHIDT0_UNREAD=1: the pair's left zero
+        static const bool pairUnread = std::getenv("BRAE_CONTROL_CN_PAIR_DPHIDT0_UNREAD") != nullptr;
+        if (pairUnread)
+        {
+            cnCorrDphidt0Cyc_.copyFrom(std::vector<scalar>(cyc_.phi.size(), scalar(0)));
+            cnCorrDphidt0Ami_.copyFrom(std::vector<scalar>(ami_.phi.size(), scalar(0)));
+        }
+        else
+        {
+            interfacePatchFluxInto(dphidt0Interface, cnCorrDphidt0Cyc_, cnCorrDphidt0Ami_, "the start's ddtCorrDdt0(phi)");
+        }
         cnCorrStart_ = -2;
         cnCorrEvaluated_ = startIndex;
     }
@@ -7121,6 +7304,14 @@ SimplecSnGrad simplecSnGrad(
         }
         seed(phiOldInt_, r.phi0Internal, phiInt_, "phi_0 (internal faces)");
         seed(phiOldBnd_, r.phi0Boundary, phiBnd_, "phi_0 (boundary faces)");
+        // ...and on the pair under CrankNicolson: phi_0's cyclic and cyclicAMI values, which advanceTime ages into the pair's
+        // old-old flux at the first restarted step (GeometricField::readOldTimeIfPresent reads every patch). CONTROL
+        // BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1: the pair's left as the copy made at that step
+        static const bool pairPhi0Unread = std::getenv("BRAE_CONTROL_CN_PAIR_PHI0_UNREAD") != nullptr;
+        if (ddtScheme_ == DdtScheme::CrankNicolson && !r.phi0Internal.empty() && (hasCyclic_ || hasAMI_) && !pairPhi0Unread)
+        {
+            interfacePatchFluxInto(r.phi0Interface, cycPhiOld_, amiPhiOld_, "the start's phi_0");
+        }
         if (ctl_.turbulent && !ctl_.les)
         {
             seed(kOld_, r.k0, dk_, ctl_.sa ? "nuTilda_0" : "k_0");
@@ -7554,6 +7745,11 @@ SimplecSnGrad simplecSnGrad(
         }
         if (hasAMI_ && ami_.phi.size())
         {
+            // ...and its second level, CrankNicolson's phi.oldTime().oldTime() on the pair (ddtCorrDdt0(phi)'s patch values)
+            if (amiPhiOld_.size() == ami_.phi.size())
+            {
+                deviceCopy(amiPhiOld2_, amiPhiOld_);
+            }
             deviceCopy(amiPhiOld_, ami_.phi);
             interfaceFlux(ami_, Uold_[0], Uold_[1], Uold_[2]);
             deviceCopy(amiFluxUold_, ami_.phi);
@@ -8354,6 +8550,7 @@ SimplecSnGrad simplecSnGrad(
         for (const AMIInterface& a : amis)
         {
             mask.insert(mask.end(), a.ownCell.size(), a.acmi ? scalar(1) : scalar(0));
+            amiHasAcmi_ = amiHasAcmi_ || a.acmi;
         }
         amiDdtMask_.copyFrom(mask);
     }
