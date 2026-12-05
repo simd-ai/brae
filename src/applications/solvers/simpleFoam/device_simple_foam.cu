@@ -5946,7 +5946,13 @@ SimplecSnGrad simplecSnGrad(
 
     std::vector<scalar> DeviceSimpleSolver::oldVolumesForWrite() const
     {
-        if (!twoOldLevels() || !Vold2_.size() || !Vold_.size())
+        // V0 once V00 exists, whatever the scheme: V00() makes V0 AUTO_WRITE (fvMeshGeometry.C:233-256) and writeObject writes
+        // it then (fvMesh.C:1110-1114). Under Euler V00 exists after a restart from a write that held V0 (fvMesh.C:306-325);
+        // brae wrote V0 under backward and CrankNicolson only, so OpenFOAM restarted from brae's later write took V0 as the
+        // current volumes, which a step without a move then reads (EulerDdtScheme.C:385-392). CONTROL
+        // BRAE_CONTROL_EULER_V0_UNWRITTEN=1: under backward and CrankNicolson only, as before.
+        static const bool eulerV0Unwritten = std::getenv("BRAE_CONTROL_EULER_V0_UNWRITTEN") != nullptr;
+        if ((eulerV0Unwritten && !twoOldLevels()) || !Vold2_.size() || !Vold_.size())
         {
             return {};
         }
@@ -6728,8 +6734,11 @@ SimplecSnGrad simplecSnGrad(
         return out;
     }
 
-    // ...and the interface flux at this step's top, phi_0 on the coupled patches (cycPhiOld_ and amiPhiOld_ hold the
-    // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxCarried() const
+    {
+        return interfacePatchFluxFrom(cycPhiCarried_, amiPhiCarried_);
+    }
+
     std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxFrom(
         const DeviceBuffer<scalar>& cyc,
         const DeviceBuffer<scalar>& ami) const
@@ -6803,6 +6812,8 @@ SimplecSnGrad simplecSnGrad(
         fill(amiRuns_, ami_.phi.size(), ami);
     }
 
+    // ...and the interface flux at this step's top, phi_0 on the coupled patches (cycPhiOld_ and amiPhiOld_ hold the
+    // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
     std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxOld() const
     {
         return interfacePatchFluxFrom(cycPhiOld_, amiPhiOld_);
@@ -8355,6 +8366,22 @@ SimplecSnGrad simplecSnGrad(
         // sets it before the loop's body runs mesh.update() (pimpleControl.C:251-254), and the first corrector is the
         // final one when there is only one (criteriaSatisfied never holds on it, pimpleControl.C:64)
         motionFinalIteration_ = (nOuter == 1);
+        // phi_0 on a moving mesh whose start held it (setPhiOldCarried): the flux the previous step left, which storeOldTimes
+        // stores at phi's first change of this step -- after the move, so it is kept here, before the move's correctPhi
+        // rewrites phi
+        if (phiOldCarried_)
+        {
+            deviceCopy(phiCarriedInt_, phiInt_);
+            deviceCopy(phiCarriedBnd_, phiBnd_);
+            if (hasCyclic_ && cyc_.phi.size())
+            {
+                deviceCopy(cycPhiCarried_, cyc_.phi);
+            }
+            if (hasAMI_ && ami_.phi.size())
+            {
+                deviceCopy(amiPhiCarried_, ami_.phi);
+            }
+        }
         if (moveMesh) moveMesh(0);
         advanceTime(deltaT);                                  // store oldTime() + set deltaT/deltaT0 for ddtCoeffs()
         enterOpenFoamUpdatePoints();

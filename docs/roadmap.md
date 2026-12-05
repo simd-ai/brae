@@ -81,7 +81,7 @@ Ordered by value against cost, not by ambition.
   (`meshPhiCN_0`), `ddtCorr` on the face velocity (`ddtCorrDdt0(Uf)`), and the restart levels. A step that does not
   move the mesh starts the mesh flux's old level as OpenFOAM does. At off-centring 0.9 and 1, continuous runs, motion
   at intervals, later outer correctors' moves and restarts both ways, from the first write and later ones, are within
-  1.4e-9 of OpenFOAM (8.8 before); an adjustable time step within 6.2e-9 at 0.9 and 2.9e-8 at 1 (the pressure alone,
+  1.4e-9 of OpenFOAM (8.8 before); an adjustable time step within 6.2e-9 at 0.9 and 3.1e-8 at 1 (the pressure alone,
   which OpenFOAM's own run moves by 1.7e-8 with another pressure solver).
 - **`CrankNicolson` on a static wedge mesh** — `ddtCorr` reads both old levels' stored patch values, and a restart
   evaluates `ddtCorrDdt0(U)`'s wedge and symmetry values as OpenFOAM's constructors do (#175). On a static movingCone
@@ -98,6 +98,11 @@ Ordered by value against cost, not by ambition.
   `oscillatingLinearMotion`, continuous and under an adjustable time step, is within 7.2e-10 of OpenFOAM under
   backward and 3.3e-9 under CrankNicolson 0.9 and 1. mixerVesselAMI2D's rotor under backward is within 2.3e-5, as
   under Euler (the cyclicAMI's weights). CrankNicolson on a moving mesh with a pair stays refused (above).
+- **Euler restart from a write that holds `V0`** — once a run holds old-old volumes (a restart from a backward or
+  CrankNicolson write), OpenFOAM writes `V0` at every write under Euler too, and a step that does not move the mesh reads
+  it. brae wrote `V0` under backward and CrankNicolson only, so a restart from its Euler write took the current volumes:
+  on movingCone with motion at intervals, 8.4e-3 from OpenFOAM's restart. Every arm, restarts both ways and an
+  adjustable time step included, is now within 5.1e-10 of OpenFOAM.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
@@ -106,6 +111,10 @@ Ordered by value against cost, not by ambition.
   than U or p is refused by name rather than read as a zero residual.
 - **`eval_scoped`** — `${/name}` and other single-level scoped references are expanded; a deeper scope
   (`${../x}`, `${a/b/c}`) is still refused.
+- **`phi_0` on a moving mesh** — pimpleFoam never asks for `phi`'s old level there (`ddtCorr` takes the face-velocity
+  form), so OpenFOAM writes `phi_0` only when its start held one, and then at every write as the flux the previous step
+  left. brae wrote it under backward from the face velocity (3.8e-1 off) and under Euler not at all. On movingCone under
+  Euler, backward and CrankNicolson it now writes what OpenFOAM writes, within 3.4e-10. It moves no field.
 - **`linear_solver_setup`** — the reader takes every control from the algorithm's own dictionary (`SIMPLE` or
   `PIMPLE`), asserted with a negative control.
 
