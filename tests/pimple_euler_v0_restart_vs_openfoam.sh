@@ -21,7 +21,10 @@
 #
 # ARMS
 #   P   premise: OpenFOAM's step-2 seed holds meshPhi and V0, and its Euler continuation writes V0 (step 4 checked)
-#   PC  OpenFOAM restarted from its own step-4 write against its continuous run: V0 read restores the continuous run
+#   PC  premise: OpenFOAM restarted from its own step-4 write against its continuous run, past 10 x BOUND. Step 5 does not
+#       move the mesh, and movingWallVelocity takes its old points from the last move, which after a restart are the
+#       current ones: the wall loses its velocity there (movingWall 1.0, U 0.11 inside). So every restart below is judged
+#       against OpenFOAM's own restart from the same write, not against a continuous run
 #   PV  premise: OpenFOAM restarted from its own step-4 write with V0 removed (V0 = V) against the same with V0, past
 #       10 x BOUND: the case can see a restart's V0
 #   C   brae from the seed against OpenFOAM from the seed, steps 3-6; CV the same for V0's values
@@ -37,14 +40,20 @@
 #   BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1   C: the seed's meshPhi and V0 not read (step 3 on the current volumes)
 #   BRAE_CONTROL_EULER_V0_UNWRITTEN=1             B: V0 written under backward and CrankNicolson only, as before
 # BRAE_EV_BOUND=report prints every figure and judges none (how the bounds are measured).
+# MEASURED (Arrhenius 6208789, GH200), worst entry of U p phi Uf meshPhi (V0 where named):
+#   fix:     C 5.1e-10, CV 9.4e-15, R 2.3e-10, O 2.3e-10, B 4.4e-11, EC 1.6e-10, EB 5.8e-11, A 3.5e-10 (16 writes, times
+#            1.1e-11), AB 6.3e-11. BOUND 6e-9 and TIMES 2e-10: ten times the worst, rounded up.
+#   before (develop 9ad656fc, no V0 written under Euler): CV, EC and A V0 missing, R 8.4e-3, B 8.4e-3, AB 4.0e-3, BV
+#            red; C 5.1e-10 and O 2.3e-10 as now (brae already read the seed's V0).
+#   premises PC 1.0 (the wall), PV 8.4e-3; controls LEVELS_UNREAD 1.2e-2, EULER_V0_UNWRITTEN 8.4e-3.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_EV_BOUND:-report}
-TIMES=${BRAE_EV_TIMES:-4e-11}
+BOUND=${BRAE_EV_BOUND:-6e-9}
+TIMES=${BRAE_EV_TIMES:-2e-10}
 [ "$BOUND" = report ] && TIMES=report
 FIELDS="U p phi Uf meshPhi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -220,7 +229,7 @@ ofrun "$W/of_c" cont
 holds "P: OpenFOAM's Euler continuation writes V0 (step 4)" "$W/of_c" "$T4" V0
 startFrom "$W/of_c" "$T4" "$W/of_r"
 ofrun "$W/of_r" rest
-judge "PC: OpenFOAM restarted from its own step 4 against its continuous run" "$BOUND" "$W/of_c" "$W/of_r" "$L5"
+red "PC: OpenFOAM restarted from its own step 4 against its continuous run" "$BOUND" "$W/of_c" "$W/of_r" "$L5"
 startFrom "$W/of_c" "$T4" "$W/of_rnv"
 rm -f "$W/of_rnv/$T4/V0" "$W/of_rnv/$T4/V0.gz"
 ofrun "$W/of_rnv" rest
