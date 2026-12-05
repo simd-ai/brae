@@ -107,8 +107,15 @@ Ordered by value against cost, not by ambition.
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
   evaluate (`table`, for one) is refused by name instead of being frozen at a stale `value`.
-- **`pimple_loop_contract`** — `residualControl` ends the outer loop as OpenFOAM's does; an entry on a field other
-  than U or p is refused by name rather than read as a zero residual.
+- **`pimple_loop_contract`** — `residualControl` ends the outer loop as OpenFOAM's does: the INITIAL residuals of
+  each field's first and last solve of the step, every p solve recorded (each corrector, each non-orthogonal pass),
+  `tolerance` from the second outer corrector and `relTol` from the third, a `U` entry untested under
+  `momentumPredictor no` (`pimpleControl.C:61-126`). brae tested final residuals: on pitzDaily over 20 steps it ended
+  11 steps on another outer count than OpenFOAM's with `relTol` alone, 20 with `momentumPredictor no`, 10 with two
+  correctors and a non-orthogonal pass, and refused a pattern entry; now OpenFOAM's count in every step of every arm
+  (`pimple_residual_control_vs_openfoam`). Turbulence entries are never tested, as in OpenFOAM under
+  `turbOnFinalIterOnly`; another field, a turbulence entry with `turbOnFinalIterOnly off`, and a pattern or `pcorr`
+  on a moving mesh are refused by name. An `fvSolution` edited during a run is not re-read.
 - **`eval_scoped`** — `${/name}` and other single-level scoped references are expanded; a deeper scope
   (`${../x}`, `${a/b/c}`) is still refused.
 - **`phi_0` on a moving mesh** — pimpleFoam never asks for `phi`'s old level there (`ddtCorr` takes the face-velocity
