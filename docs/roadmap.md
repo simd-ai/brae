@@ -71,13 +71,13 @@ Ordered by value against cost, not by ambition.
   restarts both ways and an adjustable time step included, is within 1.6e-9 of OpenFOAM, where #166 had left it 1.0e+1
   off.
 - **`backward` on a moving mesh** — on a `velocityComponentLaplacian` mesh `pimpleFoam` runs backward's moving-mesh
-  forms: the old-old volumes, the scheme's own mesh flux, a later outer corrector's move, and the restart levels
+  forms (#174): the old-old volumes, the scheme's own mesh flux, a later outer corrector's move, and the restart levels
   (`meshPhi`, `V0`, `Uf_0`). Continuous runs, motion at intervals, an adjustable time step and restarts both ways, from
   the first write and later ones, are within 2e-8 of OpenFOAM (2.6e-2 before). Under backward `U_0` and the turbulence
   fields' `_0` are written from the run's second step, as OpenFOAM writes them; written from the first, they made
-  OpenFOAM's restart from that write take two old levels where its own takes one. Two defects that Euler shared are fixed with it: after a later outer
-  corrector's move `ddtCorr` read the first move's face areas, and the motion solve ignored the case's `Final` entry on
-  PIMPLE's last corrector.
+  OpenFOAM's restart from that write take two old levels where its own takes one. Two defects that Euler shared are
+  fixed with it: after a later outer corrector's move `ddtCorr` read the first move's face areas, and the motion solve
+  ignored the case's `Final` entry on PIMPLE's last corrector.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
