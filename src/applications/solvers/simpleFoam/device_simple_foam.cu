@@ -4151,7 +4151,8 @@ SimplecSnGrad simplecSnGrad(
                 // evaluate, so from the second outer corrector on the re-blend gave the wedge faces a normal velocity: on
                 // movingCone under adjustableRunTime 1.2e-16 to 2.5e-16 of ddtCorr flux through faces where OpenFOAM's is
                 // round-off (1e-19), once the coefficient opened on the second or third step without a move, and p 1.5e-3 off
-                // OpenFOAM's. CONTROL BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1: re-blended, as before
+                // OpenFOAM's. CONTROL BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1: re-blended, as before (under backward
+                // with the old-old level's, both as before; see below)
                 static const bool oldBoundaryRederived = std::getenv("BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED") != nullptr;
                 DeviceBuffer<scalar> uob[3];
                 for (int kk = 0; kk < 3; ++kk)
@@ -4185,8 +4186,32 @@ SimplecSnGrad simplecSnGrad(
                 if (backwardCorr)
                 {
                     deviceVectorFlux(dm, Uold2_[0], Uold2_[1], Uold2_[2], fUo2Int);
+                    // The old-old level's patch values are STORED too: dotInterpolate(Sf, coefft0*U.oldTime() -
+                    // coefft00*U.oldTime().oldTime()) (backwardDdtScheme.C:766-771) reads U_0_0's own patch values, those
+                    // U_0 held when advanceTime aged it (UbOld2_). Re-blended through U's descriptor as it stands, a wedge's
+                    // took a refValue rebuilt from the NEW U while the old level's was stored: on movingCone with a static
+                    // mesh under backward, 2.9e-1 at step 2 and 1.0e+1 at step 3 against OpenFOAM (both levels re-blended,
+                    // as before the old level was stored: 4.2e-4, 1.1e-2). CONTROL BRAE_CONTROL_DDTCORR_OLDOLD_BOUNDARY_
+                    // REDERIVED=1: this level re-blended alone; BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1 re-blends both
+                    static const bool oldOldRederived =
+                        std::getenv("BRAE_CONTROL_DDTCORR_OLDOLD_BOUNDARY_REDERIVED") != nullptr;
                     DeviceBuffer<scalar> u2b[3];
-                    for (int k = 0; k < 3; ++k) deviceBCValue(dbU_.comp[k], Uold2_[k], u2b[k]);
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        if (oldBoundaryRederived || oldOldRederived)
+                        {
+                            deviceBCValue(dbU_.comp[k], Uold2_[k], u2b[k]);
+                        }
+                        else if (UbOld2_[k].size() == static_cast<std::size_t>(dbU_.comp[k].n))
+                        {
+                            deviceCopy(u2b[k], UbOld2_[k]);
+                        }
+                        else
+                        {
+                            throw std::runtime_error("brae: backward's fvc::ddtCorr reached before the old-old patch values "
+                                                     "of U were taken (advanceTime)");
+                        }
+                    }
                     deviceBoundaryFlux(dm, u2b[0], u2b[1], u2b[2], fUo2Bnd);
                     const DdtCoeffs dc = ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
                     const scalar c0 = dc.coefft0, c00 = dc.coefft00;
@@ -6641,11 +6666,17 @@ SimplecSnGrad simplecSnGrad(
                 seed(e2Old_, r.e20, de_, "epsilon_0 or omega_0");
             }
         }
-        // an advective patch's old-old values at the first restarted step: U_0's patch values as read, which advanceTime ages
-        // out of UbOld_ (above). Without U_0 they are a copy of the old ones, as at a first step.
-        // CONTROL BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY=1: the copy, whatever the start holds
+        // the old-old patch values at the first restarted step: U_0's patch values as read (OpenFOAM's U_0_0 is U_0 as read,
+        // each patch as its constructor left it: a wedge's evaluated from U_0's cells), which advanceTime ages out of UbOld_
+        // (above). Under backward on every face, for its fvc::ddtCorr; else on an advective patch alone. Without U_0 they
+        // are a copy of the old ones, as at a first step. CONTROL BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY=1: the copy on an
+        // advective patch, whatever the start holds. CONTROL BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY=1: the copy on every
+        // face under backward
         static const bool advOld2Copy = std::getenv("BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY") != nullptr;
-        if (hasAdvective_ && !r.U0Boundary.empty() && !advOld2Copy)
+        static const bool old2Copy = std::getenv("BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY") != nullptr;
+        const bool seedAll = ddtScheme_ == DdtScheme::backward;
+        advOld2CopyPending_ = seedAll && hasAdvective_ && advOld2Copy && !old2Copy;
+        if (!r.U0Boundary.empty() && !old2Copy && (seedAll || (hasAdvective_ && !advOld2Copy)))
         {
             if (static_cast<int>(r.U0Boundary.size()) != dbU_.comp[0].n)
             {
@@ -6892,11 +6923,12 @@ SimplecSnGrad simplecSnGrad(
         }
         // under every scheme: Euler's fvc::ddtCorr reads U.oldTime()'s patch values too (the pressure corrector's)
         {
-            // an advective patch's old-old values under backward: the old ones of the step before, which storeOldTime ages
-            // into U_0_0 before U_0 takes U (GeometricField.C:923-950) -- a restart's are U_0's as read, seeded by
-            // setOldLevelsRestart. At a first step there are none, and they are a copy of the old ones (below), as
-            // oldTime().oldTime() makes them when first asked for
-            const bool advBackward = hasAdvective_ && advScheme_ == 1;
+            // the old-old patch values under backward, on every face (backward's fvc::ddtCorr reads them, and an advective
+            // patch's update): the old ones of the step before, which storeOldTime ages into U_0_0 before U_0 takes U
+            // (GeometricField.C:923-950) -- a restart's are U_0's as read, seeded by setOldLevelsRestart. At a first step
+            // there are none, and they are a copy of the old ones (below), as oldTime().oldTime() makes them when first
+            // asked for. Before, only an advective patch's were kept, and the ddtCorr re-blended the rest
+            const bool advBackward = (hasAdvective_ && advScheme_ == 1) || ddtScheme_ == DdtScheme::backward;
             const bool advAge = advBackward && UbOld_[0].size() == static_cast<std::size_t>(dbU_.comp[0].n);
             if (advAge)
             {
@@ -6929,6 +6961,13 @@ SimplecSnGrad simplecSnGrad(
                 {
                     deviceCopy(UbOld2_[k], UbOld_[k]);
                 }
+            }
+            // the advective control's copy at a restart whose other faces were seeded from U_0 (setOldLevelsRestart)
+            if (advOld2CopyPending_)
+            {
+                const DeviceBuffer<scalar>* old[3] = {&UbOld_[0], &UbOld_[1], &UbOld_[2]};
+                deviceStoredMaskedValues(advMask_, old, UbOld2_);
+                advOld2CopyPending_ = false;
             }
         }
         if (twoOldLevels())

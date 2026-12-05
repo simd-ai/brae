@@ -1066,7 +1066,9 @@ private:
     // ADVECTIVE U PATCHES. advMask_ is 1 on each face of one, on the uncoupled boundary layout; advLInf_ and advFInf_ their
     // patch's lInf (-GREAT without one) and fieldInf. Their old-time patch values are UbOld_, taken at every step's top
     // when an advective patch exists (whatever the scheme), with these faces from the stored values (UbStored_, the last
-    // evaluate: what OpenFOAM's U_0 copies), and under backward UbOld2_, the old-old ones. advScheme_ is the form
+    // evaluate: what OpenFOAM's U_0 copies), and under backward UbOld2_, the old-old ones (kept on every face whenever the
+    // ddt scheme is backward: its fvc::ddtCorr reads them; advOld2CopyPending_ carries the advective restart control's copy
+    // to the first restarted step). advScheme_ is the form
     // updateCoeffs takes: 0 Euler or CrankNicolson, 1 backward, -1 not set (refused at the first update). Empty and false
     // without an advective patch. See updateAdvective.
     bool hasAdvective_ = false;
@@ -1074,6 +1076,7 @@ private:
     DeviceBuffer<scalar> advLInf_;
     DeviceBuffer<scalar> advFInf_[3];
     DeviceBuffer<scalar> UbOld2_[3];
+    bool advOld2CopyPending_ = false;
     int advScheme_ = -1;
     void updateAdvective();
     // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
