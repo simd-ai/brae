@@ -399,6 +399,7 @@ private:
     bool outerConverged_ = false;
     bool motionFinalIteration_ = false;
     bool outerControlChecked_ = false;
+    int outerPass_ = 0;   // the outer corrector running, from 0 (pimpleStep)
     void recordOuterSolve(
         const std::string& field,
         scalar initial,

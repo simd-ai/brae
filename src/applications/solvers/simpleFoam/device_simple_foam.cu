@@ -16,6 +16,7 @@
 #include "foam_dict.cuh"   // compileFoamRegex: PIMPLE residualControl's patterns
 #include <chrono>
 #include <cstring>   // std::strcmp: the limited laplacian control's site
+#include <algorithm>
 #include <regex>
 #include <sstream>   // setAdvectiveDdtScheme: the first token of a ddt entry
 
@@ -5151,8 +5152,34 @@ SimplecSnGrad simplecSnGrad(
                 pp = deviceAMGPCG(deviceLduView(dm,diagCp_,pU_,pLower), amg_, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(), ctl_.useGraph, ctl_.pcgCheckEvery, ctl_.corrScaling, ctl_.pMinIter());
             }
             if (nonOrthPass == 0) pp0 = pp;   // SIMPLE residualControl uses the FIRST pass's initial residual (OF convention)
-            // pEqn.H's solve of p, one a pass: what PIMPLE residualControl reads (pimpleStep)
-            recordOuterSolve("p", pp.initialResidual, pp.finalResidual);
+            // pEqn.H's solve of p, one a pass: what PIMPLE residualControl reads (pimpleStep). Every pass of every pressure
+            // corrector replaces the last one's (meshState::setSolverPerformance), so the test reads the step's last solve
+            // against its first. CONTROLS, each said once and deliberately wrong: BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS=1
+            // records a corrector's first non-orthogonal pass only, as brae's res.p did; BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_
+            // CORRECTOR_REF=1 opens p's entry again at each pressure corrector of the first outer corrector, so its first solve
+            // is that corrector's, as the reference brae stored from res.p was the last corrector's
+            static const bool pFirstPass = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS") != nullptr;
+            static const bool pLastRef = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_CORRECTOR_REF") != nullptr;
+            static bool pControlSaid = false;
+            if ((pFirstPass || pLastRef) && !pControlSaid)
+            {
+                pControlSaid = true;
+                std::printf("  *** CONTROL %s: residualControl records p %s. This run is deliberately wrong. ***\n",
+                            pFirstPass ? "BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS"
+                                       : "BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_CORRECTOR_REF",
+                            pFirstPass ? "at each corrector's first non-orthogonal pass only"
+                                       : "from the first outer corrector's last pressure corrector");
+            }
+            if (pLastRef && outerPass_ == 0 && nonOrthPass == 0)
+            {
+                outerSolves_.erase(std::remove_if(outerSolves_.begin(), outerSolves_.end(),
+                                                  [](const OuterSolve& o) { return o.field == "p"; }),
+                                   outerSolves_.end());
+            }
+            if (!pFirstPass || nonOrthPass == 0)
+            {
+                recordOuterSolve("p", pp.initialResidual, pp.finalResidual);
+            }
         }
         ctl_.finalInner = finalInnerCorrector;   // undo the per-pass narrowing (see the loop head)
         res.p = pp0.initialResidual;
@@ -8294,6 +8321,7 @@ SimplecSnGrad simplecSnGrad(
                 moveMesh(oc);
             }
             ctl_.finalIter = (oc == nOuter - 1) || outerConverged_;
+            outerPass_ = oc;
             if (ctl_.solveFlow)
             {
             solveMomentumPredictor(res);                     // momentum incl. implicit ddt

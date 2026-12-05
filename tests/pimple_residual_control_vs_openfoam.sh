@@ -23,6 +23,10 @@
 #         performance record criteriaSatisfied loops over (pimpleControl.C:75-81) and the U entry, which no residual can pass
 #         (a residual is never below 0), is never tested: p decides alone (measured: 3 x 10, 2 x 10). Its p entry also holds a key
 #         OpenFOAM does not read (unusedEntry: solutionControl.C:79-81 reads tolerance and relTol alone), for the audit below
+#   pc    nCorrectors 2 and nNonOrthogonalCorrectors 1, p { tolerance 0; relTol 0.000178; }: four solves of p an outer
+#         corrector, every one recorded (meshState::setSolverPerformance), so the test reads the step's last solve -- the last
+#         corrector's last pass -- over its first. relTol from OpenFOAM's own residuals on this window with every corrector
+#         run (Arrhenius 6208900): 3 x 10, 4 x 10 there, the closest decision 6.4 % from it
 #
 # THE REFERENCE: OpenFOAM serial. Its own variability: the same window decomposed in two (simple) and in four (scotch),
 # reconstructed. The field bound is the developed-start gate's (pimple_pressure_reference_developed_vs_openfoam.sh): per field and
@@ -39,7 +43,10 @@
 # THE CONTROL, each arm: BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL=1, the rule brae had before (the last solve's FINAL residual tested,
 # and the second corrector storing its reference without a test), must end some step at another count than OpenFOAM's. Arm mpo
 # also: BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U=1, U recorded although the predictor did not solve it (residual zero), as the loop
-# over the entries tested it before brae took OpenFOAM's rule: its U entry then holds every step to all five correctors.
+# over the entries tested it before brae took OpenFOAM's rule: its U entry then holds every step to all five correctors. Arm pc
+# also, one for each choice of p's solve: BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS=1, p recorded at a corrector's first
+# non-orthogonal pass only (the last corrector's first pass tested); BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_CORRECTOR_REF=1, p's
+# reference the first outer corrector's last pressure corrector, not the step's first solve. brae tested both so before.
 #
 # THE AUDIT (dict_audit.cuh: the dictionary entries brae never asked for, on stderr at the end of the run): each arm's brae log names
 # no residualControl entry as a "whole sub-dictionary never read" (brae reads each, by name); and in arm mpo it names
@@ -107,9 +114,10 @@ window()
     cp -r "$W/start/constant" "$W/start/system" "$d/"
     cp "$W"/start/50/* "$d/0/" 2> /dev/null
     rm -rf "$d/0/uniform"
-    python3 - "$d" "$(entries "$2")" "${3:-}" "${4:-}" "$(pimple_extra "$2")" "$(unread_key "$2")" <<'PYEOF' || return 1
+    python3 - "$d" "$(entries "$2")" "${3:-}" "${4:-}" "$(pimple_extra "$2")" "$(unread_key "$2")" "$(piso "$2")" <<'PYEOF' || return 1
 import re, sys
-d, entries, n, method, extra, unread = sys.argv[1:7]
+d, entries, n, method, extra, unread, piso = sys.argv[1:8]
+ncorr, nnonorth = piso.split()
 open(d + '/system/controlDict', 'w').write(
     'FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }\n'
     'application pimpleFoam;\nstartFrom startTime;\nstartTime 0;\nstopAt endTime;\nendTime 0.0004;\ndeltaT 2e-05;\n'
@@ -133,8 +141,9 @@ for e in entries.split(','):
 open(d + '/system/fvSolution', 'w').write(
     'FoamFile { version 2.0; format ascii; class dictionary; object fvSolution; }\n'
     'solvers\n{\n    p %s\n    pFinal %s\n    "(U|k|epsilon)" %s\n    "(U|k|epsilon)Final" %s\n}\n'
-    'PIMPLE\n{\n    nOuterCorrectors 5;\n    nCorrectors 1;\n    nNonOrthogonalCorrectors 0;\n%s'
-    '    residualControl\n    {\n%s    }\n}\n' % (ps, ps, us, us, ''.join('    %s\n' % x for x in extra.split(',') if x), rc))
+    'PIMPLE\n{\n    nOuterCorrectors 5;\n    nCorrectors %s;\n    nNonOrthogonalCorrectors %s;\n%s'
+    '    residualControl\n    {\n%s    }\n}\n' % (ps, ps, us, us, ncorr, nnonorth,
+                                                ''.join('    %s\n' % x for x in extra.split(',') if x), rc))
 if n:
     open(d + '/system/decomposeParDict', 'w').write(
         'FoamFile{version 2.0;format ascii;class dictionary;object decomposeParDict;}\n'
@@ -142,7 +151,7 @@ if n:
 PYEOF
 }
 
-ARMS="rel pat mpo"
+ARMS="rel pat mpo pc"
 entries()
 {
     case $1 in
@@ -154,6 +163,21 @@ entries()
         ;;
     mpo)
         echo "U:0:0,p:0.013:0.075"
+        ;;
+    pc)
+        echo "p:0:0.000178"
+        ;;
+    esac
+}
+# an arm's nCorrectors and nNonOrthogonalCorrectors
+piso()
+{
+    case $1 in
+    pc)
+        echo "2 1"
+        ;;
+    *)
+        echo "1 0"
         ;;
     esac
 }
@@ -194,6 +218,13 @@ for a in $ARMS; do
         window "$W/$a-ctlu" "$a" && ( cd "$W/$a-ctlu" && env BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U=1 "$BIN" -case . > log.brae 2>&1 ) \
             || { echo "FAIL: brae_pimpleFoam with the unsolved-U control, arm $a"; tail -20 "$W/$a-ctlu/log.brae"; exit 1; }
     fi
+    if [ "$a" = pc ]; then
+        for k in pf:P_FIRST_PASS pr:P_LAST_CORRECTOR_REF; do
+            window "$W/$a-ctl${k%%:*}" "$a" \
+                && ( cd "$W/$a-ctl${k%%:*}" && env "BRAE_CONTROL_PIMPLE_RESIDUAL_${k#*:}=1" "$BIN" -case . > log.brae 2>&1 ) \
+                || { echo "FAIL: brae_pimpleFoam with the control ${k#*:}, arm $a"; tail -20 "$W/$a-ctl${k%%:*}/log.brae"; exit 1; }
+        done
+    fi
 done
 echo "OpenFOAM: simpleFoam's iteration 50, then per arm ($ARMS) 20 steps serial, np2 (simple), np4 (scotch); brae and its control"
 
@@ -202,7 +233,7 @@ res=$(python3 - "$W" "$FLOOR" "$ARMS" 2>&1 <<'PYEOF'
 import collections, math, os, re, sys
 import numpy as np
 W, floor, arms = sys.argv[1], float(sys.argv[2]), sys.argv[3].split()
-ENTRIES = {'rel': 'p:0.013:0.075', 'pat': '(U|p):0.013:0', 'mpo': 'U:0:0,p:0.013:0.075'}
+ENTRIES = {'rel': 'p:0.013:0.075', 'pat': '(U|p):0.013:0', 'mpo': 'U:0:0,p:0.013:0.075', 'pc': 'p:0:0.000178'}
 NOUTER = 5
 MARGIN = 0.01
 ROOTVSMALL = 1e-150
@@ -344,14 +375,14 @@ for arm in arms:
             print('PREMISE %s OK OpenFOAM np%d ends every step where its serial run does' % (arm, n))
     # brae's count, and its control's
     times = [s['t'] for s in of]
-    for who in ('brae', 'ctl') + (('ctlu',) if arm == 'mpo' else ()):
+    for who in ('brae', 'ctl') + (('ctlu',) if arm == 'mpo' else ()) + (('ctlpf', 'ctlpr') if arm == 'pc' else ()):
         bc = brae_counts('%s/%s-%s/log.brae' % (W, arm, who))
         differ = []
         if [t for t, _ in bc] != times:
             differ.append('steps %s, not OpenFOAM\'s %s' % (' '.join(t for t, _ in bc[:3]), ' '.join(times[:3])))
         else:
             differ = ['%s: brae %s, OpenFOAM %d' % (t, n, o) for (t, n), o in zip(bc, counts) if n != o]
-        kind = {'brae': 'COUNT', 'ctl': 'CTLCOUNT', 'ctlu': 'CTLUCOUNT'}[who]
+        kind = {'brae': 'COUNT', 'ctl': 'CTLCOUNT', 'ctlu': 'CTLUCOUNT', 'ctlpf': 'CTLPFCOUNT', 'ctlpr': 'CTLPRCOUNT'}[who]
         if differ:
             print('%s %s DIFFER %d of %d steps: %s' % (kind, arm, len(differ), len(times), '; '.join(differ[:5])))
         else:
@@ -384,6 +415,10 @@ while read -r kind arm verdict rest; do
         "CTLCOUNT SAME") fail "control, arm $arm: the old rule's count is OpenFOAM's in every step" ;;
         "CTLUCOUNT DIFFER") ok "control, arm $arm: red, with U recorded although unsolved the count differs from OpenFOAM's in $rest" ;;
         "CTLUCOUNT SAME") fail "control, arm $arm: with U recorded although unsolved the count is OpenFOAM's in every step" ;;
+        "CTLPFCOUNT DIFFER") ok "control, arm $arm: red, with p's first non-orthogonal pass tested the count differs from OpenFOAM's in $rest" ;;
+        "CTLPFCOUNT SAME") fail "control, arm $arm: with p's first non-orthogonal pass tested the count is OpenFOAM's in every step" ;;
+        "CTLPRCOUNT DIFFER") ok "control, arm $arm: red, with p's reference the last corrector's the count differs from OpenFOAM's in $rest" ;;
+        "CTLPRCOUNT SAME") fail "control, arm $arm: with p's reference the last corrector's the count is OpenFOAM's in every step" ;;
         "FIELDS OK")     ok "arm $arm: brae within 10x OpenFOAM's own np2/np4 spread at all 20 write times, U p k epsilon nut; closest (${rest%% *} of its bound): ${rest#* }" ;;
         "FIELDS FAIL")   fail "arm $arm: brae above the bound: $rest" ;;
         BAD*)            fail "comparison: $arm $verdict $rest" ;;
@@ -397,6 +432,11 @@ done
 grep -q "CONTROL BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U" "$W/mpo-ctlu/log.brae" \
     && ok "control BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U, arm mpo: announced itself" \
     || fail "control BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U, arm mpo: did not announce itself"
+for k in pf:P_FIRST_PASS pr:P_LAST_CORRECTOR_REF; do
+    grep -q "CONTROL BRAE_CONTROL_PIMPLE_RESIDUAL_${k#*:}" "$W/pc-ctl${k%%:*}/log.brae" \
+        && ok "control BRAE_CONTROL_PIMPLE_RESIDUAL_${k#*:}, arm pc: announced itself" \
+        || fail "control BRAE_CONTROL_PIMPLE_RESIDUAL_${k#*:}, arm pc: did not announce itself"
+done
 
 # ---- the audit -------------------------------------------------------------------------------------------------------------
 for a in $ARMS; do
@@ -413,4 +453,4 @@ else
     fail "audit, arm mpo: no line naming PIMPLE/residualControl/p/unusedEntry ($(grep -a 'NOTICE \[unread\].*residualControl' "$W/mpo-brae/log.brae" | head -n 2 | tr '\n' ' '))"
 fi
 echo "pimple_residual_control_vs_openfoam: $passes passed, $fails failed (work in $W)"
-[ "$fails" = 0 ] && [ "$passes" -ge 32 ]
+[ "$fails" = 0 ] && [ "$passes" -ge 45 ]
