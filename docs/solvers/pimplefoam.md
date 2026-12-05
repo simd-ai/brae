@@ -60,7 +60,7 @@ a clock with controlDict's `deltaT` under `adjustTimeStep`, so their output time
 | `nCorrectors` (PISO inner) | ✓ |
 | `nNonOrthogonalCorrectors` | ✓ |
 | `relaxationFactors` (`equations`, `fields`) | ✓ — default 1.0 (no relaxation), as OF does for transient |
-| `residualControl` on outer correctors | ✗ (runs all `nOuterCorrectors`) |
+| `residualControl` on outer correctors | ✓ — OpenFOAM's rule: the initial residuals of each solved field's first and last solve in the step, `tolerance` tested from the second outer corrector and `relTol` from the third, never at the first or the final one; with `momentumPredictor no` a `U` entry is never tested. Read once at start-up: an edit of `fvSolution` during a run (`runTimeModifiable`) is not re-read, where OpenFOAM re-reads it |
 
 ## Moving meshes
 

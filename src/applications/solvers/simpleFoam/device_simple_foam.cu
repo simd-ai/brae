@@ -13,8 +13,11 @@
 #include "brae_notice.cuh"   // never drop an input silently (the ddtCorr scheme gate)
 #include "stage_dump.cuh"   // Phase 0 stage harness (cudafoam/rhosimplefoam-restage-plan.md)
 #include "linear_solver_setup.cuh"   // noticeNuTildaCaseOrder: the colour rule owns nuTilda's line when asked
+#include "foam_dict.cuh"   // compileFoamRegex: PIMPLE residualControl's patterns
 #include <chrono>
 #include <cstring>   // std::strcmp: the limited laplacian control's site
+#include <algorithm>
+#include <regex>
 #include <sstream>   // setAdvectiveDdtScheme: the first token of a ddt entry
 
 namespace brae {
@@ -5149,6 +5152,34 @@ SimplecSnGrad simplecSnGrad(
                 pp = deviceAMGPCG(deviceLduView(dm,diagCp_,pU_,pLower), amg_, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(), ctl_.useGraph, ctl_.pcgCheckEvery, ctl_.corrScaling, ctl_.pMinIter());
             }
             if (nonOrthPass == 0) pp0 = pp;   // SIMPLE residualControl uses the FIRST pass's initial residual (OF convention)
+            // pEqn.H's solve of p, one a pass: what PIMPLE residualControl reads (pimpleStep). Every pass of every pressure
+            // corrector replaces the last one's (meshState::setSolverPerformance), so the test reads the step's last solve
+            // against its first. CONTROLS, each said once and deliberately wrong: BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS=1
+            // records a corrector's first non-orthogonal pass only, as brae's res.p did; BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_
+            // CORRECTOR_REF=1 opens p's entry again at each pressure corrector of the first outer corrector, so its first solve
+            // is that corrector's, as the reference brae stored from res.p was the last corrector's
+            static const bool pFirstPass = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS") != nullptr;
+            static const bool pLastRef = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_CORRECTOR_REF") != nullptr;
+            static bool pControlSaid = false;
+            if ((pFirstPass || pLastRef) && !pControlSaid)
+            {
+                pControlSaid = true;
+                std::printf("  *** CONTROL %s: residualControl records p %s. This run is deliberately wrong. ***\n",
+                            pFirstPass ? "BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS"
+                                       : "BRAE_CONTROL_PIMPLE_RESIDUAL_P_LAST_CORRECTOR_REF",
+                            pFirstPass ? "at each corrector's first non-orthogonal pass only"
+                                       : "from the first outer corrector's last pressure corrector");
+            }
+            if (pLastRef && outerPass_ == 0 && nonOrthPass == 0)
+            {
+                outerSolves_.erase(std::remove_if(outerSolves_.begin(), outerSolves_.end(),
+                                                  [](const OuterSolve& o) { return o.field == "p"; }),
+                                   outerSolves_.end());
+            }
+            if (!pFirstPass || nonOrthPass == 0)
+            {
+                recordOuterSolve("p", pp.initialResidual, pp.finalResidual);
+            }
         }
         ctl_.finalInner = finalInnerCorrector;   // undo the per-pass narrowing (see the loop head)
         res.p = pp0.initialResidual;
@@ -8060,83 +8091,182 @@ SimplecSnGrad simplecSnGrad(
         return res;
     }
 
-    // OF pimpleControl::criteriaSatisfied. Every controlled field passes if its FINAL residual is below
-    // absTol, or if final/initial is below relTol -- either alone is enough, per field, and all fields
-    // must pass. The reference for the relative test is iteration 2's INITIAL residual (OF's
-    // storeInitialResiduals() is corr_ == 2), not iteration 1's: iteration 1 starts from the previous
-    // time step's field and its residual is not comparable with the outer-loop convergence being tested.
-    bool DeviceSimpleSolver::outerCriteriaSatisfied(const DeviceSimpleResidual& res, int oc)
+    namespace
     {
-        // OF's maxResidual returns the pair (initial, final) of the LAST solve. The reference stored at
-        // corr_ == 2 is that pair's FIRST -- iteration 1's initial residual -- while the test from
-        // corr_ == 3 onward uses its LAST, the previous iteration's final residual. Two different halves
-        // of the pair; using the initial residual for both makes the relative test compare an iteration
-        // against itself and converge on step one.
-        // `U` is the FIELD, and OF's maxResidual takes cmptMax over its components with a component
-        // solveSegregated skipped left at Zero (solutionControl.C:230-232) -- so the max runs over the
-        // solved ones only. `Ux`/`Uy`/`Uz` are brae's own per-component aliases and stay literal.
-        auto maxSolved = [&](const scalar (&v)[3]) -> scalar
+    // wordRe::compile(DETECT) (wordReI.H:117-130, regExpCxx::is_meta, regExpCxxI.H:42-51): solutionControl::read keeps each
+    // residualControl name as a wordRe from a plain string (solutionControl.C:69, wordReI.H:286-290), so a name holding one of
+    // these characters is a regular expression, matched against the whole field name; any other name is a literal
+    bool residualControlIsPattern(const std::string& name)
+    {
+        return name.find_first_of(".*+?()|[]") != std::string::npos;
+    }
+
+    // wordRe::match: a literal compares equal, a pattern matches the whole name. A pattern that does not compile is kept as a
+    // literal (wordReI.H:143-147)
+    bool residualControlMatches(
+        const std::string& name,
+        const std::string& field)
+    {
+        if (!residualControlIsPattern(name)) return name == field;
+        try
         {
-            scalar m = 0;
-            for (int kk = 0; kk < 3; ++kk) if (res.solvedU[kk] > 0) m = std::max(m, v[kk]);
-            return m;
-        };
-        auto initialOf = [&](const std::string& f) -> scalar
-        {
-            const scalar u[3] = {res.Ux, res.Uy, res.Uz};
-            if (f == "U")  return maxSolved(u);
-            if (f == "Ux") return res.Ux;
-            if (f == "Uy") return res.Uy;
-            if (f == "Uz") return res.Uz;
-            if (f == "p")  return res.p;
-            return scalar(0);
-        };
-        auto residualOf = [&](const std::string& f) -> scalar
-        {
-            const scalar uf[3] = {res.UxFinal, res.UyFinal, res.UzFinal};
-            if (f == "U")  return maxSolved(uf);
-            if (f == "Ux") return res.UxFinal;
-            if (f == "Uy") return res.UyFinal;
-            if (f == "Uz") return res.UzFinal;
-            if (f == "p")  return res.pFinal;
-            // A residualControl entry naming a field brae does not track here would otherwise decide
-            // convergence off a residual of zero -- i.e. converge instantly, on every step. Refuse
-            // instead: an unimplemented control must not silently change the algorithm.
-            throw std::runtime_error(
-                "brae: PIMPLE/residualControl names field '" + f + "', whose per-outer-iteration "
-                "residual brae does not track. Only U (Ux/Uy/Uz) and p are available. Running would "
-                "test convergence against a residual of zero and leave the outer loop immediately.");
-        };
-        if (oc == 0) return false;                       // OF: corr_ == 1 never satisfies
-        if (oc == 1)                                     // corr_ == 2: STORE, do not compare
-        {
-            for (const auto& rc : ctl_.outerResidualControl)
-                outerInitialResidual_[rc.field] = initialOf(rc.field);
-            return false;
+            return std::regex_match(field, compileFoamRegex(name));
         }
-        bool achieved = true, checked = false;
-        for (const auto& rc : ctl_.outerResidualControl)
+        catch (const std::regex_error&)
         {
-            const scalar r = residualOf(rc.field);
-            // A NON-FINITE residual must not silently read as "not converged". Every comparison below
-            // is false for NaN, so the field never satisfies its criterion and the outer loop quietly
-            // runs every corrector -- the solve has already produced garbage and residualControl is
-            // simply disabled, without a word. Measured on an all-Neumann pressure system with no
-            // reference cell: p's final residual came back NaN and the loop ran all five correctors
-            // while reporting nothing.
-            if (!std::isfinite(r))
+            return name == field;
+        }
+    }
+
+    // BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL: the rule brae had before it took OpenFOAM's: the last solve's FINAL residual tested,
+    // and the second outer corrector storing the reference without testing. Deliberately wrong, said once
+    bool pimpleResidualFinalControl()
+    {
+        static const bool on = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL") != nullptr;
+        static bool said = false;
+        if (on && !said)
+        {
+            said = true;
+            std::printf("  *** CONTROL BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL: residualControl tests the final residual from the "
+                        "third outer corrector on. This run is deliberately wrong. ***\n");
+        }
+        return on;
+    }
+
+    // BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U: U recorded at every outer corrector although momentumPredictor off leaves it
+    // unsolved (its residuals then zero), so that a U entry is tested as the loop over the entries tested it before brae took
+    // OpenFOAM's rule. Deliberately wrong, said once
+    bool pimpleResidualUnsolvedUControl()
+    {
+        static const bool on = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U") != nullptr;
+        static bool said = false;
+        if (on && !said)
+        {
+            said = true;
+            std::printf("  *** CONTROL BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U: residualControl records U when the momentum "
+                        "predictor did not solve it. This run is deliberately wrong. ***\n");
+        }
+        return on;
+    }
+    }   // namespace
+
+    // meshState::setSolverPerformance (meshStateTemplates.C:33-58) as maxResidual reads it: a field's first solve of the
+    // step opens its entry, every later solve replaces the last one's residuals
+    void DeviceSimpleSolver::recordOuterSolve(
+        const std::string& field,
+        scalar initial,
+        scalar final)
+    {
+        for (OuterSolve& s : outerSolves_)
+        {
+            if (s.field != field) continue;
+            s.last = initial;
+            s.lastFinal = final;
+            return;
+        }
+        OuterSolve s;
+        s.field = field;
+        s.first = initial;
+        s.last = initial;
+        s.lastFinal = final;
+        outerSolves_.push_back(s);
+    }
+
+    // What brae records is the solves of U (the momentum predictor's) and of p (every pressure corrector's, every
+    // non-orthogonal pass). An entry is tested as OpenFOAM tests it when the fields it can match are among those, or are
+    // turbulence fields OpenFOAM never tests: with turbOnFinalIterOnly (pimpleControl.C:51-52, default true) the turbulence
+    // is solved on the final outer corrector, after the step's last test (pimpleFoam.C:179-183), and the next step's first
+    // solve empties the dictionary. Everything else is refused by name: a turbulence field solved on every corrector (brae
+    // does not record those solves), a name that is none of these, and on a moving mesh a pattern or pcorr (OpenFOAM records
+    // the correctPhi and mesh-motion solves there too).
+    void DeviceSimpleSolver::checkOuterResidualControl(bool meshMoves)
+    {
+        static const char* const turbulenceFields[] = {"k", "epsilon", "omega", "nuTilda"};
+        for (const DeviceSimpleControls::OuterResidualControl& rc : ctl_.outerResidualControl)
+        {
+            const bool flow = residualControlMatches(rc.field, "U") || residualControlMatches(rc.field, "p");
+            bool turbulence = false;
+            for (const char* f : turbulenceFields)
+            {
+                if (residualControlMatches(rc.field, f)) turbulence = true;
+            }
+            if (meshMoves && (residualControlIsPattern(rc.field) || residualControlMatches(rc.field, "pcorr")))
                 throw std::runtime_error(
-                    "brae: PIMPLE/residualControl on field '" + rc.field + "' read a non-finite "
-                    "residual (" + std::to_string((double)r) + "). The solve produced a non-finite "
-                    "value; continuing would run every outer corrector with the control silently "
-                    "disabled. Check the pressure reference (pRefCell/pRefValue) on a closed domain.");
-            const auto it = outerInitialResidual_.find(rc.field);
-            const scalar ini = (it == outerInitialResidual_.end() ? scalar(0) : it->second) + scalar(1e-300);
-            const bool abs_ = (rc.absTol > 0) && (r < rc.absTol);
-            const bool rel_ = (rc.relTol > 0) && (r / ini < rc.relTol);
-            achieved = achieved && (abs_ || rel_);
-            checked = true;
+                    "brae: PIMPLE/residualControl entry '" + rc.field + "' on a moving mesh: OpenFOAM records the pcorr and "
+                    "mesh-motion solves too, which brae does not. Name U or p.");
+            if (turbulence && ctl_.turbulent && !ctl_.turbOnFinalIterOnly)
+                throw std::runtime_error(
+                    "brae: PIMPLE/residualControl entry '" + rc.field + "' matches a turbulence field, which turbOnFinalIterOnly "
+                    "off solves on every outer corrector and OpenFOAM then tests; brae does not record those solves.");
+            if (!flow && !turbulence)
+                throw std::runtime_error(
+                    "brae: PIMPLE/residualControl names field '" + rc.field + "', whose solves brae does not record. Only U "
+                    "and p are tested (and the turbulence fields, which OpenFOAM never tests under turbOnFinalIterOnly).");
+            if (turbulence && !flow)
+                std::printf("  PIMPLE residualControl: %s is never tested: its solves come after the step's last test, as "
+                            "in OpenFOAM\n",
+                            rc.field.c_str());
         }
+    }
+
+    // OF pimpleControl::criteriaSatisfied (pimpleControl.C:61-126), called at the top of outer corrector `corr` (1-based),
+    // when the previous ones' solves are in outerSolves_. For each field solved this step, the first residualControl entry
+    // that matches it (applyToField, solutionControl.C:142-157) tests the INITIAL residual of the field's LAST solve
+    // (maxTypeResidual, solutionControl.C:230-233; a vector's components by cmptMax, an unsolved one left at Zero) against
+    // `tolerance`; from the third corrector on also its ratio to the stored reference against `relTol`. The second corrector
+    // stores the reference, the INITIAL residual of the field's FIRST solve of the step, and tests `tolerance` alone. A field
+    // passes on either test; every tested field must pass, and at least one must have been tested.
+    bool DeviceSimpleSolver::outerCriteriaSatisfied(
+        int corr,
+        int nOuter)
+    {
+        // no test on the first corrector, nor on the final one: finalIter() is converged_ || corr_ == nCorrPIMPLE_
+        // (pimpleControl.C:64, pimpleControlI.H:92-95)
+        if (corr == 1 || ctl_.outerResidualControl.empty() || corr == nOuter) return false;
+        // storeInitialResiduals(): corr_ == 2 (pimpleControlI.H:79-83)
+        const bool storeIni = corr == 2;
+        const bool control = pimpleResidualFinalControl();
+        // OpenFOAM's ROOTVSMALL in double (doubleScalar.H:65)
+        const scalar rootVSmall = 1e-150;
+        outerInitialResidual_.resize(ctl_.outerResidualControl.size(), scalar(0));
+        bool achieved = true;
+        bool checked = false;
+        for (const OuterSolve& s : outerSolves_)
+        {
+            std::size_t fieldi = 0;
+            while (fieldi < ctl_.outerResidualControl.size()
+                   && !residualControlMatches(ctl_.outerResidualControl[fieldi].field, s.field))
+            {
+                ++fieldi;
+            }
+            if (fieldi == ctl_.outerResidualControl.size()) continue;
+            const DeviceSimpleControls::OuterResidualControl& rc = ctl_.outerResidualControl[fieldi];
+            checked = true;
+            const scalar last = control ? s.lastFinal : s.last;
+            // A NON-FINITE residual must not silently read as "not converged". Every comparison below is false for NaN,
+            // so the field never satisfies its criterion and the outer loop quietly runs every corrector. Measured on an
+            // all-Neumann pressure system with no reference cell: p's final residual came back NaN and the loop ran all
+            // five correctors while reporting nothing.
+            if (!std::isfinite(last))
+                throw std::runtime_error(
+                    "brae: PIMPLE/residualControl on field '" + s.field + "' read a non-finite residual (" +
+                    std::to_string((double)last) + "). The solve produced a non-finite value; continuing would run every "
+                    "outer corrector with the control silently disabled. Check the pressure reference (pRefCell/pRefValue) "
+                    "on a closed domain.");
+            const bool absCheck = last < rc.absTol;
+            bool relCheck = false;
+            if (storeIni)
+            {
+                outerInitialResidual_[fieldi] = s.first;
+            }
+            else
+            {
+                const scalar relative = last / (outerInitialResidual_[fieldi] + rootVSmall);
+                relCheck = relative < rc.relTol;
+            }
+            achieved = achieved && (absCheck || relCheck);
+        }
+        if (control && storeIni) return false;
         return checked && achieved;
     }
 
@@ -8167,6 +8297,15 @@ SimplecSnGrad simplecSnGrad(
         // by then the fields are aged and only the geometry is being re-converged.
         const int nOuter = nOuterCorrectors > 0 ? nOuterCorrectors : 1;
         const int nCorr  = nCorrectors      > 0 ? nCorrectors      : 1;
+        if (!outerControlChecked_)
+        {
+            checkOuterResidualControl(static_cast<bool>(moveMesh));
+            outerControlChecked_ = true;
+        }
+        // the step's first solve empties OpenFOAM's solverPerformanceDict (meshStateTemplates.C:44-49); no test reads it
+        // before then
+        outerSolves_.clear();
+        int nRan = 0;
         // the mesh's finalIteration flag at each move, which the motion solve's solverDict() reads: pimpleControl::loop
         // sets it before the loop's body runs mesh.update() (pimpleControl.C:251-254), and the first corrector is the
         // final one when there is only one (criteriaSatisfied never holds on it, pimpleControl.C:64)
@@ -8209,16 +8348,37 @@ SimplecSnGrad simplecSnGrad(
             // The criteria come first, as in pimpleControl::loop: they read the previous corrector's residuals only, and
             // the move on this corrector solves on the Final entry when they make it the last.
             if (!ctl_.outerResidualControl.empty() && !outerConverged_)
-                outerConverged_ = outerCriteriaSatisfied(res, oc);
+                outerConverged_ = outerCriteriaSatisfied(oc + 1, nOuter);
             if (moveMesh && oc > 0 && ctl_.moveMeshOuterCorrectors)
             {
                 motionFinalIteration_ = (oc == nOuter - 1) || outerConverged_;
                 moveMesh(oc);
             }
             ctl_.finalIter = (oc == nOuter - 1) || outerConverged_;
+            outerPass_ = oc;
             if (ctl_.solveFlow)
             {
             solveMomentumPredictor(res);                     // momentum incl. implicit ddt
+            // UEqn.H's solve of U, when the predictor ran: one SolverPerformance<vector>, cmptMax over the solved
+            // components (solutionControl.C:232-233; an unsolved one is Zero, fvMatrixSolve.C:142-164). With
+            // momentumPredictor off UEqn.H never calls solve (UEqn.H:19-24) and pEqn.H sets U from HbyA (pEqn.H:61-62), so
+            // nothing of U's enters the store and criteriaSatisfied, looping over the store (pimpleControl.C:75-81), never
+            // tests a U entry: p (and a turbulence field solved before a test) decide alone
+            const bool uSolved = res.solvedU[0] > 0 || res.solvedU[1] > 0 || res.solvedU[2] > 0;
+            if (pimpleResidualUnsolvedUControl() || uSolved)
+            {
+                const scalar ui[3] = {res.Ux, res.Uy, res.Uz};
+                const scalar uf[3] = {res.UxFinal, res.UyFinal, res.UzFinal};
+                scalar initial = 0;
+                scalar final = 0;
+                for (int kk = 0; kk < 3; ++kk)
+                {
+                    if (res.solvedU[kk] <= 0) continue;
+                    initial = std::max(initial, ui[kk]);
+                    final = std::max(final, uf[kk]);
+                }
+                recordOuterSolve("U", initial, final);
+            }
             for (int pc = 0; pc < nCorr; ++pc)               // PIMPLE pressure (inner) correctors
             {
                 // ...p is different: pEqn.H asks for p.select(pimple.finalInnerIter()), which is the LAST
@@ -8242,13 +8402,16 @@ SimplecSnGrad simplecSnGrad(
                 refreshNutBoundary();   // correctNut's patch nut, as OpenFOAM writes it
                 ++turbCorrections_;
             }
-            // residualControl: evaluated from the SECOND outer iteration (OF storeInitialResiduals()
-            // returns corr_ == 2), where iteration 2's initial residuals become the reference the
-            // relative test divides by. Never on the first iteration, and never once already final.
+            nRan = oc + 1;
             if (ctl_.finalIter) break;   // OF leaves the loop after running the final iteration
         }
+        // pimpleControl::loop's closing line (pimpleControl.C:213-239): converged in the correctors run, or, with a
+        // residualControl and more than one corrector asked for, not converged within them
+        if (outerConverged_)
+            std::printf("PIMPLE: converged in %d iterations\n", nRan);
+        else if (!ctl_.outerResidualControl.empty() && nOuter != 1)
+            std::printf("PIMPLE: not converged within %d iterations\n", nOuter);
         outerConverged_ = false;
-        outerInitialResidual_.clear();
         ctl_.finalIter = false;    // the steady path and anything outside the loop read the base entries
         motionFinalIteration_ = false;
         ctl_.finalInner = false;

@@ -120,6 +120,19 @@ struct PimpleAlgorithm
 
 // `dynamicMesh`: a motion solver is active. correctPhi's default is mesh.dynamic() (createDyMControls.H), and it is applied only
 // on a moving mesh.
+//
+// READ ONCE, where OpenFOAM v2412 re-reads. The run calls this once, before its first time step (gpuPimpleFoam.cu), and holds what
+// it returns. OpenFOAM reads the block again at every outer corrector: pimpleControl::loop() starts with read() (pimpleControl.C:200-
+// 202), which takes nNonOrthogonalCorrectors, momentumPredictor and residualControl (solutionControl.C:41-117) and solveFlow,
+// nOuterCorrectors, nCorrectors, SIMPLErho, turbOnFinalIterOnly, finalOnLastPimpleIterOnly and ddtCorr (pimpleControl.C:41-58)
+// from mesh.solutionDict() (solutionControl.C:300-303); readDyMControls.H takes correctPhi and moveMeshOuterCorrectors again at
+// every time step (pimpleFoam.C:124). A residualControl entry already held keeps its stored reference and takes the file's
+// tolerance and relTol, a new one is appended, and one removed from the file is kept (solutionControl.C:60-117). The dictionary
+// itself changes only when its file does and the case sets runTimeModifiable (default false, Time.C:467; TimeIO.C:423): fvSolution
+// is READ_MODIFIED and watched (solution.C:190-199, regIOobject.C:297-302), and Time::run() re-reads a modified file at the top of
+// every time step (Time.C:815, TimeIO.C:462-505). So with fvSolution unchanged during the run both codes run the same controls; an
+// edit made during the run reaches OpenFOAM from its next time step and never reaches brae, which does not re-read
+// (runTimeModifiable is not acted on, and dict_audit.cuh does not report it).
 inline PimpleAlgorithm readPimpleAlgorithm(
     const FoamDict& fvSolution,
     bool dynamicMesh)
@@ -153,11 +166,29 @@ inline PimpleAlgorithm readPimpleAlgorithm(
     a.solveFlow = yes(pimple->wordOr("solveFlow", "yes"));
     a.simpleRho = yes(pimple->wordOr("SIMPLErho", "no"));
     a.moveMeshOuterCorrectors = yes(pimple->wordOr("moveMeshOuterCorrectors", "no"));
-    // residualControl: outer-loop convergence, parsed as OF does -- each entry is a field name whose sub-dict carries `tolerance`
-    // (absolute) and/or `relTol`
+    // residualControl: outer-loop convergence, read as solutionControl::read(false) reads it (solutionControl.C:54-115): every
+    // entry a dictionary (else "Residual data for <name> must be specified as a dictionary"), whose `tolerance` and `relTol`
+    // are both required (dictionary::get)
     if (const FoamDict* rc = pimple->subDict("residualControl"))
+    {
+        if (!rc->leaves.empty())
+            throw std::runtime_error("PIMPLE/residualControl: residual data for " + rc->leaves.front().first
+                                     + " must be specified as a dictionary (OpenFOAM solutionControl.C:84-90)");
         for (const auto& e : rc->subs)
+        {
+            // the entry is read here, by its name (its tolerance and relTol below), and is marked so: the unread-entry audit
+            // (dict_audit.cuh) named every entry "whole sub-dictionary never read". A key of the entry other than those two is
+            // still named, as it should be: OpenFOAM does not read it either (solutionControl.C:79-81)
+            rc->queried.insert(e.first);
+            for (const char* key : {"tolerance", "relTol"})
+            {
+                if (!e.second.found(key))
+                    throw std::runtime_error("PIMPLE/residualControl/" + e.first + ": entry '" + key
+                                             + "' not found (OpenFOAM reads it with get<scalar>, solutionControl.C:80-81)");
+            }
             a.residualControl.push_back({e.first, e.second.scalarOr("tolerance", 0.0), e.second.scalarOr("relTol", 0.0)});
+        }
+    }
     // READ WHATEVER THE MESH, used only when it changes: createDyMControls.H:4-7 reads it as
     // pimple.dict().getOrDefault("correctPhi", mesh.dynamic()), and pimpleFoam.C:148-160 acts on it only under
     // mesh.changing(). Read only on a dynamic mesh, the entry on a static one went unread and the dictionary audit refused the

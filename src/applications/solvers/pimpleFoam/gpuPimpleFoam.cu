@@ -683,8 +683,8 @@ try
         if (!ctl.turbOnFinalIterOnly)
             std::printf("  PIMPLE turbOnFinalIterOnly off: turbulence corrected on EVERY outer corrector\n");
         if (!ctl.solveFlow) std::printf("  PIMPLE solveFlow off: the momentum/pressure solve is skipped\n");
-        // residualControl: outer-loop convergence. Parsed as OF does -- each entry is a field name whose
-        // sub-dict carries `tolerance` (absolute) and/or `relTol`.
+        // residualControl: outer-loop convergence (readPimpleAlgorithm: each entry a field name or pattern whose
+        // sub-dict carries both `tolerance` and `relTol`); the solver tests it (outerCriteriaSatisfied).
         {
             for (const PimpleAlgorithm::ResidualControl& e : pimpleAlg.residualControl)
             {
