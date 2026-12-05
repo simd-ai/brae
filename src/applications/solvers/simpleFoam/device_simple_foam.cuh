@@ -321,7 +321,7 @@ public:
         if (ufActive_ && ddtScheme_ == DdtScheme::CrankNicolson)
         {
             // CrankNicolson's fvcDdtUfCorr asks for Uf.oldTime().oldTime() from its first evaluation (or Uf_0 was read)
-            return cnUfOld2At_ >= 0 && timeIndex_ > cnUfOld2At_;
+            return cnUfOldReadKept() || (cnUfOld2At_ >= 0 && timeIndex_ > cnUfOld2At_);
         }
         return ufActive_ && ddtScheme_ == DdtScheme::backward && ufAgeCount_ >= 2;
     }
@@ -336,6 +336,16 @@ public:
     // first step's storeOldTime and they are written from the first step: OpenFOAM's first write of pimpleFoam/RAS/pitzDaily
     // holds U_0, k_0 and epsilon_0. Written from the second step, OpenFOAM restarted from brae's first write was 1.3e+00 off its
     // own restart (Arrhenius 6203288). CONTROL BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1: from the second step.
+    // Uf_0 read and kept as the old-old level's source. MEASURED on movingCone under CrankNicolson 0.9, the mesh updated every
+    // second step, restarted from OpenFOAM's step 3: the read was recorded only under a scheme the driver had not yet named,
+    // so the first restarted step made Uf's old-old level a copy of the old where OpenFOAM's is Uf_0 as read,
+    // ddtCorrDdt0(Uf) 5.0e-01 and U 3.1e-01 off OpenFOAM's restart there, and Uf_0 not written (Arrhenius 6203481).
+    // CONTROL BRAE_CONTROL_CN_RESTART_UF_OLD2_COPY=1: as before.
+    bool cnUfOldReadKept() const
+    {
+        static const bool asBefore = std::getenv("BRAE_CONTROL_CN_RESTART_UF_OLD2_COPY") != nullptr;
+        return ufOldRead_ && !asBefore;
+    }
     bool oldLevelsWritten() const
     {
         static const bool firstStep = std::getenv("BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP") != nullptr;
@@ -1495,6 +1505,9 @@ private:
     bool   cnCorrUf_ = false;
     DeviceBuffer<scalar> cnCorrDUfdt0Int_[3], cnCorrDUfdt0Bnd_[3];
     long   cnUfOld2At_ = -1;
+    // Uf_0 was read at the start: its old-old level exists from there (readOldTimeIfPresent), and it is written from the first
+    // restarted step. Recorded whatever the scheme: the driver reads Uf_0 before it names the scheme (setDdtScheme)
+    bool   ufOldRead_ = false;
 
     // mesh.phi() from the last move (per mesh face, internal then boundary). Held rather than applied at
     // the move: fvc::makeRelative belongs at the end of the pressure corrector. See makeFluxRelative.

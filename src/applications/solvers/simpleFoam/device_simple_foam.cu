@@ -4169,8 +4169,8 @@ SimplecSnGrad simplecSnGrad(
                     if (cnCorrUf_)
                     {
                         // Uf's old-old level does not exist yet (no Uf_0 read, no evaluation before): created now as a copy
-                        const bool firstEvaluation = (cnUfOld2At_ < 0);
-                        if (firstEvaluation)
+                        const bool firstEvaluation = (cnUfOld2At_ < 0) && !cnUfOldReadKept();
+                        if (cnUfOld2At_ < 0)
                         {
                             cnUfOld2At_ = n;
                         }
@@ -6052,10 +6052,7 @@ SimplecSnGrad simplecSnGrad(
         {
             ufAgeCount_ = 1;
             // Uf_0 read: its old-old level is made from it there (readOldTimeIfPresent), before the first restarted step
-            if (ddtScheme_ == DdtScheme::CrankNicolson)
-            {
-                cnUfOld2At_ = timeIndex_;
-            }
+            ufOldRead_ = true;
         }
     }
 
