@@ -1016,14 +1016,14 @@ try
                 GeometricField<vector> U0f = buildField<vector>(U0d, fvp, nC);
                 r.U0 = U0f.internal;
                 // ...and its patch values, which the old-old level is at the first restarted step: on every face under
-                // backward (its fvc::ddtCorr), else on an advective patch. They are what OpenFOAM's constructors leave: a
+                // backward and CrankNicolson (their fvc::ddtCorr), else on an advective patch. They are what OpenFOAM's constructors leave: a
                 // patch that writes a value keeps the file's; wedge (value NO_READ, then evaluate: wedgeFvPatchField.C:80-93),
                 // symmetry, symmetryPlane, slip (basicSymmetryFvPatchField.C:62-67) and zeroGradient (NO_READ, then
                 // extrapolateInternal: zeroGradientFvPatchField.C:53-55) take theirs from U_0's cells. brae builds those
                 // classes without values (zeros), so they are evaluated here. Measured on a static movingCone under backward
                 // restarted from its third step: 7.3e-7 of p unevaluated, against 4.9e-10 for OpenFOAM's own restart from
                 // brae's write. CONTROL BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED=1: left as built.
-                if (solver.hasAdvective() || solver.isBackward())
+                if (solver.hasAdvective() || solver.twoOldLevels())
                 {
                     static const bool unevaluated = std::getenv("BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED") != nullptr;
                     if (!unevaluated)
