@@ -3397,8 +3397,21 @@ SimplecSnGrad simplecSnGrad(
             // feeds BOTH the predictor solve AND H()/HbyA (OF's UEqn.H() includes the ddt source). No-op for SIMPLE.
             // V^{n-1} on the SOURCE, V^n on the diagonal (OF EulerDdtScheme.C:383-388). That pairing
             // is the discrete SCL; one volume for both leaks continuity every step on a moving mesh.
-            deviceFvmDdtSource(Vold_.size() ? Vold_ : dm.V, ddtc, 1.0, Uold_[kk], Uold2_[kk], relaxSrc[kk], ddtc.cn ? &Uddt0_[kk] : nullptr,   // CrankNicolson: + ocCoef
-                               oldOldVolumes());   // backward on a moving mesh: V00 on the old-old levelf*ddt0
+            // CrankNicolson: + ocCoeff*ddt0; backward on a moving mesh: V00 on the old-old level
+            deviceFvmDdtSource(Vold_.size() ? Vold_ : dm.V,
+                               ddtc,
+                               1.0,
+                               Uold_[kk],
+                               Uold2_[kk],
+                               relaxSrc[kk],
+                               ddtc.cn ? &Uddt0_[kk] : nullptr,
+                               oldOldVolumes());
+            if (stageDumpActive() && kk == 0)
+            {
+                // the momentum source with the time derivative's part in, named by the time index (see moveMesh); the last
+                // outer corrector's remains
+                stageDump("stage_mom_srcx_t" + std::to_string(timeIndex_), relaxSrc[kk]);
+            }
             if (mrf_.active) deviceMrfCoriolis(mrf_, dm.V, Uk_[0], Uk_[1], Uk_[2], kk, relaxSrc[kk]);   // MRF Coriolis: -V*(Omega x U)_kk on zone cells
             // Explicit momentum corrections (linearUpwind deferred + non-orth laplacian) go into relaxSrc so they
             // feed BOTH the predictor solve AND H()/HbyA, OF's UEqn.H() includes them. Adding them only to the
@@ -5564,6 +5577,16 @@ SimplecSnGrad simplecSnGrad(
         if (stageDumpActive())
         {
             stageDump("stage_meshPhi", meshPhi_);
+            // the time levels this move leaves, named by the time index so a continuous run and a restart compare step for step
+            const std::string at = "_t" + std::to_string(timeIndex_);
+            stageDump("stage_mv_V0" + at, Vold_);
+            if (Vold2_.size())
+            {
+                stageDump("stage_mv_V00" + at, Vold2_);
+            }
+            stageDump("stage_mv_meshPhiOld" + at, meshPhiOld_);
+            stageDump("stage_mv_meshPhiC" + at, std::vector<scalar>{meshPhiC_});
+            stageDump("stage_mv_meshPhiScheme" + at, schemeMeshPhi());
             // ...and the interface's share of it, which is the quantity this was all about.
             std::vector<scalar> imp;
             for (const auto& r : amiRuns_)
@@ -7242,6 +7265,30 @@ SimplecSnGrad simplecSnGrad(
         // a backward restart's first step takes runTime.deltaT0() from setOldLevelsRestart (deltaT_ is still 0 there)
         deltaT0_ = (deltaT_ > scalar(0)) ? deltaT_ : restartDeltaT0_;
         deltaT_  = deltaT;
+        if (stageDumpActive())
+        {
+            // the old levels this step's equations read, named by the time index (see moveMesh)
+            const std::string at = "_t" + std::to_string(timeIndex_);
+            stageDump("stage_adv_dt" + at, std::vector<scalar>{deltaT_, deltaT0_});
+            stageDump("stage_adv_phiOld" + at, phiOldInt_);
+            stageDump("stage_adv_Uoldx" + at, Uold_[0]);
+            if (Uold2_[0].size())
+            {
+                stageDump("stage_adv_Uold2x" + at, Uold2_[0]);
+            }
+            if (phiOld2Int_.size())
+            {
+                stageDump("stage_adv_phiOld2" + at, phiOld2Int_);
+            }
+            if (ufActive_)
+            {
+                stageDump("stage_adv_UfOldx" + at, UfOldInt_[0]);
+                if (UfOld2Int_[0].size())
+                {
+                    stageDump("stage_adv_UfOld2x" + at, UfOld2Int_[0]);
+                }
+            }
+        }
     }
 
     // One PIMPLE time step -- the transient counterpart of step(): the SAME three composable phases re-orchestrated under
