@@ -73,11 +73,14 @@ add_test(NAME pimple_pressure_reference_developed
 set_tests_properties(pimple_pressure_reference_developed PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 1800)
 
 # PIMPLE residualControl against real OpenFOAM pimpleFoam: pitzDaily from simpleFoam's iteration 50, 20 steps of PIMPLE 5 x 1
-# with every solve converged, under two residualControl blocks (p with tolerance and relTol; a pattern naming U and p). Every
+# with every solve converged, under three residualControl blocks (p with tolerance and relTol; a pattern naming U and p; and with
+# momentumPredictor off, a U entry no residual passes beside the first one's p entry: U is never solved, so never tested). Every
 # step's outer-corrector count must be OpenFOAM's serial run's, and the fields within 10x OpenFOAM's own np2/np4 spread (the
 # developed-start gate's bound). Premises: OpenFOAM's count varies, is the one pimpleControl's rule gives on its own residuals,
 # every decision at least 1 % from its tolerance, and np2 and np4 end each step alike. Control (BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL,
-# the final residual tested and no test at the second corrector) red through the count.
+# the final residual tested and no test at the second corrector) red through the count; with the predictor off also
+# BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U (U recorded although unsolved). The unread-entry audit names no residualControl entry as
+# never read, and names the one key of an entry that neither code reads.
 add_test(NAME pimple_residual_control
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_residual_control_vs_openfoam.sh
                  $<TARGET_FILE:brae_pimpleFoam>

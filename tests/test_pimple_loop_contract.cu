@@ -198,6 +198,25 @@ int main()
               "an entry on a turbulence field solved after the last test never ends the loop");
     }
 
+    // ---- Leg 6c: momentumPredictor off -- U is never solved, so a U entry is never TESTED -----------
+    // UEqn.H:19-24 solves U only under momentumPredictor and pEqn.H:61-62 sets it from HbyA, so nothing of U's enters the
+    // record criteriaSatisfied loops over (pimpleControl.C:75-81): Leg 4's entry, which ends the loop at iteration 2 with the
+    // predictor on, decides nothing here, and with no field tested the loop runs every corrector. Under the control
+    // BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U (U recorded although unsolved, its residual zero) it ends at iteration 2.
+    {
+        DeviceSimpleControls ctl;
+        ctl.nu = 1e-3;
+        ctl.turbulent = false;
+        ctl.momentumPredictor = false;
+        ctl.outerResidualControl.push_back({"U", scalar(1e30), scalar(0)});
+        auto f = makeSolver(ctl);
+        DeviceSimpleSolver s(m, g, fvp, std::get<0>(f), std::get<1>(f), std::get<2>(f), std::get<3>(f));
+        s.resetLoopCounters();
+        s.pimpleStep(1e-3, nOuter, nCorr);
+        check(s.outerIterations() == nOuter,
+              "momentumPredictor off: a U entry is never tested (U is not solved), the loop runs every corrector");
+    }
+
     // ---- Leg 7: the mesh-update cadence -- OF pimpleFoam.C:140 -------------------------------------
     //     if (pimple.firstIter() || moveMeshOuterCorrectors) mesh.controlledUpdate();
     // Default FALSE: the mesh moves once per time step. With the flag set it moves before EVERY outer

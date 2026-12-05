@@ -8087,6 +8087,22 @@ SimplecSnGrad simplecSnGrad(
         }
         return on;
     }
+
+    // BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U: U recorded at every outer corrector although momentumPredictor off leaves it
+    // unsolved (its residuals then zero), so that a U entry is tested as the loop over the entries tested it before brae took
+    // OpenFOAM's rule. Deliberately wrong, said once
+    bool pimpleResidualUnsolvedUControl()
+    {
+        static const bool on = std::getenv("BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U") != nullptr;
+        static bool said = false;
+        if (on && !said)
+        {
+            said = true;
+            std::printf("  *** CONTROL BRAE_CONTROL_PIMPLE_RESIDUAL_UNSOLVED_U: residualControl records U when the momentum "
+                        "predictor did not solve it. This run is deliberately wrong. ***\n");
+        }
+        return on;
+    }
     }   // namespace
 
     // meshState::setSolverPerformance (meshStateTemplates.C:33-58) as maxResidual reads it: a field's first solve of the
@@ -8282,8 +8298,12 @@ SimplecSnGrad simplecSnGrad(
             {
             solveMomentumPredictor(res);                     // momentum incl. implicit ddt
             // UEqn.H's solve of U, when the predictor ran: one SolverPerformance<vector>, cmptMax over the solved
-            // components (solutionControl.C:232-233; an unsolved one is Zero, fvMatrixSolve.C:142-164)
-            if (res.solvedU[0] > 0 || res.solvedU[1] > 0 || res.solvedU[2] > 0)
+            // components (solutionControl.C:232-233; an unsolved one is Zero, fvMatrixSolve.C:142-164). With
+            // momentumPredictor off UEqn.H never calls solve (UEqn.H:19-24) and pEqn.H sets U from HbyA (pEqn.H:61-62), so
+            // nothing of U's enters the store and criteriaSatisfied, looping over the store (pimpleControl.C:75-81), never
+            // tests a U entry: p (and a turbulence field solved before a test) decide alone
+            const bool uSolved = res.solvedU[0] > 0 || res.solvedU[1] > 0 || res.solvedU[2] > 0;
+            if (pimpleResidualUnsolvedUControl() || uSolved)
             {
                 const scalar ui[3] = {res.Ux, res.Uy, res.Uz};
                 const scalar uf[3] = {res.UxFinal, res.UyFinal, res.UzFinal};
