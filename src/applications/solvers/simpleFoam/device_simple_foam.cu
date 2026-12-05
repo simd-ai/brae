@@ -4056,7 +4056,8 @@ SimplecSnGrad simplecSnGrad(
             // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
             // Still refused by name: a moving mesh with a pair (its fvcDdtUfCorr reads the pair's face velocity two levels
             // back, which brae does not carry), a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58, and
-            // its masked areas are not ported here), and a rotational cyclic (the pair's flux of U.oldTime() is not rotated).
+            // its masked areas are not ported here), and a rotational cyclic (CrankNicolson's correction there is not held
+            // against OpenFOAM; Euler's and backward's are, tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
             static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
             const bool cnPair = hasCyclic_ || hasAMI_;
             if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
@@ -4078,8 +4079,8 @@ SimplecSnGrad simplecSnGrad(
                 if (hasCyclic_ && cyc_.rotational)
                 {
                     throw std::runtime_error(
-                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. The pair's flux of the old "
-                        "velocity takes the neighbour's value unrotated here; refused rather than apply another form.");
+                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. Its correction there is not "
+                        "validated against OpenFOAM (Euler's and backward's are); refused rather than run unvalidated.");
                 }
             }
             if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || (cnPair && cnPairOmitted) || cnNoCorr))
@@ -7782,11 +7783,27 @@ SimplecSnGrad simplecSnGrad(
                 deviceCopy(cycPhiOld2_, cycPhiOld_);
             }
             deviceCopy(cycPhiOld_, cyc_.phi);
-            interfaceFlux(cyc_, Uold_[0], Uold_[1], Uold_[2]);
+            // flux(U.oldTime()) is fvc::dotInterpolate(Sf, U.oldTime()), whose neighbour value on a rotational pair is the
+            // neighbour cell's vector turned by forwardT (cyclicFvPatchField::patchNeighbourField, cyclicFvPatchField.C:131-160).
+            // brae took the neighbour's vector unturned, so the pair's ddtCorr compared phi.oldTime() with another field's
+            // flux. CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1: unturned, as before
+            static const bool uoldUnrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED") != nullptr;
+            auto pairFlux = [&](const DeviceBuffer<scalar>* u)
+            {
+                if (cyc_.rotational && !uoldUnrotated)
+                {
+                    deviceCyclicFluxRot(cyc_, u[0], u[1], u[2]);
+                }
+                else
+                {
+                    interfaceFlux(cyc_, u[0], u[1], u[2]);
+                }
+            };
+            pairFlux(Uold_);
             deviceCopy(cycFluxUold_, cyc_.phi);
             if (Uold2_[0].size() == Uold_[0].size() && Uold2_[0].size() > 0)
             {
-                interfaceFlux(cyc_, Uold2_[0], Uold2_[1], Uold2_[2]);
+                pairFlux(Uold2_);
                 deviceCopy(cycFluxUold2_, cyc_.phi);
             }
             deviceCopy(cyc_.phi, cycPhiOld_);
