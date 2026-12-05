@@ -54,6 +54,20 @@
 #   BRAE_CONTROL_RESTART_V00_UNSET=1                   R: V00 not made from the V0 read (the first step makes it from its own)
 #   BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1               B: no old levels written (U_0, phi_0, V0, Uf_0)
 #   BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1          B1: U_0 written from the first step
+# CRANKNICOLSON (BRAE_BM_DDT, the ddtSchemes default entry: backward unless set, e.g. "CrankNicolson 0.9"). The same arms; the
+# premises and controls are the scheme's own. OpenFOAM's CrankNicolson writes U_0 from the first step (its fvm::ddt asks for
+# U.oldTime().oldTime() first, CrankNicolsonDdtScheme.C:861), Uf_0 from the third (fvcDdtUfCorr's first evaluation is the
+# second step's), and its DDt0Fields meshPhiCN_0, ddtCorrDdt0(U) and ddtCorrDdt0(Uf) from their creation; its restarts read
+# them. Controls (ME and its three are backward's run only: ME is Euler whatever the scheme):
+#   BRAE_CONTROL_CN_DDT0_STATIC_FORM=1                 C: ddt0 updated in the static form, unweighted by V0 and V00
+#   BRAE_CONTROL_CN_MESH_PHI_RAW=1                     C and I: mesh.phi() itself, Euler's
+#   BRAE_CONTROL_CN_UF_DDTCORR_OMITTED=1               C: fvc::ddtCorr omitted on the moving mesh
+#   BRAE_CONTROL_MESH_PHI_OLD_ALWAYS=1                 I: mesh.phi()'s old level aged at every index, made or not
+#   BRAE_CONTROL_CN_RESTART_UF_OLD2_COPY=1             IO: Uf's old-old level a copy of the old, not Uf_0 as read
+#   BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1        O, as backward's
+#   BRAE_CONTROL_RESTART_V00_UNSET=1                   R, as backward's
+#   BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1               B, as backward's
+#   BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1      B1: U_0 written from the second step, as backward's
 # BRAE_BM_BOUND=report prints every figure and judges none (how the bounds above were measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -68,6 +82,23 @@ if [ "$BOUND" = report ]; then
 fi
 RS=${BRAE_BM_RESTART_STEP:-2}
 DDT=${BRAE_BM_DDT:-backward}   # the ddtSchemes default entry
+# the restart levels OpenFOAM's writes hold at step RS and at step 1, of LEVELS, in that order
+LEVELS="meshPhi V0 U_0 Uf_0 meshPhiCN_0 ddtCorrDdt0(U) ddtCorrDdt0(Uf)"
+case "$DDT" in
+    backward)
+        HOLD_RS="meshPhi V0 U_0 Uf_0"
+        HOLD_1="meshPhi V0"
+        ;;
+    CrankNicolson*)
+        HOLD_RS="meshPhi V0 U_0 meshPhiCN_0 ddtCorrDdt0(U) ddtCorrDdt0(Uf)"
+        HOLD_1="meshPhi V0 U_0 meshPhiCN_0 ddtCorrDdt0(U) ddtCorrDdt0(Uf)"
+        [ "$RS" = 2 ] || { echo "FAIL: CrankNicolson's step-$RS levels are not stated here"; exit 1; }
+        ;;
+    *)
+        echo "FAIL: BRAE_BM_DDT=$DDT is neither backward nor CrankNicolson"
+        exit 1
+        ;;
+esac
 FIELDS="U p phi Uf meshPhi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -231,27 +262,23 @@ TR=$(echo "$T" | cut -d, -f"$RS")
 L=$(echo "$T" | cut -d, -f$((RS + 1))-)
 startFrom "$W/of" "$TR" "$W/of_r"
 ofrun "$W/of_r" rest
-missing=""
-for f in U_0 Uf_0 V0 meshPhi; do
-    [ -f "$W/of/$TR/$f" ] || missing="$missing $f"
-done
-[ -z "$missing" ] && say "P: OpenFOAM wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR)" PASS \
-    || say "P: OpenFOAM wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR); missing:$missing" FAIL
+levels()   # <case> <time>: the restart levels of LEVELS its write at <time> holds
+{
+    local f out=""
+    for f in $LEVELS; do
+        [ -f "$1/$2/$f" ] && out="$out $f"
+    done
+    echo "${out# }"
+}
+[ "$(levels "$W/of" "$TR")" = "$HOLD_RS" ] && say "P: OpenFOAM's step-$RS write holds $HOLD_RS of $LEVELS" PASS \
+    || say "P: OpenFOAM's step-$RS write holds $HOLD_RS of $LEVELS (it holds: $(levels "$W/of" "$TR"))" FAIL
 judge "P: OpenFOAM restarted from step $RS against its own continuous run (reported)" report "$W/of" "$W/of_r" "$L"
 T1=$(echo "$T" | cut -d, -f1)
 L1=$(echo "$T" | cut -d, -f2-)
 startFrom "$W/of" "$T1" "$W/of_r1"
 ofrun "$W/of_r1" rest
-levels1()   # <case>: the restart levels its first write holds
-{
-    local f out=""
-    for f in meshPhi V0 U_0 Uf_0; do
-        [ -f "$1/$T1/$f" ] && out="$out $f"
-    done
-    echo "${out# }"
-}
-[ "$(levels1 "$W/of")" = "meshPhi V0" ] && say "P1: OpenFOAM's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0" PASS \
-    || say "P1: OpenFOAM's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0 (it holds: $(levels1 "$W/of"))" FAIL
+[ "$(levels "$W/of" "$T1")" = "$HOLD_1" ] && say "P1: OpenFOAM's step-1 write holds $HOLD_1 of $LEVELS" PASS \
+    || say "P1: OpenFOAM's step-1 write holds $HOLD_1 of $LEVELS (it holds: $(levels "$W/of" "$T1"))" FAIL
 variant "$W/of_i" "open(d + '/constant/dynamicMeshDict', 'a').write('\\nupdateControl   timeStep;\\nupdateInterval  2;\\n')"
 ofrun "$W/of_i" cont
 TI3=$(echo "$T" | cut -d, -f3)
@@ -260,9 +287,11 @@ startFrom "$W/of_i" "$TI3" "$W/of_ir"
 ofrun "$W/of_ir" rest
 variant "$W/of_m" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); finalMotion()"
 ofrun "$W/of_m" cont
-variant "$W/of_me" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); finalMotion(); \
+if [ "$DDT" = backward ]; then
+    variant "$W/of_me" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); finalMotion(); \
 p = d + '/system/fvSchemes'; s = open(p).read(); s, n = re.subn(r'(ddtSchemes\s*\{\s*default\s+)[^;]+;', r'\g<1>Euler;', s); assert n == 1; open(p, 'w').write(s)"
-ofrun "$W/of_me" cont
+    ofrun "$W/of_me" cont
+fi
 cp -r "$W/base" "$W/of_a"
 for kv in "adjustTimeStep yes" "maxCo 0.2" "maxDeltaT 1" "endTime 5e-05"; do
     k=${kv%% *}; v=${kv#* }
@@ -288,27 +317,25 @@ cp -r "$W/of_m" "$W/b_m"
 rm -rf "$W/b_m/"[1-9]* "$W/b_m/"0.0* "$W/b_m/log."*
 brrun "$W/b_m" cont
 judge "M: moveMeshOuterCorrectors, brae against OpenFOAM, steps 1-6" "$BOUND" "$W/of_m" "$W/b_m" "$T"
-cp -r "$W/of_me" "$W/b_me"
-rm -rf "$W/b_me/"[1-9]* "$W/b_me/"0.0* "$W/b_me/log."*
-brrun "$W/b_me" cont
-judge "ME: moveMeshOuterCorrectors under Euler, brae against OpenFOAM, steps 1-6" "$BOUND" "$W/of_me" "$W/b_me" "$T"
+if [ "$DDT" = backward ]; then
+    cp -r "$W/of_me" "$W/b_me"
+    rm -rf "$W/b_me/"[1-9]* "$W/b_me/"0.0* "$W/b_me/log."*
+    brrun "$W/b_me" cont
+    judge "ME: moveMeshOuterCorrectors under Euler, brae against OpenFOAM, steps 1-6" "$BOUND" "$W/of_me" "$W/b_me" "$T"
+fi
 startFrom "$W/b" "$TR" "$W/b_r"
 brrun "$W/b_r" rest
 judge "R: brae from its own step $RS against OpenFOAM from its own" "$BOUND" "$W/of_r" "$W/b_r" "$L"
 startFrom "$W/of" "$TR" "$W/b_o"
 brrun "$W/b_o" rest
 judge "O: brae from OpenFOAM's step $RS against OpenFOAM from the same write" "$BOUND" "$W/of_r" "$W/b_o" "$L"
-missing=""
-for f in U_0 Uf_0 V0 meshPhi; do
-    [ -f "$W/b/$TR/$f" ] || missing="$missing $f"
-done
-[ -z "$missing" ] && say "B: brae wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR)" PASS \
-    || say "B: brae wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR); missing:$missing" FAIL
+[ "$(levels "$W/b" "$TR")" = "$HOLD_RS" ] && say "B: brae's step-$RS write holds $HOLD_RS of $LEVELS" PASS \
+    || say "B: brae's step-$RS write holds $HOLD_RS of $LEVELS (it holds: $(levels "$W/b" "$TR"))" FAIL
 startFrom "$W/b" "$TR" "$W/of_b"
 ofrun "$W/of_b" rest
 judge "B: OpenFOAM from brae's step $RS against OpenFOAM from its own" "$BOUND" "$W/of_r" "$W/of_b" "$L"
-[ "$(levels1 "$W/b")" = "meshPhi V0" ] && say "B1: brae's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0" PASS \
-    || say "B1: brae's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0 (it holds: $(levels1 "$W/b"))" FAIL
+[ "$(levels "$W/b" "$T1")" = "$HOLD_1" ] && say "B1: brae's step-1 write holds $HOLD_1 of $LEVELS" PASS \
+    || say "B1: brae's step-1 write holds $HOLD_1 of $LEVELS (it holds: $(levels "$W/b" "$T1"))" FAIL
 startFrom "$W/b" "$T1" "$W/b_r1"
 brrun "$W/b_r1" rest
 judge "R1: brae from its own step 1 against OpenFOAM from its own" "$BOUND" "$W/of_r1" "$W/b_r1" "$L1"
@@ -341,38 +368,46 @@ fi
 judge "A: adjustTimeStep, brae against OpenFOAM at every write (deltaT varies)" "$BOUND" "$W/of_a" "$W/b_ap" "$TA"
 
 # ---- controls ---------------------------------------------------------------------------------------------------------------
-cp -r "$W/base" "$W/c_v00"
-brrun "$W/c_v00" cont BRAE_CONTROL_BACKWARD_V00_AS_V0=1
-red "control BACKWARD_V00_AS_V0 on C" "$BOUND" "$W/of" "$W/c_v00" "$T"
-cp -r "$W/base" "$W/c_raw"
-brrun "$W/c_raw" cont BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1
-red "control BACKWARD_MESH_PHI_RAW on C" "$BOUND" "$W/of" "$W/c_raw" "$T"
-cp -r "$W/b_i" "$W/c_iraw"
-rm -rf "$W/c_iraw/"[1-9]* "$W/c_iraw/"0.0* "$W/c_iraw/log."*
-brrun "$W/c_iraw" cont BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1
-red "control BACKWARD_MESH_PHI_RAW on I" "$BOUND" "$W/of_i" "$W/c_iraw" "$T"
-for ctl in OLD_VOLUME_EVERY_MOVE OUTER_MOVE_OLD_POINTS_CURRENT OUTER_MOVE_OLD_FLUX_STALE; do
-    cp -r "$W/b_me" "$W/c_me_$ctl"
-    rm -rf "$W/c_me_$ctl/"[1-9]* "$W/c_me_$ctl/"0.0* "$W/c_me_$ctl/log."*
-    brrun "$W/c_me_$ctl" cont "BRAE_CONTROL_$ctl=1"
-    red "control $ctl on ME" "$BOUND" "$W/of_me" "$W/c_me_$ctl" "$T"
-done
-startFrom "$W/of" "$TR" "$W/c_lu"
-brrun "$W/c_lu" rest BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1
-red "control MOVING_RESTART_LEVELS_UNREAD on O" "$BOUND" "$W/of_r" "$W/c_lu" "$L"
-startFrom "$W/b" "$TR" "$W/c_v00r"
-brrun "$W/c_v00r" rest BRAE_CONTROL_RESTART_V00_UNSET=1
-red "control RESTART_V00_UNSET on R" "$BOUND" "$W/of_r" "$W/c_v00r" "$L"
+control()   # <dest> <copy of> <how: cont|rest> <control> <label> <reference case> <times> [<start time> for a restart]
+{
+    if [ "$3" = rest ]; then
+        startFrom "$2" "$8" "$1"
+    else
+        cp -r "$2" "$1"
+        rm -rf "$1/"[1-9]* "$1/"0.0* "$1/log."*
+    fi
+    brrun "$1" "$3" "BRAE_CONTROL_$4=1"
+    red "control $4 on $5" "$BOUND" "$6" "$1" "$7"
+}
+if [ "$DDT" = backward ]; then
+    control "$W/c_v00" "$W/base" cont BACKWARD_V00_AS_V0 C "$W/of" "$T"
+    control "$W/c_raw" "$W/base" cont BACKWARD_MESH_PHI_RAW C "$W/of" "$T"
+    control "$W/c_iraw" "$W/b_i" cont BACKWARD_MESH_PHI_RAW I "$W/of_i" "$T"
+    for ctl in OLD_VOLUME_EVERY_MOVE OUTER_MOVE_OLD_POINTS_CURRENT OUTER_MOVE_OLD_FLUX_STALE; do
+        control "$W/c_me_$ctl" "$W/b_me" cont "$ctl" ME "$W/of_me" "$T"
+    done
+else
+    control "$W/c_cnst" "$W/base" cont CN_DDT0_STATIC_FORM C "$W/of" "$T"
+    control "$W/c_raw" "$W/base" cont CN_MESH_PHI_RAW C "$W/of" "$T"
+    control "$W/c_iraw" "$W/b_i" cont CN_MESH_PHI_RAW I "$W/of_i" "$T"
+    control "$W/c_ufo" "$W/base" cont CN_UF_DDTCORR_OMITTED C "$W/of" "$T"
+    control "$W/c_mpa" "$W/b_i" cont MESH_PHI_OLD_ALWAYS I "$W/of_i" "$T"
+    control "$W/c_uf2" "$W/of_i" rest CN_RESTART_UF_OLD2_COPY IO "$W/of_ir" "$LI" "$TI3"
+fi
+control "$W/c_lu" "$W/of" rest MOVING_RESTART_LEVELS_UNREAD O "$W/of_r" "$L" "$TR"
+control "$W/c_v00r" "$W/b" rest RESTART_V00_UNSET R "$W/of_r" "$L" "$TR"
+# a write's controls: OpenFOAM restarted from what brae wrote under them
 cp -r "$W/base" "$W/c_nw"
 brrun "$W/c_nw" cont BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1
 startFrom "$W/c_nw" "$TR" "$W/c_nwof"
 ofrun "$W/c_nwof" rest
 red "control BACKWARD_NO_OLD_WRITE on B" "$BOUND" "$W/of_r" "$W/c_nwof" "$L"
+WRITE1=$([ "$DDT" = backward ] && echo OLD_LEVEL_WRITE_FIRST_STEP || echo CN_OLD_LEVEL_WRITE_SECOND_STEP)
 cp -r "$W/base" "$W/c_fw"
-brrun "$W/c_fw" cont BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1
+brrun "$W/c_fw" cont "BRAE_CONTROL_$WRITE1=1"
 startFrom "$W/c_fw" "$T1" "$W/c_fwof"
 ofrun "$W/c_fwof" rest
-red "control OLD_LEVEL_WRITE_FIRST_STEP on B1" "$BOUND" "$W/of_r1" "$W/c_fwof" "$L1"
+red "control $WRITE1 on B1" "$BOUND" "$W/of_r1" "$W/c_fwof" "$L1"
 
 echo "pimple_backward_moving_vs_openfoam: $([ $fail = 0 ] && echo PASS || echo FAIL) (work in $W)"
 exit $fail

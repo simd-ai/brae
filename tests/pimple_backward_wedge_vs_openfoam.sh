@@ -37,6 +37,12 @@
 #                                                      old level's, not U_0's as read
 #   BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED=1     O: U_0's wedge (and symmetry, zeroGradient) values as brae built them,
 #                                                      zeros, not evaluated from U_0's cells as OpenFOAM's constructors do
+# CRANKNICOLSON (BRAE_BW_DDT, the ddtSchemes default entry: backward unless set, e.g. "CrankNicolson 0.9"). The same arms, but
+# R, O and B are judged against OpenFOAM's restart from the same write, and P reports that restart against the continuous run:
+# OpenFOAM's CrankNicolson writes no phi_0 at step 2 (phi's old-old level is made at the second step), so its restart makes
+# that level a copy of the old where the continuous run holds step 1's. One control more:
+#   BRAE_CONTROL_CN_RESTART_DDT0_BOUNDARY_UNEVALUATED=1  O: ddtCorrDdt0(U)'s wedge values as brae built them, zeros, not
+#                                                      evaluated from its cells as OpenFOAM's constructor does
 # BRAE_BW_BOUND=report prints every figure and judges none (how the bounds below were measured).
 # MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-12-05, job 6197470; RS 2 unless stated), worst entry, p internal
 # unless stated:
@@ -63,6 +69,11 @@ if [ "$BOUND" = report ]; then
 fi
 RS=${BRAE_BW_RESTART_STEP:-2}
 DDT=${BRAE_BW_DDT:-backward}   # the ddtSchemes default entry
+case "$DDT" in
+    backward) CN=no ;;
+    CrankNicolson*) CN=yes ;;
+    *) echo "FAIL: BRAE_BW_DDT=$DDT is neither backward nor CrankNicolson"; exit 1 ;;
+esac
 FIELDS="U p phi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -192,10 +203,16 @@ TR=$(echo "$T" | cut -d, -f"$RS")
 L=$(echo "$T" | cut -d, -f$((RS + 1))-)
 startFrom "$W/of" "$TR" "$W/of_r"
 ofrun "$W/of_r" rest
-if [ -f "$W/of/$TR/U_0" ]; then
-    judge "P: OpenFOAM restarted from step $RS ($TR, U_0 written there) against its continuous run" "$PREMISE" "$W/of" "$W/of_r" "$L"
-else
+# the restarts' reference: OpenFOAM's continuous run under backward (the premise holds them equal), its own restart under
+# CrankNicolson
+RREF=$([ "$CN" = yes ] && echo "$W/of_r" || echo "$W/of")
+RNAME=$([ "$CN" = yes ] && echo "OpenFOAM from its own" || echo "OpenFOAM continuous")
+if [ ! -f "$W/of/$TR/U_0" ]; then
     say "P: OpenFOAM wrote U_0 at step $RS ($TR)" FAIL
+elif [ "$CN" = yes ]; then
+    judge "P: OpenFOAM restarted from step $RS ($TR, U_0 written there) against its continuous run (reported)" report "$W/of" "$W/of_r" "$L"
+else
+    judge "P: OpenFOAM restarted from step $RS ($TR, U_0 written there) against its continuous run" "$PREMISE" "$W/of" "$W/of_r" "$L"
 fi
 cp -r "$W/base" "$W/of_a"
 for kv in "adjustTimeStep yes" "maxCo 0.2" "maxDeltaT 1" "endTime 5e-05"; do
@@ -213,13 +230,13 @@ brrun "$W/b" cont
 judge "C: brae continuous against OpenFOAM, steps 1-6" "$BOUND" "$W/of" "$W/b" "$T"
 startFrom "$W/b" "$TR" "$W/b_r"
 brrun "$W/b_r" rest
-judge "R: brae from its own step $RS against OpenFOAM continuous" "$BOUND" "$W/of" "$W/b_r" "$L"
+judge "R: brae from its own step $RS against $RNAME" "$BOUND" "$RREF" "$W/b_r" "$L"
 startFrom "$W/of" "$TR" "$W/b_o"
 brrun "$W/b_o" rest
-judge "O: brae from OpenFOAM's step $RS against OpenFOAM continuous" "$BOUND_O" "$W/of" "$W/b_o" "$L"
+judge "O: brae from OpenFOAM's step $RS against $RNAME" "$BOUND_O" "$RREF" "$W/b_o" "$L"
 startFrom "$W/b" "$TR" "$W/of_b"
 ofrun "$W/of_b" rest
-judge "B: OpenFOAM from brae's step $RS against OpenFOAM continuous" "$BOUND" "$W/of" "$W/of_b" "$L"
+judge "B: OpenFOAM from brae's step $RS against $RNAME" "$BOUND" "$RREF" "$W/of_b" "$L"
 # A: adjustable deltaT, each write paired with OpenFOAM's by its index (a deltaT one ulp apart would name it otherwise)
 cp -r "$W/base" "$W/b_a"
 cp "$W/of_a/system/controlDict" "$W/b_a/system/controlDict"
@@ -251,10 +268,15 @@ brrun "$W/c_o" cont BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1
 red "control OLD_BOUNDARY_REDERIVED on C" "$BOUND" "$W/of" "$W/c_o" "$T"
 startFrom "$W/of" "$TR" "$W/c_rc"
 brrun "$W/c_rc" rest BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY=1
-red "control RESTART_OLD2_BOUNDARY_COPY on O" "$BOUND_O" "$W/of" "$W/c_rc" "$L"
+red "control RESTART_OLD2_BOUNDARY_COPY on O" "$BOUND_O" "$RREF" "$W/c_rc" "$L"
 startFrom "$W/of" "$TR" "$W/c_ru"
 brrun "$W/c_ru" rest BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED=1
-red "control RESTART_U0_BOUNDARY_UNEVALUATED on O" "$BOUND_O" "$W/of" "$W/c_ru" "$L"
+red "control RESTART_U0_BOUNDARY_UNEVALUATED on O" "$BOUND_O" "$RREF" "$W/c_ru" "$L"
+if [ "$CN" = yes ]; then
+    startFrom "$W/of" "$TR" "$W/c_rd"
+    brrun "$W/c_rd" rest BRAE_CONTROL_CN_RESTART_DDT0_BOUNDARY_UNEVALUATED=1
+    red "control CN_RESTART_DDT0_BOUNDARY_UNEVALUATED on O" "$BOUND_O" "$RREF" "$W/c_rd" "$L"
+fi
 
 echo "pimple_backward_wedge_vs_openfoam: $([ $fail = 0 ] && echo PASS || echo FAIL) (work in $W)"
 exit $fail
