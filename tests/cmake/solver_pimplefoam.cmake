@@ -177,10 +177,12 @@ set_tests_properties(pimple_mapped_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE
 # a misspelled PIMPLE keyword (nCOrrectors) ignored with a warning, as OpenFOAM ignores it; read as an alias as the control.
 add_test(NAME pimple_ncorrectors_typo_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ncorrectors_typo_vs_openfoam.sh)
 set_tests_properties(pimple_ncorrectors_typo_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
-# a moving mesh's restart refused by name (brae's write and OpenFOAM's), a static one's allowed; the old behaviour as the control.
+# the moving-mesh restarts still refused by name (no points at the start, a solid body's, backward from a write without its old
+# levels), backward's from its second write and a static one's allowed; the old behaviour as the control.
 add_test(NAME pimple_moving_restart_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_refusal.sh)
 set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
-# backward and CrankNicolson on a moving mesh refused by name; the control shows what the refusal prevents against OpenFOAM.
+# CrankNicolson on a moving mesh, and backward under a solid body's motion, refused by name; backward on a laplacian-moved mesh
+# runs; the control shows what the CrankNicolson refusal prevents against OpenFOAM.
 add_test(NAME pimple_moving_ddt_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_ddt_refusal.sh)
 set_tests_properties(pimple_moving_ddt_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800 RESOURCE_LOCK brae_gpu
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
@@ -271,14 +273,14 @@ set_tests_properties(pimple_backward_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CO
 
 # backward on a MOVING mesh (movingCone as shipped): the old-old volumes, backward's mesh flux, the restart levels (meshPhi, V0,
 # Uf_0) and later outer correctors' moves, continuous, at intervals, under an adjustable deltaT and restarted both ways against
-# OpenFOAM, eight controls.
+# OpenFOAM within 2e-8, eight controls.
 add_test(NAME pimple_backward_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
 set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # The mesh motion on PIMPLE's last outer corrector solves cellMotionUx on its Final entry (movingCone, Euler): nOuterCorrectors 1
 # without one refused by name as OpenFOAM stops, every move and the second corrector's under moveMeshOuterCorrectors on a
-# two-iteration Final entry against OpenFOAM, one control.
+# two-iteration Final entry against OpenFOAM within 3e-8, one control.
 add_test(NAME pimple_motion_final_entry_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_motion_final_entry_vs_openfoam.sh)
 set_tests_properties(pimple_motion_final_entry_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
