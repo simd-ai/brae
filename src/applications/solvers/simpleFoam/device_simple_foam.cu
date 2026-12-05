@@ -6618,6 +6618,18 @@ SimplecSnGrad simplecSnGrad(
     // interface's phi.oldTime(), aged in advanceTime; empty before the first step)
     std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxOld() const
     {
+        return interfacePatchFluxFrom(cycPhiOld_, amiPhiOld_);
+    }
+
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxCarried() const
+    {
+        return interfacePatchFluxFrom(cycPhiCarried_, amiPhiCarried_);
+    }
+
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::interfacePatchFluxFrom(
+        const DeviceBuffer<scalar>& cyc,
+        const DeviceBuffer<scalar>& ami) const
+    {
         std::vector<std::pair<label, std::vector<scalar>>> out;
         auto split = [&out](const std::vector<std::pair<label, label>>& runs, const DeviceBuffer<scalar>& phi)
         {
@@ -6638,8 +6650,8 @@ SimplecSnGrad simplecSnGrad(
                 off += n;
             }
         };
-        split(cycRuns_, cycPhiOld_);
-        split(amiRuns_, amiPhiOld_);
+        split(cycRuns_, cyc);
+        split(amiRuns_, ami);
         return out;
     }
 
@@ -8159,6 +8171,22 @@ SimplecSnGrad simplecSnGrad(
         // sets it before the loop's body runs mesh.update() (pimpleControl.C:251-254), and the first corrector is the
         // final one when there is only one (criteriaSatisfied never holds on it, pimpleControl.C:64)
         motionFinalIteration_ = (nOuter == 1);
+        // phi_0 on a moving mesh whose start held it (setPhiOldCarried): the flux the previous step left, which storeOldTimes
+        // stores at phi's first change of this step -- after the move, so it is kept here, before the move's correctPhi
+        // rewrites phi
+        if (phiOldCarried_)
+        {
+            deviceCopy(phiCarriedInt_, phiInt_);
+            deviceCopy(phiCarriedBnd_, phiBnd_);
+            if (hasCyclic_ && cyc_.phi.size())
+            {
+                deviceCopy(cycPhiCarried_, cyc_.phi);
+            }
+            if (hasAMI_ && ami_.phi.size())
+            {
+                deviceCopy(amiPhiCarried_, ami_.phi);
+            }
+        }
         if (moveMesh) moveMesh(0);
         advanceTime(deltaT);                                  // store oldTime() + set deltaT/deltaT0 for ddtCoeffs()
         enterOpenFoamUpdatePoints();

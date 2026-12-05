@@ -316,6 +316,14 @@ add_test(NAME pimple_euler_v0_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_
 set_tests_properties(pimple_euler_v0_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# phi_0 on a moving mesh (movingCone; Euler, backward, CrankNicolson 0.9, backward at updateInterval 2): OpenFOAM writes it
+# only when the start held one, then at every write as the flux the previous step left. brae wrote it under backward from
+# Sf & Uf_0 (3.8e-1 off) and under Euler not at all; now within 3.4e-10 of OpenFOAM's, U p phi Uf within 6.8e-10 (bound
+# 7e-9), three controls red (Arrhenius 6209101).
+add_test(NAME pimple_moving_phi0_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_phi0_vs_openfoam.sh)
+set_tests_properties(pimple_moving_phi0_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # controlDict's deltaT and end of run on RAS/pitzDaily: deltaT required, endTime by OpenFOAM's stopAt rule, a run with nothing to
 # do ends cleanly and writes nothing (a restart from past the end included), an unported stopAt refused; each arm against
 # OpenFOAM's own behaviour, one control.

@@ -100,6 +100,10 @@ Ordered by value against cost, not by ambition.
   than U or p is refused by name rather than read as a zero residual.
 - **`eval_scoped`** — `${/name}` and other single-level scoped references are expanded; a deeper scope
   (`${../x}`, `${a/b/c}`) is still refused.
+- **`phi_0` on a moving mesh** — pimpleFoam never asks for `phi`'s old level there (`ddtCorr` takes the face-velocity
+  form), so OpenFOAM writes `phi_0` only when its start held one, and then at every write as the flux the previous step
+  left. brae wrote it under backward from the face velocity (3.8e-1 off) and under Euler not at all. On movingCone under
+  Euler, backward and CrankNicolson it now writes what OpenFOAM writes, within 3.4e-10. It moves no field.
 - **`linear_solver_setup`** — the reader takes every control from the algorithm's own dictionary (`SIMPLE` or
   `PIMPLE`), asserted with a negative control.
 

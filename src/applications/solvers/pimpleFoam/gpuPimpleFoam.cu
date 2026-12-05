@@ -865,6 +865,25 @@ try
             solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces()), fvp, true);
             std::printf("  Uf_0 read from %s/Uf_0\n", startStr.c_str());
         }
+        // ...and phi_0, which phi's constructor reads whatever the scheme and the start (createPhi.H, READ_IF_PRESENT;
+        // GeometricField.C:120, 130-166) and which OpenFOAM then writes at every write, as the flux the previous step left
+        // (DeviceSimpleSolver::setPhiOldCarried). CONTROL BRAE_CONTROL_MOVING_PHI0_UNCARRIED=1: kept and written whether or
+        // not the start holds it.
+        static const bool phi0Uncarried = std::getenv("BRAE_CONTROL_MOVING_PHI0_UNCARRIED") != nullptr;
+        if (has("phi_0") || phi0Uncarried)
+        {
+            solver.setPhiOldCarried();
+            const std::string from = has("phi_0") ? "read from " + startStr + "/phi_0"
+                                                  : std::string("*** CONTROL BRAE_CONTROL_MOVING_PHI0_UNCARRIED: not in the start ***");
+            std::printf("  phi_0 %s: written at every write as the flux the previous step left\n", from.c_str());
+        }
+        for (const char* c : {"BRAE_CONTROL_MOVING_PHI0_STATIC_RULE", "BRAE_CONTROL_MOVING_PHI0_FACE_FLUX"})
+        {
+            if (std::getenv(c) != nullptr)
+            {
+                std::printf("  *** CONTROL %s: phi_0 on this moving mesh written as before. This run is deliberately wrong. ***\n", c);
+            }
+        }
     }
     if (phiHadCoupledValues)
     {
@@ -1650,6 +1669,27 @@ try
                 }
             }
         }
+        // phi_0 on a moving mesh: OpenFOAM's only when the start held it, the flux the previous step left, under every scheme
+        // (DeviceSimpleSolver::setPhiOldCarried). CONTROL BRAE_CONTROL_MOVING_PHI0_STATIC_RULE=1: the static mesh's rule below
+        // with its values (Sf & Uf_0 here), as before. CONTROL BRAE_CONTROL_MOVING_PHI0_FACE_FLUX=1: written when the start held
+        // it, with the values of before.
+        static const bool phi0StaticRule = std::getenv("BRAE_CONTROL_MOVING_PHI0_STATIC_RULE") != nullptr;
+        static const bool phi0FaceFlux = std::getenv("BRAE_CONTROL_MOVING_PHI0_FACE_FLUX") != nullptr;
+        const bool movingPhiOld = (meshMotion.active || vclMotion.active) && !phi0StaticRule;
+        if (movingPhiOld && solver.phiOldCarried())
+        {
+            std::map<std::string, std::vector<scalar>> ifPhi0;
+            for (auto& b : phi0FaceFlux ? solver.interfacePatchFluxOld() : solver.interfacePatchFluxCarried())
+            {
+                if (b.first >= 0 && b.first < (label)fvp.size())
+                {
+                    ifPhi0[fvp[b.first].name] = std::move(b.second);
+                }
+            }
+            writeSurfaceField(outDir + "/phi_0", phi0FaceFlux ? solver.phiOldInternal() : solver.phiCarriedInternal(),
+                              phi0FaceFlux ? solver.phiOldBoundary() : solver.phiCarriedBoundary(), fvp, std::max(precision, 17),
+                              "[0 3 -1 0 0 0 0]", ifPhi0, "phi_0");
+        }
         if (solver.twoOldLevels())
         {
             // backward's and CrankNicolson's old time levels, written as OpenFOAM writes them (DeviceSimpleSolver::isBackward):
@@ -1664,7 +1704,7 @@ try
             {
                 writeVolField(fieldDir + "/U", outDir + "/U_0", solver.Uold(), fvp, precision, solver.UoldBoundary(),
                               nullptr, nullptr, "U_0");
-                if (solver.isBackward() ? solver.ddtCorrOn() : solver.cnPhiOldWritten())
+                if (!movingPhiOld && (solver.isBackward() ? solver.ddtCorrOn() : solver.cnPhiOldWritten()))
                 {
                     std::map<std::string, std::vector<scalar>> ifPhi0;
                     for (auto& b : solver.interfacePatchFluxOld())
