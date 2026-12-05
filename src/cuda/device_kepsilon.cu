@@ -1343,7 +1343,8 @@ void deviceKEpsilonCorrect(
                             bool gsSymmetric,
                              scalar lapLimit,   // see the declaration
                             const DeviceBuffer<scalar>* kBndStored,
-                            const DeviceBuffer<scalar>* epsBndStored)
+                            const DeviceBuffer<scalar>* epsBndStored,
+                            const DeviceBuffer<scalar>* divUAbsolute)
 {
     requireTurbGradLimits(gradLim, "deviceKEpsilonCorrect");
     // grad(k) and grad(epsilon) as the two equations take them: the corrected laplacian's non-orthogonal
@@ -1427,7 +1428,12 @@ void deviceKEpsilonCorrect(
         if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);
         if (cyc && cyc->n) interfaceAddDiv(*cyc, dm.V, divU);
     }
+    else if (divUAbsolute) deviceCopy(divU, *divUAbsolute);   // a moving mesh: the absolute flux's (see the declaration)
     else deviceCopy(divU, divPhi);
+    if (divUAbsolute && rho && rhoBnd && rhoBnd->size())
+    {
+        throw std::runtime_error("brae: deviceKEpsilonCorrect: an absolute divU on a compressible mesh (no compressible solver moves its mesh)");
+    }
     DeviceBuffer<scalar> eps0, G0;
     DeviceBuffer<scalar> nutwStored;
     deviceWallEpsG0(wall, k, Ux, Uy, Uz, nu, eps0, G0, co, nutWall, atmZ0, atmBoundNut, nuWallFace,

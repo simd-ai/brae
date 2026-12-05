@@ -1174,6 +1174,12 @@ private:
         static const bool currentVolume = std::getenv("BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME") != nullptr;
         return (Vold_.size() && !currentVolume) ? &Vold_ : nullptr;
     }
+    // The divergence of the ABSOLUTE flux, fvc::div(fvc::absolute(phi, U)) = div(phi + mesh.phi()), into divU, and true,
+    // on a mesh whose flux has been made relative; false (divU untouched) on a static one. kEpsilon's and kOmegaSST's
+    // (2/3)divU term takes it (kEpsilon.C, kOmegaSSTBase.C:517-519); brae's took the relative flux's, which on a deforming
+    // mesh is off by div(mesh.phi()). The flux is made absolute on copies, every stored place (applyMeshPhi), so the live
+    // relative flux is not touched. CONTROL BRAE_CONTROL_DIVU_RELATIVE_FLUX=1: false, the relative flux's, as before.
+    bool absoluteDivU(DeviceBuffer<scalar>& divU);
     std::vector<label> patchStart_;   // DeviceBoundary face offset per patch
     DeviceBuffer<scalar> nutBndFile_;   // nut's own boundaryField (OF reads nut_b from here, not cells)
     SpaldingFaceControls spaldingControls_;   // each nutUSpaldingWallFunction patch's own tolerance and maxIter, per boundary face

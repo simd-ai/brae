@@ -22,11 +22,14 @@
 # meshPhi 5e-12 of its scale (5.3e-13), the wall distance 5e-13 per cell (4.9e-14). MEASURED under the controls: the old
 # copy 1.9e-03 (meshPhi, step 1); stale patches 8.6e-04 (points, step 2), 3.6e-04 (y per cell).
 # F1, the flow and turbulence fields on the moving mesh: U p phi k omega nut at every step against OpenFOAM's, every entry on
-# the larger of its own and its field's internal scale (tests/pimple_entry_compare.py), within B_FLD. Every transported scalar's
-# fvm::ddt took V where OpenFOAM's Euler takes V0 on a moving mesh (EulerDdtScheme.C:383-388): k 4.2e-3 off at the first step
-# (1.8e-2 in a cell), omega 3.8e-3, nut 4.7e-2, the same case on a static mesh 1.1e-10, 4.0e-12, 3.5e-9 (Arrhenius 6199834,
-# 6200103). CONTROL BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME=1 (V, as before), red past 10 x B_FLD. B_FLD=report prints F1
-# and its control and judges neither.
+# the larger of its own and its field's internal scale (tests/pimple_entry_compare.py), within B_FLD. Before, k was 4.2e-3 off at
+# the first step (1.8e-2 in a cell), omega 3.8e-3, nut 4.7e-2, where the same case on a static mesh is 1.1e-10, 4.0e-12, 3.5e-9
+# (Arrhenius 6199834, 6200103). Two defects, each with its control, red past 10 x B_FLD:
+#   - every transported scalar's fvm::ddt took V where OpenFOAM's Euler takes V0 on a moving mesh (EulerDdtScheme.C:383-388).
+#     CONTROL BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME=1 (with it fixed alone, nut was still 1.8e-2 off, k 1.7e-3 at step 1);
+#   - kOmegaSST's (and kEpsilon's) (2/3)divU took the relative flux's divergence where OpenFOAM takes the absolute flux's,
+#     fvc::div(fvc::absolute(phi, U)) (kOmegaSSTBase.C:517-519). CONTROL BRAE_CONTROL_DIVU_RELATIVE_FLUX=1.
+# B_FLD=report prints F1 and its controls and judges none.
 # The laminar flow on this case is held by pimple_moving_cone_flow_vs_openfoam.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -245,15 +248,19 @@ else
         && say "F1: U p phi k omega nut at every step within $B_FLD (worst $w)" PASS \
         || say "F1: U p phi k omega nut at every step within $B_FLD (worst $w)" FAIL
 fi
-motion cv BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME=1 > /dev/null
-w=$(fields "$C-cv")
-if [ "$B_FLD" = report ]; then
-    say "SCALAR_DDT_CURRENT_VOLUME: F1 (worst $w)" INFO
-else
-    python3 -c "import sys; sys.exit(0 if float('${w%% *}') > 10 * $B_FLD else 1)" \
-        && say "control SCALAR_DDT_CURRENT_VOLUME: F1 goes red past 10 x $B_FLD (worst $w)" PASS \
-        || say "control SCALAR_DDT_CURRENT_VOLUME: F1 goes red past 10 x $B_FLD (worst $w)" FAIL
-fi
+for cv in cv:SCALAR_DDT_CURRENT_VOLUME dr:DIVU_RELATIVE_FLUX; do
+    tag=${cv%%:*}
+    name=${cv#*:}
+    motion "$tag" "BRAE_CONTROL_$name=1" > /dev/null
+    w=$(fields "$C-$tag")
+    if [ "$B_FLD" = report ]; then
+        say "$name: F1 (worst $w)" INFO
+    else
+        python3 -c "import sys; sys.exit(0 if float('${w%% *}') > 10 * $B_FLD else 1)" \
+            && say "control $name: F1 goes red past 10 x $B_FLD (worst $w)" PASS \
+            || say "control $name: F1 goes red past 10 x $B_FLD (worst $w)" FAIL
+    fi
+done
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
