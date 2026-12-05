@@ -937,8 +937,9 @@ try
             {
                 const GeometricField<vector> U0f = buildField<vector>(readField<vector>(fieldDir + "/U_0"), fvp, nC);
                 r.U0 = U0f.internal;
-                // ...and its patch values, which an advective patch's old-old level is at the first restarted step
-                if (solver.hasAdvective())
+                // ...and its patch values, which the old-old level is at the first restarted step: on every face under
+                // backward (its fvc::ddtCorr), else on an advective patch
+                if (solver.hasAdvective() || solver.isBackward())
                 {
                     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                     {
