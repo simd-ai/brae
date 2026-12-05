@@ -68,24 +68,24 @@ Ordered by value against cost, not by ambition.
   restarts both ways and an adjustable time step included, is within 1.6e-9 of OpenFOAM, where #166 had left it 1.0e+1
   off.
 - **`backward` on a moving mesh** — on a `velocityComponentLaplacian` mesh `pimpleFoam` runs backward's moving-mesh
-  forms: the old-old volumes, the scheme's own mesh flux, a later outer corrector's move, and the restart levels
+  forms (#174): the old-old volumes, the scheme's own mesh flux, a later outer corrector's move, and the restart levels
   (`meshPhi`, `V0`, `Uf_0`). Continuous runs, motion at intervals, an adjustable time step and restarts both ways, from
   the first write and later ones, are within 2e-8 of OpenFOAM (2.6e-2 before). Under backward `U_0` and the turbulence
   fields' `_0` are written from the run's second step, as OpenFOAM writes them; written from the first, they made
-  OpenFOAM's restart from that write take two old levels where its own takes one. Two defects that Euler shared are fixed with it: after a later outer
-  corrector's move `ddtCorr` read the first move's face areas, and the motion solve ignored the case's `Final` entry on
-  PIMPLE's last corrector.
+  OpenFOAM's restart from that write take two old levels where its own takes one. Two defects that Euler shared are
+  fixed with it: after a later outer corrector's move `ddtCorr` read the first move's face areas, and the motion solve
+  ignored the case's `Final` entry on PIMPLE's last corrector.
 - **`CrankNicolson` on a moving mesh** — on a `velocityComponentLaplacian` mesh `pimpleFoam` runs CrankNicolson's
-  moving-mesh forms: its `ddt0` weighted by the old and old-old volumes, the scheme's own mesh flux (`meshPhiCN_0`),
-  `ddtCorr` on the face velocity (`ddtCorrDdt0(Uf)`), and the restart levels. A step that does not move the mesh
-  starts the mesh flux's old level as OpenFOAM does. At off-centring 0.9 and 1, continuous runs, motion at intervals,
-  later outer correctors' moves and restarts both ways, from the first write and later ones, are within 1.4e-9 of
-  OpenFOAM (8.8 before); an adjustable time step within 6.2e-9 at 0.9 and 2.9e-8 at 1 (the pressure alone, which
-  OpenFOAM's own run moves by 1.7e-8 with another pressure solver).
+  moving-mesh forms (#175): its `ddt0` weighted by the old and old-old volumes, the scheme's own mesh flux
+  (`meshPhiCN_0`), `ddtCorr` on the face velocity (`ddtCorrDdt0(Uf)`), and the restart levels. A step that does not
+  move the mesh starts the mesh flux's old level as OpenFOAM does. At off-centring 0.9 and 1, continuous runs, motion
+  at intervals, later outer correctors' moves and restarts both ways, from the first write and later ones, are within
+  1.4e-9 of OpenFOAM (8.8 before); an adjustable time step within 6.2e-9 at 0.9 and 2.9e-8 at 1 (the pressure alone,
+  which OpenFOAM's own run moves by 1.7e-8 with another pressure solver).
 - **`CrankNicolson` on a static wedge mesh** — `ddtCorr` reads both old levels' stored patch values, and a restart
-  evaluates `ddtCorrDdt0(U)`'s wedge and symmetry values as OpenFOAM's constructors do. On a static movingCone every arm
-  is within 1.3e-8 of OpenFOAM, restarts against OpenFOAM's own restart (4.3e-4 before). Under CrankNicolson `U_0`
-  and the turbulence fields' `_0` are written from the first step, as OpenFOAM writes them.
+  evaluates `ddtCorrDdt0(U)`'s wedge and symmetry values as OpenFOAM's constructors do (#175). On a static movingCone
+  every arm is within 1.3e-8 of OpenFOAM, restarts against OpenFOAM's own restart (4.3e-4 before). Under CrankNicolson
+  `U_0` and the turbulence fields' `_0` are written from the first step, as OpenFOAM writes them.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
