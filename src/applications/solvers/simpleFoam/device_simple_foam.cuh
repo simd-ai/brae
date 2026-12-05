@@ -326,16 +326,24 @@ public:
     }
     // U_0, phi_0 and the transported turbulence fields' _0 under backward, as OpenFOAM writes them: an old level is created
     // NO_WRITE (GeometricField::oldTime) and takes its field's writeOpt at a storeOldTime once it has an old level of its own
-    // (GeometricField.C storeOldTime), so from the run's second step, or from the start when the restart read U_0
-    // (readOldTimeIfPresent makes it AUTO_WRITE). brae wrote them from the first step: OpenFOAM restarted from brae's first
-    // write of movingCone then took two old levels where its own write gives one, 1.1e+01 from its own restart at the next
-    // step (Arrhenius 6201123). CrankNicolson's the same: its fvm::ddt asks for vf.oldTime().oldTime() from the first step
-    // (CrankNicolsonDdtScheme.C fvmDdt). CONTROL BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1:
-    // from the first step, as before.
+    // (GeometricField.C storeOldTime). backward's fvm::ddt reads vf.oldTime() before vf.oldTime().oldTime() (its source), so
+    // the first step's storeOldTime runs before U_0_0 exists: from the run's second step, or from the start when the restart
+    // read U_0 (readOldTimeIfPresent makes it AUTO_WRITE). brae wrote them from the first step: OpenFOAM restarted from brae's
+    // first write of movingCone then took two old levels where its own write gives one, 1.1e+01 from its own restart at the
+    // next step (Arrhenius 6201123). CONTROL BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1: from the first step, as before.
+    // CrankNicolson's fvm::ddt asks for vf.oldTime().oldTime() first (CrankNicolsonDdtScheme.C:861), so U_0_0 exists at the
+    // first step's storeOldTime and they are written from the first step: OpenFOAM's first write of pimpleFoam/RAS/pitzDaily
+    // holds U_0, k_0 and epsilon_0. Written from the second step, OpenFOAM restarted from brae's first write was 1.3e+00 off its
+    // own restart (Arrhenius 6203288). CONTROL BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1: from the second step.
     bool oldLevelsWritten() const
     {
         static const bool firstStep = std::getenv("BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP") != nullptr;
-        return !twoOldLevels() || firstStep || uAgeCount_ >= 2;
+        static const bool cnSecondStep = std::getenv("BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP") != nullptr;
+        if (ddtScheme_ == DdtScheme::CrankNicolson)
+        {
+            return !cnSecondStep || uAgeCount_ >= 2;
+        }
+        return ddtScheme_ != DdtScheme::backward || firstStep || uAgeCount_ >= 2;
     }
     SurfaceScalarField meshPhiField(const std::vector<FvPatch>& fvp) const;
     // OF CorrectPhi (finiteVolume/cfdTools/general/CorrectPhi) + the pimpleFoam.C lines that wrap it.
