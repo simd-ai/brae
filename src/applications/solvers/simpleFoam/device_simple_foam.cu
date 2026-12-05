@@ -5658,7 +5658,14 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::setOldVolumesRead(const std::vector<scalar>& V0)
     {
         Vold_.copyFrom(V0);
-        if (ddtScheme_ == DdtScheme::backward)
+        // V00 made from the V0 just read, whatever the scheme: fvMesh's constructor calls (void)V00() on reading V0
+        // (fvMesh.C:306-325). brae made it only under backward, and the driver names the scheme after the restart reads
+        // (setDdtScheme), so it never did: the first restarted step built V00 from the step's own V0, the current
+        // volumes. MEASURED on movingCone under backward, brae restarted from its own write at step 2 against its
+        // continuous run (Arrhenius 6200694): every other input of step 3 bit-equal, V00 2.9e-03 off, p 2.6e-02 off
+        // at that step. CONTROL BRAE_CONTROL_RESTART_V00_UNSET=1: as before.
+        static const bool restartV00Unset = std::getenv("BRAE_CONTROL_RESTART_V00_UNSET") != nullptr;
+        if (!restartV00Unset || ddtScheme_ == DdtScheme::backward)
         {
             deviceCopy(Vold2_, Vold_);
         }

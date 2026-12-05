@@ -45,6 +45,7 @@
 #   BRAE_CONTROL_OUTER_MOVE_OLD_POINTS_CURRENT=1       ME: a later move's old points the ones the last corrector left
 #   BRAE_CONTROL_OUTER_MOVE_OLD_FLUX_STALE=1           ME: fvc::ddtCorr's Sf & Uf.oldTime() on the first move's areas
 #   BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1        O: meshPhi, V0 and Uf_0 not read
+#   BRAE_CONTROL_RESTART_V00_UNSET=1                   R: V00 not made from the V0 read (the first step makes it from its own)
 #   BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1               B: no old levels written (U_0, phi_0, V0, Uf_0)
 # BRAE_BM_BOUND=report prints every figure and judges none (how the bounds below were measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
@@ -328,6 +329,9 @@ done
 startFrom "$W/of" "$TR" "$W/c_lu"
 brrun "$W/c_lu" rest BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1
 red "control MOVING_RESTART_LEVELS_UNREAD on O" "$BOUND_O" "$W/of_r" "$W/c_lu" "$L"
+startFrom "$W/b" "$TR" "$W/c_v00r"
+brrun "$W/c_v00r" rest BRAE_CONTROL_RESTART_V00_UNSET=1
+red "control RESTART_V00_UNSET on R" "$BOUND" "$W/of_r" "$W/c_v00r" "$L"
 cp -r "$W/base" "$W/c_nw"
 brrun "$W/c_nw" cont BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1
 startFrom "$W/c_nw" "$TR" "$W/c_nwof"
