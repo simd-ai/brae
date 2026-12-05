@@ -935,12 +935,34 @@ try
             std::string read;
             if (present("U_0"))
             {
-                const GeometricField<vector> U0f = buildField<vector>(readField<vector>(fieldDir + "/U_0"), fvp, nC);
+                const FieldData<vector> U0d = readField<vector>(fieldDir + "/U_0");
+                GeometricField<vector> U0f = buildField<vector>(U0d, fvp, nC);
                 r.U0 = U0f.internal;
                 // ...and its patch values, which the old-old level is at the first restarted step: on every face under
-                // backward (its fvc::ddtCorr), else on an advective patch
+                // backward (its fvc::ddtCorr), else on an advective patch. They are what OpenFOAM's constructors leave: a
+                // patch that writes a value keeps the file's; wedge (value NO_READ, then evaluate: wedgeFvPatchField.C:80-93),
+                // symmetry, symmetryPlane, slip (basicSymmetryFvPatchField.C:62-67) and zeroGradient (NO_READ, then
+                // extrapolateInternal: zeroGradientFvPatchField.C:53-55) take theirs from U_0's cells. brae builds those
+                // classes without values (zeros), so they are evaluated here. Measured on a static movingCone under backward
+                // restarted from its third step: 7.3e-7 of p unevaluated, against 4.9e-10 for OpenFOAM's own restart from
+                // brae's write. CONTROL BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED=1: left as built.
                 if (solver.hasAdvective() || solver.isBackward())
                 {
+                    static const bool unevaluated = std::getenv("BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED") != nullptr;
+                    if (!unevaluated)
+                    {
+                        U0f.evaluateBoundaryWhere(
+                            [&](std::size_t pi)
+                            {
+                                const PatchFieldData<vector>* d = findPatchEntry(U0d, fvp[pi]);
+                                const std::string& t = d ? d->type : fvp[pi].type;
+                                return t == "wedge"
+                                    || t == "symmetry"
+                                    || t == "symmetryPlane"
+                                    || t == "slip"
+                                    || t == "zeroGradient";
+                            });
+                    }
                     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                     {
                         if (isCoupledInterfaceType(fvp[pi].type))
