@@ -858,6 +858,19 @@ public:
     std::vector<scalar> phiOldBoundary() const { return phiOldBnd_.host(); }
     // phi_0 on the coupled patches: the interface flux at this step's top (cycPhiOld_, amiPhiOld_)
     std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxOld() const;
+    // phi_0 on a MOVING mesh. pimpleFoam never asks phi.oldTime() there: fvc::ddtCorr takes the Uf form whenever the mesh is
+    // dynamic (fvcDdt.C:217-228), so OpenFOAM holds phi_0 only when the start did. readOldTimeIfPresent reads it AUTO_WRITE
+    // and gives it an old level of its own (GeometricField.C:130-166), so storeOldTime keeps it written (GeometricField.C:
+    // 923-940), whatever the scheme; and storeOldTimes fills it at phi's first change of a step (`phi = mesh.Sf() & Uf()`
+    // after mesh.update(), pimpleFoam.C:150-160, or pEqn.H's), with the flux the previous step left. brae wrote phiOldInt_
+    // there, Sf & Uf_0 (oldFluxesFromFaceVelocity), 0.37 off the previous flux on movingCone under backward, and wrote it
+    // whether or not the start held phi_0 (Arrhenius 6202465). The driver says when the start holds it; pimpleStep keeps
+    // the flux at its top, before the step's first move rewrites it (correctPhi).
+    void setPhiOldCarried() { phiOldCarried_ = true; }
+    bool phiOldCarried() const { return phiOldCarried_; }
+    std::vector<scalar> phiCarriedInternal() const { return phiCarriedInt_.host(); }
+    std::vector<scalar> phiCarriedBoundary() const { return phiCarriedBnd_.host(); }
+    std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxCarried() const;
     std::vector<scalar> kOld() const { return kOld_.host(); }
     std::vector<scalar> kOldBoundary() const { return kbOld_.host(); }
     std::vector<scalar> e2Old() const { return e2Old_.host(); }
@@ -1482,6 +1495,12 @@ private:
     // so phiCorr is identically zero there. Measured on oscillatingInletACMI2D at t=0.01, OF's term is
     // 0 on inlet/outlet/walls/blockage and max 1.07e-04 on the two coupled patches.
     DeviceBuffer<scalar> amiPhiOld_, cycPhiOld_, amiFluxUold_, cycFluxUold_, ddtCorrIfOnes_;
+    // phi as the previous step left it, on a moving mesh whose start held phi_0 (setPhiOldCarried)
+    bool phiOldCarried_ = false;
+    DeviceBuffer<scalar> phiCarriedInt_, phiCarriedBnd_, cycPhiCarried_, amiPhiCarried_;
+    std::vector<std::pair<label, std::vector<scalar>>> interfacePatchFluxFrom(
+        const DeviceBuffer<scalar>& cyc,
+        const DeviceBuffer<scalar>& ami) const;
     // backward's second levels on a cyclic pair: phi.oldTime().oldTime() and flux(U.oldTime().oldTime()) (advanceTime)
     DeviceBuffer<scalar> cycPhiOld2_, cycFluxUold2_;
     // ...and a cyclicAMI's phi.oldTime().oldTime(), which CrankNicolson's ddtCorrDdt0(phi) reads on the pair's faces
