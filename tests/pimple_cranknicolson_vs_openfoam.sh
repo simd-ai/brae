@@ -19,17 +19,24 @@
 #       ddtCorrDdt0 values and the ddt0 fields' internal values within BOUND (brae writes ddt0's patch values zero; OpenFOAM's
 #       fvmDdt reads the internal field only)
 #   R   brae restarted from its own write, O brae from OpenFOAM's, B OpenFOAM from brae's: each against OpenFOAM's continuous run
+# RESTART of C9 from the FIRST write, which holds U_0 k_0 epsilon_0 but no phi_0; OpenFOAM's own restart from it is not its
+# continuous run, so each arm is judged against that restart:
+#   W1  brae writes the files OpenFOAM writes there
+#   R1, O1, B1  as R, O and B
 # PREMISE: OpenFOAM with ddtCorr yes differs from OpenFOAM with ddtCorr no at step 2 (C9), so the arm can see the term.
 # CONTROLS, each red on the check it guards:
 #   BRAE_CONTROL_CN_NO_DDTCORR=1          the correction omitted, as before: C9
 #   BRAE_CONTROL_CN_NO_CORR_RESTART=1     ddtCorrDdt0(U|phi) neither written nor read: O
 #   BRAE_CONTROL_BACKWARD_NO_OLD_READ=1   the old levels not seeded at the restart: O
+#   BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1   U_0, k_0, epsilon_0 written from the second step, as backward's: B1
 # MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-11-28, job 5865262), worst entry over steps 1-6:
 #   before (develop 191bc2dc): C9 1.0e+02, C1 1.4e+02 (p internal at step 5; phi 9.9e-02, 1.0e-01)
 #   after: C9 3.2e-09, C1 3.4e-09 (p internal at step 5); U 6e-12 and phi 1.5e-11 at every step. p's ABSOLUTE difference is flat
 #   at 2-4e-7 from step 1 to 6 (the p solves' tolerance), while its scale falls from 1.8e4 to 1.1e2 as the start-up pressure
 #   decays, so the relative entry rises to 3.2e-09: a floor, not the correction (phi carries the correction and holds 1.5e-11).
 #   BOUND 1e-8, three times it. Premise 2.3 (p at step 2); control 1.0e+02.
+#   FIRST WRITE (job 6203288): R1 3.0e-10, O1 4.8e-10, B1 8.0e-10 (p internal at step 6); written from the second step (the
+#   control's form) R1 and B1 1.3e+00 (U internal at step 5).
 #   RESTART (job 5866189): before (develop ecaa29ed) R 2.7e+01, O 2.7e+01, B could not start (brae's ddt0(k|epsilon) written
 #   dimensionless: "Different dimensions for '(a - b)'"), W missing U_0 phi_0 k_0 epsilon_0 ddtCorrDdt0(U|phi); after R 3.2e-09,
 #   O 1.0e-10, B 3.3e-09 (p internal, the continuous run's floor), W the same files with values within 1.5e-10, ddt0(U|k) 1.6e-11,
@@ -208,6 +215,26 @@ judge "O: brae from OpenFOAM's $T3 against OpenFOAM continuous" "$W/C9-of" "$W/O
 from "$W/B-of" "$W/C9-br" "$T3"; ofrun "$W/B-of"
 judge "B: OpenFOAM from brae's $T3 against OpenFOAM continuous" "$W/C9-of" "$W/B-of" "$AFTER"
 
+# ---- RESTART under CrankNicolson 0.9, from the FIRST write ---------------------------------------------------------------
+# OpenFOAM's first write holds ddt0(U|k|epsilon) and ddtCorrDdt0(U|phi), AUTO_WRITE from their creation, and U_0, k_0 and
+# epsilon_0: an old level takes its field's writeOpt at a storeOldTime once it has an old level of its own (GeometricField.C
+# storeOldTime), and CrankNicolson's fvm::ddt makes U_0_0 before the first step's (CrankNicolsonDdtScheme.C:861). No phi_0:
+# phi's old-old level is made at ddtCorr's first evaluation, the second step. Its restart from there is not its continuous
+# run (U_0_0 a copy of U_0 as read; the DDt0Fields read at 1 + ocCoeff), so each arm is judged against that restart.
+T1=$(tlist "$W/C9-of" | cut -d, -f1)
+AFTER1=$(tlist "$W/C9-of" | cut -d, -f2-)
+ofw1=$(ls "$W/C9-of/$T1" | sort | tr '\n' ' ')
+brw1=$(ls "$W/C9-br/$T1" | sort | tr '\n' ' ')
+[ "$brw1" = "$ofw1" ] && say "W1: brae writes the files OpenFOAM writes at $T1 ($brw1)" PASS \
+                      || say "W1: brae writes the files OpenFOAM writes at $T1 (brae: $brw1; OpenFOAM: $ofw1)" FAIL
+from "$W/R1-of" "$W/C9-of" "$T1"; ofrun "$W/R1-of"
+from "$W/R1-br" "$W/C9-br" "$T1"; brrun "$W/R1-br"
+judge "R1: brae restarted from its own $T1 against OpenFOAM from its own" "$W/R1-of" "$W/R1-br" "$AFTER1"
+from "$W/O1-br" "$W/C9-of" "$T1"; brrun "$W/O1-br"
+judge "O1: brae from OpenFOAM's $T1 against OpenFOAM from the same write" "$W/R1-of" "$W/O1-br" "$AFTER1"
+from "$W/B1-of" "$W/C9-br" "$T1"; ofrun "$W/B1-of"
+judge "B1: OpenFOAM from brae's $T1 against OpenFOAM from its own" "$W/R1-of" "$W/B1-of" "$AFTER1"
+
 # PREMISE: the term moves OpenFOAM
 stage "$W/C9-of-n" "CrankNicolson 0.9" no
 ofrun "$W/C9-of-n"
@@ -235,6 +262,13 @@ brrun "$W/ctl-o2" BRAE_CONTROL_BACKWARD_NO_OLD_READ=1
 w=$(worst "$W/C9-of" "$W/ctl-o2" "$AFTER" $FIELDS)
 gt "${w%% *}" "$CB" && say "control BRAE_CONTROL_BACKWARD_NO_OLD_READ=1: O goes red ($w)" PASS \
                     || say "control BRAE_CONTROL_BACKWARD_NO_OLD_READ=1: O goes red ($w)" FAIL
+
+stage "$W/C9-sw" "CrankNicolson 0.9" yes
+brrun "$W/C9-sw" BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1
+from "$W/ctl-b1" "$W/C9-sw" "$T1"; ofrun "$W/ctl-b1"
+w=$(worst "$W/R1-of" "$W/ctl-b1" "$AFTER1" $FIELDS)
+gt "${w%% *}" "$CB" && say "control BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1: B1 goes red ($w)" PASS \
+                    || say "control BRAE_CONTROL_CN_OLD_LEVEL_WRITE_SECOND_STEP=1: B1 goes red ($w)" FAIL
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

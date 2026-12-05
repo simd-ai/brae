@@ -55,6 +55,20 @@ __global__ void ddt0UpdateKernel(
     if (i >= n) return;
     ddt0[i] = a * (old[i] - old2[i]) - oc * ddt0[i];
 }
+
+// ...on a moving mesh (CrankNicolsonDdtScheme.C fvmDdt, mesh().moving()): ddt0[i] = (a*(V0[i]*old[i] - V00[i]*old2[i])
+// - V00[i]*(oc*ddt0[i]))/V0[i], each product in OpenFOAM's order. In place.
+__global__ void ddt0UpdateMovingKernel(
+    int n, scalar a, scalar oc,
+    const scalar* __restrict__ V0, const scalar* __restrict__ V00,
+    const scalar* __restrict__ old, const scalar* __restrict__ old2, scalar* __restrict__ ddt0)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar d = V0[i] * old[i] - V00[i] * old2[i];
+    const scalar o = oc * ddt0[i];
+    ddt0[i] = (a * d - V00[i] * o) / V0[i];
+}
 }  // namespace
 
 void deviceFvmDdtDiag(
@@ -90,10 +104,18 @@ void deviceFvmDdtSource(
 }
 
 void deviceFvmDdtUpdateDdt0(
-    const DdtCoeffs& c, const DeviceBuffer<scalar>& psiOld, const DeviceBuffer<scalar>& psiOld2, DeviceBuffer<scalar>& ddt0)
+    const DdtCoeffs& c, const DeviceBuffer<scalar>& psiOld, const DeviceBuffer<scalar>& psiOld2, DeviceBuffer<scalar>& ddt0,
+    const DeviceBuffer<scalar>* V0, const DeviceBuffer<scalar>* V00)
 {
     if (!c.cn || !psiOld2.size() || !ddt0.size()) return;                  // steady/Euler/backward/first-step -> ddt0 untouched (stays 0)
     const int n = static_cast<int>(psiOld.size());
+    if (V0 && V00 && static_cast<int>(V0->size()) == n && static_cast<int>(V00->size()) == n)
+    {
+        ddt0UpdateMovingKernel<<<nBlocks(n), TPB>>>(n, c.coefft0dd * c.rDeltaT0, c.ocCoeff, V0->data(), V00->data(),
+                                                    psiOld.data(), psiOld2.data(), ddt0.data());
+        cudaCheck(cudaGetLastError(), "fvmDdtUpdateDdt0Moving");
+        return;
+    }
     ddt0UpdateKernel<<<nBlocks(n), TPB>>>(n, c.coefft0dd * c.rDeltaT0, c.ocCoeff, psiOld.data(), psiOld2.data(), ddt0.data());
     cudaCheck(cudaGetLastError(), "fvmDdtUpdateDdt0");
 }

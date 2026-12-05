@@ -182,11 +182,15 @@ void deviceLocalEulerFvcDdtRhoSub(const DeviceBuffer<scalar>& rDeltaT, const Dev
 // CrankNicolson ddt0 recurrence (OF DDt0Field update), run ONCE per time step after the old-time rotation:
 //   ddt0[c] = coefft*rDeltaT0*( psiOld[c] - psiOld2[c] ) - ocCoeff*ddt0[c]     (in place; uses the OLD ddt0)
 // No-op unless c.cn (steady/Euler/backward carry no ddt0). psiOld2 must hold two old levels (skipped on the first step).
+// On a moving mesh (V0 and V00, the old and old-old volumes, both given), CrankNicolsonDdtScheme.C fvmDdt's form:
+//   ddt0[c] = (coefft*rDeltaT0*( V0[c]*psiOld[c] - V00[c]*psiOld2[c] ) - V00[c]*ocCoeff*ddt0[c])/V0[c]
 void deviceFvmDdtUpdateDdt0(
     const DdtCoeffs&            c,
     const DeviceBuffer<scalar>& psiOld,
     const DeviceBuffer<scalar>& psiOld2,
-    DeviceBuffer<scalar>&       ddt0);
+    DeviceBuffer<scalar>&       ddt0,
+    const DeviceBuffer<scalar>* V0 = nullptr,
+    const DeviceBuffer<scalar>* V00 = nullptr);
 
 // fvc::ddtCorr(U, phi) -- the Rhie-Chow-style ddt flux correction pimpleFoam adds to phiHbyA:
 //

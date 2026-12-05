@@ -217,34 +217,24 @@ try
     if (std::filesystem::exists(caseDir + "/constant/dynamicMeshDict"))
         vclMotion = readVelocityComponentLaplacian(readDict(caseDir + "/constant/dynamicMeshDict"));
 
-    // CrankNicolson on a moving mesh is refused by name: its moving-mesh forms (V0 in its ddt0 and its own meshPhi,
-    // CrankNicolsonDdtScheme.C) are not ported, and this driver would run Euler's there. Measured on movingCone, every solve
-    // tight, against OpenFOAM v2412 serial (Arrhenius 6147444, 6148418): CrankNicolson 0.9 8.8 at step 2 (Euler 3.8e-07).
-    // backward is ported on a velocityComponentLaplacian mesh: the old-old volumes, its own mesh flux, a later outer
-    // corrector's move and the restart levels, held within 2e-8 of OpenFOAM by tests/pimple_backward_moving_vs_openfoam.sh
-    // (before them, 2.6e-02 at step 3). Under a solid body's motion it runs the same code, but no gate holds it there, so it is
-    // refused by name until one does.
+    // backward and CrankNicolson are ported on a velocityComponentLaplacian mesh: the old-old volumes, the scheme's own mesh
+    // flux, a later outer corrector's move and the restart levels (CrankNicolson's ddt0 weighted by V0 and V00, meshPhiCN_0 and
+    // fvcDdtUfCorr with ddtCorrDdt0(Uf), CrankNicolsonDdtScheme.C), held against OpenFOAM by
+    // tests/pimple_backward_moving_vs_openfoam.sh under backward, CrankNicolson 0.9 and CrankNicolson 1 (before them, backward
+    // 2.6e-02 at step 3 and CrankNicolson 0.9 8.8 at step 2, Arrhenius 6147444, 6148418). Under a solid body's motion they run
+    // the same code, but no gate holds them there, so each is refused by name until one does.
     // CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: no refusal.
     {
         static const bool movingDdtAllowed = std::getenv("BRAE_CONTROL_MOVING_DDT_ALLOWED") != nullptr;
-        if ((meshMotion.active || vclMotion.active)
-            && !movingDdtAllowed
-            && ddtScheme == DdtScheme::CrankNicolson)
-        {
-            throw std::runtime_error("brae: ddtSchemes CrankNicolson on a moving mesh is not ported: OpenFOAM weights its "
-                                     "old levels by their own volumes and makes the flux relative with the scheme's own "
-                                     "mesh flux (CrankNicolsonDdtScheme.C); this driver would run Euler's forms there. "
-                                     "Refusing rather than running another scheme (movingCone: 8.8 from OpenFOAM at step 2). "
-                                     "Euler and backward are ported on a moving mesh.");
-        }
         if (meshMotion.active
             && !movingDdtAllowed
-            && ddtScheme == DdtScheme::backward)
+            && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson))
         {
-            throw std::runtime_error("brae: ddtSchemes backward under a solid body's motion is not validated: backward's "
-                                     "moving-mesh forms are gated against OpenFOAM on a velocityComponentLaplacian mesh "
-                                     "only. Refusing rather than running it ungated. Euler runs under a solid body's "
-                                     "motion.");
+            const std::string name = ddtScheme == DdtScheme::backward ? "backward" : "CrankNicolson";
+            throw std::runtime_error("brae: ddtSchemes " + name + " under a solid body's motion is not validated: " + name
+                                     + "'s moving-mesh forms are gated against OpenFOAM on a velocityComponentLaplacian "
+                                       "mesh only. Refusing rather than running it ungated. Euler runs under a solid "
+                                       "body's motion.");
         }
     }
 
@@ -448,11 +438,14 @@ try
     // 5.2e-02 -- and OpenFOAM restarted from brae's write likewise. CONTROL BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1: the
     // start's points not read (constant/polyMesh's), as before.
     // A backward restart reads the levels a moving mesh carries (meshPhi, V0, Uf_0, U_0), or from a run's first write,
-    // which carries meshPhi and V0 but neither U_0 nor Uf_0, takes backward's one-level start as OpenFOAM's does; both are
-    // held against OpenFOAM's restart from the same write by tests/pimple_backward_moving_vs_openfoam.sh.
+    // which carries meshPhi and V0 but neither U_0 nor Uf_0, takes backward's one-level start as OpenFOAM's does; a
+    // CrankNicolson restart reads meshPhi, V0, U_0, meshPhiCN_0, ddtCorrDdt0(U) and ddtCorrDdt0(Uf), which its writes carry
+    // from the first step, and Uf_0 from the third; each is held against OpenFOAM's restart from the same write by
+    // tests/pimple_backward_moving_vs_openfoam.sh.
     // STILL REFUSED, by name: a restart with no polyMesh/points at its start (a write from before brae wrote them, which
-    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart, and a backward restart from a
-    // write without meshPhi or V0, or with one of U_0 and Uf_0 alone (no gate holds those), until each is validated. CONTROL
+    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart, a backward restart from a write
+    // without meshPhi or V0, or with one of U_0 and Uf_0 alone, and a CrankNicolson restart from a write without one of its
+    // levels (no gate holds those), until each is validated. CONTROL
     // BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
     bool movingRestartPoints = false;
     // OF polyMesh::moving() and oldPoints(): a mesh is moving from its first move, or from a start that carries meshPhi or V0
@@ -510,12 +503,30 @@ try
                           "second step on)";
                 }
             }
+            else if (ddtScheme == DdtScheme::CrankNicolson)
+            {
+                std::string missing;
+                for (const char* level : {"meshPhi", "V0", "U_0", "meshPhiCN_0", "ddtCorrDdt0(U)", "ddtCorrDdt0(Uf)"})
+                {
+                    const std::string f = fieldDir + "/" + level;
+                    if (!std::filesystem::exists(f) && !std::filesystem::exists(f + ".gz"))
+                    {
+                        missing += std::string(missing.empty() ? "" : ", ") + level;
+                    }
+                }
+                if (!missing.empty())
+                {
+                    why = "a CrankNicolson restart of a moving mesh from a write without " + missing
+                        + " is not validated (a write carries meshPhi, V0, U_0, meshPhiCN_0, ddtCorrDdt0(U) and "
+                          "ddtCorrDdt0(Uf) from a run's first step on)";
+                }
+            }
             if (!why.empty())
             {
                 throw std::runtime_error(
                     "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
                     + "): " + why + ". Refused: start the moving mesh from its initial time, or from a brae or OpenFOAM "
-                    "write of a velocityComponentLaplacian mesh under Euler or backward.");
+                    "write of a velocityComponentLaplacian mesh under Euler, backward or CrankNicolson.");
             }
         }
         if (moving && ownPoints && !pointsUnread)
@@ -848,7 +859,8 @@ try
             solver.setOldVolumesRead(readInternalScalarField(fieldDir + "/V0", static_cast<std::size_t>(nC)));
             std::printf("  V0 read from %s/V0\n", startStr.c_str());
         }
-        if (!levelsUnread && ufRead && !ufUnread && ddtScheme == DdtScheme::backward && has("Uf_0"))
+        if (!levelsUnread && ufRead && !ufUnread && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson)
+            && has("Uf_0"))
         {
             solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces()), fvp, true);
             std::printf("  Uf_0 read from %s/Uf_0\n", startStr.c_str());
@@ -973,6 +985,10 @@ try
             if (meshMotion.active || vclMotion.active)
             {
                 carried.insert("Uf_0");   // read beside Uf (above)
+                if (cnState)
+                {
+                    carried.insert("meshPhiCN_0");   // CrankNicolson's mesh-flux DDt0Field, read below
+                }
             }
             const std::string turbName = ctl.sa ? std::string("nuTilda") : std::string("k");
             const bool turbLevels = ctl.turbulent && !ctl.les;
@@ -1016,14 +1032,14 @@ try
                 GeometricField<vector> U0f = buildField<vector>(U0d, fvp, nC);
                 r.U0 = U0f.internal;
                 // ...and its patch values, which the old-old level is at the first restarted step: on every face under
-                // backward (its fvc::ddtCorr), else on an advective patch. They are what OpenFOAM's constructors leave: a
+                // backward and CrankNicolson (their fvc::ddtCorr), else on an advective patch. They are what OpenFOAM's constructors leave: a
                 // patch that writes a value keeps the file's; wedge (value NO_READ, then evaluate: wedgeFvPatchField.C:80-93),
                 // symmetry, symmetryPlane, slip (basicSymmetryFvPatchField.C:62-67) and zeroGradient (NO_READ, then
                 // extrapolateInternal: zeroGradientFvPatchField.C:53-55) take theirs from U_0's cells. brae builds those
                 // classes without values (zeros), so they are evaluated here. Measured on a static movingCone under backward
                 // restarted from its third step: 7.3e-7 of p unevaluated, against 4.9e-10 for OpenFOAM's own restart from
                 // brae's write. CONTROL BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED=1: left as built.
-                if (solver.hasAdvective() || solver.isBackward())
+                if (solver.hasAdvective() || solver.twoOldLevels())
                 {
                     static const bool unevaluated = std::getenv("BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED") != nullptr;
                     if (!unevaluated)
@@ -1095,20 +1111,50 @@ try
             // CrankNicolson's ddtCorr fields, read as a pair (OpenFOAM writes them together): a field read so is evaluated on
             // the first restarted step with both coefficients 1 + ocCoeff (DeviceSimpleSolver::setCnCorrRestart)
             static const bool cnNoCorrRestart = std::getenv("BRAE_CONTROL_CN_NO_CORR_RESTART") != nullptr;
+            // ...on a moving mesh ddtCorrDdt0(U) and ddtCorrDdt0(Uf), the face velocity's (fvcDdtUfCorr)
+            const bool cnMoving = meshMotion.active || vclMotion.active;
+            const std::string cnFlux = cnMoving ? "ddtCorrDdt0(Uf)" : "ddtCorrDdt0(phi)";
             if (cnState && !cnNoCorrRestart)
             {
                 const bool hasU = present("ddtCorrDdt0(U)");
-                const bool hasPhi = present("ddtCorrDdt0(phi)");
+                const bool hasPhi = present(cnFlux);
                 if (hasU != hasPhi)
                 {
                     throw std::runtime_error("gpuPimpleFoam: the start " + fieldDir + " holds " +
-                                             (hasU ? "ddtCorrDdt0(U) without ddtCorrDdt0(phi)" : "ddtCorrDdt0(phi) without ddtCorrDdt0(U)") +
+                                             (hasU ? "ddtCorrDdt0(U) without " + cnFlux : cnFlux + " without ddtCorrDdt0(U)") +
                                              "; OpenFOAM writes them together");
+                }
+                if (present(cnMoving ? "ddtCorrDdt0(phi)" : "ddtCorrDdt0(Uf)"))
+                {
+                    throw std::runtime_error("gpuPimpleFoam: the start " + fieldDir + " holds "
+                                             + std::string(cnMoving ? "ddtCorrDdt0(phi)" : "ddtCorrDdt0(Uf)")
+                                             + ", which OpenFOAM's CrankNicolson writes on a "
+                                             + std::string(cnMoving ? "static" : "moving") + " mesh; this one is "
+                                             + std::string(cnMoving ? "moving" : "static"));
                 }
                 if (hasU)
                 {
                     const FieldData<vector> fdU = readField<vector>(fieldDir + "/ddtCorrDdt0(U)");
-                    const std::vector<vector> cells = buildField<vector>(fdU, fvp, nC).internal;
+                    GeometricField<vector> fU = buildField<vector>(fdU, fvp, nC);
+                    const std::vector<vector> cells = fU.internal;
+                    // A constraint patch (wedge, symmetry, symmetryPlane) is written without a value and evaluated from the
+                    // field's cells by its constructor (wedgeFvPatchField.C:80-93, basicSymmetryFvPatchField.C:62-67), as U_0's
+                    // are above; fvc::ddtCorr's interpolate reads it on the patch's faces, whose coupling coefficient a
+                    // constraint patch does not zero (ddtScheme.C:173-185). brae took zeros there. CONTROL
+                    // BRAE_CONTROL_CN_RESTART_DDT0_BOUNDARY_UNEVALUATED=1: zeros, as before.
+                    static const bool ddt0Unevaluated =
+                        std::getenv("BRAE_CONTROL_CN_RESTART_DDT0_BOUNDARY_UNEVALUATED") != nullptr;
+                    const auto evaluatedOnRead = [&fvp](std::size_t pi)
+                    {
+                        const std::string& t = fvp[pi].type;
+                        return t == "wedge"
+                            || t == "symmetry"
+                            || t == "symmetryPlane";
+                    };
+                    if (!ddt0Unevaluated)
+                    {
+                        fU.evaluateBoundaryWhere(evaluatedOnRead);
+                    }
                     std::vector<vector> bnd;
                     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                     {
@@ -1125,7 +1171,18 @@ try
                                 pd = &b;
                             }
                         }
-                        if (!pd || !pd->hasValue)
+                        if ((!pd || !pd->hasValue) && !ddt0Unevaluated && evaluatedOnRead(pi))
+                        {
+                            const std::vector<vector>& v = fU.boundary[pi]->value();
+                            if (v.size() != n)
+                            {
+                                throw std::runtime_error("gpuPimpleFoam: ddtCorrDdt0(U)'s " + fvp[pi].type + " patch "
+                                                         + fvp[pi].name + " evaluated to " + std::to_string(v.size())
+                                                         + " values for " + std::to_string(n) + " faces");
+                            }
+                            bnd.insert(bnd.end(), v.begin(), v.end());
+                        }
+                        else if (!pd || !pd->hasValue)
                         {
                             bnd.insert(bnd.end(), n, vector{0, 0, 0});
                         }
@@ -1144,18 +1201,50 @@ try
                                                      " faces");
                         }
                     }
-                    const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
-                    std::vector<scalar> dphiBnd;
-                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    if (cnMoving)
                     {
-                        if (!isCoupledInterfaceType(fvp[pi].type) && pi < dphi.boundary.size())
-                        {
-                            dphiBnd.insert(dphiBnd.end(), dphi.boundary[pi].begin(), dphi.boundary[pi].end());
-                        }
+                        const SurfaceVectorField dUf = readSurfaceVectorField(fieldDir + "/ddtCorrDdt0(Uf)", fvp,
+                                                                              m.nInternalFaces());
+                        solver.setCnCorrUfRestart(cells, bnd, dUf, fvp, firstIndex);
+                        std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(Uf)\n");
                     }
-                    solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, firstIndex);
-                    std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(phi)\n");
+                    else
+                    {
+                        const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
+                        std::vector<scalar> dphiBnd;
+                        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                        {
+                            if (!isCoupledInterfaceType(fvp[pi].type) && pi < dphi.boundary.size())
+                            {
+                                dphiBnd.insert(dphiBnd.end(), dphi.boundary[pi].begin(), dphi.boundary[pi].end());
+                            }
+                        }
+                        solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, firstIndex);
+                        std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(phi)\n");
+                    }
                 }
+            }
+            // CrankNicolson's mesh-flux DDt0Field on a moving mesh (CrankNicolsonDdtScheme::meshPhi), read so with
+            // startTimeIndex -2 and evaluated at the first restarted step (DeviceSimpleSolver::schemeMeshPhi)
+            if (cnState && cnMoving && !cnNoCorrRestart && present("meshPhiCN_0"))
+            {
+                const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhiCN_0", fvp, m.nInternalFaces());
+                std::vector<scalar> flat(mpf.internal);
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    const std::vector<scalar>& b = pi < mpf.boundary.size() ? mpf.boundary[pi] : std::vector<scalar>{};
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        flat.push_back(static_cast<std::size_t>(i) < b.size() ? b[static_cast<std::size_t>(i)] : scalar(0));
+                    }
+                }
+                if (flat.size() != static_cast<std::size_t>(m.nFaces()))
+                {
+                    throw std::runtime_error("gpuPimpleFoam: " + fieldDir + "/meshPhiCN_0 holds " + std::to_string(flat.size())
+                                             + " values for " + std::to_string(m.nFaces()) + " faces");
+                }
+                solver.setCnMeshPhi0Read(flat, firstIndex);
+                std::printf("gpuPimpleFoam: CrankNicolson restart: read meshPhiCN_0\n");
             }
             std::printf("gpuPimpleFoam: %s restart at time index %ld: old-old levels from%s%s, deltaT0 %g\n",
                         cnState ? "CrankNicolson" : "backward", firstIndex,
@@ -1431,6 +1520,36 @@ try
                     writeSurfaceField(outDir + "/meshPhi", mp.internal, flat, fvp, precision, "[0 3 -1 0 0 0 0]", coupledMp,
                                       "meshPhi");
                 }
+                // CrankNicolson's mesh-flux DDt0Field, AUTO_WRITE from its creation (CrankNicolsonDdtScheme::ddt0_)
+                if (solver.cnMeshPhi0Created())
+                {
+                    const std::vector<scalar>& c0 = solver.cnMeshPhi0();
+                    const std::size_t nIF = static_cast<std::size_t>(m.nInternalFaces());
+                    std::vector<scalar> c0Int(c0.begin(), c0.begin() + static_cast<std::ptrdiff_t>(std::min(nIF, c0.size())));
+                    std::vector<scalar> c0Bnd;
+                    std::map<std::string, std::vector<scalar>> c0Coupled;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        const std::size_t st = static_cast<std::size_t>(fvp[pi].start);
+                        const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+                        std::vector<scalar> b;
+                        if (st + n <= c0.size())
+                        {
+                            b.assign(c0.begin() + static_cast<std::ptrdiff_t>(st), c0.begin() + static_cast<std::ptrdiff_t>(st + n));
+                        }
+                        if (isCoupledInterfaceType(fvp[pi].type))
+                        {
+                            c0Coupled[fvp[pi].name] = b;
+                            continue;
+                        }
+                        for (std::size_t i = 0; i < n; ++i)
+                        {
+                            c0Bnd.push_back(fvp[pi].type != "empty" && i < b.size() ? b[i] : scalar(0));
+                        }
+                    }
+                    writeSurfaceField(outDir + "/meshPhiCN_0", c0Int, c0Bnd, fvp, std::max(precision, 17), "[0 3 -1 0 0 0 0]",
+                                      c0Coupled, "meshPhiCN_0");
+                }
                 const SurfaceVectorField uf = solver.faceVelocity(fvp);
                 if (!uf.internal.empty())
                 {
@@ -1517,8 +1636,17 @@ try
             {
                 writeVolFieldRaw(outDir + "/ddtCorrDdt0(U)", "ddtCorrDdt0(U)", "[0 1 -2 0 0 0 0]", solver.cnCorrDdt0U(), fvp, p17,
                                  solver.cnCorrDdt0UBoundary());
-                writeSurfaceField(outDir + "/ddtCorrDdt0(phi)", solver.cnCorrDphidt0Internal(), solver.cnCorrDphidt0Boundary(),
-                                  fvp, p17, "[0 3 -2 0 0 0 0]", {}, "ddtCorrDdt0(phi)");
+                if (solver.cnCorrOnFaceVelocity())
+                {
+                    const SurfaceVectorField dUf = solver.cnCorrDUfdt0Field(fvp);
+                    writeSurfaceVectorField(outDir + "/ddtCorrDdt0(Uf)", dUf.internal, dUf.boundary, fvp, p17, "[0 1 -2 0 0 0 0]",
+                                            "ddtCorrDdt0(Uf)");
+                }
+                else
+                {
+                    writeSurfaceField(outDir + "/ddtCorrDdt0(phi)", solver.cnCorrDphidt0Internal(), solver.cnCorrDphidt0Boundary(),
+                                      fvp, p17, "[0 3 -2 0 0 0 0]", {}, "ddtCorrDdt0(phi)");
+                }
             }
         }
         if (solver.twoOldLevels())
