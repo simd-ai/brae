@@ -42,13 +42,10 @@ Ordered by value against cost, not by ambition.
   input file's value there. The solve itself does not read those entries.
 - **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
   (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
-- **`CrankNicolson` on a moving mesh** — `pimpleFoam` refuses it by name (#165): its moving-mesh forms are not ported.
-- **`backward` under a solid body's motion** — refused by name. It runs the same code as on a laplacian-moved mesh,
-  but no gate holds it there yet. A backward restart of a moving mesh from a write without `meshPhi` or `V0`, or with
-  only one of `U_0` and `Uf_0`, is refused by name too.
-- **`CrankNicolson` on a static wedge mesh** — on a static movingCone `pimpleFoam` is 4.3e-4 off OpenFOAM by the sixth
-  step, as it was before #166; not yet localised. Its `ddtCorr` still re-blends the old level through the boundary
-  conditions as they stand, where OpenFOAM reads the stored values, as Euler and backward now do (#166, #170).
+- **`backward` and `CrankNicolson` under a solid body's motion** — refused by name. They run the same code as on a
+  laplacian-moved mesh, but no gate holds them there yet. A moving-mesh restart from a write without the scheme's
+  levels is refused by name too: under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together or neither; under
+  CrankNicolson, `meshPhi`, `V0`, `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`.
 - **`rhoCentralFoam` on a moving mesh, tight solves** — `rho_central_moving_vs_openfoam` stays in the known-red set. Its
   iteration counts part from OpenFOAM serial's at the first mesh-motion solve (`cellMotionUx`, PCG to 1e-14). Two
   operation orders are localised: the laplacian coefficient's product order, and the form of the patch `deltaCoeffs`.
@@ -78,6 +75,17 @@ Ordered by value against cost, not by ambition.
   OpenFOAM's restart from that write take two old levels where its own takes one. Two defects that Euler shared are fixed with it: after a later outer
   corrector's move `ddtCorr` read the first move's face areas, and the motion solve ignored the case's `Final` entry on
   PIMPLE's last corrector.
+- **`CrankNicolson` on a moving mesh** — on a `velocityComponentLaplacian` mesh `pimpleFoam` runs CrankNicolson's
+  moving-mesh forms: its `ddt0` weighted by the old and old-old volumes, the scheme's own mesh flux (`meshPhiCN_0`),
+  `ddtCorr` on the face velocity (`ddtCorrDdt0(Uf)`), and the restart levels. A step that does not move the mesh
+  starts the mesh flux's old level as OpenFOAM does. At off-centring 0.9 and 1, continuous runs, motion at intervals,
+  later outer correctors' moves and restarts both ways, from the first write and later ones, are within 1.4e-9 of
+  OpenFOAM (8.8 before); an adjustable time step within 6.2e-9 at 0.9 and 2.9e-8 at 1 (the pressure alone, which
+  OpenFOAM's own run moves by 1.7e-8 with another pressure solver).
+- **`CrankNicolson` on a static wedge mesh** — `ddtCorr` reads both old levels' stored patch values, and a restart
+  evaluates `ddtCorrDdt0(U)`'s wedge and symmetry values as OpenFOAM's constructors do. On a static movingCone every arm
+  is within 1.3e-8 of OpenFOAM, restarts against OpenFOAM's own restart (4.3e-4 before). Under CrankNicolson `U_0`
+  and the turbulence fields' `_0` are written from the first step, as OpenFOAM writes them.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
