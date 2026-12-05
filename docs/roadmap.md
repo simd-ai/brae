@@ -42,11 +42,29 @@ Ordered by value against cost, not by ambition.
   input file's value there. The solve itself does not read those entries.
 - **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
   (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
+- **`backward` and `CrankNicolson` on a moving mesh** — `pimpleFoam` refuses both by name (#165). Their moving-mesh
+  forms are not ported: backward's old-old volumes and mesh flux, and CrankNicolson's. Euler runs, under every update
+  control.
+- **CrankNicolson's `ddtCorr` and backward's old-old patch values** — these are still re-blended through the boundary
+  conditions as they stand. OpenFOAM reads the old level's stored values instead, which Euler and backward's first old
+  level now do (#166).
+- **`rhoCentralFoam` on a moving mesh, tight solves** — `rho_central_moving_vs_openfoam` stays in the known-red set. Its
+  iteration counts part from OpenFOAM serial's at the first mesh-motion solve (`cellMotionUx`, PCG to 1e-14). Two
+  operation orders are localised: the laplacian coefficient's product order, and the form of the patch `deltaCoeffs`.
+  Fixing the second moves a solve in `rho_central_3d_vs_openfoam` that already sits on OpenFOAM's own one-ulp
+  knife-edge, so the fix is held.
 - **`pcorr`'s reference cell without a coupled pair** — `pRefCell`, where OpenFOAM's `CorrectPhi` uses cell 0. It moves
   only the level of `pcorr`, so the corrected flux differs at the solver's tolerance.
 
 ### Resolved
 
+- **Mesh update controls** — every `updateControl` OpenFOAM executes moves a `pimpleFoam` mesh as OpenFOAM's
+  `timeControl` does, continuous and restarted: `always`, `timeStep` (also when the control is absent), `runTime`,
+  `adjustableRunTime`, `writeTime`/`outputTime`, `none` and `onEnd` (#164, #167). Under `moveMeshOuterCorrectors`, a
+  later corrector of a step that moved keeps that step's mesh flux and runs `correctPhi` again. `clockTime` and
+  `cpuTime` are refused by name.
+- **`ddtCorr` on a moving mesh** — it reads U's old stored patch values, and a wedge starts from the rotated cell, as
+  in OpenFOAM (#166). On movingCone every moving-mesh arm is within 2.2e-9 of OpenFOAM.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
