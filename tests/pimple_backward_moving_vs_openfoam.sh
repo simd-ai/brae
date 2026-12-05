@@ -43,6 +43,7 @@
 #   BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1               C and I: mesh.phi() itself, Euler's
 #   BRAE_CONTROL_OLD_VOLUME_EVERY_MOVE=1               ME: the old volumes stored at every move
 #   BRAE_CONTROL_OUTER_MOVE_OLD_POINTS_CURRENT=1       ME: a later move's old points the ones the last corrector left
+#   BRAE_CONTROL_OUTER_MOVE_OLD_FLUX_STALE=1           ME: fvc::ddtCorr's Sf & Uf.oldTime() on the first move's areas
 #   BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1        O: meshPhi, V0 and Uf_0 not read
 #   BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1               B: no old levels written (U_0, phi_0, V0, Uf_0)
 # BRAE_BM_BOUND=report prints every figure and judges none (how the bounds below were measured).
@@ -318,7 +319,7 @@ cp -r "$W/b_i" "$W/c_iraw"
 rm -rf "$W/c_iraw/"[1-9]* "$W/c_iraw/"0.0* "$W/c_iraw/log."*
 brrun "$W/c_iraw" cont BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1
 red "control BACKWARD_MESH_PHI_RAW on I" "$BOUND" "$W/of_i" "$W/c_iraw" "$T"
-for ctl in OLD_VOLUME_EVERY_MOVE OUTER_MOVE_OLD_POINTS_CURRENT; do
+for ctl in OLD_VOLUME_EVERY_MOVE OUTER_MOVE_OLD_POINTS_CURRENT OUTER_MOVE_OLD_FLUX_STALE; do
     cp -r "$W/b_me" "$W/c_me_$ctl"
     rm -rf "$W/c_me_$ctl/"[1-9]* "$W/c_me_$ctl/"0.0* "$W/c_me_$ctl/log."*
     brrun "$W/c_me_$ctl" cont "BRAE_CONTROL_$ctl=1"

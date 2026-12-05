@@ -1447,6 +1447,9 @@ private:
     // advanceTime, so deltaT_ is still the last step's (dt0), or 0: a restart's dt0 then, else the first step, where
     // OpenFOAM's dt0 is GREAT.
     void ageMeshPhi(scalar deltaT);
+    // fvc::ddtCorr's old fluxes on the mesh's current areas, mesh.Sf() & Uf.oldTime() (and & Uf.oldTime().oldTime() under
+    // backward): advanceTime's, and again after a later move in the same step
+    void oldFluxesFromFaceVelocity();
     // Uf -- the FACE VELOCITY a moving-mesh pimpleFoam carries beside phi (createUfIfPresent.H, made
     // whenever mesh.dynamic()). Held in brae's four flux compartments: internal faces, non-coupled
     // boundary faces, and the two interfaces. Updated by fvc::correctUf at the end of every pressure
@@ -1466,6 +1469,7 @@ private:
     DeviceBuffer<scalar> UfOld2Int_[3], UfOld2Bnd_[3];
     DeviceBuffer<scalar> phiOld2Int_, phiOld2Bnd_;
     bool   ufActive_ = false;            // set once the mesh-motion path has run: OF's mesh.dynamic()
+    long   oldFluxIndex_ = -1;          // the time index advanceTime last formed the old fluxes from Uf's old levels at
     int    ufAgeCount_ = 0;              // Uf's old levels: advanceTime's ageings, 1 more when Uf_0 was read
     bool   meshPhiValid_ = false;
     DeviceBuffer<scalar> cycIfCoeffMom_, amiIfCoeffMom_;

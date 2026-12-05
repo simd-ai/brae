@@ -5568,6 +5568,28 @@ SimplecSnGrad simplecSnGrad(
             for (const auto& a : amis) amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
         }
 
+        // 1e. fvc::ddtCorr's old flux on the areas this move leaves. fvcDdtUfCorr evaluates mesh.Sf() & Uf.oldTime() when it
+        //     is called (EulerDdtScheme.C, backwardDdtScheme.C:694-736), so after a later outer corrector's move it reads the
+        //     moved areas. brae formed it once, at advanceTime, on the first move's areas. MEASURED on movingCone under Euler
+        //     with moveMeshOuterCorrectors (tests/pimple_backward_moving_vs_openfoam.sh, arm ME): exact at step 1, where
+        //     Uf.oldTime() is zero, and p 8.3e-3 from OpenFOAM at step 2 (Arrhenius 6200652). The first move of a step
+        //     precedes advanceTime, which forms it. CONTROL BRAE_CONTROL_OUTER_MOVE_OLD_FLUX_STALE=1: as before.
+        static const bool outerOldFluxStale = std::getenv("BRAE_CONTROL_OUTER_MOVE_OLD_FLUX_STALE") != nullptr;
+        if (ufActive_ && !outerOldFluxStale && timeIndex_ >= 0 && oldFluxIndex_ == timeIndex_)
+        {
+            oldFluxesFromFaceVelocity();
+            if (hasAMI_ && ami_.phi.size())
+            {
+                // ...and flux(U.oldTime()) across the sliding interface, which advanceTime builds once on its areas then
+                // (interfaceFlux writes into ami_.phi, so the flux is kept around the call). A cyclic's areas do not move here.
+                DeviceBuffer<scalar> keep;
+                deviceCopy(keep, ami_.phi);
+                interfaceFlux(ami_, Uold_[0], Uold_[1], Uold_[2]);
+                deviceCopy(amiFluxUold_, ami_.phi);
+                deviceCopy(ami_.phi, keep);
+            }
+        }
+
         // 2. meshPhi = sweptVol/deltaT, per face (OF fvMesh::movePoints stores this as mesh.phi()).
         //    KEPT, not applied here. See makeFluxRelative() for where fvc::makeRelative belongs and why
         //    doing it at the move was wrong.
@@ -7039,6 +7061,28 @@ SimplecSnGrad simplecSnGrad(
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
     }
 
+    void DeviceSimpleSolver::oldFluxesFromFaceVelocity()
+    {
+        const DeviceMesh& dm = dm_;
+        deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
+                    UfOldInt_[0], UfOldInt_[1], UfOldInt_[2], phiOldInt_);
+        deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
+                    UfOldBnd_[0], UfOldBnd_[1], UfOldBnd_[2], phiOldBnd_);
+        if (UfOld2Int_[0].size())   // backward's second level, on the CURRENT areas
+        {
+            deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
+                        UfOld2Int_[0], UfOld2Int_[1], UfOld2Int_[2], phiOld2Int_);
+            deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
+                        UfOld2Bnd_[0], UfOld2Bnd_[1], UfOld2Bnd_[2], phiOld2Bnd_);
+        }
+        if (hasAMI_)
+            deviceDotSf(ami_.n, nullptr, ami_.Sfx, ami_.Sfy, ami_.Sfz,
+                        UfOldAmi_[0], UfOldAmi_[1], UfOldAmi_[2], amiPhiOld_);
+        if (hasCyclic_)
+            deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
+                        UfOldCyc_[0], UfOldCyc_[1], UfOldCyc_[2], cycPhiOld_);
+    }
+
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
     {
         const bool cn  = (ddtScheme_ == DdtScheme::CrankNicolson);
@@ -7234,7 +7278,6 @@ SimplecSnGrad simplecSnGrad(
         // all of it on the interface columns.
         if (ufActive_)
         {
-            const DeviceMesh& dm = dm_;
             ++ufAgeCount_;
             for (int k = 0; k < 3; ++k)   // age Uf, as runTime++ ages every registered field
             {
@@ -7244,23 +7287,8 @@ SimplecSnGrad simplecSnGrad(
                 if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
                 if (hasCyclic_) deviceCopy(UfOldCyc_[k], UfCyc_[k]);
             }
-            deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
-                        UfOldInt_[0], UfOldInt_[1], UfOldInt_[2], phiOldInt_);
-            deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
-                        UfOldBnd_[0], UfOldBnd_[1], UfOldBnd_[2], phiOldBnd_);
-            if (UfOld2Int_[0].size())   // backward's second level, on the CURRENT areas
-            {
-                deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
-                            UfOld2Int_[0], UfOld2Int_[1], UfOld2Int_[2], phiOld2Int_);
-                deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
-                            UfOld2Bnd_[0], UfOld2Bnd_[1], UfOld2Bnd_[2], phiOld2Bnd_);
-            }
-            if (hasAMI_)
-                deviceDotSf(ami_.n, nullptr, ami_.Sfx, ami_.Sfy, ami_.Sfz,
-                            UfOldAmi_[0], UfOldAmi_[1], UfOldAmi_[2], amiPhiOld_);
-            if (hasCyclic_)
-                deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
-                            UfOldCyc_[0], UfOldCyc_[1], UfOldCyc_[2], cycPhiOld_);
+            oldFluxesFromFaceVelocity();
+            oldFluxIndex_ = timeIndex_;
         }
         // a backward restart's first step takes runTime.deltaT0() from setOldLevelsRestart (deltaT_ is still 0 there)
         deltaT0_ = (deltaT_ > scalar(0)) ? deltaT_ : restartDeltaT0_;
