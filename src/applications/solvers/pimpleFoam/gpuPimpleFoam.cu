@@ -447,12 +447,12 @@ try
     // or from OpenFOAM's, ran on constant/polyMesh -- the points 1.0e-05 (two steps' displacement) off, meshPhi 1.7e-03, U
     // 5.2e-02 -- and OpenFOAM restarted from brae's write likewise. CONTROL BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1: the
     // start's points not read (constant/polyMesh's), as before.
-    // A backward restart reads the levels a moving mesh carries (meshPhi, V0, Uf_0, U_0) and is held against OpenFOAM's
-    // restart from steps 2 and 3 by tests/pimple_backward_moving_vs_openfoam.sh.
+    // A backward restart reads the levels a moving mesh carries (meshPhi, V0, Uf_0, U_0), or from a run's first write,
+    // which carries meshPhi and V0 but neither U_0 nor Uf_0, takes backward's one-level start as OpenFOAM's does; both are
+    // held against OpenFOAM's restart from the same write by tests/pimple_backward_moving_vs_openfoam.sh.
     // STILL REFUSED, by name: a restart with no polyMesh/points at its start (a write from before brae wrote them, which
     // OpenFOAM would read from an earlier instance or constant/), a solid body's restart, and a backward restart from a
-    // write that lacks one of those levels (OpenFOAM's first write carries no U_0 or Uf_0, so its first restarted step takes
-    // backward's one-level start, which no gate holds), until each is validated. CONTROL
+    // write without meshPhi or V0, or with one of U_0 and Uf_0 alone (no gate holds those), until each is validated. CONTROL
     // BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
     bool movingRestartPoints = false;
     // OF polyMesh::moving() and oldPoints(): a mesh is moving from its first move, or from a start that carries meshPhi or V0
@@ -486,20 +486,28 @@ try
             }
             else if (ddtScheme == DdtScheme::backward)
             {
-                std::string missing;
-                for (const char* level : {"meshPhi", "V0", "U_0", "Uf_0"})
+                const auto has = [&](const char* level)
                 {
                     const std::string f = fieldDir + "/" + level;
-                    if (!std::filesystem::exists(f) && !std::filesystem::exists(f + ".gz"))
+                    return std::filesystem::exists(f) || std::filesystem::exists(f + ".gz");
+                };
+                std::string missing;
+                for (const char* level : {"meshPhi", "V0"})
+                {
+                    if (!has(level))
                     {
                         missing += std::string(missing.empty() ? "" : ", ") + level;
                     }
                 }
+                if (has("U_0") != has("Uf_0"))
+                {
+                    missing += std::string(missing.empty() ? "" : ", ") + (has("U_0") ? "Uf_0" : "U_0");
+                }
                 if (!missing.empty())
                 {
                     why = "a backward restart of a moving mesh from a write without " + missing
-                        + " is not validated (OpenFOAM's first write carries no U_0 or Uf_0; a restart from step 2 on "
-                          "carries them all)";
+                        + " is not validated (a write carries meshPhi and V0, and U_0 and Uf_0 together from a run's "
+                          "second step on)";
                 }
             }
             if (!why.empty())
@@ -507,7 +515,7 @@ try
                 throw std::runtime_error(
                     "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
                     + "): " + why + ". Refused: start the moving mesh from its initial time, or from a brae or OpenFOAM "
-                    "write of a velocityComponentLaplacian mesh under Euler, or under backward from its second write on.");
+                    "write of a velocityComponentLaplacian mesh under Euler or backward.");
             }
         }
         if (moving && ownPoints && !pointsUnread)

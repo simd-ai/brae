@@ -2,12 +2,13 @@
 # The moving-mesh restarts brae_pimpleFoam still refuses by name, and the static restart it does not.
 #
 # WHAT IT HOLDS. A velocityComponentLaplacian mesh under Euler restarts from the start time's polyMesh/points and the state
-# written beside them (pimple_moving_restart_vs_openfoam), and under backward from a write carrying meshPhi, V0, U_0 and Uf_0
-# (pimple_backward_moving_vs_openfoam judges it). The rest is refused until validated, each by name:
+# written beside them (pimple_moving_restart_vs_openfoam), and under backward from a write carrying meshPhi and V0, with U_0
+# and Uf_0 together or neither (a run's first write; pimple_backward_moving_vs_openfoam judges both). The rest is refused
+# until validated, each by name:
 #   A  a restart whose start carries no polyMesh/points (a write from before brae wrote a moved mesh's points; OpenFOAM would
 #      take an earlier time's, or constant/polyMesh's): brae's own write with them removed;
-#   B  a backward restart from a write without one of those levels: the case under backward from its first write (OpenFOAM's
-#      carries no U_0 or Uf_0 there, brae's no Uf_0); B2, the same from its second write, runs;
+#   B  a backward restart from a write with U_0 but no Uf_0: the case under backward, its second write without Uf_0; B1 and
+#      B2, from its first write (neither) and its second (both), run;
 #   C  a solid body's restart (not validated): the case's whole mesh as a solidBody zone (topoSet), oscillatingLinearMotion;
 #   D  the same case on a static mesh (staticFvMesh, the cone a fixedValue (1 0 0)) restarted from brae's write: runs.
 # THE FIXTURE: pimpleFoam/laminar/movingCone (velocityComponentLaplacian), every laplacian and snGrad `uncorrected` (the shipped
@@ -141,8 +142,13 @@ ran "control MOVING_RESTART_ALLOWED: A (no refusal: it runs on constant/polyMesh
 
 start backward "$W/backward"
 [ -d "$W/backward/1e-05" ] || { echo "FAIL: the backward start wrote no 1e-05"; exit 1; }
-restartFrom "$W/backward" 5e-06 "$W/B"
-refused "B: a backward restart from a write without Uf_0" "$W/B" "a backward restart of a moving mesh from a write without Uf_0"
+restartFrom "$W/backward" 1e-05 "$W/B"
+rm -f "$W/B/1e-05/Uf_0" "$W/B/1e-05/Uf_0.gz"
+sed -i 's/^\(endTime *\)[^;]*;/\11.5e-05;/' "$W/B/system/controlDict"
+refused "B: a backward restart from a write with U_0 but no Uf_0" "$W/B" "a backward restart of a moving mesh from a write without Uf_0"
+restartFrom "$W/backward" 5e-06 "$W/B1"
+ran "B1: a backward restart from the first write (meshPhi and V0, neither U_0 nor Uf_0)" "$W/B1"
+[ -d "$W/B1/1e-05" ] || say "B1: the backward restart wrote 1e-05" FAIL
 restartFrom "$W/backward" 1e-05 "$W/B2"
 sed -i 's/^\(endTime *\)[^;]*;/\11.5e-05;/' "$W/B2/system/controlDict"
 ran "B2: a backward restart from a write carrying meshPhi, V0, U_0 and Uf_0" "$W/B2"
