@@ -1520,9 +1520,10 @@ try
             // step after ddtCorr creates phi's old-old level, cnPhiOldWritten), and the transported turbulence fields' _0.
             // Without them a restart cannot continue the run: brae restarted against brae continuous was 0.32 (U) at the
             // first restarted step on pimpleFoam/RAS/pitzDaily, and OpenFOAM's own restart is exact (Arrhenius 5811282).
+            // Under backward, from the run's second step (DeviceSimpleSolver::oldLevelsWritten).
             // CONTROL BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1: none written, as before
             static const bool noOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
-            if (!noOldWrite)
+            if (!noOldWrite && solver.oldLevelsWritten())
             {
                 writeVolField(fieldDir + "/U", outDir + "/U_0", solver.Uold(), fvp, precision, solver.UoldBoundary(),
                               nullptr, nullptr, "U_0");

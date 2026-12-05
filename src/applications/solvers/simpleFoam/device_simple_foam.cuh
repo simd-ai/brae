@@ -308,6 +308,18 @@ public:
     {
         return ufActive_ && ddtScheme_ == DdtScheme::backward && ufAgeCount_ >= 2;
     }
+    // U_0, phi_0 and the transported turbulence fields' _0 under backward, as OpenFOAM writes them: an old level is created
+    // NO_WRITE (GeometricField::oldTime) and takes its field's writeOpt at a storeOldTime once it has an old level of its own
+    // (GeometricField.C storeOldTime), so from the run's second step, or from the start when the restart read U_0
+    // (readOldTimeIfPresent makes it AUTO_WRITE). brae wrote them from the first step: OpenFOAM restarted from brae's first
+    // write of movingCone then took two old levels where its own write gives one, 1.1e+01 from its own restart at the next
+    // step (Arrhenius 6201123). CrankNicolson's are written as before. CONTROL BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1:
+    // from the first step, as before.
+    bool oldLevelsWritten() const
+    {
+        static const bool firstStep = std::getenv("BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP") != nullptr;
+        return ddtScheme_ != DdtScheme::backward || firstStep || uAgeCount_ >= 2;
+    }
     SurfaceScalarField meshPhiField(const std::vector<FvPatch>& fvp) const;
     // OF CorrectPhi (finiteVolume/cfdTools/general/CorrectPhi) + the pimpleFoam.C lines that wrap it.
     // Call after the mesh has moved and U's boundary has been refreshed, before the momentum predictor.
@@ -1471,6 +1483,7 @@ private:
     bool   ufActive_ = false;            // set once the mesh-motion path has run: OF's mesh.dynamic()
     long   oldFluxIndex_ = -1;          // the time index advanceTime last formed the old fluxes from Uf's old levels at
     int    ufAgeCount_ = 0;              // Uf's old levels: advanceTime's ageings, 1 more when Uf_0 was read
+    int    uAgeCount_ = 0;               // the same for U's: advanceTime's ageings, 1 more when U_0 was read
     bool   meshPhiValid_ = false;
     DeviceBuffer<scalar> cycIfCoeffMom_, amiIfCoeffMom_;
     // Coupled-interface edges added to the AMG agglomeration, in the order they were appended to the

@@ -6823,6 +6823,10 @@ SimplecSnGrad simplecSnGrad(
             }
             level.copyFrom(values);
         };
+        if (!r.U0.empty())
+        {
+            uAgeCount_ = 1;   // U_0 read: AUTO_WRITE from the start (GeometricField::readOldTimeIfPresent)
+        }
         for (int k = 0; k < 3; ++k)
         {
             std::vector<scalar> c;
@@ -7092,6 +7096,7 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
     {
+        ++uAgeCount_;
         const bool cn  = (ddtScheme_ == DdtScheme::CrankNicolson);
         const bool two = (ddtScheme_ == DdtScheme::backward) || cn;   // backward (coefft00 term) + CrankNicolson (ddt0 recurrence) both need the 2nd old level
         if (restartSeedPending_)

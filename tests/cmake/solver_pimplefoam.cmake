@@ -273,7 +273,7 @@ set_tests_properties(pimple_backward_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CO
 
 # backward on a MOVING mesh (movingCone as shipped): the old-old volumes, backward's mesh flux, the restart levels (meshPhi, V0,
 # Uf_0) and later outer correctors' moves, continuous, at intervals, under an adjustable deltaT and restarted both ways against
-# OpenFOAM within 2e-8, eight controls.
+# OpenFOAM within 2e-8 (from the first write and from step 2), nine controls.
 add_test(NAME pimple_backward_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
 set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

@@ -12,7 +12,8 @@
 #   - a later outer corrector's move keeps the step's old points and volumes (polyMesh::movePoints, fvMesh::storeOldVol), and
 #     fvc::ddtCorr's mesh.Sf() & Uf.oldTime() is taken on the areas that move leaves (fvcDdtUfCorr);
 #   - a restart reads meshPhi, V0 and Uf_0 (fvMesh.C:306-350, readOldTimeIfPresent) and makes V00 from the V0 it read
-#     (fvMesh.C:322), and a write carries them.
+#     (fvMesh.C:322), and a write carries them; U_0 and Uf_0 from the run's second step, as GeometricField::storeOldTime
+#     hands an old level its field's writeOpt, so a restart from the first write takes backward's one-level start.
 #
 # THE CASE. incompressible/pimpleFoam/laminar/movingCone as shipped (velocityComponentLaplacian, the cone a
 # movingWallVelocity), backward, laplacian and snGrad uncorrected, every solve tight (tolerance 1e-12, relTol 0), six steps
@@ -39,7 +40,8 @@
 #   R   brae restarted from its own step RS against OpenFOAM restarted from its own, the steps after it
 #   O   brae from OpenFOAM's step RS against OpenFOAM from the same write
 #   B   OpenFOAM from brae's step RS against OpenFOAM from its own
-#   C, I, IO, M, ME, A, R, O and B within BOUND, 2e-8: the worst measured is 1.88e-9 (C, p at step 3; every other arm, restarted
+#   P1, R1, O1, B1  the same from step 1, whose write holds meshPhi and V0 but neither U_0 nor Uf_0, in OpenFOAM's and brae's
+#   C, I, IO, M, ME, A, R, O, B, R1, O1 and B1 within BOUND, 2e-8: the worst measured is 1.88e-9 (C, p at step 3; every other arm, restarted
 #   from step 2 or 3, 1.8e-9 or less; Arrhenius 6200755), times ten, rounded up. The writes' times within TIMES, 4e-11 (3.99e-12
 #   measured there, times ten).
 # CONTROLS, each a run that completes and must go red, past 10 x the bound of the arm it guards:
@@ -51,6 +53,7 @@
 #   BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1        O: meshPhi, V0 and Uf_0 not read
 #   BRAE_CONTROL_RESTART_V00_UNSET=1                   R: V00 not made from the V0 read (the first step makes it from its own)
 #   BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1               B: no old levels written (U_0, phi_0, V0, Uf_0)
+#   BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1          B1: U_0 written from the first step
 # BRAE_BM_BOUND=report prints every figure and judges none (how the bounds above were measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -234,6 +237,20 @@ done
 [ -z "$missing" ] && say "P: OpenFOAM wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR)" PASS \
     || say "P: OpenFOAM wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR); missing:$missing" FAIL
 judge "P: OpenFOAM restarted from step $RS against its own continuous run (reported)" report "$W/of" "$W/of_r" "$L"
+T1=$(echo "$T" | cut -d, -f1)
+L1=$(echo "$T" | cut -d, -f2-)
+startFrom "$W/of" "$T1" "$W/of_r1"
+ofrun "$W/of_r1" rest
+levels1()   # <case>: the restart levels its first write holds
+{
+    local f out=""
+    for f in meshPhi V0 U_0 Uf_0; do
+        [ -f "$1/$T1/$f" ] && out="$out $f"
+    done
+    echo "${out# }"
+}
+[ "$(levels1 "$W/of")" = "meshPhi V0" ] && say "P1: OpenFOAM's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0" PASS \
+    || say "P1: OpenFOAM's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0 (it holds: $(levels1 "$W/of"))" FAIL
 variant "$W/of_i" "open(d + '/constant/dynamicMeshDict', 'a').write('\\nupdateControl   timeStep;\\nupdateInterval  2;\\n')"
 ofrun "$W/of_i" cont
 TI3=$(echo "$T" | cut -d, -f3)
@@ -289,6 +306,17 @@ done
 startFrom "$W/b" "$TR" "$W/of_b"
 ofrun "$W/of_b" rest
 judge "B: OpenFOAM from brae's step $RS against OpenFOAM from its own" "$BOUND" "$W/of_r" "$W/of_b" "$L"
+[ "$(levels1 "$W/b")" = "meshPhi V0" ] && say "B1: brae's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0" PASS \
+    || say "B1: brae's step-1 write holds meshPhi and V0, neither U_0 nor Uf_0 (it holds: $(levels1 "$W/b"))" FAIL
+startFrom "$W/b" "$T1" "$W/b_r1"
+brrun "$W/b_r1" rest
+judge "R1: brae from its own step 1 against OpenFOAM from its own" "$BOUND" "$W/of_r1" "$W/b_r1" "$L1"
+startFrom "$W/of" "$T1" "$W/b_o1"
+brrun "$W/b_o1" rest
+judge "O1: brae from OpenFOAM's step 1 against OpenFOAM from the same write" "$BOUND" "$W/of_r1" "$W/b_o1" "$L1"
+startFrom "$W/b" "$T1" "$W/of_b1"
+ofrun "$W/of_b1" rest
+judge "B1: OpenFOAM from brae's step 1 against OpenFOAM from its own" "$BOUND" "$W/of_r1" "$W/of_b1" "$L1"
 # A: adjustable deltaT, each write paired with OpenFOAM's by its index (a deltaT one ulp apart would name it otherwise)
 cp -r "$W/base" "$W/b_a"
 cp "$W/of_a/system/controlDict" "$W/b_a/system/controlDict"
@@ -339,6 +367,11 @@ brrun "$W/c_nw" cont BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1
 startFrom "$W/c_nw" "$TR" "$W/c_nwof"
 ofrun "$W/c_nwof" rest
 red "control BACKWARD_NO_OLD_WRITE on B" "$BOUND" "$W/of_r" "$W/c_nwof" "$L"
+cp -r "$W/base" "$W/c_fw"
+brrun "$W/c_fw" cont BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1
+startFrom "$W/c_fw" "$T1" "$W/c_fwof"
+ofrun "$W/c_fwof" rest
+red "control OLD_LEVEL_WRITE_FIRST_STEP on B1" "$BOUND" "$W/of_r1" "$W/c_fwof" "$L1"
 
 echo "pimple_backward_moving_vs_openfoam: $([ $fail = 0 ] && echo PASS || echo FAIL) (work in $W)"
 exit $fail
