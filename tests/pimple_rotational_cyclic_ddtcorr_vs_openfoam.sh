@@ -17,14 +17,17 @@
 #   E   Euler: brae against OpenFOAM within BOUND
 #   B   backward: brae against OpenFOAM within BOUND
 # CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 (the neighbour's vector unturned, as before), on E and on B: past
-# 10 x BOUND. BRAE_RCD_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_RCD_KEEP keeps the
+# 10 x BOUND.
+# MEASURED (Arrhenius 6210922, GH200), worst entry of each arm: E 2.1e-13, B 7.0e-13; develop 37.3 and 56.1 (its continuity
+# error 0.20 at the sixth step, the fix's 3e-15), the control 37.3 and 56.1; premise ddtCorr 0.52, backward against Euler 1.07.
+# BOUND ten times the worst, 8e-12. BRAE_RCD_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_RCD_KEEP keeps the
 # work directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_RCD_BOUND:-report}
+BOUND=${BRAE_RCD_BOUND:-8e-12}
 FIELDS='U p phi'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -215,7 +218,7 @@ u = u.replace('internalField   uniform (0 0 0);', 'internalField   nonuniform Li
 open(c + '/0/U', 'w').write(u)
 EOF
 rm -f "$C"/0/C "$C"/0/Cx "$C"/0/Cy "$C"/0/Cz "$C"/0/V
-echo "  the sector: $(grep -m1 -E '^ *cells:' "$C/log.blockMesh" | tr -s ' ') rotational cyclic sides"
+echo "  the sector: $(grep -m1 -E 'nCells' "$C/log.blockMesh" | tr -s ' ') cells, rotational cyclic sides"
 
 ddt()   # <case> <scheme>
 {

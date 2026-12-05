@@ -56,6 +56,10 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **`ddtCorr` across a rotational cyclic** — under Euler and backward `pimpleFoam` builds the pair's flux of the old
+  velocity with the neighbour's vector turned by the pair's rotation, as OpenFOAM interpolates it. It took the vector
+  unturned: on a 30° sector with a swirl, U, p and phi were 37 (Euler) and 56 (backward) from OpenFOAM after six
+  steps, and continuity was lost across the pair; now within 7.0e-13.
 - **Mesh update controls** — every `updateControl` OpenFOAM executes moves a `pimpleFoam` mesh as OpenFOAM's
   `timeControl` does, continuous and restarted: `always`, `timeStep` (also when the control is absent), `runTime`,
   `adjustableRunTime`, `writeTime`/`outputTime`, `none` and `onEnd` (#164, #167). Under `moveMeshOuterCorrectors`, a
