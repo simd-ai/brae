@@ -28,13 +28,17 @@
 #   BRAE_CONTROL_MOVING_PHI0_UNCARRIED=1     S under Euler: phi_0 kept and written although the start has none
 #   BRAE_CONTROL_MOVING_PHI0_FACE_FLUX=1     R under backward: phi_0 from Sf & Uf_0, past 10 x BOUND
 # BRAE_P0_BOUND=report prints every figure and judges none (how the bound is measured).
+# MEASURED (Arrhenius 6209101, GH200), arm R, the worst entry: phi_0 E 2.9e-13, B 4.1e-13, C 1.9e-12, Bi 3.4e-10 (Bi's phi_0
+# is its previous phi, which sits there); U p phi Uf E 8.4e-11, B 1.4e-10, C 6.8e-10, Bi 3.4e-10. BOUND 7e-9, ten times the
+# worst. The control FACE_FLUX 3.8e-1. Before (develop 9ad656fc): R E wrote no phi_0, R B/C/Bi phi_0 3.8e-1/3.9e-1/4.4e-1, S B
+# and B B wrote phi_0 where OpenFOAM writes none.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_P0_BOUND:-report}
+BOUND=${BRAE_P0_BOUND:-7e-9}
 FIELDS="U p phi Uf"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
