@@ -29,7 +29,8 @@
 #     CONTROL BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME=1 (with it fixed alone, nut was still 1.8e-2 off, k 1.7e-3 at step 1);
 #   - kOmegaSST's (and kEpsilon's) (2/3)divU took the relative flux's divergence where OpenFOAM takes the absolute flux's,
 #     fvc::div(fvc::absolute(phi, U)) (kOmegaSSTBase.C:517-519). CONTROL BRAE_CONTROL_DIVU_RELATIVE_FLUX=1.
-# B_FLD=report prints F1 and its controls and judges none.
+# MEASURED with both (Arrhenius 6200305): F1 2.0e-9 (p, step 2); the controls 2.8e-2 and 1.8e-2 (nut, step 3). So B_FLD 2e-8, a
+# decade above. B_FLD=report prints F1 and its controls and judges none.
 # The laminar flow on this case is held by pimple_moving_cone_flow_vs_openfoam.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -39,7 +40,7 @@ OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 B_PTS=1e-11
 B_PHI=5e-12
 B_Y=5e-13
-B_FLD=${B_FLD:-report}
+B_FLD=${B_FLD:-2e-8}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: OpenFOAM not found at $OFBASHRC"; exit 77; }
