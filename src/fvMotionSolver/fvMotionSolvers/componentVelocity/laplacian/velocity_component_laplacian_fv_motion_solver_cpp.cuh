@@ -75,10 +75,13 @@ public:
         const FvGeometry& g,
         const std::vector<FvPatch>& patches);
 
-    // motionSolver::newPoints(): solve() at `time`, then curPoints() with `deltaT`
+    // motionSolver::newPoints(): solve() at `time`, then curPoints() with `deltaT`. finalIteration is the mesh's
+    // finalIteration flag at the move: fvMatrix::solverDict() (fvMatrix.C:1536-1541) then solves cellMotionU<c> on its
+    // Final entry, which PIMPLE sets on the last outer corrector before mesh.update() (pimpleControl.C:251-254)
     std::vector<vector> newPoints(
         scalar time,
         scalar deltaT,
+        bool finalIteration,
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& patches);
@@ -152,6 +155,7 @@ private:
         const std::vector<FvPatch>& patches);
     void solve(
         scalar time,
+        bool finalIteration,
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& patches);
@@ -167,11 +171,19 @@ private:
     std::string cmptName_;
     bool directional_ = false;
     vector diffusivityVector_{1, 1, 1};
-    // fvSolution's cellMotionU<c>: PCG with DIC
-    scalar tolerance_ = 1e-6;
-    scalar relTol_ = 0;
-    int maxIter_ = 1000;
-    int minIter_ = 0;
+    // fvSolution's cellMotionU<c> and cellMotionU<c>Final: PCG with DIC
+    struct PcgEntry
+    {
+        scalar tolerance = 0;
+        scalar relTol = 0;
+        int maxIter = 0;
+        int minIter = 0;
+    };
+    PcgEntry entry_;
+    PcgEntry entryFinal_;
+    // why a final-iteration solve cannot run, empty when it can: OpenFOAM looks the Final entry up only when it solves
+    // on it, so a case that never moves on its last outer corrector runs without one (movingCone)
+    std::string finalRefusal_;
     // fvSchemes' laplacian(diffusivity,cellMotionU): every accepted form takes nonOrthDeltaCoeffs with no correction
     // (uncorrected, limited 0) or deltaCoeffs (orthogonal)
     bool orthogonal_ = false;

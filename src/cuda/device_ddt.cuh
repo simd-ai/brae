@@ -116,6 +116,9 @@ struct ScalarDdt
     // the old-time volumes V0 on a moving mesh: Euler's fvm::ddt takes rDeltaT*vf.oldTime()*mesh.V0() as its source
     // (EulerDdtScheme.C:383-388); null on a static mesh, where V0 is V
     const DeviceBuffer<scalar>* V0   = nullptr;
+    // ...and the old-old volumes V00, backward's weight on vf.oldTime().oldTime() (backwardDdtScheme.C fvmDdt, moving);
+    // null on a static mesh and under Euler
+    const DeviceBuffer<scalar>* V00  = nullptr;
 };
 
 // The two halves of deviceFvmDdt, split for the vector momentum predictor where the ddt DIAGONAL is shared across the 3
@@ -129,6 +132,9 @@ void deviceFvmDdtDiag(
     DeviceBuffer<scalar>&       diag);
 //   backward/Euler : source[c] += rDeltaT*rho*V[c]*( coefft0*psiOld[c] - coefft00*psiOld2[c] )
 //   CrankNicolson  : source[c] += rho*V[c]*( coefft0*rDeltaT*psiOld[c] + ocCoeff*ddt0[c] )   (ddt0 non-null when c.cn)
+//   backward on a moving mesh (V00 non-null, V the old volumes V0):
+//                    source[c] += rho*rDeltaT*( coefft0*psiOld[c]*V0[c] - coefft00*psiOld2[c]*V00[c] )
+//                    in OpenFOAM's order (backwardDdtScheme.C fvmDdt, mesh().moving())
 void deviceFvmDdtSource(
     const DeviceBuffer<scalar>& V,
     const DdtCoeffs&            c,
@@ -136,7 +142,8 @@ void deviceFvmDdtSource(
     const DeviceBuffer<scalar>& psiOld,
     const DeviceBuffer<scalar>& psiOld2,
     DeviceBuffer<scalar>&       source,
-    const DeviceBuffer<scalar>* ddt0 = nullptr);   // CrankNicolson stored old ddt (else nullptr)
+    const DeviceBuffer<scalar>* ddt0 = nullptr,    // CrankNicolson stored old ddt (else nullptr)
+    const DeviceBuffer<scalar>* V00 = nullptr);    // backward's old-old volumes on a moving mesh (else nullptr)
 
 // Euler fvm::ddt(rho, vf) and fvc::ddt(rho, vf) with a per-cell rho on a static mesh, in OpenFOAM's arithmetic
 // (EulerDdtScheme.C:449-467 and :256; fvMatrix.C's operator- of a matrix and a field). For the corrector form

@@ -407,7 +407,7 @@ void DynamicMotionSolverFvMesh::update(
     {
         // velocityComponentLaplacianFvMotionSolver::curPoints: the mesh's own points plus deltaT times the point
         // velocity, on the component it solves
-        newPoints = velocity_->newPoints(time, deltaT, m, g, *patches_);
+        newPoints = velocity_->newPoints(time, deltaT, finalIteration, m, g, *patches_);
     }
     else
     {

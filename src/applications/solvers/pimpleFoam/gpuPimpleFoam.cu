@@ -217,26 +217,34 @@ try
     if (std::filesystem::exists(caseDir + "/constant/dynamicMeshDict"))
         vclMotion = readVelocityComponentLaplacian(readDict(caseDir + "/constant/dynamicMeshDict"));
 
-    // backward and CrankNicolson on a moving mesh are refused by name. OpenFOAM's backward weights the old-old level by the
-    // old-old volumes, rDeltaT*(coefft0*psi0*V0 - coefft00*psi00*V00) (backwardDdtScheme.C fvmDdt, mesh().moving()), and makes
-    // the flux relative with its own mesh flux, (1 + dt/(dt + dt0))*phi - dt/(dt + dt0)*phi.oldTime() (backwardDdtScheme::
-    // meshPhi); this driver weights both levels by V0 and takes the mesh flux as it is. CrankNicolson's moving-mesh forms
-    // (V0 in its ddt0 and its own meshPhi, CrankNicolsonDdtScheme.C) are not ported either. Measured on movingCone, every solve
-    // tight, against OpenFOAM v2412 serial (Arrhenius 6147444, 6148418): moving every step, backward 2.6e-02 at step 3 and
-    // CrankNicolson 0.9 8.8 at step 2 (Euler 3.8e-07); every second step, 1.09 and 0.83. Neither was gated before.
-    // CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: no refusal, as before.
+    // CrankNicolson on a moving mesh is refused by name: its moving-mesh forms (V0 in its ddt0 and its own meshPhi,
+    // CrankNicolsonDdtScheme.C) are not ported, and this driver would run Euler's there. Measured on movingCone, every solve
+    // tight, against OpenFOAM v2412 serial (Arrhenius 6147444, 6148418): CrankNicolson 0.9 8.8 at step 2 (Euler 3.8e-07).
+    // backward is ported on a velocityComponentLaplacian mesh: the old-old volumes, its own mesh flux, a later outer
+    // corrector's move and the restart levels, held within 2e-8 of OpenFOAM by tests/pimple_backward_moving_vs_openfoam.sh
+    // (before them, 2.6e-02 at step 3). Under a solid body's motion it runs the same code, but no gate holds it there, so it is
+    // refused by name until one does.
+    // CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: no refusal.
     {
         static const bool movingDdtAllowed = std::getenv("BRAE_CONTROL_MOVING_DDT_ALLOWED") != nullptr;
-        if ((meshMotion.active || vclMotion.active) && !movingDdtAllowed
-            && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson))
+        if ((meshMotion.active || vclMotion.active)
+            && !movingDdtAllowed
+            && ddtScheme == DdtScheme::CrankNicolson)
         {
-            throw std::runtime_error(std::string("brae: ddtSchemes ")
-                                     + (ddtScheme == DdtScheme::backward ? "backward" : "CrankNicolson")
-                                     + " on a moving mesh is not ported: OpenFOAM weights the old levels by their own "
-                                       "volumes (V0, V00) and makes the flux relative with the scheme's own mesh flux "
-                                       "(backwardDdtScheme.C, CrankNicolsonDdtScheme.C); this driver runs Euler's forms "
-                                       "there. Refusing rather than running another scheme (movingCone: 2.6e-02 to 8.8 "
-                                       "from OpenFOAM within three steps). Euler is ported on a moving mesh.");
+            throw std::runtime_error("brae: ddtSchemes CrankNicolson on a moving mesh is not ported: OpenFOAM weights its "
+                                     "old levels by their own volumes and makes the flux relative with the scheme's own "
+                                     "mesh flux (CrankNicolsonDdtScheme.C); this driver would run Euler's forms there. "
+                                     "Refusing rather than running another scheme (movingCone: 8.8 from OpenFOAM at step 2). "
+                                     "Euler and backward are ported on a moving mesh.");
+        }
+        if (meshMotion.active
+            && !movingDdtAllowed
+            && ddtScheme == DdtScheme::backward)
+        {
+            throw std::runtime_error("brae: ddtSchemes backward under a solid body's motion is not validated: backward's "
+                                     "moving-mesh forms are gated against OpenFOAM on a velocityComponentLaplacian mesh "
+                                     "only. Refusing rather than running it ungated. Euler runs under a solid body's "
+                                     "motion.");
         }
     }
 
@@ -439,9 +447,12 @@ try
     // or from OpenFOAM's, ran on constant/polyMesh -- the points 1.0e-05 (two steps' displacement) off, meshPhi 1.7e-03, U
     // 5.2e-02 -- and OpenFOAM restarted from brae's write likewise. CONTROL BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1: the
     // start's points not read (constant/polyMesh's), as before.
+    // A backward restart reads the levels a moving mesh carries (meshPhi, V0, Uf_0, U_0), or from a run's first write,
+    // which carries meshPhi and V0 but neither U_0 nor Uf_0, takes backward's one-level start as OpenFOAM's does; both are
+    // held against OpenFOAM's restart from the same write by tests/pimple_backward_moving_vs_openfoam.sh.
     // STILL REFUSED, by name: a restart with no polyMesh/points at its start (a write from before brae wrote them, which
-    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart and a backward one (V0, Uf_0 and
-    // the old-old levels a moving mesh carries are not restored), until each is validated. CONTROL
+    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart, and a backward restart from a
+    // write without meshPhi or V0, or with one of U_0 and Uf_0 alone (no gate holds those), until each is validated. CONTROL
     // BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
     bool movingRestartPoints = false;
     // OF polyMesh::moving() and oldPoints(): a mesh is moving from its first move, or from a start that carries meshPhi or V0
@@ -475,14 +486,36 @@ try
             }
             else if (ddtScheme == DdtScheme::backward)
             {
-                why = "a backward restart of a moving mesh needs V0, Uf_0 and the old-old levels, which brae does not restore";
+                const auto has = [&](const char* level)
+                {
+                    const std::string f = fieldDir + "/" + level;
+                    return std::filesystem::exists(f) || std::filesystem::exists(f + ".gz");
+                };
+                std::string missing;
+                for (const char* level : {"meshPhi", "V0"})
+                {
+                    if (!has(level))
+                    {
+                        missing += std::string(missing.empty() ? "" : ", ") + level;
+                    }
+                }
+                if (has("U_0") != has("Uf_0"))
+                {
+                    missing += std::string(missing.empty() ? "" : ", ") + (has("U_0") ? "Uf_0" : "U_0");
+                }
+                if (!missing.empty())
+                {
+                    why = "a backward restart of a moving mesh from a write without " + missing
+                        + " is not validated (a write carries meshPhi and V0, and U_0 and Uf_0 together from a run's "
+                          "second step on)";
+                }
             }
             if (!why.empty())
             {
                 throw std::runtime_error(
                     "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
                     + "): " + why + ". Refused: start the moving mesh from its initial time, or from a brae or OpenFOAM "
-                    "write of a velocityComponentLaplacian mesh under Euler.");
+                    "write of a velocityComponentLaplacian mesh under Euler or backward.");
             }
         }
         if (moving && ownPoints && !pointsUnread)
@@ -780,6 +813,46 @@ try
             solver.setFaceVelocity(Uf, fvp);
             std::printf("  Uf read from %s/Uf\n", startStr.c_str());
         }
+        // ...and the rest of a moving start as OpenFOAM reads it: meshPhi (fvMesh.C:329-350), the mesh flux the first step ages
+        // into mesh.phi().oldTime() (backward's meshPhi blends it); V0 (fvMesh.C:306-325), with V00 made from it; and Uf_0
+        // (readOldTimeIfPresent), the old level the first step ages into the old-old one, which backward's fvc::ddtCorr reads.
+        // brae read none of them, which a restart under Euler does not use. CONTROL BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1:
+        // none read, as before.
+        static const bool levelsUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD") != nullptr;
+        const auto has = [&fieldDir](const std::string& name)
+        {
+            return std::filesystem::exists(fieldDir + "/" + name) || std::filesystem::exists(fieldDir + "/" + name + ".gz");
+        };
+        if (!levelsUnread && has("meshPhi"))
+        {
+            const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhi", fvp, m.nInternalFaces());
+            std::vector<scalar> flat(mpf.internal);
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const std::vector<scalar>& b = pi < mpf.boundary.size() ? mpf.boundary[pi] : std::vector<scalar>{};
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    flat.push_back(static_cast<std::size_t>(i) < b.size() ? b[static_cast<std::size_t>(i)] : scalar(0));
+                }
+            }
+            if (flat.size() != static_cast<std::size_t>(m.nFaces()))
+            {
+                throw std::runtime_error("gpuPimpleFoam: " + fieldDir + "/meshPhi holds " + std::to_string(flat.size())
+                                         + " values for " + std::to_string(m.nFaces()) + " faces");
+            }
+            solver.setMeshPhiRead(flat);
+            std::printf("  meshPhi read from %s/meshPhi\n", startStr.c_str());
+        }
+        if (!levelsUnread && has("V0"))
+        {
+            solver.setOldVolumesRead(readInternalScalarField(fieldDir + "/V0", static_cast<std::size_t>(nC)));
+            std::printf("  V0 read from %s/V0\n", startStr.c_str());
+        }
+        if (!levelsUnread && ufRead && !ufUnread && ddtScheme == DdtScheme::backward && has("Uf_0"))
+        {
+            solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces()), fvp, true);
+            std::printf("  Uf_0 read from %s/Uf_0\n", startStr.c_str());
+        }
     }
     if (phiHadCoupledValues)
     {
@@ -897,6 +970,10 @@ try
             // the levels carried across, and a refusal for any other: OpenFOAM's first restarted step reads every <field>_0 in
             // the start (a tracer's, kOmegaSSTLM's, sigma's, a moving mesh's Uf_0), and brae would run those from copies
             std::set<std::string> carried = {"U_0", "phi_0"};
+            if (meshMotion.active || vclMotion.active)
+            {
+                carried.insert("Uf_0");   // read beside Uf (above)
+            }
             const std::string turbName = ctl.sa ? std::string("nuTilda") : std::string("k");
             const bool turbLevels = ctl.turbulent && !ctl.les;
             if (turbLevels)
@@ -1359,6 +1436,21 @@ try
                 {
                     writeSurfaceVectorField(outDir + "/Uf", uf.internal, uf.boundary, fvp, precision, "[0 1 -1 0 0 0 0]", "Uf");
                 }
+                // backward's restart levels on a moving mesh, written as OpenFOAM writes them: V0 once V00 has been asked for
+                // (fvMesh.C:1110-1114), Uf_0 once it has an old level of its own (GeometricField::storeOldTime). CONTROL
+                // BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1 (above): neither, as before.
+                static const bool noMovingOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
+                const std::vector<scalar> v0 = solver.oldVolumesForWrite();
+                if (!noMovingOldWrite && !v0.empty())
+                {
+                    writeInternalScalarFieldRaw(outDir + "/V0", "V0", "[0 3 0 0 0 0 0]", v0, precision);
+                }
+                if (!noMovingOldWrite && solver.faceVelocityOldWritten())
+                {
+                    const SurfaceVectorField uf0 = solver.faceVelocity(fvp, true);
+                    writeSurfaceVectorField(outDir + "/Uf_0", uf0.internal, uf0.boundary, fvp, precision, "[0 1 -1 0 0 0 0]",
+                                            "Uf_0");
+                }
                 if (vclSolver)
                 {
                     vclSolver->writeFields(outDir, tname, precision, fvp);
@@ -1436,9 +1528,10 @@ try
             // step after ddtCorr creates phi's old-old level, cnPhiOldWritten), and the transported turbulence fields' _0.
             // Without them a restart cannot continue the run: brae restarted against brae continuous was 0.32 (U) at the
             // first restarted step on pimpleFoam/RAS/pitzDaily, and OpenFOAM's own restart is exact (Arrhenius 5811282).
+            // Under backward, from the run's second step (DeviceSimpleSolver::oldLevelsWritten).
             // CONTROL BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1: none written, as before
             static const bool noOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
-            if (!noOldWrite)
+            if (!noOldWrite && solver.oldLevelsWritten())
             {
                 writeVolField(fieldDir + "/U", outDir + "/U_0", solver.Uold(), fvp, precision, solver.UoldBoundary(),
                               nullptr, nullptr, "U_0");
@@ -1693,13 +1786,14 @@ try
             }
             if (meshMoving && !nonUpdateAsBefore && (meshMotion.active || vclMotion.active))
             {
-                solver.zeroMeshPhi(m.nFaces());
-                const std::vector<scalar> zeroPhi(static_cast<std::size_t>(m.nFaces()), scalar(0));
+                solver.zeroMeshPhi(m.nFaces(), deltaT);
+                // fvc::meshPhi(U): zero under Euler; backward's -c*mesh.phi().oldTime(), the last move's flux, is not
+                const std::vector<scalar> stepPhi = solver.schemeMeshPhi();
                 for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                 {
                     if (!mwvPatch[pi]) continue;
                     const std::vector<vector> Uw = movingWallVelocity(
-                        m, fvp[pi].start, fvp[pi].size, lastOldPoints, m.points(), zeroPhi, g.Sf(), g.magSf(), deltaT);
+                        m, fvp[pi].start, fvp[pi].size, lastOldPoints, m.points(), stepPhi, g.Sf(), g.magSf(), deltaT);
                     solver.setPatchVelocity(static_cast<label>(pi), Uw);
                 }
                 solver.refreshWallData(m, g, fvp);
@@ -1710,18 +1804,26 @@ try
             }
             return;
         }
+        // polyMesh::movePoints keeps the old points of the step's first move at a later one in the same step
+        // (curMotionTimeIndex_, polyMesh.C:1194-1213): the swept volumes, the mesh flux and movingWallVelocity's Up of a
+        // moveMeshOuterCorrectors move are the whole step's. brae took the points the last corrector left. CONTROL
+        // BRAE_CONTROL_OUTER_MOVE_OLD_POINTS_CURRENT=1: the current points, as before.
+        static const bool outerOldPointsCurrent = std::getenv("BRAE_CONTROL_OUTER_MOVE_OLD_POINTS_CURRENT") != nullptr;
+        const bool laterMove = lastMoveIndex == updateIndex && !outerOldPointsCurrent && !lastOldPoints.empty();
         if (meshMotion.active)
         {
-            const std::vector<vector> oldPoints = m.points();
+            const std::vector<vector> curPts = m.points();
+            const std::vector<vector> oldPoints = laterMove ? lastOldPoints : curPts;
             // Only the zone's points move (OF zoneMotion + solidBodyMotionSolver::curPoints). Moving
             // the whole mesh instead would rotate the stationary half of the domain with the rotor.
             const std::vector<vector> newPoints =
-                curPoints(points0, oldPoints, movingPts, meshMotion.motion, t);
+                curPoints(points0, curPts, movingPts, meshMotion.motion, t);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);        // host geometry (+ACMI split at time t), then device
             rebuildMovedPatches();
-            const std::vector<scalar> mp =
-                solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            // fvc::meshPhi(U), the flux movingWallVelocity takes the wall's normal velocity from
+            const std::vector<scalar> mp = solver.schemeMeshPhi();
             meshMoving = true;
             lastOldPoints = oldPoints;
             lastMoveIndex = updateIndex;
@@ -1747,14 +1849,16 @@ try
         {
             // OF pimpleFoam calls mesh.update() at the same place: the motion is SOLVED on the mesh as
             // it stands, then the points move, then everything geometric is rebuilt.
-            const std::vector<vector> oldPoints = m.points();
+            const std::vector<vector> oldPoints = laterMove ? lastOldPoints : m.points();
             const std::vector<vector> newPoints = vclSolver
-                ? vclSolver->newPoints(t, deltaT, m, g, fvp)
+                ? vclSolver->newPoints(t, deltaT, solver.motionFinalIteration(), m, g, fvp)
                 : velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);
             rebuildMovedPatches();
-            const std::vector<scalar> mp = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            const std::vector<scalar> mpRaw = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            // fvc::meshPhi(U), the flux movingWallVelocity takes the wall's normal velocity from
+            const std::vector<scalar> mp = solver.schemeMeshPhi();
             meshMoving = true;
             lastOldPoints = oldPoints;
             lastMoveIndex = updateIndex;
@@ -1776,7 +1880,7 @@ try
                 stageDump("stage_points_x" + sfx, px);
                 stageDump("stage_points_y" + sfx, py);
                 stageDump("stage_points_z" + sfx, pz);
-                stageDump("stage_meshPhi" + sfx, mp);
+                stageDump("stage_meshPhi" + sfx, mpRaw);
             }
             // movingWallVelocity: the wall's own velocity comes from how far ITS faces moved, and on
             // this solver that is the whole driving force -- movingCone has no inlet, the piston IS the

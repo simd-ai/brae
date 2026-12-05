@@ -247,11 +247,34 @@ public:
     // fvMesh::phi() sets it to zero the first time it is asked for in a time index that has not moved the mesh
     // (fvMeshGeometry.C:426-431) -- so the flux is made relative to nothing. The old volumes stay the last move's
     // (storeOldVol runs in movePoints only, fvMesh.C:164-203), as Vold_ does here.
-    void zeroMeshPhi(label nFaces)
+    void zeroMeshPhi(label nFaces, scalar deltaT)
     {
+        ageMeshPhi(deltaT);
         meshPhi_.assign(static_cast<std::size_t>(nFaces), scalar(0));
         meshPhiValid_ = true;
     }
+
+    // fvc::meshPhi(U), the mesh flux the ddt scheme makes a flux relative with and movingWallVelocity takes its normal
+    // velocity from (movingWallVelocityFvPatchVectorField.C Uwall). Euler's is mesh.phi(); backward's is
+    // (1 + c)*mesh.phi() - c*mesh.phi().oldTime(), c = dt/(dt + dt0) (backwardDdtScheme.C meshPhi, dt0 GREAT while the time
+    // index is under 2). brae took mesh.phi() under every scheme. CONTROL BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1: mesh.phi(), as
+    // before. Per mesh face, internal then boundary, as meshPhi_.
+    std::vector<scalar> schemeMeshPhi() const;
+
+    // A mesh flux read from a start's meshPhi (fvMesh.C:329-350): the mesh is moving, and the flux is the old level the first
+    // step's ages (meshPhi_0 is made from it, GeometricField::oldTime)
+    void setMeshPhiRead(const std::vector<scalar>& mp)
+    {
+        meshPhi_ = mp;
+        meshPhiValid_ = true;
+        meshPhiIndex_ = timeIndex_;
+    }
+
+    // V0 read from a start (fvMesh.C:306-325): the old volumes, and V00 made from them ((void)V00() there, fvMeshGeometry.C)
+    void setOldVolumesRead(const std::vector<scalar>& V0);
+    // V0 as OpenFOAM writes it: AUTO_WRITE once V00 has been asked for (fvMeshGeometry.C V00()), which backward's fvmDdt does on
+    // a moving mesh; empty otherwise
+    std::vector<scalar> oldVolumesForWrite() const;
 
     // fvc::makeRelative(phi, U) -- subtract mesh.phi() from every stored flux, INCLUDING the coupled
     // patches (cyc_/ami_.phi), which brae never reached. Called at the end of each pressure corrector,
@@ -269,12 +292,34 @@ public:
     // enableUf's interpolation, and its old level a copy of it -- OF's Uf.oldTime(), created as a copy of the field as it
     // stands on its first call, as the continuous run's is the step before's Uf. Call after enableUf. `Uf` is laid out as
     // the mesh's surface fields are (internal faces, then each patch's faces); an `empty` patch carries none.
+    // oldLevel: Uf_0 instead, read beside Uf by readOldTimeIfPresent (GeometricField's read constructor): the old level the
+    // first restarted step ages into the old-old one, as U_0 is. Call after the Uf it belongs to.
     void setFaceVelocity(
         const SurfaceVectorField& Uf,
-        const std::vector<FvPatch>& fvp);
+        const std::vector<FvPatch>& fvp,
+        bool oldLevel = false);
     // ...and the two as OpenFOAM writes them at a write time: Uf, and mesh.phi() from the last move. Empty when the mesh
     // has not moved (no Uf, no meshPhi).
-    SurfaceVectorField faceVelocity(const std::vector<FvPatch>& fvp) const;
+    SurfaceVectorField faceVelocity(const std::vector<FvPatch>& fvp, bool oldLevel = false) const;
+    // Uf_0 is written once it has an old level of its own (GeometricField::storeOldTime hands it Uf's writeOpt): under
+    // backward, whose fvc::ddtCorr asks for Uf.oldTime().oldTime(), from the second step, or the first after a restart that
+    // read Uf_0
+    bool faceVelocityOldWritten() const
+    {
+        return ufActive_ && ddtScheme_ == DdtScheme::backward && ufAgeCount_ >= 2;
+    }
+    // U_0, phi_0 and the transported turbulence fields' _0 under backward, as OpenFOAM writes them: an old level is created
+    // NO_WRITE (GeometricField::oldTime) and takes its field's writeOpt at a storeOldTime once it has an old level of its own
+    // (GeometricField.C storeOldTime), so from the run's second step, or from the start when the restart read U_0
+    // (readOldTimeIfPresent makes it AUTO_WRITE). brae wrote them from the first step: OpenFOAM restarted from brae's first
+    // write of movingCone then took two old levels where its own write gives one, 1.1e+01 from its own restart at the next
+    // step (Arrhenius 6201123). CrankNicolson's are written as before. CONTROL BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1:
+    // from the first step, as before.
+    bool oldLevelsWritten() const
+    {
+        static const bool firstStep = std::getenv("BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP") != nullptr;
+        return ddtScheme_ != DdtScheme::backward || firstStep || uAgeCount_ >= 2;
+    }
     SurfaceScalarField meshPhiField(const std::vector<FvPatch>& fvp) const;
     // OF CorrectPhi (finiteVolume/cfdTools/general/CorrectPhi) + the pimpleFoam.C lines that wrap it.
     // Call after the mesh has moved and U's boundary has been refreshed, before the momentum predictor.
@@ -286,6 +331,9 @@ public:
     // from a converged field. Counting is the only way to test it.
     long turbCorrections()  const { return turbCorrections_; }
     long outerIterations()  const { return outerIterations_; }
+    // inside pimpleStep's moveMesh callback: whether this move runs on PIMPLE's last outer corrector, the mesh's
+    // finalIteration flag, on which the motion's solve takes its Final solver entry
+    bool motionFinalIteration() const { return motionFinalIteration_; }
     void resetLoopCounters() { turbCorrections_ = 0; outerIterations_ = 0; }
     // The momentum components OpenFOAM SOLVES on this mesh, from the EMPTY patches alone
     // (polyMesh::calcDirections, polyMesh.C:75-118). The driver reads it to print OpenFOAM's lines and
@@ -298,6 +346,7 @@ private:
     SolutionDirections sd_;
     // PIMPLE residualControl state: outer-loop convergence flag and iteration-2 reference residuals.
     bool outerConverged_ = false;
+    bool motionFinalIteration_ = false;
     std::map<std::string, scalar> outerInitialResidual_;
     bool outerCriteriaSatisfied(const DeviceSimpleResidual& res, int oc);
 public:
@@ -1174,6 +1223,17 @@ private:
         static const bool currentVolume = std::getenv("BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME") != nullptr;
         return (Vold_.size() && !currentVolume) ? &Vold_ : nullptr;
     }
+    // V00, backward's weight on the old-old level on a moving mesh, rDeltaT*(coefft0*psi0*V0 - coefft00*psi00*V00)
+    // (backwardDdtScheme.C fvmDdt, mesh().moving()): V0 as storeOldVol last found it (fvMesh.C:164-219), made from V0 the
+    // first time (fvMeshGeometry.C V00()). brae weighted both old levels by V0. Null under any other scheme and on a static
+    // mesh. CONTROL BRAE_CONTROL_BACKWARD_V00_AS_V0=1: null, V0 for both, as before.
+    DeviceBuffer<scalar> Vold2_;
+    long vOldIndex_ = -1;   // fvMesh::curTimeIndex_: the time index the old volumes were last stored at
+    const DeviceBuffer<scalar>* oldOldVolumes() const
+    {
+        static const bool asV0 = std::getenv("BRAE_CONTROL_BACKWARD_V00_AS_V0") != nullptr;
+        return (ddtScheme_ == DdtScheme::backward && Vold2_.size() && Vold_.size() && !asV0) ? &Vold2_ : nullptr;
+    }
     // The divergence of the ABSOLUTE flux, fvc::div(fvc::absolute(phi, U)) = div(phi + mesh.phi()), into divU, and true,
     // on a mesh whose flux has been made relative; false (divU untouched) on a static one. kEpsilon's and kOmegaSST's
     // (2/3)divU term takes it (kEpsilon.C, kOmegaSSTBase.C:517-519); brae's took the relative flux's, which on a deforming
@@ -1389,6 +1449,19 @@ private:
     // mesh.phi() from the last move (per mesh face, internal then boundary). Held rather than applied at
     // the move: fvc::makeRelative belongs at the end of the pressure corrector. See makeFluxRelative.
     std::vector<scalar> meshPhi_;
+    // mesh.phi().oldTime(): the flux meshPhi_ held when the time index last moved on (fvMesh::movePoints asks for it, and
+    // fvMesh::phi()'s zeroing at a step without a move ages it too, GeometricField::storeOldTimes). Empty until then, when
+    // OpenFOAM's oldTime() would be made from the current flux.
+    std::vector<scalar> meshPhiOld_;
+    long   meshPhiIndex_ = -1;      // the time index meshPhi_ belongs to
+    scalar meshPhiC_ = 0;           // backward's dt/(dt + dt0) for this step's mesh flux; 0 under Euler and at the first step
+    // At the first mesh update of a time index: the old mesh flux aged and backward's coefficient taken. This runs before
+    // advanceTime, so deltaT_ is still the last step's (dt0), or 0: a restart's dt0 then, else the first step, where
+    // OpenFOAM's dt0 is GREAT.
+    void ageMeshPhi(scalar deltaT);
+    // fvc::ddtCorr's old fluxes on the mesh's current areas, mesh.Sf() & Uf.oldTime() (and & Uf.oldTime().oldTime() under
+    // backward): advanceTime's, and again after a later move in the same step
+    void oldFluxesFromFaceVelocity();
     // Uf -- the FACE VELOCITY a moving-mesh pimpleFoam carries beside phi (createUfIfPresent.H, made
     // whenever mesh.dynamic()). Held in brae's four flux compartments: internal faces, non-coupled
     // boundary faces, and the two interfaces. Updated by fvc::correctUf at the end of every pressure
@@ -1408,6 +1481,9 @@ private:
     DeviceBuffer<scalar> UfOld2Int_[3], UfOld2Bnd_[3];
     DeviceBuffer<scalar> phiOld2Int_, phiOld2Bnd_;
     bool   ufActive_ = false;            // set once the mesh-motion path has run: OF's mesh.dynamic()
+    long   oldFluxIndex_ = -1;          // the time index advanceTime last formed the old fluxes from Uf's old levels at
+    int    ufAgeCount_ = 0;              // Uf's old levels: advanceTime's ageings, 1 more when Uf_0 was read
+    int    uAgeCount_ = 0;               // the same for U's: advanceTime's ageings, 1 more when U_0 was read
     bool   meshPhiValid_ = false;
     DeviceBuffer<scalar> cycIfCoeffMom_, amiIfCoeffMom_;
     // Coupled-interface edges added to the AMG agglomeration, in the order they were appended to the

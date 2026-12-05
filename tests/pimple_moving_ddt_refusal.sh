@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# brae_pimpleFoam refuses backward and CrankNicolson on a moving mesh by name, and the refusal replaces a run that was far
-# from OpenFOAM v2412.
+# brae_pimpleFoam refuses CrankNicolson on a moving mesh, and backward under a solid body's motion, by name; the CrankNicolson
+# refusal replaces a run that was far from OpenFOAM v2412.
 #
-# WHAT IT HOLDS. OpenFOAM's backward weights the old-old level by the old-old volumes, rDeltaT*(coefft0*psi0*V0 -
-# coefft00*psi00*V00) (backwardDdtScheme.C fvmDdt, mesh().moving()), and makes the flux relative with its own mesh flux,
-# (1 + dt/(dt + dt0))*phi - dt/(dt + dt0)*phi.oldTime() (backwardDdtScheme::meshPhi); CrankNicolson has moving-mesh forms of
-# its own (CrankNicolsonDdtScheme.C). The driver ran Euler's forms under both names, ungated.
-#   B   ddtSchemes backward on movingCone: refused by name before the first step
+# WHAT IT HOLDS. CrankNicolson has moving-mesh forms of its own (CrankNicolsonDdtScheme.C) that the driver does not run.
+# backward's moving-mesh forms are ported and judged against OpenFOAM on a velocityComponentLaplacian mesh by
+# tests/pimple_backward_moving_vs_openfoam.sh; under a solid body's motion no gate holds them.
+#   B   ddtSchemes backward on movingCone (velocityComponentLaplacian): runs and solves something
 #   C   ddtSchemes CrankNicolson 0.9 on movingCone: refused by name
 #   S   backward on the same case with a STATIC mesh (staticFvMesh, the cone driven at (1 0 0)): runs -- the refusal is the
 #       moving mesh's, and backward and CrankNicolson on a static mesh are gated elsewhere
-#   SB  backward under a solid body's motion (oscillatingLinearMotion): refused too -- no change of volume, but backward's mesh
-#       flux differs from Euler's wherever the motion is not steady, and no gate holds it
+#   SB  backward under a solid body's motion (oscillatingLinearMotion): refused by name as not validated -- no change of
+#       volume, but backward's mesh flux differs from Euler's wherever the motion is not steady, and no gate holds it
 #   E   Euler on the moving case: runs, within 4e-6 of OpenFOAM (a pair: the refusal is the scheme's, not the motion's)
-#   WITNESS (the control BRAE_CONTROL_MOVING_DDT_ALLOWED=1, no refusal): backward and CrankNicolson run, and are far from
-#       OpenFOAM's runs of the same dictionaries over three steps -- asserted ABOVE 1e-3, what the refusal prevents (measured
-#       on movingCone moving every step, Arrhenius 6147444, 6148418: backward 2.6e-02 at step 3, CrankNicolson 8.8 at step 2,
-#       Euler 3.8e-07); Euler against OpenFOAM's Euler within 4e-6 (pimple_moving_cone_flow_vs_openfoam's bound) beside it.
+#   WITNESS (the control BRAE_CONTROL_MOVING_DDT_ALLOWED=1, no refusal): CrankNicolson runs, and is far from OpenFOAM's run
+#       of the same dictionaries over three steps -- asserted ABOVE 1e-3, what the refusal prevents (measured on movingCone
+#       moving every step, Arrhenius 6148418: 8.8 at step 2, Euler 3.8e-07); Euler against OpenFOAM's Euler within 4e-6
+#       (pimple_moving_cone_flow_vs_openfoam's bound) beside it.
 # THE FIXTURE: pimple_mesh_update_interval_vs_openfoam's movingCone, updateControl always, three steps written at each.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -301,11 +300,15 @@ refused()   # <label> <case> <text>
         say "$1: refused by name (it stopped on: $(grep -v NOTICE "$2/log" | tail -1 | cut -c1-80))" FAIL
     fi
 }
-for spec in "B:backward" "C:CrankNicolson 0.9"; do
-    name=${spec%%:*}; sch=${spec#*:}
-    variant "$W/$name" 'updateControl   always;' "ddt:default:$sch"
-    refused "$name: ddtSchemes $sch on a moving mesh" "$W/$name" "on a moving mesh is not ported"
-done
+variant "$W/B" 'updateControl   always;' "ddt:default:backward"
+if ( cd "$W/B" && timeout 600 "$BIN" -case . > log 2>&1 ) \
+    && python3 -c "import re,sys; sys.exit(0 if any(float(x) > 0 for x in re.findall(r'\bUx ([0-9.eE+-]+)', open('$W/B/log').read())) else 1)"; then
+    say "B: ddtSchemes backward on the moving mesh runs (and solves something)" PASS
+else
+    say "B: ddtSchemes backward on the moving mesh runs ($(grep -v NOTICE "$W/B/log" | tail -1 | cut -c1-80))" FAIL
+fi
+variant "$W/C" 'updateControl   always;' "ddt:default:CrankNicolson 0.9"
+refused "C: ddtSchemes CrankNicolson 0.9 on a moving mesh" "$W/C" "CrankNicolson on a moving mesh is not ported"
 # S: the same case on a STATIC mesh (staticFvMesh, the cone a fixedValue (1 0 0) so the flow is driven) under backward: runs.
 # The refusal is the moving mesh's, not the scheme's.
 rm -rf "$W/S"
@@ -333,8 +336,9 @@ if ( cd "$W/S" && timeout 600 "$BIN" -case . > log 2>&1 ) \
 else
     say "S: backward on the same case with a static mesh runs ($(grep -v NOTICE "$W/S/log" | tail -1 | cut -c1-80))" FAIL
 fi
-# SB: a solid body's motion (the whole mesh as one cellZone, oscillatingLinearMotion) under backward: refused too. Its volumes do
-# not change, but backward's mesh flux differs from Euler's wherever the motion is not steady, and no gate holds it.
+# SB: a solid body's motion (the whole mesh as one cellZone, oscillatingLinearMotion) under backward: refused as not validated.
+# Its volumes do not change, but backward's mesh flux differs from Euler's wherever the motion is not steady, and no gate holds
+# it.
 rm -rf "$W/SB"
 cp -r "$C" "$W/SB"
 python3 - "$W/SB" <<'EOF' || { echo "FAIL: staging SB"; exit 1; }
@@ -356,11 +360,11 @@ assert n == 1
 open(p, 'w').write(s2)
 EOF
 ( cd "$W/SB" && topoSet > log.topoSet 2>&1 ) || { echo "FAIL: topoSet SB"; exit 1; }
-refused "SB: backward under a solid body's motion" "$W/SB" "on a moving mesh is not ported"
+refused "SB: backward under a solid body's motion" "$W/SB" "backward under a solid body's motion is not validated"
 variant "$W/E" 'updateControl   always;'
 both "$W/E"
 judge "E: Euler on the moving mesh runs, against OpenFOAM's Euler, steps 1-3" "$(worst "$W/E_of" "$W/E_b" "$(times "$W/E_of")" $FIELDS)" 4e-6 hold
-for spec in "B:backward" "C:CrankNicolson 0.9"; do
+for spec in "C:CrankNicolson 0.9"; do
     name=${spec%%:*}; sch=${spec#*:}
     rm -rf "$W/${name}_of" "$W/${name}_ctl"
     cp -r "$W/$name" "$W/${name}_of"

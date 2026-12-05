@@ -42,9 +42,10 @@ Ordered by value against cost, not by ambition.
   input file's value there. The solve itself does not read those entries.
 - **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
   (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
-- **`backward` and `CrankNicolson` on a moving mesh** — `pimpleFoam` refuses both by name (#165). Their moving-mesh
-  forms are not ported: backward's old-old volumes and mesh flux, and CrankNicolson's. Euler runs, under every update
-  control.
+- **`CrankNicolson` on a moving mesh** — `pimpleFoam` refuses it by name (#165): its moving-mesh forms are not ported.
+- **`backward` under a solid body's motion** — refused by name. It runs the same code as on a laplacian-moved mesh,
+  but no gate holds it there yet. A backward restart of a moving mesh from a write without `meshPhi` or `V0`, or with
+  only one of `U_0` and `Uf_0`, is refused by name too.
 - **`CrankNicolson` on a static wedge mesh** — on a static movingCone `pimpleFoam` is 4.3e-4 off OpenFOAM by the sixth
   step, as it was before #166; not yet localised. Its `ddtCorr` still re-blends the old level through the boundary
   conditions as they stand, where OpenFOAM reads the stored values, as Euler and backward now do (#166, #170).
@@ -69,6 +70,14 @@ Ordered by value against cost, not by ambition.
   wedge, symmetry and zeroGradient values as OpenFOAM's constructors leave them (#170). On a static wedge mesh every arm,
   restarts both ways and an adjustable time step included, is within 1.6e-9 of OpenFOAM, where #166 had left it 1.0e+1
   off.
+- **`backward` on a moving mesh** — on a `velocityComponentLaplacian` mesh `pimpleFoam` runs backward's moving-mesh
+  forms (#174): the old-old volumes, the scheme's own mesh flux, a later outer corrector's move, and the restart levels
+  (`meshPhi`, `V0`, `Uf_0`). Continuous runs, motion at intervals, an adjustable time step and restarts both ways, from
+  the first write and later ones, are within 2e-8 of OpenFOAM (2.6e-2 before). Under backward `U_0` and the turbulence
+  fields' `_0` are written from the run's second step, as OpenFOAM writes them; written from the first, they made
+  OpenFOAM's restart from that write take two old levels where its own takes one. Two defects that Euler shared are
+  fixed with it: after a later outer corrector's move `ddtCorr` read the first move's face areas, and the motion solve
+  ignored the case's `Final` entry on PIMPLE's last corrector.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
