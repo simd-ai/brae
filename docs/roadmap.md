@@ -45,9 +45,9 @@ Ordered by value against cost, not by ambition.
 - **`backward` and `CrankNicolson` on a moving mesh** — `pimpleFoam` refuses both by name (#165). Their moving-mesh
   forms are not ported: backward's old-old volumes and mesh flux, and CrankNicolson's. Euler runs, under every update
   control.
-- **CrankNicolson's `ddtCorr` and backward's old-old patch values** — these are still re-blended through the boundary
-  conditions as they stand. OpenFOAM reads the old level's stored values instead, which Euler and backward's first old
-  level now do (#166).
+- **`CrankNicolson` on a static wedge mesh** — on a static movingCone `pimpleFoam` is 4.3e-4 off OpenFOAM by the sixth
+  step, as it was before #166; not yet localised. Its `ddtCorr` still re-blends the old level through the boundary
+  conditions as they stand, where OpenFOAM reads the stored values, as Euler and backward now do (#166, #170).
 - **`rhoCentralFoam` on a moving mesh, tight solves** — `rho_central_moving_vs_openfoam` stays in the known-red set. Its
   iteration counts part from OpenFOAM serial's at the first mesh-motion solve (`cellMotionUx`, PCG to 1e-14). Two
   operation orders are localised: the laplacian coefficient's product order, and the form of the patch `deltaCoeffs`.
@@ -65,6 +65,10 @@ Ordered by value against cost, not by ambition.
   `cpuTime` are refused by name.
 - **`ddtCorr` on a moving mesh** — it reads U's old stored patch values, and a wedge starts from the rotated cell, as
   in OpenFOAM (#166). On movingCone every moving-mesh arm is within 2.2e-9 of OpenFOAM.
+- **backward's old-old patch values** — `ddtCorr` reads both old levels' stored patch values, and a restart takes `U_0`'s
+  wedge, symmetry and zeroGradient values as OpenFOAM's constructors leave them (#170). On a static wedge mesh every arm,
+  restarts both ways and an adjustable time step included, is within 1.6e-9 of OpenFOAM, where #166 had left it 1.0e+1
+  off.
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot
