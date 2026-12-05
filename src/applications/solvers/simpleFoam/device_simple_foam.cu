@@ -7543,11 +7543,27 @@ SimplecSnGrad simplecSnGrad(
                 deviceCopy(cycPhiOld2_, cycPhiOld_);
             }
             deviceCopy(cycPhiOld_, cyc_.phi);
-            interfaceFlux(cyc_, Uold_[0], Uold_[1], Uold_[2]);
+            // flux(U.oldTime()) is fvc::dotInterpolate(Sf, U.oldTime()), whose neighbour value on a rotational pair is the
+            // neighbour cell's vector turned by forwardT (cyclicFvPatchField::patchNeighbourField, cyclicFvPatchField.C:131-160).
+            // brae took the neighbour's vector unturned, so the pair's ddtCorr compared phi.oldTime() with another field's
+            // flux. CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1: unturned, as before
+            static const bool uoldUnrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED") != nullptr;
+            auto pairFlux = [&](const DeviceBuffer<scalar>* u)
+            {
+                if (cyc_.rotational && !uoldUnrotated)
+                {
+                    deviceCyclicFluxRot(cyc_, u[0], u[1], u[2]);
+                }
+                else
+                {
+                    interfaceFlux(cyc_, u[0], u[1], u[2]);
+                }
+            };
+            pairFlux(Uold_);
             deviceCopy(cycFluxUold_, cyc_.phi);
             if (Uold2_[0].size() == Uold_[0].size() && Uold2_[0].size() > 0)
             {
-                interfaceFlux(cyc_, Uold2_[0], Uold2_[1], Uold2_[2]);
+                pairFlux(Uold2_);
                 deviceCopy(cycFluxUold2_, cyc_.phi);
             }
             deviceCopy(cyc_.phi, cycPhiOld_);
