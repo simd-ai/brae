@@ -16,9 +16,8 @@
 // is invisible in a converged field, and only shows up when you count.
 //
 // So every leg here counts calls. Leg 1 is the default and the one that was wrong; Leg 2 is its
-// discrimination (a case that asks for the old behaviour must still get it); Leg 4 pins the detail that
-// makes residualControl subtle -- the relative test divides by iteration TWO's initial residual, because
-// iteration one starts from the previous time step and is not comparable.
+// discrimination (a case that asks for the old behaviour must still get it); Leg 4 pins where residualControl
+// may first end the loop: the second outer corrector, which tests `tolerance` alone (pimpleControl.C:61-126).
 #include "box_mesh.cuh"
 #include "device_simple_foam.cuh"
 #include "cyclic_field.cuh"
@@ -120,30 +119,28 @@ int main()
     }
 
     // ---- Leg 4: residualControl ends the loop early, and never on iteration 1 ----------------------
-    // Tolerances of 1 are unreachable-to-fail: every residual is below them, so the criteria are met at
-    // the first iteration they are ALLOWED to be met. OF forbids iteration 1 (corr_ == 1 returns false)
-    // and uses iteration 2 to STORE the reference, so the earliest possible exit runs 3 iterations:
-    // store at 2, satisfy at 3, and 3 is then flagged final and is the last one executed.
+    // A tolerance every residual is below, so the criteria are met at the first iteration they are
+    // ALLOWED to be met. OF forbids iteration 1 (corr_ == 1 returns false, pimpleControl.C:64); at
+    // iteration 2 it stores the reference for the relative test AND tests the absolute one
+    // (pimpleControl.C:90-106: absCheck is made before the store), so the earliest exit runs 2
+    // iterations: satisfied at the top of 2, which is flagged final and is the last one executed.
     {
         DeviceSimpleControls ctl;
         ctl.nu = 1e-3;
         ctl.turbulent = false;
-        // Tolerances nothing can fail, so the leg tests the ITERATION ACCOUNTING -- OF's corr_ == 1
-        // cannot satisfy, corr_ == 2 only stores the reference, corr_ == 3 is the earliest exit -- and
-        // not this synthetic box's residual magnitudes, which are not the contract under test.
+        // A tolerance nothing can fail, so the leg tests the ITERATION ACCOUNTING -- OF's corr_ == 1
+        // cannot satisfy, corr_ == 2 is the earliest exit -- and not this synthetic box's residual
+        // magnitudes, which are not the contract under test.
         // U ONLY, and deliberately. This box has no fixed-value pressure patch, so its p system is
-        // all-Neumann and singular; with no reference cell the pressure solve returns a NON-FINITE
-        // final residual, which used to read as "never satisfied" and silently ran every corrector.
-        // brae now refuses a non-finite residual by name (device_simple_foam.cu), so a p entry here
-        // would throw rather than test the iteration accounting this leg is about.
+        // all-Neumann and singular, and its pressure solve is not the contract under test.
         ctl.outerResidualControl.push_back({"U", scalar(1e30), scalar(0)});
         auto f = makeSolver(ctl);
         DeviceSimpleSolver s(m, g, fvp, std::get<0>(f), std::get<1>(f), std::get<2>(f), std::get<3>(f));
         s.resetLoopCounters();
         s.pimpleStep(1e-3, nOuter, nCorr);
         check(s.outerIterations() < nOuter, "residualControl cuts the outer loop short");
-        check(s.outerIterations() == 3,
-              "...at iteration 3: 1 cannot satisfy, 2 stores the reference, 3 satisfies and is final");
+        check(s.outerIterations() == 2,
+              "...at iteration 2: 1 cannot satisfy, 2 tests the absolute tolerance, satisfies and is final");
         check(s.turbCorrections() == 1,
               "...and the early-final iteration is where turbulence is corrected");
     }
@@ -153,8 +150,8 @@ int main()
         DeviceSimpleControls ctl;
         ctl.nu = 1e-3;
         ctl.turbulent = false;
-        // BOTH tolerances zero, which OF's own test can never satisfy: `absTol > 0` and `relTol > 0`
-        // both gate their comparison, so a zero tolerance is unsatisfiable by construction.
+        // BOTH tolerances zero, which OF's own test can never satisfy: a residual is never below zero
+        // (pimpleControl.C:90-91, 102-103).
         //
         // It used to be `{"p", 1e-300, 0}`, and it passed for the wrong reason: p's residual is
         // NON-FINITE on this reference-free box (all-Neumann, no pRefCell), so nothing could ever
@@ -170,18 +167,35 @@ int main()
               "negative control: a tolerance nothing meets runs every outer corrector");
     }
 
-    // ---- Leg 6: residualControl on a field brae cannot track is REFUSED ----------------------------
-    // It would otherwise test convergence against a residual of zero and exit the loop immediately.
+    // ---- Leg 6: residualControl on a field brae does not record is REFUSED ----------------------
+    // It names no field this solver solves; brae refuses it rather than assume what OpenFOAM records.
     {
         DeviceSimpleControls ctl;
         ctl.nu = 1e-3;
         ctl.turbulent = false;
-        ctl.outerResidualControl.push_back({"epsilon", scalar(1e-3), scalar(0)});
+        ctl.outerResidualControl.push_back({"T", scalar(1e-3), scalar(0)});
         auto f = makeSolver(ctl);
         DeviceSimpleSolver s(m, g, fvp, std::get<0>(f), std::get<1>(f), std::get<2>(f), std::get<3>(f));
         bool threw = false;
         try { s.pimpleStep(1e-3, nOuter, nCorr); } catch (const std::exception&) { threw = true; }
-        check(threw, "refusal: residualControl on an untracked field, rather than instant convergence");
+        check(threw, "refusal: residualControl on an unrecorded field, rather than instant convergence");
+    }
+
+    // ---- Leg 6b: a turbulence field under turbOnFinalIterOnly is never TESTED --------------------
+    // OF solves it on the final corrector only, after the step's last test, and the next step's first
+    // solve empties the record (pimpleFoam.C:179-183, meshStateTemplates.C:44-49): the entry never
+    // decides anything, and the loop runs every corrector though its tolerance is one nothing fails.
+    {
+        DeviceSimpleControls ctl;
+        ctl.nu = 1e-3;
+        ctl.turbulent = false;
+        ctl.outerResidualControl.push_back({"epsilon", scalar(1e30), scalar(0)});
+        auto f = makeSolver(ctl);
+        DeviceSimpleSolver s(m, g, fvp, std::get<0>(f), std::get<1>(f), std::get<2>(f), std::get<3>(f));
+        s.resetLoopCounters();
+        s.pimpleStep(1e-3, nOuter, nCorr);
+        check(s.outerIterations() == nOuter,
+              "an entry on a turbulence field solved after the last test never ends the loop");
     }
 
     // ---- Leg 7: the mesh-update cadence -- OF pimpleFoam.C:140 -------------------------------------

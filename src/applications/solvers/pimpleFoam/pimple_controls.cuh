@@ -153,11 +153,25 @@ inline PimpleAlgorithm readPimpleAlgorithm(
     a.solveFlow = yes(pimple->wordOr("solveFlow", "yes"));
     a.simpleRho = yes(pimple->wordOr("SIMPLErho", "no"));
     a.moveMeshOuterCorrectors = yes(pimple->wordOr("moveMeshOuterCorrectors", "no"));
-    // residualControl: outer-loop convergence, parsed as OF does -- each entry is a field name whose sub-dict carries `tolerance`
-    // (absolute) and/or `relTol`
+    // residualControl: outer-loop convergence, read as solutionControl::read(false) reads it (solutionControl.C:54-115): every
+    // entry a dictionary (else "Residual data for <name> must be specified as a dictionary"), whose `tolerance` and `relTol`
+    // are both required (dictionary::get)
     if (const FoamDict* rc = pimple->subDict("residualControl"))
+    {
+        if (!rc->leaves.empty())
+            throw std::runtime_error("PIMPLE/residualControl: residual data for " + rc->leaves.front().first
+                                     + " must be specified as a dictionary (OpenFOAM solutionControl.C:84-90)");
         for (const auto& e : rc->subs)
+        {
+            for (const char* key : {"tolerance", "relTol"})
+            {
+                if (!e.second.found(key))
+                    throw std::runtime_error("PIMPLE/residualControl/" + e.first + ": entry '" + key
+                                             + "' not found (OpenFOAM reads it with get<scalar>, solutionControl.C:80-81)");
+            }
             a.residualControl.push_back({e.first, e.second.scalarOr("tolerance", 0.0), e.second.scalarOr("relTol", 0.0)});
+        }
+    }
     // READ WHATEVER THE MESH, used only when it changes: createDyMControls.H:4-7 reads it as
     // pimple.dict().getOrDefault("correctPhi", mesh.dynamic()), and pimpleFoam.C:148-160 acts on it only under
     // mesh.changing(). Read only on a dynamic mesh, the entry on a static one went unread and the dictionary audit refused the

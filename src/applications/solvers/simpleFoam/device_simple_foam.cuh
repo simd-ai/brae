@@ -380,11 +380,33 @@ private:
     // Built once in the constructor, where the patch list is: a DeviceMesh cannot recover a patch type,
     // and polyMesh::calcDirections needs the EMPTY patches' face areas.
     SolutionDirections sd_;
-    // PIMPLE residualControl state: outer-loop convergence flag and iteration-2 reference residuals.
+    // PIMPLE residualControl (pimpleControl::criteriaSatisfied, pimpleControl.C:61-126). The time step's solves as
+    // OpenFOAM's solverPerformanceDict holds them for maxResidual (solutionControl.C:216-239): one entry a field, in the
+    // order of the fields' first solves (meshStateTemplates.C:33-58 empties the dictionary at the step's first solve and
+    // appends every solve after it), each with its first and its last solve's initial residual. The last solve's final
+    // residual is read by the control BRAE_CONTROL_PIMPLE_RESIDUAL_FINAL alone.
+    struct OuterSolve
+    {
+        std::string field;
+        scalar first = 0;
+        scalar last = 0;
+        scalar lastFinal = 0;
+    };
+    std::vector<OuterSolve> outerSolves_;
+    // fieldData::initialResidual of each residualControl entry, in the entries' order (solutionControl.H:57-63): 0 from
+    // read() (solutionControl.C:82) until the second outer corrector stores it, and kept from one step to the next
+    std::vector<scalar> outerInitialResidual_;
     bool outerConverged_ = false;
     bool motionFinalIteration_ = false;
-    std::map<std::string, scalar> outerInitialResidual_;
-    bool outerCriteriaSatisfied(const DeviceSimpleResidual& res, int oc);
+    bool outerControlChecked_ = false;
+    void recordOuterSolve(
+        const std::string& field,
+        scalar initial,
+        scalar final);
+    void checkOuterResidualControl(bool meshMoves);
+    bool outerCriteriaSatisfied(
+        int corr,
+        int nOuter);
 public:
     // phi +/- mesh.phi() applied to one set of flux buffers (internal, boundary, cyclic, AMI).
     // sign -1 = fvc::makeRelative, +1 = fvc::makeAbsolute.
