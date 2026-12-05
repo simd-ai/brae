@@ -1723,7 +1723,8 @@ SimplecSnGrad simplecSnGrad(
         {
             const ScalarDdt sDdt{ ddtc, &sigOld_[k],
                                   sigOld2_[k].size() ? &sigOld2_[k] : nullptr,
-                                  ddtc.cn ? &sigddt0_[k] : nullptr };
+                                  ddtc.cn ? &sigddt0_[k] : nullptr,
+                                  oldVolumes() };
             deviceSolveScalarTransport(
                 dm, dbSig_[k], sig_[k], "sigma", zeroD, phiInt_, phiBnd_, divU,
                 /*bounded=*/false, /*limited=*/vanAlbada, /*linearUpwind=*/false, /*nonOrth=*/false,
@@ -1927,10 +1928,11 @@ SimplecSnGrad simplecSnGrad(
             const bool steadyDdt = (ddtScheme_ == DdtScheme::steadyState) && steadyTurbulenceDdtActive();
             const DdtCoeffs ddtc = steadyDdt ? ddtCoeffs(steadyTurbDdt_, steadyTurbDeltaT_, scalar(0))
                                              : ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
-            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr };
-            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr };
-            const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr };   // kOmegaSSTLM
-            const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr };
+            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr, oldVolumes() };
+            DeviceBuffer<scalar> divUAbs;   // kEpsilon's and kOmegaSST's divU on a moving mesh (absoluteDivU)
+            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr, oldVolumes() };
+            const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr, oldVolumes() };   // kOmegaSSTLM
+            const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr, oldVolumes() };
             // The two-equation closures' gradients, each from its own fvSchemes entry (scheme_parse.cuh). A grad(k) or
             // grad(epsilon|omega) these closures do not compute is refused here, where the gradient is taken.
             if (!ctl_.sa && !ctl_.gradTurbUncomputed.empty())
@@ -2000,7 +2002,8 @@ SimplecSnGrad simplecSnGrad(
                                        lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on k and omega
                                        storedGrad ? &kStored : nullptr,     // k's and omega's patch values before the switches above
                                        storedGrad ? &epsStored : nullptr,
-                                       kUpdateAtKEqn ? &kUpdate : nullptr);   // k's updateCoeffs at kEqn (above)
+                                       kUpdateAtKEqn ? &kUpdate : nullptr,   // k's updateCoeffs at kEqn (above)
+                                       absoluteDivU(divUAbs) ? &divUAbs : nullptr);
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
                                              ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.epsRelax(),
@@ -2037,7 +2040,8 @@ SimplecSnGrad simplecSnGrad(
                                       /*nSweeps*/1, ctl_.gsKESym,   // ...and WHICH GaussSeidel the case named
                                       lapLimit(ctl_, "closure"),    // `limited corrected <psi>` on k and epsilon
                                       storedGrad ? &kStored : nullptr,
-                                      storedGrad ? &epsStored : nullptr);
+                                      storedGrad ? &epsStored : nullptr,
+                                      absoluteDivU(divUAbs) ? &divUAbs : nullptr);
         }
     }
 
@@ -5575,6 +5579,45 @@ SimplecSnGrad simplecSnGrad(
     // phi +/- mesh.phi(), across every place brae keeps a flux: the internal faces, the non-coupled
     // boundary faces (phiBnd_ skips the coupled ones, like DeviceBoundary), and the interfaces.
     // sign = -1 is fvc::makeRelative, +1 is fvc::makeAbsolute.
+    bool DeviceSimpleSolver::absoluteDivU(DeviceBuffer<scalar>& divU)
+    {
+        static const bool relative = std::getenv("BRAE_CONTROL_DIVU_RELATIVE_FLUX") != nullptr;
+        if (relative || !meshPhiValid_ || meshPhi_.empty())
+        {
+            return false;
+        }
+        DeviceBuffer<scalar> absInt;
+        DeviceBuffer<scalar> absBnd;
+        DeviceBuffer<scalar> absCyc;
+        DeviceBuffer<scalar> absAmi;
+        deviceCopy(absInt, phiInt_);
+        deviceCopy(absBnd, phiBnd_);
+        if (cyc_.phi.size())
+        {
+            deviceCopy(absCyc, cyc_.phi);
+        }
+        if (ami_.phi.size())
+        {
+            deviceCopy(absAmi, ami_.phi);
+        }
+        applyMeshPhi(fvp_, meshPhi_, scalar(+1), absInt, absBnd, absCyc, absAmi);
+        deviceDiv(dm_, absInt, absBnd, divU);
+        // the interfaces' share, from their absolute flux: swapped in and back, the buffers exchanged, not the values
+        if (hasAMI_ && ami_.n)
+        {
+            std::swap(ami_.phi, absAmi);
+            interfaceAddDiv(ami_, dm_.V, divU);
+            std::swap(ami_.phi, absAmi);
+        }
+        if (hasCyclic_ && cyc_.n)
+        {
+            std::swap(cyc_.phi, absCyc);
+            interfaceAddDiv(cyc_, dm_.V, divU);
+            std::swap(cyc_.phi, absCyc);
+        }
+        return true;
+    }
+
     void DeviceSimpleSolver::applyMeshPhi(
         const std::vector<FvPatch>& fvp,
         const std::vector<scalar>& mp,
@@ -7213,7 +7256,8 @@ SimplecSnGrad simplecSnGrad(
             const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
             sDdt = ScalarDdt{ ddtc, old,
                               (two && old2 && old2->size()) ? old2 : nullptr,
-                              (ddtc.cn && ddt0) ? ddt0 : nullptr };
+                              (ddtc.cn && ddt0) ? ddt0 : nullptr,
+                              oldVolumes() };
         }
 
         // grad(<field>) under its own gradSchemes entry, from the field as this solve finds it: what limitedLinear's
