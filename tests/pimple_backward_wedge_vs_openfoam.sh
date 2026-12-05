@@ -62,6 +62,7 @@ if [ "$BOUND" = report ]; then
     TIMES=report
 fi
 RS=${BRAE_BW_RESTART_STEP:-2}
+DDT=${BRAE_BW_DDT:-backward}   # the ddtSchemes default entry
 FIELDS="U p phi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -137,7 +138,7 @@ startFrom()   # <source case> <time> <dest>
 # ---- staging -----------------------------------------------------------------------------------------------------------
 mkdir -p "$W/base"
 cp -r "$ST/0" "$ST/constant" "$ST/system" "$W/base/"
-python3 - "$W/base" <<'EOF' || { echo "FAIL: staging"; exit 1; }
+python3 - "$W/base" "$DDT" <<'EOF' || { echo "FAIL: staging"; exit 1; }
 import re, sys
 d = sys.argv[1]
 
@@ -167,7 +168,7 @@ for key, v in (('deltaT', '5e-06'), ('endTime', '3e-05'), ('writeControl', 'time
 open(p, 'w').write(c)
 sub(d + '/system/fvSchemes', r'(laplacianSchemes\s*\{\s*default\s+)Gauss linear corrected;', r'\1Gauss linear uncorrected;')
 sub(d + '/system/fvSchemes', r'(snGradSchemes\s*\{\s*default\s+)corrected;', r'\1uncorrected;')
-sub(d + '/system/fvSchemes', r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>backward;')
+sub(d + '/system/fvSchemes', r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>' + sys.argv[2] + ';')
 p = d + '/system/fvSolution'
 s = open(p).read()
 s = re.sub(r'(\btolerance\s+)[^;]+;', r'\g<1>1e-12;', s)
