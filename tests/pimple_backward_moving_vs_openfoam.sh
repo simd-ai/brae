@@ -91,12 +91,13 @@ brrun()
 tlist() { (cd "$1" && ls -d [0-9]* 2> /dev/null | grep -vx 0 | sort -g | awk -v a="$2" -v b="$3" '$1 + 0 > a + 0 && $1 + 0 < b + 0' \
           | paste -sd,); }
 # "<rel> <time> <field> <entry>", the worst entry of U p phi at <times>, a patch's on the larger of its own and its field's
-# internal scale; inf when an entry is on one side only or nothing was compared
+# internal scale; inf when an entry is on one side only or nothing was compared, a field written by neither run skipped
 worst()   # <reference case> <case> <times>
 {
     python3 "$CMP" "$1" "$2" "$3" $FIELDS | python3 -c "
 import sys
-lines = [l for l in sys.stdin if l.strip() and not l.startswith('MAX')]
+# a field neither run wrote at a time agrees (OpenFOAM writes no meshPhi at a step without a move); on one side only, inf
+lines = [l for l in sys.stdin if l.strip() and not l.startswith('MAX') and 'missing: reference False other False' not in l]
 rows = [l.split() for l in lines if ' rel ' in l]
 internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2] == 'internal'}
 worst = (float('inf'), '-', '-', '-') if len(rows) != len(lines) or not rows else (0.0, '-', '-', '-')
