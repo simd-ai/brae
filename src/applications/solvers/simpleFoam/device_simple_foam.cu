@@ -4229,23 +4229,29 @@ SimplecSnGrad simplecSnGrad(
                         // BRAE_CONTROL_CN_PAIR_AGED_OLDOLD=1: the aged level at the first evaluation too
                         static const bool pairAged = std::getenv("BRAE_CONTROL_CN_PAIR_AGED_OLDOLD") != nullptr;
                         const bool pairFirst = firstEvaluation && !pairAged;
+                        // CONTROL BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1 (setOldLevelsRestart): a restart that left the start's
+                        // phi_0 pair values unread has no old-old flux on the pair at its first evaluation and takes the old
+                        // one, where it would otherwise refuse
+                        static const bool pairPhi0Unread = std::getenv("BRAE_CONTROL_CN_PAIR_PHI0_UNREAD") != nullptr;
                         if (cnCorrDphidt0Cyc_.size() && cnCorrDphidt0Cyc_.size() == cycPhiOld_.size())
                         {
-                            if (!pairFirst && cycPhiOld2_.size() != cycPhiOld_.size())
+                            const bool cycOld2 = cycPhiOld2_.size() == cycPhiOld_.size();
+                            if (!pairFirst && !cycOld2 && !pairPhi0Unread)
                             {
                                 throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr on a cyclic pair with no old-old "
                                                          "flux on the pair");
                             }
-                            update(cnCorrDphidt0Cyc_, rDtCoef0, cycPhiOld_, pairFirst ? cycPhiOld_ : cycPhiOld2_);
+                            update(cnCorrDphidt0Cyc_, rDtCoef0, cycPhiOld_, (pairFirst || !cycOld2) ? cycPhiOld_ : cycPhiOld2_);
                         }
                         if (cnCorrDphidt0Ami_.size() && cnCorrDphidt0Ami_.size() == amiPhiOld_.size())
                         {
-                            if (!pairFirst && amiPhiOld2_.size() != amiPhiOld_.size())
+                            const bool amiOld2 = amiPhiOld2_.size() == amiPhiOld_.size();
+                            if (!pairFirst && !amiOld2 && !pairPhi0Unread)
                             {
                                 throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr on a cyclicAMI with no old-old "
                                                          "flux on the pair");
                             }
-                            update(cnCorrDphidt0Ami_, rDtCoef0, amiPhiOld_, pairFirst ? amiPhiOld_ : amiPhiOld2_);
+                            update(cnCorrDphidt0Ami_, rDtCoef0, amiPhiOld_, (pairFirst || !amiOld2) ? amiPhiOld_ : amiPhiOld2_);
                         }
                     }
                     cnCorrEvaluated_ = n;

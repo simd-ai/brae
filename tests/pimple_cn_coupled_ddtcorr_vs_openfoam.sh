@@ -8,9 +8,12 @@
 # reads their values (coupledFvsPatchField.C:106-110, .H:89); phi_0's pair values are the old-old flux a restart reads.
 # brae omitted the correction on EVERY face of a mesh with such a pair, under a notice.
 #
-# THE CASES, built here: a 2-D channel x in [0, 1], y in [0, 1], laminar (nu 0.01), U (1 0 0) between noSlip walls, its inlet
-# and outlet a translational pair: CYC a cyclic on a 20 x 16 mesh, AMI a cyclicAMI whose sides do not match (the y-edges
-# graded 4 at x = 0, 1 at x = 1). deltaT 0.01, six steps, every solve tight, PIMPLE 1 x 2 with one non-orthogonal corrector.
+# THE CASES, built here: a 2-D channel x in [0, 1], y in [0, 1], laminar (nu 0.01) between noSlip walls, its inlet and outlet
+# a translational pair: CYC a cyclic on a 20 x 16 mesh, AMI a cyclicAMI whose sides do not match (the y-edges graded 4 at
+# x = 0, 1 at x = 1). U starts as (1 + A s c, A s' s'', 0) with A = 0.5, s = sin(2 pi x), c = sin(pi y), s' = cos(2 pi x),
+# s'' = sin(pi y), periodic in x and zero at the walls past the mean: from uniform (1 0 0) the flow stays uniform along x, p
+# stays at round-off (1e-14) and a correction omitted on every face matches OpenFOAM as well as one applied (Arrhenius
+# 6209471). deltaT 0.01, six steps, every solve tight, PIMPLE 1 x 2 with one non-orthogonal corrector.
 #
 # ARMS, every write, every entry of $FIELDS on the larger of its own and its field's internal scale, rel <= BOUND:
 #   P   premise: OpenFOAM with `ddtCorr no` against OpenFOAM, CYC at 0.9, past 10 x BOUND (the case can see the term)
@@ -21,6 +24,10 @@
 #   O   CYC at 0.9: brae from OpenFOAM's step 3 against OpenFOAM from the same write
 #   B   CYC at 0.9: OpenFOAM from brae's step 3 against OpenFOAM from its own
 #   AO, AB  O and B on AMI
+# On the cyclicAMI patches OpenFOAM writes ddt0(U) and ddtCorrDdt0(U) with a `value` (cyclicAMIFvPatchField::write), the
+# field algebra of the old levels' stored patch values; brae writes the type alone. Neither code reads them back into a
+# result: interpolation across a coupled patch takes the neighbour's cells and the coupling coefficient is zero on a
+# cyclicAMI. Those entries are left out of the AMI arms and counted (AMIFILE); AB is OpenFOAM reading brae's write.
 # CONTROLS, each a run that completes and must move its arm past 10 x BOUND:
 #   BRAE_CONTROL_CN_PAIR_OMITTED=1          C9 and A9: omitted on every face, as before
 #   BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED=1   C9: the pair's term omitted, the internal faces' kept
@@ -73,7 +80,10 @@ worst()   # <reference case> <case> <times> <fields>
 {
     python3 "$CMP" "$1" "$2" "$3" $4 | python3 -c "
 import sys
+import os, re
+skip = os.environ.get('WORST_SKIP', '')
 lines = [l for l in sys.stdin if l.strip() and not l.startswith('MAX') and 'missing: reference False other False' not in l]
+lines = [l for l in lines if not (skip and re.search(skip, l))]
 rows = [l.split() for l in lines if ' rel ' in l]
 internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2] == 'internal'}
 worst = (float('inf'), '-', '-', '-') if len(rows) != len(lines) or not rows else (0.0, '-', '-', '-')
@@ -132,6 +142,8 @@ paired()
 
 # ---- the channel -------------------------------------------------------------------------------------------------------
 hdr() { printf 'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       %s;\n    object      %s;\n}\n' "$1" "$2"; }
+# the AMI arms' file-only entries (see the header)
+AMIFILE='^[^ ]+ (ddt0\(U\)|ddtCorrDdt0\(U\)) +(inlet|outlet) '
 mkchan()   # <dir> <cyclic|cyclicAMI> <ddt default entry>
 {
     local c=$1 pair=$2 ddt=$3 grading
@@ -204,6 +216,34 @@ EOF
     { hdr volScalarField p; printf 'dimensions      [0 2 -2 0 0 0 0];\ninternalField   uniform 0;\nboundaryField\n{\n    "(inlet|outlet)" { type %s; value uniform 0; }\n    walls { type zeroGradient; }\n    frontAndBack { type empty; }\n}\n' "$pair"; } > "$c/0/p"
     ( cd "$c" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing $c"; tail -5 "$c/log.blockMesh"; exit 1; }
     grep -q 'separationVector' "$c/constant/polyMesh/boundary" || { echo "FAIL: $c's boundary file has no separationVector"; exit 1; }
+    # the starting U on the cell centres OpenFOAM computes (see the header)
+    ( cd "$c" && postProcess -func writeCellCentres -time 0 > log.centres 2>&1 ) \
+        || { echo "FAIL: cell centres of $c"; tail -5 "$c/log.centres"; exit 1; }
+    python3 - "$c/0" <<'PY' || { echo "FAIL: the starting U of $c"; exit 1; }
+import math
+import re
+import sys
+d = sys.argv[1]
+s = open(d + '/C').read()
+body = s[s.index('internalField'):]
+n = int(re.search(r'nonuniform\s+List<vector>\s+(\d+)', body).group(1))
+pts = re.findall(r'\(([-+0-9.eE]+) ([-+0-9.eE]+) ([-+0-9.eE]+)\)', body)[:n]
+assert len(pts) == n
+a = 0.5
+rows = []
+for x, y, _ in pts:
+    x = float(x)
+    y = float(y)
+    ux = 1 + a*math.sin(2*math.pi*x)*math.sin(math.pi*y)
+    uy = a*math.cos(2*math.pi*x)*math.sin(math.pi*y)
+    rows.append('(%.17g %.17g 0)' % (ux, uy))
+u = open(d + '/U').read()
+old = 'internalField   uniform (1 0 0);'
+assert u.count(old) == 1
+u = u.replace(old, 'internalField   nonuniform List<vector>\n%d\n(\n%s\n)\n;' % (n, '\n'.join(rows)))
+open(d + '/U', 'w').write(u)
+PY
+    rm -f "$c/0/C" "$c/0/Cx" "$c/0/Cy" "$c/0/Cz"
 }
 mkchan "$W/cyc9" cyclic 'CrankNicolson 0.9'
 mkchan "$W/cyc1" cyclic 'CrankNicolson 1'
@@ -236,7 +276,10 @@ for c in cyc9 cyc1 ami9; do
 done
 judge "C9: CYC, CrankNicolson 0.9, brae against OpenFOAM" "$BOUND" "$W/of_cyc9" "$W/b_cyc9" "$T"
 judge "C1: CYC, CrankNicolson 1, brae against OpenFOAM" "$BOUND" "$W/of_cyc1" "$W/b_cyc1" "$T"
-judge "A9: AMI, CrankNicolson 0.9, brae against OpenFOAM" "$BOUND" "$W/of_ami9" "$W/b_ami9" "$T"
+WORST_SKIP="$AMIFILE" judge "A9: AMI, CrankNicolson 0.9, brae against OpenFOAM" "$BOUND" "$W/of_ami9" "$W/b_ami9" "$T"
+nf=$(python3 "$CMP" "$W/of_ami9" "$W/b_ami9" "$T" $FIELDS | grep -c -E "$AMIFILE")
+nw=$(python3 "$CMP" "$W/of_ami9" "$W/b_ami9" "$T" $FIELDS | grep -E "$AMIFILE" | grep -c 'written by the reference only')
+say "A9: ddt0(U), ddtCorrDdt0(U) on the cyclicAMI patches left out: $nf entries, $nw written by OpenFOAM alone" INFO
 for c in cyc9 ami9; do
     for f in 'ddtCorrDdt0(phi)' 'ddtCorrDdt0(U)' phi_0; do
         [ -f "$W/b_$c/$T3/$f" ] || say "$c: brae's step-3 write holds $f (it does not)" FAIL
@@ -283,7 +326,7 @@ restarts cyc9 ''
 startFrom "$W/b_cyc9" "$T3" "$W/b_r_cyc9"
 brrun "$W/b_r_cyc9" rest
 judge "R: brae from its own step 3 against OpenFOAM from its own, steps 4-6" "$BOUND" "$W/of_r_cyc9" "$W/b_r_cyc9" "$L4"
-restarts ami9 A
+WORST_SKIP="$AMIFILE" restarts ami9 A
 
 # ---- controls ------------------------------------------------------------------------------------------------------------
 control()   # <variable> <case tag> <label>
@@ -295,11 +338,11 @@ control()   # <variable> <case tag> <label>
 }
 control CN_PAIR_OMITTED cyc9 C9
 announced "control CN_PAIR_OMITTED" "$W/k_CN_PAIR_OMITTED_cyc9/log.ctl" 'omitted on every face'
-control CN_PAIR_OMITTED ami9 A9
+WORST_SKIP="$AMIFILE" control CN_PAIR_OMITTED ami9 A9
 control CN_CYCLIC_PAIR_OMITTED cyc9 C9
 control CN_CYCLIC_EULER_FORM cyc9 C9
 control CN_PAIR_AGED_OLDOLD cyc9 C9
-control CN_AMI_PAIR_APPLIED ami9 A9
+WORST_SKIP="$AMIFILE" control CN_AMI_PAIR_APPLIED ami9 A9
 for v in CN_PAIR_PHI0_UNREAD CN_PAIR_DPHIDT0_UNREAD; do
     startFrom "$W/of_cyc9" "$T3" "$W/k_${v}_o"
     brrun "$W/k_${v}_o" ctl "BRAE_CONTROL_$v=1"
