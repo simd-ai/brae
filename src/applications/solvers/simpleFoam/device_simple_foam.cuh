@@ -258,8 +258,19 @@ public:
     // velocity from (movingWallVelocityFvPatchVectorField.C Uwall). Euler's is mesh.phi(); backward's is
     // (1 + c)*mesh.phi() - c*mesh.phi().oldTime(), c = dt/(dt + dt0) (backwardDdtScheme.C meshPhi, dt0 GREAT while the time
     // index is under 2). brae took mesh.phi() under every scheme. CONTROL BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1: mesh.phi(), as
-    // before. Per mesh face, internal then boundary, as meshPhi_.
+    // before. Per mesh face, internal then boundary, as meshPhi_. CrankNicolson's carries a DDt0Field of its own (see the
+    // definition), evaluated by the first call of a time index.
     std::vector<scalar> schemeMeshPhi() const;
+    // CrankNicolson's meshPhiCN_0, AUTO_WRITE from its creation (CrankNicolsonDdtScheme::ddt0_): whether it exists, its values
+    // per mesh face, and a restart's read of it (startTimeIndex -2, evaluated at the first restarted step)
+    bool cnMeshPhi0Created() const { return cnMeshPhi0Start_ != -1; }
+    const std::vector<scalar>& cnMeshPhi0() const { return cnMeshPhi0_; }
+    void setCnMeshPhi0Read(const std::vector<scalar>& v, long startIndex)
+    {
+        cnMeshPhi0_ = v;
+        cnMeshPhi0Start_ = -2;
+        cnMeshPhi0Index_ = startIndex;
+    }
 
     // A mesh flux read from a start's meshPhi (fvMesh.C:329-350): the mesh is moving, and the flux is the old level the first
     // step's ages (meshPhi_0 is made from it, GeometricField::oldTime)
@@ -306,6 +317,11 @@ public:
     // read Uf_0
     bool faceVelocityOldWritten() const
     {
+        if (ufActive_ && ddtScheme_ == DdtScheme::CrankNicolson)
+        {
+            // CrankNicolson's fvcDdtUfCorr asks for Uf.oldTime().oldTime() from its first evaluation (or Uf_0 was read)
+            return cnUfOld2At_ >= 0 && timeIndex_ > cnUfOld2At_;
+        }
         return ufActive_ && ddtScheme_ == DdtScheme::backward && ufAgeCount_ >= 2;
     }
     // U_0, phi_0 and the transported turbulence fields' _0 under backward, as OpenFOAM writes them: an old level is created
@@ -833,6 +849,16 @@ public:
     // ...under CrankNicolson phi's old-old level is created at ddtCorr's first evaluation (or read with phi_0), so phi_0 is
     // written from the step after that: whether this step's write carries it
     bool cnPhiOldWritten() const { return cnPhiOld2At_ >= 0 && timeIndex_ > cnPhiOld2At_; }
+    // ...and on a moving mesh, the ddtCorr fields are the face velocity's (ddtCorrDdt0(Uf), not ddtCorrDdt0(phi)):
+    // whether they are, ddtCorrDdt0(Uf) as written, and a restart's read of it with ddtCorrDdt0(U)
+    bool cnCorrOnFaceVelocity() const { return cnCorrUf_; }
+    SurfaceVectorField cnCorrDUfdt0Field(const std::vector<FvPatch>& fvp) const;
+    void setCnCorrUfRestart(
+        const std::vector<vector>& ddt0U,
+        const std::vector<vector>& ddt0UBoundary,
+        const SurfaceVectorField& dUfdt0,
+        const std::vector<FvPatch>& fvp,
+        long startIndex);
 
     // CrankNicolson's ddtCorr fields, ddtCorrDdt0(U) and ddtCorrDdt0(phi), as OpenFOAM writes them (AUTO_WRITE from their
     // creation, CrankNicolsonDdtScheme::ddt0_): whether they exist yet, and their values
@@ -1235,6 +1261,14 @@ private:
         static const bool asV0 = std::getenv("BRAE_CONTROL_BACKWARD_V00_AS_V0") != nullptr;
         return (ddtScheme_ == DdtScheme::backward && Vold2_.size() && Vold_.size() && !asV0) ? &Vold2_ : nullptr;
     }
+    // ...and CrankNicolson's, its ddt0's weight on vf.oldTime().oldTime() on a moving mesh (CrankNicolsonDdtScheme.C fvmDdt,
+    // mesh().moving(): (rDtCoef0*(V0*psi0 - V00*psi00) - V00*offCentre(ddt0))/V0). Null on a static mesh. brae updated
+    // ddt0 in the static form. CONTROL BRAE_CONTROL_CN_DDT0_STATIC_FORM=1: null, the static form, as before
+    const DeviceBuffer<scalar>* cnOldOldVolumes() const
+    {
+        static const bool staticForm = std::getenv("BRAE_CONTROL_CN_DDT0_STATIC_FORM") != nullptr;
+        return (ddtScheme_ == DdtScheme::CrankNicolson && Vold2_.size() && Vold_.size() && !staticForm) ? &Vold2_ : nullptr;
+    }
     // The divergence of the ABSOLUTE flux, fvc::div(fvc::absolute(phi, U)) = div(phi + mesh.phi()), into divU, and true,
     // on a mesh whose flux has been made relative; false (divU untouched) on a static one. kEpsilon's and kOmegaSST's
     // (2/3)divU term takes it (kEpsilon.C, kOmegaSSTBase.C:517-519); brae's took the relative flux's, which on a deforming
@@ -1446,6 +1480,12 @@ private:
     // the time index from which phi's old-old level exists (CrankNicolson): ddtCorr's first evaluation, or before the first
     // restarted step when phi_0 was read; -1 = not yet. phi_0 is written from the step after it.
     long   cnPhiOld2At_ = -1;
+    // ...on a moving mesh the face velocity's instead (fvcDdtUfCorr): whether the ddtCorr fields are Uf's (ddtCorrDdt0(Uf),
+    // per component on the internal and the uncoupled boundary faces, as UfOldInt_/UfOldBnd_ lay them out) rather than
+    // phi's, and the time index from which Uf's old-old level exists (as cnPhiOld2At_; Uf_0 written from the step after)
+    bool   cnCorrUf_ = false;
+    DeviceBuffer<scalar> cnCorrDUfdt0Int_[3], cnCorrDUfdt0Bnd_[3];
+    long   cnUfOld2At_ = -1;
 
     // mesh.phi() from the last move (per mesh face, internal then boundary). Held rather than applied at
     // the move: fvc::makeRelative belongs at the end of the pressure corrector. See makeFluxRelative.
@@ -1454,6 +1494,11 @@ private:
     // fvMesh::phi()'s zeroing at a step without a move ages it too, GeometricField::storeOldTimes). Empty until then, when
     // OpenFOAM's oldTime() would be made from the current flux.
     std::vector<scalar> meshPhiOld_;
+    // CrankNicolson's meshPhiCN_0 (schemeMeshPhi): its values, its startTimeIndex (-1 not created, -2 read) and the time
+    // index it was last evaluated at. Mutable: OpenFOAM evaluates it lazily, at the first fvc::meshPhi of a time index
+    mutable std::vector<scalar> cnMeshPhi0_;
+    mutable long cnMeshPhi0Start_ = -1;
+    mutable long cnMeshPhi0Index_ = -1;
     long   meshPhiIndex_ = -1;      // the time index meshPhi_ belongs to
     scalar meshPhiC_ = 0;           // backward's dt/(dt + dt0) for this step's mesh flux; 0 under Euler and at the first step
     // At the first mesh update of a time index: the old mesh flux aged and backward's coefficient taken. This runs before

@@ -848,7 +848,8 @@ try
             solver.setOldVolumesRead(readInternalScalarField(fieldDir + "/V0", static_cast<std::size_t>(nC)));
             std::printf("  V0 read from %s/V0\n", startStr.c_str());
         }
-        if (!levelsUnread && ufRead && !ufUnread && ddtScheme == DdtScheme::backward && has("Uf_0"))
+        if (!levelsUnread && ufRead && !ufUnread && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson)
+            && has("Uf_0"))
         {
             solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces()), fvp, true);
             std::printf("  Uf_0 read from %s/Uf_0\n", startStr.c_str());
@@ -973,6 +974,10 @@ try
             if (meshMotion.active || vclMotion.active)
             {
                 carried.insert("Uf_0");   // read beside Uf (above)
+                if (cnState)
+                {
+                    carried.insert("meshPhiCN_0");   // CrankNicolson's mesh-flux DDt0Field, read below
+                }
             }
             const std::string turbName = ctl.sa ? std::string("nuTilda") : std::string("k");
             const bool turbLevels = ctl.turbulent && !ctl.les;
@@ -1095,15 +1100,26 @@ try
             // CrankNicolson's ddtCorr fields, read as a pair (OpenFOAM writes them together): a field read so is evaluated on
             // the first restarted step with both coefficients 1 + ocCoeff (DeviceSimpleSolver::setCnCorrRestart)
             static const bool cnNoCorrRestart = std::getenv("BRAE_CONTROL_CN_NO_CORR_RESTART") != nullptr;
+            // ...on a moving mesh ddtCorrDdt0(U) and ddtCorrDdt0(Uf), the face velocity's (fvcDdtUfCorr)
+            const bool cnMoving = meshMotion.active || vclMotion.active;
+            const std::string cnFlux = cnMoving ? "ddtCorrDdt0(Uf)" : "ddtCorrDdt0(phi)";
             if (cnState && !cnNoCorrRestart)
             {
                 const bool hasU = present("ddtCorrDdt0(U)");
-                const bool hasPhi = present("ddtCorrDdt0(phi)");
+                const bool hasPhi = present(cnFlux);
                 if (hasU != hasPhi)
                 {
                     throw std::runtime_error("gpuPimpleFoam: the start " + fieldDir + " holds " +
-                                             (hasU ? "ddtCorrDdt0(U) without ddtCorrDdt0(phi)" : "ddtCorrDdt0(phi) without ddtCorrDdt0(U)") +
+                                             (hasU ? "ddtCorrDdt0(U) without " + cnFlux : cnFlux + " without ddtCorrDdt0(U)") +
                                              "; OpenFOAM writes them together");
+                }
+                if (present(cnMoving ? "ddtCorrDdt0(phi)" : "ddtCorrDdt0(Uf)"))
+                {
+                    throw std::runtime_error("gpuPimpleFoam: the start " + fieldDir + " holds "
+                                             + std::string(cnMoving ? "ddtCorrDdt0(phi)" : "ddtCorrDdt0(Uf)")
+                                             + ", which OpenFOAM's CrankNicolson writes on a "
+                                             + std::string(cnMoving ? "static" : "moving") + " mesh; this one is "
+                                             + std::string(cnMoving ? "moving" : "static"));
                 }
                 if (hasU)
                 {
@@ -1144,18 +1160,50 @@ try
                                                      " faces");
                         }
                     }
-                    const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
-                    std::vector<scalar> dphiBnd;
-                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    if (cnMoving)
                     {
-                        if (!isCoupledInterfaceType(fvp[pi].type) && pi < dphi.boundary.size())
-                        {
-                            dphiBnd.insert(dphiBnd.end(), dphi.boundary[pi].begin(), dphi.boundary[pi].end());
-                        }
+                        const SurfaceVectorField dUf = readSurfaceVectorField(fieldDir + "/ddtCorrDdt0(Uf)", fvp,
+                                                                              m.nInternalFaces());
+                        solver.setCnCorrUfRestart(cells, bnd, dUf, fvp, firstIndex);
+                        std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(Uf)\n");
                     }
-                    solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, firstIndex);
-                    std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(phi)\n");
+                    else
+                    {
+                        const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
+                        std::vector<scalar> dphiBnd;
+                        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                        {
+                            if (!isCoupledInterfaceType(fvp[pi].type) && pi < dphi.boundary.size())
+                            {
+                                dphiBnd.insert(dphiBnd.end(), dphi.boundary[pi].begin(), dphi.boundary[pi].end());
+                            }
+                        }
+                        solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, firstIndex);
+                        std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(phi)\n");
+                    }
                 }
+            }
+            // CrankNicolson's mesh-flux DDt0Field on a moving mesh (CrankNicolsonDdtScheme::meshPhi), read so with
+            // startTimeIndex -2 and evaluated at the first restarted step (DeviceSimpleSolver::schemeMeshPhi)
+            if (cnState && cnMoving && !cnNoCorrRestart && present("meshPhiCN_0"))
+            {
+                const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhiCN_0", fvp, m.nInternalFaces());
+                std::vector<scalar> flat(mpf.internal);
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    const std::vector<scalar>& b = pi < mpf.boundary.size() ? mpf.boundary[pi] : std::vector<scalar>{};
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        flat.push_back(static_cast<std::size_t>(i) < b.size() ? b[static_cast<std::size_t>(i)] : scalar(0));
+                    }
+                }
+                if (flat.size() != static_cast<std::size_t>(m.nFaces()))
+                {
+                    throw std::runtime_error("gpuPimpleFoam: " + fieldDir + "/meshPhiCN_0 holds " + std::to_string(flat.size())
+                                             + " values for " + std::to_string(m.nFaces()) + " faces");
+                }
+                solver.setCnMeshPhi0Read(flat, firstIndex);
+                std::printf("gpuPimpleFoam: CrankNicolson restart: read meshPhiCN_0\n");
             }
             std::printf("gpuPimpleFoam: %s restart at time index %ld: old-old levels from%s%s, deltaT0 %g\n",
                         cnState ? "CrankNicolson" : "backward", firstIndex,
@@ -1431,6 +1479,36 @@ try
                     writeSurfaceField(outDir + "/meshPhi", mp.internal, flat, fvp, precision, "[0 3 -1 0 0 0 0]", coupledMp,
                                       "meshPhi");
                 }
+                // CrankNicolson's mesh-flux DDt0Field, AUTO_WRITE from its creation (CrankNicolsonDdtScheme::ddt0_)
+                if (solver.cnMeshPhi0Created())
+                {
+                    const std::vector<scalar>& c0 = solver.cnMeshPhi0();
+                    const std::size_t nIF = static_cast<std::size_t>(m.nInternalFaces());
+                    std::vector<scalar> c0Int(c0.begin(), c0.begin() + static_cast<std::ptrdiff_t>(std::min(nIF, c0.size())));
+                    std::vector<scalar> c0Bnd;
+                    std::map<std::string, std::vector<scalar>> c0Coupled;
+                    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                    {
+                        const std::size_t st = static_cast<std::size_t>(fvp[pi].start);
+                        const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+                        std::vector<scalar> b;
+                        if (st + n <= c0.size())
+                        {
+                            b.assign(c0.begin() + static_cast<std::ptrdiff_t>(st), c0.begin() + static_cast<std::ptrdiff_t>(st + n));
+                        }
+                        if (isCoupledInterfaceType(fvp[pi].type))
+                        {
+                            c0Coupled[fvp[pi].name] = b;
+                            continue;
+                        }
+                        for (std::size_t i = 0; i < n; ++i)
+                        {
+                            c0Bnd.push_back(fvp[pi].type != "empty" && i < b.size() ? b[i] : scalar(0));
+                        }
+                    }
+                    writeSurfaceField(outDir + "/meshPhiCN_0", c0Int, c0Bnd, fvp, std::max(precision, 17), "[0 3 -1 0 0 0 0]",
+                                      c0Coupled, "meshPhiCN_0");
+                }
                 const SurfaceVectorField uf = solver.faceVelocity(fvp);
                 if (!uf.internal.empty())
                 {
@@ -1517,8 +1595,17 @@ try
             {
                 writeVolFieldRaw(outDir + "/ddtCorrDdt0(U)", "ddtCorrDdt0(U)", "[0 1 -2 0 0 0 0]", solver.cnCorrDdt0U(), fvp, p17,
                                  solver.cnCorrDdt0UBoundary());
-                writeSurfaceField(outDir + "/ddtCorrDdt0(phi)", solver.cnCorrDphidt0Internal(), solver.cnCorrDphidt0Boundary(),
-                                  fvp, p17, "[0 3 -2 0 0 0 0]", {}, "ddtCorrDdt0(phi)");
+                if (solver.cnCorrOnFaceVelocity())
+                {
+                    const SurfaceVectorField dUf = solver.cnCorrDUfdt0Field(fvp);
+                    writeSurfaceVectorField(outDir + "/ddtCorrDdt0(Uf)", dUf.internal, dUf.boundary, fvp, p17, "[0 1 -2 0 0 0 0]",
+                                            "ddtCorrDdt0(Uf)");
+                }
+                else
+                {
+                    writeSurfaceField(outDir + "/ddtCorrDdt0(phi)", solver.cnCorrDphidt0Internal(), solver.cnCorrDphidt0Boundary(),
+                                      fvp, p17, "[0 3 -2 0 0 0 0]", {}, "ddtCorrDdt0(phi)");
+                }
             }
         }
         if (solver.twoOldLevels())
