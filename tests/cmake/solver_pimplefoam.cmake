@@ -297,6 +297,11 @@ set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_C
 add_test(NAME pimple_cranknicolson_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
 set_tests_properties(pimple_cranknicolson_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BM_DDT=CrankNicolson 0.9")
+# Under CrankNicolson 1, every arm within 2e-8 but the adjustable deltaT's, 2.9e-8: p alone, growing over the 24 writes, as
+# OpenFOAM's own p moves 1.7e-8 there with PCG/DIC in place of GAMG (Arrhenius 6204511). Its bound ten times what it measured.
+add_test(NAME pimple_cranknicolson1_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
+set_tests_properties(pimple_cranknicolson1_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BM_DDT=CrankNicolson 1;BRAE_BM_BOUND_A=3e-7")
 
 add_test(NAME pimple_motion_final_entry_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_motion_final_entry_vs_openfoam.sh)
 set_tests_properties(pimple_motion_final_entry_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200

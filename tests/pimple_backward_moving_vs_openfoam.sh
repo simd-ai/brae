@@ -71,7 +71,11 @@
 #   MEASURED (Arrhenius 6203747, 2026-12-05), CrankNicolson 0.9: C 1.3e-9, I 3.4e-10, IO 7.9e-11, M 4.7e-10, R 7.3e-10,
 #   O 6.8e-10, B 7.4e-10, R1 2.0e-10, O1 2.0e-10, B1 4.7e-11, A 6.2e-9 (times within 4.0e-12), all within BOUND; before the
 #   moving forms 8.8 at step 2 (6148418). Controls 2.9e-4 (CN_MESH_PHI_RAW on C) to 3.9e+1. CrankNicolson 1: the same order
-#   but A 2.9e-8, p alone (U, phi, Uf within 1.2e-10).
+#   but A 2.9e-8, p alone (U, phi, Uf within 1.2e-10), growing over the 24 writes. OpenFOAM against itself on that arm with
+#   p by PCG/DIC in place of GAMG, the same tolerance, as brae solves p with another solver: 1.7e-8, p alone, at the same
+#   cell; with the cone one ulp faster, 1.3e-9 (Arrhenius 6204511; under 0.9 7.3e-9 and 4.9e-9, brae 6.2e-9). Undamped,
+#   CrankNicolson 1 carries each step's solver-tolerance difference in p forward. So BOUND_A 3e-7 under CrankNicolson 1,
+#   ten times what it measured; every other arm keeps BOUND.
 # BRAE_BM_BOUND=report prints every figure and judges none (how the bounds above were measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -80,9 +84,11 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_BM_BOUND:-2e-8}
+BOUND_A=${BRAE_BM_BOUND_A:-$BOUND}   # the adjustable-deltaT arm's: its own under CrankNicolson 1 (see MEASURED)
 TIMES=${BRAE_BM_TIMES:-4e-11}
 if [ "$BOUND" = report ]; then
     TIMES=report
+    BOUND_A=report
 fi
 RS=${BRAE_BM_RESTART_STEP:-2}
 DDT=${BRAE_BM_DDT:-backward}   # the ddtSchemes default entry
@@ -369,7 +375,7 @@ elif [ "$na" = "$nb" ] && [ "$na" -ge 4 ] && le "$dtr" "$TIMES"; then
 else
     say "A: writes OpenFOAM $na, brae $nb, times within $TIMES ($dtr)" FAIL
 fi
-judge "A: adjustTimeStep, brae against OpenFOAM at every write (deltaT varies)" "$BOUND" "$W/of_a" "$W/b_ap" "$TA"
+judge "A: adjustTimeStep, brae against OpenFOAM at every write (deltaT varies)" "$BOUND_A" "$W/of_a" "$W/b_ap" "$TA"
 
 # ---- controls ---------------------------------------------------------------------------------------------------------------
 control()   # <dest> <copy of> <how: cont|rest> <control> <label> <reference case> <times> [<start time> for a restart]
