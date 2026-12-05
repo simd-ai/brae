@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# brae_pimpleFoam refuses CrankNicolson under a solid body's motion by name, and runs backward there and both on a
-# laplacian-moved mesh.
+# brae_pimpleFoam runs backward and CrankNicolson on a laplacian-moved mesh and under a solid body's motion.
 #
 # WHAT IT HOLDS. backward's and CrankNicolson's moving-mesh forms are ported and judged against OpenFOAM on a
-# velocityComponentLaplacian mesh by tests/pimple_backward_moving_vs_openfoam.sh, and backward's under a solid body's motion by
-# tests/pimple_solid_body_ddt_vs_openfoam.sh; CrankNicolson's under a solid body's motion no gate holds yet.
+# velocityComponentLaplacian mesh by tests/pimple_backward_moving_vs_openfoam.sh, and under a solid body's motion by
+# tests/pimple_solid_body_ddt_vs_openfoam.sh. Both were refused under a solid body's motion until that gate held them.
 #   B   ddtSchemes backward on movingCone (velocityComponentLaplacian): runs and solves something
 #   C   ddtSchemes CrankNicolson 0.9 on movingCone: runs and solves something
 #   S   backward on the same case with a STATIC mesh (staticFvMesh, the cone driven at (1 0 0)): runs -- the refusal is the
 #       moving mesh's, and backward and CrankNicolson on a static mesh are gated elsewhere
 #   SB  backward under a solid body's motion (oscillatingLinearMotion): runs and solves something (refused by name until
 #       tests/pimple_solid_body_ddt_vs_openfoam.sh held it)
-#   SC  CrankNicolson 0.9 under the same motion: refused by name as not validated, for the same reason
+#   SC  CrankNicolson 0.9 under the same motion: runs and solves something
 #   E   Euler on the moving case: runs, within 4e-6 of OpenFOAM (a pair: the refusals are the schemes', not the motion's)
-#   CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: SC runs. (Before CrankNicolson's moving-mesh forms, the control's run of
-#       C was 8.8 from OpenFOAM at step 2, Arrhenius 6148418; with them 7.2e-10, Arrhenius 6203747.)
+#   (Before CrankNicolson's moving-mesh forms, C was 8.8 from OpenFOAM at step 2, Arrhenius 6148418; with them 7.2e-10,
+#   Arrhenius 6203747.)
 # THE FIXTURE: pimple_mesh_update_interval_vs_openfoam's movingCone, updateControl always, three steps written at each.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -289,16 +288,6 @@ RT='updateControl   runTime;
 updateInterval  1.3e-05;'
 
 
-refused()   # <label> <case> <text>
-{
-    if ( cd "$2" && timeout 600 "$BIN" -case . > log 2>&1 ); then
-        say "$1: refused (it ran)" FAIL
-    elif grep -qF -- "$3" "$2/log"; then
-        say "$1: refused by name" PASS
-    else
-        say "$1: refused by name (it stopped on: $(grep -v NOTICE "$2/log" | tail -1 | cut -c1-80))" FAIL
-    fi
-}
 variant "$W/B" 'updateControl   always;' "ddt:default:backward"
 if ( cd "$W/B" && timeout 600 "$BIN" -case . > log 2>&1 ) \
     && python3 -c "import re,sys; sys.exit(0 if any(float(x) > 0 for x in re.findall(r'\bUx ([0-9.eE+-]+)', open('$W/B/log').read())) else 1)"; then
@@ -382,18 +371,12 @@ s2, n = re.subn(r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>CrankNicolson 0.9;
 assert n == 1
 open(p, 'w').write(s2)
 EOF
-refused "SC: CrankNicolson 0.9 under a solid body's motion" "$W/SC" "CrankNicolson under a solid body's motion is not validated"
-# the control: the refusal lifted, SC runs
-for name in SC; do
-    rm -rf "$W/${name}_ctl"
-    cp -r "$W/$name" "$W/${name}_ctl"
-    rm -f "$W/${name}_ctl/log"
-    if ( cd "$W/${name}_ctl" && BRAE_CONTROL_MOVING_DDT_ALLOWED=1 timeout 600 "$BIN" -case . > log 2>&1 ); then
-        say "control MOVING_DDT_ALLOWED: $name runs" PASS
-    else
-        say "control MOVING_DDT_ALLOWED: $name runs ($(grep -v NOTICE "$W/${name}_ctl/log" | tail -1 | cut -c1-80))" FAIL
-    fi
-done
+if ( cd "$W/SC" && timeout 600 "$BIN" -case . > log 2>&1 ) \
+    && python3 -c "import re,sys; sys.exit(0 if any(float(x) > 0 for x in re.findall(r'\bUx ([0-9.eE+-]+)', open('$W/SC/log').read())) else 1)"; then
+    say "SC: CrankNicolson 0.9 under a solid body's motion runs (and solves something)" PASS
+else
+    say "SC: CrankNicolson 0.9 under a solid body's motion runs ($(grep -v NOTICE "$W/SC/log" | tail -1 | cut -c1-80))" FAIL
+fi
 variant "$W/E" 'updateControl   always;'
 both "$W/E"
 judge "E: Euler on the moving mesh runs, against OpenFOAM's Euler, steps 1-3" "$(worst "$W/E_of" "$W/E_b" "$(times "$W/E_of")" $FIELDS)" 4e-6 hold

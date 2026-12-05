@@ -221,22 +221,10 @@ try
     // flux, a later outer corrector's move and the restart levels (CrankNicolson's ddt0 weighted by V0 and V00, meshPhiCN_0 and
     // fvcDdtUfCorr with ddtCorrDdt0(Uf), CrankNicolsonDdtScheme.C), held against OpenFOAM by
     // tests/pimple_backward_moving_vs_openfoam.sh under backward, CrankNicolson 0.9 and CrankNicolson 1 (before them, backward
-    // 2.6e-02 at step 3 and CrankNicolson 0.9 8.8 at step 2, Arrhenius 6147444, 6148418). Under a solid body's motion backward
-    // runs the same code, held by tests/pimple_solid_body_ddt_vs_openfoam.sh (movingCone moved whole, and mixerVesselAMI2D's
-    // rotor). CrankNicolson is refused there until that gate holds it too.
-    // CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: no refusal.
-    {
-        static const bool movingDdtAllowed = std::getenv("BRAE_CONTROL_MOVING_DDT_ALLOWED") != nullptr;
-        if (meshMotion.active
-            && !movingDdtAllowed
-            && ddtScheme == DdtScheme::CrankNicolson)
-        {
-            throw std::runtime_error("brae: ddtSchemes CrankNicolson under a solid body's motion is not validated: its "
-                                     "moving-mesh forms are gated against OpenFOAM on a velocityComponentLaplacian mesh "
-                                     "only. Refusing rather than running it ungated. Euler and backward run under a solid "
-                                     "body's motion.");
-        }
-    }
+    // 2.6e-02 at step 3 and CrankNicolson 0.9 8.8 at step 2, Arrhenius 6147444, 6148418). Under a solid body's motion both run
+    // the same code, held by tests/pimple_solid_body_ddt_vs_openfoam.sh (movingCone moved whole, and mixerVesselAMI2D's rotor
+    // under backward); they were refused there until it did. CrankNicolson's ddtCorr on a moving mesh with a pair is refused by
+    // name in the solver (DeviceSimpleSolver::pimpleStep).
 
 
     // ---- PIMPLE + solver controls (fvSolution) ----
