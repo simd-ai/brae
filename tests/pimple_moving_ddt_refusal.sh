@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# brae_pimpleFoam refuses backward and CrankNicolson under a solid body's motion by name, and runs them on a laplacian-moved
-# mesh.
+# brae_pimpleFoam refuses CrankNicolson under a solid body's motion by name, and runs backward there and both on a
+# laplacian-moved mesh.
 #
 # WHAT IT HOLDS. backward's and CrankNicolson's moving-mesh forms are ported and judged against OpenFOAM on a
-# velocityComponentLaplacian mesh by tests/pimple_backward_moving_vs_openfoam.sh; under a solid body's motion no gate holds
-# them.
+# velocityComponentLaplacian mesh by tests/pimple_backward_moving_vs_openfoam.sh, and backward's under a solid body's motion by
+# tests/pimple_solid_body_ddt_vs_openfoam.sh; CrankNicolson's under a solid body's motion no gate holds yet.
 #   B   ddtSchemes backward on movingCone (velocityComponentLaplacian): runs and solves something
 #   C   ddtSchemes CrankNicolson 0.9 on movingCone: runs and solves something
 #   S   backward on the same case with a STATIC mesh (staticFvMesh, the cone driven at (1 0 0)): runs -- the refusal is the
 #       moving mesh's, and backward and CrankNicolson on a static mesh are gated elsewhere
-#   SB  backward under a solid body's motion (oscillatingLinearMotion): refused by name as not validated -- no change of
-#       volume, but backward's mesh flux differs from Euler's wherever the motion is not steady, and no gate holds it
+#   SB  backward under a solid body's motion (oscillatingLinearMotion): runs and solves something (refused by name until
+#       tests/pimple_solid_body_ddt_vs_openfoam.sh held it)
 #   SC  CrankNicolson 0.9 under the same motion: refused by name as not validated, for the same reason
 #   E   Euler on the moving case: runs, within 4e-6 of OpenFOAM (a pair: the refusals are the schemes', not the motion's)
-#   CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: SB and SC run. (Before CrankNicolson's moving-mesh forms, the control's run of
+#   CONTROL BRAE_CONTROL_MOVING_DDT_ALLOWED=1: SC runs. (Before CrankNicolson's moving-mesh forms, the control's run of
 #       C was 8.8 from OpenFOAM at step 2, Arrhenius 6148418; with them 7.2e-10, Arrhenius 6203747.)
 # THE FIXTURE: pimple_mesh_update_interval_vs_openfoam's movingCone, updateControl always, three steps written at each.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
@@ -340,9 +340,9 @@ if ( cd "$W/S" && timeout 600 "$BIN" -case . > log 2>&1 ) \
 else
     say "S: backward on the same case with a static mesh runs ($(grep -v NOTICE "$W/S/log" | tail -1 | cut -c1-80))" FAIL
 fi
-# SB: a solid body's motion (the whole mesh as one cellZone, oscillatingLinearMotion) under backward: refused as not validated.
-# Its volumes do not change, but backward's mesh flux differs from Euler's wherever the motion is not steady, and no gate holds
-# it.
+# SB: a solid body's motion (the whole mesh as one cellZone, oscillatingLinearMotion) under backward: runs. Its volumes do not
+# change, but backward's mesh flux differs from Euler's wherever the motion is not steady; tests/pimple_solid_body_ddt_vs_openfoam.sh
+# holds it against OpenFOAM.
 rm -rf "$W/SB"
 cp -r "$C" "$W/SB"
 python3 - "$W/SB" <<'EOF' || { echo "FAIL: staging SB"; exit 1; }
@@ -364,7 +364,12 @@ assert n == 1
 open(p, 'w').write(s2)
 EOF
 ( cd "$W/SB" && topoSet > log.topoSet 2>&1 ) || { echo "FAIL: topoSet SB"; exit 1; }
-refused "SB: backward under a solid body's motion" "$W/SB" "backward under a solid body's motion is not validated"
+if ( cd "$W/SB" && timeout 600 "$BIN" -case . > log 2>&1 ) \
+    && python3 -c "import re,sys; sys.exit(0 if any(float(x) > 0 for x in re.findall(r'\bUx ([0-9.eE+-]+)', open('$W/SB/log').read())) else 1)"; then
+    say "SB: backward under a solid body's motion runs (and solves something)" PASS
+else
+    say "SB: backward under a solid body's motion runs ($(grep -v NOTICE "$W/SB/log" | tail -1 | cut -c1-80))" FAIL
+fi
 # SC: the same motion under CrankNicolson 0.9
 rm -rf "$W/SC"
 cp -r "$W/SB" "$W/SC"
@@ -378,8 +383,8 @@ assert n == 1
 open(p, 'w').write(s2)
 EOF
 refused "SC: CrankNicolson 0.9 under a solid body's motion" "$W/SC" "CrankNicolson under a solid body's motion is not validated"
-# the control: the refusals lifted, both run
-for name in SB SC; do
+# the control: the refusal lifted, SC runs
+for name in SC; do
     rm -rf "$W/${name}_ctl"
     cp -r "$W/$name" "$W/${name}_ctl"
     rm -f "$W/${name}_ctl/log"
