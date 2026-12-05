@@ -67,6 +67,7 @@ if [ "$BOUND" = report ]; then
     TIMES=report
 fi
 RS=${BRAE_BM_RESTART_STEP:-2}
+DDT=${BRAE_BM_DDT:-backward}   # the ddtSchemes default entry
 FIELDS="U p phi Uf meshPhi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -144,7 +145,7 @@ startFrom()   # <source case> <time> <dest>
 # ---- staging -----------------------------------------------------------------------------------------------------------
 mkdir -p "$W/base"
 cp -r "$ST/0" "$ST/constant" "$ST/system" "$W/base/"
-python3 - "$W/base" <<'EOF' || { echo "FAIL: staging"; exit 1; }
+python3 - "$W/base" "$DDT" <<'EOF' || { echo "FAIL: staging"; exit 1; }
 import re, sys
 d = sys.argv[1]
 
@@ -174,7 +175,7 @@ for key, v in (('deltaT', '5e-06'), ('endTime', '3e-05'), ('writeControl', 'time
 open(p, 'w').write(c)
 sub(d + '/system/fvSchemes', r'(laplacianSchemes\s*\{\s*default\s+)Gauss linear corrected;', r'\1Gauss linear uncorrected;')
 sub(d + '/system/fvSchemes', r'(snGradSchemes\s*\{\s*default\s+)corrected;', r'\1uncorrected;')
-sub(d + '/system/fvSchemes', r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>backward;')
+sub(d + '/system/fvSchemes', r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>' + sys.argv[2] + ';')
 p = d + '/system/fvSolution'
 s = open(p).read()
 s = re.sub(r'(\btolerance\s+)[^;]+;', r'\g<1>1e-12;', s)
@@ -260,7 +261,7 @@ ofrun "$W/of_ir" rest
 variant "$W/of_m" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); finalMotion()"
 ofrun "$W/of_m" cont
 variant "$W/of_me" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); finalMotion(); \
-p = d + '/system/fvSchemes'; s = open(p).read(); s = re.sub(r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>Euler;', s); open(p, 'w').write(s)"
+p = d + '/system/fvSchemes'; s = open(p).read(); s, n = re.subn(r'(ddtSchemes\s*\{\s*default\s+)[^;]+;', r'\g<1>Euler;', s); assert n == 1; open(p, 'w').write(s)"
 ofrun "$W/of_me" cont
 cp -r "$W/base" "$W/of_a"
 for kv in "adjustTimeStep yes" "maxCo 0.2" "maxDeltaT 1" "endTime 5e-05"; do
