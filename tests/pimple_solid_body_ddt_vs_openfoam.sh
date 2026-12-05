@@ -133,14 +133,14 @@ red()   # <label> <arm's bound> <reference case> <case>: a control or premise mu
         || say "$1 red: worst $w, not above 10 x $2" FAIL
 }
 hdr() { printf 'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      %s;\n}\n\n' "$1"; }
-# <case> <steps or end time> <ddt entry>: controlDict written every step at full precision, no function objects, a fixed
-# deltaT; fvSolution every solve tight; the ddt entry set
+# <case> <steps or end time> <ddt entry> [uncorrected]: controlDict written every step at full precision, no function objects,
+# a fixed deltaT; fvSolution every solve tight; the ddt entry set; with `uncorrected`, the laplacian and snGrad defaults too
 stage()
 {
-    python3 - "$1" "$2" "$3" <<'EOF'
+    python3 - "$1" "$2" "$3" "${4:-}" <<'EOF'
 import re
 import sys
-c, end, ddt = sys.argv[1], sys.argv[2], sys.argv[3]
+c, end, ddt, unc = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 p = c + '/system/controlDict'
 s = open(p).read()
 if '\nfunctions' in s:
@@ -173,6 +173,11 @@ f = c + '/system/fvSchemes'
 t = open(f).read()
 t, k = re.subn(r'(ddtSchemes\s*\{[^}]*?\bdefault\s+)[^;]+;', r'\g<1>' + ddt + ';', t)
 assert k == 1
+if unc:
+    t, k = re.subn(r'(laplacianSchemes\s*\{[^}]*?\bdefault\s+)Gauss linear corrected;', r'\g<1>Gauss linear uncorrected;', t)
+    assert k == 1
+    t, k = re.subn(r'(snGradSchemes\s*\{[^}]*?\bdefault\s+)corrected;', r'\g<1>uncorrected;', t)
+    assert k == 1
 open(f, 'w').write(t)
 EOF
 }
@@ -190,11 +195,7 @@ adjustable()   # <case>: adjustTimeStep yes, maxCo 0.2
 # ---- L: movingCone moved whole -------------------------------------------------------------------------------------------
 L=$W/l
 cp -r "$ST" "$L"
-stage "$L" 3e-05 "$DDT" || { echo "FAIL: staging L"; exit 1; }
-sed -i -E 's/(laplacianSchemes[[:space:]]*\{[[:space:]]*default[[:space:]]+)Gauss linear corrected;/\1Gauss linear uncorrected;/' \
-    "$L/system/fvSchemes"
-sed -i -E 's/(snGradSchemes[[:space:]]*\{[[:space:]]*default[[:space:]]+)corrected;/\1uncorrected;/' "$L/system/fvSchemes"
-grep -q 'default *Gauss linear uncorrected;' "$L/system/fvSchemes" || { echo "FAIL: L's laplacian is not uncorrected"; exit 1; }
+stage "$L" 3e-05 "$DDT" uncorrected || { echo "FAIL: staging L"; exit 1; }
 grep -q '^deltaT *5e-06;' "$L/system/controlDict" || { echo "FAIL: movingCone's deltaT is not 5e-06; the motion's phase per step moved"; exit 1; }
 { hdr dynamicMeshDict; cat <<'EOF'
 dynamicFvMesh   dynamicMotionSolverFvMesh;
