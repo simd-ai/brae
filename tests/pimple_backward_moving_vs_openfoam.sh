@@ -9,8 +9,10 @@
 #   - fvc::meshPhi(U), which makes a flux relative and gives movingWallVelocity its normal velocity, is backward's
 #     (1 + c)*mesh.phi() - c*mesh.phi().oldTime(), c = dt/(dt + dt0) (backwardDdtScheme.C meshPhi); its old level ages at
 #     every time index, a step without a move included (fvMesh::phi() zeroes the flux there);
-#   - a later outer corrector's move keeps the step's old points and volumes (polyMesh::movePoints, fvMesh::storeOldVol);
-#   - a restart reads meshPhi, V0 and Uf_0 (fvMesh.C:306-350, readOldTimeIfPresent), and a write carries them.
+#   - a later outer corrector's move keeps the step's old points and volumes (polyMesh::movePoints, fvMesh::storeOldVol), and
+#     fvc::ddtCorr's mesh.Sf() & Uf.oldTime() is taken on the areas that move leaves (fvcDdtUfCorr);
+#   - a restart reads meshPhi, V0 and Uf_0 (fvMesh.C:306-350, readOldTimeIfPresent) and makes V00 from the V0 it read
+#     (fvMesh.C:322), and a write carries them.
 #
 # THE CASE. incompressible/pimpleFoam/laminar/movingCone as shipped (velocityComponentLaplacian, the cone a
 # movingWallVelocity), backward, laplacian and snGrad uncorrected, every solve tight (tolerance 1e-12, relTol 0), six steps
@@ -29,15 +31,17 @@
 #   C   brae continuous against OpenFOAM continuous, steps 1-6, the mesh moving every step
 #   I   updateControl timeStep, updateInterval 2: the mesh moves at even indices only, brae against OpenFOAM, steps 1-6
 #   IO  the same, brae from OpenFOAM's step 3 (a write after a move, before a step without one) against OpenFOAM's restart
-#       from it, within BOUND_O
+#       from it
 #   M   nOuterCorrectors 2 with moveMeshOuterCorrectors: the second corrector moves the mesh again
 #   ME  M under Euler: the outer move's old points and volumes are the scheme's business only through V0
 #   A   adjustTimeStep yes (maxCo 0.2): the same number of writes as OpenFOAM, their times within TIMES; brae against
 #       OpenFOAM at each write, paired by index
 #   R   brae restarted from its own step RS against OpenFOAM restarted from its own, the steps after it
-#   O   brae from OpenFOAM's step RS against OpenFOAM from the same write, within BOUND_O
+#   O   brae from OpenFOAM's step RS against OpenFOAM from the same write
 #   B   OpenFOAM from brae's step RS against OpenFOAM from its own
-#   C, I, M, ME, A, R and B within BOUND.
+#   C, I, IO, M, ME, A, R, O and B within BOUND, 2e-8: the worst measured is 1.88e-9 (C, p at step 3; every other arm, restarted
+#   from step 2 or 3, 1.8e-9 or less; Arrhenius 6200755), times ten, rounded up. The writes' times within TIMES, 4e-11 (3.99e-12
+#   measured there, times ten).
 # CONTROLS, each a run that completes and must go red, past 10 x the bound of the arm it guards:
 #   BRAE_CONTROL_BACKWARD_V00_AS_V0=1                  C: both old levels weighted by V0
 #   BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1               C and I: mesh.phi() itself, Euler's
@@ -47,18 +51,16 @@
 #   BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1        O: meshPhi, V0 and Uf_0 not read
 #   BRAE_CONTROL_RESTART_V00_UNSET=1                   R: V00 not made from the V0 read (the first step makes it from its own)
 #   BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1               B: no old levels written (U_0, phi_0, V0, Uf_0)
-# BRAE_BM_BOUND=report prints every figure and judges none (how the bounds below were measured).
+# BRAE_BM_BOUND=report prints every figure and judges none (how the bounds above were measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_BM_BOUND:-report}
-BOUND_O=${BRAE_BM_BOUND_O:-report}
-TIMES=${BRAE_BM_TIMES:-report}
+BOUND=${BRAE_BM_BOUND:-2e-8}
+TIMES=${BRAE_BM_TIMES:-4e-11}
 if [ "$BOUND" = report ]; then
-    BOUND_O=report
     TIMES=report
 fi
 RS=${BRAE_BM_RESTART_STEP:-2}
@@ -86,7 +88,7 @@ brrun()
 {
     local d=$1 tag=$2
     shift 2
-    # BRAE_BM_ENV: extra environment for every brae run (the refusals' controls, to measure before they are lifted)
+    # BRAE_BM_ENV: extra environment for every brae run (a refusal's control, to measure what is still refused)
     ( cd "$d" && env ${BRAE_BM_ENV:-} "$@" timeout 1200 "$BIN" -case . > "log.$tag" 2>&1 ) \
         || { echo "FAIL: brae in $d ($tag)"; grep -v NOTICE "$d/log.$tag" | tail -5; exit 1; }
 }
@@ -263,7 +265,7 @@ brrun "$W/b_i" cont
 judge "I: updateInterval 2, brae against OpenFOAM, steps 1-6" "$BOUND" "$W/of_i" "$W/b_i" "$T"
 startFrom "$W/of_i" "$TI3" "$W/b_io"
 brrun "$W/b_io" rest
-judge "IO: updateInterval 2, brae from OpenFOAM's step 3 against OpenFOAM from the same write" "$BOUND_O" "$W/of_ir" "$W/b_io" "$LI"
+judge "IO: updateInterval 2, brae from OpenFOAM's step 3 against OpenFOAM from the same write" "$BOUND" "$W/of_ir" "$W/b_io" "$LI"
 cp -r "$W/of_m" "$W/b_m"
 rm -rf "$W/b_m/"[1-9]* "$W/b_m/"0.0* "$W/b_m/log."*
 brrun "$W/b_m" cont
@@ -277,7 +279,7 @@ brrun "$W/b_r" rest
 judge "R: brae from its own step $RS against OpenFOAM from its own" "$BOUND" "$W/of_r" "$W/b_r" "$L"
 startFrom "$W/of" "$TR" "$W/b_o"
 brrun "$W/b_o" rest
-judge "O: brae from OpenFOAM's step $RS against OpenFOAM from the same write" "$BOUND_O" "$W/of_r" "$W/b_o" "$L"
+judge "O: brae from OpenFOAM's step $RS against OpenFOAM from the same write" "$BOUND" "$W/of_r" "$W/b_o" "$L"
 missing=""
 for f in U_0 Uf_0 V0 meshPhi; do
     [ -f "$W/b/$TR/$f" ] || missing="$missing $f"
@@ -328,7 +330,7 @@ for ctl in OLD_VOLUME_EVERY_MOVE OUTER_MOVE_OLD_POINTS_CURRENT OUTER_MOVE_OLD_FL
 done
 startFrom "$W/of" "$TR" "$W/c_lu"
 brrun "$W/c_lu" rest BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1
-red "control MOVING_RESTART_LEVELS_UNREAD on O" "$BOUND_O" "$W/of_r" "$W/c_lu" "$L"
+red "control MOVING_RESTART_LEVELS_UNREAD on O" "$BOUND" "$W/of_r" "$W/c_lu" "$L"
 startFrom "$W/b" "$TR" "$W/c_v00r"
 brrun "$W/c_v00r" rest BRAE_CONTROL_RESTART_V00_UNSET=1
 red "control RESTART_V00_UNSET on R" "$BOUND" "$W/of_r" "$W/c_v00r" "$L"

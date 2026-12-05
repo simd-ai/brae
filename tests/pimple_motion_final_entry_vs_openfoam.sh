@@ -26,19 +26,20 @@
 #   F   nOuterCorrectors 1, the two-iteration Final entry: brae against OpenFOAM (every move on the Final entry)
 #   FM  nOuterCorrectors 2 with moveMeshOuterCorrectors, the same entries: the first corrector's move on cellMotionUx, the
 #       second's on cellMotionUxFinal
-#   T, F and FM within BOUND.
+#   T, F and FM within BOUND, 3e-8: the worst measured is 2.31e-9 (T, p at step 3; F 1.6e-9, FM 1.1e-10; Arrhenius 6200755),
+#   times ten, rounded up.
 # CONTROL, a run that completes and must go red past 10 x BOUND:
 #   BRAE_CONTROL_MOTION_FINAL_ENTRY_IGNORED=1   F and FM: cellMotionUx's settings on every move
 # NOT HELD: a corrector made final by PIMPLE's residualControl (the flag is set from the same criteria, before the move,
 # as pimpleControl::loop does; not staged here).
-# BRAE_MF_BOUND=report prints every figure and judges none (how the bound below was measured).
+# BRAE_MF_BOUND=report prints every figure and judges none (how the bound above was measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_MF_BOUND:-report}
+BOUND=${BRAE_MF_BOUND:-3e-8}
 FIELDS="U p phi Uf meshPhi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
