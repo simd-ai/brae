@@ -11,6 +11,7 @@ file). A `uniform` entry is expanded against the other side's list. An entry the
 a `value` (zeroGradient, ...) is skipped; one written on one side only is reported and counts as rel inf.
 A patch that writes a `jump` (a fan's owner side, fixedJumpFvPatchField::write) adds the entry <patch>.jump, and one
 that writes a `gradient` (fixedGradientFvPatchField::write: fixedGradient, fixedFluxPressure) <patch>.gradient.
+A DimensionedField (V0) has one entry, `internal`, read from its `value`.
 The last line is `MAX <rel> <time> <field> <entry>` over everything printed. Measurement only: the
 caller holds the bound.
 """
@@ -68,6 +69,12 @@ def value_of(text):
 def read_field(path):
     s = strip_comments(open(path).read())
     out = {}
+    if 'internalField' not in s and 'boundaryField' not in s:
+        # a DimensionedField (V0: volScalarField::Internal), whose values are its `value` entry and which has no patches
+        # (DimensionedFieldIO.C, fieldDictEntry "value")
+        m = re.search(r'(?:^|[\s;])value\s', s)
+        out['internal'] = value_of(s[m.end():])
+        return out
     i = s.index('internalField')
     out['internal'] = value_of(s[i + len('internalField'):])
     b = s.index('boundaryField')
