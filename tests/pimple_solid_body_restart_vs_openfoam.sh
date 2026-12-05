@@ -21,8 +21,16 @@
 #        restart reads the points)
 #   C    brae continuous against OpenFOAM continuous, steps 1-6
 #   R    brae from its own third write;  O  brae from OpenFOAM's;  B  OpenFOAM from brae's: each against OpenFOAM's restart
-#   RS   the same on the rotor, within RSBOUND (the cyclicAMI's weights put brae at 1e-6 to 1e-5 of OpenFOAM)
-# CONTROL BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1 (the start's points not read) on R: past 10 x BOUND.
+#   RS   the same on the rotor, within RSBOUND (brae's continuous run there is itself 2.3e-5 from OpenFOAM's)
+# CONTROLS on R, each a run that completes and must move the arm past 10 x BOUND:
+#   BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1     the start's points not read (constant/polyMesh's)
+#   BRAE_CONTROL_SOLID_BODY_POINTS0_FROM_START=1    points0 the start's points, not constant/polyMesh's
+# MEASURED (Arrhenius 6224066, GH200, develop fee91152 with the refusal bypassed), worst entry of each arm:
+#   Euler              C 3.9e-10, R 2.4e-11, O 2.4e-11, B 1.5e-11; RS C 2.3e-5, R 2.3e-5, O 1.6e-5, B 7.9e-6
+#   backward           C 1.6e-10, R 6.4e-11, O 2.4e-11, B 4.0e-11; RS C 2.3e-5, R 2.3e-5, O 1.5e-5, B 8.4e-6
+#   CrankNicolson 0.9  C 1.3e-9, R 1.3e-9, O 4.1e-10, B 8.7e-10
+#   PO 11.7 / 30.8 / 365; POINTS_UNREAD the same. BOUND ten times the scheme's worst, rounded up (Euler 4e-9, backward 2e-9,
+#   CrankNicolson 2e-8), RSBOUND ten times RS (3e-4). Develop fee91152 refused every brae restart arm by name.
 # BRAE_SBR_DDT is the ddt entry: Euler (default), backward, 'CrankNicolson 0.9'. BRAE_SBR_BOUND=report prints every figure and
 # judges none (how the bounds are measured); BRAE_SBR_ALLOW=1 runs brae with BRAE_CONTROL_MOVING_RESTART_ALLOWED=1 (to measure
 # a build that refuses); BRAE_SBR_KEEP keeps the work directory.
@@ -34,12 +42,16 @@ OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 DDT=${BRAE_SBR_DDT:-Euler}
 case "$DDT" in
-    Euler|backward)
-        BOUND_DEFAULT=report
-        RSBOUND_DEFAULT=report
+    Euler)
+        BOUND_DEFAULT=4e-9
+        RSBOUND_DEFAULT=3e-4
+        ;;
+    backward)
+        BOUND_DEFAULT=2e-9
+        RSBOUND_DEFAULT=3e-4
         ;;
     'CrankNicolson 0.9')
-        BOUND_DEFAULT=report
+        BOUND_DEFAULT=2e-8
         RSBOUND_DEFAULT=-
         ;;
     *)
@@ -283,10 +295,14 @@ if [ "$RSBOUND" != - ]; then
     restarts "RS" "$RSBOUND" "$R" "$W/b_rs" "$W/of_rs"
 fi
 
-# ---- the control ---------------------------------------------------------------------------------------------------------
-seed "$L" "$W/b_l" "$T3" "$W/k_pu"
-brrun "$W/k_pu" BRAE_CONTROL_MOVING_RESTART_POINTS_UNREAD=1 || say "control MOVING_RESTART_POINTS_UNREAD: brae runs" FAIL
-red "control MOVING_RESTART_POINTS_UNREAD on R" "$BOUND" "$(after "$W/of_l.r" "$T3")" "$(after "$W/k_pu" "$T3")"
+# ---- controls ------------------------------------------------------------------------------------------------------------
+for v in MOVING_RESTART_POINTS_UNREAD SOLID_BODY_POINTS0_FROM_START; do
+    seed "$L" "$W/b_l" "$T3" "$W/k_$v"
+    brrun "$W/k_$v" "BRAE_CONTROL_$v=1" || { say "control $v: brae runs ($(grep -v NOTICE "$W/k_$v/log" | tail -1 | cut -c1-100))" FAIL; continue; }
+    red "control $v on R" "$BOUND" "$(after "$W/of_l.r" "$T3")" "$(after "$W/k_$v" "$T3")"
+done
+grep -q 'CONTROL BRAE_CONTROL_SOLID_BODY_POINTS0_FROM_START' "$W/k_SOLID_BODY_POINTS0_FROM_START/log" \
+    && say "control SOLID_BODY_POINTS0_FROM_START announces itself" PASS || say "control SOLID_BODY_POINTS0_FROM_START announces itself" FAIL
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

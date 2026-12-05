@@ -70,7 +70,11 @@ v2412 on `pimpleFoam/laminar/movingCone` (the piston) and `mixerVesselAMI2D` (th
 | motion | `Euler` | `backward` | `CrankNicolson` |
 |---|---|---|---|
 | `velocityComponentLaplacian` | ✓ | ✓ | ✓ |
-| `solidBody` | ✓ | refused by name | refused by name |
+| `solidBody` | ✓ | ✓ | ✓ |
+
+On a moving mesh with a `cyclic` or `cyclicAMI` pair (a rotor inside an AMI, say), CrankNicolson's `ddtCorr` is
+refused by name: it reads the pair's face velocity two time levels back, which brae does not carry. Of the solid-body
+motion functions `pimpleFoam` takes `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by name.
 
 - **Update controls.** `updateControl` and `updateInterval` decide which steps move the mesh, as `timeControl` does
   (`always`, `timeStep`, `runTime`, `adjustableRunTime`, `writeTime`, `none`, `onEnd`), continuous and restarted;
@@ -86,7 +90,9 @@ v2412 on `pimpleFoam/laminar/movingCone` (the piston) and `mixerVesselAMI2D` (th
 - **Restarts.** A write carries what OpenFOAM's does: `meshPhi`, `Uf`, and the old cell volumes `V0` once the run
   holds old-old volumes (backward and CrankNicolson, and Euler continuing from a write that held `V0`); under backward
   `Uf_0`, and under CrankNicolson `Uf_0`, `meshPhiCN_0` and `ddtCorrDdt0(Uf)`. A restart reads them, and one whose
-  start lacks the levels its scheme needs is refused by name.
+  start lacks the levels its scheme needs is refused by name. A solid body restarts the same way: its motion keeps no
+  state of its own, so the mesh moves from the written points to `points0` (`constant/polyMesh`'s points) transformed
+  at the new time.
 
 ## Turbulence
 
