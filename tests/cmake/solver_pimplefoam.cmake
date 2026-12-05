@@ -180,6 +180,13 @@ set_tests_properties(pimple_ncorrectors_typo_vs_openfoam PROPERTIES SKIP_RETURN_
 # a moving mesh's restart refused by name (brae's write and OpenFOAM's), a static one's allowed; the old behaviour as the control.
 add_test(NAME pimple_moving_restart_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_refusal.sh)
 set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
+# backward and CrankNicolson on a moving mesh refused by name; the control shows what the refusal prevents against OpenFOAM.
+add_test(NAME pimple_moving_ddt_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_ddt_refusal.sh)
+set_tests_properties(pimple_moving_ddt_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800 RESOURCE_LOCK brae_gpu
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+# a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
+add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
+set_tests_properties(pimple_mesh_update_control_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
 # interface tracking (interfaceTrackingFvMesh) and its free-surface conditions refused by name.
 add_test(NAME pimple_free_surface_refusals COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_free_surface_refusals.sh)
 set_tests_properties(pimple_free_surface_refusals PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600)
@@ -254,6 +261,12 @@ set_tests_properties(pimple_fixed_restart_vs_openfoam PROPERTIES SKIP_RETURN_COD
 # OpenFOAM's continuous run, an uncarried _0 refused by name, three controls.
 add_test(NAME pimple_backward_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_restart_vs_openfoam.sh)
 set_tests_properties(pimple_backward_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# backward on a wedge mesh (movingCone, static): fvc::ddtCorr's two old levels with their own stored patch values, continuous at
+# a fixed and an adjustable deltaT, and restarts both ways against OpenFOAM's continuous run, three controls.
+add_test(NAME pimple_backward_wedge_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_wedge_vs_openfoam.sh)
+set_tests_properties(pimple_backward_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # controlDict's deltaT and end of run on RAS/pitzDaily: deltaT required, endTime by OpenFOAM's stopAt rule, a run with nothing to
@@ -370,3 +383,8 @@ set_tests_properties(pimple_moving_restart_vs_openfoam PROPERTIES SKIP_RETURN_CO
 # the last move's mesh flux and wall velocity kept, and this run's own step count, as the controls.
 add_test(NAME pimple_mesh_update_interval_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_interval_vs_openfoam.sh)
 set_tests_properties(pimple_mesh_update_interval_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# the moving mesh's update controls (runTime, adjustableRunTime, writeTime, none, onEnd) against OpenFOAM, continuous and
+# restarted, with the step sequence that moves the mesh read from each code's points.
+add_test(NAME pimple_mesh_update_controls_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_controls_vs_openfoam.sh)
+set_tests_properties(pimple_mesh_update_controls_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
+                     RESOURCE_LOCK brae_gpu ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")

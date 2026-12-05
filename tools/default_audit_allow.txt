@@ -526,3 +526,9 @@ TurbScalarGradLimits v2GradLim eFieldLeastSq  # refused by the envelope's grad(<
 TurbScalarGradLimits v2GradLim kLULeastSq  # refused by the envelope's linearUpwind named-gradient check
 TurbScalarGradLimits v2GradLim eLULeastSq  # refused by the envelope's linearUpwind named-gradient check
 TurbScalarGradLimits v2GradLim uLeastSq  # refused by the envelope's grad(U) check (gradUSchemeUnsupported)
+
+# the mesh update's timeControl (gpuPimpleFoam.cu, meshUpdate): dynamicFvMesh holds a bare timeControl(time, "update")
+# (dynamicFvMesh.C:82) with no file behind it, and timeControl::execute reads the time index, value, start, end, deltaT
+# and writeTime only (timeControl.C:169-268); the two names are a writeFile's (newFileAtStartTime)
+FoStep step timeName   # never read by timeControl::execute (timeControl.C:169-268)
+FoStep step startName  # no writeFile behind dynamicFvMesh's timeControl (dynamicFvMesh.C:82)

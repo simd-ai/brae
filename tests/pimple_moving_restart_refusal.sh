@@ -137,9 +137,13 @@ restartFrom "$M" 5e-06 "$W/Ac"
 rm -rf "$W/Ac/5e-06/polyMesh"
 ran "control MOVING_RESTART_ALLOWED: A (no refusal: it runs on constant/polyMesh, as before)" "$W/Ac" BRAE_CONTROL_MOVING_RESTART_ALLOWED=1
 
+# backward on a moving mesh is refused at start-up (pimple_moving_ddt_refusal); the restart refusal behind it is held here,
+# reached with that refusal's control
+export BRAE_CONTROL_MOVING_DDT_ALLOWED=1
 start backward "$W/backward"
 restartFrom "$W/backward" 5e-06 "$W/B"
 refused "B: a backward restart of a moving mesh" "$W/B" "a backward restart of a moving mesh"
+unset BRAE_CONTROL_MOVING_DDT_ALLOWED
 
 start solid "$W/solid"
 restartFrom "$W/solid" 5e-06 "$W/C"
