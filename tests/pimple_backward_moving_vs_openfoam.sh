@@ -18,22 +18,25 @@
 #
 # THE MEASURE. Every entry of U p phi Uf meshPhi (tests/pimple_entry_compare.py), a patch's on the larger of its own scale
 # and its field's internal one, as tests/pimple_backward_wedge_vs_openfoam.sh judges the same case on a static mesh. The
-# restart is from step RS (BRAE_BM_RESTART_STEP, default 2), the first write holding U_0, Uf_0 and V0.
+# restart is from step RS (BRAE_BM_RESTART_STEP, default 2), the first write holding U_0, Uf_0 and V0. A restart is judged
+# against OpenFOAM's restart from the same write, not against its continuous run: on this moving case OpenFOAM's own restart
+# is not its continuous run (2.7e-7 in p at step 5, Arrhenius 6200477; 0 on the static mesh), and a restart's oracle is what
+# OpenFOAM does from those files.
 #
 # ARMS
-#   P   premises: OpenFOAM restarted from step RS equals its continuous run after it, within PREMISE, and wrote U_0, Uf_0,
-#       V0 and meshPhi there
+#   P   premise: OpenFOAM wrote U_0, Uf_0, V0 and meshPhi at step RS. Reported beside it: OpenFOAM's restart against its own
+#       continuous run
 #   C   brae continuous against OpenFOAM continuous, steps 1-6, the mesh moving every step
 #   I   updateControl timeStep, updateInterval 2: the mesh moves at even indices only, brae against OpenFOAM, steps 1-6
-#   IO  the same, brae from OpenFOAM's step 3 (a write after a move, before a step without one) against OpenFOAM's
-#       continuous run, within BOUND_O
+#   IO  the same, brae from OpenFOAM's step 3 (a write after a move, before a step without one) against OpenFOAM's restart
+#       from it, within BOUND_O
 #   M   nOuterCorrectors 2 with moveMeshOuterCorrectors: the second corrector moves the mesh again
 #   ME  M under Euler: the outer move's old points and volumes are the scheme's business only through V0
 #   A   adjustTimeStep yes (maxCo 0.2): the same number of writes as OpenFOAM, their times within TIMES; brae against
 #       OpenFOAM at each write, paired by index
-#   R   brae restarted from its own step RS against OpenFOAM continuous, the steps after it
-#   O   brae from OpenFOAM's step RS against OpenFOAM continuous, within BOUND_O
-#   B   OpenFOAM from brae's step RS against OpenFOAM continuous
+#   R   brae restarted from its own step RS against OpenFOAM restarted from its own, the steps after it
+#   O   brae from OpenFOAM's step RS against OpenFOAM from the same write, within BOUND_O
+#   B   OpenFOAM from brae's step RS against OpenFOAM from its own
 #   C, I, M, ME, A, R and B within BOUND.
 # CONTROLS, each a run that completes and must go red, past 10 x the bound of the arm it guards:
 #   BRAE_CONTROL_BACKWARD_V00_AS_V0=1                  C: both old levels weighted by V0
@@ -51,11 +54,9 @@ OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_BM_BOUND:-report}
 BOUND_O=${BRAE_BM_BOUND_O:-report}
-PREMISE=${BRAE_BM_PREMISE:-report}
 TIMES=${BRAE_BM_TIMES:-report}
 if [ "$BOUND" = report ]; then
     BOUND_O=report
-    PREMISE=report
     TIMES=report
 fi
 RS=${BRAE_BM_RESTART_STEP:-2}
@@ -200,6 +201,14 @@ def inPimple(key, value):
         assert n == 1, key
     open(p, 'w').write(s2)
 
+def finalMotion():
+    # a later outer corrector solves the motion on its Final entry, cellMotionUxFinal, which the tutorial does not name
+    p = d + '/system/fvSolution'
+    s = open(p).read()
+    s2, n = re.subn(r'(?m)^(\s*)cellMotionUx\s*$', r'\g<1>"cellMotionUx.*"', s)
+    assert n == 1, 'cellMotionUx'
+    open(p, 'w').write(s2)
+
 exec(sys.argv[2])
 EOF
 }
@@ -217,18 +226,18 @@ missing=""
 for f in U_0 Uf_0 V0 meshPhi; do
     [ -f "$W/of/$TR/$f" ] || missing="$missing $f"
 done
-if [ -z "$missing" ]; then
-    judge "P: OpenFOAM restarted from step $RS ($TR: U_0 Uf_0 V0 meshPhi written) against its continuous run" "$PREMISE" "$W/of" "$W/of_r" "$L"
-else
-    say "P: OpenFOAM wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR); missing:$missing" FAIL
-fi
+[ -z "$missing" ] && say "P: OpenFOAM wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR)" PASS \
+    || say "P: OpenFOAM wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR); missing:$missing" FAIL
+judge "P: OpenFOAM restarted from step $RS against its own continuous run (reported)" report "$W/of" "$W/of_r" "$L"
 variant "$W/of_i" "open(d + '/constant/dynamicMeshDict', 'a').write('\\nupdateControl   timeStep;\\nupdateInterval  2;\\n')"
 ofrun "$W/of_i" cont
 TI3=$(echo "$T" | cut -d, -f3)
 LI=$(echo "$T" | cut -d, -f4-)
-variant "$W/of_m" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes')"
+startFrom "$W/of_i" "$TI3" "$W/of_ir"
+ofrun "$W/of_ir" rest
+variant "$W/of_m" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); finalMotion()"
 ofrun "$W/of_m" cont
-variant "$W/of_me" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); \
+variant "$W/of_me" "inPimple('nOuterCorrectors', '2'); inPimple('moveMeshOuterCorrectors', 'yes'); finalMotion(); \
 p = d + '/system/fvSchemes'; s = open(p).read(); s = re.sub(r'(ddtSchemes\s*\{\s*default\s+)\w+;', r'\g<1>Euler;', s); open(p, 'w').write(s)"
 ofrun "$W/of_me" cont
 cp -r "$W/base" "$W/of_a"
@@ -251,7 +260,7 @@ brrun "$W/b_i" cont
 judge "I: updateInterval 2, brae against OpenFOAM, steps 1-6" "$BOUND" "$W/of_i" "$W/b_i" "$T"
 startFrom "$W/of_i" "$TI3" "$W/b_io"
 brrun "$W/b_io" rest
-judge "IO: updateInterval 2, brae from OpenFOAM's step 3 against OpenFOAM continuous" "$BOUND_O" "$W/of_i" "$W/b_io" "$LI"
+judge "IO: updateInterval 2, brae from OpenFOAM's step 3 against OpenFOAM from the same write" "$BOUND_O" "$W/of_ir" "$W/b_io" "$LI"
 cp -r "$W/of_m" "$W/b_m"
 rm -rf "$W/b_m/"[1-9]* "$W/b_m/"0.0* "$W/b_m/log."*
 brrun "$W/b_m" cont
@@ -262,10 +271,10 @@ brrun "$W/b_me" cont
 judge "ME: moveMeshOuterCorrectors under Euler, brae against OpenFOAM, steps 1-6" "$BOUND" "$W/of_me" "$W/b_me" "$T"
 startFrom "$W/b" "$TR" "$W/b_r"
 brrun "$W/b_r" rest
-judge "R: brae from its own step $RS against OpenFOAM continuous" "$BOUND" "$W/of" "$W/b_r" "$L"
+judge "R: brae from its own step $RS against OpenFOAM from its own" "$BOUND" "$W/of_r" "$W/b_r" "$L"
 startFrom "$W/of" "$TR" "$W/b_o"
 brrun "$W/b_o" rest
-judge "O: brae from OpenFOAM's step $RS against OpenFOAM continuous" "$BOUND_O" "$W/of" "$W/b_o" "$L"
+judge "O: brae from OpenFOAM's step $RS against OpenFOAM from the same write" "$BOUND_O" "$W/of_r" "$W/b_o" "$L"
 missing=""
 for f in U_0 Uf_0 V0 meshPhi; do
     [ -f "$W/b/$TR/$f" ] || missing="$missing $f"
@@ -274,7 +283,7 @@ done
     || say "B: brae wrote U_0 Uf_0 V0 meshPhi at step $RS ($TR); missing:$missing" FAIL
 startFrom "$W/b" "$TR" "$W/of_b"
 ofrun "$W/of_b" rest
-judge "B: OpenFOAM from brae's step $RS against OpenFOAM continuous" "$BOUND" "$W/of" "$W/of_b" "$L"
+judge "B: OpenFOAM from brae's step $RS against OpenFOAM from its own" "$BOUND" "$W/of_r" "$W/of_b" "$L"
 # A: adjustable deltaT, each write paired with OpenFOAM's by its index (a deltaT one ulp apart would name it otherwise)
 cp -r "$W/base" "$W/b_a"
 cp "$W/of_a/system/controlDict" "$W/b_a/system/controlDict"
@@ -316,12 +325,12 @@ for ctl in OLD_VOLUME_EVERY_MOVE OUTER_MOVE_OLD_POINTS_CURRENT; do
 done
 startFrom "$W/of" "$TR" "$W/c_lu"
 brrun "$W/c_lu" rest BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1
-red "control MOVING_RESTART_LEVELS_UNREAD on O" "$BOUND_O" "$W/of" "$W/c_lu" "$L"
+red "control MOVING_RESTART_LEVELS_UNREAD on O" "$BOUND_O" "$W/of_r" "$W/c_lu" "$L"
 cp -r "$W/base" "$W/c_nw"
 brrun "$W/c_nw" cont BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1
 startFrom "$W/c_nw" "$TR" "$W/c_nwof"
 ofrun "$W/c_nwof" rest
-red "control BACKWARD_NO_OLD_WRITE on B" "$BOUND" "$W/of" "$W/c_nwof" "$L"
+red "control BACKWARD_NO_OLD_WRITE on B" "$BOUND" "$W/of_r" "$W/c_nwof" "$L"
 
 echo "pimple_backward_moving_vs_openfoam: $([ $fail = 0 ] && echo PASS || echo FAIL) (work in $W)"
 exit $fail
