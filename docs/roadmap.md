@@ -42,10 +42,11 @@ Ordered by value against cost, not by ambition.
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
 - **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
   (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
-- **`backward` and `CrankNicolson` under a solid body's motion** — refused by name. They run the same code as on a
-  laplacian-moved mesh, but no gate holds them there yet. A moving-mesh restart from a write without the scheme's
-  levels is refused by name too: under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together or neither; under
-  CrankNicolson, `meshPhi`, `V0`, `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`.
+- **A moving mesh's restart, what remains** — refused by name: a solid body's restart under any scheme, and a
+  restart from a write without the scheme's levels: under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together
+  or neither; under CrankNicolson, `meshPhi`, `V0`, `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of
+  the solid-body motion functions brae has `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by
+  name.
 - **`rhoCentralFoam` on a moving mesh, tight solves** — `rho_central_moving_vs_openfoam` stays in the known-red set. Its
   iteration counts part from OpenFOAM serial's at the first mesh-motion solve (`cellMotionUx`, PCG to 1e-14). Two
   operation orders are localised: the laplacian coefficient's product order, and the form of the patch `deltaCoeffs`.
@@ -92,6 +93,11 @@ Ordered by value against cost, not by ambition.
   values of `ddtCorrDdt0(phi)` and `phi_0` are written and read as OpenFOAM writes them. On built 2-D channels,
   continuous at off-centring 0.9 and 1, under an adjustable time step and restarted both ways, every entry is within
   2.2e-10 of OpenFOAM (15.9 before).
+- **`backward` and `CrankNicolson` under a solid body's motion** — `pimpleFoam` runs them, with the moving-mesh forms
+  gated on a laplacian-moved mesh; they were refused by name until a gate held them. movingCone moved whole under
+  `oscillatingLinearMotion`, continuous and under an adjustable time step, is within 7.2e-10 of OpenFOAM under
+  backward and 3.3e-9 under CrankNicolson 0.9 and 1. mixerVesselAMI2D's rotor under backward is within 2.3e-5, as
+  under Euler (the cyclicAMI's weights). CrankNicolson on a moving mesh with a pair stays refused (above).
 - **`mean_velocity_force`** — resolved through PR #124, a test-only change: its checks were rebuilt for the pressure
   relaxation the PIMPLE corrector now applies. It passes in the release gate.
 - **`uniform_function1`** — a `uniformValue` given as an `expression` is evaluated; a Function1 brae cannot

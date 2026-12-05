@@ -186,6 +186,21 @@ set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 7
 add_test(NAME pimple_moving_ddt_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_ddt_refusal.sh)
 set_tests_properties(pimple_moving_ddt_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800 RESOURCE_LOCK brae_gpu
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+# backward and CrankNicolson 0.9 and 1 under a solid body's motion (movingCone moved whole, fixed and adjustable deltaT;
+# mixerVesselAMI2D's rotor under backward, refused by name under CrankNicolson), against OpenFOAM within 8e-9 (backward) and
+# 4e-8 (CrankNicolson), the rotor within 3e-4, one or two controls each (Arrhenius 6210643: worst 7.2e-10, 3.3e-9, rotor 2.3e-5).
+foreach(sbd_ddt IN ITEMS "backward" "CrankNicolson 0.9" "CrankNicolson 1")
+    if(sbd_ddt STREQUAL "backward")
+        set(sbd_name pimple_solid_body_backward_vs_openfoam)
+    elseif(sbd_ddt STREQUAL "CrankNicolson 0.9")
+        set(sbd_name pimple_solid_body_cranknicolson_vs_openfoam)
+    else()
+        set(sbd_name pimple_solid_body_cranknicolson1_vs_openfoam)
+    endif()
+    add_test(NAME ${sbd_name} COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_solid_body_ddt_vs_openfoam.sh)
+    set_tests_properties(${sbd_name} PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                         ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_SBD_DDT=${sbd_ddt}")
+endforeach()
 # a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
 add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
 set_tests_properties(pimple_mesh_update_control_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)

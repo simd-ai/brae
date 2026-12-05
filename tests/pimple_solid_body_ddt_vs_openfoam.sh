@@ -26,6 +26,12 @@
 #   CrankNicolson  BRAE_CONTROL_CN_MESH_PHI_RAW=1          the mesh flux Euler's, not meshPhiCN_0's blend
 #                  BRAE_CONTROL_CN_UF_DDTCORR_OMITTED=1    fvc::ddtCorr omitted
 # (BRAE_CONTROL_BACKWARD_V00_AS_V0 and BRAE_CONTROL_CN_DDT0_STATIC_FORM are blind here: the volumes do not change.)
+# MEASURED (Arrhenius 6210643, GH200), worst entry of each arm:
+#   backward           L 1.6e-10, LV 7.2e-10, RS 2.3e-5 (Euler on RS 2.3e-5); P 0.89; BACKWARD_MESH_PHI_RAW 0.67
+#   CrankNicolson 0.9  L 1.3e-9, LV 3.3e-9; P 2.8; CN_MESH_PHI_RAW 3.1, CN_UF_DDTCORR_OMITTED 12.2
+#   CrankNicolson 1    L 9.1e-10, LV 3.2e-9; P 3.4; CN_MESH_PHI_RAW 3.4, CN_UF_DDTCORR_OMITTED 11.1
+#   LV's write times equal OpenFOAM's under every scheme. BOUND ten times the scheme's worst L or LV (backward 8e-9,
+#   CrankNicolson 4e-8), RSBOUND ten times RS (3e-4), TIMES 1e-14. Develop 9ad656fc refused every arm by name.
 # BRAE_SBD_DDT is the ddt entry: backward (default), 'CrankNicolson 0.9', 'CrankNicolson 1'. BRAE_SBD_BOUND=report prints every
 # figure and judges none (how the bounds are measured); BRAE_SBD_KEEP keeps the work directory.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
@@ -37,15 +43,15 @@ CMP="$ROOT/tests/pimple_entry_compare.py"
 DDT=${BRAE_SBD_DDT:-backward}
 case "$DDT" in
     backward)
-        BOUND_DEFAULT=report
-        RSBOUND_DEFAULT=report
-        TIMES_DEFAULT=report
+        BOUND_DEFAULT=8e-9
+        RSBOUND_DEFAULT=3e-4
+        TIMES_DEFAULT=1e-14
         CONTROLS='BACKWARD_MESH_PHI_RAW'
         ;;
     'CrankNicolson 0.9'|'CrankNicolson 1')
-        BOUND_DEFAULT=report
+        BOUND_DEFAULT=4e-8
         RSBOUND_DEFAULT=-
-        TIMES_DEFAULT=report
+        TIMES_DEFAULT=1e-14
         CONTROLS='CN_MESH_PHI_RAW CN_UF_DDTCORR_OMITTED'
         ;;
     *)
