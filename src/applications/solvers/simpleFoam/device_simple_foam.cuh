@@ -313,12 +313,13 @@ public:
     // (GeometricField.C storeOldTime), so from the run's second step, or from the start when the restart read U_0
     // (readOldTimeIfPresent makes it AUTO_WRITE). brae wrote them from the first step: OpenFOAM restarted from brae's first
     // write of movingCone then took two old levels where its own write gives one, 1.1e+01 from its own restart at the next
-    // step (Arrhenius 6201123). CrankNicolson's are written as before. CONTROL BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1:
+    // step (Arrhenius 6201123). CrankNicolson's the same: its fvm::ddt asks for vf.oldTime().oldTime() from the first step
+    // (CrankNicolsonDdtScheme.C fvmDdt). CONTROL BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1:
     // from the first step, as before.
     bool oldLevelsWritten() const
     {
         static const bool firstStep = std::getenv("BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP") != nullptr;
-        return ddtScheme_ != DdtScheme::backward || firstStep || uAgeCount_ >= 2;
+        return !twoOldLevels() || firstStep || uAgeCount_ >= 2;
     }
     SurfaceScalarField meshPhiField(const std::vector<FvPatch>& fvp) const;
     // OF CorrectPhi (finiteVolume/cfdTools/general/CorrectPhi) + the pimpleFoam.C lines that wrap it.

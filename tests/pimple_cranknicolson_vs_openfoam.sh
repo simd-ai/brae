@@ -208,6 +208,25 @@ judge "O: brae from OpenFOAM's $T3 against OpenFOAM continuous" "$W/C9-of" "$W/O
 from "$W/B-of" "$W/C9-br" "$T3"; ofrun "$W/B-of"
 judge "B: OpenFOAM from brae's $T3 against OpenFOAM continuous" "$W/C9-of" "$W/B-of" "$AFTER"
 
+# ---- RESTART under CrankNicolson 0.9, from the FIRST write ---------------------------------------------------------------
+# OpenFOAM's first write holds ddt0(U|k|epsilon) and ddtCorrDdt0(U|phi), AUTO_WRITE from their creation, but no U_0, phi_0,
+# k_0 or epsilon_0: an old level takes its field's writeOpt at the storeOldTime after it has an old level of its own
+# (GeometricField.C storeOldTime), the second step's. Its restart from there is not its continuous run (both old levels
+# copies of the field read; the DDt0Fields read at 1 + ocCoeff), so each arm is judged against that restart.
+T1=$(tlist "$W/C9-of" | cut -d, -f1)
+AFTER1=$(tlist "$W/C9-of" | cut -d, -f2-)
+ofw1=$(ls "$W/C9-of/$T1" | sort | tr '\n' ' ')
+brw1=$(ls "$W/C9-br/$T1" | sort | tr '\n' ' ')
+[ "$brw1" = "$ofw1" ] && say "W1: brae writes the files OpenFOAM writes at $T1 ($brw1)" PASS \
+                      || say "W1: brae writes the files OpenFOAM writes at $T1 (brae: $brw1; OpenFOAM: $ofw1)" FAIL
+from "$W/R1-of" "$W/C9-of" "$T1"; ofrun "$W/R1-of"
+from "$W/R1-br" "$W/C9-br" "$T1"; brrun "$W/R1-br"
+judge "R1: brae restarted from its own $T1 against OpenFOAM from its own" "$W/R1-of" "$W/R1-br" "$AFTER1"
+from "$W/O1-br" "$W/C9-of" "$T1"; brrun "$W/O1-br"
+judge "O1: brae from OpenFOAM's $T1 against OpenFOAM from the same write" "$W/R1-of" "$W/O1-br" "$AFTER1"
+from "$W/B1-of" "$W/C9-br" "$T1"; ofrun "$W/B1-of"
+judge "B1: OpenFOAM from brae's $T1 against OpenFOAM from its own" "$W/R1-of" "$W/B1-of" "$AFTER1"
+
 # PREMISE: the term moves OpenFOAM
 stage "$W/C9-of-n" "CrankNicolson 0.9" no
 ofrun "$W/C9-of-n"
@@ -235,6 +254,13 @@ brrun "$W/ctl-o2" BRAE_CONTROL_BACKWARD_NO_OLD_READ=1
 w=$(worst "$W/C9-of" "$W/ctl-o2" "$AFTER" $FIELDS)
 gt "${w%% *}" "$CB" && say "control BRAE_CONTROL_BACKWARD_NO_OLD_READ=1: O goes red ($w)" PASS \
                     || say "control BRAE_CONTROL_BACKWARD_NO_OLD_READ=1: O goes red ($w)" FAIL
+
+stage "$W/C9-fw" "CrankNicolson 0.9" yes
+brrun "$W/C9-fw" BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1
+from "$W/ctl-b1" "$W/C9-fw" "$T1"; ofrun "$W/ctl-b1"
+w=$(worst "$W/R1-of" "$W/ctl-b1" "$AFTER1" $FIELDS)
+gt "${w%% *}" "$CB" && say "control BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1: B1 goes red ($w)" PASS \
+                    || say "control BRAE_CONTROL_OLD_LEVEL_WRITE_FIRST_STEP=1: B1 goes red ($w)" FAIL
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
