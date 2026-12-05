@@ -780,6 +780,46 @@ try
             solver.setFaceVelocity(Uf, fvp);
             std::printf("  Uf read from %s/Uf\n", startStr.c_str());
         }
+        // ...and the rest of a moving start as OpenFOAM reads it: meshPhi (fvMesh.C:329-350), the mesh flux the first step ages
+        // into mesh.phi().oldTime() (backward's meshPhi blends it); V0 (fvMesh.C:306-325), with V00 made from it; and Uf_0
+        // (readOldTimeIfPresent), the old level the first step ages into the old-old one, which backward's fvc::ddtCorr reads.
+        // brae read none of them, which a restart under Euler does not use. CONTROL BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD=1:
+        // none read, as before.
+        static const bool levelsUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_LEVELS_UNREAD") != nullptr;
+        const auto has = [&fieldDir](const std::string& name)
+        {
+            return std::filesystem::exists(fieldDir + "/" + name) || std::filesystem::exists(fieldDir + "/" + name + ".gz");
+        };
+        if (!levelsUnread && has("meshPhi"))
+        {
+            const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhi", fvp, m.nInternalFaces());
+            std::vector<scalar> flat(mpf.internal);
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const std::vector<scalar>& b = pi < mpf.boundary.size() ? mpf.boundary[pi] : std::vector<scalar>{};
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    flat.push_back(static_cast<std::size_t>(i) < b.size() ? b[static_cast<std::size_t>(i)] : scalar(0));
+                }
+            }
+            if (flat.size() != static_cast<std::size_t>(m.nFaces()))
+            {
+                throw std::runtime_error("gpuPimpleFoam: " + fieldDir + "/meshPhi holds " + std::to_string(flat.size())
+                                         + " values for " + std::to_string(m.nFaces()) + " faces");
+            }
+            solver.setMeshPhiRead(flat);
+            std::printf("  meshPhi read from %s/meshPhi\n", startStr.c_str());
+        }
+        if (!levelsUnread && has("V0"))
+        {
+            solver.setOldVolumesRead(readInternalScalarField(fieldDir + "/V0", static_cast<std::size_t>(nC)));
+            std::printf("  V0 read from %s/V0\n", startStr.c_str());
+        }
+        if (!levelsUnread && ufRead && !ufUnread && ddtScheme == DdtScheme::backward && has("Uf_0"))
+        {
+            solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces()), fvp, true);
+            std::printf("  Uf_0 read from %s/Uf_0\n", startStr.c_str());
+        }
     }
     if (phiHadCoupledValues)
     {
@@ -897,6 +937,10 @@ try
             // the levels carried across, and a refusal for any other: OpenFOAM's first restarted step reads every <field>_0 in
             // the start (a tracer's, kOmegaSSTLM's, sigma's, a moving mesh's Uf_0), and brae would run those from copies
             std::set<std::string> carried = {"U_0", "phi_0"};
+            if (meshMotion.active || vclMotion.active)
+            {
+                carried.insert("Uf_0");   // read beside Uf (above)
+            }
             const std::string turbName = ctl.sa ? std::string("nuTilda") : std::string("k");
             const bool turbLevels = ctl.turbulent && !ctl.les;
             if (turbLevels)
@@ -1359,6 +1403,21 @@ try
                 {
                     writeSurfaceVectorField(outDir + "/Uf", uf.internal, uf.boundary, fvp, precision, "[0 1 -1 0 0 0 0]", "Uf");
                 }
+                // backward's restart levels on a moving mesh, written as OpenFOAM writes them: V0 once V00 has been asked for
+                // (fvMesh.C:1110-1114), Uf_0 once it has an old level of its own (GeometricField::storeOldTime). CONTROL
+                // BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1 (above): neither, as before.
+                static const bool noMovingOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
+                const std::vector<scalar> v0 = solver.oldVolumesForWrite();
+                if (!noMovingOldWrite && !v0.empty())
+                {
+                    writeInternalScalarFieldRaw(outDir + "/V0", "V0", "[0 3 0 0 0 0 0]", v0, precision);
+                }
+                if (!noMovingOldWrite && solver.faceVelocityOldWritten())
+                {
+                    const SurfaceVectorField uf0 = solver.faceVelocity(fvp, true);
+                    writeSurfaceVectorField(outDir + "/Uf_0", uf0.internal, uf0.boundary, fvp, precision, "[0 1 -1 0 0 0 0]",
+                                            "Uf_0");
+                }
                 if (vclSolver)
                 {
                     vclSolver->writeFields(outDir, tname, precision, fvp);
@@ -1693,13 +1752,14 @@ try
             }
             if (meshMoving && !nonUpdateAsBefore && (meshMotion.active || vclMotion.active))
             {
-                solver.zeroMeshPhi(m.nFaces());
-                const std::vector<scalar> zeroPhi(static_cast<std::size_t>(m.nFaces()), scalar(0));
+                solver.zeroMeshPhi(m.nFaces(), deltaT);
+                // fvc::meshPhi(U): zero under Euler; backward's -c*mesh.phi().oldTime(), the last move's flux, is not
+                const std::vector<scalar> stepPhi = solver.schemeMeshPhi();
                 for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                 {
                     if (!mwvPatch[pi]) continue;
                     const std::vector<vector> Uw = movingWallVelocity(
-                        m, fvp[pi].start, fvp[pi].size, lastOldPoints, m.points(), zeroPhi, g.Sf(), g.magSf(), deltaT);
+                        m, fvp[pi].start, fvp[pi].size, lastOldPoints, m.points(), stepPhi, g.Sf(), g.magSf(), deltaT);
                     solver.setPatchVelocity(static_cast<label>(pi), Uw);
                 }
                 solver.refreshWallData(m, g, fvp);
@@ -1710,18 +1770,26 @@ try
             }
             return;
         }
+        // polyMesh::movePoints keeps the old points of the step's first move at a later one in the same step
+        // (curMotionTimeIndex_, polyMesh.C:1194-1213): the swept volumes, the mesh flux and movingWallVelocity's Up of a
+        // moveMeshOuterCorrectors move are the whole step's. brae took the points the last corrector left. CONTROL
+        // BRAE_CONTROL_OUTER_MOVE_OLD_POINTS_CURRENT=1: the current points, as before.
+        static const bool outerOldPointsCurrent = std::getenv("BRAE_CONTROL_OUTER_MOVE_OLD_POINTS_CURRENT") != nullptr;
+        const bool laterMove = lastMoveIndex == updateIndex && !outerOldPointsCurrent && !lastOldPoints.empty();
         if (meshMotion.active)
         {
-            const std::vector<vector> oldPoints = m.points();
+            const std::vector<vector> curPts = m.points();
+            const std::vector<vector> oldPoints = laterMove ? lastOldPoints : curPts;
             // Only the zone's points move (OF zoneMotion + solidBodyMotionSolver::curPoints). Moving
             // the whole mesh instead would rotate the stationary half of the domain with the rotor.
             const std::vector<vector> newPoints =
-                curPoints(points0, oldPoints, movingPts, meshMotion.motion, t);
+                curPoints(points0, curPts, movingPts, meshMotion.motion, t);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);        // host geometry (+ACMI split at time t), then device
             rebuildMovedPatches();
-            const std::vector<scalar> mp =
-                solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            // fvc::meshPhi(U), the flux movingWallVelocity takes the wall's normal velocity from
+            const std::vector<scalar> mp = solver.schemeMeshPhi();
             meshMoving = true;
             lastOldPoints = oldPoints;
             lastMoveIndex = updateIndex;
@@ -1747,14 +1815,16 @@ try
         {
             // OF pimpleFoam calls mesh.update() at the same place: the motion is SOLVED on the mesh as
             // it stands, then the points move, then everything geometric is rebuilt.
-            const std::vector<vector> oldPoints = m.points();
+            const std::vector<vector> oldPoints = laterMove ? lastOldPoints : m.points();
             const std::vector<vector> newPoints = vclSolver
                 ? vclSolver->newPoints(t, deltaT, m, g, fvp)
                 : velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);
             rebuildMovedPatches();
-            const std::vector<scalar> mp = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            const std::vector<scalar> mpRaw = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            // fvc::meshPhi(U), the flux movingWallVelocity takes the wall's normal velocity from
+            const std::vector<scalar> mp = solver.schemeMeshPhi();
             meshMoving = true;
             lastOldPoints = oldPoints;
             lastMoveIndex = updateIndex;
@@ -1776,7 +1846,7 @@ try
                 stageDump("stage_points_x" + sfx, px);
                 stageDump("stage_points_y" + sfx, py);
                 stageDump("stage_points_z" + sfx, pz);
-                stageDump("stage_meshPhi" + sfx, mp);
+                stageDump("stage_meshPhi" + sfx, mpRaw);
             }
             // movingWallVelocity: the wall's own velocity comes from how far ITS faces moved, and on
             // this solver that is the whole driving force -- movingCone has no inlet, the piston IS the

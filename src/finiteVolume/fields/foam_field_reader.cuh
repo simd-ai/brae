@@ -875,6 +875,35 @@ inline PatchExprSpec readPatchFunction1Dict(
     return spec;
 }
 
+// A DimensionedField's values: V0, whose list is `value` at the top level and which has no boundaryField (fvMesh.C:306-325
+// reads it). A uniform value is spread over nCells.
+inline std::vector<scalar> readInternalScalarField(const std::string& path, std::size_t nCells)
+{
+    TokenStream ts(path, /*expandVars=*/true);
+    bool uniform = false;
+    scalar uniformValue = 0;
+    std::vector<scalar> list;
+    while (!ts.eof())
+    {
+        if (ts.next() == "value")
+        {
+            readUniformOrList(ts, uniform, uniformValue, list);
+            ts.expect(";");
+            if (uniform)
+            {
+                list.assign(nCells, uniformValue);
+            }
+            if (list.size() != nCells)
+            {
+                throw std::runtime_error("readInternalScalarField: " + path + " holds " + std::to_string(list.size())
+                                         + " values for " + std::to_string(nCells) + " cells");
+            }
+            return list;
+        }
+    }
+    throw std::runtime_error("readInternalScalarField: " + path + " has no value entry");
+}
+
 template <typename T>
 inline FieldData<T> readField(const std::string& path)
 {

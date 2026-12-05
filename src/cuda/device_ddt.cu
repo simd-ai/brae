@@ -32,6 +32,21 @@ __global__ void ddtSourceKernel(
     source[i] += V[i] * s;
 }
 
+// backward on a moving mesh: source[i] += rho*(rDeltaT*(coefft0*old[i]*V0[i] - coefft00*old2[i]*V00[i])), each product
+// in OpenFOAM's order (backwardDdtScheme.C fvmDdt: rDeltaT*(coefft0*vf0*V0 - coefft00*vf00*V00))
+__global__ void ddtSourceMovingKernel(
+    int n, scalar rDeltaT, scalar coefft0, scalar coefft00, scalar rho,
+    const scalar* __restrict__ V0, const scalar* __restrict__ V00,
+    const scalar* __restrict__ old, const scalar* __restrict__ old2,
+    scalar* __restrict__ source)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar a = (coefft0 * old[i]) * V0[i];
+    const scalar b = (coefft00 * old2[i]) * V00[i];
+    source[i] += rho * (rDeltaT * (a - b));
+}
+
 // CrankNicolson ddt0 recurrence: ddt0[i] = a*(old[i] - old2[i]) - oc*ddt0[i]   with a = coefft*rDeltaT0. In place.
 __global__ void ddt0UpdateKernel(
     int n, scalar a, scalar oc, const scalar* __restrict__ old, const scalar* __restrict__ old2, scalar* __restrict__ ddt0)
@@ -54,10 +69,17 @@ void deviceFvmDdtDiag(
 void deviceFvmDdtSource(
     const DeviceBuffer<scalar>& V, const DdtCoeffs& c, scalar rho,
     const DeviceBuffer<scalar>& psiOld, const DeviceBuffer<scalar>& psiOld2, DeviceBuffer<scalar>& source,
-    const DeviceBuffer<scalar>* ddt0)
+    const DeviceBuffer<scalar>* ddt0, const DeviceBuffer<scalar>* V00)
 {
     if (!c.active) return;
     const int n = static_cast<int>(V.size());
+    if (V00 && V00->size() && !c.cn && psiOld2.size())
+    {
+        ddtSourceMovingKernel<<<nBlocks(n), TPB>>>(n, c.rDeltaT, c.coefft0, c.coefft00, rho, V.data(), V00->data(),
+                                                   psiOld.data(), psiOld2.data(), source.data());
+        cudaCheck(cudaGetLastError(), "fvmDdtSourceMoving");
+        return;
+    }
     const scalar b0  = c.rDeltaT * rho * c.coefft0;
     const scalar b00 = c.rDeltaT * rho * c.coefft00;
     const scalar dc  = rho * c.ocCoeff;                                    // CrankNicolson ddt0 weight

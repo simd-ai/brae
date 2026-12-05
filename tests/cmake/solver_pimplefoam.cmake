@@ -269,6 +269,13 @@ add_test(NAME pimple_backward_wedge_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DI
 set_tests_properties(pimple_backward_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# backward on a MOVING mesh (movingCone as shipped): the old-old volumes, backward's mesh flux, the restart levels (meshPhi, V0,
+# Uf_0) and later outer correctors' moves, continuous, at intervals, under an adjustable deltaT and restarted both ways against
+# OpenFOAM, six controls.
+add_test(NAME pimple_backward_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
+set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # controlDict's deltaT and end of run on RAS/pitzDaily: deltaT required, endTime by OpenFOAM's stopAt rule, a run with nothing to
 # do ends cleanly and writes nothing (a restart from past the end included), an unported stopAt refused; each arm against
 # OpenFOAM's own behaviour, one control.
