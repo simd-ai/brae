@@ -1723,7 +1723,8 @@ SimplecSnGrad simplecSnGrad(
         {
             const ScalarDdt sDdt{ ddtc, &sigOld_[k],
                                   sigOld2_[k].size() ? &sigOld2_[k] : nullptr,
-                                  ddtc.cn ? &sigddt0_[k] : nullptr };
+                                  ddtc.cn ? &sigddt0_[k] : nullptr,
+                                  oldVolumes() };
             deviceSolveScalarTransport(
                 dm, dbSig_[k], sig_[k], "sigma", zeroD, phiInt_, phiBnd_, divU,
                 /*bounded=*/false, /*limited=*/vanAlbada, /*linearUpwind=*/false, /*nonOrth=*/false,
@@ -1927,10 +1928,10 @@ SimplecSnGrad simplecSnGrad(
             const bool steadyDdt = (ddtScheme_ == DdtScheme::steadyState) && steadyTurbulenceDdtActive();
             const DdtCoeffs ddtc = steadyDdt ? ddtCoeffs(steadyTurbDdt_, steadyTurbDeltaT_, scalar(0))
                                              : ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
-            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr };
-            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr };
-            const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr };   // kOmegaSSTLM
-            const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr };
+            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr, oldVolumes() };
+            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr, oldVolumes() };
+            const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr, oldVolumes() };   // kOmegaSSTLM
+            const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr, oldVolumes() };
             // The two-equation closures' gradients, each from its own fvSchemes entry (scheme_parse.cuh). A grad(k) or
             // grad(epsilon|omega) these closures do not compute is refused here, where the gradient is taken.
             if (!ctl_.sa && !ctl_.gradTurbUncomputed.empty())
@@ -7213,7 +7214,8 @@ SimplecSnGrad simplecSnGrad(
             const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
             sDdt = ScalarDdt{ ddtc, old,
                               (two && old2 && old2->size()) ? old2 : nullptr,
-                              (ddtc.cn && ddt0) ? ddt0 : nullptr };
+                              (ddtc.cn && ddt0) ? ddt0 : nullptr,
+                              oldVolumes() };
         }
 
         // grad(<field>) under its own gradSchemes entry, from the field as this solve finds it: what limitedLinear's

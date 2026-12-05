@@ -113,6 +113,9 @@ struct ScalarDdt
     const DeviceBuffer<scalar>* old  = nullptr;
     const DeviceBuffer<scalar>* old2 = nullptr;
     const DeviceBuffer<scalar>* ddt0 = nullptr;   // CrankNicolson stored old ddt (that scalar's ddt0_ member); null otherwise
+    // the old-time volumes V0 on a moving mesh: Euler's fvm::ddt takes rDeltaT*vf.oldTime()*mesh.V0() as its source
+    // (EulerDdtScheme.C:383-388); null on a static mesh, where V0 is V
+    const DeviceBuffer<scalar>* V0   = nullptr;
 };
 
 // The two halves of deviceFvmDdt, split for the vector momentum predictor where the ddt DIAGONAL is shared across the 3

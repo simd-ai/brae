@@ -1165,6 +1165,15 @@ private:
     // OF fvMesh::movePoints does storeOldVol(V()) BEFORE moving: the ddt source needs V^{n-1} while the
     // diagonal uses V^n. Empty on a fixed mesh, where both are the same buffer and nothing changes.
     DeviceBuffer<scalar> Vold_;
+    // V0 for a transported scalar's fvm::ddt (k, epsilon, omega, nuTilda, sigma, ReThetat, gammaInt, a tracer): Vold_ once
+    // the mesh has moved, else null (V0 is V). Those solves took V, so on movingCone under kOmegaSST, three steps at 5e-6, k
+    // was 4.2e-3 off OpenFOAM at the first step (1.8e-2 in a cell) and nut 4.7e-2, against 1.1e-10 and 3.5e-9 on the same
+    // case on a static mesh. CONTROL BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME=1: V, as before.
+    const DeviceBuffer<scalar>* oldVolumes() const
+    {
+        static const bool currentVolume = std::getenv("BRAE_CONTROL_SCALAR_DDT_CURRENT_VOLUME") != nullptr;
+        return (Vold_.size() && !currentVolume) ? &Vold_ : nullptr;
+    }
     std::vector<label> patchStart_;   // DeviceBoundary face offset per patch
     DeviceBuffer<scalar> nutBndFile_;   // nut's own boundaryField (OF reads nut_b from here, not cells)
     SpaldingFaceControls spaldingControls_;   // each nutUSpaldingWallFunction patch's own tolerance and maxIter, per boundary face
