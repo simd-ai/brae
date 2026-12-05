@@ -1522,6 +1522,51 @@ inline void writeSurfaceVectorField(
     finishFoamFile(outPath, inMemory, buffer, file, t0);
 }
 
+// Write a field's INTERNAL part alone, a DimensionedField: `volScalarField::Internal`, which is V0 (fvMesh::writeObject writes
+// it once V00 has been asked for, fvMesh.C:1110-1114; fvMesh.C:306-325 reads it back). Its list is `value`, not
+// `internalField`, and it has no boundaryField.
+inline void writeInternalScalarFieldRaw(
+    const std::string& outPath,
+    const std::string& objectName,
+    const std::string& dims,
+    const std::vector<scalar>& values,
+    int precision = 16)
+{
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
+    FoamFileBuffer buffer;
+    std::ofstream file;
+    std::ostream mem(&buffer);
+    if (!inMemory)
+    {
+        file.open(outPath);
+        if (!file)
+        {
+            throw std::runtime_error("writeInternalScalarFieldRaw: cannot write " + outPath);
+        }
+    }
+    std::ostream& out = inMemory ? mem : static_cast<std::ostream&>(file);
+    out << std::setprecision(precision);
+    out << foamHeaderInFormat(std::string("FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       ")
+                              + "volScalarField::Internal;\n    object      " + objectName + ";\n}", fieldWriteFormat().binary)
+        << "\n\n";
+    out << "dimensions      " << dims << ";\n\n";
+    if (fieldWriteFormat().binary)
+    {
+        out << "value           nonuniform " << foamListType(scalar{});
+        writeFoamBinaryList(out, values.data(), values.size());
+        out << ";\n";
+    }
+    else
+    {
+        out << "value           nonuniform " << foamListType(scalar{}) << "\n" << values.size() << "\n(\n";
+        writeFoamValues(out, values.data(), values.size(), '\n');
+        out << ")\n;\n";
+    }
+    out << "\n\n// ************************************************************************* //\n";
+    finishFoamFile(outPath, inMemory, buffer, file, t0);
+}
+
 // Write a vol field with NO template (the CrankNicolson ddt0 fields, which have no 0/ prototype): a constructed OF header
 // (class from T, the given object name + dimensions), the internalField, and a minimal boundaryField (constraint patches
 // keep their type; every other patch is `calculated` with a zero uniform value). Loads in any OF reader; on a brae

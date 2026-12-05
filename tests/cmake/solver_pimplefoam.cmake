@@ -177,10 +177,13 @@ set_tests_properties(pimple_mapped_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE
 # a misspelled PIMPLE keyword (nCOrrectors) ignored with a warning, as OpenFOAM ignores it; read as an alias as the control.
 add_test(NAME pimple_ncorrectors_typo_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ncorrectors_typo_vs_openfoam.sh)
 set_tests_properties(pimple_ncorrectors_typo_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
-# a moving mesh's restart refused by name (brae's write and OpenFOAM's), a static one's allowed; the old behaviour as the control.
+# the moving-mesh restarts still refused by name (no points at the start, a solid body's, backward or CrankNicolson from a write
+# without its old levels), backward's from its first and second writes, CrankNicolson's from its first and a static one's
+# allowed; the old behaviour as the control.
 add_test(NAME pimple_moving_restart_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_refusal.sh)
 set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
-# backward and CrankNicolson on a moving mesh refused by name; the control shows what the refusal prevents against OpenFOAM.
+# backward and CrankNicolson under a solid body's motion refused by name, both run on a laplacian-moved mesh; the control lifts
+# the refusals.
 add_test(NAME pimple_moving_ddt_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_ddt_refusal.sh)
 set_tests_properties(pimple_moving_ddt_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800 RESOURCE_LOCK brae_gpu
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
@@ -267,6 +270,41 @@ set_tests_properties(pimple_backward_restart_vs_openfoam PROPERTIES SKIP_RETURN_
 # a fixed and an adjustable deltaT, and restarts both ways against OpenFOAM's continuous run, three controls.
 add_test(NAME pimple_backward_wedge_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_wedge_vs_openfoam.sh)
 set_tests_properties(pimple_backward_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# backward on a MOVING mesh (movingCone as shipped): the old-old volumes, backward's mesh flux, the restart levels (meshPhi, V0,
+# Uf_0) and later outer correctors' moves, continuous, at intervals, under an adjustable deltaT and restarted both ways against
+# OpenFOAM within 2e-8 (from the first write and from step 2), nine controls.
+# The same gate under CrankNicolson 0.9 and 1, its restarts against OpenFOAM's restart from the same write (OpenFOAM's
+# CrankNicolson writes no phi_0 at step 2), five controls, within backward's bounds (Arrhenius 6203747: C 7.6e-10 and 1.1e-9,
+# O 6.1e-10 and 7.2e-10, A 4.7e-9 and 1.26e-8).
+add_test(NAME pimple_cranknicolson_wedge_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_wedge_vs_openfoam.sh)
+set_tests_properties(pimple_cranknicolson_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BW_DDT=CrankNicolson 0.9")
+add_test(NAME pimple_cranknicolson1_wedge_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_wedge_vs_openfoam.sh)
+set_tests_properties(pimple_cranknicolson1_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BW_DDT=CrankNicolson 1")
+
+add_test(NAME pimple_backward_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
+set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The mesh motion on PIMPLE's last outer corrector solves cellMotionUx on its Final entry (movingCone, Euler): nOuterCorrectors 1
+# without one refused by name as OpenFOAM stops, every move and the second corrector's under moveMeshOuterCorrectors on a
+# two-iteration Final entry against OpenFOAM within 3e-8, one control.
+# The same gate under CrankNicolson 0.9 (its ddt0 weighted by V0 and V00, meshPhiCN_0, fvcDdtUfCorr and their restart levels),
+# ten controls, every arm within 2e-8 (Arrhenius 6203747: C 1.3e-9, R 7.3e-10, O 6.8e-10, A 6.2e-9).
+add_test(NAME pimple_cranknicolson_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
+set_tests_properties(pimple_cranknicolson_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BM_DDT=CrankNicolson 0.9")
+# Under CrankNicolson 1, every arm within 2e-8 but the adjustable deltaT's, 2.9e-8: p alone, growing over the 24 writes, as
+# OpenFOAM's own p moves 1.7e-8 there with PCG/DIC in place of GAMG (Arrhenius 6204511). Its bound ten times what it measured.
+add_test(NAME pimple_cranknicolson1_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
+set_tests_properties(pimple_cranknicolson1_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BM_DDT=CrankNicolson 1;BRAE_BM_BOUND_A=3e-7")
+
+add_test(NAME pimple_motion_final_entry_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_motion_final_entry_vs_openfoam.sh)
+set_tests_properties(pimple_motion_final_entry_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # controlDict's deltaT and end of run on RAS/pitzDaily: deltaT required, endTime by OpenFOAM's stopAt rule, a run with nothing to

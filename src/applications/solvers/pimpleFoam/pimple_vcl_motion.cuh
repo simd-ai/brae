@@ -26,10 +26,12 @@ public:
         const std::vector<FvPatch>& patches);
     ~PimpleVclMotion();
 
-    // motionSolver::newPoints() at `time` (the step's new time) with `deltaT`, on the mesh before the move
+    // motionSolver::newPoints() at `time` (the step's new time) with `deltaT`, on the mesh before the move;
+    // finalIteration selects cellMotionU<c>Final, as on PIMPLE's last outer corrector
     std::vector<vector> newPoints(
         scalar time,
         scalar deltaT,
+        bool finalIteration,
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& patches);

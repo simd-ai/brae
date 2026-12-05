@@ -1187,7 +1187,8 @@ void deviceKOmegaSSTCorrect(
     scalar lapLimit,                         // see the declaration
     const DeviceBuffer<scalar>* kBndStored,
     const DeviceBuffer<scalar>* omegaBndStored,
-    const std::function<void()>* kUpdateAtKEqn)
+    const std::function<void()>* kUpdateAtKEqn,
+    const DeviceBuffer<scalar>* divUAbsolute)
 {
     requireTurbGradLimits(gradLim, "deviceKOmegaSSTCorrect");
     const int nC = dm.nCells;
@@ -1234,9 +1235,17 @@ void deviceKOmegaSSTCorrect(
         if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);
         if (cyc && cyc->n) interfaceAddDiv(*cyc, dm.V, divU);
     }
+    else if (divUAbsolute)
+    {
+        deviceCopy(divU, *divUAbsolute);   // a moving mesh: the absolute flux's (see the declaration)
+    }
     else
     {
         deviceCopy(divU, divPhi);   // incompressible: the two fluxes are the same field, bit-identical
+    }
+    if (divUAbsolute && rho && rhoBnd && rhoBnd->size())
+    {
+        throw std::runtime_error("brae: deviceKOmegaSSTCorrect: an absolute divU on a compressible mesh (no compressible solver moves its mesh)");
     }
     DeviceBuffer<scalar> S2;
     deviceS2(gradU, nC, S2);

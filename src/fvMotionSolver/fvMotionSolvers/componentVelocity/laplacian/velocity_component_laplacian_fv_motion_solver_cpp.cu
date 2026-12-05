@@ -1,5 +1,6 @@
 #include "velocity_component_laplacian_fv_motion_solver_cpp.cuh"
 #include "inter_phase_time.cuh"   // BRAE_INTER_PHASE_TIME (off by default)
+#include <cstdlib>
 #include <optional>
 #include "face_cpp.cuh"
 #include "foam_field_reader.cuh"
@@ -120,30 +121,50 @@ std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> VelocityComponentLapla
             std::string(WHO) + pm + " does not exist. componentVelocityMotionSolver reads it with MUST_READ.");
     }
 
-    // fvSolution's cellMotionU<c>: PCG with DIC
+    // fvSolution's cellMotionU<c>, and cellMotionU<c>Final for a solve on PIMPLE's last outer corrector: PCG with DIC.
+    // The Final entry was not read, so a move on the last corrector (nOuterCorrectors 1, or moveMeshOuterCorrectors)
+    // solved on the other entry's settings, and ran where OpenFOAM stops for want of it. CONTROL
+    // BRAE_CONTROL_MOTION_FINAL_ENTRY_IGNORED=1: the cellMotionU<c> entry on every solve, as before.
     {
         const FoamDict fvSolution = readDict(caseDir + "/system/fvSolution");
         const FoamDict* solvers = fvSolution.subDict("solvers");
+        // the entry `name`, or why it cannot be solved with
+        auto readEntry = [&](const std::string& name, PcgEntry& e) -> std::string
+        {
+            const FoamDict* d = solvers ? solvers->subDict(name) : nullptr;
+            if (!d)
+            {
+                return std::string(WHO) + "system/fvSolution has no solver entry for `" + name + "`. "
+                       "solution::solverDict reads it with a mandatory lookup.";
+            }
+            const std::string solver = d->wordOr("solver", "");
+            const std::string pre = d->wordOr("preconditioner", "");
+            if (solver != "PCG" || pre != "DIC")
+            {
+                return std::string(WHO) + "system/fvSolution solves `" + name + "` with `solver " + solver +
+                       "; preconditioner " + pre + "`. Only PCG with DIC is ported for this equation.";
+            }
+            e.tolerance = d->scalarOr("tolerance", scalar(1e-6));
+            e.relTol = d->scalarOr("relTol", scalar(0));
+            e.maxIter = static_cast<int>(d->scalarOr("maxIter", scalar(1000)));
+            e.minIter = static_cast<int>(d->scalarOr("minIter", scalar(0)));
+            return std::string();
+        };
         const std::string name = "cellMotionU" + s->cmptName_;
-        const FoamDict* d = solvers ? solvers->subDict(name) : nullptr;
-        if (!d)
+        const std::string why = readEntry(name, s->entry_);
+        if (!why.empty())
         {
-            throw std::runtime_error(
-                std::string(WHO) + "system/fvSolution has no solver entry for `" + name + "`. "
-                "solution::solverDict reads it with a mandatory lookup.");
+            throw std::runtime_error(why);
         }
-        const std::string solver = d->wordOr("solver", "");
-        const std::string pre = d->wordOr("preconditioner", "");
-        if (solver != "PCG" || pre != "DIC")
+        static const bool finalIgnored = std::getenv("BRAE_CONTROL_MOTION_FINAL_ENTRY_IGNORED") != nullptr;
+        if (finalIgnored)
         {
-            throw std::runtime_error(
-                std::string(WHO) + "system/fvSolution solves `" + name + "` with `solver " + solver +
-                "; preconditioner " + pre + "`. Only PCG with DIC is ported for this equation.");
+            s->entryFinal_ = s->entry_;
         }
-        s->tolerance_ = d->scalarOr("tolerance", scalar(1e-6));
-        s->relTol_ = d->scalarOr("relTol", scalar(0));
-        s->maxIter_ = static_cast<int>(d->scalarOr("maxIter", scalar(1000)));
-        s->minIter_ = static_cast<int>(d->scalarOr("minIter", scalar(0)));
+        else
+        {
+            s->finalRefusal_ = readEntry(name + "Final", s->entryFinal_);
+        }
     }
 
     // fvSchemes' laplacian(diffusivity,cellMotionU) (the name fvm::laplacian is given)
@@ -341,6 +362,7 @@ void VelocityComponentLaplacianFvMotionSolver::diffusivityCorrect(
 
 void VelocityComponentLaplacianFvMotionSolver::solve(
     scalar time,
+    bool finalIteration,
     const PrimitiveMesh& m,
     const FvGeometry& g,
     const std::vector<FvPatch>& patches)
@@ -391,7 +413,13 @@ void VelocityComponentLaplacianFvMotionSolver::solve(
     std::vector<scalar> psi = cellMotionU_;
     ph.reset();
     ph.emplace("motion solver: PCG");
-    lastSolve_ = pcg(M, psi, m, patches, tolerance_, relTol_, maxIter_, minIter_);
+    if (finalIteration && !finalRefusal_.empty())
+    {
+        throw std::runtime_error(finalRefusal_ + " The mesh moves on the last PIMPLE outer corrector, where "
+                                 "fvMatrix::solverDict() selects the Final entry.");
+    }
+    const PcgEntry& e = finalIteration ? entryFinal_ : entry_;
+    lastSolve_ = pcg(M, psi, m, patches, e.tolerance, e.relTol, e.maxIter, e.minIter);
     ph.reset();
     cellMotionU_ = psi;
 
@@ -446,6 +474,7 @@ std::vector<vector> VelocityComponentLaplacianFvMotionSolver::curPoints(
 std::vector<vector> VelocityComponentLaplacianFvMotionSolver::newPoints(
     scalar time,
     scalar deltaT,
+    bool finalIteration,
     const PrimitiveMesh& m,
     const FvGeometry& g,
     const std::vector<FvPatch>& patches)
@@ -454,7 +483,7 @@ std::vector<vector> VelocityComponentLaplacianFvMotionSolver::newPoints(
     {
         throw std::runtime_error(std::string(WHO) + "newPoints() before attach().");
     }
-    solve(time, m, g, patches);
+    solve(time, finalIteration, m, g, patches);
     return curPoints(deltaT, m, g, patches);
 }
 

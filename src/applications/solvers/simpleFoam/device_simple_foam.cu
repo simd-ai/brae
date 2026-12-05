@@ -1723,7 +1723,8 @@ SimplecSnGrad simplecSnGrad(
         {
             const ScalarDdt sDdt{ ddtc, &sigOld_[k],
                                   sigOld2_[k].size() ? &sigOld2_[k] : nullptr,
-                                  ddtc.cn ? &sigddt0_[k] : nullptr };
+                                  ddtc.cn ? &sigddt0_[k] : nullptr,
+                                  oldVolumes(), oldOldVolumes() };
             deviceSolveScalarTransport(
                 dm, dbSig_[k], sig_[k], "sigma", zeroD, phiInt_, phiBnd_, divU,
                 /*bounded=*/false, /*limited=*/vanAlbada, /*linearUpwind=*/false, /*nonOrth=*/false,
@@ -1927,10 +1928,11 @@ SimplecSnGrad simplecSnGrad(
             const bool steadyDdt = (ddtScheme_ == DdtScheme::steadyState) && steadyTurbulenceDdtActive();
             const DdtCoeffs ddtc = steadyDdt ? ddtCoeffs(steadyTurbDdt_, steadyTurbDeltaT_, scalar(0))
                                              : ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
-            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr };
-            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr };
-            const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr };   // kOmegaSSTLM
-            const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr };
+            const ScalarDdt kDdt{ ddtc, &kOld_,  kOld2_.size()  ? &kOld2_  : nullptr, ddtc.cn ? &kddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
+            DeviceBuffer<scalar> divUAbs;   // kEpsilon's and kOmegaSST's divU on a moving mesh (absoluteDivU)
+            const ScalarDdt sDdt{ ddtc, &e2Old_, e2Old2_.size() ? &e2Old2_ : nullptr, ddtc.cn ? &e2ddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
+            const ScalarDdt reDdt{ ddtc, &ReThetatOld_, ReThetatOld2_.size() ? &ReThetatOld2_ : nullptr, ddtc.cn ? &ReThetatddt0_ : nullptr, oldVolumes(), oldOldVolumes() };   // kOmegaSSTLM
+            const ScalarDdt giDdt{ ddtc, &gammaIntOld_, gammaIntOld2_.size() ? &gammaIntOld2_ : nullptr, ddtc.cn ? &gammaIntddt0_ : nullptr, oldVolumes(), oldOldVolumes() };
             // The two-equation closures' gradients, each from its own fvSchemes entry (scheme_parse.cuh). A grad(k) or
             // grad(epsilon|omega) these closures do not compute is refused here, where the gradient is taken.
             if (!ctl_.sa && !ctl_.gradTurbUncomputed.empty())
@@ -2000,7 +2002,8 @@ SimplecSnGrad simplecSnGrad(
                                        lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on k and omega
                                        storedGrad ? &kStored : nullptr,     // k's and omega's patch values before the switches above
                                        storedGrad ? &epsStored : nullptr,
-                                       kUpdateAtKEqn ? &kUpdate : nullptr);   // k's updateCoeffs at kEqn (above)
+                                       kUpdateAtKEqn ? &kUpdate : nullptr,   // k's updateCoeffs at kEqn (above)
+                                       absoluteDivU(divUAbs) ? &divUAbs : nullptr);
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
                                              ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.epsRelax(),
@@ -2037,7 +2040,8 @@ SimplecSnGrad simplecSnGrad(
                                       /*nSweeps*/1, ctl_.gsKESym,   // ...and WHICH GaussSeidel the case named
                                       lapLimit(ctl_, "closure"),    // `limited corrected <psi>` on k and epsilon
                                       storedGrad ? &kStored : nullptr,
-                                      storedGrad ? &epsStored : nullptr);
+                                      storedGrad ? &epsStored : nullptr,
+                                      absoluteDivU(divUAbs) ? &divUAbs : nullptr);
         }
     }
 
@@ -3393,7 +3397,21 @@ SimplecSnGrad simplecSnGrad(
             // feeds BOTH the predictor solve AND H()/HbyA (OF's UEqn.H() includes the ddt source). No-op for SIMPLE.
             // V^{n-1} on the SOURCE, V^n on the diagonal (OF EulerDdtScheme.C:383-388). That pairing
             // is the discrete SCL; one volume for both leaks continuity every step on a moving mesh.
-            deviceFvmDdtSource(Vold_.size() ? Vold_ : dm.V, ddtc, 1.0, Uold_[kk], Uold2_[kk], relaxSrc[kk], ddtc.cn ? &Uddt0_[kk] : nullptr);   // CrankNicolson: + ocCoeff*ddt0
+            // CrankNicolson: + ocCoeff*ddt0; backward on a moving mesh: V00 on the old-old level
+            deviceFvmDdtSource(Vold_.size() ? Vold_ : dm.V,
+                               ddtc,
+                               1.0,
+                               Uold_[kk],
+                               Uold2_[kk],
+                               relaxSrc[kk],
+                               ddtc.cn ? &Uddt0_[kk] : nullptr,
+                               oldOldVolumes());
+            if (stageDumpActive() && kk == 0)
+            {
+                // the momentum source with the time derivative's part in, named by the time index (see moveMesh); the last
+                // outer corrector's remains
+                stageDump("stage_mom_srcx_t" + std::to_string(timeIndex_), relaxSrc[kk]);
+            }
             if (mrf_.active) deviceMrfCoriolis(mrf_, dm.V, Uk_[0], Uk_[1], Uk_[2], kk, relaxSrc[kk]);   // MRF Coriolis: -V*(Omega x U)_kk on zone cells
             // Explicit momentum corrections (linearUpwind deferred + non-orth laplacian) go into relaxSrc so they
             // feed BOTH the predictor solve AND H()/HbyA, OF's UEqn.H() includes them. Adding them only to the
@@ -4027,16 +4045,18 @@ SimplecSnGrad simplecSnGrad(
             };
             // CONTROL BRAE_CONTROL_CN_NO_DDTCORR=1: CrankNicolson's correction omitted, as before
             static const bool cnNoCorr = std::getenv("BRAE_CONTROL_CN_NO_DDTCORR") != nullptr;
-            if (ddtScheme_ == DdtScheme::CrankNicolson && (ufActive_ || hasCyclic_ || hasAMI_ || cnNoCorr))
+            // CONTROL BRAE_CONTROL_CN_UF_DDTCORR_OMITTED=1: CrankNicolson's correction omitted on a moving mesh, as before
+            static const bool cnUfOmitted = std::getenv("BRAE_CONTROL_CN_UF_DDTCORR_OMITTED") != nullptr;
+            if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || hasCyclic_ || hasAMI_ || cnNoCorr))
             {
-                // A moving mesh takes CrankNicolsonDdtScheme::fvcDdtUfCorr (the Uf form), and a coupled interface's
-                // phi.oldTime().oldTime() is not carried here. Omitted with a notice rather than run under another form.
+                // A coupled interface's phi.oldTime().oldTime() and Uf.oldTime().oldTime() are not carried here. Omitted with
+                // a notice rather than run under another form.
                 if (!ddtCorrNoticed_)
                 {
                     ddtCorrNoticed_ = true;
                     noticeIgnored("PIMPLE/ddtCorr",
-                                  "brae implements CrankNicolson's fvc::ddtCorr on a static mesh without cyclic or AMI "
-                                  "interfaces; this case has a moving mesh or such an interface, so the correction is omitted");
+                                  "brae implements CrankNicolson's fvc::ddtCorr without cyclic or AMI interfaces; this case "
+                                  "has such an interface, so the correction is omitted");
                 }
             }
             else if (ddtScheme_ == DdtScheme::CrankNicolson)
@@ -4060,10 +4080,36 @@ SimplecSnGrad simplecSnGrad(
                 const long n = timeIndex_;
                 const scalar oc = ocCoeff_;
                 const scalar w0 = (oc < scalar(1)) ? oc : scalar(1);   // offCentre_
+                // U.oldTime()'s and U.oldTime().oldTime()'s patch values are the STORED ones, as under Euler and backward
+                // (below): ddt0's boundary is rDtCoef0*(U_0 - U_0_0) - offCentre(ddt0) on the fields' own patch values
+                // (GeometricField arithmetic), and interpolate(rDtCoef*U_0 + offCentre(ddt0)) takes the sum's patch values
+                // as they are. Re-blended through U's descriptor as it stands, a wedge's took a refValue rebuilt from the NEW
+                // U. CONTROL BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1: both levels re-blended, as before;
+                // BRAE_CONTROL_DDTCORR_OLDOLD_BOUNDARY_REDERIVED=1: the old-old level alone
+                static const bool cnOldRederived = std::getenv("BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED") != nullptr;
+                static const bool cnOldOldRederived =
+                    std::getenv("BRAE_CONTROL_DDTCORR_OLDOLD_BOUNDARY_REDERIVED") != nullptr;
+                const auto stored = [this](DeviceBuffer<scalar>& out, const DeviceBuffer<scalar>& level,
+                                           const DeviceBuffer<scalar>& cells, int k, bool rederived, const char* what)
+                {
+                    if (rederived)
+                    {
+                        deviceBCValue(dbU_.comp[k], cells, out);
+                    }
+                    else if (level.size() == static_cast<std::size_t>(dbU_.comp[k].n))
+                    {
+                        deviceCopy(out, level);
+                    }
+                    else
+                    {
+                        throw std::runtime_error(std::string("brae: CrankNicolson's fvc::ddtCorr reached before the ") + what
+                                                 + " patch values of U were taken (advanceTime)");
+                    }
+                };
                 DeviceBuffer<scalar> ub[3];
                 for (int k = 0; k < 3; ++k)
                 {
-                    deviceBCValue(dbU_.comp[k], Uold_[k], ub[k]);
+                    stored(ub[k], UbOld_[k], Uold_[k], k, cnOldRederived, "old-time");
                 }
                 const auto zeros = [](DeviceBuffer<scalar>& b, std::size_t size)
                 {
@@ -4080,6 +4126,12 @@ SimplecSnGrad simplecSnGrad(
                     deviceScale(d0, -w0);
                     deviceAxpy(rDtCoef0, diff, d0);
                 };
+                // On a moving mesh pimpleFoam's fvc::ddtCorr(U, phi, Uf) takes CrankNicolsonDdtScheme::fvcDdtUfCorr
+                // (.C:1199-1258): the face velocity's own DDt0Field, ddtCorrDdt0(Uf) = rDtCoef0*(Uf_0 - Uf_0_0) -
+                // offCentre(ddtCorrDdt0(Uf)), in place of phi's, and Sf & (rDtCoef*Uf_0 + offCentre(ddtCorrDdt0(Uf))) on the
+                // CURRENT areas in place of rDtCoef*phi_0 + offCentre(ddtCorrDdt0(phi)). Uf's old-old level is created at the
+                // first evaluation as a copy of Uf_0, as phi's is (or read with Uf_0 at a restart). brae omitted the term on
+                // a moving mesh, with a notice.
                 if (cnCorrStart_ == -1)   // not created (a restart that read them holds -2)
                 {
                     for (int k = 0; k < 3; ++k)
@@ -4087,31 +4139,78 @@ SimplecSnGrad simplecSnGrad(
                         zeros(cnCorrDdt0U_[k], Uold_[k].size());
                         zeros(cnCorrDdt0Ub_[k], ub[k].size());
                     }
-                    zeros(cnCorrDphidt0Int_, phiOldInt_.size());
-                    zeros(cnCorrDphidt0Bnd_, phiOldBnd_.size());
+                    cnCorrUf_ = ufActive_;
+                    if (cnCorrUf_)
+                    {
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            zeros(cnCorrDUfdt0Int_[k], UfOldInt_[k].size());
+                            zeros(cnCorrDUfdt0Bnd_[k], UfOldBnd_[k].size());
+                        }
+                    }
+                    else
+                    {
+                        zeros(cnCorrDphidt0Int_, phiOldInt_.size());
+                        zeros(cnCorrDphidt0Bnd_, phiOldBnd_.size());
+                    }
                     cnCorrStart_ = n;
                     cnCorrEvaluated_ = n;
                 }
                 else if (cnCorrEvaluated_ != n)
                 {
-                    // phi's old-old level does not exist yet (no phi_0 read, no evaluation before): created now as a copy
-                    const bool firstEvaluation = (cnPhiOld2At_ < 0);
-                    if (firstEvaluation)
-                    {
-                        cnPhiOld2At_ = n;
-                    }
                     const scalar rDtCoef0 = ((n > cnCorrStart_ + 1) ? scalar(1) + oc : scalar(1)) / deltaT0_;
                     for (int k = 0; k < 3; ++k)
                     {
                         DeviceBuffer<scalar> ub2;
-                        deviceBCValue(dbU_.comp[k], Uold2_[k], ub2);
+                        stored(ub2, UbOld2_[k], Uold2_[k], k, cnOldRederived || cnOldOldRederived, "old-old");
                         update(cnCorrDdt0U_[k], rDtCoef0, Uold_[k], Uold2_[k]);
                         update(cnCorrDdt0Ub_[k], rDtCoef0, ub[k], ub2);
                     }
-                    update(cnCorrDphidt0Int_, rDtCoef0, phiOldInt_, firstEvaluation ? phiOldInt_ : phiOld2Int_);
-                    update(cnCorrDphidt0Bnd_, rDtCoef0, phiOldBnd_, firstEvaluation ? phiOldBnd_ : phiOld2Bnd_);
+                    if (cnCorrUf_)
+                    {
+                        // Uf's old-old level does not exist yet (no Uf_0 read, no evaluation before): created now as a copy
+                        const bool firstEvaluation = (cnUfOld2At_ < 0) && !cnUfOldReadKept();
+                        if (cnUfOld2At_ < 0)
+                        {
+                            cnUfOld2At_ = n;
+                        }
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            update(cnCorrDUfdt0Int_[k], rDtCoef0, UfOldInt_[k], firstEvaluation ? UfOldInt_[k] : UfOld2Int_[k]);
+                            update(cnCorrDUfdt0Bnd_[k], rDtCoef0, UfOldBnd_[k], firstEvaluation ? UfOldBnd_[k] : UfOld2Bnd_[k]);
+                        }
+                    }
+                    else
+                    {
+                        // phi's old-old level does not exist yet (no phi_0 read, no evaluation before): created now as a copy
+                        const bool firstEvaluation = (cnPhiOld2At_ < 0);
+                        if (firstEvaluation)
+                        {
+                            cnPhiOld2At_ = n;
+                        }
+                        update(cnCorrDphidt0Int_, rDtCoef0, phiOldInt_, firstEvaluation ? phiOldInt_ : phiOld2Int_);
+                        update(cnCorrDphidt0Bnd_, rDtCoef0, phiOldBnd_, firstEvaluation ? phiOldBnd_ : phiOld2Bnd_);
+                    }
                     cnCorrEvaluated_ = n;
                 }
+                if (cnCorrUf_ != ufActive_)
+                {
+                    throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr was created on a static mesh that has since moved "
+                                             "(or the reverse): its DDt0Fields are phi's where OpenFOAM's are Uf's, which is not "
+                                             "ported");
+                }
+                // the face velocity's ddt0 on the CURRENT areas (Sf & offCentre(ddtCorrDdt0(Uf))), formed at each call as
+                // phi_0 = Sf & Uf_0 is (oldFluxesFromFaceVelocity)
+                DeviceBuffer<scalar> dUfInt, dUfBnd;
+                if (cnCorrUf_)
+                {
+                    deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
+                                cnCorrDUfdt0Int_[0], cnCorrDUfdt0Int_[1], cnCorrDUfdt0Int_[2], dUfInt);
+                    deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
+                                cnCorrDUfdt0Bnd_[0], cnCorrDUfdt0Bnd_[1], cnCorrDUfdt0Bnd_[2], dUfBnd);
+                }
+                const DeviceBuffer<scalar>& dphiInt = cnCorrUf_ ? dUfInt : cnCorrDphidt0Int_;
+                const DeviceBuffer<scalar>& dphiBnd = cnCorrUf_ ? dUfBnd : cnCorrDphidt0Bnd_;
                 const scalar rDtCoef = ((n > cnCorrStart_) ? scalar(1) + oc : scalar(1)) / deltaT_;
                 DeviceBuffer<scalar> fUoInt, fUoBnd, f0Int, f0Bnd, rAUfDdt, rAUbDdt;
                 deviceVectorFlux(dm, Uold_[0], Uold_[1], Uold_[2], fUoInt);
@@ -4124,12 +4223,12 @@ SimplecSnGrad simplecSnGrad(
                 DeviceBuffer<scalar> effInt, effBnd;
                 deviceCopy(effInt, phiOldInt_);
                 deviceScale(effInt, rDtCoef);
-                deviceAxpy(w0, cnCorrDphidt0Int_, effInt);
+                deviceAxpy(w0, dphiInt, effInt);
                 deviceAxpy(-rDtCoef, fUoInt, effInt);
                 deviceAxpy(-w0, f0Int, effInt);
                 deviceCopy(effBnd, phiOldBnd_);
                 deviceScale(effBnd, rDtCoef);
-                deviceAxpy(w0, cnCorrDphidt0Bnd_, effBnd);
+                deviceAxpy(w0, dphiBnd, effBnd);
                 deviceAxpy(-rDtCoef, fUoBnd, effBnd);
                 deviceAxpy(-w0, f0Bnd, effBnd);
                 deviceDdtCorrFlux(dm.nInternalFaces, phiOldInt_, phiOldBnd_, fUoInt, fUoBnd, rAUfDdt, rAUbDdt,
@@ -5439,8 +5538,25 @@ SimplecSnGrad simplecSnGrad(
         scalar deltaT)
     {
         // 0. storeOldVol(V()) -- OF fvMesh::movePoints:944, BEFORE the geometry is recomputed. The ddt
-        //    source needs the volume the old-time field belongs to.
-        Vold_.copyFrom(dm_.V.host());   // DeviceBuffer is non-copyable; this is storeOldVol
+        //    source needs the volume the old-time field belongs to. ONCE per time index (fvMesh::storeOldVol:
+        //    curTimeIndex_ < time().timeIndex(), fvMesh.C:164-219), V00 taking V0 first: a later update in the same step
+        //    (moveMeshOuterCorrectors) keeps the step's old volumes. brae stored them at every update, so a second move in a
+        //    step took the first move's volumes as old. CONTROL BRAE_CONTROL_OLD_VOLUME_EVERY_MOVE=1: at every update, as
+        //    before (V00 then aged at every update too).
+        static const bool oldVolumeEveryMove = std::getenv("BRAE_CONTROL_OLD_VOLUME_EVERY_MOVE") != nullptr;
+        if (oldVolumeEveryMove || timeIndex_ < 0 || vOldIndex_ < timeIndex_)
+        {
+            if (Vold2_.size() && Vold_.size())
+            {
+                deviceCopy(Vold2_, Vold_);   // V00 = V0
+            }
+            Vold_.copyFrom(dm_.V.host());   // DeviceBuffer is non-copyable; this is storeOldVol
+            if ((ddtScheme_ == DdtScheme::backward || ddtScheme_ == DdtScheme::CrankNicolson) && !Vold2_.size())
+            {
+                deviceCopy(Vold2_, Vold_);   // V00() constructed from V0, on the scheme's first fvmDdt of a moving mesh
+            }
+            vOldIndex_ = timeIndex_;
+        }
 
         // 1. geometry: only the geometric buffers, addressing untouched (OF clearGeom + clearOut).
         refreshDeviceMeshGeometry(dm_, m, g, fvp);
@@ -5533,14 +5649,47 @@ SimplecSnGrad simplecSnGrad(
             for (const auto& a : amis) amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
         }
 
+        // 1e. fvc::ddtCorr's old flux on the areas this move leaves. fvcDdtUfCorr evaluates mesh.Sf() & Uf.oldTime() when it
+        //     is called (EulerDdtScheme.C, backwardDdtScheme.C:694-736), so after a later outer corrector's move it reads the
+        //     moved areas. brae formed it once, at advanceTime, on the first move's areas. MEASURED on movingCone under Euler
+        //     with moveMeshOuterCorrectors (tests/pimple_backward_moving_vs_openfoam.sh, arm ME): exact at step 1, where
+        //     Uf.oldTime() is zero, and p 8.3e-3 from OpenFOAM at step 2 (Arrhenius 6200652). The first move of a step
+        //     precedes advanceTime, which forms it. CONTROL BRAE_CONTROL_OUTER_MOVE_OLD_FLUX_STALE=1: as before.
+        static const bool outerOldFluxStale = std::getenv("BRAE_CONTROL_OUTER_MOVE_OLD_FLUX_STALE") != nullptr;
+        if (ufActive_ && !outerOldFluxStale && timeIndex_ >= 0 && oldFluxIndex_ == timeIndex_)
+        {
+            oldFluxesFromFaceVelocity();
+            if (hasAMI_ && ami_.phi.size())
+            {
+                // ...and flux(U.oldTime()) across the sliding interface, which advanceTime builds once on its areas then
+                // (interfaceFlux writes into ami_.phi, so the flux is kept around the call). A cyclic's areas do not move here.
+                DeviceBuffer<scalar> keep;
+                deviceCopy(keep, ami_.phi);
+                interfaceFlux(ami_, Uold_[0], Uold_[1], Uold_[2]);
+                deviceCopy(amiFluxUold_, ami_.phi);
+                deviceCopy(ami_.phi, keep);
+            }
+        }
+
         // 2. meshPhi = sweptVol/deltaT, per face (OF fvMesh::movePoints stores this as mesh.phi()).
         //    KEPT, not applied here. See makeFluxRelative() for where fvc::makeRelative belongs and why
         //    doing it at the move was wrong.
+        ageMeshPhi(deltaT, true);
         meshPhi_ = meshPhi(m, oldPoints, newPoints, deltaT);
         meshPhiValid_ = true;
         if (stageDumpActive())
         {
             stageDump("stage_meshPhi", meshPhi_);
+            // the time levels this move leaves, named by the time index so a continuous run and a restart compare step for step
+            const std::string at = "_t" + std::to_string(timeIndex_);
+            stageDump("stage_mv_V0" + at, Vold_);
+            if (Vold2_.size())
+            {
+                stageDump("stage_mv_V00" + at, Vold2_);
+            }
+            stageDump("stage_mv_meshPhiOld" + at, meshPhiOld_);
+            stageDump("stage_mv_meshPhiC" + at, std::vector<scalar>{meshPhiC_});
+            stageDump("stage_mv_meshPhiScheme" + at, schemeMeshPhi());
             // ...and the interface's share of it, which is the quantity this was all about.
             std::vector<scalar> imp;
             for (const auto& r : amiRuns_)
@@ -5552,6 +5701,136 @@ SimplecSnGrad simplecSnGrad(
             if (!imp.empty()) stageDump("stage_ami_meshPhi", imp);
         }
         return meshPhi_;
+    }
+
+    void DeviceSimpleSolver::ageMeshPhi(scalar deltaT, bool move)
+    {
+        if (timeIndex_ >= 0 && meshPhiIndex_ == timeIndex_)
+        {
+            return;   // a later update in the same step: mesh.phi() keeps its old level (no storeOldTimes)
+        }
+        // A move after the flux exists asks for its old level (fvMesh::movePoints), which makes or ages it; a step without a
+        // move ages it only if it exists. brae aged it at every new index. MEASURED on movingCone under CrankNicolson 0.9, the
+        // mesh updated every second step: the move at step 2 creates mesh.phi() with no old level, and CrankNicolson's meshPhi
+        // first asks for one at step 3, after fvMesh::phi() has zeroed the flux, so OpenFOAM's is zero where brae's was step
+        // 2's flux: meshPhiCN_0 that far off at step 3, phi 1.1e+01 (Arrhenius 6203481). CONTROL
+        // BRAE_CONTROL_MESH_PHI_OLD_ALWAYS=1: aged at every new index, as before.
+        static const bool always = std::getenv("BRAE_CONTROL_MESH_PHI_OLD_ALWAYS") != nullptr;
+        if (meshPhiValid_ && !meshPhi_.empty() && (always || move || meshPhiHasOld_))
+        {
+            meshPhiOld_ = meshPhi_;
+            meshPhiHasOld_ = true;
+        }
+        meshPhiIndex_ = timeIndex_;
+        // dt0 as advanceTime will take it: the last step's, or a restart's runTime.deltaT0() at its first step
+        const scalar dt0 = (deltaT_ > scalar(0)) ? deltaT_ : restartDeltaT0_;
+        meshPhiC_ = (ddtScheme_ == DdtScheme::backward && dt0 > scalar(0)) ? deltaT/(deltaT + dt0) : scalar(0);
+    }
+
+    void DeviceSimpleSolver::meshPhiOldAsked() const
+    {
+        static const bool always = std::getenv("BRAE_CONTROL_MESH_PHI_OLD_ALWAYS") != nullptr;
+        if (!meshPhiHasOld_ && !always && !meshPhi_.empty())
+        {
+            meshPhiOld_ = meshPhi_;
+            meshPhiHasOld_ = true;
+        }
+    }
+
+    std::vector<scalar> DeviceSimpleSolver::schemeMeshPhi() const
+    {
+        // CrankNicolson's (CrankNicolsonDdtScheme.C meshPhi): its own DDt0Field meshPhiCN_0, created zero by the first call
+        // (startTimeIndex that step), or read at a restart (startTimeIndex -2), and evaluated once a time index after it,
+        //     meshPhiCN_0 = coef0*mesh.phi().oldTime() - offCentre(meshPhiCN_0)
+        // returning coef*mesh.phi() - offCentre(meshPhiCN_0); coef 1 + ocCoeff after the start index, coef0 one later, else 1
+        // (.C:186-226). brae took mesh.phi(). CONTROL BRAE_CONTROL_CN_MESH_PHI_RAW=1: mesh.phi(), as before
+        static const bool cnRaw = std::getenv("BRAE_CONTROL_CN_MESH_PHI_RAW") != nullptr;
+        if (ddtScheme_ == DdtScheme::CrankNicolson && !cnRaw && !meshPhi_.empty())
+        {
+            if (timeIndex_ < 0)
+            {
+                throw std::runtime_error("brae: CrankNicolson's mesh flux depends on the run's time index, which the driver "
+                                         "did not set (setTimeIndex)");
+            }
+            const scalar oc = ocCoeff_;
+            const scalar w0 = (oc < scalar(1)) ? oc : scalar(1);   // offCentre_
+            if (cnMeshPhi0Start_ == -1)
+            {
+                cnMeshPhi0_.assign(meshPhi_.size(), scalar(0));
+                cnMeshPhi0Start_ = timeIndex_;
+                cnMeshPhi0Index_ = timeIndex_;
+            }
+            else if (cnMeshPhi0Index_ != timeIndex_)
+            {
+                if (cnMeshPhi0_.size() != meshPhi_.size())
+                {
+                    throw std::runtime_error("brae: CrankNicolson's meshPhiCN_0 has " + std::to_string(cnMeshPhi0_.size())
+                                             + " values where the mesh has " + std::to_string(meshPhi_.size()) + " faces");
+                }
+                meshPhiOldAsked();   // coef0*mesh.phi().oldTime()
+                const std::vector<scalar>& old = meshPhiOld_.size() == meshPhi_.size() ? meshPhiOld_ : meshPhi_;
+                const scalar coef0 = (timeIndex_ > cnMeshPhi0Start_ + 1) ? scalar(1) + oc : scalar(1);
+                for (std::size_t f = 0; f < cnMeshPhi0_.size(); ++f)
+                {
+                    const scalar a = coef0*old[f];
+                    const scalar o = w0*cnMeshPhi0_[f];
+                    cnMeshPhi0_[f] = a - o;
+                }
+                cnMeshPhi0Index_ = timeIndex_;
+            }
+            const scalar coef = (timeIndex_ > cnMeshPhi0Start_) ? scalar(1) + oc : scalar(1);
+            std::vector<scalar> out(meshPhi_.size());
+            for (std::size_t f = 0; f < out.size(); ++f)
+            {
+                const scalar a = coef*meshPhi_[f];
+                const scalar o = w0*cnMeshPhi0_[f];
+                out[f] = a - o;
+            }
+            return out;
+        }
+        static const bool raw = std::getenv("BRAE_CONTROL_BACKWARD_MESH_PHI_RAW") != nullptr;
+        if (ddtScheme_ == DdtScheme::backward && !raw)
+        {
+            meshPhiOldAsked();   // backward's meshPhi asks for mesh.phi().oldTime() at every call, its coefficient 0 or not
+        }
+        if (raw || meshPhiC_ == scalar(0) || meshPhi_.empty())
+        {
+            return meshPhi_;
+        }
+        const std::vector<scalar>& old = meshPhiOld_.size() == meshPhi_.size() ? meshPhiOld_ : meshPhi_;
+        const scalar coefftn0 = 1 + meshPhiC_;   // backwardDdtScheme.C meshPhi: coefftn_0 = 1 + coefft0_00
+        std::vector<scalar> out(meshPhi_.size());
+        for (std::size_t f = 0; f < out.size(); ++f)
+        {
+            out[f] = coefftn0*meshPhi_[f] - meshPhiC_*old[f];
+        }
+        return out;
+    }
+
+    void DeviceSimpleSolver::setOldVolumesRead(const std::vector<scalar>& V0)
+    {
+        Vold_.copyFrom(V0);
+        // V00 made from the V0 just read, whatever the scheme: fvMesh's constructor calls (void)V00() on reading V0
+        // (fvMesh.C:306-325). brae made it only under backward, and the driver names the scheme after the restart reads
+        // (setDdtScheme), so it never did: the first restarted step built V00 from the step's own V0, the current
+        // volumes. MEASURED on movingCone under backward, brae restarted from its own write at step 2 against its
+        // continuous run (Arrhenius 6200694): every other input of step 3 bit-equal, V00 2.9e-03 off, p 2.6e-02 off
+        // at that step. CONTROL BRAE_CONTROL_RESTART_V00_UNSET=1: as before.
+        static const bool restartV00Unset = std::getenv("BRAE_CONTROL_RESTART_V00_UNSET") != nullptr;
+        if (!restartV00Unset || ddtScheme_ == DdtScheme::backward)
+        {
+            deviceCopy(Vold2_, Vold_);
+        }
+        vOldIndex_ = timeIndex_;
+    }
+
+    std::vector<scalar> DeviceSimpleSolver::oldVolumesForWrite() const
+    {
+        if (!twoOldLevels() || !Vold2_.size() || !Vold_.size())
+        {
+            return {};
+        }
+        return Vold_.host();
     }
 
     // fvc::makeRelative(phi, U): phi -= mesh.phi(). OF calls this at the END of pEqn.H, on the flux the
@@ -5575,6 +5854,45 @@ SimplecSnGrad simplecSnGrad(
     // phi +/- mesh.phi(), across every place brae keeps a flux: the internal faces, the non-coupled
     // boundary faces (phiBnd_ skips the coupled ones, like DeviceBoundary), and the interfaces.
     // sign = -1 is fvc::makeRelative, +1 is fvc::makeAbsolute.
+    bool DeviceSimpleSolver::absoluteDivU(DeviceBuffer<scalar>& divU)
+    {
+        static const bool relative = std::getenv("BRAE_CONTROL_DIVU_RELATIVE_FLUX") != nullptr;
+        if (relative || !meshPhiValid_ || meshPhi_.empty())
+        {
+            return false;
+        }
+        DeviceBuffer<scalar> absInt;
+        DeviceBuffer<scalar> absBnd;
+        DeviceBuffer<scalar> absCyc;
+        DeviceBuffer<scalar> absAmi;
+        deviceCopy(absInt, phiInt_);
+        deviceCopy(absBnd, phiBnd_);
+        if (cyc_.phi.size())
+        {
+            deviceCopy(absCyc, cyc_.phi);
+        }
+        if (ami_.phi.size())
+        {
+            deviceCopy(absAmi, ami_.phi);
+        }
+        applyMeshPhi(fvp_, schemeMeshPhi(), scalar(+1), absInt, absBnd, absCyc, absAmi);
+        deviceDiv(dm_, absInt, absBnd, divU);
+        // the interfaces' share, from their absolute flux: swapped in and back, the buffers exchanged, not the values
+        if (hasAMI_ && ami_.n)
+        {
+            std::swap(ami_.phi, absAmi);
+            interfaceAddDiv(ami_, dm_.V, divU);
+            std::swap(ami_.phi, absAmi);
+        }
+        if (hasCyclic_ && cyc_.n)
+        {
+            std::swap(cyc_.phi, absCyc);
+            interfaceAddDiv(cyc_, dm_.V, divU);
+            std::swap(cyc_.phi, absCyc);
+        }
+        return true;
+    }
+
     void DeviceSimpleSolver::applyMeshPhi(
         const std::vector<FvPatch>& fvp,
         const std::vector<scalar>& mp,
@@ -5652,7 +5970,8 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::setFaceVelocity(
         const SurfaceVectorField& Uf,
-        const std::vector<FvPatch>& fvp)
+        const std::vector<FvPatch>& fvp,
+        bool oldLevel)
     {
         if (!ufActive_)
         {
@@ -5692,7 +6011,11 @@ SimplecSnGrad simplecSnGrad(
             {
                 in[f] = cmpt(Uf.internal[f], k);
             }
-            UfInt_[k].copyFrom(in);
+            DeviceBuffer<scalar>& toInt = oldLevel ? UfOldInt_[k] : UfInt_[k];
+            DeviceBuffer<scalar>& toBnd = oldLevel ? UfOldBnd_[k] : UfBnd_[k];
+            DeviceBuffer<scalar>& toAmi = oldLevel ? UfOldAmi_[k] : UfAmi_[k];
+            DeviceBuffer<scalar>& toCyc = oldLevel ? UfOldCyc_[k] : UfCyc_[k];
+            toInt.copyFrom(in);
             // the uncoupled patches in order, an `empty` one's faces zero (it holds no value, and no flux crosses it)
             std::vector<scalar> bn;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -5707,23 +6030,158 @@ SimplecSnGrad simplecSnGrad(
                     bn.push_back(i < static_cast<label>(b.size()) ? cmpt(b[static_cast<std::size_t>(i)], k) : scalar(0));
                 }
             }
-            UfBnd_[k].copyFrom(bn);
+            toBnd.copyFrom(bn);
             if (hasAMI_)
             {
-                UfAmi_[k].copyFrom(onInterface(amiRuns_, k));
+                toAmi.copyFrom(onInterface(amiRuns_, k));
             }
             if (hasCyclic_)
             {
-                UfCyc_[k].copyFrom(onInterface(cycRuns_, k));
+                toCyc.copyFrom(onInterface(cycRuns_, k));
+            }
+            if (oldLevel)
+            {
+                continue;
             }
             deviceCopy(UfOldInt_[k], UfInt_[k]);
             deviceCopy(UfOldBnd_[k], UfBnd_[k]);
             if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
             if (hasCyclic_) deviceCopy(UfOldCyc_[k], UfCyc_[k]);
         }
+        if (oldLevel)
+        {
+            ufAgeCount_ = 1;
+            // Uf_0 read: its old-old level is made from it there (readOldTimeIfPresent), before the first restarted step
+            ufOldRead_ = true;
+        }
     }
 
-    SurfaceVectorField DeviceSimpleSolver::faceVelocity(const std::vector<FvPatch>& fvp) const
+    namespace
+    {
+    // a surface vector field's components on the internal faces and on the uncoupled patches' faces in patch order (an `empty`
+    // patch's faces zero), the layout of the solver's face-velocity buffers
+    void surfaceVectorToBuffers(
+        const SurfaceVectorField& f,
+        const std::vector<FvPatch>& fvp,
+        const char* what,
+        DeviceBuffer<scalar> (&in)[3],
+        DeviceBuffer<scalar> (&bn)[3])
+    {
+        if (f.boundary.size() != fvp.size())
+        {
+            throw std::runtime_error(std::string("brae: ") + what + " does not match the mesh's patches");
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            const auto cmpt = [k](const vector& v)
+            {
+                return k == 0 ? v.x : (k == 1 ? v.y : v.z);
+            };
+            std::vector<scalar> i(f.internal.size());
+            for (std::size_t j = 0; j < i.size(); ++j)
+            {
+                i[j] = cmpt(f.internal[j]);
+            }
+            std::vector<scalar> b;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const std::vector<vector>& v = f.boundary[pi];
+                for (label j = 0; j < fvp[pi].size; ++j)
+                {
+                    b.push_back(j < static_cast<label>(v.size()) ? cmpt(v[static_cast<std::size_t>(j)]) : scalar(0));
+                }
+            }
+            in[k].copyFrom(i);
+            bn[k].copyFrom(b);
+        }
+    }
+
+    // ...and back: the internal faces and every uncoupled patch's faces (none on an `empty` patch)
+    SurfaceVectorField buffersToSurfaceVector(
+        const DeviceBuffer<scalar> (&in)[3],
+        const DeviceBuffer<scalar> (&bn)[3],
+        const std::vector<FvPatch>& fvp)
+    {
+        SurfaceVectorField out;
+        std::vector<scalar> i[3], b[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            i[k] = in[k].host();
+            b[k] = bn[k].host();
+        }
+        out.internal.resize(i[0].size());
+        for (std::size_t f = 0; f < i[0].size(); ++f)
+        {
+            out.internal[f] = vector{i[0][f], i[1][f], i[2][f]};
+        }
+        out.boundary.resize(fvp.size());
+        std::size_t o = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+            if (fvp[pi].type != "empty" && o + n <= b[0].size())
+            {
+                out.boundary[pi].resize(n);
+                for (std::size_t j = 0; j < n; ++j)
+                {
+                    out.boundary[pi][j] = vector{b[0][o + j], b[1][o + j], b[2][o + j]};
+                }
+            }
+            o += n;
+        }
+        return out;
+    }
+    }
+
+    SurfaceVectorField DeviceSimpleSolver::cnCorrDUfdt0Field(const std::vector<FvPatch>& fvp) const
+    {
+        return buffersToSurfaceVector(cnCorrDUfdt0Int_, cnCorrDUfdt0Bnd_, fvp);
+    }
+
+    void DeviceSimpleSolver::setCnCorrUfRestart(
+        const std::vector<vector>& ddt0U,
+        const std::vector<vector>& ddt0UBoundary,
+        const SurfaceVectorField& dUfdt0,
+        const std::vector<FvPatch>& fvp,
+        long startIndex)
+    {
+        if (ddtScheme_ != DdtScheme::CrankNicolson || !ufActive_)
+        {
+            throw std::runtime_error("brae: setCnCorrUfRestart on a run that is not CrankNicolson on a moving mesh");
+        }
+        if (ddt0U.size() != static_cast<std::size_t>(nC_) || dUfdt0.internal.size() != static_cast<std::size_t>(dm_.nInternalFaces))
+        {
+            throw std::runtime_error("brae: the CrankNicolson restart's ddtCorrDdt0(U) or ddtCorrDdt0(Uf) does not fit the mesh");
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            std::vector<scalar> c(ddt0U.size()), b(ddt0UBoundary.size());
+            for (std::size_t i = 0; i < ddt0U.size(); ++i)
+            {
+                c[i] = k == 0 ? ddt0U[i].x : (k == 1 ? ddt0U[i].y : ddt0U[i].z);
+            }
+            for (std::size_t i = 0; i < ddt0UBoundary.size(); ++i)
+            {
+                b[i] = k == 0 ? ddt0UBoundary[i].x : (k == 1 ? ddt0UBoundary[i].y : ddt0UBoundary[i].z);
+            }
+            cnCorrDdt0U_[k].copyFrom(c);
+            cnCorrDdt0Ub_[k].copyFrom(b);
+        }
+        surfaceVectorToBuffers(dUfdt0, fvp, "the CrankNicolson restart's ddtCorrDdt0(Uf)", cnCorrDUfdt0Int_, cnCorrDUfdt0Bnd_);
+        cnCorrUf_ = true;
+        cnCorrStart_ = -2;
+        cnCorrEvaluated_ = startIndex;
+    }
+
+    SurfaceVectorField DeviceSimpleSolver::faceVelocity(const std::vector<FvPatch>& fvp, bool oldLevel) const
     {
         SurfaceVectorField out;
         if (!ufActive_)
@@ -5733,10 +6191,10 @@ SimplecSnGrad simplecSnGrad(
         std::vector<scalar> in[3], bn[3], am[3], cy[3];
         for (int k = 0; k < 3; ++k)
         {
-            in[k] = UfInt_[k].host();
-            bn[k] = UfBnd_[k].host();
-            if (hasAMI_)    am[k] = UfAmi_[k].host();
-            if (hasCyclic_) cy[k] = UfCyc_[k].host();
+            in[k] = oldLevel ? UfOldInt_[k].host() : UfInt_[k].host();
+            bn[k] = oldLevel ? UfOldBnd_[k].host() : UfBnd_[k].host();
+            if (hasAMI_)    am[k] = oldLevel ? UfOldAmi_[k].host() : UfAmi_[k].host();
+            if (hasCyclic_) cy[k] = oldLevel ? UfOldCyc_[k].host() : UfCyc_[k].host();
         }
         out.internal.resize(in[0].size());
         for (std::size_t f = 0; f < in[0].size(); ++f)
@@ -5889,9 +6347,10 @@ SimplecSnGrad simplecSnGrad(
         // into the adjustment.
         if (ctl_.needRef && meshPhiValid_ && !meshPhi_.empty())
         {
-            applyMeshPhi(fvp, meshPhi_, scalar(-1), phiInt_, phiBnd_, cyc_.phi, ami_.phi);
+            const std::vector<scalar> mp = schemeMeshPhi();
+            applyMeshPhi(fvp, mp, scalar(-1), phiInt_, phiBnd_, cyc_.phi, ami_.phi);
             deviceAdjustPhi(adjustMask_, phiBnd_, &phiInt_);
-            applyMeshPhi(fvp, meshPhi_, scalar(+1), phiInt_, phiBnd_, cyc_.phi, ami_.phi);
+            applyMeshPhi(fvp, mp, scalar(+1), phiInt_, phiBnd_, cyc_.phi, ami_.phi);
         }
         else if (ctl_.needRef)
         {
@@ -6029,7 +6488,7 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::makeFluxRelative(const std::vector<FvPatch>& fvp, label nInternalFaces)
     {
         if (!meshPhiValid_ || meshPhi_.empty()) return;
-        applyMeshPhi(fvp, meshPhi_, scalar(-1), phiInt_, phiBnd_, cyc_.phi, ami_.phi);
+        applyMeshPhi(fvp, schemeMeshPhi(), scalar(-1), phiInt_, phiBnd_, cyc_.phi, ami_.phi);
         (void)nInternalFaces;
     }
 
@@ -6643,6 +7102,10 @@ SimplecSnGrad simplecSnGrad(
             }
             level.copyFrom(values);
         };
+        if (!r.U0.empty())
+        {
+            uAgeCount_ = 1;   // U_0 read: AUTO_WRITE from the start (GeometricField::readOldTimeIfPresent)
+        }
         for (int k = 0; k < 3; ++k)
         {
             std::vector<scalar> c;
@@ -6668,13 +7131,13 @@ SimplecSnGrad simplecSnGrad(
         }
         // the old-old patch values at the first restarted step: U_0's patch values as read (OpenFOAM's U_0_0 is U_0 as read,
         // each patch as its constructor left it: a wedge's evaluated from U_0's cells), which advanceTime ages out of UbOld_
-        // (above). Under backward on every face, for its fvc::ddtCorr; else on an advective patch alone. Without U_0 they
-        // are a copy of the old ones, as at a first step. CONTROL BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY=1: the copy on an
-        // advective patch, whatever the start holds. CONTROL BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY=1: the copy on every
-        // face under backward
+        // (above). Under backward and CrankNicolson on every face, for their fvc::ddtCorr; else on an advective patch alone.
+        // Without U_0 they are a copy of the old ones, as at a first step. CONTROL BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY=1:
+        // the copy on an advective patch, whatever the start holds. CONTROL BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY=1: the
+        // copy on every face under backward and CrankNicolson
         static const bool advOld2Copy = std::getenv("BRAE_CONTROL_ADVECTIVE_RESTART_OLD2_COPY") != nullptr;
         static const bool old2Copy = std::getenv("BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY") != nullptr;
-        const bool seedAll = ddtScheme_ == DdtScheme::backward;
+        const bool seedAll = ddtScheme_ == DdtScheme::backward || ddtScheme_ == DdtScheme::CrankNicolson;
         advOld2CopyPending_ = seedAll && hasAdvective_ && advOld2Copy && !old2Copy;
         if (!r.U0Boundary.empty() && !old2Copy && (seedAll || (hasAdvective_ && !advOld2Copy)))
         {
@@ -6888,8 +7351,31 @@ SimplecSnGrad simplecSnGrad(
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
     }
 
+    void DeviceSimpleSolver::oldFluxesFromFaceVelocity()
+    {
+        const DeviceMesh& dm = dm_;
+        deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
+                    UfOldInt_[0], UfOldInt_[1], UfOldInt_[2], phiOldInt_);
+        deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
+                    UfOldBnd_[0], UfOldBnd_[1], UfOldBnd_[2], phiOldBnd_);
+        if (UfOld2Int_[0].size())   // backward's second level, on the CURRENT areas
+        {
+            deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
+                        UfOld2Int_[0], UfOld2Int_[1], UfOld2Int_[2], phiOld2Int_);
+            deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
+                        UfOld2Bnd_[0], UfOld2Bnd_[1], UfOld2Bnd_[2], phiOld2Bnd_);
+        }
+        if (hasAMI_)
+            deviceDotSf(ami_.n, nullptr, ami_.Sfx, ami_.Sfy, ami_.Sfz,
+                        UfOldAmi_[0], UfOldAmi_[1], UfOldAmi_[2], amiPhiOld_);
+        if (hasCyclic_)
+            deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
+                        UfOldCyc_[0], UfOldCyc_[1], UfOldCyc_[2], cycPhiOld_);
+    }
+
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
     {
+        ++uAgeCount_;
         const bool cn  = (ddtScheme_ == DdtScheme::CrankNicolson);
         const bool two = (ddtScheme_ == DdtScheme::backward) || cn;   // backward (coefft00 term) + CrankNicolson (ddt0 recurrence) both need the 2nd old level
         if (restartSeedPending_)
@@ -6923,12 +7409,13 @@ SimplecSnGrad simplecSnGrad(
         }
         // under every scheme: Euler's fvc::ddtCorr reads U.oldTime()'s patch values too (the pressure corrector's)
         {
-            // the old-old patch values under backward, on every face (backward's fvc::ddtCorr reads them, and an advective
-            // patch's update): the old ones of the step before, which storeOldTime ages into U_0_0 before U_0 takes U
-            // (GeometricField.C:923-950) -- a restart's are U_0's as read, seeded by setOldLevelsRestart. At a first step
-            // there are none, and they are a copy of the old ones (below), as oldTime().oldTime() makes them when first
-            // asked for. Before, only an advective patch's were kept, and the ddtCorr re-blended the rest
-            const bool advBackward = (hasAdvective_ && advScheme_ == 1) || ddtScheme_ == DdtScheme::backward;
+            // the old-old patch values under backward and CrankNicolson, on every face (their fvc::ddtCorr reads them, and
+            // an advective patch's update under backward): the old ones of the step before, which storeOldTime ages into
+            // U_0_0 before U_0 takes U (GeometricField.C:923-950) -- a restart's are U_0's as read, seeded by
+            // setOldLevelsRestart. At a first step there are none, and they are a copy of the old ones (below), as
+            // oldTime().oldTime() makes them when first asked for. Before, only an advective patch's were kept, and the
+            // ddtCorr re-blended the rest
+            const bool advBackward = (hasAdvective_ && advScheme_ == 1) || ddtScheme_ == DdtScheme::backward || cn;
             const bool advAge = advBackward && UbOld_[0].size() == static_cast<std::size_t>(dbU_.comp[0].n);
             if (advAge)
             {
@@ -7017,17 +7504,23 @@ SimplecSnGrad simplecSnGrad(
         if (cn)   // CrankNicolson: update each transported variable's stored old ddt (ddt0) from the just-rotated old levels.
         {         // deltaT0 = the PREVIOUS deltaT (deltaT_ not yet overwritten); no-op on the first step (no oldTime.oldTime).
             const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT, deltaT_, ocCoeff_, cnWarm_);
-            for (int k = 0; k < 3; ++k) deviceFvmDdtUpdateDdt0(ddtc, Uold_[k], Uold2_[k], Uddt0_[k]);
+            // On a moving mesh each level carries its own volumes, (rDtCoef0*(V0*psi0 - V00*psi00) - V00*offCentre(ddt0))/V0
+            // (CrankNicolsonDdtScheme.C fvmDdt, mesh().moving()), with V0 and V00 as this step's first move stored them:
+            // OpenFOAM evaluates ddt0 at the step's first fvm::ddt, after mesh.update(), and the first move runs before this
+            // (pimpleStep). On a step without a move they are the last move's, as OpenFOAM's are.
+            const DeviceBuffer<scalar>* V0 = cnOldOldVolumes() ? &Vold_ : nullptr;
+            const DeviceBuffer<scalar>* V00 = cnOldOldVolumes();
+            for (int k = 0; k < 3; ++k) deviceFvmDdtUpdateDdt0(ddtc, Uold_[k], Uold2_[k], Uddt0_[k], V0, V00);
             if (ctl_.maxwell && sig_[0].size())
-                for (int k = 0; k < 6; ++k) deviceFvmDdtUpdateDdt0(ddtc, sigOld_[k], sigOld2_[k], sigddt0_[k]);
+                for (int k = 0; k < 6; ++k) deviceFvmDdtUpdateDdt0(ddtc, sigOld_[k], sigOld2_[k], sigddt0_[k], V0, V00);
             if (ctl_.turbulent && !ctl_.les)
             {
-                deviceFvmDdtUpdateDdt0(ddtc, kOld_, kOld2_, kddt0_);
-                if (!ctl_.sa) deviceFvmDdtUpdateDdt0(ddtc, e2Old_, e2Old2_, e2ddt0_);
+                deviceFvmDdtUpdateDdt0(ddtc, kOld_, kOld2_, kddt0_, V0, V00);
+                if (!ctl_.sa) deviceFvmDdtUpdateDdt0(ddtc, e2Old_, e2Old2_, e2ddt0_, V0, V00);
                 if (ctl_.lm)
                 {
-                    deviceFvmDdtUpdateDdt0(ddtc, ReThetatOld_, ReThetatOld2_, ReThetatddt0_);
-                    deviceFvmDdtUpdateDdt0(ddtc, gammaIntOld_, gammaIntOld2_, gammaIntddt0_);
+                    deviceFvmDdtUpdateDdt0(ddtc, ReThetatOld_, ReThetatOld2_, ReThetatddt0_, V0, V00);
+                    deviceFvmDdtUpdateDdt0(ddtc, gammaIntOld_, gammaIntOld2_, gammaIntddt0_, V0, V00);
                 }
             }
             if (ddtc.cn && Uold2_[0].size()) cnWarm_ = true;   // first (Euler-startup) ddt0 update done -> subsequent updates use 1+oc
@@ -7083,7 +7576,7 @@ SimplecSnGrad simplecSnGrad(
         // all of it on the interface columns.
         if (ufActive_)
         {
-            const DeviceMesh& dm = dm_;
+            ++ufAgeCount_;
             for (int k = 0; k < 3; ++k)   // age Uf, as runTime++ ages every registered field
             {
                 if (UfOldInt_[k].size()) { deviceCopy(UfOld2Int_[k], UfOldInt_[k]); deviceCopy(UfOld2Bnd_[k], UfOldBnd_[k]); }
@@ -7092,27 +7585,36 @@ SimplecSnGrad simplecSnGrad(
                 if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
                 if (hasCyclic_) deviceCopy(UfOldCyc_[k], UfCyc_[k]);
             }
-            deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
-                        UfOldInt_[0], UfOldInt_[1], UfOldInt_[2], phiOldInt_);
-            deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
-                        UfOldBnd_[0], UfOldBnd_[1], UfOldBnd_[2], phiOldBnd_);
-            if (UfOld2Int_[0].size())   // backward's second level, on the CURRENT areas
-            {
-                deviceDotSf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz,
-                            UfOld2Int_[0], UfOld2Int_[1], UfOld2Int_[2], phiOld2Int_);
-                deviceDotSf(dm.nBndFaces, dm.bndGFace.data(), dm.Sfx, dm.Sfy, dm.Sfz,
-                            UfOld2Bnd_[0], UfOld2Bnd_[1], UfOld2Bnd_[2], phiOld2Bnd_);
-            }
-            if (hasAMI_)
-                deviceDotSf(ami_.n, nullptr, ami_.Sfx, ami_.Sfy, ami_.Sfz,
-                            UfOldAmi_[0], UfOldAmi_[1], UfOldAmi_[2], amiPhiOld_);
-            if (hasCyclic_)
-                deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
-                            UfOldCyc_[0], UfOldCyc_[1], UfOldCyc_[2], cycPhiOld_);
+            oldFluxesFromFaceVelocity();
+            oldFluxIndex_ = timeIndex_;
         }
         // a backward restart's first step takes runTime.deltaT0() from setOldLevelsRestart (deltaT_ is still 0 there)
         deltaT0_ = (deltaT_ > scalar(0)) ? deltaT_ : restartDeltaT0_;
         deltaT_  = deltaT;
+        if (stageDumpActive())
+        {
+            // the old levels this step's equations read, named by the time index (see moveMesh)
+            const std::string at = "_t" + std::to_string(timeIndex_);
+            stageDump("stage_adv_dt" + at, std::vector<scalar>{deltaT_, deltaT0_});
+            stageDump("stage_adv_phiOld" + at, phiOldInt_);
+            stageDump("stage_adv_Uoldx" + at, Uold_[0]);
+            if (Uold2_[0].size())
+            {
+                stageDump("stage_adv_Uold2x" + at, Uold2_[0]);
+            }
+            if (phiOld2Int_.size())
+            {
+                stageDump("stage_adv_phiOld2" + at, phiOld2Int_);
+            }
+            if (ufActive_)
+            {
+                stageDump("stage_adv_UfOldx" + at, UfOldInt_[0]);
+                if (UfOld2Int_[0].size())
+                {
+                    stageDump("stage_adv_UfOld2x" + at, UfOld2Int_[0]);
+                }
+            }
+        }
     }
 
     // One PIMPLE time step -- the transient counterpart of step(): the SAME three composable phases re-orchestrated under
@@ -7213,7 +7715,8 @@ SimplecSnGrad simplecSnGrad(
             const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
             sDdt = ScalarDdt{ ddtc, old,
                               (two && old2 && old2->size()) ? old2 : nullptr,
-                              (ddtc.cn && ddt0) ? ddt0 : nullptr };
+                              (ddtc.cn && ddt0) ? ddt0 : nullptr,
+                              oldVolumes(), oldOldVolumes() };
         }
 
         // grad(<field>) under its own gradSchemes entry, from the field as this solve finds it: what limitedLinear's
@@ -7644,12 +8147,16 @@ SimplecSnGrad simplecSnGrad(
         // 3.6e-03 -> 8.0e-03, mixerVesselAMI2D 8.8e-03 -> 1.9e-02 and oscillatingInletACMI2D
         // 1.3e-02 -> 2.0e-02. The additional moveMeshOuterCorrectors updates DO belong inside the loop:
         // by then the fields are aged and only the geometry is being re-converged.
+        const int nOuter = nOuterCorrectors > 0 ? nOuterCorrectors : 1;
+        const int nCorr  = nCorrectors      > 0 ? nCorrectors      : 1;
+        // the mesh's finalIteration flag at each move, which the motion solve's solverDict() reads: pimpleControl::loop
+        // sets it before the loop's body runs mesh.update() (pimpleControl.C:251-254), and the first corrector is the
+        // final one when there is only one (criteriaSatisfied never holds on it, pimpleControl.C:64)
+        motionFinalIteration_ = (nOuter == 1);
         if (moveMesh) moveMesh(0);
         advanceTime(deltaT);                                  // store oldTime() + set deltaT/deltaT0 for ddtCoeffs()
         enterOpenFoamUpdatePoints();
         DeviceSimpleResidual res;
-        const int nOuter = nOuterCorrectors > 0 ? nOuterCorrectors : 1;
-        const int nCorr  = nCorrectors      > 0 ? nCorrectors      : 1;
         for (int oc = 0; oc < nOuter; ++oc)
         {
             // OF pimpleControl::loop -> mesh.data().setFinalIteration(true) on the LAST outer corrector.
@@ -7665,9 +8172,15 @@ SimplecSnGrad simplecSnGrad(
             // OF pimpleFoam.C:140 -- mesh.controlledUpdate() runs on the first outer iteration, or on
             // every one when moveMeshOuterCorrectors is set. Everything geometric that follows (AMI
             // rebuild, moving-wall velocity, wall distance, correctPhi) is the callback's business.
-            if (moveMesh && oc > 0 && ctl_.moveMeshOuterCorrectors) moveMesh(oc);
+            // The criteria come first, as in pimpleControl::loop: they read the previous corrector's residuals only, and
+            // the move on this corrector solves on the Final entry when they make it the last.
             if (!ctl_.outerResidualControl.empty() && !outerConverged_)
                 outerConverged_ = outerCriteriaSatisfied(res, oc);
+            if (moveMesh && oc > 0 && ctl_.moveMeshOuterCorrectors)
+            {
+                motionFinalIteration_ = (oc == nOuter - 1) || outerConverged_;
+                moveMesh(oc);
+            }
             ctl_.finalIter = (oc == nOuter - 1) || outerConverged_;
             if (ctl_.solveFlow)
             {
@@ -7703,6 +8216,7 @@ SimplecSnGrad simplecSnGrad(
         outerConverged_ = false;
         outerInitialResidual_.clear();
         ctl_.finalIter = false;    // the steady path and anything outside the loop read the base entries
+        motionFinalIteration_ = false;
         ctl_.finalInner = false;
         // continuity errors on the corrected flux (identical to step()).
         {

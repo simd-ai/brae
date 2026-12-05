@@ -565,7 +565,11 @@ void deviceKEpsilonCorrect(const DeviceMesh& dm, const DeviceWallData& wall, con
                             // from its current coefficients, epsilon's at entry (ebvStored). A caller that updates
                             // the two boundaries before calling takes them first and passes them here.
                             const DeviceBuffer<scalar>* kBndStored = nullptr,
-                            const DeviceBuffer<scalar>* epsBndStored = nullptr);
+                            const DeviceBuffer<scalar>* epsBndStored = nullptr,
+                            // OF's divU on a MOVING mesh, fvc::div(fvc::absolute(phi, U)) (kEpsilon.C, kOmegaSSTBase.C:517-519):
+                            // the flux here is relative there, so the caller passes the absolute flux's divergence. Null
+                            // on a static mesh: the convective flux's own, as before.
+                            const DeviceBuffer<scalar>* divUAbsolute = nullptr);
 
 // Closed device kOmegaSST::correct(): production (raw GbyNu0 + omega-wall G0 override) -> F1/F2/CDkOmega/S2 ->
 // omega eqn (loose solve, omega-wall setValues) -> bound -> k eqn (loose solve) -> bound -> correctNut (Bradshaw
@@ -636,7 +640,11 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             // Run where kEqn is constructed, after omega is solved: k's updateCoeffs, which OpenFOAM's
                             // fvMatrix constructor runs there (kOmegaSSTBase.C:600), so F1's patch half (:560) reads k's
                             // boundary as the last updateCoeffs left it. Null: the caller has updated k already.
-                            const std::function<void()>* kUpdateAtKEqn = nullptr);
+                            const std::function<void()>* kUpdateAtKEqn = nullptr,
+                            // OF's divU on a MOVING mesh, fvc::div(fvc::absolute(phi, U)) (kEpsilon.C, kOmegaSSTBase.C:517-519):
+                            // the flux here is relative there, so the caller passes the absolute flux's divergence. Null
+                            // on a static mesh: the convective flux's own, as before.
+                            const DeviceBuffer<scalar>* divUAbsolute = nullptr);
 
 // nuWall[i] = nuBnd[wfBndIdx[i]] -- OF nu(patchi) re-indexed from boundary-face into wall-face ordering.
 void deviceGatherWallNu(const DeviceBuffer<label>& wfBndIdx, const DeviceBuffer<scalar>& nuBnd,

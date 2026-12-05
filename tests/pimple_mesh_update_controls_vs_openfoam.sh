@@ -20,8 +20,8 @@
 #   NO   none (never moves: the mesh is dynamic and still), the flow started at U (1 0 0) so it has something to carry
 #   OE   onEnd (moves on step 10 only), the flow started at U (1 0 0)
 #   MO   RT with nOuterCorrectors 2 and moveMeshOuterCorrectors (the second corrector of a moving step does not move)
-# NOT HERE: backward and CrankNicolson on a moving mesh, refused by name (tests/pimple_moving_ddt_refusal.sh) until their
-#   moving-mesh forms are ported; an arm under backward returns with that port.
+# NOT HERE: backward and CrankNicolson on a moving mesh (tests/pimple_backward_moving_vs_openfoam.sh holds each, updateInterval
+#   2 among its arms).
 # CONTROLS, asserted red: UPDATE_CONTROL_UNCHECKED on RT (the mesh never moves, as before #164's refusal);
 # UPDATE_RUNTIME_GLOBAL_ORIGIN on RTr (the interval counted from 0); UPDATE_ONCE_PER_STEP on MO (the step's answer reused for the
 # second corrector); NONUPDATE_SAME_STEP_ZEROED on MO (the second corrector of a moving step handled as a new step without one).
@@ -225,6 +225,14 @@ for e in edits.split(';'):
         assert n == 1
         open(p, 'w').write(s2)
         continue
+    if f == 'motionFinal':
+        # the motion's entry as a pattern, so a solve on the last outer corrector finds its Final entry (fvMatrix::solverDict)
+        p = d + '/system/fvSolution'
+        s = open(p).read()
+        s2, n = re.subn(r'(?m)^(\s*)%s\s*$' % k, r'\g<1>"%s%s"' % (k, v), s)
+        assert n == 1, k
+        open(p, 'w').write(s2)
+        continue
     if f == 'ddt':
         p = d + '/system/fvSchemes'
         s = open(p).read()
@@ -399,7 +407,9 @@ both "$W/oe"
 arm "OE" "$W/oe_of" "$W/oe_b" 0 "5e-05" "$B_OE"
 
 # ---- MO -----------------------------------------------------------------------------------------------------------
-variant "$W/mo" "$RT" "fvSolution:nOuterCorrectors:2;fvSolution:moveMeshOuterCorrectors:yes"
+# cellMotionUx.*: OpenFOAM's MO never moves on its last corrector, so never reads cellMotionUxFinal; the UPDATE_ONCE_PER_STEP
+# control moves there, where brae, as OpenFOAM, solves on the Final entry and refuses by name without one
+variant "$W/mo" "$RT" "fvSolution:nOuterCorrectors:2;fvSolution:moveMeshOuterCorrectors:yes;motionFinal:cellMotionUx:.*"
 both "$W/mo"
 arm "MO" "$W/mo_of" "$W/mo_b" 0 "1.5e-05 2.5e-05 4e-05 5e-05" "$B_MO"
 for v in once zeroed; do
