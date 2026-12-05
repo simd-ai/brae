@@ -1101,6 +1101,10 @@ try
                     {
                         r.phi0Boundary.insert(r.phi0Boundary.end(), phi0.boundary[pi].begin(), phi0.boundary[pi].end());
                     }
+                    else if (pi < phi0.boundary.size() && !phi0.boundary[pi].empty())
+                    {
+                        r.phi0Interface.push_back({static_cast<label>(pi), phi0.boundary[pi]});
+                    }
                 }
                 read += " phi_0";
             }
@@ -1231,14 +1235,19 @@ try
                     {
                         const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
                         std::vector<scalar> dphiBnd;
+                        std::vector<std::pair<label, std::vector<scalar>>> dphiIf;
                         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                         {
                             if (!isCoupledInterfaceType(fvp[pi].type) && pi < dphi.boundary.size())
                             {
                                 dphiBnd.insert(dphiBnd.end(), dphi.boundary[pi].begin(), dphi.boundary[pi].end());
                             }
+                            else if (pi < dphi.boundary.size() && !dphi.boundary[pi].empty())
+                            {
+                                dphiIf.push_back({static_cast<label>(pi), dphi.boundary[pi]});
+                            }
                         }
-                        solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, firstIndex);
+                        solver.setCnCorrRestart(cells, bnd, dphi.internal, dphiBnd, dphiIf, firstIndex);
                         std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(phi)\n");
                     }
                 }
@@ -1664,8 +1673,18 @@ try
                 }
                 else
                 {
+                    // its cyclic and cyclicAMI patch values too: a coupled fvsPatchField writes `value` and reads it MUST_READ
+                    // (coupledFvsPatchField.C:106-110, .H:89), so a write without them is one OpenFOAM cannot restart from
+                    std::map<std::string, std::vector<scalar>> ifDphi;
+                    for (auto& b : solver.cnCorrDphidt0Interface())
+                    {
+                        if (b.first >= 0 && b.first < (label)fvp.size())
+                        {
+                            ifDphi[fvp[b.first].name] = std::move(b.second);
+                        }
+                    }
                     writeSurfaceField(outDir + "/ddtCorrDdt0(phi)", solver.cnCorrDphidt0Internal(), solver.cnCorrDphidt0Boundary(),
-                                      fvp, p17, "[0 3 -2 0 0 0 0]", {}, "ddtCorrDdt0(phi)");
+                                      fvp, p17, "[0 3 -2 0 0 0 0]", ifDphi, "ddtCorrDdt0(phi)");
                 }
             }
         }

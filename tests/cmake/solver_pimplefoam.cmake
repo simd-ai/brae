@@ -302,6 +302,13 @@ add_test(NAME pimple_cranknicolson1_wedge_vs_openfoam COMMAND bash ${PROJECT_SOU
 set_tests_properties(pimple_cranknicolson1_wedge_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_BW_DDT=CrankNicolson 1")
 
+# CrankNicolson's fvc::ddtCorr on a static mesh with a cyclic or a cyclicAMI pair (built channels, continuous, adjustable
+# deltaT, restarts both ways), eight controls, every arm within 3e-9 (Arrhenius 6210051: worst 2.2e-10; omitted on every
+# face as before 15.9).
+add_test(NAME pimple_cn_coupled_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cn_coupled_ddtcorr_vs_openfoam.sh)
+set_tests_properties(pimple_cn_coupled_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+
 add_test(NAME pimple_backward_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_backward_moving_vs_openfoam.sh)
 set_tests_properties(pimple_backward_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
