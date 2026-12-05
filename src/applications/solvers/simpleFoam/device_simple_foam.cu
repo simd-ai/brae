@@ -5826,7 +5826,13 @@ SimplecSnGrad simplecSnGrad(
 
     std::vector<scalar> DeviceSimpleSolver::oldVolumesForWrite() const
     {
-        if (!twoOldLevels() || !Vold2_.size() || !Vold_.size())
+        // V0 once V00 exists, whatever the scheme: V00() makes V0 AUTO_WRITE (fvMeshGeometry.C:233-256) and writeObject writes
+        // it then (fvMesh.C:1110-1114). Under Euler V00 exists after a restart from a write that held V0 (fvMesh.C:306-325);
+        // brae wrote V0 under backward and CrankNicolson only, so OpenFOAM restarted from brae's later write took V0 as the
+        // current volumes, which a step without a move then reads (EulerDdtScheme.C:385-392). CONTROL
+        // BRAE_CONTROL_EULER_V0_UNWRITTEN=1: under backward and CrankNicolson only, as before.
+        static const bool eulerV0Unwritten = std::getenv("BRAE_CONTROL_EULER_V0_UNWRITTEN") != nullptr;
+        if ((eulerV0Unwritten && !twoOldLevels()) || !Vold2_.size() || !Vold_.size())
         {
             return {};
         }

@@ -1555,8 +1555,9 @@ try
                 {
                     writeSurfaceVectorField(outDir + "/Uf", uf.internal, uf.boundary, fvp, precision, "[0 1 -1 0 0 0 0]", "Uf");
                 }
-                // backward's restart levels on a moving mesh, written as OpenFOAM writes them: V0 once V00 has been asked for
-                // (fvMesh.C:1110-1114), Uf_0 once it has an old level of its own (GeometricField::storeOldTime). CONTROL
+                // a moving mesh's restart levels, written as OpenFOAM writes them: V0 once V00 has been asked for
+                // (fvMesh.C:1110-1114; under Euler, after a restart from a write that held V0), Uf_0 once it has an old level
+                // of its own (GeometricField::storeOldTime). CONTROL
                 // BRAE_CONTROL_BACKWARD_NO_OLD_WRITE=1 (above): neither, as before.
                 static const bool noMovingOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
                 const std::vector<scalar> v0 = solver.oldVolumesForWrite();

@@ -62,6 +62,32 @@ a clock with controlDict's `deltaT` under `adjustTimeStep`, so their output time
 | `relaxationFactors` (`equations`, `fields`) | ✓ — default 1.0 (no relaxation), as OF does for transient |
 | `residualControl` on outer correctors | ✗ (runs all `nOuterCorrectors`) |
 
+## Moving meshes
+
+`dynamicMotionSolverFvMesh` with a `velocityComponentLaplacian` motion or a `solidBody` motion, gated against OpenFOAM
+v2412 on `pimpleFoam/laminar/movingCone` (the piston) and `mixerVesselAMI2D` (the rotor):
+
+| motion | `Euler` | `backward` | `CrankNicolson` |
+|---|---|---|---|
+| `velocityComponentLaplacian` | ✓ | ✓ | ✓ |
+| `solidBody` | ✓ | refused by name | refused by name |
+
+- **Update controls.** `updateControl` and `updateInterval` decide which steps move the mesh, as `timeControl` does
+  (`always`, `timeStep`, `runTime`, `adjustableRunTime`, `writeTime`, `none`, `onEnd`), continuous and restarted;
+  `clockTime` and `cpuTime` are refused by name.
+- **The motion solve's `Final` entry.** On PIMPLE's last outer corrector OpenFOAM solves the mesh motion on the field's
+  `Final` entry: `fvMatrix::solverDict()` appends `Final` to the field's name when the mesh's data says the iteration is
+  final (`fvMatrix.C:1536-1541`), and `solution::solverDict` reads that entry with `subDict`, which stops the run when
+  it is absent (`solution.C:474-478`). `velocityComponentLaplacian` solves `cellMotionU<c>`, `cellMotionUx` for
+  component x, so a case whose last corrector moves the mesh needs `cellMotionUxFinal`, or a pattern that matches it.
+  The last corrector moves the mesh under `nOuterCorrectors 1`, where the first corrector is the last, and under
+  `moveMeshOuterCorrectors`. brae solves on the same entry and stops by name when it is absent. movingCone as shipped
+  runs two outer correctors and moves the mesh on the first only, so it needs no `Final` entry.
+- **Restarts.** A write carries what OpenFOAM's does: `meshPhi`, `Uf`, and the old cell volumes `V0` once the run
+  holds old-old volumes (backward and CrankNicolson, and Euler continuing from a write that held `V0`); under backward
+  `Uf_0`, and under CrankNicolson `Uf_0`, `meshPhiCN_0` and `ddtCorrDdt0(Uf)`. A restart reads them, and one whose
+  start lacks the levels its scheme needs is refused by name.
+
 ## Turbulence
 
 Every model the steady solver has, plus the hybrid RANS/LES set — with the transport equations marched in time:
