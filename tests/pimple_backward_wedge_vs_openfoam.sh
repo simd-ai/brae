@@ -26,10 +26,11 @@
 #   A  adjustTimeStep yes (maxCo 0.2): the same number of writes as OpenFOAM, their times within TIMES; brae against
 #      OpenFOAM at each write, paired by index
 #   R  brae restarted from its own step RS against OpenFOAM continuous, the steps after it
-#   O  brae from OpenFOAM's step RS against OpenFOAM continuous
+#   O  brae from OpenFOAM's step RS against OpenFOAM continuous, within BOUND_O: it starts from OpenFOAM's own state, so it
+#      carries none of brae's continuous difference, and the restart's controls are judged on it
 #   B  OpenFOAM from brae's step RS against OpenFOAM continuous
-#   brae's arms within BOUND.
-# CONTROLS, each a run that completes and must go red, past 100 x BOUND, on the arm it guards:
+#   C, A, R and B within BOUND.
+# CONTROLS, each a run that completes and must go red, past 10 x the bound of the arm it guards:
 #   BRAE_CONTROL_DDTCORR_OLDOLD_BOUNDARY_REDERIVED=1   C: the old-old level's patch values re-blended through U's descriptor
 #   BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1      C: both levels re-blended
 #   BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY=1          O: at the first restarted step the old-old patch values a copy of the
@@ -37,15 +38,29 @@
 #   BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED=1     O: U_0's wedge (and symmetry, zeroGradient) values as brae built them,
 #                                                      zeros, not evaluated from U_0's cells as OpenFOAM's constructors do
 # BRAE_BW_BOUND=report prints every figure and judges none (how the bounds below were measured).
+# MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-12-05, job 6197470; RS 2 unless stated), worst entry, p internal
+# unless stated:
+#   before (develop 8951c7b4, job 6196840, RS 3): C 1.0e+1 at step 3; R 3.2e+0, O 5.8e-1, B 3.3e+0; A 7.1e-3 apart in time.
+#     Before PR #166 (c0f60c44): C 1.1e-2, R 4.1e-3, O 3.6e-4, B 1.7e-3
+#   after: C 1.6e-9 (step 3), R 1.6e-9 (step 3, brae's own continuous difference carried), O 1.5e-10, B 1.5e-9, A 1.3e-9 with
+#     the 20 write times within 4.0e-12; premise P 0 (RS 3: 3.5e-11). So BOUND 2e-8, BOUND_O 2e-9, TIMES 5e-11, PREMISE 4e-10,
+#     ten times each, rounded up. Controls: OLDOLD 1.0e+1, OLD 1.1e-2 (C); RESTART_OLD2_BOUNDARY_COPY 8.5e-8 (O; from step 3,
+#     where the levels hardly differ, 3.9e-9: hence RS 2), RESTART_U0_BOUNDARY_UNEVALUATED 4.1e-7 (O)
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_BW_BOUND:-report}
-PREMISE=${BRAE_BW_PREMISE:-report}
-TIMES=${BRAE_BW_TIMES:-report}
+BOUND=${BRAE_BW_BOUND:-2e-8}
+BOUND_O=${BRAE_BW_BOUND_O:-2e-9}
+PREMISE=${BRAE_BW_PREMISE:-4e-10}
+TIMES=${BRAE_BW_TIMES:-5e-11}
+if [ "$BOUND" = report ]; then
+    BOUND_O=report
+    PREMISE=report
+    TIMES=report
+fi
 RS=${BRAE_BW_RESTART_STEP:-2}
 FIELDS="U p phi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -103,13 +118,13 @@ judge()   # <label> <bound> <reference case> <case> <times>
     if [ "$2" = report ]; then say "$1 (worst $w)" INFO; return; fi
     le "${w%% *}" "$2" && say "$1 within $2 (worst $w)" PASS || say "$1 within $2 (worst $w)" FAIL
 }
-red()   # <label> <reference case> <case> <times>: a control must move its arm past 100 x BOUND
+red()   # <label> <arm's bound> <reference case> <case> <times>: a control must move its arm past 10 x the arm's bound
 {
     local w
-    w=$(worst "$2" "$3" "$4")
-    if [ "$BOUND" = report ]; then say "$1 (worst $w)" INFO; return; fi
-    gt "${w%% *}" "$(python3 -c "print(100*float('$BOUND'))")" && say "$1 red: worst $w, above 100 x $BOUND" PASS \
-        || say "$1 red: worst $w, not above 100 x $BOUND" FAIL
+    w=$(worst "$3" "$4" "$5")
+    if [ "$2" = report ]; then say "$1 (worst $w)" INFO; return; fi
+    gt "${w%% *}" "$(python3 -c "print(10*float('$2'))")" && say "$1 red: worst $w, above 10 x $2" PASS \
+        || say "$1 red: worst $w, not above 10 x $2" FAIL
 }
 startFrom()   # <source case> <time> <dest>
 {
@@ -200,7 +215,7 @@ brrun "$W/b_r" rest
 judge "R: brae from its own step $RS against OpenFOAM continuous" "$BOUND" "$W/of" "$W/b_r" "$L"
 startFrom "$W/of" "$TR" "$W/b_o"
 brrun "$W/b_o" rest
-judge "O: brae from OpenFOAM's step $RS against OpenFOAM continuous" "$BOUND" "$W/of" "$W/b_o" "$L"
+judge "O: brae from OpenFOAM's step $RS against OpenFOAM continuous" "$BOUND_O" "$W/of" "$W/b_o" "$L"
 startFrom "$W/b" "$TR" "$W/of_b"
 ofrun "$W/of_b" rest
 judge "B: OpenFOAM from brae's step $RS against OpenFOAM continuous" "$BOUND" "$W/of" "$W/of_b" "$L"
@@ -229,16 +244,16 @@ judge "A: adjustTimeStep, brae against OpenFOAM at every write (deltaT varies)" 
 # ---- controls ---------------------------------------------------------------------------------------------------------------
 cp -r "$W/base" "$W/c_oo"
 brrun "$W/c_oo" cont BRAE_CONTROL_DDTCORR_OLDOLD_BOUNDARY_REDERIVED=1
-red "control OLDOLD_BOUNDARY_REDERIVED on C" "$W/of" "$W/c_oo" "$T"
+red "control OLDOLD_BOUNDARY_REDERIVED on C" "$BOUND" "$W/of" "$W/c_oo" "$T"
 cp -r "$W/base" "$W/c_o"
 brrun "$W/c_o" cont BRAE_CONTROL_DDTCORR_OLD_BOUNDARY_REDERIVED=1
-red "control OLD_BOUNDARY_REDERIVED on C" "$W/of" "$W/c_o" "$T"
+red "control OLD_BOUNDARY_REDERIVED on C" "$BOUND" "$W/of" "$W/c_o" "$T"
 startFrom "$W/of" "$TR" "$W/c_rc"
 brrun "$W/c_rc" rest BRAE_CONTROL_RESTART_OLD2_BOUNDARY_COPY=1
-red "control RESTART_OLD2_BOUNDARY_COPY on O" "$W/of" "$W/c_rc" "$L"
+red "control RESTART_OLD2_BOUNDARY_COPY on O" "$BOUND_O" "$W/of" "$W/c_rc" "$L"
 startFrom "$W/of" "$TR" "$W/c_ru"
 brrun "$W/c_ru" rest BRAE_CONTROL_RESTART_U0_BOUNDARY_UNEVALUATED=1
-red "control RESTART_U0_BOUNDARY_UNEVALUATED on O" "$W/of" "$W/c_ru" "$L"
+red "control RESTART_U0_BOUNDARY_UNEVALUATED on O" "$BOUND_O" "$W/of" "$W/c_ru" "$L"
 
 echo "pimple_backward_wedge_vs_openfoam: $([ $fail = 0 ] && echo PASS || echo FAIL) (work in $W)"
 exit $fail
