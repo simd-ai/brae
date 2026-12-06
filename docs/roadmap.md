@@ -32,8 +32,11 @@ Ordered by value against cost, not by ambition.
 
 ## Open defects
 
-- **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
-  OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
+- **`rhoSimpleFoam`'s default driver.** A plain `brae -case` runs the earlier driver, not the OF-mirror arms the
+  tutorial gate holds (`BRAE_RHOSIMPLEFOAM_MIRROR=cuda|cpu`). On angledDuctExplicitFixedCoeff (kEpsilon), converged
+  tightly, it settles on another steady state: nut 2.3e-02, epsilon 6.2e-03, U 2.6e-04 from OpenFOAM, where the CUDA
+  arm is within 7.4e-07. The same at every release since 2026-11-14. On aerofoilNACA0012 both drivers sit equally
+  close (OpenFOAM itself stalls near 1e-05), and on the laminar rhoBox they agree. Not localised.
 - **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, and a
   `cyclicACMI`. A static mesh with a cyclic, rotational or translational, or a cyclicAMI, and a moving mesh with a
   cyclicAMI, run (resolved below).
@@ -55,6 +58,11 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **Non-orthogonal meshes, compressible** — the entry no longer held. `rhoSimpleFoam` is held to OpenFOAM on
+  non-orthogonal meshes by its tutorial gate, both arms, iterations 1 to 3: aerofoilNACA0012 (30.2° at most) within
+  1e-11 and angledDuctExplicitFixedCoeff (44.5°) within 1e-9, each with `corrected` schemes. On a box sheared 16°
+  with `corrected` schemes U, p, T and rho are within 3e-11 of OpenFOAM over three iterations, where OpenFOAM's own
+  `orthogonal` and `corrected` runs part by 1.7e-4.
 - **`DEShybrid` on a mesh whose cells change shape** — the momentum equation reads the width the last turbulence
   correction computed, as OpenFOAM's does, for every width: `cubeRootVol` with deltaCoeff 1 on a 3-D mesh, which brae
   takes from the volumes, and IDDES's `hmax` and `delta` were read as moved. On a 3-D movingCone U, p, phi and nut were

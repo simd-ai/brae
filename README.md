@@ -187,8 +187,10 @@ memory, and the build then stops with only `Error 2`.
 - **One GPU.** The whole mesh must fit in its memory, so a GPU's memory caps the problem size. On a 96 GiB GH200
   that cap is 43.7 M cells for simpleFoam, and 15 M to 28 M cells for pimpleFoam, rhoSimpleFoam and interFoam
   (table above).
-- **Compressible flow on non-orthogonal meshes.** rhoSimpleFoam's iteration-1 velocity is 2.4e-04 to 3.1e-03 away
-  from OpenFOAM's on a 16° mesh, against 1.9e-09 on an orthogonal one. The cause hasn't been found yet.
+- **rhoSimpleFoam's default driver.** A plain `brae -case` runs rhoSimpleFoam's earlier driver. The accuracy above is
+  the OF-mirror arms', which `BRAE_RHOSIMPLEFOAM_MIRROR=cuda` (or `cpu`) selects. Converged tightly on
+  angledDuctExplicitFixedCoeff, the default driver settles 2.3e-02 from OpenFOAM's nut (epsilon 6.2e-03, U 2.6e-04),
+  where the CUDA arm is within 7.4e-07. The cause hasn't been found yet.
 - **Not bit-identical to OpenFOAM.** The GPU sums in a different order from OpenFOAM, so agreement bottoms out at
   1e-10 to 1e-13 (relative) rather than at zero.
 - **pimpleFoam is not yet bit-reproducible run to run.** Two runs of pitzDaily with a pressure reference differ by
