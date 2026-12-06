@@ -34,8 +34,9 @@ Ordered by value against cost, not by ambition.
 
 - **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
   OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
-- **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, a `cyclicACMI`, and
-  a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI runs (resolved below).
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, a `cyclicACMI`,
+  and a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI, and a moving mesh with a cyclicAMI,
+  run (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
@@ -101,7 +102,9 @@ Ordered by value against cost, not by ambition.
   gated on a laplacian-moved mesh; they were refused by name until a gate held them. movingCone moved whole under
   `oscillatingLinearMotion`, continuous and under an adjustable time step, is within 7.2e-10 of OpenFOAM under
   backward and 3.3e-9 under CrankNicolson 0.9 and 1. mixerVesselAMI2D's rotor under backward is within 2.3e-5, as
-  under Euler (the cyclicAMI's weights). CrankNicolson on a moving mesh with a pair stays refused (above).
+  under Euler (the cyclicAMI's weights). Under CrankNicolson the rotor runs too: OpenFOAM zeroes the correction on
+  every cyclicAMI patch, moving or not, and brae refused it by name. At off-centring 0.9 and 1 it is within 2.5e-5 of
+  OpenFOAM, as under Euler; with the cyclicAMI's term applied it would be 1.8 to 2.5 off.
 - **Euler restart from a write that holds `V0`** — once a run holds old-old volumes (a restart from a backward or
   CrankNicolson write), OpenFOAM writes `V0` at every write under Euler too, and a step that does not move the mesh reads
   it. brae wrote `V0` under backward and CrankNicolson only, so a restart from its Euler write took the current volumes:

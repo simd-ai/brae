@@ -223,8 +223,8 @@ try
     // tests/pimple_backward_moving_vs_openfoam.sh under backward, CrankNicolson 0.9 and CrankNicolson 1 (before them, backward
     // 2.6e-02 at step 3 and CrankNicolson 0.9 8.8 at step 2, Arrhenius 6147444, 6148418). Under a solid body's motion both run
     // the same code, held by tests/pimple_solid_body_ddt_vs_openfoam.sh (movingCone moved whole, and mixerVesselAMI2D's rotor
-    // under backward); they were refused there until it did. CrankNicolson's ddtCorr on a moving mesh with a pair is refused by
-    // name in the solver (DeviceSimpleSolver::pimpleStep).
+    // under backward and CrankNicolson); they were refused there until it did. CrankNicolson's ddtCorr on a moving mesh with a
+    // cyclic is refused by name in the solver (DeviceSimpleSolver::pimpleStep).
 
 
     // ---- PIMPLE + solver controls (fvSolution) ----

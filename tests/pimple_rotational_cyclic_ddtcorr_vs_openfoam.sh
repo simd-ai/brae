@@ -18,6 +18,8 @@
 #   B   backward: brae against OpenFOAM within BOUND
 #   RC  CrankNicolson 0.9: its correction across a rotational cyclic is not held against OpenFOAM here, so brae must refuse it by
 #       name before anything is written
+#   RM  CrankNicolson 0.9 on the sector moved whole (solidBody, oscillatingLinearMotion): a moving mesh with a cyclic, whose
+#       correction reads the pair's face velocity two levels back, refused by name before anything is written
 # CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 (the neighbour's vector unturned, as before), on E and on B: past
 # 10 x BOUND. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, the refusal bypassed), on
 # RC: brae runs.
@@ -266,6 +268,38 @@ else
     say "RC: CrankNicolson 0.9 across the rotational cyclic refused by name ($(grep -v NOTICE "$W/b_c/log" | tail -1 | cut -c1-90))" FAIL
 fi
 
+# ---- RM: CrankNicolson on a moving mesh with a cyclic is refused by name ---------------------------------------------------
+cp -r "$C" "$W/rm"
+ddt "$W/rm" "CrankNicolson 0.9"
+{ hdr dictionary dynamicMeshDict; cat <<'EOF'
+dynamicFvMesh   dynamicMotionSolverFvMesh;
+motionSolverLibs (fvMotionSolvers);
+motionSolver    solidBody;
+solidBodyCoeffs
+{
+    cellZone        all;
+    solidBodyMotionFunction oscillatingLinearMotion;
+    oscillatingLinearMotionCoeffs
+    {
+        amplitude       (1e-3 0 0);
+        omega           10;
+    }
+}
+EOF
+} > "$W/rm/constant/dynamicMeshDict"
+{ hdr dictionary topoSetDict; printf 'actions\n(\n    { name all; type cellZoneSet; action new; source boxToCell; box (-9 -9 -9) (9 9 9); }\n);\n'; } \
+    > "$W/rm/system/topoSetDict"
+( cd "$W/rm" && topoSet > log.topoSet 2>&1 ) || { echo "FAIL: topoSet on the sector"; tail -3 "$W/rm/log.topoSet"; exit 1; }
+MREFUSAL='under CrankNicolson on a moving mesh with a cyclic'
+if brrun "$W/rm"
+then
+    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name (it ran)" FAIL
+elif grep -q "$MREFUSAL" "$W/rm/log" && [ -z "$(tlist "$W/rm")" ]
+then
+    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name, nothing written" PASS
+else
+    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name ($(grep -v NOTICE "$W/rm/log" | tail -1 | cut -c1-90))" FAIL
+fi
 # ---- the control ---------------------------------------------------------------------------------------------------------
 cp -r "$C" "$W/k_e"
 brrun "$W/k_e" BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 || say "control on E: brae runs" FAIL
