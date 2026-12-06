@@ -7,6 +7,8 @@
 # (device_kepsilon.cu, magRelativeToWall): a lid, a moving ground or a mesh-moving wall took the cell's absolute velocity.
 # And their y, turbulenceModel::y_ (nearWallDist), is recalculated at the turbulence correction whenever the mesh is changing
 # (turbulenceModel.C:92-98); brae built it once while the patches' deltaCoeffs followed the move (refreshWallData).
+# nutUBlendedWallFunction takes the TANGENTIAL part of that difference, `Up -= n*(n & Up)` (C:93-94); brae took the whole of
+# it, a wall at rest or not, which only the cells where the flow turns into a wall see: the cavity's corners.
 #
 # THE CASES, every solve tight, six steps, every step written:
 #   SCS  pisoFoam/RAS/cavity under pimpleFoam (PISO renamed PIMPLE, one outer corrector), its lid a fixedValue (1 0 0) wall on a
@@ -22,6 +24,7 @@
 # OpenFOAM v2412 serial within BOUND. CONTROLS, judged on the same fields, past 10 x BOUND:
 #   BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST=1   on each arm: |U_cell|, as before
 #   BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1        on SM: the start's y, as before
+#   BRAE_CONTROL_BLENDED_NORMAL_KEPT=1          on SCB: the whole difference in the blended law, as before
 # BRAE_WFV_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_WFV_KEEP keeps the work
 # directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -258,6 +261,10 @@ arm "SCS: the cavity's lid, SpalartAllmaras, nutUSpaldingWallFunction" "$W/scs"
 cp -r "$C" "$W/scb"
 ras "$W/scb" kEpsilon nutUBlendedWallFunction
 arm "SCB: the cavity's lid, kEpsilon, nutUBlendedWallFunction" "$W/scb"
+cp -r "$W/scb" "$W/scb.n"
+brrun "$W/scb.n" BRAE_CONTROL_BLENDED_NORMAL_KEPT=1 \
+    || say "SCB control: brae runs ($(grep -v NOTICE "$W/scb.n/log" | tail -1 | cut -c1-100))" FAIL
+red "control BLENDED_NORMAL_KEPT on SCB" "$BOUND" "$W/scb.of" "$W/scb.n"
 cp -r "$C" "$W/scu"
 ras "$W/scu" kEpsilon nutUWallFunction
 arm "SCU: the cavity's lid, kEpsilon, nutUWallFunction" "$W/scu"

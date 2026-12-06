@@ -1665,7 +1665,12 @@ void spaldingNutKernel(
 // log velocity scales, nut = max(0, uTau^2/magGradU - nu). uTau = (uTauVis^n + uTauLog^n)^(1/n), n=4:
 //   yPlus = y*uTau/nu ; uTauVis = magUp/yPlus ; uTauLog = kappa*magUp/log(max(E*yPlus, 1+1e-4)).
 // 10 iters, tol 1e-3, under-relaxed uTau update (ut = 0.5*(ut+utNew)), warm-started like the Spalding kernel.
-// magUp/magGradU use the same convention as spaldingNutKernel (|U_cell - U_wall|, |snGrad U| = magUp*deltaCoeffs).
+// magGradU is |snGrad U| = |U_cell - U_wall|*deltaCoeffs, as in spaldingNutKernel; magUp is the TANGENTIAL part of
+// U_cell - U_wall: OpenFOAM removes the normal component before the law (nutUBlendedWallFunctionFvPatchScalarField.C:93-94,
+// `Up -= n*(n & Up)`), where nutUSpalding and nutU take the whole difference. brae took the whole difference here too: in a
+// cavity's corner cells, where the flow turns into the wall, the wall nut was 0.319 where OpenFOAM's is 0.283, and 0.0370 for
+// 0.00465 (pisoFoam/RAS/cavity under kEpsilon, Arrhenius 6228076). CONTROL BRAE_CONTROL_BLENDED_NORMAL_KEPT=1: nx is passed
+// null and the whole difference is taken, as before.
 __global__
 void blendedNutKernel(
     int n,
@@ -1679,6 +1684,9 @@ void blendedNutKernel(
     const scalar* __restrict__ Ubx,   // U's patch values (wallVelocity), null: a wall at rest
     const scalar* __restrict__ Uby,
     const scalar* __restrict__ Ubz,
+    const scalar* __restrict__ nx,    // the faces' unit normals; null: the control, the whole difference
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
     const scalar* __restrict__ nutCell,
     scalar nu,
     scalar kappa,
@@ -1694,8 +1702,19 @@ void blendedNutKernel(
     // OF evaluates nut on a non-wall patch from that patch's OWN boundaryField; extrapolating the
     // adjacent cell is 607x wrong at a `calculated` inlet (see rhosimplefoam-ground-truth-port.md).
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
-    const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
-    const scalar magGradU = magUp * dc[i];
+    const scalar magGradU = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i) * dc[i];
+    scalar magUp = magGradU / dc[i];
+    if (nx)
+    {
+        scalar upx = Ubx ? Ux[c] - Ubx[i] : Ux[c];
+        scalar upy = Uby ? Uy[c] - Uby[i] : Uy[c];
+        scalar upz = Ubz ? Uz[c] - Ubz[i] : Uz[c];
+        const scalar un = nx[i] * upx + ny[i] * upy + nz[i] * upz;
+        upx -= nx[i] * un;
+        upy -= ny[i] * un;
+        upz -= nz[i] * un;
+        magUp = sqrt(upx * upx + upy * upy + upz * upz);
+    }
     const scalar nuw = nuFace ? nuFace[i] : nu;
     nutBnd[i] = blendedNutValue(magUp, magGradU, y[i], nuw, kappa, E, nutBnd[i]);   // shared with G0 (nut_wall_function.cuh)
 }
@@ -1797,10 +1816,21 @@ void deviceBoundaryNutBlended(
     if (n == 0) return;   // a rank with no physical boundary face (deviceBCValue)
     DeviceBuffer<scalar> ub[3];
     const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
+    static const bool normalKept = std::getenv("BRAE_CONTROL_BLENDED_NORMAL_KEPT") != nullptr;
+    if (!normalKept && (static_cast<int>(dbU.nx.size()) != n || static_cast<int>(dbU.ny.size()) != n
+                        || static_cast<int>(dbU.nz.size()) != n))
+    {
+        throw std::runtime_error("brae: nutUBlendedWallFunction: U's boundary carries " + std::to_string(dbU.nx.size())
+                                 + " face normals for " + std::to_string(n) + " faces; the law takes the tangential "
+                                 "velocity (nutUBlendedWallFunctionFvPatchScalarField.C:93-94)");
+    }
     blendedNutKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].faceCell.data(), isWall.data(), y.data(),
                                           dbU.comp[0].deltaCoeffs.data(), Ux.data(), Uy.data(), Uz.data(),
                                           moving ? ub[0].data() : nullptr, moving ? ub[1].data() : nullptr,
                                           moving ? ub[2].data() : nullptr,
+                                          normalKept ? nullptr : dbU.nx.data(),
+                                          normalKept ? nullptr : dbU.ny.data(),
+                                          normalKept ? nullptr : dbU.nz.data(),
                                           nutCell.data(), nu, kappa, E, nutBnd.data(),
                                           nuFace ? nuFace->data() : nullptr,
                                           nutFile ? nutFile->data() : nullptr);
