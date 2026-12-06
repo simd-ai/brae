@@ -264,6 +264,8 @@ seed()
 {
     rm -rf "$4"
     cp -r "$1" "$4"
+    # a missing write must not leave a case that starts from 0 (OpenFOAM's run from 0 is its own restart, bit for bit)
+    [ -d "$2/$3" ] || { echo "FAIL: no write $3 in $2 to restart from"; exit 1; }
     cp -r "$2/$3" "$4/"
     sed -i -E 's/^(startFrom[[:space:]]+)[^;]+;/\1latestTime;/' "$4/system/controlDict"
     grep -q '^startFrom *latestTime;' "$4/system/controlDict" || { echo "FAIL: setting startFrom in $4"; exit 1; }
@@ -294,16 +296,20 @@ cp -r "$W/cn1" "$W/b_c1"
 brrun "$W/b_c1" || say "C1: brae runs CrankNicolson 1 ($(grep -v NOTICE "$W/b_c1/log" | tail -1 | cut -c1-120))" FAIL
 judge "C1: CrankNicolson 1 across the rotational cyclic, brae against OpenFOAM, six steps" "$CNBOUND" "$W/of_c1" "$W/b_c1"
 T3=$(tlist "$W/of_c" | cut -d, -f3)
-[ "$T3" = "$(tlist "$W/b_c" | cut -d, -f3)" ] || say "R9: brae's third write $(tlist "$W/b_c" | cut -d, -f3), OpenFOAM's $T3" FAIL
-seed "$W/cn" "$W/of_c" "$T3" "$W/of_cr"
-ofrun "$W/of_cr"
-OREF=$(after "$W/of_cr" "$T3")
-seed "$W/cn" "$W/b_c" "$T3" "$W/b_cr"
-brrun "$W/b_cr" || say "R9: brae restarts from its own write ($(grep -v NOTICE "$W/b_cr/log" | tail -1 | cut -c1-100))" FAIL
-judge "R9: CrankNicolson 0.9, brae from its own write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/b_cr" "$T3")"
-seed "$W/cn" "$W/b_c" "$T3" "$W/of_cb"
-ofrun "$W/of_cb"
-judge "B9: CrankNicolson 0.9, OpenFOAM from brae's write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/of_cb" "$T3")"
+if [ "$T3" != "$(tlist "$W/b_c" | cut -d, -f3)" ]
+then
+    say "R9, B9: brae's third write '$(tlist "$W/b_c" | cut -d, -f3)', OpenFOAM's $T3 (no restart to judge)" FAIL
+else
+    seed "$W/cn" "$W/of_c" "$T3" "$W/of_cr"
+    ofrun "$W/of_cr"
+    OREF=$(after "$W/of_cr" "$T3")
+    seed "$W/cn" "$W/b_c" "$T3" "$W/b_cr"
+    brrun "$W/b_cr" || say "R9: brae restarts from its own write ($(grep -v NOTICE "$W/b_cr/log" | tail -1 | cut -c1-100))" FAIL
+    judge "R9: CrankNicolson 0.9, brae from its own write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/b_cr" "$T3")"
+    seed "$W/cn" "$W/b_c" "$T3" "$W/of_cb"
+    ofrun "$W/of_cb"
+    judge "B9: CrankNicolson 0.9, OpenFOAM from brae's write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/of_cb" "$T3")"
+fi
 # ---- the control ---------------------------------------------------------------------------------------------------------
 cp -r "$C" "$W/k_e"
 brrun "$W/k_e" BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 || say "control on E: brae runs" FAIL
