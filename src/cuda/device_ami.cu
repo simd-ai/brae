@@ -668,20 +668,21 @@ void amiLinUpwindKernel(
     const scalar* __restrict__ fT,
     int rotational,
     int comp,
-    scalar* __restrict__ corr)
+    scalar* __restrict__ corr,
+    const scalar* __restrict__ scale)
 {
     const int i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
 
     const int o=own[i];
     const scalar pf=phi[i];
-    scalar c;
+    scalar lu;
     if (pf >= 0)   // own upwind: grad(U_comp)[own] . dOwn
     {
         const scalar* gx=(comp==0)?gx0:(comp==1)?gx1:gx2;
         const scalar* gy=(comp==0)?gy0:(comp==1)?gy1:gy2;
         const scalar* gz=(comp==0)?gz0:(comp==1)?gz1:gz2;
-        c = pf*(gx[o]*dox[i] + gy[o]*doy[i] + gz[o]*doz[i]);
+        lu = gx[o]*dox[i] + gy[o]*doy[i] + gz[o]*doz[i];
     }
     else   // nbr upwind: forwardT . (Sum_k w_k (gradU[nbr_k] . dNbr_k))
     {
@@ -694,9 +695,11 @@ void amiLinUpwindKernel(
             rl1 += wk*(gx1[nb]*dx+gy1[nb]*dy+gz1[nb]*dz);
             rl2 += wk*(gx2[nb]*dx+gy2[nb]*dy+gz2[nb]*dz);
         }
-        c = rotational ? pf*(fT[(3*comp+0)*n+i]*rl0+fT[(3*comp+1)*n+i]*rl1+fT[(3*comp+2)*n+i]*rl2)
-                       : pf*((comp==0)?rl0:(comp==1)?rl1:rl2);
+        lu = rotational ? (fT[(3*comp+0)*n+i]*rl0+fT[(3*comp+1)*n+i]*rl1+fT[(3*comp+2)*n+i]*rl2)
+                        : ((comp==0)?rl0:(comp==1)?rl1:rl2);
     }
+    // a blend's share of the correction, face by face: see cycLinUpwindKernel
+    const scalar c = scale ? pf*(scale[i]*lu) : pf*lu;
     atomicAdd(&corr[o], c);
 }
 
@@ -811,13 +814,21 @@ void deviceAmiAddLinUpwindCorr(
     const DeviceBuffer<scalar>* gUx,
     const DeviceBuffer<scalar>* gUy,
     const DeviceBuffer<scalar>* gUz,
-    DeviceBuffer<scalar>& corr)
+    DeviceBuffer<scalar>& corr,
+    const DeviceBuffer<scalar>* faceScale)
 {
     if (ami.n==0) return;
+    if (faceScale && static_cast<int>(faceScale->size()) != ami.n)
+    {
+        throw std::logic_error("brae: an AMI linearUpwind correction's face scale has "
+                               + std::to_string(faceScale->size()) + " entries for " + std::to_string(ami.n)
+                               + " faces");
+    }
     amiLinUpwindKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.off.data(), ami.nbrCell.data(),
         ami.weight.data(), ami.phi.data(), gUx[0].data(),gUy[0].data(),gUz[0].data(), gUx[1].data(),gUy[1].data(),gUz[1].data(),
         gUx[2].data(),gUy[2].data(),gUz[2].data(), ami.dOwnX.data(),ami.dOwnY.data(),ami.dOwnZ.data(),
-        ami.dNbrX.data(),ami.dNbrY.data(),ami.dNbrZ.data(), ami.rotational?ami.fT.data():nullptr, ami.rotational?1:0, comp, corr.data());
+        ami.dNbrX.data(),ami.dNbrY.data(),ami.dNbrZ.data(), ami.rotational?ami.fT.data():nullptr, ami.rotational?1:0, comp, corr.data(),
+        faceScale ? faceScale->data() : nullptr);
     cudaCheck(cudaGetLastError(),"amiLinUpwind");
 }
 
@@ -836,7 +847,7 @@ void deviceAmiAddLinUpwindCorr(
     amiLinUpwindKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.off.data(), ami.nbrCell.data(),
         ami.weight.data(), ami.phi.data(), gx.data(),gy.data(),gz.data(), gx.data(),gy.data(),gz.data(),
         gx.data(),gy.data(),gz.data(), ami.dOwnX.data(),ami.dOwnY.data(),ami.dOwnZ.data(),
-        ami.dNbrX.data(),ami.dNbrY.data(),ami.dNbrZ.data(), nullptr, 0, 0, corr.data());
+        ami.dNbrX.data(),ami.dNbrY.data(),ami.dNbrZ.data(), nullptr, 0, 0, corr.data(), nullptr);
     cudaCheck(cudaGetLastError(),"amiLinUpwindScalar");
 }
 

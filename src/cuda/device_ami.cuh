@@ -197,7 +197,8 @@ void deviceAmiAddGradRot(const DeviceAMI& ami, const DeviceBuffer<scalar>& Uown,
 // grad(U_comp)[own].dOwn (no rotation), inflow uses (forwardT.(Sum_k w_k.(gradU[nbr_k].dNbr_k)))[comp]. gU{x,y,z}[l] =
 // grad(U_l). Adds to the SAME corr buffer the internal linearUpwind wrote; caller does relaxSrc[comp] -= corr.
 void deviceAmiAddLinUpwindCorr(const DeviceAMI& ami, int comp, const DeviceBuffer<scalar>* gUx,
-                               const DeviceBuffer<scalar>* gUy, const DeviceBuffer<scalar>* gUz, DeviceBuffer<scalar>& corr);
+                               const DeviceBuffer<scalar>* gUy, const DeviceBuffer<scalar>* gUz, DeviceBuffer<scalar>& corr,
+                               const DeviceBuffer<scalar>* faceScale = nullptr);   // per face, times the correction
 // non-orth laplacian correction (momentum, component comp): src[own] -= gammaFace*magSf*(corrVec.grad(U_comp)_face);
 // neighbour grad rotated as a TENSOR R.gradU.R^T then AMI-interpolated. gammaCell = nuEff per cell.
 // SCALAR overloads (k/epsilon/omega/nuTilda/he): one gradient, never rotated across the interface.
