@@ -12,7 +12,11 @@
 #      B2, from its first write (neither) and its second (both), run;
 #   N  a CrankNicolson 0.9 restart from a write without meshPhiCN_0: its first write with that file removed; N1, from the
 #      first write as written, runs;
-#   C  a solid body's restart (not validated): the case's whole mesh as a solidBody zone (topoSet), oscillatingLinearMotion;
+#   C  a solid body's restart (the case's whole mesh as a solidBody zone, oscillatingLinearMotion): runs (refused by name until
+#      pimple_solid_body_restart_vs_openfoam held it);
+#   CB the same under backward from a write with U_0 but no Uf_0: refused by name, as on a laplacian-moved mesh (B);
+#   CP the solid body with a points0 file, which OpenFOAM transforms in place of constant/polyMesh's points (points0IO):
+#      refused by name, in constant/polyMesh from the initial time (CP0) and in the start's polyMesh on a restart (CP1);
 #   D  the same case on a static mesh (staticFvMesh, the cone a fixedValue (1 0 0)) restarted from brae's write: runs.
 # THE FIXTURE: pimpleFoam/laminar/movingCone (velocityComponentLaplacian), every laplacian and snGrad `uncorrected` (the shipped
 # mix of `corrected` with cellMotionU's `uncorrected` is refused by name), two steps written at each, ASCII.
@@ -41,7 +45,7 @@ say()   # <text> <PASS|FAIL>
     return 0
 }
 
-stage()   # <dir> <moving|backward|cranknicolson|solid|static>
+stage()   # <dir> <moving|backward|cranknicolson|solid|solidbackward|static>
 {
     cp -r "$ST" "$1"
     python3 - "$1" "$2" <<'EOF'
@@ -72,11 +76,11 @@ open(p, 'w').write(c)
 fs = d + '/system/fvSchemes'
 sub(fs, r'(laplacianSchemes\s*\{\s*default\s+)Gauss linear corrected;', r'\1Gauss linear uncorrected;')
 sub(fs, r'(snGradSchemes\s*\{\s*default\s+)corrected;', r'\1uncorrected;')
-if kind == 'backward':
+if kind in ('backward', 'solidbackward'):
     sub(fs, r'(ddtSchemes\s*\{\s*default\s+)Euler;', r'\1backward;')
 if kind == 'cranknicolson':
     sub(fs, r'(ddtSchemes\s*\{\s*default\s+)Euler;', r'\1CrankNicolson 0.9;')
-if kind == 'solid':
+if kind in ('solid', 'solidbackward'):
     open(d + '/constant/dynamicMeshDict', 'w').write(
         'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      dynamicMeshDict;\n}\n\n'
         'dynamicFvMesh   dynamicMotionSolverFvMesh;\nmotionSolverLibs (fvMotionSolvers);\nmotionSolver    solidBody;\n'
@@ -94,7 +98,7 @@ if kind == 'static':
 EOF
     [ $? = 0 ] || { echo "FAIL: staging $1"; exit 1; }
     ( cd "$1" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: blockMesh $1"; exit 1; }
-    if [ "$2" = solid ]; then
+    if [ "$2" = solid ] || [ "$2" = solidbackward ]; then
         ( cd "$1" && topoSet > log.topoSet 2>&1 ) || { echo "FAIL: topoSet $1"; exit 1; }
     fi
 }
@@ -116,6 +120,18 @@ refused()   # <label> <case> <the refusal's reason>: the run must stop on the mo
         say "$label: refused by name" PASS
     else
         say "$label: refused by name (it stopped on: $(grep -v NOTICE "$c/log" | tail -1 | cut -c1-80))" FAIL
+    fi
+}
+
+refusedAt()   # <label> <case> <the refusal>: the run must stop on that refusal, writing nothing
+{
+    local label=$1 c=$2 why=$3
+    if ( cd "$c" && timeout 600 "$BIN" -case . > log 2>&1 ); then
+        say "$label: refused (it ran)" FAIL
+    elif grep -qF "$why" "$c/log" && [ -z "$(cd "$c" && ls -d [0-9]* 2> /dev/null | grep -vx 0 | grep -vx 5e-06)" ]; then
+        say "$label: refused by name, nothing written" PASS
+    else
+        say "$label: refused by name, nothing written (it stopped on: $(grep -v NOTICE "$c/log" | tail -1 | cut -c1-80))" FAIL
     fi
 }
 
@@ -173,7 +189,21 @@ ran "N1: a CrankNicolson restart from the first write (meshPhi, V0, U_0 and its 
 
 start solid "$W/solid"
 restartFrom "$W/solid" 5e-06 "$W/C"
-refused "C: a solid body's restart" "$W/C" "a solid body's restart is not validated"
+ran "C: a solid body's restart from its first write" "$W/C"
+[ -d "$W/C/1e-05" ] || say "C: the solid body's restart wrote 1e-05" FAIL
+start solidbackward "$W/solidb"
+[ -d "$W/solidb/1e-05" ] || { echo "FAIL: the solid body's backward start wrote no 1e-05"; exit 1; }
+restartFrom "$W/solidb" 1e-05 "$W/CB"
+rm -f "$W/CB/1e-05/Uf_0" "$W/CB/1e-05/Uf_0.gz"
+sed -i 's/^\(endTime *\)[^;]*;/\11.5e-05;/' "$W/CB/system/controlDict"
+refused "CB: a solid body's backward restart from a write with U_0 but no Uf_0" "$W/CB" \
+    "a backward restart of a moving mesh from a write without Uf_0"
+stage "$W/CP0" solid
+cp "$W/CP0/constant/polyMesh/points" "$W/CP0/constant/polyMesh/points0"
+refusedAt "CP0: a solid body with constant/polyMesh/points0" "$W/CP0" "a solid body's motion with a points0 file (constant/polyMesh/points0)"
+restartFrom "$W/solid" 5e-06 "$W/CP1"
+cp "$W/CP1/5e-06/polyMesh/points" "$W/CP1/5e-06/polyMesh/points0"
+refusedAt "CP1: a solid body's restart with 5e-06/polyMesh/points0" "$W/CP1" "a solid body's motion with a points0 file (5e-06/polyMesh/points0)"
 
 S=$W/static
 stage "$S" static

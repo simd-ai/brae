@@ -34,20 +34,19 @@ Ordered by value against cost, not by ambition.
 
 - **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
   OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
-- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, a `cyclicACMI`,
-  and a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI, and a moving mesh with a cyclicAMI,
-  run (resolved below).
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, and a
+  `cyclicACMI`. A static mesh with a cyclic, rotational or translational, or a cyclicAMI, and a moving mesh with a
+  cyclicAMI, run (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
 - **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
   (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
-- **A moving mesh's restart, what remains** — refused by name: a solid body's restart under any scheme, and a
-  restart from a write without the scheme's levels: under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together
-  or neither; under CrankNicolson, `meshPhi`, `V0`, `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of
-  the solid-body motion functions brae has `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by
-  name.
+- **A moving mesh's restart, what remains** — refused by name: a restart from a write without the scheme's levels:
+  under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together or neither; under CrankNicolson, `meshPhi`, `V0`,
+  `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of the solid-body motion functions `pimpleFoam` takes
+  `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by name.
 - **`rhoCentralFoam` on a moving mesh, tight solves** — `rho_central_moving_vs_openfoam` stays in the known-red set. Its
   iteration counts part from OpenFOAM serial's at the first mesh-motion solve (`cellMotionUx`, PCG to 1e-14). Two
   operation orders are localised: the laplacian coefficient's product order, and the form of the patch `deltaCoeffs`.
@@ -58,10 +57,17 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **A solid body's restart** — `pimpleFoam` restarts a solid body's motion under Euler, backward and CrankNicolson,
+  from the same writes as a `velocityComponentLaplacian` mesh. The motion keeps no state of its own: the mesh moves from
+  the written points to `constant/polyMesh`'s, transformed at the new time, as OpenFOAM's `solidBodyMotionSolver` does.
+  It was refused by name under every scheme. On movingCone moved whole, restarts both ways are within 1.3e-9 of
+  OpenFOAM's own restart; on mixerVesselAMI2D's rotor, under Euler and backward, within 2.3e-5, as its continuous run is.
 - **`ddtCorr` across a rotational cyclic** — under Euler and backward `pimpleFoam` builds the pair's flux of the old
   velocity with the neighbour's vector turned by the pair's rotation, as OpenFOAM interpolates it. It took the vector
   unturned: on a 30° sector with a swirl, U, p and phi were 37 (Euler) and 56 (backward) from OpenFOAM after six
-  steps, and continuity was lost across the pair; now within 7.0e-13.
+  steps, and continuity was lost across the pair; now within 7.0e-13. Under CrankNicolson, which was refused by name
+  there, the flux of `ddtCorrDdt0(U)` takes the same turn: at off-centring 0.9 and 1, continuous and restarted both
+  ways, within 8.6e-13 of OpenFOAM (8.3 with that vector unturned).
 - **Mesh update controls** — every `updateControl` OpenFOAM executes moves a `pimpleFoam` mesh as OpenFOAM's
   `timeControl` does, continuous and restarted: `always`, `timeStep` (also when the control is absent), `runTime`,
   `adjustableRunTime`, `writeTime`/`outputTime`, `none` and `onEnd` (#164, #167). Under `moveMeshOuterCorrectors`, a
