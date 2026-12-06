@@ -232,7 +232,8 @@ if model == 'kOmegaSST':
                                            ('omega', '[0 0 -1 0 0 0 0]', '37.5', 'omegaWallFunction')):
         write(name, kw(wallType), internal)
         f = c + '/0/' + name
-        open(f, 'w').write(open(f).read().replace('[0 2 -1 0 0 0 0]', dims))
+        body = open(f).read()
+        open(f, 'w').write(body.replace('[0 2 -1 0 0 0 0]', dims))
     fs = c + '/system/fvSchemes'
     t = open(fs).read()
     if 'div(phi,k)' not in t:
