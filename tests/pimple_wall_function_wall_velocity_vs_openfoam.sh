@@ -5,6 +5,8 @@
 # to the wall, mag(Uw.patchInternalField() - Uw), and |snGrad(U)| from the same difference
 # (nutUSpaldingWallFunctionFvPatchScalarField.C:52-53, 126-127). brae's device kernels took |U_cell|, a wall at rest
 # (device_kepsilon.cu, magRelativeToWall): a lid, a moving ground or a mesh-moving wall took the cell's absolute velocity.
+# And their y, turbulenceModel::y_ (nearWallDist), is recalculated at the turbulence correction whenever the mesh is changing
+# (turbulenceModel.C:92-98); brae built it once while the patches' deltaCoeffs followed the move (refreshWallData).
 #
 # THE CASES, every solve tight, six steps, every step written:
 #   SCS  pisoFoam/RAS/cavity under pimpleFoam (PISO renamed PIMPLE, one outer corrector), its lid a fixedValue (1 0 0) wall on a
@@ -17,8 +19,9 @@
 #        wall
 #
 # ARMS, every write, every entry of U p phi nut on the larger of its own and its field's internal scale: brae against
-# OpenFOAM v2412 serial within BOUND. CONTROL BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST=1 (|U_cell|, as before) on each arm,
-# judged on the same fields: past 10 x BOUND.
+# OpenFOAM v2412 serial within BOUND. CONTROLS, judged on the same fields, past 10 x BOUND:
+#   BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST=1   on each arm: |U_cell|, as before
+#   BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1        on SM: the start's y, as before
 # BRAE_WFV_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_WFV_KEEP keeps the work
 # directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -92,7 +95,7 @@ judge()   # <label> <bound> <reference case> <case> [<fields>]
 red()   # <label> <arm's bound> <reference case> <case>: a control or premise must move its arm past 10 x the bound
 {
     local w
-    w=$(worst "$3" "$4" "$(tlist "$3")" "U p phi")
+    w=$(worst "$3" "$4" "$(tlist "$3")" "$FIELDS")
     if [ "$2" = report ]; then say "$1 (worst $w)" INFO; return; fi
     gt "${w%% *}" "$(python3 -c "print(10*float('$2'))")" && say "$1 red: worst $w, above 10 x $2" PASS \
         || say "$1 red: worst $w, not above 10 x $2" FAIL
@@ -267,6 +270,9 @@ grep -q 'velocityComponentLaplacian' "$M/constant/dynamicMeshDict" || { echo "FA
 ( cd "$M" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing movingCone"; tail -3 "$M/log.blockMesh"; exit 1; }
 ras "$M" SpalartAllmaras nutUSpaldingWallFunction 1e-05
 arm "SM: movingCone's piston, SpalartAllmaras, nutUSpaldingWallFunction" "$M"
+cp -r "$M" "$M.y"
+brrun "$M.y" BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1 || say "SM control: brae runs ($(grep -v NOTICE "$M.y/log" | tail -1 | cut -c1-100))" FAIL
+red "control WALL_FUNCTION_Y_STALE on SM" "$BOUND" "$M.of" "$M.y"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

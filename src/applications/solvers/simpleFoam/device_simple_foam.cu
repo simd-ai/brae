@@ -7589,6 +7589,38 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
+        // ...and the nut wall functions' y, turbulenceModel::y_ (nearWallDist), which OpenFOAM recalculates at the turbulence
+        // correction whenever the mesh is changing (turbulenceModel.C:92-98, nearWallDist::correct), before correctNut evaluates
+        // the wall function; bndY_ is read only there. brae built it once, while the patches' deltaCoeffs follow the move: on
+        // movingCone's piston after one step y was the start's 1.6667e-05 against the moved 1.7282e-05, and in the viscous
+        // sublayer, where nut ~ nu*(1/(y*deltaCoeffs) - 1), SpalartAllmaras' wall nut was 3.69e-07 where OpenFOAM's is 5.93e-10
+        // (Arrhenius 6228076). CONTROL BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1: the start's y, as before.
+        static const bool yStale = std::getenv("BRAE_CONTROL_WALL_FUNCTION_Y_STALE") != nullptr;
+        if (!yStale && bndY_.size() > 0)
+        {
+            const std::vector<std::vector<scalar>> yW = nearWallDist(m, g, fvp);
+            const std::vector<label> isW = bndIsWall_.host();
+            std::vector<scalar> yv;
+            yv.reserve(isW.size());
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    const bool wall = yv.size() < isW.size() && isW[yv.size()] != 0;
+                    yv.push_back(wall ? yW[pi][i] : 0.0);
+                }
+            }
+            if (yv.size() != isW.size())
+            {
+                throw std::logic_error("refreshWallData: " + std::to_string(yv.size()) + " boundary faces for "
+                                       + std::to_string(isW.size()) + " in the wall mask");
+            }
+            bndY_.copyFrom(yv);
+        }
     }
 
     void DeviceSimpleSolver::oldFluxesFromFaceVelocity()
