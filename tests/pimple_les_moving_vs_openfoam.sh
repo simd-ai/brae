@@ -268,6 +268,10 @@ s, k = re.subn(r'div\(phi,U\)\s+Gauss linear;',
 assert k == 1
 s += '\nwallDist\n{\n    method          meshWave;\n}\n'
 open(fs, 'w').write(s)
+cd = c + '/system/controlDict'
+d = open(cd).read()
+assert 'libs' not in d
+open(cd, 'w').write(d + '\nlibs            (turbulenceModelSchemes);   // DEShybrid\n')
 fv = c + '/system/fvSolution'
 t = open(fv).read()
 i = t.index('{', t.index('solvers')) + 1
