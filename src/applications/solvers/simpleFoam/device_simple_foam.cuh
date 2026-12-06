@@ -466,6 +466,9 @@ public:
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& fvp);
+    // DEShybrid's width on a moving mesh, held from one turbulence correction to the next (device_simple_foam.cu,
+    // holdDesHybridWidth). The driver calls it once, before the time loop, when the mesh moves.
+    void holdDesHybridWidth();
     // Read-only view of that data, so a test can assert the refresh actually happened.
     const DeviceWallData& wallData() const { return wall_; }
     // Read-only view of the pressure boundary, so a test can check a per-step BC's contract (fixedMean's
@@ -1162,6 +1165,12 @@ private:
     // the width of the mesh as it last moved, taken into lesDelta_ at the next turbulence correction (refreshLesGeometry)
     DeviceBuffer<scalar> lesWidthMoved_;
     bool lesWidthStale_ = false;
+    // DEShybrid's width as the last turbulence correction left it, on a moving mesh where brae would otherwise read the
+    // moved mesh's: the volumes the sensor takes cbrt of (desWidthIsVolume_), or IDDES's hmax or delta. Empty on a static
+    // mesh, and for a width held as a field (lesDelta_, staged above)
+    DeviceBuffer<scalar> desWidthHeld_;
+    bool desWidthIsVolume_ = false;
+    const DeviceBuffer<scalar>* desHybridDelta() const;
     std::vector<scalar> lesGeometricWidth(
         const PrimitiveMesh& m,
         const FvGeometry& g,
