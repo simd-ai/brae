@@ -41,13 +41,10 @@ Ordered by value against cost, not by ambition.
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
-- **`SpalartAllmarasDES` with `DEShybrid` on movingCone** — 1.0e-2 from OpenFOAM on U after six steps with the mesh
-  held still, 6.1e-2 moving; under `Gauss linear` the same cases are within 3.7e-9. The gap is `DEShybrid`'s blend:
-  brae carries it explicitly, where OpenFOAM puts its linear share in the matrix.
 - **`DEShybrid` on a mesh whose cells change shape** — OpenFOAM's momentum equation reads the width its last
   turbulence correction computed. brae reads the moved mesh's where it takes the width as cbrt(V) in its kernels
-  (`cubeRootVol` with deltaCoeff 1 on a 3-D mesh) and under IDDES (`hmax` and IDDESDelta's width). For a width it holds
-  as a field it keeps OpenFOAM's order, which no gate witnesses yet (the case above).
+  (`cubeRootVol` with deltaCoeff 1 on a 3-D mesh) and under IDDES (`hmax` and IDDESDelta's width). A width it holds as
+  a field keeps OpenFOAM's order (resolved below).
 - **A moving mesh's restart, what remains** — refused by name: a restart from a write without the scheme's levels:
   under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together or neither; under CrankNicolson, `meshPhi`, `V0`,
   `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of the solid-body motion functions `pimpleFoam` takes
@@ -62,6 +59,13 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **`DEShybrid`'s blend, and linearUpwind across a cyclicAMI** — `DEShybrid` puts its linear share in the matrix and
+  its factor times linearUpwind's correction in the source, across coupled pairs too, as OpenFOAM assembles it; brae
+  assembled an upwind matrix and carried the whole blend explicitly. linearUpwind's correction across a non-matching
+  cyclicAMI takes the neighbour's interpolated delta against its interpolated gradient, where brae interpolated their
+  products. On movingCone and on a cyclic and a cyclicAMI channel U, p, phi and nut were 7.3e-3 to 4.4e-1 from OpenFOAM
+  after six steps; now within 1.9e-9. On movingCone moving, with a width held as a field, 1.7e-9: the momentum
+  equation reads the last turbulence correction's width, as OpenFOAM's.
 - **Velocity wall functions where a wall moves** — `nutUSpaldingWallFunction`, `nutUWallFunction` and
   `nutUBlendedWallFunction` take the wall cell's velocity less the wall's (the blended one its tangential part), and on
   a moving mesh the moved mesh's wall distance, as OpenFOAM does; `pimpleFoam` makes nut's patch values before the time
