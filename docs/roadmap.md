@@ -32,8 +32,6 @@ Ordered by value against cost, not by ambition.
 
 ## Open defects
 
-- **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
-  OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
 - **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, a `cyclicACMI`, and
   a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI runs (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
@@ -57,6 +55,11 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **Non-orthogonal meshes, compressible** — the entry no longer held. `rhoSimpleFoam` is held to OpenFOAM on
+  non-orthogonal meshes by its tutorial gate, both arms, iterations 1 to 3: aerofoilNACA0012 (30.2° at most) within
+  1e-11 and angledDuctExplicitFixedCoeff (44.5°) within 1e-9, each with `corrected` schemes. On a box sheared 16°
+  with `corrected` schemes U, p, T and rho are within 3e-11 of OpenFOAM over three iterations, where OpenFOAM's own
+  `orthogonal` and `corrected` runs part by 1.7e-4.
 - **`ddtCorr` across a rotational cyclic** — under Euler and backward `pimpleFoam` builds the pair's flux of the old
   velocity with the neighbour's vector turned by the pair's rotation, as OpenFOAM interpolates it. It took the vector
   unturned: on a 30° sector with a swirl, U, p and phi were 37 (Euler) and 56 (backward) from OpenFOAM after six

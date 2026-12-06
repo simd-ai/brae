@@ -29,6 +29,9 @@ Against real OpenFOAM, iteration by iteration, from the same start. Worst field,
 | squareBendLiqNoNewtonian | 112,000 | 5.8e-13 | 5.5e-13 |
 | injectorPipe | 74,650 | run and gated | run and gated |
 
+aerofoilNACA0012 and angledDuctExplicitFixedCoeff are non-orthogonal meshes (checkMesh: 30.2° and 44.5° at most), run
+with their own `corrected` schemes.
+
 Those are **operator-level**: both codes given the identical state, advanced one iteration. Run both to convergence
 and small differences compound through the nonlinear iteration — squareBend reads ~8e-03 on p at iteration 100.
 
@@ -85,8 +88,3 @@ Each of these **stops at start-up, named** rather than running something else:
 - coupled patches on the mirror `createFields`
 - `limited 0` laplacians — a third regime that is neither `orthogonal` nor `corrected`
 - multi-GPU / distributed
-
-## Known limitation
-
-On a **non-orthogonal mesh**, iteration-1 velocity sits 2.4e-04 to 3.1e-03 from OpenFOAM, against 1.9e-09 on an
-orthogonal one. Scheme-independent and not yet localised — the validation table above is orthogonal-mesh figures.
