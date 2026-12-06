@@ -902,14 +902,29 @@ void deviceSSTNutBoundary(
     const DeviceBuffer<label>& calcMask,
     const KOmegaSSTCoeffs& co,
     const DeviceBuffer<scalar>& nutCell,
-    DeviceBuffer<scalar>& nutBnd)
+    DeviceBuffer<scalar>& nutBnd,
+    const DeviceBuffer<scalar>* const* UbAsRead)
 {
     const int nB = dbU.comp[0].n;
     if (nB == 0 || nutBnd.size() != static_cast<std::size_t>(nB)) return;
+    bool asRead = UbAsRead != nullptr;
+    for (int k = 0; asRead && k < 3; ++k)
+    {
+        asRead = UbAsRead[k] && UbAsRead[k]->size() == static_cast<std::size_t>(nB);
+    }
     DeviceBuffer<scalar> uxb, uyb, uzb;
-    deviceBCValue(dbU.comp[0], Ux, uxb);
-    deviceBCValue(dbU.comp[1], Uy, uyb);
-    deviceBCValue(dbU.comp[2], Uz, uzb);
+    if (asRead)
+    {
+        deviceCopy(uxb, *UbAsRead[0]);
+        deviceCopy(uyb, *UbAsRead[1]);
+        deviceCopy(uzb, *UbAsRead[2]);
+    }
+    else
+    {
+        deviceBCValue(dbU.comp[0], Ux, uxb);
+        deviceBCValue(dbU.comp[1], Uy, uyb);
+        deviceBCValue(dbU.comp[2], Uz, uzb);
+    }
     sstNutBoundaryK<<<nBlocks(nB), TPB>>>(nB, dbU.comp[0].faceCell.data(), kBnd.data(), omBnd.data(),
                                           yCell.data(), nuB ? nuB->data() : nullptr, nu,
                                           gradU.data(), nC, dbU.nx.data(), dbU.ny.data(), dbU.nz.data(),
