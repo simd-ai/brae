@@ -192,6 +192,8 @@ seed()
 {
     rm -rf "$4"
     cp -r "$1" "$4"
+    # a missing write must not leave a case that starts from 0 (OpenFOAM's run from 0 is its own restart, bit for bit)
+    [ -d "$2/$3" ] || { echo "FAIL: no write $3 in $2 to restart from"; exit 1; }
     cp -r "$2/$3" "$4/"
     sed -i -E 's/^(startFrom[[:space:]]+)[^;]+;/\1latestTime;/' "$4/system/controlDict"
     grep -q '^startFrom *latestTime;' "$4/system/controlDict" || { echo "FAIL: setting startFrom in $4"; exit 1; }
