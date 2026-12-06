@@ -4054,20 +4054,24 @@ SimplecSnGrad simplecSnGrad(
             // coefficient where U fixes its value and on isA<cyclicAMIFvPatch> (ddtScheme.C:174-185), which a plain cyclicAMI
             // and a cyclicPeriodicAMI are (cyclicAMIFvPatch.C:42-48) and a cyclic is not. brae omitted it on EVERY face of
             // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
-            // A rotational cyclic takes it with the neighbour's vectors turned (tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
-            // Still refused by name: a moving mesh with a pair (its fvcDdtUfCorr reads the pair's face velocity two levels
+            // On a moving mesh a plain cyclicAMI's term is zero as on a static one (ddtCouplingCoeff zeroes every cyclicAMI
+            // patch, moving or not), so a rotor inside one runs (tests/pimple_solid_body_ddt_vs_openfoam.sh, RS). A rotational
+            // cyclic takes it with the neighbour's vectors turned (tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
+            // Still refused by name: a moving mesh with a cyclic (its fvcDdtUfCorr reads the pair's face velocity two levels
             // back, which brae does not carry), and a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58,
             // and its masked areas are not ported here).
             static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
             const bool cnPair = hasCyclic_ || hasAMI_;
             if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
             {
-                if (ufActive_)
+                // CONTROL BRAE_CONTROL_CN_MOVING_AMI_REFUSED=1: a moving mesh with a cyclicAMI refused too, as before
+                static const bool cnMovingAmiRefused = std::getenv("BRAE_CONTROL_CN_MOVING_AMI_REFUSED") != nullptr;
+                if (ufActive_ && (hasCyclic_ || cnMovingAmiRefused))
                 {
                     throw std::runtime_error(
-                        "brae: PIMPLE/ddtCorr under CrankNicolson on a moving mesh with a cyclic or cyclicAMI pair. Its "
-                        "correction (CrankNicolsonDdtScheme::fvcDdtUfCorr) reads the pair's face velocity two time levels "
-                        "back, which brae does not carry; refused rather than apply another form.");
+                        "brae: PIMPLE/ddtCorr under CrankNicolson on a moving mesh with a cyclic pair. Its correction "
+                        "(CrankNicolsonDdtScheme::fvcDdtUfCorr) reads the pair's face velocity two time levels back, which "
+                        "brae does not carry; refused rather than apply another form.");
                 }
                 if (amiHasAcmi_)
                 {
@@ -4173,6 +4177,12 @@ SimplecSnGrad simplecSnGrad(
                         {
                             zeros(cnCorrDUfdt0Int_[k], UfOldInt_[k].size());
                             zeros(cnCorrDUfdt0Bnd_[k], UfOldBnd_[k].size());
+                        }
+                        // CONTROL BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1 on a moving mesh: the cyclicAMI's term applied (below)
+                        // with its ddtCorrDdt0(phi) held zero, where OpenFOAM's coefficient zeroes it
+                        if (std::getenv("BRAE_CONTROL_CN_AMI_PAIR_APPLIED") != nullptr)
+                        {
+                            zeros(cnCorrDphidt0Ami_, amiPhiOld_.size());
                         }
                     }
                     else

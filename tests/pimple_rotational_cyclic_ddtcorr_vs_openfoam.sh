@@ -21,6 +21,8 @@
 #   R9  CrankNicolson 0.9, brae from its own third write against OpenFOAM's restart from its own, within CNBOUND
 #   B9  OpenFOAM from brae's third write against the same, within CNBOUND
 #   PC  premise: OpenFOAM's CrankNicolson 0.9 against its Euler, past 10 x CNBOUND
+#   RM  CrankNicolson 0.9 on the sector moved whole (solidBody, oscillatingLinearMotion): a moving mesh with a cyclic, whose
+#       correction reads the pair's face velocity two levels back, refused by name before anything is written
 # CONTROLS, each past 10 x its arm's bound: BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 (U.oldTime()'s neighbour vector
 # unturned, as before) on E and on B; BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED=1 (ddtCorrDdt0(U)'s unturned) on C9;
 # BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, as before #180) on C9.
@@ -309,6 +311,42 @@ else
     seed "$W/cn" "$W/b_c" "$T3" "$W/of_cb"
     ofrun "$W/of_cb"
     judge "B9: CrankNicolson 0.9, OpenFOAM from brae's write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/of_cb" "$T3")"
+fi
+
+# ---- RM: CrankNicolson on a moving mesh with a cyclic is refused by name ---------------------------------------------------
+cp -r "$C" "$W/rm"
+ddt "$W/rm" "CrankNicolson 0.9"
+# the walls move with the mesh: noSlip there leaves a closed domain whose mesh flux adjustPhi cannot balance
+sed -i -E 's/\{ type noSlip; \}/{ type movingWallVelocity; value uniform (0 0 0); }/' "$W/rm/0/U"
+[ "$(grep -c 'movingWallVelocity' "$W/rm/0/U")" = 2 ] || { echo "FAIL: setting the sector's walls moving"; exit 1; }
+{ hdr dictionary dynamicMeshDict; cat <<'EOF'
+dynamicFvMesh   dynamicMotionSolverFvMesh;
+motionSolverLibs (fvMotionSolvers);
+motionSolver    solidBody;
+solidBodyCoeffs
+{
+    cellZone        all;
+    solidBodyMotionFunction oscillatingLinearMotion;
+    oscillatingLinearMotionCoeffs
+    {
+        amplitude       (1e-3 0 0);
+        omega           10;
+    }
+}
+EOF
+} > "$W/rm/constant/dynamicMeshDict"
+{ hdr dictionary topoSetDict; printf 'actions\n(\n    { name all; type cellZoneSet; action new; source boxToCell; box (-9 -9 -9) (9 9 9); }\n);\n'; } \
+    > "$W/rm/system/topoSetDict"
+( cd "$W/rm" && topoSet > log.topoSet 2>&1 ) || { echo "FAIL: topoSet on the sector"; tail -3 "$W/rm/log.topoSet"; exit 1; }
+MREFUSAL='under CrankNicolson on a moving mesh with a cyclic'
+if brrun "$W/rm"
+then
+    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name (it ran)" FAIL
+elif grep -q "$MREFUSAL" "$W/rm/log" && [ -z "$(tlist "$W/rm")" ]
+then
+    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name, nothing written" PASS
+else
+    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name ($(grep -v NOTICE "$W/rm/log" | tail -1 | cut -c1-90))" FAIL
 fi
 # ---- the control ---------------------------------------------------------------------------------------------------------
 cp -r "$C" "$W/k_e"
