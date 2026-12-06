@@ -1845,7 +1845,7 @@ try
     // BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1: made at the first assembly, as before.
     if (std::getenv("BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY") == nullptr)
     {
-        solver.refreshNutBoundary();
+        solver.validateNutBoundary();
     }
     // BRAE_PHASE_TIME: start-up to here (the benchmark protocol's B) and the loop's wall time (run_timing.cuh)
     double loopStart = 0;

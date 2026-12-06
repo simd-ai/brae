@@ -2445,6 +2445,17 @@ SimplecSnGrad simplecSnGrad(
         nuEffBndHeldValid_ = true;
     }
 
+    // See the header. enterOpenFoamUpdatePoints is what pimpleStep calls before its first assembly, and the only readers of what
+    // it sets (solveMomentumPredictor, correctTurbulence) run after that call either way. Without it, the evaluation took an
+    // inletOutlet face's construction coefficients (fixedValue(inletValue)) where validate() reads the stored value: restarts
+    // and starts from a developed field moved, pimple_tjunction_sst_vs_openfoam's restart by 5.6e-03 and
+    // pimple_des_step_vs_openfoam by 1.1e-03 (Arrhenius 6230035).
+    void DeviceSimpleSolver::validateNutBoundary()
+    {
+        enterOpenFoamUpdatePoints();
+        refreshNutBoundary();
+    }
+
     std::vector<double> DeviceSimpleSolver::forcePatchSums(
         const DeviceForceFaces& faces,
         scalar rhoP,
