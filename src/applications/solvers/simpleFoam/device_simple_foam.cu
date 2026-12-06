@@ -4553,23 +4553,34 @@ SimplecSnGrad simplecSnGrad(
                 // on the single old level (backwardDdtScheme.C:738-776); the pair's second levels (cycPhiOld2_,
                 // cycFluxUold2_) are aged in advanceTime. On its first step it takes Euler's form, as the internal faces
                 // do (deltaT0_ GREAT while the time index is below 2). It was refused at every step: periodicPlaneChannel
-                // as shipped (backward, cyclic both ways) did not run. Still refused by name: a moving mesh (the pair's Uf
-                // two levels back is not carried) and a restart whose first step has no second level on the pair.
-                // CONTROL BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1: Euler's form across the pair at every step.
+                // as shipped (backward, cyclic both ways) did not run. On a moving mesh the pair's levels are the face
+                // velocity's, Sf & Uf.oldTime() and Sf & Uf.oldTime().oldTime() on the current areas
+                // (oldFluxesFromFaceVelocity, UfOld2Cyc_), as backwardDdtScheme::fvcDdtUfCorr reads them on every face; it
+                // was refused by name there. Still refused: a restart whose first step has no second level on the pair.
+                // CONTROLS BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1: Euler's form across the pair at every step;
+                // BRAE_CONTROL_BACKWARD_MOVING_CYCLIC_REFUSED=1: a moving mesh refused, as before.
                 static const bool cycDdtOmitted = std::getenv("BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED") != nullptr;
                 static const bool cycBackwardEulerForm = std::getenv("BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM") != nullptr;
+                static const bool backwardMovingRefused = std::getenv("BRAE_CONTROL_BACKWARD_MOVING_CYCLIC_REFUSED") != nullptr;
                 if (hasCyclic_ && !cycDdtOmitted)
                 {
                     DeviceBuffer<scalar> rAUfCyc;
                     deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);    // fvc::interpolate(rAU) on the pair
                     if (backwardCorr && !cycBackwardEulerForm)
                     {
-                        if (ufActive_)
+                        if (ufActive_ && backwardMovingRefused)
                         {
                             throw std::runtime_error(
                                 "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair on a moving mesh. backward's "
                                 "correction reads the pair's face velocity two time levels back (backwardDdtScheme.C, "
                                 "fvcDdtUfCorr), which brae does not carry; refused rather than apply another form.");
+                        }
+                        if (ufActive_ && UfOld2Cyc_[0].size() != static_cast<std::size_t>(cyc_.n))
+                        {
+                            throw std::runtime_error(
+                                "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair on a moving mesh, on a step with "
+                                "no second old level of the face velocity on the pair; refused rather than apply another "
+                                "form.");
                         }
                         if (cycPhiOld2_.size() != cycPhiOld_.size() || cycFluxUold2_.size() != cycFluxUold_.size())
                         {
@@ -7704,6 +7715,16 @@ SimplecSnGrad simplecSnGrad(
         if (hasCyclic_)
             deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
                         UfOldCyc_[0], UfOldCyc_[1], UfOldCyc_[2], cycPhiOld_);
+        // ...and the pair's second level, backward's Sf & Uf.oldTime().oldTime() (backwardDdtScheme.C, fvcDdtUfCorr) on the
+        // CURRENT areas. advanceTime ages cycPhiOld_ into cycPhiOld2_, the previous step's Sf & Uf_0: the same while the
+        // pair's areas hold still, another flux once they turn. CONTROL BRAE_CONTROL_MOVING_PAIR_OLDOLD_AGED=1: the aged
+        // flux, as the static path ages it
+        static const bool pairOldOldAged = std::getenv("BRAE_CONTROL_MOVING_PAIR_OLDOLD_AGED") != nullptr;
+        if (hasCyclic_ && !pairOldOldAged && cyc_.n > 0 && UfOld2Cyc_[0].size() == static_cast<std::size_t>(cyc_.n))
+        {
+            deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
+                        UfOld2Cyc_[0], UfOld2Cyc_[1], UfOld2Cyc_[2], cycPhiOld2_);
+        }
     }
 
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
@@ -7934,6 +7955,10 @@ SimplecSnGrad simplecSnGrad(
             for (int k = 0; k < 3; ++k)   // age Uf, as runTime++ ages every registered field
             {
                 if (UfOldInt_[k].size()) { deviceCopy(UfOld2Int_[k], UfOldInt_[k]); deviceCopy(UfOld2Bnd_[k], UfOldBnd_[k]); }
+                if (hasCyclic_ && UfOldCyc_[k].size())
+                {
+                    deviceCopy(UfOld2Cyc_[k], UfOldCyc_[k]);
+                }
                 deviceCopy(UfOldInt_[k], UfInt_[k]);
                 deviceCopy(UfOldBnd_[k], UfBnd_[k]);
                 if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);

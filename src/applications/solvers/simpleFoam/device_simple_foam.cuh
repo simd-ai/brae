@@ -1639,8 +1639,9 @@ private:
     DeviceBuffer<scalar> UfOldInt_[3], UfOldBnd_[3], UfOldAmi_[3], UfOldCyc_[3];
     // Second old level, for backward's fvcDdtUfCorr. OF forms it as (Sf & Uf.oldTime().oldTime()) --
     // CURRENT areas against the two-steps-old face velocity -- so on a moving mesh it cannot be produced
-    // by ageing the phi VALUE, which would carry the older Sf along with it.
-    DeviceBuffer<scalar> UfOld2Int_[3], UfOld2Bnd_[3];
+    // by ageing the phi VALUE, which would carry the older Sf along with it. A cyclic pair's faces carry it
+    // too (UfOld2Cyc_): backward's correction runs on them as on the internal faces.
+    DeviceBuffer<scalar> UfOld2Int_[3], UfOld2Bnd_[3], UfOld2Cyc_[3];
     DeviceBuffer<scalar> phiOld2Int_, phiOld2Bnd_;
     bool   ufActive_ = false;            // set once the mesh-motion path has run: OF's mesh.dynamic()
     long   oldFluxIndex_ = -1;          // the time index advanceTime last formed the old fluxes from Uf's old levels at
