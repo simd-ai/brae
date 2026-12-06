@@ -811,7 +811,12 @@ try
     // OF createUfIfPresent.H -- the face velocity is constructed at case setup when the mesh is dynamic,
     // before any motion. fvc::ddtCorr's Uf form needs it; without motion there is no Uf and OF uses the
     // phi.oldTime() form instead.
-    if (meshMotion.active || vclMotion.active) solver.enableUf();
+    if (meshMotion.active || vclMotion.active)
+    {
+        solver.enableUf();
+        // ...and DEShybrid's width, which its momentum equation reads as the last turbulence correction left it
+        solver.holdDesHybridWidth();
+    }
     // ...and READ_IF_PRESENT: the start time's Uf when it has one, which a moving mesh's write carries -- correctPhi's flux after
     // the first restarted move is Sf & Uf, and ddtCorr's Uf form reads its old level. CONTROL
     // BRAE_CONTROL_MOVING_RESTART_UF_UNREAD=1: Uf interpolated from U, as before.

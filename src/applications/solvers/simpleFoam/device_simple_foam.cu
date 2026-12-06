@@ -2954,29 +2954,22 @@ SimplecSnGrad simplecSnGrad(
             if (ctl_.gradULimitK > 0.0)
                 deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
                                      hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
-            // delta = the LES filter width the turbulence model itself uses -- lesDelta_ when the case
-            // named one (maxDeltaxyz), else empty and every kernel falls back to cubeRootVol (V^(1/3)).
-            // The scheme must agree with the model rather than pick a second, different width.
-            // the delta field the entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
-            // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_
-            // (empty: cubeRootVol, as the kernel takes it). CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever
-            // the entry names, as before
-            static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
-            const DeviceBuffer<scalar>* dd = &lesDelta_;
-            if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
+            // delta = the LES filter width the turbulence model itself uses (desHybridDelta); on a moving mesh the one
+            // its last correction left (holdDesHybridWidth)
+            const DeviceBuffer<scalar>* dd = desHybridDelta();
+            const DeviceBuffer<scalar>* desV = &dm.V;
+            if (desWidthHeld_.size() > 0)
             {
-                if (!ctl_.iddes)
+                if (desWidthIsVolume_)
                 {
-                    throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
-                                             "registers; OpenFOAM's lookup fails without it, and so does brae.");
+                    desV = &desWidthHeld_;
                 }
-                dd = &hmax_;
+                else
+                {
+                    dd = &desWidthHeld_;
+                }
             }
-            else if (!lesDeltaOnly && ctl_.iddes)
-            {
-                dd = &iddesDelta_;
-            }
-            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
+            deviceDesHybridSigma(nC_, gradU, *desV, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
         }
         // bf on a coupled interface's faces, fvc::interpolate(sigma) across the pair: its implicit weights and its share of
         // the linearUpwind correction
@@ -8833,15 +8826,66 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
-    // LESModel::correct's delta().correct(), on a mesh that moved since the last one: the width refreshLesGeometry staged
+    // LESModel::correct's delta().correct(), on a mesh that moved since the last one: the width refreshLesGeometry staged.
+    // DEShybrid's held width, when it holds one, is taken here too: the width this correction computes is the one the next
+    // momentum equation reads
     void DeviceSimpleSolver::takeLesWidthAfterMove()
     {
+        if (desWidthHeld_.size() > 0)
+        {
+            holdDesHybridWidth();
+        }
         if (!lesWidthStale_)
         {
             return;
         }
         deviceCopy(lesDelta_, lesWidthMoved_);
         lesWidthStale_ = false;
+    }
+
+    // The delta field DEShybrid's entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
+    // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_ (empty:
+    // cubeRootVol, as the sensor's kernel takes it from the volumes). The scheme must agree with the model rather than pick a
+    // second, different width. CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever the entry names, as before
+    const DeviceBuffer<scalar>* DeviceSimpleSolver::desHybridDelta() const
+    {
+        static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
+        if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
+        {
+            if (!ctl_.iddes)
+            {
+                throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
+                                         "registers; OpenFOAM's lookup fails without it, and so does brae.");
+            }
+            return &hmax_;
+        }
+        if (!lesDeltaOnly && ctl_.iddes)
+        {
+            return &iddesDelta_;
+        }
+        return &lesDelta_;
+    }
+
+    // DEShybrid looks the LES delta up in the momentum equation (DEShybrid.H calcBlendingFactor), before LESModel::correct
+    // recomputes it on the moved mesh (cubeRootVolDelta.C:128-134, IDDESDelta.C:194-201, each only when the mesh is
+    // changing), so it reads the width of the last correction. A width brae holds as a field is staged that way
+    // (takeLesWidthAfterMove). cbrt(V), which the sensor takes from the volumes, and IDDES's hmax and delta, which
+    // refreshWallDistance rebuilds at the move, were read as moved; they are held here, before the time loop and at each
+    // turbulence correction. CONTROL BRAE_CONTROL_DESHYBRID_WIDTH_AT_MOVE=1: not held, the moved mesh's, as before.
+    void DeviceSimpleSolver::holdDesHybridWidth()
+    {
+        static const bool atMove = std::getenv("BRAE_CONTROL_DESHYBRID_WIDTH_AT_MOVE") != nullptr;
+        if (!ctl_.desHybrid || atMove)
+        {
+            return;
+        }
+        const DeviceBuffer<scalar>* dd = desHybridDelta();
+        if (dd == &lesDelta_ && lesDelta_.size() > 0)
+        {
+            return;
+        }
+        desWidthIsVolume_ = dd->size() == 0;
+        deviceCopy(desWidthHeld_, desWidthIsVolume_ ? dm_.V : *dd);
     }
 
     void DeviceSimpleSolver::updateVanDriestDelta()
