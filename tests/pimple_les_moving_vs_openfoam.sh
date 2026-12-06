@@ -13,19 +13,19 @@
 # fixed walls are squeezed (the width) and move against the walls (vanDriest's wall distance and nearest wall).
 #   MV  Smagorinsky, delta vanDriest around cubeRootVol, nut `calculated`
 #   MC  Smagorinsky, delta cubeRootVol deltaCoeff 2 (a width brae holds as a field, not cbrt(V) in its kernels)
+#   DD  SpalartAllmarasDES with MC's delta and div(phi,U) Gauss DEShybrid reading it (`delta`): DEShybrid looks the width
+#       up in the momentum equation, before LESModel::correct recomputes it on the moved mesh, so it reads the width of the
+#       last correction, as brae does (takeLesWidthAfterMove); nut nutUSpaldingWallFunction on the walls
 #
 # ARMS, every write, every entry of U p phi nut on the larger of its own and its field's internal scale: brae against
-# OpenFOAM v2412 serial within BOUND. CONTROL BRAE_CONTROL_LES_GEOMETRY_FROZEN=1 (the start's width and wall distance, as
-# before) on each arm, judged on the same fields: past 10 x BOUND.
+# OpenFOAM v2412 serial within BOUND (MV, MC) or BD (DD). CONTROLS, each judged on the same fields, past 10 x the arm's bound:
+#   BRAE_CONTROL_LES_GEOMETRY_FROZEN=1   on each arm: the start's width and wall distance, as before
+#   BRAE_CONTROL_LES_WIDTH_AT_MOVE=1     on DD: the moved width taken at the move, a correction early
 # MEASURED (one GH200 on Arrhenius, OpenFOAM v2412 serial, jobs 6227170 and 6227779): MV 1.9e-09, MC 2.1e-09, each at p
 # internal at 1e-05, so BOUND 3e-8 is ten times the worst, rounded up. Develop fee91152: MV 1.0e-02, MC 8.5e-03, both nut
 # internal at 3e-05; the control reads the same on each.
 #
-# NOT HELD HERE: DEShybrid reads the LES model's `delta` in the momentum equation, before LESModel::correct recomputes it on
-# the moved mesh, so it reads the last correction's width; brae stages the moved width until that correction
-# (takeLesWidthAfterMove). An arm with SpalartAllmarasDES and DEShybrid on movingCone cannot witness that order: brae is
-# 1.0e-02 from OpenFOAM there with the mesh held still and 6.1e-02 moving, whatever the width (Arrhenius 6227779, 6227903),
-# with nutUSpaldingWallFunction's nut on the moving wall 4 to 12 times OpenFOAM's.
+# DD_MEASURED
 #
 # NOT AN ARM: mixerVesselAMI2D's rotor under rotatingMotion, with MV's vanDriest. Its O-grid puts cells midway between the two
 # faces of a blade, equidistant to 1 ulp (cells 708, 575, 1151, 396: (d2 - d1)/d1 from 0 to 6e-16), and which face the wave
@@ -43,6 +43,7 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_LMV_BOUND:-3e-8}
+BD=${BRAE_LMV_BOUND:-report}
 FIELDS='U p phi nut'
 DDT=Euler
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -229,6 +230,66 @@ arm "MV: movingCone, vanDriest" "$BOUND" "$W/mv"
 cp -r "$M" "$W/mc"
 les "$W/mc" "$CR"
 arm "MC: movingCone, cubeRootVol deltaCoeff 2" "$BOUND" "$W/mc"
+
+# ---- DD: SpalartAllmarasDES, DEShybrid reading the width ---------------------------------------------------------------
+cp -r "$M" "$W/dd"
+{ hdr turbulenceProperties; printf 'simulationType  LES;\n\nLES\n{\n    LESModel        SpalartAllmarasDES;\n    turbulence      on;\n    printCoeffs     on;\n%s\n}\n' "$CR"; } \
+    > "$W/dd/constant/turbulenceProperties"
+python3 - "$W/dd" <<'EOF' || { echo "FAIL: staging DD"; exit 1; }
+import re
+import sys
+c = sys.argv[1]
+u = open(c + '/0/U').read()
+bf = u[u.index('boundaryField'):]
+names = re.findall(r'(?m)^    ([A-Za-z0-9_]+)\s*\n\s*\{\s*\n\s*type\s+([A-Za-z]+);', bf)
+bnd = open(c + '/constant/polyMesh/boundary').read()
+walls = set(re.findall(r'(?m)^    ([A-Za-z0-9_]+)\s*\n\s*\{\s*\n\s*type\s+wall;', bnd))
+assert walls == {'movingWall', 'fixedWall'}, walls
+def write(name, dims, entries):
+    out = []
+    for n, t in names:
+        out.append('    %s\n    {\n%s\n    }' % (n, entries(n, t)))
+    open(c + '/0/' + name, 'w').write(
+        'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    object      %s;\n}\n\n'
+        'dimensions      %s;\n\ninternalField   uniform 0;\n\nboundaryField\n{\n%s\n}\n' % (name, dims, '\n'.join(out)))
+def nut(n, t):
+    if t == 'wedge':
+        return '        type            wedge;'
+    if n in walls:
+        return '        type            nutUSpaldingWallFunction;\n        value           uniform 0;'
+    return '        type            calculated;\n        value           uniform 0;'
+def nuTilda(n, t):
+    if t == 'wedge':
+        return '        type            wedge;'
+    if t == 'pressureInletOutletVelocity':
+        return '        type            inletOutlet;\n        inletValue      uniform 0;\n        value           uniform 0;'
+    return '        type            fixedValue;\n        value           uniform 0;'
+write('nut', '[0 2 -1 0 0 0 0]', nut)
+write('nuTilda', '[0 2 -1 0 0 0 0]', nuTilda)
+fs = c + '/system/fvSchemes'
+s = open(fs).read()
+s, k = re.subn(r'div\(phi,U\)\s+Gauss linear;',
+               'div(phi,U)      Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 0.028 0 1 1;\n'
+               '    div(phi,nuTilda) Gauss limitedLinear 1;', s)
+assert k == 1
+s += '\nwallDist\n{\n    method          meshWave;\n}\n'
+open(fs, 'w').write(s)
+cd = c + '/system/controlDict'
+d = open(cd).read()
+assert 'libs' not in d
+open(cd, 'w').write(d + '\nlibs            (turbulenceModelSchemes);   // DEShybrid\n')
+fv = c + '/system/fvSolution'
+t = open(fv).read()
+i = t.index('{', t.index('solvers')) + 1
+blk = ('\n    nuTilda\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n'
+       '        tolerance       1e-12;\n        relTol          0;\n        maxIter         5000;\n    }\n'
+       '    nuTildaFinal\n    {\n        $nuTilda;\n    }\n')
+open(fv, 'w').write(t[:i] + blk + t[i:])
+EOF
+arm "DD: movingCone, SpalartAllmarasDES, DEShybrid on the width" "$BD" "$W/dd"
+cp -r "$W/dd" "$W/dd.a"
+brrun "$W/dd.a" BRAE_CONTROL_LES_WIDTH_AT_MOVE=1 || say "DD control: brae runs ($(grep -v NOTICE "$W/dd.a/log" | tail -1 | cut -c1-100))" FAIL
+red "control LES_WIDTH_AT_MOVE on DD" "$BD" "$W/dd.of" "$W/dd.a"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
