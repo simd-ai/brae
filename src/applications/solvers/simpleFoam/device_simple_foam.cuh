@@ -457,6 +457,11 @@ public:
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& fvp);
+    // The LES width and vanDriest's wall distance on the moved mesh (device_simple_foam.cu, refreshLesGeometry)
+    void refreshLesGeometry(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
     // Read-only view of that data, so a test can assert the refresh actually happened.
     const DeviceWallData& wallData() const { return wall_; }
     // Read-only view of the pressure boundary, so a test can check a per-step BC's contract (fixedMean's
@@ -1150,6 +1155,14 @@ private:
     // byte-for-byte unchanged. Shared by the sub-grid model, the DES length scale AND the convection
     // scheme, which must all agree about the resolved scale.
     DeviceBuffer<scalar> lesDelta_;
+    // the width of the mesh as it last moved, taken into lesDelta_ at the next turbulence correction (refreshLesGeometry)
+    DeviceBuffer<scalar> lesWidthMoved_;
+    bool lesWidthStale_ = false;
+    std::vector<scalar> lesGeometricWidth(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp) const;
+    void takeLesWidthAfterMove();
     // pure LES (Smagorinsky, WALE): the model's nut on every boundary face as its correctNut assigns it, which a
     // `calculated` patch keeps. LESdelta's field has calculated patches at SMALL that cubeRootVol and maxDeltaxyz never
     // set (LESdelta.C constructor; their calcDelta assigns the cells), so this is the expression at delta_b = SMALL with
