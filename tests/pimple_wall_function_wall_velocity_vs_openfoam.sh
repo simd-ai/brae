@@ -9,6 +9,8 @@
 # (turbulenceModel.C:92-98); brae built it once while the patches' deltaCoeffs followed the move (refreshWallData).
 # nutUBlendedWallFunction takes the TANGENTIAL part of that difference, `Up -= n*(n & Up)` (C:93-94); brae took the whole of
 # it, a wall at rest or not, which only the cells where the flow turns into a wall see: the cavity's corners.
+# And the first step's momentum equation reads nut's patch values as turbulence->validate() made them before the time loop,
+# on the walls' velocities and the mesh as read; brae made them at that first assembly, after the first move.
 #
 # THE CASES, every solve tight, six steps, every step written:
 #   SCS  pisoFoam/RAS/cavity under pimpleFoam (PISO renamed PIMPLE, one outer corrector), its lid a fixedValue (1 0 0) wall on a
@@ -17,14 +19,18 @@
 #   SCB  the same under the tutorial's kEpsilon, the walls' nut nutUBlendedWallFunction
 #   SCU  the same under kEpsilon, nutUWallFunction
 #   SM   pimpleFoam/laminar/movingCone as shipped (velocityComponentLaplacian), laplacian and snGrad uncorrected,
-#        SpalartAllmaras with nuTilda 1e-5, the walls' nut nutUSpaldingWallFunction: the piston's face is a movingWallVelocity
-#        wall
+#        kOmegaSST (k 3.75e-3, omega 37.5, wall functions on the walls), the walls' nut nutUSpaldingWallFunction: the
+#        piston's face is a movingWallVelocity wall. kOmegaSST, not SpalartAllmaras: under SpalartAllmaras movingCone's
+#        nuTilda is 4.0e-03 from OpenFOAM after one step whatever the wall function (Arrhenius 6228508; docs/roadmap.md),
+#        while kOmegaSST's transport on it agrees to 2e-09 (tests/pimple_moving_mesh_motion_vs_openfoam.sh)
 #
 # ARMS, every write, every entry of U p phi nut on the larger of its own and its field's internal scale: brae against
 # OpenFOAM v2412 serial within BOUND. CONTROLS, judged on the same fields, past 10 x BOUND:
 #   BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST=1   on each arm: |U_cell|, as before
 #   BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1        on SM: the start's y, as before
 #   BRAE_CONTROL_BLENDED_NORMAL_KEPT=1          on SCB: the whole difference in the blended law, as before
+#   BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1 on SM: the run's first wall nut made at the first assembly, after the
+#                                               first move, where OpenFOAM's validate() makes it before (gpuPimpleFoam.cu)
 # BRAE_WFV_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_WFV_KEEP keeps the work
 # directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -210,6 +216,38 @@ if model == 'SpalartAllmaras':
         t = t[:i] + ('\n    "nuTilda.*"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n'
                      '        tolerance       1e-12;\n        relTol          0;\n        maxIter         5000;\n    }\n') + t[i:]
     open(fv, 'w').write(t)
+if model == 'kOmegaSST':
+    def kw(wallType):
+        def entries(n, t):
+            if t in ('empty', 'wedge'):
+                return '        type            %s;' % t
+            if n in walls:
+                return '        type            %s;\n        value           $internalField;' % wallType
+            if t == 'pressureInletOutletVelocity':
+                return ('        type            inletOutlet;\n        inletValue      $internalField;\n'
+                        '        value           $internalField;')
+            return '        type            zeroGradient;'
+        return entries
+    for name, dims, internal, wallType in (('k', '[0 2 -2 0 0 0 0]', '3.75e-3', 'kqRWallFunction'),
+                                           ('omega', '[0 0 -1 0 0 0 0]', '37.5', 'omegaWallFunction')):
+        write(name, kw(wallType), internal)
+        f = c + '/0/' + name
+        open(f, 'w').write(open(f).read().replace('[0 2 -1 0 0 0 0]', dims))
+    fs = c + '/system/fvSchemes'
+    t = open(fs).read()
+    if 'div(phi,k)' not in t:
+        t, k = re.subn(r'(div\(phi,U\)[^;]*;)', r'\1\n    div(phi,k)      Gauss limitedLinear 1;\n    div(phi,omega)  Gauss limitedLinear 1;', t)
+        assert k == 1
+    if 'wallDist' not in t:
+        t += '\nwallDist\n{\n    method          meshWave;\n}\n'
+    open(fs, 'w').write(t)
+    fv = c + '/system/fvSolution'
+    t = open(fv).read()
+    if '(k|omega)' not in t:
+        i = t.index('{', t.index('solvers')) + 1
+        t = t[:i] + ('\n    "(k|omega).*"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n'
+                     '        tolerance       1e-12;\n        relTol          0;\n        maxIter         5000;\n    }\n') + t[i:]
+    open(fv, 'w').write(t)
 EOF
 }
 # <label> <staged case>: OpenFOAM, brae and the control on it
@@ -275,11 +313,15 @@ cp -r "$ST" "$M"
 stage "$M" 3e-05 Euler uncorrected || { echo "FAIL: staging movingCone"; exit 1; }
 grep -q 'velocityComponentLaplacian' "$M/constant/dynamicMeshDict" || { echo "FAIL: movingCone no longer moves by velocityComponentLaplacian"; exit 1; }
 ( cd "$M" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing movingCone"; tail -3 "$M/log.blockMesh"; exit 1; }
-ras "$M" SpalartAllmaras nutUSpaldingWallFunction 1e-05
-arm "SM: movingCone's piston, SpalartAllmaras, nutUSpaldingWallFunction" "$M"
+ras "$M" kOmegaSST nutUSpaldingWallFunction
+arm "SM: movingCone's piston, kOmegaSST, nutUSpaldingWallFunction" "$M"
 cp -r "$M" "$M.y"
 brrun "$M.y" BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1 || say "SM control: brae runs ($(grep -v NOTICE "$M.y/log" | tail -1 | cut -c1-100))" FAIL
 red "control WALL_FUNCTION_Y_STALE on SM" "$BOUND" "$M.of" "$M.y"
+cp -r "$M" "$M.v"
+brrun "$M.v" BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1 \
+    || say "SM control: brae runs ($(grep -v NOTICE "$M.v/log" | tail -1 | cut -c1-100))" FAIL
+red "control NUT_BOUNDARY_AT_FIRST_ASSEMBLY on SM" "$BOUND" "$M.of" "$M.v"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
