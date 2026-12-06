@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# The LES width and vanDriest's wall distance on a moving mesh, on pimpleFoam's device driver, against OpenFOAM v2412.
+#
+# WHAT IT HOLDS. OpenFOAM recomputes an LES model's geometric width in LESModel::correct when the mesh is changing
+# (cubeRootVolDelta::correct, maxDeltaxyz::correct), and vanDriest's wall distance and nearest wall at every move
+# (wallDistAddressing::movePoints, wallDistAddressing.C:481-505; vanDriest's object takes updateInterval 1,
+# wallDistAddressing.H:220, whatever the case's wallDist entry) with the geometric width it wraps at its own correct
+# (vanDriestDelta::correct). brae computed both once, at the start; DeviceSimpleSolver::refreshLesGeometry now recomputes
+# them at each move.
+#
+# THE CASES, movingCone (pimpleFoam/laminar) as shipped (velocityComponentLaplacian), laplacian and snGrad uncorrected, an
+# LES model in place of laminar, every solve tight, six steps, every step written. The cells between the piston and the
+# fixed walls are squeezed (the width) and move against the walls (vanDriest's wall distance and nearest wall).
+#   MV  Smagorinsky, delta vanDriest around cubeRootVol, nut `calculated`
+#   MC  Smagorinsky, delta cubeRootVol deltaCoeff 2 (a width brae holds as a field, not cbrt(V) in its kernels)
+#
+# ARMS, every write, every entry of U p phi nut on the larger of its own and its field's internal scale: brae against
+# OpenFOAM v2412 serial within BOUND. CONTROL BRAE_CONTROL_LES_GEOMETRY_FROZEN=1 (the start's width and wall distance, as
+# before) on each arm, judged on the same fields: past 10 x BOUND.
+# MEASURED (one GH200 on Arrhenius, OpenFOAM v2412 serial, jobs 6227170 and 6227779): MV 1.9e-09, MC 2.1e-09, each at p
+# internal at 1e-05, so BOUND 3e-8 is ten times the worst, rounded up. Develop fee91152: MV 1.0e-02, MC 8.5e-03, both nut
+# internal at 3e-05; the control reads the same on each.
+#
+# NOT HELD HERE: DEShybrid reads the LES model's `delta` in the momentum equation, before LESModel::correct recomputes it on
+# the moved mesh, so it reads the last correction's width; brae stages the moved width until that correction
+# (takeLesWidthAfterMove). An arm with SpalartAllmarasDES and DEShybrid on movingCone cannot witness that order: brae is
+# 1.0e-02 from OpenFOAM there with the mesh held still and 6.1e-02 moving, whatever the width (Arrhenius 6227779, 6227903),
+# with nutUSpaldingWallFunction's nut on the moving wall 4 to 12 times OpenFOAM's.
+#
+# NOT AN ARM: mixerVesselAMI2D's rotor under rotatingMotion, with MV's vanDriest. Its O-grid puts cells midway between the two
+# faces of a blade, equidistant to 1 ulp (cells 708, 575, 1151, 396: (d2 - d1)/d1 from 0 to 6e-16), and which face the wave
+# records there follows the rounding of the rotated points: brae's are within one ulp of OpenFOAM's (1,024 of 6,720 differ,
+# by 6.9e-18 at most, Arrhenius 6227170). y is the same either way; vanDriest's ystar is the face's, so nut in that one cell
+# is up to 60 % off (2.2e-02 on nut's scale), while every other cell is within 2e-05, the rotor's level under Euler, and the
+# same case with the mesh held still is within 1e-11 (Arrhenius 6227414). The wall distance across a moved cyclicAMI is held
+# by tests/pimple_walldist_coupled_vs_openfoam.sh (Y2).
+#
+# BRAE_LMV_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_LMV_KEEP keeps the work
+# directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
+OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
+CMP="$ROOT/tests/pimple_entry_compare.py"
+BOUND=${BRAE_LMV_BOUND:-3e-8}
+FIELDS='U p phi nut'
+DDT=Euler
+[ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
+[ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
+command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
+set --
+set +u   # the bashrc reads unset variables
+# shellcheck disable=SC1090
+source "$OFBASHRC" > /dev/null 2>&1 || true
+set -u
+command -v pimpleFoam > /dev/null 2>&1 || { echo "SKIP: pimpleFoam not on PATH"; exit 77; }
+TUT=${BRAE_OF_TUTORIALS:-${FOAM_TUTORIALS:-}}
+ST=$TUT/incompressible/pimpleFoam/laminar/movingCone
+[ -d "$ST/system" ] || { echo "SKIP: no movingCone tutorial at $ST"; exit 77; }
+W=${BRAE_LMV_KEEP:-$(mktemp -d)}
+[ -n "${BRAE_LMV_KEEP:-}" ] || trap 'rm -rf "$W"' EXIT
+rm -rf "${W:?}"/*
+mkdir -p "$W"
+fail=0
+say() { printf '  %-104s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
+le() { python3 -c "import sys; sys.exit(0 if float('$1') <= float('$2') else 1)"; }
+gt() { python3 -c "import sys; sys.exit(0 if float('$1') > float('$2') else 1)"; }
+tlist() { (cd "$1" && ls -d [0-9]* 2> /dev/null | grep -vx 0 | sort -g | paste -sd,); }
+
+ofrun() { ( cd "$1" && pimpleFoam > log 2>&1 ) || { echo "FAIL: OpenFOAM in $1"; tail -5 "$1/log"; exit 1; }; }
+brrun()   # <case> [VAR=value ...]: 0 when it ran
+{
+    local d=$1
+    shift
+    ( cd "$d" && env "$@" timeout 1200 "$BIN" -case . > log 2>&1 )
+}
+# "<rel> <time> <field> <entry>", the worst entry of <fields> at <times>, a patch's on the larger of its own and its field's
+# internal scale; inf when an entry is on one side only or nothing was compared, a field written by neither run skipped
+worst()   # <reference case> <case> <times> <fields>
+{
+    python3 "$CMP" "$1" "$2" "$3" $4 | python3 -c "
+import sys
+lines = [l for l in sys.stdin if l.strip() and not l.startswith('MAX') and 'missing: reference False other False' not in l]
+rows = [l.split() for l in lines if ' rel ' in l]
+internal = {(r[0], r[1]): float(r[r.index('max|ref|') + 1]) for r in rows if r[2] == 'internal'}
+worst = (float('inf'), '-', '-', '-') if len(rows) != len(lines) or not rows else (0.0, '-', '-', '-')
+if len(rows) != len(lines):
+    bad = [l for l in lines if ' rel ' not in l][0].split()
+    worst = (float('inf'), bad[0], bad[1], ' '.join(bad[2:]))
+for r in rows:
+    d = float(r[r.index('max|a-b|') + 1])
+    sc = float(r[r.index('max|ref|') + 1])
+    if r[2] != 'internal':
+        sc = max(sc, internal.get((r[0], r[1]), 0.0))
+    rel = d / sc if sc > 0 else (0.0 if d == 0 else float('inf'))
+    if rel > worst[0]:
+        worst = (rel, r[0], r[1], r[2])
+print('%.3e %s %s %s' % worst)"
+}
+judge()   # <label> <bound> <reference case> <case> [<fields>]
+{
+    local w
+    w=$(worst "$3" "$4" "$(tlist "$3")" "${5:-$FIELDS}")
+    if [ "$2" = report ]; then say "$1 (worst $w)" INFO; return; fi
+    le "${w%% *}" "$2" && say "$1 within $2 (worst $w)" PASS || say "$1 within $2 (worst $w)" FAIL
+}
+red()   # <label> <arm's bound> <reference case> <case>: a control or premise must move its arm past 10 x the bound
+{
+    local w
+    w=$(worst "$3" "$4" "$(tlist "$3")" "$FIELDS")
+    if [ "$2" = report ]; then say "$1 (worst $w)" INFO; return; fi
+    gt "${w%% *}" "$(python3 -c "print(10*float('$2'))")" && say "$1 red: worst $w, above 10 x $2" PASS \
+        || say "$1 red: worst $w, not above 10 x $2" FAIL
+}
+hdr() { printf 'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    object      %s;\n}\n\n' "$1"; }
+# <case> <steps or end time> <ddt entry> [uncorrected]: controlDict written every step at full precision, no function objects,
+# a fixed deltaT; fvSolution every solve tight; the ddt entry set; with `uncorrected`, the laplacian and snGrad defaults too
+stage()
+{
+    python3 - "$1" "$2" "$3" "${4:-}" <<'EOF'
+import re
+import sys
+c, end, ddt, unc = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+p = c + '/system/controlDict'
+s = open(p).read()
+if '\nfunctions' in s:
+    i = s.index('\nfunctions')
+    j = s.index('{', i)
+    d = 0
+    for k in range(j, len(s)):
+        d += {'{': 1, '}': -1}.get(s[k], 0)
+        if d == 0:
+            break
+    s = s[:i] + s[k + 1:]
+if end.startswith('x'):
+    end = '%.10g' % (int(end[1:]) * float(re.search(r'(?m)^deltaT\s+([^;]+);', s).group(1)))
+for key, v in (('startFrom', 'startTime'), ('startTime', '0'), ('endTime', end), ('writeControl', 'timeStep'),
+               ('writeInterval', '1'), ('writeFormat', 'ascii'), ('writePrecision', '17'), ('timePrecision', '10'),
+               ('adjustTimeStep', 'no')):
+    s, k = re.subn(r'(?m)^%s\s[^;]*;' % key, key.ljust(15) + ' ' + v + ';', s)
+    if k == 0:
+        s += '\n%s %s;\n' % (key.ljust(15), v)
+open(p, 'w').write(s)
+f = c + '/system/fvSolution'
+t = open(f).read()
+i = t.index('solvers')
+j = t.index('PIMPLE')
+blk = re.sub(r'(\btolerance\s+)[^;]+;', r'\g<1>1e-12;', t[i:j])
+blk = re.sub(r'(\brelTol\s+)[^;]+;', r'\g<1>0;', blk)
+blk = re.sub(r'(\bsolver\s+[^;]+;)', r'\g<1>\n        maxIter         5000;', blk)
+open(f, 'w').write(t[:i] + blk + t[j:])
+f = c + '/system/fvSchemes'
+t = open(f).read()
+t, k = re.subn(r'(ddtSchemes\s*\{[^}]*?\bdefault\s+)[^;]+;', r'\g<1>' + ddt + ';', t)
+assert k == 1
+if unc:
+    t, k = re.subn(r'(laplacianSchemes\s*\{[^}]*?\bdefault\s+)Gauss linear corrected;', r'\g<1>Gauss linear uncorrected;', t)
+    assert k == 1
+    t, k = re.subn(r'(snGradSchemes\s*\{[^}]*?\bdefault\s+)corrected;', r'\g<1>uncorrected;', t)
+    assert k == 1
+open(f, 'w').write(t)
+EOF
+}
+# <case> <delta block>: LES Smagorinsky with that delta, nut calculated (wedge, empty and cyclicAMI patches as the case's)
+les()
+{
+    { hdr turbulenceProperties; printf 'simulationType  LES;\n\nLES\n{\n    LESModel        Smagorinsky;\n    turbulence      on;\n    printCoeffs     on;\n%s\n}\n' "$2"; } \
+        > "$1/constant/turbulenceProperties"
+    python3 - "$1" <<'EOF' || { echo "FAIL: writing nut in $1"; exit 1; }
+import re
+import sys
+c = sys.argv[1]
+u = open(c + '/0/U').read()
+bf = u[u.index('boundaryField'):]
+names = re.findall(r'(?m)^    ([A-Za-z0-9_]+)\s*\n\s*\{\s*\n\s*type\s+([A-Za-z]+);', bf)
+assert names, 'no patches read from 0/U'
+out = []
+for n, t in names:
+    if t in ('wedge', 'empty', 'cyclicAMI', 'cyclic', 'symmetryPlane', 'symmetry'):
+        out.append('    %s\n    {\n        type            %s;\n    }' % (n, t))
+    else:
+        out.append('    %s\n    {\n        type            calculated;\n        value           uniform 0;\n    }' % n)
+open(c + '/0/nut', 'w').write(
+    'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    object      nut;\n}\n\n'
+    'dimensions      [0 2 -1 0 0 0 0];\n\ninternalField   uniform 0;\n\nboundaryField\n{\n%s\n}\n' % '\n'.join(out))
+EOF
+}
+VD='    delta           vanDriest;
+    vanDriestCoeffs
+    {
+        delta           cubeRootVol;
+        cubeRootVolCoeffs
+        {
+            deltaCoeff      1;
+        }
+        kappa           0.41;
+        Aplus           26;
+        Cdelta          0.158;
+        calcInterval    1;
+    }'
+CR='    delta           cubeRootVol;
+    cubeRootVolCoeffs
+    {
+        deltaCoeff      2;
+    }'
+# <label> <bound> <staged case>: OpenFOAM, brae and the control on it
+arm()
+{
+    local lab=$1 bnd=$2 c=$3
+    cp -r "$c" "$c.of"
+    ofrun "$c.of"
+    cp -r "$c" "$c.b"
+    brrun "$c.b" || say "$lab: brae runs ($(grep -v NOTICE "$c.b/log" | tail -1 | cut -c1-120))" FAIL
+    judge "$lab: brae against OpenFOAM, six steps" "$bnd" "$c.of" "$c.b"
+    cp -r "$c" "$c.k"
+    brrun "$c.k" BRAE_CONTROL_LES_GEOMETRY_FROZEN=1 || say "$lab control: brae runs ($(grep -v NOTICE "$c.k/log" | tail -1 | cut -c1-100))" FAIL
+    red "control LES_GEOMETRY_FROZEN on $lab" "$bnd" "$c.of" "$c.k"
+}
+
+# ---- MV, MC: movingCone ---------------------------------------------------------------------------------------------------
+M=$W/m
+cp -r "$ST" "$M"
+stage "$M" 3e-05 "$DDT" uncorrected || { echo "FAIL: staging movingCone"; exit 1; }
+grep -q 'velocityComponentLaplacian' "$M/constant/dynamicMeshDict" || { echo "FAIL: movingCone no longer moves by velocityComponentLaplacian"; exit 1; }
+( cd "$M" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing movingCone"; tail -3 "$M/log.blockMesh"; exit 1; }
+cp -r "$M" "$W/mv"
+les "$W/mv" "$VD"
+arm "MV: movingCone, vanDriest" "$BOUND" "$W/mv"
+cp -r "$M" "$W/mc"
+les "$W/mc" "$CR"
+arm "MC: movingCone, cubeRootVol deltaCoeff 2" "$BOUND" "$W/mc"
+
+[ $fail = 0 ] && echo "PASS" || echo "FAIL"
+exit $fail

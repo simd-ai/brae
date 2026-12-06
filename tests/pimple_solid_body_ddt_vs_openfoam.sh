@@ -14,24 +14,34 @@
 #   RS  pimpleFoam/laminar/mixerVesselAMI2D, its rotor under rotatingMotion as shipped, every solve tight, six steps at its
 #       deltaT. The rotor turns inside a cyclicAMI, whose weights put brae's run of it at 1e-6 to 1e-5 of OpenFOAM's under any
 #       scheme (pimple_ami_coupling_vs_openfoam.sh), so it is judged on its own bound, RSBOUND, with Euler's figure beside
-#       it. A steady rotation at a fixed deltaT leaves backward's mesh flux equal to Euler's: the arm holds the run, not the
-#       scheme. Under CrankNicolson it is refused by name: CrankNicolson's ddtCorr on a moving mesh with a pair is not ported.
+#       it. A steady rotation at a fixed deltaT leaves backward's and CrankNicolson's mesh flux equal to Euler's. Under
+#       CrankNicolson the cyclicAMI's ddtCorr term is zero, as OpenFOAM's ddtCouplingCoeff zeroes every cyclicAMI patch
+#       (ddtScheme.C:174-185), moving or not; brae refused CrankNicolson on it by name until this arm held it.
 #
 # ARMS, every write, every entry of U p phi Uf meshPhi on the larger of its own and its field's internal scale:
 #   P    premise: OpenFOAM's scheme against OpenFOAM's Euler on L, past 10 x BOUND (the case can see the scheme)
 #   L    brae against OpenFOAM within BOUND;  LV the same under adjustTimeStep, the same writes at times within TIMES
-#   RS   backward: within RSBOUND; RSE, Euler on the same, reported. CrankNicolson: refused by name
+#   RS   within RSBOUND; RSE, Euler on the same, reported. CrankNicolson: RSP, OpenFOAM's scheme against its Euler on the
+#        rotor, past 10 x RSBOUND (the arm sees the scheme)
 # CONTROLS on L, each a run that completes and must move the arm past 10 x BOUND:
 #   backward       BRAE_CONTROL_BACKWARD_MESH_PHI_RAW=1    the mesh flux Euler's, not backward's
 #   CrankNicolson  BRAE_CONTROL_CN_MESH_PHI_RAW=1          the mesh flux Euler's, not meshPhiCN_0's blend
 #                  BRAE_CONTROL_CN_UF_DDTCORR_OMITTED=1    fvc::ddtCorr omitted
-# (BRAE_CONTROL_BACKWARD_V00_AS_V0 and BRAE_CONTROL_CN_DDT0_STATIC_FORM are blind here: the volumes do not change.)
+# CONTROLS on RS under CrankNicolson, each past 10 x RSBOUND:
+#                  BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1      the cyclicAMI's term applied, its coefficient 1 where OpenFOAM's is 0
+#                  BRAE_CONTROL_CN_UF_DDTCORR_OMITTED=1    fvc::ddtCorr omitted
+#   and BRAE_CONTROL_CN_MOVING_AMI_REFUSED=1 (refused by name, as before) must stop it before anything is written.
+# (BRAE_CONTROL_BACKWARD_V00_AS_V0 and BRAE_CONTROL_CN_DDT0_STATIC_FORM are blind here: the volumes do not change.
+# BRAE_CONTROL_CN_MESH_PHI_RAW is blind on RS: the rotation is steady, 2.5e-5 with it as without.)
 # MEASURED (Arrhenius 6210643, GH200), worst entry of each arm:
 #   backward           L 1.6e-10, LV 7.2e-10, RS 2.3e-5 (Euler on RS 2.3e-5); P 0.89; BACKWARD_MESH_PHI_RAW 0.67
 #   CrankNicolson 0.9  L 1.3e-9, LV 3.3e-9; P 2.8; CN_MESH_PHI_RAW 3.1, CN_UF_DDTCORR_OMITTED 12.2
 #   CrankNicolson 1    L 9.1e-10, LV 3.2e-9; P 3.4; CN_MESH_PHI_RAW 3.4, CN_UF_DDTCORR_OMITTED 11.1
+#   on RS (Arrhenius 6226855): CrankNicolson 0.9 2.5e-5, 1 2.5e-5 (Euler 2.3e-5); RSP 1.16, 1.22; CN_AMI_PAIR_APPLIED 1.8,
+#   2.5; CN_UF_DDTCORR_OMITTED 16.5, 32.0. Develop fee91152 refused RS under CrankNicolson by name.
 #   LV's write times equal OpenFOAM's under every scheme. BOUND ten times the scheme's worst L or LV (backward 8e-9,
-#   CrankNicolson 4e-8), RSBOUND ten times RS (3e-4), TIMES 1e-14. Develop 9ad656fc refused every arm by name.
+#   CrankNicolson 4e-8), RSBOUND ten times the worst RS, rounded up (3e-4), TIMES 1e-14. Develop 9ad656fc refused every arm by
+#   name.
 # BRAE_SBD_DDT is the ddt entry: backward (default), 'CrankNicolson 0.9', 'CrankNicolson 1'. BRAE_SBD_BOUND=report prints every
 # figure and judges none (how the bounds are measured); BRAE_SBD_KEEP keeps the work directory.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, m4, a GPU or the binary.
@@ -47,12 +57,14 @@ case "$DDT" in
         RSBOUND_DEFAULT=3e-4
         TIMES_DEFAULT=1e-14
         CONTROLS='BACKWARD_MESH_PHI_RAW'
+        RSCONTROLS=
         ;;
     'CrankNicolson 0.9'|'CrankNicolson 1')
         BOUND_DEFAULT=4e-8
-        RSBOUND_DEFAULT=-
+        RSBOUND_DEFAULT=3e-4
         TIMES_DEFAULT=1e-14
         CONTROLS='CN_MESH_PHI_RAW CN_UF_DDTCORR_OMITTED'
+        RSCONTROLS='CN_AMI_PAIR_APPLIED CN_UF_DDTCORR_OMITTED'
         ;;
     *)
         echo "FAIL: BRAE_SBD_DDT '$DDT' is none of backward, 'CrankNicolson 0.9', 'CrankNicolson 1'"
@@ -64,7 +76,7 @@ RSBOUND=${BRAE_SBD_RSBOUND:-$RSBOUND_DEFAULT}
 TIMES=${BRAE_SBD_TIMES:-$TIMES_DEFAULT}
 if [ "$BOUND" = report ]; then
     TIMES=report
-    [ "$RSBOUND" = - ] || RSBOUND=report
+    RSBOUND=report
 fi
 FIELDS='U p phi Uf meshPhi'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -269,26 +281,36 @@ grep -q 'solidBodyMotionFunction *rotatingMotion;' "$R/constant/dynamicMeshDict"
     || { echo "FAIL: mixerVesselAMI2D's rotor is no longer under rotatingMotion"; exit 1; }
 stage "$R" x6 "$DDT" || { echo "FAIL: staging RS"; exit 1; }
 cp -r "$R" "$W/b_rs"
-if [ "$RSBOUND" = - ]; then
-    if brrun "$W/b_rs"; then
-        say "RS: $DDT on a moving mesh with a cyclicAMI ran; it should be refused by name" FAIL
-    elif grep -q -E 'CrankNicolson.*(moving mesh|moves).*(pair|cyclic)|(pair|cyclic).*moving mesh' "$W/b_rs/log"; then
-        say "RS: $DDT on a moving mesh with a cyclicAMI refused by name" PASS
+cp -r "$R" "$W/of_rs"
+ofrun "$W/of_rs"
+brrun "$W/b_rs" || say "RS: brae runs ($(grep -v NOTICE "$W/b_rs/log" | tail -1 | cut -c1-120))" FAIL
+judge "RS: mixerVesselAMI2D's rotor, $DDT, brae against OpenFOAM, six steps" "$RSBOUND" "$W/of_rs" "$W/b_rs"
+cp -r "$R" "$W/rse"
+stage "$W/rse" x6 Euler
+cp -r "$W/rse" "$W/of_rse"
+ofrun "$W/of_rse"
+cp -r "$W/rse" "$W/b_rse"
+brrun "$W/b_rse" || say "RSE: brae runs ($(grep -v NOTICE "$W/b_rse/log" | tail -1 | cut -c1-120))" FAIL
+judge "RSE: the same under Euler, brae against OpenFOAM (reported)" report "$W/of_rse" "$W/b_rse"
+if [ -n "$RSCONTROLS" ]; then
+    red "RSP: OpenFOAM's $DDT on the rotor against its Euler (the arm sees the scheme)" "$RSBOUND" "$W/of_rs" "$W/of_rse"
+fi
+for v in $RSCONTROLS; do
+    cp -r "$R" "$W/k_rs_$v"
+    brrun "$W/k_rs_$v" "BRAE_CONTROL_$v=1" || { say "control $v on RS: brae runs ($(grep -v NOTICE "$W/k_rs_$v/log" | tail -1 | cut -c1-100))" FAIL; continue; }
+    red "control $v on RS" "$RSBOUND" "$W/of_rs" "$W/k_rs_$v"
+done
+if [ -n "$RSCONTROLS" ]; then
+    cp -r "$R" "$W/k_rs_refused"
+    if brrun "$W/k_rs_refused" BRAE_CONTROL_CN_MOVING_AMI_REFUSED=1
+    then
+        say "control CN_MOVING_AMI_REFUSED on RS refused by name (it ran)" FAIL
+    elif grep -q 'under CrankNicolson on a moving mesh' "$W/k_rs_refused/log" && [ -z "$(tlist "$W/k_rs_refused")" ]
+    then
+        say "control CN_MOVING_AMI_REFUSED on RS refused by name, nothing written (as before)" PASS
     else
-        say "RS: $DDT on a moving mesh with a cyclicAMI stopped, but not by name ($(grep -v NOTICE "$W/b_rs/log" | tail -1 | cut -c1-100))" FAIL
+        say "control CN_MOVING_AMI_REFUSED on RS refused by name ($(grep -v NOTICE "$W/k_rs_refused/log" | tail -1 | cut -c1-90))" FAIL
     fi
-else
-    cp -r "$R" "$W/of_rs"
-    ofrun "$W/of_rs"
-    brrun "$W/b_rs" || say "RS: brae runs ($(grep -v NOTICE "$W/b_rs/log" | tail -1 | cut -c1-120))" FAIL
-    judge "RS: mixerVesselAMI2D's rotor, $DDT, brae against OpenFOAM, six steps" "$RSBOUND" "$W/of_rs" "$W/b_rs"
-    cp -r "$R" "$W/rse"
-    stage "$W/rse" x6 Euler
-    cp -r "$W/rse" "$W/of_rse"
-    ofrun "$W/of_rse"
-    cp -r "$W/rse" "$W/b_rse"
-    brrun "$W/b_rse" || say "RSE: brae runs ($(grep -v NOTICE "$W/b_rse/log" | tail -1 | cut -c1-120))" FAIL
-    judge "RSE: the same under Euler, brae against OpenFOAM (reported)" report "$W/of_rse" "$W/b_rse"
 fi
 
 # ---- controls ------------------------------------------------------------------------------------------------------------
