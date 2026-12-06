@@ -2927,6 +2927,69 @@ SimplecSnGrad simplecSnGrad(
         deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
         if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);       // AMI-face contribution to grad(p)
+        // DEShybrid's blend as OpenFOAM assembles it (DEShybrid.H): weights() = (1 - bf)*linear + bf*upwind, IMPLICIT, on
+        // the internal faces and on a coupled interface's; correction() = bf*linearUpwind's correction, explicit. brae
+        // assembled an upwind matrix and carried the whole blend explicitly -- LUST's old defect (see its branch below): the
+        // face value is the same once the outer loop converges, the matrix and so rAU and HbyA are not. MEASURED
+        // (pimpleFoam/laminar/movingCone on a static mesh, SpalartAllmarasDES, cubeRootVol 2, six steps against OpenFOAM
+        // v2412 serial, Arrhenius 6230309): with the factor held at 1 (sigmaMin = sigmaMax = 1, all linearUpwind) U 4.2e-09,
+        // at 0.5 7.3e-03, at 0 1.0e-02 -- where the same case under plain `Gauss linear` is 3.7e-09; the case's own
+        // sensor 1.0e-02. CONTROL BRAE_CONTROL_DESHYBRID_DEFERRED=1: the upwind matrix and the deferred blend, as before.
+        static const bool desDeferred = std::getenv("BRAE_CONTROL_DESHYBRID_DEFERRED") != nullptr;
+        const bool desLinearInMatrix = ctl_.desHybrid && !desDeferred;
+        // ...and on a coupled interface's faces, which took upwind weights and the whole linearUpwind correction, i.e. bf = 1.
+        // CONTROL BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND=1: those faces as before, the internal ones blended.
+        static const bool desIfaceLU = std::getenv("BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND") != nullptr;
+        const bool desIfaceBlend = desLinearInMatrix && !desIfaceLU;
+        // DEShybrid: the DES sensor is a function of the CURRENT velocity gradient, nut and the filter
+        // width, so sigma is rebuilt once per assembly and shared by the three components. Its gradient is
+        // OF's fvc::grad(U), i.e. the gradSchemes `grad(U)` entry -- the same one kEpsilon's production
+        // takes, and limited when that entry says cellLimited. Made before the matrix, whose weights it sets
+        // (desLinearInMatrix below); nothing between here and the explicit correction changes what it reads.
+        DeviceBuffer<scalar> desSigma;
+        if (ctl_.desHybrid)
+        {
+            DeviceBuffer<scalar> gradU;
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
+            if (ctl_.gradULimitK > 0.0)
+                deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
+                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+            // delta = the LES filter width the turbulence model itself uses -- lesDelta_ when the case
+            // named one (maxDeltaxyz), else empty and every kernel falls back to cubeRootVol (V^(1/3)).
+            // The scheme must agree with the model rather than pick a second, different width.
+            // the delta field the entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
+            // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_
+            // (empty: cubeRootVol, as the kernel takes it). CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever
+            // the entry names, as before
+            static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
+            const DeviceBuffer<scalar>* dd = &lesDelta_;
+            if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
+            {
+                if (!ctl_.iddes)
+                {
+                    throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
+                                             "registers; OpenFOAM's lookup fails without it, and so does brae.");
+                }
+                dd = &hmax_;
+            }
+            else if (!lesDeltaOnly && ctl_.iddes)
+            {
+                dd = &iddesDelta_;
+            }
+            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
+        }
+        // bf on a coupled interface's faces, fvc::interpolate(sigma) across the pair: its implicit weights and its share of
+        // the linearUpwind correction
+        DeviceBuffer<scalar> desCycBf;
+        DeviceBuffer<scalar> desAmiBf;
+        if (desIfaceBlend && hasCyclic_)
+        {
+            deviceCyclicFaceValue(cyc_, desSigma, desCycBf);
+        }
+        if (desIfaceBlend && hasAMI_)
+        {
+            deviceAmiFaceValue(ami_, desSigma, desAmiBf);
+        }
         detail::devicePool().phase("mom:matrix");
         DeviceBuffer<scalar> mDiag, lD, lU, lL;   // mUp/mLo are now members (shared with the pressure phase)
         // div(phi,U): central differencing when the case asks for a bare `Gauss linear`, otherwise the
@@ -2983,6 +3046,12 @@ SimplecSnGrad simplecSnGrad(
             deviceScale(mDiag, DeviceSimpleControls::lustUpwindFrac);  deviceAxpy(DeviceSimpleControls::lustCentralFrac, cD, mDiag);
             deviceScale(mUp,   DeviceSimpleControls::lustUpwindFrac);  deviceAxpy(DeviceSimpleControls::lustCentralFrac, cU, mUp);
             deviceScale(mLo,   DeviceSimpleControls::lustUpwindFrac);  deviceAxpy(DeviceSimpleControls::lustCentralFrac, cL, mLo);
+        }
+        else if (desLinearInMatrix)
+        {
+            DeviceBuffer<scalar> desW;
+            deviceDesHybridWeights(dm, phiInt_, desSigma, desW);
+            deviceDivWeightedCoeffs(dm, phiInt_, desW, mDiag, mUp, mLo);
         }
         else                 deviceDivUpwindCoeffs(dm, phiInt_, mDiag, mUp, mLo);
         deviceLaplacianCoeffs(dm, nuEff_f, lD, lU, lL, ctl_.nonOrth || ctl_.nonOrthCoeffs);
@@ -3043,6 +3112,12 @@ SimplecSnGrad simplecSnGrad(
         {
             if (hasCyclic_) deviceCopy(cycWsch, cyc_.weights);
             if (hasAMI_)    deviceCopy(amiWsch, ami_.weights);
+        }
+        // DEShybrid: (1 - bf)*w + bf*pos0(phi) on the interface's faces, as on the internal ones
+        else if (desIfaceBlend)
+        {
+            if (hasCyclic_) deviceDesHybridInterfaceWeights(desCycBf, cyc_.weights, cyc_.phi, cycWsch);
+            if (hasAMI_)    deviceDesHybridInterfaceWeights(desAmiBf, ami_.weights, ami_.phi, amiWsch);
         }
         DeviceBuffer<scalar> cycSumOff;
         if (hasCyclic_)
@@ -3297,42 +3372,6 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar>* NOx = sharedNO ? gLUx : ownNO ? gNOx : (noLsq ? gSx : gUx);
         DeviceBuffer<scalar>* NOy = sharedNO ? gLUy : ownNO ? gNOy : (noLsq ? gSy : gUy);
         DeviceBuffer<scalar>* NOz = sharedNO ? gLUz : ownNO ? gNOz : (noLsq ? gSz : gUz);
-        // DEShybrid: the DES sensor is a function of the CURRENT velocity gradient, nut and the filter
-        // width, so sigma is rebuilt once per assembly and shared by the three components. Its gradient is
-        // OF's fvc::grad(U), i.e. the gradSchemes `grad(U)` entry -- the same one kEpsilon's production
-        // takes, and limited when that entry says cellLimited.
-        DeviceBuffer<scalar> desSigma;
-        if (ctl_.desHybrid)
-        {
-            DeviceBuffer<scalar> gradU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
-            if (ctl_.gradULimitK > 0.0)
-                deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
-                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
-            // delta = the LES filter width the turbulence model itself uses -- lesDelta_ when the case
-            // named one (maxDeltaxyz), else empty and every kernel falls back to cubeRootVol (V^(1/3)).
-            // The scheme must agree with the model rather than pick a second, different width.
-            // the delta field the entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
-            // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_
-            // (empty: cubeRootVol, as the kernel takes it). CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever
-            // the entry names, as before
-            static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
-            const DeviceBuffer<scalar>* dd = &lesDelta_;
-            if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
-            {
-                if (!ctl_.iddes)
-                {
-                    throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
-                                             "registers; OpenFOAM's lookup fails without it, and so does brae.");
-                }
-                dd = &hmax_;
-            }
-            else if (!lesDeltaOnly && ctl_.iddes)
-            {
-                dd = &iddesDelta_;
-            }
-            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
-        }
         if (ctl_.linearUpwindV) deviceLinearUpwindVCorr(dm, phiInt_, LUx, LUy, LUz, Uk_[0], Uk_[1], Uk_[2], corrV[0], corrV[1], corrV[2]);
         // THE COLOUR RULE's systems (colourU_): each solved component's folded diagonal, source, view and
         // normFactor, kept until the loop has assembled all three and then solved in ONE fused colour sweep
@@ -3435,11 +3474,13 @@ SimplecSnGrad simplecSnGrad(
             if (ctl_.linearUpwind || ctl_.lust)   // deferred correction: source -= div(phi * grad(U_kk)_upwind.(Cf-C_up))
             {
                 DeviceBuffer<scalar> corr;
-                if (ctl_.desHybrid)     deviceDesHybridCorr(dm, phiInt_, desSigma, Uk_[kk], LUx[kk], LUy[kk], LUz[kk], corr);
+                if (ctl_.desHybrid)     deviceDesHybridCorr(dm, phiInt_, desSigma, Uk_[kk], LUx[kk], LUy[kk], LUz[kk], corr,
+                                                            desLinearInMatrix);
                 else if (ctl_.linearUpwindV) corr = std::move(corrV[kk]);                     // vector-limited (computed once above)
                 else                    deviceLinearUpwindCorr(dm, phiInt_, LUx[kk], LUy[kk], LUz[kk], corr);
-                if (hasCyclic_) interfaceAddLinUpwindCorr(cyc_, kk, LUx, LUy, LUz, corr);   // + cyclic-face linearUpwind (rotated nbr)
-                if (hasAMI_)    interfaceAddLinUpwindCorr(ami_, kk, LUx, LUy, LUz, corr);      // + AMI-face linearUpwind (rotated nbr stencil)
+                // + the interface faces' linearUpwind (rotated nbr), DEShybrid's bf share of it there
+                if (hasCyclic_) interfaceAddLinUpwindCorr(cyc_, kk, LUx, LUy, LUz, corr, desIfaceBlend ? &desCycBf : nullptr);
+                if (hasAMI_)    interfaceAddLinUpwindCorr(ami_, kk, LUx, LUy, LUz, corr, desIfaceBlend ? &desAmiBf : nullptr);
                 // OF LUST.H correction() = 0.25*linearUpwind::correction(), and NOTHING else: the
                 // 0.75*linear part is carried by the implicit weights above, not here. Adding a linear
                 // deferred correction on top of the blended matrix would apply that share twice.
@@ -8761,12 +8802,14 @@ SimplecSnGrad simplecSnGrad(
     // is also read by DEShybrid in the momentum equation, before the correction, so it takes effect at the next turbulence
     // correction (takeLesWidthAfterMove), as OpenFOAM's. A width brae takes as cbrt(V) in the kernels (empty lesDelta_)
     // follows the moved volumes by itself. CONTROL BRAE_CONTROL_LES_GEOMETRY_FROZEN=1: the start's, as before.
+    // CONTROL BRAE_CONTROL_LES_WIDTH_AT_MOVE=1: the moved width taken at the move, so DEShybrid reads it a correction early.
     void DeviceSimpleSolver::refreshLesGeometry(
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& fvp)
     {
         static const bool frozen = std::getenv("BRAE_CONTROL_LES_GEOMETRY_FROZEN") != nullptr;
+        static const bool atMove = std::getenv("BRAE_CONTROL_LES_WIDTH_AT_MOVE") != nullptr;
         if (frozen || !ctl_.turbulent)
         {
             return;
@@ -8783,6 +8826,10 @@ SimplecSnGrad simplecSnGrad(
         {
             lesWidthMoved_.copyFrom(lesGeometricWidth(m, g, fvp));
             lesWidthStale_ = true;
+            if (atMove)
+            {
+                takeLesWidthAfterMove();
+            }
         }
     }
 

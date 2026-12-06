@@ -665,7 +665,8 @@ void deviceCyclicAddGrad(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& ps
 void deviceCyclicAddLinUpwindCorr(const DeviceCyclic& cyc, int comp,
                                   const DeviceBuffer<scalar>* gUx, const DeviceBuffer<scalar>* gUy,
                                   const DeviceBuffer<scalar>* gUz, DeviceBuffer<scalar>& corr,
-                                  const DeviceBuffer<scalar>* flux = nullptr);
+                                  const DeviceBuffer<scalar>* flux = nullptr,
+                                  const DeviceBuffer<scalar>* faceScale = nullptr);   // per face, times the correction
 // non-orth laplacian "corrected" correction at the cyclic interface (component comp). Per face the explicit face-flux
 // correction is ffc = gammaFace*magSf*(corrVec . grad(U_comp)_face), gathered as src[own] -= ffc (owner side), and the
 // caller does relaxSrc -= src (mirrors the internal deviceLaplacianCorr). The neighbour gradient ROTATES as a tensor:
