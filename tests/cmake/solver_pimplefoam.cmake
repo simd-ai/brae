@@ -381,6 +381,15 @@ add_test(NAME pimple_wall_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tes
 set_tests_properties(pimple_wall_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# Velocity wall functions where a wall moves: a cavity's lid under nutUSpaldingWallFunction, nutUBlendedWallFunction and
+# nutUWallFunction, and movingCone's piston under nutUSpaldingWallFunction (the wall's velocity, the moved wall distance,
+# the blended law's tangential velocity, the first wall nut before the first move); every entry of U, p, phi and nut over
+# six steps against OpenFOAM, a control on each.
+add_test(NAME pimple_wall_function_wall_velocity_vs_openfoam
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_wall_function_wall_velocity_vs_openfoam.sh)
+set_tests_properties(pimple_wall_function_wall_velocity_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # scalarTransport on the default device path, pimpleFoam laminar and simpleFoam on pitzDaily: its write after its
 # execute, patch values, nCorr, relaxation, linear solver and grad(s) as OpenFOAM's; every entry against OpenFOAM, three
 # premises, nine controls; CrankNicolson's refusal and its witness.

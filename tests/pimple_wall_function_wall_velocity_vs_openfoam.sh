@@ -27,20 +27,27 @@
 #        limitedLinear 1 (Arrhenius 6228508, 6230017, 6230021)
 #
 # ARMS, every write, every entry of U p phi nut on the larger of its own and its field's internal scale: brae against
-# OpenFOAM v2412 serial within BOUND. CONTROLS, judged on the same fields, past 10 x BOUND:
+# OpenFOAM v2412 serial within the arm's bound. CONTROLS, judged on the same fields, past 10 x the arm's bound:
 #   BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST=1   on each arm: |U_cell|, as before
 #   BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1        on SM: the start's y, as before
 #   BRAE_CONTROL_BLENDED_NORMAL_KEPT=1          on SCB: the whole difference in the blended law, as before
 #   BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1 on SM: the run's first wall nut made at the first assembly, after the
 #                                               first move, where OpenFOAM's validate() makes it before (gpuPimpleFoam.cu)
-# BRAE_WFV_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_WFV_KEEP keeps the work
+# MEASURED (one GH200 on Arrhenius, OpenFOAM v2412 serial, job 6230029): SCS 4.0e-11 (nut internal), SCB 9.3e-09 (nut on
+# fixedWalls), SCU 7.4e-12 (p internal), SM 1.9e-09 (p internal); each bound is ten times its arm's, rounded up. The
+# controls: SCS 1.0; SCB 95 and 58; SCU 0.35; SM 0.19, 11.5 and 1.1e-03. Develop fee91152: SCS 1.0, SCB 26, SCU 0.35, SM 11.5.
+# BRAE_WFV_BOUND=report prints every figure and judges none (how the bounds are measured); BRAE_WFV_KEEP keeps the work
 # directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_WFV_BOUND:-report}
+REPORT=${BRAE_WFV_BOUND:-}
+B_SCS=${REPORT:-5e-10}
+B_SCB=${REPORT:-1e-7}
+B_SCU=${REPORT:-8e-11}
+B_SM=${REPORT:-2e-8}
 FIELDS='U p phi nut'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -223,17 +230,17 @@ EOF
 # <label> <staged case>: OpenFOAM, brae and the control on it
 arm()
 {
-    local lab=$1 c=$2
+    local lab=$1 c=$2 bound=$3
     cp -r "$c" "$c.of"
     ofrun "$c.of"
     cp -r "$c" "$c.b"
     brrun "$c.b" || say "$lab: brae runs ($(grep -v NOTICE "$c.b/log" | tail -1 | cut -c1-120))" FAIL
     [ "$(tlist "$c.b")" = "$(tlist "$c.of")" ] || say "$lab: brae wrote $(tlist "$c.b"), OpenFOAM $(tlist "$c.of")" FAIL
-    judge "$lab: brae against OpenFOAM, six steps" "$BOUND" "$c.of" "$c.b"
+    judge "$lab: brae against OpenFOAM, six steps" "$bound" "$c.of" "$c.b"
     cp -r "$c" "$c.k"
     brrun "$c.k" BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST=1 \
         || say "$lab control: brae runs ($(grep -v NOTICE "$c.k/log" | tail -1 | cut -c1-100))" FAIL
-    red "control WALL_FUNCTION_WALL_AT_REST on $lab" "$BOUND" "$c.of" "$c.k"
+    red "control WALL_FUNCTION_WALL_AT_REST on $lab" "$bound" "$c.of" "$c.k"
 }
 
 # ---- SC: the RAS cavity's lid --------------------------------------------------------------------------------------------
@@ -265,17 +272,17 @@ stage "$C" x6 Euler || { echo "FAIL: staging the cavity"; exit 1; }
 ( cd "$C" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing the cavity"; tail -3 "$C/log.blockMesh"; exit 1; }
 cp -r "$C" "$W/scs"
 ras "$W/scs" SpalartAllmaras nutUSpaldingWallFunction 1e-05
-arm "SCS: the cavity's lid, SpalartAllmaras, nutUSpaldingWallFunction" "$W/scs"
+arm "SCS: the cavity's lid, SpalartAllmaras, nutUSpaldingWallFunction" "$W/scs" "$B_SCS"
 cp -r "$C" "$W/scb"
 ras "$W/scb" kEpsilon nutUBlendedWallFunction
-arm "SCB: the cavity's lid, kEpsilon, nutUBlendedWallFunction" "$W/scb"
+arm "SCB: the cavity's lid, kEpsilon, nutUBlendedWallFunction" "$W/scb" "$B_SCB"
 cp -r "$W/scb" "$W/scb.n"
 brrun "$W/scb.n" BRAE_CONTROL_BLENDED_NORMAL_KEPT=1 \
     || say "SCB control: brae runs ($(grep -v NOTICE "$W/scb.n/log" | tail -1 | cut -c1-100))" FAIL
-red "control BLENDED_NORMAL_KEPT on SCB" "$BOUND" "$W/scb.of" "$W/scb.n"
+red "control BLENDED_NORMAL_KEPT on SCB" "$B_SCB" "$W/scb.of" "$W/scb.n"
 cp -r "$C" "$W/scu"
 ras "$W/scu" kEpsilon nutUWallFunction
-arm "SCU: the cavity's lid, kEpsilon, nutUWallFunction" "$W/scu"
+arm "SCU: the cavity's lid, kEpsilon, nutUWallFunction" "$W/scu" "$B_SCU"
 
 # ---- SM: movingCone's piston ----------------------------------------------------------------------------------------------
 M=$W/m
@@ -284,14 +291,14 @@ stage "$M" 3e-05 Euler uncorrected || { echo "FAIL: staging movingCone"; exit 1;
 grep -q 'velocityComponentLaplacian' "$M/constant/dynamicMeshDict" || { echo "FAIL: movingCone no longer moves by velocityComponentLaplacian"; exit 1; }
 ( cd "$M" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing movingCone"; tail -3 "$M/log.blockMesh"; exit 1; }
 ras "$M" SpalartAllmaras nutUSpaldingWallFunction 1e-05 'Gauss upwind'
-arm "SM: movingCone's piston, SpalartAllmaras, nutUSpaldingWallFunction" "$M"
+arm "SM: movingCone's piston, SpalartAllmaras, nutUSpaldingWallFunction" "$M" "$B_SM"
 cp -r "$M" "$M.y"
 brrun "$M.y" BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1 || say "SM control: brae runs ($(grep -v NOTICE "$M.y/log" | tail -1 | cut -c1-100))" FAIL
-red "control WALL_FUNCTION_Y_STALE on SM" "$BOUND" "$M.of" "$M.y"
+red "control WALL_FUNCTION_Y_STALE on SM" "$B_SM" "$M.of" "$M.y"
 cp -r "$M" "$M.v"
 brrun "$M.v" BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1 \
     || say "SM control: brae runs ($(grep -v NOTICE "$M.v/log" | tail -1 | cut -c1-100))" FAIL
-red "control NUT_BOUNDARY_AT_FIRST_ASSEMBLY on SM" "$BOUND" "$M.of" "$M.v"
+red "control NUT_BOUNDARY_AT_FIRST_ASSEMBLY on SM" "$B_SM" "$M.of" "$M.v"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
