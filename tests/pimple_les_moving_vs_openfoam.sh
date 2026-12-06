@@ -16,11 +16,21 @@
 #   DD  SpalartAllmarasDES with MC's delta and div(phi,U) Gauss DEShybrid reading it (`delta`): DEShybrid looks the width
 #       up in the momentum equation, before LESModel::correct recomputes it on the moved mesh, so it reads the width of the
 #       last correction, as brae does (takeLesWidthAfterMove); nut nutUSpaldingWallFunction on the walls
+# and on movingCone made 3-D (the wedge's two planes and the axis made symmetryPlanes, the planes 0.2 mm apart, three cells
+# across), where a width brae does not hold as a field is read the same way: OpenFOAM recomputes cubeRootVol and IDDESDelta
+# (hmax and delta) only in LESModel::correct (cubeRootVolDelta.C:128-134, IDDESDelta.C:194-201), so DEShybrid reads the last
+# correction's; brae holds them from one correction to the next (holdDesHybridWidth), where it read cbrt(V) from the moved
+# volumes and IDDES's widths as refreshWallDistance rebuilt them at the move:
+#   DI  SpalartAllmarasIDDES, IDDESDelta on maxDeltaxyz, DEShybrid reading `delta`
+#   DH  the same, DEShybrid reading `hmax`
+#   D3  SpalartAllmarasDES, cubeRootVol deltaCoeff 1 (cbrt(V), which brae takes from the volumes), DEShybrid reading `delta`
 #
 # ARMS, every write, every entry of U p phi nut on the larger of its own and its field's internal scale: brae against
-# OpenFOAM v2412 serial within BOUND (MV, MC) or BD (DD). CONTROLS, each judged on the same fields, past 10 x the arm's bound:
-#   BRAE_CONTROL_LES_GEOMETRY_FROZEN=1   on each arm: the start's width and wall distance, as before
-#   BRAE_CONTROL_LES_WIDTH_AT_MOVE=1     on DD: the moved width taken at the move, a correction early
+# OpenFOAM v2412 serial within BOUND (MV, MC), BD (DD) or BI (DI, DH, D3). CONTROLS, each judged on the same fields, past
+# 10 x the arm's bound:
+#   BRAE_CONTROL_LES_GEOMETRY_FROZEN=1       on MV, MC, DD: the start's width and wall distance, as before
+#   BRAE_CONTROL_LES_WIDTH_AT_MOVE=1         on DD: the moved width taken at the move, a correction early
+#   BRAE_CONTROL_DESHYBRID_WIDTH_AT_MOVE=1   on DI, DH, D3: not held, the moved mesh's, as before
 # MEASURED (one GH200 on Arrhenius, OpenFOAM v2412 serial, jobs 6227170 and 6227779): MV 1.9e-09, MC 2.1e-09, each at p
 # internal at 1e-05, so BOUND 3e-8 is ten times the worst, rounded up. Develop fee91152: MV 1.0e-02, MC 8.5e-03, both nut
 # internal at 3e-05; the control reads the same on each.
@@ -28,7 +38,8 @@
 # DD needs the DEShybrid and wall-function corrections beside this gate's: brae was 1.0e-02 from OpenFOAM on it with the mesh
 # held still and 6.1e-02 moving, whatever the width (Arrhenius 6227779, 6227903). MEASURED with them (jobs 6232853, 6232861):
 # DD 1.7e-09 (p internal at 1e-05), so BD 2e-8, ten times that, rounded up; LES_GEOMETRY_FROZEN 1.2e-04 and
-# LES_WIDTH_AT_MOVE 2.9e-05 on it.
+# LES_WIDTH_AT_MOVE 2.9e-05 on it. MEASURED (job 6233169): DI 2.4e-09, DH 2.1e-09, D3 2.4e-09, each p internal at 1e-05,
+# so BI 3e-8; DESHYBRID_WIDTH_AT_MOVE 2.2e-04 (DI), 3.8e-04 (DH), 3.7e-05 (D3), as the code before it reads.
 #
 # NOT AN ARM: mixerVesselAMI2D's rotor under rotatingMotion, with MV's vanDriest. Its O-grid puts cells midway between the two
 # faces of a blade, equidistant to 1 ulp (cells 708, 575, 1151, 396: (d2 - d1)/d1 from 0 to 6e-16), and which face the wave
@@ -47,7 +58,7 @@ OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_LMV_BOUND:-3e-8}
 BD=${BRAE_LMV_BOUND:-2e-8}
-BI=${BRAE_LMV_BOUND:-report}
+BI=${BRAE_LMV_BOUND:-3e-8}
 FIELDS='U p phi nut'
 DDT=Euler
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
