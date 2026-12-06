@@ -26,7 +26,9 @@
 # BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, as before #180) on C9.
 # MEASURED (Arrhenius 6210922, GH200), worst entry of each arm: E 2.1e-13, B 7.0e-13; develop 37.3 and 56.1 (its continuity
 # error 0.20 at the sixth step, the fix's 3e-15), the control 37.3 and 56.1; premise ddtCorr 0.52, backward against Euler 1.07.
-# BOUND ten times the worst, 8e-12. BRAE_RCD_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_RCD_KEEP keeps the
+# BOUND ten times the worst, 8e-12. CrankNicolson (Arrhenius 6224989): C9 6.1e-13, C1 8.6e-13, R9 5.0e-13, B9 5.1e-13; develop
+# refused them by name; the controls 8.3 (DDT0U_UNROTATED) and 8.0 (CN_PAIR_OMITTED); premise 1.32. CNBOUND ten times the
+# worst, 9e-12. BRAE_RCD_BOUND=report prints every figure and judges none (how the bounds are measured); BRAE_RCD_KEEP keeps the
 # work directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,7 +36,7 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_RCD_BOUND:-8e-12}
-CNBOUND=${BRAE_RCD_CNBOUND:-report}
+CNBOUND=${BRAE_RCD_CNBOUND:-9e-12}
 [ "$BOUND" = report ] && CNBOUND=report
 FIELDS='U p phi'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }

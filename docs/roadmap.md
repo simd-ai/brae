@@ -34,8 +34,8 @@ Ordered by value against cost, not by ambition.
 
 - **Non-orthogonal meshes, compressible.** `rhoSimpleFoam`'s iteration-1 velocity sits 2.4e-04 to 3.1e-03 from
   OpenFOAM on a 16° mesh, against 1.9e-09 on an orthogonal one. Scheme-independent, not localised.
-- **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, a `cyclicACMI`, and
-  a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI runs (resolved below).
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, and a `cyclicACMI`.
+  A static mesh with a cyclic, rotational or translational, or a cyclicAMI runs (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
@@ -60,7 +60,9 @@ Ordered by value against cost, not by ambition.
 - **`ddtCorr` across a rotational cyclic** — under Euler and backward `pimpleFoam` builds the pair's flux of the old
   velocity with the neighbour's vector turned by the pair's rotation, as OpenFOAM interpolates it. It took the vector
   unturned: on a 30° sector with a swirl, U, p and phi were 37 (Euler) and 56 (backward) from OpenFOAM after six
-  steps, and continuity was lost across the pair; now within 7.0e-13.
+  steps, and continuity was lost across the pair; now within 7.0e-13. Under CrankNicolson, which was refused by name
+  there, the flux of `ddtCorrDdt0(U)` takes the same turn: at off-centring 0.9 and 1, continuous and restarted both
+  ways, within 8.6e-13 of OpenFOAM (8.3 with that vector unturned).
 - **Mesh update controls** — every `updateControl` OpenFOAM executes moves a `pimpleFoam` mesh as OpenFOAM's
   `timeControl` does, continuous and restarted: `always`, `timeStep` (also when the control is absent), `runTime`,
   `adjustableRunTime`, `writeTime`/`outputTime`, `none` and `onEnd` (#164, #167). Under `moveMeshOuterCorrectors`, a

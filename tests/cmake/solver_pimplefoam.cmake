@@ -413,8 +413,9 @@ set_tests_properties(pimple_correctphi_static_vs_openfoam PROPERTIES SKIP_RETURN
 add_test(NAME pimple_cyclic_backward_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
-# fvc::ddtCorr across a rotational cyclic under Euler and backward: a 30-degree annular sector with a swirl, six steps, every entry
-# of U, p and phi against OpenFOAM within 8e-12, a premise and a control (Arrhenius 6210922: 7.0e-13; develop 56.1).
+# fvc::ddtCorr across a rotational cyclic under Euler, backward and CrankNicolson 0.9 and 1 (0.9 restarted both ways): a 30-degree
+# annular sector with a swirl, six steps, every entry of U, p and phi against OpenFOAM within 8e-12 (CrankNicolson 9e-12), premises
+# and controls (Arrhenius 6210922, 6224989: 7.0e-13, CrankNicolson 8.6e-13; develop 56.1, CrankNicolson refused by name).
 add_test(NAME pimple_rotational_cyclic_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_rotational_cyclic_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
