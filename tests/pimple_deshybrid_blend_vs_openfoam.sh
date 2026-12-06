@@ -13,29 +13,35 @@
 # the outer loop has converged, the matrix -- and with it rAU and HbyA -- does not. LUST had the same defect (its branch in
 # DeviceSimpleSolver::solveMomentumPredictor).
 #
-# THE CASES, built here, each six steps, written every step at 17 digits, every solve tight (1e-12, relTol 0), Euler,
-# SpalartAllmarasDES with `delta cubeRootVol` (deltaCoeff 2), nuTilda 0 at the start and on the walls, nut
-# nutUSpaldingWallFunction on the walls, div(phi,nuTilda) Gauss limitedLinear 1, and
-#     div(phi,U)      Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 0.028 <sigmaMin> <sigmaMax> 1;
+# THE CASES, built here, each six steps, written every step at 17 digits, every solve tight (1e-12, relTol 0), Euler, an LES
+# model with `delta cubeRootVol` (deltaCoeff 2), and
+#     div(phi,U)      Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 <L0> <sigmaMin> <sigmaMax> 1;
 #   M   pimpleFoam/laminar/movingCone on a static mesh (staticFvMesh), U from (0.5 0 0), the piston a noSlip wall,
-#       laplacian and snGrad uncorrected
+#       laplacian and snGrad uncorrected; L0 0.028, the tutorials'
 #   CYC a 2-D channel x in [0, 1], y in [0, 1], 20 x 16, nu 0.01, noSlip walls, its inlet and outlet a translational cyclic
 #       pair, U from (1 + A s c, A s' s'', 0), A = 0.5, s = sin(2 pi x), c = sin(pi y), s' = cos(2 pi x), s'' = sin(pi y)
-#       (tests/pimple_cn_coupled_ddtcorr_vs_openfoam.sh's channel); PIMPLE 1 x 2, one non-orthogonal corrector
+#       (tests/pimple_cn_coupled_ddtcorr_vs_openfoam.sh's channel); PIMPLE 1 x 2, one non-orthogonal corrector. L0 1: at the
+#       tutorials' 0.028 the sensor's time scale L0/U0 holds it at 1 in every cell of this flow (OpenFOAM with the sensor
+#       against OpenFOAM with the factor held at 1: 1.4e-13, Arrhenius 6230490)
 #   AMI the same channel with a cyclicAMI pair whose sides do not match (the y-edges graded 4 at x = 0, 1 at x = 1)
+# M and CYC run SpalartAllmarasDES (nuTilda 0 at the start and on the walls, nut nutUSpaldingWallFunction there,
+# div(phi,nuTilda) Gauss limitedLinear 1); AMI runs Smagorinsky (nut calculated), because brae refuses the wall distance
+# across a transformed cyclicAMI by name (cellWallDist) and Smagorinsky needs none.
 # Each with the sensor as the tutorials write it (sigmaMin 0, sigmaMax 1) and with the factor held at 0 (sigmaMin = sigmaMax
-# = 0: every face linear through DEShybrid, the case the matrix's share decides) or 0.5.
+# = 0: every face linear through DEShybrid, the case the matrix's share decides); M at 0.5 too.
 #
-# ARMS, every write, every entry of $FIELDS on the larger of its own and its field's internal scale, rel <= BOUND:
+# ARMS, every write, every entry of $FIELDS on the larger of its own and its field's internal scale, rel <= BM (M) or BC (CYC,
+# AMI):
 #   HS M, the sensor;  H0 M, factor 0;  HH M, factor 0.5
 #   HC CYC, the sensor;  HC0 CYC, factor 0;  HA AMI, the sensor;  HA0 AMI, factor 0
-# PREMISES, from OpenFOAM's own runs, each past 10 x BOUND: on M and on CYC the factor held at 0 against the factor held at 1
-# (the weights matter on the case), and the sensor against the factor held at 1 (the sensor is not 1 everywhere).
-# CONTROLS, each a run that completes and must move its arm past 10 x BOUND:
-#   BRAE_CONTROL_DESHYBRID_DEFERRED=1                 HS, H0, HH, HC0, HA0: the upwind matrix and the deferred blend, as before
-#   BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND=1   HC0, HA0: the pair's faces upwind with the whole linearUpwind
+# PREMISES, from OpenFOAM's own runs, each past 10 x its case's bound: on each case the factor held at 0 against the factor
+# held at 1 (the weights matter there), and the sensor against the factor held at 1 and at 0 (the sensor is neither).
+# CONTROLS, each a run that completes and must move its arm past 10 x its bound:
+#   BRAE_CONTROL_DESHYBRID_DEFERRED=1                 every arm: the upwind matrix and the deferred blend,
+#                                                     as before
+#   BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND=1   HC, HC0, HA, HA0: the pair's faces upwind with the whole linearUpwind
 #                                                     correction, as before, the internal faces blended
-# MEASURED: see the bound below.
+# MEASURED: MEASURED_TEXT
 # BRAE_DHB_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_DHB_KEEP keeps the work.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -43,7 +49,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_DHB_BOUND:-report}
+# M's arms and the channels' (CYC, AMI): see MEASURED above
+BM=${BRAE_DHB_BOUND:-report}
+BC=${BRAE_DHB_BOUND:-report}
 FIELDS='U p phi nut nuTilda'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -115,20 +123,21 @@ hdr() { printf 'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    c
 # <case> <sigmaMin> <sigmaMax>: DEShybrid's factor bounds in the case's div(phi,U)
 factor()
 {
-    sed -i -E "s/(DEShybrid linear linearUpwind grad\(U\) delta 0\.65 1 0\.028) [0-9.]+ [0-9.]+ 1;/\1 $2 $3 1;/" "$1/system/fvSchemes"
-    grep -q "delta 0.65 1 0.028 $2 $3 1;" "$1/system/fvSchemes" || { echo "FAIL: setting DEShybrid's factor in $1"; exit 1; }
+    sed -i -E "s/(DEShybrid linear linearUpwind grad\(U\) delta 0\.65 1 [0-9.]+) [0-9.]+ [0-9.]+ 1;/\1 $2 $3 1;/" "$1/system/fvSchemes"
+    grep -q -E "delta 0\.65 1 [0-9.]+ $2 $3 1;" "$1/system/fvSchemes" || { echo "FAIL: setting DEShybrid's factor in $1"; exit 1; }
 }
-# <case>: SpalartAllmarasDES with cubeRootVol 2, nut and nuTilda (0, nutUSpaldingWallFunction / 0 on the walls, the pair's and
-# the geometric patches' own types, inletOutlet where U is pressureInletOutletVelocity), DEShybrid on U, the library
-# OpenFOAM loads it from, a tight nuTilda solve
+# <case> <LES model> <L0>: the model with cubeRootVol 2; nut 0 (nutUSpaldingWallFunction on the walls under SpalartAllmarasDES,
+# calculated under Smagorinsky; the pair's and the geometric patches' own types); under SpalartAllmarasDES nuTilda 0 (0 on the
+# walls, inletOutlet where U is pressureInletOutletVelocity), its scheme, its wall distance and a tight solve; DEShybrid on U
+# with that L0, and the library OpenFOAM loads it from
 des()
 {
-    { hdr dictionary turbulenceProperties; cat <<'EOF'
+    { hdr dictionary turbulenceProperties; cat <<EOF
 simulationType  LES;
 
 LES
 {
-    LESModel        SpalartAllmarasDES;
+    LESModel        $2;
     turbulence      on;
     printCoeffs     on;
     delta           cubeRootVol;
@@ -139,10 +148,14 @@ LES
 }
 EOF
     } > "$1/constant/turbulenceProperties"
-    python3 - "$1" <<'EOF' || { echo "FAIL: staging DEShybrid in $1"; exit 1; }
+    python3 - "$1" "$2" "$3" <<'EOF' || { echo "FAIL: staging DEShybrid in $1"; exit 1; }
 import re
 import sys
 c = sys.argv[1]
+model = sys.argv[2]
+L0 = sys.argv[3]
+sa = model == 'SpalartAllmarasDES'
+assert sa or model == 'Smagorinsky', model
 u = open(c + '/0/U').read()
 bf = u[u.index('boundaryField'):]
 names = re.findall(r'(?m)^    ([A-Za-z0-9_]+)\s*\n\s*\{\s*\n\s*type\s+([A-Za-z]+);', bf)
@@ -161,7 +174,7 @@ def write(name, entries):
 def nut(n, t):
     if t in geometric:
         return '        type            %s;' % t
-    if n in walls:
+    if n in walls and sa:
         return '        type            nutUSpaldingWallFunction;\n        value           uniform 0;'
     return '        type            calculated;\n        value           uniform 0;'
 def nuTilda(n, t):
@@ -171,19 +184,24 @@ def nuTilda(n, t):
         return '        type            inletOutlet;\n        inletValue      uniform 0;\n        value           uniform 0;'
     return '        type            fixedValue;\n        value           uniform 0;'
 write('nut', nut)
-write('nuTilda', nuTilda)
+if sa:
+    write('nuTilda', nuTilda)
 fs = c + '/system/fvSchemes'
 s = open(fs).read()
-s, k = re.subn(r'div\(phi,U\)\s+Gauss linear;',
-               'div(phi,U)      Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 0.028 0 1 1;\n'
-               '    div(phi,nuTilda) Gauss limitedLinear 1;', s)
+entry = 'div(phi,U)      Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 %s 0 1 1;' % L0
+if sa:
+    entry += '\n    div(phi,nuTilda) Gauss limitedLinear 1;'
+s, k = re.subn(r'div\(phi,U\)\s+Gauss linear;', entry, s)
 assert k == 1, 'div(phi,U) Gauss linear not found'
-s += '\nwallDist\n{\n    method          meshWave;\n}\n'
+if sa:
+    s += '\nwallDist\n{\n    method          meshWave;\n}\n'
 open(fs, 'w').write(s)
 cd = c + '/system/controlDict'
 d = open(cd).read()
 assert 'libs' not in d
 open(cd, 'w').write(d + '\nlibs            (turbulenceModelSchemes);   // DEShybrid\n')
+if not sa:
+    sys.exit(0)
 fv = c + '/system/fvSolution'
 t = open(fv).read()
 i = t.index('{', t.index('solvers')) + 1
@@ -248,12 +266,12 @@ assert k == 1
 open(u, 'w').write(t)
 EOF
 ( cd "$M" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing movingCone"; tail -3 "$M/log.blockMesh"; exit 1; }
-des "$M"
+des "$M" SpalartAllmarasDES 0.028
 
 # ---- CYC, AMI: the channel ------------------------------------------------------------------------------------------------
-mkchan()   # <dir> <cyclic|cyclicAMI>
+mkchan()   # <dir> <cyclic|cyclicAMI> <LES model>
 {
-    local c=$1 pair=$2 grading
+    local c=$1 pair=$2 model=$3 grading
     mkdir -p "$c/system" "$c/constant" "$c/0"
     [ "$pair" = cyclic ] && grading='1 1 1 1  1 1 1 1  1 1 1 1' || grading='1 1 1 1  4 1 1 4  1 1 1 1'
     { hdr dictionary blockMeshDict; cat <<EOF
@@ -349,10 +367,10 @@ u = u.replace(old, 'internalField   nonuniform List<vector>\n%d\n(\n%s\n)\n;' % 
 open(d + '/U', 'w').write(u)
 PY
     rm -f "$c/0/C" "$c/0/Cx" "$c/0/Cy" "$c/0/Cz"
-    des "$c"
+    des "$c" "$model" 1
 }
-mkchan "$W/cyc" cyclic
-mkchan "$W/ami" cyclicAMI
+mkchan "$W/cyc" cyclic SpalartAllmarasDES
+mkchan "$W/ami" cyclicAMI Smagorinsky
 
 # ---- the variants, OpenFOAM's runs and the premises ----------------------------------------------------------------------
 variant()   # <base> <name> <sigmaMin> <sigmaMax>
@@ -370,42 +388,48 @@ variant "$W/cyc" hc0 0 0
 variant "$W/cyc" hc1 1 1
 variant "$W/ami" ha 0 1
 variant "$W/ami" ha0 0 0
-for v in hs h0 hh h1 hc hc0 hc1 ha ha0; do
+variant "$W/ami" ha1 1 1
+for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1; do
     cp -r "$W/$v" "$W/$v.of"
     ofrun "$W/$v.of" &
 done
 wait
-for v in hs h0 hh h1 hc hc0 hc1 ha ha0; do
+for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1; do
     [ "$(tlist "$W/$v.of" | tr ',' '\n' | grep -c .)" -eq 6 ] || { echo "FAIL: OpenFOAM wrote $(tlist "$W/$v.of") in $v, not six steps"; exit 1; }
 done
-red "premise: OpenFOAM on M, the factor held at 0 against 1" "$BOUND" "$W/h1.of" "$W/h0.of"
-red "premise: OpenFOAM on M, the sensor against the factor held at 1" "$BOUND" "$W/h1.of" "$W/hs.of"
-red "premise: OpenFOAM on CYC, the factor held at 0 against 1" "$BOUND" "$W/hc1.of" "$W/hc0.of"
-red "premise: OpenFOAM on CYC, the sensor against the factor held at 1" "$BOUND" "$W/hc1.of" "$W/hc.of"
+red "premise: OpenFOAM on M, the factor held at 0 against 1" "$BM" "$W/h1.of" "$W/h0.of"
+red "premise: OpenFOAM on M, the sensor against the factor held at 1" "$BM" "$W/h1.of" "$W/hs.of"
+red "premise: OpenFOAM on M, the sensor against the factor held at 0" "$BM" "$W/h0.of" "$W/hs.of"
+red "premise: OpenFOAM on CYC, the factor held at 0 against 1" "$BC" "$W/hc1.of" "$W/hc0.of"
+red "premise: OpenFOAM on CYC, the sensor against the factor held at 1" "$BC" "$W/hc1.of" "$W/hc.of"
+red "premise: OpenFOAM on CYC, the sensor against the factor held at 0" "$BC" "$W/hc0.of" "$W/hc.of"
+red "premise: OpenFOAM on AMI, the factor held at 0 against 1" "$BC" "$W/ha1.of" "$W/ha0.of"
+red "premise: OpenFOAM on AMI, the sensor against the factor held at 1" "$BC" "$W/ha1.of" "$W/ha.of"
+red "premise: OpenFOAM on AMI, the sensor against the factor held at 0" "$BC" "$W/ha0.of" "$W/ha.of"
 
 # ---- the arms -------------------------------------------------------------------------------------------------------------
-arm()   # <label> <variant> [control ...]: brae against OpenFOAM, then each control red
+arm()   # <label> <bound> <variant> [control ...]: brae against OpenFOAM, then each control red
 {
-    local lab=$1 v=$2 ctl
-    shift 2
+    local lab=$1 bnd=$2 v=$3 ctl
+    shift 3
     cp -r "$W/$v" "$W/$v.b"
     brrun "$W/$v.b" || say "$lab: brae runs ($(grep -v NOTICE "$W/$v.b/log" | tail -1 | cut -c1-120))" FAIL
-    judge "$lab: brae against OpenFOAM, six steps" "$BOUND" "$W/$v.of" "$W/$v.b"
+    judge "$lab: brae against OpenFOAM, six steps" "$bnd" "$W/$v.of" "$W/$v.b"
     for ctl in "$@"; do
         rm -rf "$W/$v.$ctl"
         cp -r "$W/$v" "$W/$v.$ctl"
         brrun "$W/$v.$ctl" "BRAE_CONTROL_$ctl=1" \
             || say "$lab, control $ctl: brae runs ($(grep -v NOTICE "$W/$v.$ctl/log" | tail -1 | cut -c1-100))" FAIL
-        red "control $ctl on $lab" "$BOUND" "$W/$v.of" "$W/$v.$ctl"
+        red "control $ctl on $lab" "$bnd" "$W/$v.of" "$W/$v.$ctl"
     done
 }
-arm "HS: M, the sensor" hs DESHYBRID_DEFERRED
-arm "H0: M, the factor held at 0" h0 DESHYBRID_DEFERRED
-arm "HH: M, the factor held at 0.5" hh DESHYBRID_DEFERRED
-arm "HC: CYC, the sensor" hc
-arm "HC0: CYC, the factor held at 0" hc0 DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
-arm "HA: AMI, the sensor" ha
-arm "HA0: AMI, the factor held at 0" ha0 DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
+arm "HS: M, the sensor" "$BM" hs DESHYBRID_DEFERRED
+arm "H0: M, the factor held at 0" "$BM" h0 DESHYBRID_DEFERRED
+arm "HH: M, the factor held at 0.5" "$BM" hh DESHYBRID_DEFERRED
+arm "HC: CYC, the sensor" "$BC" hc DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
+arm "HC0: CYC, the factor held at 0" "$BC" hc0 DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
+arm "HA: AMI, the sensor" "$BC" ha DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
+arm "HA0: AMI, the factor held at 0" "$BC" ha0 DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
