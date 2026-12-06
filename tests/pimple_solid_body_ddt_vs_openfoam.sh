@@ -47,12 +47,14 @@ case "$DDT" in
         RSBOUND_DEFAULT=3e-4
         TIMES_DEFAULT=1e-14
         CONTROLS='BACKWARD_MESH_PHI_RAW'
+        RSCONTROLS=
         ;;
     'CrankNicolson 0.9'|'CrankNicolson 1')
         BOUND_DEFAULT=4e-8
-        RSBOUND_DEFAULT=-
+        RSBOUND_DEFAULT=report
         TIMES_DEFAULT=1e-14
         CONTROLS='CN_MESH_PHI_RAW CN_UF_DDTCORR_OMITTED'
+        RSCONTROLS='CN_AMI_PAIR_APPLIED CN_UF_DDTCORR_OMITTED CN_MESH_PHI_RAW'
         ;;
     *)
         echo "FAIL: BRAE_SBD_DDT '$DDT' is none of backward, 'CrankNicolson 0.9', 'CrankNicolson 1'"
@@ -64,7 +66,7 @@ RSBOUND=${BRAE_SBD_RSBOUND:-$RSBOUND_DEFAULT}
 TIMES=${BRAE_SBD_TIMES:-$TIMES_DEFAULT}
 if [ "$BOUND" = report ]; then
     TIMES=report
-    [ "$RSBOUND" = - ] || RSBOUND=report
+    RSBOUND=report
 fi
 FIELDS='U p phi Uf meshPhi'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -269,27 +271,25 @@ grep -q 'solidBodyMotionFunction *rotatingMotion;' "$R/constant/dynamicMeshDict"
     || { echo "FAIL: mixerVesselAMI2D's rotor is no longer under rotatingMotion"; exit 1; }
 stage "$R" x6 "$DDT" || { echo "FAIL: staging RS"; exit 1; }
 cp -r "$R" "$W/b_rs"
-if [ "$RSBOUND" = - ]; then
-    if brrun "$W/b_rs"; then
-        say "RS: $DDT on a moving mesh with a cyclicAMI ran; it should be refused by name" FAIL
-    elif grep -q -E 'CrankNicolson.*(moving mesh|moves).*(pair|cyclic)|(pair|cyclic).*moving mesh' "$W/b_rs/log"; then
-        say "RS: $DDT on a moving mesh with a cyclicAMI refused by name" PASS
-    else
-        say "RS: $DDT on a moving mesh with a cyclicAMI stopped, but not by name ($(grep -v NOTICE "$W/b_rs/log" | tail -1 | cut -c1-100))" FAIL
-    fi
-else
-    cp -r "$R" "$W/of_rs"
-    ofrun "$W/of_rs"
-    brrun "$W/b_rs" || say "RS: brae runs ($(grep -v NOTICE "$W/b_rs/log" | tail -1 | cut -c1-120))" FAIL
-    judge "RS: mixerVesselAMI2D's rotor, $DDT, brae against OpenFOAM, six steps" "$RSBOUND" "$W/of_rs" "$W/b_rs"
-    cp -r "$R" "$W/rse"
-    stage "$W/rse" x6 Euler
-    cp -r "$W/rse" "$W/of_rse"
-    ofrun "$W/of_rse"
-    cp -r "$W/rse" "$W/b_rse"
-    brrun "$W/b_rse" || say "RSE: brae runs ($(grep -v NOTICE "$W/b_rse/log" | tail -1 | cut -c1-120))" FAIL
-    judge "RSE: the same under Euler, brae against OpenFOAM (reported)" report "$W/of_rse" "$W/b_rse"
+cp -r "$R" "$W/of_rs"
+ofrun "$W/of_rs"
+brrun "$W/b_rs" || say "RS: brae runs ($(grep -v NOTICE "$W/b_rs/log" | tail -1 | cut -c1-120))" FAIL
+judge "RS: mixerVesselAMI2D's rotor, $DDT, brae against OpenFOAM, six steps" "$RSBOUND" "$W/of_rs" "$W/b_rs"
+cp -r "$R" "$W/rse"
+stage "$W/rse" x6 Euler
+cp -r "$W/rse" "$W/of_rse"
+ofrun "$W/of_rse"
+cp -r "$W/rse" "$W/b_rse"
+brrun "$W/b_rse" || say "RSE: brae runs ($(grep -v NOTICE "$W/b_rse/log" | tail -1 | cut -c1-120))" FAIL
+judge "RSE: the same under Euler, brae against OpenFOAM (reported)" report "$W/of_rse" "$W/b_rse"
+if [ -n "$RSCONTROLS" ]; then
+    red "RSP: OpenFOAM's $DDT on the rotor against its Euler (the arm sees the scheme)" "$RSBOUND" "$W/of_rs" "$W/of_rse"
 fi
+for v in $RSCONTROLS; do
+    cp -r "$R" "$W/k_rs_$v"
+    brrun "$W/k_rs_$v" "BRAE_CONTROL_$v=1" || { say "control $v on RS: brae runs ($(grep -v NOTICE "$W/k_rs_$v/log" | tail -1 | cut -c1-100))" FAIL; continue; }
+    red "control $v on RS" "$RSBOUND" "$W/of_rs" "$W/k_rs_$v"
+done
 
 # ---- controls ------------------------------------------------------------------------------------------------------------
 for v in $CONTROLS; do
