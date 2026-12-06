@@ -4041,10 +4041,10 @@ SimplecSnGrad simplecSnGrad(
             // coefficient where U fixes its value and on isA<cyclicAMIFvPatch> (ddtScheme.C:174-185), which a plain cyclicAMI
             // and a cyclicPeriodicAMI are (cyclicAMIFvPatch.C:42-48) and a cyclic is not. brae omitted it on EVERY face of
             // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
+            // A rotational cyclic takes it with the neighbour's vectors turned (tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
             // Still refused by name: a moving mesh with a pair (its fvcDdtUfCorr reads the pair's face velocity two levels
-            // back, which brae does not carry), a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58, and
-            // its masked areas are not ported here), and a rotational cyclic (CrankNicolson's correction there is not held
-            // against OpenFOAM; Euler's and backward's are, tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
+            // back, which brae does not carry), and a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58,
+            // and its masked areas are not ported here).
             static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
             const bool cnPair = hasCyclic_ || hasAMI_;
             if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
@@ -4062,12 +4062,6 @@ SimplecSnGrad simplecSnGrad(
                         "brae: PIMPLE/ddtCorr under CrankNicolson across a cyclicACMI. OpenFOAM applies it on the "
                         "cyclicACMI's faces (ddtScheme.C:174-185 zeroes a cyclicAMI's only), which is not ported; refused "
                         "rather than apply another form.");
-                }
-                if (hasCyclic_ && cyc_.rotational)
-                {
-                    throw std::runtime_error(
-                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. Its correction there is not "
-                        "validated against OpenFOAM (Euler's and backward's are); refused rather than run unvalidated.");
                 }
             }
             if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || (cnPair && cnPairOmitted) || cnNoCorr))
@@ -4290,11 +4284,14 @@ SimplecSnGrad simplecSnGrad(
                 // ...and across a cyclic pair, the same form on the pair's own levels: phi.oldTime() and flux(U.oldTime())
                 // (cycPhiOld_, cycFluxUold_, advanceTime), ddtCorrDdt0(phi)'s pair values, and the flux of ddtCorrDdt0(U) across
                 // the pair, which takes the neighbour's cells as dotInterpolate's patchNeighbourField does
-                // (surfaceInterpolationScheme.C:284-292); interpolate(rAU) is the pair's weighted value. A plain cyclicAMI
-                // takes none (its coefficient is zero). CONTROLS BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED=1: the pair's term
-                // omitted, the internal faces' kept; BRAE_CONTROL_CN_CYCLIC_EULER_FORM=1: Euler's form across the pair
+                // (surfaceInterpolationScheme.C:284-292), turned by forwardT on a rotational pair (cyclicFvPatchField.C:131-160)
+                // as flux(U.oldTime()) is; interpolate(rAU) is the pair's weighted value. A plain cyclicAMI takes none (its
+                // coefficient is zero). CONTROLS BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED=1: the pair's term omitted, the internal
+                // faces' kept; BRAE_CONTROL_CN_CYCLIC_EULER_FORM=1: Euler's form across the pair;
+                // BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED=1: ddtCorrDdt0(U)'s neighbour vector unturned
                 static const bool cnCycOmitted = std::getenv("BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED") != nullptr;
                 static const bool cnCycEuler = std::getenv("BRAE_CONTROL_CN_CYCLIC_EULER_FORM") != nullptr;
+                static const bool ddt0UUnrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED") != nullptr;
                 if (hasCyclic_ && cyc_.phi.size() && !cnCycOmitted)
                 {
                     if (cnCorrDphidt0Cyc_.size() != cyc_.phi.size() || cycPhiOld_.size() != cyc_.phi.size()
@@ -4305,7 +4302,14 @@ SimplecSnGrad simplecSnGrad(
                     }
                     DeviceBuffer<scalar> rAUfCyc, f0Cyc, effCyc, noIntCyc;
                     deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);
-                    deviceCyclicFluxTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    if (cyc_.rotational && !ddt0UUnrotated)
+                    {
+                        deviceCyclicFluxRotTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    }
+                    else
+                    {
+                        deviceCyclicFluxTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    }
                     const scalar rDtCyc = cnCycEuler ? scalar(1)/deltaT_ : rDtCoef;
                     const scalar w0Cyc = cnCycEuler ? scalar(0) : w0;
                     deviceCopy(effCyc, cycPhiOld_);

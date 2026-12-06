@@ -40,6 +40,7 @@
 #include "coded_bc_setup.cuh"       // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuSimpleFoam)
 #include "acmi_area_scaling.cuh"
 #include "solid_body_motion.cuh"
+#include "time_instances.cuh"   // findInstance: a solid body's points0 file, refused by name
 #include "stage_dump.cuh"
 #include "pimple_vcl_motion.cuh"   // ...solved through the shared port of OpenFOAM's solver (below)
 #include "velocity_component_laplacian.cuh"   // the SOLVED (Laplace) mesh motion   // OF dynamicMeshDict + solidBody transform
@@ -429,12 +430,13 @@ try
     // which carries meshPhi and V0 but neither U_0 nor Uf_0, takes backward's one-level start as OpenFOAM's does; a
     // CrankNicolson restart reads meshPhi, V0, U_0, meshPhiCN_0, ddtCorrDdt0(U) and ddtCorrDdt0(Uf), which its writes carry
     // from the first step, and Uf_0 from the third; each is held against OpenFOAM's restart from the same write by
-    // tests/pimple_backward_moving_vs_openfoam.sh.
+    // tests/pimple_backward_moving_vs_openfoam.sh. A solid body's restart is the same: solidBodyMotionSolver keeps no state
+    // across it (curPoints() transforms points0 at the current time, solidBodyMotionSolver.C:62-82), so it runs under every
+    // scheme from the same writes, held by tests/pimple_solid_body_restart_vs_openfoam.sh (refused by name until it did).
     // STILL REFUSED, by name: a restart with no polyMesh/points at its start (a write from before brae wrote them, which
-    // OpenFOAM would read from an earlier instance or constant/), a solid body's restart, a backward restart from a write
-    // without meshPhi or V0, or with one of U_0 and Uf_0 alone, and a CrankNicolson restart from a write without one of its
-    // levels (no gate holds those), until each is validated. CONTROL
-    // BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
+    // OpenFOAM would read from an earlier instance or constant/), a backward restart from a write without meshPhi or V0, or
+    // with one of U_0 and Uf_0 alone, and a CrankNicolson restart from a write without one of its levels (no gate holds
+    // those), until each is validated. CONTROL BRAE_CONTROL_MOVING_RESTART_ALLOWED=1: run any of them anyway (to measure).
     bool movingRestartPoints = false;
     // OF polyMesh::moving() and oldPoints(): a mesh is moving from its first move, or from a start that carries meshPhi or V0
     // (fvMesh.C:307-368, which then takes V0 as the current volumes); oldPoints is the last move's, or the current points
@@ -453,6 +455,21 @@ try
         const bool ownPoints = std::filesystem::exists(fieldDir + "/polyMesh/points")
                             || std::filesystem::exists(fieldDir + "/polyMesh/points.gz");
         const bool restart = moving && (restartIndex >= 1 || ownPoints);
+        // OF points0IO (points0MotionSolver.C:42-74): a points0 file, found as findInstance finds a mesh file from the start
+        // time back to constant, is the solid body's points0 in place of constant/polyMesh's points. brae transforms
+        // constant/polyMesh's (only a topology change writes points0), so a case that carries one is refused by name rather
+        // than moved from other points.
+        if (meshMotion.active)
+        {
+            const std::string inst = cpu::timePaths::findInstance(caseDir, startStr, startTime, "polyMesh", "points0");
+            if (cpu::timePaths::instanceHas(caseDir, inst, "polyMesh", "points0"))
+            {
+                throw std::runtime_error(
+                    "brae: a solid body's motion with a points0 file (" + inst + "/polyMesh/points0). OpenFOAM transforms "
+                    "those points (points0MotionSolver::points0IO); brae transforms constant/polyMesh's points only. "
+                    "Refused rather than move the mesh from other points.");
+            }
+        }
         if (restart && !allowMovingRestart)
         {
             std::string why;
@@ -460,10 +477,6 @@ try
             {
                 why = "it has no polyMesh/points (written before brae wrote a moved mesh's points; OpenFOAM would take an "
                       "earlier time's, or constant/polyMesh's)";
-            }
-            else if (meshMotion.active)
-            {
-                why = "a solid body's restart is not validated yet";
             }
             else if (ddtScheme == DdtScheme::backward)
             {
@@ -514,7 +527,7 @@ try
                 throw std::runtime_error(
                     "brae: a moving mesh restarted from " + startStr + " (time index " + std::to_string(restartIndex)
                     + "): " + why + ". Refused: start the moving mesh from its initial time, or from a brae or OpenFOAM "
-                    "write of a velocityComponentLaplacian mesh under Euler, backward or CrankNicolson.");
+                    "write that carries the scheme's levels.");
             }
         }
         if (moving && ownPoints && !pointsUnread)
@@ -1294,7 +1307,15 @@ try
     timeRegistry.store("patches", &fvp);
     timeRegistry.store("solver", &solver);
 
-    const std::vector<vector> points0 = constantPoints;   // OF points0: transformed absolutely each step
+    // OF points0: transformed absolutely each step; constant/polyMesh's whatever time the run starts from (points0IO without a
+    // points0 file). CONTROL BRAE_CONTROL_SOLID_BODY_POINTS0_FROM_START=1: the start's points instead (a restart's written ones).
+    static const bool points0FromStart = std::getenv("BRAE_CONTROL_SOLID_BODY_POINTS0_FROM_START") != nullptr;
+    if (points0FromStart)
+    {
+        std::printf("  *** CONTROL BRAE_CONTROL_SOLID_BODY_POINTS0_FROM_START: points0 the start's points. This run is "
+                    "deliberately wrong. ***\n");
+    }
+    const std::vector<vector> points0 = points0FromStart ? m.points() : constantPoints;
     std::vector<label> movingPts;                     // empty => whole mesh (OF moveAllCells_)
     if (meshMotion.active)
     {
