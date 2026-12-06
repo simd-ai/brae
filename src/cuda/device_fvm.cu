@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace brae {
 
@@ -639,6 +641,30 @@ void deviceDivCentralCoeffs(
     diag.resize(nC);
     divFaceLinearKernel<<<nBlocks(nIf), TPB>>>(nIf, phiInt.data(), dm.w.data(), upper.data(), lower.data());
     cudaCheck(cudaGetLastError(), "divFaceLinear");
+    diagGatherKernel<<<nBlocks(nC), TPB>>>(nC, dm.ownerStart.data(), dm.losort.data(), dm.losortStart.data(), upper.data(), lower.data(), diag.data());
+    cudaCheck(cudaGetLastError(), "diagGather");
+}
+
+void deviceDivWeightedCoeffs(
+    const DeviceMesh& dm,
+    const DeviceBuffer<scalar>& phiInt,
+    const DeviceBuffer<scalar>& weights,
+    DeviceBuffer<scalar>& diag,
+    DeviceBuffer<scalar>& upper,
+    DeviceBuffer<scalar>& lower)
+{
+    const int nIf = dm.nInternalFaces;
+    const int nC = dm.nCells;
+    if (static_cast<int>(weights.size()) != nIf)
+    {
+        throw std::logic_error("brae: convection weights for " + std::to_string(weights.size()) + " faces on a mesh of "
+                               + std::to_string(nIf) + " internal faces");
+    }
+    upper.resize(nIf);
+    lower.resize(nIf);
+    diag.resize(nC);
+    divFaceLinearKernel<<<nBlocks(nIf), TPB>>>(nIf, phiInt.data(), weights.data(), upper.data(), lower.data());
+    cudaCheck(cudaGetLastError(), "divFaceWeighted");
     diagGatherKernel<<<nBlocks(nC), TPB>>>(nC, dm.ownerStart.data(), dm.losort.data(), dm.losortStart.data(), upper.data(), lower.data(), diag.data());
     cudaCheck(cudaGetLastError(), "diagGather");
 }

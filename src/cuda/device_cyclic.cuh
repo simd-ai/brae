@@ -593,6 +593,9 @@ void deviceCyclicScaleImplicit(DeviceCyclic& cyc);
 // rotational HbyA flux: the neighbour vector is rotated, phi = (w*H[own] + (1-w)*forwardT.H[nbr]) . Sf.
 void deviceCyclicFluxRot(DeviceCyclic& cyc, const DeviceBuffer<scalar>& Hx, const DeviceBuffer<scalar>& Hy,
                          const DeviceBuffer<scalar>& Hz);
+// ...into a caller's array rather than into cyc.phi, as deviceCyclicFluxTo.
+void deviceCyclicFluxRotTo(DeviceCyclic& cyc, const DeviceBuffer<scalar>& Hx, const DeviceBuffer<scalar>& Hy,
+                           const DeviceBuffer<scalar>& Hz, DeviceBuffer<scalar>& out);
 // rotational H (full rotation, mixes components): H[kk][own] -= ifCoeff * (forwardT.U[nbr])[kk] / V[own], all 3 kk.
 void deviceCyclicAddHRot(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy,
                          const DeviceBuffer<scalar>& Uz, const DeviceBuffer<scalar>& V,
@@ -662,7 +665,8 @@ void deviceCyclicAddGrad(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& ps
 void deviceCyclicAddLinUpwindCorr(const DeviceCyclic& cyc, int comp,
                                   const DeviceBuffer<scalar>* gUx, const DeviceBuffer<scalar>* gUy,
                                   const DeviceBuffer<scalar>* gUz, DeviceBuffer<scalar>& corr,
-                                  const DeviceBuffer<scalar>* flux = nullptr);
+                                  const DeviceBuffer<scalar>* flux = nullptr,
+                                  const DeviceBuffer<scalar>* faceScale = nullptr);   // per face, times the correction
 // non-orth laplacian "corrected" correction at the cyclic interface (component comp). Per face the explicit face-flux
 // correction is ffc = gammaFace*magSf*(corrVec . grad(U_comp)_face), gathered as src[own] -= ffc (owner side), and the
 // caller does relaxSrc -= src (mirrors the internal deviceLaplacianCorr). The neighbour gradient ROTATES as a tensor:

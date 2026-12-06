@@ -30,9 +30,12 @@
 //
 // bf = 0 selects scheme 1 outright and bf = 1 scheme 2, so the face value is
 //     (1-bf)*linear_face + bf*linearUpwind_face
-// which, against brae's upwind matrix, is a deferred correction of
-//     (1-bf)*(linear - upwind) + bf*(linearUpwind - upwind)
-// i.e. exactly the LUST blend with a per-face factor instead of the fixed 0.75/0.25.
+// which OpenFOAM assembles (DEShybrid.H weights() and correction()) as the implicit weights
+//     (1-bf)*w + bf*pos0(phi)
+// and the explicit correction bf*(linearUpwind - upwind): LUST's form with a per-face factor in place of the fixed
+// 0.75/0.25. The same face value carried against an upwind matrix, (1-bf)*(linear - upwind) + bf*(linearUpwind - upwind)
+// all explicit, is brae's old form and BRAE_CONTROL_DESHYBRID_DEFERRED's: it agrees once the outer loop has converged,
+// its matrix (and so rAU and HbyA) does not.
 #include "cf_types.cuh"
 
 namespace brae {

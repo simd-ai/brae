@@ -109,7 +109,9 @@ void deviceSSTNutBoundary(const DeviceVectorBoundary& dbU, const DeviceBuffer<sc
                           const DeviceBuffer<scalar>* nuB, scalar nu, const DeviceBuffer<scalar>& gradU, int nC,
                           const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
                           const DeviceBuffer<label>& calcMask, const KOmegaSSTCoeffs& co,
-                          const DeviceBuffer<scalar>& nutCell, DeviceBuffer<scalar>& nutBnd);
+                          const DeviceBuffer<scalar>& nutCell, DeviceBuffer<scalar>& nutBnd,
+                          const DeviceBuffer<scalar>* const* UbAsRead = nullptr);   // U's patch values in place of
+                                                                                    // dbU's evaluate, when all three are whole
 
 // C6 k equation
 // k reaction (adds to diag + source). Mirrors the k block of kOmegaSSTBase::correct() (incompressible):
