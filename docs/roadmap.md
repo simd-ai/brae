@@ -41,14 +41,9 @@ Ordered by value against cost, not by ambition.
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
-- **Velocity wall functions where a wall moves** — `nutUSpaldingWallFunction`, `nutUBlendedWallFunction` and
-  `nutUWallFunction` take the wall cell's velocity, where OpenFOAM takes the cell's velocity less the wall's: a lid or
-  a moving ground is seen as a wall at rest. On a moving mesh their wall distance stays the start's, where OpenFOAM's
-  turbulence correction recomputes it; on movingCone's moving wall nut is 4 to 12 times OpenFOAM's.
-  `nutUBlendedWallFunction` also takes the whole velocity difference where OpenFOAM takes its tangential part, which
-  shows in cells where the flow turns into a wall.
 - **`SpalartAllmarasDES` with `DEShybrid` on movingCone** — 1.0e-2 from OpenFOAM on U after six steps with the mesh
-  held still, 6.1e-2 moving. Not localised beyond the moving wall's nut above.
+  held still, 6.1e-2 moving; under `Gauss linear` the same cases are within 3.7e-9. The gap is `DEShybrid`'s blend:
+  brae carries it explicitly, where OpenFOAM puts its linear share in the matrix.
 - **`DEShybrid` on a mesh whose cells change shape** — OpenFOAM's momentum equation reads the width its last
   turbulence correction computed. brae reads the moved mesh's where it takes the width as cbrt(V) in its kernels
   (`cubeRootVol` with deltaCoeff 1 on a 3-D mesh) and under IDDES (`hmax` and IDDESDelta's width). For a width it holds
@@ -67,6 +62,12 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **Velocity wall functions where a wall moves** — `nutUSpaldingWallFunction`, `nutUWallFunction` and
+  `nutUBlendedWallFunction` take the wall cell's velocity less the wall's (the blended one its tangential part), and on
+  a moving mesh the moved mesh's wall distance, as OpenFOAM does; `pimpleFoam` makes nut's patch values before the time
+  loop, as `turbulence->validate()` does. A moving lid was seen as a wall at rest, and the blended law took the normal
+  part too: on the cavity nut was up to 26 from OpenFOAM after six steps, and on movingCone's moving wall 11.5; now
+  within 9.3e-9.
 - **The LES width and vanDriest's wall distance on a moving mesh** — `pimpleFoam` recomputes vanDriest's wall
   distance, nearest wall and geometric width at every motion, and an LES width it holds as a field (`cubeRootVol` with a
   deltaCoeff other than 1 or on a 2-D mesh, `maxDeltaxyz`) at the next turbulence correction, as OpenFOAM does. They were
@@ -186,6 +187,10 @@ Ordered by value against cost, not by ambition.
 - **Extreme aspect ratio (AR ≳ 1000)** — the steady solve can settle differently on sliver cells; use the same
   under-relaxation as OpenFOAM.
 - On hard steady cases (bluff-body aero), brae plateaus its residual exactly as OpenFOAM does.
+- **A limiter's tie on a uniform start** — a field that starts uniform under `limitedLinear` (nuTilda, k or omega
+  from rest) gives the limiter a tie that rounding decides, and the first steps can part from OpenFOAM's in that field
+  and grow: on movingCone under SpalartAllmaras nuTilda was 4.0e-3 from OpenFOAM after six steps, 2.9e-12 under
+  `upwind` and 3.4e-12 from a start that is not uniform.
 - **A tie for the nearest wall** — a cell equidistant to the last bit from two wall faces takes vanDriest's `ystar`
   from either, as the rounding of the mesh's points falls. On mixerVesselAMI2D's rotor, whose rotated points are
   within one ulp of OpenFOAM's, that is one cell a step, with nut up to 60 % off there; every other cell agrees.

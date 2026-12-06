@@ -2332,19 +2332,29 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> kBs, omBs, gradUs;
         deviceBCValue(dbK_, dk_, kBs);
         deviceBCValue(dbEps_, de_, omBs);
+        // Before the first momentum assembly (pimpleFoam's validateNutBoundary) this is validate()'s correctNut, whose
+        // fvc::grad(U) and snGrad read U's patch values as read (UbRead_, as validateTurbulence's internal half does):
+        // an inletOutlet face's stored value, where the construction seed is inletValue, and a
+        // pressureInletOutletVelocity face's, where the seed is the cell's. UbRead_ is cleared at that assembly, so
+        // every later call evaluates as before. MEASURED (Arrhenius 6230287), with the seed:
+        // pimple_des_step_vs_openfoam's kOmegaSST arms 4.7e-04 off OpenFOAM, pimple_tjunction_sst_vs_openfoam's
+        // restart 4.9e-06 off its continuous run. CONTROL BRAE_CONTROL_SST_PATCH_NUT_U_SEED=1: the seed, as before
+        static const bool uSeed = std::getenv("BRAE_CONTROL_SST_PATCH_NUT_U_SEED") != nullptr;
+        const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
+        const DeviceBuffer<scalar>* const* asRead = (UbRead_[0].size() && !uSeed) ? read : nullptr;
         deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUs,
-                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
+                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead, ctl_.gradULeastSq);
         // correctNut's S2 on these faces is the model's own fvc::grad(U), so gradSchemes grad(U) here too
         // (kOmegaSSTBase.C correct(), then the patch half of nut_'s assignment). MEASURED: nuEff 4.7e-02 off
         // on a slip patch beside a wall with cellLimited (JUPITER job 2641827), and exact without it.
         static const bool sstNutUnlimited = std::getenv("BRAE_CONTROL_SST_NUT_UNLIMITED") != nullptr;
         if (ctl_.gradULimitK > 0.0 && !sstNutUnlimited)
             deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUs, ctl_.gradULimitK,
-                                 hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+                                 hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, asRead);
         deviceSSTNutBoundary(dbU_, kBs, omBs, y_,   // CELL wall distance (bndY_ is 0 off-wall)
                              compressible_ ? &nuWallBnd_ : nullptr, ctl_.nu,
                              gradUs, nC_, Uk_[0], Uk_[1], Uk_[2],
-                             nutCalcMask_, ctl_.ksstCoeffs, dnut_, nutBnd);
+                             nutCalcMask_, ctl_.ksstCoeffs, dnut_, nutBnd, asRead);
     }
 
     // correctNut's nut_.correctBoundaryConditions() on the faces of every patch that is not a wall: each face takes what its
@@ -2430,6 +2440,22 @@ SimplecSnGrad simplecSnGrad(
         deviceAxpy(1.0, nuConst_, nuEff);
         boundaryNuEff(nuEff, nuEffBndHeld_);
         nuEffBndHeldValid_ = true;
+    }
+
+    // See the header. enterOpenFoamUpdatePoints is what pimpleStep calls before its first assembly, and the only readers of what
+    // it sets (solveMomentumPredictor, correctTurbulence) run after that call either way. Without it, the evaluation took an
+    // inletOutlet face's construction coefficients (fixedValue(inletValue)) where validate() reads the stored value: restarts
+    // and starts from a developed field moved, pimple_tjunction_sst_vs_openfoam's restart by 5.6e-03 and
+    // pimple_des_step_vs_openfoam by 1.1e-03 (Arrhenius 6230035). CONTROL BRAE_CONTROL_NUT_VALIDATE_CONSTRUCTION_COEFFS=1: the
+    // evaluation without it, as at 80b5e86b.
+    void DeviceSimpleSolver::validateNutBoundary()
+    {
+        static const bool constructionCoeffs = std::getenv("BRAE_CONTROL_NUT_VALIDATE_CONSTRUCTION_COEFFS") != nullptr;
+        if (!constructionCoeffs)
+        {
+            enterOpenFoamUpdatePoints();
+        }
+        refreshNutBoundary();
     }
 
     std::vector<double> DeviceSimpleSolver::forcePatchSums(
@@ -7590,6 +7616,38 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
+        // ...and the nut wall functions' y, turbulenceModel::y_ (nearWallDist), which OpenFOAM recalculates at the turbulence
+        // correction whenever the mesh is changing (turbulenceModel.C:92-98, nearWallDist::correct), before correctNut evaluates
+        // the wall function; bndY_ is read only there. brae built it once, while the patches' deltaCoeffs follow the move: on
+        // movingCone's piston after one step y was the start's 1.6667e-05 against the moved 1.7282e-05, and in the viscous
+        // sublayer, where nut ~ nu*(1/(y*deltaCoeffs) - 1), SpalartAllmaras' wall nut was 3.69e-07 where OpenFOAM's is 5.93e-10
+        // (Arrhenius 6228076). CONTROL BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1: the start's y, as before.
+        static const bool yStale = std::getenv("BRAE_CONTROL_WALL_FUNCTION_Y_STALE") != nullptr;
+        if (!yStale && bndY_.size() > 0)
+        {
+            const std::vector<std::vector<scalar>> yW = nearWallDist(m, g, fvp);
+            const std::vector<label> isW = bndIsWall_.host();
+            std::vector<scalar> yv;
+            yv.reserve(isW.size());
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    const bool wall = yv.size() < isW.size() && isW[yv.size()] != 0;
+                    yv.push_back(wall ? yW[pi][i] : 0.0);
+                }
+            }
+            if (yv.size() != isW.size())
+            {
+                throw std::logic_error("refreshWallData: " + std::to_string(yv.size()) + " boundary faces for "
+                                       + std::to_string(isW.size()) + " in the wall mask");
+            }
+            bndY_.copyFrom(yv);
+        }
     }
 
     void DeviceSimpleSolver::oldFluxesFromFaceVelocity()

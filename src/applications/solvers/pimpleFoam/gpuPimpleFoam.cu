@@ -1857,6 +1857,17 @@ try
         std::printf("brae check --setup: Courant number at the start, deltaT %g: mean %g max %g\n", deltaT, c.meanCoNum, c.CoNum);
         return 0;
     }
+    // nut's patch values as turbulence->validate() leaves them (pimpleFoam.C:110, before the time loop): correctNut on
+    // the fields as read, the walls' velocities and the mesh as they are before the first move. The first step's momentum
+    // equation reads them; pimpleStep holds them until its turbulence correction. brae made them at that first assembly,
+    // after the move: on movingCone's piston, a movingWallVelocity wall whose file value is (0 0 0) and whose cells are at
+    // rest, OpenFOAM's wall nut is 0 there, while brae's took the moved wall's (1 0 0), and U was 2.6e-05 from OpenFOAM after
+    // step 1, 2.1e-11 with the wall's velocity left out (Arrhenius 6228508). CONTROL
+    // BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1: made at the first assembly, as before.
+    if (std::getenv("BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY") == nullptr)
+    {
+        solver.validateNutBoundary();
+    }
     // BRAE_PHASE_TIME: start-up to here (the benchmark protocol's B) and the loop's wall time (run_timing.cuh)
     double loopStart = 0;
     if (RunTiming::on())
