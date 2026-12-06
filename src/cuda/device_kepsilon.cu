@@ -1666,7 +1666,7 @@ void spaldingNutKernel(
 //   yPlus = y*uTau/nu ; uTauVis = magUp/yPlus ; uTauLog = kappa*magUp/log(max(E*yPlus, 1+1e-4)).
 // 10 iters, tol 1e-3, under-relaxed uTau update (ut = 0.5*(ut+utNew)), warm-started like the Spalding kernel.
 // magGradU is |snGrad U| = |U_cell - U_wall|*deltaCoeffs, as in spaldingNutKernel; magUp is the TANGENTIAL part of
-// U_cell - U_wall: OpenFOAM removes the normal component before the law (nutUBlendedWallFunctionFvPatchScalarField.C:93-94,
+// U_cell - U_wall: OpenFOAM removes the normal component before the law (nutUBlendedWallFunctionFvPatchScalarField.C:88-89,
 // `Up -= n*(n & Up)`), where nutUSpalding and nutU take the whole difference. brae took the whole difference here too: in a
 // cavity's corner cells, where the flow turns into the wall, the wall nut was 0.319 where OpenFOAM's is 0.283, and 0.0370 for
 // 0.00465 (pisoFoam/RAS/cavity under kEpsilon, Arrhenius 6228076). CONTROL BRAE_CONTROL_BLENDED_NORMAL_KEPT=1: nx is passed
@@ -1822,7 +1822,7 @@ void deviceBoundaryNutBlended(
     {
         throw std::runtime_error("brae: nutUBlendedWallFunction: U's boundary carries " + std::to_string(dbU.nx.size())
                                  + " face normals for " + std::to_string(n) + " faces; the law takes the tangential "
-                                 "velocity (nutUBlendedWallFunctionFvPatchScalarField.C:93-94)");
+                                 "velocity (nutUBlendedWallFunctionFvPatchScalarField.C:88-89)");
     }
     blendedNutKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].faceCell.data(), isWall.data(), y.data(),
                                           dbU.comp[0].deltaCoeffs.data(), Ux.data(), Uy.data(), Uz.data(),

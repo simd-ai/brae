@@ -1836,7 +1836,7 @@ try
         std::printf("brae check --setup: Courant number at the start, deltaT %g: mean %g max %g\n", deltaT, c.meanCoNum, c.CoNum);
         return 0;
     }
-    // nut's patch values as turbulence->validate() leaves them (pimpleFoam's createFields, before the time loop): correctNut on
+    // nut's patch values as turbulence->validate() leaves them (pimpleFoam.C:110, before the time loop): correctNut on
     // the fields as read, the walls' velocities and the mesh as they are before the first move. The first step's momentum
     // equation reads them; pimpleStep holds them until its turbulence correction. brae made them at that first assembly,
     // after the move: on movingCone's piston, a movingWallVelocity wall whose file value is (0 0 0) and whose cells are at

@@ -7,7 +7,7 @@
 # (device_kepsilon.cu, magRelativeToWall): a lid, a moving ground or a mesh-moving wall took the cell's absolute velocity.
 # And their y, turbulenceModel::y_ (nearWallDist), is recalculated at the turbulence correction whenever the mesh is changing
 # (turbulenceModel.C:92-98); brae built it once while the patches' deltaCoeffs followed the move (refreshWallData).
-# nutUBlendedWallFunction takes the TANGENTIAL part of that difference, `Up -= n*(n & Up)` (C:93-94); brae took the whole of
+# nutUBlendedWallFunction takes the TANGENTIAL part of that difference, `Up -= n*(n & Up)` (C:88-89); brae took the whole of
 # it, a wall at rest or not, which only the cells where the flow turns into a wall see: the cavity's corners.
 # And the first step's momentum equation reads nut's patch values as turbulence->validate() made them before the time loop,
 # on the walls' velocities and the mesh as read; brae made them at that first assembly, after the first move.
