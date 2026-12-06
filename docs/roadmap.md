@@ -41,10 +41,6 @@ Ordered by value against cost, not by ambition.
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
-- **`DEShybrid` on a mesh whose cells change shape** — OpenFOAM's momentum equation reads the width its last
-  turbulence correction computed. brae reads the moved mesh's where it takes the width as cbrt(V) in its kernels
-  (`cubeRootVol` with deltaCoeff 1 on a 3-D mesh) and under IDDES (`hmax` and IDDESDelta's width). A width it holds as
-  a field keeps OpenFOAM's order (resolved below).
 - **A moving mesh's restart, what remains** — refused by name: a restart from a write without the scheme's levels:
   under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together or neither; under CrankNicolson, `meshPhi`, `V0`,
   `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of the solid-body motion functions `pimpleFoam` takes
@@ -59,6 +55,10 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **`DEShybrid` on a mesh whose cells change shape** — the momentum equation reads the width the last turbulence
+  correction computed, as OpenFOAM's does, for every width: `cubeRootVol` with deltaCoeff 1 on a 3-D mesh, which brae
+  takes from the volumes, and IDDES's `hmax` and `delta` were read as moved. On a 3-D movingCone U, p, phi and nut were
+  3.7e-5 to 3.8e-4 from OpenFOAM after six steps; now within 2.4e-9.
 - **`DEShybrid`'s blend, and linearUpwind across a cyclicAMI** — `DEShybrid` puts its linear share in the matrix and
   its factor times linearUpwind's correction in the source, across coupled pairs too, as OpenFOAM assembles it; brae
   assembled an upwind matrix and carried the whole blend explicitly. linearUpwind's correction across a non-matching
