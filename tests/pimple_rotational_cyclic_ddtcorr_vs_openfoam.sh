@@ -271,6 +271,9 @@ fi
 # ---- RM: CrankNicolson on a moving mesh with a cyclic is refused by name ---------------------------------------------------
 cp -r "$C" "$W/rm"
 ddt "$W/rm" "CrankNicolson 0.9"
+# the walls move with the mesh: noSlip there leaves a closed domain whose mesh flux adjustPhi cannot balance
+sed -i -E 's/\{ type noSlip; \}/{ type movingWallVelocity; value uniform (0 0 0); }/' "$W/rm/0/U"
+[ "$(grep -c 'movingWallVelocity' "$W/rm/0/U")" = 2 ] || { echo "FAIL: setting the sector's walls moving"; exit 1; }
 { hdr dictionary dynamicMeshDict; cat <<'EOF'
 dynamicFvMesh   dynamicMotionSolverFvMesh;
 motionSolverLibs (fvMotionSolvers);
