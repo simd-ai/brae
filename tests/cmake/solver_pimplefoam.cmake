@@ -194,9 +194,9 @@ set_tests_properties(pimple_mapped_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE
 # a misspelled PIMPLE keyword (nCOrrectors) ignored with a warning, as OpenFOAM ignores it; read as an alias as the control.
 add_test(NAME pimple_ncorrectors_typo_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ncorrectors_typo_vs_openfoam.sh)
 set_tests_properties(pimple_ncorrectors_typo_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
-# the moving-mesh restarts still refused by name (no points at the start, a solid body's, backward or CrankNicolson from a write
-# without its old levels), backward's from its first and second writes, CrankNicolson's from its first and a static one's
-# allowed; the old behaviour as the control.
+# the moving-mesh restarts still refused by name (no points at the start, backward or CrankNicolson from a write without its old
+# levels, a solid body's included), backward's from its first and second writes, CrankNicolson's from its first, a solid body's
+# and a static one's allowed; the old behaviour as the control.
 add_test(NAME pimple_moving_restart_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_refusal.sh)
 set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
 # backward and CrankNicolson run under a solid body's motion and on a laplacian-moved mesh.
@@ -217,6 +217,21 @@ foreach(sbd_ddt IN ITEMS "backward" "CrankNicolson 0.9" "CrankNicolson 1")
     add_test(NAME ${sbd_name} COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_solid_body_ddt_vs_openfoam.sh)
     set_tests_properties(${sbd_name} PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                          ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_SBD_DDT=${sbd_ddt}")
+endforeach()
+# a solid body's restart under Euler, backward and CrankNicolson 0.9 (movingCone moved whole; mixerVesselAMI2D's rotor under
+# Euler and backward) from its own write, from OpenFOAM's and OpenFOAM from brae's, against OpenFOAM's own restart within 4e-9,
+# 2e-9 and 2e-8, the rotor within 3e-4, two controls (Arrhenius 6224066: worst 3.9e-10, 1.6e-10, 1.3e-9, rotor 2.3e-5).
+foreach(sbr_ddt IN ITEMS "Euler" "backward" "CrankNicolson 0.9")
+    if(sbr_ddt STREQUAL "Euler")
+        set(sbr_name pimple_solid_body_restart_euler_vs_openfoam)
+    elseif(sbr_ddt STREQUAL "backward")
+        set(sbr_name pimple_solid_body_restart_backward_vs_openfoam)
+    else()
+        set(sbr_name pimple_solid_body_restart_cranknicolson_vs_openfoam)
+    endif()
+    add_test(NAME ${sbr_name} COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_solid_body_restart_vs_openfoam.sh)
+    set_tests_properties(${sbr_name} PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                         ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_SBR_DDT=${sbr_ddt}")
 endforeach()
 # a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
 add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
