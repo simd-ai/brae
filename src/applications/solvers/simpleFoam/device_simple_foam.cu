@@ -1295,14 +1295,7 @@ SimplecSnGrad simplecSnGrad(
         {
             // the geometric delta it wraps, whatever its coefficient and the mesh (lesDelta_ is that until the first
             // turbulence correction: vanDriestDelta's constructor sets delta_ = geometricDelta_(), :129)
-            if (ctl_.lesDeltaMax)
-            {
-                vdGeom_.copyFrom(cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff));
-            }
-            else
-            {
-                vdGeom_.copyFrom(cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff));
-            }
+            vdGeom_.copyFrom(lesGeometricWidth(m, g, fvp));
             deviceCopy(lesDelta_, vdGeom_);
             // wallDistAddressing::New(mesh): every wall patch, meshWave with correctWalls on, the map it keeps
             std::vector<label> cellWall;
@@ -1329,18 +1322,10 @@ SimplecSnGrad simplecSnGrad(
         }
         else if (ctl_.turbulent && (ctl_.les || ctl_.des))
         {
-            static const bool deltaCbrt = std::getenv("BRAE_CONTROL_LES_DELTA_CBRT") != nullptr;
-            if (ctl_.lesDeltaMax)
+            const std::vector<scalar> width = lesGeometricWidth(m, g, fvp);
+            if (!width.empty())
             {
-                lesDelta_.copyFrom(cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff));
-            }
-            else if (!ctl_.lesDeltaMax && !deltaCbrt && !ctl_.iddes)   // IDDES builds its own width (IDDESDelta)
-            {
-                const cpu::LESdelta::GeometricDirections gd = cpu::LESdelta::geometricDirections(m, fvp);
-                if (ctl_.lesCubeRootCoeff != scalar(1) || gd.nD == 2)
-                {
-                    lesDelta_.copyFrom(cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff));
-                }
+                lesDelta_.copyFrom(width);
             }
         }
         if (ctl_.turbulent)
@@ -1912,6 +1897,7 @@ SimplecSnGrad simplecSnGrad(
         {              // transport solve (report stays empty -> no "Solving for k/omega" lines), so no ddt(k/omega) either.
             DeviceBuffer<scalar> gradU;
             // LESModel::correct() corrects the delta first (vanDriestDelta::correct), then the model's correctNut reads it
+            takeLesWidthAfterMove();
             if (ctl_.lesVanDriest)
             {
                 updateVanDriestDelta();
@@ -1952,6 +1938,7 @@ SimplecSnGrad simplecSnGrad(
             turbGradLim.eLULeastSq    = ctl_.gradEpsLULeastSq;
             turbGradLim.uLeastSq      = ctl_.gradULeastSq;
             // LESModel::correct() runs delta_().correct() FIRST (vanDriestDelta::correct: every calcInterval-th time index)
+            takeLesWidthAfterMove();
             if (ctl_.lesVanDriest)
             {
                 updateVanDriestDelta();
@@ -8663,6 +8650,79 @@ SimplecSnGrad simplecSnGrad(
         {
             deviceSmagorinskyNut(nB, gradB, smallB, ctl_.smagCoeffs, lesNutCalcB_, &smallB);
         }
+    }
+
+    // The geometric LES width the case's `delta` selects, as the constructor takes it: maxDeltaxyz, or cubeRootVol; under
+    // vanDriest the width it wraps, always. Empty when cbrt(V) is cubeRootVol (deltaCoeff 1 on a 3-D mesh), which every
+    // consumer then takes from the current volumes in its own kernel, and under IDDES (IDDESDelta builds its own).
+    std::vector<scalar> DeviceSimpleSolver::lesGeometricWidth(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp) const
+    {
+        static const bool deltaCbrt = std::getenv("BRAE_CONTROL_LES_DELTA_CBRT") != nullptr;
+        if (ctl_.lesDeltaMax)
+        {
+            return cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff);
+        }
+        if (ctl_.lesVanDriest)
+        {
+            return cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff);
+        }
+        if (deltaCbrt || ctl_.iddes)
+        {
+            return {};
+        }
+        const cpu::LESdelta::GeometricDirections gd = cpu::LESdelta::geometricDirections(m, fvp);
+        if (ctl_.lesCubeRootCoeff != scalar(1) || gd.nD == 2)
+        {
+            return cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff);
+        }
+        return {};
+    }
+
+    // The LES width on a moved mesh. OpenFOAM recomputes it in LESModel::correct, when the mesh is changing
+    // (cubeRootVolDelta.C, maxDeltaxyz.C: correct()), and vanDriest's wall distance at every move (wallDistAddressing::
+    // movePoints; vanDriest's wallDistAddressing::New(mesh) takes the constructor's updateInterval 1, wallDistAddressing.H:220,
+    // not the case's wallDist entry) and its geometric width at its own correct (vanDriestDelta::correct). brae computed
+    // both once, at the start. vanDriest's are read only by its calcDelta, so they are rebuilt here; a plain width
+    // is also read by DEShybrid in the momentum equation, before the correction, so it takes effect at the next turbulence
+    // correction (takeLesWidthAfterMove), as OpenFOAM's. A width brae takes as cbrt(V) in the kernels (empty lesDelta_)
+    // follows the moved volumes by itself. CONTROL BRAE_CONTROL_LES_GEOMETRY_FROZEN=1: the start's, as before.
+    void DeviceSimpleSolver::refreshLesGeometry(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp)
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_LES_GEOMETRY_FROZEN") != nullptr;
+        if (frozen || !ctl_.turbulent)
+        {
+            return;
+        }
+        if (ctl_.lesVanDriest)
+        {
+            vdGeom_.copyFrom(lesGeometricWidth(m, g, fvp));
+            std::vector<label> cellWall;
+            vdY_.copyFrom(cellWallDist(m, g, fvp, nullptr, nullptr, true, nullptr, nullptr, &cellWall));
+            vdCellWall_.copyFrom(cellWall);
+            return;
+        }
+        if ((ctl_.les || ctl_.des) && lesDelta_.size() > 0)
+        {
+            lesWidthMoved_.copyFrom(lesGeometricWidth(m, g, fvp));
+            lesWidthStale_ = true;
+        }
+    }
+
+    // LESModel::correct's delta().correct(), on a mesh that moved since the last one: the width refreshLesGeometry staged
+    void DeviceSimpleSolver::takeLesWidthAfterMove()
+    {
+        if (!lesWidthStale_)
+        {
+            return;
+        }
+        deviceCopy(lesDelta_, lesWidthMoved_);
+        lesWidthStale_ = false;
     }
 
     void DeviceSimpleSolver::updateVanDriestDelta()

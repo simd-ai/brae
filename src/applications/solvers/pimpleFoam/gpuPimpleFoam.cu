@@ -2016,6 +2016,7 @@ try
 
             // ...and the wall distance, recomputed on the moved mesh as OpenFOAM's wallDist::movePoints does
             solver.refreshWallDistance(m, g, fvp);
+            solver.refreshLesGeometry(m, g, fvp);   // the LES width and vanDriest's wall distance
             // ...and the wall-function geometry, which is a function of the mesh just as much as the AMI
             // weights are. It is rebuilt LAST so it picks up the movingWallVelocity assignment above.
             solver.refreshWallData(m, g, fvp);
@@ -2070,6 +2071,7 @@ try
             }
             vpi.build(m, g, fvp);          // the weights are geometry: the mesh just changed
             solver.refreshWallDistance(m, g, fvp);   // OF wallDist::movePoints
+            solver.refreshLesGeometry(m, g, fvp);   // the LES width and vanDriest's wall distance
             solver.refreshWallData(m, g, fvp);
             // OF pimpleFoam.C: correctPhi runs AFTER the mesh move and after U's boundary has been
             // refreshed -- correctUphiBCs reads the moving-wall velocity this step just assigned.
