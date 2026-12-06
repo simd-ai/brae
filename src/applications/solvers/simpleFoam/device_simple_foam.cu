@@ -2924,6 +2924,10 @@ SimplecSnGrad simplecSnGrad(
         // sensor 1.0e-02. CONTROL BRAE_CONTROL_DESHYBRID_DEFERRED=1: the upwind matrix and the deferred blend, as before.
         static const bool desDeferred = std::getenv("BRAE_CONTROL_DESHYBRID_DEFERRED") != nullptr;
         const bool desLinearInMatrix = ctl_.desHybrid && !desDeferred;
+        // ...and on a coupled interface's faces, which took upwind weights and the whole linearUpwind correction, i.e. bf = 1.
+        // CONTROL BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND=1: those faces as before, the internal ones blended.
+        static const bool desIfaceLU = std::getenv("BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND") != nullptr;
+        const bool desIfaceBlend = desLinearInMatrix && !desIfaceLU;
         // DEShybrid: the DES sensor is a function of the CURRENT velocity gradient, nut and the filter
         // width, so sigma is rebuilt once per assembly and shared by the three components. Its gradient is
         // OF's fvc::grad(U), i.e. the gradSchemes `grad(U)` entry -- the same one kEpsilon's production
@@ -2965,11 +2969,11 @@ SimplecSnGrad simplecSnGrad(
         // the linearUpwind correction
         DeviceBuffer<scalar> desCycBf;
         DeviceBuffer<scalar> desAmiBf;
-        if (desLinearInMatrix && hasCyclic_)
+        if (desIfaceBlend && hasCyclic_)
         {
             deviceCyclicFaceValue(cyc_, desSigma, desCycBf);
         }
-        if (desLinearInMatrix && hasAMI_)
+        if (desIfaceBlend && hasAMI_)
         {
             deviceAmiFaceValue(ami_, desSigma, desAmiBf);
         }
@@ -3097,7 +3101,7 @@ SimplecSnGrad simplecSnGrad(
             if (hasAMI_)    deviceCopy(amiWsch, ami_.weights);
         }
         // DEShybrid: (1 - bf)*w + bf*pos0(phi) on the interface's faces, as on the internal ones
-        else if (desLinearInMatrix)
+        else if (desIfaceBlend)
         {
             if (hasCyclic_) deviceDesHybridInterfaceWeights(desCycBf, cyc_.weights, cyc_.phi, cycWsch);
             if (hasAMI_)    deviceDesHybridInterfaceWeights(desAmiBf, ami_.weights, ami_.phi, amiWsch);
@@ -3462,8 +3466,8 @@ SimplecSnGrad simplecSnGrad(
                 else if (ctl_.linearUpwindV) corr = std::move(corrV[kk]);                     // vector-limited (computed once above)
                 else                    deviceLinearUpwindCorr(dm, phiInt_, LUx[kk], LUy[kk], LUz[kk], corr);
                 // + the interface faces' linearUpwind (rotated nbr), DEShybrid's bf share of it there
-                if (hasCyclic_) interfaceAddLinUpwindCorr(cyc_, kk, LUx, LUy, LUz, corr, desLinearInMatrix ? &desCycBf : nullptr);
-                if (hasAMI_)    interfaceAddLinUpwindCorr(ami_, kk, LUx, LUy, LUz, corr, desLinearInMatrix ? &desAmiBf : nullptr);
+                if (hasCyclic_) interfaceAddLinUpwindCorr(cyc_, kk, LUx, LUy, LUz, corr, desIfaceBlend ? &desCycBf : nullptr);
+                if (hasAMI_)    interfaceAddLinUpwindCorr(ami_, kk, LUx, LUy, LUz, corr, desIfaceBlend ? &desAmiBf : nullptr);
                 // OF LUST.H correction() = 0.25*linearUpwind::correction(), and NOTHING else: the
                 // 0.75*linear part is carried by the implicit weights above, not here. Adding a linear
                 // deferred correction on top of the blended matrix would apply that share twice.
