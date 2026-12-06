@@ -1,6 +1,6 @@
 // DEShybrid convection scheme (OF TurbulenceModels/schemes/DEShybrid), transcribed from
-// DEShybrid.H::calcBlendingFactor. See deshybrid_coeffs.cuh for the formula and the reduction to a
-// deferred correction against brae's upwind matrix.
+// DEShybrid.H::calcBlendingFactor. See deshybrid_coeffs.cuh for the formula and how the blend splits between the matrix's
+// weights and the explicit correction.
 #include "device_deshybrid.cuh"
 #include "device_scalar_transport.cuh"   // nBlocks/TPB (shared launch geometry)
 #include <cuda_runtime.h>
@@ -56,8 +56,8 @@ void desSigmaKernel(
     sigma[c] = fmax(co.sigmaMax * tanh(pow(A, co.CH1)), co.sigmaMin);
 }
 
-// Per FACE: blend the two schemes' own deferred corrections (relative to the upwind matrix brae builds),
-// weighted by bf = interpolate(sigma).
+// Per FACE, bf = interpolate(sigma). With linear in the matrix (OpenFOAM's form) the explicit part is bf times
+// linearUpwind's correction alone; against an upwind matrix (the deferred control) it is both schemes' corrections blended:
 //   linear      : linear_face - upwind_face = (w - pos0(phi))*(field[own] - field[nbr])
 //   linearUpwind: grad[upwind] . (Cf - C[upwind])
 __global__

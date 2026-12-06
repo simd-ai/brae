@@ -152,7 +152,7 @@ int main()
         }
     }
 
-    // ---- 3. the blend collapses to each sub-scheme at its endpoints ----
+    // ---- 3. the deferred blend (BRAE_CONTROL_DESHYBRID_DEFERRED) collapses to each sub-scheme at its endpoints ----
     {
         std::vector<scalar> fh(nC), phih(dm.nInternalFaces), gxh(nC), gyh(nC), gzh(nC);
         for (int c = 0; c < nC; ++c)
@@ -168,10 +168,10 @@ int main()
         deviceLinearUpwindCorr(dm, phi, gx, gy, gz, lu);
 
         sigma.copyFrom(std::vector<scalar>(nC, 0.0));
-        deviceDesHybridCorr(dm, phi, sigma, fd, gx, gy, gz, des);
+        deviceDesHybridCorr(dm, phi, sigma, fd, gx, gy, gz, des, false);
         const scalar d0 = worst(des.host(), lin.host());
         sigma.copyFrom(std::vector<scalar>(nC, 1.0));
-        deviceDesHybridCorr(dm, phi, sigma, fd, gx, gy, gz, des);
+        deviceDesHybridCorr(dm, phi, sigma, fd, gx, gy, gz, des, false);
         const scalar d1 = worst(des.host(), lu.host());
         std::printf("  sigma = 0 vs deviceLinearCorr      : %.3e   (term peak %.3e)\n",
                     (double)d0, (double)peak(lin.host()));
@@ -193,13 +193,67 @@ int main()
 
         // ---- 4. and it is LINEAR in between: sigma = 0.5 is the midpoint ----
         sigma.copyFrom(std::vector<scalar>(nC, 0.5));
-        deviceDesHybridCorr(dm, phi, sigma, fd, gx, gy, gz, des);
+        deviceDesHybridCorr(dm, phi, sigma, fd, gx, gy, gz, des, false);
         const std::vector<scalar> h = des.host(), a = lin.host(), b = lu.host();
         scalar w = 0;
         for (int c = 0; c < nC; ++c) w = std::fmax(w, std::fabs(h[c] - 0.5*(a[c] + b[c])));
         std::printf("  sigma = 0.5 vs the midpoint        : %.3e\n", (double)w);
         if (w > 1e-12)
         { std::printf("  FAIL the blend is not linear in sigma\n"); ++failures; }
+
+        // ---- 5. OpenFOAM's form (DEShybrid.H weights() and correction()): the weights (1 - bf)*w + bf*pos0(phi) are
+        // linear's at sigma = 0, upwind's at 1 and their midpoint at 0.5, on the internal faces and from a face's bf;
+        // the explicit part is bf*linearUpwind's correction: zero at 0, all of it at 1, half at 0.5 ----
+        const std::vector<scalar> wh = dm.w.host();
+        const int nIf = dm.nInternalFaces;
+        std::vector<scalar> up(nIf);
+        for (int f = 0; f < nIf; ++f)
+        {
+            up[f] = (phih[f] >= 0) ? scalar(1) : scalar(0);
+        }
+        DeviceBuffer<scalar> W;
+        DeviceBuffer<scalar> Wi;
+        DeviceBuffer<scalar> bfFace;
+        DeviceBuffer<scalar> wFace;
+        wFace.copyFrom(wh);
+        const scalar levels[3] = {0.0, 0.5, 1.0};
+        scalar dw = 0;
+        scalar dwi = 0;
+        scalar dc = 0;
+        for (const scalar s : levels)
+        {
+            sigma.copyFrom(std::vector<scalar>(nC, s));
+            deviceDesHybridWeights(dm, phi, sigma, W);
+            bfFace.copyFrom(std::vector<scalar>(nIf, s));
+            deviceDesHybridInterfaceWeights(bfFace, wFace, phi, Wi);
+            const std::vector<scalar> Wh = W.host();
+            const std::vector<scalar> Wih = Wi.host();
+            for (int f = 0; f < nIf; ++f)
+            {
+                const scalar want = (1 - s)*wh[f] + s*up[f];
+                dw = std::fmax(dw, std::fabs(Wh[f] - want));
+                dwi = std::fmax(dwi, std::fabs(Wih[f] - want));
+            }
+            deviceDesHybridCorr(dm, phi, sigma, fd, gx, gy, gz, des, true);
+            const std::vector<scalar> ch = des.host();
+            for (int c = 0; c < nC; ++c)
+            {
+                dc = std::fmax(dc, std::fabs(ch[c] - s*b[c]));
+            }
+        }
+        scalar wu = 0;
+        for (int f = 0; f < nIf; ++f)
+        {
+            wu = std::fmax(wu, std::fabs(wh[f] - up[f]));
+        }
+        std::printf("  implicit weights vs (1-s)*w + s*pos0: %.3e (internal), %.3e (from a face's bf)\n", (double)dw, (double)dwi);
+        std::printf("  explicit part vs s*linearUpwind    : %.3e\n", (double)dc);
+        if (dw > 1e-14 || dwi > 1e-14)
+        { std::printf("  FAIL DEShybrid's weights are not (1 - bf)*linear + bf*upwind\n"); ++failures; }
+        if (dc > 1e-12)
+        { std::printf("  FAIL with linear in the matrix the explicit part must be bf*linearUpwind's correction\n"); ++failures; }
+        if (wu < 0.1)
+        { std::printf("  FAIL vacuous: linear's and upwind's weights agree on this fixture\n"); ++failures; }
     }
 
     std::printf("deshybrid: %d failures\n", failures);
