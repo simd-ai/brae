@@ -360,6 +360,10 @@ for f in glob.glob(c + '/0/*'):
     t = open(f).read()
     t = re.sub(r'type\s+wedge;', 'type            symmetryPlane;', t)
     t = re.sub(r'type\s+empty;', 'type            symmetryPlane;', t)
+    # the axis, whose faces the wedge collapsed (no entry in the tutorial's fields), is a plane of faces here
+    assert '\n    axis' not in t, f
+    t, k = re.subn(r'(boundaryField\s*\n\{\n)', r'\g<1>    axis\n    {\n        type            symmetryPlane;\n    }\n\n', t)
+    assert k == 1, f
     open(f, 'w').write(t)
 EOF
 ( cd "$P" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing the 3-D movingCone"; tail -3 "$P/log.blockMesh"; exit 1; }
