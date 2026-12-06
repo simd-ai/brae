@@ -1,6 +1,9 @@
 // cf GPU offload, cyclicAMI weighted-stencil coupling kernels. See device_ami.cuh.
 #include "device_ami.cuh"
 #include <cuda_runtime.h>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 namespace brae {
 namespace {
@@ -669,7 +672,8 @@ void amiLinUpwindKernel(
     int rotational,
     int comp,
     scalar* __restrict__ corr,
-    const scalar* __restrict__ scale)
+    const scalar* __restrict__ scale,
+    int productForm)
 {
     const int i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
@@ -684,16 +688,61 @@ void amiLinUpwindKernel(
         const scalar* gz=(comp==0)?gz0:(comp==1)?gz1:gz2;
         lu = gx[o]*dox[i] + gy[o]*doy[i] + gz[o]*doz[i];
     }
-    else   // nbr upwind: forwardT . (Sum_k w_k (gradU[nbr_k] . dNbr_k))
+    else   // nbr upwind: forwardT . ((Sum_k w_k dNbr_k) & (Sum_k w_k gradU[nbr_k]))
     {
+        // linearUpwind.C:232-235 takes (Cf - pd - C[own]) & pGradVfNei: pd is cyclicAMIFvPatch::delta(), Cf - C[own] less the
+        // neighbour patch's deltas INTERPOLATED (cyclicAMIFvPatch.C:157-210), and pGradVfNei the gradient's patchNeighbourField,
+        // its neighbour cells' values interpolated: a product of two interpolations. On a pair whose faces match one to one
+        // that is one term; across a cyclicAMI whose faces do not, it is not the interpolation of the products brae took.
+        // MEASURED (a 2-D channel's translational cyclicAMI, sides graded 4 and 1, DEShybrid with the factor held at 0.5,
+        // six steps against OpenFOAM v2412 serial, Arrhenius 6230669): p 4.3e-03. CONTROL
+        // BRAE_CONTROL_AMI_LINEARUPWIND_PRODUCT=1: the interpolated products, as before.
         scalar rl0=0, rl1=0, rl2=0;
-        for (label k=off[i]; k<off[i+1]; ++k)
+        if (productForm)
         {
-            const int nb=nbr[k];
-            const scalar wk=w[k], dx=dnx[k],dy=dny[k],dz=dnz[k];
-            rl0 += wk*(gx0[nb]*dx+gy0[nb]*dy+gz0[nb]*dz);
-            rl1 += wk*(gx1[nb]*dx+gy1[nb]*dy+gz1[nb]*dz);
-            rl2 += wk*(gx2[nb]*dx+gy2[nb]*dy+gz2[nb]*dz);
+            for (label k=off[i]; k<off[i+1]; ++k)
+            {
+                const int nb=nbr[k];
+                const scalar wk=w[k], dx=dnx[k],dy=dny[k],dz=dnz[k];
+                rl0 += wk*(gx0[nb]*dx+gy0[nb]*dy+gz0[nb]*dz);
+                rl1 += wk*(gx1[nb]*dx+gy1[nb]*dy+gz1[nb]*dz);
+                rl2 += wk*(gx2[nb]*dx+gy2[nb]*dy+gz2[nb]*dz);
+            }
+        }
+        else
+        {
+            scalar dx = 0;
+            scalar dy = 0;
+            scalar dz = 0;
+            scalar g0x = 0;
+            scalar g0y = 0;
+            scalar g0z = 0;
+            scalar g1x = 0;
+            scalar g1y = 0;
+            scalar g1z = 0;
+            scalar g2x = 0;
+            scalar g2y = 0;
+            scalar g2z = 0;
+            for (label k=off[i]; k<off[i+1]; ++k)
+            {
+                const int nb = nbr[k];
+                const scalar wk = w[k];
+                dx += wk*dnx[k];
+                dy += wk*dny[k];
+                dz += wk*dnz[k];
+                g0x += wk*gx0[nb];
+                g0y += wk*gy0[nb];
+                g0z += wk*gz0[nb];
+                g1x += wk*gx1[nb];
+                g1y += wk*gy1[nb];
+                g1z += wk*gz1[nb];
+                g2x += wk*gx2[nb];
+                g2y += wk*gy2[nb];
+                g2z += wk*gz2[nb];
+            }
+            rl0 = dx*g0x + dy*g0y + dz*g0z;
+            rl1 = dx*g1x + dy*g1y + dz*g1z;
+            rl2 = dx*g2x + dy*g2y + dz*g2z;
         }
         lu = rotational ? (fT[(3*comp+0)*n+i]*rl0+fT[(3*comp+1)*n+i]*rl1+fT[(3*comp+2)*n+i]*rl2)
                         : ((comp==0)?rl0:(comp==1)?rl1:rl2);
@@ -808,6 +857,14 @@ void amiLapCorrPKernel(
 } // namespace
 
 
+// the control of amiLinUpwindKernel's neighbour half (see there)
+static bool amiLinUpwindProductForm()
+{
+    static const bool product = std::getenv("BRAE_CONTROL_AMI_LINEARUPWIND_PRODUCT") != nullptr;
+    return product;
+}
+
+
 void deviceAmiAddLinUpwindCorr(
     const DeviceAMI& ami,
     int comp,
@@ -828,7 +885,7 @@ void deviceAmiAddLinUpwindCorr(
         ami.weight.data(), ami.phi.data(), gUx[0].data(),gUy[0].data(),gUz[0].data(), gUx[1].data(),gUy[1].data(),gUz[1].data(),
         gUx[2].data(),gUy[2].data(),gUz[2].data(), ami.dOwnX.data(),ami.dOwnY.data(),ami.dOwnZ.data(),
         ami.dNbrX.data(),ami.dNbrY.data(),ami.dNbrZ.data(), ami.rotational?ami.fT.data():nullptr, ami.rotational?1:0, comp, corr.data(),
-        faceScale ? faceScale->data() : nullptr);
+        faceScale ? faceScale->data() : nullptr, amiLinUpwindProductForm() ? 1 : 0);
     cudaCheck(cudaGetLastError(),"amiLinUpwind");
 }
 
@@ -847,7 +904,8 @@ void deviceAmiAddLinUpwindCorr(
     amiLinUpwindKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.off.data(), ami.nbrCell.data(),
         ami.weight.data(), ami.phi.data(), gx.data(),gy.data(),gz.data(), gx.data(),gy.data(),gz.data(),
         gx.data(),gy.data(),gz.data(), ami.dOwnX.data(),ami.dOwnY.data(),ami.dOwnZ.data(),
-        ami.dNbrX.data(),ami.dNbrY.data(),ami.dNbrZ.data(), nullptr, 0, 0, corr.data(), nullptr);
+        ami.dNbrX.data(),ami.dNbrY.data(),ami.dNbrZ.data(), nullptr, 0, 0, corr.data(), nullptr,
+        amiLinUpwindProductForm() ? 1 : 0);
     cudaCheck(cudaGetLastError(),"amiLinUpwindScalar");
 }
 

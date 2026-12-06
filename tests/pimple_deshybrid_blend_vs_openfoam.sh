@@ -12,6 +12,10 @@
 # correction, and took upwind weights with the whole linearUpwind correction on a pair's faces: the face values agree once
 # the outer loop has converged, the matrix -- and with it rAU and HbyA -- does not. LUST had the same defect (its branch in
 # DeviceSimpleSolver::solveMomentumPredictor).
+# AND linearUpwind's correction across a cyclicAMI, which DEShybrid's share brings to every pair's faces: where the flux enters
+# from the neighbour side OpenFOAM takes (Cf - pd - C[own]) & pGradVfNei (linearUpwind.C:232-235), the neighbour patch's deltas
+# interpolated (cyclicAMIFvPatch::delta(), cyclicAMIFvPatch.C:157-210) dotted with the neighbour cells' gradients interpolated;
+# brae interpolated the products, Sum_k w_k (grad[nbr_k] . d_k), one term only where the faces match one to one.
 #
 # THE CASES, built here, each six steps, written every step at 17 digits, every solve tight (1e-12, relTol 0), Euler, an LES
 # model with `delta cubeRootVol` (deltaCoeff 2), and
@@ -34,6 +38,7 @@
 # AMI):
 #   HS M, the sensor;  H0 M, factor 0;  HH M, factor 0.5
 #   HC CYC, the sensor;  HC0 CYC, factor 0;  HA AMI, the sensor;  HA0 AMI, factor 0
+#   LA AMI under `div(phi,U) Gauss linearUpwind grad(U)` (no DEShybrid): the interface's linearUpwind correction alone
 # PREMISES, from OpenFOAM's own runs, each past 10 x its case's bound: on each case the factor held at 0 against the factor
 # held at 1 (the weights matter there), and the sensor against the factor held at 1 and at 0 (the sensor is neither).
 # CONTROLS, each a run that completes and must move its arm past 10 x its bound:
@@ -41,6 +46,7 @@
 #                                                     as before
 #   BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND=1   HC, HC0, HA, HA0: the pair's faces upwind with the whole linearUpwind
 #                                                     correction, as before, the internal faces blended
+#   BRAE_CONTROL_AMI_LINEARUPWIND_PRODUCT=1           HA, LA: the interpolated products across the cyclicAMI, as before
 # MEASURED: MEASURED_TEXT
 # BRAE_DHB_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_DHB_KEEP keeps the work.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
@@ -389,12 +395,16 @@ variant "$W/cyc" hc1 1 1
 variant "$W/ami" ha 0 1
 variant "$W/ami" ha0 0 0
 variant "$W/ami" ha1 1 1
-for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1; do
+rm -rf "$W/la"
+cp -r "$W/ami" "$W/la"
+sed -i -E 's/div\(phi,U\) +Gauss DEShybrid [^;]*;/div(phi,U)      Gauss linearUpwind grad(U);/' "$W/la/system/fvSchemes"
+grep -q 'div(phi,U)      Gauss linearUpwind grad(U);' "$W/la/system/fvSchemes" || { echo "FAIL: staging LA"; exit 1; }
+for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1 la; do
     cp -r "$W/$v" "$W/$v.of"
     ofrun "$W/$v.of" &
 done
 wait
-for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1; do
+for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1 la; do
     [ "$(tlist "$W/$v.of" | tr ',' '\n' | grep -c .)" -eq 6 ] || { echo "FAIL: OpenFOAM wrote $(tlist "$W/$v.of") in $v, not six steps"; exit 1; }
 done
 red "premise: OpenFOAM on M, the factor held at 0 against 1" "$BM" "$W/h1.of" "$W/h0.of"
@@ -428,8 +438,9 @@ arm "H0: M, the factor held at 0" "$BM" h0 DESHYBRID_DEFERRED
 arm "HH: M, the factor held at 0.5" "$BM" hh DESHYBRID_DEFERRED
 arm "HC: CYC, the sensor" "$BC" hc DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
 arm "HC0: CYC, the factor held at 0" "$BC" hc0 DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
-arm "HA: AMI, the sensor" "$BC" ha DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
+arm "HA: AMI, the sensor" "$BC" ha DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND AMI_LINEARUPWIND_PRODUCT
 arm "HA0: AMI, the factor held at 0" "$BC" ha0 DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
+arm "LA: AMI, Gauss linearUpwind grad(U)" "$BC" la AMI_LINEARUPWIND_PRODUCT
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

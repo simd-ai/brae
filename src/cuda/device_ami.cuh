@@ -194,8 +194,8 @@ void deviceAmiAddGradRot(const DeviceAMI& ami, const DeviceBuffer<scalar>& Uown,
 
 // linearUpwind / non-orth deferred corrections at the AMI interface (Bug #5/#6 analogs; rotated)
 // linearUpwind deferred correction (component comp): corr[own] += phi*(gradU_upwind.d_upwind)[comp]; outflow uses
-// grad(U_comp)[own].dOwn (no rotation), inflow uses (forwardT.(Sum_k w_k.(gradU[nbr_k].dNbr_k)))[comp]. gU{x,y,z}[l] =
-// grad(U_l). Adds to the SAME corr buffer the internal linearUpwind wrote; caller does relaxSrc[comp] -= corr.
+// grad(U_comp)[own].dOwn (no rotation), inflow uses (forwardT.((Sum_k w_k dNbr_k).(Sum_k w_k gradU[nbr_k])))[comp], the
+// interpolated delta and the interpolated gradient as linearUpwind.C takes them. gU{x,y,z}[l] = grad(U_l). Adds to the SAME corr buffer the internal linearUpwind wrote; caller does relaxSrc[comp] -= corr.
 void deviceAmiAddLinUpwindCorr(const DeviceAMI& ami, int comp, const DeviceBuffer<scalar>* gUx,
                                const DeviceBuffer<scalar>* gUy, const DeviceBuffer<scalar>* gUz, DeviceBuffer<scalar>& corr,
                                const DeviceBuffer<scalar>* faceScale = nullptr);   // per face, times the correction
