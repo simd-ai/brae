@@ -6,7 +6,8 @@
 # whose neighbour value is cyclicFvPatchField::patchNeighbourField: the neighbour cell's vector turned by forwardT when the
 # pair is rotational (cyclicFvPatchField.C:131-160). ddtCouplingCoeff does not zero it on a cyclic (ddtScheme.C:174-185). brae
 # built that flux, and backward's older one, with the neighbour's vector as it stands (advanceTime), so a rotational pair's
-# correction compared the old flux with another field's.
+# correction compared the old flux with another field's. CrankNicolson's form (CrankNicolsonDdtScheme::fvcDdtPhiCorr) also
+# takes the flux of ddtCorrDdt0(U), the same dotInterpolate, so the same turn; brae refused it by name across a rotational pair.
 #
 # THE CASE, built here: validation/cyclicWedge's 30-degree annular sector (r 1 to 2, axis z, rotational cyclic sides, walls,
 # 2-D) at 24 x 12 cells; laminar, nu 0.01; U a swirl periodic over the sector, f(r) ((1 + 0.3 sin 12t) e_t + 0.3 cos 12t e_r),
@@ -16,11 +17,13 @@
 #   P   premise: OpenFOAM with ddtCorr against OpenFOAM without, under Euler, past 10 x BOUND (the case can see the term)
 #   E   Euler: brae against OpenFOAM within BOUND
 #   B   backward: brae against OpenFOAM within BOUND
-#   RC  CrankNicolson 0.9: its correction across a rotational cyclic is not held against OpenFOAM here, so brae must refuse it by
-#       name before anything is written
-# CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 (the neighbour's vector unturned, as before), on E and on B: past
-# 10 x BOUND. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, the refusal bypassed), on
-# RC: brae runs.
+#   C9  CrankNicolson 0.9: brae against OpenFOAM within CNBOUND;  C1  CrankNicolson 1 the same
+#   R9  CrankNicolson 0.9, brae from its own third write against OpenFOAM's restart from its own, within CNBOUND
+#   B9  OpenFOAM from brae's third write against the same, within CNBOUND
+#   PC  premise: OpenFOAM's CrankNicolson 0.9 against its Euler, past 10 x CNBOUND
+# CONTROLS, each past 10 x its arm's bound: BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 (U.oldTime()'s neighbour vector
+# unturned, as before) on E and on B; BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED=1 (ddtCorrDdt0(U)'s unturned) on C9;
+# BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, as before #180) on C9.
 # MEASURED (Arrhenius 6210922, GH200), worst entry of each arm: E 2.1e-13, B 7.0e-13; develop 37.3 and 56.1 (its continuity
 # error 0.20 at the sixth step, the fix's 3e-15), the control 37.3 and 56.1; premise ddtCorr 0.52, backward against Euler 1.07.
 # BOUND ten times the worst, 8e-12. BRAE_RCD_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_RCD_KEEP keeps the
@@ -31,6 +34,8 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_RCD_BOUND:-8e-12}
+CNBOUND=${BRAE_RCD_CNBOUND:-report}
+[ "$BOUND" = report ] && CNBOUND=report
 FIELDS='U p phi'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
@@ -251,21 +256,52 @@ cp -r "$W/bw" "$W/b_b"
 brrun "$W/b_b" || say "B: brae runs backward ($(grep -v NOTICE "$W/b_b/log" | tail -1 | cut -c1-120))" FAIL
 judge "B: backward across the rotational cyclic, brae against OpenFOAM, six steps" "$BOUND" "$W/of_b" "$W/b_b"
 
-# ---- RC: CrankNicolson across the rotational cyclic is refused by name -------------------------------------------------------
-REFUSAL='PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic'
+# ---- C9, C1, R9, B9: CrankNicolson across the rotational cyclic -----------------------------------------------------------
+# <staged case> <run> <time> <out>: the staged case with <run>'s write at <time>, started from it
+seed()
+{
+    rm -rf "$4"
+    cp -r "$1" "$4"
+    cp -r "$2/$3" "$4/"
+    sed -i -E 's/^(startFrom[[:space:]]+)[^;]+;/\1latestTime;/' "$4/system/controlDict"
+    grep -q '^startFrom *latestTime;' "$4/system/controlDict" || { echo "FAIL: setting startFrom in $4"; exit 1; }
+}
+after()   # <run> <time>: a directory holding the run's writes after <time>
+{
+    local d=$1.after t
+    rm -rf "$d"
+    mkdir -p "$d"
+    for t in $(tlist "$1" | tr ',' ' '); do
+        python3 -c "import sys; sys.exit(0 if float('$t') > float('$2') else 1)" && cp -r "$1/$t" "$d/"
+    done
+    echo "$d"
+}
 cp -r "$C" "$W/cn"
 ddt "$W/cn" "CrankNicolson 0.9"
+cp -r "$W/cn" "$W/of_c"
+ofrun "$W/of_c"
+red "PC: OpenFOAM's CrankNicolson 0.9 against its Euler (the scheme is seen)" "$CNBOUND" "$W/of_c" "$W/of_e"
 cp -r "$W/cn" "$W/b_c"
-if brrun "$W/b_c"
-then
-    say "RC: CrankNicolson 0.9 across the rotational cyclic refused by name (it ran)" FAIL
-elif grep -q "$REFUSAL" "$W/b_c/log" && [ -z "$(tlist "$W/b_c")" ]
-then
-    say "RC: CrankNicolson 0.9 across the rotational cyclic refused by name, nothing written" PASS
-else
-    say "RC: CrankNicolson 0.9 across the rotational cyclic refused by name ($(grep -v NOTICE "$W/b_c/log" | tail -1 | cut -c1-90))" FAIL
-fi
-
+brrun "$W/b_c" || say "C9: brae runs CrankNicolson 0.9 ($(grep -v NOTICE "$W/b_c/log" | tail -1 | cut -c1-120))" FAIL
+judge "C9: CrankNicolson 0.9 across the rotational cyclic, brae against OpenFOAM, six steps" "$CNBOUND" "$W/of_c" "$W/b_c"
+cp -r "$C" "$W/cn1"
+ddt "$W/cn1" "CrankNicolson 1"
+cp -r "$W/cn1" "$W/of_c1"
+ofrun "$W/of_c1"
+cp -r "$W/cn1" "$W/b_c1"
+brrun "$W/b_c1" || say "C1: brae runs CrankNicolson 1 ($(grep -v NOTICE "$W/b_c1/log" | tail -1 | cut -c1-120))" FAIL
+judge "C1: CrankNicolson 1 across the rotational cyclic, brae against OpenFOAM, six steps" "$CNBOUND" "$W/of_c1" "$W/b_c1"
+T3=$(tlist "$W/of_c" | cut -d, -f3)
+[ "$T3" = "$(tlist "$W/b_c" | cut -d, -f3)" ] || say "R9: brae's third write $(tlist "$W/b_c" | cut -d, -f3), OpenFOAM's $T3" FAIL
+seed "$W/cn" "$W/of_c" "$T3" "$W/of_cr"
+ofrun "$W/of_cr"
+OREF=$(after "$W/of_cr" "$T3")
+seed "$W/cn" "$W/b_c" "$T3" "$W/b_cr"
+brrun "$W/b_cr" || say "R9: brae restarts from its own write ($(grep -v NOTICE "$W/b_cr/log" | tail -1 | cut -c1-100))" FAIL
+judge "R9: CrankNicolson 0.9, brae from its own write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/b_cr" "$T3")"
+seed "$W/cn" "$W/b_c" "$T3" "$W/of_cb"
+ofrun "$W/of_cb"
+judge "B9: CrankNicolson 0.9, OpenFOAM from brae's write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/of_cb" "$T3")"
 # ---- the control ---------------------------------------------------------------------------------------------------------
 cp -r "$C" "$W/k_e"
 brrun "$W/k_e" BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 || say "control on E: brae runs" FAIL
@@ -273,13 +309,11 @@ red "control ROTATIONAL_PAIR_UOLD_UNROTATED on E" "$BOUND" "$W/of_e" "$W/k_e"
 cp -r "$W/bw" "$W/k_b"
 brrun "$W/k_b" BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 || say "control on B: brae runs" FAIL
 red "control ROTATIONAL_PAIR_UOLD_UNROTATED on B" "$BOUND" "$W/of_b" "$W/k_b"
-cp -r "$W/cn" "$W/k_c"
-if brrun "$W/k_c" BRAE_CONTROL_CN_PAIR_OMITTED=1 && [ -n "$(tlist "$W/k_c")" ] && ! grep -q "$REFUSAL" "$W/k_c/log"
-then
-    say "control CN_PAIR_OMITTED on RC red: brae ran CrankNicolson 0.9, writes $(tlist "$W/k_c")" PASS
-else
-    say "control CN_PAIR_OMITTED on RC red: brae did not run ($(grep -v NOTICE "$W/k_c/log" | tail -1 | cut -c1-90))" FAIL
-fi
+for v in ROTATIONAL_PAIR_DDT0U_UNROTATED CN_PAIR_OMITTED; do
+    cp -r "$W/cn" "$W/k_$v"
+    brrun "$W/k_$v" "BRAE_CONTROL_$v=1" || { say "control $v on C9: brae runs ($(grep -v NOTICE "$W/k_$v/log" | tail -1 | cut -c1-90))" FAIL; continue; }
+    red "control $v on C9" "$CNBOUND" "$W/of_c" "$W/k_$v"
+done
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
