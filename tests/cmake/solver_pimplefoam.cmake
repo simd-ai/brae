@@ -395,6 +395,12 @@ add_test(NAME pimple_ami_coupling_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}
 set_tests_properties(pimple_ami_coupling_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# The LES width and vanDriest's wall distance recomputed on a moving mesh: movingCone under Smagorinsky with vanDriest and
+# with cubeRootVol deltaCoeff 2, every entry of U, p, phi and nut over six steps against OpenFOAM, a control on each.
+add_test(NAME pimple_les_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_les_moving_vs_openfoam.sh)
+set_tests_properties(pimple_les_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # The wall distance across a cyclic and a cyclicAMI pair, and recomputed after a move, cell by cell against OpenFOAM's
 # (checkMesh -writeFields '(wallDistance)'): rotatingFanInRoom at the start and after one step, a periodic channel with an
 # obstacle; controls for both.

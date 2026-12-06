@@ -8689,14 +8689,12 @@ SimplecSnGrad simplecSnGrad(
     // is also read by DEShybrid in the momentum equation, before the correction, so it takes effect at the next turbulence
     // correction (takeLesWidthAfterMove), as OpenFOAM's. A width brae takes as cbrt(V) in the kernels (empty lesDelta_)
     // follows the moved volumes by itself. CONTROL BRAE_CONTROL_LES_GEOMETRY_FROZEN=1: the start's, as before.
-    // CONTROL BRAE_CONTROL_LES_WIDTH_AT_MOVE=1: the moved width taken at the move, so DEShybrid reads it a correction early.
     void DeviceSimpleSolver::refreshLesGeometry(
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& fvp)
     {
         static const bool frozen = std::getenv("BRAE_CONTROL_LES_GEOMETRY_FROZEN") != nullptr;
-        static const bool atMove = std::getenv("BRAE_CONTROL_LES_WIDTH_AT_MOVE") != nullptr;
         if (frozen || !ctl_.turbulent)
         {
             return;
@@ -8713,10 +8711,6 @@ SimplecSnGrad simplecSnGrad(
         {
             lesWidthMoved_.copyFrom(lesGeometricWidth(m, g, fvp));
             lesWidthStale_ = true;
-            if (atMove)
-            {
-                takeLesWidthAfterMove();
-            }
         }
     }
 
