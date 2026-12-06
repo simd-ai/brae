@@ -32,6 +32,11 @@ Ordered by value against cost, not by ambition.
 
 ## Open defects
 
+- **`rhoSimpleFoam`'s default driver.** A plain `brae -case` runs the earlier driver, not the OF-mirror arms the
+  tutorial gate holds (`BRAE_RHOSIMPLEFOAM_MIRROR=cuda|cpu`). On angledDuctExplicitFixedCoeff (kEpsilon), converged
+  tightly, it settles on another steady state: nut 2.3e-02, epsilon 6.2e-03, U 2.6e-04 from OpenFOAM, where the CUDA
+  arm is within 7.4e-07. The same at every release since 2026-11-14. On aerofoilNACA0012 both drivers sit equally
+  close (OpenFOAM itself stalls near 1e-05), and on the laminar rhoBox they agree. Not localised.
 - **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, a `cyclicACMI`, and
   a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI runs (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as

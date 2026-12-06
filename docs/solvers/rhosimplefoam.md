@@ -47,6 +47,15 @@ BRAE_RHOSIMPLEFOAM_MIRROR=cpu  brae -case yourCase   # host reference
 The host arm exists because it is the oracle the CUDA arm is validated against — a readable transcription of the
 OpenFOAM text it quotes, gated against OpenFOAM's own intermediate fields rather than against the other arm.
 
+Without `BRAE_RHOSIMPLEFOAM_MIRROR`, `brae -case` runs the earlier driver, which the figures above do not cover.
+
+## Known limitation
+
+The default driver is not held to OpenFOAM on a turbulent case. Run as shipped to a tight convergence
+(residualControl 1e-9, 6,000 iterations), angledDuctExplicitFixedCoeff settles 2.3e-02 from OpenFOAM's nut, 6.2e-03
+from its epsilon and 2.6e-04 from its U; the CUDA arm is within 7.4e-07 on every field. The cause is not localised.
+On aerofoilNACA0012 both drivers sit about 1e-05 (U) from OpenFOAM, which does not converge further itself.
+
 ## Performance
 
 One GH200 against all 64 Grace cores, 100 SIMPLE iterations, solver wall only:
