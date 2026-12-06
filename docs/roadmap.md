@@ -40,9 +40,12 @@ Ordered by value against cost, not by ambition.
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
-- **Velocity wall functions on a moving wall** — `nutUSpaldingWallFunction` and `nutUBlendedWallFunction` take the
-  wall cell's velocity as its velocity relative to the wall; OpenFOAM takes the cell's velocity less the wall's. On
-  movingCone's moving wall, nut is 4 to 12 times OpenFOAM's.
+- **Velocity wall functions where a wall moves** — `nutUSpaldingWallFunction`, `nutUBlendedWallFunction` and
+  `nutUWallFunction` take the wall cell's velocity, where OpenFOAM takes the cell's velocity less the wall's: a lid or
+  a moving ground is seen as a wall at rest. On a moving mesh their wall distance stays the start's, where OpenFOAM's
+  turbulence correction recomputes it; on movingCone's moving wall nut is 4 to 12 times OpenFOAM's.
+  `nutUBlendedWallFunction` also takes the whole velocity difference where OpenFOAM takes its tangential part, which
+  shows in cells where the flow turns into a wall.
 - **`SpalartAllmarasDES` with `DEShybrid` on movingCone** — 1.0e-2 from OpenFOAM on U after six steps with the mesh
   held still, 6.1e-2 moving. Not localised beyond the moving wall's nut above.
 - **`DEShybrid` on a mesh whose cells change shape** — OpenFOAM's momentum equation reads the width its last
