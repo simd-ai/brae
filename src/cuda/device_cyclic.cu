@@ -1079,6 +1079,21 @@ void deviceCyclicScaleImplicit(DeviceCyclic& cyc)
 }
 
 
+void deviceCyclicFluxRotTo(
+    DeviceCyclic& cyc,
+    const DeviceBuffer<scalar>& Hx,
+    const DeviceBuffer<scalar>& Hy,
+    const DeviceBuffer<scalar>& Hz,
+    DeviceBuffer<scalar>& out)
+{
+    if (cyc.n == 0) { out.resize(0); return; }
+    out.resize(static_cast<std::size_t>(cyc.n));
+    fluxRotKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), cyc.weights.data(),
+        Hx.data(), Hy.data(), Hz.data(), cyc.fT.data(), cyc.Sfx.data(), cyc.Sfy.data(), cyc.Sfz.data(), out.data());
+    cudaCheck(cudaGetLastError(), "cyclicFluxRot");
+}
+
+
 void deviceCyclicFluxRot(
     DeviceCyclic& cyc,
     const DeviceBuffer<scalar>& Hx,
@@ -1086,9 +1101,7 @@ void deviceCyclicFluxRot(
     const DeviceBuffer<scalar>& Hz)
 {
     if (cyc.n == 0) return;
-    fluxRotKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), cyc.weights.data(),
-        Hx.data(), Hy.data(), Hz.data(), cyc.fT.data(), cyc.Sfx.data(), cyc.Sfy.data(), cyc.Sfz.data(), cyc.phi.data());
-    cudaCheck(cudaGetLastError(), "cyclicFluxRot");
+    deviceCyclicFluxRotTo(cyc, Hx, Hy, Hz, cyc.phi);
 }
 
 

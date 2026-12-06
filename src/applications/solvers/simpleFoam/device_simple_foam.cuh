@@ -159,6 +159,10 @@ public:
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
+    // nut's patch values as turbulence->validate() leaves them, before the time loop and so before the first move: the
+    // update points entered first, so that an inletOutlet k|epsilon|omega|nuTilda face reads its stored value, as validate()
+    // and the first assembly do (enterOpenFoamUpdatePoints), then refreshNutBoundary. pimpleFoam's driver only.
+    void validateNutBoundary();
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
@@ -454,6 +458,11 @@ public:
     void refreshWallData(const PrimitiveMesh& m, const FvGeometry& g, const std::vector<FvPatch>& fvp);
     // The wall distance on the moved mesh, as OpenFOAM's wallDist::movePoints (device_simple_foam.cu, refreshWallDistance)
     void refreshWallDistance(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
+    // The LES width and vanDriest's wall distance on the moved mesh (device_simple_foam.cu, refreshLesGeometry)
+    void refreshLesGeometry(
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& fvp);
@@ -1150,6 +1159,14 @@ private:
     // byte-for-byte unchanged. Shared by the sub-grid model, the DES length scale AND the convection
     // scheme, which must all agree about the resolved scale.
     DeviceBuffer<scalar> lesDelta_;
+    // the width of the mesh as it last moved, taken into lesDelta_ at the next turbulence correction (refreshLesGeometry)
+    DeviceBuffer<scalar> lesWidthMoved_;
+    bool lesWidthStale_ = false;
+    std::vector<scalar> lesGeometricWidth(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp) const;
+    void takeLesWidthAfterMove();
     // pure LES (Smagorinsky, WALE): the model's nut on every boundary face as its correctNut assigns it, which a
     // `calculated` patch keeps. LESdelta's field has calculated patches at SMALL that cubeRootVol and maxDeltaxyz never
     // set (LESdelta.C constructor; their calcDelta assigns the cells), so this is the expression at delta_b = SMALL with

@@ -593,6 +593,9 @@ void deviceCyclicScaleImplicit(DeviceCyclic& cyc);
 // rotational HbyA flux: the neighbour vector is rotated, phi = (w*H[own] + (1-w)*forwardT.H[nbr]) . Sf.
 void deviceCyclicFluxRot(DeviceCyclic& cyc, const DeviceBuffer<scalar>& Hx, const DeviceBuffer<scalar>& Hy,
                          const DeviceBuffer<scalar>& Hz);
+// ...into a caller's array rather than into cyc.phi, as deviceCyclicFluxTo.
+void deviceCyclicFluxRotTo(DeviceCyclic& cyc, const DeviceBuffer<scalar>& Hx, const DeviceBuffer<scalar>& Hy,
+                           const DeviceBuffer<scalar>& Hz, DeviceBuffer<scalar>& out);
 // rotational H (full rotation, mixes components): H[kk][own] -= ifCoeff * (forwardT.U[nbr])[kk] / V[own], all 3 kk.
 void deviceCyclicAddHRot(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy,
                          const DeviceBuffer<scalar>& Uz, const DeviceBuffer<scalar>& V,
