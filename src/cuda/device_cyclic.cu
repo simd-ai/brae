@@ -1049,6 +1049,51 @@ void deviceCyclicFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& 
 }
 
 
+namespace {
+// face value of a CELL vector on a cyclic face: w*U[own] + (1-w)*(forwardT & U[nbr]), fvc::interpolate on a coupled patch,
+// whose patchNeighbourField turns the neighbour's vector on a rotational pair (cyclicFvPatchField.C:131-160)
+__global__
+void cyclicVectorFaceValueKernel(int n, const label* __restrict__ own, CyclicNbr nbr, const scalar* __restrict__ w,
+                                 const scalar* __restrict__ c0, const scalar* __restrict__ c1,
+                                 const scalar* __restrict__ c2, const scalar* __restrict__ fT,
+                                 scalar* __restrict__ o0, scalar* __restrict__ o1, scalar* __restrict__ o2)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar v0 = cyclicNbrValue(nbr, c0, i);
+    const scalar v1 = cyclicNbrValue(nbr, c1, i);
+    const scalar v2 = cyclicNbrValue(nbr, c2, i);
+    const scalar wi = w[i];
+    const label o = own[i];
+    o0[i] = wi*c0[o] + (scalar(1) - wi)*(fT[0*n + i]*v0 + fT[1*n + i]*v1 + fT[2*n + i]*v2);
+    o1[i] = wi*c1[o] + (scalar(1) - wi)*(fT[3*n + i]*v0 + fT[4*n + i]*v1 + fT[5*n + i]*v2);
+    o2[i] = wi*c2[o] + (scalar(1) - wi)*(fT[6*n + i]*v0 + fT[7*n + i]*v1 + fT[8*n + i]*v2);
+}
+}   // namespace
+
+
+void deviceCyclicVectorFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& c0, const DeviceBuffer<scalar>& c1,
+                                 const DeviceBuffer<scalar>& c2, DeviceBuffer<scalar>& o0, DeviceBuffer<scalar>& o1,
+                                 DeviceBuffer<scalar>& o2)
+{
+    if (!cyc.rotational)
+    {
+        deviceCyclicFaceValue(cyc, c0, o0);
+        deviceCyclicFaceValue(cyc, c1, o1);
+        deviceCyclicFaceValue(cyc, c2, o2);
+        return;
+    }
+    o0.resize(cyc.n);
+    o1.resize(cyc.n);
+    o2.resize(cyc.n);
+    if (cyc.n == 0) return;
+    cyclicVectorFaceValueKernel<<<nBlocks(cyc.n),TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), cyc.weights.data(),
+                                                        c0.data(), c1.data(), c2.data(), cyc.fT.data(),
+                                                        o0.data(), o1.data(), o2.data());
+    cudaCheck(cudaGetLastError(), "cyclicVectorFaceValue");
+}
+
+
 void deviceCyclicAddGrad(
     const DeviceCyclic& cyc,
     const DeviceBuffer<scalar>& psi,

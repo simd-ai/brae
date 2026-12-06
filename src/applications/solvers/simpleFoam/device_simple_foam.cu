@@ -6178,10 +6178,37 @@ SimplecSnGrad simplecSnGrad(
     // fvc::correctUf(Uf, U, phi) -- fvcMeshPhi.C. Uf = fvc::interpolate(U) with its NORMAL component
     // replaced by the one the conservative flux implies:  Uf += n*(phi/magSf - (n & Uf)).
     // phi must be ABSOLUTE here, which is why this runs before makeFluxRelative, as in pEqn.H.
+    // fvc::interpolate(U) on a cyclic pair's faces, Uf's value there before correctUf's flux correction: w*U[own] +
+    // (1-w)*patchNeighbourField, whose neighbour vector is turned by forwardT on a rotational pair (cyclicFvPatchField.C:
+    // 131-160). brae interpolated each component alone, the neighbour's unturned: on a moving mesh phi = Sf & Uf after the
+    // move then crossed a rotational pair with another flux. MEASURED on a 30-degree sector rotated whole about its axis
+    // (rotatingMotion, omega 1, Euler): p 2.7 from OpenFOAM at step 1 and 9.0 at step 2, the velocity worst beside the pair
+    // (Arrhenius 6261336); a translational pair moved whole was within 2.3e-11 (6261315). CONTROL
+    // BRAE_CONTROL_ROTATIONAL_PAIR_UF_UNROTATED=1: each component alone, as before
+    static void cyclicFaceVelocity(const DeviceCyclic& cyc,
+                                   const DeviceBuffer<scalar>* U,
+                                   DeviceBuffer<scalar>* Uf)
+    {
+        static const bool unrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_UF_UNROTATED") != nullptr;
+        if (cyc.rotational && !unrotated)
+        {
+            deviceCyclicVectorFaceValue(cyc, U[0], U[1], U[2], Uf[0], Uf[1], Uf[2]);
+            return;
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceCyclicFaceValue(cyc, U[k], Uf[k]);
+        }
+    }
+
     void DeviceSimpleSolver::enableUf()
     {
         ufActive_ = true;
         const DeviceMesh& dm = dm_;
+        if (hasCyclic_)
+        {
+            cyclicFaceVelocity(cyc_, Uk_, UfCyc_);
+        }
         for (int k = 0; k < 3; ++k)
         {
             // Construction is the plain interpolation -- NO flux correction. OF's Uf(fvc::interpolate(U))
@@ -6190,7 +6217,6 @@ SimplecSnGrad simplecSnGrad(
             deviceInterpolate(dm, Uk_[k], UfInt_[k]);
             deviceBCValue(dbU_.comp[k], Uk_[k], UfBnd_[k]);
             if (hasAMI_)    deviceAmiFaceValue(ami_, Uk_[k], UfAmi_[k]);
-            if (hasCyclic_) deviceCyclicFaceValue(cyc_, Uk_[k], UfCyc_[k]);
             deviceCopy(UfOldInt_[k], UfInt_[k]);        // oldTime() bootstraps to the field itself
             deviceCopy(UfOldBnd_[k], UfBnd_[k]);
             if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
@@ -6503,7 +6529,10 @@ SimplecSnGrad simplecSnGrad(
             deviceInterpolate(dm, Uk_[k], UfInt_[k]);            // fvc::interpolate(U), internal faces
             deviceBCValue(dbU_.comp[k], Uk_[k], UfBnd_[k]);      // ...and U_b on the ordinary patches
             if (hasAMI_)    deviceAmiFaceValue(ami_, Uk_[k], UfAmi_[k]);      // ...and the coupled ones,
-            if (hasCyclic_) deviceCyclicFaceValue(cyc_, Uk_[k], UfCyc_[k]);   //    where it is the interp
+        }                                                                     //    where it is the interp
+        if (hasCyclic_)
+        {
+            cyclicFaceVelocity(cyc_, Uk_, UfCyc_);
         }
         deviceCorrectUf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz, dm.magSf, phiInt_,
                         UfInt_[0], UfInt_[1], UfInt_[2]);
