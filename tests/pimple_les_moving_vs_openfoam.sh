@@ -47,6 +47,7 @@ OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_LMV_BOUND:-3e-8}
 BD=${BRAE_LMV_BOUND:-2e-8}
+BI=${BRAE_LMV_BOUND:-report}
 FIELDS='U p phi nut'
 DDT=Euler
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -207,18 +208,23 @@ CR='    delta           cubeRootVol;
     {
         deltaCoeff      2;
     }'
-# <label> <bound> <staged case>: OpenFOAM, brae and the control on it
+# <label> <bound> <staged case> <control>...: OpenFOAM, brae, and brae under each control (BRAE_CONTROL_<control>=1)
 arm()
 {
-    local lab=$1 bnd=$2 c=$3
+    local lab=$1 bnd=$2 c=$3 k=0 ctl
+    shift 3
     cp -r "$c" "$c.of"
     ofrun "$c.of"
     cp -r "$c" "$c.b"
     brrun "$c.b" || say "$lab: brae runs ($(grep -v NOTICE "$c.b/log" | tail -1 | cut -c1-120))" FAIL
     judge "$lab: brae against OpenFOAM, six steps" "$bnd" "$c.of" "$c.b"
-    cp -r "$c" "$c.k"
-    brrun "$c.k" BRAE_CONTROL_LES_GEOMETRY_FROZEN=1 || say "$lab control: brae runs ($(grep -v NOTICE "$c.k/log" | tail -1 | cut -c1-100))" FAIL
-    red "control LES_GEOMETRY_FROZEN on $lab" "$bnd" "$c.of" "$c.k"
+    for ctl in "$@"; do
+        k=$((k + 1))
+        cp -r "$c" "$c.k$k"
+        brrun "$c.k$k" "BRAE_CONTROL_$ctl=1" \
+            || say "$lab control $ctl: brae runs ($(grep -v NOTICE "$c.k$k/log" | tail -1 | cut -c1-100))" FAIL
+        red "control $ctl on $lab" "$bnd" "$c.of" "$c.k$k"
+    done
 }
 
 # ---- MV, MC: movingCone ---------------------------------------------------------------------------------------------------
@@ -229,25 +235,28 @@ grep -q 'velocityComponentLaplacian' "$M/constant/dynamicMeshDict" || { echo "FA
 ( cd "$M" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing movingCone"; tail -3 "$M/log.blockMesh"; exit 1; }
 cp -r "$M" "$W/mv"
 les "$W/mv" "$VD"
-arm "MV: movingCone, vanDriest" "$BOUND" "$W/mv"
+arm "MV: movingCone, vanDriest" "$BOUND" "$W/mv" LES_GEOMETRY_FROZEN
 cp -r "$M" "$W/mc"
 les "$W/mc" "$CR"
-arm "MC: movingCone, cubeRootVol deltaCoeff 2" "$BOUND" "$W/mc"
+arm "MC: movingCone, cubeRootVol deltaCoeff 2" "$BOUND" "$W/mc" LES_GEOMETRY_FROZEN
 
-# ---- DD: SpalartAllmarasDES, DEShybrid reading the width ---------------------------------------------------------------
-cp -r "$M" "$W/dd"
-{ hdr turbulenceProperties; printf 'simulationType  LES;\n\nLES\n{\n    LESModel        SpalartAllmarasDES;\n    turbulence      on;\n    printCoeffs     on;\n%s\n}\n' "$CR"; } \
-    > "$W/dd/constant/turbulenceProperties"
-python3 - "$W/dd" <<'EOF' || { echo "FAIL: staging DD"; exit 1; }
+# <case> <model> <delta block> <the field DEShybrid names>: an SA-family LES model with that delta, nutUSpaldingWallFunction on the
+# walls, nuTilda 0 with limitedLinear, and div(phi,U) Gauss DEShybrid reading the named width
+des()
+{
+    { hdr turbulenceProperties; printf 'simulationType  LES;\n\nLES\n{\n    LESModel        %s;\n    turbulence      on;\n    printCoeffs     on;\n%s\n}\n' "$2" "$3"; } \
+        > "$1/constant/turbulenceProperties"
+    python3 - "$1" "$4" <<'EOF' || { echo "FAIL: staging $1"; exit 1; }
 import re
 import sys
-c = sys.argv[1]
+c, field = sys.argv[1], sys.argv[2]
 u = open(c + '/0/U').read()
 bf = u[u.index('boundaryField'):]
 names = re.findall(r'(?m)^    ([A-Za-z0-9_]+)\s*\n\s*\{\s*\n\s*type\s+([A-Za-z]+);', bf)
 bnd = open(c + '/constant/polyMesh/boundary').read()
 walls = set(re.findall(r'(?m)^    ([A-Za-z0-9_]+)\s*\n\s*\{\s*\n\s*type\s+wall;', bnd))
 assert walls == {'movingWall', 'fixedWall'}, walls
+constraint = ('wedge', 'empty', 'symmetryPlane', 'symmetry')
 def write(name, dims, entries):
     out = []
     for n, t in names:
@@ -256,14 +265,14 @@ def write(name, dims, entries):
         'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    object      %s;\n}\n\n'
         'dimensions      %s;\n\ninternalField   uniform 0;\n\nboundaryField\n{\n%s\n}\n' % (name, dims, '\n'.join(out)))
 def nut(n, t):
-    if t == 'wedge':
-        return '        type            wedge;'
+    if t in constraint:
+        return '        type            %s;' % t
     if n in walls:
         return '        type            nutUSpaldingWallFunction;\n        value           uniform 0;'
     return '        type            calculated;\n        value           uniform 0;'
 def nuTilda(n, t):
-    if t == 'wedge':
-        return '        type            wedge;'
+    if t in constraint:
+        return '        type            %s;' % t
     if t == 'pressureInletOutletVelocity':
         return '        type            inletOutlet;\n        inletValue      uniform 0;\n        value           uniform 0;'
     return '        type            fixedValue;\n        value           uniform 0;'
@@ -272,10 +281,10 @@ write('nuTilda', '[0 2 -1 0 0 0 0]', nuTilda)
 fs = c + '/system/fvSchemes'
 s = open(fs).read()
 s, k = re.subn(r'div\(phi,U\)\s+Gauss linear;',
-               'div(phi,U)      Gauss DEShybrid linear linearUpwind grad(U) delta 0.65 1 0.028 0 1 1;\n'
-               '    div(phi,nuTilda) Gauss limitedLinear 1;', s)
+               'div(phi,U)      Gauss DEShybrid linear linearUpwind grad(U) %s 0.65 1 0.028 0 1 1;\n'
+               '    div(phi,nuTilda) Gauss limitedLinear 1;' % field, s)
 assert k == 1
-s += '\nwallDist\n{\n    method          meshWave;\n}\n'
+s += '\nwallDist\n{\n    method          meshWave;\n    nRequired       yes;\n}\n'
 open(fs, 'w').write(s)
 cd = c + '/system/controlDict'
 d = open(cd).read()
@@ -289,10 +298,81 @@ blk = ('\n    nuTilda\n    {\n        solver          smoothSolver;\n        smo
        '    nuTildaFinal\n    {\n        $nuTilda;\n    }\n')
 open(fv, 'w').write(t[:i] + blk + t[i:])
 EOF
-arm "DD: movingCone, SpalartAllmarasDES, DEShybrid on the width" "$BD" "$W/dd"
-cp -r "$W/dd" "$W/dd.a"
-brrun "$W/dd.a" BRAE_CONTROL_LES_WIDTH_AT_MOVE=1 || say "DD control: brae runs ($(grep -v NOTICE "$W/dd.a/log" | tail -1 | cut -c1-100))" FAIL
-red "control LES_WIDTH_AT_MOVE on DD" "$BD" "$W/dd.of" "$W/dd.a"
+}
+ID='    delta           IDDESDelta;
+    IDDESDeltaCoeffs
+    {
+        hmax            maxDeltaxyz;
+        maxDeltaxyzCoeffs
+        {
+            deltaCoeff      2;
+        }
+    }'
+C1='    delta           cubeRootVol;
+    cubeRootVolCoeffs
+    {
+        deltaCoeff      1;
+    }'
+
+# ---- DD: SpalartAllmarasDES, DEShybrid reading a width held as a field -------------------------------------------------
+cp -r "$M" "$W/dd"
+des "$W/dd" SpalartAllmarasDES "$CR" delta
+arm "DD: movingCone, SpalartAllmarasDES, DEShybrid on the width" "$BD" "$W/dd" LES_GEOMETRY_FROZEN LES_WIDTH_AT_MOVE
+
+# ---- P: movingCone made 3-D, DI, DH, D3: DEShybrid on IDDES's widths and on cbrt(V) -------------------------------------
+P=$W/p
+cp -r "$ST" "$P"
+stage "$P" 3e-05 "$DDT" uncorrected || { echo "FAIL: staging the 3-D movingCone"; exit 1; }
+python3 - "$P" <<'EOF' || { echo "FAIL: making movingCone 3-D"; exit 1; }
+import re
+import sys
+c = sys.argv[1]
+H = 0.1
+p = c + '/system/blockMeshDict'
+s = open(p).read()
+i = s.index('vertices')
+j = s.index(');', i)
+pts = re.findall(r'\(\s*([-0-9.eE]+)\s+([-0-9.eE]+)\s+([-0-9.eE]+)\s*\)', s[i:j])
+assert len(pts) == 20, len(pts)
+v = [(x, y, '%g' % (H if float(z) > 0 else -H)) for x, y, z in pts]
+v += [(x, y, '%g' % H) for x, y, z in pts[:4]]   # 20-23: the axis' points, apart on the front
+s = s[:i] + 'vertices\n(\n' + ''.join('    (%s %s %s)\n' % q for q in v) + s[j:]
+def rep(a, b):
+    global s
+    assert s.count(a) == 1, a
+    s = s.replace(a, b)
+rep('hex (0 1 5 4 0 1 13 12)', 'hex (0 1 5 4 20 21 13 12)')
+rep('hex (2 3 7 6 2 3 15 14)', 'hex (2 3 7 6 22 23 15 14)')
+s, k = re.subn(r'(\(\s*\d+\s+\d+\s+)1(\s*\)\s*simpleGrading)', r'\g<1>3\g<2>', s)
+assert k == 5, k
+for a, b in (('(1 5 13 1)', '(1 5 13 21)'), ('(2 2 14 6)', '(2 22 14 6)'), ('(3 7 15 3)', '(3 7 15 23)'),
+             ('(0 1 1 0)', '(0 1 21 20)'), ('(2 3 3 2)', '(2 3 23 22)'), ('(0 0 12 4)', '(0 20 12 4)')):
+    rep(a, b)
+s, k = re.subn(r'type\s+wedge;', 'type symmetryPlane;', s)
+assert k == 2, k
+s, k = re.subn(r'type\s+empty;', 'type symmetryPlane;', s)
+assert k == 1, k
+s = s.replace('mergeType points;', '')
+open(p, 'w').write(s)
+import glob
+for f in glob.glob(c + '/0/*'):
+    t = open(f).read()
+    t = re.sub(r'type\s+wedge;', 'type            symmetryPlane;', t)
+    t = re.sub(r'type\s+empty;', 'type            symmetryPlane;', t)
+    open(f, 'w').write(t)
+EOF
+( cd "$P" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing the 3-D movingCone"; tail -3 "$P/log.blockMesh"; exit 1; }
+( cd "$P" && checkMesh > log.checkMesh 2>&1 ) || { echo "FAIL: checkMesh on the 3-D movingCone"; tail -5 "$P/log.checkMesh"; exit 1; }
+grep -q 'Mesh OK' "$P/log.checkMesh" || { echo "FAIL: the 3-D movingCone is not OK"; grep -i -E 'fail|\*\*\*' "$P/log.checkMesh" | head -5; exit 1; }
+cp -r "$P" "$W/di"
+des "$W/di" SpalartAllmarasIDDES "$ID" delta
+arm "DI: movingCone 3-D, SpalartAllmarasIDDES, DEShybrid on IDDESDelta's delta" "$BI" "$W/di" DESHYBRID_WIDTH_AT_MOVE
+cp -r "$P" "$W/dh"
+des "$W/dh" SpalartAllmarasIDDES "$ID" hmax
+arm "DH: movingCone 3-D, SpalartAllmarasIDDES, DEShybrid on hmax" "$BI" "$W/dh" DESHYBRID_WIDTH_AT_MOVE
+cp -r "$P" "$W/d3"
+des "$W/d3" SpalartAllmarasDES "$C1" delta
+arm "D3: movingCone 3-D, SpalartAllmarasDES, cubeRootVol deltaCoeff 1, DEShybrid on it" "$BI" "$W/d3" DESHYBRID_WIDTH_AT_MOVE
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
