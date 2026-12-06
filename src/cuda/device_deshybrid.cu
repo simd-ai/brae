@@ -1,9 +1,11 @@
 // DEShybrid convection scheme (OF TurbulenceModels/schemes/DEShybrid), transcribed from
-// DEShybrid.H::calcBlendingFactor. See deshybrid_coeffs.cuh for the formula and the reduction to a
-// deferred correction against brae's upwind matrix.
+// DEShybrid.H::calcBlendingFactor. See deshybrid_coeffs.cuh for the formula and how the blend splits between the matrix's
+// weights and the explicit correction.
 #include "device_deshybrid.cuh"
 #include "device_scalar_transport.cuh"   // nBlocks/TPB (shared launch geometry)
 #include <cuda_runtime.h>
+#include <stdexcept>
+#include <string>
 
 namespace brae {
 
@@ -54,8 +56,8 @@ void desSigmaKernel(
     sigma[c] = fmax(co.sigmaMax * tanh(pow(A, co.CH1)), co.sigmaMin);
 }
 
-// Per FACE: blend the two schemes' own deferred corrections (relative to the upwind matrix brae builds),
-// weighted by bf = interpolate(sigma).
+// Per FACE, bf = interpolate(sigma). With linear in the matrix (OpenFOAM's form) the explicit part is bf times
+// linearUpwind's correction alone; against an upwind matrix (the deferred control) it is both schemes' corrections blended:
 //   linear      : linear_face - upwind_face = (w - pos0(phi))*(field[own] - field[nbr])
 //   linearUpwind: grad[upwind] . (Cf - C[upwind])
 __global__
@@ -65,6 +67,7 @@ void desFaceCorrKernel(
     const scalar* __restrict__ field, const scalar* __restrict__ gx, const scalar* __restrict__ gy,
     const scalar* __restrict__ gz,
     FaceOffsets fo,
+    int linearInMatrix,
     scalar* __restrict__ fc)
 {
     const int f = blockIdx.x * blockDim.x + threadIdx.x;
@@ -73,9 +76,6 @@ void desFaceCorrKernel(
     const scalar pf = phi[f];
     const scalar bf = w[f]*sigma[o] + (scalar(1) - w[f])*sigma[n];   // fvc::interpolate(sigma)
 
-    const scalar pos0 = (pf >= 0) ? scalar(1) : scalar(0);
-    const scalar lin  = (w[f] - pos0) * (field[o] - field[n]);
-
     const int up = (pf >= 0) ? o : n;
     const vector d = fo.of(f, up);
     const scalar dx = d.x;
@@ -83,7 +83,49 @@ void desFaceCorrKernel(
     const scalar dz = d.z;
     const scalar lu = gx[up]*dx + gy[up]*dy + gz[up]*dz;
 
+    if (linearInMatrix)
+    {
+        fc[f] = bf*lu;
+        return;
+    }
+    const scalar pos0 = (pf >= 0) ? scalar(1) : scalar(0);
+    const scalar lin  = (w[f] - pos0) * (field[o] - field[n]);
     fc[f] = (scalar(1) - bf)*lin + bf*lu;
+}
+
+// (1 - bf)*w + bf*pos0(phi), bf = fvc::interpolate(sigma) on an internal face, as DEShybrid.H weights() forms it
+__global__
+void desWeightsKernel(
+    int nIf,
+    const label* __restrict__ own,
+    const label* __restrict__ nei,
+    const scalar* __restrict__ phi,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ sigma,
+    scalar* __restrict__ weights)
+{
+    const int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= nIf) return;
+    const int o = own[f];
+    const int n = nei[f];
+    const scalar bf = w[f]*sigma[o] + (scalar(1) - w[f])*sigma[n];
+    const scalar pos0 = (phi[f] >= 0) ? scalar(1) : scalar(0);
+    weights[f] = (scalar(1) - bf)*w[f] + bf*pos0;
+}
+
+// the same from bf already on the face (a coupled interface's)
+__global__
+void desInterfaceWeightsKernel(
+    int n,
+    const scalar* __restrict__ bf,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ phi,
+    scalar* __restrict__ weights)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar pos0 = (phi[i] >= 0) ? scalar(1) : scalar(0);
+    weights[i] = (scalar(1) - bf[i])*w[i] + bf[i]*pos0;
 }
 
 __global__
@@ -117,10 +159,48 @@ void deviceDesHybridSigma(int nC, const DeviceBuffer<scalar>& gradU, const Devic
 }
 
 
-void deviceDesHybridCorr(const DeviceMesh& dm, const DeviceBuffer<scalar>& phiInt,
-                         const DeviceBuffer<scalar>& sigma, const DeviceBuffer<scalar>& field,
-                         const DeviceBuffer<scalar>& gx, const DeviceBuffer<scalar>& gy,
-                         const DeviceBuffer<scalar>& gz, DeviceBuffer<scalar>& corr)
+void deviceDesHybridWeights(
+    const DeviceMesh& dm,
+    const DeviceBuffer<scalar>& phiInt,
+    const DeviceBuffer<scalar>& sigma,
+    DeviceBuffer<scalar>& weights)
+{
+    const int nIf = dm.nInternalFaces;
+    weights.resize(nIf);
+    if (nIf == 0) return;
+    desWeightsKernel<<<nBlocks(nIf), TPB>>>(nIf, dm.owner.data(), dm.nei.data(), phiInt.data(), dm.w.data(),
+                                            sigma.data(), weights.data());
+    cudaCheck(cudaGetLastError(), "desHybridWeights");
+}
+
+void deviceDesHybridInterfaceWeights(
+    const DeviceBuffer<scalar>& bf,
+    const DeviceBuffer<scalar>& w,
+    const DeviceBuffer<scalar>& phi,
+    DeviceBuffer<scalar>& weights)
+{
+    const int n = static_cast<int>(bf.size());
+    if (static_cast<int>(w.size()) != n || static_cast<int>(phi.size()) != n)
+    {
+        throw std::logic_error("brae: DEShybrid's interface weights from " + std::to_string(n) + " blend factors, "
+                               + std::to_string(w.size()) + " weights and " + std::to_string(phi.size()) + " fluxes");
+    }
+    weights.resize(n);
+    if (n == 0) return;
+    desInterfaceWeightsKernel<<<nBlocks(n), TPB>>>(n, bf.data(), w.data(), phi.data(), weights.data());
+    cudaCheck(cudaGetLastError(), "desHybridInterfaceWeights");
+}
+
+void deviceDesHybridCorr(
+    const DeviceMesh& dm,
+    const DeviceBuffer<scalar>& phiInt,
+    const DeviceBuffer<scalar>& sigma,
+    const DeviceBuffer<scalar>& field,
+    const DeviceBuffer<scalar>& gx,
+    const DeviceBuffer<scalar>& gy,
+    const DeviceBuffer<scalar>& gz,
+    DeviceBuffer<scalar>& corr,
+    bool linearInMatrix)
 {
     const int nIf = dm.nInternalFaces;
     corr.resize(dm.nCells);
@@ -129,7 +209,7 @@ void deviceDesHybridCorr(const DeviceMesh& dm, const DeviceBuffer<scalar>& phiIn
     if (nIf > 0)
         desFaceCorrKernel<<<nBlocks(nIf), TPB>>>(nIf, dm.owner.data(), dm.nei.data(), phiInt.data(),
             dm.w.data(), sigma.data(), field.data(), gx.data(), gy.data(), gz.data(),
-            faceOffsets(dm), fc.data());
+            faceOffsets(dm), linearInMatrix ? 1 : 0, fc.data());
     desDivKernel<<<nBlocks(dm.nCells), TPB>>>(dm.nCells, dm.ownerStart.data(), dm.losort.data(),
         dm.losortStart.data(), phiInt.data(), fc.data(), corr.data());
     cudaCheck(cudaGetLastError(), "desHybridCorr");

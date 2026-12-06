@@ -194,9 +194,9 @@ set_tests_properties(pimple_mapped_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE
 # a misspelled PIMPLE keyword (nCOrrectors) ignored with a warning, as OpenFOAM ignores it; read as an alias as the control.
 add_test(NAME pimple_ncorrectors_typo_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ncorrectors_typo_vs_openfoam.sh)
 set_tests_properties(pimple_ncorrectors_typo_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
-# the moving-mesh restarts still refused by name (no points at the start, a solid body's, backward or CrankNicolson from a write
-# without its old levels), backward's from its first and second writes, CrankNicolson's from its first and a static one's
-# allowed; the old behaviour as the control.
+# the moving-mesh restarts still refused by name (no points at the start, backward or CrankNicolson from a write without its old
+# levels, a solid body's included), backward's from its first and second writes, CrankNicolson's from its first, a solid body's
+# and a static one's allowed; the old behaviour as the control.
 add_test(NAME pimple_moving_restart_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_restart_refusal.sh)
 set_tests_properties(pimple_moving_restart_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
 # backward and CrankNicolson run under a solid body's motion and on a laplacian-moved mesh.
@@ -204,8 +204,8 @@ add_test(NAME pimple_moving_ddt_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests
 set_tests_properties(pimple_moving_ddt_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800 RESOURCE_LOCK brae_gpu
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 # backward and CrankNicolson 0.9 and 1 under a solid body's motion (movingCone moved whole, fixed and adjustable deltaT;
-# mixerVesselAMI2D's rotor under backward, refused by name under CrankNicolson), against OpenFOAM within 8e-9 (backward) and
-# 4e-8 (CrankNicolson), the rotor within 3e-4, one or two controls each (Arrhenius 6210643: worst 7.2e-10, 3.3e-9, rotor 2.3e-5).
+# mixerVesselAMI2D's rotor inside its cyclicAMI), against OpenFOAM within 8e-9 (backward) and 4e-8 (CrankNicolson), the rotor
+# within 3e-4, one to three controls each (Arrhenius 6210643, 6226855: worst 7.2e-10, 3.3e-9, rotor 2.5e-5).
 foreach(sbd_ddt IN ITEMS "backward" "CrankNicolson 0.9" "CrankNicolson 1")
     if(sbd_ddt STREQUAL "backward")
         set(sbd_name pimple_solid_body_backward_vs_openfoam)
@@ -217,6 +217,21 @@ foreach(sbd_ddt IN ITEMS "backward" "CrankNicolson 0.9" "CrankNicolson 1")
     add_test(NAME ${sbd_name} COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_solid_body_ddt_vs_openfoam.sh)
     set_tests_properties(${sbd_name} PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                          ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_SBD_DDT=${sbd_ddt}")
+endforeach()
+# a solid body's restart under Euler, backward and CrankNicolson 0.9 (movingCone moved whole; mixerVesselAMI2D's rotor under
+# Euler and backward) from its own write, from OpenFOAM's and OpenFOAM from brae's, against OpenFOAM's own restart within 4e-9,
+# 2e-9 and 2e-8, the rotor within 3e-4, two controls (Arrhenius 6224066: worst 3.9e-10, 1.6e-10, 1.3e-9, rotor 2.3e-5).
+foreach(sbr_ddt IN ITEMS "Euler" "backward" "CrankNicolson 0.9")
+    if(sbr_ddt STREQUAL "Euler")
+        set(sbr_name pimple_solid_body_restart_euler_vs_openfoam)
+    elseif(sbr_ddt STREQUAL "backward")
+        set(sbr_name pimple_solid_body_restart_backward_vs_openfoam)
+    else()
+        set(sbr_name pimple_solid_body_restart_cranknicolson_vs_openfoam)
+    endif()
+    add_test(NAME ${sbr_name} COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_solid_body_restart_vs_openfoam.sh)
+    set_tests_properties(${sbr_name} PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                         ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS};BRAE_SBR_DDT=${sbr_ddt}")
 endforeach()
 # a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
 add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
@@ -381,6 +396,15 @@ add_test(NAME pimple_wall_nut_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tes
 set_tests_properties(pimple_wall_nut_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# Velocity wall functions where a wall moves: a cavity's lid under nutUSpaldingWallFunction, nutUBlendedWallFunction and
+# nutUWallFunction, and movingCone's piston under nutUSpaldingWallFunction (the wall's velocity, the moved wall distance,
+# the blended law's tangential velocity, the first wall nut before the first move); every entry of U, p, phi and nut over
+# six steps against OpenFOAM, a control on each.
+add_test(NAME pimple_wall_function_wall_velocity_vs_openfoam
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_wall_function_wall_velocity_vs_openfoam.sh)
+set_tests_properties(pimple_wall_function_wall_velocity_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # scalarTransport on the default device path, pimpleFoam laminar and simpleFoam on pitzDaily: its write after its
 # execute, patch values, nCorr, relaxation, linear solver and grad(s) as OpenFOAM's; every entry against OpenFOAM, three
 # premises, nine controls; CrankNicolson's refusal and its witness.
@@ -393,6 +417,12 @@ set_tests_properties(tracer_default_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 L
 # controls for both.
 add_test(NAME pimple_ami_coupling_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_coupling_vs_openfoam.sh)
 set_tests_properties(pimple_ami_coupling_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# The LES width and vanDriest's wall distance recomputed on a moving mesh: movingCone under Smagorinsky with vanDriest and
+# with cubeRootVol deltaCoeff 2, every entry of U, p, phi and nut over six steps against OpenFOAM, a control on each.
+add_test(NAME pimple_les_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_les_moving_vs_openfoam.sh)
+set_tests_properties(pimple_les_moving_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # The wall distance across a cyclic and a cyclicAMI pair, and recomputed after a move, cell by cell against OpenFOAM's
@@ -413,8 +443,9 @@ set_tests_properties(pimple_correctphi_static_vs_openfoam PROPERTIES SKIP_RETURN
 add_test(NAME pimple_cyclic_backward_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
-# fvc::ddtCorr across a rotational cyclic under Euler and backward: a 30-degree annular sector with a swirl, six steps, every entry
-# of U, p and phi against OpenFOAM within 8e-12, a premise and a control (Arrhenius 6210922: 7.0e-13; develop 56.1).
+# fvc::ddtCorr across a rotational cyclic under Euler, backward and CrankNicolson 0.9 and 1 (0.9 restarted both ways): a 30-degree
+# annular sector with a swirl, six steps, every entry of U, p and phi against OpenFOAM within 8e-12 (CrankNicolson 9e-12), premises
+# and controls (Arrhenius 6210922, 6224989: 7.0e-13, CrankNicolson 8.6e-13; develop 56.1, CrankNicolson refused by name).
 add_test(NAME pimple_rotational_cyclic_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_rotational_cyclic_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
@@ -465,6 +496,13 @@ set_tests_properties(pimple_dfsem_inlet_vs_openfoam PROPERTIES SKIP_RETURN_CODE 
 # Gauss gradients; IDDESDelta cell by cell against OpenFOAM's dump where tools/dumpSAIDDES is built; a control per defect.
 add_test(NAME pimple_surfacemountedcube_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_surfacemountedcube_vs_openfoam.sh)
 set_tests_properties(pimple_surfacemountedcube_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# DEShybrid's blend as OpenFOAM assembles it, the linear share in the matrix: movingCone held still, a cyclic channel and a
+# cyclicAMI one, the sensor and the factor held, six steps against OpenFOAM; the deferred form and the interfaces' old form
+# as the controls.
+add_test(NAME pimple_deshybrid_blend_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_deshybrid_blend_vs_openfoam.sh)
+set_tests_properties(pimple_deshybrid_blend_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # movingCone's flow on the moving mesh, U, p and phi at three steps against OpenFOAM; the boundaries' start geometry as the control.

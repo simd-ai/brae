@@ -574,6 +574,15 @@ constexpr scalar kUpwindTwoByk = -5.0;
 // (k_=1 -> twoByk=2). gx/gy/gz = cell grad(field) (Gauss). Reduces to deviceDivUpwindCoeffs at limiter=0.
 void deviceDivCentralCoeffs(const DeviceMesh& dm, const DeviceBuffer<scalar>& phiInt,
                             DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& upper, DeviceBuffer<scalar>& lower);
+// fvm::div's coefficients from the face weights a scheme hands gaussConvectionScheme, one per internal face: lower =
+// -weights*phi, upper = lower + phi, negSumDiag (gaussConvectionScheme.C). deviceDivCentralCoeffs with the mesh's weights.
+void deviceDivWeightedCoeffs(
+    const DeviceMesh& dm,
+    const DeviceBuffer<scalar>& phiInt,
+    const DeviceBuffer<scalar>& weights,
+    DeviceBuffer<scalar>& diag,
+    DeviceBuffer<scalar>& upper,
+    DeviceBuffer<scalar>& lower);
 void deviceDivLimitedCoeffs(const DeviceMesh& dm, const DeviceBuffer<scalar>& phiInt, const DeviceBuffer<scalar>& field,
                             const DeviceBuffer<scalar>& gx, const DeviceBuffer<scalar>& gy, const DeviceBuffer<scalar>& gz,
                             scalar twoByk, DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& upper, DeviceBuffer<scalar>& lower);

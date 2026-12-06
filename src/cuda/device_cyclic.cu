@@ -1079,6 +1079,21 @@ void deviceCyclicScaleImplicit(DeviceCyclic& cyc)
 }
 
 
+void deviceCyclicFluxRotTo(
+    DeviceCyclic& cyc,
+    const DeviceBuffer<scalar>& Hx,
+    const DeviceBuffer<scalar>& Hy,
+    const DeviceBuffer<scalar>& Hz,
+    DeviceBuffer<scalar>& out)
+{
+    if (cyc.n == 0) { out.resize(0); return; }
+    out.resize(static_cast<std::size_t>(cyc.n));
+    fluxRotKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), cyc.weights.data(),
+        Hx.data(), Hy.data(), Hz.data(), cyc.fT.data(), cyc.Sfx.data(), cyc.Sfy.data(), cyc.Sfz.data(), out.data());
+    cudaCheck(cudaGetLastError(), "cyclicFluxRot");
+}
+
+
 void deviceCyclicFluxRot(
     DeviceCyclic& cyc,
     const DeviceBuffer<scalar>& Hx,
@@ -1086,9 +1101,7 @@ void deviceCyclicFluxRot(
     const DeviceBuffer<scalar>& Hz)
 {
     if (cyc.n == 0) return;
-    fluxRotKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), cyc.weights.data(),
-        Hx.data(), Hy.data(), Hz.data(), cyc.fT.data(), cyc.Sfx.data(), cyc.Sfy.data(), cyc.Sfz.data(), cyc.phi.data());
-    cudaCheck(cudaGetLastError(), "cyclicFluxRot");
+    deviceCyclicFluxRotTo(cyc, Hx, Hy, Hz, cyc.phi);
 }
 
 
@@ -1199,7 +1212,8 @@ void cycLinUpwindKernel(
     int comp,
     scalar* __restrict__ corr,
     const label* __restrict__ ownerRank,
-    int ownerPass)
+    int ownerPass,
+    const scalar* __restrict__ scale)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n) return;
@@ -1208,22 +1222,25 @@ void cycLinUpwindKernel(
 
     const int o = own[j];
     const scalar pf = phi[j];
-    scalar c;
+    scalar lu;
     if (pf >= 0)   // own is upwind: grad(U_comp)[own] . dOwn  (no rotation)
     {
         const scalar* gx = (comp==0)?gx0:(comp==1)?gx1:gx2;
         const scalar* gy = (comp==0)?gy0:(comp==1)?gy1:gy2;
         const scalar* gz = (comp==0)?gz0:(comp==1)?gz1:gz2;
-        c = pf * (gx[o]*dox[j] + gy[o]*doy[j] + gz[o]*doz[j]);
+        lu = gx[o]*dox[j] + gy[o]*doy[j] + gz[o]*doz[j];
     }
     else   // nbr is upwind: forwardT . (gradU[nbr] . dNbr), take comp
     {
         const scalar rl0 = cyclicNbrValue(nbr, gx0, j)*dnx[j] + cyclicNbrValue(nbr, gy0, j)*dny[j] + cyclicNbrValue(nbr, gz0, j)*dnz[j];   // grad(U_l)[nbr] . dNbr (nbr frame)
         const scalar rl1 = cyclicNbrValue(nbr, gx1, j)*dnx[j] + cyclicNbrValue(nbr, gy1, j)*dny[j] + cyclicNbrValue(nbr, gz1, j)*dnz[j];
         const scalar rl2 = cyclicNbrValue(nbr, gx2, j)*dnx[j] + cyclicNbrValue(nbr, gy2, j)*dny[j] + cyclicNbrValue(nbr, gz2, j)*dnz[j];
-        c = rotational ? pf * (fT[(3*comp+0)*n+j]*rl0 + fT[(3*comp+1)*n+j]*rl1 + fT[(3*comp+2)*n+j]*rl2)
-                       : pf * ((comp==0)?rl0:(comp==1)?rl1:rl2);
+        lu = rotational ? (fT[(3*comp+0)*n+j]*rl0 + fT[(3*comp+1)*n+j]*rl1 + fT[(3*comp+2)*n+j]*rl2)
+                        : ((comp==0)?rl0:(comp==1)?rl1:rl2);
     }
+    // a blend's share of the correction, face by face (DEShybrid's bf*correction(), DEShybrid.H), applied to the face
+    // value before the flux multiplies it, as gaussConvectionScheme forms faceFlux*correction
+    const scalar c = scale ? pf * (scale[j] * lu) : pf * lu;
     atomicAdd(&corr[o], c);                             // own is the "+" side (mirrors the internal owner pass)
 }
 
@@ -1235,9 +1252,16 @@ void deviceCyclicAddLinUpwindCorr(
     const DeviceBuffer<scalar>* gUy,
     const DeviceBuffer<scalar>* gUz,
     DeviceBuffer<scalar>& corr,
-    const DeviceBuffer<scalar>* flux)
+    const DeviceBuffer<scalar>* flux,
+    const DeviceBuffer<scalar>* faceScale)
 {
     if (cyc.n == 0) return;
+    if (faceScale && static_cast<int>(faceScale->size()) != cyc.n)
+    {
+        throw std::logic_error("brae: a cyclic linearUpwind correction's face scale has "
+                               + std::to_string(faceScale->size()) + " entries for " + std::to_string(cyc.n)
+                               + " faces");
+    }
     // THE EQUATION'S OWN FLUX, not the volumetric one this interface happens to carry. interFoam's
     // momentum is div(rhoPhi,U), so its deferred correction is weighted by the SAME rhoPhi the matrix
     // was assembled with (MomentumInput::cycConvFlux); an incompressible driver passes nothing and
@@ -1251,7 +1275,7 @@ void deviceCyclicAddLinUpwindCorr(
             gUx[2].data(), gUy[2].data(), gUz[2].data(),
             cyc.dOwnX.data(), cyc.dOwnY.data(), cyc.dOwnZ.data(), cyc.dNbrX.data(), cyc.dNbrY.data(), cyc.dNbrZ.data(),
             cyc.rotational ? cyc.fT.data() : nullptr, cyc.rotational ? 1 : 0, comp, corr.data(),
-            cyc.ownerRank(), cyc.ownerPass(ownerPass));
+            cyc.ownerRank(), cyc.ownerPass(ownerPass), faceScale ? faceScale->data() : nullptr);
     }
     cudaCheck(cudaGetLastError(), "cyclicLinUpwind");
 }
@@ -1271,7 +1295,7 @@ void deviceCyclicAddLinUpwindCorr(
             gx.data(), gy.data(), gz.data(), gx.data(), gy.data(), gz.data(), gx.data(), gy.data(), gz.data(),
             cyc.dOwnX.data(), cyc.dOwnY.data(), cyc.dOwnZ.data(), cyc.dNbrX.data(), cyc.dNbrY.data(), cyc.dNbrZ.data(),
             nullptr, 0, 0, corr.data(),
-            cyc.ownerRank(), cyc.ownerPass(ownerPass));
+            cyc.ownerRank(), cyc.ownerPass(ownerPass), nullptr);
     }
     cudaCheck(cudaGetLastError(), "cyclicLinUpwindScalar");
 }

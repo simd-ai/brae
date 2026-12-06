@@ -117,14 +117,17 @@ inline void interfaceAddDeferredRot(const DeviceAMI& ami, const DeviceBuffer<sca
 { deviceAmiAddDeferredRot(ami, uX, uY, uZ, comp, src); }
 
 // linearUpwind deferred gradient correction at the interface (component comp).
+// `faceScale`: a blend's share of the correction per interface face (DEShybrid's bf), or null for all of it.
 inline void interfaceAddLinUpwindCorr(const DeviceCyclic& cyc, int comp, const DeviceBuffer<scalar>* gUx,
                                       const DeviceBuffer<scalar>* gUy, const DeviceBuffer<scalar>* gUz,
-                                      DeviceBuffer<scalar>& corr)
-{ deviceCyclicAddLinUpwindCorr(cyc, comp, gUx, gUy, gUz, corr); }
+                                      DeviceBuffer<scalar>& corr,
+                                      const DeviceBuffer<scalar>* faceScale = nullptr)
+{ deviceCyclicAddLinUpwindCorr(cyc, comp, gUx, gUy, gUz, corr, nullptr, faceScale); }
 inline void interfaceAddLinUpwindCorr(const DeviceAMI& ami, int comp, const DeviceBuffer<scalar>* gUx,
                                       const DeviceBuffer<scalar>* gUy, const DeviceBuffer<scalar>* gUz,
-                                      DeviceBuffer<scalar>& corr)
-{ deviceAmiAddLinUpwindCorr(ami, comp, gUx, gUy, gUz, corr); }
+                                      DeviceBuffer<scalar>& corr,
+                                      const DeviceBuffer<scalar>* faceScale = nullptr)
+{ deviceAmiAddLinUpwindCorr(ami, comp, gUx, gUy, gUz, corr, faceScale); }
 
 // ...and their SCALAR forms, for the turbulence/energy transport.
 inline void interfaceAddLinUpwindCorr(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& gx,

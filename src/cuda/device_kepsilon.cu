@@ -1579,8 +1579,49 @@ void wallNutFirstSeed(
 }  // namespace
 
 namespace {  // wall-function nut kernels (spaldingNut/blendedNut), used by deviceBoundaryNut* below
+// |U_cell - U_wall| at boundary face i of cell c. OpenFOAM's velocity wall functions take the wall cell's velocity relative to
+// the wall, mag(Uw.patchInternalField() - Uw), and |snGrad(U)| from the same difference (nutUSpaldingWallFunction
+// FvPatchScalarField.C:52-53, 126-127; nutUBlendedWallFunction, nutUWallFunction alike). These kernels took |U_cell|, a wall
+// at rest: on movingCone's moving wall SpalartAllmaras' nut was 4 to 12 times OpenFOAM's (Arrhenius 6227903). A wall at
+// rest has U_b = 0 exactly, so its faces are unchanged bit for bit.
+__device__ inline scalar magRelativeToWall(
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
+    int c,
+    int i)
+{
+    const scalar dx = Ubx ? Ux[c] - Ubx[i] : Ux[c];
+    const scalar dy = Uby ? Uy[c] - Uby[i] : Uy[c];
+    const scalar dz = Ubz ? Uz[c] - Ubz[i] : Uz[c];
+    return sqrt(dx*dx + dy*dy + dz*dz);
+}
+
+// U's patch values, the wall's velocity the kernels above subtract. CONTROL BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST=1: none,
+// so every wall is taken at rest, as before.
+bool wallVelocity(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    DeviceBuffer<scalar> (&ub)[3])
+{
+    static const bool atRest = std::getenv("BRAE_CONTROL_WALL_FUNCTION_WALL_AT_REST") != nullptr;
+    if (atRest)
+    {
+        return false;
+    }
+    deviceBCValue(dbU.comp[0], Ux, ub[0]);
+    deviceBCValue(dbU.comp[1], Uy, ub[1]);
+    deviceBCValue(dbU.comp[2], Uz, ub[2]);
+    return true;
+}
 // nutUSpaldingWallFunction: wall faces -> Newton uTau from Spalding's law, nut = max(0, uTau^2/magGradU - nu).
-// magGradU = |snGrad U| = |U_cell|*deltaCoeffs (noSlip U_wall=0); magUp = |U_cell|; y = near-wall distance.
+// magUp = |U_cell - U_wall|, magGradU = |snGrad U| = magUp*deltaCoeffs; y = near-wall distance. U_wall is U's patch value
+// (wallVelocity), null for a wall at rest.
 // Warm-started from the previous wall nut (nutBnd in/out, OpenFOAM's `nutw = *this`), under each face's patch's own tolerance and
 // maxIter (spaldingNutValue)
 __global__
@@ -1593,6 +1634,9 @@ void spaldingNutKernel(
     const scalar* __restrict__ Ux,
     const scalar* __restrict__ Uy,
     const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,   // U's patch values (wallVelocity), null: a wall at rest
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
     const scalar* __restrict__ nutCell,
     scalar nu,
     scalar kappa,
@@ -1610,7 +1654,7 @@ void spaldingNutKernel(
     // OF evaluates nut on a non-wall patch from that patch's OWN boundaryField; extrapolating the
     // adjacent cell is 607x wrong at a `calculated` inlet (see rhosimplefoam-ground-truth-port.md).
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
-    const scalar magUp = sqrt(Ux[c]*Ux[c] + Uy[c]*Uy[c] + Uz[c]*Uz[c]);
+    const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
     const scalar magGradU = magUp * dc[i];
     const scalar nuw = nuFace ? nuFace[i] : nu;
     nutBnd[i] = spaldingNutValue(magUp, magGradU, y[i], nuw, kappa, E, nutBnd[i], tolerance[i], static_cast<int>(maxIter[i]));
@@ -1621,7 +1665,12 @@ void spaldingNutKernel(
 // log velocity scales, nut = max(0, uTau^2/magGradU - nu). uTau = (uTauVis^n + uTauLog^n)^(1/n), n=4:
 //   yPlus = y*uTau/nu ; uTauVis = magUp/yPlus ; uTauLog = kappa*magUp/log(max(E*yPlus, 1+1e-4)).
 // 10 iters, tol 1e-3, under-relaxed uTau update (ut = 0.5*(ut+utNew)), warm-started like the Spalding kernel.
-// magUp/magGradU use the same convention as spaldingNutKernel (|U_cell|, |snGrad U|=|U_cell|*deltaCoeffs).
+// magGradU is |snGrad U| = |U_cell - U_wall|*deltaCoeffs, as in spaldingNutKernel; magUp is the TANGENTIAL part of
+// U_cell - U_wall: OpenFOAM removes the normal component before the law (nutUBlendedWallFunctionFvPatchScalarField.C:88-89,
+// `Up -= n*(n & Up)`), where nutUSpalding and nutU take the whole difference. brae took the whole difference here too: in a
+// cavity's corner cells, where the flow turns into the wall, the wall nut was 0.319 where OpenFOAM's is 0.283, and 0.0370 for
+// 0.00465 (pisoFoam/RAS/cavity under kEpsilon, Arrhenius 6228076). CONTROL BRAE_CONTROL_BLENDED_NORMAL_KEPT=1: nx is passed
+// null and the whole difference is taken, as before.
 __global__
 void blendedNutKernel(
     int n,
@@ -1632,6 +1681,12 @@ void blendedNutKernel(
     const scalar* __restrict__ Ux,
     const scalar* __restrict__ Uy,
     const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,   // U's patch values (wallVelocity), null: a wall at rest
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
+    const scalar* __restrict__ nx,    // the faces' unit normals; null: the control, the whole difference
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
     const scalar* __restrict__ nutCell,
     scalar nu,
     scalar kappa,
@@ -1647,8 +1702,19 @@ void blendedNutKernel(
     // OF evaluates nut on a non-wall patch from that patch's OWN boundaryField; extrapolating the
     // adjacent cell is 607x wrong at a `calculated` inlet (see rhosimplefoam-ground-truth-port.md).
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
-    const scalar magUp = sqrt(Ux[c]*Ux[c] + Uy[c]*Uy[c] + Uz[c]*Uz[c]);
-    const scalar magGradU = magUp * dc[i];
+    const scalar magGradU = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i) * dc[i];
+    scalar magUp = magGradU / dc[i];
+    if (nx)
+    {
+        scalar upx = Ubx ? Ux[c] - Ubx[i] : Ux[c];
+        scalar upy = Uby ? Uy[c] - Uby[i] : Uy[c];
+        scalar upz = Ubz ? Uz[c] - Ubz[i] : Uz[c];
+        const scalar un = nx[i] * upx + ny[i] * upy + nz[i] * upz;
+        upx -= nx[i] * un;
+        upy -= ny[i] * un;
+        upz -= nz[i] * un;
+        magUp = sqrt(upx * upx + upy * upy + upz * upz);
+    }
     const scalar nuw = nuFace ? nuFace[i] : nu;
     nutBnd[i] = blendedNutValue(magUp, magGradU, y[i], nuw, kappa, E, nutBnd[i]);   // shared with G0 (nut_wall_function.cuh)
 }
@@ -1706,8 +1772,12 @@ void deviceBoundaryNutSpalding(
     if (static_cast<int>(controls.tolerance.size()) != n || static_cast<int>(controls.maxIter.size()) != n)
         throw std::logic_error("deviceBoundaryNutSpalding: " + std::to_string(controls.tolerance.size()) + " faces' Newton controls for "
                                + std::to_string(n) + " boundary faces (spaldingFaceControls)");
+    DeviceBuffer<scalar> ub[3];
+    const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
     spaldingNutKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].faceCell.data(), isWall.data(), y.data(),
                                            dbU.comp[0].deltaCoeffs.data(), Ux.data(), Uy.data(), Uz.data(),
+                                           moving ? ub[0].data() : nullptr, moving ? ub[1].data() : nullptr,
+                                           moving ? ub[2].data() : nullptr,
                                            nutCell.data(), nu, co.kappa, co.E, nutBnd.data(),
                                            controls.tolerance.data(), controls.maxIter.data(),
                                            nuFace ? nuFace->data() : nullptr,
@@ -1744,8 +1814,23 @@ void deviceBoundaryNutBlended(
         wallNutFirstSeed(nutBnd, nutFile, n, "blended init");
     }
     if (n == 0) return;   // a rank with no physical boundary face (deviceBCValue)
+    DeviceBuffer<scalar> ub[3];
+    const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
+    static const bool normalKept = std::getenv("BRAE_CONTROL_BLENDED_NORMAL_KEPT") != nullptr;
+    if (!normalKept && (static_cast<int>(dbU.nx.size()) != n || static_cast<int>(dbU.ny.size()) != n
+                        || static_cast<int>(dbU.nz.size()) != n))
+    {
+        throw std::runtime_error("brae: nutUBlendedWallFunction: U's boundary carries " + std::to_string(dbU.nx.size())
+                                 + " face normals for " + std::to_string(n) + " faces; the law takes the tangential "
+                                 "velocity (nutUBlendedWallFunctionFvPatchScalarField.C:88-89)");
+    }
     blendedNutKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].faceCell.data(), isWall.data(), y.data(),
                                           dbU.comp[0].deltaCoeffs.data(), Ux.data(), Uy.data(), Uz.data(),
+                                          moving ? ub[0].data() : nullptr, moving ? ub[1].data() : nullptr,
+                                          moving ? ub[2].data() : nullptr,
+                                          normalKept ? nullptr : dbU.nx.data(),
+                                          normalKept ? nullptr : dbU.ny.data(),
+                                          normalKept ? nullptr : dbU.nz.data(),
                                           nutCell.data(), nu, kappa, E, nutBnd.data(),
                                           nuFace ? nuFace->data() : nullptr,
                                           nutFile ? nutFile->data() : nullptr);
@@ -1764,6 +1849,7 @@ void nutUWallKernel(
     int n, const label* __restrict__ fc, const label* __restrict__ isWall,
     const scalar* __restrict__ y, const scalar* __restrict__ dc,
     const scalar* __restrict__ Ux, const scalar* __restrict__ Uy, const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx, const scalar* __restrict__ Uby, const scalar* __restrict__ Ubz,
     const scalar* __restrict__ nutCell, scalar nu, scalar kappa, scalar E, scalar yPlusLam,
     scalar* __restrict__ nutBnd, const scalar* __restrict__ nuFace,
     const scalar* __restrict__ nutFile)
@@ -1774,7 +1860,7 @@ void nutUWallKernel(
     // OF evaluates nut on a non-wall patch from that patch's OWN boundaryField; extrapolating the
     // adjacent cell is 607x wrong at a `calculated` inlet (see rhosimplefoam-ground-truth-port.md).
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
-    const scalar magUp = sqrt(Ux[c]*Ux[c] + Uy[c]*Uy[c] + Uz[c]*Uz[c]);   // wall is stationary
+    const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
     const scalar nuw = nuFace ? nuFace[i] : nu;
     nutBnd[i] = nutUWallValue(magUp, y[i], nuw, kappa, E, yPlusLam);
     (void)dc;
@@ -1797,8 +1883,12 @@ void deviceBoundaryNutU(
     const int n = dbU.comp[0].n;
     if (!n) return;
     if (static_cast<int>(nutBnd.size()) != n) nutBnd.resize(n);
+    DeviceBuffer<scalar> ub[3];
+    const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
     nutUWallKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].faceCell.data(), isWall.data(), y.data(),
                                         dbU.comp[0].deltaCoeffs.data(), Ux.data(), Uy.data(), Uz.data(),
+                                        moving ? ub[0].data() : nullptr, moving ? ub[1].data() : nullptr,
+                                        moving ? ub[2].data() : nullptr,
                                         nutCell.data(), nu, kappa, E, yPlusLamHost(kappa, E), nutBnd.data(),
                                         nuFace ? nuFace->data() : nullptr,
                                         nutFile ? nutFile->data() : nullptr);

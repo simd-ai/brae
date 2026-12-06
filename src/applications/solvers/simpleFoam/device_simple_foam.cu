@@ -1295,14 +1295,7 @@ SimplecSnGrad simplecSnGrad(
         {
             // the geometric delta it wraps, whatever its coefficient and the mesh (lesDelta_ is that until the first
             // turbulence correction: vanDriestDelta's constructor sets delta_ = geometricDelta_(), :129)
-            if (ctl_.lesDeltaMax)
-            {
-                vdGeom_.copyFrom(cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff));
-            }
-            else
-            {
-                vdGeom_.copyFrom(cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff));
-            }
+            vdGeom_.copyFrom(lesGeometricWidth(m, g, fvp));
             deviceCopy(lesDelta_, vdGeom_);
             // wallDistAddressing::New(mesh): every wall patch, meshWave with correctWalls on, the map it keeps
             std::vector<label> cellWall;
@@ -1329,18 +1322,10 @@ SimplecSnGrad simplecSnGrad(
         }
         else if (ctl_.turbulent && (ctl_.les || ctl_.des))
         {
-            static const bool deltaCbrt = std::getenv("BRAE_CONTROL_LES_DELTA_CBRT") != nullptr;
-            if (ctl_.lesDeltaMax)
+            const std::vector<scalar> width = lesGeometricWidth(m, g, fvp);
+            if (!width.empty())
             {
-                lesDelta_.copyFrom(cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff));
-            }
-            else if (!ctl_.lesDeltaMax && !deltaCbrt && !ctl_.iddes)   // IDDES builds its own width (IDDESDelta)
-            {
-                const cpu::LESdelta::GeometricDirections gd = cpu::LESdelta::geometricDirections(m, fvp);
-                if (ctl_.lesCubeRootCoeff != scalar(1) || gd.nD == 2)
-                {
-                    lesDelta_.copyFrom(cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff));
-                }
+                lesDelta_.copyFrom(width);
             }
         }
         if (ctl_.turbulent)
@@ -1912,6 +1897,7 @@ SimplecSnGrad simplecSnGrad(
         {              // transport solve (report stays empty -> no "Solving for k/omega" lines), so no ddt(k/omega) either.
             DeviceBuffer<scalar> gradU;
             // LESModel::correct() corrects the delta first (vanDriestDelta::correct), then the model's correctNut reads it
+            takeLesWidthAfterMove();
             if (ctl_.lesVanDriest)
             {
                 updateVanDriestDelta();
@@ -1952,6 +1938,7 @@ SimplecSnGrad simplecSnGrad(
             turbGradLim.eLULeastSq    = ctl_.gradEpsLULeastSq;
             turbGradLim.uLeastSq      = ctl_.gradULeastSq;
             // LESModel::correct() runs delta_().correct() FIRST (vanDriestDelta::correct: every calcInterval-th time index)
+            takeLesWidthAfterMove();
             if (ctl_.lesVanDriest)
             {
                 updateVanDriestDelta();
@@ -2345,19 +2332,29 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> kBs, omBs, gradUs;
         deviceBCValue(dbK_, dk_, kBs);
         deviceBCValue(dbEps_, de_, omBs);
+        // Before the first momentum assembly (pimpleFoam's validateNutBoundary) this is validate()'s correctNut, whose
+        // fvc::grad(U) and snGrad read U's patch values as read (UbRead_, as validateTurbulence's internal half does):
+        // an inletOutlet face's stored value, where the construction seed is inletValue, and a
+        // pressureInletOutletVelocity face's, where the seed is the cell's. UbRead_ is cleared at that assembly, so
+        // every later call evaluates as before. MEASURED (Arrhenius 6230287), with the seed:
+        // pimple_des_step_vs_openfoam's kOmegaSST arms 4.7e-04 off OpenFOAM, pimple_tjunction_sst_vs_openfoam's
+        // restart 4.9e-06 off its continuous run. CONTROL BRAE_CONTROL_SST_PATCH_NUT_U_SEED=1: the seed, as before
+        static const bool uSeed = std::getenv("BRAE_CONTROL_SST_PATCH_NUT_U_SEED") != nullptr;
+        const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
+        const DeviceBuffer<scalar>* const* asRead = (UbRead_[0].size() && !uSeed) ? read : nullptr;
         deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUs,
-                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
+                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead, ctl_.gradULeastSq);
         // correctNut's S2 on these faces is the model's own fvc::grad(U), so gradSchemes grad(U) here too
         // (kOmegaSSTBase.C correct(), then the patch half of nut_'s assignment). MEASURED: nuEff 4.7e-02 off
         // on a slip patch beside a wall with cellLimited (JUPITER job 2641827), and exact without it.
         static const bool sstNutUnlimited = std::getenv("BRAE_CONTROL_SST_NUT_UNLIMITED") != nullptr;
         if (ctl_.gradULimitK > 0.0 && !sstNutUnlimited)
             deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUs, ctl_.gradULimitK,
-                                 hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+                                 hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, asRead);
         deviceSSTNutBoundary(dbU_, kBs, omBs, y_,   // CELL wall distance (bndY_ is 0 off-wall)
                              compressible_ ? &nuWallBnd_ : nullptr, ctl_.nu,
                              gradUs, nC_, Uk_[0], Uk_[1], Uk_[2],
-                             nutCalcMask_, ctl_.ksstCoeffs, dnut_, nutBnd);
+                             nutCalcMask_, ctl_.ksstCoeffs, dnut_, nutBnd, asRead);
     }
 
     // correctNut's nut_.correctBoundaryConditions() on the faces of every patch that is not a wall: each face takes what its
@@ -2443,6 +2440,22 @@ SimplecSnGrad simplecSnGrad(
         deviceAxpy(1.0, nuConst_, nuEff);
         boundaryNuEff(nuEff, nuEffBndHeld_);
         nuEffBndHeldValid_ = true;
+    }
+
+    // See the header. enterOpenFoamUpdatePoints is what pimpleStep calls before its first assembly, and the only readers of what
+    // it sets (solveMomentumPredictor, correctTurbulence) run after that call either way. Without it, the evaluation took an
+    // inletOutlet face's construction coefficients (fixedValue(inletValue)) where validate() reads the stored value: restarts
+    // and starts from a developed field moved, pimple_tjunction_sst_vs_openfoam's restart by 5.6e-03 and
+    // pimple_des_step_vs_openfoam by 1.1e-03 (Arrhenius 6230035). CONTROL BRAE_CONTROL_NUT_VALIDATE_CONSTRUCTION_COEFFS=1: the
+    // evaluation without it, as at 80b5e86b.
+    void DeviceSimpleSolver::validateNutBoundary()
+    {
+        static const bool constructionCoeffs = std::getenv("BRAE_CONTROL_NUT_VALIDATE_CONSTRUCTION_COEFFS") != nullptr;
+        if (!constructionCoeffs)
+        {
+            enterOpenFoamUpdatePoints();
+        }
+        refreshNutBoundary();
     }
 
     std::vector<double> DeviceSimpleSolver::forcePatchSums(
@@ -2914,6 +2927,62 @@ SimplecSnGrad simplecSnGrad(
         deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
         if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);       // AMI-face contribution to grad(p)
+        // DEShybrid's blend as OpenFOAM assembles it (DEShybrid.H): weights() = (1 - bf)*linear + bf*upwind, IMPLICIT, on
+        // the internal faces and on a coupled interface's; correction() = bf*linearUpwind's correction, explicit. brae
+        // assembled an upwind matrix and carried the whole blend explicitly -- LUST's old defect (see its branch below): the
+        // face value is the same once the outer loop converges, the matrix and so rAU and HbyA are not. MEASURED
+        // (pimpleFoam/laminar/movingCone on a static mesh, SpalartAllmarasDES, cubeRootVol 2, six steps against OpenFOAM
+        // v2412 serial, Arrhenius 6230309): with the factor held at 1 (sigmaMin = sigmaMax = 1, all linearUpwind) U 4.2e-09,
+        // at 0.5 7.3e-03, at 0 1.0e-02 -- where the same case under plain `Gauss linear` is 3.7e-09; the case's own
+        // sensor 1.0e-02. CONTROL BRAE_CONTROL_DESHYBRID_DEFERRED=1: the upwind matrix and the deferred blend, as before.
+        static const bool desDeferred = std::getenv("BRAE_CONTROL_DESHYBRID_DEFERRED") != nullptr;
+        const bool desLinearInMatrix = ctl_.desHybrid && !desDeferred;
+        // ...and on a coupled interface's faces, which took upwind weights and the whole linearUpwind correction, i.e. bf = 1.
+        // CONTROL BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND=1: those faces as before, the internal ones blended.
+        static const bool desIfaceLU = std::getenv("BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND") != nullptr;
+        const bool desIfaceBlend = desLinearInMatrix && !desIfaceLU;
+        // DEShybrid: the DES sensor is a function of the CURRENT velocity gradient, nut and the filter
+        // width, so sigma is rebuilt once per assembly and shared by the three components. Its gradient is
+        // OF's fvc::grad(U), i.e. the gradSchemes `grad(U)` entry -- the same one kEpsilon's production
+        // takes, and limited when that entry says cellLimited. Made before the matrix, whose weights it sets
+        // (desLinearInMatrix below); nothing between here and the explicit correction changes what it reads.
+        DeviceBuffer<scalar> desSigma;
+        if (ctl_.desHybrid)
+        {
+            DeviceBuffer<scalar> gradU;
+            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
+            if (ctl_.gradULimitK > 0.0)
+                deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
+                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+            // delta = the LES filter width the turbulence model itself uses (desHybridDelta); on a moving mesh the one
+            // its last correction left (holdDesHybridWidth)
+            const DeviceBuffer<scalar>* dd = desHybridDelta();
+            const DeviceBuffer<scalar>* desV = &dm.V;
+            if (desWidthHeld_.size() > 0)
+            {
+                if (desWidthIsVolume_)
+                {
+                    desV = &desWidthHeld_;
+                }
+                else
+                {
+                    dd = &desWidthHeld_;
+                }
+            }
+            deviceDesHybridSigma(nC_, gradU, *desV, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
+        }
+        // bf on a coupled interface's faces, fvc::interpolate(sigma) across the pair: its implicit weights and its share of
+        // the linearUpwind correction
+        DeviceBuffer<scalar> desCycBf;
+        DeviceBuffer<scalar> desAmiBf;
+        if (desIfaceBlend && hasCyclic_)
+        {
+            deviceCyclicFaceValue(cyc_, desSigma, desCycBf);
+        }
+        if (desIfaceBlend && hasAMI_)
+        {
+            deviceAmiFaceValue(ami_, desSigma, desAmiBf);
+        }
         detail::devicePool().phase("mom:matrix");
         DeviceBuffer<scalar> mDiag, lD, lU, lL;   // mUp/mLo are now members (shared with the pressure phase)
         // div(phi,U): central differencing when the case asks for a bare `Gauss linear`, otherwise the
@@ -2970,6 +3039,12 @@ SimplecSnGrad simplecSnGrad(
             deviceScale(mDiag, DeviceSimpleControls::lustUpwindFrac);  deviceAxpy(DeviceSimpleControls::lustCentralFrac, cD, mDiag);
             deviceScale(mUp,   DeviceSimpleControls::lustUpwindFrac);  deviceAxpy(DeviceSimpleControls::lustCentralFrac, cU, mUp);
             deviceScale(mLo,   DeviceSimpleControls::lustUpwindFrac);  deviceAxpy(DeviceSimpleControls::lustCentralFrac, cL, mLo);
+        }
+        else if (desLinearInMatrix)
+        {
+            DeviceBuffer<scalar> desW;
+            deviceDesHybridWeights(dm, phiInt_, desSigma, desW);
+            deviceDivWeightedCoeffs(dm, phiInt_, desW, mDiag, mUp, mLo);
         }
         else                 deviceDivUpwindCoeffs(dm, phiInt_, mDiag, mUp, mLo);
         deviceLaplacianCoeffs(dm, nuEff_f, lD, lU, lL, ctl_.nonOrth || ctl_.nonOrthCoeffs);
@@ -3030,6 +3105,12 @@ SimplecSnGrad simplecSnGrad(
         {
             if (hasCyclic_) deviceCopy(cycWsch, cyc_.weights);
             if (hasAMI_)    deviceCopy(amiWsch, ami_.weights);
+        }
+        // DEShybrid: (1 - bf)*w + bf*pos0(phi) on the interface's faces, as on the internal ones
+        else if (desIfaceBlend)
+        {
+            if (hasCyclic_) deviceDesHybridInterfaceWeights(desCycBf, cyc_.weights, cyc_.phi, cycWsch);
+            if (hasAMI_)    deviceDesHybridInterfaceWeights(desAmiBf, ami_.weights, ami_.phi, amiWsch);
         }
         DeviceBuffer<scalar> cycSumOff;
         if (hasCyclic_)
@@ -3284,42 +3365,6 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar>* NOx = sharedNO ? gLUx : ownNO ? gNOx : (noLsq ? gSx : gUx);
         DeviceBuffer<scalar>* NOy = sharedNO ? gLUy : ownNO ? gNOy : (noLsq ? gSy : gUy);
         DeviceBuffer<scalar>* NOz = sharedNO ? gLUz : ownNO ? gNOz : (noLsq ? gSz : gUz);
-        // DEShybrid: the DES sensor is a function of the CURRENT velocity gradient, nut and the filter
-        // width, so sigma is rebuilt once per assembly and shared by the three components. Its gradient is
-        // OF's fvc::grad(U), i.e. the gradSchemes `grad(U)` entry -- the same one kEpsilon's production
-        // takes, and limited when that entry says cellLimited.
-        DeviceBuffer<scalar> desSigma;
-        if (ctl_.desHybrid)
-        {
-            DeviceBuffer<scalar> gradU;
-            deviceGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
-            if (ctl_.gradULimitK > 0.0)
-                deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, ctl_.gradULimitK,
-                                     hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
-            // delta = the LES filter width the turbulence model itself uses -- lesDelta_ when the case
-            // named one (maxDeltaxyz), else empty and every kernel falls back to cubeRootVol (V^(1/3)).
-            // The scheme must agree with the model rather than pick a second, different width.
-            // the delta field the entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
-            // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_
-            // (empty: cubeRootVol, as the kernel takes it). CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever
-            // the entry names, as before
-            static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
-            const DeviceBuffer<scalar>* dd = &lesDelta_;
-            if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
-            {
-                if (!ctl_.iddes)
-                {
-                    throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
-                                             "registers; OpenFOAM's lookup fails without it, and so does brae.");
-                }
-                dd = &hmax_;
-            }
-            else if (!lesDeltaOnly && ctl_.iddes)
-            {
-                dd = &iddesDelta_;
-            }
-            deviceDesHybridSigma(nC_, gradU, dm.V, dnut_, ctl_.nu, ctl_.desCoeffs, desSigma, dd);
-        }
         if (ctl_.linearUpwindV) deviceLinearUpwindVCorr(dm, phiInt_, LUx, LUy, LUz, Uk_[0], Uk_[1], Uk_[2], corrV[0], corrV[1], corrV[2]);
         // THE COLOUR RULE's systems (colourU_): each solved component's folded diagonal, source, view and
         // normFactor, kept until the loop has assembled all three and then solved in ONE fused colour sweep
@@ -3422,11 +3467,13 @@ SimplecSnGrad simplecSnGrad(
             if (ctl_.linearUpwind || ctl_.lust)   // deferred correction: source -= div(phi * grad(U_kk)_upwind.(Cf-C_up))
             {
                 DeviceBuffer<scalar> corr;
-                if (ctl_.desHybrid)     deviceDesHybridCorr(dm, phiInt_, desSigma, Uk_[kk], LUx[kk], LUy[kk], LUz[kk], corr);
+                if (ctl_.desHybrid)     deviceDesHybridCorr(dm, phiInt_, desSigma, Uk_[kk], LUx[kk], LUy[kk], LUz[kk], corr,
+                                                            desLinearInMatrix);
                 else if (ctl_.linearUpwindV) corr = std::move(corrV[kk]);                     // vector-limited (computed once above)
                 else                    deviceLinearUpwindCorr(dm, phiInt_, LUx[kk], LUy[kk], LUz[kk], corr);
-                if (hasCyclic_) interfaceAddLinUpwindCorr(cyc_, kk, LUx, LUy, LUz, corr);   // + cyclic-face linearUpwind (rotated nbr)
-                if (hasAMI_)    interfaceAddLinUpwindCorr(ami_, kk, LUx, LUy, LUz, corr);      // + AMI-face linearUpwind (rotated nbr stencil)
+                // + the interface faces' linearUpwind (rotated nbr), DEShybrid's bf share of it there
+                if (hasCyclic_) interfaceAddLinUpwindCorr(cyc_, kk, LUx, LUy, LUz, corr, desIfaceBlend ? &desCycBf : nullptr);
+                if (hasAMI_)    interfaceAddLinUpwindCorr(ami_, kk, LUx, LUy, LUz, corr, desIfaceBlend ? &desAmiBf : nullptr);
                 // OF LUST.H correction() = 0.25*linearUpwind::correction(), and NOTHING else: the
                 // 0.75*linear part is carried by the implicit weights above, not here. Adding a linear
                 // deferred correction on top of the blended matrix would apply that share twice.
@@ -4054,20 +4101,24 @@ SimplecSnGrad simplecSnGrad(
             // coefficient where U fixes its value and on isA<cyclicAMIFvPatch> (ddtScheme.C:174-185), which a plain cyclicAMI
             // and a cyclicPeriodicAMI are (cyclicAMIFvPatch.C:42-48) and a cyclic is not. brae omitted it on EVERY face of
             // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
-            // Still refused by name: a moving mesh with a pair (its fvcDdtUfCorr reads the pair's face velocity two levels
-            // back, which brae does not carry), a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58, and
-            // its masked areas are not ported here), and a rotational cyclic (CrankNicolson's correction there is not held
-            // against OpenFOAM; Euler's and backward's are, tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
+            // On a moving mesh a plain cyclicAMI's term is zero as on a static one (ddtCouplingCoeff zeroes every cyclicAMI
+            // patch, moving or not), so a rotor inside one runs (tests/pimple_solid_body_ddt_vs_openfoam.sh, RS). A rotational
+            // cyclic takes it with the neighbour's vectors turned (tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
+            // Still refused by name: a moving mesh with a cyclic (its fvcDdtUfCorr reads the pair's face velocity two levels
+            // back, which brae does not carry), and a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58,
+            // and its masked areas are not ported here).
             static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
             const bool cnPair = hasCyclic_ || hasAMI_;
             if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
             {
-                if (ufActive_)
+                // CONTROL BRAE_CONTROL_CN_MOVING_AMI_REFUSED=1: a moving mesh with a cyclicAMI refused too, as before
+                static const bool cnMovingAmiRefused = std::getenv("BRAE_CONTROL_CN_MOVING_AMI_REFUSED") != nullptr;
+                if (ufActive_ && (hasCyclic_ || cnMovingAmiRefused))
                 {
                     throw std::runtime_error(
-                        "brae: PIMPLE/ddtCorr under CrankNicolson on a moving mesh with a cyclic or cyclicAMI pair. Its "
-                        "correction (CrankNicolsonDdtScheme::fvcDdtUfCorr) reads the pair's face velocity two time levels "
-                        "back, which brae does not carry; refused rather than apply another form.");
+                        "brae: PIMPLE/ddtCorr under CrankNicolson on a moving mesh with a cyclic pair. Its correction "
+                        "(CrankNicolsonDdtScheme::fvcDdtUfCorr) reads the pair's face velocity two time levels back, which "
+                        "brae does not carry; refused rather than apply another form.");
                 }
                 if (amiHasAcmi_)
                 {
@@ -4075,12 +4126,6 @@ SimplecSnGrad simplecSnGrad(
                         "brae: PIMPLE/ddtCorr under CrankNicolson across a cyclicACMI. OpenFOAM applies it on the "
                         "cyclicACMI's faces (ddtScheme.C:174-185 zeroes a cyclicAMI's only), which is not ported; refused "
                         "rather than apply another form.");
-                }
-                if (hasCyclic_ && cyc_.rotational)
-                {
-                    throw std::runtime_error(
-                        "brae: PIMPLE/ddtCorr under CrankNicolson across a rotational cyclic. Its correction there is not "
-                        "validated against OpenFOAM (Euler's and backward's are); refused rather than run unvalidated.");
                 }
             }
             if (ddtScheme_ == DdtScheme::CrankNicolson && ((ufActive_ && cnUfOmitted) || (cnPair && cnPairOmitted) || cnNoCorr))
@@ -4179,6 +4224,12 @@ SimplecSnGrad simplecSnGrad(
                         {
                             zeros(cnCorrDUfdt0Int_[k], UfOldInt_[k].size());
                             zeros(cnCorrDUfdt0Bnd_[k], UfOldBnd_[k].size());
+                        }
+                        // CONTROL BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1 on a moving mesh: the cyclicAMI's term applied (below)
+                        // with its ddtCorrDdt0(phi) held zero, where OpenFOAM's coefficient zeroes it
+                        if (std::getenv("BRAE_CONTROL_CN_AMI_PAIR_APPLIED") != nullptr)
+                        {
+                            zeros(cnCorrDphidt0Ami_, amiPhiOld_.size());
                         }
                     }
                     else
@@ -4303,11 +4354,14 @@ SimplecSnGrad simplecSnGrad(
                 // ...and across a cyclic pair, the same form on the pair's own levels: phi.oldTime() and flux(U.oldTime())
                 // (cycPhiOld_, cycFluxUold_, advanceTime), ddtCorrDdt0(phi)'s pair values, and the flux of ddtCorrDdt0(U) across
                 // the pair, which takes the neighbour's cells as dotInterpolate's patchNeighbourField does
-                // (surfaceInterpolationScheme.C:284-292); interpolate(rAU) is the pair's weighted value. A plain cyclicAMI
-                // takes none (its coefficient is zero). CONTROLS BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED=1: the pair's term
-                // omitted, the internal faces' kept; BRAE_CONTROL_CN_CYCLIC_EULER_FORM=1: Euler's form across the pair
+                // (surfaceInterpolationScheme.C:284-292), turned by forwardT on a rotational pair (cyclicFvPatchField.C:131-160)
+                // as flux(U.oldTime()) is; interpolate(rAU) is the pair's weighted value. A plain cyclicAMI takes none (its
+                // coefficient is zero). CONTROLS BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED=1: the pair's term omitted, the internal
+                // faces' kept; BRAE_CONTROL_CN_CYCLIC_EULER_FORM=1: Euler's form across the pair;
+                // BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED=1: ddtCorrDdt0(U)'s neighbour vector unturned
                 static const bool cnCycOmitted = std::getenv("BRAE_CONTROL_CN_CYCLIC_PAIR_OMITTED") != nullptr;
                 static const bool cnCycEuler = std::getenv("BRAE_CONTROL_CN_CYCLIC_EULER_FORM") != nullptr;
+                static const bool ddt0UUnrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED") != nullptr;
                 if (hasCyclic_ && cyc_.phi.size() && !cnCycOmitted)
                 {
                     if (cnCorrDphidt0Cyc_.size() != cyc_.phi.size() || cycPhiOld_.size() != cyc_.phi.size()
@@ -4318,7 +4372,14 @@ SimplecSnGrad simplecSnGrad(
                     }
                     DeviceBuffer<scalar> rAUfCyc, f0Cyc, effCyc, noIntCyc;
                     deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);
-                    deviceCyclicFluxTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    if (cyc_.rotational && !ddt0UUnrotated)
+                    {
+                        deviceCyclicFluxRotTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    }
+                    else
+                    {
+                        deviceCyclicFluxTo(cyc_, cnCorrDdt0U_[0], cnCorrDdt0U_[1], cnCorrDdt0U_[2], f0Cyc);
+                    }
                     const scalar rDtCyc = cnCycEuler ? scalar(1)/deltaT_ : rDtCoef;
                     const scalar w0Cyc = cnCycEuler ? scalar(0) : w0;
                     deviceCopy(effCyc, cycPhiOld_);
@@ -7589,6 +7650,38 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
+        // ...and the nut wall functions' y, turbulenceModel::y_ (nearWallDist), which OpenFOAM recalculates at the turbulence
+        // correction whenever the mesh is changing (turbulenceModel.C:92-98, nearWallDist::correct), before correctNut evaluates
+        // the wall function; bndY_ is read only there. brae built it once, while the patches' deltaCoeffs follow the move: on
+        // movingCone's piston after one step y was the start's 1.6667e-05 against the moved 1.7282e-05, and in the viscous
+        // sublayer, where nut ~ nu*(1/(y*deltaCoeffs) - 1), SpalartAllmaras' wall nut was 3.69e-07 where OpenFOAM's is 5.93e-10
+        // (Arrhenius 6228076). CONTROL BRAE_CONTROL_WALL_FUNCTION_Y_STALE=1: the start's y, as before.
+        static const bool yStale = std::getenv("BRAE_CONTROL_WALL_FUNCTION_Y_STALE") != nullptr;
+        if (!yStale && bndY_.size() > 0)
+        {
+            const std::vector<std::vector<scalar>> yW = nearWallDist(m, g, fvp);
+            const std::vector<label> isW = bndIsWall_.host();
+            std::vector<scalar> yv;
+            yv.reserve(isW.size());
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    const bool wall = yv.size() < isW.size() && isW[yv.size()] != 0;
+                    yv.push_back(wall ? yW[pi][i] : 0.0);
+                }
+            }
+            if (yv.size() != isW.size())
+            {
+                throw std::logic_error("refreshWallData: " + std::to_string(yv.size()) + " boundary faces for "
+                                       + std::to_string(isW.size()) + " in the wall mask");
+            }
+            bndY_.copyFrom(yv);
+        }
     }
 
     void DeviceSimpleSolver::oldFluxesFromFaceVelocity()
@@ -8663,6 +8756,136 @@ SimplecSnGrad simplecSnGrad(
         {
             deviceSmagorinskyNut(nB, gradB, smallB, ctl_.smagCoeffs, lesNutCalcB_, &smallB);
         }
+    }
+
+    // The geometric LES width the case's `delta` selects, as the constructor takes it: maxDeltaxyz, or cubeRootVol; under
+    // vanDriest the width it wraps, always. Empty when cbrt(V) is cubeRootVol (deltaCoeff 1 on a 3-D mesh), which every
+    // consumer then takes from the current volumes in its own kernel, and under IDDES (IDDESDelta builds its own).
+    std::vector<scalar> DeviceSimpleSolver::lesGeometricWidth(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp) const
+    {
+        static const bool deltaCbrt = std::getenv("BRAE_CONTROL_LES_DELTA_CBRT") != nullptr;
+        if (ctl_.lesDeltaMax)
+        {
+            return cellMaxDeltaFaceNormal(m, g, ctl_.lesDeltaCoeff);
+        }
+        if (ctl_.lesVanDriest)
+        {
+            return cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff);
+        }
+        if (deltaCbrt || ctl_.iddes)
+        {
+            return {};
+        }
+        const cpu::LESdelta::GeometricDirections gd = cpu::LESdelta::geometricDirections(m, fvp);
+        if (ctl_.lesCubeRootCoeff != scalar(1) || gd.nD == 2)
+        {
+            return cpu::LESdelta::cubeRootVol(m, g, fvp, ctl_.lesCubeRootCoeff);
+        }
+        return {};
+    }
+
+    // The LES width on a moved mesh. OpenFOAM recomputes it in LESModel::correct, when the mesh is changing
+    // (cubeRootVolDelta.C, maxDeltaxyz.C: correct()), and vanDriest's wall distance at every move (wallDistAddressing::
+    // movePoints; vanDriest's wallDistAddressing::New(mesh) takes the constructor's updateInterval 1, wallDistAddressing.H:220,
+    // not the case's wallDist entry) and its geometric width at its own correct (vanDriestDelta::correct). brae computed
+    // both once, at the start. vanDriest's are read only by its calcDelta, so they are rebuilt here; a plain width
+    // is also read by DEShybrid in the momentum equation, before the correction, so it takes effect at the next turbulence
+    // correction (takeLesWidthAfterMove), as OpenFOAM's. A width brae takes as cbrt(V) in the kernels (empty lesDelta_)
+    // follows the moved volumes by itself. CONTROL BRAE_CONTROL_LES_GEOMETRY_FROZEN=1: the start's, as before.
+    // CONTROL BRAE_CONTROL_LES_WIDTH_AT_MOVE=1: the moved width taken at the move, so DEShybrid reads it a correction early.
+    void DeviceSimpleSolver::refreshLesGeometry(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp)
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_LES_GEOMETRY_FROZEN") != nullptr;
+        static const bool atMove = std::getenv("BRAE_CONTROL_LES_WIDTH_AT_MOVE") != nullptr;
+        if (frozen || !ctl_.turbulent)
+        {
+            return;
+        }
+        if (ctl_.lesVanDriest)
+        {
+            vdGeom_.copyFrom(lesGeometricWidth(m, g, fvp));
+            std::vector<label> cellWall;
+            vdY_.copyFrom(cellWallDist(m, g, fvp, nullptr, nullptr, true, nullptr, nullptr, &cellWall));
+            vdCellWall_.copyFrom(cellWall);
+            return;
+        }
+        if ((ctl_.les || ctl_.des) && lesDelta_.size() > 0)
+        {
+            lesWidthMoved_.copyFrom(lesGeometricWidth(m, g, fvp));
+            lesWidthStale_ = true;
+            if (atMove)
+            {
+                takeLesWidthAfterMove();
+            }
+        }
+    }
+
+    // LESModel::correct's delta().correct(), on a mesh that moved since the last one: the width refreshLesGeometry staged.
+    // DEShybrid's held width, when it holds one, is taken here too: the width this correction computes is the one the next
+    // momentum equation reads
+    void DeviceSimpleSolver::takeLesWidthAfterMove()
+    {
+        if (desWidthHeld_.size() > 0)
+        {
+            holdDesHybridWidth();
+        }
+        if (!lesWidthStale_)
+        {
+            return;
+        }
+        deviceCopy(lesDelta_, lesWidthMoved_);
+        lesWidthStale_ = false;
+    }
+
+    // The delta field DEShybrid's entry names (DEShybrid's lookupObject(deltaName_)): `hmax`, IDDESDelta's (refused without
+    // IDDES, where OpenFOAM's lookup fails); `delta`, the LES model's -- IDDESDelta's own under IDDES, else lesDelta_ (empty:
+    // cubeRootVol, as the sensor's kernel takes it from the volumes). The scheme must agree with the model rather than pick a
+    // second, different width. CONTROL BRAE_CONTROL_DESHYBRID_LES_DELTA=1: lesDelta_ whatever the entry names, as before
+    const DeviceBuffer<scalar>* DeviceSimpleSolver::desHybridDelta() const
+    {
+        static const bool lesDeltaOnly = std::getenv("BRAE_CONTROL_DESHYBRID_LES_DELTA") != nullptr;
+        if (!lesDeltaOnly && ctl_.desCoeffs.deltaField == 1)
+        {
+            if (!ctl_.iddes)
+            {
+                throw std::runtime_error("brae: div(phi,U) Gauss DEShybrid names `hmax`, a field only IDDESDelta "
+                                         "registers; OpenFOAM's lookup fails without it, and so does brae.");
+            }
+            return &hmax_;
+        }
+        if (!lesDeltaOnly && ctl_.iddes)
+        {
+            return &iddesDelta_;
+        }
+        return &lesDelta_;
+    }
+
+    // DEShybrid looks the LES delta up in the momentum equation (DEShybrid.H calcBlendingFactor), before LESModel::correct
+    // recomputes it on the moved mesh (cubeRootVolDelta.C:128-134, IDDESDelta.C:194-201, each only when the mesh is
+    // changing), so it reads the width of the last correction. A width brae holds as a field is staged that way
+    // (takeLesWidthAfterMove). cbrt(V), which the sensor takes from the volumes, and IDDES's hmax and delta, which
+    // refreshWallDistance rebuilds at the move, were read as moved; they are held here, before the time loop and at each
+    // turbulence correction. CONTROL BRAE_CONTROL_DESHYBRID_WIDTH_AT_MOVE=1: not held, the moved mesh's, as before.
+    void DeviceSimpleSolver::holdDesHybridWidth()
+    {
+        static const bool atMove = std::getenv("BRAE_CONTROL_DESHYBRID_WIDTH_AT_MOVE") != nullptr;
+        if (!ctl_.desHybrid || atMove)
+        {
+            return;
+        }
+        const DeviceBuffer<scalar>* dd = desHybridDelta();
+        if (dd == &lesDelta_ && lesDelta_.size() > 0)
+        {
+            return;
+        }
+        desWidthIsVolume_ = dd->size() == 0;
+        deviceCopy(desWidthHeld_, desWidthIsVolume_ ? dm_.V : *dd);
     }
 
     void DeviceSimpleSolver::updateVanDriestDelta()

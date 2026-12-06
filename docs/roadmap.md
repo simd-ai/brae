@@ -37,19 +37,17 @@ Ordered by value against cost, not by ambition.
   tightly, it settles on another steady state: nut 2.3e-02, epsilon 6.2e-03, U 2.6e-04 from OpenFOAM, where the CUDA
   arm is within 7.4e-07. The same at every release since 2026-11-14. On aerofoilNACA0012 both drivers sit equally
   close (OpenFOAM itself stalls near 1e-05), and on the laminar rhoBox they agree. Not localised.
-- **`CrankNicolson` with a coupled pair, what remains** — refused by name: such a mesh that moves, a `cyclicACMI`, and
-  a rotational cyclic. A static mesh with a translational cyclic or cyclicAMI runs (resolved below).
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, and a
+  `cyclicACMI`. A static mesh with a cyclic, rotational or translational, or a cyclicAMI, and a moving mesh with a
+  cyclicAMI, run (resolved below).
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
   OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
-- **vanDriest's wall distance on a moving mesh** — computed once; OpenFOAM recomputes it at every motion.
-  (`kOmegaSST`'s and Spalart-Allmaras' wall distance is recomputed.)
-- **A moving mesh's restart, what remains** — refused by name: a solid body's restart under any scheme, and a
-  restart from a write without the scheme's levels: under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together
-  or neither; under CrankNicolson, `meshPhi`, `V0`, `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of
-  the solid-body motion functions brae has `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by
-  name.
+- **A moving mesh's restart, what remains** — refused by name: a restart from a write without the scheme's levels:
+  under backward, `meshPhi` and `V0`, and `U_0` and `Uf_0` together or neither; under CrankNicolson, `meshPhi`, `V0`,
+  `U_0`, `meshPhiCN_0`, `ddtCorrDdt0(U)` and `ddtCorrDdt0(Uf)`. Of the solid-body motion functions `pimpleFoam` takes
+  `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by name.
 - **`rhoCentralFoam` on a moving mesh, tight solves** — `rho_central_moving_vs_openfoam` stays in the known-red set. Its
   iteration counts part from OpenFOAM serial's at the first mesh-motion solve (`cellMotionUx`, PCG to 1e-14). Two
   operation orders are localised: the laplacian coefficient's product order, and the form of the patch `deltaCoeffs`.
@@ -65,10 +63,39 @@ Ordered by value against cost, not by ambition.
   1e-11 and angledDuctExplicitFixedCoeff (44.5°) within 1e-9, each with `corrected` schemes. On a box sheared 16°
   with `corrected` schemes U, p, T and rho are within 3e-11 of OpenFOAM over three iterations, where OpenFOAM's own
   `orthogonal` and `corrected` runs part by 1.7e-4.
+- **`DEShybrid` on a mesh whose cells change shape** — the momentum equation reads the width the last turbulence
+  correction computed, as OpenFOAM's does, for every width: `cubeRootVol` with deltaCoeff 1 on a 3-D mesh, which brae
+  takes from the volumes, and IDDES's `hmax` and `delta` were read as moved. On a 3-D movingCone U, p, phi and nut were
+  3.7e-5 to 3.8e-4 from OpenFOAM after six steps; now within 2.4e-9.
+- **`DEShybrid`'s blend, and linearUpwind across a cyclicAMI** — `DEShybrid` puts its linear share in the matrix and
+  its factor times linearUpwind's correction in the source, across coupled pairs too, as OpenFOAM assembles it; brae
+  assembled an upwind matrix and carried the whole blend explicitly. linearUpwind's correction across a non-matching
+  cyclicAMI takes the neighbour's interpolated delta against its interpolated gradient, where brae interpolated their
+  products. On movingCone and on a cyclic and a cyclicAMI channel U, p, phi and nut were 7.3e-3 to 4.4e-1 from OpenFOAM
+  after six steps; now within 1.9e-9. On movingCone moving, with a width held as a field, 1.7e-9: the momentum
+  equation reads the last turbulence correction's width, as OpenFOAM's.
+- **Velocity wall functions where a wall moves** — `nutUSpaldingWallFunction`, `nutUWallFunction` and
+  `nutUBlendedWallFunction` take the wall cell's velocity less the wall's (the blended one its tangential part), and on
+  a moving mesh the moved mesh's wall distance, as OpenFOAM does; `pimpleFoam` makes nut's patch values before the time
+  loop, as `turbulence->validate()` does. A moving lid was seen as a wall at rest, and the blended law took the normal
+  part too: on the cavity nut was up to 26 from OpenFOAM after six steps, and on movingCone's moving wall 11.5; now
+  within 9.3e-9.
+- **The LES width and vanDriest's wall distance on a moving mesh** — `pimpleFoam` recomputes vanDriest's wall
+  distance, nearest wall and geometric width at every motion, and an LES width it holds as a field (`cubeRootVol` with a
+  deltaCoeff other than 1 or on a 2-D mesh, `maxDeltaxyz`) at the next turbulence correction, as OpenFOAM does. They were
+  computed once: on movingCone nut was 1.0e-2 (vanDriest) and 8.5e-3 (`cubeRootVol`) from OpenFOAM after six steps;
+  now within 2.1e-9.
+- **A solid body's restart** — `pimpleFoam` restarts a solid body's motion under Euler, backward and CrankNicolson,
+  from the same writes as a `velocityComponentLaplacian` mesh. The motion keeps no state of its own: the mesh moves from
+  the written points to `constant/polyMesh`'s, transformed at the new time, as OpenFOAM's `solidBodyMotionSolver` does.
+  It was refused by name under every scheme. On movingCone moved whole, restarts both ways are within 1.3e-9 of
+  OpenFOAM's own restart; on mixerVesselAMI2D's rotor, under Euler and backward, within 2.3e-5, as its continuous run is.
 - **`ddtCorr` across a rotational cyclic** — under Euler and backward `pimpleFoam` builds the pair's flux of the old
   velocity with the neighbour's vector turned by the pair's rotation, as OpenFOAM interpolates it. It took the vector
   unturned: on a 30° sector with a swirl, U, p and phi were 37 (Euler) and 56 (backward) from OpenFOAM after six
-  steps, and continuity was lost across the pair; now within 7.0e-13.
+  steps, and continuity was lost across the pair; now within 7.0e-13. Under CrankNicolson, which was refused by name
+  there, the flux of `ddtCorrDdt0(U)` takes the same turn: at off-centring 0.9 and 1, continuous and restarted both
+  ways, within 8.6e-13 of OpenFOAM (8.3 with that vector unturned).
 - **Mesh update controls** — every `updateControl` OpenFOAM executes moves a `pimpleFoam` mesh as OpenFOAM's
   `timeControl` does, continuous and restarted: `always`, `timeStep` (also when the control is absent), `runTime`,
   `adjustableRunTime`, `writeTime`/`outputTime`, `none` and `onEnd` (#164, #167). Under `moveMeshOuterCorrectors`, a
@@ -109,7 +136,9 @@ Ordered by value against cost, not by ambition.
   gated on a laplacian-moved mesh; they were refused by name until a gate held them. movingCone moved whole under
   `oscillatingLinearMotion`, continuous and under an adjustable time step, is within 7.2e-10 of OpenFOAM under
   backward and 3.3e-9 under CrankNicolson 0.9 and 1. mixerVesselAMI2D's rotor under backward is within 2.3e-5, as
-  under Euler (the cyclicAMI's weights). CrankNicolson on a moving mesh with a pair stays refused (above).
+  under Euler (the cyclicAMI's weights). Under CrankNicolson the rotor runs too: OpenFOAM zeroes the correction on
+  every cyclicAMI patch, moving or not, and brae refused it by name. At off-centring 0.9 and 1 it is within 2.5e-5 of
+  OpenFOAM, as under Euler; with the cyclicAMI's term applied it would be 1.8 to 2.5 off.
 - **Euler restart from a write that holds `V0`** — once a run holds old-old volumes (a restart from a backward or
   CrankNicolson write), OpenFOAM writes `V0` at every write under Euler too, and a step that does not move the mesh reads
   it. brae wrote `V0` under backward and CrankNicolson only, so a restart from its Euler write took the current volumes:
@@ -170,6 +199,13 @@ Ordered by value against cost, not by ambition.
 - **Extreme aspect ratio (AR ≳ 1000)** — the steady solve can settle differently on sliver cells; use the same
   under-relaxation as OpenFOAM.
 - On hard steady cases (bluff-body aero), brae plateaus its residual exactly as OpenFOAM does.
+- **A limiter's tie on a uniform start** — a field that starts uniform under `limitedLinear` (nuTilda, k or omega
+  from rest) gives the limiter a tie that rounding decides, and the first steps can part from OpenFOAM's in that field
+  and grow: on movingCone under SpalartAllmaras nuTilda was 4.0e-3 from OpenFOAM after six steps, 2.9e-12 under
+  `upwind` and 3.4e-12 from a start that is not uniform.
+- **A tie for the nearest wall** — a cell equidistant to the last bit from two wall faces takes vanDriest's `ystar`
+  from either, as the rounding of the mesh's points falls. On mixerVesselAMI2D's rotor, whose rotated points are
+  within one ulp of OpenFOAM's, that is one cell a step, with nut up to 60 % off there; every other cell agrees.
 
 **Brae never guesses.** If a model, boundary condition or scheme is not supported it stops at start-up naming
 exactly what it found, so you never get a silently wrong result. The exceptions are deliberate and announced in a
