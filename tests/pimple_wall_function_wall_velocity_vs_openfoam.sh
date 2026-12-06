@@ -9,8 +9,11 @@
 # (turbulenceModel.C:92-98); brae built it once while the patches' deltaCoeffs followed the move (refreshWallData).
 # nutUBlendedWallFunction takes the TANGENTIAL part of that difference, `Up -= n*(n & Up)` (C:88-89); brae took the whole of
 # it, a wall at rest or not, which only the cells where the flow turns into a wall see: the cavity's corners.
-# And the first step's momentum equation reads nut's patch values as turbulence->validate() made them before the time loop,
-# on the walls' velocities and the mesh as read; brae made them at that first assembly, after the first move.
+# And the first step's momentum equation reads nut's patch values as turbulence->validate() (pimpleFoam.C:110) made them before
+# the time loop, on the walls' velocities and the mesh as read; brae made them at that first assembly, after the first move.
+# validate() reads the fields' patch values as stored: an inletOutlet's the file's `value`, and U's own where the SST patch nut
+# takes grad(U). Those two are held where a start reads a developed field, by pimple_des_step, pimple_tjunction_sa and _sst
+# and pimple_fixed_restart (controls BRAE_CONTROL_NUT_VALIDATE_CONSTRUCTION_COEFFS=1 and BRAE_CONTROL_SST_PATCH_NUT_U_SEED=1).
 #
 # THE CASES, every solve tight, six steps, every step written:
 #   SCS  pisoFoam/RAS/cavity under pimpleFoam (PISO renamed PIMPLE, one outer corrector), its lid a fixedValue (1 0 0) wall on a

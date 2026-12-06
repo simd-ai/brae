@@ -2459,10 +2459,15 @@ SimplecSnGrad simplecSnGrad(
     // it sets (solveMomentumPredictor, correctTurbulence) run after that call either way. Without it, the evaluation took an
     // inletOutlet face's construction coefficients (fixedValue(inletValue)) where validate() reads the stored value: restarts
     // and starts from a developed field moved, pimple_tjunction_sst_vs_openfoam's restart by 5.6e-03 and
-    // pimple_des_step_vs_openfoam by 1.1e-03 (Arrhenius 6230035).
+    // pimple_des_step_vs_openfoam by 1.1e-03 (Arrhenius 6230035). CONTROL BRAE_CONTROL_NUT_VALIDATE_CONSTRUCTION_COEFFS=1: the
+    // evaluation without it, as at 80b5e86b.
     void DeviceSimpleSolver::validateNutBoundary()
     {
-        enterOpenFoamUpdatePoints();
+        static const bool constructionCoeffs = std::getenv("BRAE_CONTROL_NUT_VALIDATE_CONSTRUCTION_COEFFS") != nullptr;
+        if (!constructionCoeffs)
+        {
+            enterOpenFoamUpdatePoints();
+        }
         refreshNutBoundary();
     }
 
