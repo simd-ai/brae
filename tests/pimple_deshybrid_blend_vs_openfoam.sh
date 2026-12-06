@@ -47,7 +47,12 @@
 #   BRAE_CONTROL_DESHYBRID_INTERFACE_LINEARUPWIND=1   HC, HC0, HA, HA0: the pair's faces upwind with the whole linearUpwind
 #                                                     correction, as before, the internal faces blended
 #   BRAE_CONTROL_AMI_LINEARUPWIND_PRODUCT=1           HA, LA: the interpolated products across the cyclicAMI, as before
-# MEASURED: MEASURED_TEXT
+# MEASURED (one GH200 on Arrhenius, OpenFOAM v2412 serial, job 6230735), every arm's worst entry: HS 1.5e-09, H0 1.5e-09,
+# HH 1.9e-09 (all p); HC 2.0e-11, HC0 2.0e-11, HA 1.5e-10, HA0 5.8e-10, LA 3.4e-10 (all p). BM 2e-8 and BC 6e-9, ten times
+# their worst, rounded up. Red: the premises 1.8e-02 to 4.1e-01; DESHYBRID_DEFERRED 7.3e-03 (HH) to 4.3e-01 (HA);
+# DESHYBRID_INTERFACE_LINEARUPWIND 3.2e-02 (HC) to 1.2e-01 (HA); AMI_LINEARUPWIND_PRODUCT 2.1e-03 (HA), 8.5e-03 (LA).
+# Develop fee91152 fails every arm: HS 3.5e-02, H0 1.2e-02, HH 7.3e-03, HC 9.9e-02, HC0 9.3e-02, HA 4.4e-01, HA0 2.3e-01,
+# LA 8.5e-03.
 # BRAE_DHB_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_DHB_KEEP keeps the work.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -56,8 +61,8 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 # M's arms and the channels' (CYC, AMI): see MEASURED above
-BM=${BRAE_DHB_BOUND:-report}
-BC=${BRAE_DHB_BOUND:-report}
+BM=${BRAE_DHB_BOUND:-2e-8}
+BC=${BRAE_DHB_BOUND:-6e-9}
 FIELDS='U p phi nut nuTilda'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }
