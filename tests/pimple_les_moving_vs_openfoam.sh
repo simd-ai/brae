@@ -25,7 +25,10 @@
 # internal at 1e-05, so BOUND 3e-8 is ten times the worst, rounded up. Develop fee91152: MV 1.0e-02, MC 8.5e-03, both nut
 # internal at 3e-05; the control reads the same on each.
 #
-# DD_MEASURED
+# DD needs the DEShybrid and wall-function corrections beside this gate's: brae was 1.0e-02 from OpenFOAM on it with the mesh
+# held still and 6.1e-02 moving, whatever the width (Arrhenius 6227779, 6227903). MEASURED with them (jobs 6232853, 6232861):
+# DD 1.7e-09 (p internal at 1e-05), so BD 2e-8, ten times that, rounded up; LES_GEOMETRY_FROZEN 1.2e-04 and
+# LES_WIDTH_AT_MOVE 2.9e-05 on it.
 #
 # NOT AN ARM: mixerVesselAMI2D's rotor under rotatingMotion, with MV's vanDriest. Its O-grid puts cells midway between the two
 # faces of a blade, equidistant to 1 ulp (cells 708, 575, 1151, 396: (d2 - d1)/d1 from 0 to 6e-16), and which face the wave
@@ -43,7 +46,7 @@ BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_LMV_BOUND:-3e-8}
-BD=${BRAE_LMV_BOUND:-report}
+BD=${BRAE_LMV_BOUND:-2e-8}
 FIELDS='U p phi nut'
 DDT=Euler
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
