@@ -5873,18 +5873,34 @@ SimplecSnGrad simplecSnGrad(
             for (const auto& a : amis) amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
         }
 
-        // 1c. A cyclic pair's geometry. fvMesh::movePoints recomputes every coupled patch's areas, weights and deltas
-        //     (cyclicPolyPatch::movePoints -> calcGeometry); a pair's own face order and addressing do not change. brae
-        //     built the pair once, at construction, so on a mesh that turns it kept the start's area vectors: a 30-degree
-        //     sector rotated whole about its axis (rotatingMotion, omega 1) was U 2.7e-3 and p 3.5e-2 from OpenFOAM over six
-        //     steps under Euler, with its Uf turned (Arrhenius 6261395); a pair moved by translation keeps its areas, 2.3e-11.
-        //     The pair's flux is carried across, as the AMI's is. CONTROL BRAE_CONTROL_MOVING_CYCLIC_GEOMETRY_STALE=1: the
-        //     start's geometry kept, as before
+        // 1c. A cyclic pair's geometry. fvMesh::movePoints recomputes every coupled patch's areas, weights and deltas, and a
+        //     cyclic's transform (cyclicPolyPatch::movePoints -> calcTransforms, cyclicPolyPatch.C:1001-1009); a pair's own
+        //     face order and addressing do not change. brae built the pair once, at construction, so on a mesh that turns it
+        //     kept the start's area vectors: a 30-degree sector rotated whole about its axis (rotatingMotion, omega 1) was U
+        //     2.7e-3 and p 3.5e-2 from OpenFOAM over six steps under Euler, with its Uf turned (Arrhenius 6261395); a pair
+        //     moved by translation keeps its areas, 2.3e-11. A rotational pair's transform is OpenFOAM's own formula on the
+        //     moved faces (openfoamRotationalForwardT), about the boundary file's centre and axis, which do not move: a
+        //     rotation about that axis keeps it, a translation does not. The pair's flux is carried across, as the AMI's is.
+        //     CONTROL BRAE_CONTROL_MOVING_CYCLIC_GEOMETRY_STALE=1: the start's geometry and transform kept, as before.
+        //     CONTROL BRAE_CONTROL_MOVING_CYCLIC_TRANSFORM_BUILDER=1: the moved faces' transform by brae's start-up formula
+        //     (the angle between the two halves' first faces), which a translation does not move as OpenFOAM's does
         static const bool cyclicGeometryStale = std::getenv("BRAE_CONTROL_MOVING_CYCLIC_GEOMETRY_STALE") != nullptr;
+        static const bool cyclicTransformBuilder = std::getenv("BRAE_CONTROL_MOVING_CYCLIC_TRANSFORM_BUILDER") != nullptr;
         if (hasCyclic_ && !cyclicGeometryStale)
         {
             DeviceBuffer<scalar> phiKeep = std::move(cyc_.phi);
-            const std::vector<CyclicInterface> cyclics = buildCyclicInterfaces(m, g, fvp);
+            std::vector<CyclicInterface> cyclics = buildCyclicInterfaces(m, g, fvp);
+            for (CyclicInterface& ci : cyclics)
+            {
+                if (ci.translational || ci.ami || cyclicTransformBuilder)
+                {
+                    continue;
+                }
+                const FvPatch& P = fvp[static_cast<std::size_t>(ci.patch)];
+                const FvPatch& N = fvp[static_cast<std::size_t>(ci.nbrPatch)];
+                ci.forwardT = openfoamRotationalForwardT(m.patches()[static_cast<std::size_t>(ci.patch)], P, N, g);
+                layCyclicFaces(ci, P, N, g);
+            }
             cyc_ = buildDeviceCyclic(cyclics, g, fvp);
             if (phiKeep.size() == cyc_.phi.size())
             {
@@ -5912,33 +5928,9 @@ SimplecSnGrad simplecSnGrad(
                 deviceCopy(amiFluxUold_, ami_.phi);
                 deviceCopy(ami_.phi, keep);
             }
-            if (hasCyclic_ && cyc_.phi.size() && !cyclicGeometryStale)
-            {
-                // ...and across a cyclic pair, whose areas move too (1c): flux(U.oldTime()) and backward's
-                // flux(U.oldTime().oldTime()), formed as advanceTime forms them (the neighbour's vector turned on a
-                // rotational pair)
-                static const bool uoldUnrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED") != nullptr;
-                DeviceBuffer<scalar> keep;
-                deviceCopy(keep, cyc_.phi);
-                auto pairFlux = [&](const DeviceBuffer<scalar>* u, DeviceBuffer<scalar>& out)
-                {
-                    if (cyc_.rotational && !uoldUnrotated)
-                    {
-                        deviceCyclicFluxRot(cyc_, u[0], u[1], u[2]);
-                    }
-                    else
-                    {
-                        interfaceFlux(cyc_, u[0], u[1], u[2]);
-                    }
-                    deviceCopy(out, cyc_.phi);
-                };
-                pairFlux(Uold_, cycFluxUold_);
-                if (cycFluxUold2_.size() == cycFluxUold_.size() && Uold2_[0].size() == Uold_[0].size() && Uold2_[0].size() > 0)
-                {
-                    pairFlux(Uold2_, cycFluxUold2_);
-                }
-                deviceCopy(cyc_.phi, keep);
-            }
+            // A cyclic pair's flux(U.oldTime()) is not formed again: a mesh with a cyclic moves here only as a solid body
+            // (velocityComponentLaplacian refuses a cyclic's point patch by name), whose second update in a step puts every
+            // point where the first did
         }
 
         // 2. meshPhi = sweptVol/deltaT, per face (OF fvMesh::movePoints stores this as mesh.phi()).
