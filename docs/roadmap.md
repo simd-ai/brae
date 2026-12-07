@@ -58,6 +58,17 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **A moving mesh with a cyclic pair** — Euler and backward run across a translational or rotational cyclic on a
+  moving mesh, as OpenFOAM does; backward there was refused by name. Four things differed on a pair: a move kept the
+  pair's starting areas, weights, deltas and transform, where `cyclicPolyPatch::movePoints` recomputes them (the
+  transform about the fixed `rotationCentre`, so a rotational pair moved across its axis takes another one); `Uf`
+  interpolated a rotational pair's velocity component by component, where OpenFOAM turns the neighbour's; `pEqn`
+  adjusted the absolute flux where OpenFOAM adjusts the relative one (`pEqn.H`), which stopped a sector moved across
+  its axis by name; and the non-orthogonal correction took a scalar's neighbour gradient unturned across a rotational
+  pair, wherever the pair's correction vectors are not zero, a static mesh's included. Each alone, on a sector rotated
+  about its axis or moved across it: p 9.7 from OpenFOAM after two steps (`Uf` unturned), 3.5e-2 (the start's
+  geometry), 1.9e-4 (the gradient unturned), and the stop. Now every entry of U, p, phi, Uf and meshPhi is within
+  6.5e-11 over six steps, restarts included. CrankNicolson there stays refused (above).
 - **Non-orthogonal meshes, compressible** — the entry no longer held. `rhoSimpleFoam` is held to OpenFOAM on
   non-orthogonal meshes by its tutorial gate, both arms, iterations 1 to 3: aerofoilNACA0012 (30.2° at most) within
   1e-11 and angledDuctExplicitFixedCoeff (44.5°) within 1e-9, each with `corrected` schemes. On a box sheared 16°

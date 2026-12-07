@@ -72,10 +72,16 @@ v2412 on `pimpleFoam/laminar/movingCone` (the piston) and `mixerVesselAMI2D` (th
 | `velocityComponentLaplacian` | ✓ | ✓ | ✓ |
 | `solidBody` | ✓ | ✓ | ✓ |
 
-On a moving mesh with a `cyclic` pair, CrankNicolson's `ddtCorr` is refused by name: it reads the pair's face velocity
-two time levels back, which brae does not carry. With a `cyclicAMI` (a rotor inside an AMI, say) it runs: OpenFOAM
-zeroes the correction on every cyclicAMI patch, moving or not. Of the solid-body
-motion functions `pimpleFoam` takes `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by name.
+On a moving mesh with a `cyclic` pair, translational or rotational, Euler and backward run. Each move recomputes the
+pair's areas, weights, deltas and transform, the transform by OpenFOAM's own formula about the boundary file's
+`rotationCentre` and `rotationAxis`, which do not move; on a rotational pair `Uf` takes the neighbour's velocity turned.
+Gated against OpenFOAM on a channel moved along its axis and a sector rotated about its axis and moved across it: every
+entry of U, p, phi, Uf and meshPhi within 7e-10 over six steps, backward's restart included. CrankNicolson's `ddtCorr`
+there is refused by name: it reads the pair's face velocity two time levels back, which brae does not carry. A
+`velocityComponentLaplacian` motion on a mesh with a cyclic is refused by name (the cyclic's point patch). With a
+`cyclicAMI` (a rotor inside an AMI, say) CrankNicolson runs: OpenFOAM zeroes the correction on every cyclicAMI patch,
+moving or not. Of the solid-body motion functions `pimpleFoam` takes `oscillatingLinearMotion` and `rotatingMotion`;
+any other is refused by name.
 
 - **Update controls.** `updateControl` and `updateInterval` decide which steps move the mesh, as `timeControl` does
   (`always`, `timeStep`, `runTime`, `adjustableRunTime`, `writeTime`, `none`, `onEnd`), continuous and restarted;
