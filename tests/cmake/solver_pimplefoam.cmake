@@ -455,6 +455,12 @@ set_tests_properties(pimple_rotational_cyclic_ddtcorr_vs_openfoam PROPERTIES SKI
 add_test(NAME pimple_moving_cyclic_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_cyclic_vs_openfoam.sh)
 set_tests_properties(pimple_moving_cyclic_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+# A scalar's gradient across a rotational pair: a 30-degree sector graded around its axis, its sides a rotational cyclic and
+# a rotational cyclicAMI, a swirl and a scalarTransport tracer, six steps; every entry of U, p, phi and T against OpenFOAM
+# within 1e-11 (Arrhenius 6263335: 9.4e-13), T written at OpenFOAM's digits, premises and six controls.
+add_test(NAME pimple_rotational_pair_gradient_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_rotational_pair_gradient_vs_openfoam.sh)
+set_tests_properties(pimple_rotational_pair_gradient_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 
 # A translational cyclicAMI, its separationVector read: a channel graded differently at its inlet and outlet, every entry of p
 # and U (the AMI patches' own included) against OpenFOAM over three steps; the control (the centroid difference) is refused.
