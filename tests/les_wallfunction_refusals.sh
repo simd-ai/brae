@@ -44,6 +44,17 @@ EOF
 sed -i 's/^application.*/application     pimpleFoam;/' "$W/system/controlDict"
 sed -i 's/^endTime.*/endTime 1e-05;/;s/^deltaT.*/deltaT 1e-05;/' "$W/system/controlDict"
 sed -i 's/default *steadyState;/default         Euler;/' "$W/system/fvSchemes"
+# the Final entries pimpleFoam solves on in PIMPLE's final iteration, as OpenFOAM's transient tutorials declare them:
+# the steady fixture has none, and OpenFOAM stops at the missing UFinal. At the end of the block, after p and U.
+python3 - "$W/system/fvSolution" <<'PY'
+import re, sys
+p = sys.argv[1]; t = open(p).read()
+final = ('\n    pFinal\n    {\n        $p;\n        relTol          0;\n    }\n'
+         '\n    "(U|k|epsilon|omega)Final"\n    {\n        $U;\n        relTol          0;\n    }\n')
+t, n = re.subn(r'(\nsolvers\s*\{.*?\n)(\}\n)', lambda m: m.group(1) + final + m.group(2), t, count=1, flags=re.S)
+assert n == 1, 'no solvers block'
+open(p, 'w').write(t)
+PY
 grep -q "Smagorinsky" "$W/constant/turbulenceProperties" || { echo "FAIL: LES mutation did not apply"; exit 1; }
 
 # ---- arm 1: the shipped nutUBlendedWallFunction must refuse, naming the function AND the model -----

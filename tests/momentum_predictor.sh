@@ -56,6 +56,9 @@ solvers
 {
     p { solver PCG; preconditioner DIC; tolerance 1e-8; relTol 0; }
     "(U|k|epsilon)" { solver PBiCGStab; preconditioner DILU; tolerance 1e-9; relTol 0; }
+    // the Final entries PIMPLE's final iteration solves on, the same settings: OpenFOAM stops without them
+    pFinal { solver PCG; preconditioner DIC; tolerance 1e-8; relTol 0; }
+    "(U|k|epsilon)Final" { solver PBiCGStab; preconditioner DILU; tolerance 1e-9; relTol 0; }
 }
 PIMPLE { nOuterCorrectors 2; nCorrectors 2; nNonOrthogonalCorrectors 0; $entry }
 relaxationFactors { equations { ".*" 1; } }
