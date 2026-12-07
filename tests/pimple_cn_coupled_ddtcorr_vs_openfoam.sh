@@ -24,6 +24,9 @@
 #   O   CYC at 0.9: brae from OpenFOAM's step 3 against OpenFOAM from the same write
 #   B   CYC at 0.9: OpenFOAM from brae's step 3 against OpenFOAM from its own
 #   AO, AB  O and B on AMI
+#   RF  CYC at 0.9: brae from its own step 3 with ddtCorrDdt0(phi)'s cyclic values taken out, refused by name with nothing
+#       written; RF0 the same with phi_0's. OpenFOAM stops on such a file (a coupled fvsPatchField's value is MUST_READ,
+#       coupledFvsPatchField.H:89); brae's reader padded the patch with zeros and ran on them
 # On the cyclicAMI patches OpenFOAM writes ddt0(U) and ddtCorrDdt0(U) with a `value` (cyclicAMIFvPatchField::write), the
 # field algebra of the old levels' stored patch values; brae writes the type alone. Neither code reads them back into a
 # result: interpolation across a coupled patch takes the neighbour's cells and the coupling coefficient is zero on a
@@ -36,6 +39,8 @@
 #   BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1      A9: the term applied across the cyclicAMI
 #   BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1      O: the start's phi_0 pair values not read
 #   BRAE_CONTROL_CN_PAIR_DPHIDT0_UNREAD=1   O: the start's ddtCorrDdt0(phi) pair values not read (left zero)
+#   BRAE_CONTROL_RESTART_COUPLED_VALUES_UNREQUIRED=1  RF and RF0: the files without the values read as zero, as before, against
+#                                                     OpenFOAM from its own step 3
 # MEASURED (Arrhenius 6210051, GH200), every arm's worst entry: C9 1.4e-11, C1 2.8e-11, A9 2.1e-10, V 3.0e-11 (write times
 # 3.7e-15), O 4.8e-12, B 1.7e-11, R 1.3e-11, AO 1.3e-11, AB 2.2e-10; BOUND 3e-9 and TIMES 4e-14, ten times the worst. Red:
 # P 15.9; CN_PAIR_OMITTED 15.9 (C9) and 13.0 (A9), as develop's binary (15.9, C1 28.3, A9 13.7); CN_CYCLIC_PAIR_OMITTED 0.10;
@@ -332,6 +337,46 @@ startFrom "$W/b_cyc9" "$T3" "$W/b_r_cyc9"
 brrun "$W/b_r_cyc9" rest
 judge "R: brae from its own step 3 against OpenFOAM from its own, steps 4-6" "$BOUND" "$W/of_r_cyc9" "$W/b_r_cyc9" "$L4"
 WORST_SKIP="$AMIFILE" restarts ami9 A
+
+# RF, RF0: a restart file without the pair's values, refused by name; the control reads it as zero, as before
+brtry() { ( cd "$1" && env "${@:3}" timeout 1200 "$BIN" -case . > "log.$2" 2>&1 ); }
+unvalue()   # <file>: take the `value` out of its two cyclic patches, inlet and outlet
+{
+    python3 - "$1" <<'EOF'
+import re, sys
+t = open(sys.argv[1]).read()
+n = 0
+for side in ('inlet', 'outlet'):
+    pat = re.compile(r'(\n    ' + side + r'\n    \{\n        type +cyclic;\n)        value +(uniform [^;]*|nonuniform List<scalar>.*?\n\)\s*);\n', re.S)
+    t, k = pat.subn(r'\1', t)
+    n += k
+assert n == 2, n
+open(sys.argv[1], 'w').write(t)
+EOF
+}
+for f in 'ddtCorrDdt0(phi)' phi_0; do
+    a=RF
+    [ "$f" = phi_0 ] && a=RF0
+    startFrom "$W/b_cyc9" "$T3" "$W/rf_$a"
+    unvalue "$W/rf_$a/$T3/$f" || { echo "FAIL: taking the pair's values out of $f"; exit 1; }
+    if brtry "$W/rf_$a" rf
+    then
+        say "$a: a restart whose $f lacks the pair's values refused by name (it ran)" FAIL
+    elif grep -q -F "$f carries no value on the cyclic patch" "$W/rf_$a/log.rf" && [ "$(tlist "$W/rf_$a")" = "$T3" ]
+    then
+        say "$a: a restart whose $f lacks the pair's values refused by name, nothing written" PASS
+    else
+        say "$a: a restart whose $f lacks the pair's values refused by name ($(grep -v NOTICE "$W/rf_$a/log.rf" | tail -1 | cut -c1-70))" FAIL
+    fi
+    cp -r "$W/rf_$a" "$W/k_unrequired_$a"
+    rm -f "$W/k_unrequired_$a/log.rf"
+    if brtry "$W/k_unrequired_$a" ctl BRAE_CONTROL_RESTART_COUPLED_VALUES_UNREQUIRED=1
+    then
+        red "control RESTART_COUPLED_VALUES_UNREQUIRED on $a" "$BOUND" "$W/of_r_cyc9" "$W/k_unrequired_$a" "$L4"
+    else
+        say "control RESTART_COUPLED_VALUES_UNREQUIRED on $a: brae runs ($(grep -v NOTICE "$W/k_unrequired_$a/log.ctl" | tail -1 | cut -c1-70))" FAIL
+    fi
+done
 
 # ---- controls ------------------------------------------------------------------------------------------------------------
 control()   # <variable> <case tag> <label>
