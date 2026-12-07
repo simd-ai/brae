@@ -72,12 +72,14 @@ v2412 on `pimpleFoam/laminar/movingCone` (the piston) and `mixerVesselAMI2D` (th
 | `velocityComponentLaplacian` | ✓ | ✓ | ✓ |
 | `solidBody` | ✓ | ✓ | ✓ |
 
-On a moving mesh with a `cyclic` pair, translational or rotational, Euler and backward run. Each move recomputes the
-pair's areas, weights, deltas and transform, the transform by OpenFOAM's own formula about the boundary file's
-`rotationCentre` and `rotationAxis`, which do not move; on a rotational pair `Uf` takes the neighbour's velocity turned.
-Gated against OpenFOAM on a channel moved along its axis and a sector rotated about its axis and moved across it: every
-entry of U, p, phi, Uf and meshPhi within 7e-10 over six steps, backward's restart included. CrankNicolson's `ddtCorr`
-there is refused by name: it reads the pair's face velocity two time levels back, which brae does not carry. A
+On a moving mesh with a `cyclic` pair, translational or rotational, Euler, backward and CrankNicolson run. Each move
+recomputes the pair's areas, weights, deltas and transform, the transform by OpenFOAM's own formula about the boundary
+file's `rotationCentre` and `rotationAxis`, which do not move; on a rotational pair `Uf` takes the neighbour's velocity
+turned. CrankNicolson's `ddtCorr` carries the pair's own values of `ddtCorrDdt0(Uf)`; a write carries them and a restart
+reads them, and a restart from a write without them is refused by name. Gated against OpenFOAM on a channel moved along
+its axis and a sector rotated about its axis and moved across it: every entry of U, p, phi, Uf and meshPhi within 7e-10
+over six steps under Euler and backward, and within 3e-9 under CrankNicolson 0.9 and 1, `ddtCorrDdt0(Uf)` and
+`meshPhiCN_0` included, restarts included. A
 `velocityComponentLaplacian` motion on a mesh with a cyclic is refused by name (the cyclic's point patch). With a
 `cyclicAMI` (a rotor inside an AMI, say) CrankNicolson runs: OpenFOAM zeroes the correction on every cyclicAMI patch,
 moving or not. Of the solid-body motion functions `pimpleFoam` takes `oscillatingLinearMotion` and `rotatingMotion`;

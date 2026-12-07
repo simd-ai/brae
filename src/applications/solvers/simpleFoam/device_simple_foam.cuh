@@ -1596,6 +1596,8 @@ private:
     // phi's, and the time index from which Uf's old-old level exists (as cnPhiOld2At_; Uf_0 written from the step after)
     bool   cnCorrUf_ = false;
     DeviceBuffer<scalar> cnCorrDUfdt0Int_[3], cnCorrDUfdt0Bnd_[3];
+    // ...and on a cyclic pair's faces, as UfOldCyc_ lays them out (cyc_ order); empty on a mesh without one
+    DeviceBuffer<scalar> cnCorrDUfdt0Cyc_[3];
     long   cnUfOld2At_ = -1;
     // Uf_0 was read at the start: its old-old level exists from there (readOldTimeIfPresent), and it is written from the first
     // restarted step. Recorded whatever the scheme: the driver reads Uf_0 before it names the scheme (setDdtScheme)

@@ -37,9 +37,13 @@ Ordered by value against cost, not by ambition.
   tightly, it settles on another steady state: nut 2.3e-02, epsilon 6.2e-03, U 2.6e-04 from OpenFOAM, where the CUDA
   arm is within 7.4e-07. The same at every release since 2026-11-14. On aerofoilNACA0012 both drivers sit equally
   close (OpenFOAM itself stalls near 1e-05), and on the laminar rhoBox they agree. Not localised.
-- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, and a
-  `cyclicACMI`. A static mesh with a cyclic, rotational or translational, or a cyclicAMI, and a moving mesh with a
-  cyclicAMI, run (resolved below).
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a `cyclicACMI`. A static or moving mesh
+  with a cyclic, rotational or translational, or with a cyclicAMI, runs (resolved below).
+- **`pcorr`'s `Final` entry in `pimpleFoam`** — OpenFOAM's `CorrectPhi` solves pcorr on `pcorrFinal`'s controls on the
+  last non-orthogonal pass (`CorrectPhi.C:108-110`, `pcorr.select(finalNonOrthogonalIter())`), every pass when there
+  are no non-orthogonal correctors, and stops when no entry matches. `pimpleFoam` reads `pcorr`'s entry, with
+  lduMatrix's defaults when there is none: a case whose `pcorr` and `pcorrFinal` differ solves on the wrong one, and a
+  case with neither runs where OpenFOAM stops. `interFoam` reads both. Found in the source; no shipped case measured.
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, a
   `scalarTransport` tracer's included, as OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
@@ -58,6 +62,20 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **A restart file without a coupled patch's values** — `pimpleFoam` read the pair's values of `phi_0`, `Uf`, `Uf_0`,
+  `meshPhi`, `meshPhiCN_0` and CrankNicolson's `ddtCorrDdt0(phi)` and `ddtCorrDdt0(Uf)` as zero when the file lacked
+  them, where OpenFOAM stops: a coupled fvsPatchField reads its `value` MUST_READ (`coupledFvsPatchField.H:89`). It
+  refuses such a file by name. On a static channel with a cyclic under CrankNicolson 0.9, restarted from brae's own
+  write with the pair's values taken out, the zeros moved the run from OpenFOAM's restart by 2.2e-1 (`ddtCorrDdt0(phi)`)
+  and 12.9 (`phi_0`); `pimple_cn_coupled_ddtcorr_vs_openfoam` holds both refusals. brae's own writes carry them. `phi`
+  itself keeps its rebuild from U where its file lacks them.
+- **CrankNicolson on a moving mesh with a cyclic pair** — it was refused by name; it runs as OpenFOAM's does. Its
+  `ddtCorr` (`CrankNicolsonDdtScheme::fvcDdtUfCorr`) reads the face velocity's own DDt0Field, `ddtCorrDdt0(Uf)` =
+  rDtCoef0*(Uf_0 - Uf_0_0) - offCentre(itself), the pair's patch values among it, dotted with the current areas. brae
+  carries them on the internal faces' clock, writes them and reads them back at a restart. Each alone, against OpenFOAM
+  over six steps: the pair's `ddtCorrDdt0(Uf)` held zero, p 1.8e-1 (a channel moved along its axis) and 7.6e-1 (a
+  sector rotated about its axis); the pair's term omitted, 7.1e-2; read as zero at a restart, 1.8. Now within 2.5e-10
+  under CrankNicolson 0.9 and 1, on those and on the sector moved across its axis, restarts included.
 - **A scalar's gradient across a rotational cyclicAMI, and a tracer's write** — the non-orthogonal correction took a
   scalar's neighbour gradient unturned across a rotational cyclicAMI, as it did across a rotational cyclic (below),
   where OpenFOAM interpolates it from the other side and then turns it (`cyclicAMIFvPatchField::patchNeighbourField`).
@@ -77,7 +95,7 @@ Ordered by value against cost, not by ambition.
   pair, wherever the pair's correction vectors are not zero, a static mesh's included. Each alone, on a sector rotated
   about its axis or moved across it: p 9.7 from OpenFOAM after two steps (`Uf` unturned), 3.5e-2 (the start's
   geometry), 1.9e-4 (the gradient unturned), and the stop. Now every entry of U, p, phi, Uf and meshPhi is within
-  6.5e-11 over six steps, restarts included. CrankNicolson there stays refused (above).
+  6.5e-11 over six steps, restarts included. CrankNicolson there: the entry above.
 - **Non-orthogonal meshes, compressible** — the entry no longer held. `rhoSimpleFoam` is held to OpenFOAM on
   non-orthogonal meshes by its tutorial gate, both arms, iterations 1 to 3: aerofoilNACA0012 (30.2° at most) within
   1e-11 and angledDuctExplicitFixedCoeff (44.5°) within 1e-9, each with `corrected` schemes. On a box sheared 16°

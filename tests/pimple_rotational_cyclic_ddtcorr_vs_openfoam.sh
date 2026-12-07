@@ -21,16 +21,18 @@
 #   R9  CrankNicolson 0.9, brae from its own third write against OpenFOAM's restart from its own, within CNBOUND
 #   B9  OpenFOAM from brae's third write against the same, within CNBOUND
 #   PC  premise: OpenFOAM's CrankNicolson 0.9 against its Euler, past 10 x CNBOUND
-#   RM  CrankNicolson 0.9 on the sector moved whole (solidBody, oscillatingLinearMotion): a moving mesh with a cyclic, whose
-#       correction reads the pair's face velocity two levels back, refused by name before anything is written
+#   RM  CrankNicolson 0.9 on the sector moved whole (solidBody, oscillatingLinearMotion), a moving mesh with a cyclic whose
+#       correction reads the pair's ddtCorrDdt0(Uf): brae against OpenFOAM within RMBOUND (refused by name before)
 # CONTROLS, each past 10 x its arm's bound: BRAE_CONTROL_ROTATIONAL_PAIR_UOLD_UNROTATED=1 (U.oldTime()'s neighbour vector
 # unturned, as before) on E and on B; BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED=1 (ddtCorrDdt0(U)'s unturned) on C9;
-# BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, as before #180) on C9.
+# BRAE_CONTROL_CN_PAIR_OMITTED=1 (CrankNicolson's correction omitted on every face, as before #180) on C9;
+# BRAE_CONTROL_CN_MOVING_PAIR_DUFDT0_ZERO=1 (the pair's ddtCorrDdt0(Uf) held zero) on RM.
 # MEASURED (Arrhenius 6210922, GH200), worst entry of each arm: E 2.1e-13, B 7.0e-13; develop 37.3 and 56.1 (its continuity
 # error 0.20 at the sixth step, the fix's 3e-15), the control 37.3 and 56.1; premise ddtCorr 0.52, backward against Euler 1.07.
 # BOUND ten times the worst, 8e-12. CrankNicolson (Arrhenius 6224989): C9 6.1e-13, C1 8.6e-13, R9 5.0e-13, B9 5.1e-13; develop
 # refused them by name; the controls 8.3 (DDT0U_UNROTATED) and 8.0 (CN_PAIR_OMITTED); premise 1.32. CNBOUND ten times the
-# worst, 9e-12. BRAE_RCD_BOUND=report prints every figure and judges none (how the bounds are measured); BRAE_RCD_KEEP keeps the
+# worst, 9e-12. RM (Arrhenius 6266018, after the pair's ddtCorrDdt0(Uf) was carried): 1.25e-11, RMBOUND 2e-10; develop
+# refused it by name. BRAE_RCD_BOUND=report prints every figure and judges none (how the bounds are measured); BRAE_RCD_KEEP keeps the
 # work directory. Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,6 +41,7 @@ OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
 BOUND=${BRAE_RCD_BOUND:-8e-12}
 CNBOUND=${BRAE_RCD_CNBOUND:-9e-12}
+RMBOUND=${BRAE_RCD_RMBOUND:-2e-10}
 [ "$BOUND" = report ] && CNBOUND=report
 FIELDS='U p phi'
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
@@ -313,7 +316,7 @@ else
     judge "B9: CrankNicolson 0.9, OpenFOAM from brae's write $T3 against OpenFOAM from its own" "$CNBOUND" "$OREF" "$(after "$W/of_cb" "$T3")"
 fi
 
-# ---- RM: CrankNicolson on a moving mesh with a cyclic is refused by name ---------------------------------------------------
+# ---- RM: CrankNicolson on a moving mesh with a cyclic, against OpenFOAM ---------------------------------------------------
 cp -r "$C" "$W/rm"
 ddt "$W/rm" "CrankNicolson 0.9"
 # the walls move with the mesh: noSlip there leaves a closed domain whose mesh flux adjustPhi cannot balance
@@ -338,15 +341,28 @@ EOF
 { hdr dictionary topoSetDict; printf 'actions\n(\n    { name all; type cellZoneSet; action new; source boxToCell; box (-9 -9 -9) (9 9 9); }\n);\n'; } \
     > "$W/rm/system/topoSetDict"
 ( cd "$W/rm" && topoSet > log.topoSet 2>&1 ) || { echo "FAIL: topoSet on the sector"; tail -3 "$W/rm/log.topoSet"; exit 1; }
-MREFUSAL='under CrankNicolson on a moving mesh with a cyclic'
+# a moving mesh's CorrectPhi solves pcorr with pcorrFinal's controls (CorrectPhi.C:108-110), which OpenFOAM requires
+python3 - "$W/rm/system/fvSolution" <<'EOF' || { echo "FAIL: adding pcorr to the moved sector"; exit 1; }
+import sys
+s = open(sys.argv[1]).read()
+j = s.index('{', s.index('solvers'))
+add = '\n    "(pcorr|pcorrFinal)" { solver PCG; preconditioner DIC; tolerance 1e-13; relTol 0; maxIter 5000; }'
+open(sys.argv[1], 'w').write(s[:j + 1] + add + s[j + 1:])
+EOF
+cp -r "$W/rm" "$W/of_rm"
+cp -r "$W/rm" "$W/k_rm"
+ofrun "$W/of_rm"
 if brrun "$W/rm"
 then
-    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name (it ran)" FAIL
-elif grep -q "$MREFUSAL" "$W/rm/log" && [ -z "$(tlist "$W/rm")" ]
-then
-    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name, nothing written" PASS
+    judge "RM: CrankNicolson 0.9 on the sector moved whole, brae against OpenFOAM, six steps" "$RMBOUND" "$W/of_rm" "$W/rm"
+    if brrun "$W/k_rm" BRAE_CONTROL_CN_MOVING_PAIR_DUFDT0_ZERO=1
+    then
+        red "control CN_MOVING_PAIR_DUFDT0_ZERO on RM" "$RMBOUND" "$W/of_rm" "$W/k_rm"
+    else
+        say "control CN_MOVING_PAIR_DUFDT0_ZERO on RM: brae runs ($(grep -v NOTICE "$W/k_rm/log" | tail -1 | cut -c1-90))" FAIL
+    fi
 else
-    say "RM: CrankNicolson 0.9 on the sector moved whole refused by name ($(grep -v NOTICE "$W/rm/log" | tail -1 | cut -c1-90))" FAIL
+    say "RM: brae runs CrankNicolson 0.9 on the sector moved whole ($(grep -v NOTICE "$W/rm/log" | tail -1 | cut -c1-90))" FAIL
 fi
 # ---- the control ---------------------------------------------------------------------------------------------------------
 cp -r "$C" "$W/k_e"

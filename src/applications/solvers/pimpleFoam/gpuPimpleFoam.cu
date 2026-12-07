@@ -824,7 +824,7 @@ try
     {
         static const bool ufUnread = std::getenv("BRAE_CONTROL_MOVING_RESTART_UF_UNREAD") != nullptr;
         bool ufRead = false;
-        const SurfaceVectorField Uf = readUfIfPresent(fieldDir, fvp, m.nInternalFaces(), SurfaceVectorField{}, &ufRead);
+        const SurfaceVectorField Uf = readUfIfPresent(fieldDir, fvp, m.nInternalFaces(), SurfaceVectorField{}, &ufRead, true);
         if (ufRead && !ufUnread)
         {
             solver.setFaceVelocity(Uf, fvp);
@@ -842,7 +842,7 @@ try
         };
         if (!levelsUnread && has("meshPhi"))
         {
-            const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhi", fvp, m.nInternalFaces());
+            const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhi", fvp, m.nInternalFaces(), true);
             std::vector<scalar> flat(mpf.internal);
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
@@ -868,7 +868,7 @@ try
         if (!levelsUnread && ufRead && !ufUnread && (ddtScheme == DdtScheme::backward || ddtScheme == DdtScheme::CrankNicolson)
             && has("Uf_0"))
         {
-            solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces()), fvp, true);
+            solver.setFaceVelocity(readSurfaceVectorField(fieldDir + "/Uf_0", fvp, m.nInternalFaces(), true), fvp, true);
             std::printf("  Uf_0 read from %s/Uf_0\n", startStr.c_str());
         }
         // ...and phi_0, which phi's constructor reads whatever the scheme and the start (createPhi.H, READ_IF_PRESENT;
@@ -1099,7 +1099,7 @@ try
             }
             if (present("phi_0"))
             {
-                const SurfaceScalarField phi0 = readSurfaceField(fieldDir + "/phi_0", fvp, m.nInternalFaces());
+                const SurfaceScalarField phi0 = readSurfaceField(fieldDir + "/phi_0", fvp, m.nInternalFaces(), true);
                 r.phi0Internal = phi0.internal;
                 for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                 {
@@ -1232,14 +1232,17 @@ try
                     }
                     if (cnMoving)
                     {
+                        // its pair values too: a file without them is refused by name (the reader; brae's writes before
+                        // the pair's were carried lack them)
                         const SurfaceVectorField dUf = readSurfaceVectorField(fieldDir + "/ddtCorrDdt0(Uf)", fvp,
-                                                                              m.nInternalFaces());
+                                                                              m.nInternalFaces(),
+                                                                              !std::getenv("BRAE_CONTROL_CN_RESTART_PAIR_DUFDT0_ZERO"));
                         solver.setCnCorrUfRestart(cells, bnd, dUf, fvp, firstIndex);
                         std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(Uf)\n");
                     }
                     else
                     {
-                        const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces());
+                        const SurfaceScalarField dphi = readSurfaceField(fieldDir + "/ddtCorrDdt0(phi)", fvp, m.nInternalFaces(), true);
                         std::vector<scalar> dphiBnd;
                         std::vector<std::pair<label, std::vector<scalar>>> dphiIf;
                         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -1262,7 +1265,7 @@ try
             // startTimeIndex -2 and evaluated at the first restarted step (DeviceSimpleSolver::schemeMeshPhi)
             if (cnState && cnMoving && !cnNoCorrRestart && present("meshPhiCN_0"))
             {
-                const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhiCN_0", fvp, m.nInternalFaces());
+                const SurfaceScalarField mpf = readSurfaceField(fieldDir + "/meshPhiCN_0", fvp, m.nInternalFaces(), true);
                 std::vector<scalar> flat(mpf.internal);
                 for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                 {

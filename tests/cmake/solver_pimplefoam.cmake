@@ -449,9 +449,10 @@ set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_
 add_test(NAME pimple_rotational_cyclic_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_rotational_cyclic_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
-# A moving mesh with a cyclic pair under Euler and backward: a channel (translational pair) moved along its axis, a sector
-# (rotational pair) rotated about its axis and moved across it; every entry of U, p, phi, Uf and meshPhi over six steps
-# against OpenFOAM within 7e-10 (Arrhenius 6262143: 6.4e-11), restarts both ways, premises and six controls.
+# A moving mesh with a cyclic pair under Euler, backward and CrankNicolson: a channel (translational pair) moved along its
+# axis, a sector (rotational pair) rotated about its axis and moved across it; every entry of U, p, phi, Uf and meshPhi over
+# six steps against OpenFOAM within 7e-10 (Arrhenius 6262143: 6.4e-11), CrankNicolson's with ddtCorrDdt0(Uf) and meshPhiCN_0
+# within 3e-9 (6265932: 2.5e-10), restarts both ways, a restart without the pair's values refused, premises and controls.
 add_test(NAME pimple_moving_cyclic_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_cyclic_vs_openfoam.sh)
 set_tests_properties(pimple_moving_cyclic_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
