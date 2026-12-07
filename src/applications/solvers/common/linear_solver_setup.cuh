@@ -508,13 +508,6 @@ inline void readLinearSolverControls(
     ctl.tolU = solverTol("U", kOpenFoamDefaultTolerance);
     ctl.relTolP = solverRelTol("p");
     ctl.relTolU = solverRelTol("U");
-    // The `Final` variants, defaulting to the base entry when the case does not define one (see the
-    // note in DeviceSimpleControls). Read unconditionally: a steady case simply never sets finalIter,
-    // and reading them here is what stops the dict audit calling pFinal an unimplemented input.
-    ctl.tolPFinal = solverTol("pFinal", ctl.tolP);
-    ctl.tolUFinal = solverTol("UFinal", ctl.tolU);
-    ctl.relTolPFinal = solvers && solvers->subDict("pFinal") ? solverRelTol("pFinal") : ctl.relTolP;
-    ctl.relTolUFinal = solvers && solvers->subDict("UFinal") ? solverRelTol("UFinal") : ctl.relTolU;
     ctl.maxIterP = solverMaxIter("p", 1000);
     ctl.maxIterU = solverMaxIter("U", 1000);
     ctl.minIterP = solverMinIter("p", 0);
@@ -551,10 +544,36 @@ inline void readLinearSolverControls(
         }
     }
     ctl.minIterU = solverMinIter("U", 0);
-    ctl.maxIterPFinal = solverMaxIter("pFinal", ctl.maxIterP);
-    ctl.maxIterUFinal = solverMaxIter("UFinal", ctl.maxIterU);
-    ctl.minIterPFinal = solverMinIter("pFinal", ctl.minIterP);
-    ctl.minIterUFinal = solverMinIter("UFinal", ctl.minIterU);
+    // The `Final` variants (the note in DeviceSimpleControls). Read unconditionally: a steady case never sets finalIter,
+    // and reading them here is what stops the dict audit calling pFinal an unimplemented input. Each key the entry omits
+    // takes lduMatrix::solver's default (lduMatrixSolver.C:193-207), where brae took the base entry's; an absent entry
+    // stands in as the base one, and a PIMPLE solve on it refuses by name (DeviceSimpleControls::requireFinalEntry).
+    // CONTROL BRAE_CONTROL_FINAL_FROM_BASE=1: every key the Final entry omits, and a missing entry, from the base, as before.
+    {
+        static const bool finalFromBase = std::getenv("BRAE_CONTROL_FINAL_FROM_BASE") != nullptr;
+        auto readFinal = [&](const std::string& f,
+                             bool& missing,
+                             scalar& tol,
+                             scalar& relTol,
+                             int& maxIter,
+                             int& minIter,
+                             scalar baseTol,
+                             scalar baseRelTol,
+                             int baseMaxIter,
+                             int baseMinIter)
+        {
+            const bool found = solvers && solvers->subDict(f);
+            missing = !found && !finalFromBase;
+            tol = solverTol(f, found && !finalFromBase ? kOpenFoamDefaultTolerance : baseTol);
+            relTol = found ? solverRelTol(f) : baseRelTol;
+            maxIter = solverMaxIter(f, found && !finalFromBase ? 1000 : baseMaxIter);
+            minIter = solverMinIter(f, found && !finalFromBase ? 0 : baseMinIter);
+        };
+        readFinal("pFinal", ctl.pFinalMissing, ctl.tolPFinal, ctl.relTolPFinal, ctl.maxIterPFinal, ctl.minIterPFinal,
+                  ctl.tolP, ctl.relTolP, ctl.maxIterP, ctl.minIterP);
+        readFinal("UFinal", ctl.UFinalMissing, ctl.tolUFinal, ctl.relTolUFinal, ctl.maxIterUFinal, ctl.minIterUFinal,
+                  ctl.tolU, ctl.relTolU, ctl.maxIterU, ctl.minIterU);
+    }
     if (!heName.empty())
     {
         ctl.tolHe     = solverTol(heName, kOpenFoamDefaultTolerance);

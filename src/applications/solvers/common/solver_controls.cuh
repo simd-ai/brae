@@ -9,6 +9,7 @@
 #include "spalart_coeffs.cuh"
 #include "smagorinsky_coeffs.cuh"
 #include "deshybrid_coeffs.cuh"
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -70,8 +71,10 @@ struct DeviceSimpleControls
     // detour in the cyclicACMI hunt, because a continuity residual that size reads as a coupling defect.
     // brae's dict audit had been printing `solvers/pFinal/ (whole sub-dictionary never read)` throughout.
     //
-    // Absent entries fall back to the base ones (OF would FatalError instead; refusing a case that OF
-    // runs is worse than solving its last corrector exactly as tightly as the others).
+    // A key the Final entry omits takes lduMatrix::solver's default, as OpenFOAM reads each key from the entry it solves on
+    // (lduMatrixSolver.C:193-207): a pFinal without maxIter stops at 1000, not at p's cap. An ABSENT Final entry falls back
+    // to the base one here, because the steady callers never solve on it; a PIMPLE solve that needs it refuses by name
+    // (requireFinalEntry), where OpenFOAM stops at solution::solverDict's mandatory subDict (solution.C:474-478).
     // fvSolution solvers.<field>.{maxIter,minIter}. OF's lduMatrix::solver reads both (defaults 1000 and
     // 0) and they are NOT cosmetic: LES/NACA4412 caps the pressure solve at `maxIter 10`, and on its
     // impulsive first step GAMG leaves with a residual of 4.26 against an initial 1 -- an unconverged
@@ -81,6 +84,22 @@ struct DeviceSimpleControls
     int    maxIterU = 1000, maxIterP = 1000, maxIterKE = 1000;
     int    minIterU = 0,    minIterP = 0,    minIterKE = 0;
     int    maxIterUFinal = 1000, maxIterPFinal = 1000, maxIterKEFinal = 1000;
+    // The reader's: the case has no pFinal / UFinal entry (a struct built by hand has none missing)
+    bool   pFinalMissing = false;
+    bool   UFinalMissing = false;
+    // At a solve on `name`'s Final entry (final): refused by name when the case lacks it, as OpenFOAM stops there
+    void requireFinalEntry(bool final,
+                           bool missing,
+                           const char* name) const
+    {
+        if (final && missing)
+        {
+            throw std::runtime_error(std::string("brae: system/fvSolution has no solver entry for `") + name
+                                     + "`, on which OpenFOAM solves this field in PIMPLE's final iteration "
+                                       "(GeometricField::select, solution::solverDict's mandatory lookup); refused rather "
+                                       "than solved on the base entry");
+        }
+    }
     int    minIterUFinal = 0,    minIterPFinal = 0,    minIterKEFinal = 0;
     scalar tolUFinal = 1e-6, tolPFinal = 1e-6, tolKEFinal = 1e-6;
     scalar relTolUFinal = 0.0, relTolPFinal = 0.0, relTolKEFinal = 0.0;
