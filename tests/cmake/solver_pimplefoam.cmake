@@ -360,6 +360,12 @@ add_test(NAME pimple_motion_final_entry_vs_openfoam COMMAND bash ${PROJECT_SOURC
 set_tests_properties(pimple_motion_final_entry_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# CorrectPhi's last non-orthogonal pass on pcorrFinal, those before it on pcorr, and a missing entry refused by name where
+# OpenFOAM stops (movingCone, correctPhi yes).
+add_test(NAME pimple_pcorr_final_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_pcorr_final_vs_openfoam.sh)
+set_tests_properties(pimple_pcorr_final_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # Euler on a moving mesh, restarted from a write that holds V0 (movingCone, updateInterval 2): OpenFOAM writes V0 at every
 # write once V00 exists, Euler included, and a step without a move reads it. brae wrote V0 under backward and CrankNicolson
 # only, so a restart from its Euler write took V0 as the current volumes: 8.4e-3 from OpenFOAM's restart, now 2.3e-10. Every
