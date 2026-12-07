@@ -863,6 +863,10 @@ public:
     std::map<std::string, std::vector<scalar>> amiPatchValues(
         AmiValueField field,
         const std::vector<FvPatch>& fvp) const;
+    // the same for any cell field of this mesh (a tracer's)
+    std::map<std::string, std::vector<scalar>> amiPatchValues(
+        const DeviceBuffer<scalar>& cell,
+        const std::vector<FvPatch>& fvp) const;
     std::map<std::string, std::vector<vector>> amiPatchValuesU(
         const std::vector<FvPatch>& fvp) const;
     // The inverse, for a restart: seed cyc_.phi / ami_.phi from the values just read out of phi's file.

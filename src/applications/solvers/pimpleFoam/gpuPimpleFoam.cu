@@ -1480,8 +1480,7 @@ try
             {
                 if (st->ready())
                 {
-                    writeVolField(st->fieldPath(), outDir + "/" + st->fieldName(), st->hostField(), fvp, 12,
-                                  st->hostBoundary());
+                    st->writeTo(outDir);
                 }
             }
         }

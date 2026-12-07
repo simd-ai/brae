@@ -6814,16 +6814,23 @@ SimplecSnGrad simplecSnGrad(
         AmiValueField field,
         const std::vector<FvPatch>& fvp) const
     {
+        const DeviceBuffer<scalar>& cell = field == AmiValueField::p ? dp_
+                                         : field == AmiValueField::k ? dk_
+                                         : field == AmiValueField::eps ? de_
+                                         : dnut_;
+        return amiPatchValues(cell, fvp);
+    }
+
+    std::map<std::string, std::vector<scalar>> DeviceSimpleSolver::amiPatchValues(
+        const DeviceBuffer<scalar>& cell,
+        const std::vector<FvPatch>& fvp) const
+    {
         std::map<std::string, std::vector<scalar>> out;
         static const bool templateValues = std::getenv("BRAE_CONTROL_AMI_TEMPLATE_VALUES") != nullptr;
         if (templateValues || !hasAMI_ || ami_.n == 0)
         {
             return out;
         }
-        const DeviceBuffer<scalar>& cell = field == AmiValueField::p ? dp_
-                                         : field == AmiValueField::k ? dk_
-                                         : field == AmiValueField::eps ? de_
-                                         : dnut_;
         if (cell.size() != static_cast<std::size_t>(nC_))
         {
             return out;
