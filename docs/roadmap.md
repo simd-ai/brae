@@ -39,10 +39,6 @@ Ordered by value against cost, not by ambition.
   close (OpenFOAM itself stalls near 1e-05), and on the laminar rhoBox they agree. Not localised.
 - **`CrankNicolson` with a coupled pair, what remains** — refused by name: a `cyclicACMI`. A static or moving mesh
   with a cyclic, rotational or translational, or with a cyclicAMI, runs (resolved below).
-- **A static `CrankNicolson` restart without the pair's values** — `ddtCorrDdt0(phi)`'s cyclic and cyclicAMI values are
-  read as zero when the file lacks them, where OpenFOAM stops (a coupled fvsPatchField reads `value` MUST_READ,
-  `coupledFvsPatchField.H:89`); the reader pads a coupled patch without a value with zeros. brae's own writes carry
-  them. On a moving mesh the same file lack is refused by name.
 - **`pcorr`'s `Final` entry in `pimpleFoam`** — OpenFOAM's `CorrectPhi` solves pcorr on `pcorrFinal`'s controls on the
   last non-orthogonal pass (`CorrectPhi.C:108-110`, `pcorr.select(finalNonOrthogonalIter())`), every pass when there
   are no non-orthogonal correctors, and stops when no entry matches. `pimpleFoam` reads `pcorr`'s entry, with
@@ -66,6 +62,13 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **A restart file without a coupled patch's values** — `pimpleFoam` read the pair's values of `phi_0`, `Uf`, `Uf_0`,
+  `meshPhi`, `meshPhiCN_0` and CrankNicolson's `ddtCorrDdt0(phi)` and `ddtCorrDdt0(Uf)` as zero when the file lacked
+  them, where OpenFOAM stops: a coupled fvsPatchField reads its `value` MUST_READ (`coupledFvsPatchField.H:89`). It
+  refuses such a file by name. On a static channel with a cyclic under CrankNicolson 0.9, restarted from brae's own
+  write with the pair's values taken out, the zeros moved the run from OpenFOAM's restart by 2.2e-1 (`ddtCorrDdt0(phi)`)
+  and 12.9 (`phi_0`); `pimple_cn_coupled_ddtcorr_vs_openfoam` holds both refusals. brae's own writes carry them. `phi`
+  itself keeps its rebuild from U where its file lacks them.
 - **CrankNicolson on a moving mesh with a cyclic pair** — it was refused by name; it runs as OpenFOAM's does. Its
   `ddtCorr` (`CrankNicolsonDdtScheme::fvcDdtUfCorr`) reads the face velocity's own DDt0Field, `ddtCorrDdt0(Uf)` =
   rDtCoef0*(Uf_0 - Uf_0_0) - offCentre(itself), the pair's patch values among it, dotted with the current areas. brae

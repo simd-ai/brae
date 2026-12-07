@@ -45,7 +45,8 @@
 # 3.7e-15), O 4.8e-12, B 1.7e-11, R 1.3e-11, AO 1.3e-11, AB 2.2e-10; BOUND 3e-9 and TIMES 4e-14, ten times the worst. Red:
 # P 15.9; CN_PAIR_OMITTED 15.9 (C9) and 13.0 (A9), as develop's binary (15.9, C1 28.3, A9 13.7); CN_CYCLIC_PAIR_OMITTED 0.10;
 # CN_CYCLIC_EULER_FORM 0.10; CN_PAIR_AGED_OLDOLD 0.15; CN_AMI_PAIR_APPLIED 0.44; CN_PAIR_PHI0_UNREAD 0.45;
-# CN_PAIR_DPHIDT0_UNREAD 0.22.
+# CN_PAIR_DPHIDT0_UNREAD 0.22. RF and RF0 refused by name; RESTART_COUPLED_VALUES_UNREQUIRED 0.22 (RF) and 12.9 (RF0)
+# (Arrhenius 6266461).
 # BRAE_CNP_BOUND=report prints every figure and judges none (how the bounds are measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
