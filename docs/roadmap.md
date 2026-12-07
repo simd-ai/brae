@@ -40,8 +40,8 @@ Ordered by value against cost, not by ambition.
 - **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, and a
   `cyclicACMI`. A static mesh with a cyclic, rotational or translational, or a cyclicAMI, and a moving mesh with a
   cyclicAMI, run (resolved below).
-- **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
-  OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
+- **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, a
+  `scalarTransport` tracer's included, as OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
 - **A moving mesh's restart, what remains** — refused by name: a restart from a write without the scheme's levels:
@@ -58,6 +58,15 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **A scalar's gradient across a rotational cyclicAMI, and a tracer's write** — the non-orthogonal correction took a
+  scalar's neighbour gradient unturned across a rotational cyclicAMI, as it did across a rotational cyclic (below),
+  where OpenFOAM interpolates it from the other side and then turns it (`cyclicAMIFvPatchField::patchNeighbourField`).
+  A `scalarTransport` tracer was written at 12 digits, where OpenFOAM writes at the case's `writePrecision`, and with
+  no value on a cyclicAMI patch, where OpenFOAM writes the evaluated one. On a 30° sector graded around its axis, six
+  steps, each alone: p 2.1e-1 from OpenFOAM with every scalar gradient unturned, the tracer 1.4e-4 with its own
+  unturned, and its file at 12 digits against 17 with nothing on the sides. Now every entry of U, p, phi and the
+  tracer is within 9.4e-13, on that sector and on its cyclic twin. `rhoSimpleFoam`'s OF-mirror arms still write
+  their tracer at 12 digits.
 - **A moving mesh with a cyclic pair** — Euler and backward run across a translational or rotational cyclic on a
   moving mesh, as OpenFOAM does; backward there was refused by name. Four things differed on a pair: a move kept the
   pair's starting areas, weights, deltas and transform, where `cyclicPolyPatch::movePoints` recomputes them (the
