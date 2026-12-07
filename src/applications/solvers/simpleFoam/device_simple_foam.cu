@@ -4669,7 +4669,25 @@ SimplecSnGrad simplecSnGrad(
         if (mrf_.active) deviceMrfApplyFrameFlux(mrf_, +1.0, phiHi, phiHb);   // MRF.makeRelative(phiHbyA) before pressure
         // adjustPhi (OF order: after flux(HbyA), before the SIMPLEC correction): enforce global continuity by
         // scaling the adjustable outflow when there is no pressure reference (closed/all-velocity domains).
-        if (ctl_.needRef) deviceAdjustPhi(adjustMask_, phiHb, &phiHi);
+        // On a moving mesh it adjusts the RELATIVE flux: pimpleFoam's pEqn.H:13-18 brackets adjustPhi with fvc::makeRelative
+        // and fvc::makeAbsolute, as CorrectPhi does (correctPhi below), so a moving wall's absolute flux is not taken for an
+        // inflow. brae adjusted the absolute flux. MEASURED on a 30-degree sector with rotational cyclic sides moved whole
+        // along x (oscillatingLinearMotion), its walls movingWallVelocity: the walls' absolute fluxes do not cancel (the two
+        // sides' areas are not opposite), and brae stopped at step 1 with "continuity error cannot be removed by adjusting
+        // the outflow" where OpenFOAM ran (Arrhenius 6261538). CONTROL BRAE_CONTROL_PEQN_ADJUSTPHI_ABSOLUTE=1: the absolute
+        // flux adjusted, as before
+        static const bool adjustAbsolute = std::getenv("BRAE_CONTROL_PEQN_ADJUSTPHI_ABSOLUTE") != nullptr;
+        if (ctl_.needRef && !adjustAbsolute && meshPhiValid_ && !meshPhi_.empty())
+        {
+            const std::vector<scalar> mp = schemeMeshPhi();
+            applyMeshPhi(fvp_, mp, scalar(-1), phiHi, phiHb, cyc_.phi, ami_.phi);
+            deviceAdjustPhi(adjustMask_, phiHb, &phiHi);
+            applyMeshPhi(fvp_, mp, scalar(+1), phiHi, phiHb, cyc_.phi, ami_.phi);
+        }
+        else if (ctl_.needRef)
+        {
+            deviceAdjustPhi(adjustMask_, phiHb, &phiHi);
+        }
         // B1 + SIMPLEC: OF's pcEqn.H builds phid from the ORIGINAL phiHbyA and subtracts
         // interp(psi*p)*phiHbyA/interp(rho) using that ORIGINAL too -- the SIMPLEC term is ADDED beside it,
         // not folded in first:
