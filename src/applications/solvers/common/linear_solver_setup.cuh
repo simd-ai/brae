@@ -525,6 +525,31 @@ inline void readLinearSolverControls(
     ctl.relTolPcorr = solverRelTol("pcorr");
     ctl.maxIterPcorr = solverMaxIter("pcorr", 1000);
     ctl.minIterPcorr = solverMinIter("pcorr", 0);
+    // CorrectPhi solves pcorr.select(pimple.finalNonOrthogonalIter()) (CorrectPhi.C:108-110): its last non-orthogonal pass,
+    // the only one under nNonOrthogonalCorrectors 0, on pcorrFinal, the passes before it on pcorr, each looked up with a
+    // mandatory subDict (solution.C:474-478). brae read pcorr alone, so it solved every pass on pcorr's settings
+    // (rotatingFanInRoom as shipped: relTol 0.1, where OpenFOAM's only pass takes `(p|pcorr)Final`'s 0) and ran where
+    // OpenFOAM stops. CONTROL BRAE_CONTROL_PCORR_FINAL_UNREAD=1: pcorr's settings on every pass, and its defaults without
+    // the entry, as before.
+    {
+        static const bool pcorrFinalUnread = std::getenv("BRAE_CONTROL_PCORR_FINAL_UNREAD") != nullptr;
+        if (pcorrFinalUnread)
+        {
+            ctl.tolPcorrFinal = ctl.tolPcorr;
+            ctl.relTolPcorrFinal = ctl.relTolPcorr;
+            ctl.maxIterPcorrFinal = ctl.maxIterPcorr;
+            ctl.minIterPcorrFinal = ctl.minIterPcorr;
+        }
+        else
+        {
+            ctl.tolPcorrFinal = solverTol("pcorrFinal", kOpenFoamDefaultTolerance);
+            ctl.relTolPcorrFinal = solverRelTol("pcorrFinal");
+            ctl.maxIterPcorrFinal = solverMaxIter("pcorrFinal", 1000);
+            ctl.minIterPcorrFinal = solverMinIter("pcorrFinal", 0);
+            ctl.pcorrMissing = !(solvers && solvers->subDict("pcorr"));
+            ctl.pcorrFinalMissing = !(solvers && solvers->subDict("pcorrFinal"));
+        }
+    }
     ctl.minIterU = solverMinIter("U", 0);
     ctl.maxIterPFinal = solverMaxIter("pFinal", ctl.maxIterP);
     ctl.maxIterUFinal = solverMaxIter("UFinal", ctl.maxIterU);

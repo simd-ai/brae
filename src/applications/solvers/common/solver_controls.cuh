@@ -225,6 +225,14 @@ struct DeviceSimpleControls
     int    maxIterPcorr = 1000;
     // ...and its minIter, OpenFOAM's floor on the iterations (PCG.C:127,197-200); default 0
     int    minIterPcorr = 0;
+    // ...and pcorrFinal's, which CorrectPhi solves its last non-orthogonal pass on (CorrectPhi.C:108-110)
+    scalar tolPcorrFinal = 0.02;
+    scalar relTolPcorrFinal = 0.0;
+    int    maxIterPcorrFinal = 1000;
+    int    minIterPcorrFinal = 0;
+    // an entry fvSolution lacks: OpenFOAM stops at the pass that looks it up (solution.C:474-478), so brae refuses there
+    bool   pcorrMissing = false;
+    bool   pcorrFinalMissing = false;
     bool   maxwell = false;
     scalar maxwellNuM = 0.0;
     scalar maxwellLambda = 0.0;
