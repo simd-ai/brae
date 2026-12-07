@@ -3580,6 +3580,8 @@ SimplecSnGrad simplecSnGrad(
             // conditional. Skipping it leaves U exactly as the previous corrector left it, which is what
             // the case asked for.
             if (!ctl_.momentumPredictor) continue;
+            // solve(UEqn == -grad(p)) resolves its entry by U.select(isFinalIteration()) (fvMatrix.C:1536-1541)
+            ctl_.requireFinalEntry(ctl_.finalIter, ctl_.UFinalMissing, "UFinal");
             // ...and neither is a component polyMesh::solutionD() knocked out: fvMatrix<vector>::
             // solveSegregated `continue`s on every validComponents == -1 (fvMatrixSolve.C:157-164). The
             // ASSEMBLY above still runs for it, exactly as OpenFOAM's does -- H() and rAU are built from
@@ -5323,6 +5325,8 @@ SimplecSnGrad simplecSnGrad(
                     deviceSetReference(diagCp_, bp_, ctl_.pRefCell, ctl_.pRefValue);
                 }
             }
+            // pEqn.solve(p.select(pimple.finalInnerIter())) (pimpleFoam pEqn.H:48)
+            ctl_.requireFinalEntry(ctl_.finalInner, ctl_.pFinalMissing, "pFinal");
             if (hasCyclic_ || hasAMI_)
             {
                 // Periodic/AMI: interface-coupled operator solved with Jacobi-PCG (no AMG; the internal-face Galerkin

@@ -61,6 +61,7 @@ a clock with controlDict's `deltaT` under `adjustTimeStep`, so their output time
 | `nNonOrthogonalCorrectors` | ✓ |
 | `relaxationFactors` (`equations`, `fields`) | ✓ — default 1.0 (no relaxation), as OF does for transient |
 | `residualControl` on outer correctors | ✓ — OpenFOAM's rule: the initial residuals of each solved field's first and last solve in the step, `tolerance` tested from the second outer corrector and `relTol` from the third, never at the first or the final one; with `momentumPredictor no` a `U` entry is never tested. Read once at start-up: an edit of `fvSolution` during a run (`runTimeModifiable`) is not re-read, where OpenFOAM re-reads it |
+| `pFinal`, `UFinal` | ✓ — p's last PISO corrector of every outer corrector (`p.select(pimple.finalInnerIter())`) and U's final outer corrector solve on them; a key the entry omits takes lduMatrix's default (`tolerance` 1e-6, `relTol` 0, `maxIter` 1000, `minIter` 0), not the base entry's. A missing entry stops by name at the solve that needs it, as OpenFOAM stops; `UFinal` is not needed under `momentumPredictor no`. A missing turbulence `Final` entry still falls back to the base one (see the roadmap) |
 
 ## Moving meshes
 
