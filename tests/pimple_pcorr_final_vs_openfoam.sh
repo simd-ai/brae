@@ -27,6 +27,9 @@
 #   FN  F's entries under nNonOrthogonalCorrectors 1: the first pass on pcorr, the second on pcorrFinal
 # CONTROL, BRAE_CONTROL_PCORR_FINAL_UNREAD=1 (pcorr's settings on every pass, its defaults without the entry, as before):
 #   on F and FN a run that completes and must go red past 10 x BOUND; on R1 brae runs (as before)
+# MEASURED (Arrhenius 6267225), the worst entry of each arm: T 1.9e-9, F 1.9e-9, F0 1.9e-9, FN 1.3e-9 (p, step 2); BOUND 2e-8,
+# ten times the worst, rounded up. PW 3.3e-5, PF 0. Red: the control 3.0e-5 (F) and 1.8e-6 (FN), as the binary before the
+# change (F 3.0e-5, FN 1.8e-6, and R1 and R2 run where OpenFOAM stops).
 # BRAE_PCF_BOUND=report prints every figure and judges none (how the bound is measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -34,7 +37,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_PCF_BOUND:-BOUND_TBD}
+BOUND=${BRAE_PCF_BOUND:-2e-8}
 FIELDS="U p phi Uf meshPhi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }

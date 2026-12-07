@@ -96,6 +96,11 @@ any other is refused by name.
   The last corrector moves the mesh under `nOuterCorrectors 1`, where the first corrector is the last, and under
   `moveMeshOuterCorrectors`. brae solves on the same entry and stops by name when it is absent. movingCone as shipped
   runs two outer correctors and moves the mesh on the first only, so it needs no `Final` entry.
+- **`correctPhi`'s entries.** After a move `CorrectPhi` projects the flux by solving `pcorr`: its last non-orthogonal
+  pass, the only one under `nNonOrthogonalCorrectors 0`, on the `pcorrFinal` entry, the passes before it on `pcorr`
+  (`CorrectPhi.C:108-110`), and a missing entry stops OpenFOAM at the pass that looks it up. brae solves each pass to
+  the same entry's `tolerance`, `relTol`, `maxIter` and `minIter`, and stops by name when it is absent. movingCone's
+  `"pcorr.*"` matches both; rotatingFanInRoom's `(p|pcorr)` and `(p|pcorr)Final` differ (relTol 0.1 and 0).
 - **Restarts.** A write carries what OpenFOAM's does: `meshPhi`, `Uf`, and the old cell volumes `V0` once the run
   holds old-old volumes (backward and CrankNicolson, and Euler continuing from a write that held `V0`); under backward
   `Uf_0`, and under CrankNicolson `Uf_0`, `meshPhiCN_0` and `ddtCorrDdt0(Uf)`. A restart reads them, and one whose

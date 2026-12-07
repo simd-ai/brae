@@ -39,11 +39,6 @@ Ordered by value against cost, not by ambition.
   close (OpenFOAM itself stalls near 1e-05), and on the laminar rhoBox they agree. Not localised.
 - **`CrankNicolson` with a coupled pair, what remains** — refused by name: a `cyclicACMI`. A static or moving mesh
   with a cyclic, rotational or translational, or with a cyclicAMI, runs (resolved below).
-- **`pcorr`'s `Final` entry in `pimpleFoam`** — OpenFOAM's `CorrectPhi` solves pcorr on `pcorrFinal`'s controls on the
-  last non-orthogonal pass (`CorrectPhi.C:108-110`, `pcorr.select(finalNonOrthogonalIter())`), every pass when there
-  are no non-orthogonal correctors, and stops when no entry matches. `pimpleFoam` reads `pcorr`'s entry, with
-  lduMatrix's defaults when there is none: a case whose `pcorr` and `pcorrFinal` differ solves on the wrong one, and a
-  case with neither runs where OpenFOAM stops. `interFoam` reads both. Found in the source; no shipped case measured.
 - **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, a
   `scalarTransport` tracer's included, as OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
@@ -62,6 +57,13 @@ Ordered by value against cost, not by ambition.
 
 ### Resolved
 
+- **`pcorr`'s `Final` entry in `pimpleFoam`** — OpenFOAM's `CorrectPhi` solves its last non-orthogonal pass, the only
+  one under `nNonOrthogonalCorrectors 0`, on `pcorrFinal` and the passes before it on `pcorr`
+  (`CorrectPhi.C:108-110`), and stops at the pass whose entry is missing. `pimpleFoam` solved every pass on `pcorr`'s
+  settings and ran on lduMatrix's defaults where OpenFOAM stops; rotatingFanInRoom as shipped solves its only pass at
+  `(p|pcorr)`'s relTol 0.1 where OpenFOAM takes `(p|pcorr)Final`'s 0. On movingCone with `pcorr` at relTol 0.1 and
+  `pcorrFinal` tight, brae was 3.0e-5 from OpenFOAM; it is within 1.9e-9 and refuses a missing entry by name
+  (`pimple_pcorr_final_vs_openfoam`).
 - **A restart file without a coupled patch's values** — `pimpleFoam` read the pair's values of `phi_0`, `Uf`, `Uf_0`,
   `meshPhi`, `meshPhiCN_0` and CrankNicolson's `ddtCorrDdt0(phi)` and `ddtCorrDdt0(Uf)` as zero when the file lacked
   them, where OpenFOAM stops: a coupled fvsPatchField reads its `value` MUST_READ (`coupledFvsPatchField.H:89`). It
