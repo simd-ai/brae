@@ -54,9 +54,21 @@ Ordered by value against cost, not by ambition.
   knife-edge, so the fix is held.
 - **`pcorr`'s reference cell without a coupled pair** — `pRefCell`, where OpenFOAM's `CorrectPhi` uses cell 0. It moves
   only the level of `pcorr`, so the corrected flux differs at the solver's tolerance.
+- **A turbulence field's missing `Final` entry in `pimpleFoam`** — the models solve k, epsilon, omega and nuTilda
+  through `fvMatrix::solverDict()`, on the `Final` entry in PIMPLE's final iteration (`fvMatrix.C:1536-1541`), which
+  under the default `turbOnFinalIterOnly` is every solve. A case without that entry stops OpenFOAM at
+  `solution::solverDict`'s mandatory lookup (`solution.C:474-478`); `pimpleFoam` solves on the base entry. A key the
+  entry omits already takes lduMatrix's default, as OpenFOAM's does.
 
 ### Resolved
 
+- **`pFinal` and `UFinal` in `pimpleFoam`** — lduMatrix reads `tolerance`, `relTol`, `maxIter` and `minIter` from the
+  entry it solves on, with its own defaults where the entry is silent (`lduMatrixSolver.C:193-207`), and
+  `solution::solverDict` stops OpenFOAM when the entry is absent (`solution.C:474-478`). `pimpleFoam` took every key
+  `pFinal` or `UFinal` omits from `p` or `U`, and solved on the base entry where OpenFOAM stops. On movingCone with `p`
+  capped at `maxIter 1` and `pFinal` tight without a `maxIter`, brae was 1.9e+1 from OpenFOAM (5.2e-3 for `U`); it is
+  within 2.7e-9, and refuses a missing entry by name at the solve that needs it
+  (`pimple_final_entry_defaults_vs_openfoam`).
 - **`pcorr`'s `Final` entry in `pimpleFoam`** — OpenFOAM's `CorrectPhi` solves its last non-orthogonal pass, the only
   one under `nNonOrthogonalCorrectors 0`, on `pcorrFinal` and the passes before it on `pcorr`
   (`CorrectPhi.C:108-110`), and stops at the pass whose entry is missing. `pimpleFoam` solved every pass on `pcorr`'s

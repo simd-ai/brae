@@ -73,8 +73,10 @@ struct DeviceSimpleControls
     //
     // A key the Final entry omits takes lduMatrix::solver's default, as OpenFOAM reads each key from the entry it solves on
     // (lduMatrixSolver.C:193-207): a pFinal without maxIter stops at 1000, not at p's cap. An ABSENT Final entry falls back
-    // to the base one here, because the steady callers never solve on it; a PIMPLE solve that needs it refuses by name
-    // (requireFinalEntry), where OpenFOAM stops at solution::solverDict's mandatory subDict (solution.C:474-478).
+    // to the base one here, because the steady callers never solve on it; a PIMPLE p or U solve that needs it refuses by
+    // name (requireFinalEntry), where OpenFOAM stops at solution::solverDict's mandatory subDict (solution.C:474-478).
+    // The turbulence fields' Final entries (kFinal, epsilonFinal, omegaFinal, nuTildaFinal) still fall back to the base
+    // entry when absent, where OpenFOAM stops: an open defect (docs/roadmap.md).
     // fvSolution solvers.<field>.{maxIter,minIter}. OF's lduMatrix::solver reads both (defaults 1000 and
     // 0) and they are NOT cosmetic: LES/NACA4412 caps the pressure solve at `maxIter 10`, and on its
     // impulsive first step GAMG leaves with a residual of 4.26 against an initial 1 -- an unconverged

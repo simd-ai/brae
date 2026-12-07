@@ -25,6 +25,9 @@
 #   PP, PU  premises: OpenFOAM with the Final entry inheriting the cap ($p, $U) against T, past 10 x BOUND
 # CONTROL, BRAE_CONTROL_FINAL_FROM_BASE=1 (every key the Final entry omits, and a missing entry, from the base, as before):
 #   on FP and FU a run that completes and must go red past 10 x BOUND; on RP brae runs (as before)
+# MEASURED (Arrhenius 6267663), the worst entry of each arm: T 2.3e-9, FP 2.3e-9, FU 2.3e-9, RU0 2.7e-9 (p); BOUND 3e-8, ten
+# times the worst, rounded up. PP 1.1e+1, PU 5.2e-3. Red: the control 1.9e+1 (FP) and 5.2e-3 (FU), as the binary before
+# the change (FP 1.9e+1, FU 5.2e-3, and RP and RU run where OpenFOAM stops).
 # BRAE_FED_BOUND=report prints every figure and judges none (how the bound is measured).
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -32,7 +35,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=${BRAE_FED_BOUND:-BOUND_TBD}
+BOUND=${BRAE_FED_BOUND:-3e-8}
 FIELDS="U p phi Uf meshPhi"
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }

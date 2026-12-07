@@ -615,8 +615,8 @@ inline void readLinearSolverControls(
 
     // One field's OWN stop rule: tolerance, relTol, maxIter and minIter from its dictionary, with lduMatrix::solver's
     // defaults where the entry is silent (lduMatrixSolver.C:193-207). A name that matches no entry leaves the four
-    // as they stand -- for a `Final` name, the base field's rule (OpenFOAM would stop there; the Final note in
-    // DeviceSimpleControls has why brae does not).
+    // as they stand -- for a `Final` name, the base field's rule, where OpenFOAM would stop (an open defect for the
+    // turbulence fields in PIMPLE; the Final note in DeviceSimpleControls).
     auto readOwnStop = [&](const std::string& f,
                            scalar& tol,
                            scalar& relTol,
