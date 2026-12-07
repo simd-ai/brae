@@ -6779,6 +6779,16 @@ SimplecSnGrad simplecSnGrad(
                                        "rather than run the whole correction");
         for (int pass = 0; pass < nPasses; ++pass)
         {
+            // pcorr.select(pimple.finalNonOrthogonalIter()) (CorrectPhi.C:108-110): the last pass on pcorrFinal, those
+            // before it on pcorr, each looked up where it is solved, so a missing one stops OpenFOAM at that pass
+            const bool finalPass = pass == nPasses - 1;
+            if (finalPass ? ctl_.pcorrFinalMissing : ctl_.pcorrMissing)
+            {
+                throw std::runtime_error(std::string("brae: correctPhi: system/fvSolution has no solver entry for `")
+                                         + (finalPass ? "pcorrFinal" : "pcorr") + "`, on which CorrectPhi solves "
+                                         + (finalPass ? "its last" : "an earlier") + " non-orthogonal pass "
+                                           "(pcorr.select(finalNonOrthogonalIter())); OpenFOAM stops at that lookup");
+            }
             DeviceBuffer<scalar> pcD, pcU, pcL, pcIC, pcBC, diagC, b, divPhi, ffc;
             deviceLaplacianCoeffs(dm, onesF, pcD, pcU, pcL, ctl_.nonOrth || ctl_.nonOrthCoeffs);
             deviceBCLaplacianCoeffs(dbPcorr_, onesC, pcIC, pcBC);
@@ -6843,13 +6853,13 @@ SimplecSnGrad simplecSnGrad(
                                                        b,
                                                        pcorr,
                                                        nf,
-                                                       ctl_.tolPcorr,
-                                                       ctl_.relTolPcorr,
-                                                       ctl_.maxIterPcorr,
-                                                       ctl_.minIterPcorr);
+                                                       finalPass ? ctl_.tolPcorrFinal : ctl_.tolPcorr,
+                                                       finalPass ? ctl_.relTolPcorrFinal : ctl_.relTolPcorr,
+                                                       finalPass ? ctl_.maxIterPcorrFinal : ctl_.maxIterPcorr,
+                                                       finalPass ? ctl_.minIterPcorrFinal : ctl_.minIterPcorr);
             if (pass == 0) pr = r;
 
-            if (pass == nPasses - 1)   // OF: phi -= pcorrEqn.flux() on the FINAL non-orthogonal pass only
+            if (finalPass)   // OF: phi -= pcorrEqn.flux() on the FINAL non-orthogonal pass only
             {
                 DeviceBuffer<scalar> fi, fb;
                 deviceMatrixFluxInternal(pv, pcorr, fi);
