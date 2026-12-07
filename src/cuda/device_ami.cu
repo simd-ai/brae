@@ -10,6 +10,26 @@ namespace {
 constexpr int TPB = 256;
 inline int nBlocks(int n) { return (n + TPB - 1) / TPB; }
 
+// The turn a scalar's interpolated neighbour gradient takes across this pair, or null. OpenFOAM interpolates grad(f)
+// across a coupled face from patchNeighbourField() (surfaceInterpolationScheme.C:284-291), a gradient's patch field on a
+// cyclicAMI is the cyclicAMI's own (fvPatchFieldNew.C:57-63), and its patchNeighbourField interpolates the neighbour cells'
+// values and then turns them by forwardT (cyclicAMIFvPatchField.C:317-319).
+// CONTROL BRAE_CONTROL_AMI_ROTATIONAL_GRAD_UNROTATED=1: unturned everywhere, as before; =transport: unturned only in a
+// transported scalar's laplacian correction (deviceAmiAddLapCorr's scalar form), the pressure's turned.
+const scalar* amiScalarGradientTurn(
+    const DeviceAMI& ami,
+    bool transported = false)
+{
+    static const char* control = std::getenv("BRAE_CONTROL_AMI_ROTATIONAL_GRAD_UNROTATED");
+    static const bool unturnedAll = control != nullptr && std::string(control) != "transport";
+    static const bool unturnedTransported = control != nullptr && std::string(control) == "transport";
+    if (!ami.rotational || unturnedAll || (transported && unturnedTransported))
+    {
+        return nullptr;
+    }
+    return ami.fT.data();
+}
+
 
 __global__
 void amiInterpKernel(
@@ -840,6 +860,7 @@ void amiLapCorrPKernel(
     const scalar* __restrict__ gxN,
     const scalar* __restrict__ gyN,
     const scalar* __restrict__ gzN,
+    const scalar* __restrict__ fT,
     scalar* __restrict__ bp,
     scalar* __restrict__ ffcOut)
 {
@@ -848,10 +869,26 @@ void amiLapCorrPKernel(
 
     const int o=own[i];
     const scalar w0=wf[i], w1=1.0-w0;
-    const scalar gfx=w0*gx[o]+w1*gxN[i], gfy=w0*gy[o]+w1*gyN[i], gfz=w0*gz[o]+w1*gzN[i];   // grad(p)_face (scalar field)
+    scalar nx = gxN[i];
+    scalar ny = gyN[i];
+    scalar nz = gzN[i];
+    if (fT)
+    {
+        // interpolated, then turned into the owner's frame
+        const scalar a = nx;
+        const scalar b = ny;
+        const scalar c = nz;
+        nx = fT[0*n + i]*a + fT[1*n + i]*b + fT[2*n + i]*c;
+        ny = fT[3*n + i]*a + fT[4*n + i]*b + fT[5*n + i]*c;
+        nz = fT[6*n + i]*a + fT[7*n + i]*b + fT[8*n + i]*c;
+    }
+    const scalar gfx=w0*gx[o]+w1*nx, gfy=w0*gy[o]+w1*ny, gfz=w0*gz[o]+w1*nz;   // grad(f)_face (scalar field)
     const scalar gammaf=w0*ga[o]+w1*gaN[i];
     const scalar ffc=gammaf*magSf[i]*(cvx[i]*gfx + cvy[i]*gfy + cvz[i]*gfz);
-    ffcOut[i]=ffc;
+    if (ffcOut)
+    {
+        ffcOut[i]=ffc;
+    }
     atomicAdd(&bp[o], -ffc);
 }
 } // namespace
@@ -890,9 +927,11 @@ void deviceAmiAddLinUpwindCorr(
 }
 
 
-// SCALAR overloads. k/epsilon/omega/nuTilda/he have one gradient, not three, and are never transformed
-// across a rotational interface -- so the same kernels run with comp = 0, rotational off, and the single
-// gradient handed to all three component slots (the other two are read and discarded).
+// SCALAR overloads. k/epsilon/omega/nuTilda/he have one gradient, not three. linearUpwind's neighbour half dots the
+// neighbour's gradient with its own delta, both in its frame, which is the number OpenFOAM's turned pair gives
+// (linearUpwind.C, cyclicFvPatch::delta) -- so the same kernel runs with comp = 0, rotational off, and the single
+// gradient handed to all three component slots (the other two are read and discarded). The laplacian correction
+// below mixes the neighbour's gradient with the owner's, and turns it.
 void deviceAmiAddLinUpwindCorr(
     const DeviceAMI& ami,
     const DeviceBuffer<scalar>& gx,
@@ -940,11 +979,16 @@ void deviceAmiAddLapCorr(
 {
     if (ami.n==0) return;
     DeviceBuffer<scalar> nuN;
+    DeviceBuffer<scalar> gxN;
+    DeviceBuffer<scalar> gyN;
+    DeviceBuffer<scalar> gzN;
     deviceAmiInterpolate(ami, gammaCell, nuN);
-    amiLapCorrKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.off.data(), ami.nbrCell.data(), ami.weight.data(),
-        ami.weights.data(), gammaCell.data(), nuN.data(), ami.magSf.data(), ami.corrVecX.data(),ami.corrVecY.data(),ami.corrVecZ.data(),
-        gx.data(),gy.data(),gz.data(), gx.data(),gy.data(),gz.data(), gx.data(),gy.data(),gz.data(),
-        nullptr, 0, 0, corr.data());
+    deviceAmiInterpolate(ami, gx, gxN);
+    deviceAmiInterpolate(ami, gy, gyN);
+    deviceAmiInterpolate(ami, gz, gzN);
+    amiLapCorrPKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.weights.data(), gammaCell.data(), nuN.data(),
+        ami.magSf.data(), ami.corrVecX.data(),ami.corrVecY.data(),ami.corrVecZ.data(), gx.data(),gy.data(),gz.data(),
+        gxN.data(),gyN.data(),gzN.data(), amiScalarGradientTurn(ami, true), corr.data(), nullptr);
     cudaCheck(cudaGetLastError(),"amiLapCorrScalar");
 }
 
@@ -965,7 +1009,7 @@ void deviceAmiLapCorrP(
     deviceAmiInterpolate(ami, gy, gyN); deviceAmiInterpolate(ami, gz, gzN);
     amiLapCorrPKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.weights.data(), gammaCell.data(), gaN.data(),
         ami.magSf.data(), ami.corrVecX.data(),ami.corrVecY.data(),ami.corrVecZ.data(), gx.data(),gy.data(),gz.data(),
-        gxN.data(),gyN.data(),gzN.data(), bp.data(), ffcOut.data());
+        gxN.data(),gyN.data(),gzN.data(), amiScalarGradientTurn(ami), bp.data(), ffcOut.data());
     cudaCheck(cudaGetLastError(),"amiLapCorrP");
 }
 

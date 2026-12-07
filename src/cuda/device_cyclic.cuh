@@ -676,7 +676,9 @@ void deviceCyclicAddLinUpwindCorr(const DeviceCyclic& cyc, int comp,
 // caller does relaxSrc -= src (mirrors the internal deviceLaplacianCorr). The neighbour gradient ROTATES as a tensor:
 // grad((forwardT.U)_comp) = (forwardT . gradU[nbr] . forwardT^T)[comp][:], so it needs ALL 3 component gradients.
 // gammaCell = nuEff per cell (interpolated to the face by w). corr is the SAME buffer the internal corr was written to.
-// SCALAR overloads (k/epsilon/omega/nuTilda/he): one gradient, never rotated across the interface.
+// SCALAR overloads (k/epsilon/omega/nuTilda/he): one gradient. linearUpwind's neighbour half is the neighbour's
+// gradient dotted with its own delta, both in its frame: OpenFOAM's turned pair gives the same number. The laplacian
+// correction mixes the neighbour's gradient with the owner's, so on a rotational pair it turns it first.
 void deviceCyclicAddLinUpwindCorr(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& gx,
                                   const DeviceBuffer<scalar>& gy, const DeviceBuffer<scalar>& gz,
                                   DeviceBuffer<scalar>& corr);
@@ -686,7 +688,8 @@ void deviceCyclicAddLapCorr(const DeviceCyclic& cyc, const DeviceBuffer<scalar>&
 void deviceCyclicAddLapCorr(const DeviceCyclic& cyc, int comp, const DeviceBuffer<scalar>& gammaCell,
                             const DeviceBuffer<scalar>* gUx, const DeviceBuffer<scalar>* gUy,
                             const DeviceBuffer<scalar>* gUz, DeviceBuffer<scalar>& corr);
-// PRESSURE non-orth correction at the cyclic interface (SCALAR field p, no rotation). Per face ffc =
+// PRESSURE non-orth correction at the cyclic interface (SCALAR field p; on a rotational pair the neighbour's gradient
+// is turned, as cyclicFvPatchField::patchNeighbourField turns a vector). Per face ffc =
 // rAtU_face*magSf*(corrVec . grad(p)_face); adds -ffc to bp[own] (the -V*div pressure source) and returns ffc per
 // face in ffcOut so the caller can correct the continuity flux post-solve (cyc.phi -= ffcOut).
 void deviceCyclicLapCorrP(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& gammaCell,

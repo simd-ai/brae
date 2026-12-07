@@ -61,13 +61,16 @@
 #include "geometric_field.cuh"
 #include "foam_field_reader.cuh"
 #include "foam_field_writer.cuh"           // writeVolField
+#include "foam_dict.cuh"                   // readDict: the case's writePrecision
 #include "fv_patch.cuh"
 #include "primitive_mesh.cuh"
 #include "fv_geometry.cuh"
 #include "brae_notice.cuh"
 #include "scalar_transport_spec.cuh"       // tracer::TracerSpec, parseTracerSpec, tracerSolves and the gate's controls
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -85,7 +88,8 @@ public:
       : spec_(std::move(spec)),
         fieldPath_(std::move(fieldPath)),
         caseDir_(std::move(caseDir)),
-        registry_(registry)
+        registry_(registry),
+        writePrecision_(readDict(caseDir_ + "/system/controlDict").intOr("writePrecision", 6))
     {}
 
     const std::string& name() const override { return spec_.name; }
@@ -130,8 +134,31 @@ public:
         }
         const std::string outDir = caseDir_ + "/" + step().timeName;
         std::filesystem::create_directories(outDir);
-        writeVolField(fieldPath_, outDir + "/" + spec_.field, hostField(), *fvp_, 12, hostBoundary());
+        writeTo(outDir);
         return true;
+    }
+
+    // s.write(): at IOstream::defaultPrecision, which Time sets from the case's writePrecision (TimeIO.C:375-383; 6 when
+    // unset), and a cyclicAMI patch with its evaluated value (cyclicAMIFvPatchField::write, :1010-1013). brae wrote 12
+    // digits and the start file's cyclicAMI entry: on a 30-degree sector whose sides are a rotational cyclicAMI
+    // (tests/pimple_rotational_pair_gradient_vs_openfoam.sh), OpenFOAM's T carries 17 digits and a value on each side and
+    // brae's carried 12 and none. CONTROLS BRAE_CONTROL_TRACER_PRECISION_12=1 (12 digits, as before) and
+    // BRAE_CONTROL_AMI_TEMPLATE_VALUES=1 (the start file's cyclicAMI entry, as amiPatchValues honours it).
+    void writeTo(const std::string& outDir) const
+    {
+        static const bool twelve = std::getenv("BRAE_CONTROL_TRACER_PRECISION_12") != nullptr;
+        const std::map<std::string, std::vector<scalar>> amiValues = solver_->amiPatchValues(field_, *fvp_);
+        writeVolField(fieldPath_,
+                      outDir + "/" + spec_.field,
+                      hostField(),
+                      *fvp_,
+                      twelve ? 12 : writePrecision_,
+                      hostBoundary(),
+                      nullptr,
+                      nullptr,
+                      nullptr,
+                      nullptr,
+                      &amiValues);
     }
 
     // Host copies for a driver's final write, pulled only when a write is due
@@ -259,6 +286,7 @@ private:
     PassiveScalarSolve          ps_;
     DeviceDilu                  dilu_;
     DeviceBuffer<scalar>        field_;
+    int                         writePrecision_ = 6;
     DeviceBuffer<scalar>        Dbuf_;
     DeviceBoundary              boundary_;
     DeviceBuffer<scalar>        old_, old2_, ddt0_;   // fvm::ddt(s) levels, one set per tracer
