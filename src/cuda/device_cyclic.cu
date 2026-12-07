@@ -49,11 +49,16 @@ __device__ __forceinline__ void cyclicNbrGradient(
 // motion (tests/pimple_moving_cyclic_vs_openfoam.sh, tsec), whose transform OpenFOAM recomputes from the fixed
 // rotation centre so that the pair's non-orthogonal correction vectors are not zero, brae's p was 1.9e-4 from
 // OpenFOAM's with the gradient unturned (Arrhenius 6261614). CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_GRAD_UNROTATED=1:
-// unturned, as before.
-const scalar* scalarGradientTurn(const DeviceCyclic& cyc)
+// unturned everywhere, as before; =transport: unturned only in a transported scalar's laplacian correction
+// (deviceCyclicAddLapCorr's scalar form), the pressure's turned.
+const scalar* scalarGradientTurn(
+    const DeviceCyclic& cyc,
+    bool transported = false)
 {
-    static const bool unturned = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_GRAD_UNROTATED") != nullptr;
-    if (!cyc.rotational || unturned)
+    static const char* control = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_GRAD_UNROTATED");
+    static const bool unturnedAll = control != nullptr && std::string(control) != "transport";
+    static const bool unturnedTransported = control != nullptr && std::string(control) == "transport";
+    if (!cyc.rotational || unturnedAll || (transported && unturnedTransported))
     {
         return nullptr;
     }
@@ -1565,7 +1570,7 @@ void deviceCyclicAddLapCorr(
     {
         cycLapCorrScalarKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), gammaCell.data(),
             cyc.weights.data(), cyc.magSf.data(), cyc.corrVecX.data(), cyc.corrVecY.data(), cyc.corrVecZ.data(),
-            gx.data(), gy.data(), gz.data(), scalarGradientTurn(cyc), corr.data(), nullptr,
+            gx.data(), gy.data(), gz.data(), scalarGradientTurn(cyc, true), corr.data(), nullptr,
             cyc.ownerRank(), cyc.ownerPass(ownerPass));
     }
     cudaCheck(cudaGetLastError(), "cyclicLapCorrScalar");
