@@ -645,6 +645,10 @@ void deviceCyclicSnGrad(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& psi
                         DeviceBuffer<scalar>& out);
 // fvc::interpolate of a CELL field onto the cyclic faces: w*psi[own] + (1-w)*psi[nbr].
 void deviceCyclicFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& cell, DeviceBuffer<scalar>& out);
+// ...and of a CELL vector: w*U[own] + (1-w)*(forwardT & U[nbr]), the neighbour's vector turned on a rotational pair.
+void deviceCyclicVectorFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& c0, const DeviceBuffer<scalar>& c1,
+                                 const DeviceBuffer<scalar>& c2, DeviceBuffer<scalar>& o0, DeviceBuffer<scalar>& o1,
+                                 DeviceBuffer<scalar>& o2);
 // OF patchNeighbourField() for a cyclic patch: the raw neighbour cell value per face (rotated by forwardT
 // on a rotational cyclic, which is why it takes all three components). For cellLimitedGrad's range.
 void deviceCyclicNbrValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& cell,

@@ -5,6 +5,7 @@
 // diag[own] -= ifCoeff (Laplacian) / += max(phi,0) (upwind convection).
 #include "device_cyclic.cuh"
 #include <cuda_runtime.h>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -12,6 +13,52 @@ namespace brae {
 namespace {
 constexpr int TPB = 256;
 inline int nBlocks(int n) { return (n + TPB - 1) / TPB; }
+
+// A scalar's gradient in the neighbour cell, in the owner's frame. OpenFOAM interpolates grad(f) across a coupled face
+// from patchNeighbourField() (surfaceInterpolationScheme.C:284-291), and a gradient's patch field on a cyclic is the
+// cyclic's own (fvPatchFieldNew.C:57-63), whose patchNeighbourField turns the vector by forwardT
+// (cyclicFvPatchField.C). fT is null on a pair that is not rotational.
+__device__ __forceinline__ void cyclicNbrGradient(
+    const CyclicNbr& nbr,
+    const scalar* __restrict__ gx,
+    const scalar* __restrict__ gy,
+    const scalar* __restrict__ gz,
+    const scalar* __restrict__ fT,
+    int n,
+    int j,
+    scalar& x,
+    scalar& y,
+    scalar& z)
+{
+    const scalar a = cyclicNbrValue(nbr, gx, j);
+    const scalar b = cyclicNbrValue(nbr, gy, j);
+    const scalar c = cyclicNbrValue(nbr, gz, j);
+    if (!fT)
+    {
+        x = a;
+        y = b;
+        z = c;
+        return;
+    }
+    x = fT[0*n + j]*a + fT[1*n + j]*b + fT[2*n + j]*c;
+    y = fT[3*n + j]*a + fT[4*n + j]*b + fT[5*n + j]*c;
+    z = fT[6*n + j]*a + fT[7*n + j]*b + fT[8*n + j]*c;
+}
+
+// The turn a scalar's neighbour gradient takes across this pair, or null. On the sector translated by a solid-body
+// motion (tests/pimple_moving_cyclic_vs_openfoam.sh, tsec), whose transform OpenFOAM recomputes from the fixed
+// rotation centre so that the pair's non-orthogonal correction vectors are not zero, brae's p was 1.9e-4 from
+// OpenFOAM's with the gradient unturned (Arrhenius 6261614). CONTROL BRAE_CONTROL_ROTATIONAL_PAIR_GRAD_UNROTATED=1:
+// unturned, as before.
+const scalar* scalarGradientTurn(const DeviceCyclic& cyc)
+{
+    static const bool unturned = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_GRAD_UNROTATED") != nullptr;
+    if (!cyc.rotational || unturned)
+    {
+        return nullptr;
+    }
+    return cyc.fT.data();
+}
 
 
 __global__
@@ -556,6 +603,7 @@ void cycLapCorrFluxKernel(
     const scalar* __restrict__ gx,
     const scalar* __restrict__ gy,
     const scalar* __restrict__ gz,
+    const scalar* __restrict__ fT,
     scalar limitCoeff,
     scalar* __restrict__ ffc)
 {
@@ -565,9 +613,13 @@ void cycLapCorrFluxKernel(
     const int o = own[j];
     const scalar wf = w[j];
     const scalar wn = 1.0 - wf;
-    const scalar gfx = wf*gx[o] + wn*cyclicNbrValue(nbr, gx, j);
-    const scalar gfy = wf*gy[o] + wn*cyclicNbrValue(nbr, gy, j);
-    const scalar gfz = wf*gz[o] + wn*cyclicNbrValue(nbr, gz, j);
+    scalar gnx;
+    scalar gny;
+    scalar gnz;
+    cyclicNbrGradient(nbr, gx, gy, gz, fT, n, j, gnx, gny, gnz);
+    const scalar gfx = wf*gx[o] + wn*gnx;
+    const scalar gfy = wf*gy[o] + wn*gny;
+    const scalar gfz = wf*gz[o] + wn*gnz;
     scalar corr = cvx[j]*gfx + cvy[j]*gfy + cvz[j]*gfz;
     if (limitCoeff > 0.0 && limitCoeff < 1.0)
     {
@@ -680,6 +732,7 @@ void cycSnGradKernel(
     const scalar* __restrict__ gx,
     const scalar* __restrict__ gy,
     const scalar* __restrict__ gz,
+    const scalar* __restrict__ fT,
     int corrected,
     scalar limitCoeff,
     scalar* __restrict__ out)
@@ -693,9 +746,13 @@ void cycSnGradKernel(
     {
         const scalar wf = w[j];
         const scalar wn = 1.0 - wf;
-        const scalar gfx = wf*gx[o] + wn*cyclicNbrValue(nbr, gx, j);
-        const scalar gfy = wf*gy[o] + wn*cyclicNbrValue(nbr, gy, j);
-        const scalar gfz = wf*gz[o] + wn*cyclicNbrValue(nbr, gz, j);
+        scalar gnx;
+        scalar gny;
+        scalar gnz;
+        cyclicNbrGradient(nbr, gx, gy, gz, fT, n, j, gnx, gny, gnz);
+        const scalar gfx = wf*gx[o] + wn*gnx;
+        const scalar gfy = wf*gy[o] + wn*gny;
+        const scalar gfz = wf*gz[o] + wn*gnz;
         scalar corr = cvx[j]*gfx + cvy[j]*gfy + cvz[j]*gfz;
         if (limitCoeff > 0.0 && limitCoeff < 1.0)
         {
@@ -724,7 +781,8 @@ void deviceCyclicSnGrad(
     cycSnGradKernel<<<nBlocks(cyc.n), TPB>>>(
         cyc.n, cyc.ownCell.data(), cyc.nbr(), cyc.weights.data(), dc.data(), cyc.corrVecX.data(),
         cyc.corrVecY.data(), cyc.corrVecZ.data(), psi.data(), corrected ? gx.data() : nullptr,
-        corrected ? gy.data() : nullptr, corrected ? gz.data() : nullptr, corrected ? 1 : 0, limitCoeff,
+        corrected ? gy.data() : nullptr, corrected ? gz.data() : nullptr, corrected ? scalarGradientTurn(cyc) : nullptr,
+        corrected ? 1 : 0, limitCoeff,
         out.data());
     cudaCheck(cudaGetLastError(), "cyclicSnGrad");
 }
@@ -746,7 +804,7 @@ void deviceCyclicLapCorrFlux(
         cyc.n, cyc.ownCell.data(), cyc.nbr(), gammaCell.data(), cyc.weights.data(), cyc.magSf.data(),
         cyc.deltaCoeffs.data(), cyc.corrVecX.data(), cyc.corrVecY.data(), cyc.corrVecZ.data(),
         psi.data(), (jump && static_cast<int>(jump->size()) == cyc.n) ? jump->data() : nullptr,
-        gx.data(), gy.data(), gz.data(), limitCoeff, ffcIf.data());
+        gx.data(), gy.data(), gz.data(), scalarGradientTurn(cyc), limitCoeff, ffcIf.data());
     cudaCheck(cudaGetLastError(), "cyclicLapCorrFlux");
 }
 
@@ -1046,6 +1104,51 @@ void deviceCyclicFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& 
     cyclicFaceValueKernel<<<nBlocks(cyc.n),TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(),
                                                   cyc.weights.data(), cell.data(), out.data());
     cudaCheck(cudaGetLastError(), "cyclicFaceValue");
+}
+
+
+namespace {
+// face value of a CELL vector on a cyclic face: w*U[own] + (1-w)*(forwardT & U[nbr]), fvc::interpolate on a coupled patch,
+// whose patchNeighbourField turns the neighbour's vector on a rotational pair (cyclicFvPatchField.C:131-160)
+__global__
+void cyclicVectorFaceValueKernel(int n, const label* __restrict__ own, CyclicNbr nbr, const scalar* __restrict__ w,
+                                 const scalar* __restrict__ c0, const scalar* __restrict__ c1,
+                                 const scalar* __restrict__ c2, const scalar* __restrict__ fT,
+                                 scalar* __restrict__ o0, scalar* __restrict__ o1, scalar* __restrict__ o2)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar v0 = cyclicNbrValue(nbr, c0, i);
+    const scalar v1 = cyclicNbrValue(nbr, c1, i);
+    const scalar v2 = cyclicNbrValue(nbr, c2, i);
+    const scalar wi = w[i];
+    const label o = own[i];
+    o0[i] = wi*c0[o] + (scalar(1) - wi)*(fT[0*n + i]*v0 + fT[1*n + i]*v1 + fT[2*n + i]*v2);
+    o1[i] = wi*c1[o] + (scalar(1) - wi)*(fT[3*n + i]*v0 + fT[4*n + i]*v1 + fT[5*n + i]*v2);
+    o2[i] = wi*c2[o] + (scalar(1) - wi)*(fT[6*n + i]*v0 + fT[7*n + i]*v1 + fT[8*n + i]*v2);
+}
+}   // namespace
+
+
+void deviceCyclicVectorFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& c0, const DeviceBuffer<scalar>& c1,
+                                 const DeviceBuffer<scalar>& c2, DeviceBuffer<scalar>& o0, DeviceBuffer<scalar>& o1,
+                                 DeviceBuffer<scalar>& o2)
+{
+    if (!cyc.rotational)
+    {
+        deviceCyclicFaceValue(cyc, c0, o0);
+        deviceCyclicFaceValue(cyc, c1, o1);
+        deviceCyclicFaceValue(cyc, c2, o2);
+        return;
+    }
+    o0.resize(cyc.n);
+    o1.resize(cyc.n);
+    o2.resize(cyc.n);
+    if (cyc.n == 0) return;
+    cyclicVectorFaceValueKernel<<<nBlocks(cyc.n),TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), cyc.weights.data(),
+                                                        c0.data(), c1.data(), c2.data(), cyc.fT.data(),
+                                                        o0.data(), o1.data(), o2.data());
+    cudaCheck(cudaGetLastError(), "cyclicVectorFaceValue");
 }
 
 
@@ -1386,27 +1489,6 @@ void deviceCyclicAddLapCorr(
     cudaCheck(cudaGetLastError(), "cyclicLapCorr");
 }
 
-void deviceCyclicAddLapCorr(
-    const DeviceCyclic& cyc,
-    const DeviceBuffer<scalar>& gammaCell,
-    const DeviceBuffer<scalar>& gx,
-    const DeviceBuffer<scalar>& gy,
-    const DeviceBuffer<scalar>& gz,
-    DeviceBuffer<scalar>& corr)
-{
-    if (cyc.n == 0) return;
-    for (int ownerPass = 0; ownerPass < cyc.ownerPasses(); ++ownerPass)
-    {
-        cycLapCorrKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), gammaCell.data(),
-            cyc.weights.data(), cyc.magSf.data(), cyc.corrVecX.data(), cyc.corrVecY.data(), cyc.corrVecZ.data(),
-            gx.data(), gy.data(), gz.data(), gx.data(), gy.data(), gz.data(), gx.data(), gy.data(), gz.data(),
-            nullptr, 0, 0, corr.data(),
-            cyc.ownerRank(), cyc.ownerPass(ownerPass));
-    }
-    cudaCheck(cudaGetLastError(), "cyclicLapCorrScalar");
-}
-
-
 __global__
 void cycLapCorrScalarKernel(
     int n,
@@ -1421,6 +1503,7 @@ void cycLapCorrScalarKernel(
     const scalar* __restrict__ gx,
     const scalar* __restrict__ gy,
     const scalar* __restrict__ gz,
+    const scalar* __restrict__ fT,
     scalar* __restrict__ bp,
     scalar* __restrict__ ffcOut,
     const label* __restrict__ ownerRank,
@@ -1433,10 +1516,17 @@ void cycLapCorrScalarKernel(
 
     const int o = own[j];
     const scalar wf = w[j], wn = 1.0 - wf;
-    const scalar gfx = wf*gx[o]+wn*cyclicNbrValue(nbr, gx, j), gfy = wf*gy[o]+wn*cyclicNbrValue(nbr, gy, j), gfz = wf*gz[o]+wn*cyclicNbrValue(nbr, gz, j);   // grad(p)_face (scalar)
+    scalar gnx;
+    scalar gny;
+    scalar gnz;
+    cyclicNbrGradient(nbr, gx, gy, gz, fT, n, j, gnx, gny, gnz);
+    const scalar gfx = wf*gx[o]+wn*gnx, gfy = wf*gy[o]+wn*gny, gfz = wf*gz[o]+wn*gnz;   // grad(p)_face (scalar)
     const scalar gammaf = wf*gamma[o] + wn*cyclicNbrValue(nbr, gamma, j);                                            // rAtU_face
     const scalar ffc = gammaf * magSf[j] * (cvx[j]*gfx + cvy[j]*gfy + cvz[j]*gfz);
-    ffcOut[j] = ffc;                                    // for the post-solve flux correction (cyc.phi -= ffc)
+    if (ffcOut)
+    {
+        ffcOut[j] = ffc;                                // for the post-solve flux correction (cyc.phi -= ffc)
+    }
     atomicAdd(&bp[o], -ffc);                            // -V*div(ffc): owner contribution to the pressure source
 }
 
@@ -1456,10 +1546,29 @@ void deviceCyclicLapCorrP(
     {
         cycLapCorrScalarKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), gammaCell.data(),
             cyc.weights.data(), cyc.magSf.data(), cyc.corrVecX.data(), cyc.corrVecY.data(), cyc.corrVecZ.data(),
-            gx.data(), gy.data(), gz.data(), bp.data(), ffcOut.data(),
+            gx.data(), gy.data(), gz.data(), scalarGradientTurn(cyc), bp.data(), ffcOut.data(),
             cyc.ownerRank(), cyc.ownerPass(ownerPass));
     }
     cudaCheck(cudaGetLastError(), "cyclicLapCorrP");
+}
+
+void deviceCyclicAddLapCorr(
+    const DeviceCyclic& cyc,
+    const DeviceBuffer<scalar>& gammaCell,
+    const DeviceBuffer<scalar>& gx,
+    const DeviceBuffer<scalar>& gy,
+    const DeviceBuffer<scalar>& gz,
+    DeviceBuffer<scalar>& corr)
+{
+    if (cyc.n == 0) return;
+    for (int ownerPass = 0; ownerPass < cyc.ownerPasses(); ++ownerPass)
+    {
+        cycLapCorrScalarKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.ownCell.data(), cyc.nbr(), gammaCell.data(),
+            cyc.weights.data(), cyc.magSf.data(), cyc.corrVecX.data(), cyc.corrVecY.data(), cyc.corrVecZ.data(),
+            gx.data(), gy.data(), gz.data(), scalarGradientTurn(cyc), corr.data(), nullptr,
+            cyc.ownerRank(), cyc.ownerPass(ownerPass));
+    }
+    cudaCheck(cudaGetLastError(), "cyclicLapCorrScalar");
 }
 
 

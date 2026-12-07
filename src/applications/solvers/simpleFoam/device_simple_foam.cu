@@ -4553,23 +4553,34 @@ SimplecSnGrad simplecSnGrad(
                 // on the single old level (backwardDdtScheme.C:738-776); the pair's second levels (cycPhiOld2_,
                 // cycFluxUold2_) are aged in advanceTime. On its first step it takes Euler's form, as the internal faces
                 // do (deltaT0_ GREAT while the time index is below 2). It was refused at every step: periodicPlaneChannel
-                // as shipped (backward, cyclic both ways) did not run. Still refused by name: a moving mesh (the pair's Uf
-                // two levels back is not carried) and a restart whose first step has no second level on the pair.
-                // CONTROL BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1: Euler's form across the pair at every step.
+                // as shipped (backward, cyclic both ways) did not run. On a moving mesh the pair's levels are the face
+                // velocity's, Sf & Uf.oldTime() and Sf & Uf.oldTime().oldTime() on the current areas
+                // (oldFluxesFromFaceVelocity, UfOld2Cyc_), as backwardDdtScheme::fvcDdtUfCorr reads them on every face; it
+                // was refused by name there. Still refused: a restart whose first step has no second level on the pair.
+                // CONTROLS BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1: Euler's form across the pair at every step;
+                // BRAE_CONTROL_BACKWARD_MOVING_CYCLIC_REFUSED=1: a moving mesh refused, as before.
                 static const bool cycDdtOmitted = std::getenv("BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED") != nullptr;
                 static const bool cycBackwardEulerForm = std::getenv("BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM") != nullptr;
+                static const bool backwardMovingRefused = std::getenv("BRAE_CONTROL_BACKWARD_MOVING_CYCLIC_REFUSED") != nullptr;
                 if (hasCyclic_ && !cycDdtOmitted)
                 {
                     DeviceBuffer<scalar> rAUfCyc;
                     deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);    // fvc::interpolate(rAU) on the pair
                     if (backwardCorr && !cycBackwardEulerForm)
                     {
-                        if (ufActive_)
+                        if (ufActive_ && backwardMovingRefused)
                         {
                             throw std::runtime_error(
                                 "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair on a moving mesh. backward's "
                                 "correction reads the pair's face velocity two time levels back (backwardDdtScheme.C, "
                                 "fvcDdtUfCorr), which brae does not carry; refused rather than apply another form.");
+                        }
+                        if (ufActive_ && UfOld2Cyc_[0].size() != static_cast<std::size_t>(cyc_.n))
+                        {
+                            throw std::runtime_error(
+                                "brae: PIMPLE/ddtCorr under `backward` across a cyclic pair on a moving mesh, on a step with "
+                                "no second old level of the face velocity on the pair; refused rather than apply another "
+                                "form.");
                         }
                         if (cycPhiOld2_.size() != cycPhiOld_.size() || cycFluxUold2_.size() != cycFluxUold_.size())
                         {
@@ -4658,7 +4669,25 @@ SimplecSnGrad simplecSnGrad(
         if (mrf_.active) deviceMrfApplyFrameFlux(mrf_, +1.0, phiHi, phiHb);   // MRF.makeRelative(phiHbyA) before pressure
         // adjustPhi (OF order: after flux(HbyA), before the SIMPLEC correction): enforce global continuity by
         // scaling the adjustable outflow when there is no pressure reference (closed/all-velocity domains).
-        if (ctl_.needRef) deviceAdjustPhi(adjustMask_, phiHb, &phiHi);
+        // On a moving mesh it adjusts the RELATIVE flux: pimpleFoam's pEqn.H:13-18 brackets adjustPhi with fvc::makeRelative
+        // and fvc::makeAbsolute, as CorrectPhi does (correctPhi below), so a moving wall's absolute flux is not taken for an
+        // inflow. brae adjusted the absolute flux. MEASURED on a 30-degree sector with rotational cyclic sides moved whole
+        // along x (oscillatingLinearMotion), its walls movingWallVelocity: the walls' absolute fluxes do not cancel (the two
+        // sides' areas are not opposite), and brae stopped at step 1 with "continuity error cannot be removed by adjusting
+        // the outflow" where OpenFOAM ran (Arrhenius 6261538). CONTROL BRAE_CONTROL_PEQN_ADJUSTPHI_ABSOLUTE=1: the absolute
+        // flux adjusted, as before
+        static const bool adjustAbsolute = std::getenv("BRAE_CONTROL_PEQN_ADJUSTPHI_ABSOLUTE") != nullptr;
+        if (ctl_.needRef && !adjustAbsolute && meshPhiValid_ && !meshPhi_.empty())
+        {
+            const std::vector<scalar> mp = schemeMeshPhi();
+            applyMeshPhi(fvp_, mp, scalar(-1), phiHi, phiHb, cyc_.phi, ami_.phi);
+            deviceAdjustPhi(adjustMask_, phiHb, &phiHi);
+            applyMeshPhi(fvp_, mp, scalar(+1), phiHi, phiHb, cyc_.phi, ami_.phi);
+        }
+        else if (ctl_.needRef)
+        {
+            deviceAdjustPhi(adjustMask_, phiHb, &phiHi);
+        }
         // B1 + SIMPLEC: OF's pcEqn.H builds phid from the ORIGINAL phiHbyA and subtracts
         // interp(psi*p)*phiHbyA/interp(rho) using that ORIGINAL too -- the SIMPLEC term is ADDED beside it,
         // not folded in first:
@@ -5862,6 +5891,41 @@ SimplecSnGrad simplecSnGrad(
             for (const auto& a : amis) amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
         }
 
+        // 1c. A cyclic pair's geometry. fvMesh::movePoints recomputes every coupled patch's areas, weights and deltas, and a
+        //     cyclic's transform (cyclicPolyPatch::movePoints -> calcTransforms, cyclicPolyPatch.C:1001-1009); a pair's own
+        //     face order and addressing do not change. brae built the pair once, at construction, so on a mesh that turns it
+        //     kept the start's area vectors: a 30-degree sector rotated whole about its axis (rotatingMotion, omega 1) was U
+        //     2.7e-3 and p 3.5e-2 from OpenFOAM over six steps under Euler, with its Uf turned (Arrhenius 6261395); a pair
+        //     moved by translation keeps its areas, 2.3e-11. A rotational pair's transform is OpenFOAM's own formula on the
+        //     moved faces (openfoamRotationalForwardT), about the boundary file's centre and axis, which do not move: a
+        //     rotation about that axis keeps it, a translation does not. The pair's flux is carried across, as the AMI's is.
+        //     CONTROL BRAE_CONTROL_MOVING_CYCLIC_GEOMETRY_STALE=1: the start's geometry and transform kept, as before.
+        //     CONTROL BRAE_CONTROL_MOVING_CYCLIC_TRANSFORM_BUILDER=1: the moved faces' transform by brae's start-up formula
+        //     (the angle between the two halves' first faces), which a translation does not move as OpenFOAM's does
+        static const bool cyclicGeometryStale = std::getenv("BRAE_CONTROL_MOVING_CYCLIC_GEOMETRY_STALE") != nullptr;
+        static const bool cyclicTransformBuilder = std::getenv("BRAE_CONTROL_MOVING_CYCLIC_TRANSFORM_BUILDER") != nullptr;
+        if (hasCyclic_ && !cyclicGeometryStale)
+        {
+            DeviceBuffer<scalar> phiKeep = std::move(cyc_.phi);
+            std::vector<CyclicInterface> cyclics = buildCyclicInterfaces(m, g, fvp);
+            for (CyclicInterface& ci : cyclics)
+            {
+                if (ci.translational || ci.ami || cyclicTransformBuilder)
+                {
+                    continue;
+                }
+                const FvPatch& P = fvp[static_cast<std::size_t>(ci.patch)];
+                const FvPatch& N = fvp[static_cast<std::size_t>(ci.nbrPatch)];
+                ci.forwardT = openfoamRotationalForwardT(m.patches()[static_cast<std::size_t>(ci.patch)], P, N, g);
+                layCyclicFaces(ci, P, N, g);
+            }
+            cyc_ = buildDeviceCyclic(cyclics, g, fvp);
+            if (phiKeep.size() == cyc_.phi.size())
+            {
+                cyc_.phi = std::move(phiKeep);
+            }
+        }
+
         // 1e. fvc::ddtCorr's old flux on the areas this move leaves. fvcDdtUfCorr evaluates mesh.Sf() & Uf.oldTime() when it
         //     is called (EulerDdtScheme.C, backwardDdtScheme.C:694-736), so after a later outer corrector's move it reads the
         //     moved areas. brae formed it once, at advanceTime, on the first move's areas. MEASURED on movingCone under Euler
@@ -5875,13 +5939,16 @@ SimplecSnGrad simplecSnGrad(
             if (hasAMI_ && ami_.phi.size())
             {
                 // ...and flux(U.oldTime()) across the sliding interface, which advanceTime builds once on its areas then
-                // (interfaceFlux writes into ami_.phi, so the flux is kept around the call). A cyclic's areas do not move here.
+                // (interfaceFlux writes into ami_.phi, so the flux is kept around the call)
                 DeviceBuffer<scalar> keep;
                 deviceCopy(keep, ami_.phi);
                 interfaceFlux(ami_, Uold_[0], Uold_[1], Uold_[2]);
                 deviceCopy(amiFluxUold_, ami_.phi);
                 deviceCopy(ami_.phi, keep);
             }
+            // A cyclic pair's flux(U.oldTime()) is not formed again: a mesh with a cyclic moves here only as a solid body
+            // (velocityComponentLaplacian refuses a cyclic's point patch by name), whose second update in a step puts every
+            // point where the first did
         }
 
         // 2. meshPhi = sweptVol/deltaT, per face (OF fvMesh::movePoints stores this as mesh.phi()).
@@ -6167,10 +6234,37 @@ SimplecSnGrad simplecSnGrad(
     // fvc::correctUf(Uf, U, phi) -- fvcMeshPhi.C. Uf = fvc::interpolate(U) with its NORMAL component
     // replaced by the one the conservative flux implies:  Uf += n*(phi/magSf - (n & Uf)).
     // phi must be ABSOLUTE here, which is why this runs before makeFluxRelative, as in pEqn.H.
+    // fvc::interpolate(U) on a cyclic pair's faces, Uf's value there before correctUf's flux correction: w*U[own] +
+    // (1-w)*patchNeighbourField, whose neighbour vector is turned by forwardT on a rotational pair (cyclicFvPatchField.C:
+    // 131-160). brae interpolated each component alone, the neighbour's unturned: on a moving mesh phi = Sf & Uf after the
+    // move then crossed a rotational pair with another flux. MEASURED on a 30-degree sector rotated whole about its axis
+    // (rotatingMotion, omega 1, Euler): p 2.7 from OpenFOAM at step 1 and 9.0 at step 2, the velocity worst beside the pair
+    // (Arrhenius 6261336); a translational pair moved whole was within 2.3e-11 (6261315). CONTROL
+    // BRAE_CONTROL_ROTATIONAL_PAIR_UF_UNROTATED=1: each component alone, as before
+    static void cyclicFaceVelocity(const DeviceCyclic& cyc,
+                                   const DeviceBuffer<scalar>* U,
+                                   DeviceBuffer<scalar>* Uf)
+    {
+        static const bool unrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_UF_UNROTATED") != nullptr;
+        if (cyc.rotational && !unrotated)
+        {
+            deviceCyclicVectorFaceValue(cyc, U[0], U[1], U[2], Uf[0], Uf[1], Uf[2]);
+            return;
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceCyclicFaceValue(cyc, U[k], Uf[k]);
+        }
+    }
+
     void DeviceSimpleSolver::enableUf()
     {
         ufActive_ = true;
         const DeviceMesh& dm = dm_;
+        if (hasCyclic_)
+        {
+            cyclicFaceVelocity(cyc_, Uk_, UfCyc_);
+        }
         for (int k = 0; k < 3; ++k)
         {
             // Construction is the plain interpolation -- NO flux correction. OF's Uf(fvc::interpolate(U))
@@ -6179,7 +6273,6 @@ SimplecSnGrad simplecSnGrad(
             deviceInterpolate(dm, Uk_[k], UfInt_[k]);
             deviceBCValue(dbU_.comp[k], Uk_[k], UfBnd_[k]);
             if (hasAMI_)    deviceAmiFaceValue(ami_, Uk_[k], UfAmi_[k]);
-            if (hasCyclic_) deviceCyclicFaceValue(cyc_, Uk_[k], UfCyc_[k]);
             deviceCopy(UfOldInt_[k], UfInt_[k]);        // oldTime() bootstraps to the field itself
             deviceCopy(UfOldBnd_[k], UfBnd_[k]);
             if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
@@ -6492,7 +6585,10 @@ SimplecSnGrad simplecSnGrad(
             deviceInterpolate(dm, Uk_[k], UfInt_[k]);            // fvc::interpolate(U), internal faces
             deviceBCValue(dbU_.comp[k], Uk_[k], UfBnd_[k]);      // ...and U_b on the ordinary patches
             if (hasAMI_)    deviceAmiFaceValue(ami_, Uk_[k], UfAmi_[k]);      // ...and the coupled ones,
-            if (hasCyclic_) deviceCyclicFaceValue(cyc_, Uk_[k], UfCyc_[k]);   //    where it is the interp
+        }                                                                     //    where it is the interp
+        if (hasCyclic_)
+        {
+            cyclicFaceVelocity(cyc_, Uk_, UfCyc_);
         }
         deviceCorrectUf(dm.nInternalFaces, nullptr, dm.Sfx, dm.Sfy, dm.Sfz, dm.magSf, phiInt_,
                         UfInt_[0], UfInt_[1], UfInt_[2]);
@@ -7704,6 +7800,16 @@ SimplecSnGrad simplecSnGrad(
         if (hasCyclic_)
             deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
                         UfOldCyc_[0], UfOldCyc_[1], UfOldCyc_[2], cycPhiOld_);
+        // ...and the pair's second level, backward's Sf & Uf.oldTime().oldTime() (backwardDdtScheme.C, fvcDdtUfCorr) on the
+        // CURRENT areas. advanceTime ages cycPhiOld_ into cycPhiOld2_, the previous step's Sf & Uf_0: the same while the
+        // pair's areas hold still, another flux once they turn. CONTROL BRAE_CONTROL_MOVING_PAIR_OLDOLD_AGED=1: the aged
+        // flux, as the static path ages it
+        static const bool pairOldOldAged = std::getenv("BRAE_CONTROL_MOVING_PAIR_OLDOLD_AGED") != nullptr;
+        if (hasCyclic_ && !pairOldOldAged && cyc_.n > 0 && UfOld2Cyc_[0].size() == static_cast<std::size_t>(cyc_.n))
+        {
+            deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
+                        UfOld2Cyc_[0], UfOld2Cyc_[1], UfOld2Cyc_[2], cycPhiOld2_);
+        }
     }
 
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
@@ -7934,6 +8040,10 @@ SimplecSnGrad simplecSnGrad(
             for (int k = 0; k < 3; ++k)   // age Uf, as runTime++ ages every registered field
             {
                 if (UfOldInt_[k].size()) { deviceCopy(UfOld2Int_[k], UfOldInt_[k]); deviceCopy(UfOld2Bnd_[k], UfOldBnd_[k]); }
+                if (hasCyclic_ && UfOldCyc_[k].size())
+                {
+                    deviceCopy(UfOld2Cyc_[k], UfOldCyc_[k]);
+                }
                 deviceCopy(UfOldInt_[k], UfInt_[k]);
                 deviceCopy(UfOldBnd_[k], UfBnd_[k]);
                 if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
