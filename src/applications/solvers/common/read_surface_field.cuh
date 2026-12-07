@@ -7,13 +7,16 @@
 // which propagates straight into div(phi,U) and so into the momentum diagonal and rAU.
 #pragma once
 
+#include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "../../../finiteVolume/finiteVolume/fvc.cuh"              // SurfaceScalarField
 #include "../../../finiteVolume/fvMesh/fv_patch.cuh"               // FvPatch
 #include "../../../finiteVolume/fields/foam_field_reader.cuh"      // FieldData / readField
+#include "../../../OpenFOAM/db/foam_dict.cuh"                      // isCoupledInterfaceType
 
 namespace brae
 {
@@ -36,9 +39,16 @@ namespace brae
 namespace detail
 {
 
+// coupledValuesRequired: a coupled fvsPatchField reads its `value` MUST_READ (coupledFvsPatchField.H:89), so OpenFOAM stops
+// on a file that lacks one on a cyclic or cyclicAMI patch, where the zeros below would stand in. A caller whose run consumes
+// the pair's values (an old level, a DDt0Field) asks for the refusal. CONTROL
+// BRAE_CONTROL_RESTART_COUPLED_VALUES_UNREQUIRED=1: the zeros taken, as before
 template <typename Field, typename T>
-inline Field readSurfaceFieldImpl(const std::string& path, const std::vector<FvPatch>& patches, label nInternalFaces)
+inline Field readSurfaceFieldImpl(const std::string& path, const std::vector<FvPatch>& patches, label nInternalFaces,
+                                  bool coupledValuesRequired = false)
 {
+    static const bool unrequired = std::getenv("BRAE_CONTROL_RESTART_COUPLED_VALUES_UNREQUIRED") != nullptr;
+    const bool required = coupledValuesRequired && !unrequired;
     const FieldData<T> fd = readField<T>(path);
     Field ssf;
     if (fd.internalUniform)
@@ -54,6 +64,7 @@ inline Field readSurfaceFieldImpl(const std::string& path, const std::vector<FvP
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         std::vector<T> vals(static_cast<std::size_t>(patches[pi].size), T{});
+        bool valued = false;
         for (const auto& b : fd.boundary)   // pass-1 exact-name match (written phi lists exact mesh-patch names)
         {
             if (b.name != patches[pi].name) continue;
@@ -65,10 +76,17 @@ inline Field readSurfaceFieldImpl(const std::string& path, const std::vector<FvP
             // no interface) still leaves the zeros the rebuild then overwrites.
             if (b.hasValue)
             {
+                valued = b.valueUniform || b.values.size() == vals.size();
                 if (b.valueUniform) std::fill(vals.begin(), vals.end(), b.uniformValue);
                 else if (b.values.size() == vals.size()) vals = b.values;   // else keep zeros (defensive)
             }
             break;
+        }
+        if (required && !valued && patches[pi].size > 0 && isCoupledInterfaceType(patches[pi].type))
+        {
+            throw std::runtime_error("brae: " + path + " carries no value on the " + patches[pi].type + " patch "
+                                     + patches[pi].name + ", which OpenFOAM reads there (a coupled fvsPatchField's "
+                                     "value is MUST_READ); refused rather than read as zero");
         }
         ssf.boundary[pi] = std::move(vals);
     }
@@ -77,9 +95,10 @@ inline Field readSurfaceFieldImpl(const std::string& path, const std::vector<FvP
 
 } // namespace detail
 
-inline SurfaceScalarField readSurfaceField(const std::string& path, const std::vector<FvPatch>& patches, label nInternalFaces)
+inline SurfaceScalarField readSurfaceField(const std::string& path, const std::vector<FvPatch>& patches, label nInternalFaces,
+                                           bool coupledValuesRequired = false)
 {
-    return detail::readSurfaceFieldImpl<SurfaceScalarField, scalar>(path, patches, nInternalFaces);
+    return detail::readSurfaceFieldImpl<SurfaceScalarField, scalar>(path, patches, nInternalFaces, coupledValuesRequired);
 }
 
 // ...and Uf, the FACE VELOCITY of a dynamic mesh. createUfIfPresent.H builds it inside `if (mesh.dynamic())`
@@ -87,9 +106,10 @@ inline SurfaceScalarField readSurfaceField(const std::string& path, const std::v
 // REFINING case writes carries one, and a run resumed from any of them must read it. `phi = mesh.Sf() & Uf()`
 // in interFoam's mesh-changed block (interFoam.C:131) consumes it directly, and fvc::ddtCorr reads its
 // oldTime, so an interpolation standing in for it is not a small error.
-inline SurfaceVectorField readSurfaceVectorField(const std::string& path, const std::vector<FvPatch>& patches, label nInternalFaces)
+inline SurfaceVectorField readSurfaceVectorField(const std::string& path, const std::vector<FvPatch>& patches,
+                                                 label nInternalFaces, bool coupledValuesRequired = false)
 {
-    return detail::readSurfaceFieldImpl<SurfaceVectorField, vector>(path, patches, nInternalFaces);
+    return detail::readSurfaceFieldImpl<SurfaceVectorField, vector>(path, patches, nInternalFaces, coupledValuesRequired);
 }
 
 // OF READ_IF_PRESENT: the stored flux on a restart, else the caller's freshly computed fallback.
@@ -118,7 +138,7 @@ inline SurfaceScalarField readPhiIfPresent(const std::string& fieldDir, const st
 // without it an arm comparing Uf could pass on a case that has no file at all.
 inline SurfaceVectorField readUfIfPresent(const std::string& fieldDir, const std::vector<FvPatch>& patches,
                                           label nInternalFaces, SurfaceVectorField&& fallback,
-                                          bool* wasRead = nullptr)
+                                          bool* wasRead = nullptr, bool coupledValuesRequired = false)
 {
     const std::string ufPath = fieldDir + "/Uf";
     // plain or .gz, as readPhiIfPresent above. MEASURED on laminar/damBreakWithObstacle restarted from a
@@ -130,7 +150,7 @@ inline SurfaceVectorField readUfIfPresent(const std::string& fieldDir, const std
         return std::move(fallback);
     }
     if (wasRead) *wasRead = true;
-    return readSurfaceVectorField(ufPath, patches, nInternalFaces);
+    return readSurfaceVectorField(ufPath, patches, nInternalFaces, coupledValuesRequired);
 }
 
 } // namespace brae
