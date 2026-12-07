@@ -4103,17 +4103,19 @@ SimplecSnGrad simplecSnGrad(
             // such a mesh, the internal ones included. CONTROL BRAE_CONTROL_CN_PAIR_OMITTED=1: omitted so, as before.
             // On a moving mesh a plain cyclicAMI's term is zero as on a static one (ddtCouplingCoeff zeroes every cyclicAMI
             // patch, moving or not), so a rotor inside one runs (tests/pimple_solid_body_ddt_vs_openfoam.sh, RS). A rotational
-            // cyclic takes it with the neighbour's vectors turned (tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh).
-            // Still refused by name: a moving mesh with a cyclic (its fvcDdtUfCorr reads the pair's face velocity two levels
-            // back, which brae does not carry), and a cyclicACMI (its coefficient is not zeroed, cyclicACMIFvPatch.H:55-58,
-            // and its masked areas are not ported here).
+            // cyclic takes it with the neighbour's vectors turned (tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh), and
+            // a moving mesh with a cyclic takes fvcDdtUfCorr's form there with the pair's own ddtCorrDdt0(Uf) (below;
+            // tests/pimple_moving_cyclic_vs_openfoam.sh). Still refused by name: a cyclicACMI (its coefficient is not
+            // zeroed, cyclicACMIFvPatch.H:55-58, and its masked areas are not ported here).
             static const bool cnPairOmitted = std::getenv("BRAE_CONTROL_CN_PAIR_OMITTED") != nullptr;
             const bool cnPair = hasCyclic_ || hasAMI_;
             if (ddtScheme_ == DdtScheme::CrankNicolson && cnPair && !cnPairOmitted && !cnNoCorr)
             {
-                // CONTROL BRAE_CONTROL_CN_MOVING_AMI_REFUSED=1: a moving mesh with a cyclicAMI refused too, as before
+                // CONTROLS BRAE_CONTROL_CN_MOVING_AMI_REFUSED=1: a moving mesh with a cyclicAMI refused, as before;
+                // BRAE_CONTROL_CN_MOVING_CYCLIC_REFUSED=1: with a cyclic, as before
                 static const bool cnMovingAmiRefused = std::getenv("BRAE_CONTROL_CN_MOVING_AMI_REFUSED") != nullptr;
-                if (ufActive_ && (hasCyclic_ || cnMovingAmiRefused))
+                static const bool cnMovingCycRefused = std::getenv("BRAE_CONTROL_CN_MOVING_CYCLIC_REFUSED") != nullptr;
+                if (ufActive_ && ((hasCyclic_ && cnMovingCycRefused) || (hasAMI_ && cnMovingAmiRefused)))
                 {
                     throw std::runtime_error(
                         "brae: PIMPLE/ddtCorr under CrankNicolson on a moving mesh with a cyclic pair. Its correction "
@@ -4224,6 +4226,11 @@ SimplecSnGrad simplecSnGrad(
                         {
                             zeros(cnCorrDUfdt0Int_[k], UfOldInt_[k].size());
                             zeros(cnCorrDUfdt0Bnd_[k], UfOldBnd_[k].size());
+                            // ...and its cyclic patch values, created zero with the rest
+                            if (hasCyclic_)
+                            {
+                                zeros(cnCorrDUfdt0Cyc_[k], UfOldCyc_[k].size());
+                            }
                         }
                         // CONTROL BRAE_CONTROL_CN_AMI_PAIR_APPLIED=1 on a moving mesh: the cyclicAMI's term applied (below)
                         // with its ddtCorrDdt0(phi) held zero, where OpenFOAM's coefficient zeroes it
@@ -4262,10 +4269,25 @@ SimplecSnGrad simplecSnGrad(
                         {
                             cnUfOld2At_ = n;
                         }
+                        // the pair's faces on the same clock, from the pair's Uf_0 and Uf_0_0 (UfOldCyc_, UfOld2Cyc_, aged in
+                        // advanceTime as the internal faces' are). CONTROL BRAE_CONTROL_CN_MOVING_PAIR_DUFDT0_ZERO=1: held at
+                        // its creation's zero
+                        static const bool pairDUfZero = std::getenv("BRAE_CONTROL_CN_MOVING_PAIR_DUFDT0_ZERO") != nullptr;
                         for (int k = 0; k < 3; ++k)
                         {
                             update(cnCorrDUfdt0Int_[k], rDtCoef0, UfOldInt_[k], firstEvaluation ? UfOldInt_[k] : UfOld2Int_[k]);
                             update(cnCorrDUfdt0Bnd_[k], rDtCoef0, UfOldBnd_[k], firstEvaluation ? UfOldBnd_[k] : UfOld2Bnd_[k]);
+                            if (hasCyclic_ && !pairDUfZero)
+                            {
+                                if (cnCorrDUfdt0Cyc_[k].size() != UfOldCyc_[k].size()
+                                    || (!firstEvaluation && UfOld2Cyc_[k].size() != UfOldCyc_[k].size()))
+                                {
+                                    throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr on a moving cyclic pair whose "
+                                                             "face velocity levels were not taken (advanceTime)");
+                                }
+                                update(cnCorrDUfdt0Cyc_[k], rDtCoef0, UfOldCyc_[k],
+                                       firstEvaluation ? UfOldCyc_[k] : UfOld2Cyc_[k]);
+                            }
                         }
                     }
                     else
@@ -4364,12 +4386,22 @@ SimplecSnGrad simplecSnGrad(
                 static const bool ddt0UUnrotated = std::getenv("BRAE_CONTROL_ROTATIONAL_PAIR_DDT0U_UNROTATED") != nullptr;
                 if (hasCyclic_ && cyc_.phi.size() && !cnCycOmitted)
                 {
-                    if (cnCorrDphidt0Cyc_.size() != cyc_.phi.size() || cycPhiOld_.size() != cyc_.phi.size()
-                        || cycFluxUold_.size() != cyc_.phi.size())
+                    // on a moving mesh the pair's ddt0 is Sf & ddtCorrDdt0(Uf) on its current areas, as the internal faces'
+                    // is, and cycPhiOld_ is Sf & Uf_0 there (oldFluxesFromFaceVelocity)
+                    const std::size_t nCyc = cyc_.phi.size();
+                    const bool pairD0Sized = cnCorrUf_ ? cnCorrDUfdt0Cyc_[0].size() == nCyc : cnCorrDphidt0Cyc_.size() == nCyc;
+                    if (!pairD0Sized || cycPhiOld_.size() != nCyc || cycFluxUold_.size() != nCyc)
                     {
                         throw std::runtime_error("brae: CrankNicolson's fvc::ddtCorr reached a cyclic pair whose old levels "
                                                  "were not taken (advanceTime)");
                     }
+                    DeviceBuffer<scalar> dUfCyc;
+                    if (cnCorrUf_)
+                    {
+                        deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
+                                    cnCorrDUfdt0Cyc_[0], cnCorrDUfdt0Cyc_[1], cnCorrDUfdt0Cyc_[2], dUfCyc);
+                    }
+                    const DeviceBuffer<scalar>& dphiCyc = cnCorrUf_ ? dUfCyc : cnCorrDphidt0Cyc_;
                     DeviceBuffer<scalar> rAUfCyc, f0Cyc, effCyc, noIntCyc;
                     deviceCyclicFaceValue(cyc_, rAU, rAUfCyc);
                     if (cyc_.rotational && !ddt0UUnrotated)
@@ -4384,7 +4416,7 @@ SimplecSnGrad simplecSnGrad(
                     const scalar w0Cyc = cnCycEuler ? scalar(0) : w0;
                     deviceCopy(effCyc, cycPhiOld_);
                     deviceScale(effCyc, rDtCyc);
-                    deviceAxpy(w0Cyc, cnCorrDphidt0Cyc_, effCyc);
+                    deviceAxpy(w0Cyc, dphiCyc, effCyc);
                     deviceAxpy(-rDtCyc, cycFluxUold_, effCyc);
                     deviceAxpy(-w0Cyc, f0Cyc, effCyc);
                     if (ddtCorrIfOnes_.size() != cyc_.phi.size())
@@ -6455,7 +6487,30 @@ SimplecSnGrad simplecSnGrad(
 
     SurfaceVectorField DeviceSimpleSolver::cnCorrDUfdt0Field(const std::vector<FvPatch>& fvp) const
     {
-        return buffersToSurfaceVector(cnCorrDUfdt0Int_, cnCorrDUfdt0Bnd_, fvp);
+        SurfaceVectorField out = buffersToSurfaceVector(cnCorrDUfdt0Int_, cnCorrDUfdt0Bnd_, fvp);
+        // ...and a cyclic's values: a coupled fvsPatchField writes `value` and reads it MUST_READ (coupledFvsPatchField.C:
+        // 106-110, .H:89), so a write without them is one OpenFOAM cannot restart from, and brae's own restart reads them
+        if (hasCyclic_ && cnCorrDUfdt0Cyc_[0].size() == static_cast<std::size_t>(cyc_.n))
+        {
+            std::vector<scalar> h[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                h[k] = cnCorrDUfdt0Cyc_[k].host();
+            }
+            std::size_t off = 0;
+            for (const auto& r : cycRuns_)
+            {
+                const std::size_t n = static_cast<std::size_t>(r.second);
+                std::vector<vector>& v = out.boundary[static_cast<std::size_t>(r.first)];
+                v.resize(n);
+                for (std::size_t i = 0; i < n && off + i < h[0].size(); ++i)
+                {
+                    v[i] = vector{h[0][off + i], h[1][off + i], h[2][off + i]};
+                }
+                off += n;
+            }
+        }
+        return out;
     }
 
     void DeviceSimpleSolver::setCnCorrUfRestart(
@@ -6488,6 +6543,38 @@ SimplecSnGrad simplecSnGrad(
             cnCorrDdt0Ub_[k].copyFrom(b);
         }
         surfaceVectorToBuffers(dUfdt0, fvp, "the CrankNicolson restart's ddtCorrDdt0(Uf)", cnCorrDUfdt0Int_, cnCorrDUfdt0Bnd_);
+        // ...and its cyclic patch values, which OpenFOAM reads with the rest (MUST_READ on a coupled fvsPatchField,
+        // coupledFvsPatchField.H:89); the driver refuses a file without them by name. CONTROL
+        // BRAE_CONTROL_CN_RESTART_PAIR_DUFDT0_ZERO=1: taken as zero
+        if (hasCyclic_)
+        {
+            static const bool pairZero = std::getenv("BRAE_CONTROL_CN_RESTART_PAIR_DUFDT0_ZERO") != nullptr;
+            for (int k = 0; k < 3; ++k)
+            {
+                std::vector<scalar> h;
+                for (const auto& r : cycRuns_)
+                {
+                    const std::size_t pi = static_cast<std::size_t>(r.first);
+                    const std::vector<vector>& b = dUfdt0.boundary[pi];
+                    if (pairZero)
+                    {
+                        h.insert(h.end(), static_cast<std::size_t>(r.second), scalar(0));
+                        continue;
+                    }
+                    if (b.size() != static_cast<std::size_t>(r.second))
+                    {
+                        throw std::runtime_error("brae: the CrankNicolson restart's ddtCorrDdt0(Uf) has " + std::to_string(b.size())
+                                                 + " values on the cyclic patch " + fvp[pi].name + " for "
+                                                 + std::to_string(r.second) + " faces");
+                    }
+                    for (const vector& v : b)
+                    {
+                        h.push_back(k == 0 ? v.x : (k == 1 ? v.y : v.z));
+                    }
+                }
+                cnCorrDUfdt0Cyc_[k].copyFrom(h);
+            }
+        }
         cnCorrUf_ = true;
         cnCorrStart_ = -2;
         cnCorrEvaluated_ = startIndex;

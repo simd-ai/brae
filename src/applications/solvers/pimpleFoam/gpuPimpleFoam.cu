@@ -1234,6 +1234,33 @@ try
                     {
                         const SurfaceVectorField dUf = readSurfaceVectorField(fieldDir + "/ddtCorrDdt0(Uf)", fvp,
                                                                               m.nInternalFaces());
+                        // a cyclic's values: OpenFOAM reads them MUST_READ (coupledFvsPatchField.H:89), and the reader pads a
+                        // patch without one with zeros, so a file lacking them (brae's writes before the pair's were carried)
+                        // is refused here by name rather than read as zero
+                        if (!std::getenv("BRAE_CONTROL_CN_RESTART_PAIR_DUFDT0_ZERO"))
+                        {
+                            const FieldData<vector> dUfRaw = readField<vector>(fieldDir + "/ddtCorrDdt0(Uf)");
+                            for (const FvPatch& pt : fvp)
+                            {
+                                if (pt.type != "cyclic")
+                                {
+                                    continue;
+                                }
+                                bool valued = false;
+                                for (const auto& b : dUfRaw.boundary)
+                                {
+                                    if (b.name == pt.name)
+                                    {
+                                        valued = b.hasValue;
+                                    }
+                                }
+                                if (!valued)
+                                {
+                                    throw std::runtime_error("gpuPimpleFoam: the CrankNicolson restart's ddtCorrDdt0(Uf) carries no "
+                                                             "value on the cyclic patch " + pt.name + ", which OpenFOAM reads there");
+                                }
+                            }
+                        }
                         solver.setCnCorrUfRestart(cells, bnd, dUf, fvp, firstIndex);
                         std::printf("gpuPimpleFoam: CrankNicolson restart: read ddtCorrDdt0(U) and ddtCorrDdt0(Uf)\n");
                     }
