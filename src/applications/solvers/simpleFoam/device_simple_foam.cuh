@@ -1099,6 +1099,10 @@ private:
     // refreshNutBoundary's nuEff at the boundary faces, for the next momentum assembly to take once
     DeviceBuffer<scalar> nuEffBndHeld_;
     bool nuEffBndHeldValid_ = false;
+    // rhoSimpleStep's nut at the boundary faces from the last correctNut (holdRhoNutBnd), every patch's
+    DeviceBuffer<scalar> rhoNutBndHeld_;
+    bool rhoNutBndHeldValid_ = false;
+    bool holdRhoNutBnd() const;
     label nC_, nIf_;
     DeviceMesh dm_;
     DeviceVectorBoundary dbU_;
@@ -1413,6 +1417,16 @@ private:
     // model). It is WRONG for `phiHbyA = fvc::interpolate(rho)*fvc::flux(HbyA)`, which reads the solver's
     // rho field, and that field is assigned once per outer iteration and then relaxed.
     DeviceBuffer<scalar> rhoBndP_, rhoBndPPrev_;
+    // rhoSimpleStep: T's patch value on its inletOutlet faces as the EEqn's assembly evaluated it, which thermo.correct()
+    // keeps until the next EEqn (holdInletOutletT). Empty until the first energy assembly.
+    DeviceBuffer<scalar> TioHeld_;
+    void holdInletOutletT(DeviceBuffer<scalar>& TBnd) const;
+    // rhoSimpleStep, heRhoThermo: thermo's boundary rho as the EEqn's thermo.correct() made it, from the p of that moment
+    // (heRhoThermo.C calculate), which pEqn.H's `rho = thermo.rho()` then hands the registered rho
+    DeviceBuffer<scalar> rhoBndEEqn_;
+    // The boundary rho the turbulence model reads: its rho_, the solver's registered and relaxed field (rhoBndP_), on
+    // rhoSimpleStep's update points; thermo's (rhoBnd_) otherwise
+    const DeviceBuffer<scalar>& turbulenceRhoBnd() const;
     // BRAE_PTRACE: which SIMPLE iteration the pressure stage trace is on. Advanced once per call to
     // correctPressureVelocity, read by the pre-limit dump, so P0..P6 of one iteration share an index.
     int pTraceIt_ = 0;
@@ -1495,9 +1509,9 @@ private:
     // tests/simple_piov_vs_openfoam.sh's header for the measurement that named it.
     bool   hasCmptBC_ = false;
     bool   hasTotalP_ = false;                                 // any totalPressure p patch present (per-step refValue)
-    // Set by pimpleStep and step() (enterOpenFoamUpdatePoints): the boundary updates run where OpenFOAM's pimpleFoam and
-    // simpleFoam run them, each in the constructor or evaluate of its own field's equation -- totalPressure at every
-    // pressure assembly, for one. rhoSimpleStep keeps the momentum assembly's points.
+    // Set by pimpleStep, step() and rhoSimpleStep (enterOpenFoamUpdatePoints): the boundary updates run where OpenFOAM's
+    // pimpleFoam, simpleFoam and rhoSimpleFoam run them, each in the constructor or evaluate of its own field's equation --
+    // totalPressure at every pressure assembly, for one.
     bool   ofUpdatePoints_ = false;
     DdtScheme steadyTurbDdt_ = DdtScheme::steadyState;   // setSteadyTurbulenceDdt
     scalar    steadyTurbDeltaT_ = 0;

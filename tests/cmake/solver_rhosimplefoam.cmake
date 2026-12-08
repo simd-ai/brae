@@ -1288,3 +1288,9 @@ add_test(NAME sensible_energy COMMAND test_sensible_energy)
 add_executable(bcoeff_compare ${PROJECT_SOURCE_DIR}/tests/bcoeff_compare.cu)
 target_include_directories(bcoeff_compare PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(bcoeff_compare PRIVATE brae_core)
+
+# rhoSimpleFoam's default driver at OpenFOAM's boundary update points (turbulent inlets and inletOutlet at the turbulence
+# correction, pressureInletOutletVelocity after the solves, totalPressure at the pressure assembly, the registered rho in
+# alphatWallFunction and totalPressure), three pinned iterations on squareBend, rhoTI and rhoTP against OpenFOAM v2412
+add_test(NAME rho_update_points_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_update_points_vs_openfoam.sh)
+set_tests_properties(rho_update_points_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)
