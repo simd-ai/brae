@@ -166,6 +166,7 @@ public:
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
+    void updateFixedMean();
     // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
     // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
     // 2, the epsilon|omega slot 3) -- once
@@ -1471,6 +1472,7 @@ private:
     // where simple.loop() stores it, at the top of the iteration.
     DeviceBuffer<scalar> pbStored_;
     DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
+    DeviceBuffer<scalar> fmPrev_;   // the same, for the fixedMean faces' prevIter
     DeviceBuffer<scalar> pbPrev_;
     // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result

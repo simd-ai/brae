@@ -242,6 +242,9 @@ set_tests_properties(pimple_free_surface_refusals PROPERTIES SKIP_RETURN_CODE 77
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# fixedMean p updated at every pressure assembly and non-orthogonal pass, and relaxed with p, as OpenFOAM's
+add_test(NAME pimple_fixed_mean_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_mean_vs_openfoam.sh)
+set_tests_properties(pimple_fixed_mean_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
 # The vanDriest delta on LES/vortexShed, SpalartAllmarasDES and the tutorial's DDES: every entry of p, U, nut and nuTilda at
 # steps 1-3 against OpenFOAM, a control.

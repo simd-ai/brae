@@ -2576,6 +2576,27 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    // fixedMean: the face values ARE the adjacent cell values, shifted (or scaled) so their area-weighted mean hits the
+    // prescribed one (fixedMeanFvPatchField.C:99-126). That is a patch-wide reduction, so the small per-boundary-face
+    // gather comes back to the host and the sum is done there -- the whole cell field never moves.
+    void DeviceSimpleSolver::updateFixedMean()
+    {
+        DeviceBuffer<scalar> pin;
+        deviceGatherPatchInternal(dbP_, dp_, pin);
+        const std::vector<scalar> psi = pin.host();
+        const std::vector<scalar> aSf = dbP_.magSf.host();
+        std::vector<scalar> rv = dbP_.refValue.host();
+        for (const auto& e : fixedMean_)
+        {
+            if (e.start < 0 || e.start + e.count > (label)psi.size())
+            {
+                continue;
+            }
+            applyFixedMean(e.meanValue, aSf.data() + e.start, psi.data() + e.start, e.count, rv.data() + e.start);
+        }
+        dbP_.refValue.copyFrom(rv);
+    }
+
     void DeviceSimpleSolver::updateTotalPressure()
     {
         // p0(t) BEFORE p_b, as uniformTotalPressure's updateCoeffs samples it (uniformTotalPressureFvPatchScalarField.C:151)
@@ -2698,6 +2719,7 @@ SimplecSnGrad simplecSnGrad(
         deviceCopy(pPrevIter_, dp_);
         if (freestreamStored()) deviceCopy(pbPrev_, pbStored_);
         if (hasTotalP_) deviceCopy(tpPrev_, dbP_.refValue);
+        if (!fixedMean_.empty()) deviceCopy(fmPrev_, dbP_.refValue);
         // mixed freestreamVelocity: updateCoeffs inside the momentum fvMatrix constructor rebuilds its
         // valueFraction from the STORED patch velocity (UbStored_, what the last evaluate left). Its pressure
         // partner moves at the pressure assembly instead (correctPressureVelocity). The control re-derives
@@ -2739,24 +2761,11 @@ SimplecSnGrad simplecSnGrad(
         // fvm::laplacian(rAtU, p) and the patch's updateCoeffs reads U_b and phi.
         static const bool totalPAtMomentumCtl = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM") != nullptr;
         if (hasTotalP_ && (!ofUpdatePoints_ || totalPAtMomentumCtl)) updateTotalPressure();
-        // fixedMean: the face values ARE the adjacent cell values, shifted (or scaled) so their
-        // area-weighted mean hits the prescribed one. That is a patch-wide reduction, so the small
-        // per-boundary-face gather comes back to the host and the sum is done there -- the whole cell
-        // field never moves.
-        if (!fixedMean_.empty())
+        // fixedMean p: pimpleStep and step() move it to the pressure assembly (ofUpdatePoints_), as totalPressure above
+        static const bool fixedMeanAtMomentumCtl = std::getenv("BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM") != nullptr;
+        if (!fixedMean_.empty() && (!ofUpdatePoints_ || fixedMeanAtMomentumCtl))
         {
-            DeviceBuffer<scalar> pin;
-            deviceGatherPatchInternal(dbP_, dp_, pin);
-            const std::vector<scalar> psi = pin.host();
-            const std::vector<scalar> aSf = dbP_.magSf.host();
-            std::vector<scalar> rv = dbP_.refValue.host();
-            for (const auto& e : fixedMean_)
-            {
-                if (e.start < 0 || e.start + e.count > (label)psi.size()) continue;
-                applyFixedMean(e.meanValue, aSf.data() + e.start, psi.data() + e.start, e.count,
-                               rv.data() + e.start);
-            }
-            dbP_.refValue.copyFrom(rv);
+            updateFixedMean();
         }
         // NVRTC device-coded BCs (codedFixedValue): run each compiled snippet over its patch faces, overwriting the
         // target field's refValue on the device from position/time/adjacent-cell value. Same updateCoeffs point as the
@@ -5025,6 +5034,17 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM=1: the momentum assembly's point, as before.
         static const bool totalPAtMomentum = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM") != nullptr;
         if (hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) updateTotalPressure();
+        // ...and fixedMean's (fixedMeanFvPatchField.C:99-126): the face values from p's cells as they stand, which this
+        // corrector has not yet solved. Done once at the momentum assembly instead, every corrector after the first read
+        // the cells of the step before. Unlike totalPressure's, the cells it reads move between non-orthogonal passes, and
+        // OpenFOAM's evaluate after each solve clears the patch's updated flag, so the next pass's constructor runs it
+        // again (in the loop below). CONTROL BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM=1: the momentum assembly's point, as before.
+        static const bool fixedMeanAtMomentum = std::getenv("BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM") != nullptr;
+        const bool fixedMeanAtPressure = !fixedMean_.empty() && ofUpdatePoints_ && !fixedMeanAtMomentum;
+        if (fixedMeanAtPressure)
+        {
+            updateFixedMean();
+        }
         // ...and a mapped p patch's first update (timeVaryingMappedFixedValue: the file's value until here)
         applyMappedStart(1);
         // ...and a fan's jump, in the same constructor (fanFvPatchField.C:182-193)
@@ -5041,7 +5061,7 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE=1: the momentum predictor's gradient, as before.
         static const bool pass0GradBeforeTp = std::getenv("BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE") != nullptr;
         // a fan's new jump moves the gradient on the pair's cells the same way
-        if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved)
+        if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure)
             && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;
@@ -5087,6 +5107,13 @@ SimplecSnGrad simplecSnGrad(
         for (int nonOrthPass = 0; nonOrthPass < nPass; ++nonOrthPass)
         {
             ctl_.finalInner = finalInnerCorrector && (nonOrthPass == nPass - 1);
+            // fixedMean again, on the cells the last pass solved, before this pass's gradient reads its faces. CONTROL
+            // BRAE_CONTROL_FIXED_MEAN_ONCE_PER_CORRECTOR=1: the first pass's value kept through the later ones
+            static const bool fixedMeanOncePerCorrector = std::getenv("BRAE_CONTROL_FIXED_MEAN_ONCE_PER_CORRECTOR") != nullptr;
+            if (fixedMeanAtPressure && nonOrthPass > 0 && !fixedMeanOncePerCorrector)
+            {
+                updateFixedMean();
+            }
             // OpenFOAM assembles fvm::laplacian(rAtU, p) of every corrector with its corrected snGrad's explicit part from
             // fvc::grad of the CURRENT p. Pass 0 took the entry gradient in gx/gy/gz, the momentum predictor's, which is the
             // current p's only for the first corrector: from a transient step's second corrector on (nCorrectors >= 2) p has
@@ -5490,6 +5517,29 @@ SimplecSnGrad simplecSnGrad(
         if (hasTotalP_ && ofUpdatePoints_ && !tpUnrelaxed && ctl_.pRelax() < 1)
         {
             deviceRelaxTotalPressure(dbP_, tpPrev_, ctl_.pRelax());
+        }
+        // ...and a fixedMean face the same way: p.relax() blends the value this pressure assembly set with prevIter.
+        // Under BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM the value is the momentum assembly's, unrelaxed, as before. CONTROL
+        // BRAE_CONTROL_FIXED_MEAN_UNRELAXED=1: the pressure assembly's value, unrelaxed
+        static const bool fixedMeanUnrelaxed = std::getenv("BRAE_CONTROL_FIXED_MEAN_UNRELAXED") != nullptr;
+        if (fixedMeanAtPressure && !fixedMeanUnrelaxed && ctl_.pRelax() < 1 && fmPrev_.size() == dbP_.refValue.size())
+        {
+            const scalar alpha = ctl_.pRelax();
+            const std::vector<scalar> prev = fmPrev_.host();
+            std::vector<scalar> rv = dbP_.refValue.host();
+            for (const auto& e : fixedMean_)
+            {
+                if (e.start < 0 || e.start + e.count > (label)rv.size())
+                {
+                    continue;
+                }
+                for (label i = e.start; i < e.start + e.count; ++i)
+                {
+                    // GeometricField::relax: prevIter + alpha*(value - prevIter), the same order of operations
+                    rv[i] = prev[i] + alpha*(rv[i] - prev[i]);
+                }
+            }
+            dbP_.refValue.copyFrom(rv);
         }
         deviceScale(dp_, ctl_.pRelax());
         deviceAxpy(1.0 - ctl_.pRelax(), pPrev, dp_);
