@@ -364,6 +364,19 @@ SimplecSnGrad simplecSnGrad(
         hasCyclic_ = !cyclics.empty();
         // cyclicAMI: non-conforming interface, an area-weighted lduInterface (OF cyclicAMIFvPatchField). Built as a
         // weighted CSR stencil (device_ami); the assembly mirrors the cyclic path with the AMI interpolation.
+        // A cyclicPeriodicAMI is refused. Its weights come from ami_interface.cuh's projected-polygon overlap, not
+        // OpenFOAM's faceAreaWeightAMI (the port that plain cyclicAMI pairs take refuses periodic tiling); on
+        // pimpleFoam/RAS/rotatingFanInRoom's AMI that overlap was up to 3.0e-02 off OpenFOAM's weights, so a periodic
+        // AMI would run on coupling weights OpenFOAM does not use.
+        for (const FvPatch& q : fvp)
+        {
+            if (q.type == "cyclicPeriodicAMI")
+            {
+                throw std::runtime_error(
+                    "brae: patch '" + q.name + "' is a cyclicPeriodicAMI. Its coupling weights would be brae's "
+                    "projected-polygon overlap, not OpenFOAM's AMI weights, so it is not supported.");
+            }
+        }
         const std::vector<AMIInterface> amis = buildAMIInterfaces(m, g, fvp);
         hasAMI_ = !amis.empty();
         // IS THE INTERFACE CONFORMING? -- i.e. does every source face have exactly ONE partner?
