@@ -54,6 +54,7 @@
 #include "time_controls.cuh"   // CourantNumbers   // NutWall, DeviceSimpleControls, DeviceSimpleResidual (moved out for reuse)
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <vector>
 #include <cuda_runtime.h>
@@ -159,6 +160,8 @@ public:
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
+    // epsilonWallFunction's own coefficients onto wall_ (fillEpsilonWallCoeffs), after every wall-data build
+    void applyEpsilonWallCoeffs();
     // nut's patch values as turbulence->validate() leaves them, before the time loop and so before the first move: the
     // update points entered first, so that an inletOutlet k|epsilon|omega|nuTilda face reads its stored value, as validate()
     // and the first assembly do (enterOpenFoamUpdatePoints), then refreshNutBoundary. pimpleFoam's driver only.
@@ -167,6 +170,7 @@ public:
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
     void updateNormalRamps();
+    void updateFixedMean();
     // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
     // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
     // 2, the epsilon|omega slot 3) -- once
@@ -1413,7 +1417,32 @@ public:
         TFixMask_.copyFrom(mask);
         TFixBnd_.copyFrom(value);
     }
+    // An `expression` PatchFunction1 on a T patch (uniformFixedValue `uniformValue { type expression; ... }`): the
+    // parsed function, owned by the driver's T field; the fvPatch, for its face cells and deltaCoeffs; and the
+    // patch's first face in the flat boundary arrays. rhoSimpleStep evaluates each one where OpenFOAM's EEqn does.
+    struct TExpressionPatch
+    {
+        label                     bndOffset = 0;
+        const FvPatch*            fvp       = nullptr;
+        const PatchExprFunction1* fn        = nullptr;
+    };
+    // After setFixedBoundaryT and setCompressible: every face of each patch must be a fixed-value T face of dbHe_.
+    void setTExpressions(const std::vector<TExpressionPatch>& patches);
+    // The time uniformFixedValue::updateCoeffs hands the function (timeOutputValue) and deltaT, read by the T
+    // expressions' time() and deltaT() only; time_ (uniformTotalPressure, the coded BCs) is not touched.
+    void setExpressionTime(
+        scalar t,
+        scalar deltaT)
+    {
+        exprTime_ = t;
+        exprDeltaT_ = deltaT;
+    }
 private:
+    void evaluateTExpressions();
+    std::vector<TExpressionPatch>    tExpr_;
+    std::vector<DeviceBuffer<label>> tExprFaceCells_;
+    scalar exprTime_ = std::numeric_limits<scalar>::quiet_NaN();
+    scalar exprDeltaT_ = std::numeric_limits<scalar>::quiet_NaN();
     // The BOUNDARY half of the solver's own `rho` field -- the one OF relaxes. rhoBnd_ above is
     // thermo.rho() at the boundary, recomputed fresh from p_b and T_b every time it is asked for, which
     // is right for everything that reads thermo.rho() (nu(patchi), alphaEff(patchi), the turbulence
@@ -1478,6 +1507,7 @@ private:
     // where simple.loop() stores it, at the top of the iteration.
     DeviceBuffer<scalar> pbStored_;
     DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
+    DeviceBuffer<scalar> fmPrev_;   // the same, for the fixedMean faces' prevIter
     DeviceBuffer<scalar> pbPrev_;
     // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result

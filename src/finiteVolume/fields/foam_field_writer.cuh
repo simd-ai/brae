@@ -902,6 +902,12 @@ inline void writePatchEntry(
     // written field cannot refer to, so they are echoed inline, in the `constant <v>` form OF writes.
     if (d.hasABL)
     {
+        // initABL: OpenFOAM writes the flag it cleared after the constructor set the value to the profile
+        // (atmBoundaryLayer::write), so a restart keeps the written value and does not reset it
+        if (d.type.rfind("atmBoundaryLayerInlet", 0) == 0)
+        {
+            os << "        initABL         false;\n";
+        }
         os << "        flowDir         constant ";
         formatFoamValue(os, d.ablFlowDir);
         os << ";\n        zDir            constant ";

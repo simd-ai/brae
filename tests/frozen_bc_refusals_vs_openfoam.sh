@@ -5,9 +5,10 @@
 # WHAT IT HOLDS.
 #   (a) An `expression` PatchFunction1 -- uniformFixedValue's `uniformValue { type expression; ... }` -- is evaluated by
 #       uniformFixedValueFvPatchField::updateCoeffs at every assembly of its field (uniformFixedValueFvPatchField.C:
-#       171-182). The shared factory builds the patch and only the rhoSimpleFoam OF-mirror evaluates it (on T); every
-#       other driver held it at its `value`. Now refused by name on each of them (frozen_bc_guard.cuh
-#       refuseFrozenExpressionBC): rhoSimpleFoam's default device path (p, T, turbulence), gpuSimpleFoam (p, turbulence),
+#       171-182). The shared factory builds the patch and only rhoSimpleFoam evaluates it, on T (its OF-mirror, and since
+#       DeviceSimpleSolver::evaluateTExpressions its default device path: tests/rho_default_t_expression_vs_openfoam.sh);
+#       every other driver held it at its `value`. Now refused by name on each of them (frozen_bc_guard.cuh
+#       refuseFrozenExpressionBC): rhoSimpleFoam's default device path (p, turbulence), gpuSimpleFoam (p, turbulence),
 #       gpuPimpleFoam (p, turbulence), interFoam (alpha, p_rgh, turbulence).
 #   (b) rhoSimpleFoam's default device path maintains no per-step boundary -- fixedMean (fixedMeanFvPatchField
 #       updateCoeffs), fanPressure, the coded pair -- and had no guard: they too held their `value`. Now refused by name
@@ -18,7 +19,8 @@
 #   refusal  this tree's brae stops at start-up naming the patch's condition, and writes nothing;
 #   control  with the refusal lifted (BRAE_CONTROL_EXPRESSION_FROZEN=1, or BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1 for (b))
 #            brae runs, its written patch is the seed, and it is off OpenFOAM's by more than CONTROL_MIN.
-#   A1  rhoSimpleFoam default, squareBend   T inlet    uniformFixedValue expression 1000 + 5*time()   3 iterations
+#   A1  rhoSimpleFoam default, squareBend   p outlet   uniformFixedValue expression 110000 + 1000*time() 3 iterations
+#       (on T inlet, 1000 + 5*time(), until the default path evaluated T's expression; moved to p, which it still refuses)
 #   A2  rhoSimpleFoam default, squareBend   p outlet   fixedMean, meanValue the tutorial's p           3 iterations
 #   A3  simpleFoam, pitzDaily               p outlet   uniformFixedValue expression 0.01*time()       3 iterations
 #   A4  simpleFoam, pitzDaily               k inlet    uniformFixedValue expression 0.375*(1+0.1*time()) 3 iterations
@@ -29,7 +31,8 @@
 #       run, and the control asserts the writer's stop as before.
 # MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, jobs 5892068, 5892184, 5892193), the patch at the last step:
 #   develop e086f27b: A1-A5 run to the end with the patch at its seed, OpenFOAM's off it by A1 1.5e-02 (T 1015 against
-#     1000), A2 5.3e-05 (fixedMean), A3 1.0, A4 2.3e-01, A5 1.0; A6 stopped by the writer at its first write
+#     1000, the arm's former T inlet), A2 5.3e-05 (fixedMean), A3 1.0, A4 2.3e-01, A5 1.0; A6 stopped by the writer at its
+#     first write. A1 on p outlet is NOT YET MEASURED: OpenFOAM's outlet is to read 113000 at 3 against the seed 110000.
 #   this change: every arm refused at start-up by name, nothing written; every control as develop
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM or a binary.
 set -u
@@ -252,7 +255,7 @@ arm()
 }
 
 NE='with an `expression` uniformValue and never evaluates it'
-arm A1 stage_squareBend T inlet "$(EXPR '1000 + 5*time()' '$internalField')" rhoSimpleFoam "$RHOBIN" 3 "$NE" \
+arm A1 stage_squareBend p outlet "$(EXPR '110000 + 1000*time()' '$internalField')" rhoSimpleFoam "$RHOBIN" 3 "$NE" \
     BRAE_CONTROL_EXPRESSION_FROZEN
 arm A2 stage_squareBend p outlet "$(printf '        type            fixedMean;\n        meanValue       constant 110000;\n        value           $internalField;\n')" \
     rhoSimpleFoam "$RHOBIN" 3 "of type 'fixedMean' from its file \`value\` and never updates it" BRAE_CONTROL_RHO_PER_STEP_UNGUARDED

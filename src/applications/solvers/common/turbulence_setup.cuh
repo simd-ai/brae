@@ -1065,6 +1065,12 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
         {
             const FieldData<scalar> kFD = readField<scalar>(fieldDir + "/k");
             guardFrozen(kFD, "k");
+            // epsilon's wall functions take their own patch's Cmu, kappa and E (ctl.epsWall* below), so the reader does
+            // not announce those as unhonoured
+            if (secondName == "epsilon")
+            {
+                brae::epsilonWallCoeffsHonoured() = true;
+            }
             const FieldData<scalar> sFD = readField<scalar>(fieldDir + "/" + secondName);
             guardFrozen(sFD, secondName);
             k   = buildField<scalar>(kFD, fvp, nC);
@@ -1099,6 +1105,30 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                 const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
                 if (pb && (pb->type == "epsilonWallFunction" || pb->type == "omegaWallFunction"))
                     ctl.turbWallPatch[pi] = 1;
+            }
+            // each epsilonWallFunction patch's own coefficients (the built patch field carries what its dictionary
+            // wrote, defaults 0.09, 0.41, 9.8): turbineSiting's terrain writes `kappa 0.4`, which the model-wide 0.41
+            // replaced -- epsilon 2.4e-02 from OpenFOAM in every terrain cell at iteration 1 (Arrhenius, 2026-12-07)
+            ctl.epsWallCmu.clear();
+            ctl.epsWallKappa.clear();
+            ctl.epsWallE.clear();
+            if (secondName == "epsilon")
+            {
+                ctl.epsWallCmu.assign(fvp.size(), ctl.keCoeffs.CmuWall);
+                ctl.epsWallKappa.assign(fvp.size(), ctl.keCoeffs.kappa);
+                ctl.epsWallE.assign(fvp.size(), ctl.keCoeffs.E);
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
+                    if (!pb || pb->type != "epsilonWallFunction")
+                    {
+                        continue;
+                    }
+                    const WallFunctionCoeffs& wc = eps.boundary[pi]->wallCoeffs();
+                    ctl.epsWallCmu[pi] = wc.Cmu;
+                    ctl.epsWallKappa[pi] = wc.kappa;
+                    ctl.epsWallE[pi] = wc.E;
+                }
             }
             {
                 std::size_t nWF = 0, nWall = 0;

@@ -237,6 +237,19 @@ try
     const int nCorr    = pimpleAlg.nCorr;
     const bool ddtCorrOn = pimpleAlg.ddtCorr;
     const int nNonOrth = pimpleAlg.nNonOrth;
+    // The transient driver carries one constant nu. A transportModel other than Newtonian (singlePhaseTransportModel's
+    // viscosityModel: TJunctionArrheniusBirdCarreauTransport's ArrheniusBirdCarreau) makes nu a field OpenFOAM
+    // recomputes every step, and was run here at the constant nu instead -- the steady driver already refuses it
+    // (gpuSimpleFoam.cu), so the same refusal stands here.
+    {
+        const std::string tModel = transport.wordOr("transportModel", "Newtonian");
+        if (tModel != "Newtonian")
+        {
+            throw std::runtime_error(
+                "constant/transportProperties transportModel '" + tModel + "' is not supported -- brae is "
+                "Newtonian-only and would silently use a constant nu. Only 'Newtonian' is supported.");
+        }
+    }
     const scalar nu = transport.scalarOr("nu", 1e-5);
 
     DeviceSimpleControls ctl;

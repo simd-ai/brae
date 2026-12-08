@@ -5442,10 +5442,37 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "cellMotion")      return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     if (d.type == "calculated")      return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega} (OpenFOAM atmBoundaryLayer.C, v2412): Richards-Hoxey log-law
-    // profile evaluated per boundary face from the face-centre height z = Cf.zDir - d, a steady fixedValue. Params come
-    // from include/ABLConditions (foam_field_reader parses them). u* = kappa|Uref|/ln((Zref+z0)/z0):
+    // profile evaluated per boundary face from the face-centre height z = Cf.zDir - d. Params come from
+    // include/ABLConditions (foam_field_reader parses them). Each is an inletOutlet in OpenFOAM (the Velocity, K and
+    // Epsilon classes derive from inletOutletFvPatchField): the profile is the refValue, the constructor seeds
+    // valueFraction 1 and the patch value from the profile (or the file's `value` under initABL false), and updateCoeffs
+    // switches each face on the flux sign, so a face the flow leaves by is zeroGradient. Built as a plain fixedValue, an
+    // outflow face held the profile. CONTROL BRAE_CONTROL_ATM_INLET_FIXED_VALUE=1: the fixedValue, as before.
+    // u* = kappa|Uref|/ln((Zref+z0)/z0):
     //   U(z)=(u*/kappa)ln((z+z0)/z0)flowDir ; k=u*^2/sqrt(Cmu) ; eps=u*^3/(kappa(z+z0)) ; omega=u*/(sqrt(Cmu)kappa(z+z0)).
     // OF defaults C1=0,C2=1 -> k is height-constant. z clamped >=0 at/below the ground plane (OF max(z-d,0)).
+    auto atmInlet = [&](std::vector<T> profile) -> std::unique_ptr<fvPatchField<T>>
+    {
+        static const bool fixedValueCtl = std::getenv("BRAE_CONTROL_ATM_INLET_FIXED_VALUE") != nullptr;
+        if (fixedValueCtl)
+        {
+            return std::make_unique<FixedValuePatchField<T>>(p, false, T{}, std::move(profile));
+        }
+        std::vector<T> value = profile;
+        if (!d.ablInit)
+        {
+            value = readValueOf();
+            if (value.size() != static_cast<std::size_t>(p.size))
+            {
+                throw std::runtime_error("brae: " + d.type + " on patch '" + p.name + "' says initABL false but has "
+                                         "no `value` to keep; OpenFOAM requires one there (IOobjectOption::MUST_READ).");
+            }
+        }
+        auto pf = std::make_unique<InletOutletPatchField<T>>(p, false, T{}, std::move(profile), std::move(value),
+                                                             /*extrapolateIfAbsent=*/false);
+        pf->seedValueFraction(1.0);
+        return pf;
+    };
     if (d.type == "atmBoundaryLayerInletVelocity")
     {
         if constexpr (std::is_same_v<T, vector>)
@@ -5476,7 +5503,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 const scalar Um = (Ustar / kap) * std::log((zr + z0) / z0);
                 vals[i] = vector{fh.x*Um, fh.y*Um, fh.z*Um};
             }
-            return std::make_unique<FixedValuePatchField<vector>>(p, false, vector{}, vals);
+            return atmInlet(std::move(vals));
         }
         else throw std::runtime_error("brae: atmBoundaryLayerInletVelocity is a velocity (vector) BC");
     }
@@ -5507,7 +5534,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                         : isEps ? fac * Ustar*Ustar*Ustar / (kap * (zr + z0))
                                 :       Ustar / (std::sqrt(Cmu) * kap * (zr + z0));
             }
-            return std::make_unique<FixedValuePatchField<scalar>>(p, false, scalar{}, vals);
+            return atmInlet(std::move(vals));
         }
         else throw std::runtime_error("brae: atmBoundaryLayerInlet{K,Epsilon,Omega} is a scalar BC");
     }

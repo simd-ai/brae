@@ -356,6 +356,9 @@ struct PatchFieldData
     // face from Cf). u* = kappa*|Uref|/ln((Zref+z0)/z0); U(z)=(u*/kappa)ln((z-d+z0)/z0)*flowDir; k=u*^2/sqrt(Cmu);
     // eps=u*^3/(kappa(z-d+z0)); omega=u*/(sqrt(Cmu)kappa(z-d+z0)); z = Cf.zDir.
     bool   hasABL = false;
+    // OpenFOAM's atmBoundaryLayer `initABL` (default true): true sets the patch value to the profile at construction, false
+    // keeps the file's `value` (atmBoundaryLayer.C:64; the Velocity/K/Epsilon constructors). OpenFOAM writes it false.
+    bool   ablInit = true;
     // timeVaryingMappedFixedValue extras. mapMethod default is OF's PLANAR interpolation
     // (pointToPointPlanarInterpolation); `nearest` selects the matchPoints copy brae used to run for
     // EVERYTHING -- a silent substitution that staircased any profile coarser than the mesh. A key the
@@ -979,6 +982,12 @@ inline FieldData<T> readField(const std::string& path)
                             p.ablZ0 = ts.nextScalar();
                             ts.expect(";");
                         }
+                    }
+                    else if (key == "initABL")
+                    {
+                        const std::string v = ts.next();
+                        p.ablInit = ofSwitchToken(v, "initABL");
+                        ts.expect(";");
                     }
                     else if (key == "boundNut")   // atmNutkWallFunction: clamp nut>=0 (true/false)
                     {
@@ -2080,7 +2089,8 @@ inline FieldData<T> readField(const std::string& path)
                 // said so, with the value the case wrote and the one they run (item 16h). Silence here
                 // is what let turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at
                 // 0.41. The rhoSimpleFoam mirror honours them (16h-port) and says so before reading.
-                if (p.type.find("WallFunction") != std::string::npos && !brae::perPatchWallCoeffsHonoured())
+                if (p.type.find("WallFunction") != std::string::npos && !brae::perPatchWallCoeffsHonoured()
+                    && !(p.type == "epsilonWallFunction" && brae::epsilonWallCoeffsHonoured()))
                 {
                     auto announce = [&](const char* key, bool has, scalar v, scalar def)
                     {

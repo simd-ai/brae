@@ -106,5 +106,50 @@ else
     echo "  ok:   a memset in a comment does not count -- the defect is still named"
 fi
 
+# (f) ARGUMENT POSITION: a pointer handed to a kernel as something other than a buffer's .data() -- here
+# amiScalarGradientTurn(ami), cyc.nbr() -- must not shift which argument is taken as the accumulated one.
+# The first version counted .data() arguments, named `ffcOut` (resized, assigned) for the `bp` that
+# amiLapCorrPKernel and cycLapCorrScalarKernel atomicAdd into, and so failed the clean tree after #193
+# while checking nothing about `bp`. The clean copies must pass; a resize cut in ahead of the launch must
+# be named as `bp` itself.
+mkdir -p "$W/pos" "$W/posbad"
+cp "$ROOT/src/cuda/device_ami.cu" "$ROOT/src/cuda/device_cyclic.cu" "$W/pos/"
+if python3 "$AUDIT" "$W/pos" > "$W/pos.log" 2>&1; then
+    echo "  ok:   a pointer argument that is not a .data() does not move the accumulated argument"
+else
+    echo "  FAIL: the AMI and cyclic laplacian corrections report on their own -- the arguments are misaligned"
+    sed 's/^/        /' "$W/pos.log"
+    fails=$((fails+1))
+fi
+cp "$W/pos/device_ami.cu" "$W/posbad/"
+sed -i '/^void deviceAmiLapCorrP(/,/^}/ s|^    ffcOut.resize(ami.n);|    ffcOut.resize(ami.n);\n    bp.resize(ami.n);|' "$W/posbad/device_ami.cu"
+grep -q "^    bp.resize(ami.n);" "$W/posbad/device_ami.cu" || { echo "  FAIL: the bp injection did not take"; fails=$((fails+1)); }
+if python3 "$AUDIT" "$W/posbad" > "$W/posbad.log" 2>&1; then
+    echo "  FAIL: the audit passed a resized-and-accumulated bp"
+    fails=$((fails+1))
+elif grep -q "amiLapCorrPKernel accumulates into .bp. (bp)" "$W/posbad.log"; then
+    echo "  ok:   the resized bp is named as bp"
+else
+    echo "  FAIL: it failed, but not for bp -- read it"
+    sed 's/^/        /' "$W/posbad.log"
+    fails=$((fails+1))
+fi
+
+# (g) a launch the audit cannot line up with its kernel is a site it did not check: it must fail, not pass
+mkdir -p "$W/unmapped"
+cp "$W/pos/device_ami.cu" "$W/unmapped/"
+sed -i 's|amiScalarGradientTurn(ami), bp.data(), ffcOut.data());|amiScalarGradientTurn(ami), bp.data(), ffcOut.data(), 0);|' "$W/unmapped/device_ami.cu"
+grep -q "ffcOut.data(), 0);" "$W/unmapped/device_ami.cu" || { echo "  FAIL: the extra-argument injection did not take"; fails=$((fails+1)); }
+if python3 "$AUDIT" "$W/unmapped" > "$W/unmapped.log" 2>&1; then
+    echo "  FAIL: a launch with more arguments than its kernel's parameters passed unchecked"
+    fails=$((fails+1))
+elif grep -q "amiLapCorrPKernel: 19 arguments for 18 parameters" "$W/unmapped.log"; then
+    echo "  ok:   a launch that does not line up with its kernel is reported"
+else
+    echo "  FAIL: it failed, but not for the misaligned launch -- read it"
+    sed 's/^/        /' "$W/unmapped.log"
+    fails=$((fails+1))
+fi
+
 echo "resize_audit_selftest: $fails failures"
 [ "$fails" = 0 ]
