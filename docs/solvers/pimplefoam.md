@@ -133,6 +133,11 @@ Shared with [`simpleFoam`](simplefoam.md): the same BC set (including `codedFixe
 the device at run time), the same `fvSchemes` div / laplacian / grad parse, the same ASCII-or-binary `polyMesh`
 reader and OpenFOAM writer. Anything unsupported is named at start-up.
 
+Every condition the stock pimpleFoam tutorials use, 28 of 28 in scope, is compared against OpenFOAM v2412, `fixedMean`
+and `outletInlet` on p included. The conditions of the finite-area and film tutorials (`freeSurfacePressure`,
+`freeSurfaceVelocity`, `fixedGradient`, `velocityFilmShell`) are deferred.
+[boundary-conditions.md](../boundary-conditions.md) lists each condition with its gates and supported variants.
+
 ## Validation
 
 - **pitzDaily, k-omega SST, transient to steady:** velocity within **0.07%** of OpenFOAM v2412 `pimpleFoam` on the
@@ -169,6 +174,8 @@ These stop the run with a message rather than producing a quietly wrong answer:
 
 - `constant/MRFProperties` with an active zone.
 - `system/fvOptions` or `constant/fvOptions`.
+- A `transportModel` other than `Newtonian`: the driver carries one constant nu.
+- A `cyclicPeriodicAMI` patch: its coupling weights would not be OpenFOAM's.
 
 Also missing: runtime function objects (probes, forces, fieldAverage) during the time loop, and multi-GPU
 transient runs.

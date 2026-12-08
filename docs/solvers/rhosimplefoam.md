@@ -85,12 +85,21 @@ Below ~10<sup>5</sup> cells a GH200 is not the right tool. Full method: [perform
 snGrad scheme, while `fvc::snGrad` takes the `snGradSchemes` block, which is optional and defaults to `corrected`.
 brae honours both independently.
 
+## Boundary conditions
+
+Every condition the six rhoSimpleFoam tutorials use, 19 of 19, is compared against OpenFOAM v2412 on the default
+driver. `inletOutlet`, `pressureInletOutletVelocity`, the turbulent inlets and `compressible::alphatWallFunction`
+are held iteration by iteration at OpenFOAM's update points, and so is an `expression` `uniformFixedValue` on T;
+`nutUWallFunction` is held converged. [boundary-conditions.md](../boundary-conditions.md) lists each condition with
+its gates and supported variants. `alphat` is not written by the default driver; its wall function is checked
+through T.
+
 ## Not supported yet
 
 Each of these **stops at start-up, named** rather than running something else:
 
 - turbulence models outside the list above, and `RAS { turbulence off; }` on anything but kEpsilon
-- `nut` wall functions other than `nutkWallFunction`
+- `nutkRoughWallFunction` on the default driver
 - `kOmegaSSTLM` on the compressible path
 - fvOptions outside the four listed
 - tilted symmetry planes (the segregated model cannot carry them)
