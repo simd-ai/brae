@@ -14,6 +14,8 @@
 # atmosphere of RAS/damBreak (kEpsilon) and of RAS/waterChannel (kOmegaSST) -- pressureInletOutletVelocity U,
 # totalPressure p_rgh, air drawn in -- carries k turbulentIntensityKineticEnergyInlet (intensity 0.05) and the second
 # field the mixing-length inlet, in place of the tutorial's inletOutlet. Nothing else changes.
+# Under kOmegaSST the k inlet is now refused by the shared reader (water_channel.sh holds the refusal); the waterChannel
+# arms below are the refusal and a report of omega's inlet alone.
 #
 # PREMISE, on OpenFOAM's own output at the compared time: the atmosphere has inflow faces (phi < 0) whose U is not
 # zero, and k there is 1.5*I^2*|U_b|^2 of U's written patch values -- so the fixture reads U's patch values, and a
