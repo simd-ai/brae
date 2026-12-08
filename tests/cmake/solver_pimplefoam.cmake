@@ -236,12 +236,18 @@ endforeach()
 # a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
 add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
 set_tests_properties(pimple_mesh_update_control_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
+# a cyclicPeriodicAMI refused by name: its weights would be brae's projected-polygon overlap, not OpenFOAM's AMI weights
+add_test(NAME pimple_periodic_ami_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_periodic_ami_refusal.sh)
+set_tests_properties(pimple_periodic_ami_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 900)
 # interface tracking (interfaceTrackingFvMesh) and its free-surface conditions refused by name.
 add_test(NAME pimple_free_surface_refusals COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_free_surface_refusals.sh)
 set_tests_properties(pimple_free_surface_refusals PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600)
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# fixedMean p updated at every pressure assembly and non-orthogonal pass, and relaxed with p, as OpenFOAM's
+add_test(NAME pimple_fixed_mean_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_mean_vs_openfoam.sh)
+set_tests_properties(pimple_fixed_mean_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
 # The vanDriest delta on LES/vortexShed, SpalartAllmarasDES and the tutorial's DDES: every entry of p, U, nut and nuTilda at
 # steps 1-3 against OpenFOAM, a control.

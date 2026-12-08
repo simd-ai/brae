@@ -225,6 +225,11 @@ struct DeviceSimpleControls
     // whenever a `wall`-typed patch carries a plain BC. EMPTY means "fall back to the patch type",
     // which is what the SA and LES paths use -- they have no epsilon/omega field to read.
     std::vector<char> turbWallPatch;
+    // EACH epsilonWallFunction PATCH'S OWN Cmu, kappa and E, one entry per fvPatch (the model's on every other patch).
+    // OpenFOAM's epsilonWallFunction reads them from its patch dictionary (wallFunctionCoefficients, epsilonWallFunction
+    // FvPatchScalarField.C:192-195 and :417) and forms epsilon0 and G0 with them, not with the nut patch's or the model's.
+    // EMPTY means the model-wide KEpsilonCoeffs values, for a caller that does not read epsilon's conditions.
+    std::vector<scalar> epsWallCmu, epsWallKappa, epsWallE;
     // WHICH PATCHES CARRY A NUT WALL FUNCTION, one entry per fvPatch, 1 = yes: a `wall` patch whose 0/nut condition is one of the
     // nut wall-function family (isNutWallFnType). OpenFOAM's nut on a wall patch is whatever that patch's own nut condition
     // evaluates (nut_.correctBoundaryConditions() in correctNut), so a wall patch carrying a plain nut condition -- a slip ground

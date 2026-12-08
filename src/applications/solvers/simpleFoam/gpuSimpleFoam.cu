@@ -505,10 +505,55 @@ int main(int argc, char** argv)
         // This driver maintains the coded pair per step (setupCodedBCs below) but NOT fixedMean or
         // fanPressure -- collectFixedMean/collectFanPressure are wired in gpuPimpleFoam only -- so
         // those two would freeze at the file `value`. Refuse them here, where the type still exists.
-        const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
+        FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
         refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true);
+        // surfaceNormalFixedValue's `ramp` (simpleCar's airIntake): this driver applies it at every update of U
+        // (DeviceSimpleSolver::updateNormalRamps, on the time the loop below hands the solver each iteration), so the
+        // reader's refusal is lifted here, on that type only, and the patch starts at ramp(startTime) as OpenFOAM's
+        // constructor does.
+        const scalar startTimeValue = static_cast<scalar>(std::strtod(startStr.c_str(), nullptr));
+        for (auto& b : UFd.boundary)
+        {
+            if (b.type == "surfaceNormalFixedValue" && b.hasRamp && b.unsupportedFunction1 == "ramp")
+            {
+                b.unsupportedFunction1.clear();
+            }
+        }
         GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
+        std::vector<DeviceSimpleSolver::NormalRamp> normalRamps;
+        {
+            label start = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;   // DeviceBoundary order skips these
+                }
+                for (const auto& b : UFd.boundary)
+                {
+                    if (b.name != fvp[pi].name || b.type != "surfaceNormalFixedValue" || !b.hasRamp)
+                    {
+                        continue;
+                    }
+                    auto* sn = dynamic_cast<SurfaceNormalFixedValuePatchField*>(U.boundary[pi].get());
+                    if (!sn)
+                    {
+                        throw std::runtime_error("brae: patch " + fvp[pi].name + " was read as a ramped "
+                                                 "surfaceNormalFixedValue but not built as one.");
+                    }
+                    DeviceSimpleSolver::NormalRamp e;
+                    e.start = start;
+                    e.count = fvp[pi].size;
+                    e.f = b.rampFunction1;
+                    e.base = sn->formUnramped();
+                    sn->setRampFactor(e.f.value(startTimeValue));
+                    normalRamps.push_back(std::move(e));
+                    break;
+                }
+                start += fvp[pi].size;
+            }
+        }
         U.evaluateBoundary();
         // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update
         // (DeviceSimpleSolver::applyMappedStart); the start-up flux reads it, as OpenFOAM's createPhi does
@@ -627,6 +672,7 @@ int main(int argc, char** argv)
             printBounding(b.field.c_str(), b.minValue, b.maxValue, b.average);
         clearBoundingReports();
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+        solver.setNormalRamps(std::move(normalRamps));
         solver.setTime(static_cast<scalar>(std::strtod(startStr.c_str(), nullptr)));   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
         _tsLap("solver ctor (incl AMG)");
@@ -963,6 +1009,15 @@ int main(int argc, char** argv)
         while (!converged && time.loop())
         {
             iter = time.timeIndex();
+            // The iteration's time, which every boundary sampling a Function1 of time reads in its updateCoeffs
+            // (OpenFOAM's runTime++ comes before the assembly): surfaceNormalFixedValue's ramp, uniformTotalPressure's
+            // p0, a coded snippet's t. The driver set it once, at the start time, and never advanced it. CONTROL
+            // BRAE_CONTROL_SIMPLE_TIME_FROZEN=1: the start time throughout, as before.
+            static const bool simpleTimeFrozen = std::getenv("BRAE_CONTROL_SIMPLE_TIME_FROZEN") != nullptr;
+            if (!simpleTimeFrozen)
+            {
+                solver.setTime(time.timeValue());
+            }
             const DeviceSimpleResidual r = solver.step();
             detail::devicePool().phase("output");
             if (iter <= 3 || iter == 5 || iter == 10 || iter % 25 == 0)

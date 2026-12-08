@@ -10,10 +10,14 @@
 // and fanPressure are handled -- so what has to be asserted is the CONTRACT on the values the solver
 // actually imposed, not a formula copied twice.
 //
-// Leg 1 is that contract: after a step, the area-weighted mean of the patch must BE the target. Leg 2
-// pins which branch ran -- with target = 0 the shift branch is forced (|target| is not > SMALL), and the
-// imposed values must then be the cell values plus a single constant, i.e. their SPREAD is unchanged.
-// A scale-instead-of-shift implementation satisfies leg 1 and fails leg 2.
+// Leg 1 is that contract: after a step at p relaxation 1, the area-weighted mean of the patch must BE the
+// target. Leg 2 pins which branch ran -- with target = 0 the shift branch is forced (|target| is not > SMALL),
+// and the imposed values must then be the cell values plus a single constant, i.e. their SPREAD is unchanged.
+// A scale-instead-of-shift implementation satisfies leg 1 and fails leg 2. Leg 4 is p.relax(): below 1,
+// GeometricField::relax blends the patch values with prevIter too (operator==(prevIter + alpha*(this -
+// prevIter)), boundary included), so the mean after a step is mean_prev + alpha*(target - mean_prev), not the
+// target. Legs 1 and 3 asserted the target at the default relaxation 0.3 while the value was set at the
+// momentum assembly and never relaxed; OpenFOAM's is (tests/pimple_fixed_mean_vs_openfoam.sh, arm M2).
 #include "box_mesh.cuh"
 #include "device_simple_foam.cuh"
 #include "cyclic_field.cuh"
@@ -52,6 +56,7 @@ int main()
     DeviceSimpleControls ctl;
     ctl.nu = 1e-3;
     ctl.turbulent = false;
+    ctl.relaxP = 1.0;   // legs 1 and 3: the assembly's value, which p.relax() leaves at factor 1 (leg 4 relaxes)
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl);
 
     // the DeviceBoundary face range of the first non-coupled patch (that ordering skips coupled patches)
@@ -144,6 +149,39 @@ int main()
                     (double)t2, (double)(sV/sA));
         if (std::fabs(std::fabs(sV/sA) - t2) > 1e-8)
         { std::printf("  FAIL a non-zero target is not held in magnitude\n"); ++failures; }
+    }
+
+    // ---- 4. p.relax(): at relaxation 0.3 the patch values are prevIter + 0.3*(value - prevIter), face by face,
+    // so the area-weighted mean after a step is 0.7*mean_prev for target 0 (the shift branch) ----
+    {
+        DeviceSimpleControls ctlR = ctl;
+        ctlR.relaxP = 0.3;
+        GeometricField<vector> UR = buildCyclicField<vector>(U0, fvp, {}, /*wallNoSlip*/true);
+        UR.evaluateBoundary();
+        GeometricField<scalar> pR = buildCyclicField<scalar>(p0, fvp, {});
+        pR.evaluateBoundary();
+        SurfaceScalarField phiR = fvc::flux(UR, m, g, fvp);
+        DeviceSimpleSolver solverR(m, g, fvp, UR, pR, phiR, ctlR);
+        solverR.setFixedMean({{start, count, 0.0}});
+        const std::vector<scalar> rv0 = solverR.pressureBoundary().refValue.host();
+        solverR.step();
+        const std::vector<scalar> rv1 = solverR.pressureBoundary().refValue.host();
+        scalar sA = 0, s0 = 0, s1 = 0;
+        for (label i = 0; i < count; ++i)
+        {
+            const label f = start + i;
+            sA += sf[f];
+            s0 += sf[f]*rv0[f];
+            s1 += sf[f]*rv1[f];
+        }
+        const scalar m0 = s0/sA;
+        const scalar m1 = s1/sA;
+        std::printf("  relaxation 0.3: mean before %+.6f, after %+.6f (prevIter + 0.3*(0 - prevIter) = %+.6f)\n",
+                    (double)m0, (double)m1, (double)(0.7*m0));
+        if (std::fabs(m0) < 1e-3)
+        { std::printf("  FAIL vacuous: the patch starts at the target, so the relaxation cannot show\n"); ++failures; }
+        if (std::fabs(m1 - 0.7*m0) > 1e-10)
+        { std::printf("  FAIL the fixedMean value is not blended with prevIter as p.relax() blends it\n"); ++failures; }
     }
 
     std::printf("fixed_mean: %d failures\n", failures);

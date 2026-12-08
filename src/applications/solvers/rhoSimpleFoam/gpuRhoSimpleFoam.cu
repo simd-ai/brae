@@ -166,9 +166,10 @@ int main(int argc, char** argv)
         // value() < endTime - 0.5*deltaT), so the run length is endTime - startTime -- see the loop.
         const scalar tStart = static_cast<scalar>(start.value);
         // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure, the coded pair:
-        // gpuPimpleFoam's collect* and setupCodedBCs are not wired here) or evaluates an `expression` uniformValue (only
-        // the OF-mirror does, on T); each would hold its file `value` for the whole run. Refused by name where the type
-        // still exists (frozen_bc_guard.cuh). BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before.
+        // gpuPimpleFoam's collect* and setupCodedBCs are not wired here) or evaluates an `expression` uniformValue on p;
+        // each would hold its file `value` for the whole run. Refused by name where the type still exists
+        // (frozen_bc_guard.cuh). BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before. An
+        // `expression` on T is evaluated at the EEqn (DeviceSimpleSolver::evaluateTExpressions, bound below).
         const bool perStepGuard = std::getenv("BRAE_CONTROL_RHO_PER_STEP_UNGUARDED") == nullptr;
         const char* const frozenWho = "rhoSimpleFoam's default device path";
         const FieldData<vector> UFd = readField<vector>(t0 + "/U");
@@ -181,7 +182,21 @@ int main(int argc, char** argv)
             refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
         }
         refuseFrozenExpressionBC(pFd, "p", frozenWho);
-        refuseFrozenExpressionBC(TFd, "T", frozenWho);
+        // BRAE_CONTROL_EXPRESSION_FROZEN=1: T's expression is not bound and its patch holds the file `value`, as before
+        // this path evaluated it (tests/rho_default_t_expression_vs_openfoam.sh's control)
+        const bool tExprFrozen = std::getenv("BRAE_CONTROL_EXPRESSION_FROZEN") != nullptr;
+        // evaluateTExpressions carries uniformFixedValue's `uniformValue` only; an expression under another type
+        // keeps the refusal
+        for (const auto& b : TFd.boundary)
+        {
+            if (b.hasPatchExpr && b.type != "uniformFixedValue" && !tExprFrozen)
+            {
+                throw std::runtime_error(std::string("brae: ") + frozenWho + " builds T patch '" + b.name + "' of type '"
+                                         + b.type + "' with an `expression` uniformValue and never evaluates it; it "
+                                         "evaluates one under uniformFixedValue only. Refusing rather than holding the "
+                                         "patch at its `value`.");
+            }
+        }
         GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
         GeometricField<scalar> T = buildField<scalar>(TFd, fvp, nC);
@@ -749,6 +764,26 @@ int main(int argc, char** argv)
         mark__("solver constructed");
         solver.setCompressible(tc, rc, std::move(dbHe));
         mark__("setCompressible done");
+        // T's `expression` patches: the function T's patch parsed, its fvPatch, and its first face in the flat
+        // boundary arrays, which run over the non-coupled patches in mesh order (buildDeviceBoundary)
+        if (!tExprFrozen)
+        {
+            std::vector<DeviceSimpleSolver::TExpressionPatch> tExpr;
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (const PatchExprFunction1* fn = T.boundary[pi]->patchExpression())
+                {
+                    DeviceSimpleSolver::TExpressionPatch e;
+                    e.bndOffset = off;
+                    e.fvp = &fvp[pi];
+                    e.fn = fn;
+                    tExpr.push_back(e);
+                }
+                if (!isCoupledInterfaceType(fvp[pi].type)) off += fvp[pi].size;
+            }
+            solver.setTExpressions(tExpr);
+        }
         solver.setAlphatPrt(prtFace);
         // Hand the parsed options to the solver. Reading them and NOT doing this is precisely the silent
         // drop the old refusal existed to prevent -- and it is what happened on the first attempt here:
@@ -1010,6 +1045,8 @@ int main(int argc, char** argv)
         {
             const int iter = time.timeIndex();
             clearTurbulenceReport();
+            // the iteration's time, as runTime holds it inside simple.loop(): what T's expressions read
+            solver.setExpressionTime(time.timeValue(), time.deltaT());
             const DeviceSimpleResidual r = solver.rhoSimpleStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;

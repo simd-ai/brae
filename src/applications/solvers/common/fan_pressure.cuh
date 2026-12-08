@@ -212,7 +212,34 @@ inline std::vector<DeviceSimpleSolver::FixedMean> collectFixedMean(
             DeviceSimpleSolver::FixedMean e;
             e.start = start;
             e.count = fp.size;
-            e.meanValue = b->scalarOr("meanValue", 0.0);
+            // meanValue is a Function1 that OpenFOAM requires (Function1::New("meanValue", dict)). A constant -- a bare
+            // number, or `constant <number>` -- is what brae holds; anything else (a table, a sine, a missing entry) was
+            // read as its last token or as 0, so it stops here by name.
+            const std::vector<std::string>* mv = b->find("meanValue");
+            const bool bare = mv && mv->size() == 1;
+            const bool constantForm = mv && mv->size() == 2 && mv->front() == "constant";
+            std::size_t used = 0;
+            bool numeric = false;
+            if (bare || constantForm)
+            {
+                try
+                {
+                    std::stod(mv->back(), &used);
+                    numeric = used == mv->back().size();
+                }
+                catch (const std::exception&)
+                {
+                    numeric = false;
+                }
+            }
+            if (!numeric)
+            {
+                throw std::runtime_error(
+                    "brae: fixedMean on patch " + fp.name + " of p -- its `meanValue` is "
+                    + (mv ? std::string("not a constant") : std::string("missing")) + ". brae holds a constant "
+                    "mean only (a number, or `constant <number>`); a time-varying Function1 is not supported.");
+            }
+            e.meanValue = std::stod(mv->back());
             out.push_back(e);
         }
         start += fp.size;

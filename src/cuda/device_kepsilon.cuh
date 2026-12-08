@@ -372,6 +372,67 @@ inline DeviceWallData buildDeviceWallData(
     return buildDeviceWallData(m, g, fvp, wallU, wfPatch);
 }
 
+// Each epsilonWallFunction patch's OWN Cmu^0.25, Cmu^0.75, kappa, E and yPlusLam per wall face, in buildDeviceWallData's
+// walk (the same isTurbWallPatch over fvp and wfPatch), from per-patch Cmu, kappa and E (DeviceSimpleControls::epsWall*).
+// Empty lists leave the arrays empty, and the kernels then take the model-wide scalars. yPlusLam is
+// wallFunctionCoefficients::yPlusLam: 10 passes of log(max(E y, 1))/kappa from 11.
+inline void fillEpsilonWallCoeffs(
+    DeviceWallData& w,
+    const std::vector<FvPatch>& fvp,
+    const std::vector<char>& wfPatch,
+    const std::vector<scalar>& cmu,
+    const std::vector<scalar>& kappa,
+    const std::vector<scalar>& E)
+{
+    if (cmu.empty())
+    {
+        return;
+    }
+    if (cmu.size() != fvp.size() || kappa.size() != fvp.size() || E.size() != fvp.size())
+    {
+        throw std::runtime_error("brae: fillEpsilonWallCoeffs: the per-patch coefficient lists do not match the patches");
+    }
+    std::vector<scalar> c25;
+    std::vector<scalar> c75;
+    std::vector<scalar> ka;
+    std::vector<scalar> e;
+    std::vector<scalar> ypl;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (!isTurbWallPatch(fvp, pi, wfPatch))
+        {
+            continue;
+        }
+        scalar yl = 11.0;
+        for (int it = 0; it < 10; ++it)
+        {
+            yl = std::log(std::fmax(E[pi] * yl, scalar(1))) / kappa[pi];
+        }
+        for (label i = 0; i < fvp[pi].size; ++i)
+        {
+            c25.push_back(std::pow(cmu[pi], 0.25));
+            c75.push_back(std::pow(cmu[pi], 0.75));
+            ka.push_back(kappa[pi]);
+            e.push_back(E[pi]);
+            ypl.push_back(yl);
+        }
+    }
+    if (static_cast<int>(c25.size()) != w.nWF)
+    {
+        throw std::runtime_error("brae: fillEpsilonWallCoeffs: " + std::to_string(c25.size()) + " wall faces against the "
+                                 "wall data's " + std::to_string(w.nWF) + "; the two walks disagree on what a wall is");
+    }
+    if (c25.empty())
+    {
+        return;
+    }
+    w.wfCmu25.copyFrom(c25);
+    w.wfCmu75.copyFrom(c75);
+    w.wfKappa.copyFrom(ka);
+    w.wfE.copyFrom(e);
+    w.wfYplLam.copyFrom(ypl);
+}
+
 // epsilonWallFunction near-wall values: eps0 = (1/nWall) Cmu^.75 k^1.5/(kappa y); G0 = (1/nWall)(nutw+nu)*
 // |snGrad U|*Cmu^.25 sqrt(k)/(kappa y); nutw = nutkWallFunction. (eps0/G0 zeroed then scattered with atomics.)
 void deviceWallEpsG0(const DeviceWallData& w, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& Ux,

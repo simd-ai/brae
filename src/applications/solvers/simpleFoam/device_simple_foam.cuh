@@ -54,6 +54,7 @@
 #include "time_controls.cuh"   // CourantNumbers   // NutWall, DeviceSimpleControls, DeviceSimpleResidual (moved out for reuse)
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <vector>
 #include <cuda_runtime.h>
@@ -159,6 +160,8 @@ public:
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
+    // epsilonWallFunction's own coefficients onto wall_ (fillEpsilonWallCoeffs), after every wall-data build
+    void applyEpsilonWallCoeffs();
     // nut's patch values as turbulence->validate() leaves them, before the time loop and so before the first move: the
     // update points entered first, so that an inletOutlet k|epsilon|omega|nuTilda face reads its stored value, as validate()
     // and the first assembly do (enterOpenFoamUpdatePoints), then refreshNutBoundary. pimpleFoam's driver only.
@@ -166,6 +169,8 @@ public:
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
+    void updateNormalRamps();
+    void updateFixedMean();
     // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
     // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
     // 2, the epsilon|omega slot 3) -- once
@@ -1038,6 +1043,11 @@ public:
     struct FixedMean { label start = 0, count = 0; scalar meanValue = 0; };
     void setFixedMean(std::vector<FixedMean> v) { fixedMean_ = std::move(v); }
     void setTimeVaryingP0(std::vector<TimeVaryingP0> v) { tvP0_ = std::move(v); }
+    // surfaceNormalFixedValue's `ramp`: U_b = (refValue*nf)*ramp(t) at every updateCoeffs of U
+    // (surfaceNormalFixedValueFvPatchVectorField.C:155-166). One entry per ramped patch, in DeviceBoundary face order;
+    // `base` is refValue*nf per face. Set by gpuSimpleFoam, the one driver that clears the reader's "ramp" refusal.
+    struct NormalRamp { label start = 0, count = 0; Function1 f; std::vector<vector> base; };
+    void setNormalRamps(std::vector<NormalRamp> v) { normalRamps_ = std::move(v); }
 
     // Build the list from a pressure field's parsed boundary entries. Shared so all three drivers wire
     // it identically -- three hand-rolled loops over patch offsets is how the copies in this codebase
@@ -1220,6 +1230,7 @@ private:
     std::vector<TimeVaryingP0> tvP0_;   // uniformTotalPressure p0(t), empty for constant p0
     std::vector<FanPressure>   fanP0_;  // fanPressure: p0 shifted by the fan curve each step
     std::vector<FixedMean>     fixedMean_;   // fixedMean: refValue re-derived from the adjacent cells each step
+    std::vector<NormalRamp>    normalRamps_;   // surfaceNormalFixedValue ramp(t), re-applied at each update of U
     scalar    deltaT_ = 0, deltaT0_ = 0;
     scalar    ocCoeff_ = 1;         // CrankNicolson off-centring (fvSchemes "CrankNicolson <oc>"); 0=Euler-like, 1=pure CN
     bool      cnWarm_  = false;     // CrankNicolson: the ddt0 recurrence has done its first (Euler-startup) update
@@ -1410,7 +1421,32 @@ public:
         TFixMask_.copyFrom(mask);
         TFixBnd_.copyFrom(value);
     }
+    // An `expression` PatchFunction1 on a T patch (uniformFixedValue `uniformValue { type expression; ... }`): the
+    // parsed function, owned by the driver's T field; the fvPatch, for its face cells and deltaCoeffs; and the
+    // patch's first face in the flat boundary arrays. rhoSimpleStep evaluates each one where OpenFOAM's EEqn does.
+    struct TExpressionPatch
+    {
+        label                     bndOffset = 0;
+        const FvPatch*            fvp       = nullptr;
+        const PatchExprFunction1* fn        = nullptr;
+    };
+    // After setFixedBoundaryT and setCompressible: every face of each patch must be a fixed-value T face of dbHe_.
+    void setTExpressions(const std::vector<TExpressionPatch>& patches);
+    // The time uniformFixedValue::updateCoeffs hands the function (timeOutputValue) and deltaT, read by the T
+    // expressions' time() and deltaT() only; time_ (uniformTotalPressure, the coded BCs) is not touched.
+    void setExpressionTime(
+        scalar t,
+        scalar deltaT)
+    {
+        exprTime_ = t;
+        exprDeltaT_ = deltaT;
+    }
 private:
+    void evaluateTExpressions();
+    std::vector<TExpressionPatch>    tExpr_;
+    std::vector<DeviceBuffer<label>> tExprFaceCells_;
+    scalar exprTime_ = std::numeric_limits<scalar>::quiet_NaN();
+    scalar exprDeltaT_ = std::numeric_limits<scalar>::quiet_NaN();
     // The BOUNDARY half of the solver's own `rho` field -- the one OF relaxes. rhoBnd_ above is
     // thermo.rho() at the boundary, recomputed fresh from p_b and T_b every time it is asked for, which
     // is right for everything that reads thermo.rho() (nu(patchi), alphaEff(patchi), the turbulence
@@ -1485,6 +1521,7 @@ private:
     // where simple.loop() stores it, at the top of the iteration.
     DeviceBuffer<scalar> pbStored_;
     DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
+    DeviceBuffer<scalar> fmPrev_;   // the same, for the fixedMean faces' prevIter
     DeviceBuffer<scalar> pbPrev_;
     // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result

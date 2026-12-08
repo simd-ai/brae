@@ -100,4 +100,14 @@ inline bool& perPatchWallCoeffsHonoured()
     return honoured;
 }
 
+// Set by readTurbulenceFields (the default simpleFoam, pimpleFoam and rhoSimpleFoam drivers) BEFORE it reads epsilon:
+// DeviceSimpleSolver hands each epsilonWallFunction patch's own Cmu, kappa and E to the epsilon wall function per wall
+// face (fillEpsilonWallCoeffs), so the reader stays silent on those three entries of an epsilonWallFunction patch. The
+// nut wall functions' own entries are still the model's there, and still announced.
+inline bool& epsilonWallCoeffsHonoured()
+{
+    static bool honoured = false;
+    return honoured;
+}
+
 }   // namespace brae

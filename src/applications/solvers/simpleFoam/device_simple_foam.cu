@@ -364,6 +364,19 @@ SimplecSnGrad simplecSnGrad(
         hasCyclic_ = !cyclics.empty();
         // cyclicAMI: non-conforming interface, an area-weighted lduInterface (OF cyclicAMIFvPatchField). Built as a
         // weighted CSR stencil (device_ami); the assembly mirrors the cyclic path with the AMI interpolation.
+        // A cyclicPeriodicAMI is refused. Its weights come from ami_interface.cuh's projected-polygon overlap, not
+        // OpenFOAM's faceAreaWeightAMI (the port that plain cyclicAMI pairs take refuses periodic tiling); on
+        // pimpleFoam/RAS/rotatingFanInRoom's AMI that overlap was up to 3.0e-02 off OpenFOAM's weights, so a periodic
+        // AMI would run on coupling weights OpenFOAM does not use.
+        for (const FvPatch& q : fvp)
+        {
+            if (q.type == "cyclicPeriodicAMI")
+            {
+                throw std::runtime_error(
+                    "brae: patch '" + q.name + "' is a cyclicPeriodicAMI. Its coupling weights would be brae's "
+                    "projected-polygon overlap, not OpenFOAM's AMI weights, so it is not supported.");
+            }
+        }
         const std::vector<AMIInterface> amis = buildAMIInterfaces(m, g, fvp);
         hasAMI_ = !amis.empty();
         // IS THE INTERFACE CONFORMING? -- i.e. does every source face have exactly ONE partner?
@@ -539,6 +552,7 @@ SimplecSnGrad simplecSnGrad(
             dbPcorr_ = buildDeviceBoundary(pc, fvp, g);
         }
         wall_ = buildDeviceWallData(m, g, fvp, U, ctl_.turbWallPatch);
+        applyEpsilonWallCoeffs();
         // a patch whose nut carries a wall function: a `wall` whose 0/nut condition is one (DeviceSimpleControls::nutWallFnPatch;
         // the patch type alone when the caller gave no mask). Every other patch's nut takes its own condition, a wall's included:
         // pimpleFoam/RAS/pitzDaily with upperWall a slip ground (U slip, k and epsilon zeroGradient, nut calculated) had its nut
@@ -2420,6 +2434,28 @@ SimplecSnGrad simplecSnGrad(
     // the iterative wall functions (nutUSpalding, nutU, nutUBlended start their Newton from the last value) need to stay byte
     // for byte what they were. Incompressible only: a compressible step's rho_b moves between the two. CONTROL
     // BRAE_CONTROL_NUT_BOUNDARY_LAG=1: the assembly's, as before
+    // Each epsilonWallFunction patch's own Cmu, kappa and E onto the wall data's per-face arrays, which the epsilon wall
+    // function (deviceWallEpsG0) reads for epsilon0 and G0 in place of the model's (epsilonWallFunctionFvPatchScalarField.C
+    // :192-195). Called after every buildDeviceWallData, which leaves those arrays empty.
+    // CONTROL BRAE_CONTROL_EPS_WALL_COEFFS_MODEL=1: the model-wide values on every wall, as before. WRONG where a patch
+    // writes its own.
+    void DeviceSimpleSolver::applyEpsilonWallCoeffs()
+    {
+        static const bool modelWide = std::getenv("BRAE_CONTROL_EPS_WALL_COEFFS_MODEL") != nullptr;
+        if (modelWide)
+        {
+            static bool told = false;
+            if (!told)
+            {
+                std::printf("  *** CONTROL MODE: epsilonWallFunction takes the model's Cmu, kappa and E on every wall, "
+                            "not its patch's. This run is deliberately wrong. ***\n");
+                told = true;
+            }
+            return;
+        }
+        fillEpsilonWallCoeffs(wall_, fvp_, ctl_.turbWallPatch, ctl_.epsWallCmu, ctl_.epsWallKappa, ctl_.epsWallE);
+    }
+
     // rhoSimpleStep holds nut's patch values from one correctNut to the next, as OpenFOAM does: they move only where correctNut
     // evaluates them, validate() before the first iteration and the end of every turbulence correction, and each momentum
     // assembly's muEff() = mu() + rho*nut reads them with mu's and the registered rho's patch values of the moment. brae made
@@ -2714,6 +2750,61 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    // fixedMean: the face values ARE the adjacent cell values, shifted (or scaled) so their area-weighted mean hits the
+    // prescribed one (fixedMeanFvPatchField.C:99-126). That is a patch-wide reduction, so the small per-boundary-face
+    // gather comes back to the host and the sum is done there -- the whole cell field never moves.
+    void DeviceSimpleSolver::updateFixedMean()
+    {
+        DeviceBuffer<scalar> pin;
+        deviceGatherPatchInternal(dbP_, dp_, pin);
+        const std::vector<scalar> psi = pin.host();
+        const std::vector<scalar> aSf = dbP_.magSf.host();
+        std::vector<scalar> rv = dbP_.refValue.host();
+        for (const auto& e : fixedMean_)
+        {
+            if (e.start < 0 || e.start + e.count > (label)psi.size())
+            {
+                continue;
+            }
+            applyFixedMean(e.meanValue, aSf.data() + e.start, psi.data() + e.start, e.count, rv.data() + e.start);
+        }
+        dbP_.refValue.copyFrom(rv);
+    }
+
+    // surfaceNormalFixedValue's updateCoeffs: tvalues = refValue*nf, then tvalues *= ramp(t) (.C:155-166), on the
+    // patch's faces of U's three refValue arrays. CONTROL BRAE_CONTROL_NORMAL_RAMP_FROZEN=1: held at the start time's
+    // value, which is what the patch would be if nothing maintained it.
+    void DeviceSimpleSolver::updateNormalRamps()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_NORMAL_RAMP_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        std::vector<scalar> rx = dbU_.comp[0].refValue.host();
+        std::vector<scalar> ry = dbU_.comp[1].refValue.host();
+        std::vector<scalar> rz = dbU_.comp[2].refValue.host();
+        for (const NormalRamp& e : normalRamps_)
+        {
+            const scalar r = e.f.value(time_);
+            for (label i = 0; i < e.count; ++i)
+            {
+                const label f = e.start + i;
+                if (f < 0 || f >= static_cast<label>(rx.size()) || i >= static_cast<label>(e.base.size()))
+                {
+                    continue;
+                }
+                const vector v = e.base[i] * r;
+                rx[f] = v.x;
+                ry[f] = v.y;
+                rz[f] = v.z;
+            }
+        }
+        dbU_.comp[0].refValue.copyFrom(rx);
+        dbU_.comp[1].refValue.copyFrom(ry);
+        dbU_.comp[2].refValue.copyFrom(rz);
+    }
+
     void DeviceSimpleSolver::updateTotalPressure()
     {
         // p0(t) BEFORE p_b, as uniformTotalPressure's updateCoeffs samples it (uniformTotalPressureFvPatchScalarField.C:151)
@@ -2852,6 +2943,7 @@ SimplecSnGrad simplecSnGrad(
         deviceCopy(pPrevIter_, dp_);
         if (freestreamStored()) deviceCopy(pbPrev_, pbStored_);
         if (hasTotalP_) deviceCopy(tpPrev_, dbP_.refValue);
+        if (!fixedMean_.empty()) deviceCopy(fmPrev_, dbP_.refValue);
         // mixed freestreamVelocity: updateCoeffs inside the momentum fvMatrix constructor rebuilds its
         // valueFraction from the STORED patch velocity (UbStored_, what the last evaluate left). Its pressure
         // partner moves at the pressure assembly instead (correctPressureVelocity). The control re-derives
@@ -2893,24 +2985,16 @@ SimplecSnGrad simplecSnGrad(
         // fvm::laplacian(rAtU, p) and the patch's updateCoeffs reads U_b and phi.
         static const bool totalPAtMomentumCtl = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM") != nullptr;
         if (hasTotalP_ && (!ofUpdatePoints_ || totalPAtMomentumCtl)) updateTotalPressure();
-        // fixedMean: the face values ARE the adjacent cell values, shifted (or scaled) so their
-        // area-weighted mean hits the prescribed one. That is a patch-wide reduction, so the small
-        // per-boundary-face gather comes back to the host and the sum is done there -- the whole cell
-        // field never moves.
-        if (!fixedMean_.empty())
+        // fixedMean p: pimpleStep and step() move it to the pressure assembly (ofUpdatePoints_), as totalPressure above
+        static const bool fixedMeanAtMomentumCtl = std::getenv("BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM") != nullptr;
+        if (!fixedMean_.empty() && (!ofUpdatePoints_ || fixedMeanAtMomentumCtl))
         {
-            DeviceBuffer<scalar> pin;
-            deviceGatherPatchInternal(dbP_, dp_, pin);
-            const std::vector<scalar> psi = pin.host();
-            const std::vector<scalar> aSf = dbP_.magSf.host();
-            std::vector<scalar> rv = dbP_.refValue.host();
-            for (const auto& e : fixedMean_)
-            {
-                if (e.start < 0 || e.start + e.count > (label)psi.size()) continue;
-                applyFixedMean(e.meanValue, aSf.data() + e.start, psi.data() + e.start, e.count,
-                               rv.data() + e.start);
-            }
-            dbP_.refValue.copyFrom(rv);
+            updateFixedMean();
+        }
+        // surfaceNormalFixedValue's ramp(t), in U's fvMatrix constructor, as the coded BCs below
+        if (!normalRamps_.empty())
+        {
+            updateNormalRamps();
         }
         // NVRTC device-coded BCs (codedFixedValue): run each compiled snippet over its patch faces, overwriting the
         // target field's refValue on the device from position/time/adjacent-cell value. Same updateCoeffs point as the
@@ -5297,6 +5381,17 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM=1: the momentum assembly's point, as before.
         static const bool totalPAtMomentum = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM") != nullptr;
         if (hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) updateTotalPressure();
+        // ...and fixedMean's (fixedMeanFvPatchField.C:99-126): the face values from p's cells as they stand, which this
+        // corrector has not yet solved. Done once at the momentum assembly instead, every corrector after the first read
+        // the cells of the step before. Unlike totalPressure's, the cells it reads move between non-orthogonal passes, and
+        // OpenFOAM's evaluate after each solve clears the patch's updated flag, so the next pass's constructor runs it
+        // again (in the loop below). CONTROL BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM=1: the momentum assembly's point, as before.
+        static const bool fixedMeanAtMomentum = std::getenv("BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM") != nullptr;
+        const bool fixedMeanAtPressure = !fixedMean_.empty() && ofUpdatePoints_ && !fixedMeanAtMomentum;
+        if (fixedMeanAtPressure)
+        {
+            updateFixedMean();
+        }
         // ...and a mapped p patch's first update (timeVaryingMappedFixedValue: the file's value until here)
         applyMappedStart(1);
         // ...and a fan's jump, in the same constructor (fanFvPatchField.C:182-193)
@@ -5313,7 +5408,7 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE=1: the momentum predictor's gradient, as before.
         static const bool pass0GradBeforeTp = std::getenv("BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE") != nullptr;
         // a fan's new jump moves the gradient on the pair's cells the same way
-        if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved)
+        if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure)
             && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;
@@ -5359,6 +5454,13 @@ SimplecSnGrad simplecSnGrad(
         for (int nonOrthPass = 0; nonOrthPass < nPass; ++nonOrthPass)
         {
             ctl_.finalInner = finalInnerCorrector && (nonOrthPass == nPass - 1);
+            // fixedMean again, on the cells the last pass solved, before this pass's gradient reads its faces. CONTROL
+            // BRAE_CONTROL_FIXED_MEAN_ONCE_PER_CORRECTOR=1: the first pass's value kept through the later ones
+            static const bool fixedMeanOncePerCorrector = std::getenv("BRAE_CONTROL_FIXED_MEAN_ONCE_PER_CORRECTOR") != nullptr;
+            if (fixedMeanAtPressure && nonOrthPass > 0 && !fixedMeanOncePerCorrector)
+            {
+                updateFixedMean();
+            }
             // OpenFOAM assembles fvm::laplacian(rAtU, p) of every corrector with its corrected snGrad's explicit part from
             // fvc::grad of the CURRENT p. Pass 0 took the entry gradient in gx/gy/gz, the momentum predictor's, which is the
             // current p's only for the first corrector: from a transient step's second corrector on (nCorrectors >= 2) p has
@@ -5774,6 +5876,29 @@ SimplecSnGrad simplecSnGrad(
         if (hasTotalP_ && ofUpdatePoints_ && !tpUnrelaxed && ctl_.pRelax() < 1)
         {
             deviceRelaxTotalPressure(dbP_, tpPrev_, ctl_.pRelax());
+        }
+        // ...and a fixedMean face the same way: p.relax() blends the value this pressure assembly set with prevIter.
+        // Under BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM the value is the momentum assembly's, unrelaxed, as before. CONTROL
+        // BRAE_CONTROL_FIXED_MEAN_UNRELAXED=1: the pressure assembly's value, unrelaxed
+        static const bool fixedMeanUnrelaxed = std::getenv("BRAE_CONTROL_FIXED_MEAN_UNRELAXED") != nullptr;
+        if (fixedMeanAtPressure && !fixedMeanUnrelaxed && ctl_.pRelax() < 1 && fmPrev_.size() == dbP_.refValue.size())
+        {
+            const scalar alpha = ctl_.pRelax();
+            const std::vector<scalar> prev = fmPrev_.host();
+            std::vector<scalar> rv = dbP_.refValue.host();
+            for (const auto& e : fixedMean_)
+            {
+                if (e.start < 0 || e.start + e.count > (label)rv.size())
+                {
+                    continue;
+                }
+                for (label i = e.start; i < e.start + e.count; ++i)
+                {
+                    // GeometricField::relax: prevIter + alpha*(value - prevIter), the same order of operations
+                    rv[i] = prev[i] + alpha*(rv[i] - prev[i]);
+                }
+            }
+            dbP_.refValue.copyFrom(rv);
         }
         deviceScale(dp_, ctl_.pRelax());
         deviceAxpy(1.0 - ctl_.pRelax(), pPrev, dp_);
@@ -8152,6 +8277,7 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
+        applyEpsilonWallCoeffs();
         // ...and the nut wall functions' y, turbulenceModel::y_ (nearWallDist), which OpenFOAM recalculates at the turbulence
         // correction whenever the mesh is changing (turbulenceModel.C:92-98, nearWallDist::correct), before correctNut evaluates
         // the wall function; bndY_ is read only there. brae built it once, while the patches' deltaCoeffs follow the move: on
@@ -8662,6 +8788,228 @@ SimplecSnGrad simplecSnGrad(
         if (!prtFace.empty()) prtBnd_.copyFrom(prtFace);
     }
 
+    namespace
+    {
+
+    // The registry an `expression` PatchFunction1 on T reads on this driver, holding what OpenFOAM's EEqn holds when
+    // fixedEnergy::updateCoeffs calls Tw.evaluate() (fixedEnergyFvPatchScalarField.C:105-109): T's cells as the last
+    // thermo.correct() left them; T's patch value as the last evaluation set it (the file `value` at the first, which
+    // the dictionary constructor does not evaluate: uniformFixedValueFvPatchField.C:57-75); U's cells straight out of
+    // the momentum predictor. snGrad(T) is fixedValue's deltaCoeffs*(T_b - T_c), as the OF-mirror's context takes it
+    // (rhoSimpleFoam.cu). Any other name, U's patch value included, is refused by name: this driver does not hold it
+    // at the point OpenFOAM reads it, and reading another field in its place is the substitution the refusal prevents.
+    class DefaultPathTExprContext : public PatchExprContext
+    {
+    public:
+        DefaultPathTExprContext(
+            scalar time,
+            scalar deltaT,
+            const FvPatch& fvp,
+            const std::string& origin,
+            std::vector<scalar> Tw,
+            std::vector<scalar> Tc,
+            std::vector<vector> Uc)
+            : time_(time),
+              deltaT_(deltaT),
+              fvp_(fvp),
+              origin_(origin),
+              Tw_(std::move(Tw)),
+              Tc_(std::move(Tc)),
+              Uc_(std::move(Uc))
+        {}
+        scalar timeValue() const override { return time_; }
+        scalar deltaT() const override { return deltaT_; }
+        bool scalarPatchValue(
+            const std::string& name,
+            std::vector<scalar>& out) const override
+        {
+            if (!carriedScalar(name, "the patch value")) return false;
+            out = Tw_;
+            return true;
+        }
+        bool scalarPatchInternal(
+            const std::string& name,
+            std::vector<scalar>& out) const override
+        {
+            if (!carriedScalar(name, "internalField()")) return false;
+            out = Tc_;
+            return true;
+        }
+        bool scalarPatchSnGrad(
+            const std::string& name,
+            std::vector<scalar>& out) const override
+        {
+            if (name == "U") refuse("snGrad(U)");
+            if (!carriedScalar(name, "snGrad()")) return false;
+            out.resize(Tw_.size());
+            for (std::size_t i = 0; i < out.size(); ++i)
+            {
+                out[i] = fvp_.deltaCoeffs[i] * (Tw_[i] - Tc_[i]);
+            }
+            return true;
+        }
+        bool vectorPatchValue(
+            const std::string& name,
+            std::vector<vector>& /*out*/) const override
+        {
+            if (name == "U") refuse("U's patch value");
+            return false;
+        }
+        bool vectorPatchInternal(
+            const std::string& name,
+            std::vector<vector>& out) const override
+        {
+            if (name != "U") return false;
+            out = Uc_;
+            return true;
+        }
+        std::string registeredNames() const override { return "T, internalField(U)"; }
+    private:
+        // T is served; U falls through to the vector accessors; any other name is refused here, by name.
+        bool carriedScalar(
+            const std::string& name,
+            const char* what) const
+        {
+            if (name != "T" && name != "U") refuse("`" + name + "` (" + what + ")");
+            return name == "T";
+        }
+        [[noreturn]] void refuse(const std::string& what) const
+        {
+            throw std::runtime_error(
+                "brae: " + origin_ + ": the expression reads " + what + ", which rhoSimpleFoam's default device path "
+                "does not register for an expression (it carries T -- value, internalField, snGrad -- and "
+                "internalField(U)). Refusing rather than substituting; BRAE_RHOSIMPLEFOAM_MIRROR=1 registers p, rho, "
+                "the energy, k, epsilon, nut and alphat too.");
+        }
+        scalar              time_;
+        scalar              deltaT_;
+        const FvPatch&      fvp_;
+        std::string         origin_;
+        std::vector<scalar> Tw_;
+        std::vector<scalar> Tc_;
+        std::vector<vector> Uc_;
+    };
+
+    } // namespace
+
+    void DeviceSimpleSolver::setTExpressions(const std::vector<TExpressionPatch>& patches)
+    {
+        tExpr_.clear();
+        tExprFaceCells_.clear();
+        if (patches.empty()) return;
+        const std::size_t nB = static_cast<std::size_t>(dbHe_.n);
+        if (!compressible_
+            || TFixMask_.size() != nB
+            || TFixBnd_.size() != nB
+            || dbHe_.refValue.size() != nB
+            || dbHe_.bcType.size() != nB)
+        {
+            throw std::runtime_error("brae: an `expression` uniformValue on T needs the fixed-value T faces "
+                                     "(setFixedBoundaryT) and the energy boundary (setCompressible) before it is bound.");
+        }
+        const std::vector<label> fixed = TFixMask_.host();
+        const std::vector<label> heType = dbHe_.bcType.host();
+        for (const TExpressionPatch& e : patches)
+        {
+            if (!e.fvp || !e.fn) throw std::runtime_error("brae: an `expression` uniformValue on T bound without its patch.");
+            const std::size_t first = static_cast<std::size_t>(e.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(e.fvp->size);
+            if (first + n > nB)
+            {
+                throw std::runtime_error("brae: T patch '" + e.fvp->name + "': its `expression` faces fall outside the "
+                                         "device boundary arrays.");
+            }
+            // The evaluation writes TFixBnd_ and dbHe_.refValue, which only a fixed-value face reads.
+            for (std::size_t i = first; i < first + n; ++i)
+            {
+                if (!fixed[i] || heType[i] != 1)
+                {
+                    throw std::runtime_error("brae: T patch '" + e.fvp->name + "': an `expression` uniformValue on a face "
+                                             "this driver does not hold as a fixed-value T and energy face.");
+                }
+            }
+            DeviceBuffer<label> faceCells;
+            faceCells.copyFrom(e.fvp->faceCells);
+            tExpr_.push_back(e);
+            tExprFaceCells_.push_back(std::move(faceCells));
+        }
+    }
+
+    // uniformFixedValueFvPatchField::updateCoeffs (uniformFixedValueFvPatchField.C:171-182) at the point rhoSimpleFoam
+    // reaches it: the EEqn's fvMatrix constructor updates he's patches (fvMatrix.C:396), fixedEnergy::updateCoeffs
+    // evaluates T's patch and sets he_b = HE(p_b, T_b) from it (fixedEnergyFvPatchScalarField.C:105-109). Once per
+    // iteration: thermo.correct() keeps a fixesValue T_b and recomputes he_b from it (hePsiThermo.C:106-119), and
+    // nothing else in the step evaluates T's patch. The time is timeOutputValue(), the iteration's (setExpressionTime).
+    // TBnd_ is left as it is: alphaEff(patchi) in this EEqn reads alpha_b from the last thermo.correct(), i.e. from the
+    // previous T_b, and the post-pressure refresh then takes the new T_b from TFixBnd_ (liquid) or he_b (gas).
+    void DeviceSimpleSolver::evaluateTExpressions()
+    {
+        for (std::size_t k = 0; k < tExpr_.size(); ++k)
+        {
+            const TExpressionPatch& e = tExpr_[k];
+            const label n = e.fvp->size;
+            if (n == 0) continue;
+            const std::size_t off = static_cast<std::size_t>(e.bndOffset);
+            const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(scalar);
+            std::vector<scalar> Tw(static_cast<std::size_t>(n));
+            cudaCheck(cudaMemcpy(Tw.data(), TFixBnd_.data() + off, bytes, cudaMemcpyDeviceToHost),
+                      "T expression patch value D2H");
+            DeviceBuffer<scalar> gathered;
+            deviceGatherIndexed(th_.T, tExprFaceCells_[k], gathered);
+            std::vector<scalar> Tc = gathered.host();
+            std::vector<vector> Uc(static_cast<std::size_t>(n));
+            deviceGatherIndexed(Uk_[0], tExprFaceCells_[k], gathered);
+            const std::vector<scalar> ux = gathered.host();
+            deviceGatherIndexed(Uk_[1], tExprFaceCells_[k], gathered);
+            const std::vector<scalar> uy = gathered.host();
+            deviceGatherIndexed(Uk_[2], tExprFaceCells_[k], gathered);
+            const std::vector<scalar> uz = gathered.host();
+            for (std::size_t i = 0; i < Uc.size(); ++i)
+            {
+                Uc[i] = vector{ux[i], uy[i], uz[i]};
+            }
+            const DefaultPathTExprContext ctx(
+                exprTime_,
+                exprDeltaT_,
+                *e.fvp,
+                e.fn->spec().origin,
+                std::move(Tw),
+                std::move(Tc),
+                std::move(Uc));
+            const std::vector<scalar> TwNew = e.fn->value(exprTime_, ctx, n);
+            // he_b = HE(p_b, T_b): p_b is read only by the liquid's internal-energy form, e = h(T) - p/rho(T)
+            std::vector<scalar> heNew(TwNew.size());
+            if (tc_.model == ThermoModel::liquidH2O)
+            {
+                const EnergyForm form = tc_.internalEnergy ? EnergyForm::sensibleInternalEnergy
+                                                           : EnergyForm::sensibleEnthalpy;
+                std::vector<scalar> pw(TwNew.size(), scalar(0));
+                if (tc_.internalEnergy && dbP_.n == dbHe_.n)
+                {
+                    DeviceBuffer<scalar> pB;
+                    deviceBCValue(dbP_, dp_, pB);
+                    cudaCheck(cudaMemcpy(pw.data(), pB.data() + off, bytes, cudaMemcpyDeviceToHost),
+                              "T expression p_b D2H");
+                }
+                for (std::size_t i = 0; i < heNew.size(); ++i)
+                {
+                    heNew[i] = h2oEnergy(form, pw[i], TwNew[i]);
+                }
+            }
+            else
+            {
+                for (std::size_t i = 0; i < heNew.size(); ++i)
+                {
+                    heNew[i] = hConstTToHe(TwNew[i], tc_);
+                }
+            }
+            cudaCheck(cudaMemcpy(TFixBnd_.data() + off, TwNew.data(), bytes, cudaMemcpyHostToDevice),
+                      "T expression patch value H2D");
+            cudaCheck(cudaMemcpy(dbHe_.refValue.data() + off, heNew.data(), bytes, cudaMemcpyHostToDevice),
+                      "T expression energy patch value H2D");
+        }
+    }
+
 
     // See the header for why the phases are ordered UEqn -> EEqn -> pEqn -> thermo -> turbulence.
     DeviceSimpleResidual DeviceSimpleSolver::rhoSimpleStep()
@@ -8773,6 +9121,10 @@ SimplecSnGrad simplecSnGrad(
         {
             stageDump3("stage_Upred", Uk_[0], Uk_[1], Uk_[2]);
         }
+
+        // T's `expression` patches, where the EEqn's construction evaluates them (see evaluateTExpressions): before
+        // anything below reads he's patch values
+        evaluateTExpressions();
 
         // EEqn, with OF's kinetic-energy term: EEqn.H is div(phi,he) + div(phi,K) - laplacian(alphaEff,he).
         // K is built from the velocity the momentum predictor just produced, matching OF's ordering.

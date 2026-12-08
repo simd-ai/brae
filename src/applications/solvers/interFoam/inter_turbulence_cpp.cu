@@ -734,6 +734,25 @@ InterTurbulence readInterTurbulence(
         }
 
         t.k = readTurbulenceField(startDir, "k", patches, nCells);
+        {
+            // turbulentIntensityKineticEnergyInlet on k under kOmegaSST is refused. Staged on RAS/waterChannel's
+            // atmosphere, with omega's turbulentMixingLengthFrequencyInlet, both closures agree with each other to
+            // 2.1e-12 and sit 6.3e-05 off OpenFOAM v2412 in k at the cell where a wall meets the atmosphere
+            // (tests/interfoam_write/turb_inlet/water_channel.sh). No stock tutorial pairs the inlet with
+            // kOmegaSST, and the difference is not localised, so the pairing stops here instead of running with
+            // it. kEpsilon keeps the inlet (RAS/angledDuct and the staged damBreak hold it to OpenFOAM).
+            const FieldData<scalar> kRaw = readField<scalar>(startDir + "/k");
+            for (const auto& b : kRaw.boundary)
+            {
+                if (b.type == "turbulentIntensityKineticEnergyInlet")
+                {
+                    throw std::runtime_error(
+                        std::string(WHO) + "k patch `" + b.name + "` is `turbulentIntensityKineticEnergyInlet` under "
+                        "kOmegaSST. That pairing differs from OpenFOAM at a wall/inlet corner and is not supported; "
+                        "it is supported under kEpsilon.");
+                }
+            }
+        }
         t.omega = readTurbulenceField(startDir, "omega", patches, nCells);
         t.nut = readTurbulenceField(startDir, "nut", patches, nCells);
         // kOmegaSSTBase.C:438-439, THE CONSTRUCTOR's bound -- k first, omega second. It runs whether or
