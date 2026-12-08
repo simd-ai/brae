@@ -54,6 +54,7 @@
 #include "time_controls.cuh"   // CourantNumbers   // NutWall, DeviceSimpleControls, DeviceSimpleResidual (moved out for reuse)
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <vector>
 #include <cuda_runtime.h>
@@ -1406,7 +1407,32 @@ public:
         TFixMask_.copyFrom(mask);
         TFixBnd_.copyFrom(value);
     }
+    // An `expression` PatchFunction1 on a T patch (uniformFixedValue `uniformValue { type expression; ... }`): the
+    // parsed function, owned by the driver's T field; the fvPatch, for its face cells and deltaCoeffs; and the
+    // patch's first face in the flat boundary arrays. rhoSimpleStep evaluates each one where OpenFOAM's EEqn does.
+    struct TExpressionPatch
+    {
+        label                     bndOffset = 0;
+        const FvPatch*            fvp       = nullptr;
+        const PatchExprFunction1* fn        = nullptr;
+    };
+    // After setFixedBoundaryT and setCompressible: every face of each patch must be a fixed-value T face of dbHe_.
+    void setTExpressions(const std::vector<TExpressionPatch>& patches);
+    // The time uniformFixedValue::updateCoeffs hands the function (timeOutputValue) and deltaT, read by the T
+    // expressions' time() and deltaT() only; time_ (uniformTotalPressure, the coded BCs) is not touched.
+    void setExpressionTime(
+        scalar t,
+        scalar deltaT)
+    {
+        exprTime_ = t;
+        exprDeltaT_ = deltaT;
+    }
 private:
+    void evaluateTExpressions();
+    std::vector<TExpressionPatch>    tExpr_;
+    std::vector<DeviceBuffer<label>> tExprFaceCells_;
+    scalar exprTime_ = std::numeric_limits<scalar>::quiet_NaN();
+    scalar exprDeltaT_ = std::numeric_limits<scalar>::quiet_NaN();
     // The BOUNDARY half of the solver's own `rho` field -- the one OF relaxes. rhoBnd_ above is
     // thermo.rho() at the boundary, recomputed fresh from p_b and T_b every time it is asked for, which
     // is right for everything that reads thermo.rho() (nu(patchi), alphaEff(patchi), the turbulence

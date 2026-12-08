@@ -8364,6 +8364,228 @@ SimplecSnGrad simplecSnGrad(
         if (!prtFace.empty()) prtBnd_.copyFrom(prtFace);
     }
 
+    namespace
+    {
+
+    // The registry an `expression` PatchFunction1 on T reads on this driver, holding what OpenFOAM's EEqn holds when
+    // fixedEnergy::updateCoeffs calls Tw.evaluate() (fixedEnergyFvPatchScalarField.C:105-109): T's cells as the last
+    // thermo.correct() left them; T's patch value as the last evaluation set it (the file `value` at the first, which
+    // the dictionary constructor does not evaluate: uniformFixedValueFvPatchField.C:57-75); U's cells straight out of
+    // the momentum predictor. snGrad(T) is fixedValue's deltaCoeffs*(T_b - T_c), as the OF-mirror's context takes it
+    // (rhoSimpleFoam.cu). Any other name, U's patch value included, is refused by name: this driver does not hold it
+    // at the point OpenFOAM reads it, and reading another field in its place is the substitution the refusal prevents.
+    class DefaultPathTExprContext : public PatchExprContext
+    {
+    public:
+        DefaultPathTExprContext(
+            scalar time,
+            scalar deltaT,
+            const FvPatch& fvp,
+            const std::string& origin,
+            std::vector<scalar> Tw,
+            std::vector<scalar> Tc,
+            std::vector<vector> Uc)
+            : time_(time),
+              deltaT_(deltaT),
+              fvp_(fvp),
+              origin_(origin),
+              Tw_(std::move(Tw)),
+              Tc_(std::move(Tc)),
+              Uc_(std::move(Uc))
+        {}
+        scalar timeValue() const override { return time_; }
+        scalar deltaT() const override { return deltaT_; }
+        bool scalarPatchValue(
+            const std::string& name,
+            std::vector<scalar>& out) const override
+        {
+            if (!carriedScalar(name, "the patch value")) return false;
+            out = Tw_;
+            return true;
+        }
+        bool scalarPatchInternal(
+            const std::string& name,
+            std::vector<scalar>& out) const override
+        {
+            if (!carriedScalar(name, "internalField()")) return false;
+            out = Tc_;
+            return true;
+        }
+        bool scalarPatchSnGrad(
+            const std::string& name,
+            std::vector<scalar>& out) const override
+        {
+            if (name == "U") refuse("snGrad(U)");
+            if (!carriedScalar(name, "snGrad()")) return false;
+            out.resize(Tw_.size());
+            for (std::size_t i = 0; i < out.size(); ++i)
+            {
+                out[i] = fvp_.deltaCoeffs[i] * (Tw_[i] - Tc_[i]);
+            }
+            return true;
+        }
+        bool vectorPatchValue(
+            const std::string& name,
+            std::vector<vector>& /*out*/) const override
+        {
+            if (name == "U") refuse("U's patch value");
+            return false;
+        }
+        bool vectorPatchInternal(
+            const std::string& name,
+            std::vector<vector>& out) const override
+        {
+            if (name != "U") return false;
+            out = Uc_;
+            return true;
+        }
+        std::string registeredNames() const override { return "T, internalField(U)"; }
+    private:
+        // T is served; U falls through to the vector accessors; any other name is refused here, by name.
+        bool carriedScalar(
+            const std::string& name,
+            const char* what) const
+        {
+            if (name != "T" && name != "U") refuse("`" + name + "` (" + what + ")");
+            return name == "T";
+        }
+        [[noreturn]] void refuse(const std::string& what) const
+        {
+            throw std::runtime_error(
+                "brae: " + origin_ + ": the expression reads " + what + ", which rhoSimpleFoam's default device path "
+                "does not register for an expression (it carries T -- value, internalField, snGrad -- and "
+                "internalField(U)). Refusing rather than substituting; BRAE_RHOSIMPLEFOAM_MIRROR=1 registers p, rho, "
+                "the energy, k, epsilon, nut and alphat too.");
+        }
+        scalar              time_;
+        scalar              deltaT_;
+        const FvPatch&      fvp_;
+        std::string         origin_;
+        std::vector<scalar> Tw_;
+        std::vector<scalar> Tc_;
+        std::vector<vector> Uc_;
+    };
+
+    } // namespace
+
+    void DeviceSimpleSolver::setTExpressions(const std::vector<TExpressionPatch>& patches)
+    {
+        tExpr_.clear();
+        tExprFaceCells_.clear();
+        if (patches.empty()) return;
+        const std::size_t nB = static_cast<std::size_t>(dbHe_.n);
+        if (!compressible_
+            || TFixMask_.size() != nB
+            || TFixBnd_.size() != nB
+            || dbHe_.refValue.size() != nB
+            || dbHe_.bcType.size() != nB)
+        {
+            throw std::runtime_error("brae: an `expression` uniformValue on T needs the fixed-value T faces "
+                                     "(setFixedBoundaryT) and the energy boundary (setCompressible) before it is bound.");
+        }
+        const std::vector<label> fixed = TFixMask_.host();
+        const std::vector<label> heType = dbHe_.bcType.host();
+        for (const TExpressionPatch& e : patches)
+        {
+            if (!e.fvp || !e.fn) throw std::runtime_error("brae: an `expression` uniformValue on T bound without its patch.");
+            const std::size_t first = static_cast<std::size_t>(e.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(e.fvp->size);
+            if (first + n > nB)
+            {
+                throw std::runtime_error("brae: T patch '" + e.fvp->name + "': its `expression` faces fall outside the "
+                                         "device boundary arrays.");
+            }
+            // The evaluation writes TFixBnd_ and dbHe_.refValue, which only a fixed-value face reads.
+            for (std::size_t i = first; i < first + n; ++i)
+            {
+                if (!fixed[i] || heType[i] != 1)
+                {
+                    throw std::runtime_error("brae: T patch '" + e.fvp->name + "': an `expression` uniformValue on a face "
+                                             "this driver does not hold as a fixed-value T and energy face.");
+                }
+            }
+            DeviceBuffer<label> faceCells;
+            faceCells.copyFrom(e.fvp->faceCells);
+            tExpr_.push_back(e);
+            tExprFaceCells_.push_back(std::move(faceCells));
+        }
+    }
+
+    // uniformFixedValueFvPatchField::updateCoeffs (uniformFixedValueFvPatchField.C:171-182) at the point rhoSimpleFoam
+    // reaches it: the EEqn's fvMatrix constructor updates he's patches (fvMatrix.C:396), fixedEnergy::updateCoeffs
+    // evaluates T's patch and sets he_b = HE(p_b, T_b) from it (fixedEnergyFvPatchScalarField.C:105-109). Once per
+    // iteration: thermo.correct() keeps a fixesValue T_b and recomputes he_b from it (hePsiThermo.C:106-119), and
+    // nothing else in the step evaluates T's patch. The time is timeOutputValue(), the iteration's (setExpressionTime).
+    // TBnd_ is left as it is: alphaEff(patchi) in this EEqn reads alpha_b from the last thermo.correct(), i.e. from the
+    // previous T_b, and the post-pressure refresh then takes the new T_b from TFixBnd_ (liquid) or he_b (gas).
+    void DeviceSimpleSolver::evaluateTExpressions()
+    {
+        for (std::size_t k = 0; k < tExpr_.size(); ++k)
+        {
+            const TExpressionPatch& e = tExpr_[k];
+            const label n = e.fvp->size;
+            if (n == 0) continue;
+            const std::size_t off = static_cast<std::size_t>(e.bndOffset);
+            const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(scalar);
+            std::vector<scalar> Tw(static_cast<std::size_t>(n));
+            cudaCheck(cudaMemcpy(Tw.data(), TFixBnd_.data() + off, bytes, cudaMemcpyDeviceToHost),
+                      "T expression patch value D2H");
+            DeviceBuffer<scalar> gathered;
+            deviceGatherIndexed(th_.T, tExprFaceCells_[k], gathered);
+            std::vector<scalar> Tc = gathered.host();
+            std::vector<vector> Uc(static_cast<std::size_t>(n));
+            deviceGatherIndexed(Uk_[0], tExprFaceCells_[k], gathered);
+            const std::vector<scalar> ux = gathered.host();
+            deviceGatherIndexed(Uk_[1], tExprFaceCells_[k], gathered);
+            const std::vector<scalar> uy = gathered.host();
+            deviceGatherIndexed(Uk_[2], tExprFaceCells_[k], gathered);
+            const std::vector<scalar> uz = gathered.host();
+            for (std::size_t i = 0; i < Uc.size(); ++i)
+            {
+                Uc[i] = vector{ux[i], uy[i], uz[i]};
+            }
+            const DefaultPathTExprContext ctx(
+                exprTime_,
+                exprDeltaT_,
+                *e.fvp,
+                e.fn->spec().origin,
+                std::move(Tw),
+                std::move(Tc),
+                std::move(Uc));
+            const std::vector<scalar> TwNew = e.fn->value(exprTime_, ctx, n);
+            // he_b = HE(p_b, T_b): p_b is read only by the liquid's internal-energy form, e = h(T) - p/rho(T)
+            std::vector<scalar> heNew(TwNew.size());
+            if (tc_.model == ThermoModel::liquidH2O)
+            {
+                const EnergyForm form = tc_.internalEnergy ? EnergyForm::sensibleInternalEnergy
+                                                           : EnergyForm::sensibleEnthalpy;
+                std::vector<scalar> pw(TwNew.size(), scalar(0));
+                if (tc_.internalEnergy && dbP_.n == dbHe_.n)
+                {
+                    DeviceBuffer<scalar> pB;
+                    deviceBCValue(dbP_, dp_, pB);
+                    cudaCheck(cudaMemcpy(pw.data(), pB.data() + off, bytes, cudaMemcpyDeviceToHost),
+                              "T expression p_b D2H");
+                }
+                for (std::size_t i = 0; i < heNew.size(); ++i)
+                {
+                    heNew[i] = h2oEnergy(form, pw[i], TwNew[i]);
+                }
+            }
+            else
+            {
+                for (std::size_t i = 0; i < heNew.size(); ++i)
+                {
+                    heNew[i] = hConstTToHe(TwNew[i], tc_);
+                }
+            }
+            cudaCheck(cudaMemcpy(TFixBnd_.data() + off, TwNew.data(), bytes, cudaMemcpyHostToDevice),
+                      "T expression patch value H2D");
+            cudaCheck(cudaMemcpy(dbHe_.refValue.data() + off, heNew.data(), bytes, cudaMemcpyHostToDevice),
+                      "T expression energy patch value H2D");
+        }
+    }
+
 
     // See the header for why the phases are ordered UEqn -> EEqn -> pEqn -> thermo -> turbulence.
     DeviceSimpleResidual DeviceSimpleSolver::rhoSimpleStep()
@@ -8442,6 +8664,10 @@ SimplecSnGrad simplecSnGrad(
         {
             stageDump3("stage_Upred", Uk_[0], Uk_[1], Uk_[2]);
         }
+
+        // T's `expression` patches, where the EEqn's construction evaluates them (see evaluateTExpressions): before
+        // anything below reads he's patch values
+        evaluateTExpressions();
 
         // EEqn, with OF's kinetic-energy term: EEqn.H is div(phi,he) + div(phi,K) - laplacian(alphaEff,he).
         // K is built from the velocity the momentum predictor just produced, matching OF's ordering.
