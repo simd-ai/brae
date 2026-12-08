@@ -121,6 +121,15 @@ else
     echo "ok:   clean_case"
 fi
 
+# 7. A transportModel other than Newtonian: the driver carries one constant nu, and OpenFOAM's viscosity model
+#    (TJunctionArrheniusBirdCarreauTransport ships ArrheniusBirdCarreau) recomputes it every step. It ran at the default
+#    constant nu before; now it stops at the dictionary stage, naming the model. The clean case above is Newtonian and
+#    gets past every guard, so the refusal is the model's.
+mkcase "$WORK/nonnewtonian"
+printf 'FoamFile { version 2.0; format ascii; class dictionary; object transportProperties; }\ntransportModel ArrheniusBirdCarreau;\nnu 1e-05;\n' \
+    > "$WORK/nonnewtonian/constant/transportProperties"
+refuses transport_model_non_newtonian "$WORK/nonnewtonian" "transportModel 'ArrheniusBirdCarreau' is not supported"
+
 # 6. --help is part of the CLI surface: it must work without a case and exit 0.
 if "$BIN" --help > "$WORK/help.log" 2>&1 && grep -qF "brae_pimpleFoam" "$WORK/help.log"; then
     echo "ok:   help"
