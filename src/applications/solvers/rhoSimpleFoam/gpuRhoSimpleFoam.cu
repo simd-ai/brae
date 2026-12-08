@@ -243,9 +243,83 @@ int main(int argc, char** argv)
         // Flat boundary half in DeviceBoundary order (patch order = DeviceMesh bndCell order), empty on
         // a fresh start so revalidateAfterThermo() takes OF's thermo.rho() fallback.
         std::vector<scalar> rhoBnd0;
+        // An empty patch's faces take the cell's rho, what thermo's boundary rho holds there in brae's flat boundary arrays
+        // (an empty p and T evaluate to the cell): OpenFOAM's emptyFvPatchField is zero-sized, so the file carries no values,
+        // and brae's EmptyPatchField is built zero-filled to the patch's size (fvPatchField(p)). Those zeros became the
+        // registered rho's (rhoBndP_) on every empty face of a restart, where Ekp's p_b/rho_b divides by them: on
+        // validation/naca0012 restarted from OpenFOAM's 100 with phi and rho read (validation/restart_vs_openfoam.sh), T was
+        // NaN and U 3.4e+10 after five iterations (Arrhenius 6304580). CONTROL BRAE_CONTROL_RHO_SEED_EMPTY_ZERO=1: the zeros,
+        // as before.
+        static const bool seedEmptyZero = std::getenv("BRAE_CONTROL_RHO_SEED_EMPTY_ZERO") != nullptr;
         if (haveRhoFile)
-            for (const auto& pf : rhoIO.boundary)
-                rhoBnd0.insert(rhoBnd0.end(), pf->value().begin(), pf->value().end());
+        {
+            for (std::size_t pi = 0; pi < rhoIO.boundary.size(); ++pi)
+            {
+                const std::vector<scalar>& v = rhoIO.boundary[pi]->value();
+                if (fvp[pi].type == "empty" && !seedEmptyZero)
+                {
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        const label c = fvp[pi].faceCells[static_cast<std::size_t>(i)];
+                        rhoBnd0.push_back(rhoIO.internal[static_cast<std::size_t>(c)]);
+                    }
+                }
+                else
+                {
+                    rhoBnd0.insert(rhoBnd0.end(), v.begin(), v.end());
+                }
+            }
+        }
+
+        // ...and its PATCH values, which createFields.H's `rho` carries too: the file's on a restart, thermo.rho()'s
+        // otherwise, the equation of state at p's and T's patch values as constructed (a totalPressure inlet's
+        // `value`, a fixed T's). They weight the two things seeded from rho below, flowRateInletVelocity's
+        // gSum(rho*magSf) and the first flux. An empty patch takes none (it has no flux), nor a coupled one the flux
+        // interpolates across; a coupled interface this driver keeps uncoupled takes the interpolated density it
+        // took before. CONTROL BRAE_CONTROL_RHO_FLUX_CELL_DENSITY=1: the adjacent cell's density in both, and the first
+        // flux interpolate(rho)*flux(U), as before.
+        const bool rhoFluxCellDensity = std::getenv("BRAE_CONTROL_RHO_FLUX_CELL_DENSITY") != nullptr;
+        const SurfaceScalarField rho0Interp = fvc::interpolate(rho0, m, g, fvp);
+        std::vector<std::vector<scalar>> rho0Patch(fvp.size());
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (fvp[pi].coupled || fvp[pi].type == "empty")
+            {
+                continue;
+            }
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                rho0Patch[pi] = rho0Interp.boundary[pi];
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+            const std::vector<scalar>& pb = p.boundary[pi]->value();
+            const std::vector<scalar>& Tb = T.boundary[pi]->value();
+            const std::vector<scalar>* rb = haveRhoFile ? &rhoIO.boundary[pi]->value() : nullptr;
+            if (pb.size() != n || Tb.size() != n || (rb && rb->size() != n))
+            {
+                throw std::runtime_error("brae: patch '" + fvp[pi].name + "' carries " + std::to_string(pb.size()) + " p, "
+                                         + std::to_string(Tb.size()) + " T and " + std::to_string(rb ? rb->size() : n)
+                                         + " rho values for its " + std::to_string(n) + " faces; the first flux needs "
+                                         "the registered rho on every one");
+            }
+            rho0Patch[pi].resize(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                if (rb)
+                {
+                    rho0Patch[pi][i] = (*rb)[i];
+                }
+                else if (tc.model == ThermoModel::liquidH2O)
+                {
+                    rho0Patch[pi][i] = H2OLiquid::rho(std::min(std::max(Tb[i], H2OLiquid::Tt), H2OLiquid::Tc));
+                }
+                else
+                {
+                    rho0Patch[pi][i] = pb[i] / (tc.R * Tb[i]);
+                }
+            }
+        }
 
         // flowRateInletVelocity, seeded with the REGISTERED density -- OF's ordering, reproduced.
         //
@@ -274,14 +348,10 @@ int main(int argc, char** argv)
         // configuration and not a synthetic seed. OpenFOAM's own seeded and unseeded answers differ by
         // exactly 6.5e-06 too, so what brae was computing with a `value` was OpenFOAM's answer WITHOUT one.
         //
-        // The rho below is the adjacent CELL's, where OpenFOAM's updateValues sums the PATCH field
-        // (.C:217-220). That is inert, and provably so rather than merely unmeasured: the seeded U_b
-        // reaches the solution only through the initial phi, which weights it by a density again, so the
-        // product rho*U_b is the prescribed mdot/A whichever density either side divides by, and U_b
-        // itself is overwritten by updateCoeffs before the first momentum assembly. Checked with T's
-        // inlet at 600 K against a 300 K interior, where rho_b is half rho_cell: brae seeds 5.168 and
-        // OpenFOAM 10.336, and every field still agrees to 2.7e-12. It stops being inert the moment the
-        // initial flux below is built with a DIFFERENT density from the one used here -- keep them paired.
+        // The rho below is the registered rho's PATCH value (rho0Patch), what OpenFOAM's updateValues sums
+        // (.C:217-220), and the initial flux below weights U_b by the same one. It was the adjacent cell's in
+        // both, which kept the product rho*U_b at the prescribed mdot/A (with T's inlet at 600 K against a
+        // 300 K interior brae seeded 5.168 and OpenFOAM 10.336, every field within 2.7e-12) -- keep them paired.
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
             if (U.boundary[pi]->bcCategory() != 9) continue;          // 9 = mass-form flowRateInletVelocity
@@ -291,7 +361,8 @@ int main(int argc, char** argv)
             for (label i = 0; i < fvp[pi].size; ++i)
             {
                 const label c = fvp[pi].faceCells[i];
-                sumRhoA += rho0[c] * fvp[pi].magSf[i];                // gSum(rho*magSf), OF updateValues()
+                const scalar rhoF = rhoFluxCellDensity ? rho0[c] : rho0Patch[pi][static_cast<std::size_t>(i)];
+                sumRhoA += rhoF * fvp[pi].magSf[i];                   // gSum(rho*magSf), OF updateValues()
             }
             if (sumRhoA <= 0.0) continue;
             const scalar avgU = -mdot / sumRhoA;
@@ -303,8 +374,42 @@ int main(int argc, char** argv)
         // OF compressibleCreatePhi.H builds phi with IOobject::READ_IF_PRESENT, so a restart resumes the
         // stored conservative MASS flux; rhoFlux(rho0,U) is only OF's fresh-start fallback. Recomputing it
         // unconditionally began every restart from a flux the pressure equation had never corrected.
-        const SurfaceScalarField phi = readPhiIfPresent(t0, fvp, m.nInternalFaces(),
-                                                        fvc::rhoFlux(rho0, U, m, g, fvp));
+        // The fresh start's flux is linearInterpolate(rho*U) & mesh.Sf() (compressibleCreatePhi.H): the product interpolated
+        // on an internal face, not interpolate(rho)*interpolate(U), and rho_b*U_b on a patch face, rho_b the registered rho's
+        // (rho0Patch). brae weighted every boundary face by its cell's density. MEASURED on validation/rhoTP from 0 (S3 of
+        // tests/rho_update_points_vs_openfoam.sh, totalPressure p0 100200 and pressureInletOutletVelocity on the inlet),
+        // every solve pinned, against OpenFOAM's instrumented rhoSimpleFoam (tools/dumpPEqn): the flux the first momentum
+        // assembly is convected by 2.0e-03 off on every inlet face, exactly 100200/100000, every other face within 6e-16,
+        // and U 1.4e-03 off after the predictor (Arrhenius 6301685).
+        SurfaceScalarField phiStart;
+        if (rhoFluxCellDensity)
+        {
+            phiStart = fvc::rhoFlux(rho0, U, m, g, fvp);
+        }
+        else
+        {
+            std::vector<vector> rhoU(static_cast<std::size_t>(nC));
+            for (label c = 0; c < nC; ++c)
+            {
+                rhoU[static_cast<std::size_t>(c)] = rho0[static_cast<std::size_t>(c)] * U.internal[static_cast<std::size_t>(c)];
+            }
+            std::vector<std::vector<vector>> rhoUPatch(fvp.size());
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (rho0Patch[pi].empty())
+                {
+                    continue;
+                }
+                const std::vector<vector>& ub = U.boundary[pi]->value();
+                rhoUPatch[pi].resize(rho0Patch[pi].size());
+                for (std::size_t i = 0; i < rho0Patch[pi].size(); ++i)
+                {
+                    rhoUPatch[pi][i] = rho0Patch[pi][i] * ub[i];
+                }
+            }
+            phiStart = fvc::flux(rhoU, rhoUPatch, m, g, fvp);
+        }
+        const SurfaceScalarField phi = readPhiIfPresent(t0, fvp, m.nInternalFaces(), std::move(phiStart));
 
         // Resolve pMaxFactor/pMinFactor into absolute limits the way OF does: the reference is taken from
         // the p BOUNDARY values (pressureControl.C scans p.boundaryField() over patches that fix a value).

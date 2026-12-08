@@ -23,10 +23,11 @@
 #   CONTROL  brae's copy with nutkWallFunction on both walls, the oracle still OpenFOAM's nutU, converged the same way: its
 #            hotWall and coldWall nut entries must miss OpenFOAM's by more than BOUND (red)
 #   P        MEASURED, NOT HELD: PIN_N iterations from 0, every solve pinned (tolerance 1e-12, relTol 0, maxIter 2000),
-#            every entry printed. By reading (not measured), the nut patch values this path WRITES on a compressible step
-#            are the momentum assembly's, one correction behind OpenFOAM's correctNut: refreshNutBoundary returns for a
-#            compressible step (device_simple_foam.cu). Per iteration the nut wall entries would then measure that, which is
-#            not nutU's; the arm reports so a per-iteration bound can be set from evidence rather than guessed.
+#            every entry printed. The nut patch values this path wrote on a compressible step were the momentum assembly's,
+#            one correction behind OpenFOAM's correctNut (refreshNutBoundary returned for a compressible step): MAX 8.9e-01
+#            (iteration 1, nut outlet), wall nut hotWall 8.0e-03 and coldWall 1.6e-02 over 1..3 (Arrhenius 6291525). With
+#            rhoSimpleStep's update points (tests/rho_update_points_vs_openfoam.sh) MAX 3.7e-08, wall nut 3.1e-08 and 3.1e-08
+#            (Arrhenius 6293432). The arm reports so a per-iteration bound can be set from evidence rather than guessed.
 # Every brae run is the default driver: BRAE_RHOSIMPLEFOAM_MIRROR is removed from its environment, and its log must carry
 # the default driver's last line ("brae_rhoSimpleFoam: wrote", gpuRhoSimpleFoam.cu) and, for nutU, the wall function it
 # selected ("nut wall function: nutUWallFunction", turbulence_setup.cuh).

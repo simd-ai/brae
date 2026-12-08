@@ -1793,8 +1793,8 @@ SimplecSnGrad simplecSnGrad(
         // arrays are those values only on a fixedValue face: on RAS/TJunction's pressureInletOutletVelocity
         // inlet U's refValue is the tangential velocity, 0, so the inlet k was EXACTLY 0 from step 2 (and
         // epsilon with it), where OpenFOAM's is 1.5 (I |U_b|)^2 = 4.03e-6 at step 2 on the middle face.
-        // rhoSimpleStep keeps the refValue form. CONTROL BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue form on
-        // pimpleStep and step() too, as before.
+        // rhoSimpleStep takes them here too (enterOpenFoamUpdatePoints). CONTROL BRAE_CONTROL_TURB_INLET_REFVALUE=1: the
+        // refValue form on every step, as before.
         //
         // THE FLUX SWITCHES of the two fields (inletOutlet, and the inlets above, which derive from it) move
         // here on pimpleStep and step() as well: valueFraction = neg(phi) is set in the same updateCoeffs, from the flux
@@ -1992,7 +1992,7 @@ SimplecSnGrad simplecSnGrad(
                                        compressible_ ? &th_.rho : nullptr,   // rho-weight every k/omega term, as OF's alpha*rho* does
                                        compressible_ ? &th_.mu : nullptr,   // laminar dynamic mu; F1/F2 get nu = mu/rho from it
                                        (compressible_ && wfNu_.size()) ? &wfNu_ : nullptr,   // nu at WALL faces for omegaWallFunction/G0
-                                       compressible_ ? &rhoBnd_ : nullptr,   // rho_b: divU is div of the VOLUMETRIC flux, not the mass flux
+                                       compressible_ ? &turbulenceRhoBnd() : nullptr,   // rho_b: divU is div of the VOLUMETRIC flux, not the mass flux
                                        // Order matters: with an EXTRAPOLATED nut_b this made omega worse
                                        // (3.1e-5 -> 3.2e-3). Enabled only now that nut_b is evaluated.
                                        nutBndAll_.size() ? &nutBndAll_ : nullptr,
@@ -2032,7 +2032,7 @@ SimplecSnGrad simplecSnGrad(
                                       kDdt, sDdt,   // transient fvm::ddt(k)/ddt(epsilon)  (sDdt = the 2nd-scalar bundle)
                                       compressible_ ? &th_.rho : nullptr,   // alpha*rho on every k/eps RHS term + diffusivity
                                       compressible_ ? &th_.mu : nullptr,    // laminar dynamic mu
-                                      compressible_ ? &rhoBnd_ : nullptr,   // rho_b: divU from the VOLUMETRIC flux
+                                      compressible_ ? &turbulenceRhoBnd() : nullptr,   // rho_b: divU from the VOLUMETRIC flux
                                       (compressible_ && wfNu_.size()) ? &wfNu_ : nullptr,   // nu at wall faces (OF nu(patchi))
                                       nutBndAll_.size() ? &nutBndAll_ : nullptr,   // nut_b -> DkEff/DepsEff(patchi)
                                       compressible_ ? &muBnd_ : nullptr,
@@ -2128,7 +2128,7 @@ SimplecSnGrad simplecSnGrad(
                     return;
                 }
                 DeviceBuffer<scalar> mutB;
-                deviceHadamard(mutB, rhoBnd_, nutB);
+                deviceHadamard(mutB, turbulenceRhoBnd(), nutB);
                 deviceAxpy(1.0, mutB, muEffB);
             };
 
@@ -2456,6 +2456,25 @@ SimplecSnGrad simplecSnGrad(
         fillEpsilonWallCoeffs(wall_, fvp_, ctl_.turbWallPatch, ctl_.epsWallCmu, ctl_.epsWallKappa, ctl_.epsWallE);
     }
 
+    // rhoSimpleStep holds nut's patch values from one correctNut to the next, as OpenFOAM does: they move only where correctNut
+    // evaluates them, validate() before the first iteration and the end of every turbulence correction, and each momentum
+    // assembly's muEff() = mu() + rho*nut reads them with mu's and the registered rho's patch values of the moment. brae made
+    // them again at every assembly, and at the first one after U's patch values as read were released: validate()'s
+    // fvc::grad(U) reads those, and kOmegaSST's calculated nut, a1 k_b/max(a1 omega_b, b1 F2_b sqrt(S2_b)), takes S2_b from
+    // it. MEASURED on validation/rhoTI from 0 (S2 of tests/rho_update_points_vs_openfoam.sh), every solve pinned, against
+    // OpenFOAM's instrumented rhoSimpleFoam (tools/dumpPEqn) at iteration 1: muEff on the inlet faces 1.179e-03 in
+    // OpenFOAM, a1 k/(a1 omega) of the file's k 0.1 and omega 100, and 4.805e-04 in brae, its b1 F2 sqrt(S2) branch on the
+    // flowRateInletVelocity's evaluated U_b; the outlet's and both walls' equal (Arrhenius 6301685). The RAS models' sum
+    // only; a laminar, LES or Maxwell step evaluates as before. CONTROL BRAE_CONTROL_RHO_NUT_BOUNDARY_ONE_USE=1: made at
+    // every assembly, as before.
+    bool DeviceSimpleSolver::holdRhoNutBnd() const
+    {
+        static const bool oneUse = std::getenv("BRAE_CONTROL_RHO_NUT_BOUNDARY_ONE_USE") != nullptr;
+        static const bool lag = std::getenv("BRAE_CONTROL_NUT_BOUNDARY_LAG") != nullptr;
+        return compressible_ && ofUpdatePoints_ && ctl_.turbulent && !ctl_.les && !ctl_.maxwell && !ctl_.gnPowerLaw && !oneUse
+               && !lag;
+    }
+
     void DeviceSimpleSolver::refreshNutBoundary()
     {
         static const bool lag = std::getenv("BRAE_CONTROL_NUT_BOUNDARY_LAG") != nullptr;
@@ -2470,12 +2489,131 @@ SimplecSnGrad simplecSnGrad(
             return;
         }
         nuEffBndHeldValid_ = false;
+        // rhoSimpleStep: nut's patch values as correctNut leaves them (nutBndAll_, what the writer writes and alphat_w
+        // reads). They were the last momentum assembly's, one correction behind: OpenFOAM's iteration-1 inlet nut 2883.3 on
+        // squareBend was brae's at iteration 2 (Arrhenius 6291525). CONTROL BRAE_CONTROL_NUT_BOUNDARY_LAG=1: as before.
+        if (compressible_ && ctl_.turbulent && ofUpdatePoints_ && !lag)
+        {
+            DeviceBuffer<scalar> muEff;
+            deviceHadamard(muEff, th_.rho, dnut_);
+            deviceAxpy(1.0, th_.mu, muEff);
+            DeviceBuffer<scalar> muEffBnd;
+            boundaryNuEff(muEff, muEffBnd);
+            if (holdRhoNutBnd())
+            {
+                deviceCopy(rhoNutBndHeld_, nutBndAll_);
+                rhoNutBndHeldValid_ = true;
+            }
+            return;
+        }
         if (!ctl_.turbulent || compressible_ || ctl_.maxwell || lag) return;
         DeviceBuffer<scalar> nuEff;
         deviceCopy(nuEff, dnut_);
         deviceAxpy(1.0, nuConst_, nuEff);
         boundaryNuEff(nuEff, nuEffBndHeld_);
         nuEffBndHeldValid_ = true;
+    }
+
+    namespace
+    {
+    // dst[i] = src[i] wherever mask[i]
+    __global__ void takeMaskedK(
+        int n,
+        const label* __restrict__ mask,
+        const scalar* __restrict__ src,
+        scalar* __restrict__ dst)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n)
+        {
+            return;
+        }
+        if (mask[i])
+        {
+            dst[i] = src[i];
+        }
+    }
+
+    // An inletOutlet T's patch value as Tw.evaluate() makes it (inletOutletFvPatchField::updateCoeffs, mixedFvPatchField::evaluate):
+    // the inletValue where the flux is inflow, the cell's T where it is outflow. inletValue is null when the caller has none, and
+    // those faces keep what they hold
+    __global__ void inletOutletTK(
+        int n,
+        const label* __restrict__ ioMask,
+        const label* __restrict__ bcType,
+        const label* __restrict__ faceCell,
+        const scalar* __restrict__ Tcell,
+        const scalar* __restrict__ inletValue,
+        scalar* __restrict__ TBnd)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n)
+        {
+            return;
+        }
+        if (!ioMask[i])
+        {
+            return;
+        }
+        if (bcType[i] == 1)
+        {
+            if (inletValue)
+            {
+                TBnd[i] = inletValue[i];
+            }
+            return;
+        }
+        TBnd[i] = Tcell[faceCell[i]];
+    }
+
+    // psi_b/rho_b for a perfect gas: psi = 1/(R T) (perfectGas.H), over the boundary rho that weighted phiHbyA
+    __global__ void psiOverRhoBoundaryK(
+        int n,
+        scalar R,
+        const scalar* __restrict__ TBnd,
+        const scalar* __restrict__ rhoBnd,
+        scalar* __restrict__ out)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n)
+        {
+            return;
+        }
+        out[i] = scalar(1) / (R * TBnd[i] * rhoBnd[i]);
+    }
+    } // namespace
+
+    // A mixed T patch fixes its value (mixedFvPatchField.H:197), so thermo's calculate() keeps T_b there and makes he, psi,
+    // rho, mu and alpha from it (hePsiThermo.C:73-85; heRhoThermo.C the same): an inletOutlet T keeps what the EEqn's assembly
+    // evaluated (mixedEnergyFvPatchScalarField::updateCoeffs -> Tw.evaluate(): the inletValue on inflow, the PRE-solve cell on
+    // outflow) until the next EEqn. brae made T_b from the solved energy, one iteration ahead on every outflow face, and the
+    // outlet's rho, psi and written T with it.
+    void DeviceSimpleSolver::holdInletOutletT(DeviceBuffer<scalar>& TBnd) const
+    {
+        if (TBnd.size() == 0 || TioHeld_.size() != TBnd.size() || dbHe_.ioMask.size() != TBnd.size())
+        {
+            return;
+        }
+        const int n = static_cast<int>(TBnd.size());
+        takeMaskedK<<<nBlocks(n), TPB>>>(
+            n,
+            dbHe_.ioMask.data(),
+            TioHeld_.data(),
+            TBnd.data());
+        cudaCheck(cudaGetLastError(), "holdInletOutletT");
+    }
+
+    // CompressibleTurbulenceModel reads the solver's rho through rho_: nu(patchi) = mu_b/rho_b (CompressibleTurbulenceModel.H),
+    // mut = rho*nut, and phi()/interpolate(rho_) for divU -- the registered field pEqn.H relaxed, not thermo's.
+    // CONTROL BRAE_CONTROL_RHO_TURB_THERMO_STATE=1: thermo's boundary rho, as before.
+    const DeviceBuffer<scalar>& DeviceSimpleSolver::turbulenceRhoBnd() const
+    {
+        static const bool thermoState = std::getenv("BRAE_CONTROL_RHO_TURB_THERMO_STATE") != nullptr;
+        if (ofUpdatePoints_ && compressible_ && !thermoState && rhoBndP_.size() == rhoBnd_.size())
+        {
+            return rhoBndP_;
+        }
+        return rhoBnd_;
     }
 
     // See the header. enterOpenFoamUpdatePoints is what pimpleStep calls before its first assembly, and the only readers of what
@@ -2713,8 +2851,16 @@ SimplecSnGrad simplecSnGrad(
         deviceBCValue(dbU_.comp[0], Uk_[0], ubx);
         deviceBCValue(dbU_.comp[1], Uk_[1], uby);
         deviceBCValue(dbU_.comp[2], Uk_[2], ubz);
-        deviceUpdateTotalPressure(dbP_, phiBnd_, ubx, uby, ubz,
-                                  compressible_ ? &rhoBnd_ : nullptr);   // p in Pa -> rho-weighted dynamic head
+        // p in Pa: the rho-weighted dynamic head, rho the patch's `rho` entry (totalPressureFvPatchScalarField.C, rhoName_
+        // "rho"), the solver's registered and relaxed rho (rhoBndP_). On the momentum assembly's points (and under
+        // BRAE_CONTROL_RHO_THERMO_BOUNDARY=1) thermo's boundary rho, as before.
+        static const bool rhoThermoBoundary = std::getenv("BRAE_CONTROL_RHO_THERMO_BOUNDARY") != nullptr;
+        const DeviceBuffer<scalar>* tpRho = nullptr;
+        if (compressible_)
+        {
+            tpRho = (ofUpdatePoints_ && !rhoThermoBoundary && rhoBndP_.size() == rhoBnd_.size()) ? &rhoBndP_ : &rhoBnd_;
+        }
+        deviceUpdateTotalPressure(dbP_, phiBnd_, ubx, uby, ubz, tpRho);
     }
 
     void DeviceSimpleSolver::solveMomentumPredictor(DeviceSimpleResidual& res)
@@ -2743,13 +2889,21 @@ SimplecSnGrad simplecSnGrad(
         // nonOrthLimitP (the pressure non-orth limiter) is declared in step() -- it is read only by the pressure phase.
         const scalar nonOrthRelaxU = std::getenv("BRAE_NONORTH_RELAX_U") ? std::atof(std::getenv("BRAE_NONORTH_RELAX_U")) : 1.0;
 
-        // validate() is behind us
-        for (int k = 0; k < 3; ++k) UbRead_[k] = DeviceBuffer<scalar>();
+        // validate() is behind us -- but rhoSimpleStep makes validate()'s boundary nut at its first assembly, below, from
+        // these values, and releases them there (holdRhoNutBnd)
+        const bool rhoHoldNut = holdRhoNutBnd();
+        if (!rhoHoldNut)
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                UbRead_[k] = DeviceBuffer<scalar>();
+            }
+        }
         // inletOutlet BCs: resolve each IO face to fixedValue|zeroGradient from the PREVIOUS step's boundary flux
         // (OF updateCoeffs uses the prior corrector's phi). No-op when a boundary has no inletOutlet faces.
         deviceUpdateInletOutlet(dbU_, phiBnd_);
         // p's inletOutlet: pimpleStep and step() switch it at every pressure assembly instead, where OpenFOAM does (see
-        // the pressure corrector); rhoSimpleStep keeps this point
+        // the pressure corrector), rhoSimpleStep too; the legacy points keep this one
         static const bool pIOAtMomentum = std::getenv("BRAE_CONTROL_P_IO_AT_MOMENTUM") != nullptr;
         if (!ofUpdatePoints_ || pIOAtMomentum)
         {
@@ -2906,7 +3060,17 @@ SimplecSnGrad simplecSnGrad(
         // once and evaluated again at the next assembly, as before.
         static const bool nutBndOneUse = std::getenv("BRAE_CONTROL_NUT_BOUNDARY_ONE_USE") != nullptr;
         const bool holdNutBnd = ofUpdatePoints_ && !compressible_ && !nutBndOneUse;
-        if (nuEffBndHeldValid_)
+        if (rhoHoldNut && rhoNutBndHeldValid_ && rhoNutBndHeld_.size() == nuBndConst_.size())
+        {
+            // rhoSimpleStep: nut's patch values from the last correctNut, mu's and the registered rho's as they stand at this
+            // assembly -- muEff() = mu() + rho*nut, boundaryNuEff's own sum
+            deviceCopy(nuEffBnd, nuBndConst_);
+            DeviceBuffer<scalar> mutB;
+            deviceHadamard(mutB, turbulenceRhoBnd(), rhoNutBndHeld_);
+            deviceAxpy(1.0, mutB, nuEffBnd);
+            deviceCopy(nutBndAll_, rhoNutBndHeld_);
+        }
+        else if (nuEffBndHeldValid_)
             deviceCopy(nuEffBnd, nuEffBndHeld_);
         else
         {
@@ -2915,6 +3079,16 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceCopy(nuEffBndHeld_, nuEffBnd);
                 nuEffBndHeldValid_ = true;
+            }
+            if (rhoHoldNut)
+            {
+                // validate()'s correctNut, from U's patch values as read; the turbulence correction's replaces it
+                deviceCopy(rhoNutBndHeld_, nutBndAll_);
+                rhoNutBndHeldValid_ = true;
+                for (int k = 0; k < 3; ++k)
+                {
+                    UbRead_[k] = DeviceBuffer<scalar>();
+                }
             }
         }
         if (!holdNutBnd)
@@ -3885,6 +4059,18 @@ SimplecSnGrad simplecSnGrad(
         deviceFold(dm,mDiagR,zeroSrc_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_,diagA,dumb);
         deviceReciprocalV(dm,diagA,rAU);
         // SIMPLEC: rAtU = 1/(1/rAU - H1) = V/max(A*1, 0.1*diagA) (A*1 = row sum = deviceAmul with ones). drAtU = rAtU - rAU.
+        // The pressure's boundary diffusivities take rho's PATCH value, as OpenFOAM's do: `fvm::laplacian(rhorAtU, p)` with
+        // rhorAtU = rho*rAtU (pcEqn.H:13), pEqn.H's fvc::interpolate(rho*rAU) and the SIMPLEC flux's
+        // fvc::interpolate(rho*(rAtU - rAU)) are each rho_b times the cell's rAtU or rAU on a patch face (fvMatrix::A() and
+        // H1() are extrapolatedCalculated, fvMatrix.C:1321, 1340), rho the registered rho (rhoBndP_). brae took the cell's
+        // rho_c. MEASURED on squareBend (S1 of tests/rho_update_points_vs_openfoam.sh, fixedValue p outlet), every solve
+        // pinned, against OpenFOAM's instrumented rhoSimpleFoam (tools/dumpPEqn) at iteration 2: the outlet's internal and
+        // boundary coefficients 7.1e-04 off on every face, OpenFOAM's over brae's rho_b/rho_c within 8.5e-11 on all 400,
+        // the momentum and the energy before them within 2.5e-08 (Arrhenius 6304580). CONTROL
+        // BRAE_CONTROL_P_BOUNDARY_CELL_RHO=1: the cell's rho, as before.
+        static const bool pBoundaryCellRho = std::getenv("BRAE_CONTROL_P_BOUNDARY_CELL_RHO") != nullptr;
+        const bool pBndRegisteredRho = compressible_ && ofUpdatePoints_ && !pBoundaryCellRho
+                             && rhoBndP_.size() == static_cast<std::size_t>(dbP_.n);
         DeviceBuffer<scalar> rAtU, drAtU;
         if (ctl_.consistent)
         {
@@ -4746,6 +4932,42 @@ SimplecSnGrad simplecSnGrad(
         // every linear system at machine tolerance: HbyA exact to 7.5e-07 but phiHbyA 1.68e-02 -- the only
         // quantity that would not come down with solver tolerance.
         if (ctl_.consistent) deviceThermoRho(th_, dp_, tc_, th_.rho);
+        // ...and rho's BOUNDARY with them: `rho = thermo.rho()` is GeometricField::operator=, patch values included, so on
+        // rhoSimpleStep's points the registered rho_b is thermo's from here to the tail. Three readers take it: the phiHbyA
+        // weighting below, the transonic phid, and the flowRateInletVelocity that U.correctBoundaryConditions() re-evaluates
+        // after the correction (flowRateInletVelocityFvPatchVectorField.C:210-220). A heRhoThermo's thermo.rho() is the rho_
+        // its EEqn's thermo.correct() made (rhoBndEEqn_); a psiThermo's is p_b psi_b, the current p_b and the T_b thermo.correct()
+        // left. brae kept the previous tail's. MEASURED on squareBend (S1 of tests/rho_update_points_vs_openfoam.sh), every solve
+        // pinned: with the previous tail's rho_b, p 2.2e-02 and nut 1.9e-02 from OpenFOAM at iteration 2; with this, p below
+        // 2.6e-04 and nut 6.8e-03, the rest of the gap then the inlet U written from the assembly (Arrhenius 6296225).
+        // CONTROL BRAE_CONTROL_PCEQN_RHO_BOUNDARY_LAG=1: the previous tail's rho_b, as before.
+        static const bool pcEqnRhoBoundaryLag = std::getenv("BRAE_CONTROL_PCEQN_RHO_BOUNDARY_LAG") != nullptr;
+        if (ctl_.consistent && compressible_ && ofUpdatePoints_ && !pcEqnRhoBoundaryLag
+            && rhoBndP_.size() == static_cast<std::size_t>(dbP_.n))
+        {
+            if (tc_.rhoThermoType && rhoBndEEqn_.size() == rhoBndP_.size())
+            {
+                deviceCopy(rhoBndP_, rhoBndEEqn_);
+            }
+            else
+            {
+                deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBndP_);
+            }
+        }
+        // ...and the SIMPLEC flux's density: pcEqn.H:24 `fvc::interpolate(rho*(rAtU - rAU))` reads the rho line 1 has just
+        // assigned, thermo's after this iteration's EEqn. drAtUFlux_ was weighted where rAtU is formed, above, with the
+        // previous tail's. Invisible while p is uniform (squareBend's iteration 1, snGrad(p) = 0). MEASURED at its iteration 2
+        // (S1 of tests/rho_update_points_vs_openfoam.sh, every solve pinned): the pressure matrix within 2.3e-08 of OpenFOAM's
+        // and its source 1.5e-06 off on 97,712 of 112,000 cells, all of it in -div of the corrected phiHbyA (-1.5296e-06
+        // against -1.6075e-06 at wall cell 100000), relax()'s share within 2.3e-09 there (Arrhenius 6306162). CONTROL
+        // BRAE_CONTROL_SIMPLEC_FLUX_RHO_LAG=1: the previous tail's rho, as before.
+        static const bool simplecFluxRhoLag = std::getenv("BRAE_CONTROL_SIMPLEC_FLUX_RHO_LAG") != nullptr;
+        if (ctl_.consistent && compressible_ && ofUpdatePoints_ && !simplecFluxRhoLag && drAtU.size() == th_.rho.size())
+        {
+            DeviceBuffer<scalar> t;
+            deviceHadamard(t, th_.rho, drAtU);
+            deviceCopy(drAtUFlux_, t);
+        }
         if (compressible_)
         {
             // OF rhoSimpleFoam pEqn.H: phiHbyA = fvc::interpolate(rho)*fvc::flux(HbyA), i.e. a MASS flux.
@@ -4870,7 +5092,19 @@ SimplecSnGrad simplecSnGrad(
                 deviceAxpy(1.0, ffcS, phiHi);
             }
             DeviceBuffer<scalar> dIC, dBC;
-            deviceBCLaplacianCoeffs(dbP_, drAtUFlux_, dIC, dBC);
+            if (pBndRegisteredRho)
+            {
+                // rho_b (rAtU - rAU)_c on the patches (pBndRegisteredRho)
+                DeviceBuffer<scalar> dCell;
+                DeviceBuffer<scalar> dFace;
+                deviceGatherPatchInternal(dbP_, drAtU, dCell);
+                deviceHadamard(dFace, rhoBndP_, dCell);
+                deviceBCLaplacianCoeffsFace(dbP_, dFace, dIC, dBC);
+            }
+            else
+            {
+                deviceBCLaplacianCoeffs(dbP_, drAtUFlux_, dIC, dBC);
+            }
             DeviceBuffer<scalar> fBnd;
             deviceMatrixFluxBoundary(dbP_, dIC, dBC, dp_, fBnd);
             deviceAxpy(1.0, fBnd, phiHb);
@@ -4995,7 +5229,34 @@ SimplecSnGrad simplecSnGrad(
             // Computed BEFORE phiHb is zeroed below, matching OF's ordering (phid uses the original flux).
             DeviceBuffer<scalar> pBndV;
             deviceBCValue(dbP_, dp_, pBndV);
-            deviceDivide(phidB, phiHb0, pBndV);
+            // ...which holds only while rho_b = psi_b p_b, so OF's own quotient is taken (pcEqn.H:23, :28; pEqn.H:19, :22):
+            // psi_b thermo's from this iteration's T_b over the registered rho_b that weighted phiHbyA. Under pcEqn.H the two
+            // are one number in exact arithmetic, and three pinned iterations of squareBend moved 1.8e-10 between them
+            // (Arrhenius 6307919); run to convergence as validation/transonic_vs_openfoam.sh runs it, 1/p_b went NaN by
+            // iteration 500 where the quotient converges in 154 iterations against OpenFOAM's 156 (Arrhenius 6309572,
+            // 6306797). Where the two part on the way is not localised. CONTROL BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P=1:
+            // 1/p_b, as before (transonic_vs_openfoam's control).
+            static const bool psiFromP = std::getenv("BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P") != nullptr;
+            const bool psiExact = ofUpdatePoints_ && !psiFromP && tc_.model != ThermoModel::liquidH2O
+                && TBnd_.size() == static_cast<std::size_t>(dbP_.n)
+                && rhoBndP_.size() == static_cast<std::size_t>(dbP_.n);
+            DeviceBuffer<scalar> psiOverRhoB;
+            if (psiExact)
+            {
+                psiOverRhoB.resize(dbP_.n);
+                psiOverRhoBoundaryK<<<nBlocks(dbP_.n), TPB>>>(
+                    dbP_.n,
+                    tc_.R,
+                    TBnd_.data(),
+                    rhoBndP_.data(),
+                    psiOverRhoB.data());
+                cudaCheck(cudaGetLastError(), "psiOverRhoBoundary");
+                deviceHadamard(phidB, psiOverRhoB, phiHb0);
+            }
+            else
+            {
+                deviceDivide(phidB, phiHb0, pBndV);
+            }
 
             DeviceBuffer<scalar> psip, psipF, fac, tmp;
             deviceHadamard(psip, th_.psi, dp_);
@@ -5006,7 +5267,18 @@ SimplecSnGrad simplecSnGrad(
             // At a boundary face psi_b*p_b IS rho_b, so that factor is exactly 1 and the ORIGINAL boundary
             // flux cancels itself: phiHb -= phiHb0. Under SIMPLEC that leaves whatever the SIMPLEC boundary
             // correction added, which is what OF keeps too -- zeroing it outright would discard that term.
-            deviceAxpy(-1.0, phiHb0, phiHb);
+            if (psiExact)
+            {
+                DeviceBuffer<scalar> facB;
+                DeviceBuffer<scalar> subB;
+                deviceHadamard(facB, psiOverRhoB, pBndV);   // psi_b p_b / rho_b
+                deviceHadamard(subB, facB, phiHb0);
+                deviceAxpy(-1.0, subB, phiHb);
+            }
+            else
+            {
+                deviceAxpy(-1.0, phiHb0, phiHb);
+            }
 
             if (stageDumpActive())
             {
@@ -5233,7 +5505,19 @@ SimplecSnGrad simplecSnGrad(
             // interpolate(rho*rAtU) -- so every pressure boundary coefficient was too large by 1/rho.
             // Measured on squareBend's fixedValue outlet: iC and bC both 2.6154x OF's, against
             // 1/rho = 1/0.3823 = 2.6157. The inlet (zeroGradient, coefficients ~0) and the walls hid it.
-            deviceBCLaplacianCoeffs(dbP_, compressible_ ? rhoRAtU_p : rAtU, pIC, pBC);
+            if (pBndRegisteredRho)
+            {
+                // rho_b rAtU_c on the patches (pBndRegisteredRho)
+                DeviceBuffer<scalar> rCell;
+                DeviceBuffer<scalar> rFace;
+                deviceGatherPatchInternal(dbP_, rAtU, rCell);
+                deviceHadamard(rFace, rhoBndP_, rCell);
+                deviceBCLaplacianCoeffsFace(dbP_, rFace, pIC, pBC);
+            }
+            else
+            {
+                deviceBCLaplacianCoeffs(dbP_, compressible_ ? rhoRAtU_p : rAtU, pIC, pBC);
+            }
             // Stage harness: the PRESSURE boundary coefficients. Dumped AFTER the transonic div term is
             // folded in below (that is where the dump call sits), on the first non-orthogonal pass only.
             // brae's pressure matrix is the NEGATIVE of OF's (brae solves laplacian(p) = div(phiHbyA),
@@ -5727,7 +6011,7 @@ SimplecSnGrad simplecSnGrad(
         // Left at the momentum assembly's switch, the patch stayed zeroGradient through all of step 1 on
         // RAS/TJunction, where phi starts at zero: brae's tangential inlet velocity was -1.69e-6 at the
         // edge faces where OpenFOAM's is 0, and the next corrector's total pressure read it. Same
-        // directionMixed form as the assembly's call. rhoSimpleStep keeps the assembly's switch. step() kept it too
+        // directionMixed form as the assembly's call; rhoSimpleStep takes it too. step() kept the assembly's switch
         // while the form re-applied here was the LEGACY one (every inflow component fixed at n(n.U_cell)), which on
         // TJunction moved U from 7.078e-03 to 7.690e-02 against OpenFOAM, ten steps of 0.002; with the directionMixed
         // form it takes this point (windAroundBuildings, step()). CONTROL BRAE_CONTROL_PIOV_ASSEMBLY_ONLY=1: the
@@ -5736,6 +6020,20 @@ SimplecSnGrad simplecSnGrad(
         if (hasPiov_ && ofUpdatePoints_ && !piovAssemblyOnly)
         {
             deviceUpdatePressureInletOutletVelocity(dbU_, phiBnd_, Uk_[0], Uk_[1], Uk_[2], /*directionMixed=*/true);
+        }
+        // ...and flowRateInletVelocity, on rhoSimpleStep: the same U.correctBoundaryConditions() re-runs its updateCoeffs
+        // (flowRateInletVelocityFvPatchVectorField.C:201-238, the updated flag cleared by the solve's evaluate) against rho's
+        // patch values as they stand there, which on the SIMPLEC path are pcEqn.H's first line's, not the previous tail's the
+        // momentum assembly read. That value is what OpenFOAM writes, and what the turbulence correction's inlets read
+        // (turbulentIntensityKineticEnergyInlet's 1.5 (I |U_b|)^2). MEASURED on squareBend (S1 of
+        // tests/rho_update_points_vs_openfoam.sh), every solve pinned: with heRhoThermo's registered rho_b from the p before the
+        // solve, the assembly's inlet U was written, 7.2e-02 off OpenFOAM at iteration 2 (Arrhenius 6296225). A pEqn.H case
+        // reads the same rho_b at both points, and an incompressible step the same rate. CONTROL
+        // BRAE_CONTROL_FLOWRATE_ASSEMBLY_ONLY=1: the momentum assembly's value, as before.
+        static const bool flowRateAssemblyOnly = std::getenv("BRAE_CONTROL_FLOWRATE_ASSEMBLY_ONLY") != nullptr;
+        if (compressible_ && ofUpdatePoints_ && !flowRateAssemblyOnly)
+        {
+            updateFlowRateInlets();
         }
         // limitVelocity (fvOptions.correct): clamp |U| <= max on the corrected (output) velocity. OF clamps after the
         // momentum predictor; cf clamps the post-corrector U so the WRITTEN field is bounded (matches OF's output).
@@ -5825,7 +6123,7 @@ SimplecSnGrad simplecSnGrad(
         // turbulentIntensityKineticEnergyInlet and turbulentMixingLengthDissipationRateInlet), iteration 1, nut on the inlet
         // 3.4 from OpenFOAM, 4.2e-04 with these points; windAroundBuildings from OpenFOAM's iteration 20 at p relaxation 1,
         // U on its pressureInletOutletVelocity outlet 9.2e-04, 7.4e-08 (Arrhenius 5870755, 5870922). pitzDaily, which has
-        // no such patch, is the same to the bit either way. rhoSimpleStep keeps its points (not witnessed there). CONTROL
+        // no such patch, is the same to the bit either way. rhoSimpleStep takes the same points (see there). CONTROL
         // BRAE_CONTROL_STEADY_UPDATE_POINTS_LEGACY=1: the momentum assembly's points, as before.
         static const bool legacyPoints = std::getenv("BRAE_CONTROL_STEADY_UPDATE_POINTS_LEGACY") != nullptr;
         if (!legacyPoints)
@@ -8718,6 +9016,21 @@ SimplecSnGrad simplecSnGrad(
     {
         const DeviceMesh& dm = dm_;
         DeviceSimpleResidual res;
+        // rhoSimpleFoam's boundary updates at OpenFOAM's points, as step() takes them: rhoSimpleFoam.C:75-87 runs UEqn, EEqn,
+        // pEqn (or pcEqn) and turbulence->correct(), each boundary moving in the constructor or evaluate of its own field's
+        // equation (fvMatrix.C:396, fvPatchField.C:336-344), and the energy equation moves none of the boundaries below. So
+        // k, epsilon and omega switch, and the turbulent inlets take U's and k's patch values (turbulentIntensityKinetic
+        // EnergyInlet.C:129-145, turbulentMixingLengthDissipationRateInlet.C:127-142), at the turbulence correction on the flux
+        // the pressure equation produced; pressureInletOutletVelocity evaluates after the momentum solve and after
+        // U.correctBoundaryConditions() in pEqn.H, and HbyA on it is constrainHbyA's; totalPressure moves at the pressure
+        // assembly and p.relax() blends its value. The momentum assembly took them all before, from the flux the iteration
+        // started with and the refValue form of the inlets. CONTROL BRAE_CONTROL_RHO_UPDATE_POINTS_LEGACY=1: the momentum
+        // assembly's points, as before.
+        static const bool rhoLegacyPoints = std::getenv("BRAE_CONTROL_RHO_UPDATE_POINTS_LEGACY") != nullptr;
+        if (!rhoLegacyPoints)
+        {
+            enterOpenFoamUpdatePoints();
+        }
 
         // muEff. The momentum assembly builds nuEff = dnut_ + nuConst_ and nuConst_ has exactly two uses
         // (seeded from ctl_.nu at construction, added here), so handing it the DYNAMIC viscosity turns the
@@ -8752,10 +9065,28 @@ SimplecSnGrad simplecSnGrad(
         // expression nuEffBnd = nuBndConst_ + nut_b into muEff_b = mu_b + rho_b*nut_b once the wall nut is
         // rho_b-weighted (see addWallNutToMuEff).
         // One T_b for all three, as in OF's single boundary loop -- not three separate inversions of he_b.
+        // CONTROL BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE=1: an inletOutlet T's patch value from the solved energy, as before
+        static const bool tIoPostSolve = std::getenv("BRAE_CONTROL_RHO_T_INLETOUTLET_POST_SOLVE") != nullptr;
+        const bool tIoHold = ofUpdatePoints_ && !tIoPostSolve;
+        static const bool turbThermoState = std::getenv("BRAE_CONTROL_RHO_TURB_THERMO_STATE") != nullptr;
+        const bool turbRegistered = ofUpdatePoints_ && !turbThermoState;
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
+        if (tIoHold)
+        {
+            holdInletOutletT(TBnd_);
+        }
         deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBnd_);
         deviceThermoMuBoundary(TBnd_, tc_, muBnd_);
-        deviceThermoNuBoundary(dbP_, dp_, TBnd_, tc_, nuWallBnd_);   // OF nu(patchi), for the wall functions
+        // OF nu(patchi) = mu_b/rho_b, rho the registered field (turbulenceRhoBnd): the last correctNut's, whose wall nut the
+        // momentum assembly below makes again
+        if (turbRegistered && rhoBndP_.size() == muBnd_.size())
+        {
+            deviceDivide(nuWallBnd_, muBnd_, rhoBndP_);
+        }
+        else
+        {
+            deviceThermoNuBoundary(dbP_, dp_, TBnd_, tc_, nuWallBnd_);   // OF nu(patchi), for the wall functions
+        }
         deviceGatherWallNu(wfBndIdx_, nuWallBnd_, wfNu_);   // same nu, in the wall-face ordering omega/G0 uses
         deviceCopy(nuBndConst_, muBnd_);
 
@@ -8807,11 +9138,22 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> kineticSrc;
         DeviceBuffer<scalar> pBndK;
         if (tc_.internalEnergy) deviceBCValue(dbP_, dp_, pBndK);
+        // Ekp's p/rho on a patch face divides by the REGISTERED rho's patch value (EEqn.H's p/rho, createFields.H's rho), what
+        // the last `rho = thermo.rho()` and rho.relax() left (rhoBndP_): a heRhoThermo's rho_ from the p before the last
+        // pressure solve, a psiThermo's psi_b p_b from the p after it, relaxed where rho is. brae divided by thermo's rho_b at
+        // the current p_b, so its p_b/rho_b was R T_b. MEASURED on squareBend (S1 of tests/rho_update_points_vs_openfoam.sh,
+        // heRhoThermo, transonic), every solve pinned, against OpenFOAM's instrumented rhoSimpleFoam (tools/dumpPEqn) at
+        // iteration 2: the energy source 6.4e-06 off on the 400 inlet cells and on no other cell, by phi_b (p_b/rho_b - R T_b)
+        // to every printed digit (Ekp_b 445175 in OpenFOAM, 424508 in brae; Arrhenius 6301685). CONTROL
+        // BRAE_CONTROL_EKP_THERMO_RHO_BOUNDARY=1: thermo's rho_b, as before.
+        static const bool ekpThermoRho = std::getenv("BRAE_CONTROL_EKP_THERMO_RHO_BOUNDARY") != nullptr;
+        const DeviceBuffer<scalar>& ekpRhoBnd =
+            (ofUpdatePoints_ && !ekpThermoRho && rhoBndP_.size() == rhoBnd_.size()) ? rhoBndP_ : rhoBnd_;
         deviceEnergyKineticSource(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], phiInt_, phiBnd_, kineticSrc,
                                   tc_.internalEnergy ? &dp_ : nullptr,
                                   tc_.internalEnergy ? &th_.rho : nullptr,
                                   tc_.internalEnergy ? &pBndK : nullptr,
-                                  tc_.internalEnergy ? &rhoBnd_ : nullptr,
+                                  tc_.internalEnergy ? &ekpRhoBnd : nullptr,
                                   // div(phi,K|Ekp) scheme. luHe was parsed but never forwarded, so a case
                                   // asking for `div(phi,Ekp) bounded Gauss linearUpwind` silently ran upwind
                                   // on a term that is a large share of the energy under sensibleInternalEnergy
@@ -8824,9 +9166,16 @@ SimplecSnGrad simplecSnGrad(
         // equals the adjacent cell value and the distinction is invisible; under sutherland a 700 K wall
         // against a 370 K first cell makes mu_b ~1.6x the cell mu, and using the cell value understates
         // the wall heat flux by that much while converging perfectly.
+        // alphat's patch values are the last correctNut's (EddyDiffusivity.C:96-101, alphatWallFunctionFvPatchScalarField.C:
+        // 104-125): rho_b*nut_b/Prt with rho_b the turbulence model's rho, the solver's registered and relaxed rho
+        // (rhoBndP_, as pEqn.H's rho.relax() left it), not thermo's. They differ by the relaxation wherever rho is relaxed.
+        // CONTROL BRAE_CONTROL_RHO_THERMO_BOUNDARY=1: thermo's boundary rho (rhoBnd_), as before.
+        static const bool rhoThermoBoundary = std::getenv("BRAE_CONTROL_RHO_THERMO_BOUNDARY") != nullptr;
+        const DeviceBuffer<scalar>& alphatRho =
+            (ofUpdatePoints_ && !rhoThermoBoundary && rhoBndP_.size() == rhoBnd_.size()) ? rhoBndP_ : rhoBnd_;
         DeviceBuffer<scalar> alphaEffBnd;
         if (compressible_)
-            deviceAlphaEffBoundary(muBnd_, rhoBnd_,
+            deviceAlphaEffBoundary(muBnd_, alphatRho,
                                    ctl_.turbulent ? &nutBndAll_ : nullptr,
                                    prtBnd_.size() ? &prtBnd_ : nullptr,
                                    TBnd_, tc_, alphaEffBnd);
@@ -8836,6 +9185,28 @@ SimplecSnGrad simplecSnGrad(
             throw std::runtime_error("brae: the energy equation under laplacianSchemes `limited corrected "
                                      + std::to_string(ctl_.nonOrthLimit) + "`: this driver's energy laplacian takes the whole "
                                        "non-orthogonal correction; refused (BRAE_RHOSIMPLEFOAM_MIRROR=cuda carries the cap)");
+        // T on its inletOutlet faces as this EEqn's assembly evaluates it, before the solve moves he (holdInletOutletT): the
+        // inletValue on inflow, the cell's T on outflow, T's own values (inletOutletTK). deviceThermoTBoundary runs first for
+        // the liquid's he refValue, which it re-derives on those faces at the current p_b (mixedEnergyFvPatchScalarField's
+        // updateCoeffs); its T is overwritten there. The liquid kernel returned the inletValue on every inletOutlet face whatever
+        // the flux (the face's fixed mask is its type at set-up), and the gas kernel inverted he_b, the cell's he, where
+        // OpenFOAM copies the cell's T. MEASURED on squareBendLiq as shipped (its coded massFlowRate a constant 5), five
+        // iterations, every solve pinned: the outlet's T 7.2e-02 from OpenFOAM at iteration 2 and 1.0e-01 at 5, the rest
+        // within 8.1e-03 (Arrhenius 6293432).
+        if (tIoHold && compressible_ && dbHe_.n)
+        {
+            deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TioHeld_);
+            const bool haveInletValue = TFixBnd_.size() == static_cast<std::size_t>(dbHe_.n);
+            inletOutletTK<<<nBlocks(dbHe_.n), TPB>>>(
+                dbHe_.n,
+                dbHe_.ioMask.data(),
+                dbHe_.bcType.data(),
+                dbHe_.faceCell.data(),
+                th_.T.data(),
+                haveInletValue ? TFixBnd_.data() : nullptr,
+                TioHeld_.data());
+            cudaCheck(cudaGetLastError(), "inletOutletT");
+        }
         deviceSolveEnergy(
             dm,
             dbHe_,
@@ -8890,6 +9261,24 @@ SimplecSnGrad simplecSnGrad(
         // writes T/psi/mu/alpha and has no rho argument at all; heRhoThermo::calculate writes those AND
         // rho. deviceThermoCorrect dispatches exactly as OF's virtual call does.
         deviceThermoCorrect(th_, dp_, tc_);
+        // ...and its patches: T_b from the solved energy, an inletOutlet face's held (the transonic pressure equation's psi_b
+        // reads it), and a heRhoThermo's rho_b from the p before the pressure solve, which pEqn.H's `rho = thermo.rho()` takes.
+        // squareBend (heRhoThermo, zeroGradient p on its inlet and walls) took rho_b from the solved p instead.
+        // CONTROL BRAE_CONTROL_HERHO_RHO_BOUNDARY_POST_SOLVE=1: rho_b from the solved p, as before.
+        static const bool heRhoPostSolve = std::getenv("BRAE_CONTROL_HERHO_RHO_BOUNDARY_POST_SOLVE") != nullptr;
+        const bool heRhoLag = ofUpdatePoints_ && compressible_ && tc_.rhoThermoType && !heRhoPostSolve;
+        if (ofUpdatePoints_ && compressible_)
+        {
+            deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
+            if (tIoHold)
+            {
+                holdInletOutletT(TBnd_);
+            }
+            if (heRhoLag)
+            {
+                deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBndEEqn_);
+            }
+        }
 
         correctPressureVelocity(res);
 
@@ -8904,6 +9293,17 @@ SimplecSnGrad simplecSnGrad(
             deviceLimitPressure(dp_,
                                 rc_.limitMinP ? rc_.pMinLimit : -1e300,
                                 rc_.limitMaxP ? rc_.pMaxLimit : 1e300);
+        }
+        // pEqn.H:102-105, `if (pLimited || closedVolume) p.correctBoundaryConditions();`: pressureControl::limit returns true
+        // whenever pMin or pMax is set, clipped or not (pressureControl.C:231-258), so p's patches evaluate again here on the
+        // corrected U_b and the new flux. A totalPressure face goes back to p0 - 0.5 rho_b |U_b|^2, unrelaxed, rho_b the
+        // registered rho from before `rho = thermo.rho()` below. MEASURED on validation/rhoTP (pMin 1000, p relaxation 0.3) at
+        // iteration 1: the inlet 100149.3 Pa against OpenFOAM's 100094.8 (Arrhenius 6291525). CONTROL
+        // BRAE_CONTROL_RHO_P_LIMIT_NO_BC_EVAL=1: not evaluated again, as before.
+        static const bool pLimitNoEval = std::getenv("BRAE_CONTROL_RHO_P_LIMIT_NO_BC_EVAL") != nullptr;
+        if ((rc_.limitMaxP || rc_.limitMinP) && ofUpdatePoints_ && !pLimitNoEval && hasTotalP_)
+        {
+            updateTotalPressure();
         }
 
         // End of pEqn.H/pcEqn.H. OF does exactly `rho = thermo.rho()` here -- NO thermo.correct() -- so
@@ -8936,11 +9336,32 @@ SimplecSnGrad simplecSnGrad(
         if (compressible_)
         {
             deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
-            deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBndP_);
+            if (tIoHold)
+            {
+                holdInletOutletT(TBnd_);
+            }
+            if (heRhoLag && rhoBndEEqn_.size() == static_cast<std::size_t>(dbP_.n))
+            {
+                deviceCopy(rhoBndP_, rhoBndEEqn_);
+            }
+            else
+            {
+                deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBndP_);
+            }
             if (rhoBndPPrev_.size() != rhoBndP_.size()) deviceCopy(rhoBndPPrev_, rhoBndP_);   // never on the
             deviceRhoRelaxBuffer(rhoBndP_, rhoBndPPrev_, tc_);                                 // seeded path
         }
 
+        // What kEpsilon|kOmegaSST::correct() reads at the patches: mu_b as the EEqn's thermo.correct() left it and nu(patchi)
+        // = mu_b/rho_b, rho the one pEqn.H just assigned. They were the step's top values: thermo's rho from before the pressure
+        // solve, and T_b from before the energy solve, which a zeroGradient T wall moves (squareBend: k 1.1e-05 off OpenFOAM at
+        // iteration 1, Arrhenius 6291525). Under BRAE_CONTROL_RHO_TURB_THERMO_STATE=1 the step's top values, as before.
+        if (turbRegistered && compressible_ && rhoBndP_.size() == TBnd_.size())
+        {
+            deviceThermoMuBoundary(TBnd_, tc_, muBnd_);
+            deviceDivide(nuWallBnd_, muBnd_, rhoBndP_);
+            deviceGatherWallNu(wfBndIdx_, nuWallBnd_, wfNu_);
+        }
         correctTurbulence();
         refreshNutBoundary();   // correctNut's patch nut, as OpenFOAM writes it
 
