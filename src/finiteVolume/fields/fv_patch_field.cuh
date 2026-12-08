@@ -928,6 +928,21 @@ private:
 
     std::vector<vector> form() const
     {
+        std::vector<vector> v = formUnramped();
+        if (ramped_)
+        {
+            for (vector& x : v)
+            {
+                x = x * rampFactor_;
+            }
+        }
+        return v;
+    }
+
+public:
+    // refValue*nf before the ramp: what the driver multiplies by ramp(t) at every update of U
+    std::vector<vector> formUnramped() const
+    {
         std::vector<vector> v(static_cast<std::size_t>(this->patch_.size));
         for (label i = 0; i < this->patch_.size; ++i)
         {
@@ -936,8 +951,22 @@ private:
         }
         return v;
     }
+    // The `ramp` Function1's value at the time the driver evaluates it: OpenFOAM's constructor multiplies by
+    // ramp(startTime) (surfaceNormalFixedValueFvPatchVectorField.C:63-65) and updateCoeffs by ramp(t), after
+    // the product refValue*nf (tvalues.ref() *= ramp). The value is re-formed here at once.
+    void setRampFactor(scalar f)
+    {
+        ramped_ = true;
+        rampFactor_ = f;
+        storing_ = true;
+        this->setStoredValues(form());
+        storing_ = false;
+    }
 
+private:
     bool storing_ = false;
+    bool ramped_ = false;
+    scalar rampFactor_ = 1;
     std::vector<scalar> refValue_;   // per face, as OpenFOAM keeps it
 };
 
@@ -4722,6 +4751,11 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         // evaluate; building past the mark used an EMPTY value array, so every face got U_b = 0*n --
         // a silent zero inlet. The class comment said "any Function1 is ignored" and nothing enforced
         // it: the unhonoured-contract pattern this tree keeps finding.
+        if (d.unsupportedFunction1 == "ramp")
+            throw std::runtime_error(
+                "brae: patch " + p.name + " has " + d.type + " with a time `ramp`, which this driver does not "
+                "apply at every update (only simpleFoam's default driver does, on surfaceNormalFixedValue). "
+                "Running would hold U_b at refValue*n with no ramp.");
         if (!d.unsupportedFunction1.empty())
             throw std::runtime_error(
                 "brae: patch " + p.name + " has " + d.type + " with a "
