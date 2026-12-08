@@ -30,6 +30,10 @@
 #   P1  T2 with outlet1's p `inletOutlet` (inletValue 10, the tutorial's fixedValue 10). OpenFOAM switches it in the constructor
 #       of every pressure assembly: zeroGradient on step 1's zero flux (pos0(0) = 1) at the first corrector, fixed at 10 on the
 #       inflow faces the first corrector leaves at the second. No stock pimpleFoam tutorial has a p inletOutlet.
+#   P2  T2 with outlet1's p `outletInlet` (outletValue 10.05, above step 1's inlet p0 of 10.03, so outlet1 flows in at the first
+#       corrector). OpenFOAM switches it in the same constructor, the other way round (outletInletFvPatchField.C: valueFraction
+#       = pos0(phip)): fixed at 10.05 on step 1's zero flux at the first corrector, zeroGradient on the inflow faces the first
+#       corrector leaves at the second. Its one stock use is p on pimpleFoam/LES/NACA4412's outlet.
 #
 # CHECKS, each entry (the internal field and every patch's value) of p U k epsilon nut at 0.001, 0.002, 0.003 on its
 # own scale (tests/pimple_entry_compare.py): rel <= BOUND. Controls, each must go red on the entry it guards:
@@ -42,6 +46,7 @@
 #   BRAE_CONTROL_PIOV_NO_SOLVE_EVAL=1          R2, inlet nut at 0.002 (U_b not re-evaluated after the momentum solve)
 #   BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM=1  F1 too, inlet p at 0.001 (the fan's p0 from the flux before the step)
 #   BRAE_CONTROL_P_IO_AT_MOMENTUM=1            P1, outlet1 p at 0.001 (p's inletOutlet switched once, at the momentum assembly)
+#   BRAE_CONTROL_P_IO_AT_MOMENTUM=1            P2, outlet1 p at 0.001 (the same, for p's outletInlet)
 # MEASURED (JUPITER, one GH200, OpenFOAM v2412 serial, 2026-11-25): worst entry over steps 1-3
 # T1 4.9e-08, T2 5.6e-08, T3 1.8e-08 (U internal at 0.003, in the outlet2 branch; p within 6.6e-10), so BOUND 1e-6 is a
 # decade above. Before these changes: T2 inlet p 1.7e-05 and U 2.4e-04 at step 1, T1 inlet k 1.0 at step 2. Controls:
@@ -51,6 +56,8 @@
 # 3.1e-01, PIOV_NO_SOLVE_EVAL 3.0e-06, TOTAL_PRESSURE_AT_MOMENTUM on F1 5.3e-03; the others as above. 23 s.
 # P1 (2026-11-26): 3.1e-08 (kEpsilon on the same staging 8.0e-08); with p switched once per outer corrector p outlet1 was
 # 4.9e-01 at step 1 (5797202), which P_IO_AT_MOMENTUM reproduces (5797256).
+# P2 (Arrhenius, one GH200, 2026-12-07, job 6288872): 5.9e-08; P_IO_AT_MOMENTUM 9.8e-01 on outlet1 p at 0.001. The other arms
+# in the same run: T1 4.9e-08, T2 5.6e-08, T3 1.8e-08, R1 4.5e-08, R2 8.6e-08, F1 1.2e-10, P1 3.1e-08.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -156,6 +163,22 @@ s, n = re.subn(r'outlet1\s*\{.*?\n    \}', lambda m: new, s, count=1, flags=re.S
 assert n == 1
 open(p, 'w').write(s)
 EOF
+stage "$W/P2"
+cp "$W/T2/constant/turbulenceProperties" "$W/P2/constant/turbulenceProperties"
+python3 - "$W/P2/0/p" <<'EOF'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+new = """outlet1
+    {
+        type            outletInlet;
+        outletValue     uniform 10.05;
+        value           uniform 10.05;
+    }"""
+s, n = re.subn(r'outlet1\s*\{.*?\n    \}', lambda m: new, s, count=1, flags=re.S)
+assert n == 1
+open(p, 'w').write(s)
+EOF
 stage "$W/F1"
 cp "$W/T2/constant/turbulenceProperties" "$W/F1/constant/turbulenceProperties"
 cp "${TUT%/TJunction}/TJunctionFan/constant/FluxVsdP.dat" "$W/F1/constant/" || { echo "FAIL: no TJunctionFan fan curve"; exit 1; }
@@ -192,9 +215,9 @@ open(p, 'w').write(s2)
 EOF
 ofrun() { ( cd "$1" && nice -n 10 pimpleFoam > log 2>&1 ); }
 brrun() { local d=$1; shift; ( cd "$d" && env "$@" "$BIN" -case . > log 2>&1 ); }
-fields() { case "$1" in T2|R1|F1|P1) echo "p U" ;; *) echo "p U k epsilon nut" ;; esac; }
+fields() { case "$1" in T2|R1|F1|P1|P2) echo "p U" ;; *) echo "p U k epsilon nut" ;; esac; }
 
-for a in T1 T2 T3 R1 R2 F1 P1; do
+for a in T1 T2 T3 R1 R2 F1 P1 P2; do
     cp -r "$W/$a" "$W/$a-of"
     cp -r "$W/$a" "$W/$a-br"
     ofrun "$W/$a-of" || { echo "FAIL: OpenFOAM $a"; tail -5 "$W/$a-of/log"; exit 1; }
@@ -236,6 +259,7 @@ control PIOV_HBYA_DESCRIPTOR R1 0.001 U inlet
 control PIOV_NO_SOLVE_EVAL R2 0.002 nut inlet
 control TOTAL_PRESSURE_AT_MOMENTUM F1 0.001 p inlet
 control P_IO_AT_MOMENTUM P1 0.001 p outlet1
+control P_IO_AT_MOMENTUM P2 0.001 p outlet1
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
