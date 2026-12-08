@@ -59,9 +59,10 @@ inline void refuseFrozenPerStepBC(
 
 // An `expression` PatchFunction1 -- uniformFixedValue's `uniformValue { type expression; ... }` -- is evaluated by
 // uniformFixedValueFvPatchField::updateCoeffs at every assembly of its field (uniformFixedValueFvPatchField.C:171-182,
-// `operator==(refValueFunc_->value(t))`). The factory builds the patch (UniformFixedValueExprPatchField), and only the
-// rhoSimpleFoam OF-mirror evaluates it, on T (rhoSimpleFoam_cpp.cu, rhoCreateFields.cu); every other driver held the
-// patch at its file `value` for the whole run. So those drivers call this at their read sites and refuse by name.
+// `operator==(refValueFunc_->value(t))`). The factory builds the patch (UniformFixedValueExprPatchField), and only
+// rhoSimpleFoam evaluates it, on T: its OF-mirror (rhoSimpleFoam_cpp.cu, rhoCreateFields.cu) and its default device path
+// (DeviceSimpleSolver::evaluateTExpressions); every other driver, and either rhoSimpleFoam path on any other field, held
+// the patch at its file `value` for the whole run. So those call this at their read sites and refuse by name.
 // BRAE_CONTROL_EXPRESSION_FROZEN=1: unrefused, as before (tests/frozen_bc_refusals_vs_openfoam.sh).
 template<class T>
 inline void refuseFrozenExpressionBC(
@@ -80,8 +81,8 @@ inline void refuseFrozenExpressionBC(
             throw std::runtime_error(
                 std::string("brae: ") + driver + " builds " + fieldName + " patch '" + b.name + "' of type '" + b.type
                 + "' with an `expression` uniformValue and never evaluates it, where OpenFOAM evaluates it at every "
-                "updateCoeffs (uniformFixedValueFvPatchField.C:171-182). Only the rhoSimpleFoam OF-mirror evaluates an "
-                "expression, on T. Refusing rather than holding the patch at its `value`.");
+                "updateCoeffs (uniformFixedValueFvPatchField.C:171-182). Only rhoSimpleFoam evaluates an expression, "
+                "on T. Refusing rather than holding the patch at its `value`.");
         }
     }
 }
