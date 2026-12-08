@@ -539,6 +539,7 @@ SimplecSnGrad simplecSnGrad(
             dbPcorr_ = buildDeviceBoundary(pc, fvp, g);
         }
         wall_ = buildDeviceWallData(m, g, fvp, U, ctl_.turbWallPatch);
+        applyEpsilonWallCoeffs();
         // a patch whose nut carries a wall function: a `wall` whose 0/nut condition is one (DeviceSimpleControls::nutWallFnPatch;
         // the patch type alone when the caller gave no mask). Every other patch's nut takes its own condition, a wall's included:
         // pimpleFoam/RAS/pitzDaily with upperWall a slip ground (U slip, k and epsilon zeroGradient, nut calculated) had its nut
@@ -2420,6 +2421,28 @@ SimplecSnGrad simplecSnGrad(
     // the iterative wall functions (nutUSpalding, nutU, nutUBlended start their Newton from the last value) need to stay byte
     // for byte what they were. Incompressible only: a compressible step's rho_b moves between the two. CONTROL
     // BRAE_CONTROL_NUT_BOUNDARY_LAG=1: the assembly's, as before
+    // Each epsilonWallFunction patch's own Cmu, kappa and E onto the wall data's per-face arrays, which the epsilon wall
+    // function (deviceWallEpsG0) reads for epsilon0 and G0 in place of the model's (epsilonWallFunctionFvPatchScalarField.C
+    // :192-195). Called after every buildDeviceWallData, which leaves those arrays empty.
+    // CONTROL BRAE_CONTROL_EPS_WALL_COEFFS_MODEL=1: the model-wide values on every wall, as before. WRONG where a patch
+    // writes its own.
+    void DeviceSimpleSolver::applyEpsilonWallCoeffs()
+    {
+        static const bool modelWide = std::getenv("BRAE_CONTROL_EPS_WALL_COEFFS_MODEL") != nullptr;
+        if (modelWide)
+        {
+            static bool told = false;
+            if (!told)
+            {
+                std::printf("  *** CONTROL MODE: epsilonWallFunction takes the model's Cmu, kappa and E on every wall, "
+                            "not its patch's. This run is deliberately wrong. ***\n");
+                told = true;
+            }
+            return;
+        }
+        fillEpsilonWallCoeffs(wall_, fvp_, ctl_.turbWallPatch, ctl_.epsWallCmu, ctl_.epsWallKappa, ctl_.epsWallE);
+    }
+
     void DeviceSimpleSolver::refreshNutBoundary()
     {
         static const bool lag = std::getenv("BRAE_CONTROL_NUT_BOUNDARY_LAG") != nullptr;
@@ -7854,6 +7877,7 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
+        applyEpsilonWallCoeffs();
         // ...and the nut wall functions' y, turbulenceModel::y_ (nearWallDist), which OpenFOAM recalculates at the turbulence
         // correction whenever the mesh is changing (turbulenceModel.C:92-98, nearWallDist::correct), before correctNut evaluates
         // the wall function; bndY_ is read only there. brae built it once, while the patches' deltaCoeffs follow the move: on

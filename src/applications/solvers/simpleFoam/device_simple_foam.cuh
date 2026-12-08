@@ -159,6 +159,8 @@ public:
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
+    // epsilonWallFunction's own coefficients onto wall_ (fillEpsilonWallCoeffs), after every wall-data build
+    void applyEpsilonWallCoeffs();
     // nut's patch values as turbulence->validate() leaves them, before the time loop and so before the first move: the
     // update points entered first, so that an inletOutlet k|epsilon|omega|nuTilda face reads its stored value, as validate()
     // and the first assembly do (enterOpenFoamUpdatePoints), then refreshNutBoundary. pimpleFoam's driver only.
