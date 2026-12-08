@@ -25,20 +25,37 @@
 #   D1  kOmegaSSTDDES (LES, cubeRootVol)
 #   D2  D1 with kOmegaSSTDDESCoeffs { Cmu 0.12; }: the DDES coefficients come from kOmegaSSTDDESCoeffs (LESModel.C:72)
 #   A1  S1 under the tutorial's adjustTimeStep (maxCo 5): OpenFOAM's first three steps, 0.0012 0.00264 0.004368
-#   R1  S1 stopped at 0.002 and restarted (latestTime) to 0.003
+#   R1  S1 stopped at 0.002 and restarted (latestTime) to 0.003, brae and OpenFOAM each
 #
 # CHECKS, each entry (the internal field and every patch's value) on its own scale (tests/pimple_entry_compare.py):
-# p U k omega nut at steps 1-3 within BOUND; phi, a surface field, the same way on its own line; R1 restarted against
-# continuous within RBOUND (total_bc_roundtrip_vs_openfoam's). A1 is judged at its first two steps and its third is
-# reported: under adjustTimeStep this case amplifies any difference about 20 times a step (A1 2.3e-10, 4.5e-08, 9.6e-07),
-# as OpenFOAM's own one-ulp twin of the tutorial does (1.8e-13 at step 1 to 1.7e-02 at step 10, Arrhenius 5782463 and 5782481).
+# p U k omega nut at steps 1-3 within BOUND; phi, a surface field, the same way on its own line. A1 is judged at its first
+# two steps and its third is reported: under adjustTimeStep this case amplifies any difference about 20 times a step (A1
+# 2.3e-10, 4.5e-08, 9.6e-07), as OpenFOAM's own one-ulp twin of the tutorial does (1.8e-13 at step 1 to 1.7e-02 at step
+# 10, Arrhenius 5782463 and 5782481).
+# R1'S RESTART. A restart rebuilds k's turbulentIntensityKineticEnergyInlet and inletOutlet from the dictionary with
+# valueFraction 0 and refGrad 0 (turbulentIntensityKineticEnergyInletFvPatchScalarField.C:96-98,
+# inletOutletFvPatchField.C:77-79), and kOmegaSSTBase::correct computes F1 before kEqn's constructor updates them, so the
+# first restarted step's F1 reads snGrad 0 on those faces where the continuous run reads the last update's. OpenFOAM's own
+# restart therefore differs from its continuous run at 0.003 (6.911e-04, omega internal, cell 600), and since #205 brae's
+# does by the same figure at the same cell; before #205 brae's restart equalled its continuous run and missed OpenFOAM's
+# restart by that 6.911e-04 (GB10, ee839c51). R1 holds:
+#   - brae's restart against OpenFOAM's restart at 0.003, every entry of p U k omega nut phi within BOUND but nut's inlet,
+#     which is reported on its own line: OpenFOAM's restart moves nut's inlet value 4.852e-06 from its continuous run and
+#     brae's restart does not, with or without the fresh-face rule. OPEN, and the same at ee839c51, so not a V1 change;
+#   - the round trip within RBOUND (total_bc_roundtrip_vs_openfoam's), restarted = continuous at 0.003 with the restarted
+#     step under BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1, which gives that step the continuous run's snGrad: it measures what the
+#     restart restores (the fields, phi, the stored inletOutlet state) as R1 did before #205;
+#   - the premise, OpenFOAM's restart not equal to its continuous run (beyond RBOUND); brae's own difference is reported.
 # Controls, each must go red on the entry it guards:
 #   BRAE_CONTROL_TURB_SWITCH_AT_MOMENTUM=1     S1 and A1: k and omega switched at the momentum assembly
 #   BRAE_CONTROL_TURB_GRAD_AFTER_UPDATE=1      S1: the gradients read the switched coefficients
 #   BRAE_CONTROL_SST_INLET_CMU_BETASTAR=1      S2: the frequency inlet takes betaStar
 #   BRAE_CONTROL_SST_WALL_CMU_BETASTAR=1       S3: omegaWallFunction takes betaStar
 #   BRAE_CONTROL_SST_DES_COEFFS_RAS_NAME=1     D2: DDES coefficients read from kOmegaSSTCoeffs
-#   BRAE_IO_STORED=0                            R1: the first restarted step's inletOutlet faces at fixedValue(inletValue)
+#   BRAE_IO_STORED=0                            R1: the first restarted step's inletOutlet faces at fixedValue(inletValue),
+#                                               with BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 as the round trip it guards (RBOUND)
+#   BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1         R1: the restarted step's F1 reads the coefficients' snGrad on the faces a
+#                                               restart rebuilt, against OpenFOAM's restart (every entry but nut's inlet)
 # MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-11-26): worst entry over steps 1-3
 #   before (develop 524e7dea, job 5805061): S1 k inlet 1.8e+05 at step 1 (zeroGradient 0.2 against OpenFOAM's 1.1e-06),
 #     outlet1 nut 9.0, omega 0.91, k 0.34; with every k and omega inlet and outlet fixed 9.1e-08, so the closure itself
@@ -46,6 +63,11 @@
 #   after (job 5806035): S1 6.6e-08, S2 6.6e-08, S3 5.7e-08, D1 6.6e-08, D2 6.6e-08 (U internal at 0.003); phi 5.3e-08 at
 #     most; A1 2.3e-10 and 4.5e-08 (step 3 9.6e-07); R1 restarted = continuous, 0. So BOUND 1e-6 is a decade above, as in
 #     the boundary gate. Controls: 9.1e-01, 1.3e-03, 7.5e-02, 4.4e-03, 7.5e-02, 5.6e-03 (R1, on RBOUND). 19 s.
+#   R1 since #205 (develop 53896d90, Arrhenius job 6362053; the GB10 the same to the digit): OpenFOAM's restart against
+#     its continuous run 6.911e-04 (omega internal; nut's inlet 4.852e-06); brae's restart against its continuous run
+#     6.911e-04 (omega internal, the same cell 600); brae's restart against OpenFOAM's restart 1.373e-07 (nut internal)
+#     but nut's inlet 4.852e-06; the round trip under the fresh-face control 0. Controls: BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1
+#     6.911e-04 against OpenFOAM's restart (omega internal), BRAE_IO_STORED=0 with it 5.564e-03 on RBOUND.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -214,24 +236,62 @@ judge A1 "${AT%,*}" "adjustTimeStep steps 1-2 (${AT%,*})"
 m3=$(python3 "$CMP" "$W/A1-of" "$W/A1-br" "$LAST" $FIELDS phi | awk '/^MAX/{print $2}')
 say "A1: step 3 ($LAST), the case's amplification of the steps before (see the header), rel $m3" INFO
 
-# R1: continuous to 0.003, against stopped at 0.002 and restarted from it.
+# R1: continuous to 0.003, against stopped at 0.002 and restarted from it; OpenFOAM the same way.
 cp -r "$W/R1" "$W/R1-of"
 cp -r "$W/R1" "$W/R1-br"
 cp -r "$W/R1" "$W/R1-rs"
+cp -r "$W/R1" "$W/R1-ofrs"
 ofrun "$W/R1-of" || { echo "FAIL: OpenFOAM R1"; tail -5 "$W/R1-of/log"; exit 1; }
 brrun "$W/R1-br" || { echo "FAIL: brae R1"; tail -5 "$W/R1-br/log"; exit 1; }
+setkey "$W/R1-ofrs" endTime 0.002
+ofrun "$W/R1-ofrs" || { echo "FAIL: OpenFOAM R1 to 0.002"; tail -5 "$W/R1-ofrs/log"; exit 1; }
+setkey "$W/R1-ofrs" endTime 0.003
+setkey "$W/R1-ofrs" startFrom latestTime
+ofrun "$W/R1-ofrs" || { echo "FAIL: OpenFOAM R1 restarted"; tail -5 "$W/R1-ofrs/log"; exit 1; }
 setkey "$W/R1-rs" endTime 0.002
 brrun "$W/R1-rs" || { echo "FAIL: brae R1 to 0.002"; tail -5 "$W/R1-rs/log"; exit 1; }
 cp -r "$W/R1-rs" "$W/R1-ctl"
 setkey "$W/R1-rs" endTime 0.003
 setkey "$W/R1-rs" startFrom latestTime
+cp -r "$W/R1-rs" "$W/R1-fr"
 brrun "$W/R1-rs" || { echo "FAIL: brae R1 restarted"; tail -5 "$W/R1-rs/log"; exit 1; }
+brrun "$W/R1-fr" BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 || { echo "FAIL: brae R1 restarted, fresh-face snGrad control"; tail -5 "$W/R1-fr/log"; exit 1; }
 judge R1 "$TIMES" "steps 1-3 (continuous)"
-python3 "$CMP" "$W/R1-br" "$W/R1-rs" 0.003 $FIELDS phi > "$W/R1.rst"
+maxcmp() { python3 "$CMP" "$1" "$2" 0.003 $FIELDS phi | awk '/^MAX/{print $2, $4, $5}'; }
+# the worst entry at 0.003 but nut's inlet, R1's OPEN gap (the header), which nutin reports on its own
+butnut()
+{
+    python3 "$CMP" "$1" "$2" 0.003 $FIELDS phi | awk '
+        $1 == "MAX" { next }
+        { n++ }
+        $2 == "nut" && $3 == "inlet" { next }
+        $10 == "inf" { inf = 1; m = "inf"; e = $2 " " $3; next }
+        !inf && (m == "" || $10 + 0 > m + 0) { m = $10; e = $2 " " $3 }
+        END { if (n == 0) print "inf no entries"; else print m, e }'
+}
+nutin() { python3 "$CMP" "$1" "$2" 0.003 nut | awk '$3 == "inlet" {print $10}'; }
+read -r mo fo eo <<< "$(maxcmp "$W/R1-of" "$W/R1-ofrs")"
+python3 -c "import sys; sys.exit(0 if float('$mo') > float('$RBOUND') else 1)" \
+    && say "R1: premise, OpenFOAM's restart differs from its continuous run at 0.003 (rel $mo, $fo $eo)" PASS \
+    || say "R1: premise, OpenFOAM's restart differs from its continuous run at 0.003 (rel $mo, $fo $eo)" FAIL
+read -r md fd ed <<< "$(maxcmp "$W/R1-br" "$W/R1-rs")"
+say "R1: brae's restart against its continuous run at 0.003, rel $md ($fd $ed; OpenFOAM's $mo, $fo $eo)" INFO
+read -r mx fx ex <<< "$(butnut "$W/R1-ofrs" "$W/R1-rs")"
+if [ "$BOUND" = report ]; then
+    say "R1: restarted against OpenFOAM's restart at 0.003, every entry but nut's inlet, rel $mx ($fx $ex; report only)" INFO
+else
+    python3 -c "import sys; sys.exit(0 if float('$mx') <= float('$BOUND') else 1)" \
+        && say "R1: restarted = OpenFOAM's restart at 0.003, every entry of p,U,k,omega,nut,phi but nut's inlet within $BOUND (worst $mx, $fx $ex)" PASS \
+        || say "R1: restarted = OpenFOAM's restart at 0.003, every entry of p,U,k,omega,nut,phi but nut's inlet within $BOUND (worst $mx, $fx $ex)" FAIL
+fi
+ni=$(nutin "$W/R1-ofrs" "$W/R1-rs")
+no=$(nutin "$W/R1-of" "$W/R1-ofrs")
+say "R1: nut's inlet at 0.003, restarted against OpenFOAM's restart rel $ni (OpenFOAM's restart moves it $no; OPEN)" INFO
+python3 "$CMP" "$W/R1-br" "$W/R1-fr" 0.003 $FIELDS phi > "$W/R1.rst"
 mr=$(awk '/^MAX/{print $2}' "$W/R1.rst")
 python3 -c "import sys; sys.exit(0 if float('$mr') <= float('$RBOUND') else 1)" \
-    && say "R1: restarted from 0.002 = continuous at 0.003, every entry of p,U,k,omega,nut,phi within $RBOUND (worst $mr)" PASS \
-    || say "R1: restarted from 0.002 = continuous at 0.003, every entry of p,U,k,omega,nut,phi within $RBOUND (worst $mr)" FAIL
+    && say "R1: restarted from 0.002 = continuous at 0.003 (restarted step fresh-face control), every entry of p,U,k,omega,nut,phi within $RBOUND (worst $mr)" PASS \
+    || say "R1: restarted from 0.002 = continuous at 0.003 (restarted step fresh-face control), every entry of p,U,k,omega,nut,phi within $RBOUND (worst $mr)" FAIL
 
 # Each control must make ITS entry exceed the bound (`report` uses 1e-6 here).
 CB=$BOUND
@@ -254,14 +314,20 @@ control BRAE_CONTROL_TURB_GRAD_AFTER_UPDATE=1 S1 0.002 omega internal
 control BRAE_CONTROL_SST_INLET_CMU_BETASTAR=1 S2 0.001 omega inlet
 control BRAE_CONTROL_SST_WALL_CMU_BETASTAR=1 S3 0.001 omega internal
 control BRAE_CONTROL_SST_DES_COEFFS_RAS_NAME=1 D2 0.001 omega inlet
-# BRAE_IO_STORED=0 on the restart: against brae's own continuous run, on RBOUND
+# BRAE_IO_STORED=0 on the restart, with the fresh-face control as the round trip it guards: against brae's own continuous
+# run, on RBOUND
 setkey "$W/R1-ctl" endTime 0.003
 setkey "$W/R1-ctl" startFrom latestTime
-brrun "$W/R1-ctl" BRAE_IO_STORED=0 || { say "control BRAE_IO_STORED=0: brae ran" FAIL; }
+brrun "$W/R1-ctl" BRAE_IO_STORED=0 BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 || { say "control BRAE_IO_STORED=0: brae ran" FAIL; }
 mc=$(python3 "$CMP" "$W/R1-br" "$W/R1-ctl" 0.003 $FIELDS | awk '/^MAX/{print $2}')
 python3 -c "import sys; sys.exit(0 if float('$mc') > float('$RBOUND') else 1)" \
     && say "control BRAE_IO_STORED=0: R1 restarted vs continuous goes red (rel $mc)" PASS \
     || say "control BRAE_IO_STORED=0: R1 restarted vs continuous goes red (rel $mc)" FAIL
+# BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 on the restarted step (R1-fr, run above): against OpenFOAM's restart, on the bound
+read -r mf ff ef <<< "$(butnut "$W/R1-ofrs" "$W/R1-fr")"
+python3 -c "import sys; sys.exit(0 if float('$mf') > float('$CB') else 1)" \
+    && say "control BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1: R1 restarted vs OpenFOAM's restart goes red (rel $mf, $ff $ef)" PASS \
+    || say "control BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1: R1 restarted vs OpenFOAM's restart goes red (rel $mf, $ff $ef)" FAIL
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

@@ -18,7 +18,8 @@
 # exactly where the SST production lives. Both arms assert from their own log that no substitution ran.
 #
 #   ARM 1  rhoSST, device mirror vs OpenFOAM at t=1 and t=20      -> every field at the 1e-11 floor
-#   ARM 2  CONTROL: the LEGACY device SST closure, same harness, same oracle, same bound -> must FAIL
+#   ARM 2  CONTROL: the LEGACY device SST closure with BRAE_CONTROL_SST_F1_CELL=1 (F1 on the boundary faces
+#          is the adjacent cell's), same harness, same oracle, same bound -> must FAIL
 #   ARM 3  rhoTI (computed turbulent inlets), device vs OpenFOAM  -> k/omega/nut inside 2e-3
 #   ARM 4  rhoTI: k's and omega's INLET PATCH VALUES must equal OpenFOAM's -- the direct oracle for
 #          turbulentIntensityKineticEnergyInlet and turbulentMixingLengthFrequencyInlet. At the floor at
@@ -36,8 +37,16 @@
 #     placeholder 0.1 against OpenFOAM's 9.63471.
 #   the second-scalar inlet mask only ever matched mixingLengthEpsilon, so EVERY kOmegaSST case had an
 #     empty omega mask -> rhoTI omega inlet frozen at 100 against OpenFOAM's 115.47.
-#   ARM 2's control is live, not historical: the legacy closure reads k 7.5e-05 at t=1 and 2.7e-04 at
-#     t=20 through this same harness, 1e7 x the bound.
+#   ARM 2's control is live, not historical. The legacy binary links the shared driver and closure
+#     (device_simple_foam, deviceKOmegaSSTCorrect), so #205 (rhoSimpleFoam boundary updates at OpenFOAM's
+#     points) moved it onto OpenFOAM too: plain, it reads nut 1.3e-12 at t=20, 0.13 x the bound, and the
+#     arm could no longer see a closure change (develop 53896d90: gate 48032483236 on the GB10, Arrhenius
+#     6362053). With every control #205 added it reads k 7.5e-05 at t=1 and 2.7e-04 at t=20 again, 2.7e7 x,
+#     as before #205. The arm now injects the closure change #205 removed from the compressible path,
+#     BRAE_CONTROL_SST_F1_CELL=1: k 1.6e-07 and nut 3.2e-07 at t=20, 3.2e4 x, t=1 at the floor (a uniform
+#     start), as for the device mirror's F1 above. BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 alone reads 0.13 x
+#     here (rhoSST's k and omega have no inletOutlet face, so none is fresh) and beside F1_CELL changes
+#     nothing (Arrhenius 6362053).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BUILD:-$ROOT/build}/brae_rhoSimpleFoam"
@@ -105,7 +114,7 @@ for fx in rhoSST rhoTI; do
         || { tail -5 "$W/br_$fx/run.log"; echo "FAIL: the device mirror did not run ($fx)"; exit 1; }
 done
 stage rhoSST "$W/leg_rhoSST"
-( cd "$W/leg_rhoSST" && BRAE_U_SOLVER=ofOrder "$LEGACY" -case "$W/leg_rhoSST" > run.log 2>&1 ) \
+( cd "$W/leg_rhoSST" && BRAE_U_SOLVER=ofOrder BRAE_CONTROL_SST_F1_CELL=1 "$LEGACY" -case "$W/leg_rhoSST" > run.log 2>&1 ) \
     || { tail -5 "$W/leg_rhoSST/run.log"; echo "FAIL: the legacy closure did not run"; exit 1; }
 
 # --- the arms RAN what they claim to have run -----------------------------------------------------
@@ -122,6 +131,9 @@ done
 grep -q "solvers/U solver" "$W/leg_rhoSST/run.log" \
     && say "control arm: no momentum-solver substitution on the legacy arm" FAIL \
     || say "control arm: no momentum-solver substitution on the legacy arm" ok
+grep -q "CONTROL sst-f1-cell INJECTED" "$W/leg_rhoSST/run.log" \
+    && say "control arm: the legacy closure ran with F1 on the boundary faces from the cell" ok \
+    || say "control arm: the legacy closure ran with F1 on the boundary faces from the cell" FAIL
 
 W="$W" N="$N" FLOOR="$FLOOR" TI_BOUND="$TI_BOUND" INLET_BOUND="$INLET_BOUND" CONTROL_RATIO="$CONTROL_RATIO" \
 python3 - <<'PYEOF' || fail=1
@@ -171,7 +183,7 @@ for t in ('1', N):
 # bound is not measuring the closure.
 worst = max(rel('leg_rhoSST', 'of_rhoSST', t, f) / FLOOR for t in ('1', N) for f in ('k', 'omega', 'nut'))
 good = worst > RATIO
-print('     control: the LEGACY device closure misses the same bound by %.0e x        %s'
+print('     control: the LEGACY closure, F1 from the cell, misses the same bound by %.0e x  %s'
       % (worst, 'ok' if good else 'FAIL (the bound cannot see a closure change)'))
 ok = ok and good
 
