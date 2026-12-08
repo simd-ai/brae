@@ -11,6 +11,10 @@
 
 Single GPU, single region. All six rhoSimpleFoam tutorials OpenFOAM v2412 ships run **as shipped**.
 
+Boundary conditions: every condition the stock OpenFOAM v2412 tutorials use with these five solvers, 116 of 116 with
+five deferred, is compared against OpenFOAM on each solver's default path; see
+[boundary-conditions.md](boundary-conditions.md).
+
 ## Next
 
 Ordered by value against cost, not by ambition.
@@ -32,6 +36,8 @@ Ordered by value against cost, not by ambition.
 
 ## Open defects
 
+- **`alphat` on `rhoSimpleFoam`'s default driver** — not written. `compressible::alphatWallFunction` is held to
+  OpenFOAM through T, which its wall heat flux sets.
 - **`rhoSimpleFoam`'s default driver.** A plain `brae -case` runs the earlier driver, not the OF-mirror arms the
   tutorial gate holds (`BRAE_RHOSIMPLEFOAM_MIRROR=cuda|cpu`). On angledDuctExplicitFixedCoeff (kEpsilon), converged
   tightly, it settles on another steady state: nut 2.3e-02, epsilon 6.2e-03, U 2.6e-04 from OpenFOAM, where the CUDA
