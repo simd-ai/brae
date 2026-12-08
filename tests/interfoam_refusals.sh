@@ -701,6 +701,12 @@ arm sst_F3                  refused "F3"                      "" "$SSTBASE; sed 
 arm sst_blending            refused "blending stepwise"       "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/omegaWallFunction;\\n        blending        stepwise;/' 0/omega"
 arm sst_nutU                refused "nutUWallFunction"        "" "$SSTBASE; sed -i '0,/nutkWallFunction/ s/nutkWallFunction/nutUWallFunction/' 0/nut"
 arm sst_wallWithoutOmegaWF  refused "omegaWallFunction"       "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/zeroGradient;/' 0/omega"
+# a k turbulentIntensityKineticEnergyInlet under kOmegaSST: refused by the shared reader. On RAS/waterChannel's atmosphere it
+# sits 6.3e-05 off OpenFOAM in k at a wall/atmosphere corner on both closures (tests/interfoam_write/turb_inlet/
+# water_channel.sh); kEpsilon keeps the inlet, so the same edit on the kEpsilon base RUNS (the device pair is below)
+TIK="sed -i '/^    atmosphere/,/}/ { /inletValue/d; s/type  *inletOutlet;/type            turbulentIntensityKineticEnergyInlet;\\n        intensity       0.05;/; }' 0/k; grep -q 'intensity       0.05;' 0/k"
+arm sst_kTurbIntensityInlet refused "turbulentIntensityKineticEnergyInlet\` under kOmegaSST" "" "$SSTBASE; $TIK"
+arm ras_kTurbIntensityInlet runs    -                        "" "$TIK"
 # the cached grad(U) runs for kOmegaSST, whose validate forms it; kEpsilon's does not (see CACHE above)
 arm sst_gradUCache          runs    -                        "" "$SSTBASE; ${CACHE/CACHESPEC/    grad(U);}"
 arm ras_gradUCacheKEpsilon  refused "U has changed since grad(U) was last formed" "" "${CACHE/CACHESPEC/    grad(U);}"
@@ -1370,6 +1376,8 @@ if [ $HAVE_GPU = 1 ]; then
     # (tests/interfoam_ras_dambreak_vs_openfoam.sh `nutAtmosphere`, on both closures)
     arm device_sst          runs    -                        "-device" "$SSTBASE"
     arm device_sstNutIO     runs    -                        "-device" "$SSTBASE; python3 -c \"import re; p='0/nut'; t=open(p).read(); t=re.sub(r'atmosphere\s*\{[^}]*\}', 'atmosphere { type inletOutlet; inletValue uniform 0.001; value uniform 0; }', t, count=1); open(p,'w').write(t)\""
+    arm sst_kTurbIntensityInlet_device refused "turbulentIntensityKineticEnergyInlet\` under kOmegaSST" "-device" "$SSTBASE; $TIK"
+    arm ras_kTurbIntensityInlet_device runs - "-device" "$TIK"
     BASE="$B"
 else
     echo "  (no GPU: the -device arms are skipped)"

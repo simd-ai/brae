@@ -236,12 +236,18 @@ endforeach()
 # a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
 add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
 set_tests_properties(pimple_mesh_update_control_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
+# a cyclicPeriodicAMI refused by name: its weights would be brae's projected-polygon overlap, not OpenFOAM's AMI weights
+add_test(NAME pimple_periodic_ami_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_periodic_ami_refusal.sh)
+set_tests_properties(pimple_periodic_ami_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 900)
 # interface tracking (interfaceTrackingFvMesh) and its free-surface conditions refused by name.
 add_test(NAME pimple_free_surface_refusals COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_free_surface_refusals.sh)
 set_tests_properties(pimple_free_surface_refusals PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600)
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# fixedMean p updated at every pressure assembly and non-orthogonal pass, and relaxed with p, as OpenFOAM's
+add_test(NAME pimple_fixed_mean_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_mean_vs_openfoam.sh)
+set_tests_properties(pimple_fixed_mean_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
 # The vanDriest delta on LES/vortexShed, SpalartAllmarasDES and the tutorial's DDES: every entry of p, U, nut and nuTilda at
 # steps 1-3 against OpenFOAM, a control.
@@ -360,6 +366,18 @@ add_test(NAME pimple_motion_final_entry_vs_openfoam COMMAND bash ${PROJECT_SOURC
 set_tests_properties(pimple_motion_final_entry_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# CorrectPhi's last non-orthogonal pass on pcorrFinal, those before it on pcorr, and a missing entry refused by name where
+# OpenFOAM stops (movingCone, correctPhi yes).
+add_test(NAME pimple_pcorr_final_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_pcorr_final_vs_openfoam.sh)
+set_tests_properties(pimple_pcorr_final_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# p and U on their Final entries: a key the entry omits takes lduMatrix's default, and an entry the case lacks is refused
+# by name at the solve that needs it, where OpenFOAM stops (movingCone, nOuterCorrectors 1).
+add_test(NAME pimple_final_entry_defaults_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_final_entry_defaults_vs_openfoam.sh)
+set_tests_properties(pimple_final_entry_defaults_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
 # Euler on a moving mesh, restarted from a write that holds V0 (movingCone, updateInterval 2): OpenFOAM writes V0 at every
 # write once V00 exists, Euler included, and a step without a move reads it. brae wrote V0 under backward and CrankNicolson
 # only, so a restart from its Euler write took V0 as the current volumes: 8.4e-3 from OpenFOAM's restart, now 2.3e-10. Every
@@ -448,6 +466,19 @@ set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_
 # and controls (Arrhenius 6210922, 6224989: 7.0e-13, CrankNicolson 8.6e-13; develop 56.1, CrankNicolson refused by name).
 add_test(NAME pimple_rotational_cyclic_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_rotational_cyclic_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_rotational_cyclic_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+# A moving mesh with a cyclic pair under Euler, backward and CrankNicolson: a channel (translational pair) moved along its
+# axis, a sector (rotational pair) rotated about its axis and moved across it; every entry of U, p, phi, Uf and meshPhi over
+# six steps against OpenFOAM within 7e-10 (Arrhenius 6262143: 6.4e-11), CrankNicolson's with ddtCorrDdt0(Uf) and meshPhiCN_0
+# within 3e-9 (6265932: 2.5e-10), restarts both ways, a restart without the pair's values refused, premises and controls.
+add_test(NAME pimple_moving_cyclic_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_cyclic_vs_openfoam.sh)
+set_tests_properties(pimple_moving_cyclic_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+# A scalar's gradient across a rotational pair: a 30-degree sector graded around its axis, its sides a rotational cyclic and
+# a rotational cyclicAMI, a swirl and a scalarTransport tracer, six steps; every entry of U, p, phi and T against OpenFOAM
+# within 1e-11 (Arrhenius 6263335: 9.4e-13), T written at OpenFOAM's digits, premises and six controls.
+add_test(NAME pimple_rotational_pair_gradient_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_rotational_pair_gradient_vs_openfoam.sh)
+set_tests_properties(pimple_rotational_pair_gradient_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 
 # A translational cyclicAMI, its separationVector read: a channel graded differently at its inlet and outlet, every entry of p

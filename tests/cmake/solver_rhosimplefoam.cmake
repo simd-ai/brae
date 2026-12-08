@@ -444,6 +444,15 @@ set_tests_properties(nut_wallfn_patchkey_vs_openfoam PROPERTIES
                      ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR}"
                      SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
+# nutUWallFunction on the DEFAULT driver (no BRAE_RHOSIMPLEFOAM_MIRROR), rhoKE converged as shipped: every entry of
+# p U T k epsilon nut against OpenFOAM, with brae's nutkWallFunction copy as the control red on the wall nut --
+# tests/rho_default_nutu_vs_openfoam.sh.
+add_test(NAME rho_default_nutu_vs_openfoam
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_default_nutu_vs_openfoam.sh)
+set_tests_properties(rho_default_nutu_vs_openfoam PROPERTIES
+                     ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR}"
+                     SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+
 # brae's H2O he->T inversion against OpenFOAM's OWN answer, PATH included: OpenFOAM stops on a
 # temperature step measured from the initial guess, so its answer depends on T0 and a converged
 # inversion is a different function -- tests/liquid_inversion_vs_openfoam.sh, oracle tools/liqref.
@@ -887,6 +896,15 @@ add_test(NAME rho_patch_expression_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_patch_expression_vs_openfoam.sh)
 set_tests_properties(rho_patch_expression_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
+# The same `expression` uniformValue on T on the DEFAULT driver (no BRAE_RHOSIMPLEFOAM_MIRROR): rhoBox's hotWall varying
+# in space and time, every entry of p U T per pinned iteration against OpenFOAM, with the fixedValue wall's floor beside it,
+# the BRAE_CONTROL_EXPRESSION_FROZEN=1 control red on the wall, and an unregistered field refused by name.
+add_test(NAME rho_default_t_expression_vs_openfoam
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_default_t_expression_vs_openfoam.sh)
+set_tests_properties(rho_default_t_expression_vs_openfoam PROPERTIES
+                     ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR}"
+                     SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+
 # FP-1 (bench/rhoSimpleFoam/FASTPATH.md): the colour-order smoothSolver on the energy field and the
 # turbulence pair, the scalar counterpart of u_colour_gs_vs_openfoam. EXACT where the solves converge,
 # DIFFERENT where they do not (the control), ANNOUNCED per field; the opt-out (BRAE_GS_ORDER=ofOrder)
@@ -1288,3 +1306,9 @@ add_test(NAME sensible_energy COMMAND test_sensible_energy)
 add_executable(bcoeff_compare ${PROJECT_SOURCE_DIR}/tests/bcoeff_compare.cu)
 target_include_directories(bcoeff_compare PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(bcoeff_compare PRIVATE brae_core)
+
+# rhoSimpleFoam's default driver at OpenFOAM's boundary update points (turbulent inlets and inletOutlet at the turbulence
+# correction, pressureInletOutletVelocity after the solves, totalPressure at the pressure assembly, the registered rho in
+# alphatWallFunction and totalPressure), three pinned iterations on squareBend, rhoTI and rhoTP against OpenFOAM v2412
+add_test(NAME rho_update_points_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_update_points_vs_openfoam.sh)
+set_tests_properties(rho_update_points_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)

@@ -26,6 +26,11 @@
 # Measured brae vs OF at convergence (brae 160 iterations, OF 156):
 #     p 1.77e-03  U 1.43e-03  T 6.00e-04  rho 1.62e-03  k 7.37e-03  epsilon 8.32e-03  nut 4.93e-03
 # Tolerances keep ~3x margin on the mean flow and ~4x on the turbulence.
+#
+# CONTROL. BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P=1 builds the boundary phid as phiHbyA_b/p_b where OpenFOAM's
+# pcEqn.H takes psi_b/rho_b (pcEqn.H:23, :28). It must not converge to OpenFOAM's answer within the tolerances: measured,
+# it went NaN by iteration 500 where the quotient converged in 154 iterations (Arrhenius 6309572, 6306797). Three pinned
+# iterations cannot see it (1.8e-10, tests/rho_update_points_vs_openfoam.sh's S1, Arrhenius 6307919), so it lives here.
 set -e
 OFBASHRC=${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
 TUT=${TUT:-compressible/rhoSimpleFoam/squareBend}
@@ -39,7 +44,7 @@ source "$OFBASHRC" 2>/dev/null || true
 SRC="$FOAM_TUTORIALS/$TUT"
 if [ ! -d "$SRC" ]; then echo "tutorial $TUT not found -- skipping"; exit 77; fi
 
-rm -rf "$WORK" "$WORK.brae"
+rm -rf "$WORK" "$WORK.brae" "$WORK.ctl"
 cp -r "$SRC" "$WORK"
 cd "$WORK"
 if [ -f Allrun.pre ]; then ./Allrun.pre > log.pre 2>&1; else blockMesh > log.pre 2>&1; fi
@@ -65,6 +70,7 @@ cp -r "$SRC" "$WORK.brae"
 cp -r "$WORK/constant/polyMesh" "$WORK.brae/constant/"
 [ -d "$WORK.brae/0.orig" ] && { mkdir -p "$WORK.brae/0"; cp -r "$WORK.brae"/0.orig/* "$WORK.brae/0/" 2>/dev/null || true; }
 sed -i 's/^writeInterval.*/writeInterval   5000;/' "$WORK.brae/system/controlDict"
+cp -r "$WORK.brae" "$WORK.ctl"
 # NO BRAE_TRANSONIC here, deliberately: the point of this gate is that the branch runs by DEFAULT.
 # If the refusal is ever reinstated, brae exits and the check below fails, which is the intended signal.
 "$BUILD/brae_rhoSimpleFoam" -case "$WORK.brae" > "$WORK.brae/log.brae" 2>&1 || true
@@ -84,7 +90,7 @@ OFIT=$(grep -c "^Time = " log.rhoSimpleFoam || true)
 BRIT=$(grep -oE "converged in [0-9]+ iterations" "$WORK.brae/log.brae" | grep -oE "[0-9]+" | head -1)
 echo "  transonic + consistent: OF ${OFIT} iterations, brae ${BRIT} iterations"
 
-python3 - "$WORK/$OFLAST" "$BRLAST" "$TOL_MEAN" "$TOL_TURB" <<'PY'
+cat > "$WORK.cmp.py" <<'PY'
 import re, sys, math
 ofd, brd = sys.argv[1], sys.argv[2]
 tol_mean, tol_turb = float(sys.argv[3]), float(sys.argv[4])
@@ -130,3 +136,20 @@ if checked < 6:
 print(f"transonic_vs_openfoam: {bad} failures")
 sys.exit(1 if bad else 0)
 PY
+main=0
+python3 "$WORK.cmp.py" "$WORK/$OFLAST" "$BRLAST" "$TOL_MEAN" "$TOL_TURB" || main=1
+
+# the control: the boundary phid as phiHbyA_b/p_b must leave OpenFOAM's answer (diverge, or converge outside the tolerances)
+ctl=0
+BRAE_CONTROL_TRANSONIC_BOUNDARY_PSI_FROM_P=1 "$BUILD/brae_rhoSimpleFoam" -case "$WORK.ctl" > "$WORK.ctl/log.brae" 2>&1 || true
+CTLLAST=$(ls -d "$WORK.ctl"/[0-9]* 2>/dev/null | grep -v '/0$' | sort -g | tail -1)
+if [ -n "$CTLLAST" ] && grep -q "converged" "$WORK.ctl/log.brae" \
+    && python3 "$WORK.cmp.py" "$WORK/$OFLAST" "$CTLLAST" "$TOL_MEAN" "$TOL_TURB" > "$WORK.ctl/cmp.log" 2>&1; then
+    echo "  control TRANSONIC_BOUNDARY_PSI_FROM_P converged within the tolerances -- the control is blind: FAIL"
+    sed 's/^/    /' "$WORK.ctl/cmp.log"
+    ctl=1
+else
+    echo "  control TRANSONIC_BOUNDARY_PSI_FROM_P leaves OpenFOAM's answer: $(grep -E '^Time = ' "$WORK.ctl/log.brae" | tail -1)  ok"
+fi
+[ $main = 0 ] && [ $ctl = 0 ] || exit 1
+exit 0

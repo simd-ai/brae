@@ -61,6 +61,7 @@ a clock with controlDict's `deltaT` under `adjustTimeStep`, so their output time
 | `nNonOrthogonalCorrectors` | ✓ |
 | `relaxationFactors` (`equations`, `fields`) | ✓ — default 1.0 (no relaxation), as OF does for transient |
 | `residualControl` on outer correctors | ✓ — OpenFOAM's rule: the initial residuals of each solved field's first and last solve in the step, `tolerance` tested from the second outer corrector and `relTol` from the third, never at the first or the final one; with `momentumPredictor no` a `U` entry is never tested. Read once at start-up: an edit of `fvSolution` during a run (`runTimeModifiable`) is not re-read, where OpenFOAM re-reads it |
+| `pFinal`, `UFinal` | ✓ — p's last PISO corrector of every outer corrector (`p.select(pimple.finalInnerIter())`) and U's final outer corrector solve on them; a key the entry omits takes lduMatrix's default (`tolerance` 1e-6, `relTol` 0, `maxIter` 1000, `minIter` 0), not the base entry's. A missing entry stops by name at the solve that needs it, as OpenFOAM stops; `UFinal` is not needed under `momentumPredictor no`. A missing turbulence `Final` entry still falls back to the base one (see the roadmap) |
 
 ## Moving meshes
 
@@ -72,10 +73,18 @@ v2412 on `pimpleFoam/laminar/movingCone` (the piston) and `mixerVesselAMI2D` (th
 | `velocityComponentLaplacian` | ✓ | ✓ | ✓ |
 | `solidBody` | ✓ | ✓ | ✓ |
 
-On a moving mesh with a `cyclic` pair, CrankNicolson's `ddtCorr` is refused by name: it reads the pair's face velocity
-two time levels back, which brae does not carry. With a `cyclicAMI` (a rotor inside an AMI, say) it runs: OpenFOAM
-zeroes the correction on every cyclicAMI patch, moving or not. Of the solid-body
-motion functions `pimpleFoam` takes `oscillatingLinearMotion` and `rotatingMotion`; any other is refused by name.
+On a moving mesh with a `cyclic` pair, translational or rotational, Euler, backward and CrankNicolson run. Each move
+recomputes the pair's areas, weights, deltas and transform, the transform by OpenFOAM's own formula about the boundary
+file's `rotationCentre` and `rotationAxis`, which do not move; on a rotational pair `Uf` takes the neighbour's velocity
+turned. CrankNicolson's `ddtCorr` carries the pair's own values of `ddtCorrDdt0(Uf)`; a write carries them and a restart
+reads them, and a restart from a write without them is refused by name. Gated against OpenFOAM on a channel moved along
+its axis and a sector rotated about its axis and moved across it: every entry of U, p, phi, Uf and meshPhi within 7e-10
+over six steps under Euler and backward, and within 3e-9 under CrankNicolson 0.9 and 1, `ddtCorrDdt0(Uf)` and
+`meshPhiCN_0` included, restarts included. A
+`velocityComponentLaplacian` motion on a mesh with a cyclic is refused by name (the cyclic's point patch). With a
+`cyclicAMI` (a rotor inside an AMI, say) CrankNicolson runs: OpenFOAM zeroes the correction on every cyclicAMI patch,
+moving or not. Of the solid-body motion functions `pimpleFoam` takes `oscillatingLinearMotion` and `rotatingMotion`;
+any other is refused by name.
 
 - **Update controls.** `updateControl` and `updateInterval` decide which steps move the mesh, as `timeControl` does
   (`always`, `timeStep`, `runTime`, `adjustableRunTime`, `writeTime`, `none`, `onEnd`), continuous and restarted;
@@ -88,6 +97,11 @@ motion functions `pimpleFoam` takes `oscillatingLinearMotion` and `rotatingMotio
   The last corrector moves the mesh under `nOuterCorrectors 1`, where the first corrector is the last, and under
   `moveMeshOuterCorrectors`. brae solves on the same entry and stops by name when it is absent. movingCone as shipped
   runs two outer correctors and moves the mesh on the first only, so it needs no `Final` entry.
+- **`correctPhi`'s entries.** After a move `CorrectPhi` projects the flux by solving `pcorr`: its last non-orthogonal
+  pass, the only one under `nNonOrthogonalCorrectors 0`, on the `pcorrFinal` entry, the passes before it on `pcorr`
+  (`CorrectPhi.C:108-110`), and a missing entry stops OpenFOAM at the pass that looks it up. brae solves each pass to
+  the same entry's `tolerance`, `relTol`, `maxIter` and `minIter`, and stops by name when it is absent. movingCone's
+  `"pcorr.*"` matches both; rotatingFanInRoom's `(p|pcorr)` and `(p|pcorr)Final` differ (relTol 0.1 and 0).
 - **Restarts.** A write carries what OpenFOAM's does: `meshPhi`, `Uf`, and the old cell volumes `V0` once the run
   holds old-old volumes (backward and CrankNicolson, and Euler continuing from a write that held `V0`); under backward
   `Uf_0`, and under CrankNicolson `Uf_0`, `meshPhiCN_0` and `ddtCorrDdt0(Uf)`. A restart reads them, and one whose
@@ -118,6 +132,11 @@ behave identically.
 Shared with [`simpleFoam`](simplefoam.md): the same BC set (including `codedFixedValue` / `codedMixed`, compiled on
 the device at run time), the same `fvSchemes` div / laplacian / grad parse, the same ASCII-or-binary `polyMesh`
 reader and OpenFOAM writer. Anything unsupported is named at start-up.
+
+Every condition the stock pimpleFoam tutorials use, 28 of 28 in scope, is compared against OpenFOAM v2412, `fixedMean`
+and `outletInlet` on p included. The conditions of the finite-area and film tutorials (`freeSurfacePressure`,
+`freeSurfaceVelocity`, `fixedGradient`, `velocityFilmShell`) are deferred.
+[boundary-conditions.md](../boundary-conditions.md) lists each condition with its gates and supported variants.
 
 ## Validation
 
@@ -155,6 +174,8 @@ These stop the run with a message rather than producing a quietly wrong answer:
 
 - `constant/MRFProperties` with an active zone.
 - `system/fvOptions` or `constant/fvOptions`.
+- A `transportModel` other than `Newtonian`: the driver carries one constant nu.
+- A `cyclicPeriodicAMI` patch: its coupling weights would not be OpenFOAM's.
 
 Also missing: runtime function objects (probes, forces, fieldAverage) during the time loop, and multi-GPU
 transient runs.

@@ -54,6 +54,7 @@
 #include "time_controls.cuh"   // CourantNumbers   // NutWall, DeviceSimpleControls, DeviceSimpleResidual (moved out for reuse)
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <vector>
 #include <cuda_runtime.h>
@@ -159,6 +160,8 @@ public:
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
+    // epsilonWallFunction's own coefficients onto wall_ (fillEpsilonWallCoeffs), after every wall-data build
+    void applyEpsilonWallCoeffs();
     // nut's patch values as turbulence->validate() leaves them, before the time loop and so before the first move: the
     // update points entered first, so that an inletOutlet k|epsilon|omega|nuTilda face reads its stored value, as validate()
     // and the first assembly do (enterOpenFoamUpdatePoints), then refreshNutBoundary. pimpleFoam's driver only.
@@ -166,6 +169,8 @@ public:
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
+    void updateNormalRamps();
+    void updateFixedMean();
     // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
     // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
     // 2, the epsilon|omega slot 3) -- once
@@ -863,6 +868,10 @@ public:
     std::map<std::string, std::vector<scalar>> amiPatchValues(
         AmiValueField field,
         const std::vector<FvPatch>& fvp) const;
+    // the same for any cell field of this mesh (a tracer's)
+    std::map<std::string, std::vector<scalar>> amiPatchValues(
+        const DeviceBuffer<scalar>& cell,
+        const std::vector<FvPatch>& fvp) const;
     std::map<std::string, std::vector<vector>> amiPatchValuesU(
         const std::vector<FvPatch>& fvp) const;
     // The inverse, for a restart: seed cyc_.phi / ami_.phi from the values just read out of phi's file.
@@ -1034,6 +1043,11 @@ public:
     struct FixedMean { label start = 0, count = 0; scalar meanValue = 0; };
     void setFixedMean(std::vector<FixedMean> v) { fixedMean_ = std::move(v); }
     void setTimeVaryingP0(std::vector<TimeVaryingP0> v) { tvP0_ = std::move(v); }
+    // surfaceNormalFixedValue's `ramp`: U_b = (refValue*nf)*ramp(t) at every updateCoeffs of U
+    // (surfaceNormalFixedValueFvPatchVectorField.C:155-166). One entry per ramped patch, in DeviceBoundary face order;
+    // `base` is refValue*nf per face. Set by gpuSimpleFoam, the one driver that clears the reader's "ramp" refusal.
+    struct NormalRamp { label start = 0, count = 0; Function1 f; std::vector<vector> base; };
+    void setNormalRamps(std::vector<NormalRamp> v) { normalRamps_ = std::move(v); }
 
     // Build the list from a pressure field's parsed boundary entries. Shared so all three drivers wire
     // it identically -- three hand-rolled loops over patch offsets is how the copies in this codebase
@@ -1095,6 +1109,10 @@ private:
     // refreshNutBoundary's nuEff at the boundary faces, for the next momentum assembly to take once
     DeviceBuffer<scalar> nuEffBndHeld_;
     bool nuEffBndHeldValid_ = false;
+    // rhoSimpleStep's nut at the boundary faces from the last correctNut (holdRhoNutBnd), every patch's
+    DeviceBuffer<scalar> rhoNutBndHeld_;
+    bool rhoNutBndHeldValid_ = false;
+    bool holdRhoNutBnd() const;
     label nC_, nIf_;
     DeviceMesh dm_;
     DeviceVectorBoundary dbU_;
@@ -1212,6 +1230,7 @@ private:
     std::vector<TimeVaryingP0> tvP0_;   // uniformTotalPressure p0(t), empty for constant p0
     std::vector<FanPressure>   fanP0_;  // fanPressure: p0 shifted by the fan curve each step
     std::vector<FixedMean>     fixedMean_;   // fixedMean: refValue re-derived from the adjacent cells each step
+    std::vector<NormalRamp>    normalRamps_;   // surfaceNormalFixedValue ramp(t), re-applied at each update of U
     scalar    deltaT_ = 0, deltaT0_ = 0;
     scalar    ocCoeff_ = 1;         // CrankNicolson off-centring (fvSchemes "CrankNicolson <oc>"); 0=Euler-like, 1=pure CN
     bool      cnWarm_  = false;     // CrankNicolson: the ddt0 recurrence has done its first (Euler-startup) update
@@ -1402,13 +1421,48 @@ public:
         TFixMask_.copyFrom(mask);
         TFixBnd_.copyFrom(value);
     }
+    // An `expression` PatchFunction1 on a T patch (uniformFixedValue `uniformValue { type expression; ... }`): the
+    // parsed function, owned by the driver's T field; the fvPatch, for its face cells and deltaCoeffs; and the
+    // patch's first face in the flat boundary arrays. rhoSimpleStep evaluates each one where OpenFOAM's EEqn does.
+    struct TExpressionPatch
+    {
+        label                     bndOffset = 0;
+        const FvPatch*            fvp       = nullptr;
+        const PatchExprFunction1* fn        = nullptr;
+    };
+    // After setFixedBoundaryT and setCompressible: every face of each patch must be a fixed-value T face of dbHe_.
+    void setTExpressions(const std::vector<TExpressionPatch>& patches);
+    // The time uniformFixedValue::updateCoeffs hands the function (timeOutputValue) and deltaT, read by the T
+    // expressions' time() and deltaT() only; time_ (uniformTotalPressure, the coded BCs) is not touched.
+    void setExpressionTime(
+        scalar t,
+        scalar deltaT)
+    {
+        exprTime_ = t;
+        exprDeltaT_ = deltaT;
+    }
 private:
+    void evaluateTExpressions();
+    std::vector<TExpressionPatch>    tExpr_;
+    std::vector<DeviceBuffer<label>> tExprFaceCells_;
+    scalar exprTime_ = std::numeric_limits<scalar>::quiet_NaN();
+    scalar exprDeltaT_ = std::numeric_limits<scalar>::quiet_NaN();
     // The BOUNDARY half of the solver's own `rho` field -- the one OF relaxes. rhoBnd_ above is
     // thermo.rho() at the boundary, recomputed fresh from p_b and T_b every time it is asked for, which
     // is right for everything that reads thermo.rho() (nu(patchi), alphaEff(patchi), the turbulence
     // model). It is WRONG for `phiHbyA = fvc::interpolate(rho)*fvc::flux(HbyA)`, which reads the solver's
     // rho field, and that field is assigned once per outer iteration and then relaxed.
     DeviceBuffer<scalar> rhoBndP_, rhoBndPPrev_;
+    // rhoSimpleStep: T's patch value on its inletOutlet faces as the EEqn's assembly evaluated it, which thermo.correct()
+    // keeps until the next EEqn (holdInletOutletT). Empty until the first energy assembly.
+    DeviceBuffer<scalar> TioHeld_;
+    void holdInletOutletT(DeviceBuffer<scalar>& TBnd) const;
+    // rhoSimpleStep, heRhoThermo: thermo's boundary rho as the EEqn's thermo.correct() made it, from the p of that moment
+    // (heRhoThermo.C calculate), which pEqn.H's `rho = thermo.rho()` then hands the registered rho
+    DeviceBuffer<scalar> rhoBndEEqn_;
+    // The boundary rho the turbulence model reads: its rho_, the solver's registered and relaxed field (rhoBndP_), on
+    // rhoSimpleStep's update points; thermo's (rhoBnd_) otherwise
+    const DeviceBuffer<scalar>& turbulenceRhoBnd() const;
     // BRAE_PTRACE: which SIMPLE iteration the pressure stage trace is on. Advanced once per call to
     // correctPressureVelocity, read by the pre-limit dump, so P0..P6 of one iteration share an index.
     int pTraceIt_ = 0;
@@ -1467,6 +1521,7 @@ private:
     // where simple.loop() stores it, at the top of the iteration.
     DeviceBuffer<scalar> pbStored_;
     DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
+    DeviceBuffer<scalar> fmPrev_;   // the same, for the fixedMean faces' prevIter
     DeviceBuffer<scalar> pbPrev_;
     // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result
@@ -1491,9 +1546,9 @@ private:
     // tests/simple_piov_vs_openfoam.sh's header for the measurement that named it.
     bool   hasCmptBC_ = false;
     bool   hasTotalP_ = false;                                 // any totalPressure p patch present (per-step refValue)
-    // Set by pimpleStep and step() (enterOpenFoamUpdatePoints): the boundary updates run where OpenFOAM's pimpleFoam and
-    // simpleFoam run them, each in the constructor or evaluate of its own field's equation -- totalPressure at every
-    // pressure assembly, for one. rhoSimpleStep keeps the momentum assembly's points.
+    // Set by pimpleStep, step() and rhoSimpleStep (enterOpenFoamUpdatePoints): the boundary updates run where OpenFOAM's
+    // pimpleFoam, simpleFoam and rhoSimpleFoam run them, each in the constructor or evaluate of its own field's equation --
+    // totalPressure at every pressure assembly, for one.
     bool   ofUpdatePoints_ = false;
     DdtScheme steadyTurbDdt_ = DdtScheme::steadyState;   // setSteadyTurbulenceDdt
     scalar    steadyTurbDeltaT_ = 0;
@@ -1592,6 +1647,8 @@ private:
     // phi's, and the time index from which Uf's old-old level exists (as cnPhiOld2At_; Uf_0 written from the step after)
     bool   cnCorrUf_ = false;
     DeviceBuffer<scalar> cnCorrDUfdt0Int_[3], cnCorrDUfdt0Bnd_[3];
+    // ...and on a cyclic pair's faces, as UfOldCyc_ lays them out (cyc_ order); empty on a mesh without one
+    DeviceBuffer<scalar> cnCorrDUfdt0Cyc_[3];
     long   cnUfOld2At_ = -1;
     // Uf_0 was read at the start: its old-old level exists from there (readOldTimeIfPresent), and it is written from the first
     // restarted step. Recorded whatever the scheme: the driver reads Uf_0 before it names the scheme (setDdtScheme)
@@ -1639,8 +1696,9 @@ private:
     DeviceBuffer<scalar> UfOldInt_[3], UfOldBnd_[3], UfOldAmi_[3], UfOldCyc_[3];
     // Second old level, for backward's fvcDdtUfCorr. OF forms it as (Sf & Uf.oldTime().oldTime()) --
     // CURRENT areas against the two-steps-old face velocity -- so on a moving mesh it cannot be produced
-    // by ageing the phi VALUE, which would carry the older Sf along with it.
-    DeviceBuffer<scalar> UfOld2Int_[3], UfOld2Bnd_[3];
+    // by ageing the phi VALUE, which would carry the older Sf along with it. A cyclic pair's faces carry it
+    // too (UfOld2Cyc_): backward's correction runs on them as on the internal faces.
+    DeviceBuffer<scalar> UfOld2Int_[3], UfOld2Bnd_[3], UfOld2Cyc_[3];
     DeviceBuffer<scalar> phiOld2Int_, phiOld2Bnd_;
     bool   ufActive_ = false;            // set once the mesh-motion path has run: OF's mesh.dynamic()
     long   oldFluxIndex_ = -1;          // the time index advanceTime last formed the old fluxes from Uf's old levels at

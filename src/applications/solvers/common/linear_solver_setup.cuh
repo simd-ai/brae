@@ -508,13 +508,6 @@ inline void readLinearSolverControls(
     ctl.tolU = solverTol("U", kOpenFoamDefaultTolerance);
     ctl.relTolP = solverRelTol("p");
     ctl.relTolU = solverRelTol("U");
-    // The `Final` variants, defaulting to the base entry when the case does not define one (see the
-    // note in DeviceSimpleControls). Read unconditionally: a steady case simply never sets finalIter,
-    // and reading them here is what stops the dict audit calling pFinal an unimplemented input.
-    ctl.tolPFinal = solverTol("pFinal", ctl.tolP);
-    ctl.tolUFinal = solverTol("UFinal", ctl.tolU);
-    ctl.relTolPFinal = solvers && solvers->subDict("pFinal") ? solverRelTol("pFinal") : ctl.relTolP;
-    ctl.relTolUFinal = solvers && solvers->subDict("UFinal") ? solverRelTol("UFinal") : ctl.relTolU;
     ctl.maxIterP = solverMaxIter("p", 1000);
     ctl.maxIterU = solverMaxIter("U", 1000);
     ctl.minIterP = solverMinIter("p", 0);
@@ -525,11 +518,62 @@ inline void readLinearSolverControls(
     ctl.relTolPcorr = solverRelTol("pcorr");
     ctl.maxIterPcorr = solverMaxIter("pcorr", 1000);
     ctl.minIterPcorr = solverMinIter("pcorr", 0);
+    // CorrectPhi solves pcorr.select(pimple.finalNonOrthogonalIter()) (CorrectPhi.C:108-110): its last non-orthogonal pass,
+    // the only one under nNonOrthogonalCorrectors 0, on pcorrFinal, the passes before it on pcorr, each looked up with a
+    // mandatory subDict (solution.C:474-478). brae read pcorr alone, so it solved every pass on pcorr's settings
+    // (rotatingFanInRoom as shipped: relTol 0.1, where OpenFOAM's only pass takes `(p|pcorr)Final`'s 0) and ran where
+    // OpenFOAM stops. CONTROL BRAE_CONTROL_PCORR_FINAL_UNREAD=1: pcorr's settings on every pass, and its defaults without
+    // the entry, as before.
+    {
+        static const bool pcorrFinalUnread = std::getenv("BRAE_CONTROL_PCORR_FINAL_UNREAD") != nullptr;
+        if (pcorrFinalUnread)
+        {
+            ctl.tolPcorrFinal = ctl.tolPcorr;
+            ctl.relTolPcorrFinal = ctl.relTolPcorr;
+            ctl.maxIterPcorrFinal = ctl.maxIterPcorr;
+            ctl.minIterPcorrFinal = ctl.minIterPcorr;
+        }
+        else
+        {
+            ctl.tolPcorrFinal = solverTol("pcorrFinal", kOpenFoamDefaultTolerance);
+            ctl.relTolPcorrFinal = solverRelTol("pcorrFinal");
+            ctl.maxIterPcorrFinal = solverMaxIter("pcorrFinal", 1000);
+            ctl.minIterPcorrFinal = solverMinIter("pcorrFinal", 0);
+            ctl.pcorrMissing = !(solvers && solvers->subDict("pcorr"));
+            ctl.pcorrFinalMissing = !(solvers && solvers->subDict("pcorrFinal"));
+        }
+    }
     ctl.minIterU = solverMinIter("U", 0);
-    ctl.maxIterPFinal = solverMaxIter("pFinal", ctl.maxIterP);
-    ctl.maxIterUFinal = solverMaxIter("UFinal", ctl.maxIterU);
-    ctl.minIterPFinal = solverMinIter("pFinal", ctl.minIterP);
-    ctl.minIterUFinal = solverMinIter("UFinal", ctl.minIterU);
+    // The `Final` variants (the note in DeviceSimpleControls). Read unconditionally: a steady case never sets finalIter,
+    // and reading them here is what stops the dict audit calling pFinal an unimplemented input. Each key the entry omits
+    // takes lduMatrix::solver's default (lduMatrixSolver.C:193-207), where brae took the base entry's; an absent entry
+    // stands in as the base one, and a PIMPLE solve on it refuses by name (DeviceSimpleControls::requireFinalEntry).
+    // CONTROL BRAE_CONTROL_FINAL_FROM_BASE=1: every key the Final entry omits, and a missing entry, from the base, as before.
+    {
+        static const bool finalFromBase = std::getenv("BRAE_CONTROL_FINAL_FROM_BASE") != nullptr;
+        auto readFinal = [&](const std::string& f,
+                             bool& missing,
+                             scalar& tol,
+                             scalar& relTol,
+                             int& maxIter,
+                             int& minIter,
+                             scalar baseTol,
+                             scalar baseRelTol,
+                             int baseMaxIter,
+                             int baseMinIter)
+        {
+            const bool found = solvers && solvers->subDict(f);
+            missing = !found && !finalFromBase;
+            tol = solverTol(f, found && !finalFromBase ? kOpenFoamDefaultTolerance : baseTol);
+            relTol = found ? solverRelTol(f) : baseRelTol;
+            maxIter = solverMaxIter(f, found && !finalFromBase ? 1000 : baseMaxIter);
+            minIter = solverMinIter(f, found && !finalFromBase ? 0 : baseMinIter);
+        };
+        readFinal("pFinal", ctl.pFinalMissing, ctl.tolPFinal, ctl.relTolPFinal, ctl.maxIterPFinal, ctl.minIterPFinal,
+                  ctl.tolP, ctl.relTolP, ctl.maxIterP, ctl.minIterP);
+        readFinal("UFinal", ctl.UFinalMissing, ctl.tolUFinal, ctl.relTolUFinal, ctl.maxIterUFinal, ctl.minIterUFinal,
+                  ctl.tolU, ctl.relTolU, ctl.maxIterU, ctl.minIterU);
+    }
     if (!heName.empty())
     {
         ctl.tolHe     = solverTol(heName, kOpenFoamDefaultTolerance);
@@ -571,8 +615,8 @@ inline void readLinearSolverControls(
 
     // One field's OWN stop rule: tolerance, relTol, maxIter and minIter from its dictionary, with lduMatrix::solver's
     // defaults where the entry is silent (lduMatrixSolver.C:193-207). A name that matches no entry leaves the four
-    // as they stand -- for a `Final` name, the base field's rule (OpenFOAM would stop there; the Final note in
-    // DeviceSimpleControls has why brae does not).
+    // as they stand -- for a `Final` name, the base field's rule, where OpenFOAM would stop (an open defect for the
+    // turbulence fields in PIMPLE; the Final note in DeviceSimpleControls).
     auto readOwnStop = [&](const std::string& f,
                            scalar& tol,
                            scalar& relTol,

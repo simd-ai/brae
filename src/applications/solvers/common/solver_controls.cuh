@@ -9,6 +9,7 @@
 #include "spalart_coeffs.cuh"
 #include "smagorinsky_coeffs.cuh"
 #include "deshybrid_coeffs.cuh"
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -70,8 +71,12 @@ struct DeviceSimpleControls
     // detour in the cyclicACMI hunt, because a continuity residual that size reads as a coupling defect.
     // brae's dict audit had been printing `solvers/pFinal/ (whole sub-dictionary never read)` throughout.
     //
-    // Absent entries fall back to the base ones (OF would FatalError instead; refusing a case that OF
-    // runs is worse than solving its last corrector exactly as tightly as the others).
+    // A key the Final entry omits takes lduMatrix::solver's default, as OpenFOAM reads each key from the entry it solves on
+    // (lduMatrixSolver.C:193-207): a pFinal without maxIter stops at 1000, not at p's cap. An ABSENT Final entry falls back
+    // to the base one here, because the steady callers never solve on it; a PIMPLE p or U solve that needs it refuses by
+    // name (requireFinalEntry), where OpenFOAM stops at solution::solverDict's mandatory subDict (solution.C:474-478).
+    // The turbulence fields' Final entries (kFinal, epsilonFinal, omegaFinal, nuTildaFinal) still fall back to the base
+    // entry when absent, where OpenFOAM stops: an open defect (docs/roadmap.md).
     // fvSolution solvers.<field>.{maxIter,minIter}. OF's lduMatrix::solver reads both (defaults 1000 and
     // 0) and they are NOT cosmetic: LES/NACA4412 caps the pressure solve at `maxIter 10`, and on its
     // impulsive first step GAMG leaves with a residual of 4.26 against an initial 1 -- an unconverged
@@ -81,6 +86,22 @@ struct DeviceSimpleControls
     int    maxIterU = 1000, maxIterP = 1000, maxIterKE = 1000;
     int    minIterU = 0,    minIterP = 0,    minIterKE = 0;
     int    maxIterUFinal = 1000, maxIterPFinal = 1000, maxIterKEFinal = 1000;
+    // The reader's: the case has no pFinal / UFinal entry (a struct built by hand has none missing)
+    bool   pFinalMissing = false;
+    bool   UFinalMissing = false;
+    // At a solve on `name`'s Final entry (final): refused by name when the case lacks it, as OpenFOAM stops there
+    void requireFinalEntry(bool final,
+                           bool missing,
+                           const char* name) const
+    {
+        if (final && missing)
+        {
+            throw std::runtime_error(std::string("brae: system/fvSolution has no solver entry for `") + name
+                                     + "`, on which OpenFOAM solves this field in PIMPLE's final iteration "
+                                       "(GeometricField::select, solution::solverDict's mandatory lookup); refused rather "
+                                       "than solved on the base entry");
+        }
+    }
     int    minIterUFinal = 0,    minIterPFinal = 0,    minIterKEFinal = 0;
     scalar tolUFinal = 1e-6, tolPFinal = 1e-6, tolKEFinal = 1e-6;
     scalar relTolUFinal = 0.0, relTolPFinal = 0.0, relTolKEFinal = 0.0;
@@ -204,6 +225,11 @@ struct DeviceSimpleControls
     // whenever a `wall`-typed patch carries a plain BC. EMPTY means "fall back to the patch type",
     // which is what the SA and LES paths use -- they have no epsilon/omega field to read.
     std::vector<char> turbWallPatch;
+    // EACH epsilonWallFunction PATCH'S OWN Cmu, kappa and E, one entry per fvPatch (the model's on every other patch).
+    // OpenFOAM's epsilonWallFunction reads them from its patch dictionary (wallFunctionCoefficients, epsilonWallFunction
+    // FvPatchScalarField.C:192-195 and :417) and forms epsilon0 and G0 with them, not with the nut patch's or the model's.
+    // EMPTY means the model-wide KEpsilonCoeffs values, for a caller that does not read epsilon's conditions.
+    std::vector<scalar> epsWallCmu, epsWallKappa, epsWallE;
     // WHICH PATCHES CARRY A NUT WALL FUNCTION, one entry per fvPatch, 1 = yes: a `wall` patch whose 0/nut condition is one of the
     // nut wall-function family (isNutWallFnType). OpenFOAM's nut on a wall patch is whatever that patch's own nut condition
     // evaluates (nut_.correctBoundaryConditions() in correctNut), so a wall patch carrying a plain nut condition -- a slip ground
@@ -225,6 +251,14 @@ struct DeviceSimpleControls
     int    maxIterPcorr = 1000;
     // ...and its minIter, OpenFOAM's floor on the iterations (PCG.C:127,197-200); default 0
     int    minIterPcorr = 0;
+    // ...and pcorrFinal's, which CorrectPhi solves its last non-orthogonal pass on (CorrectPhi.C:108-110)
+    scalar tolPcorrFinal = 0.02;
+    scalar relTolPcorrFinal = 0.0;
+    int    maxIterPcorrFinal = 1000;
+    int    minIterPcorrFinal = 0;
+    // an entry fvSolution lacks: OpenFOAM stops at the pass that looks it up (solution.C:474-478), so brae refuses there
+    bool   pcorrMissing = false;
+    bool   pcorrFinalMissing = false;
     bool   maxwell = false;
     scalar maxwellNuM = 0.0;
     scalar maxwellLambda = 0.0;

@@ -201,7 +201,9 @@ void deviceAmiAddLinUpwindCorr(const DeviceAMI& ami, int comp, const DeviceBuffe
                                const DeviceBuffer<scalar>* faceScale = nullptr);   // per face, times the correction
 // non-orth laplacian correction (momentum, component comp): src[own] -= gammaFace*magSf*(corrVec.grad(U_comp)_face);
 // neighbour grad rotated as a TENSOR R.gradU.R^T then AMI-interpolated. gammaCell = nuEff per cell.
-// SCALAR overloads (k/epsilon/omega/nuTilda/he): one gradient, never rotated across the interface.
+// SCALAR overloads (k/epsilon/omega/nuTilda/he): one gradient. linearUpwind's neighbour half is the neighbour's
+// gradient dotted with its own delta, both in its frame: OpenFOAM's turned pair gives the same number. The laplacian
+// correction mixes the neighbour's gradient with the owner's, so on a rotational pair it turns it first.
 void deviceAmiAddLinUpwindCorr(const DeviceAMI& ami, const DeviceBuffer<scalar>& gx,
                                const DeviceBuffer<scalar>& gy, const DeviceBuffer<scalar>& gz,
                                DeviceBuffer<scalar>& corr);
@@ -211,7 +213,8 @@ void deviceAmiAddLapCorr(const DeviceAMI& ami, const DeviceBuffer<scalar>& gamma
 void deviceAmiAddLapCorr(const DeviceAMI& ami, int comp, const DeviceBuffer<scalar>& gammaCell,
                          const DeviceBuffer<scalar>* gUx, const DeviceBuffer<scalar>* gUy, const DeviceBuffer<scalar>* gUz,
                          DeviceBuffer<scalar>& corr);
-// PRESSURE non-orth correction (scalar p): ffc = rAtU_face*magSf*(corrVec.grad(p)_face) (no rotation); -ffc into
+// PRESSURE non-orth correction (scalar p): ffc = rAtU_face*magSf*(corrVec.grad(p)_face), the neighbour's gradient
+// interpolated and, on a rotational pair, turned (cyclicAMIFvPatchField::patchNeighbourField); -ffc into
 // bp[own]; ffcOut[i] = ffc for the post-solve flux correction (ami.phi -= ffcOut).
 // THE DIV SCHEME'S FACE WEIGHT AT THE INTERFACE, for `Gauss limitedLinear[V] k`. Feeds
 // deviceAmiAssembleMomentum's `wsch`; without it the interface is assembled upwind whatever the case

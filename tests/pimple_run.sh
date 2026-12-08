@@ -39,11 +39,19 @@ open(p, 'w').write(re.sub(r'ddtSchemes\s*\{[^}]*\}', 'ddtSchemes\n{\n    default
 PY
 
 # PIMPLE dict (2 outer x 2 inner) so the transient coupling converges (1x1 is under-resolved -> diverges, expected).
+# The Final entries pimpleFoam solves on in PIMPLE's final iteration, as OpenFOAM's own transient pitzDaily
+# (pimpleFoam/RAS/pitzDaily) declares them: the steady fixture has none, and OpenFOAM stops at the missing pFinal.
 python3 - "$WORK/system/fvSolution" <<'PY'
-import sys
+import re, sys
 p = sys.argv[1]; t = open(p).read()
 if 'PIMPLE' not in t:
     t += "\nPIMPLE\n{\n    nOuterCorrectors 2;\n    nCorrectors 2;\n    nNonOrthogonalCorrectors 0;\n}\n"
+if 'pFinal' not in t:
+    # at the end of the block: $p and $U expand from entries already read
+    final = ('\n    pFinal\n    {\n        $p;\n        relTol          0;\n    }\n'
+             '\n    "(U|k|epsilon|omega|f|v2)Final"\n    {\n        $U;\n        relTol          0;\n    }\n')
+    t, n = re.subn(r'(\nsolvers\s*\{.*?\n)(\}\n)', lambda m: m.group(1) + final + m.group(2), t, count=1, flags=re.S)
+    assert n == 1, 'no solvers block'
 open(p, 'w').write(t)
 PY
 

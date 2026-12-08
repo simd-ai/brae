@@ -30,6 +30,10 @@
 # deleted, which forces brae onto the fallback the fix removed. That leg MUST fail the tolerance. If it
 # passes, the gate is not discriminating anything and exits non-zero saying so -- a green gate that
 # cannot go red is worse than no gate.
+#
+# SECOND CONTROL, BRAE_CONTROL_RHO_SEED_EMPTY_ZERO=1: the restart's registered rho seeded with zeros on the empty patch's faces,
+# which OpenFOAM's zero-sized empty patch field leaves out of the file and brae's EmptyPatchField is built with. Ekp's p_b/rho_b
+# divides by them: T NaN and U 3.4e+10 at 105 (Arrhenius 6304580). That leg must miss the tolerance too, or write nothing.
 set -e
 OFBASHRC=${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
 SRC=${SRC:-$(cd "$(dirname "$0")/naca0012" && pwd)}
@@ -90,7 +94,7 @@ for f in phi rho; do
 done
 
 # ---------------------------------------------------------------- 2. three restarts from the same T0/
-for d in of2 br neg; do
+for d in of2 br neg emp; do
     cp -r "$WORK" "$WORK.$d"
     rm -f "$WORK.$d"/log.*
     setctl "$WORK.$d/system/controlDict" "$T0" "$T1"
@@ -101,14 +105,15 @@ rm -f "$WORK.neg/$T0/phi" "$WORK.neg/$T0/rho"
 ( cd "$WORK.of2" && rhoSimpleFoam > log.of 2>&1 || true )
 "$BUILD/brae_rhoSimpleFoam" -case "$WORK.br"  > "$WORK.br/log.brae"  2>&1 || true
 "$BUILD/brae_rhoSimpleFoam" -case "$WORK.neg" > "$WORK.neg/log.brae" 2>&1 || true
+BRAE_CONTROL_RHO_SEED_EMPTY_ZERO=1 "$BUILD/brae_rhoSimpleFoam" -case "$WORK.emp" > "$WORK.emp/log.brae" 2>&1 || true
 for d in of2 br neg; do
     [ -d "$WORK.$d/$T1" ] || { echo "restart_vs_openfoam: $d wrote no $T1/ -- see $WORK.$d/log.*"; exit 1; }
 done
 
 # ---------------------------------------------------------------- 3. compare, and check the check
-python3 - "$WORK.of2/$T1" "$WORK.br/$T1" "$WORK.neg/$T1" "$TOL" <<'PY'
-import re, sys, math
-ofd, brd, negd, tol = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+python3 - "$WORK.of2/$T1" "$WORK.br/$T1" "$WORK.neg/$T1" "$TOL" "$WORK.emp/$T1" <<'PY'
+import os, re, sys, math
+ofd, brd, negd, tol, empd = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
 
 def rd(p):
     t = open(p).read()
@@ -145,6 +150,22 @@ if blind:
     print(f"restart_vs_openfoam: NEGATIVE CONTROL PASSED for {blind} -- deleting phi/rho changed nothing,")
     print("  so this gate cannot detect the defect it exists for. Treat as failure.")
     bad += len(blind)
+
+# the second control: a NaN, a missing field or no T1 at all is the control going red
+worst = 0.0
+if os.path.isdir(empd):
+    for f in ("p", "T", "U", "rho"):
+        of = rd(f"{ofd}/{f}")
+        em = rd(f"{empd}/{f}") if os.path.isfile(f"{empd}/{f}") else None
+        r = float("inf") if (of is None or em is None) else l2(of, em)
+        worst = r if (math.isnan(r) or r > worst) else worst
+    print(f"  empty-face rho seed control (BRAE_CONTROL_RHO_SEED_EMPTY_ZERO=1) worst L2rel {worst:.4e}  (must exceed tol)")
+else:
+    worst = float("inf")
+    print("  empty-face rho seed control (BRAE_CONTROL_RHO_SEED_EMPTY_ZERO=1) wrote no time directory  (red)")
+if not (math.isnan(worst) or worst > tol):
+    print("restart_vs_openfoam: the empty-face rho seed CONTROL PASSED -- the gate cannot see that seed. Treat as failure.")
+    bad += 1
 print(f"restart_vs_openfoam: {bad} failures")
 sys.exit(1 if bad else 0)
 PY

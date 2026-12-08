@@ -11,6 +11,10 @@
 
 Single GPU, single region. All six rhoSimpleFoam tutorials OpenFOAM v2412 ships run **as shipped**.
 
+Boundary conditions: every condition the stock OpenFOAM v2412 tutorials use with these five solvers, 116 of 116 with
+five deferred, is compared against OpenFOAM on each solver's default path; see
+[boundary-conditions.md](boundary-conditions.md).
+
 ## Next
 
 Ordered by value against cost, not by ambition.
@@ -32,16 +36,17 @@ Ordered by value against cost, not by ambition.
 
 ## Open defects
 
+- **`alphat` on `rhoSimpleFoam`'s default driver** — not written. `compressible::alphatWallFunction` is held to
+  OpenFOAM through T, which its wall heat flux sets.
 - **`rhoSimpleFoam`'s default driver.** A plain `brae -case` runs the earlier driver, not the OF-mirror arms the
   tutorial gate holds (`BRAE_RHOSIMPLEFOAM_MIRROR=cuda|cpu`). On angledDuctExplicitFixedCoeff (kEpsilon), converged
   tightly, it settles on another steady state: nut 2.3e-02, epsilon 6.2e-03, U 2.6e-04 from OpenFOAM, where the CUDA
   arm is within 7.4e-07. The same at every release since 2026-11-14. On aerofoilNACA0012 both drivers sit equally
   close (OpenFOAM itself stalls near 1e-05), and on the laminar rhoBox they agree. Not localised.
-- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a moving mesh with a cyclic, and a
-  `cyclicACMI`. A static mesh with a cyclic, rotational or translational, or a cyclicAMI, and a moving mesh with a
-  cyclicAMI, run (resolved below).
-- **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, as
-  OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
+- **`CrankNicolson` with a coupled pair, what remains** — refused by name: a `cyclicACMI`. A static or moving mesh
+  with a cyclic, rotational or translational, or with a cyclicAMI, runs (resolved below).
+- **cyclicAMI patch values in the written fields** — `pimpleFoam` writes each cyclicAMI patch's evaluated value, a
+  `scalarTransport` tracer's included, as OpenFOAM does; the default `simpleFoam` driver, and a `cyclicACMI` or `cyclicPeriodicAMI` patch, still write the
   input file's value there. Under CrankNicolson `ddt0(U)` and `ddtCorrDdt0(U)` are written with no value on a
   cyclicAMI patch, where OpenFOAM writes the old levels' arithmetic. Neither code reads those entries into a result.
 - **A moving mesh's restart, what remains** — refused by name: a restart from a write without the scheme's levels:
@@ -55,9 +60,62 @@ Ordered by value against cost, not by ambition.
   knife-edge, so the fix is held.
 - **`pcorr`'s reference cell without a coupled pair** — `pRefCell`, where OpenFOAM's `CorrectPhi` uses cell 0. It moves
   only the level of `pcorr`, so the corrected flux differs at the solver's tolerance.
+- **A turbulence field's missing `Final` entry in `pimpleFoam`** — the models solve k, epsilon, omega and nuTilda
+  through `fvMatrix::solverDict()`, on the `Final` entry in PIMPLE's final iteration (`fvMatrix.C:1536-1541`), which
+  under the default `turbOnFinalIterOnly` is every solve. A case without that entry stops OpenFOAM at
+  `solution::solverDict`'s mandatory lookup (`solution.C:474-478`); `pimpleFoam` solves on the base entry. A key the
+  entry omits already takes lduMatrix's default, as OpenFOAM's does.
 
 ### Resolved
 
+- **`pFinal` and `UFinal` in `pimpleFoam`** — lduMatrix reads `tolerance`, `relTol`, `maxIter` and `minIter` from the
+  entry it solves on, with its own defaults where the entry is silent (`lduMatrixSolver.C:193-207`), and
+  `solution::solverDict` stops OpenFOAM when the entry is absent (`solution.C:474-478`). `pimpleFoam` took every key
+  `pFinal` or `UFinal` omits from `p` or `U`, and solved on the base entry where OpenFOAM stops. On movingCone with `p`
+  capped at `maxIter 1` and `pFinal` tight without a `maxIter`, brae was 1.9e+1 from OpenFOAM (5.2e-3 for `U`); it is
+  within 2.7e-9, and refuses a missing entry by name at the solve that needs it
+  (`pimple_final_entry_defaults_vs_openfoam`).
+- **`pcorr`'s `Final` entry in `pimpleFoam`** — OpenFOAM's `CorrectPhi` solves its last non-orthogonal pass, the only
+  one under `nNonOrthogonalCorrectors 0`, on `pcorrFinal` and the passes before it on `pcorr`
+  (`CorrectPhi.C:108-110`), and stops at the pass whose entry is missing. `pimpleFoam` solved every pass on `pcorr`'s
+  settings and ran on lduMatrix's defaults where OpenFOAM stops; rotatingFanInRoom as shipped solves its only pass at
+  `(p|pcorr)`'s relTol 0.1 where OpenFOAM takes `(p|pcorr)Final`'s 0. On movingCone with `pcorr` at relTol 0.1 and
+  `pcorrFinal` tight, brae was 3.0e-5 from OpenFOAM; it is within 1.9e-9 and refuses a missing entry by name
+  (`pimple_pcorr_final_vs_openfoam`).
+- **A restart file without a coupled patch's values** — `pimpleFoam` read the pair's values of `phi_0`, `Uf`, `Uf_0`,
+  `meshPhi`, `meshPhiCN_0` and CrankNicolson's `ddtCorrDdt0(phi)` and `ddtCorrDdt0(Uf)` as zero when the file lacked
+  them, where OpenFOAM stops: a coupled fvsPatchField reads its `value` MUST_READ (`coupledFvsPatchField.H:89`). It
+  refuses such a file by name. On a static channel with a cyclic under CrankNicolson 0.9, restarted from brae's own
+  write with the pair's values taken out, the zeros moved the run from OpenFOAM's restart by 2.2e-1 (`ddtCorrDdt0(phi)`)
+  and 12.9 (`phi_0`); `pimple_cn_coupled_ddtcorr_vs_openfoam` holds both refusals. brae's own writes carry them. `phi`
+  itself keeps its rebuild from U where its file lacks them.
+- **CrankNicolson on a moving mesh with a cyclic pair** — it was refused by name; it runs as OpenFOAM's does. Its
+  `ddtCorr` (`CrankNicolsonDdtScheme::fvcDdtUfCorr`) reads the face velocity's own DDt0Field, `ddtCorrDdt0(Uf)` =
+  rDtCoef0*(Uf_0 - Uf_0_0) - offCentre(itself), the pair's patch values among it, dotted with the current areas. brae
+  carries them on the internal faces' clock, writes them and reads them back at a restart. Each alone, against OpenFOAM
+  over six steps: the pair's `ddtCorrDdt0(Uf)` held zero, p 1.8e-1 (a channel moved along its axis) and 7.6e-1 (a
+  sector rotated about its axis); the pair's term omitted, 7.1e-2; read as zero at a restart, 1.8. Now within 2.5e-10
+  under CrankNicolson 0.9 and 1, on those and on the sector moved across its axis, restarts included.
+- **A scalar's gradient across a rotational cyclicAMI, and a tracer's write** — the non-orthogonal correction took a
+  scalar's neighbour gradient unturned across a rotational cyclicAMI, as it did across a rotational cyclic (below),
+  where OpenFOAM interpolates it from the other side and then turns it (`cyclicAMIFvPatchField::patchNeighbourField`).
+  A `scalarTransport` tracer was written at 12 digits, where OpenFOAM writes at the case's `writePrecision`, and with
+  no value on a cyclicAMI patch, where OpenFOAM writes the evaluated one. On a 30° sector graded around its axis, six
+  steps, each alone: p 2.1e-1 from OpenFOAM with every scalar gradient unturned, the tracer 1.4e-4 with its own
+  unturned, and its file at 12 digits against 17 with nothing on the sides. Now every entry of U, p, phi and the
+  tracer is within 9.4e-13, on that sector and on its cyclic twin. `rhoSimpleFoam`'s OF-mirror arms still write
+  their tracer at 12 digits.
+- **A moving mesh with a cyclic pair** — Euler and backward run across a translational or rotational cyclic on a
+  moving mesh, as OpenFOAM does; backward there was refused by name. Four things differed on a pair: a move kept the
+  pair's starting areas, weights, deltas and transform, where `cyclicPolyPatch::movePoints` recomputes them (the
+  transform about the fixed `rotationCentre`, so a rotational pair moved across its axis takes another one); `Uf`
+  interpolated a rotational pair's velocity component by component, where OpenFOAM turns the neighbour's; `pEqn`
+  adjusted the absolute flux where OpenFOAM adjusts the relative one (`pEqn.H`), which stopped a sector moved across
+  its axis by name; and the non-orthogonal correction took a scalar's neighbour gradient unturned across a rotational
+  pair, wherever the pair's correction vectors are not zero, a static mesh's included. Each alone, on a sector rotated
+  about its axis or moved across it: p 9.7 from OpenFOAM after two steps (`Uf` unturned), 3.5e-2 (the start's
+  geometry), 1.9e-4 (the gradient unturned), and the stop. Now every entry of U, p, phi, Uf and meshPhi is within
+  6.5e-11 over six steps, restarts included. CrankNicolson there: the entry above.
 - **Non-orthogonal meshes, compressible** — the entry no longer held. `rhoSimpleFoam` is held to OpenFOAM on
   non-orthogonal meshes by its tutorial gate, both arms, iterations 1 to 3: aerofoilNACA0012 (30.2° at most) within
   1e-11 and angledDuctExplicitFixedCoeff (44.5°) within 1e-9, each with `corrected` schemes. On a box sheared 16°

@@ -681,6 +681,23 @@ inline void writePatchEntry(
     {
         os << "        refValue        ";
         writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+        // ...and its `ramp`, as OpenFOAM writes it after refValue (ramp_->writeData: a table as `ramp table;` and
+        // `rampCoeffs { values ...; }`, the form the reader takes back). Dropped, a restart ran without it.
+        if (d.hasRamp)
+        {
+            const auto& pts = d.rampFunction1.entries();
+            if (pts.size() > 1)
+            {
+                os << "        ramp            table;\n        rampCoeffs\n        {\n            values          "
+                   << pts.size() << "\n(\n";
+                for (const auto& e : pts) os << '(' << e.first << ' ' << e.second << ")\n";
+                os << ")\n;\n        }\n";
+            }
+            else
+            {
+                os << "        ramp            constant " << d.rampFunction1.value(0) << ";\n";
+            }
+        }
     }
     if (uniformTP && d.hasInletValue)
     {
@@ -885,6 +902,12 @@ inline void writePatchEntry(
     // written field cannot refer to, so they are echoed inline, in the `constant <v>` form OF writes.
     if (d.hasABL)
     {
+        // initABL: OpenFOAM writes the flag it cleared after the constructor set the value to the profile
+        // (atmBoundaryLayer::write), so a restart keeps the written value and does not reset it
+        if (d.type.rfind("atmBoundaryLayerInlet", 0) == 0)
+        {
+            os << "        initABL         false;\n";
+        }
         os << "        flowDir         constant ";
         formatFoamValue(os, d.ablFlowDir);
         os << ";\n        zDir            constant ";

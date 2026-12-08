@@ -31,6 +31,11 @@ cd yourTwoPhaseCase && brae
 A setting this solver does not carry stops the run at start-up and names itself; it is never replaced by a
 default.
 
+Every boundary condition the interFoam tutorials use, 29 of 29 in scope, is compared against OpenFOAM v2412; see
+[boundary-conditions.md](../boundary-conditions.md). One pairing is refused: `turbulentIntensityKineticEnergyInlet`
+on k under k-omega SST, which no tutorial uses and which sat 6.3e-05 off OpenFOAM in k at a wall/inlet corner; the
+inlet runs under k-epsilon. `electrostaticDeposition` is deferred.
+
 ## How it is checked
 
 - All 42 `interFoam` tutorials shipped with OpenFOAM v2412 run to their own end time.

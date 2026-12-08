@@ -93,6 +93,10 @@ int main()
     ctl.needRef = false;          // p fixes a value on the outlet, so pcorr does too
     ctl.tolPcorr = 1e-13;         // OF's tutorials use 0.02; tightened here so Leg 2 can be a real number
     ctl.relTolPcorr = 0.0;
+    // With no non-orthogonal corrector CorrectPhi's only pass solves on pcorrFinal (CorrectPhi.C:108-110), so the
+    // entry is tightened too, as a case's "pcorr.*" would be.
+    ctl.tolPcorrFinal = 1e-13;
+    ctl.relTolPcorrFinal = 0.0;
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl);
     solver.enableUf();            // Uf = interpolate(U): what CorrectPhi rebuilds the flux FROM
 

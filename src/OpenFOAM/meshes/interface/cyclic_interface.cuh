@@ -60,6 +60,33 @@ inline tensor rotationTensor(const vector& axis, scalar angle)
              t*a.x*a.z - s*a.y, t*a.y*a.z + s*a.x, c + t*a.z*a.z };
 }
 
+// A cyclic pair's face geometry, on its own transform: the weights, the delta (patchD - transform(forwardT, nbrD)), its
+// coefficients and the correction vectors, per face. ci is sized and carries forwardT.
+inline void layCyclicFaces(
+    CyclicInterface& ci,
+    const FvPatch& P,
+    const FvPatch& N,
+    const FvGeometry& g)
+{
+    for (label i = 0; i < P.size; ++i)
+    {
+        const vector nfo = g.Sf()[P.start + i] / g.magSf()[P.start + i];   // own outward unit normal
+        const vector nfn = g.Sf()[N.start + i] / g.magSf()[N.start + i];   // neighbour outward unit normal
+        const vector patchD = g.Cf()[P.start + i] - g.C()[P.faceCells[i]];
+        const vector nbrD   = g.Cf()[N.start + i] - g.C()[N.faceCells[i]];
+        const vector nbrDt  = ci.translational ? nbrD : dot(nbrD, transpose(ci.forwardT));  // transform(forwardT, nbrD)
+        const vector delta  = patchD - nbrDt;                              // delta = patchD - R*nbrD
+        const scalar di = dot(nfo, patchD), dni = dot(nfn, nbrD);
+        ci.weights[i]     = dni / (di + dni);
+        ci.deltaCoeffs[i] = 1.0 / std::fmax(dot(nfo, delta), 0.05 * mag(delta));
+        ci.corrVec[i] = nfo - delta * ci.deltaCoeffs[i];   // laplacian non-orth correction vector (k = nf - delta*dc)
+        ci.dOwn[i] = patchD;
+        ci.dNbr[i] = nbrD;   // linearUpwind face deltas (Cf-C_own ; Cf_nbr-C_nbr, un-rotated)
+        ci.delta[i] = delta;
+        if (i == 0) ci.separation = g.Cf()[N.start + i] - g.Cf()[P.start + i];
+    }
+}
+
 // Build the cyclic interfaces from the mesh. Faces are matched by stored order (OpenFOAM orders cyclic
 // patches so face i pairs with neighbour face i); the constant separation vector is recorded so callers
 // can verify the match geometrically.
@@ -158,26 +185,61 @@ inline std::vector<CyclicInterface> buildCyclicInterfaces(
             ci.forwardT = rotationTensor(a, angle);
         }
 
-        for (label i = 0; i < P.size; ++i)
-        {
-            const vector nfo = g.Sf()[P.start + i] / g.magSf()[P.start + i];   // own outward unit normal
-            const vector nfn = g.Sf()[N.start + i] / g.magSf()[N.start + i];   // neighbour outward unit normal
-            const vector patchD = g.Cf()[P.start + i] - g.C()[P.faceCells[i]];
-            const vector nbrD   = g.Cf()[N.start + i] - g.C()[N.faceCells[i]];
-            const vector nbrDt  = ci.translational ? nbrD : dot(nbrD, transpose(ci.forwardT));  // transform(forwardT, nbrD)
-            const vector delta  = patchD - nbrDt;                              // delta = patchD - R*nbrD
-            const scalar di = dot(nfo, patchD), dni = dot(nfn, nbrD);
-            ci.weights[i]     = dni / (di + dni);
-            ci.deltaCoeffs[i] = 1.0 / std::fmax(dot(nfo, delta), 0.05 * mag(delta));
-            ci.corrVec[i] = nfo - delta * ci.deltaCoeffs[i];   // laplacian non-orth correction vector (k = nf - delta*dc)
-            ci.dOwn[i] = patchD;
-            ci.dNbr[i] = nbrD;   // linearUpwind face deltas (Cf-C_own ; Cf_nbr-C_nbr, un-rotated)
-            ci.delta[i] = delta;
-            if (i == 0) ci.separation = g.Cf()[N.start + i] - g.Cf()[P.start + i];
-        }
+        layCyclicFaces(ci, P, N, g);
         out.push_back(std::move(ci));
     }
     return out;
+}
+
+// OpenFOAM's forwardT of a rotational cyclic patch, as cyclicPolyPatch::calcTransforms makes it on every movePoints
+// (cyclicPolyPatch.C:1001-1009): this patch is half0 and its neighbour half1 (:77-106); each half's face furthest from the
+// axis, (Cf - rotationCentre) ^ rotationAxis at the first largest magSqr (findFaceMaxRadius, :563-585), half1's negated,
+// both normalised; E0 = (axis, n0 ^ axis, n0) and E1 = (axis, -n1 ^ axis, -n1) by rows, revT = E1.T() & E0, forwardT =
+// revT.T() (:258-293); rotationAxis normalised as the patch's constructor does (:687-695). rotationCentre and rotationAxis
+// are the boundary file's and do not move with the mesh, so a rotational pair translated takes another transform here.
+inline tensor openfoamRotationalForwardT(
+    const PatchInfo& info,
+    const FvPatch& P,
+    const FvPatch& N,
+    const FvGeometry& g)
+{
+    const vector axis = info.rotationAxis / mag(info.rotationAxis);
+    const vector& ctr = info.rotationCentre;
+    auto faceMaxRadius = [&](const FvPatch& h)
+    {
+        vector best{0, 0, 0};
+        scalar bestMagSqr = -1;
+        for (label i = 0; i < h.size; ++i)
+        {
+            const vector n = cross(g.Cf()[h.start + i] - ctr, axis);
+            const scalar ms = magSqr(n);
+            if (ms > bestMagSqr)
+            {
+                best = n;
+                bestMagSqr = ms;
+            }
+        }
+        return best;
+    };
+    const vector r0 = faceMaxRadius(P);
+    const vector r1 = faceMaxRadius(N);
+    const vector n0 = r0 / mag(r0);
+    const vector n1 = (scalar(-1)*r1) / mag(r1);
+    const vector mn1 = scalar(-1)*n1;
+    const vector e0[3] = {axis, cross(n0, axis), n0};
+    const vector e1[3] = {axis, cross(mn1, axis), mn1};
+    auto c = [](const vector& v, int j)
+    {
+        return j == 0 ? v.x : (j == 1 ? v.y : v.z);
+    };
+    // revT[i][j] = sum_k E1[k][i]*E0[k][j], k in order (Tensor operator&); forwardT[i][j] = revT[j][i]
+    auto revT = [&](int i, int j)
+    {
+        return c(e1[0], i)*c(e0[0], j) + c(e1[1], i)*c(e0[1], j) + c(e1[2], i)*c(e0[2], j);
+    };
+    return {revT(0, 0), revT(1, 0), revT(2, 0),
+            revT(0, 1), revT(1, 1), revT(2, 1),
+            revT(0, 2), revT(1, 2), revT(2, 2)};
 }
 
 } // namespace brae

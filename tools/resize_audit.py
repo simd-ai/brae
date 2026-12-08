@@ -114,14 +114,21 @@ def kernels_of(text):
                     break
             e += 1
         body = text[k:e]
+        # EVERY parameter, in order: a launch's arguments are matched to them by position. Matching only the
+        # pointer parameters against the `.data()` arguments (the first version) shifted by one whenever a
+        # pointer went in as anything else -- `nullptr`, `cyc.nbr()`, `amiScalarGradientTurn(ami)` -- and then
+        # named the NEXT buffer as the accumulated one: #193 added such an argument ahead of `bp` and the
+        # audit reported `ffcOut` (resized, assigned, never accumulated) and stopped checking `bp`.
         names = []
+        pointers = []
         for p in params.split(','):
             p = p.strip()
             mm = re.search(r'(\w+)\s*$', p)
+            names.append(mm.group(1) if mm else '')
             if mm and '*' in p:
-                names.append(mm.group(1))
+                pointers.append(mm.group(1))
         acc, assign = set(), set()
-        for pn in names:
+        for pn in pointers:
             if (re.search(r'\b' + pn + r'\s*\[[^\]]*\]\s*\+=', body)
                     or re.search(r'atomicAdd\s*\(\s*&?\s*' + pn + r'\b', body)):
                 acc.add(pn)
@@ -189,15 +196,20 @@ def main(argv):
     # the kernel table is per translation unit; a launch only ever names a kernel in its own file or
     # one it includes, and every accumulating kernel in this tree is launched in the file that defines
     # it -- checked by reporting a launch whose kernel is unknown.
+    # A kernel's name is not unique across the tree (ddtKernel, epsReactionKernel and others live in several
+    # files' anonymous namespaces with different parameters), so a launch is matched to the kernel of ITS
+    # OWN file first, and to the first definition elsewhere only when its file defines none.
     table = {}
+    local = {}
     texts = {}
     for f in files:
         t = strip_comments(open(f, errors='ignore').read())
         texts[f] = t
-        for k, v in kernels_of(t).items():
+        local[f] = kernels_of(t)
+        for k, v in local[f].items():
             table.setdefault(k, v)
 
-    hits, carried, unknown = [], [], []
+    hits, carried, unknown, unmapped, untraced = [], [], [], [], []
     # (function, parameter index) whose buffer is accumulated into and never zeroed inside it: the
     # caller owns the zeroing, so every call site is a question this audit has to ask
     risky = {}
@@ -205,10 +217,11 @@ def main(argv):
         t = texts[f]
         for m in re.finditer(r'\b(\w+)\s*<<<([^>]*)>>>\s*\(', t):
             kname = m.group(1)
-            if kname not in table:
+            kern = local[f].get(kname, table.get(kname))
+            if kern is None:
                 unknown.append((f, kname))
                 continue
-            names, acc, assign = table[kname]
+            names, acc, assign = kern
             if not acc:
                 continue
             i = m.end() - 1
@@ -222,11 +235,13 @@ def main(argv):
                     if depth == 0:
                         break
                 j += 1
+            # brackets only: `<` and `>` are not, because `wsch->size()`, `nPairRanks > 1` and `i < n` sit in
+            # launch arguments and each one moved the depth and glued two arguments together
             args, depth, cur = [], 0, ''
             for ch in t[m.end():j]:
-                if ch in '(<[':
+                if ch in '([{':
                     depth += 1
-                elif ch in ')>]':
+                elif ch in ')]}':
                     depth -= 1
                 if ch == ',' and depth == 0:
                     args.append(cur.strip())
@@ -237,17 +252,16 @@ def main(argv):
             start = enclosing_function(t, m.start())
             before = t[start:m.start()]
             line = t[:m.start()].count('\n') + 1
+            if len(args) != len(names):
+                # a launch the audit cannot line up with its kernel is a site it did not check: say so
+                unmapped.append((os.path.relpath(f), t[:m.start()].count('\n') + 1, kname, len(args), len(names)))
+                continue
             for pn in sorted(acc):
-                if pn not in names:
-                    continue
-                k = names.index(pn)
-                # the pointer parameters are a subset of the parameter list, in order; map by counting
-                ptr_args = [a for a in args if '.data()' in a or a.endswith('data()')]
-                if k >= len(ptr_args):
-                    continue
-                arg = ptr_args[k]
+                arg = args[names.index(pn)]
                 bm = re.search(r'([\w.\->\[\]]+)\s*\.\s*data\s*\(\)\s*$', arg)
                 if not bm:
+                    # a raw pointer, nullptr or a call: no buffer this audit can follow
+                    untraced.append((os.path.relpath(f), t[:m.start()].count('\n') + 1, kname, pn, arg))
                     continue
                 buf = bm.group(1)
                 base = re.escape(buf)
@@ -353,12 +367,19 @@ def main(argv):
     if show_carried:
         for rel, line, kname, pn, buf, _ in carried:
             print('    %s:%d  %s += %s (%s)' % (rel, line, kname, pn, buf))
+    print('launches whose arguments do not line up with their kernel\'s parameters: %d' % len(unmapped))
+    for rel, line, kname, na, np_ in unmapped:
+        print('  * %s:%d  %s: %d arguments for %d parameters' % (rel, line, kname, na, np_))
+    print('accumulated into something that is not a buffer`s .data() (not followed): %d' % len(untraced))
+    if show_carried:
+        for rel, line, kname, pn, arg in untraced:
+            print('    %s:%d  %s += %s (%s)' % (rel, line, kname, pn, arg))
     keys = set(h[5] for h in hits)
     keys |= set('%s %s %s' % (os.path.basename(c[0]), c[2], c[3]) for c in crossed)
     stale = [a for a in allow if a not in keys]
     for a in sorted(stale):
         print('STALE ledger entry, no such site: %s' % a)
-    return 1 if (unlisted or unlisted_cross or stale) else 0
+    return 1 if (unlisted or unlisted_cross or stale or unmapped) else 0
 
 
 if __name__ == '__main__':

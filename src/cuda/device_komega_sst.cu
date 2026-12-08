@@ -774,6 +774,13 @@ void sstNutBoundaryK(
 // and CDkOmega's from the patch values of fvc::grad(k) and fvc::grad(omega): the cell's gradient with its normal part replaced by
 // the patch's snGrad (gaussGrad::correctBoundaryConditions), the snGrad of the valueFraction in force (an inletOutlet's inflow
 // face (ref - cell)*dc, its outflow 0; a fixed value (value - cell)*dc; zeroGradient 0). A coupled face (type 8) keeps its cell's.
+// An inletOutlet face no updateCoeffs has reached yet (ioFresh) has its constructor's coefficients, valueFraction 0 and refGrad 0
+// (inletOutletFvPatchField.C and the turbulentIntensityKineticEnergyInlet and turbulentMixingLength*Inlet constructors), so its
+// snGrad is 0 whatever its stored value: k's on the first iteration, whose updateCoeffs runs where kEqn is constructed, after F1.
+// It read (refValue - k_c)*dc there. MEASURED on the gate's S2 (validation/rhoTI, k 0.1 on the inlet as read against 9.375 in
+// the cells, iteration 1): F1 on the inlet faces 2.4e-16 to 2.0e-07 where OpenFOAM's is 0.017 to 1, and the k and omega
+// diagonals 4.5e-04 and 3.8e-04 off OpenFOAM in the inlet column through the faces' blended diffusivities (Arrhenius 6301685).
+// CONTROL BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1: the coefficients' snGrad on a fresh face, as before.
 //
 // THE DEFAULT SINCE BRIEF #15. It was an experiment (BRAE_SST_F1_PATCH, off), and the production path took the adjacent cell's F1
 // on every boundary face, so the laplacians' boundary diffusivities of k and omega were another blend: restarted on a 3-D duct
@@ -789,6 +796,8 @@ void f1FaceK(
     const label* __restrict__ typeO,
     const label* __restrict__ ioK,
     const label* __restrict__ ioO,
+    const label* __restrict__ freshK,
+    const label* __restrict__ freshO,
     const scalar* __restrict__ refK,
     const scalar* __restrict__ refO,
     const scalar* __restrict__ kb,
@@ -808,6 +817,7 @@ void f1FaceK(
     const scalar* __restrict__ nz,
     const scalar* __restrict__ dc,
     scalar nu,
+    const scalar* __restrict__ nuFace,
     scalar betaStar,
     scalar alphaOmega2,
     scalar* __restrict__ F1b)
@@ -818,8 +828,10 @@ void f1FaceK(
         return;
     }
     const int c = fc[bi];
-    const scalar snK = typeK[bi] == 0 ? scalar(0) : (((ioK && ioK[bi]) ? refK[bi] : kb[bi]) - kc[c]) * dc[bi];
-    const scalar snO = typeO[bi] == 0 ? scalar(0) : (((ioO && ioO[bi]) ? refO[bi] : ob[bi]) - oc[c]) * dc[bi];
+    const bool zeroK = typeK[bi] == 0 || (freshK && freshK[bi]);
+    const bool zeroO = typeO[bi] == 0 || (freshO && freshO[bi]);
+    const scalar snK = zeroK ? scalar(0) : (((ioK && ioK[bi]) ? refK[bi] : kb[bi]) - kc[c]) * dc[bi];
+    const scalar snO = zeroO ? scalar(0) : (((ioO && ioO[bi]) ? refO[bi] : ob[bi]) - oc[c]) * dc[bi];
     const scalar nK = nx[bi]*gkx[c] + ny[bi]*gky[c] + nz[bi]*gkz[c];
     const scalar nO = nx[bi]*gox[c] + ny[bi]*goy[c] + nz[bi]*goz[c];
     const scalar kbx = gkx[c] + nx[bi]*(snK - nK);
@@ -836,7 +848,8 @@ void f1FaceK(
     const scalar CD = twoA2 * dot / w;
     const scalar CDplus = fmax(CD, (scalar)1.0e-10);
     const scalar a  = (1.0 / betaStar) * sqrt(kk) / (w * yy);
-    const scalar b  = 500.0 * nu / (yy * yy * w);
+    const scalar nuf = nuFace ? nuFace[bi] : nu;   // compressible: this->mu()/this->rho_ on the face
+    const scalar b  = 500.0 * nuf / (yy * yy * w);
     const scalar cc = (4.0 * alphaOmega2) * kk / (CDplus * yy * yy);
     const scalar arg1 = fmin(fmin(fmax(a, b), cc), (scalar)10.0);
     const scalar a2 = arg1 * arg1;
@@ -862,7 +875,8 @@ void deviceF1OnPatch(
     scalar nu,
     const KOmegaSSTCoeffs& co,
     const DeviceBuffer<label>& wallFace,
-    DeviceBuffer<scalar>& F1b)
+    DeviceBuffer<scalar>& F1b,
+    const DeviceBuffer<scalar>* nuFace)
 {
     static const bool cellF1 = std::getenv("BRAE_CONTROL_SST_F1_CELL") != nullptr;
     static bool said = false;
@@ -878,11 +892,22 @@ void deviceF1OnPatch(
         throw std::runtime_error("brae: kOmegaSST's F1 on the boundary faces has " + std::to_string(wallFace.size())
                                  + " wall-face flags for " + std::to_string(nB) + " faces");
     }
+    if (nuFace && nuFace->size() != F1b.size())
+    {
+        throw std::runtime_error("brae: kOmegaSST's F1 on the boundary faces has " + std::to_string(nuFace->size())
+                                 + " face viscosities for " + std::to_string(nB) + " faces");
+    }
+    static const bool freshSnGrad = std::getenv("BRAE_CONTROL_SST_F1_FRESH_SNGRAD") != nullptr;
+    const label* freshK = (!freshSnGrad && dbK.ioFresh.size() == F1b.size()) ? dbK.ioFresh.data() : nullptr;
+    const label* freshO = (!freshSnGrad && dbOmega.ioFresh.size() == F1b.size()) ? dbOmega.ioFresh.data() : nullptr;
     f1FaceK<<<nBlocks(nB), TPB>>>(nB, dbOmega.faceCell.data(), dbK.bcType.data(), dbOmega.bcType.data(),
                                   dbK.ioMask.size() ? dbK.ioMask.data() : nullptr, dbOmega.ioMask.size() ? dbOmega.ioMask.data() : nullptr,
+                                  freshK,
+                                  freshO,
                                   dbK.refValue.data(), dbOmega.refValue.data(), kBnd.data(), omegaBnd.data(), wallFace.data(),
                                   yCell.data(), k.data(), omega.data(), gkx.data(), gky.data(), gkz.data(), gox.data(), goy.data(),
                                   goz.data(), dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), dbOmega.deltaCoeffs.data(), nu,
+                                  nuFace ? nuFace->data() : nullptr,
                                   co.betaStar, co.alphaOmega2, F1b.data());
     cudaCheck(cudaGetLastError(), "F1 on the boundary faces");
 }
@@ -1455,9 +1480,26 @@ void deviceKOmegaSSTCorrect(
         F1b.resize(nB);
         gatherCellToFaceK<<<nBlocks(nB), TPB>>>(nB, dbOmega.faceCell.data(), F1.data(), F1b.data());
         cudaCheck(cudaGetLastError(), "F1b");
-        // incompressible kOmegaSST (DES, DDES and IDDES with it); the compressible closure and kOmegaSSTLM keep the cell's F1 there
-        if (!rho && !gammaIntEff) deviceF1OnPatch(dbK, dbOmega, dbU, kbv, obv, y, k, omega, kgx, kgy, kgz, ogx, ogy, ogz, F1, nu, co,
-                                                  wall.isWallFace, F1b);
+        // kOmegaSST (DES, DDES and IDDES with it), incompressible and compressible; kOmegaSSTLM keeps the cell's F1 there. The
+        // compressible closure took the cell's F1 on every boundary face: F1's 500 nu/(y^2 omega) is this->mu()/this->rho_ there,
+        // mu_b/rho_b per face, which the kernel took as one scalar. The rhoSimpleFoam mirror's closure measured what that costs
+        // (kOmegaSST_cpp.cuh, F1Boundary): on rhoSST's inlet OpenFOAM's patch F1 0.5220 against the cells' 0.5291, the seed of a
+        // residual from iteration 2. CONTROL BRAE_CONTROL_SST_F1_CELL=1: the cell's F1, as before.
+        DeviceBuffer<scalar> nuFace;
+        if (rho && !gammaIntEff)
+        {
+            if (!rhoBnd || !muBnd || rhoBnd->size() != F1b.size() || muBnd->size() != F1b.size())
+            {
+                throw std::runtime_error(
+                    "brae: the compressible kOmegaSST closure needs rho and mu on every boundary face for F1's patch value "
+                    "(kOmegaSSTBase.C F1, this->mu()/this->rho_), and was given none");
+            }
+            nuFace.resize(nB);
+            nuFromMuRhoK<<<nBlocks(nB), TPB>>>(nB, muBnd->data(), rhoBnd->data(), nuFace.data());
+            cudaCheck(cudaGetLastError(), "nu on the boundary faces");
+        }
+        if (!gammaIntEff) deviceF1OnPatch(dbK, dbOmega, dbU, kbv, obv, y, k, omega, kgx, kgy, kgz, ogx, ogy, ogz, F1, nu, co,
+                                          wall.isWallFace, F1b, rho ? &nuFace : nullptr);
         if (stageDumpActive() && stageDumpFirstOnly("sstF1b"))
         {
             stageDump("stage_sstF1", F1);

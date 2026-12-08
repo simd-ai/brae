@@ -645,6 +645,10 @@ void deviceCyclicSnGrad(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& psi
                         DeviceBuffer<scalar>& out);
 // fvc::interpolate of a CELL field onto the cyclic faces: w*psi[own] + (1-w)*psi[nbr].
 void deviceCyclicFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& cell, DeviceBuffer<scalar>& out);
+// ...and of a CELL vector: w*U[own] + (1-w)*(forwardT & U[nbr]), the neighbour's vector turned on a rotational pair.
+void deviceCyclicVectorFaceValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& c0, const DeviceBuffer<scalar>& c1,
+                                 const DeviceBuffer<scalar>& c2, DeviceBuffer<scalar>& o0, DeviceBuffer<scalar>& o1,
+                                 DeviceBuffer<scalar>& o2);
 // OF patchNeighbourField() for a cyclic patch: the raw neighbour cell value per face (rotated by forwardT
 // on a rotational cyclic, which is why it takes all three components). For cellLimitedGrad's range.
 void deviceCyclicNbrValue(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& cell,
@@ -672,7 +676,9 @@ void deviceCyclicAddLinUpwindCorr(const DeviceCyclic& cyc, int comp,
 // caller does relaxSrc -= src (mirrors the internal deviceLaplacianCorr). The neighbour gradient ROTATES as a tensor:
 // grad((forwardT.U)_comp) = (forwardT . gradU[nbr] . forwardT^T)[comp][:], so it needs ALL 3 component gradients.
 // gammaCell = nuEff per cell (interpolated to the face by w). corr is the SAME buffer the internal corr was written to.
-// SCALAR overloads (k/epsilon/omega/nuTilda/he): one gradient, never rotated across the interface.
+// SCALAR overloads (k/epsilon/omega/nuTilda/he): one gradient. linearUpwind's neighbour half is the neighbour's
+// gradient dotted with its own delta, both in its frame: OpenFOAM's turned pair gives the same number. The laplacian
+// correction mixes the neighbour's gradient with the owner's, so on a rotational pair it turns it first.
 void deviceCyclicAddLinUpwindCorr(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& gx,
                                   const DeviceBuffer<scalar>& gy, const DeviceBuffer<scalar>& gz,
                                   DeviceBuffer<scalar>& corr);
@@ -682,7 +688,8 @@ void deviceCyclicAddLapCorr(const DeviceCyclic& cyc, const DeviceBuffer<scalar>&
 void deviceCyclicAddLapCorr(const DeviceCyclic& cyc, int comp, const DeviceBuffer<scalar>& gammaCell,
                             const DeviceBuffer<scalar>* gUx, const DeviceBuffer<scalar>* gUy,
                             const DeviceBuffer<scalar>* gUz, DeviceBuffer<scalar>& corr);
-// PRESSURE non-orth correction at the cyclic interface (SCALAR field p, no rotation). Per face ffc =
+// PRESSURE non-orth correction at the cyclic interface (SCALAR field p; on a rotational pair the neighbour's gradient
+// is turned, as cyclicFvPatchField::patchNeighbourField turns a vector). Per face ffc =
 // rAtU_face*magSf*(corrVec . grad(p)_face); adds -ffc to bp[own] (the -V*div pressure source) and returns ffc per
 // face in ffcOut so the caller can correct the continuity flux post-solve (cyc.phi -= ffcOut).
 void deviceCyclicLapCorrP(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& gammaCell,
