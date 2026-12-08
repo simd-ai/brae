@@ -169,6 +169,7 @@ public:
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
+    void updateNormalRamps();
     void updateFixedMean();
     // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
     // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
@@ -1042,6 +1043,11 @@ public:
     struct FixedMean { label start = 0, count = 0; scalar meanValue = 0; };
     void setFixedMean(std::vector<FixedMean> v) { fixedMean_ = std::move(v); }
     void setTimeVaryingP0(std::vector<TimeVaryingP0> v) { tvP0_ = std::move(v); }
+    // surfaceNormalFixedValue's `ramp`: U_b = (refValue*nf)*ramp(t) at every updateCoeffs of U
+    // (surfaceNormalFixedValueFvPatchVectorField.C:155-166). One entry per ramped patch, in DeviceBoundary face order;
+    // `base` is refValue*nf per face. Set by gpuSimpleFoam, the one driver that clears the reader's "ramp" refusal.
+    struct NormalRamp { label start = 0, count = 0; Function1 f; std::vector<vector> base; };
+    void setNormalRamps(std::vector<NormalRamp> v) { normalRamps_ = std::move(v); }
 
     // Build the list from a pressure field's parsed boundary entries. Shared so all three drivers wire
     // it identically -- three hand-rolled loops over patch offsets is how the copies in this codebase
@@ -1220,6 +1226,7 @@ private:
     std::vector<TimeVaryingP0> tvP0_;   // uniformTotalPressure p0(t), empty for constant p0
     std::vector<FanPressure>   fanP0_;  // fanPressure: p0 shifted by the fan curve each step
     std::vector<FixedMean>     fixedMean_;   // fixedMean: refValue re-derived from the adjacent cells each step
+    std::vector<NormalRamp>    normalRamps_;   // surfaceNormalFixedValue ramp(t), re-applied at each update of U
     scalar    deltaT_ = 0, deltaT0_ = 0;
     scalar    ocCoeff_ = 1;         // CrankNicolson off-centring (fvSchemes "CrankNicolson <oc>"); 0=Euler-like, 1=pure CN
     bool      cnWarm_  = false;     // CrankNicolson: the ddt0 recurrence has done its first (Euler-startup) update

@@ -681,6 +681,23 @@ inline void writePatchEntry(
     {
         os << "        refValue        ";
         writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+        // ...and its `ramp`, as OpenFOAM writes it after refValue (ramp_->writeData: a table as `ramp table;` and
+        // `rampCoeffs { values ...; }`, the form the reader takes back). Dropped, a restart ran without it.
+        if (d.hasRamp)
+        {
+            const auto& pts = d.rampFunction1.entries();
+            if (pts.size() > 1)
+            {
+                os << "        ramp            table;\n        rampCoeffs\n        {\n            values          "
+                   << pts.size() << "\n(\n";
+                for (const auto& e : pts) os << '(' << e.first << ' ' << e.second << ")\n";
+                os << ")\n;\n        }\n";
+            }
+            else
+            {
+                os << "        ramp            constant " << d.rampFunction1.value(0) << ";\n";
+            }
+        }
     }
     if (uniformTP && d.hasInletValue)
     {

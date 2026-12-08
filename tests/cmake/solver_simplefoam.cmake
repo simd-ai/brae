@@ -364,6 +364,10 @@ add_test(NAME turbinesiting_cuda_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/turbinesiting_cuda_vs_openfoam.sh
                  ${PROJECT_SOURCE_DIR}/validation/turbineSiting)
 set_tests_properties(turbinesiting_cuda_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 900)
+# surfaceNormalFixedValue's time ramp (simpleCar's airIntake) on the default driver, iteration by iteration, with the
+# iteration's time handed to the solver and the ramp echoed in the write
+add_test(NAME simple_surface_normal_ramp_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_surface_normal_ramp_vs_openfoam.sh)
+set_tests_properties(simple_surface_normal_ramp_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 2400)
 # the atmospheric boundary-layer conditions on the DEFAULT driver, iteration by iteration: the inlets as OpenFOAM's
 # inletOutlet (turbineSiting, and a pitzDaily outlet the flow leaves by) and the terrain's atmNutkWallFunction
 add_test(NAME simple_atm_boundary_layer_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_atm_boundary_layer_vs_openfoam.sh)

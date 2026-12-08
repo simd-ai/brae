@@ -342,6 +342,12 @@ struct PatchFieldData
     bool                normalRefUniform = false;
     scalar              normalRefUniformValue = 0;
     std::vector<scalar> normalRefValues;
+    // ...and the optional `ramp` Function1 of time that multiplies U_b at every updateCoeffs
+    // (surfaceNormalFixedValueFvPatchVectorField.C:63-65, :155-166). Parsed into rampFunction1; the marker
+    // unsupportedFunction1 = "ramp" stays set so that every driver refuses it unless it applies the ramp per
+    // step and clears the marker itself (gpuSimpleFoam, acceptNormalRamp).
+    Function1           rampFunction1;
+    bool                hasRamp = false;
     // timeVaryingMappedFixedValue: the external boundaryData points + values (read here; the BC maps them to the faces).
     bool                hasMapData = false;
     std::vector<vector> mapPoints;
@@ -1090,16 +1096,115 @@ inline FieldData<T> readField(const std::string& path)
                         ts.expect(";");
                     }
                     // `ramp` multiplies the normal-velocity BCs' value by a Function1 of time every
-                    // updateCoeffs (surfaceNormalFixedValueFvPatchVectorField.C:63-65). brae evaluates
-                    // no Function1 here, so the key is MARKED and the factory refuses by name -- it
-                    // used to fall into the unhandled-key skip, a constant inlet where the case asked
-                    // for a ramp.
+                    // updateCoeffs (surfaceNormalFixedValueFvPatchVectorField.C:63-65). The forms brae
+                    // evaluates -- `table ((t v) ...)` (linear, clamped), `constant v`, a bare number, and
+                    // OpenFOAM's written `ramp table;` + rampCoeffs -- are parsed into rampFunction1 and
+                    // MARKED "ramp": the factory refuses the patch by name unless the driver applies the
+                    // ramp per step and clears the mark (gpuSimpleFoam). Any other form is marked by its
+                    // name and refused everywhere.
                     else if (key == "ramp" && (p.type == "surfaceNormalFixedValue"
                                             || p.type == "uniformNormalFixedValue"))
                     {
-                        p.unsupportedFunction1 = "ramp";
-                        skipToSemicolon(ts, 0);
-                        ts.expect(";");
+                        const std::string m = ts.peek();
+                        if (m == "table")
+                        {
+                            ts.next();
+                            if (ts.peek() == ";")
+                            {
+                                ts.expect(";");
+                                if (!p.hasRamp) p.unsupportedFunction1 = "ramp table (no rampCoeffs entry)";
+                            }
+                            else
+                            {
+                                ts.expect("(");
+                                std::vector<std::pair<scalar, scalar>> pts;
+                                while (!ts.eof() && ts.peek() != ")")
+                                {
+                                    ts.expect("(");
+                                    const scalar tt = ts.nextScalar();
+                                    const scalar vv = ts.nextScalar();
+                                    ts.expect(")");
+                                    pts.emplace_back(tt, vv);
+                                }
+                                ts.expect(")");
+                                ts.expect(";");
+                                p.rampFunction1 = Function1::table(std::move(pts));
+                                p.hasRamp = true;
+                                p.unsupportedFunction1 = "ramp";
+                            }
+                        }
+                        else if (m == "constant" || isFoamNumber(m))
+                        {
+                            if (m == "constant") ts.next();
+                            const scalar v = ts.nextScalar();
+                            ts.expect(";");
+                            p.rampFunction1 = Function1::constant(v);
+                            p.hasRamp = true;
+                            p.unsupportedFunction1 = "ramp";
+                        }
+                        else
+                        {
+                            // a sine, a square, a dictionary-form Function1, ...: named, and its value skipped whole (a
+                            // dictionary carries no ';' after its '}')
+                            p.unsupportedFunction1 = (m == "{") ? std::string("ramp (a dictionary Function1)") : "ramp " + m;
+                            if (!skipToSemicolon(ts, 0))
+                            {
+                                ts.expect(";");
+                            }
+                        }
+                    }
+                    else if (key == "rampCoeffs" && (p.type == "surfaceNormalFixedValue"
+                                                  || p.type == "uniformNormalFixedValue"))
+                    {
+                        // the written table (TableBase::writeEntries), read as the p0Coeffs entry is: `values`,
+                        // and interpolationScheme/outOfBounds only at their defaults (linear, clamp)
+                        ts.expect("{");
+                        std::vector<std::pair<scalar, scalar>> pts;
+                        bool haveValues = false;
+                        std::string bad;
+                        while (!ts.eof() && ts.peek() != "}")
+                        {
+                            const std::string ck = ts.next();
+                            if (ck == "values")
+                            {
+                                if (isFoamNumber(ts.peek())) ts.next();
+                                ts.expect("(");
+                                while (!ts.eof() && ts.peek() != ")")
+                                {
+                                    ts.expect("(");
+                                    const scalar tt = ts.nextScalar();
+                                    const scalar vv = ts.nextScalar();
+                                    ts.expect(")");
+                                    pts.emplace_back(tt, vv);
+                                }
+                                ts.expect(")");
+                                ts.expect(";");
+                                haveValues = true;
+                            }
+                            else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                            {
+                                const std::string v = ts.next();
+                                ts.expect(";");
+                                const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                                if (!okv) bad = "ramp table " + ck + " " + v;
+                            }
+                            else
+                            {
+                                if (!skipToSemicolon(ts)) ts.expect(";");
+                            }
+                        }
+                        ts.expect("}");
+                        if (!bad.empty())
+                        {
+                            p.unsupportedFunction1 = bad;
+                        }
+                        else if (haveValues && (p.unsupportedFunction1.empty()
+                                             || p.unsupportedFunction1 == "ramp table (no rampCoeffs entry)"))
+                        {
+                            p.rampFunction1 = Function1::table(std::move(pts));
+                            p.hasRamp = true;
+                            p.unsupportedFunction1 = "ramp";
+                        }
                     }
                     // timeVaryingMappedFixedValue keys -- parsed where the STEADY scope can honour
                     // them, marked for refusal where it cannot (the factory throws on mapUnsupported).
