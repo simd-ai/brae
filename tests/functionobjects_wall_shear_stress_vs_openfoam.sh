@@ -316,6 +316,8 @@ do
     noeff=ok
     for f in $(cd "$W/$c-plain/$t" && ls)
     do
+        # the fields; uniform/ (the time's state, functionObjectProperties with the objects) is not the solution
+        [ -f "$W/$c-plain/$t/$f" ] || continue
         cmp -s "$W/$c/$t/$f" "$W/$c-plain/$t/$f" || noeff="$f differs"
     done
     [ "$noeff" = ok ] && say "$c: the run's own fields at $t byte for byte a run without the objects" ok || say "$c: no effect: $noeff" FAIL
