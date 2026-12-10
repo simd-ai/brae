@@ -773,8 +773,11 @@ Case readRhoCentralCase(const std::string& caseDir)
                 const FoamDict* d = patchDict(Udict, p.name);
                 const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
                 if (!d || !fd) refuse(w + ": its dictionary could not be read.");
-                for (const auto& nm : {std::pair<const char*, const char*>{"T", "T"}, {"rho", "rho"},
-                                       {"psi", "thermo:psi"}, {"mu", "thermo:mu"}, {"tauMC", "tauMC"}})
+                // an array of one type, not a braced list: CUDA 12.8's nvcc cannot deduce a list whose later entries are bare
+                // braces ("cannot deduce type of range", the x86_64 build in CUDA 12.8, 2026-12-10); CUDA 13's can
+                const std::pair<const char*, const char*> names[] = {{"T", "T"}, {"rho", "rho"}, {"psi", "thermo:psi"},
+                                                                     {"mu", "thermo:mu"}, {"tauMC", "tauMC"}};
+                for (const auto& nm : names)
                     if (d->wordOr(nm.first, nm.second) != nm.second)
                         refuse(w + " with " + nm.first + " `" + d->wordOr(nm.first, "") + "`; this port reads "
                                "rhoCentralFoam's own `" + nm.second + "`.");
@@ -806,8 +809,10 @@ Case readRhoCentralCase(const std::string& caseDir)
                 const std::string w = "T patch '" + p.name + "' is `smoluchowskiJumpT`";
                 const FoamDict* d = patchDict(Tdict, p.name);
                 if (!d) refuse(w + ": its dictionary could not be read.");
-                for (const auto& nm : {std::pair<const char*, const char*>{"U", "U"}, {"rho", "rho"},
-                                       {"psi", "thermo:psi"}, {"mu", "thermo:mu"}})
+                // an array of one type, as maxwellSlipU's above (CUDA 12.8)
+                const std::pair<const char*, const char*> names[] = {{"U", "U"}, {"rho", "rho"}, {"psi", "thermo:psi"},
+                                                                     {"mu", "thermo:mu"}};
+                for (const auto& nm : names)
                     if (d->wordOr(nm.first, nm.second) != nm.second)
                         refuse(w + " with " + nm.first + " `" + d->wordOr(nm.first, "") + "`; this port reads "
                                "rhoCentralFoam's own `" + nm.second + "`.");
