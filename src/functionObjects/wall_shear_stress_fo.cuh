@@ -66,6 +66,9 @@ struct WallShearStressContext
     bool master = true;
     // this rank's directory of a time (on a partition processor<rank>/<time>), where the field file goes
     std::function<std::string(const std::string&)> fieldPath;
+    // the patches as the field's file names and types them, one for one with the solver's (a partition's processor patches under
+    // OpenFOAM's procBoundary names); unset, the solver's own
+    std::function<std::vector<FvPatch>(const std::vector<FvPatch>&)> filePatches;
 };
 
 inline WallShearStressContext wallShearStressContext(
@@ -267,7 +270,12 @@ public:
                 std::printf("    writing field %s\n", fieldName_.c_str());
             }
             const std::string path = (ctx_.fieldPath ? ctx_.fieldPath(timeName) : ctx_.caseDir + "/" + timeName) + "/" + fieldName_;
-            writeWallShearStressField(path, fieldName_, timeName, *patches_, selected_, faces_.patchOffset, values_,
+            const std::vector<FvPatch> inFile = ctx_.filePatches ? ctx_.filePatches(*patches_) : *patches_;
+            if (inFile.size() != patches_->size())
+            {
+                throw std::logic_error("wallShearStress " + name_ + ": the file's patches are not the solver's one for one");
+            }
+            writeWallShearStressField(path, fieldName_, timeName, inFile, selected_, faces_.patchOffset, values_,
                                       ctx_.controlDictPrecision);
         }
         // gMinMax a patch: the min and max of its faces' values, each component apart, reduced over the ranks
