@@ -181,6 +181,10 @@ set_tests_properties(simple_force_sampling PROPERTIES SKIP_RETURN_CODE 77 TIMEOU
 # two controls, the lifecycle's times against OpenFOAM's own run, the restart's layout, and the refusals
 add_test(NAME functionobjects_forces_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/functionobjects_forces_vs_openfoam.sh)
 set_tests_properties(functionobjects_forces_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# functionObjects::wallShearStress against OpenFOAM v2412's on the same fields, on simpleFoam's three cases and a pimpleFoam one:
+# every patch's type and values, the file's layout, the .dat rows, two controls, the lifecycle's times, a refusal
+add_test(NAME functionobjects_wall_shear_stress_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/functionobjects_wall_shear_stress_vs_openfoam.sh)
+set_tests_properties(functionobjects_wall_shear_stress_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS slow)
 # V2 on Spalart-Allmaras with a `calculated` nut patch (the boxy5 UAV's inlet_front): it took kEpsilon's nut
 # path and stopped on the empty epsilon boundary. It must run, and match the shipped `freestream` arrangement.
 add_test(NAME sa_v2_calculated_nut COMMAND ${PROJECT_SOURCE_DIR}/tests/sa_v2_calculated_nut.sh)
