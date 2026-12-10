@@ -11,7 +11,8 @@
 //
 // WHAT IS WRITTEN. writeFields (default true): the field wallShearStress (<name>:wallShearStress under useNamePrefix, the
 // functionObject's scopedName) in the time's directory, as GeometricField::write writes OpenFOAM's: dimensions [0 2 -2 0 0 0 0] (devReff's), internalField uniform (0 0 0), a selected wall its values, every
-// other patch `calculated` with value uniform (0 0 0) (the field is built zero and only the selected walls are assigned),
+// other patch `calculated` with value uniform (0 0 0) (the field is built zero and only the selected walls are assigned; a patch
+// with no face on the rank nonuniform List<vector> 0(), as Field::writeEntry writes an empty list, Field.C:734),
 // empty, symmetry, symmetryPlane, wedge, cyclic, cyclicSlip and nonuniformTransformCyclic their type alone (their patch fields
 // write no value: emptyFvPatchField.C, fvPatchField::write, cyclicFvPatchField.C:244), processor and processorCyclic their type
 // and value uniform (0 0 0) (coupledFvPatchField.C:218). A value list is `uniform` where it has values all the same, else
@@ -198,7 +199,9 @@ inline void writeWallShearStressField(
         {
             const bool coupled = p.type == "processor" || p.type == "processorCyclic";
             out << "        type            " << (coupled ? p.type : std::string("calculated")) << ";\n        value           ";
-            writeValueEntry(out, &zero, 1);
+            // the patch's own zeros: uniform where it has faces, OpenFOAM's empty list where it has none on this rank (a partition's
+            // outlet, which brae wrote uniform (0 0 0): Arrhenius 6434527, np 2 and np 4)
+            writeValueEntry(out, &zero, p.size > 0 ? 1 : 0);
         }
         out << "    }\n";
     }
