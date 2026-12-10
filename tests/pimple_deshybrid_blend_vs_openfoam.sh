@@ -53,6 +53,9 @@
 # DESHYBRID_INTERFACE_LINEARUPWIND 3.2e-02 (HC) to 1.2e-01 (HA); AMI_LINEARUPWIND_PRODUCT 2.1e-03 (HA), 8.5e-03 (LA).
 # Develop fee91152 fails every arm: HS 3.5e-02, H0 1.2e-02, HH 7.3e-03, HC 9.9e-02, HC0 9.3e-02, HA 4.4e-01, HA0 2.3e-01,
 # LA 8.5e-03.
+# HAN, HAG: DEShybrid's nutLim on AMI, under the same bound BC (see `nutlim` below). CONTROL
+# BRAE_CONTROL_DESHYBRID_NUTLIM_AS_WRITTEN=1 on HAN: the integer read as written (brae before: U 1.3e-02 off OpenFOAM on the
+# private layer's DEShybrid steps arm, nutLim written 10).
 # BRAE_DHB_BOUND=report prints every figure and judges none (how the bound is measured); BRAE_DHB_KEEP keeps the work.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
@@ -400,16 +403,30 @@ variant "$W/cyc" hc1 1 1
 variant "$W/ami" ha 0 1
 variant "$W/ami" ha0 0 0
 variant "$W/ami" ha1 1 1
+# HAN, HAG: the sensor with DEShybrid's optional seventh number, nutLim (the GAM extension above 1), on AMI, whose Smagorinsky nut
+# is not zero where the flow shears (M's and CYC's SpalartAllmarasDES nut stays 0 from nuTilda 0, where nutLim changes nothing).
+# Written `10`, an integer: OpenFOAM v2412 reads it with readScalarOrDefault, whose token::scalarToken() on an integer token is a
+# parse error that does not stop the run, and 0 (scalar.C:43-58, tokenI.H:698-711): the extension off, as without the number.
+# Written `10.0`: the extension on
+nutlim()   # <variant> <nutLim as written>
+{
+    sed -i -E "s/(DEShybrid linear linearUpwind grad\(U\) delta 0\.65 1 [0-9.]+ 0 1 1);/\1 $2;/" "$W/$1/system/fvSchemes"
+    grep -q -E "delta 0\.65 1 [0-9.]+ 0 1 1 $2;" "$W/$1/system/fvSchemes" || { echo "FAIL: setting nutLim in $1"; exit 1; }
+}
+variant "$W/ami" han 0 1
+nutlim han 10
+variant "$W/ami" hag 0 1
+nutlim hag 10.0
 rm -rf "$W/la"
 cp -r "$W/ami" "$W/la"
 sed -i -E 's/div\(phi,U\) +Gauss DEShybrid [^;]*;/div(phi,U)      Gauss linearUpwind grad(U);/' "$W/la/system/fvSchemes"
 grep -q 'div(phi,U)      Gauss linearUpwind grad(U);' "$W/la/system/fvSchemes" || { echo "FAIL: staging LA"; exit 1; }
-for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1 la; do
+for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1 han hag la; do
     cp -r "$W/$v" "$W/$v.of"
     ofrun "$W/$v.of" &
 done
 wait
-for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1 la; do
+for v in hs h0 hh h1 hc hc0 hc1 ha ha0 ha1 han hag la; do
     [ "$(tlist "$W/$v.of" | tr ',' '\n' | grep -c .)" -eq 6 ] || { echo "FAIL: OpenFOAM wrote $(tlist "$W/$v.of") in $v, not six steps"; exit 1; }
 done
 red "premise: OpenFOAM on M, the factor held at 0 against 1" "$BM" "$W/h1.of" "$W/h0.of"
@@ -421,6 +438,8 @@ red "premise: OpenFOAM on CYC, the sensor against the factor held at 0" "$BC" "$
 red "premise: OpenFOAM on AMI, the factor held at 0 against 1" "$BC" "$W/ha1.of" "$W/ha0.of"
 red "premise: OpenFOAM on AMI, the sensor against the factor held at 1" "$BC" "$W/ha1.of" "$W/ha.of"
 red "premise: OpenFOAM on AMI, the sensor against the factor held at 0" "$BC" "$W/ha0.of" "$W/ha.of"
+red "premise: OpenFOAM on AMI, nutLim 10.0 against none (the GAM extension moves the sensor)" "$BC" "$W/ha.of" "$W/hag.of"
+judge "premise: OpenFOAM on AMI, nutLim written 10 against none (read as 0)" "$BC" "$W/ha.of" "$W/han.of"
 
 # ---- the arms -------------------------------------------------------------------------------------------------------------
 arm()   # <label> <bound> <variant> [control ...]: brae against OpenFOAM, then each control red
@@ -446,6 +465,8 @@ arm "HC0: CYC, the factor held at 0" "$BC" hc0 DESHYBRID_DEFERRED DESHYBRID_INTE
 arm "HA: AMI, the sensor" "$BC" ha DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND AMI_LINEARUPWIND_PRODUCT
 arm "HA0: AMI, the factor held at 0" "$BC" ha0 DESHYBRID_DEFERRED DESHYBRID_INTERFACE_LINEARUPWIND
 arm "LA: AMI, Gauss linearUpwind grad(U)" "$BC" la AMI_LINEARUPWIND_PRODUCT
+arm "HAN: AMI, the sensor, nutLim written 10" "$BC" han DESHYBRID_NUTLIM_AS_WRITTEN
+arm "HAG: AMI, the sensor, nutLim 10.0" "$BC" hag
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

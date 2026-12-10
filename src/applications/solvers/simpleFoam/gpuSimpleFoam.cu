@@ -40,6 +40,7 @@
 #include "frozen_bc_guard.cuh"
 #include "brae_time.cuh"
 #include "forces_fo.cuh"   // OF functionObjects::forces and forceCoeffs, every step, on the device
+#include "wall_shear_stress_fo.cuh"   // OF functionObjects::wallShearStress, on the device
 #include "scalar_transport_fo.cuh"   // OF functionObjects::scalarTransport, on the device flux   // OF Time/functionObjectList lifecycle, owned centrally (not per solver)
 
 #include <algorithm>
@@ -331,6 +332,15 @@ int main(int argc, char** argv)
             [&](const std::string& foName, const FoamDict& fd) -> std::unique_ptr<FunctionObject>
             {
                 return ForcesFO::make(foName, fd, true, forcesCtx);
+            });
+        // OF functionObjects::wallShearStress (wall_shear_stress_fo.cuh): on the boundary fields forces reads, the field written into
+        // the time's directory and the patches' min and max under postProcessing/, as OpenFOAM writes them
+        const WallShearStressContext wssCtx = wallShearStressContext(caseDir, timeRegistry, controlDict);
+        foTypes.emplace_back(
+            "wallShearStress",
+            [&](const std::string& foName, const FoamDict& fd) -> std::unique_ptr<FunctionObject>
+            {
+                return WallShearStressFO::make(foName, fd, wssCtx);
             });
         time.readFunctionObjects(controlDict, foTypes);
         const int   endTime   = controlDict.intOr("endTime", 1000);

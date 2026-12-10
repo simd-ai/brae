@@ -61,4 +61,14 @@ std::vector<double> deviceForcePatchSums(
     const DeviceForceFaces& faces,
     const DeviceForceFields& fields);
 
+// functionObjects::wallShearStress's value on each selected face (wallShearStress.C calcShearStress, the incompressible branch):
+//     ssp = (-Sf/magSf) & Reff_b,   Reff_b = (-nuEff_b)*devTwoSymm(gradU_b)
+// Reff is linearViscousStress::devRhoReff, (-(alpha*rho*nuEff))*devTwoSymm(fvc::grad(U)) with alpha and rho one, which
+// Stokes (laminar) inherits too; devTwoSymm is TensorI.H's: sph = (2/3)*tr(G), the diagonal 2*G_ii - sph, the off-diagonal
+// G_ij + G_ji. gradU_b is the corrected boundary gradient above (correctGrad false: the cell's, the control). The faces in
+// the selection's order, three doubles a face. Host vector of 3*nFaces; p, rho and the origin are not read.
+std::vector<double> deviceWallShearStress(
+    const DeviceForceFaces& faces,
+    const DeviceForceFields& fields);
+
 } // namespace brae
