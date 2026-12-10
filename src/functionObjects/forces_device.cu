@@ -123,6 +123,75 @@ void forcePatchSumsKernel(
         for (int k = 0; k < 12; ++k) out[12 * patch + k] = part[k][0];
 }
 
+// one thread a selected face: forcePatchSumsKernel's boundary gradient, then calcShearStress's arithmetic in OpenFOAM's order
+__global__
+void wallShearStressKernel(
+    int nFaces,
+    const label* __restrict__ bnd,
+    const scalar* __restrict__ Sf,
+    const label* __restrict__ faceCellB,
+    const scalar* __restrict__ dcB,
+    const scalar* __restrict__ UBx,
+    const scalar* __restrict__ UBy,
+    const scalar* __restrict__ UBz,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ gradU,
+    long long nCells,
+    const scalar* __restrict__ nuEffB,
+    int correctGrad,
+    double* __restrict__ out)
+{
+    const int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= nFaces)
+    {
+        return;
+    }
+    const label b = bnd[f];
+    const label c = faceCellB[b];
+    const double dc = dcB[b];
+    const double S[3] = {Sf[3 * f], Sf[3 * f + 1], Sf[3 * f + 2]};
+    const double magS = sqrt(S[0] * S[0] + S[1] * S[1] + S[2] * S[2]);
+    const double nh[3] = {S[0] / magS, S[1] / magS, S[2] / magS};
+    // gradU_b = gradU_c + n*(snGrad - (n & gradU_c)), snGrad = (U_b - U_c)*deltaCoeffs (gaussGrad::correctBoundaryConditions)
+    const double sn[3] = {dc * (UBx[b] - Ux[c]), dc * (UBy[b] - Uy[c]), dc * (UBz[b] - Uz[c])};
+    double G[9];
+    for (int k = 0; k < 9; ++k)
+    {
+        G[k] = gradU[static_cast<long long>(k) * nCells + c];
+    }
+    double nG[3];
+    for (int j = 0; j < 3; ++j)
+    {
+        nG[j] = nh[0] * G[j] + nh[1] * G[3 + j] + nh[2] * G[6 + j];
+    }
+    if (correctGrad)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            for (int j = 0; j < 3; ++j)
+            {
+                G[3 * i + j] += nh[i] * (sn[j] - nG[j]);
+            }
+        }
+    }
+    // Reff = (-nuEff)*devTwoSymm(G): sph = (2/3)*tr(G); diagonal 2*G_ii - sph, off-diagonal G_ij + G_ji (G at 3*i + j)
+    const double sph = (2.0 / 3.0) * (G[0] + G[4] + G[8]);
+    const double m = -nuEffB[b];
+    const double Rxx = m * (2 * G[0] - sph);
+    const double Rxy = m * (G[1] + G[3]);
+    const double Rxz = m * (G[2] + G[6]);
+    const double Ryy = m * (2 * G[4] - sph);
+    const double Ryz = m * (G[5] + G[7]);
+    const double Rzz = m * (2 * G[8] - sph);
+    // (-Sf/magSf) & Reff: the negated face area vector over its magnitude, dotted with the symmetric tensor (SymmTensorI.H)
+    const double v[3] = {-S[0] / magS, -S[1] / magS, -S[2] / magS};
+    out[3 * f] = v[0] * Rxx + v[1] * Rxy + v[2] * Rxz;
+    out[3 * f + 1] = v[0] * Rxy + v[1] * Ryy + v[2] * Ryz;
+    out[3 * f + 2] = v[0] * Rxz + v[1] * Ryz + v[2] * Rzz;
+}
+
 } // namespace
 
 std::vector<double> deviceForcePatchSums(
@@ -143,6 +212,43 @@ std::vector<double> deviceForcePatchSums(
         fields.rhoP, fields.rhoV, fields.pRef, fields.correctGrad ? 1 : 0, fields.origin.x, fields.origin.y, fields.origin.z, sums.data());
     cudaCheck(cudaGetLastError(), "forcePatchSums");
     return sums.host();
+}
+
+std::vector<double> deviceWallShearStress(
+    const DeviceForceFaces& faces,
+    const DeviceForceFields& fields)
+{
+    std::vector<double> out(static_cast<std::size_t>(3 * faces.nFaces), 0.0);
+    if (faces.nFaces == 0)
+    {
+        return out;
+    }
+    if (!fields.faceCellB || !fields.dcB || !fields.UB[0] || !fields.U[0] || !fields.gradU || !fields.nuEffB || fields.nCells <= 0)
+    {
+        throw std::logic_error("deviceWallShearStress: a field the face values read is missing");
+    }
+    DeviceBuffer<double> values(out.size());
+    const int threads = 256;
+    const int blocks = (faces.nFaces + threads - 1) / threads;
+    wallShearStressKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
+        faces.nFaces,
+        faces.bnd.data(),
+        faces.Sf.data(),
+        fields.faceCellB,
+        fields.dcB,
+        fields.UB[0],
+        fields.UB[1],
+        fields.UB[2],
+        fields.U[0],
+        fields.U[1],
+        fields.U[2],
+        fields.gradU,
+        static_cast<long long>(fields.nCells),
+        fields.nuEffB,
+        fields.correctGrad ? 1 : 0,
+        values.data());
+    cudaCheck(cudaGetLastError(), "wallShearStress");
+    return values.host();
 }
 
 } // namespace brae

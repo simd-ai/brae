@@ -713,6 +713,9 @@ public:
         scalar rhoV,
         scalar pRef,
         const vector& origin);
+    // functionObjects::wallShearStress on the given faces (wall_shear_stress_fo.cuh): (-Sf/magSf) & devReff at each, three doubles
+    // a face in the selection's order, from the same boundary fields as forcePatchSums
+    std::vector<double> wallShearStress(const DeviceForceFaces& faces);
     std::vector<scalar> nutBoundary() const
     {
         return nutBndAll_.size() ? nutBndAll_.host() : std::vector<scalar>();
@@ -1104,6 +1107,11 @@ public:
     void setGammaIntddt0(const std::vector<scalar>& v) { gammaIntddt0_.copyFrom(v); }
 
 private:
+    // the boundary fields forcePatchSums and wallShearStress read, as the step left them (forces_device.cuh's DeviceForceFields:
+    // fvc::grad(U), U and p at the faces, nuEff there), handed to `use` while they live; `who` names the object in a refusal
+    void boundaryStressFields(
+        const char* who,
+        const std::function<void(DeviceForceFields&)>& use);
     const std::vector<FvPatch>& fvp_;
     DeviceSimpleControls ctl_;
     // refreshNutBoundary's nuEff at the boundary faces, for the next momentum assembly to take once

@@ -2632,14 +2632,11 @@ SimplecSnGrad simplecSnGrad(
         refreshNutBoundary();
     }
 
-    std::vector<double> DeviceSimpleSolver::forcePatchSums(
-        const DeviceForceFaces& faces,
-        scalar rhoP,
-        scalar rhoV,
-        scalar pRef,
-        const vector& origin)
+    void DeviceSimpleSolver::boundaryStressFields(
+        const char* who,
+        const std::function<void(DeviceForceFields&)>& use)
     {
-        if (compressible_) throw std::runtime_error("functionObjects forces: not carried on a compressible driver");
+        if (compressible_) throw std::runtime_error(std::string("functionObjects ") + who + ": not carried on a compressible driver");
         // fvc::grad(U) under the case's grad(U) scheme, the same two forms the turbulence model takes it in
         DeviceBuffer<scalar> gradU;
         deviceGradU(dm_, dbU_, Uk_[0], Uk_[1], Uk_[2], gradU, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
@@ -2680,7 +2677,7 @@ SimplecSnGrad simplecSnGrad(
         else if (ctl_.turbulent)
         {
             if (nutBndAll_.size() != nuBndConst_.size())
-                throw std::logic_error("functionObjects forces: the boundary nut has not been made (no step has run)");
+                throw std::logic_error(std::string("functionObjects ") + who + ": the boundary nut has not been made (no step has run)");
             deviceAxpy(1.0, nutBndAll_, nuEffB);
         }
         DeviceForceFields fl;
@@ -2695,10 +2692,6 @@ SimplecSnGrad simplecSnGrad(
         fl.gradU = gradU.data();
         fl.nCells = nC_;
         fl.nuEffB = nuEffB.data();
-        fl.rhoP = rhoP;
-        fl.rhoV = rhoV;
-        fl.pRef = pRef;
-        fl.origin = origin;
         static const bool cellGrad = std::getenv("BRAE_CONTROL_FORCES_GRAD_CELL") != nullptr;
         if (cellGrad)
         {
@@ -2707,7 +2700,53 @@ SimplecSnGrad simplecSnGrad(
             said = true;
             fl.correctGrad = false;
         }
-        return deviceForcePatchSums(faces, fl);
+        use(fl);
+    }
+
+    std::vector<double> DeviceSimpleSolver::forcePatchSums(
+        const DeviceForceFaces& faces,
+        scalar rhoP,
+        scalar rhoV,
+        scalar pRef,
+        const vector& origin)
+    {
+        std::vector<double> sums;
+        boundaryStressFields(
+            "forces",
+            [&](DeviceForceFields& fl)
+            {
+                fl.rhoP = rhoP;
+                fl.rhoV = rhoV;
+                fl.pRef = pRef;
+                fl.origin = origin;
+                sums = deviceForcePatchSums(faces, fl);
+            });
+        return sums;
+    }
+
+    // CONTROL BRAE_CONTROL_WSS_NU_ONLY=1: nu alone at the wall, nut left out of nuEff (the gate's witness that the turbulent
+    // viscosity reaches the values)
+    std::vector<double> DeviceSimpleSolver::wallShearStress(const DeviceForceFaces& faces)
+    {
+        static const bool nuOnly = std::getenv("BRAE_CONTROL_WSS_NU_ONLY") != nullptr;
+        std::vector<double> values;
+        boundaryStressFields(
+            "wallShearStress",
+            [&](DeviceForceFields& fl)
+            {
+                if (nuOnly)
+                {
+                    static bool said = false;
+                    if (!said)
+                    {
+                        std::printf("  *** CONTROL BRAE_CONTROL_WSS_NU_ONLY: wallShearStress takes nu alone at the wall. This run is deliberately wrong. ***\n");
+                    }
+                    said = true;
+                    fl.nuEffB = nuBndConst_.data();
+                }
+                values = deviceWallShearStress(faces, fl);
+            });
+        return values;
     }
 
     void DeviceSimpleSolver::applyMappedStart(int field)
