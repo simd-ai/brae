@@ -1488,8 +1488,10 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                                                          "different length scale:\n  " + ln);
                             }
                         }
-                        // the numbers, in OF's read order: CDES U0 L0 sigmaMin sigmaMax OmegaLim [nutLim]
+                        // the numbers, in OF's read order: CDES U0 L0 sigmaMin sigmaMax OmegaLim [nutLim], and whether each
+                        // is written as an integer (no '.', no exponent: OpenFOAM's tokenizer makes it a label token)
                         std::vector<scalar> num;
+                        std::vector<bool> integer;
                         for (const char* c = rest.c_str(); *c; )
                         {
                             if (std::isdigit((unsigned char)*c)
@@ -1497,7 +1499,9 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                             {
                                 char* e = nullptr;
                                 num.push_back(std::strtod(c, &e));
-                                c = e ? e : c + 1;
+                                const char* end = e ? e : c + 1;
+                                integer.push_back(std::string(c, end).find_first_of(".eE") == std::string::npos);
+                                c = end;
                             }
                             else ++c;
                         }
@@ -1510,6 +1514,22 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                         d.CDES = num[0]; d.U0 = num[1]; d.L0 = num[2];
                         d.sigmaMin = num[3]; d.sigmaMax = num[4]; d.OmegaLim = num[5];
                         d.nutLim = (num.size() > 6) ? num[6] : scalar(1);
+                        // OpenFOAM reads the six with readScalar, which takes an integer (Scalar.C operator>>, token::number),
+                        // and nutLim with readScalarOrDefault, which returns token::scalarToken(): on an integer token that is a
+                        // parse error that does not stop the run, and 0 (scalar.C:43-58, tokenI.H:698-711, token.C:48-53). An
+                        // integer nutLim is therefore 0 in OpenFOAM v2412, which leaves nut as it is (as 1 does): the GAM
+                        // extension off. brae read 10 as 10: U 1.3e-02 off OpenFOAM on the private steps gate's DEShybrid arm
+                        // (`... 1 1 10`), 6.6e-16 with `10.0` (Arrhenius 6434529, 6435823). TEST CONTROL
+                        // BRAE_CONTROL_DESHYBRID_NUTLIM_AS_WRITTEN=1: an integer nutLim taken as written, as before
+                        if (num.size() > 6 && integer[6] && !std::getenv("BRAE_CONTROL_DESHYBRID_NUTLIM_AS_WRITTEN"))
+                        {
+                            noticeDefaulted("divSchemes/div(phi,U)",
+                                            "DEShybrid's nutLim is written as an integer (" + std::to_string(static_cast<long long>(num[6]))
+                                            + "); OpenFOAM v2412 cannot read an integer there (readScalarOrDefault) and takes 0, "
+                                            "which leaves the GAM extension off. brae takes 0 too. Write it with a decimal point "
+                                            "(e.g. 10.0) for the extension.");
+                            d.nutLim = scalar(0);
+                        }
                         if (d.U0 <= 0 || d.L0 <= 0)
                             throw std::runtime_error("brae: DEShybrid U0 and L0 must be > 0 (OF checkValues).");
                         if (d.sigmaMin < 0 || d.sigmaMin > 1 || d.sigmaMax < 0 || d.sigmaMax > 1)
