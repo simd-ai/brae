@@ -436,8 +436,11 @@ def b_atm_nutk(fx, base):
     then max(nutw, 0) only under boundNut (atmNutkWallFunctionFvPatchScalarField.C:44-104), whose dictionary default is
     false (:160). Arm nut_walls: the law of the wall, wrong form nutkWallFunction's. Arm nut_walls_unbounded: the
     default left as it is, where the law gives a negative nut. The fixture's first cells sit at yPlus ~ 500, so
-    yPlus*kappa ~ 210 (more in rhoCentralFoam's faster channel) and no z0 that a terrain has makes log(Edash) larger; z0 = 1e-300 does (log ~ 690), so OpenFOAM's
-    wall nut is about -0.7 nu there. Its wrong form is the same wall with boundNut true, which a reader whose default is
+    yPlus*kappa ~ 210 (more in rhoCentralFoam's faster channel), and no z0 that a terrain has makes log(Edash) larger:
+    z0 = 1e-150 left rhoCentralFoam's wall nut positive. The arm writes z0 1e-300, which OpenFOAM's tokenizer reads as
+    0 (|x| <= VSMALL rounds to zero: ISstream.C:782, Scalar.C:104-109, doubleScalar.H:64), so Edash is infinite and
+    OpenFOAM's wall nut is exactly -nu (its output writes z0 constant 0). The arm thereby also witnesses brae's reading
+    of that underflow. Its wrong form is the same wall with boundNut true, which a reader whose default is
     true runs (brae's was, foam_field_reader.cuh, until 2026-12-14)"""
     walls_ = walls(fx)
     unb = [('nut', p, 'type atmNutkWallFunction; z0 uniform 1e-300; value uniform 0;') for p in walls_]
