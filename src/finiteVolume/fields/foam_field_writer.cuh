@@ -477,6 +477,82 @@ inline void writeWallFunctionEntries(
     }
 }
 
+// The generic family's own entries (U14), as each one's write() emits them: uniformFixedGradient's uniformGradient
+// (uniformFixedGradientFvPatchField.C:170-180), uniformInletOutlet's uniformInletValue (uniformInletOutletFvPatchField.C
+// :180-186), uniformMixed's three (uniformMixedFvPatchField.C:247-266), scaledFixedValue's scale and refValue dictionary
+// (scaledFixedValueFvPatchField.C:182-192), fixedProfile's profile, direction and origin (fixedProfileFvPatchField.C
+// :143-151). Each PatchFunction1 in the ConstantField form (`uniform`/`nonuniform`), each Function1 as `constant`
+template <typename T>
+inline void writeGenericEntries(
+    std::ostream& os,
+    const PatchFieldData<T>& d)
+{
+    if (d.genericType == "uniformFixedGradient")
+    {
+        os << "        uniformGradient ";
+        writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
+    }
+    else if (d.genericType == "uniformInletOutlet")
+    {
+        os << "        uniformInletValue constant ";
+        formatFoamValue(os, d.inletUniformValue);
+        os << ";\n";
+    }
+    else if (d.genericType == "uniformMixed")
+    {
+        if (d.hasUmValue)
+        {
+            os << "        uniformValue    ";
+            writeFieldValue(os, d.refValueUniform, d.refValueUniformValue, d.refValues);
+        }
+        if (d.hasUmGradient)
+        {
+            os << "        uniformGradient ";
+            writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
+        }
+        if (d.hasUmFraction)
+        {
+            os << "        uniformValueFraction ";
+            writeFieldValue(os, d.vfUniform, d.vfUniformValue, d.vfValues);
+        }
+    }
+    else if (d.genericType == "scaledFixedValue")
+    {
+        os << "        scale           constant " << d.scale << ";\n";
+        os << "        refValue\n        {\n            type            fixedValue;\n            value           ";
+        writeFieldValue(os, d.scaledRefUniform, d.scaledRefUniformValue, d.scaledRefValues);
+        os << "        }\n";
+    }
+    if (d.genericType == "fixedProfile" && d.hasProfile)
+    {
+        os << "        profile         " << (d.profileIsPolynomial ? "polynomial" : "table") << " (";
+        if (d.profileIsPolynomial)
+        {
+            for (const auto& term : d.profilePolynomial)
+            {
+                os << "(";
+                formatFoamValue(os, term.first);
+                os << " ";
+                formatFoamValue(os, term.second);
+                os << ") ";
+            }
+        }
+        else
+        {
+            for (const auto& e : d.profileTable)
+            {
+                os << "(" << e.first << " ";
+                formatFoamValue(os, e.second);
+                os << ") ";
+            }
+        }
+        os << ");\n";
+        os << "        direction       ";
+        formatFoamValue(os, d.profileDirection);
+        os << ";\n        origin          " << d.profileOrigin << ";\n";
+    }
+}
+
 template <typename T>
 inline void writePatchEntry(
     std::ostream& os,
@@ -487,7 +563,11 @@ inline void writePatchEntry(
     const std::string* extra = nullptr)   // entries a solver writes for this patch, before `value`; null: none
 {
     os << "    " << name << "\n    {\n";
-    os << "        type            " << (d.type.empty() ? "zeroGradient" : d.type) << ";\n";
+    // the generic family (U14) is read into its base class's slots and type; it is written under the case's own type,
+    // with the entries that type's write() emits (writeGenericEntries), so OpenFOAM and brae read it back as the case gave it
+    os << "        type            " << (!d.genericType.empty() ? d.genericType
+                                         : (d.type.empty() ? std::string("zeroGradient") : d.type)) << ";\n";
+    writeGenericEntries(os, d);
     // totalPressure, totalTemperature and waveTransmissive echo the entries OpenFOAM's readers require, under their own
     // names, so OpenFOAM restarts from brae's output. totalPressureFvPatchScalarField::write emits rho, psi, gamma and p0
     // in every form (.C:238-248), and its dictionary constructor REQUIRES p0: this wrote the psi form alone so (milestone
