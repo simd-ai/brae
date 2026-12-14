@@ -282,6 +282,20 @@ public:
         const std::vector<scalar>& /*rhop*/,
         scalar                     /*time*/ = std::numeric_limits<scalar>::quiet_NaN()) {}
 
+    // THE FILE'S `value` UNTIL THE FIRST UPDATE, for a class whose evaluate() is OpenFOAM's updateCoeffs. OpenFOAM's
+    // dictionary constructor of such a condition reads the `value` entry when there is one and evaluates only when there
+    // is none (uniformNormalFixedValueFvPatchVectorField.C:60-63, rotatingWallVelocityFvPatchVectorField.C:63-67,
+    // MappedFile through timeVaryingMappedFixedValueFvPatchField.C), and nothing evaluates a field as it is read
+    // (GeometricField.C:500-535, readFields :53-73): createPhi's fvc::flux(U) and turbulence->validate()'s fvc::grad(U)
+    // read the file's value, and the condition's own value replaces it at the first fvMatrix constructed on the field
+    // (fvMatrix.C:396). A driver that has evaluated the field calls startFromValue() on every patch to put the file's
+    // value back, builds its device boundary from that, and hands firstUpdateValues() to the device at the first
+    // assembly (DeviceSimpleSolver::applyMappedStart). A class that keeps no file value, or has none, does nothing.
+    virtual void startFromValue() {}
+    virtual bool startPending() const { return false; }
+    // the values the first update gives, while the file's value stands; the current value otherwise
+    virtual const std::vector<T>& firstUpdateValues() const { return value_; }
+
     // OF's turbulent inlets RECOMPUTE their refValue in updateCoeffs, from the patch fields as they stand
     // at that moment -- they do not carry the value the case file was written with:
     //   turbulentIntensityKineticEnergyInlet:      refValue = 1.5*intensity^2*magSqr(Up)
@@ -494,6 +508,11 @@ public:
     // Mixed (Robin) BC support for the device builder (bcCategory 5): the per-face valueFraction (null = not mixed)
     // and the freestream sign (true = velocity vf=0.5-0.5 U.n/|U|, false = pressure vf=0.5+0.5 U.n/|U|).
     virtual const std::vector<scalar>* valueFractionPtr() const { return nullptr; }
+    // True where the dictionary constructor leaves valueFraction 1 on an inletOutlet-derived patch
+    // (atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}FvPatchField.C: `valueFraction() = 1`), whose snGrad() before the
+    // first updateCoeffs is then (refValue - patchInternalField)*deltaCoeffs; inletOutlet's own is 0
+    // (inletOutletFvPatchField.C:78-79), and so is that snGrad. The construction state, whatever updates followed.
+    virtual bool constructedFullyFixed() const { return false; }
     virtual bool mixedVelocitySign() const { return true; }
     // fixedGradient's prescribed normal gradient; null for every other BC, so the device refGrad stays 0
     // and zeroGradient behaves exactly as before.
@@ -882,6 +901,39 @@ public:
         storing_ = true;
         this->setStoredValues(form());
         storing_ = false;
+        // the update has replaced the file's value (startFromValue)
+        startPending_ = false;
+    }
+
+    // uniformNormalFixedValue's `value` entry. OpenFOAM's dictionary constructor reads it and evaluates only without one
+    // (uniformNormalFixedValueFvPatchVectorField.C:56-63, readValueEntry), so createPhi's flux and validate()'s grad(U)
+    // read it, and the condition's refValue*nf replaces it at the first fvMatrix on U (fvMatrix.C:396). Never given for
+    // surfaceNormalFixedValue: its constructor forms refValue*nf whatever the file says
+    // (surfaceNormalFixedValueFvPatchVectorField.C:57-68). MEASURED on the bc_rows channel (uniformValue -12 against a
+    // value (10 0 0)): simpleFoam p 6.6e-03 and pimpleFoam k 2.3e-04 from OpenFOAM at step 20 when the formed value
+    // stood from the start, 2e-11 with the value entry set to the formed one (Arrhenius 6698956, 6700367).
+    // CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: the formed value from the start, as before.
+    void setStartValue(std::vector<vector> v)
+    {
+        startValue_ = std::move(v);
+    }
+    void startFromValue() override
+    {
+        static const bool atConstruction = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
+        if (atConstruction || startPending_ || startValue_.size() != static_cast<std::size_t>(this->patch_.size))
+        {
+            return;
+        }
+        firstUpdate_ = form();
+        storing_ = true;
+        this->setStoredValues(startValue_);
+        storing_ = false;
+        startPending_ = true;
+    }
+    bool startPending() const override { return startPending_; }
+    const std::vector<vector>& firstUpdateValues() const override
+    {
+        return startPending_ ? firstUpdate_ : this->value();
     }
     bool autoMapComplete() const override { return true; }
     void autoMap(const FvPatchFieldMapping& pm, const std::vector<vector>& internal) override
@@ -968,6 +1020,9 @@ private:
     bool ramped_ = false;
     scalar rampFactor_ = 1;
     std::vector<scalar> refValue_;   // per face, as OpenFOAM keeps it
+    std::vector<vector> startValue_;    // uniformNormalFixedValue's `value` entry, empty without one
+    std::vector<vector> firstUpdate_;   // refValue*nf, while the file's value stands (startPending_)
+    bool startPending_ = false;
 };
 
 // flowRateInletVelocity (OF flowRateInletVelocityFvPatchVectorField). The default (extrapolateProfile
@@ -1193,7 +1248,7 @@ public:
     }
 
     // the file's value, standing until the first update, for a solver that hands the mapped values over then
-    void startFromValue()
+    void startFromValue() override
     {
         static const bool atConstruction = std::getenv("BRAE_CONTROL_MAPPED_AT_CONSTRUCTION") != nullptr;
         if (atConstruction || startValue_.empty() || startPending_)
@@ -1204,8 +1259,9 @@ public:
         this->setStoredValues(startValue_);
         startPending_ = true;
     }
-    bool startPending() const { return startPending_; }
+    bool startPending() const override { return startPending_; }
     const std::vector<T>& mappedValues() const { return startPending_ ? mapped_ : this->value(); }
+    const std::vector<T>& firstUpdateValues() const override { return mappedValues(); }
     void takeMapped()
     {
         if (startPending_)
@@ -1311,17 +1367,17 @@ private:
     bool                startPending_ = false;
 };
 
-// startFromValue on every timeVaryingMappedFixedValue patch of a field's patch list (see the class)
+// startFromValue on every patch of a field's patch list (fvPatchField::startFromValue): the file's value back on each
+// condition that reads it in OpenFOAM's dictionary constructor and that brae evaluated at construction --
+// timeVaryingMappedFixedValue, uniformNormalFixedValue, rotatingWallVelocity -- until the solver's first update of
+// the field. Only a driver that hands firstUpdateValues() over at that update may call it (DeviceSimpleSolver's two,
+// simpleFoam and pimpleFoam); any other would hold the file's value for good.
 template <typename T, typename PatchList>
 inline void startMappedFromValue(PatchList& boundary)
 {
     for (auto& pf : boundary)
     {
-        auto* tvm = dynamic_cast<TimeVaryingMappedPatchField<T>*>(pf.get());
-        if (tvm)
-        {
-            tvm->startFromValue();
-        }
+        static_cast<fvPatchField<T>*>(pf.get())->startFromValue();
     }
 }
 
@@ -2377,7 +2433,9 @@ public:
     void seedValueFraction(scalar f)
     {
         vf_.assign(vf_.size(), f);
+        ctorFullyFixed_ = (f == scalar(1));
     }
+    bool constructedFullyFixed() const override { return ctorFullyFixed_; }
     bool mixedVelocitySign() const override { return velocitySign_; }
     // OF mixed coeffs with refGrad = 0 (host correctness; the device blends the same way in its kernels):
     // OF mixedFvPatchField::snGrad() = lerp(refGrad, (refValue - patchInternalField)*deltaCoeffs,
@@ -2462,6 +2520,7 @@ private:
     bool                velocitySign_;  // true: vf=0.5-0.5 U.n/|U| (velocity); false: 0.5+0.5 ... (pressure)
     bool                freestream_;    // this class also serves the plain `mixed`/mixedEnergy shape
     bool                vfUpdated_ = false;   // has a real valueFraction been computed yet?
+    bool                ctorFullyFixed_ = false;   // seedValueFraction(1): the constructor's valueFraction is 1
 
     std::vector<T> refGrad_;
 };
@@ -4215,9 +4274,11 @@ public:
     // ...AND THE FORM THAT STARTS FROM THE FILE'S OWN `value`, which is what OpenFOAM does when the entry is
     // there: `if (!this->readValueEntry(dict)) { updateCoeffs(); }`
     // (rotatingWallVelocityFvPatchVectorField.C:62-68) -- it reads the written value and does NOT compute, so
-    // that value stands until the first updateCoeffs of the run. brae puts updateCoeffs in evaluate() below,
-    // so seeding the base here and letting the first evaluate replace it is the same sequence. A written
-    // value used to be REFUSED by name, which stopped RAS/mixerVesselAMI, whose `shaft` patch has one.
+    // that value stands until the first updateCoeffs of the run. brae puts updateCoeffs in evaluate() below, and
+    // a driver evaluates U as soon as it is built, so the value is put back by startFromValue() where the driver
+    // hands the first update over at its first assembly (the two DeviceSimpleSolver drivers); any other driver
+    // starts from the wall velocity, as it did. A written value used to be REFUSED by name, which stopped
+    // RAS/mixerVesselAMI, whose `shaft` patch has one.
     RotatingWallVelocityPatchField(
         const FvPatch& p,
         const vector& origin,
@@ -4226,10 +4287,12 @@ public:
         bool fileUniform,
         const vector& fileUniformValue,
         std::vector<vector> fileValues)
-        : FixedValuePatchField<vector>(p, fileUniform, fileUniformValue, std::move(fileValues)),
+        : FixedValuePatchField<vector>(p, fileUniform, fileUniformValue, fileValues),
           origin_(origin),
           axis_(axis),
-          omega_(omega)
+          omega_(omega),
+          startValue_(fileUniform ? std::vector<vector>(static_cast<std::size_t>(p.size), fileUniformValue)
+                                  : std::move(fileValues))
     {
     }
     void evaluate(const std::vector<vector>& internal) override
@@ -4244,6 +4307,31 @@ public:
         storing_ = true;
         this->setStoredValues(wallVelocity(this->patch_, origin_, axis_, omega_));
         storing_ = false;
+        // the update has replaced the file's value (startFromValue)
+        startPending_ = false;
+    }
+
+    // The file's `value` until the first update (fvPatchField::startFromValue). MEASURED on the bc_rows channel (the top
+    // wall turning, value (0 0 0)): simpleFoam p 3.3e-06 and pimpleFoam nut 1.6e-05 from OpenFOAM at step 20 with the
+    // wall velocity from the start, 2e-11 with the value entry set to it (Arrhenius 6698956, 6700367).
+    // CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: the wall velocity from the start, as before.
+    void startFromValue() override
+    {
+        static const bool atConstruction = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
+        if (atConstruction || startPending_ || startValue_.size() != static_cast<std::size_t>(this->patch_.size))
+        {
+            return;
+        }
+        firstUpdate_ = wallVelocity(this->patch_, origin_, axis_, omega_);
+        storing_ = true;
+        this->setStoredValues(startValue_);
+        storing_ = false;
+        startPending_ = true;
+    }
+    bool startPending() const override { return startPending_; }
+    const std::vector<vector>& firstUpdateValues() const override
+    {
+        return startPending_ ? firstUpdate_ : this->value();
     }
 
 private:
@@ -4268,6 +4356,9 @@ private:
     vector origin_;
     vector axis_;
     scalar omega_;
+    std::vector<vector> startValue_;    // the `value` entry, empty when the file has none
+    std::vector<vector> firstUpdate_;   // the wall velocity, while the file's value stands (startPending_)
+    bool startPending_ = false;
 };
 
 template <typename T>
@@ -4808,7 +4899,30 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 + (d.type == "surfaceNormalFixedValue" ? "refValue" : "uniformValue") + " entry "
                 "OpenFOAM requires. Building would silently run U_b = 0.");
         if constexpr (std::is_same_v<T, vector>)
-            return std::make_unique<SurfaceNormalFixedValuePatchField>(p, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+        {
+            auto sn = std::make_unique<SurfaceNormalFixedValuePatchField>(p, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+            // uniformNormalFixedValue keeps its `value` entry until the first update (see setStartValue)
+            if (d.type == "uniformNormalFixedValue" && d.hasValue)
+            {
+                if (d.valueUniform)
+                {
+                    sn->setStartValue(std::vector<vector>(static_cast<std::size_t>(p.size), d.uniformValue));
+                }
+                else if (d.values.size() == static_cast<std::size_t>(p.size))
+                {
+                    sn->setStartValue(d.values);
+                }
+                else
+                {
+                    // readValueEntry assigns the list at the patch's size (fvPatchField.C:47-52, Field::assign), which
+                    // fails on another
+                    throw std::runtime_error("brae: uniformNormalFixedValue on patch " + p.name + " has a `value` of "
+                                             + std::to_string(d.values.size()) + " values for "
+                                             + std::to_string(p.size) + " faces. OpenFOAM refuses this too.");
+                }
+            }
+            return sn;
+        }
         else throw std::runtime_error("brae: surfaceNormalFixedValue/uniformNormalFixedValue is a velocity (vector) BC");
     }
     if (d.type == "timeVaryingMappedFixedValue")   // boundaryData profile mapped (planar by default) -> fixedValue

@@ -366,9 +366,22 @@ inline DeviceWallData buildDeviceWallData(
     const GeometricField<vector>& U,
     const std::vector<char>& wfPatch = {})
 {
+    // A wall patch that holds its file `value` until its first update (startFromValue: uniformNormalFixedValue,
+    // rotatingWallVelocity) gives the wall functions the value that update forms: OpenFOAM's wall functions read U's
+    // patch value at the turbulence correction (omegaWallFunction's G from Uw.snGrad()), after the first momentum
+    // assembly's updateCoeffs has set it (rotatingWallVelocityFvPatchVectorField.C:116-138). The file's value here held a
+    // rotating wall at it for the whole run: k on the bc_rows wall 0.46 (simpleFoam) and 0.38 (pimpleFoam) off OpenFOAM
+    // (Arrhenius 6703936).
     std::vector<std::vector<vector>> wallU(fvp.size());
     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
-        if (fvp[pi].type == "wall") wallU[pi] = U.boundary[pi]->value();
+    {
+        if (fvp[pi].type != "wall")
+        {
+            continue;
+        }
+        const fvPatchField<vector>& pf = *U.boundary[pi];
+        wallU[pi] = pf.startPending() ? pf.firstUpdateValues() : pf.value();
+    }
     return buildDeviceWallData(m, g, fvp, wallU, wfPatch);
 }
 

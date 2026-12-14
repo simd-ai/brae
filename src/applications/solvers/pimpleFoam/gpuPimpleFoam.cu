@@ -569,8 +569,8 @@ try
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
     refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     GeometricField<vector> U = buildField<vector>(UFd, fvp, nC); U.evaluateBoundary();
-    // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update (DeviceSimpleSolver::applyMappedStart):
-    // createPhi's flux below reads it, as OpenFOAM's does
+    // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until U's
+    // first update (DeviceSimpleSolver::applyMappedStart): createPhi's flux below reads it, as OpenFOAM's does
     startMappedFromValue<vector>(U.boundary);
     const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh

@@ -1575,6 +1575,9 @@ private:
     // skips assignable patches, and inletOutlet is one). Costs three zero-gradient evaluations per
     // corrector, so it is gated on the case actually having such a patch.
     bool   hasInletOutletU_ = false;
+    // U's assignable fixedGradient faces (1) on the uncoupled boundary layout: HbyA's patch value there is its cell's
+    bool   hasFixedGradientU_ = false;
+    DeviceBuffer<label> fgHbyAMaskU_;
     bool   hasMixed_ = false;
     // U's STORED patch values (OpenFOAM's U.boundaryField(): what the last evaluate left), on the uncoupled
     // boundary layout, for the freestream family. freestreamVelocity and freestreamPressure take their
@@ -1611,6 +1614,13 @@ private:
     bool ioStoredU() const { return UbIo_[0].size() > 0; }
     // U's patch values as read, for kOmegaSST's validate() alone: empty once the first iteration begins
     DeviceBuffer<scalar> UbRead_[3];
+    // ...and, per face, the value whose difference from the cell is the patch's snGrad() under its constructor's coefficients
+    DeviceBuffer<scalar> UbReadSn_[3];
+    // k's and epsilon|omega's inletOutlet faces whose constructor leaves valueFraction 0, for ioFresh at the update points
+    std::vector<label> ioFreshCtor_[2];
+    static std::vector<label> ioFreshAtConstruction(
+        const GeometricField<scalar>& f,
+        const std::vector<FvPatch>& fvp);
     bool   hasWedge_ = false;   // any wedge (axisymmetric constraint) U patch -> per-step rotated value                                  // any freestreamVelocity/Pressure (mixed) patch present
     bool   hasPiov_ = false;                                   // any pressureInletOutletVelocity (directionMixed) patch present
     bool   hasSym_ = false;                                    // any slip/symmetry patch present (general normal)
