@@ -1,6 +1,7 @@
 // interFoam's pressure corrector -- see inter_peqn_cpp.cuh for the provenance and for the four things
 // in it that are interFoam's own.
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "fvc_reconstruct_cpp.cuh"
 #include "inter_set_rdeltat_cpp.cuh"   // interpolateRDeltaT: localEuler's face rDeltaT
 #include <cmath>
@@ -410,6 +411,9 @@ void updatePressurePatchesFromVelocity(
     const std::vector<std::vector<scalar>>* rhoBnd,
     const std::vector<FvPatch>& patches)
 {
+    // freestreamPressure's updateCoeffs in the same constructor: its valueFraction from U's patch values
+    // (inter_freestream_cpp.cuh)
+    updateFreestreamValueFraction(p_rgh.boundary, U, patches);
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         // bcCategory 7 is totalPressure, the one p_rgh patch type here that reads the velocity

@@ -1636,6 +1636,42 @@ void volPatch(
         listEntry(os, 8, "Ks", *Ks, precision);
         listEntry(os, 8, "value", value, precision);
     }
+    // atmNutkWallFunctionFvPatchScalarField.C:222-227: nutWallFunction's write -- type, [U], the coefficients that
+    // differ (nutWallFunctionFvPatchScalarField.C:188-195) -- then its own writeLocalEntries (.C:108-119): boundNut
+    // when it is not false (a bool written as a label, bool.C:60-66), z0 through its PatchFunction1's writeData --
+    // then the value. nutkWallFunction's write is skipped, so there is NO blending entry.
+    else if (type == "atmNutkWallFunction")
+    {
+        if (!bc.atmNutkZ0())
+        {
+            refuseWrite(field, p, "the patch object carries no z0");
+        }
+        if (hasCoordinateScaling(*pd, "z0"))
+        {
+            refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
+        }
+        wordEntry(os, 8, "type", type);
+        const std::string UName = leafWord(*pd, "U", "");
+        if (!UName.empty())
+        {
+            wordEntry(os, 8, "U", UName);
+        }
+        wallCoefficientEntries(os, *pd, precision);
+        if (bc.atmNutkBoundNut())
+        {
+            keyword(os, 8, "boundNut");
+            os << "1;\n";
+        }
+        constantFunction1Entry<scalar>(
+            os,
+            field,
+            p,
+            *pd,
+            "z0",
+            true,
+            precision);
+        listEntry(os, 8, "value", value, precision);
+    }
     // fixedGradientFvPatchField.C:237-241: fvPatchField's write -- type, [patchType], the dictionary
     // constructor running readDict through fvPatchField's (fvPatchField.C:155) -- and the gradient. NO value:
     // OpenFOAM recomputes it from the gradient on a restart (fixedGradientFvPatchField.C dictionary

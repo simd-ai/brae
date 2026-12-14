@@ -23,6 +23,7 @@
 #include "interface_compression_cpp.cuh"
 #include "inter_uniform_fixed_value_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "inter_ueqn_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "two_phase_mixture_cpp.cuh"
@@ -2866,6 +2867,12 @@ RunReport runInterFoamDevice(
                         + f.alphaName + "`. OpenFOAM looks the named field up and stops without it.");
                 f.U.boundary[pi]->updatePhaseMean(f.alpha1.boundary[pi]->value(), f.U.internal, g.Sf(), g.magSf());
             }
+        }
+        // a freestreamVelocity's updateCoeffs: at the assembly and wherever the patch is no longer updated(),
+        // from the value the last evaluate left on it, before this call's evaluate (inter_freestream_cpp.cuh)
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            updateFreestreamValueFraction(f.U.boundary, f.U, fvp);
         }
         if (call != DeviceUBoundaryCall::assembly)
         {

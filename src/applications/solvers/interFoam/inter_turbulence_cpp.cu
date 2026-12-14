@@ -301,12 +301,14 @@ void requireSstWalls(
         const bool nutIsWallFn = nutType.rfind("nut", 0) == 0 || nutType.rfind("atmNut", 0) == 0;
         // nutkRoughWallFunction is carried too (kOmegaSST_cpp.cu correctNutField dispatches on the patch's
         // class, nut_wall_function.cu transcribes its calcNut); RAS/DTCHull names it on the hull
-        const bool nutCarried = (nutType == "nutkWallFunction" || nutType == "nutkRoughWallFunction");
+        // ...and atmNutkWallFunction (atmNutkWallFunctionFvPatchScalarField.C:44-103, atmNutkWallValue) on both loops
+        const bool nutCarried = (nutType == "nutkWallFunction" || nutType == "nutkRoughWallFunction"
+                              || nutType == "atmNutkWallFunction");
         if (nutIsWallFn && !nutCarried)
             throw std::runtime_error(
                 std::string(WHO) + "nut patch `" + p.name + "` carries `" + nutType + "`. The "
-                "kOmegaSST closure has nutkWallFunction and nutkRoughWallFunction; the rest of the family "
-                "are different functions of different inputs and are not substituted.");
+                "kOmegaSST closure has nutkWallFunction, nutkRoughWallFunction and atmNutkWallFunction; the rest "
+                "of the family are different functions of different inputs and are not substituted.");
         if (nutIsWallFn && !wall)
             throw std::runtime_error(
                 std::string(WHO) + "nut patch `" + p.name + "` carries `" + nutType + "` and its patch "
@@ -315,7 +317,8 @@ void requireSstWalls(
         if (wall && (!nutCarried || omegaType != "omegaWallFunction"))
             throw std::runtime_error(
                 std::string(WHO) + "wall patch `" + p.name + "` carries nut `" + nutType + "` and omega `"
-                + omegaType + "`. The kOmegaSST closure evaluates nutkWallFunction (or nutkRoughWallFunction) "
+                + omegaType + "`. The kOmegaSST closure evaluates nutkWallFunction (or nutkRoughWallFunction, "
+                "atmNutkWallFunction) "
                 "and omegaWallFunction on every `wall` patch; a wall without them would get values "
                 "OpenFOAM does not compute there.");
         if (!wall && omegaType == "omegaWallFunction")
@@ -348,7 +351,10 @@ void requireSstWalls(
             // nutkRoughWallFunction's constructor reads and VALIDATES `blending` through nutkWallFunction's
             // (nutkWallFunctionFvPatchScalarField.C:216) and its calcNut never consults it: any of OpenFOAM's
             // five words runs, an unknown one is OpenFOAM's FatalIOError (wallFunctionBlenders.C:40-46)
-            if (isNut && nutType == "nutkRoughWallFunction")
+            // atmNutkWallFunction derives from nutkWallFunction the same way (atmNutkWallFunctionFvPatchScalarField.H:
+            // 129-131, its dictionary constructor through nutkWallFunction's, .C:159) and its calcNut does not
+            // consult the blending either
+            if (isNut && (nutType == "nutkRoughWallFunction" || nutType == "atmNutkWallFunction"))
             {
                 const std::string& w = b->wfBlending;
                 if (!w.empty() && w != "stepwise" && w != "max" && w != "binomial" && w != "exponential"
@@ -770,7 +776,8 @@ InterTurbulence readInterTurbulence(
                 // the kind the DEVICE closure reads: its wall-nut dispatch runs a rough wall through
                 // nutkRoughWallValue (kOmegaSST.cu), as the host's correctNutField does
                 t.nutWallKind[pi] = t.nut.boundary[pi]->nutkRoughKs() ? static_cast<int>(NutWall::NutkRough)
-                                                                       : static_cast<int>(NutWall::Nutk);
+                                  : t.nut.boundary[pi]->atmNutkZ0()   ? static_cast<int>(NutWall::AtmNutk)
+                                                                      : static_cast<int>(NutWall::Nutk);
             }
             for (const std::string* name : {&t.k.boundary[pi]->fluxName(), &t.omega.boundary[pi]->fluxName()})
             {

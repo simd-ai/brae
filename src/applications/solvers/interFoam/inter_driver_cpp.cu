@@ -9,6 +9,7 @@
 #include "inter_correct_phi_cpp.cuh"
 #include "inter_solve_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "time_controls.cuh"
 #include "foam_field_reader.cuh"
@@ -1458,6 +1459,9 @@ RunReport runInterFoam(
                     // step has just moved the flux: measured on damBreak, alpha 8.4e-11 from OpenFOAM
                     // and the p_rgh residuals 5e-07 from step two without it, 1.2e-12 with.
                     updateVelocityPatchesFromCells(f.U, patches);
+                    // ...and a freestreamVelocity's valueFraction, from its own stored value
+                    // (inter_freestream_cpp.cuh)
+                    updateFreestreamValueFraction(f.U.boundary, f.U, patches);
 
                     // UEqn.H uses mixture.surfaceTensionForce(), which reads the K the LAST
                     // mixture.correct() left -- it does not recompute one. An extra pass here would
@@ -1772,6 +1776,8 @@ RunReport runInterFoam(
                     pin.controlIgnoreUpdatedLag = opmvIgnoreLag;
                     pin.uUpdateCoeffsFromCells = [&]()
                     {
+                        // ...and a freestreamVelocity's, from the value the last evaluate left on the patch
+                        updateFreestreamValueFraction(f.U.boundary, f.U, patches);
                         if (opmvFrozen) return;
                         for (std::size_t pi = 0; pi < patches.size(); ++pi)
                         {

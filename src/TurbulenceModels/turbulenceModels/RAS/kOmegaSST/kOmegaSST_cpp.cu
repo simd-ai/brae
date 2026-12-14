@@ -1203,6 +1203,30 @@ void correctNutField(
         // the patch's current value -- the previous correctNut's, or the file's before the first -- because
         // its limiter is relative to it; the stored value is never reset between calls (the fixedValue
         // operator= is empty, so the field assignment above does not touch it).
+        // atmNutkWallFunction, on the same dispatch: calcNut from the patch's own z0 and boundNut
+        // (atmNutkWallFunctionFvPatchScalarField.C:44-103), the near-wall cell's k, the wall distance and the
+        // patch's own Cmu and kappa. Every face is overwritten; the stored value is not read.
+        if (const std::vector<scalar>* z0 = nutField.boundary[pi]->atmNutkZ0())
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const scalar Cmu25 = std::sqrt(std::sqrt(nwc.Cmu));
+            const bool boundNut = nutField.boundary[pi]->atmNutkBoundNut();
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                nutw[f] = atmNutkWallValue(Cmu25,
+                                           k.internal[static_cast<std::size_t>(patches[pi].faceCells[i])],
+                                           yWall[pi][f],
+                                           nuw[f],
+                                           (*z0)[f],
+                                           nwc.kappa,
+                                           boundNut);
+            }
+            nutField.boundary[pi]->setValue(nutw);
+            continue;
+        }
         const std::vector<scalar>* Ks = nutField.boundary[pi]->nutkRoughKs();
         // A GATE'S CONTROL, reachable only on a rough patch: run it as nutkWallFunction. WRONG.
         if (Ks && std::getenv("BRAE_CONTROL_NUTK_SMOOTH"))
