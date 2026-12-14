@@ -133,6 +133,7 @@ std::vector<FvPatch> buildPatches(const PrimitiveMesh& m, const FvGeometry& g, b
         FvPatch p;
         p.name     = pi.name;
         p.type     = pi.type;
+        p.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
         p.inGroups = pi.inGroups;
         p.start    = pi.start;
         p.size     = pi.size;
