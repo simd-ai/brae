@@ -749,7 +749,22 @@ void TokenStream::expect(const std::string& t)
 }
 
 label  TokenStream::nextLabel()  { return static_cast<label>(std::strtol(next().c_str(), nullptr, 10)); }
-scalar TokenStream::nextScalar() { return std::strtod(next().c_str(), nullptr); }
+// OpenFOAM's tokenizer rounds a scalar within VSMALL (1e-300) of zero to zero as it reads it (ISstream.C:782, readScalar ->
+// readDouble, Scalar.C:104-109: `parsed >= -ScalarVSMALL && parsed <= ScalarVSMALL ? 0`; doubleScalar.H:64), so a case's
+// 1e-300 is OpenFOAM's 0. MEASURED on the bc_rows atmNutkWallFunction arm nut_walls_unbounded (z0 uniform 1e-300):
+// OpenFOAM's wall nut is exactly -nu, log(Edash) infinite from z0 = 0, where brae's 1e-300 made log(Edash) 690 and the
+// wall nut -0.70 to -0.85 nu (simpleFoam p 7.8 off, Arrhenius 6711137); rounded, 7.7e-10 (6715584). CONTROL
+// BRAE_CONTROL_SCALAR_UNDERFLOW_KEPT=1: the value as strtod reads it, as before (7.819e+00 again, 6715594)
+scalar TokenStream::nextScalar()
+{
+    const scalar parsed = std::strtod(next().c_str(), nullptr);
+    static const bool underflowKept = std::getenv("BRAE_CONTROL_SCALAR_UNDERFLOW_KEPT") != nullptr;
+    if (!underflowKept && parsed >= scalar(-1.0e-300) && parsed <= scalar(1.0e-300))
+    {
+        return scalar(0);
+    }
+    return parsed;
+}
 
 // Binary format support
 namespace {

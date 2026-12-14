@@ -1188,8 +1188,7 @@ int runSimpleFoamV2(const std::string& caseDir)
 
     // atmNutkWallFunction parameters, read from 0/nut's own boundary below (OF decides the wall model
     // per BC, not per turbulence model).
-    scalar atmZ0       = 0.0;
-    bool   atmBoundNut = true;
+    AtmNutkWall atmNutk;
 
     // nut at boundary FACES, read twice per outer iteration: once as the k/epsilon patch diffusivity
     // (before the solve) and once for the momentum nuEff (after it). Declared out here with the rest of
@@ -1231,7 +1230,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                                keCoeffs.kappa, keCoeffs.E, nb, nullptr, nullptr);
         else if (!saModel)
         deviceBoundaryNut(dbNut, bndIsWall, bndY, dK, dNut, nu, nb,
-                          keCoeffs, atmZ0, atmBoundNut,
+                          keCoeffs, atmNutk,
                           /*nuFace*/nullptr,
                           keNut ? &nutCalcMask : nullptr,
                           keNut ? &nutKb : nullptr,
@@ -1449,20 +1448,21 @@ int runSimpleFoamV2(const std::string& caseDir)
         for (const PatchFieldData<scalar>& pb : nutFd.boundary)
         {
             if (pb.type != "atmNutkWallFunction") continue;
-            if (atmZ0 > 0 && std::fabs(pb.ablZ0 - atmZ0) > 1e-12*std::max<scalar>(atmZ0, pb.ablZ0))
+            if (atmNutk.on && std::fabs(pb.ablZ0 - atmNutk.z0) > 1e-12*std::max<scalar>(atmNutk.z0, pb.ablZ0))
                 throw std::runtime_error(
                     "brae: 0/nut has atmNutkWallFunction patches with different roughness lengths (z0 "
-                    + std::to_string(atmZ0) + " and " + std::to_string(pb.ablZ0) + "). This driver applies "
+                    + std::to_string(atmNutk.z0) + " and " + std::to_string(pb.ablZ0) + "). This driver applies "
                     "one z0 to every rough wall, so running would give patches a roughness the case does "
                     "not ask for.");
-            atmZ0       = pb.ablZ0;
-            atmBoundNut = pb.atmBoundNut;
+            atmNutk.on       = true;
+            atmNutk.z0       = pb.ablZ0;
+            atmNutk.boundNut = pb.atmBoundNut;
         }
-        if (atmZ0 > 0)
+        if (atmNutk.on)
             std::printf("  nut wall function: atmNutkWallFunction (rough, z0=%g, boundNut=%s)\n",
-                        (double)atmZ0, atmBoundNut ? "true" : "false");
+                        (double)atmNutk.z0, atmNutk.boundNut ? "true" : "false");
         selectNutWall(nutFd, fvp, saModel, saModel ? "SpalartAllmaras" : (sstModel ? "kOmegaSST" : "kEpsilon"),
-                      v2NutWall, atmZ0, atmBoundNut);
+                      v2NutWall, atmNutk);
         kF.evaluateBoundary();
         if (!saModel) epsF.evaluateBoundary();
         nutF.evaluateBoundary();
@@ -1879,7 +1879,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                                        // kOmegaSSTLM: F1 = max(F1, F3), Pk *= gammaIntEff and
                                        // epsilonByk *= clamp(gammaIntEff, 0.1, 1). Null on plain SST.
                                        lmModel ? dGammaIntEff.data() : nullptr,
-                                       static_cast<int>(v2NutWall), atmZ0, atmBoundNut,   // near-wall G0 uses the BC-chosen wall nut
+                                       static_cast<int>(v2NutWall), atmNutk,   // near-wall G0 uses the BC-chosen wall nut
                                        /*kDdt*/{}, /*sDdt*/{},
                                        /*des*/false, /*iddes*/false, /*hmax*/nullptr, /*hwn*/nullptr,
                                        /*rho*/nullptr, /*muLam*/nullptr,
@@ -1929,7 +1929,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                                   linearUpwindK, linearUpwindEps, nonOrthLaplacian,
                                   gsKE, gsKE,
                                   /*ami*/nullptr, /*cyc*/nullptr,
-                                  static_cast<int>(v2NutWall), atmZ0, atmBoundNut,   // near-wall G0 uses the BC-chosen wall nut
+                                  static_cast<int>(v2NutWall), atmNutk,   // near-wall G0 uses the BC-chosen wall nut
                                   /*kDdt*/{}, /*eDdt*/{},
                                   /*rho*/nullptr, /*muLam*/nullptr,
                                   /*rhoBnd*/nullptr, /*nuWallFace*/nullptr,

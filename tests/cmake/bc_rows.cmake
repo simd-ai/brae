@@ -61,3 +61,11 @@ foreach(_row ${_bc_rows_cs})
     set_tests_properties(bc_row_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                          LABELS "case-solver;bc-row")
 endforeach()
+
+# atmNutkWallFunction's entries on the row's own cases (tests/bc_rows/atm_nutk_entries.py): a missing z0 refused by name as
+# OpenFOAM refuses it at the read, and boundNut written as OpenFOAM writes it, in the four drivers that carry the row
+add_test(NAME bc_row_atmNutkWallFunction_entries
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/atm_nutk_entries.py)
+set_tests_properties(bc_row_atmNutkWallFunction_entries PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                     LABELS "default-path;bc-row")

@@ -1017,12 +1017,26 @@ inline void writePatchEntry(
     }
     // atmNutkWallFunction takes its roughness length as a PatchFunction1 that OF REQUIRES, and z0 IS the
     // terrain: a field written without it cannot be read back, and a z0 quietly lost would turn a rough
-    // wall into a smooth one. `boundNut` is echoed either way; OpenFOAM writes it only when true, as `1`
-    // (atmNutkWallFunctionFvPatchScalarField.C:115, writeEntryIfDifferent against false). Both forms read back alike.
+    // wall into a smooth one. `boundNut` is written as OpenFOAM writes it: only when true, as `1`, before z0
+    // (atmNutkWallFunctionFvPatchScalarField.C:115-120, writeEntryIfDifferent against false; a bool goes out as a label).
+    // The reader's default for an absent entry is the same false (.C:160), so a restart reads back the same switch.
+    // CONTROL BRAE_CONTROL_ATM_BOUNDNUT_ALWAYS=1: `boundNut true|false` after z0, as before
     if (d.type == "atmNutkWallFunction")
     {
-        os << "        z0              constant " << d.ablZ0 << ";\n"
-           << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
+        static const bool boundNutAlways = std::getenv("BRAE_CONTROL_ATM_BOUNDNUT_ALWAYS") != nullptr;
+        if (boundNutAlways)
+        {
+            os << "        z0              constant " << d.ablZ0 << ";\n"
+               << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
+        }
+        else
+        {
+            if (d.atmBoundNut)
+            {
+                os << "        boundNut        1;\n";
+            }
+            os << "        z0              constant " << d.ablZ0 << ";\n";
+        }
     }
     if (d.hasFlowRate)
     {

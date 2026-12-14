@@ -226,8 +226,7 @@ void wallFnKernel(
     scalar Cmu75D,
     scalar kappaD,
     scalar ED,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     int nutWall,
     bool   lowReCorrection,
     scalar* __restrict__ eps0,
@@ -286,7 +285,7 @@ void wallFnKernel(
             }
             else
                 g0 += wallProductionG0(c, wf, y, dc, kc, iN, wux, wuy, wuz, Ux, Uy, Uz, nuw,
-                                       yplLam, Cmu25, kappa, E, atmZ0, atmBoundNut, nutWall);
+                                       yplLam, Cmu25, kappa, E, atm, nutWall);
         }
         e0 += resolved ? iN * 2.0 * kc * nuw / (y * y)                 // epsilonVis
                        : iN * Cmu75 * pow(kc, 1.5) / (kappa * y);      // epsilonLog
@@ -310,8 +309,7 @@ void boundaryNutKernel(
     scalar Cmu25,
     scalar kappa,
     scalar E,
-    scalar atmZ0,        // >0 -> atmNutkWallFunction (rough); 0 -> nutkWallFunction (smooth)
-    bool   atmBoundNut,
+    AtmNutkWall atm,     // on -> atmNutkWallFunction (rough); off -> nutkWallFunction (smooth)
     scalar* __restrict__ nutBnd,
     const scalar* __restrict__ nuFace,   // compressible: per-face nu = mu_b/rho_b, null -> the scalar nu
     const label*  __restrict__ calcMask, // 1 where the nut BC is 'calculated' -> evaluate, not extrapolate
@@ -326,7 +324,7 @@ void boundaryNutKernel(
     const scalar nuw = nuFace ? nuFace[i] : nu;
     if (isWall[i])
     {
-        nutBnd[i] = kBasedWallNut(yPlusWall(Cmu25, y[i], k[c], nuw), y[i], atmZ0, atmBoundNut, nuw, yplLam, kappa, E);
+        nutBnd[i] = kBasedWallNut(yPlusWall(Cmu25, y[i], k[c], nuw), y[i], atm, nuw, yplLam, kappa, E);
     }
     else if (calcMask && calcMask[i] && kBnd && epsBnd)
     {
@@ -1135,8 +1133,7 @@ void deviceWallEpsG0(
     DeviceBuffer<scalar>& G0,
     const KEpsilonCoeffs& co,
     int nutWall,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     const DeviceBuffer<scalar>* nuFace,
     const DeviceBuffer<scalar>* nutwStored)   // see the header
 {
@@ -1151,7 +1148,7 @@ void deviceWallEpsG0(
         wallFnKernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                               w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
                                               w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), k.data(), Ux.data(), Uy.data(),
-                                              Uz.data(), nu, yplLam, Cmu25, Cmu75, co.kappa, co.E, atmZ0, atmBoundNut, nutWall, co.epsLowRe, eps0.data(), G0.data(),
+                                              Uz.data(), nu, yplLam, Cmu25, Cmu75, co.kappa, co.E, atm, nutWall, co.epsLowRe, eps0.data(), G0.data(),
                                               (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
                                               (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr,
                                               w.wfCmu25.size()  ? w.wfCmu25.data()  : nullptr,
@@ -1209,8 +1206,7 @@ void deviceBoundaryNut(
     scalar nu,
     DeviceBuffer<scalar>& nutBnd,
     const KEpsilonCoeffs& co,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     const DeviceBuffer<scalar>* nuFace,
     const DeviceBuffer<label>*  calcMask,
     const DeviceBuffer<scalar>* kBnd,
@@ -1223,7 +1219,7 @@ void deviceBoundaryNut(
     if (db.n == 0) return;   // a rank with no physical boundary face (deviceBCValue)
     const scalar Cmu25 = std::pow(co.Cmu, 0.25), yplLam = yPlusLamHost(co.kappa, co.E);
     boundaryNutKernel<<<nBlocks(db.n), TPB>>>(db.n, db.faceCell.data(), isWall.data(), y.data(), k.data(), nut.data(),
-                                              nu, yplLam, Cmu25, co.kappa, co.E, atmZ0, atmBoundNut, nutBnd.data(),
+                                              nu, yplLam, Cmu25, co.kappa, co.E, atm, nutBnd.data(),
                                               nuFace ? nuFace->data() : nullptr,
                                               calcMask ? calcMask->data() : nullptr,
                                               kBnd ? kBnd->data() : nullptr,
@@ -1323,8 +1319,7 @@ void deviceKEpsilonCorrect(
     DeviceAMI* ami,
     DeviceCyclic* cyc,
     int nutWall,
-    scalar atmZ0,
-    bool atmBoundNut,
+    AtmNutkWall atm,
     const ScalarDdt& kDdt,
     const ScalarDdt& eDdt,
     const DeviceBuffer<scalar>* rho,          // compressible: alpha*rho on every RHS term + the diffusivity
@@ -1436,7 +1431,7 @@ void deviceKEpsilonCorrect(
     }
     DeviceBuffer<scalar> eps0, G0;
     DeviceBuffer<scalar> nutwStored;
-    deviceWallEpsG0(wall, k, Ux, Uy, Uz, nu, eps0, G0, co, nutWall, atmZ0, atmBoundNut, nuWallFace,
+    deviceWallEpsG0(wall, k, Ux, Uy, Uz, nu, eps0, G0, co, nutWall, atm, nuWallFace,
                     deviceStoredWallNut(wall, nutBnd, nutwStored, "kEpsilon"));
     // BRAE_DUMP_TERMS: the wall-function inputs, BEFORE the override rewrites eps/eps0. eps0 is the raw
     // near-wall value invNw*Cmu^.75*k^1.5/(kappa*y), so a disagreement with OF here is one of invNw

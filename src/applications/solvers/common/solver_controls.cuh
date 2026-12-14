@@ -526,8 +526,8 @@ struct DeviceSimpleControls
     WaleCoeffs waleCoeffs;
     NutWall nutWall = NutWall::Nutk;               // nut wall function, read from the 0/nut wall BC TYPE (not the model),
                                                    // so nutUBlended/nutUSpalding are honoured on kEpsilon/kOmegaSST like OF.
-    scalar atmZ0 = 0.0;                            // atmNutkWallFunction roughness length z0 (>0 -> rough-wall nut on the
-    bool   atmBoundNut = true;                     // k-based path); read from the 0/nut wall BC. 0 -> smooth nutkWallFunction.
+    AtmNutkWall atmNutk;                           // atmNutkWallFunction on the walls (k-based path): on, z0, boundNut, read
+                                                   // from the 0/nut wall BC; off -> smooth nutkWallFunction
     bool   needRef = false;                        // no fixedValue-p patch -> singular pressure: adjustPhi + setReference.
     label  pRefCell = 0;
     scalar pRefValue = 0.0;                        // pressure reference (fvSolution SIMPLE.pRefCell/pRefValue).

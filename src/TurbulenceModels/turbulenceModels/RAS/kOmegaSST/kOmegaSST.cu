@@ -628,7 +628,7 @@ void correct(
     // nutWallFace is the STORED nut boundary, which is what omegaWallFunction's G0 reads; with it the
     // /*nutWall=*/0 literal below is inert for G0, since the stored value already carries the family.
     deviceWallOmegaG0(wall, k, *in.Ux, *in.Uy, *in.Uz, scalar(0), omega0, G0, in.co,
-                      /*nutWall=*/0, /*atmZ0=*/0.0, /*atmBoundNut=*/true, in.nuWallFace,
+                      /*nutWall=*/0, /*atm=*/AtmNutkWall{}, in.nuWallFace,
                       in.nutWallFace);
     // The wall cells' production is the wall function's, not the strain's.
     if (wall.nWF > 0)

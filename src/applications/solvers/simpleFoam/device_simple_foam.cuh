@@ -175,6 +175,12 @@ public:
     // update, where OpenFOAM's first updateCoeffs maps it; this hands the mapped values over there (U 0, p 1, the k slot
     // 2, the epsilon|omega slot 3) -- once
     void applyMappedStart(int field);
+    // uniformFixedGradient and uniformMixed with a `value` (fvPatchField::startHeldToEvaluate), on U (0) and p (1): the
+    // device boundary returns the file's value on their faces until the field's first evaluate, with their coefficients
+    // zero until the first update. holdStartUpdate hands the coefficients back at that update (applyMappedStart's point),
+    // releaseHeldStart lets the faces evaluate from the cells at the evaluate -- once each
+    void holdStartUpdate(int field);
+    void releaseHeldStart(int field);
     // PIMPLE-foundation composable phase 1: the momentum predictor -- assemble div(phi,U) - laplacian(nuEff,U)
     // - fvc::div(nuEff dev2(grad U)^T) + fvOptions/MRF/limiters + body force, relax, and solve each U component
     // (BiCGStab/GaussSeidel). Fills Uk_ + the shared members mDiagR/mUp/mLo/iC/bCb/relaxSrc (the relaxed matrix
@@ -569,6 +575,15 @@ public:
         const ThermoCoeffs& tc,
         const RhoSimpleControls& rc,
         DeviceBoundary dbHe);
+    // T's uniformFixedGradient and uniformMixed patches with a `value` (fvPatchField::keepsFileValue): the energy boundary
+    // returns he of the file's T on those faces (heHeld, per face of idx, the device boundary's layout) until the first
+    // energy solve, so T_b, rho_b and the turbulence's alphat_b start from it. After setCompressible, before
+    // revalidateAfterThermo
+    void holdEnergyStart(
+        const std::vector<label>& idx,
+        const std::vector<scalar>& heHeld);
+    // the held faces' ioFresh: 1 holds he there, 0 evaluates it
+    void setHeldEnergyFresh(label fresh);
 
     // Enable an MRF rotating zone: builds the device frame data + makes the resident flux RELATIVE (so the
     // momentum/pressure are solved in the rotating frame). Call once after construction, before stepping.
@@ -1601,6 +1616,16 @@ private:
     std::vector<label> mappedStartIdx_[4];
     std::vector<scalar> mappedStartVal_[4][3];
     bool mappedStartPending_[4] = {false, false, false, false};
+    // holdStartUpdate's and releaseHeldStart's data: per field (U 0, p 1), the device boundary faces of its held patches,
+    // and the coefficients their first update gives, per component (refGrad, refValue, valueFraction)
+    std::vector<label> heldStartIdx_[2];
+    std::vector<scalar> heldStartGrad_[2][3];
+    std::vector<scalar> heldStartRef_[2][3];
+    std::vector<scalar> heldStartFrac_[2][3];
+    bool heldStartUpdatePending_[2] = {false, false};
+    bool heldStartValuePending_[2] = {false, false};
+    // holdEnergyStart's faces, released after the first energy solve
+    std::vector<label> heldEnergyIdx_;
     // ...and p's, for freestreamPressure: what p's last evaluate left and p.relax() then relaxed with the field
     // (GeometricField::relax assigns the boundary too, `operator==(prevIter() + alpha*(*this - prevIter()))`).
     // The momentum assembly's grad(p) and the velocity correction's read it. pbPrev_ is prevIter()'s, taken

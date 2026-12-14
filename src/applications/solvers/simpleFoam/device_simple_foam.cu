@@ -317,7 +317,8 @@ SimplecSnGrad simplecSnGrad(
                 continue;
             }
             const fvPatchField<T>& pf = *f.boundary[pi];
-            if (pf.startPending())
+            // a patch whose first update moves only its coefficients is held by holdStartFaces instead
+            if (pf.startPending() && !pf.startHeldToEvaluate())
             {
                 const std::vector<T>& mv = pf.firstUpdateValues();
                 for (label i = 0; i < fvp[pi].size; ++i)
@@ -332,6 +333,111 @@ SimplecSnGrad simplecSnGrad(
             off += fvp[pi].size;
         }
         return !idx.empty();
+    }
+
+    // the device boundary faces (collectMappedStart's layout) of `f`'s patches that hold the file's value until the
+    // field's first evaluate (fvPatchField::startHeldToEvaluate: uniformFixedGradient, uniformMixed). On the device their
+    // value is stored (ioStored, returned by deviceBCValue while ioFresh is set) and their coefficients are zero, as the
+    // base constructors OpenFOAM's dictionary constructors take leave them (fixedGradientFvPatchField.C:68-76,
+    // mixedFvPatchField.C:97-110); the coefficients the case gives are kept per component for the first update
+    template <typename T>
+    bool holdStartFaces(
+        const GeometricField<T>& f,
+        const std::vector<FvPatch>& fvp,
+        DeviceBoundary* const* comps,
+        std::vector<label>& idx,
+        std::vector<scalar> (&grad)[3],
+        std::vector<scalar> (&ref)[3],
+        std::vector<scalar> (&frac)[3])
+    {
+        constexpr int nComp = std::is_same<T, vector>::value ? 3 : 1;
+        std::vector<scalar> held[3];
+        label off = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const fvPatchField<T>& pf = *f.boundary[pi];
+            if (pf.startHeldToEvaluate())
+            {
+                const std::vector<T>& v = pf.value();
+                if (v.size() != static_cast<std::size_t>(fvp[pi].size))
+                {
+                    throw std::runtime_error("brae: patch " + fvp[pi].name + " holds its file value with "
+                                             + std::to_string(v.size()) + " values for "
+                                             + std::to_string(fvp[pi].size) + " faces");
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    idx.push_back(off + i);
+                    for (int c = 0; c < nComp; ++c)
+                    {
+                        held[c].push_back(component(v[static_cast<std::size_t>(i)], c));
+                    }
+                }
+            }
+            off += fvp[pi].size;
+        }
+        if (idx.empty())
+        {
+            return false;
+        }
+        for (int c = 0; c < nComp; ++c)
+        {
+            DeviceBoundary& db = *comps[c];
+            const std::size_t n = static_cast<std::size_t>(db.n);
+            if (static_cast<std::size_t>(off) != n || db.refGrad.size() != n || db.refValue.size() != n
+             || db.valueFraction.size() != n || db.ioStored.size() != n || db.ioFresh.size() != n)
+            {
+                throw std::runtime_error("brae: a held start value does not span the device boundary");
+            }
+            std::vector<scalar> g = db.refGrad.host();
+            std::vector<scalar> r = db.refValue.host();
+            std::vector<scalar> vf = db.valueFraction.host();
+            std::vector<scalar> st = db.ioStored.host();
+            std::vector<label> fr = db.ioFresh.host();
+            for (std::size_t i = 0; i < idx.size(); ++i)
+            {
+                const std::size_t j = static_cast<std::size_t>(idx[i]);
+                grad[c].push_back(g[j]);
+                ref[c].push_back(r[j]);
+                frac[c].push_back(vf[j]);
+                g[j] = 0;
+                r[j] = 0;
+                vf[j] = 0;
+                st[j] = held[c][i];
+                fr[j] = 1;
+            }
+            db.refGrad.copyFrom(g);
+            db.refValue.copyFrom(r);
+            db.valueFraction.copyFrom(vf);
+            db.ioStored.copyFrom(st);
+            db.ioFresh.copyFrom(fr);
+        }
+        return true;
+    }
+
+    // a held start (fvPatchField::startHeldToEvaluate) on a field holdStartFaces is not run for: refused by name, rather
+    // than evaluated from the start where OpenFOAM keeps the file's value
+    template <typename T>
+    void refuseHeldStart(
+        const GeometricField<T>& f,
+        const std::vector<FvPatch>& fvp,
+        const std::string& field)
+    {
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (f.boundary[pi]->startHeldToEvaluate())
+            {
+                throw std::runtime_error("brae: patch " + fvp[pi].name + " of " + field + " is uniformFixedGradient or "
+                                         "uniformMixed with a `value`, which OpenFOAM keeps until " + field + "'s first "
+                                         "evaluate (uniformFixedGradientFvPatchField.C:74-81, uniformMixedFvPatchField.C"
+                                         ":111-118). This driver holds it on U and p only; refused rather than evaluated "
+                                         "from the start. Leave the `value` entry out to start from the evaluate.");
+            }
+        }
     }
     }   // namespace
 
@@ -529,6 +635,19 @@ SimplecSnGrad simplecSnGrad(
         dbP_  = buildDeviceBoundary(p, fvp, g);
         mappedStartPending_[0] = collectMappedStart(U, fvp, mappedStartIdx_[0], mappedStartVal_[0]);
         mappedStartPending_[1] = collectMappedStart(p, fvp, mappedStartIdx_[1], mappedStartVal_[1]);
+        // uniformFixedGradient and uniformMixed with a `value` on U or p: the file's value until the field's first evaluate,
+        // the coefficients zero until its first update (holdStartUpdate, releaseHeldStart). OpenFOAM's createPhi flux,
+        // validate()'s grad(U), the first momentum assembly's grad(p) and SIMPLEC's snGrad(p) read that state
+        {
+            DeviceBoundary* uc[3] = {&dbU_.comp[0], &dbU_.comp[1], &dbU_.comp[2]};
+            DeviceBoundary* pc[3] = {&dbP_, nullptr, nullptr};
+            heldStartUpdatePending_[0] = holdStartFaces(U, fvp, uc, heldStartIdx_[0], heldStartGrad_[0], heldStartRef_[0],
+                                                        heldStartFrac_[0]);
+            heldStartUpdatePending_[1] = holdStartFaces(p, fvp, pc, heldStartIdx_[1], heldStartGrad_[1], heldStartRef_[1],
+                                                        heldStartFrac_[1]);
+            heldStartValuePending_[0] = heldStartUpdatePending_[0];
+            heldStartValuePending_[1] = heldStartUpdatePending_[1];
+        }
         // fixedFluxPressure: the pressure corrector runs constrainPressure on every assembly (constrainPressure.C:60-77),
         // rho-weighted under rhoSimpleFoam (constrainPressureGradients).
         // nSnGradFaces counts exactly the updateable-snGrad faces, so a plain fixedGradient (legitimately
@@ -1054,7 +1173,10 @@ SimplecSnGrad simplecSnGrad(
                 }
                 const fvPatchField<vector>& pf = *U.boundary[pi];
                 const int cat = pf.bcCategory();
-                const bool zeroCoeffs = (cat == 6) || ((cat == 3 || cat == 4) && !pf.constructedFullyFixed());
+                // ...and a held uniformFixedGradient or uniformMixed face, whose coefficients are zero until the first
+                // update (fvPatchField::startHeldToEvaluate): fixedGradient's snGrad is gradient_ (fixedGradientFvPatchField.H:204-207)
+                const bool zeroCoeffs = (cat == 6) || ((cat == 3 || cat == 4) && !pf.constructedFullyFixed())
+                                     || pf.startHeldToEvaluate();
                 for (label i = 0; i < fvp[pi].size; ++i, ++bi)
                 {
                     if (zeroCoeffs && !snAsRead)
@@ -1447,6 +1569,11 @@ SimplecSnGrad simplecSnGrad(
             nv = nut->internal;   // nut is the ONLY turbulence field for pure LES (Smagorinsky); read it for every model.
             if (!ctl_.les)        // RAS/DES transport scalars: pure-LES Smagorinsky is ALGEBRAIC (no k/epsilon/omega/nuTilda, no wall distance).
             {
+                refuseHeldStart(*k, fvp, ctl_.sa ? "nuTilda" : "k");
+                if (!ctl_.sa)
+                {
+                    refuseHeldStart(*eps, fvp, ctl_.sst ? "omega" : "epsilon");
+                }
                 dbK_   = buildDeviceBoundary(*k, fvp, g);        // SA: the "k" slot holds nuTilda
                 dk_.copyFrom(k->internal);
                 ioFreshCtor_[0] = ioFreshAtConstruction(*k, fvp);
@@ -2113,7 +2240,7 @@ SimplecSnGrad simplecSnGrad(
                                        ctl_.luK, ctl_.luEps, ctl_.nonOrth, ctl_.gradULimitK, ctl_.gsK, ctl_.gsEps, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr,
                                        ctl_.lm ? gammaIntEff_.data() : nullptr,   // LM: scale k Pk/epsilonByk by the lagged gammaIntEff
                                        static_cast<int>(ctl_.nutWall),   // near-wall G0 uses the same BC-chosen wall nut as the momentum shear
-                                       ctl_.atmZ0, ctl_.atmBoundNut,   // atmNutkWallFunction roughness for the near-wall G0
+                                       ctl_.atmNutk,   // atmNutkWallFunction on the walls, for the near-wall G0
                                        kDdt, sDdt, ctl_.des, ctl_.iddes, ctl_.iddes ? &hmax_ : nullptr, ctl_.iddes ? &hwn_ : nullptr,   // ddt(k)/ddt(omega) + kOmegaSSTDDES/IDDES DES limiter (no-op for RANS)
                                        compressible_ ? &th_.rho : nullptr,   // rho-weight every k/omega term, as OF's alpha*rho* does
                                        compressible_ ? &th_.mu : nullptr,   // laminar dynamic mu; F1/F2 get nu = mu/rho from it
@@ -2154,7 +2281,7 @@ SimplecSnGrad simplecSnGrad(
                                       ctl_.limitedK, ctl_.limitedEps, ctl_.twoBykK, ctl_.twoBykEps, ctl_.keCoeffs, ctl_.bicgCheckEvery,
                                       ctl_.luK, ctl_.luEps, ctl_.nonOrth, ctl_.gsK, ctl_.gsEps, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr,
                                       static_cast<int>(ctl_.nutWall),   // near-wall G0 uses the same BC-chosen wall nut as the momentum shear
-                                      ctl_.atmZ0, ctl_.atmBoundNut,   // atmNutkWallFunction roughness for the near-wall G0
+                                      ctl_.atmNutk,   // atmNutkWallFunction on the walls, for the near-wall G0
                                       kDdt, sDdt,   // transient fvm::ddt(k)/ddt(epsilon)  (sDdt = the 2nd-scalar bundle)
                                       compressible_ ? &th_.rho : nullptr,   // alpha*rho on every k/eps RHS term + diffusivity
                                       compressible_ ? &th_.mu : nullptr,    // laminar dynamic mu
@@ -2383,7 +2510,7 @@ SimplecSnGrad simplecSnGrad(
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
-            else   // k-based wall nut: nutkWallFunction (smooth), or atmNutkWallFunction (rough) when ctl_.atmZ0>0
+            else   // k-based wall nut: nutkWallFunction (smooth), or atmNutkWallFunction (rough) on its walls (ctl_.atmNutk)
             {
                 DeviceBuffer<scalar> nutBnd;
                 // kEpsilon only: the 'calculated' nut patches carry Cmu*k_b^2/eps_b. The SST's nut has a
@@ -2392,7 +2519,7 @@ SimplecSnGrad simplecSnGrad(
                 DeviceBuffer<scalar> kB, eB;
                 const bool keNut = hasNutCalc_ && !ctl_.sst && !ctl_.sa && !ctl_.keCoeffs.realizable;
                 if (keNut) { deviceBCValue(dbK_, dk_, kB); deviceBCValue(dbEps_, de_, eB); }
-                deviceBoundaryNut(dbU_.comp[0], bndIsWall_, bndY_, dk_, dnut_, ctl_.nu, nutBnd, ctl_.keCoeffs, ctl_.atmZ0, ctl_.atmBoundNut,
+                deviceBoundaryNut(dbU_.comp[0], bndIsWall_, bndY_, dk_, dnut_, ctl_.nu, nutBnd, ctl_.keCoeffs, ctl_.atmNutk,
                                   compressible_ ? &nuWallBnd_ : nullptr,
                                   keNut ? &nutCalcMask_ : nullptr,
                                   keNut ? &kB : nullptr,
@@ -2895,8 +3022,64 @@ SimplecSnGrad simplecSnGrad(
         return values;
     }
 
+    // a held patch's first update (fvPatchField::startHeldToEvaluate): updateCoeffs sets refGrad, refValue and
+    // valueFraction from the case's constants (uniformFixedGradientFvPatchField.C:131-151, uniformMixedFvPatchField.C
+    // :174-216); the value stays the file's until releaseHeldStart. CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1 holds
+    // nothing (the patches' startFromValue does not start)
+    void DeviceSimpleSolver::holdStartUpdate(int field)
+    {
+        if (field > 1 || !heldStartUpdatePending_[field])
+        {
+            return;
+        }
+        heldStartUpdatePending_[field] = false;
+        const std::vector<label>& idx = heldStartIdx_[field];
+        auto put = [&idx](DeviceBuffer<scalar>& buf, const std::vector<scalar>& v)
+        {
+            std::vector<scalar> h = buf.host();
+            for (std::size_t i = 0; i < idx.size(); ++i)
+            {
+                h[static_cast<std::size_t>(idx[i])] = v[i];
+            }
+            buf.copyFrom(h);
+        };
+        const int nComp = field == 0 ? 3 : 1;
+        for (int c = 0; c < nComp; ++c)
+        {
+            DeviceBoundary& db = field == 0 ? dbU_.comp[c] : dbP_;
+            put(db.refGrad, heldStartGrad_[field][c]);
+            put(db.refValue, heldStartRef_[field][c]);
+            put(db.valueFraction, heldStartFrac_[field][c]);
+        }
+    }
+
+    // ...and its first evaluate, the field's correctBoundaryConditions after its solve (fvMatrix::solve) or, with no
+    // momentum predictor, U's after the velocity correction: from here deviceBCValue evaluates the faces from the cells
+    void DeviceSimpleSolver::releaseHeldStart(int field)
+    {
+        if (field > 1 || !heldStartValuePending_[field])
+        {
+            return;
+        }
+        holdStartUpdate(field);
+        heldStartValuePending_[field] = false;
+        const std::vector<label>& idx = heldStartIdx_[field];
+        const int nComp = field == 0 ? 3 : 1;
+        for (int c = 0; c < nComp; ++c)
+        {
+            DeviceBoundary& db = field == 0 ? dbU_.comp[c] : dbP_;
+            std::vector<label> fr = db.ioFresh.host();
+            for (const label j : idx)
+            {
+                fr[static_cast<std::size_t>(j)] = 0;
+            }
+            db.ioFresh.copyFrom(fr);
+        }
+    }
+
     void DeviceSimpleSolver::applyMappedStart(int field)
     {
+        holdStartUpdate(field);
         if (!mappedStartPending_[field])
         {
             return;
@@ -4178,6 +4361,11 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceBCValue(dbU_.comp[k], Uk_[k], UbIo_[k]);
             }
+        }
+        // ...and a held uniformFixedGradient or uniformMixed face, whose file value that evaluate replaces
+        if (ctl_.momentumPredictor)
+        {
+            releaseHeldStart(0);
         }
         // meanVelocityForce CONSTRAIN -- OF meanVelocityForce::constrain (meanVelocityForce.C:246-247):
         //     gradP0_ += dGradP_;  dGradP_ = 0.0;
@@ -6084,6 +6272,8 @@ SimplecSnGrad simplecSnGrad(
                 pp = deviceAMGPCG(deviceLduView(dm,diagCp_,pU_,pLower), amg_, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(), ctl_.useGraph, ctl_.pcgCheckEvery, ctl_.corrScaling, ctl_.pMinIter());
             }
             if (nonOrthPass == 0) pp0 = pp;   // SIMPLE residualControl uses the FIRST pass's initial residual (OF convention)
+            // the solve's p.correctBoundaryConditions() (fvMatrix::solve) evaluates a held face
+            releaseHeldStart(1);
             // pEqn.H's solve of p, one a pass: what PIMPLE residualControl reads (pimpleStep). Every pass of every pressure
             // corrector replaces the last one's (meshState::setSolverPerformance), so the test reads the step's last solve
             // against its first. CONTROLS, each said once and deliberately wrong: BRAE_CONTROL_PIMPLE_RESIDUAL_P_FIRST_PASS=1
@@ -6269,6 +6459,8 @@ SimplecSnGrad simplecSnGrad(
                 deviceCorrector(HbyA[kk], rAtU, *gn[kk], Uk_[kk]);
             }
         }
+        // pEqn.H's U.correctBoundaryConditions() evaluates a held face (the first, with no momentum predictor)
+        releaseHeldStart(0);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // pEqn.H's U.correctBoundaryConditions()
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]); // ...for the symmetry patches too (item 13)
         // advective, before the stored values below take the blend: that same evaluate finds the patch not updated() whenever
@@ -6343,6 +6535,23 @@ SimplecSnGrad simplecSnGrad(
         if (!ioRefreshOff && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
         {
             deviceUpdateInletOutlet(dbU_, phiBnd_);
+            // ...and U's stored patch values are that evaluate's, taken after the switch: the next corrector's
+            // freestreamPressure reads them as Up (freestreamPressureFvPatchScalarField.C:115-119), and on a face this
+            // corrector turned to inflow OpenFOAM's is the inletValue where the stored values above, taken before the
+            // switch, held the cell's. MEASURED on the bc_rows pimpleFoam/freestream row (U freestream, p freestreamPressure
+            // on the top): 5 of the 40 top faces inflow after step 1's first corrector in OpenFOAM, step 1's second p
+            // solve starting from residual 0.06620 in brae against OpenFOAM's 0.06608, k 2.738e-03 off by step 20
+            // (Arrhenius 6711137), 1.8e-11 with the values after the switch (6715727). CONTROL
+            // BRAE_CONTROL_FREESTREAM_UP_BEFORE_SWITCH=1: the values from before the switch, as before (2.738e-03 again,
+            // 6715728)
+            static const bool upBeforeSwitch = std::getenv("BRAE_CONTROL_FREESTREAM_UP_BEFORE_SWITCH") != nullptr;
+            if (freestreamStored() && !upBeforeSwitch)
+            {
+                for (int k = 0; k < 3; ++k)
+                {
+                    deviceBCValue(dbU_.comp[k], Uk_[k], UbStored_[k]);
+                }
+            }
         }
         // pEqn.H's U.correctBoundaryConditions() is an evaluate whatever the switch did: the inletOutlet faces' stored
         // value is now the blend of the corrected cells, what the next momentum assembly's grad(U) reads
@@ -9071,6 +9280,57 @@ SimplecSnGrad simplecSnGrad(
         // (constrainPressureGradients), where it refused the patch here before.
     }
 
+    // OpenFOAM's thermo is built on T's patch values as read: heThermo::init puts he(p_b, T_b) on he's patches
+    // (heThermo.C:58-93, :79) and heRhoThermo::calculate (heRhoThermo.C:34-150, called at :159) inverts it back to T_b and
+    // forms psi_b, rho_b, mu_b and alpha_b from it, so createFields' rho and validate()'s alphat_b (rho_b nut_b/Prt) take the
+    // file's value on a held patch. The first EEqn assembly evaluates T there (gradientEnergyFvPatchScalarField.C:109,
+    // mixedEnergyFvPatchScalarField.C:118) and sets he's coefficients from it; he's value stands until the EEqn solve
+    // evaluates he, after which thermo.correct() takes T_b from it. The energy boundary's coefficients are T's, converted,
+    // from the start: nothing reads them before that assembly
+    void DeviceSimpleSolver::holdEnergyStart(
+        const std::vector<label>& idx,
+        const std::vector<scalar>& heHeld)
+    {
+        if (idx.empty())
+        {
+            return;
+        }
+        const std::size_t n = static_cast<std::size_t>(dbHe_.n);
+        if (!compressible_ || idx.size() != heHeld.size() || dbHe_.ioStored.size() != n || dbHe_.ioFresh.size() != n)
+        {
+            throw std::runtime_error("brae: holdEnergyStart before setCompressible, or with faces off the energy boundary");
+        }
+        std::vector<scalar> st = dbHe_.ioStored.host();
+        std::vector<label> fr = dbHe_.ioFresh.host();
+        for (std::size_t i = 0; i < idx.size(); ++i)
+        {
+            const std::size_t j = static_cast<std::size_t>(idx[i]);
+            if (j >= n)
+            {
+                throw std::runtime_error("brae: holdEnergyStart was handed a face off the energy boundary");
+            }
+            st[j] = heHeld[i];
+            fr[j] = 1;
+        }
+        dbHe_.ioStored.copyFrom(st);
+        dbHe_.ioFresh.copyFrom(fr);
+        heldEnergyIdx_ = idx;
+    }
+
+    void DeviceSimpleSolver::setHeldEnergyFresh(label fresh)
+    {
+        if (heldEnergyIdx_.empty())
+        {
+            return;
+        }
+        std::vector<label> fr = dbHe_.ioFresh.host();
+        for (const label j : heldEnergyIdx_)
+        {
+            fr[static_cast<std::size_t>(j)] = fresh;
+        }
+        dbHe_.ioFresh.copyFrom(fr);
+    }
+
     DeviceSolverPerf DeviceSimpleSolver::solvePassiveScalar(
         DeviceBuffer<scalar>& field,
         DeviceBoundary& db,
@@ -9692,7 +9952,14 @@ SimplecSnGrad simplecSnGrad(
         // within 8.1e-03 (Arrhenius 6293432).
         if (tIoHold && compressible_ && dbHe_.n)
         {
+            // a held T patch (holdEnergyStart) is evaluated here too: Tw.evaluate() in this assembly's updateCoeffs
+            // (mixedEnergyFvPatchScalarField.C:118) gives T the blend of the pre-solve cells, while he keeps the held value
+            // until the solve. MEASURED on the bc_rows rhoSimpleFoam/uniformMixed three-entry arm with the hold in force here:
+            // T held at the file's 350 through iteration 1's thermo.correct() where OpenFOAM's is 0.3 x 350 + 0.7 x 300, k on
+            // the patch 2.271e-04 from OpenFOAM's (Arrhenius 6715316); T evaluated here, 2.8e-12 (6715584)
+            setHeldEnergyFresh(0);
             deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TioHeld_);
+            setHeldEnergyFresh(1);
             const bool haveInletValue = TFixBnd_.size() == static_cast<std::size_t>(dbHe_.n);
             inletOutletTK<<<nBlocks(dbHe_.n), TPB>>>(
                 dbHe_.n,
@@ -9730,6 +9997,9 @@ SimplecSnGrad simplecSnGrad(
             fixTActive_ ? &fixTMask_ : nullptr,   // fvOptions fixedTemperatureConstraint (OF eqn.setValues)
             fixTActive_ ? &fixTHe_   : nullptr);   // grad(he) cellLimited coeff, from the gradient linearUpwind names
 
+        // the EEqn solve's he.correctBoundaryConditions() evaluates a held T patch's energy face (holdEnergyStart)
+        setHeldEnergyFresh(0);
+        heldEnergyIdx_.clear();
         // Capture the energy solve's residuals before correctTurbulence() clears the shared report store.
         for (const ScalarSolveEntry& se : turbulenceReport())
             if (se.field == "he")
@@ -9801,6 +10071,35 @@ SimplecSnGrad simplecSnGrad(
         if ((rc_.limitMaxP || rc_.limitMinP) && ofUpdatePoints_ && !pLimitNoEval && hasTotalP_)
         {
             updateTotalPressure();
+        }
+        // ...and a freestreamPressure face: that evaluate finds it not updated() (the solve's evaluate cleared the flag), so
+        // its updateCoeffs takes the valueFraction from U's patch values as U.correctBoundaryConditions() just left them
+        // (freestreamPressureFvPatchScalarField.C:109-121) and the blend is of the relaxed, limited cells
+        // (mixedFvPatchField.C:232-250). The face held p.relax()'s blend of the solved face with prevIter until now, and
+        // kept it into the next iteration's momentum assembly, its prevIter and the write. MEASURED on the bc_rows
+        // rhoSimpleFoam freestreamPressure row (p relaxation 0.3, pMinFactor 0.1, pMaxFactor 2): at iteration 1 every field
+        // within ~1e-12 of OpenFOAM's but p on the freestreamPressure face, 2.6e-08, and alphat 2.830e-05 off by
+        // iteration 20 (Arrhenius 6711691); with this evaluate 2.2e-12 on freestreamPressure and freestreamVelocity, 2.8e-12 on
+        // freestream (6715584). CONTROL BRAE_CONTROL_RHO_FREESTREAM_P_RELAXED_KEPT=1: the relaxed blend kept, as before
+        // (2.830e-05 again, 6715596).
+        static const bool fsRelaxedKept = std::getenv("BRAE_CONTROL_RHO_FREESTREAM_P_RELAXED_KEPT") != nullptr;
+        if ((rc_.limitMaxP || rc_.limitMinP) && ofUpdatePoints_ && !pLimitNoEval && !fsRelaxedKept && freestreamStored())
+        {
+            deviceUpdateMixedFreestream(
+                dbU_,
+                dbP_,
+                phiBnd_,
+                Uk_[0],
+                Uk_[1],
+                Uk_[2],
+                compressible_ ? &rhoBnd_ : nullptr,
+                /*which=*/2,
+                &UbStored_[0],
+                &UbStored_[1],
+                &UbStored_[2]);
+            DeviceBuffer<scalar> pbEval;
+            deviceBCValue(dbP_, dp_, pbEval);
+            deviceCopy(pbStored_, pbEval);
         }
 
         // End of pEqn.H/pcEqn.H. OF does exactly `rho = thermo.rho()` here -- NO thermo.correct() -- so
