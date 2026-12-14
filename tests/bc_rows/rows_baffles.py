@@ -1,0 +1,84 @@
+"""The jump cyclics of WP1 (SIM-107 batch 3): a baffle cut across the channel at x = 1 by OpenFOAM's createBaffles, a
+cyclic pair whose pressure jumps across it. rows.py reads TYPES here (unit_types).
+
+createBaffles -overwrite, as TJunctionFan's Allrun runs it, with a searchableSurface plate as its createBafflesDict
+gives one: the plate at x = 1.001 crosses every cell-centre segment through the 20th face plane, so the 16 faces at
+x = 1 become the pair `baffle_master` / `baffle_slave`. The jump is p's patch field (patchFields), every other field a
+plain cyclic there. The wrong form is that plain cyclic on p too: the same baffle with no jump, which is what the
+condition adds (the user's decision D5, 2026-12-14).
+"""
+import fixtures
+import rows
+
+
+def baffles_dict(p_entry):
+    return fixtures.header('dictionary', 'createBafflesDict') + """
+internalFacesOnly true;
+
+baffles
+{
+    baffle
+    {
+        type        searchableSurface;
+        surface     plate;
+        origin      (1.001 -1 -1);
+        span        (0 3 3);
+
+        patchPairs
+        {
+            type            cyclic;
+
+            patchFields
+            {
+                %s
+            }
+        }
+    }
+}
+""" % p_entry
+
+
+def jump_arm(fx, jump):
+    """the arm: p's jump on the baffle, every other field the cyclic createBaffles gives it"""
+    pf = rows.pressure(fx)
+    right = '%s { %s }' % (pf, jump)
+    wrong = '%s { type cyclic; }' % pf
+    a = rows.arm(pf + '_baffle', pf, 'baffle_master', [], [])
+    a['system'] = {'createBafflesDict': baffles_dict(right)}
+    a['wrong_system'] = {'createBafflesDict': baffles_dict(wrong)}
+    return a
+
+
+def b_uniform_jump(fx, base):
+    """a fixed pressure jump across the baffle, 20 % of the inlet's dynamic head (uniformJumpFvPatchField.C, its
+    jumpTable). Wrong: the baffle with no jump"""
+    u = rows.u_speed(fx)
+    rho = 1.0 if fx['fluid'] == 'incompressible' else (1000.0 if fx['fluid'] == 'twoPhase' else 1.16)
+    dp = 0.2 * 0.5 * rho * u * u
+    a = jump_arm(fx, 'type uniformJump; patchType cyclic; jumpTable constant %r; value uniform 0;' % -dp)
+    return [a], {'mesh_utils': ['createBaffles -overwrite']}
+
+
+def b_porous_baffle(fx, base):
+    """a Darcy-Forchheimer jump, -(D*nu + I*0.5*|Un|)*|Un|*length (porousBafflePressureFvPatchField.C, updateCoeffs),
+    times rho on a pressure in Pa: I*length = 0.2 makes the inertial part 20 % of the dynamic head, D = 1e5 adds a viscous
+    part of about 2 % (D 2, I 100 made it ten dynamic heads and pimpleFoam diverged, measured). Wrong: the baffle with no
+    jump"""
+    jump = 'type porousBafflePressure; patchType cyclic; D 1e5; I 2; length 0.1; jump uniform 0; value uniform 0;'
+    return [jump_arm(fx, jump)], {'mesh_utils': ['createBaffles -overwrite']}
+
+
+def b_fan(fx, base):
+    """a fan's pressure rise across the baffle from its curve of the face flux (fanFvPatchField.C, jumpTable of the
+    mean normal velocity). Wrong: the baffle with no jump"""
+    u = rows.u_speed(fx)
+    jump = 'type fan; patchType cyclic; jumpTable polynomial 1((%r 0)); jump uniform 0; value uniform 0;' % (
+        0.2 * 0.5 * u * u)
+    return [jump_arm(fx, jump)], {'mesh_utils': ['createBaffles -overwrite']}
+
+
+TYPES = {
+    'uniformJump': ('any', b_uniform_jump, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', True),
+    'porousBafflePressure': ('any', b_porous_baffle, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
+                             True),
+}

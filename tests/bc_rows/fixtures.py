@@ -439,7 +439,7 @@ regions ( boxToCell { box (%r %r -1) (%r %r 1); fieldValues ( volScalarFieldValu
 
 
 def write_case(case, fx, fields, steps, write_at, dt, patch_types=None, extra_schemes=None, extra_solution=None,
-               extra_constant=None, libs=None, geometry=None, set_box=None, p_solver=None):
+               extra_constant=None, libs=None, geometry=None, set_box=None, p_solver=None, extra_system=None):
     os.makedirs(case + '/system', exist_ok=True)
     os.makedirs(case + '/constant', exist_ok=True)
     os.makedirs(case + '/0', exist_ok=True)
@@ -455,6 +455,9 @@ def write_case(case, fx, fields, steps, write_at, dt, patch_types=None, extra_sc
         w('constant/' + name, text)
     if fx['fluid'] == 'twoPhase':
         w('system/setFieldsDict', set_fields_dict(set_box))
+    # a mesh utility's own dictionary (createBafflesDict, topoSetDict): written as given
+    for name, text in (extra_system or {}).items():
+        w('system/' + name, text)
     for name, fdef in fields.items():
         w('0/' + name, field_text(name, fdef))
 

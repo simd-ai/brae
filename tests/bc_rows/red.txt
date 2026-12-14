@@ -1,5 +1,5 @@
 # Rows whose gate is red, so tests/cmake/bc_rows.cmake does not register them: the row, then why (the job it was
-# measured in). A row leaves this list when its gate passes on Arrhenius; rows.py --list-registered reads it.
+# measured in). A row moves to green.txt when its gate passes on Arrhenius.
 interFoam/atmBoundaryLayerInletEpsilon	interFoam's writer has no transcribed write() for it, so brae stops at the first write (job 6698956)
 interFoam/atmBoundaryLayerInletK	interFoam's writer has no transcribed write() for it, so brae stops at the first write (job 6698956)
 interFoam/atmBoundaryLayerInletOmega	interFoam's writer has no transcribed write() for it, so brae stops at the first write (job 6698956)

@@ -36,6 +36,7 @@ Exit 0 when every arm passes, 1 when one fails, 77 when brae or OpenFOAM is not 
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -86,8 +87,11 @@ def brae(case, log):
     script = 'source "%s" > /dev/null 2>&1; cd "%s" && "%s" -case . > brae.log 2>&1' % (OFBASHRC, case, BRAE)
     r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL)
     if r.returncode != 0:
-        print('    %s: brae exit %d: %s' % (log, r.returncode,
-                                           open(os.path.join(case, 'brae.log'), errors='replace').read()[-800:]))
+        text = open(os.path.join(case, 'brae.log'), errors='replace').read()
+        # brae's refusal names itself on one line, often far above the log's tail
+        said = [l for l in text.splitlines() if re.search(r'error|ERROR|refus|unsupported|not ported', l)
+                and 'NOTICE' not in l]
+        print('    %s: brae exit %d: %s\n%s' % (log, r.returncode, said[0][:600] if said else '', text[-800:]))
     return r.returncode == 0
 
 
@@ -147,11 +151,21 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     types.update(arm.get('patch_types') or {})
     if wrong:
         types.update(arm.get('wrong_patch_types') or {})
+    # system files: the row's, the arm's, and (the wrong form) the arm's wrong ones over them
+    system = dict(spec.get('system') or {})
+    system.update(arm.get('system') or {})
+    if wrong:
+        system.update(arm.get('wrong_system') or {})
     fixtures.write_case(case, fx, fields, steps, write_at, dt, types, spec.get('schemes'), spec.get('solution'),
                         spec.get('constant'), spec.get('libs'), spec.get('geometry'), spec.get('set_box'),
-                        spec.get('p_solver'))
+                        spec.get('p_solver'), system)
     if not foam(case, 'blockMesh', log=name + ' mesh'):
         return case, False
+    # OpenFOAM's own mesh utilities after blockMesh, in order (createBaffles -overwrite cuts the jump cyclics, and
+    # writes their patch fields into 0/)
+    for k, utility in enumerate(spec.get('mesh_utils') or []):
+        if not foam(case, utility, log='%s mesh %d' % (name, k + 1)):
+            return case, False
     for field, patch, fn in later:
         fields[field]['patches'][patch] = fn(fixtures.face_centres(case, patch))
     for field in sorted({x[0] for x in later}):

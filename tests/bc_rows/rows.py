@@ -794,24 +794,36 @@ def spec(rid):
     return out
 
 
-def red():
-    """red.txt: the rows whose gate is red, each with why; they are not registered"""
+def ledger(name):
+    """green.txt or red.txt beside this file: row id -> the rest of its line (the job; for a red row, why)"""
     out = {}
-    for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'red.txt')):
+    for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name)):
         if line.strip() and not line.startswith('#'):
             row, _, why = line.rstrip('\n').partition('\t')
             out[row] = why
     return out
 
 
+def registered():
+    """the rows a test is registered for: green.txt's, each proved by the job it names. A row in neither ledger has
+    not run yet and is not registered either; one in both, or unknown to the table, is an error"""
+    green = ledger('green.txt')
+    red = ledger('red.txt')
+    known = set(rows())
+    bad = sorted((set(green) | set(red)) - known)
+    if bad:
+        sys.exit('a ledger names rows rows.py does not have: ' + ' '.join(bad))
+    both = sorted(set(green) & set(red))
+    if both:
+        sys.exit('rows in both green.txt and red.txt: ' + ' '.join(both))
+    return sorted(green)
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--list']:
         print('\n'.join(sorted(rows())))
     elif sys.argv[1:2] == ['--list-registered']:
-        unknown = sorted(set(red()) - set(rows()))
-        if unknown:
-            sys.exit('red.txt names rows rows.py does not have: ' + ' '.join(unknown))
-        print('\n'.join(sorted(set(rows()) - set(red()))))
+        print('\n'.join(registered()))
     elif sys.argv[1:2] == ['--show']:
         print(json.dumps(spec(sys.argv[2]), indent=1, default=lambda f: '<a profile along the patch>'))
     else:

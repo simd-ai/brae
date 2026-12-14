@@ -2,8 +2,9 @@
 # condition on a small 2-D channel against serial OpenFOAM v2412, with OpenFOAM's own run of the nearest plausible wrong
 # form of the condition as its control (tests/bc_rows/row_gate.py says what every arm asserts). The rows are
 # tests/bc_rows/rows.py's table; this file registers what `rows.py --list-registered` prints, so a row added there is a
-# test here at the next configure. A row whose gate is red is not registered: tests/bc_rows/red.txt names it and says why
-# (what brae refuses, or the measured difference, and the job that measured it).
+# test here at the next configure once it is in tests/bc_rows/green.txt, the job that proved it beside it. A row whose
+# gate is red is not registered: tests/bc_rows/red.txt names it and says why (what brae refuses, or the measured
+# difference, and the job that measured it). A row in neither ledger has not run yet.
 #
 # Every row runs the default path: `brae -case`, the front door a customer runs, through tests/default_path_run.sh
 # under the `default-path` label (tests/cmake/default_path.cmake), so the AMG-PCG and the colour orders the suite's
@@ -20,10 +21,14 @@ execute_process(COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_row
 if(NOT _bc_rows_rc EQUAL 0)
     message(FATAL_ERROR "tests/bc_rows/rows.py --list-registered failed (${_bc_rows_rc}): the row gates cannot be registered")
 endif()
+# a unit's own rows file (rows_<unit>.py, which rows.py reads) is a configure input too, the new ones included
+file(GLOB _bc_unit_rows CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/bc_rows/rows_*.py)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_bc_unit_rows})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              ${PROJECT_SOURCE_DIR}/tests/bc_rows/rows.py
              ${PROJECT_SOURCE_DIR}/tests/bc_rows/fixtures.py
-             ${PROJECT_SOURCE_DIR}/tests/bc_rows/red.txt)
+             ${PROJECT_SOURCE_DIR}/tests/bc_rows/red.txt
+             ${PROJECT_SOURCE_DIR}/tests/bc_rows/green.txt)
 string(REPLACE "\n" ";" _bc_rows "${_bc_rows}")
 foreach(_row ${_bc_rows})
     string(REPLACE "/" "_" _name "${_row}")
