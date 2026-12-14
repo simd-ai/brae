@@ -382,7 +382,11 @@ struct PatchFieldData
     // make sqrt(C1*log(..)+C2) exactly 1, which is the only profile brae computed before these were
     // parsed -- a case setting either got the default silently.
     scalar ablC1 = 0.0, ablC2 = 1.0;
-    bool   atmBoundNut = true;   // atmNutkWallFunction boundNut option (clamp nut>=0); z0 is stored in ablZ0.
+    // atmNutkWallFunction's boundNut (clamp nut >= 0); z0 is stored in ablZ0. FALSE when the entry is absent: the
+    // dictionary constructor's getOrDefault (atmNutkWallFunctionFvPatchScalarField.C:160). Only the (patch, internal
+    // field) constructor starts at true (.C:133), and no case file reaches that one. This was true, so a case that
+    // left boundNut out had its negative wall nut clipped to 0 where OpenFOAM keeps it.
+    bool   atmBoundNut = false;
     // nutUSpaldingWallFunction's Newton controls, OpenFOAM's defaults when the entry is absent
     // (nutUSpaldingWallFunctionFvPatchScalarField.C:256-257, getOrDefault maxIter 10, tolerance 0.01). Recorded on every entry
     // that carries them; only the Spalding patch reads them. brae used to stop every Newton at these defaults whatever the case

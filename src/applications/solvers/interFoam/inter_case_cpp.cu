@@ -11,6 +11,7 @@
 #include <sstream>
 #include "crank_nicolson_ddt_scheme_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "brae_notice.cuh"
 #include "foam_field_reader.cuh"
 #include "mrf_read.cuh"   // readCellZones
@@ -950,26 +951,44 @@ std::vector<ClaimedTangentialVelocity> claimTangentialVelocity(
 }   // namespace
 
 
-// freestreamVelocity and freestreamPressure are mixed conditions whose updateCoeffs sets the valueFraction from the
-// patch velocity at every assembly: 0.5 - 0.5*(Up & nf)/mag(Up) with Up the U patch's own stored value
-// (freestreamVelocityFvPatchVectorField.C:97-108), 0.5 + 0.5*(Up & nf)/mag(Up) with Up U's patch field
-// (freestreamPressureFvPatchScalarField.C:109-121). Neither interFoam loop runs that update (only the SIMPLE drivers
-// call updateMixedFreestream / deviceUpdateMixedFreestream), so the valueFraction would stay at its construction seed
-// and the patch would keep the file's value: run that way, the bc_row fixtures interFoam/freestreamPressure and
-// interFoam/freestreamVelocity were U 1.003e+00 from OpenFOAM after 20 steps (Arrhenius job 6704005). Refused by name.
-template <class T>
-void refuseFreestreamMixed(
-    const FieldData<T>& data,
-    const std::string& field)
+// freestreamVelocity and freestreamPressure are maintained in both loops (inter_freestream_cpp.cuh). freestreamPressure
+// takes its velocity from the field its `U` entry names (freestreamPressureFvPatchScalarField.C:49, default `U`, looked
+// up at .C:115-116); interFoam hands it U, so another name is refused rather than read from U. The entry is read from
+// the file itself: the shared reader does not keep it.
+void refuseFreestreamPressureUName(
+    const FieldData<scalar>& data,
+    const std::string& path)
 {
+    bool any = false;
     for (const auto& b : data.boundary)
     {
-        if (b.type == "freestreamVelocity" || b.type == "freestreamPressure")
+        any = any || b.type == "freestreamPressure";
+    }
+    if (!any)
+    {
+        return;
+    }
+    const FoamDict file = readDict(path);
+    const FoamDict* bf = file.subDict("boundaryField");
+    for (const auto& b : data.boundary)
+    {
+        if (b.type != "freestreamPressure")
+        {
+            continue;
+        }
+        const FoamDict* pd = bf ? bf->subDict(b.name) : nullptr;
+        if (!pd)
         {
             throw std::runtime_error(
-                "brae interFoam: " + field + " patch `" + b.name + "` is `" + b.type + "`, whose updateCoeffs sets "
-                "its valueFraction from the patch velocity at every assembly. interFoam's loops do not run that "
-                "update, so the patch would keep the file's value; refused rather than run a fixed blend.");
+                "brae interFoam: p_rgh patch `" + b.name + "` is freestreamPressure and its entry is not under its own "
+                "name in " + path + "; brae cannot see which velocity field it names, and refuses rather than assume U.");
+        }
+        const std::string UName = pd->wordOr("U", "U");
+        if (UName != "U")
+        {
+            throw std::runtime_error(
+                "brae interFoam: p_rgh patch `" + b.name + "` is freestreamPressure naming `U " + UName + "`; interFoam "
+                "hands it U, so it is refused rather than run on another velocity.");
         }
     }
 }
@@ -1747,7 +1766,6 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false);
-    refuseFreestreamMixed(UData, "U");
     f.waves = readInterWaves(caseDir, startDir, alphaData, UData, patches, f.g, f.alphaName);
     const std::vector<ClaimedTangentialVelocity> tvClaims = claimTangentialVelocity(UData, patches, caseDir);
     // interfaceCompression on alpha, claimed as the waves are: the shared factory does not build it
@@ -1758,6 +1776,7 @@ InterFields buildInterFields(const std::string&          caseDir,
     f.alpha1 = buildField<scalar>(alphaData, patches, nC);
     installInterfaceCompression(f.alpha1, icClaims, patches);
     f.U = buildField<vector>(UData, patches, nC);
+    seedFreestreamValueFraction(f.U.boundary);
     installUniformFixedValueTable(f.U, ufvClaims, patches);
     for (const ClaimedTangentialVelocity& c : tvClaims)
     {
@@ -1798,9 +1817,11 @@ InterFields buildInterFields(const std::string&          caseDir,
     // every driver that leaves p0 where the file put it
     const std::vector<ClaimedFanPressure> fanClaims = claimFanPressure(prghData, startDir + "/p_rgh", patches);
     refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false);
-    refuseFreestreamMixed(prghData, "p_rgh");
+    refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
     f.p_rgh  = buildField<scalar>(prghData, patches, nC);
+    // the dictionary constructors' valueFraction, read by the coefficients until the first updateCoeffs
+    seedFreestreamValueFraction(f.p_rgh.boundary);
     installFanPressure(f.p_rgh, fanClaims, patches);
     f.alpha1.evaluateBoundary();
     // alpha2 IS CONSTRUCTED HERE, as 1.0 - alpha1 (twoPhaseMixture.C:55-64): its patch values are alpha1's as

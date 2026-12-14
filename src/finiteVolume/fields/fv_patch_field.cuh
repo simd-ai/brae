@@ -380,6 +380,10 @@ public:
     // model's correctNut reads them, and the patch's own PREVIOUS value, to form the new wall nut.
     virtual const std::vector<scalar>* nutkRoughKs() const { return nullptr; }
     virtual const std::vector<scalar>* nutkRoughCs() const { return nullptr; }
+    // Is this nut patch an atmNutkWallFunction? Its per-face z0 when it is, null otherwise, and its boundNut: the
+    // kOmegaSST closures' correctNut reads them to form the wall nut (atmNutkWallFunctionFvPatchScalarField.C:44-103).
+    virtual const std::vector<scalar>* atmNutkZ0() const { return nullptr; }
+    virtual bool atmNutkBoundNut() const { return false; }
     // The wall-function coefficients THIS patch carries (see WallFunctionCoeffs): set from the patch's
     // own dictionary by makePatchField, read by the model's wall treatment for the field it belongs to.
     const WallFunctionCoeffs& wallCoeffs() const { return wallCoeffs_; }
@@ -2325,6 +2329,37 @@ public:
 private:
     std::vector<scalar> Ks_;
     std::vector<scalar> Cs_;
+};
+
+// atmNutkWallFunction: as far as the matrix and every evaluate are concerned the `calculated` patch it always was
+// here, which the drivers that compute its wall nut themselves (simpleFoam's kBasedWallNut, from the reader's z0)
+// keep reading. It also CARRIES what OpenFOAM's dictionary constructor reads (atmNutkWallFunctionFvPatchScalarField
+// .C:150-160): z0, a PatchFunction1 brae reads as a uniform value and holds per face, and boundNut, so the kOmegaSST
+// closures can run calcNut on the patch itself. autoMap is NOT complete -- z0 would need mapping (.C:192-203) -- so a
+// refining mesh refuses it by name.
+template <typename T>
+class AtmNutkWallFunctionPatchField : public CalculatedPatchField<T>
+{
+public:
+    AtmNutkWallFunctionPatchField(
+        const FvPatch& p,
+        bool uniform,
+        T uval,
+        std::vector<T> vals,
+        scalar z0,
+        bool boundNut)
+        : CalculatedPatchField<T>(p, uniform, uval, std::move(vals)),
+          z0_(static_cast<std::size_t>(p.size), z0),
+          boundNut_(boundNut)
+    {
+    }
+    bool autoMapComplete() const override { return false; }
+    const std::vector<scalar>* atmNutkZ0() const override { return &z0_; }
+    bool atmNutkBoundNut() const override { return boundNut_; }
+
+private:
+    std::vector<scalar> z0_;
+    bool boundNut_;
 };
 
 // mixed (Robin) BC, OF mixedFvPatchField (refGrad = 0). value = (1-vf)*internal + vf*refValue; the per-face
@@ -5554,7 +5589,26 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
               "compressible::alphatWallFunction would give the wrong wall heat flux. Use that instead, or wait "
               "for the Jayatilleke port.");
     }
-    if (d.type == "atmNutkWallFunction")  return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values); // atmospheric rough-wall nut (z0); device wall nut from deviceBoundaryNut with atmZ0>0
+    // atmospheric rough-wall nut (z0); simpleFoam's device wall nut from deviceBoundaryNut with atmZ0>0, the kOmegaSST
+    // closures' from the patch's own z0 and boundNut. z0 is a PatchFunction1 OpenFOAM requires (.C:160); a form brae
+    // does not read (a table, a nonuniform list) is named in unsupportedFunction1 and refused here rather than run at
+    // the reader's placeholder
+    if (d.type == "atmNutkWallFunction")
+    {
+        if (d.unsupportedFunction1.rfind("z0", 0) == 0)
+        {
+            throw std::runtime_error(
+                "brae: atmNutkWallFunction on patch " + p.name + ": `" + d.unsupportedFunction1 + "` -- brae reads z0 "
+                "as `uniform <v>`, `constant <v>` or a bare value; refused rather than run another roughness.");
+        }
+        return std::make_unique<AtmNutkWallFunctionPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            d.ablZ0,
+            d.atmBoundNut);
+    }
     // SA wall nut. Device: deviceBoundaryNutSpalding. Host: the model's correctNut recomputes it -- see
     // isNutUSpalding, and SpalartAllmaras_cpp.cu for what taking the field assignment there costs.
     if (d.type == "nutUSpaldingWallFunction")

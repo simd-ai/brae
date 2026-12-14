@@ -127,6 +127,10 @@ struct KOmegaSSTInput
     const DeviceBuffer<scalar>* nutWfCsBnd         = nullptr;
     const DeviceBuffer<scalar>* nutWfRoughCmu25Bnd = nullptr;
     bool                        nutkRoughNoHistory = false;
+    // atmNutkWallFunction's per-face z0 and boundNut (1 or 0), one per boundary face, zero off an atmNutk patch;
+    // null when no face is one. wallNutDispatchKernel runs atmNutkWallValue on a face whose kind is AtmNutk.
+    const DeviceBuffer<scalar>* nutWfAtmZ0Bnd       = nullptr;
+    const DeviceBuffer<label>*  nutWfAtmBoundNutBnd = nullptr;
     // Which boundary faces nut's own patch FILLS (a `calculated` nut), so correctNut writes those and
     // leaves a pinned fixedValue alone.
     const DeviceBuffer<label>*  nutCalcMask    = nullptr;

@@ -18,7 +18,8 @@ namespace brae {
 // NutkRough is appended so the existing codes keep their values. The kOmegaSST closures carry it on both
 // loops -- the host's correctNutField (kOmegaSST_cpp.cu) and the device's wallNutDispatchKernel (kOmegaSST.cu,
 // through nutkRoughWallValue below); kEpsilon's reader refuses it before any closure is built.
-enum class NutWall { Nutk = 0, Spalding = 1, Blended = 2, NutU = 3, LowRe = 4, NutkRough = 5 };
+// AtmNutk is appended the same way: the kOmegaSST closures carry it on both loops (atmNutkWallValue below).
+enum class NutWall { Nutk = 0, Spalding = 1, Blended = 2, NutU = 3, LowRe = 4, NutkRough = 5, AtmNutk = 6 };
 
 // Single source of truth for the OF nutkWallFunction value (the log-law wall viscosity, 0 in the viscous sublayer).
 // Shared by the host nutkWallFunction below AND the device wall kernels (kEpsilon wallFnKernel/boundaryNutKernel,
@@ -79,6 +80,31 @@ BRAE_HD inline scalar nutkRoughWallValue(
     const scalar v = nu*(yPlus*kappa/log(m) - scalar(1));
     const scalar lo = (v < 2*limiting) ? v : 2*limiting;
     return (lo > scalar(0.5)*limiting) ? lo : scalar(0.5)*limiting;
+}
+
+// atmNutkWallFunction's calcNut for ONE face, line by line (atmNutkWallFunctionFvPatchScalarField.C:89-103): uStar,
+// then yPlus = uStar*y/nu, Edash = (y + z0)/z0, nut = nu*(yPlus*kappa/log(max(Edash, 1 + 1e-4)) - 1), and with
+// boundNut max(nut, 0). No yPlusLam switch and no blending: calcNut consults neither. Cmu25 is pow025(Cmu)
+// (Scalar.H:368-371), sqrt(sqrt(Cmu)), the patch's own Cmu; max is Foam::max's comparison.
+BRAE_HD inline scalar atmNutkWallValue(
+    scalar Cmu25,
+    scalar kNearWall,
+    scalar y,
+    scalar nu,
+    scalar z0,
+    scalar kappa,
+    bool boundNut)
+{
+    const scalar uStar = Cmu25*sqrt(kNearWall);
+    const scalar yPlus = uStar*y/nu;
+    const scalar Edash = (y + z0)/z0;
+    const scalar m = (Edash > scalar(1 + 1e-4)) ? Edash : scalar(1 + 1e-4);
+    const scalar nutw = nu*(yPlus*kappa/log(m) - scalar(1));
+    if (boundNut)
+    {
+        return (nutw > scalar(0)) ? nutw : scalar(0);
+    }
+    return nutw;
 }
 
 // atmNutkWallFunction (OpenFOAM atmosphericModels): atmospheric ROUGH-wall nut using surface roughness length z0.

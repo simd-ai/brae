@@ -108,6 +108,11 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                                          "requires (fanPressure is a totalPressure). brae wrote p0 as `inletValue` "
                                          "before 2026-11-19: rename that entry to `p0`.");
             e.p0    = b->scalarOr("p0", 0.0);
+            // `direction` has no default: the dictionary constructor reads it with fanFlowDirectionNames_.get
+            // (fanPressureFvPatchScalarField.C:91), and OpenFOAM stops when it is missing. brae took `in`.
+            if (!b->find("direction"))
+                throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has no `direction` entry, which "
+                                         "OpenFOAM requires (`in` or `out`, fanPressureFvPatchScalarField.C:91).");
             const std::string dirw = b->wordOr("direction", "in");
             if (dirw != "in" && dirw != "out")
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has direction '" + dirw

@@ -937,7 +937,8 @@ inline void writePatchEntry(
     }
     // atmNutkWallFunction takes its roughness length as a PatchFunction1 that OF REQUIRES, and z0 IS the
     // terrain: a field written without it cannot be read back, and a z0 quietly lost would turn a rough
-    // wall into a smooth one. `boundNut` is echoed because its default (true) is not what every case asks.
+    // wall into a smooth one. `boundNut` is echoed either way; OpenFOAM writes it only when true, as `1`
+    // (atmNutkWallFunctionFvPatchScalarField.C:115, writeEntryIfDifferent against false). Both forms read back alike.
     if (d.type == "atmNutkWallFunction")
     {
         os << "        z0              constant " << d.ablZ0 << ";\n"
