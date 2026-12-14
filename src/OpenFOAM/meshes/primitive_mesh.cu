@@ -1,4 +1,5 @@
 #include "primitive_mesh.cuh"
+#include "foam_dict.cuh"   // isCyclicAliasType
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,18 @@
 #include <cctype>
 
 namespace brae {
+
+// A cyclicSlip or a nonuniformTransformCyclic is a cyclic under another name (isCyclicAliasType, foam_dict.cuh): it is
+// run as a cyclic, and keeps the file's name in meshType for what is written and refused by name. Every patch passes
+// here, so meshType is always set.
+static void readCyclicAlias(PatchInfo& pi)
+{
+    pi.meshType = pi.type;
+    if (isCyclicAliasType(pi.type))
+    {
+        pi.type = "cyclic";
+    }
+}
 
 namespace {
 
@@ -117,7 +130,8 @@ void PrimitiveMesh::writeBinary(const std::string& path) const
     for (const auto& p : patches_)
     {
         wstr(f, p.name);
-        wstr(f, p.type);
+        // the file's own type, read back through readCyclicAlias like a boundary file
+        wstr(f, p.meshType.empty() ? p.type : p.meshType);
         std::fwrite(&p.start, sizeof(p.start), 1, f);
         std::fwrite(&p.size, sizeof(p.size), 1, f);
         wstr(f, p.neighbourPatch);
@@ -167,6 +181,7 @@ bool PrimitiveMesh::loadBinary(const std::string& path)
                  && std::fread(&p.rotationAxis, sizeof(p.rotationAxis), 1, f) == 1
                  && std::fread(&p.rotationCentre, sizeof(p.rotationCentre), 1, f) == 1;
             if (!ok) break;
+            readCyclicAlias(p);
         }
     }
     std::fclose(f);
@@ -528,6 +543,7 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                     "interface is open at each time, so substituting another function solves a "
                     "different case.");
         }
+        readCyclicAlias(pi);
         patches_.push_back(std::move(pi));
     }
     ts.expect(")");

@@ -1203,6 +1203,26 @@ struct FieldWriterNoDeduce
     using type = T;
 };
 
+// The type a patch's boundary file names: FvPatch and PatchInfo carry it as meshType (a cyclicSlip runs as a cyclic);
+// a patch record without one, or with it unset, is its type.
+template <typename Patch>
+auto patchMeshTypeImpl(const Patch& p, int) -> decltype(p.meshType, std::string())
+{
+    return p.meshType.empty() ? p.type : p.meshType;
+}
+
+template <typename Patch>
+std::string patchMeshTypeImpl(const Patch& p, long)
+{
+    return p.type;
+}
+
+template <typename Patch>
+std::string patchMeshType(const Patch& p)
+{
+    return patchMeshTypeImpl(p, 0);
+}
+
 template <typename T, typename Patch>
 inline void writeVolField(
     const std::string& origPath,
@@ -1347,8 +1367,10 @@ inline void writeVolField(
             synth.name = p.name;
             // A derived field takes NO boundary type from the template -- constraint patches keep their own
             // (OF writes `empty` as `empty`), everything else is `calculated`, exactly as OF writes rho.
+            // a constraint patch under its OWN name: a cyclicSlip runs as a cyclic but OpenFOAM reads `type cyclic` on it as
+            // an inconsistent patch field (fvPatchFieldNew.C, the dictionary New)
             synth.type = isConstraintPatchType(p.type)
-                       ? p.type
+                       ? patchMeshType(p)
                        : (derived ? (derived->patchType ? derived->patchType : "calculated") : "zeroGradient");
             d = &synth;
         }

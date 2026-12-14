@@ -1349,6 +1349,43 @@ public:
 
 };
 
+// extrapolatedCalculated: a calculated patch whose value is the cell's, a zero gradient. Its dictionary constructor
+// ignores `value` and extrapolates (extrapolatedCalculatedFvPatchField.C:54-58), and every evaluate extrapolates again
+// before calculated's (:101-113); on nut that is what correctNut's nut_.correctBoundaryConditions() leaves on the patch.
+// As a calculated patch it cannot take part in a matrix: calculatedFvPatchField.C:139-201 stops in each coefficient
+// function, and so does this one.
+template <typename T>
+class ExtrapolatedCalculatedPatchField : public ZeroGradientPatchField<T>
+{
+public:
+    using ZeroGradientPatchField<T>::ZeroGradientPatchField;
+    std::vector<T> valueInternalCoeffs() const override
+    {
+        refuseCoeffs("valueInternalCoeffs");
+    }
+    std::vector<T> valueBoundaryCoeffs() const override
+    {
+        refuseCoeffs("valueBoundaryCoeffs");
+    }
+    std::vector<T> gradientInternalCoeffs() const override
+    {
+        refuseCoeffs("gradientInternalCoeffs");
+    }
+    std::vector<T> gradientBoundaryCoeffs() const override
+    {
+        refuseCoeffs("gradientBoundaryCoeffs");
+    }
+
+private:
+    [[noreturn]] void refuseCoeffs(const char* what) const
+    {
+        throw std::runtime_error(
+            std::string("brae: patch '") + this->patch_.name + "' is extrapolatedCalculated, and " + what + " cannot be "
+            "called for a calculated patch field: the field cannot be solved for with this condition (OpenFOAM stops the "
+            "same way, calculatedFvPatchField.C).");
+    }
+};
+
 // epsilonWallFunction: a zeroGradient boundary value, with the near-wall CELL constrained separately by
 // the turbulence model (setValues) and the production there replaced. The class exists only so the model
 // can tell which patches carry it -- see isTurbulenceWallFunction above. omegaWallFunction maps here too.
@@ -4249,7 +4286,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
-        "cyclicPeriodicAMI", "empty", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy", "freeSurfacePressure", "freeSurfaceVelocity",
+        "cyclicPeriodicAMI", "cyclicSlip", "empty", "extrapolatedCalculated", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy", "freeSurfacePressure", "freeSurfaceVelocity",
         "fixedFluxPressure", "fixedGradient", "fixedMean", "fixedValue", "flowRateInletVelocity", "freestream",
         "freestreamPressure", "freestreamVelocity", "gradientEnergy", "inletOutlet", "kqRWallFunction", "mapped", "mixed", "mixedEnergy",
         "movingWallVelocity", "noSlip", "nutkRoughWallFunction", "nutkWallFunction", "nutLowReWallFunction",
@@ -4259,7 +4296,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "surfaceNormalFixedValue", "symmetry", "symmetryPlane", "timeVaryingMappedFixedValue", "totalPressure",
         "turbulentDFSEMInlet", "turbulentDigitalFilterInlet", "turbulentInlet", "turbulentIntensityKineticEnergyInlet", "turbulentMixingLengthDissipationRateInlet",
         "turbulentMixingLengthFrequencyInlet", "uniformFixedValue", "uniformNormalFixedValue", "uniformTotalPressure",
-        "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "wedge", "zeroGradient",
+        "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "wedge", "zeroGradient", "nonuniformTransformCyclic",
     };
     return names;
 }
@@ -5417,7 +5454,11 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // field is a no-op placeholder here (its value is unused; the FvPatch type "cyclic" drives the device skip).
     // ...EXCEPT in the OF-mirror tree, where the driver has attached the coupling to the mesh patch and
     // the host operators branch on it: there a cyclic is a real coupled patch field.
-    if (d.type == "cyclic" && p.coupled)         return std::make_unique<CoupledCyclicPatchField<T>>(p);
+    // cyclicSlip and nonuniformTransformCyclic: cyclicFvPatchField with only a new TypeName (isCyclicAliasType)
+    if ((d.type == "cyclic" || isCyclicAliasType(d.type)) && p.coupled)
+    {
+        return std::make_unique<CoupledCyclicPatchField<T>>(p);
+    }
     // a coincident cyclicACMI pair the interFoam host loop coupled (cyclic_acmi_cpp): its AMI maps every
     // face onto its twin with weight 1, so cyclicACMIFvPatchField's value and coefficients are the
     // cyclic's, on the areas the mask scaled
@@ -5441,6 +5482,10 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // cellMotionU<Cmpt> field, which a restart reads back.
     if (d.type == "cellMotion")      return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     if (d.type == "calculated")      return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    if (d.type == "extrapolatedCalculated")
+    {
+        return std::make_unique<ExtrapolatedCalculatedPatchField<T>>(p);
+    }
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega} (OpenFOAM atmBoundaryLayer.C, v2412): Richards-Hoxey log-law
     // profile evaluated per boundary face from the face-centre height z = Cf.zDir - d. Params come from
     // include/ABLConditions (foam_field_reader parses them). Each is an inletOutlet in OpenFOAM (the Velocity, K and

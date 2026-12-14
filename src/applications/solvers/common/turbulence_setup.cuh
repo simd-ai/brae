@@ -939,7 +939,7 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             auto carried = [](const std::string& t) {
                 return t == "calculated" || t == "fixedValue" || t == "zeroGradient" || t == "slip" || t == "symmetry"
                     || t == "symmetryPlane" || t == "wedge" || t == "empty" || t == "inletOutlet" || t == "freestream"
-                    || t == "outletInlet";
+                    || t == "outletInlet" || t == "extrapolatedCalculated";
             };
             // ...which includes a `wall` patch whose nut condition is not a wall function (ctl.nutWallFnPatch): its faces are
             // evaluated the same way
@@ -961,8 +961,8 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                     throw std::runtime_error(
                         "brae: patch '" + q.name + "' resolves its nut BC to key '" + e->name + "' of type '" + e->type
                         + "', which this driver does not evaluate on a patch without a nut wall function (it carries calculated, "
-                        "fixedValue, zeroGradient, slip, symmetry, symmetryPlane, wedge, empty, inletOutlet, freestream and "
-                        "outletInlet there). Refusing rather than keeping the file's value.");
+                        "fixedValue, zeroGradient, slip, symmetry, symmetryPlane, wedge, empty, inletOutlet, freestream, "
+                        "outletInlet and extrapolatedCalculated there). Refusing rather than keeping the file's value.");
             }
         };
         // Pick the nut wall function from the 0/nut wall-patch BC TYPE (OpenFOAM does this per-BC, not by model):
