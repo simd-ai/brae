@@ -305,6 +305,16 @@ void deviceUpdateAdvective(DeviceVectorBoundary& dbU,
                            bool backward,
                            const DeviceBuffer<scalar>& lInf,
                            const DeviceBuffer<scalar>* const* fieldInf);
+// pressurePermeableAlphaInletOutletVelocityFvPatchVectorField::updateCoeffs with alpha `none`, on the faces of `mask`
+// (.C:127-176): refValue = (phi/magSf)*n, or (phi/(rho_b*magSf))*n for a mass flux (rhoBnd non-null), and valueFraction
+// neg(phi) on every component. nx/ny/nz: the faces' unit normals on the boundary layout.
+void deviceUpdatePermeableAlphaPiov(DeviceVectorBoundary& dbU,
+                                    const DeviceBuffer<label>& mask,
+                                    const DeviceBuffer<scalar>& nx,
+                                    const DeviceBuffer<scalar>& ny,
+                                    const DeviceBuffer<scalar>& nz,
+                                    const DeviceBuffer<scalar>& phiBnd,
+                                    const DeviceBuffer<scalar>* rhoBnd);
 // ub = stored on the faces of mask, unchanged elsewhere
 void deviceStoredMaskedValues(const DeviceBuffer<label>& mask,
                               const DeviceBuffer<scalar>* const* stored,

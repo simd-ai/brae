@@ -69,7 +69,8 @@ void mixedUpdateKernel(
     scalar* __restrict__ vfP,
     int doU,
     int doP,
-    int upAverage)
+    int upAverage,
+    label* __restrict__ zeroUpFace)   // the lowest face whose patch velocity is zero, n when none (see the wrapper)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -88,6 +89,13 @@ void mixedUpdateKernel(
     // continuous Robin blend at exactly the angles the blend exists to handle.
     const scalar ubx = Ub0[i], uby = Ub1[i], ubz = Ub2[i];
     const scalar mUb = sqrt(ubx*ubx + uby*uby + ubz*ubz);
+    // OpenFOAM divides by mag(Up) with no guard (both lines above): a face whose patch velocity is zero has no
+    // valueFraction, so it is reported for the wrapper to refuse. The velocity under OpenFOAM-13's average has its own
+    // fallback, below.
+    if (mUb == 0.0 && (mp || !upAverage))
+    {
+        atomicMin(zeroUpFace, i);
+    }
     scalar ct = (ubx*nx[i] + uby*ny[i] + ubz*nz[i]) / fmax(mUb, 1e-30);
     ct = fmin(fmax(ct, -1.0), 1.0);   // |cos| <= 1 analytically; the clamp is only against roundoff now
     if (mu)   // velocity sign
@@ -609,6 +617,16 @@ void deviceUpdateMixedFreestream(
     // only the freestream family's faces: a plain mixed keeps the valueFraction its dictionary gave (DeviceBoundary::freestreamMask)
     if (dbU.comp[0].freestreamMask.size() != static_cast<std::size_t>(n) || dbP.freestreamMask.size() != static_cast<std::size_t>(n))
         throw std::runtime_error("brae: deviceUpdateMixedFreestream was handed a boundary built without its freestream mask");
+    // OpenFOAM's freestreamVelocity and freestreamPressure divide by mag(Up) unguarded
+    // (freestreamVelocityFvPatchVectorField.C:106, freestreamPressureFvPatchScalarField.C:119): where the patch
+    // velocity is zero OpenFOAM's valueFraction is 0/0, NaN unless its floating-point trap stops the run. brae kept
+    // 0.5 there, a blend OpenFOAM never forms, so the face is refused by name instead. MEASURED: OpenFOAM v2412 on the
+    // bc_rows simpleFoam/freestreamVelocity fixture with the patch's value (0 0 0) runs on to Ux initial residual nan at
+    // iteration 1 on an aarch64 host, whose trap does not fire. CONTROL BRAE_CONTROL_FREESTREAM_ZERO_UP_HALF=1: the 0.5,
+    // as before.
+    static const bool zeroUpHalf = std::getenv("BRAE_CONTROL_FREESTREAM_ZERO_UP_HALF") != nullptr;
+    DeviceBuffer<label> zeroUpFace;
+    zeroUpFace.copyFrom(std::vector<label>(1, static_cast<label>(n)));
     mixedUpdateKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].freestreamMask.data(), dbP.freestreamMask.data(), dbP.faceCell.data(),
                                            phiBnd.data(), dbP.magSf.data(),
                                            (rhoBnd && rhoBnd->size() == static_cast<std::size_t>(n)) ? rhoBnd->data() : nullptr,
@@ -618,8 +636,18 @@ void deviceUpdateMixedFreestream(
                                            dbU.comp[0].valueFraction.data(), dbU.comp[1].valueFraction.data(),
                                            dbU.comp[2].valueFraction.data(), dbP.valueFraction.data(),
                                            (which & 1) ? 1 : 0, (which & 2) ? 1 : 0,
-                                           freestreamVelocityUpAverage() ? 1 : 0);
+                                           freestreamVelocityUpAverage() ? 1 : 0,
+                                           zeroUpFace.data());
     cudaCheck(cudaGetLastError(), "mixedUpdate");
+    const label firstZero = zeroUpFace.host()[0];
+    if (firstZero < static_cast<label>(n) && !zeroUpHalf)
+    {
+        throw std::runtime_error(
+            "brae: freestreamVelocity/freestreamPressure: the patch velocity is zero on a freestream face (boundary face "
+            + std::to_string(firstZero) + "). OpenFOAM's valueFraction there is 0.5 -/+ 0.5*(Up & nf)/mag(Up) with "
+            "mag(Up) = 0 (freestreamVelocityFvPatchVectorField.C:106, freestreamPressureFvPatchScalarField.C:119), "
+            "which it does not guard; refused rather than taking 0.5.");
+    }
 }
 
 
@@ -1112,6 +1140,84 @@ void deviceUpdateAdvective(
                                                dbU.comp[1].valueFraction.data(),
                                                dbU.comp[2].valueFraction.data());
     cudaCheck(cudaGetLastError(), "advectiveUpdate");
+}
+
+// pressurePermeableAlphaInletOutletVelocityFvPatchVectorField::updateCoeffs, alpha `none` (.C:127-176): refValue
+// (phip/magSf)*n for a volumetric flux (:138-141), (phip/(rhop*magSf))*n for a mass flux (:142-147), valueFraction
+// neg(phip) (:158), which is strict (phi < 0). The same value on every component.
+__global__
+void permeableAlphaPiovKernel(
+    int n,
+    const label* __restrict__ mask,
+    const scalar* __restrict__ phiBnd,
+    const scalar* __restrict__ rhoBnd,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    scalar* __restrict__ r0,
+    scalar* __restrict__ r1,
+    scalar* __restrict__ r2,
+    scalar* __restrict__ v0,
+    scalar* __restrict__ v1,
+    scalar* __restrict__ v2)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || !mask[i])
+    {
+        return;
+    }
+    const scalar ph = phiBnd[i];
+    const scalar un = rhoBnd ? ph/(rhoBnd[i]*magSf[i]) : ph/magSf[i];
+    r0[i] = un*nx[i];
+    r1[i] = un*ny[i];
+    r2[i] = un*nz[i];
+    const scalar vf = (ph < scalar(0)) ? scalar(1) : scalar(0);
+    v0[i] = vf;
+    v1[i] = vf;
+    v2[i] = vf;
+}
+
+void deviceUpdatePermeableAlphaPiov(
+    DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>& mask,
+    const DeviceBuffer<scalar>& nx,
+    const DeviceBuffer<scalar>& ny,
+    const DeviceBuffer<scalar>& nz,
+    const DeviceBuffer<scalar>& phiBnd,
+    const DeviceBuffer<scalar>* rhoBnd)
+{
+    const int n = dbU.comp[0].n;
+    if (n == 0)
+    {
+        return;
+    }
+    const std::size_t un = static_cast<std::size_t>(n);
+    bool sized = mask.size() == un && phiBnd.size() == un && nx.size() == un && ny.size() == un && nz.size() == un;
+    sized = sized && (!rhoBnd || rhoBnd->size() == un) && dbU.comp[0].magSf.size() == un;
+    for (int k = 0; k < 3; ++k)
+    {
+        sized = sized && dbU.comp[k].refValue.size() == un && dbU.comp[k].valueFraction.size() == un;
+    }
+    if (!sized)
+    {
+        throw std::runtime_error("brae: deviceUpdatePermeableAlphaPiov was handed boundary arrays of the wrong size");
+    }
+    permeableAlphaPiovKernel<<<nBlocks(n), TPB>>>(n,
+                                                  mask.data(),
+                                                  phiBnd.data(),
+                                                  rhoBnd ? rhoBnd->data() : nullptr,
+                                                  dbU.comp[0].magSf.data(),
+                                                  nx.data(),
+                                                  ny.data(),
+                                                  nz.data(),
+                                                  dbU.comp[0].refValue.data(),
+                                                  dbU.comp[1].refValue.data(),
+                                                  dbU.comp[2].refValue.data(),
+                                                  dbU.comp[0].valueFraction.data(),
+                                                  dbU.comp[1].valueFraction.data(),
+                                                  dbU.comp[2].valueFraction.data());
+    cudaCheck(cudaGetLastError(), "permeableAlphaPiovUpdate");
 }
 
 // the stored values (what the last evaluate left) over the faces of a mask, as the two families above take theirs

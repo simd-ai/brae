@@ -745,6 +745,44 @@ SimplecSnGrad simplecSnGrad(
                 fgHbyAMaskU_.copyFrom(fg);
             }
         }
+        // U's permeableAlphaPressureInletOutletVelocity faces (see updatePermeableU). With `alpha` named its updateCoeffs
+        // looks the phase fraction's patch field up (.C:160-163), which no field of these drivers is.
+        {
+            std::vector<label> pm;
+            std::vector<scalar> nx;
+            std::vector<scalar> ny;
+            std::vector<scalar> nz;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const auto* pa =
+                    dynamic_cast<const PermeableAlphaPressureInletOutletVelocityPatchField*>(U.boundary[pi].get());
+                if (pa && pa->alphaFieldName() != "none")
+                {
+                    throw std::runtime_error("brae: permeableAlphaPressureInletOutletVelocity on patch '" + fvp[pi].name +
+                                             "' names `alpha " + pa->alphaFieldName() + "`, a phase fraction this "
+                                             "single-phase solver does not have; OpenFOAM's lookup of it fails the same way");
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    pm.push_back(pa ? 1 : 0);
+                    nx.push_back(fvp[pi].nf[i].x);
+                    ny.push_back(fvp[pi].nf[i].y);
+                    nz.push_back(fvp[pi].nf[i].z);
+                }
+                hasPermeableU_ = hasPermeableU_ || (pa && fvp[pi].size > 0);
+            }
+            if (hasPermeableU_)
+            {
+                permMaskU_.copyFrom(pm);
+                permNx_.copyFrom(nx);
+                permNy_.copyFrom(ny);
+                permNz_.copyFrom(nz);
+            }
+        }
         // any freestreamVelocity/Pressure (mixed) far-field patch present -> run the per-step valueFraction update.
         // A wedge also reports category 5 and must NOT count: its valueFraction is geometry, not a flux sign
         // (see the mixedMask comment in buildDeviceVectorBoundary), so a purely axisymmetric case has no
@@ -1460,6 +1498,30 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::revalidateAfterThermo(const std::vector<scalar>* rhoBndSeed)
     {
         if (!compressible_) return;
+        // The pair's start flux. OF's compressibleCreatePhi.H builds phi = linearInterpolate(rho*U) & mesh.Sf() on every
+        // face, the pair's the coupled interpolation (surfaceInterpolationScheme.C:284-292); the constructor built the
+        // pair's from U alone (interfaceFlux there), before there was a rho, so the first momentum assembly convected
+        // a volumetric flux across the pair beside a mass flux everywhere else. MEASURED on the rhoSimpleFoam/cyclic row's
+        // case started from U (20 1 0), so the start flux crosses the pair: U 1.1e-04 from OpenFOAM's after iteration 1
+        // under this control, 1.5e-12 without it (Arrhenius 6708649, 6708648; the row itself starts with none crossing).
+        // CONTROL BRAE_CONTROL_RHO_CYCLIC_START_VOLUMETRIC=1: the volumetric flux, as before.
+        static const bool rhoCycStartVol = std::getenv("BRAE_CONTROL_RHO_CYCLIC_START_VOLUMETRIC") != nullptr;
+        if (hasCyclic_ && !rhoCycStartVol)
+        {
+            DeviceBuffer<scalar> rhoU[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceHadamard(rhoU[k], th_.rho, Uk_[k]);
+            }
+            if (cyc_.rotational)
+            {
+                deviceCyclicFluxRot(cyc_, rhoU[0], rhoU[1], rhoU[2]);
+            }
+            else
+            {
+                interfaceFlux(cyc_, rhoU[0], rhoU[1], rhoU[2]);
+            }
+        }
         // Same three steps the outer iteration runs, in the same order, so this is OF's validate() with
         // the state OF has at that point -- not a special startup path that could drift from the real one.
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
@@ -3104,6 +3166,7 @@ SimplecSnGrad simplecSnGrad(
             updateAdvective();
         }
         if (hasPiov_)  deviceUpdatePressureInletOutletVelocity(dbU_, phiBnd_, Uk_[0], Uk_[1], Uk_[2], /*directionMixed=*/true);
+        updatePermeableU();   // its updateCoeffs inside this assembly's fvMatrix constructor (fvMatrix.C:396)
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // axisymmetric: the rotated cell velocity
         // totalPressure p, on rhoSimpleStep: here, from U's patch values as the start of the iteration left them.
@@ -4531,6 +4594,28 @@ SimplecSnGrad simplecSnGrad(
                 cudaCheck(cudaGetLastError(), "fixedGradient HbyA");
             }
         }
+        // ...and at permeableAlphaPressureInletOutletVelocity, assignable as well (its .H:185 overrides mixed's false, so
+        // constrainHbyA.C:56-69 leaves it): HbyA_b is rAU*UEqn.H()'s extrapolated cell value, not the U_b the mixed rule
+        // above took. MEASURED on the bc_rows permeable rows at step 20, under this control: simpleFoam 3.6, pimpleFoam
+        // 1.5e-02, rhoSimpleFoam 0.72 from OpenFOAM (Arrhenius 6710996; see updatePermeableU for the rows without it).
+        // CONTROL BRAE_CONTROL_PERMEABLE_U_HBYA_U=1: U_b, as before.
+        static const bool permHbyAU = std::getenv("BRAE_CONTROL_PERMEABLE_U_HBYA_U") != nullptr;
+        if (hasPermeableU_ && !permHbyAU)
+        {
+            DeviceBuffer<scalar>* hb[3] = {&hxb, &hyb, &hzb};
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBuffer<scalar> c;
+                deviceGatherPatchInternal(dbU_.comp[k], HbyA[k], c);
+                const int n = static_cast<int>(hb[k]->size());
+                takeMaskedK<<<nBlocks(n), TPB>>>(
+                    n,
+                    permMaskU_.data(),
+                    c.data(),
+                    hb[k]->data());
+                cudaCheck(cudaGetLastError(), "permeable HbyA");
+            }
+        }
         if (stageDumpActive() && stageDumpFirstOnly("HbyAb")) stageDump3("stage_HbyAb", hxb, hyb, hzb);
         DeviceBuffer<scalar> phiHb;
         deviceBoundaryFlux(dm,hxb,hyb,hzb,phiHb);
@@ -5222,6 +5307,24 @@ SimplecSnGrad simplecSnGrad(
             DeviceBuffer<scalar> tmpB;
             deviceHadamard(tmpB, rhoB, phiHb);
             deviceCopy(phiHb, tmpB);
+            // ...and the pair's faces. fvc::interpolate(rho) on a cyclic patch is the coupled interpolation,
+            // w*rho[own] + (1-w)*rho[nbr] (surfaceInterpolationScheme.C:284-292, the lerp of patchInternalField
+            // and patchNeighbourField), and cyc_.phi holds fvc::flux(HbyA) there (interfaceFlux above). brae left
+            // the pair's phiHbyA VOLUMETRIC beside a mass flux on every other face, so the pressure equation's
+            // continuity and the next momentum and energy assemblies' convection across the pair took 1/rho of
+            // OpenFOAM's flux. MEASURED on the bc_rows rho_lam fixture made periodic (rhoSimpleFoam/cyclic): U 1.02e-03
+            // from OpenFOAM's at iteration 20, largest in the rows next to the pair (Arrhenius 6703926); with this, the
+            // pair's rho*rAU below and EEqn's coupling 1.5e-12 (Arrhenius 6708647), and under this control alone 1.2e-03.
+            // CONTROL BRAE_CONTROL_RHO_CYCLIC_VOLUMETRIC_FLUX=1: the volumetric flux, as before.
+            static const bool rhoCycVolFlux = std::getenv("BRAE_CONTROL_RHO_CYCLIC_VOLUMETRIC_FLUX") != nullptr;
+            if (hasCyclic_ && !rhoCycVolFlux)
+            {
+                DeviceBuffer<scalar> rhoCyc;
+                deviceCyclicFaceValue(cyc_, th_.rho, rhoCyc);
+                DeviceBuffer<scalar> tmpC;
+                deviceHadamard(tmpC, rhoCyc, cyc_.phi);
+                deviceCopy(cyc_.phi, tmpC);
+            }
         }
         // The REAL phiHbyA = interpolate(rho)*flux(HbyA), i.e. OF's phiHbyA at the top of pEqn.H. The
         // separate stage_fluxHbyA above is the UNWEIGHTED flux -- comparing that against OF's phiHbyA
@@ -5428,6 +5531,14 @@ SimplecSnGrad simplecSnGrad(
         {
             deviceInterpolate(dm,rAtU,rAUf);
         }
+        // The pressure laplacian's cell diffusivity on the cyclic pair: rhorAUf there is the coupled interpolation of
+        // rho*rAU (pEqn.H:2, surfaceInterpolationScheme.C:284-292), as on every internal face. brae took rAtU, so the
+        // pair's coefficient, and the pressure flux it corrects the pair's phi by, came 1/rho of OpenFOAM's. MEASURED on
+        // rhoSimpleFoam/cyclic (see the pair's phiHbyA note above): U 8.0e-04 from OpenFOAM's at iteration 20 under this
+        // control alone, 1.5e-12 without it (Arrhenius 6708647). CONTROL BRAE_CONTROL_RHO_CYCLIC_LAPLACIAN_RAU=1: rAtU on
+        // the pair, as before.
+        static const bool rhoCycLapRAU = std::getenv("BRAE_CONTROL_RHO_CYCLIC_LAPLACIAN_RAU") != nullptr;
+        const DeviceBuffer<scalar>& rAtUCyc = (compressible_ && !rhoCycLapRAU) ? rhoRAtU_p : rAtU;
         // The pressure laplacian's FACE diffusivity, OF's rhorAUf = fvc::interpolate(rho*rAU).
         if (stageDumpActive() && stageDumpFirstOnly("rhorAUf")) stageDump("stage_rhorAUf", rAUf);
         if (stageDumpActive() && stageDumpFirstOnly("rhorAU"))
@@ -5818,8 +5929,8 @@ SimplecSnGrad simplecSnGrad(
                 pTraceDump("P2_pIC",  pTraceIt_, pIC);
                 pTraceDump("P2_pBC",  pTraceIt_, pBC);
             }
-            // cyclic pressure Laplacian laplacian(rAtU,p): fold the interface diagonal into diagCp_ + set cyc_.ifCoeff.
-            if (hasCyclic_) interfaceAssembleLaplacian(cyc_, rAtU, diagCp_, /*addToDiag*/true);
+            // cyclic pressure Laplacian laplacian(rAtU,p), rho*rAtU when compressible: fold the interface diagonal into diagCp_ + set cyc_.ifCoeff.
+            if (hasCyclic_) interfaceAssembleLaplacian(cyc_, rAtUCyc, diagCp_, /*addToDiag*/true);
             if (hasAMI_)    interfaceAssembleLaplacian(ami_, rAtU, diagCp_, /*addToDiag*/true);   // AMI pressure laplacian
             // Stage harness: the assembled AMI interface, per SOURCE face. The quantity to check first is the
             // row sum: the pressure operator annihilates constants only if each row's off-diagonal sum
@@ -5864,13 +5975,13 @@ SimplecSnGrad simplecSnGrad(
                 {
                     if (pIfCap > scalar(0))
                     {
-                        deviceCyclicLapCorrFlux(cyc_, rAtU, dp_, gx, gy, gz, pIfCap, pJumpPtr(), ffcPcyc);
+                        deviceCyclicLapCorrFlux(cyc_, rAtUCyc, dp_, gx, gy, gz, pIfCap, pJumpPtr(), ffcPcyc);
                         deviceCyclicAddToOwner(cyc_, ffcPcyc, -1.0, bp_);
                     }
                 }
                 else if (hasCyclic_)
                 {
-                    interfaceLapCorrP(cyc_, rAtU, gx, gy, gz, bp_, ffcPcyc);
+                    interfaceLapCorrP(cyc_, rAtUCyc, gx, gy, gz, bp_, ffcPcyc);
                 }
                 if (hasAMI_)    interfaceLapCorrP(ami_, rAtU, gx, gy, gz, bp_, ffcPami);
             }
@@ -6178,6 +6289,20 @@ SimplecSnGrad simplecSnGrad(
         {
             updateAdvective();
         }
+        // ...and permeableAlphaPressureInletOutletVelocity: the solve's evaluate cleared updated(), so this
+        // U.correctBoundaryConditions() re-runs its updateCoeffs (mixedFvPatchField.C:234-237) on the flux just corrected,
+        // and the value it stores is blended with those coefficients. So it runs before U's stored patch values are taken
+        // below: taken first, they kept the momentum assembly's valueFraction, and the next assembly's fvc::grad(U) (the
+        // stress term's, mixedMask faces from UbStored_) read the cell value where OpenFOAM's reads phi/magSf*n. MEASURED
+        // on the bc_rows simpleFoam permeable fixture at iteration 2: d(Ux)/dx in an inlet cell 320.6 against OpenFOAM's
+        // -8032.5, the momentum source off in the 16 inlet cells and their neighbours alone (Arrhenius 6710411); with the
+        // update here the three permeable rows are green (Arrhenius 6710996). CONTROL
+        // BRAE_CONTROL_PERMEABLE_U_AFTER_STORED=1: the update after the stored values are taken, as before.
+        static const bool permAfterStored = std::getenv("BRAE_CONTROL_PERMEABLE_U_AFTER_STORED") != nullptr;
+        if (!permAfterStored)
+        {
+            updatePermeableU();
+        }
         // ...and the freestream faces: that evaluate finds them not updated() (the momentum solve's evaluate
         // cleared the flag), so it runs updateCoeffs first -- the valueFraction from the stored Up the momentum
         // solve left -- and then blends the corrected cells. The closures read U's boundary after this.
@@ -6244,6 +6369,10 @@ SimplecSnGrad simplecSnGrad(
         if (hasPiov_ && ofUpdatePoints_ && !piovAssemblyOnly)
         {
             deviceUpdatePressureInletOutletVelocity(dbU_, phiBnd_, Uk_[0], Uk_[1], Uk_[2], /*directionMixed=*/true);
+        }
+        if (permAfterStored)
+        {
+            updatePermeableU();
         }
         // ...and flowRateInletVelocity, on rhoSimpleStep: the same U.correctBoundaryConditions() re-runs its updateCoeffs
         // (flowRateInletVelocityFvPatchVectorField.C:201-238, the updated flag cleared by the solve's evaluate) against rho's
@@ -8220,6 +8349,34 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    // pressurePermeableAlphaInletOutletVelocity (alpha `none`): its updateCoeffs on the boundary flux as it stands, at the
+    // momentum assembly and at the U.correctBoundaryConditions() after the pressure correction. refValue (phi/magSf)*n,
+    // or phi/(rho_b*magSf)*n under rhoSimpleFoam, whose phi is a mass flux and whose rho_b is the registered rho's
+    // (lookupPatchField(rhoName_), .C:142-147: rhoBndP_), and valueFraction neg(phi) (.C:127-176). brae built the patch
+    // at its constructor's state (valueFraction 1, refValue 0, .C:86-90) and never updated it: a no-slip wall where
+    // OpenFOAM lets the flux in. MEASURED on the bc_rows permeable rows at step 20: simpleFoam 3.3e-09, pimpleFoam 9.2e-12,
+    // rhoSimpleFoam 8.9e-11 from OpenFOAM; under this control 7.1e+04, 6.3 and 0.94 (Arrhenius 6710996). CONTROL
+    // BRAE_CONTROL_PERMEABLE_U_FROZEN=1: the constructor's state, as before.
+    void DeviceSimpleSolver::updatePermeableU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_PERMEABLE_U_FROZEN") != nullptr;
+        if (!hasPermeableU_ || frozen)
+        {
+            return;
+        }
+        const DeviceBuffer<scalar>* rhoB = nullptr;
+        if (compressible_)
+        {
+            if (rhoBndP_.size() != static_cast<std::size_t>(dbU_.comp[0].n))
+            {
+                throw std::runtime_error("brae: permeableAlphaPressureInletOutletVelocity under a mass flux reached its update "
+                                         "before the registered rho's patch values were set");
+            }
+            rhoB = &rhoBndP_;
+        }
+        deviceUpdatePermeableAlphaPiov(dbU_, permMaskU_, permNx_, permNy_, permNz_, phiBnd_, rhoB);
+    }
+
     void DeviceSimpleSolver::updateAdvective()
     {
         if (!hasAdvective_)
@@ -8888,6 +9045,23 @@ SimplecSnGrad simplecSnGrad(
         const RhoSimpleControls& rc,
         DeviceBoundary dbHe)
     {
+        // A cyclicAMI pair under a compressible run: its phiHbyA is fvc::flux(HbyA) without interpolate(rho), its pressure
+        // coefficient rAtU without rho, and EEqn does not see it -- the three things the cyclic pair takes (pEqn.H:2 and :8,
+        // EEqn.H:6-12). Not ported for the AMI's stencil, and no case here to gate it on.
+        if (hasAMI_)
+        {
+            throw std::runtime_error("brae: rhoSimpleFoam across a cyclicAMI/cyclicACMI interface: the interface's mass flux "
+                                     "(interpolate(rho)*flux(HbyA)), its rho*rAU pressure coefficient and the energy "
+                                     "equation's coupling are not ported; refused rather than run it incompressible");
+        }
+        // `transonic yes` across a cyclic pair: phid and the phiHbyA subtraction are formed on internal and boundary faces
+        // only, so the pair's phiHbyA would keep its whole mass flux and fvm::div(phid, p) have no coefficient across it
+        // (pEqn.H:14-31, pcEqn.H:18-37)
+        if (hasCyclic_ && ctl_.transonic)
+        {
+            throw std::runtime_error("brae: rhoSimpleFoam `transonic yes` across a cyclic interface: phid and the transonic "
+                                     "phiHbyA are not formed on the pair's faces; refused rather than run the pair subsonic");
+        }
         tc_ = tc;
         rc_ = rc;
         dbHe_ = std::move(dbHe);
@@ -9447,6 +9621,16 @@ SimplecSnGrad simplecSnGrad(
         // disabled the term even when fvSchemes asked for it.
         DeviceBuffer<scalar> divPhiHe;
         deviceDiv(dm, phiInt_, phiBnd_, divPhiHe);
+        // The cyclic pair in EEqn: its faces are outside dbHe_, so fvm::div(phi,he), fvm::laplacian(alphaEff,he),
+        // div(phi,Ekp) and the bounded terms' surfaceIntegrate(phi) (fvcSurfaceIntegrate.C:64-75, every patch) saw
+        // none of them, as if the pair were an adiabatic wall with no flux. The transport takes the pair through cyc_,
+        // the momentum's way: its convection on cyc_.phi, the mass flux once the pair's phiHbyA is weighted (pressure
+        // assembly), and alphaEff's coupled interpolation. MEASURED on rhoSimpleFoam/cyclic: T 3.5e-05 from OpenFOAM's at
+        // iteration 20 under this control alone, 1.5e-12 without it (Arrhenius 6708647). CONTROL
+        // BRAE_CONTROL_RHO_CYCLIC_ENERGY_UNCOUPLED=1: EEqn without the pair, as before.
+        static const bool rhoCycEnergyUncoupled = std::getenv("BRAE_CONTROL_RHO_CYCLIC_ENERGY_UNCOUPLED") != nullptr;
+        DeviceCyclic* eCyc = (hasCyclic_ && !rhoCycEnergyUncoupled) ? &cyc_ : nullptr;
+        if (eCyc) interfaceAddDiv(cyc_, dm.V, divPhiHe);
         DeviceBuffer<scalar> kineticSrc;
         DeviceBuffer<scalar> pBndK;
         if (tc_.internalEnergy) deviceBCValue(dbP_, dp_, pBndK);
@@ -9471,7 +9655,8 @@ SimplecSnGrad simplecSnGrad(
                                   // on a term that is a large share of the energy under sensibleInternalEnergy
                                   // (Ekp = 0.5|U|^2 + p/rho, and p/rho is order 40% of e).
                                   &dbHe_, ctl_.limitedKin, ctl_.twoBykKin, ctl_.luKin, ctl_.gradKinLimitK,
-                                  ctl_.boundedKin);   // parsed since the scheme work, but never forwarded until now
+                                  ctl_.boundedKin,    // parsed since the scheme work, but never forwarded until now
+                                  eCyc);
         // alphaEff on the PATCHES, so the alphatWallFunction actually reaches the wall heat flux.
         // ALWAYS when compressible, not just when turbulent. OF's laplacian uses the PATCH diffusivity,
         // alpha_b = alphah(p_b, T_b) evaluated at the BOUNDARY temperature. With transport const that
@@ -9538,7 +9723,7 @@ SimplecSnGrad simplecSnGrad(
             ctl_.bicgCheckEvery,
             eUseGS_,            //                        .solver smoothSolver -- was hardcoded false
             nullptr,
-            nullptr,
+            eCyc,
             &kineticSrc,
             alphaEffBnd.size() ? &alphaEffBnd : nullptr,
             ctl_.gradHeLimitK,
