@@ -6,6 +6,7 @@
 #include "foam_field_reader.cuh"
 #include "fv_patch_field.cuh"
 #include "near_wall_dist.cuh"
+#include "nut_wall_function.cuh"   // NutWall, the kind the kOmegaSST device kernel dispatches on
 #include "scheme_parse.cuh"
 
 #include <cmath>
@@ -271,7 +272,7 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
     };
     check(kd, "k", {"fixedValue", "zeroGradient", "inletOutlet", "kqRWallFunction"});
     check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction"});
-    check(nd, "nut", {"calculated", "nutkWallFunction"});
+    check(nd, "nut", {"calculated", "nutkWallFunction", "atmNutkWallFunction"});
     check(ad, "alphat", {"calculated", "compressible::alphatWallFunction"});
     c.k = buildField(kd, patches, nC);
     c.omega = buildField(wd, patches, nC);
@@ -410,7 +411,14 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
             c.f1One.push_back(f1One ? 1 : 0);
             c.yBnd.push_back(wf ? yW[pi][static_cast<std::size_t>(i)] : scalar(0));
             c.nutCalc.push_back(nt == "calculated" ? 1 : 0);
-            c.nutKind.push_back(0);   // NutWall::Nutk, the one ported
+            // NutWall::Nutk, or AtmNutk on an atmNutkWallFunction patch (the kOmegaSST device kernel's wall-nut
+            // dispatch carries its calcNut, atmNutkWallFunctionFvPatchScalarField.C:52-88, with the patch's z0 and
+            // boundNut below)
+            const std::vector<scalar>* z0 = (nt == "atmNutkWallFunction") ? c.nut.boundary[pi]->atmNutkZ0() : nullptr;
+            c.nutKind.push_back(z0 ? static_cast<label>(NutWall::AtmNutk) : static_cast<label>(NutWall::Nutk));
+            c.atmZ0.push_back(z0 ? (*z0)[static_cast<std::size_t>(i)] : scalar(0));
+            c.atmBoundNut.push_back((z0 && c.nut.boundary[pi]->atmNutkBoundNut()) ? 1 : 0);
+            c.anyAtmNutk = c.anyAtmNutk || z0 != nullptr;
             c.nutCmu25.push_back(std::pow(nc.Cmu, 0.25));
             c.nutKappa.push_back(nc.kappa);
             c.nutE.push_back(nc.E);

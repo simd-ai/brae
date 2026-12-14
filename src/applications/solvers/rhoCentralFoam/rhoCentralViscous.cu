@@ -121,6 +121,8 @@ __global__ void rhoTimesKernel(int n, const scalar* __restrict__ rho, const scal
 // fvc::snGrad(U) on the patch faces, the patch fields' snGrad(): fixedValue (and inletOutlet on inflow, mixed with
 // valueFraction 1) deltaCoeffs*(U_b - U_c); zeroGradient (inletOutlet on outflow) 0; symmetryPlane, symmetry and slip
 // (basicSymmetryFvPatchField.C snGrad) (transform(I - 2 n n, U_c) - U_c)*(deltaCoeffs/2). Empty faces: 0.
+// A zeroGradient or fixedGradient U face (type 0; inletOutlet on outflow too): snGrad() is the gradient itself
+// (fixedGradientFvPatchField.H:204-207; zeroGradient's Zero), the face's refGrad -- 0 but on a fixedGradient U.
 __global__ void snGradPatchKernel(int nB, const label* __restrict__ isEmpty, const int* __restrict__ kind,
                                   const tensor* __restrict__ R, const tensor* __restrict__ cellT,
                                   const label* __restrict__ bCell,
@@ -129,7 +131,9 @@ __global__ void snGradPatchKernel(int nB, const label* __restrict__ isEmpty, con
                                   const scalar* __restrict__ Ux, const scalar* __restrict__ Uy,
                                   const scalar* __restrict__ Uz, const scalar* __restrict__ UxB,
                                   const scalar* __restrict__ UyB, const scalar* __restrict__ UzB,
-                                  scalar* __restrict__ sx, scalar* __restrict__ sy, scalar* __restrict__ sz)
+                                  scalar* __restrict__ sx, scalar* __restrict__ sy, scalar* __restrict__ sz,
+                                  const scalar* __restrict__ g0, const scalar* __restrict__ g1,
+                                  const scalar* __restrict__ g2)
 {
     const int k = blockIdx.x*blockDim.x + threadIdx.x;
     if (k >= nB) return;
@@ -165,9 +169,11 @@ __global__ void snGradPatchKernel(int nB, const label* __restrict__ isEmpty, con
     // fixedValue: (U_b - U_c)*deltaCoeffs. A mixed U face here is maxwellSlipU's partialSlip (milestone I, the only
     // mixed U face rhoCentralFoam has): its snGrad is (lerp(transform(I - n n, pif), refValue, vf) - pif)*deltaCoeffs,
     // the evaluated U_b's (partialSlipFvPatchField.C:142-157, snGrad)
-    sx[k] = (t0[k] == 1 || t0[k] == 5) ? dc[k]*(UxB[k] - u.x) : scalar(0);
-    sy[k] = (t1[k] == 1 || t1[k] == 5) ? dc[k]*(UyB[k] - u.y) : scalar(0);
-    sz[k] = (t2[k] == 1 || t2[k] == 5) ? dc[k]*(UzB[k] - u.z) : scalar(0);
+    // A plain mixed U face is mixedFvPatchField's snGrad, vf*(refValue - pif)*deltaCoeffs + (1 - vf)*refGrad, the same
+    // number as the evaluated U_b's (U_b - pif)*deltaCoeffs to round-off
+    sx[k] = (t0[k] == 1 || t0[k] == 5) ? dc[k]*(UxB[k] - u.x) : (g0 ? g0[k] : scalar(0));
+    sy[k] = (t1[k] == 1 || t1[k] == 5) ? dc[k]*(UyB[k] - u.y) : (g1 ? g1[k] : scalar(0));
+    sz[k] = (t2[k] == 1 || t2[k] == 5) ? dc[k]*(UzB[k] - u.z) : (g2 ? g2[k] : scalar(0));
 }
 
 // sigmaDotU on one face: (muf*magSf*snGrad(U) + Sf & tauMC_f) & aU. muf*magSf and each product are fields of
@@ -220,24 +226,38 @@ __global__ void sigmaPatchKernel(int nB, scalar mu, const scalar* __restrict__ m
 // outflow) is gradientEnergy (mixedEnergy, valueFraction 0) whose gradient Cpv*snGrad(Tw) + dc*(he(Tw) - he(Tw)) is 0;
 // a transform T (symmetryPlane, symmetry, slip) keeps its type, and transformFvPatchField<scalar> has no gradient
 // coefficients (transformFvPatchFields.C:53-58). The matrix's = -(laplacian's): pGn = -alphaEff*magSf.
+// eGrad (null when no T face has a gradient): gradientEnergy's gradient on a T face of type 0 (zeroGradient,
+// fixedGradient), gradientInternalCoeffs 0 and gradientBoundaryCoeffs the gradient (fixedGradientFvPatchField.C); and
+// mixedEnergy's refGrad on a type-5 face, the (1 - vf)*refGrad of mixedFvPatchField::gradientBoundaryCoeffs.
 __global__ void energyPatchCoeffsKernel(int nB, scalar negAlpha, const scalar* __restrict__ negAlphaB,
                                         const label* __restrict__ isEmpty,
                                         const int* __restrict__ Tconstraint, const label* __restrict__ Ttype,
                                         const scalar* __restrict__ magSf, const scalar* __restrict__ dc,
                                         const scalar* __restrict__ eB, scalar* __restrict__ iC,
                                         scalar* __restrict__ bC, const scalar* __restrict__ vfT,
-                                        const scalar* __restrict__ eRef)
+                                        const scalar* __restrict__ eRef, const scalar* __restrict__ eGrad)
 {
     const int k = blockIdx.x*blockDim.x + threadIdx.x;
     if (k >= nB) return;
-    // mixedEnergy (milestone I, smoluchowskiJumpT's T): valueFraction T's, refValue he(p_b, Twall), refGrad 0;
-    // gradientInternalCoeffs -vf*deltaCoeffs, gradientBoundaryCoeffs vf*deltaCoeffs*refValue + (1 - vf)*0
+    // mixedEnergy (milestone I, smoluchowskiJumpT's T; a plain mixed T): valueFraction T's, refValue he(p_b, refValue),
+    // refGrad Cpv*Tw.refGrad() (0 on smoluchowskiJumpT); gradientInternalCoeffs -vf*deltaCoeffs, gradientBoundaryCoeffs
+    // vf*deltaCoeffs*refValue + (1 - vf)*refGrad (mixedFvPatchField.C), each product rounded alone
     if (eRef && !isEmpty[k] && !Tconstraint[k] && Ttype[k] == 5)
     {
         const scalar pGn = (negAlphaB ? negAlphaB[k] : negAlpha)*magSf[k];
         const scalar w = vfT[k]*dc[k];
         iC[k] = pGn*(-w);
-        bC[k] = -pGn*(w*eRef[k]);
+        if (eGrad)
+            bC[k] = -pGn*(__dmul_rn(w, eRef[k]) + __dmul_rn(1.0 - vfT[k], eGrad[k]));
+        else
+            bC[k] = -pGn*(w*eRef[k]);
+        return;
+    }
+    if (eGrad && !isEmpty[k] && !Tconstraint[k] && Ttype[k] == 0)
+    {
+        const scalar pGn = (negAlphaB ? negAlphaB[k] : negAlpha)*magSf[k];
+        iC[k] = 0;
+        bC[k] = -pGn*eGrad[k];
         return;
     }
     if (isEmpty[k] || Tconstraint[k] || Ttype[k] != 1)
@@ -658,7 +678,10 @@ const DeviceBuffer<scalar>& ViscousCorrectors::divSigmaDotU(const DeviceFields& 
                                                     dbU.comp[0].bcType.data(), dbU.comp[1].bcType.data(),
                                                     dbU.comp[2].bcType.data(), F.Ux.data(), F.Uy.data(),
                                                     F.Uz.data(), F.UxB.data(), F.UyB.data(), F.UzB.data(),
-                                                    snGB_[0].data(), snGB_[1].data(), snGB_[2].data());
+                                                    snGB_[0].data(), snGB_[1].data(), snGB_[2].data(),
+                                                    dbU.comp[0].refGrad.size() ? dbU.comp[0].refGrad.data() : nullptr,
+                                                    dbU.comp[1].refGrad.size() ? dbU.comp[1].refGrad.data() : nullptr,
+                                                    dbU.comp[2].refGrad.size() ? dbU.comp[2].refGrad.data() : nullptr);
         cudaCheck(cudaGetLastError(), "snGrad(U) patches");
     }
     const bool tau = (control_ != controlNoTauMC);
@@ -743,7 +766,8 @@ void ViscousCorrectors::solveE(DeviceFields& F, const DeviceBoundary& dbT, scala
                                                           dbT.bcType.data(), dbT.magSf.data(), dbT.deltaCoeffs.data(),
                                                           F.eB.data(), iCe_.data(), bCe_.data(),
                                                           dbT.valueFraction.size() ? dbT.valueFraction.data() : nullptr,
-                                                          eRef_ ? eRef_->data() : nullptr);
+                                                          eRef_ ? eRef_->data() : nullptr,
+                                                          eGrad_ ? eGrad_->data() : nullptr);
         cudaCheck(cudaGetLastError(), "e patch coefficients");
     }
     deviceFold(dm_, diagE_, srcE_, iCe_, bCe_, diagCE_, bE_);

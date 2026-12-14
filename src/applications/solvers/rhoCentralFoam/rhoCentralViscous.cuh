@@ -59,6 +59,10 @@ public:
     // refValue of e's mixedEnergy faces (smoluchowskiJumpT), which e's matrix reads
     const DeviceBuffer<scalar>& tauB() const { return tauB_; }
     void setMixedEnergyRef(const DeviceBuffer<scalar>* eRef) { eRef_ = eRef; }
+    // gradientEnergy's gradient on a zeroGradient or fixedGradient T face, mixedEnergy's refGrad on a mixed one:
+    // Cpv(p_b, Tw)*Tw.snGrad() or Cpv(p_b, Tw)*Tw.refGrad() at the e matrix's construction
+    // (gradientEnergyFvPatchScalarField.C:111-116, mixedEnergyFvPatchScalarField.C:122-128). Null: every such face's is 0
+    void setEnergyGradient(const DeviceBuffer<scalar>* eGrad) { eGrad_ = eGrad; }
     // the patch T that alphahe()'s CpByCpv() reads at the e matrix's construction, where it is not T_b (null: T_b)
     void setAlphaheGammaT(const DeviceBuffer<scalar>* Tb) { TbGamma_ = Tb; }
     // RAS (milestone J): muEff and alphaEff from the turbulence model (null: laminar)
@@ -100,6 +104,7 @@ private:
     DeviceBuffer<scalar> rho0_, U0_[3], e0_;
     DeviceBuffer<scalar> gx_[3], gy_[3], gz_[3], gradU_, gradB_, tauC_, tauB_;
     const DeviceBuffer<scalar>* eRef_ = nullptr;   // mixedEnergy's refValue on T's mixed faces (milestone I)
+    const DeviceBuffer<scalar>* eGrad_ = nullptr;
     const DeviceBuffer<scalar>* TbGamma_ = nullptr;
     gpu::compressibleRAS::KOmegaSST* turb_ = nullptr;
     DeviceBuffer<scalar> dTau_[3], dTauB_[3], divTau_[3];

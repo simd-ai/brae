@@ -384,6 +384,11 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run totalPressure, totalTemperature or waveTransmissive; milestone H ports them on "
                                      "the CUDA arm.");
+        if (cs.Tgradient || cs.Tmixed || cs.frU || cs.fsU || cs.fsP)
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "
+                                     "flowRateInletVelocity, freestreamVelocity or freestreamPressure; the CUDA arm "
+                                     "does.");
         arm = cpu::rhoCentral::makeHostArm(cs, s, pf, patchControl ? control : controlNone);
     }
 

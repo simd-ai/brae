@@ -6,7 +6,9 @@
 //   rhoU.boundaryFieldRef() == rho.boundaryField()*U.boundaryField()          :233  rho_b is still last step's
 //   e.correctBoundaryConditions()                                              :265
 //       fixedEnergy (T fixesValue):      e_b = he(p_b, T_b)
-//       gradientEnergy (zeroGradient T): Cpv*snGrad(T) + delta*(he(p_b,T_b) - he(p_b,T_b)) is exactly 0: e_b = e_P
+//       gradientEnergy (zeroGradient T): Cpv*snGrad(T) + delta*(he(p_b,T_b) - he(p_b,T_b)) is exactly 0: e_b = e_P;
+//                                        on a fixedGradient T the gradient is Cpv*g and e_b = e_P + Cpv*g/delta, which
+//                                        the device arm hands in as eCell (rhoCentralStep.cu, gradientEnergyFace)
 //       mixedEnergy (T inletOutlet, milestone D): Tw.evaluate() switches on :195's phi and blends with the OLD cell
 //                                        T; mixed fixesValue(), so thermo.correct() then sets e_b = HE(p_b, T_b) --
 //                                        the fixedEnergy row's arithmetic, on that T_b
