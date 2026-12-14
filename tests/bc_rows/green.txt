@@ -23,6 +23,8 @@ interFoam/turbulentMixingLengthDissipationRateInlet	job 6703074 (ctest, harness 
 interFoam/turbulentMixingLengthFrequencyInlet	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)
 interFoam/variableHeightFlowRate	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)
 interFoam/variableHeightFlowRateInletVelocity	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)
+interFoam/waveAlpha	job 6706177 (gate 2.671e-12 under BRAE_PRESSURE_CASE_SOLVER=1, D4; default path 5.6e-8, job 6705077)
+interFoam/waveVelocity	job 6706177 (gate 2.671e-12 under BRAE_PRESSURE_CASE_SOLVER=1, D4; default path 5.6e-8, job 6705077)
 interFoam/zeroGradient	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)
 pimpleFoam/atmBoundaryLayerInletEpsilon	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)
 pimpleFoam/atmNutkWallFunction	job 6705077 (gate 6.09e-12)
