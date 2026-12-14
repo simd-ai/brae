@@ -1,0 +1,34 @@
+# THE BOUNDARY-CONDITION ROW GATES (tests/bc_rows/): one test per (solver, boundary-condition type) row, each the
+# condition on a small 2-D channel against serial OpenFOAM v2412, with OpenFOAM's own run of the nearest plausible wrong
+# form of the condition as its control (tests/bc_rows/row_gate.py says what every arm asserts). The rows are
+# tests/bc_rows/rows.py's table; this file registers what `rows.py --list` prints, so a row added there is a test here
+# at the next configure.
+#
+# Every row runs the default path: `brae -case`, the front door a customer runs, through tests/default_path_run.sh
+# under the `default-path` label (tests/cmake/default_path.cmake), so the AMG-PCG and the colour orders the suite's
+# case-solver variables would switch off are what the row measures. Their tier is the full one: each runs OpenFOAM two
+# or three times and brae once or twice, about 20 to 90 s (tests/cmake/tiers.cmake's 5 s smoke rule leaves them out).
+#
+# Included by tests/CMakeLists.txt.
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+execute_process(COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/rows.py --list
+                OUTPUT_VARIABLE _bc_rows
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _bc_rows_rc)
+if(NOT _bc_rows_rc EQUAL 0)
+    message(FATAL_ERROR "tests/bc_rows/rows.py --list failed (${_bc_rows_rc}): the row gates cannot be registered")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${PROJECT_SOURCE_DIR}/tests/bc_rows/rows.py
+             ${PROJECT_SOURCE_DIR}/tests/bc_rows/fixtures.py)
+string(REPLACE "\n" ";" _bc_rows "${_bc_rows}")
+foreach(_row ${_bc_rows})
+    string(REPLACE "/" "_" _name "${_row}")
+    string(REPLACE "-" "_" _name "${_name}")
+    add_test(NAME bc_row_${_name}
+             COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                     ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/row_gate.py ${_row})
+    set_tests_properties(bc_row_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                         LABELS "default-path;bc-row")
+endforeach()

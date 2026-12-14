@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""THE BOUNDARY-CONDITION ROW GATE: one (solver, boundary-condition type) row against serial OpenFOAM v2412, on the
+solver's default path.
+
+    row_gate.py <row id>             the row (tests/bc_rows/rows.py --list), every assertion below
+    row_gate.py --premise <row id>   OpenFOAM's side only (the premise): for developing a row where no GPU is
+
+A row (tests/bc_rows/rows.py) names a fixture (tests/bc_rows/fixtures.py) and one or more ARMS. An arm puts the row's
+condition on a patch (`edits`, with whatever the other fields need on that patch) and names the NEAREST PLAUSIBLE
+WRONG FORM of the condition (`wrong`, applied over the edits): the form a port that misread OpenFOAM's source would
+have run, such as an inletOutlet without its switch, a slip without its projection onto the patch.
+
+EVERY ARM ASSERTS, in this order:
+  premise   OpenFOAM with the wrong form differs from OpenFOAM with the condition by more than CONTROL_FACTOR times the
+            bound on the arm's field. Otherwise the fixture cannot tell the condition from its wrong form, and no
+            agreement below could mean anything: the arm FAILS, it does not pass vacuously.
+  gate      brae (the front door, `brae -case`, run as a customer runs it: tests/default_path_run.sh) after the same
+            number of steps, every field, internal values and every patch's written values, within the bound of
+            OpenFOAM with the condition.
+  control   brae against OpenFOAM with the wrong form: more than CONTROL_FACTOR times the bound away. This is the
+            negative control on the condition itself (the user's decision D5, 2026-12-14: an OpenFOAM-side control
+            that replaces exactly this condition counts; a generic control does not).
+  restart   (a stateful condition, `restart` in the spec) brae stopped at the spec's step and restarted from its own
+            write, against OpenFOAM stopped and restarted the same way, at the end: within the bound. The restart's
+            write must carry the patch (asserted), so a restart that silently re-initialised the condition from 0/ is
+            not compared against nothing.
+
+THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
+(default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
+MEASURED figure beside it. A row that needs a looser bound says why in its spec, with the measurement.
+
+THE COMPARISON. tests/check_fields.py's relative L2 (a vector by its largest component), each patch's norm floored at
+the internal field's RMS, so a patch whose values are about zero reads its difference against the field's size.
+
+Exit 0 when every arm passes, 1 when one fails, 77 when brae or OpenFOAM is not available (ctest SKIP_RETURN_CODE).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+import check_fields   # noqa: E402
+import fixtures       # noqa: E402
+import rows           # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(HERE))
+BRAE = os.environ.get('BRAE_BIN', os.path.join(ROOT, 'build', 'brae'))
+OFBASHRC = os.environ.get('OFBASHRC', '/usr/lib/openfoam/openfoam2412/etc/bashrc')
+# MEASURED on the fixtures' first rows (row_gate MEASURED lines): brae against OpenFOAM after the spec's steps; the
+# bound is set above the worst a correct condition left, the control factor far above what any arm's own solves leave
+BOUND = 1e-8
+CONTROL_FACTOR = 1e3
+
+failures = 0
+
+
+def say(what, ok, figure=''):
+    global failures
+    print('  %-86s %s%s' % (what, 'ok' if ok else 'FAIL', ('  ' + figure) if figure else ''), flush=True)
+    if not ok:
+        failures += 1
+
+
+def foam(case, *commands, log):
+    """run OpenFOAM commands in the case, in OpenFOAM's environment; True when every one exits 0"""
+    script = 'source "%s" > /dev/null 2>&1; cd "%s" || exit 1; %s' % (
+        OFBASHRC, case, ' && '.join('%s > %s.log 2>&1' % (c, c.split()[0]) for c in commands))
+    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        tail = ''
+        for c in commands:
+            p = os.path.join(case, c.split()[0] + '.log')
+            if os.path.exists(p):
+                tail = open(p, errors='replace').read()[-600:]
+        print('    %s: %s failed (%s)\n%s' % (log, commands, r.returncode, tail))
+    return r.returncode == 0
+
+
+def brae(case, log):
+    """the front door on the case, as a customer runs it; OpenFOAM's environment for #includeEtc"""
+    script = 'source "%s" > /dev/null 2>&1; cd "%s" && "%s" -case . > brae.log 2>&1' % (OFBASHRC, case, BRAE)
+    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        print('    %s: brae exit %d: %s' % (log, r.returncode,
+                                           open(os.path.join(case, 'brae.log'), errors='replace').read()[-800:]))
+    return r.returncode == 0
+
+
+def time_name(fx, step, dt):
+    return '%.10g' % (step * dt) if fx['transient'] else str(step)
+
+
+def compare(a, b, names, patch=None):
+    """the worst relative L2 over the fields `names` (internal and every patch), and over `patch` alone when named:
+    (worst, where, worst on the patch)"""
+    worst = (0.0, '')
+    on_patch = 0.0
+    for f in names:
+        fa = check_fields.read(os.path.join(a, f))
+        fb = check_fields.read(os.path.join(b, f))
+        if fb is None:
+            continue
+        if fa is None:
+            return float('inf'), f + ' not written', float('inf')
+        bi = fb.get('internal')
+        g = abs(bi).max(axis=1) if bi is not None and bi.ndim == 2 else abs(bi)
+        rms = float((g * g).mean() ** 0.5) if len(g) > 1 else 0.0
+        for where in fb:
+            if where != 'internal' and where not in fa:
+                continue
+            r = check_fields.relative(fa.get(where), fb.get(where), 0.0 if where == 'internal' else rms)
+            if r is None:
+                return float('inf'), f + ' ' + where + ' sizes differ', float('inf')
+            if r > worst[0]:
+                worst = (r, f + ' ' + where)
+            if where == patch:
+                on_patch = max(on_patch, r)
+    return worst[0], worst[1], on_patch
+
+
+def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
+    """a case directory with the arm's condition (or its wrong form over it), meshed by OpenFOAM: True when it meshes"""
+    case = os.path.join(W, name)
+    fields = {f: dict(d, patches=dict(d['patches'])) for f, d in base.items()}
+    edits = list(arm['edits']) + (list(arm['wrong']) if wrong else [])
+    later = []
+    for field, patch, entry in edits:
+        if field not in fields:
+            raise SystemExit('row error: the fixture has no field %s' % field)
+        if entry is None:
+            # the patch is gone (a wedge's sides replace frontAndBack)
+            fields[field]['patches'].pop(patch, None)
+        elif callable(entry):
+            # a value along the patch: written once the mesh gives the faces' centres
+            later.append((field, patch, entry))
+            fields[field]['patches'][patch] = 'type calculated; value uniform 0;'
+        else:
+            fields[field]['patches'][patch] = entry
+    for field, value in (arm.get('internal') or {}).items():
+        fields[field]['internal'] = value
+    types = dict(spec.get('patch_types') or {})
+    types.update(arm.get('patch_types') or {})
+    if wrong:
+        types.update(arm.get('wrong_patch_types') or {})
+    fixtures.write_case(case, fx, fields, steps, write_at, dt, types, spec.get('schemes'), spec.get('solution'),
+                        spec.get('constant'), spec.get('libs'), spec.get('geometry'), spec.get('set_box'),
+                        spec.get('p_solver'))
+    if not foam(case, 'blockMesh', log=name + ' mesh'):
+        return case, False
+    for field, patch, fn in later:
+        fields[field]['patches'][patch] = fn(fixtures.face_centres(case, patch))
+    for field in sorted({x[0] for x in later}):
+        open(os.path.join(case, '0', field), 'w').write(fixtures.field_text(field, fields[field]))
+    if fx['fluid'] == 'twoPhase':
+        return case, foam(case, 'setFields', log=name + ' setFields')
+    return case, True
+
+
+def main():
+    args = sys.argv[1:]
+    premise_only = args[:1] == ['--premise']
+    if premise_only:
+        args = args[1:]
+    if len(args) != 1 or args[0] not in rows.rows():
+        print('usage: row_gate.py [--premise] <row id>   (tests/bc_rows/rows.py --list)')
+        return 2
+    rid = args[0]
+    spec = rows.spec(rid)
+    if not premise_only and not os.access(BRAE, os.X_OK):
+        print('SKIP: no brae at %s' % BRAE)
+        return 77
+    if not os.path.exists(OFBASHRC):
+        print('SKIP: real OpenFOAM not available')
+        return 77
+    fx = fixtures.FIXTURES[spec['fixture']]
+    steps = int(spec['steps'])
+    restart = spec.get('restart')
+    dt = fixtures.time_step(fx) if fx['transient'] else 1
+    bound = float(spec.get('bound') or BOUND)
+    base = fixtures.base_fields(fx)
+    names = spec.get('compare') or sorted(base.keys())
+    keep = os.environ.get('KEEP_W')
+    W = keep or tempfile.mkdtemp(prefix='bc_row_')
+    if keep:
+        shutil.rmtree(W, ignore_errors=True)
+        os.makedirs(W)
+    print('== bc row %s: %s on fixture %s (%s), %d steps, bound %g%s' % (
+        rid, spec['type'], spec['fixture'], fx['app'], steps, bound, ', restart at %d' % restart if restart else ''))
+    print('   %s' % spec['doc'])
+    if fx['app'] != spec['solver']:
+        print('FAIL: the fixture runs %s, the row is %s' % (fx['app'], spec['solver']))
+        return 1
+    write_at = [steps] + ([restart] if restart else [])
+    t_end = time_name(fx, steps, dt)
+    for arm in spec['arms']:
+        tag = arm['name']
+        show = lambda es: ' | '.join('%s/%s: %s' % (f, p, 'a profile along the patch' if callable(e) else e)
+                                    for f, p, e in es)
+        print('-- %s: %s' % (tag, show(arm['edits'])))
+        print('   wrong form: %s' % show(arm['wrong']))
+        A = os.path.join(W, tag)
+        os.makedirs(A, exist_ok=True)
+        right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
+        wrong, m2 = stage(A, 'of_wrong', fx, base, arm, spec, steps, write_at, dt, wrong=True)
+        say('%s: OpenFOAM meshes both cases' % tag, m1 and m2)
+        if not (m1 and m2):
+            continue
+        ok_right = foam(right, fx['app'], log=tag + ' OpenFOAM')
+        ok_wrong = foam(wrong, fx['app'], log=tag + ' OpenFOAM (wrong form)')
+        say('%s: OpenFOAM runs the condition and its wrong form to step %d' % (tag, steps), ok_right and ok_wrong)
+        if not (ok_right and ok_wrong):
+            continue
+        # every field: a condition can act on another field only (alphat's wall value on T, never on alphat inside)
+        d_wrong, where_wrong, _ = compare(os.path.join(wrong, t_end), os.path.join(right, t_end), names)
+        say('%s: PREMISE the fixture tells the condition from its wrong form (> %g)' % (tag, CONTROL_FACTOR * bound),
+            d_wrong > CONTROL_FACTOR * bound, 'MEASURED %.3e (%s)' % (d_wrong, where_wrong))
+        if premise_only:
+            continue
+        ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
+        ok_brae = m3 and brae(ours, tag + ' brae')
+        say('%s: brae runs the case to step %d' % (tag, steps), ok_brae)
+        if not ok_brae:
+            continue
+        d, where, d_patch = compare(os.path.join(ours, t_end), os.path.join(right, t_end), names, arm['patch'])
+        say('%s: GATE brae within the bound of OpenFOAM, every field and patch' % tag, d <= bound,
+            'MEASURED %.3e (%s)%s' % (d, where, ', on %s %.3e' % (arm['patch'], d_patch) if arm['patch'] else ''))
+        dc, wc, _ = compare(os.path.join(ours, t_end), os.path.join(wrong, t_end), names)
+        say('%s: CONTROL brae is not the wrong form (> %g from it)' % (tag, CONTROL_FACTOR * bound),
+            dc > CONTROL_FACTOR * bound, 'MEASURED %.3e (%s)' % (dc, wc))
+        if restart:
+            t_mid = time_name(fx, restart, dt)
+            of_r = os.path.join(A, 'of_restart')
+            br_r = os.path.join(A, 'brae_restart')
+            # each code restarts from its OWN write at the restart step: a copy of its case with the later times gone
+            for src, dst in ((right, of_r), (ours, br_r)):
+                shutil.copytree(src, dst, ignore=shutil.ignore_patterns(t_end, '*.log'))
+            mid = os.path.join(br_r, t_mid, arm['field'])
+            fb = check_fields.read(mid) if os.path.exists(mid) else None
+            say('%s: RESTART brae wrote the field and its patch at step %d' % (tag, restart),
+                fb is not None and (arm['patch'] is None or arm['patch'] in fb))
+            ok1 = foam(of_r, fx['app'], log=tag + ' OpenFOAM restart')
+            ok2 = brae(br_r, tag + ' brae restart')
+            say('%s: RESTART both codes restart from their own write at step %d' % (tag, restart), ok1 and ok2)
+            if ok1 and ok2:
+                dr, wr, _ = compare(os.path.join(br_r, t_end), os.path.join(of_r, t_end), names, arm['patch'])
+                say('%s: RESTART brae restarted within the bound of OpenFOAM restarted' % tag, dr <= bound,
+                    'MEASURED %.3e (%s)' % (dr, wr))
+    print('%s: %d failures' % (rid, failures))
+    if not keep:
+        shutil.rmtree(W, ignore_errors=True)
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

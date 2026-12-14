@@ -96,6 +96,21 @@ def read(f):
                 k = s.index('}', k) + 1
                 break
             key = m.group(1)
+            if s.startswith('{', m.end()):
+                # a sub-dictionary in the patch's entry (uniformTotalPressure's p0Coeffs): skipped whole, braces
+                # balanced, so its lists and semicolons are not read as the patch's own entries
+                depth = 0
+                j = m.end()
+                while True:
+                    if s[j] == '{':
+                        depth += 1
+                    elif s[j] == '}':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                k = j + 1
+                continue
             v, e = values(s, m.end(), binary)
             if v is not None:
                 if key == 'value':
