@@ -5,8 +5,7 @@ interFoam/outletInlet	fixture changed: p_rgh fixedValue at the outlet (premise 0
 interFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 interFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
 pimpleFoam/codedMixed	brae compiles codedMixed in its own grammar (out, vf), not OpenFOAM's refValue()/refGrad()/valueFraction(): NVRTC refuses the snippet (job 6709462, OpenFOAM in of2412dev.sif)
-pimpleFoam/freestream	gate 2.738e-03 (k internal) against OpenFOAM (job 6706493)
-pimpleFoam/permeableAlphaPressureInletOutletVelocity	gate 6.305e+00 (p inlet) against OpenFOAM (job 6700032)
+pimpleFoam/freestream	gate 2.738e-03 (k internal, job 6711691), not localised
 pimpleFoam/porousBafflePressure	refused by name: ported in interFoam's host loop only, the pair not coupled on this path (job 6703484)
 pimpleFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
 rhoCentralFoam/atmBoundaryLayerInletK	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
@@ -22,21 +21,15 @@ rhoCentralFoam/nonuniformTransformCyclic	refused by name: rhoCentralFoam runs no
 rhoCentralFoam/permeableAlphaPressureInletOutletVelocity	refused by rhoCentralFoam's own boundary-condition list (job 6700032)
 rhoCentralFoam/porousBafflePressure	fixture: OpenFOAM's right and wrong forms come out identical on this fixture (premise 0), to investigate (local premise run)
 rhoCentralFoam/uniformJump	fixture: OpenFOAM's right and wrong forms come out identical on this fixture (premise 0), to investigate (local premise run)
-rhoSimpleFoam/cyclic	gate 1.018e-03 (U internal) against OpenFOAM: rhoSimpleFoam's cyclic coupling (job 6706493)
-rhoSimpleFoam/cyclicSlip	runs as cyclic; rhoSimpleFoam's cyclic itself differs, 1.02e-3 (U internal), see rhoSimpleFoam/cyclic (job 6703296)
-rhoSimpleFoam/freestream	gate 6.035e-06 (k bottom) against OpenFOAM (job 6706493)
-rhoSimpleFoam/freestreamPressure	gate 2.830e-05 (alphat outlet) against OpenFOAM (job 6706493)
-rhoSimpleFoam/freestreamVelocity	gate 2.830e-05 (alphat outlet) against OpenFOAM (job 6706493)
-rhoSimpleFoam/maxwellSlipU	not implemented in this solver (unsupported BC type) (job 6700032)
-rhoSimpleFoam/nonuniformTransformCyclic	runs as cyclic; rhoSimpleFoam's cyclic itself differs, 1.02e-3 (U internal), see rhoSimpleFoam/cyclic (job 6703296)
-rhoSimpleFoam/permeableAlphaPressureInletOutletVelocity	gate 9.444e-01 (U inlet): the condition is not updated in DeviceSimpleSolver (job 6706493)
+rhoSimpleFoam/freestream	gate 6.035e-06 (k bottom, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
+rhoSimpleFoam/freestreamPressure	gate 2.830e-05 (alphat outlet, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
+rhoSimpleFoam/freestreamVelocity	gate 2.830e-05 (alphat outlet, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
+rhoSimpleFoam/maxwellSlipU	refused by name (unsupported BC type, job 6711691): needs mu, rho and psi on the patch, the thermal creep from snGrad(T), and a slip transform coupling the velocity components that the per-component mixed descriptor does not carry (maxwellSlipUFvPatchVectorField.C:155-185)
 rhoSimpleFoam/porousBafflePressure	fixture: OpenFOAM's own rhoSimpleFoam diverges on it (jump -1e300 at step 20), to resize (local premise run)
-rhoSimpleFoam/rotatingWallVelocity	gate 7.836e-06 (nut outlet): the start-up value is re-formed after reading (rhoCreateFields_cpp.cu:520) (job 6706493)
-rhoSimpleFoam/smoluchowskiJumpT	not implemented in this solver (unsupported BC type) (job 6700032)
+rhoSimpleFoam/smoluchowskiJumpT	refused by name (unsupported BC type, job 6711691): ported with maxwellSlipU
 rhoSimpleFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 rhoSimpleFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
 simpleFoam/codedMixed	brae compiles codedMixed in its own grammar (out, vf), not OpenFOAM's refValue()/refGrad()/valueFraction(): NVRTC refuses the snippet (job 6709462, OpenFOAM in of2412dev.sif)
-simpleFoam/permeableAlphaPressureInletOutletVelocity	gate 1.740e+05 (nut outlet) against OpenFOAM (job 6700032)
 simpleFoam/porousBafflePressure	refused by name: ported in interFoam's host loop only, the pair not coupled on this path (job 6703484)
 simpleFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 simpleFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
