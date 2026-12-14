@@ -1627,6 +1627,9 @@ RunReport runInterFoam(
                     // had already built the right one.
                     // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh)
                     updateUniformFixedValueTables(f.U, rep.time);
+                    // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms
+                    // its own: its updateCoeffs ends in operator==, so the stored value moves here
+                    f.U.evaluateBoundaryWhere([&](std::size_t pi) { return f.U.boundary[pi]->startPending(); });
                     for (std::size_t pi = 0; pi < patches.size(); ++pi)
                     {
                         if (f.U.boundary[pi]->isFlowRateInlet())
@@ -1661,6 +1664,9 @@ RunReport runInterFoam(
                                                               g.Sf(), g.magSf());
                         }
                     }
+                    // ...and the flow-rate outlets' and the extrapolated flowRateInletVelocity's, from the cells as the
+                    // step starts (ScaledProfileVelocityPatchField)
+                    updateScaledProfilePatches(f.U, f.rhoBnd, patches);
                     // ...and a cold start's U.oldTime(), created by this first assembly's fvm::ddt with the
                     // patch values updateCoeffs has just left -- see UOldCreationPending
                     if (cnDdt && UOldCreationPending)
@@ -1778,6 +1784,8 @@ RunReport runInterFoam(
                     {
                         // ...and a freestreamVelocity's, from the value the last evaluate left on the patch
                         updateFreestreamValueFraction(f.U.boundary, f.U, patches);
+                        // ...and the flow-rate outlets', from the corrected cells
+                        updateScaledProfilePatches(f.U, f.rhoBnd, patches);
                         if (opmvFrozen) return;
                         for (std::size_t pi = 0; pi < patches.size(); ++pi)
                         {

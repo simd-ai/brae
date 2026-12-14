@@ -23,6 +23,7 @@
 #include <type_traits>
 #include <vector>
 #include <filesystem>
+#include <map>
 
 namespace brae {
 
@@ -284,10 +285,38 @@ struct PatchFieldData
     // cannot be read as a constant by a consumer that only knows flowRate.
     Function1      flowRateFunction1;
     scalar         rhoInlet     = -1.0;   // OF default -VGREAT ("not given")
+    // flowRateOutletVelocity's `rhoOutlet`, the fallback density where no rho is registered (OF default -VGREAT, "not
+    // given": flowRateOutletVelocityFvPatchVectorField.C:62); its rate keys and `rho` are flowRateInletVelocity's slots
+    scalar         rhoOutlet    = -1.0;
+    // matchedFlowRateOutletVelocity: `inletPatch` (MUST_READ) and `volumetric` (default true)
+    // (matchedFlowRateOutletVelocityFvPatchVectorField.C:59-61)
+    std::string    inletPatchName;
+    bool           matchedVolumetric = true;
     // variableHeightFlowRateInletVelocity: `flowRate` (a Function1) and `alpha`, the phase field's name
     // (variableHeightFlowRateInletVelocityFvPatchVectorField.C:57-58, both mandatory)
     bool           hasVhFlowRate = false;
     Function1      vhFlowRateFunction1;
+    // pressureDirectedInletVelocity / pressureDirectedInletOutletVelocity: `inletDirection`, a vectorField OpenFOAM
+    // reads at the patch's size (pressureDirectedInletVelocityFvPatchVectorField.C:85,
+    // pressureDirectedInletOutletVelocityFvPatchVectorField.C:85). Not normalised: the velocity is
+    // inletDir*phi/((n & inletDir)*magSf), so its length cancels.
+    bool           hasInletDirection = false;
+    bool           inletDirectionUniform = true;
+    vector         inletDirectionUniformValue{0, 0, 0};
+    std::vector<vector> inletDirectionValues;
+    // a form the reader did not parse (a bare `(a b c)`, which Field's constructor refuses on a patch with faces,
+    // Field.C:254-259, or a word): the claim refuses it by name
+    std::string    inletDirectionForm;
+    // the geometric velocity inlets (swirlInletVelocity, cylindricalInletVelocity, swirlFlowRateInletVelocity): `origin`
+    // (cylindrical's old name `centre`) and `axis` as `(x y z)`, and their scalar Function1s by key -- axialVelocity,
+    // radialVelocity, tangentialVelocity, rpm, flowRate -- as `constant <v>`, a bare value, `table (...)` or
+    // `polynomial (...)`; any other form's first word under geomF1Unparsed, which the claim refuses by name
+    bool           hasGeomOrigin = false;
+    vector         geomOrigin{0, 0, 0};
+    bool           hasGeomAxis = false;
+    vector         geomAxis{0, 0, 0};
+    std::map<std::string, Function1>   geomF1;
+    std::map<std::string, std::string> geomF1Unparsed;
     // rotatingWallVelocity: origin, axis and a constant omega
     vector         rwOrigin{0, 0, 0};
     vector         rwAxis{0, 0, 0};
@@ -1926,6 +1955,84 @@ inline FieldData<T> readField(const std::string& path)
                     // rotatingWallVelocity (rotatingWallVelocityFvPatchVectorField.C:52-54): origin and axis
                     // are points read with lookup, omega a Function1 of time -- read here as `constant
                     // <value>` or a bare value; any other form is refused rather than frozen
+                    else if ((key == "origin" || key == "centre" || key == "axis")
+                             && (p.type == "swirlInletVelocity" || p.type == "cylindricalInletVelocity"
+                                 || p.type == "swirlFlowRateInletVelocity"))
+                    {
+                        ts.expect("(");
+                        const vector v{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                        ts.expect(")");
+                        ts.expect(";");
+                        if (key == "axis")
+                        {
+                            p.geomAxis = v;
+                            p.hasGeomAxis = true;
+                        }
+                        else
+                        {
+                            p.geomOrigin = v;
+                            p.hasGeomOrigin = true;
+                        }
+                    }
+                    else if ((key == "axialVelocity" || key == "radialVelocity" || key == "rpm"
+                              || (key == "tangentialVelocity" && p.type == "swirlInletVelocity")
+                              || (key == "flowRate" && p.type == "swirlFlowRateInletVelocity"))
+                             && (p.type == "swirlInletVelocity" || p.type == "cylindricalInletVelocity"
+                                 || p.type == "swirlFlowRateInletVelocity"))
+                    {
+                        // Function1<scalar>::New's inline forms (Function1New.C): `constant <v>`, a bare value,
+                        // `table ((x y) ...)`, `polynomial ((c e) ...)`
+                        std::string w = ts.next();
+                        if (w == "constant")
+                        {
+                            w = ts.next();
+                        }
+                        if (isFoamNumber(w))
+                        {
+                            p.geomF1[key] = Function1::constant(std::stod(w));
+                            ts.expect(";");
+                        }
+                        else if (w == "table" || w == "polynomial")
+                        {
+                            if (ts.peek() != "(")
+                            {
+                                ts.next();   // a leading count
+                            }
+                            ts.expect("(");
+                            std::vector<std::pair<scalar, scalar>> pts;
+                            while (ts.peek() != ")")
+                            {
+                                ts.expect("(");
+                                const scalar a = ts.nextScalar();
+                                const scalar b = ts.nextScalar();
+                                ts.expect(")");
+                                pts.emplace_back(a, b);
+                            }
+                            ts.expect(")");
+                            ts.expect(";");
+                            p.geomF1[key] = (w == "table") ? Function1::table(std::move(pts))
+                                                           : Function1::polynomial(std::move(pts));
+                        }
+                        else
+                        {
+                            p.geomF1Unparsed[key] = w;
+                            if (w == "{")
+                            {
+                                // a dictionary form (`{ type coded; ... }`): balanced, no ';' follows
+                                for (int depth = 1; depth > 0; )
+                                {
+                                    const std::string t = ts.next();
+                                    if (t == "{") ++depth;
+                                    else if (t == "}") --depth;
+                                }
+                            }
+                            else
+                            {
+                                skipToSemicolon(ts);
+                                ts.expect(";");
+                            }
+                        }
+                    }
                     else if ((key == "origin" || key == "axis") && p.type == "rotatingWallVelocity")
                     {
                         ts.expect("(");
@@ -1978,7 +2085,7 @@ inline FieldData<T> readField(const std::string& path)
                             if (w == "constant") w = ts.next();
                             if (!isFoamNumber(w))
                                 throw std::runtime_error(
-                                    "brae: flowRateInletVelocity '" + key + "' on patch " + p.name + " starts `" + w +
+                                    "brae: " + p.type + " '" + key + "' on patch " + p.name + " starts `" + w +
                                     "`. brae evaluates `constant <value>`, a bare value and `{ type coded; }` there; "
                                     "refusing rather than approximating any other Function1.");
                             p.flowRate = std::stod(w);
@@ -2196,6 +2303,21 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "rhoInlet")
                     {
                         p.rhoInlet = ts.nextScalar();
+                        ts.expect(";");
+                    }
+                    else if (key == "rhoOutlet" && p.type == "flowRateOutletVelocity")
+                    {
+                        p.rhoOutlet = ts.nextScalar();
+                        ts.expect(";");
+                    }
+                    else if (key == "inletPatch" && p.type == "matchedFlowRateOutletVelocity")
+                    {
+                        p.inletPatchName = ts.next();
+                        ts.expect(";");
+                    }
+                    else if (key == "volumetric" && p.type == "matchedFlowRateOutletVelocity")
+                    {
+                        p.matchedVolumetric = ofSwitchToken(ts.next(), "volumetric");
                         ts.expect(";");
                     }
                     else if (key == "extrapolateProfile")
@@ -2445,6 +2567,30 @@ inline FieldData<T> readField(const std::string& path)
                         const std::string v = ts.next();
                         p.useImplicit = (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1");
                         ts.expect(";");
+                    }
+                    else if (key == "inletDirection")   // the pressure-directed inlets, mandatory there
+                    {
+                        if constexpr (std::is_same<T, vector>::value)
+                        {
+                            const std::string w = ts.peek();
+                            if (w == "uniform" || w == "nonuniform")
+                            {
+                                readUniformOrList(ts, p.inletDirectionUniform, p.inletDirectionUniformValue,
+                                                  p.inletDirectionValues);
+                                p.hasInletDirection = true;
+                                ts.expect(";");
+                            }
+                            else
+                            {
+                                p.inletDirectionForm = w;
+                                skipToSemicolon(ts);
+                            }
+                        }
+                        else
+                        {
+                            // not a vector field: no class of this type reads it
+                            skipToSemicolon(ts);
+                        }
                     }
                     else if (key == "tangentialVelocity")   // pressureInletOutletVelocity, optional
                     {

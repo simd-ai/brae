@@ -2874,6 +2874,20 @@ RunReport runInterFoamDevice(
         {
             updateFreestreamValueFraction(f.U.boundary, f.U, fvp);
         }
+        // the flow-rate outlets' and the extrapolated flowRateInletVelocity's updateCoeffs, from U's face cells as they
+        // stand, at the instants outletPhaseMeanVelocity's runs: not where the patch is still updated()
+        // (ScaledProfileVelocityPatchField, updateScaledProfilePatches)
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            updateScaledProfilePatches(f.U, f.rhoBnd, fvp);
+        }
+        // pEqn.H's `U = HbyA + ...` on a patch still updated() from the assembly, where a fixedValue class that
+        // overrides operator= keeps the assigned value through the evaluate (fvPatchField::assignFromCellsWhileUpdated):
+        // the cells' velocity, which f.U.internal holds since uDown
+        if (call == DeviceUBoundaryCall::evaluateStillUpdated)
+        {
+            assignPatchesFromCellsWhileUpdated(f.U, fvp);
+        }
         if (call != DeviceUBoundaryCall::assembly)
         {
             if (emptyLeft)
@@ -2917,6 +2931,9 @@ RunReport runInterFoamDevice(
         // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh), as the host
         // driver does at the same point
         updateUniformFixedValueTables(f.U, stepTime);
+        // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms its own at the
+        // first call, the assembly, as the host loop does there; every later call finds none pending
+        f.U.evaluateBoundaryWhere([&](std::size_t pi) { return f.U.boundary[pi]->startPending(); });
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
             if (f.U.boundary[pi]->isFlowRateInlet())

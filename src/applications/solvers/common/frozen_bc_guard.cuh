@@ -22,10 +22,43 @@ inline void refuseFrozenPerStepBC(
     const FieldData<T>&  fd,
     const std::string&   fieldName,
     const char*          driver,
-    bool                 codedMaintained)
+    bool                 codedMaintained,
+    // the pressure-driven velocity inlets (PressureFluxVelocityPatchField): kept where the driver hands U's patches
+    // the flux at every update -- DeviceSimpleSolver::updatePressureFluxU on simpleFoam's, pimpleFoam's and
+    // rhoSimpleFoam's default paths, pushFluxToPatches on interFoam's
+    bool                 fluxVelocityMaintained = false)
 {
     for (const auto& b : fd.boundary)
     {
+        // their value is the flux's, n*phi/magSf or its kin, rebuilt at every updateCoeffs
+        // (pressureInletVelocityFvPatchVectorField.C:105-137 and the others'); a driver that never hands the patch its
+        // flux would hold the file `value` for the whole run
+        const bool fluxVelocity =
+            b.type == "pressureInletVelocity"
+         || b.type == "pressureInletUniformVelocity"
+         || b.type == "pressureDirectedInletVelocity"
+         || b.type == "pressureDirectedInletOutletVelocity"
+         || b.type == "pressureNormalInletOutletVelocity"
+            // ...and swirlFlowRateInletVelocity, whose normal velocity is divided by rho_b at every updateCoeffs under a
+            // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): kept where the flux is volumetric, and
+            // on rhoSimpleFoam's default path, which divides it (DeviceSimpleSolver::updateSwirlFlowRateMassU)
+         || b.type == "swirlFlowRateInletVelocity"
+            // ...and the flow-rate outlets and flowRateInletVelocity's extrapolated profile, whose value is the cells'
+            // profile scaled to a rate at every updateCoeffs (ScaledProfileVelocityPatchField): kept where the driver
+            // hands the patch its cells (DeviceSimpleSolver::updateScaledProfileU, interFoam's
+            // updateScaledProfilePatches)
+         || b.type == "flowRateOutletVelocity"
+         || b.type == "matchedFlowRateOutletVelocity"
+         || (b.type == "flowRateInletVelocity" && b.extrapolateProfile);
+        if (fluxVelocity && !fluxVelocityMaintained)
+        {
+            throw std::runtime_error(
+                std::string("brae: ") + driver + " builds " + fieldName + " patch '" + b.name + "' of type '" + b.type
+                + "' and never hands it the flux, rho_b or its cells' velocity, where OpenFOAM recomputes it from "
+                "them at every "
+                "updateCoeffs. simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths and interFoam maintain it; "
+                "this driver does not. Refusing rather than freezing the boundary.");
+        }
         // fan: its jump is recomputed from the curve at every pressure assembly (fanFvPatchFields.C:45-161), which only
         // gpuPimpleFoam's device path does (DeviceSimpleSolver::updateFanJump); no caller of this guard maintains it
         // advective: its refValue and valueFraction are rebuilt from the old-time patch values and the flux at every

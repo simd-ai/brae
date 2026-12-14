@@ -445,6 +445,24 @@ void makeAbsoluteFlux(
     SurfaceScalarField& phi,
     const SurfaceScalarField& meshPhi);
 
+// pEqn.H's assignment `U = HbyA + rAU()*fvc::reconstruct(...)` on U's patches, for the corrector where they are still
+// updated() from the momentum assembly: each patch is handed its cells' velocity, and a fixedValue class that
+// overrides operator= keeps the value it forms from them (fvPatchField::assignFromCellsWhileUpdated); every other
+// class ignores it.
+void assignPatchesFromCellsWhileUpdated(
+    GeometricField<vector>& U,
+    const std::vector<FvPatch>& patches);
+
+// The flow-rate outlets' and flowRateInletVelocity's extrapolated profile's updateCoeffs
+// (ScaledProfileVelocityPatchField::updateFromCells): each patch's cells' velocity as U.internal holds it, rho's patch
+// values for a mass rate, and the matched outlets' rate off their inlet patch's stored value. Called where OpenFOAM runs
+// U's updateCoeffs on a patch that reads its cells: the momentum assembly, and each corrector's
+// U.correctBoundaryConditions() except where the patch is still updated().
+void updateScaledProfilePatches(
+    GeometricField<vector>& U,
+    const std::vector<std::vector<scalar>>& rhoBnd,
+    const std::vector<FvPatch>& patches);
+
 // U.correctBoundaryConditions() FOR THE FLUX-CONDITIONAL VELOCITY PATCHES, which evaluateBoundary()
 // alone does not resolve. pressureInletOutletVelocity is a directionMixed: OpenFOAM's evaluate() leaves
 // the patch value at patchInternalField on an outflow face and at its normal component on an inflow

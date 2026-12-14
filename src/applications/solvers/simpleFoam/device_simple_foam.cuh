@@ -1336,6 +1336,9 @@ private:
     int advScheme_ = -1;
     void updateAdvective();
     void updatePermeableU();
+    void updatePressureFluxU();
+    void updateScaledProfileU();
+    void updateSwirlFlowRateMassU();
     // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
     // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
     struct DfmInlet
@@ -1602,6 +1605,47 @@ private:
     DeviceBuffer<scalar> permNx_;
     DeviceBuffer<scalar> permNy_;
     DeviceBuffer<scalar> permNz_;
+    // U's pressure-driven velocity inlet faces (PressureFluxVelocityPatchField) on the uncoupled boundary layout: the
+    // kind (PressureFluxKind, 0 elsewhere), the unit normals and inletDirection; refValue and valueFraction rebuilt from
+    // the flux at every update (updatePressureFluxU), HbyA's patch value its cell's (every kind is assignable). The
+    // pressureInletUniformVelocity patches' runs of faces are summed in face order, as gSum does.
+    bool   hasPressureFluxU_ = false;
+    DeviceBuffer<label>  pfKindU_;
+    // 1 on the faces of the three fixedValue kinds (pressureInlet, pressureInletUniform, pressureDirectedInlet): their
+    // updateCoeffs moves the stored value (operator==), which the momentum assembly's fvc::grad(U) reads (UbStored_)
+    DeviceBuffer<label>  pfFixedU_;
+    bool pfHasFixedKind_ = false;   // any face of the three fixedValue kinds
+    DeviceBuffer<label>  pfMaskU_;
+    DeviceBuffer<scalar> pfN_[3];
+    DeviceBuffer<scalar> pfDir_[3];
+    DeviceBuffer<label>  pfUniformStart_;
+    DeviceBuffer<label>  pfUniformCount_;
+    // U's flow-rate outlets and extrapolated flowRateInletVelocity patches (ScaledProfileVelocityPatchField), one entry a
+    // patch on the uncoupled boundary layout: its run of faces, the clipping sign, the rate, a mass rate's fallback
+    // density, and for a matched outlet its inlet patch's run; refValue rebuilt from the cells at every update
+    // (updateScaledProfileU). spMass_ and spRhoFallback_ are the host's copies, for the update's refusals.
+    bool   hasScaledProfileU_ = false;
+    std::vector<std::string> spName_;
+    std::vector<label>   spMass_;
+    std::vector<scalar>  spRhoFallback_;
+    std::vector<label>   spMatched_;
+    DeviceBuffer<label>  spStart_;
+    DeviceBuffer<label>  spCount_;
+    DeviceBuffer<scalar> spSign_;
+    DeviceBuffer<scalar> spRate_;
+    DeviceBuffer<label>  spMassD_;
+    DeviceBuffer<scalar> spRhoFallbackD_;
+    DeviceBuffer<label>  spInStart_;
+    DeviceBuffer<label>  spInCount_;
+    DeviceBuffer<scalar> spN_[3];
+    DeviceBuffer<label>  spFaceU_;   // 1 on every face of these patches, on the uncoupled boundary layout (UbStored_)
+    // U's swirlFlowRateInletVelocity faces: 1 in swMask_, and the condition's two terms there (axisHat ^ omega*(Cf - origin)
+    // in swTang_, n*avgU in swNormal_), for a compressible driver's update, refValue = swTang_ + swNormal_/rho_b
+    // (updateSwirlFlowRateMassU). Empty without such a patch.
+    bool hasSwirlFlowRateU_ = false;
+    DeviceBuffer<label>  swMask_;
+    DeviceBuffer<scalar> swTang_[3];
+    DeviceBuffer<scalar> swNormal_[3];
     bool   hasMixed_ = false;
     // U's STORED patch values (OpenFOAM's U.boundaryField(): what the last evaluate left), on the uncoupled
     // boundary layout, for the freestream family. freestreamVelocity and freestreamPressure take their

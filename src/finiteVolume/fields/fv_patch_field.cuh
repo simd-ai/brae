@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 
 namespace brae {
 
@@ -270,6 +271,13 @@ public:
     {
         return false;
     }
+    // OpenFOAM's operator=(const fvPatchField&) where it OUTLIVES the evaluate after it: interFoam's
+    // `U = HbyA + rAU()*fvc::reconstruct(...)` (pEqn.H), whose boundary value is the cells' new velocity (every term
+    // of it is extrapolated on the patch), then U.correctBoundaryConditions() on the corrector where the patch is
+    // still updated() from the momentum assembly, so the evaluate runs no updateCoeffs. A fixedValue class that
+    // overrides operator= keeps what it was assigned there; mixed's evaluate re-forms its value, and fixedValue's
+    // own operator= does nothing (fixedValueFvPatchField.H:204). `pif` is the patch's cells' velocity.
+    virtual void assignFromCellsWhileUpdated(const std::vector<vector>& /*pif*/) {}
 
     // The CONSTRUCTION-time half of the same thing, and it is a different branch. OF's dict constructor
     // calls evaluate() -> updateCoeffs() only when the case supplies no `value`, so the inlet is already
@@ -954,6 +962,8 @@ public:
     {
         return startPending_ ? firstUpdate_ : this->value();
     }
+    // the per-face scalar as it stands (refValue_ / refValueFunc_'s values), for a writer
+    const std::vector<scalar>& normalRefValue() const { return refValue_; }
     bool autoMapComplete() const override { return true; }
     void autoMap(const FvPatchFieldMapping& pm, const std::vector<vector>& internal) override
     {
@@ -3027,6 +3037,523 @@ private:
     std::vector<scalar> alpha_;
 };
 
+// THE PRESSURE-DRIVEN VELOCITY INLETS: the velocity a face takes from the flux the pressure solve leaves there.
+//   pressureInletVelocity                fixedValue n*phi/magSf (pressureInletVelocityFvPatchVectorField.C:105-137)
+//   pressureInletUniformVelocity         that, then nf*gSum(Sf & U_b)/gSum(magSf)
+//                                        (pressureInletUniformVelocityFvPatchVectorField.C:93-107)
+//   pressureDirectedInletVelocity        fixedValue inletDir*phi/((n & inletDir)*magSf)
+//                                        (pressureDirectedInletVelocityFvPatchVectorField.C:138-164)
+//   pressureDirectedInletOutletVelocity  mixed: refValue as the directed inlet's, valueFraction neg(phi)
+//                                        (pressureDirectedInletOutletVelocityFvPatchVectorField.C:146-182)
+//   pressureNormalInletOutletVelocity    mixed: refValue n*phi/magSf, valueFraction neg(phi)
+//                                        (pressureNormalInletOutletVelocityFvPatchVectorField.C:112-148)
+// with phi/(rho_b*...) under a mass flux. Every one is assignable (their .H:155, :137, :168, :169, :164), so
+// constrainHbyA leaves HbyA's own extrapolated value on its faces (constrainHbyA.C:56-69). The two fixedValue kinds
+// are carried as a mixed field whose valueFraction is 1, which gives fixedValue's four coefficients. The dictionary
+// constructors read `value` MUST_READ; the inlet-outlet pair start from refValue = value, valueFraction 0
+// (pressureDirectedInletOutletVelocityFvPatchVectorField.C:74-89, pressureNormalInletOutletVelocityFvPatchVectorField.C:
+// 72-91), the fixedValue kinds from the value itself.
+// The host side runs updateCoeffs when it is told the flux (updateFromFlux), as interFoam tells it: a volumetric flux.
+// The SIMPLE-family device driver runs the same update on the device (DeviceSimpleSolver::updatePressureFluxU).
+enum class PressureFluxKind : int
+{
+    Inlet = 1,
+    InletUniform = 2,
+    Directed = 3,
+    DirectedInletOutlet = 4,
+    NormalInletOutlet = 5
+};
+
+class PressureFluxVelocityPatchField : public MixedPatchField<vector>
+{
+public:
+    // OpenFOAM's members are two words and, for the directed pair, inletDir_, which its mapping constructor maps
+    // (pressureDirectedInletVelocityFvPatchVectorField.C:64); its updateCoeffs looks phi up every call
+    bool autoMapComplete() const override { return true; }
+    void autoMap(const FvPatchFieldMapping& pm, const std::vector<vector>& internal) override
+    {
+        MixedPatchField<vector>::autoMap(pm, internal);
+        mapFieldThrough(phi_, pm, scalar(0));
+        if (!dir_.empty()) mapFieldThrough(dir_, pm, vector{0, 0, 0});
+    }
+
+    // every one overrides operator= (pressureInletVelocityFvPatchVectorField.C:150-156 and the others' own), so an
+    // assignment writes the patch's value; its updateCoeffs replaces it at the next evaluate
+    bool ofAssignmentWritesValue() const override { return true; }
+    PressureFluxVelocityPatchField(
+        const FvPatch& p,
+        PressureFluxKind kind,
+        std::vector<vector> direction,
+        std::vector<vector> readValue)
+        : MixedPatchField<vector>(p, /*uniform=*/false, vector{0, 0, 0}, readValue,
+                                  /*velocitySign=*/true, /*freestream=*/false, readValue),
+          kind_(kind),
+          dir_(std::move(direction))
+    {
+        const bool io = kind == PressureFluxKind::DirectedInletOutlet || kind == PressureFluxKind::NormalInletOutlet;
+        this->vf_.assign(static_cast<std::size_t>(p.size), io ? scalar(0) : scalar(1));
+    }
+    bool assignable() const override { return true; }
+    PressureFluxKind kind() const { return kind_; }
+
+    // the three fixedValue kinds' operator=, which the evaluate of a still-updated() patch leaves in place:
+    //   pressureInletVelocity          n*(n & pvf)        (pressureInletVelocityFvPatchVectorField.C:152-158)
+    //   pressureInletUniformVelocity   nf*gSum(Sf & pvf)/gSum(magSf)
+    //                                                     (pressureInletUniformVelocityFvPatchVectorField.C:109-115)
+    //   pressureDirectedInletVelocity  inletDir*(inletDir & pvf)
+    //                                                     (pressureDirectedInletVelocityFvPatchVectorField.C:188-194)
+    // The inlet-outlet pair are mixed: their evaluate re-forms the value, so the assignment is lost there. MEASURED on
+    // the bc_rows interFoam fixture (momentumPredictor no, the top open to the atmosphere): with the assignment dropped
+    // U on the top 6.6e-03 from OpenFOAM (pressureInletVelocity) and U 1.2e-05 (pressureInletUniformVelocity), with it
+    // 3.2e-10 and 1.0e-10 (Arrhenius 6716068, 6716067).
+    // CONTROL BRAE_CONTROL_PRESSURE_FLUX_U_ASSIGN_DROPPED=1: the assignment dropped, the assembly's value kept
+    void assignFromCellsWhileUpdated(const std::vector<vector>& pif) override
+    {
+        static const bool dropped = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_ASSIGN_DROPPED") != nullptr;
+        const bool io = kind_ == PressureFluxKind::DirectedInletOutlet || kind_ == PressureFluxKind::NormalInletOutlet;
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (dropped || io || pif.size() != n)
+        {
+            return;
+        }
+        std::vector<vector> v(n, vector{0, 0, 0});
+        if (kind_ == PressureFluxKind::InletUniform)
+        {
+            scalar flux = 0;
+            scalar area = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const label f = static_cast<label>(i);
+                const vector Sf = this->patch_.nf[f]*this->patch_.magSf[f];
+                flux += Sf.x*pif[i].x + Sf.y*pif[i].y + Sf.z*pif[i].z;
+                area += this->patch_.magSf[f];
+            }
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                v[i] = (this->patch_.nf[static_cast<label>(i)]*flux)/area;
+            }
+        }
+        else
+        {
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const vector a = kind_ == PressureFluxKind::Directed ? dir_[i] : this->patch_.nf[static_cast<label>(i)];
+                v[i] = a*(a.x*pif[i].x + a.y*pif[i].y + a.z*pif[i].z);
+            }
+        }
+        // valueFraction 1: the evaluate that follows leaves refValue, which is now the assigned value
+        this->value_ = v;
+        this->setRefValues(std::move(v));
+    }
+    // inletDirection per face, for the directed pair (empty for the others)
+    const std::vector<vector>& direction() const { return dir_; }
+
+    // CONTROL BRAE_CONTROL_PRESSURE_FLUX_U_FROZEN=1: never rebuilt, the dictionary's state for the whole run (the same
+    // control the device driver's update takes)
+    void updateFromFlux(const std::vector<scalar>& phip) override
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        phi_ = phip;
+        rebuild();
+    }
+
+private:
+    void rebuild()
+    {
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (phi_.size() < n) return;
+        const bool directed = kind_ == PressureFluxKind::Directed || kind_ == PressureFluxKind::DirectedInletOutlet;
+        const bool io = kind_ == PressureFluxKind::DirectedInletOutlet || kind_ == PressureFluxKind::NormalInletOutlet;
+        std::vector<vector> ref(n, vector{0, 0, 0});
+        std::vector<scalar> vf(n, scalar(1));
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const label f = static_cast<label>(i);
+            const vector nf = this->patch_.nf[f];
+            if (directed)
+            {
+                const vector d = dir_[i];
+                const scalar ndmagS = (nf.x*d.x + nf.y*d.y + nf.z*d.z)*this->patch_.magSf[f];
+                ref[i] = (d*phi_[i])/ndmagS;
+            }
+            else
+            {
+                ref[i] = (nf*phi_[i])/this->patch_.magSf[f];
+            }
+            if (io)
+            {
+                vf[i] = (phi_[i] < scalar(0)) ? scalar(1) : scalar(0);
+            }
+        }
+        // the patch's mean normal velocity on every face, nf*gSum(Sf & U_b)/gSum(magSf). Sf is nf*magSf here: the host
+        // patch keeps no Sf, and the product differs from the mesh's Sf in the last bit
+        if (kind_ == PressureFluxKind::InletUniform)
+        {
+            scalar flux = 0;
+            scalar area = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const label f = static_cast<label>(i);
+                const vector Sf = this->patch_.nf[f]*this->patch_.magSf[f];
+                flux += Sf.x*ref[i].x + Sf.y*ref[i].y + Sf.z*ref[i].z;
+                area += this->patch_.magSf[f];
+            }
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                ref[i] = (this->patch_.nf[static_cast<label>(i)]*flux)/area;
+            }
+        }
+        // THE THREE fixedValue KINDS MOVE THEIR STORED VALUE HERE: their updateCoeffs ends in operator==
+        // (pressureInletVelocityFvPatchVectorField.C:119, pressureInletUniformVelocityFvPatchVectorField.C:103,
+        // pressureDirectedInletVelocityFvPatchVectorField.C:151), so the value fvc::grad(U) reads after the momentum
+        // assembly is already the new flux's, where a mixed condition's stored value waits for the evaluate. MEASURED
+        // on the bc_rows interFoam fixture (the top open to the atmosphere), pressureInletVelocity: U 4.5e-06 from
+        // OpenFOAM with the value moved at the evaluate only, 3.2e-10 with it moved here (Arrhenius 6716068, 6716067).
+        // CONTROL BRAE_CONTROL_PRESSURE_FLUX_U_VALUE_AT_EVALUATE=1: the stored value moves at the evaluate only
+        static const bool atEvaluate = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_VALUE_AT_EVALUATE") != nullptr;
+        if (!io && !atEvaluate)
+        {
+            this->value_ = ref;
+        }
+        this->setRefValues(std::move(ref));
+        this->setValueFraction(std::move(vf));
+    }
+
+    PressureFluxKind kind_;
+    std::vector<vector> dir_;
+    std::vector<scalar> phi_;
+};
+
+// THE FLOW-RATE OUTLETS, AND flowRateInletVelocity's EXTRAPOLATED PROFILE: the cells' velocity, its normal component
+// clipped to the patch's direction of flow and scaled to a flow rate -- or shifted, where the clipped profile carries half
+// the rate or less -- its tangential component kept:
+//   flowRateOutletVelocity         nUp = max(n & U_c, 0), the rate volumetricFlowRate|massFlowRate
+//                                  (flowRateOutletVelocityFvPatchVectorField.C:143-182)
+//   matchedFlowRateOutletVelocity  the same, the rate -gSum(rho_in*(Sf_in & U_in)) on the inletPatch's stored values
+//                                  (matchedFlowRateOutletVelocityFvPatchVectorField.C:125-185)
+//   flowRateInletVelocity with extrapolateProfile true
+//                                  nUp = min(n & U_c, 0), the estimate and the shift negated
+//                                  (flowRateInletVelocityFvPatchVectorField.C:162-191)
+// with every sum weighted by rho_b under a mass rate: the registered rho's patch values, else the condition's constant
+// rhoOutlet|rhoInlet (flowRateOutletVelocityFvPatchVectorField.C:192-217, flowRateInletVelocity...C:208-233). Each is a
+// fixedValue whose updateCoeffs ends in operator==, carried as a mixed field of valueFraction 1 (fixedValue's four
+// coefficients); none overrides assignable() or operator=, so constrainHbyA puts U_b on HbyA's faces and an assignment
+// leaves the value. The value is read (MUST_READ for the rows brae takes: without one OpenFOAM evaluates from the cells at
+// construction, which brae refuses) and stands until the first updateCoeffs, the momentum assembly. The driver hands the
+// update its inputs: the cells' velocity, rho_b, and the matched outlet's rate (updateFromCells).
+enum class ScaledProfileKind : int
+{
+    Outlet = 1,
+    MatchedOutlet = 2,
+    InletExtrapolated = 3
+};
+
+class ScaledProfileVelocityPatchField : public MixedPatchField<vector>
+{
+public:
+    ScaledProfileVelocityPatchField(
+        const FvPatch& p,
+        ScaledProfileKind kind,
+        scalar rate,
+        bool mass,
+        scalar rhoFallback,
+        std::string inletPatch,
+        std::vector<vector> readValue)
+        : MixedPatchField<vector>(p, /*uniform=*/false, vector{0, 0, 0}, readValue,
+                                  /*velocitySign=*/true, /*freestream=*/false, readValue),
+          kind_(kind),
+          rate_(rate),
+          mass_(mass),
+          rhoFallback_(rhoFallback),
+          inletPatch_(std::move(inletPatch))
+    {
+        this->vf_.assign(static_cast<std::size_t>(p.size), scalar(1));
+    }
+    bool autoMapComplete() const override { return true; }
+    ScaledProfileKind kind() const { return kind_; }
+    // the outlet's and the extrapolated inlet's rate (a constant Function1: the factory takes no other)
+    scalar rate() const { return rate_; }
+    // a mass rate, its sums weighted by rho_b
+    bool mass() const { return mass_; }
+    // rhoOutlet|rhoInlet, the density where no rho is registered; negative where the case gave none
+    scalar rhoFallback() const { return rhoFallback_; }
+    const std::string& inletPatch() const { return inletPatch_; }
+    // the clipping direction: +1 an outlet's outflow, -1 the inlet's inflow
+    scalar sign() const { return kind_ == ScaledProfileKind::InletExtrapolated ? scalar(-1) : scalar(1); }
+
+    // updateCoeffs. `pif` the patch's cells' velocity; `rhoB` the registered rho's patch values, EMPTY where no rho is
+    // registered; `rate` the rate this update matches (the matched outlet's from its inlet patch, rate() otherwise).
+    // CONTROL BRAE_CONTROL_SCALED_PROFILE_U_FROZEN=1: never rebuilt, the file's value for the whole run
+    void updateFromCells(
+        const std::vector<vector>& pif,
+        const std::vector<scalar>& rhoB,
+        scalar rate)
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_SCALED_PROFILE_U_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (pif.size() != n || (mass_ && !rhoB.empty() && rhoB.size() != n))
+        {
+            throw std::runtime_error("brae: a flow-rate velocity patch was handed cell or density values of the wrong "
+                                     "size");
+        }
+        std::vector<scalar> rho(n, scalar(1));
+        if (mass_)
+        {
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                rho[i] = rhoB.empty() ? rhoFallback_ : rhoB[i];
+            }
+        }
+        const scalar s = sign();
+        std::vector<vector> Up(n);
+        std::vector<scalar> nUp(n);
+        scalar estimated = 0;
+        scalar rhoArea = 0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const label f = static_cast<label>(i);
+            const vector nf = this->patch_.nf[f];
+            const scalar un = nf.x*pif[i].x + nf.y*pif[i].y + nf.z*pif[i].z;
+            Up[i] = pif[i] - nf*un;
+            nUp[i] = s > 0 ? std::max(un, scalar(0)) : std::min(un, scalar(0));
+            estimated += rho[i]*(this->patch_.magSf[f]*nUp[i]);
+            rhoArea += rho[i]*this->patch_.magSf[f];
+        }
+        estimated = s*estimated;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (estimated > scalar(0.5)*rate)
+            {
+                nUp[i] *= (std::abs(rate)/std::abs(estimated));
+            }
+            else
+            {
+                nUp[i] += s*((rate - estimated)/rhoArea);
+            }
+            Up[i] = Up[i] + this->patch_.nf[static_cast<label>(i)]*nUp[i];
+        }
+        this->value_ = Up;
+        this->setRefValues(std::move(Up));
+    }
+
+private:
+    ScaledProfileKind kind_;
+    scalar rate_;
+    bool mass_;
+    scalar rhoFallback_;
+    std::string inletPatch_;
+};
+
+// THE GEOMETRIC VELOCITY INLETS: a fixedValue formed from the faces' positions about an axis.
+//   swirlInletVelocity          axial(r)*axisHat + radial(r)*rHat + tangential(r)*(axisHat ^ rHat), the Function1s of
+//                               the radius r in the plane of rotation (swirlInletVelocityFvPatchVectorField.C:124-151)
+//   cylindricalInletVelocity    ((omega*axisHat) ^ d) + axisHat*axial + radial*d/|d|, d the face centre's offset from
+//                               the axis, omega = rpm*pi/30 (cylindricalInletVelocityFvPatchVectorField.C:125-150)
+//   swirlFlowRateInletVelocity  (axisHat ^ omega*(Cf - origin)) + n*(-flowRate/gSum(magSf)) under a volumetric flux
+//                               (swirlFlowRateInletVelocityFvPatchVectorField.C:145-198); origin and axis default to the
+//                               patch's area-weighted centre and -gSum(Sf)/gSum(magSf) (.C:56-88)
+// cylindrical's and swirlFlowRate's Function1s are of TIME (.C:135, :156); brae takes them constant only, which the
+// factory enforces, so the formed value is the same at every update. swirlInlet's are of the radius alone. Each reads
+// its `value` (fixedValueFvPatchField's dictionary constructor, MUST_READ), and OpenFOAM keeps it until the first
+// updateCoeffs: the start-value mechanism of uniformNormalFixedValue (startFromValue below) carries that.
+enum class GeometricInletKind : int
+{
+    Swirl = 1,
+    Cylindrical = 2,
+    SwirlFlowRate = 3
+};
+
+class GeometricInletVelocityPatchField : public FixedValuePatchField<vector>
+{
+public:
+    GeometricInletVelocityPatchField(
+        const FvPatch& p,
+        GeometricInletKind kind,
+        vector origin,
+        vector axis,
+        std::map<std::string, Function1> f1,
+        std::vector<vector> readValue)
+        : FixedValuePatchField<vector>(p, false, vector{}, form(p, kind, origin, axis, f1)),
+          kind_(kind),
+          origin_(origin),
+          axis_(axis),
+          f1_(std::move(f1)),
+          startValue_(std::move(readValue))
+    {
+    }
+
+    // updateCoeffs' value at every evaluate; setStoredValues evaluates, which lands back here.
+    // CONTROL BRAE_CONTROL_GEOMETRIC_INLET_UNFORMED=1: the file's `value` for the whole run, the profile never formed
+    void evaluate(const std::vector<vector>& internal) override
+    {
+        if (storing_)
+        {
+            FixedValuePatchField<vector>::evaluate(internal);
+            return;
+        }
+        static const bool unformed = std::getenv("BRAE_CONTROL_GEOMETRIC_INLET_UNFORMED") != nullptr;
+        storing_ = true;
+        this->setStoredValues(unformed ? startValue_ : form(this->patch_, kind_, origin_, axis_, f1_));
+        storing_ = false;
+        startPending_ = false;
+    }
+    // CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: the formed value from the start (uniformNormalFixedValue's control)
+    void startFromValue() override
+    {
+        static const bool atConstruction = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
+        if (atConstruction || startPending_ || startValue_.size() != static_cast<std::size_t>(this->patch_.size))
+        {
+            return;
+        }
+        static const bool unformed = std::getenv("BRAE_CONTROL_GEOMETRIC_INLET_UNFORMED") != nullptr;
+        firstUpdate_ = unformed ? startValue_ : form(this->patch_, kind_, origin_, axis_, f1_);
+        storing_ = true;
+        this->setStoredValues(startValue_);
+        storing_ = false;
+        startPending_ = true;
+    }
+    bool startPending() const override { return startPending_; }
+    const std::vector<vector>& firstUpdateValues() const override
+    {
+        return startPending_ ? firstUpdate_ : this->value();
+    }
+    GeometricInletKind kind() const { return kind_; }
+    const vector& origin() const { return origin_; }
+    const vector& axis() const { return axis_; }
+    // swirlFlowRateInletVelocity's two terms, axisHat ^ omega*(Cf - origin) and n*avgU
+    // (swirlFlowRateInletVelocityFvPatchVectorField.C:159-170), for a driver whose flux is a mass flux: there the second is
+    // divided by rho_b at every update (.C:181-184). The rate and rpm are constant in time (the factory's check)
+    void swirlFlowRateTerms(
+        std::vector<vector>& tangential,
+        std::vector<vector>& normal) const
+    {
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        tangential.assign(n, vector{0, 0, 0});
+        normal.assign(n, vector{0, 0, 0});
+        if (kind_ != GeometricInletKind::SwirlFlowRate)
+        {
+            return;
+        }
+        const auto rate = f1_.find("flowRate");
+        const auto rpm = f1_.find("rpm");
+        scalar totArea = 0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            totArea += this->patch_.magSf[i];
+        }
+        const scalar avgU = -(rate == f1_.end() ? scalar(0) : rate->second.value(0))/totArea;
+        const scalar omega = (rpm == f1_.end() ? scalar(0) : rpm->second.value(0))*M_PI/30.0;
+        const vector axisHat = axis_/mag(axis_);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            tangential[i] = cross(axisHat, omega*(this->patch_.Cf[i] - origin_));
+            normal[i] = this->patch_.nf[i]*avgU;
+        }
+    }
+    const std::map<std::string, Function1>& function1s() const { return f1_; }
+
+    // swirlFlowRateInletVelocity's defaults, from the patch (.C:66-83): gSum(Cf*magSf)/gSum(magSf) and
+    // -gSum(Sf)/gSum(magSf), summed in face order; Sf is nf*magSf, the host patch keeping no Sf
+    static vector areaCentre(const FvPatch& p)
+    {
+        vector sum{0, 0, 0};
+        scalar area = 0;
+        for (label i = 0; i < p.size; ++i)
+        {
+            sum += p.Cf[static_cast<std::size_t>(i)]*p.magSf[static_cast<std::size_t>(i)];
+            area += p.magSf[static_cast<std::size_t>(i)];
+        }
+        return sum/area;
+    }
+    static vector inwardAxis(const FvPatch& p)
+    {
+        vector sum{0, 0, 0};
+        scalar area = 0;
+        for (label i = 0; i < p.size; ++i)
+        {
+            sum += p.nf[static_cast<std::size_t>(i)]*p.magSf[static_cast<std::size_t>(i)];
+            area += p.magSf[static_cast<std::size_t>(i)];
+        }
+        return (vector{0, 0, 0} - sum)/area;
+    }
+
+private:
+    static std::vector<vector> form(
+        const FvPatch& p,
+        GeometricInletKind kind,
+        const vector& origin,
+        const vector& axis,
+        const std::map<std::string, Function1>& f1)
+    {
+        auto fn = [&](const char* key, scalar x)
+        {
+            const auto it = f1.find(key);
+            return it == f1.end() ? scalar(0) : it->second.value(x);
+        };
+        const std::size_t n = static_cast<std::size_t>(p.size);
+        std::vector<vector> v(n, vector{0, 0, 0});
+        const vector axisHat = axis/mag(axis);
+        if (kind == GeometricInletKind::Swirl)
+        {
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                vector r = p.Cf[i] - origin;
+                r -= dot(axisHat, r)*axisHat;
+                const scalar magr = mag(r);
+                const vector rHat = r/magr;
+                v[i] = fn("axialVelocity", magr)*axisHat + fn("radialVelocity", magr)*rHat
+                     + fn("tangentialVelocity", magr)*cross(axisHat, rHat);
+            }
+        }
+        else if (kind == GeometricInletKind::Cylindrical)
+        {
+            // constant in time (the factory's check): the value at t = 0 is the value at every t
+            const scalar axial = fn("axialVelocity", 0);
+            const scalar radial = fn("radialVelocity", 0);
+            const scalar omega = fn("rpm", 0)*M_PI/30.0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const vector r = p.Cf[i] - origin;
+                const vector d = r - dot(axisHat, r)*axisHat;
+                const vector tangVel = cross(omega*axisHat, d);
+                v[i] = tangVel + axisHat*axial + (radial*d)/mag(d);
+            }
+        }
+        else
+        {
+            scalar totArea = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                totArea += p.magSf[i];
+            }
+            const scalar avgU = -fn("flowRate", 0)/totArea;
+            const scalar omega = fn("rpm", 0)*M_PI/30.0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                v[i] = cross(axisHat, omega*(p.Cf[i] - origin)) + p.nf[i]*avgU;
+            }
+        }
+        return v;
+    }
+
+    GeometricInletKind kind_;
+    vector origin_;
+    vector axis_;
+    std::map<std::string, Function1> f1_;
+    bool storing_ = false;
+    std::vector<vector> startValue_;    // the file's `value`
+    std::vector<vector> firstUpdate_;   // the formed value, while the file's value stands (startPending_)
+    bool startPending_ = false;
+};
+
 // prghPermeableAlphaTotalPressure (OF prghPermeableAlphaTotalPressureFvPatchScalarField): the pressure
 // half of the same wall. A mixed condition that constrainPressure drives through updateSnGrad(snGradp),
 // as it drives fixedFluxPressure (.C:151-212):
@@ -4604,6 +5131,13 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the generic family (U14): the first four reach the factory under their own name only in a form brae does not
         // evaluate (their constant forms arrive as their base classes, foam_field_reader.cuh finishGenericEntry)
         "uniformFixedGradient", "uniformInletOutlet", "uniformMixed", "scaledFixedValue", "fixedProfile",
+        // the pressure-driven velocity inlets (PressureFluxVelocityPatchField)
+        "pressureInletVelocity", "pressureInletUniformVelocity", "pressureDirectedInletVelocity",
+        "pressureDirectedInletOutletVelocity", "pressureNormalInletOutletVelocity",
+        // the geometric velocity inlets (GeometricInletVelocityPatchField)
+        "swirlInletVelocity", "cylindricalInletVelocity", "swirlFlowRateInletVelocity",
+        // the flow-rate outlets (ScaledProfileVelocityPatchField)
+        "flowRateOutletVelocity", "matchedFlowRateOutletVelocity",
     };
     return names;
 }
@@ -4626,6 +5160,52 @@ inline bool isPatchFieldTypeName(const std::string& t)
 // Every patch field leaves here carrying the wall-function coefficients its own entry wrote (or
 // OpenFOAM's defaults), whatever its type: only the wall treatments read them, and they read them from
 // the field they belong to.
+// ScaledProfileVelocityPatchField from a patch's data: the read value (OpenFOAM evaluates from the cells at construction
+// without one -- flowRateOutletVelocityFvPatchVectorField.C:88-91, matchedFlowRateOutletVelocity...C:73-76,
+// flowRateInletVelocity...C:94-97 -- which brae does not) and a constant rate (the outlet's and the extrapolated inlet's
+// Function1 of time is evaluated at every updateCoeffs; brae holds a constant only)
+inline std::unique_ptr<fvPatchField<vector>> makeScaledProfileVelocity(
+    const FvPatch& p,
+    const PatchFieldData<vector>& d,
+    ScaledProfileKind kind,
+    bool mass,
+    scalar rhoFallback)
+{
+    const std::string who = "brae: " + d.type + (kind == ScaledProfileKind::InletExtrapolated
+                                                 ? std::string(" with extrapolateProfile") : std::string())
+                          + " on patch " + p.name;
+    if (!d.hasValue)
+    {
+        throw std::runtime_error(who + " gives no `value`; OpenFOAM then evaluates it from the cells at construction, "
+                                 "which brae does not. Give the patch a value.");
+    }
+    std::vector<vector> readValue = d.valueUniform
+                                  ? std::vector<vector>(static_cast<std::size_t>(p.size), d.uniformValue)
+                                  : d.values;
+    if (readValue.size() != static_cast<std::size_t>(p.size))
+    {
+        throw std::runtime_error(who + ": its value has " + std::to_string(readValue.size()) + " entries for "
+                                 + std::to_string(p.size) + " faces.");
+    }
+    scalar rate = 0;
+    if (kind != ScaledProfileKind::MatchedOutlet)
+    {
+        const Function1& f = d.flowRateFunction1.empty() ? Function1::constant(d.flowRate) : d.flowRateFunction1;
+        if (!f.isConstant())
+        {
+            throw std::runtime_error(who + " gives its rate as a " + std::string(f.typeName()) + "; brae takes a "
+                                     "constant rate here, where OpenFOAM evaluates the Function1 at every update.");
+        }
+        rate = f.value(0);
+    }
+    if (p.nf.size() != static_cast<std::size_t>(p.size) || p.magSf.size() != static_cast<std::size_t>(p.size))
+    {
+        throw std::runtime_error(who + ": the patch carries no face normals or areas.");
+    }
+    return std::make_unique<ScaledProfileVelocityPatchField>(p, kind, rate, mass, rhoFallback, d.inletPatchName,
+                                                             std::move(readValue));
+}
+
 template <typename T>
 std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFieldData<T>& d)
 {
@@ -4900,6 +5480,151 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                      " is a VELOCITY condition and the field is not a vector.");
         }
     }
+    if (d.type == "swirlInletVelocity" || d.type == "cylindricalInletVelocity" || d.type == "swirlFlowRateInletVelocity")
+    {
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            const std::string who = "brae: " + d.type + " on patch " + p.name;
+            if (!d.hasValue)
+                throw std::runtime_error(who + " has no `value`, which OpenFOAM reads MUST_READ.");
+            if (p.Cf.size() < static_cast<std::size_t>(p.size) || p.nf.size() < static_cast<std::size_t>(p.size))
+                throw std::runtime_error(who + ": the patch carries no face centres or normals to form it from.");
+            const bool swirl = d.type == "swirlInletVelocity";
+            const bool cylindrical = d.type == "cylindricalInletVelocity";
+            std::vector<std::string> keys;
+            if (swirl)
+            {
+                keys = {"axialVelocity", "radialVelocity", "tangentialVelocity"};
+            }
+            else if (cylindrical)
+            {
+                keys = {"axialVelocity", "radialVelocity", "rpm"};
+            }
+            else
+            {
+                keys = {"flowRate", "rpm"};
+            }
+            std::map<std::string, Function1> f1;
+            for (const std::string& k : keys)
+            {
+                const auto bad = d.geomF1Unparsed.find(k);
+                if (bad != d.geomF1Unparsed.end())
+                    throw std::runtime_error(who + " gives `" + k + "` as `" + bad->second + "`; brae reads `constant`, "
+                                             "a bare value, `table` and `polynomial` there.");
+                const auto it = d.geomF1.find(k);
+                if (it == d.geomF1.end())
+                {
+                    if (swirl && k == "tangentialVelocity" && d.tvUnparsed)
+                        throw std::runtime_error(who + " gives `tangentialVelocity` before its `type`; brae reads it "
+                                                 "after the type only.");
+                    throw std::runtime_error(who + " has no `" + k + "`, which OpenFOAM requires (Function1::New).");
+                }
+                // the time Function1s are sampled at each updateCoeffs (cylindricalInletVelocity...C:135,
+                // swirlFlowRateInletVelocity...C:156), which no driver here repeats for this patch
+                if (!swirl && !it->second.isConstant())
+                    throw std::runtime_error(who + " gives `" + k + "` as a " + it->second.typeName() + " of time; brae "
+                                             "forms this condition once and takes constant Function1s only. Refusing "
+                                             "rather than holding it at one time's value.");
+                f1.emplace(k, it->second);
+            }
+            // swirlFlowRate looks phi up to tell a volumetric flux from a mass one (.C:168-190); brae's drivers that
+            // accept it hand a volumetric one (frozen_bc_guard.cuh)
+            if (!swirl && !cylindrical && d.phiName != "phi")
+                throw std::runtime_error(who + " names `phi " + d.phiName + "`; brae reads the solver's `phi` only.");
+            vector origin = d.geomOrigin;
+            vector axis = d.geomAxis;
+            if (swirl || cylindrical)
+            {
+                if (!d.hasGeomOrigin)
+                    throw std::runtime_error(who + " has no `origin`, which OpenFOAM requires.");
+                if (!d.hasGeomAxis)
+                    throw std::runtime_error(who + " has no `axis`, which OpenFOAM requires.");
+            }
+            else
+            {
+                if (!d.hasGeomOrigin)
+                {
+                    origin = GeometricInletVelocityPatchField::areaCentre(p);
+                }
+                if (!d.hasGeomAxis)
+                {
+                    axis = GeometricInletVelocityPatchField::inwardAxis(p);
+                }
+            }
+            // a zero axis is a division by zero in swirlInlet and cylindrical (axis_/mag(axis_)); swirlFlowRate leaves
+            // its value untouched then (.C:152). Neither is carried.
+            if (mag(axis) == scalar(0))
+                throw std::runtime_error(who + " has a zero `axis`.");
+            std::vector<vector> readValue = d.valueUniform
+                ? std::vector<vector>(static_cast<std::size_t>(p.size), d.uniformValue) : d.values;
+            if (readValue.size() != static_cast<std::size_t>(p.size))
+                throw std::runtime_error(who + " has a `value` of " + std::to_string(readValue.size())
+                                         + " vectors for " + std::to_string(p.size) + " faces.");
+            const GeometricInletKind kind = swirl ? GeometricInletKind::Swirl
+                                          : (cylindrical ? GeometricInletKind::Cylindrical
+                                                         : GeometricInletKind::SwirlFlowRate);
+            return std::make_unique<GeometricInletVelocityPatchField>(p, kind, origin, axis, std::move(f1),
+                                                                      std::move(readValue));
+        }
+        else
+        {
+            throw std::runtime_error("brae: " + d.type + " on patch " + p.name
+                                     + " is a VELOCITY condition and the field is not a vector.");
+        }
+    }
+    if (d.type == "pressureInletVelocity" || d.type == "pressureInletUniformVelocity"
+        || d.type == "pressureDirectedInletVelocity" || d.type == "pressureDirectedInletOutletVelocity"
+        || d.type == "pressureNormalInletOutletVelocity")
+    {
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            const std::string who = "brae: " + d.type + " on patch " + p.name;
+            if (!d.hasValue)
+                throw std::runtime_error(who + " has no `value`, which OpenFOAM reads MUST_READ.");
+            // the flux is looked up by name (its .C, lookupPatchField(phiName_)): brae's drivers hand it `phi` only
+            if (d.phiName != "phi")
+                throw std::runtime_error(who + " names `phi " + d.phiName + "`; brae hands this condition the "
+                                         "solver's `phi` only.");
+            // ...and under a mass flux it divides by the registered rho's patch values, looked up by `rho`
+            if (d.flowRateRhoName != "rho")
+                throw std::runtime_error(who + " names `rho " + d.flowRateRhoName + "`; brae divides a mass flux by "
+                                         "the registered `rho` only.");
+            const bool directed = d.type == "pressureDirectedInletVelocity"
+                               || d.type == "pressureDirectedInletOutletVelocity";
+            std::vector<vector> dir;
+            if (directed)
+            {
+                if (!d.inletDirectionForm.empty())
+                    throw std::runtime_error(who + " gives `inletDirection` starting `" + d.inletDirectionForm
+                                             + "`; OpenFOAM reads a vectorField there (uniform or nonuniform).");
+                if (!d.hasInletDirection)
+                    throw std::runtime_error(who + " has no `inletDirection`, which OpenFOAM requires.");
+                dir = d.inletDirectionUniform
+                    ? std::vector<vector>(static_cast<std::size_t>(p.size), d.inletDirectionUniformValue)
+                    : d.inletDirectionValues;
+                if (dir.size() != static_cast<std::size_t>(p.size))
+                    throw std::runtime_error(who + " has an `inletDirection` of " + std::to_string(dir.size())
+                                             + " vectors for " + std::to_string(p.size) + " faces.");
+            }
+            std::vector<vector> readValue = d.valueUniform
+                ? std::vector<vector>(static_cast<std::size_t>(p.size), d.uniformValue) : d.values;
+            if (readValue.size() != static_cast<std::size_t>(p.size))
+                throw std::runtime_error(who + " has a `value` of " + std::to_string(readValue.size())
+                                         + " vectors for " + std::to_string(p.size) + " faces.");
+            const PressureFluxKind kind =
+                d.type == "pressureInletVelocity" ? PressureFluxKind::Inlet
+                : d.type == "pressureInletUniformVelocity" ? PressureFluxKind::InletUniform
+                : d.type == "pressureDirectedInletVelocity" ? PressureFluxKind::Directed
+                : d.type == "pressureDirectedInletOutletVelocity" ? PressureFluxKind::DirectedInletOutlet
+                : PressureFluxKind::NormalInletOutlet;
+            return std::make_unique<PressureFluxVelocityPatchField>(p, kind, std::move(dir), std::move(readValue));
+        }
+        else
+        {
+            throw std::runtime_error("brae: " + d.type + " on patch " + p.name
+                                     + " is a VELOCITY condition and the field is not a vector.");
+        }
+    }
     if (d.type == "fan")
     {
         if constexpr (std::is_same_v<T, scalar>)
@@ -5094,6 +5819,40 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                      " is a PHASE-FRACTION condition and the field is not a scalar.");
         }
     }
+    if (d.type == "flowRateOutletVelocity" || d.type == "matchedFlowRateOutletVelocity")
+    {
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            const std::string who = "brae: " + d.type + " on patch " + p.name;
+            if (d.type == "flowRateOutletVelocity")
+            {
+                if (!d.hasFlowRate)
+                {
+                    throw std::runtime_error(who + " has neither 'volumetricFlowRate' nor 'massFlowRate' (OpenFOAM "
+                                             "stops the same way, flowRateOutletVelocityFvPatchVectorField.C:79-85).");
+                }
+                if (d.flowRateRhoName != "rho" && d.flowRateRhoName != "none")
+                {
+                    throw std::runtime_error(who + " asks for density field '" + d.flowRateRhoName + "'; brae looks "
+                                             "up the registered 'rho' only, or takes 'none'.");
+                }
+                const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none";
+                return makeScaledProfileVelocity(p, d, ScaledProfileKind::Outlet, isMass, d.rhoOutlet);
+            }
+            if (d.inletPatchName.empty())
+            {
+                throw std::runtime_error(who + " has no `inletPatch`, which OpenFOAM requires "
+                                         "(matchedFlowRateOutletVelocityFvPatchVectorField.C:59).");
+            }
+            if (!d.matchedVolumetric && d.flowRateRhoName != "rho")
+            {
+                throw std::runtime_error(who + " asks for density field '" + d.flowRateRhoName + "'; brae looks up "
+                                         "the registered 'rho' only.");
+            }
+            return makeScaledProfileVelocity(p, d, ScaledProfileKind::MatchedOutlet, !d.matchedVolumetric, -1.0);
+        }
+        else throw std::runtime_error("brae: " + d.type + " is a velocity (vector) condition");
+    }
     if (d.type == "flowRateInletVelocity")
     {
         if constexpr (std::is_same_v<T, vector>)
@@ -5101,10 +5860,6 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             if (!d.hasFlowRate)
                 throw std::runtime_error("brae: flowRateInletVelocity on patch " + p.name +
                     " has neither 'volumetricFlowRate' nor 'massFlowRate' (OF fails the same way).");
-            if (d.extrapolateProfile)
-                throw std::runtime_error("brae: flowRateInletVelocity 'extrapolateProfile true' on patch " +
-                    p.name + " is not implemented (it rescales the extrapolated internal profile rather "
-                    "than applying a uniform normal velocity). Remove it to use the uniform form.");
             // `rho none;` takes OpenFOAM's volumetric branch whatever the rate was called
             // (flowRateInletVelocityFvPatchVectorField.C:205-207: `volumetric_ || rhoName_ == "none"`
             // -> updateValues(one{})). Any OTHER non-default rho name would have this patch divide by a
@@ -5114,6 +5869,12 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     "density field '" + d.flowRateRhoName + "'; only the default 'rho' and 'none' are "
                     "implemented. OpenFOAM would divide the flow rate by that field's patch values.");
             const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none";
+            // `extrapolateProfile true`: the cells' profile scaled to the rate (ScaledProfileVelocityPatchField), for a
+            // constant rate and a read value only
+            if (d.extrapolateProfile)
+            {
+                return makeScaledProfileVelocity(p, d, ScaledProfileKind::InletExtrapolated, isMass, d.rhoInlet);
+            }
             // The Function1 the reader built -- `constant` or `coded`. A PatchFieldData assembled by hand
             // (the harnesses) carries only the number, which is the constant it always meant.
             return std::make_unique<FlowRateInletVelocityPatchField>(

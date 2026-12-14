@@ -1067,7 +1067,27 @@ void volPatch(
         }
         listEntry(os, 8, "value", value, precision);
     }
-    else if (type == "flowRateInletVelocity")
+    // matchedFlowRateOutletVelocityFvPatchVectorField.C:238-251: inletPatch, and for a mass rate `volumetric false` and
+    // [rho], then value
+    else if (type == "matchedFlowRateOutletVelocity")
+    {
+        wordEntry(os, 8, "type", type);
+        wordEntry(os, 8, "inletPatch", leafWord(*pd, "inletPatch", ""));
+        const std::vector<std::string>* vol = leaf(*pd, "volumetric");
+        if (vol && !vol->empty() && ofSwitchToken((*vol)[0]) == 0)
+        {
+            wordEntry(os, 8, "volumetric", "false");
+            const std::string rhoName = leafWord(*pd, "rho", "rho");
+            if (rhoName != "rho")
+            {
+                wordEntry(os, 8, "rho", rhoName);
+            }
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
+    // flowRateOutletVelocityFvPatchVectorField.C:225-235 as flowRateInletVelocity's below, its fallback density
+    // rhoOutlet and no extrapolateProfile
+    else if (type == "flowRateInletVelocity" || type == "flowRateOutletVelocity")
     {
         // flowRateInletVelocityFvPatchVectorField.C:241-255: the flow rate's Function1, then for a MASS
         // flow rate [rho] and [rhoInlet], then [extrapolateProfile], then value
@@ -1077,7 +1097,7 @@ void volPatch(
         const std::vector<std::string>* fr = leaf(*pd, key);
         if (!fr)
         {
-            refuseWrite(field, p, "flowRateInletVelocity names neither volumetricFlowRate nor massFlowRate "
+            refuseWrite(field, p, type + " names neither volumetricFlowRate nor massFlowRate "
                                   "as a plain entry (a Function1 sub-dictionary is not written)");
         }
         // Function1::writeData then Constant::writeData: `<key> constant <value>;` -- the only Function1
@@ -1110,13 +1130,14 @@ void volPatch(
             {
                 wordEntry(os, 8, "rho", rhoName);
             }
+            const std::string rhoKey = type == "flowRateOutletVelocity" ? "rhoOutlet" : "rhoInlet";
             scalar rhoInlet = 0;
-            if (leafScalar(*pd, "rhoInlet", rhoInlet))
+            if (leafScalar(*pd, rhoKey, rhoInlet))
             {
-                scalarEntry(os, 8, "rhoInlet", rhoInlet, precision);
+                scalarEntry(os, 8, rhoKey, rhoInlet, precision);
             }
         }
-        if (leafBool(*pd, "extrapolateProfile"))
+        if (type == "flowRateInletVelocity" && leafBool(*pd, "extrapolateProfile"))
         {
             wordEntry(os, 8, "extrapolateProfile", "true");
         }
@@ -1597,6 +1618,123 @@ void volPatch(
             "omega",
             false,
             precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // The pressure-driven velocity inlets. pressureInletVelocityFvPatchVectorField.C:142-148 (pressureInletUniformVelocity
+    // writes through it): type, [phi], [rho], value. The directed pair add inletDirection before the value
+    // (pressureDirectedInletVelocityFvPatchVectorField.C:171-180, pressureDirectedInletOutletVelocity...C:191-200);
+    // pressureNormalInletOutletVelocity writes phi and rho always (...C:151-160). None writes its mixed state.
+    else if (type == "pressureInletVelocity" || type == "pressureInletUniformVelocity"
+          || type == "pressureDirectedInletVelocity" || type == "pressureDirectedInletOutletVelocity"
+          || type == "pressureNormalInletOutletVelocity")
+    {
+        const auto* pf = dynamic_cast<const PressureFluxVelocityPatchField*>(&bc);
+        if (!pf)
+        {
+            refuseWrite(field, p, "the patch object is not the pressure-driven velocity inlet");
+        }
+        wordEntry(os, 8, "type", type);
+        const bool normalIO = type == "pressureNormalInletOutletVelocity";
+        for (const char* k : {"phi", "rho"})
+        {
+            const std::string w = leafWord(*pd, k, k);
+            if (normalIO || w != k)
+            {
+                wordEntry(os, 8, k, w);
+            }
+        }
+        if (!pf->direction().empty())
+        {
+            listEntry(os, 8, "inletDirection", pf->direction(), precision);
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
+    // surfaceNormalFixedValue: type, refValue, [ramp] and NO value (surfaceNormalFixedValueFvPatchVectorField.C:172-180,
+    // fvPatchField::write writes no value); uniformNormalFixedValue: type, uniformValue, [ramp], value
+    // (uniformNormalFixedValueFvPatchVectorField.C:172-181). The per-face scalar as the patch object holds it; a
+    // uniform one as `constant v`, the form PatchFunction1's Constant writes. A ramp is not transcribed.
+    else if (type == "surfaceNormalFixedValue" || type == "uniformNormalFixedValue")
+    {
+        const auto* sn = dynamic_cast<const SurfaceNormalFixedValuePatchField*>(&bc);
+        if (!sn)
+        {
+            refuseWrite(field, p, "the patch object is not the normal fixed-value condition");
+        }
+        if (pd->find("ramp"))
+        {
+            refuseWrite(field, p, "its `ramp` Function1 has no transcribed write");
+        }
+        wordEntry(os, 8, "type", type);
+        const std::vector<scalar>& r = sn->normalRefValue();
+        if (type == "surfaceNormalFixedValue")
+        {
+            listEntry(os, 8, "refValue", r, precision);
+        }
+        else
+        {
+            bool uniform = !r.empty();
+            for (std::size_t i = 1; uniform && i < r.size(); ++i)
+            {
+                uniform = sameValue(r[i], r[0]);
+            }
+            if (uniform)
+            {
+                keyword(os, 8, "uniformValue");
+                os << "constant " << fmt(r[0], precision) << ";\n";
+            }
+            else
+            {
+                listEntry(os, 8, "uniformValue", r, precision);
+            }
+            listEntry(os, 8, "value", value, precision);
+        }
+    }
+    // The geometric velocity inlets: type, [phi], [rho] (swirlFlowRate's), origin, axis, the Function1s, value
+    // (swirlInletVelocityFvPatchVectorField.C:154-163, cylindricalInletVelocityFvPatchVectorField.C:153-162,
+    // swirlFlowRateInletVelocityFvPatchVectorField.C:201-214). origin and axis as the patch object holds them, which for
+    // swirlFlowRate without them is the defaults its constructor formed, as OpenFOAM writes them.
+    else if (type == "swirlInletVelocity" || type == "cylindricalInletVelocity" || type == "swirlFlowRateInletVelocity")
+    {
+        const auto* gi = dynamic_cast<const GeometricInletVelocityPatchField*>(&bc);
+        if (!gi)
+        {
+            refuseWrite(field, p, "the patch object is not the geometric velocity inlet");
+        }
+        wordEntry(os, 8, "type", type);
+        if (type == "swirlFlowRateInletVelocity")
+        {
+            for (const char* k : {"phi", "rho"})
+            {
+                const std::string w = leafWord(*pd, k, k);
+                if (w != k)
+                {
+                    wordEntry(os, 8, k, w);
+                }
+            }
+        }
+        keyword(os, 8, "origin");
+        os << fmt(gi->origin(), precision) << ";\n";
+        keyword(os, 8, "axis");
+        os << fmt(gi->axis(), precision) << ";\n";
+        for (const auto& kv : gi->function1s())
+        {
+            const Function1& f = kv.second;
+            keyword(os, 8, kv.first);
+            const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+            if (!f.isPolynomial() && pts.size() == 1)
+            {
+                os << "constant " << fmt(pts.front().second, precision) << ";\n";
+            }
+            else
+            {
+                os << (f.isPolynomial() ? "polynomial (" : "table (");
+                for (const auto& e : pts)
+                {
+                    os << '(' << fmt(e.first, precision) << ' ' << fmt(e.second, precision) << ')';
+                }
+                os << ");\n";
+            }
+        }
         listEntry(os, 8, "value", value, precision);
     }
     // outletPhaseMeanVelocityFvPatchVectorField.C:161-171: fvPatchField's write (the type), Umean, alpha,
