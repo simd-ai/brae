@@ -201,10 +201,15 @@ def b_extrapolated_calculated(fx, base):
 
 
 def b_outlet_inlet(fx, base):
-    """fixed on outflow, zeroGradient on inflow. Wrong: zeroGradient, the switch inverted"""
+    """fixed on outflow, zeroGradient on inflow. Wrong: zeroGradient, the switch inverted. interFoam's p_rgh outlet is
+    fixedValue here, not the fixture's fixedFluxPressure: that pins phi_b to Sf&U_b (constrainPressure.C:66-75, pEqn.H:54),
+    0 on an inflow face of U's inletOutlet (inletValue 0), so U's switch turns on the sign of round-off (neg,
+    inletOutletFvPatchField.C:124) and alpha's on pos0(0) = 1 (outletInletFvPatchField.C:124): OpenFOAM's continuous run
+    and its own restart from 17 digits at 0.17 s disagreed on face 0 at 0.18 s (alpha 6.9e-01 from brae, job 6706493)"""
     if fx['fluid'] == 'twoPhase':
         return [arm('alpha_outlet', 'alpha.water', 'outlet',
-                    [('alpha.water', 'outlet', 'type outletInlet; outletValue uniform 0; value uniform 0;')],
+                    [('alpha.water', 'outlet', 'type outletInlet; outletValue uniform 0; value uniform 0;'),
+                     ('p_rgh', 'outlet', 'type fixedValue; value uniform 0;')],
                     [('alpha.water', 'outlet', 'type zeroGradient;')])]
     lvl = '100000' if fx['fluid'] == 'compressible' else '0'
     return [arm('p_outlet', 'p', 'outlet',
@@ -424,6 +429,21 @@ def b_nut_wf(typ, wrong, extra=''):
         return [arm('nut_walls', 'nut', walls(fx)[0], e, w)]
     return b
 
+
+
+def b_atm_nutk(fx, base):
+    """atmNutkWallFunction on every wall: nutw = nuw*(yPlus*kappa/log(max(Edash, 1 + 1e-4)) - 1), Edash = (y + z0)/z0,
+    then max(nutw, 0) only under boundNut (atmNutkWallFunctionFvPatchScalarField.C:44-104), whose dictionary default is
+    false (:160). Arm nut_walls: the law of the wall, wrong form nutkWallFunction's. Arm nut_walls_unbounded: the
+    default left as it is, where the law gives a negative nut. The fixture's first cells sit at yPlus ~ 500, so
+    yPlus*kappa ~ 210 (more in rhoCentralFoam's faster channel) and no z0 that a terrain has makes log(Edash) larger; z0 = 1e-300 does (log ~ 690), so OpenFOAM's
+    wall nut is about -0.7 nu there. Its wrong form is the same wall with boundNut true, which a reader whose default is
+    true runs (brae's was, foam_field_reader.cuh, until 2026-12-14)"""
+    walls_ = walls(fx)
+    unb = [('nut', p, 'type atmNutkWallFunction; z0 uniform 1e-300; value uniform 0;') for p in walls_]
+    bnd = [('nut', p, 'type atmNutkWallFunction; z0 uniform 1e-300; boundNut true; value uniform 0;') for p in walls_]
+    return (b_nut_wf('atmNutkWallFunction', 'nutkWallFunction', 'z0 uniform 0.01; ')(fx, base)
+            + [arm('nut_walls_unbounded', 'nut', walls_[0], unb, bnd)])
 
 def b_eps_omega_wf(field, typ):
     def b(fx, base):
@@ -727,7 +747,7 @@ TYPES = {
     'nutUBlendedWallFunction': ('ras', b_nut_wf('nutUBlendedWallFunction', 'nutUWallFunction'), 'simpleFoam', False),
     'nutLowReWallFunction': ('ras', b_nut_wf('nutLowReWallFunction', 'nutkWallFunction'),
                              'simpleFoam pimpleFoam rhoSimpleFoam', False),
-    'atmNutkWallFunction': ('ras', b_nut_wf('atmNutkWallFunction', 'nutkWallFunction', 'z0 uniform 0.01; '),
+    'atmNutkWallFunction': ('ras', b_atm_nutk,
                             'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'omegaWallFunction': ('ras', b_eps_omega_wf('omega', 'omegaWallFunction'),
                           'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),

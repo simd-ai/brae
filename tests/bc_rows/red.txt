@@ -1,7 +1,7 @@
 # Rows whose gate is red, so tests/cmake/bc_rows.cmake does not register them: the row, then why (the job it was
 # measured in). A row moves to green.txt when its gate passes on Arrhenius.
 interFoam/interfaceCompression	fixture reworked to witness the per-step update (a dam front reaches the outlet; frozen form 0.58 away), to rerun; it passed the old fixture, which could not tell the update from a frozen patch (job 6706493)
-interFoam/outletInlet	fixture knife-edge: the outlet's fixedFluxPressure pins phi_b to Sf&U_b = 0 on an inflow face (constrainPressure.C:66-75, pEqn.H:54), so U's inletOutlet flips on the sign of round-off (neg(r), inletOutletFvPatchField.C:124) and alpha's outletInlet takes pos0(0) = 1; OpenFOAM does not reproduce itself from its own 0.17 write. Gate 6.886e-01 (alpha.water outlet, job 6706493); the outlet pressure condition to change
+interFoam/outletInlet	fixture changed: p_rgh fixedValue at the outlet (premise 0.35, smallest outlet |phi| 2e-6 at 0.2 s), to rerun; with the fixture's fixedFluxPressure, phi_b was pinned to Sf&U_b = 0 and U's inletOutlet flipped on the sign of round-off (OpenFOAM did not reproduce itself from its own 0.17 write; alpha 6.886e-01, job 6706493)
 interFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 interFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
 pimpleFoam/codedMixed	brae compiles codedMixed in its own grammar (out, vf), not OpenFOAM's refValue()/refGrad()/valueFraction(): NVRTC refuses the snippet (job 6709462, OpenFOAM in of2412dev.sif)
