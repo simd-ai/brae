@@ -358,7 +358,10 @@ def b_total_pressure(fx, base):
              ('U', 'outlet', 'type pressureInletOutletVelocity; value uniform (0 0 0);')]
         return [arm('p_rgh_outlet', 'p_rgh', 'outlet', e,
                     [('p_rgh', 'outlet', 'type fixedValue; value uniform 0;')])]
-    p0 = 0.6 * u_speed(fx) ** 2
+    # compressible: p is absolute, so p0 is the ambient 1e5 plus the dynamic head at the fixture's rho 1.16 (without
+    # the 1e5, OpenFOAM's own rhoSimpleFoam ran away: p from -6.2e6 to 2.0e8 within the 20 iterations)
+    comp = fx['fluid'] == 'compressible'
+    p0 = (100000 if comp else 0) + 0.6 * u_speed(fx) ** 2 * (1.16 if comp else 1)
     e = [('p', 'inlet', 'type totalPressure; p0 uniform %r; value uniform %r;' % (p0, p0)),
          ('U', 'inlet', 'type pressureInletOutletVelocity; value uniform (%r 0 0);' % u_speed(fx))]
     return [arm('p_inlet', 'p', 'inlet', e, [('p', 'inlet', 'type fixedValue; value uniform %r;' % p0)])]
@@ -633,8 +636,10 @@ def b_prgh_permeable_total(fx, base):
 
 
 def b_permeable_alpha_piov(fx, base):
-    """with no alpha named (single phase: alpha `none`, OpenFOAM's default) it is pressureInletOutletVelocity: the
-    inlet driven by a total pressure (supersonic: the top opened to the ambient pressure). Wrong: zeroGradient"""
+    """with no alpha named (single phase: alpha `none`, OpenFOAM's default) a mixed condition: where the flux enters,
+    U is the flux's normal velocity (phi/magSf)*n; where it leaves, zeroGradient
+    (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C, updateCoeffs). The inlet driven by a total
+    pressure (supersonic: the top opened to the ambient pressure). Wrong: zeroGradient"""
     entry = 'type permeableAlphaPressureInletOutletVelocity; value uniform (0 0 0);'
     if fx['fluid'] == 'supersonic':
         e = open_patch(base, fx, 'top', entry)
@@ -657,6 +662,15 @@ def b_fan_pressure(fx, base):
                            'value uniform 100000;')]
         return [arm('p_top', 'p', 'top', e,
                     [('p', 'top', 'type totalPressure; p0 uniform 100000; value uniform 100000;')], {'top': 'patch'})]
+    if fx['fluid'] == 'incompressible':
+        # on the outlet, blowing out: fanPressureFvPatchScalarField.C reads the curve at dir*gSum(phi), the outlet's
+        # own outflow Q = u H D for `direction out`, and sets totalPressure's p0 - pdFan. The curve reaches the dynamic
+        # head at 2Q, so the operating point lies inside the table and its slope acts
+        q = u_speed(fx) * fixtures.H * fixtures.D
+        e = [('p', 'outlet', 'type fanPressure; direction out; fanCurve table ((0 0) (%r %r)); p0 uniform 0; '
+                             'value uniform 0;' % (2 * q, 0.5 * u_speed(fx) ** 2)),
+             ('U', 'outlet', 'type pressureInletOutletVelocity; value uniform (0 0 0);')]
+        return [arm('p_outlet', 'p', 'outlet', e, [('p', 'outlet', 'type totalPressure; p0 uniform 0; value uniform 0;')])]
     # interFoam: on the outlet the water leaves by, blowing it out (on the inlet both forms diverged, NaN at step 1,
     # the full-height water inflow against a 0.1 m layer)
     e = [('p_rgh', 'outlet', 'type fanPressure; direction out; fanCurve table ((0 0) (0.01 20)); p0 uniform 0; '
@@ -690,28 +704,28 @@ TYPES = {
     'noSlip': ('any', b_no_slip, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'movingWallVelocity': ('any', b_moving_wall, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'rotatingWallVelocity': ('any', b_rotating_wall, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
-    'flowRateInletVelocity': ('any', b_flow_rate, 'simpleFoam pimpleFoam interFoam', False),
+    'flowRateInletVelocity': ('any', b_flow_rate, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'uniformNormalFixedValue': ('any', b_normal_fixed('uniformNormalFixedValue'), 'simpleFoam pimpleFoam', False),
     'surfaceNormalFixedValue': ('any', b_normal_fixed('surfaceNormalFixedValue'), 'pimpleFoam', False),
     'freestreamVelocity': ('any', b_freestream_velocity, 'simpleFoam rhoSimpleFoam interFoam', False),
     'freestreamPressure': ('any', b_freestream_pressure, 'rhoSimpleFoam interFoam', False),
-    'freestream': ('any', b_freestream, 'rhoSimpleFoam interFoam', False),
-    'totalPressure': ('any', b_total_pressure, 'pimpleFoam interFoam', False),
+    'freestream': ('any', b_freestream, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
+    'totalPressure': ('any', b_total_pressure, 'pimpleFoam rhoSimpleFoam interFoam', False),
     'uniformTotalPressure': ('any', b_uniform_total_pressure, 'simpleFoam', True),
     'fixedFluxPressure': ('any', b_fixed_flux_pressure, 'pimpleFoam rhoSimpleFoam', True),
     'kqRWallFunction': ('ras', b_kqr, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'nutkWallFunction': ('ras', b_nut_wf('nutkWallFunction', 'nutUWallFunction'),
                          'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
-    'nutUWallFunction': ('ras', b_nut_wf('nutUWallFunction', 'nutkWallFunction'), 'simpleFoam', False),
+    'nutUWallFunction': ('ras', b_nut_wf('nutUWallFunction', 'nutkWallFunction'), 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'nutUBlendedWallFunction': ('ras', b_nut_wf('nutUBlendedWallFunction', 'nutUWallFunction'), 'simpleFoam', False),
     'nutLowReWallFunction': ('ras', b_nut_wf('nutLowReWallFunction', 'nutkWallFunction'),
                              'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'atmNutkWallFunction': ('ras', b_nut_wf('atmNutkWallFunction', 'nutkWallFunction', 'z0 uniform 0.01; '),
-                            'pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+                            'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'omegaWallFunction': ('ras', b_eps_omega_wf('omega', 'omegaWallFunction'),
-                          'simpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+                          'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'epsilonWallFunction': ('ke', b_eps_omega_wf('epsilon', 'epsilonWallFunction'),
-                            'pimpleFoam rhoSimpleFoam interFoam', False),
+                            'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'compressible::alphatWallFunction': ('ras', b_alphat_wf, 'rhoCentralFoam', False),
     'atmBoundaryLayerInletVelocity': ('ras', b_abl('U'),
                                       'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
@@ -725,7 +739,7 @@ TYPES = {
                                                   'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'turbulentMixingLengthFrequencyInlet': ('ras', b_mixing_length('omega', 'turbulentMixingLengthFrequencyInlet'),
                                             'simpleFoam rhoSimpleFoam interFoam', False),
-    'cyclic': ('lam', b_cyclic_like('cyclic'), 'simpleFoam', False),
+    'cyclic': ('lam', b_cyclic_like('cyclic'), 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'cyclicSlip': ('lam', b_cyclic_like('cyclicSlip'), 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
                    False),
     'nonuniformTransformCyclic': ('lam', b_cyclic_like('nonuniformTransformCyclic'),
@@ -733,7 +747,7 @@ TYPES = {
     'wedge': ('any', b_wedge, 'simpleFoam rhoSimpleFoam', False),
     'timeVaryingMappedFixedValue': ('any', b_time_varying_mapped, 'simpleFoam rhoSimpleFoam interFoam', True),
     'externalWallHeatFluxTemperature': ('any', b_external_heat_flux, 'rhoCentralFoam', False),
-    'maxwellSlipU': ('lam', b_maxwell_slip, 'rhoSimpleFoam', False),
+    'maxwellSlipU': ('lam', b_maxwell_slip, 'rhoSimpleFoam rhoCentralFoam', False),
     'smoluchowskiJumpT': ('lam', b_smoluchowski, 'rhoSimpleFoam', False),
     'interfaceCompression': ('any', b_interface_compression, 'interFoam', False),
     'variableHeightFlowRate': ('any', b_variable_height_flow_rate, 'interFoam', False),
@@ -741,7 +755,7 @@ TYPES = {
     'prghPermeableAlphaTotalPressure': ('any', b_prgh_permeable_total, 'interFoam', False),
     'permeableAlphaPressureInletOutletVelocity': ('any', b_permeable_alpha_piov,
                                                   'simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam', False),
-    'fanPressure': ('any', b_fan_pressure, 'interFoam rhoCentralFoam', False),
+    'fanPressure': ('any', b_fan_pressure, 'pimpleFoam interFoam rhoCentralFoam', False),
 }
 
 
