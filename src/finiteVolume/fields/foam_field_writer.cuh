@@ -895,6 +895,17 @@ inline void writePatchEntry(
         formatFoamValue(os, d.uniformFn1Value);
         os << ";\n";
     }
+    // ...and a `table` uniformValue the same way, its points as they were read (uniformFixedValueFvPatchField::write
+    // writes the PatchFunction1, uniformFixedValueFvPatchField.C:186-195), so a restart re-reads the same table
+    if (d.hasUniformValueTable && !d.hasUniformFn1)
+    {
+        os << "        uniformValue    table (";
+        for (const auto& e : d.uniformValueTable.entries())
+        {
+            os << "(" << e.first << " " << e.second << ") ";
+        }
+        os << ");\n";
+    }
     if (d.hasPatchExpr) writePatchExprDict(os, d.patchExpr);
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: OF builds flowDir, zDir, Uref, Zref, z0 and d as
     // Function1/PatchFunction1 and REQUIRES every one of them -- reading a field back without them aborts
