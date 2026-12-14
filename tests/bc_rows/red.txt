@@ -19,8 +19,6 @@ interFoam/outletInlet	interFoam's writer has no transcribed write() for it, so b
 interFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 interFoam/uniformFixedValue	a non-constant uniformValue (table) is refused (job 6698956)
 interFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
-interFoam/waveAlpha	brae differs from OpenFOAM by 5.6e-8 (U internal; largest on the free-surface row, the inlet 1.9e-9), to localise (job 6705077)
-interFoam/waveVelocity	brae differs from OpenFOAM by 5.6e-8 (U internal; largest on the free-surface row, the inlet 1.9e-9), to localise (job 6705077)
 pimpleFoam/atmBoundaryLayerInletK	gate 3.105e-04 (k internal) against OpenFOAM (job 6698956)
 pimpleFoam/atmBoundaryLayerInletOmega	gate 3.105e-04 (k internal) against OpenFOAM (job 6698956)
 pimpleFoam/atmBoundaryLayerInletVelocity	gate 3.105e-04 (k internal) against OpenFOAM (job 6698956)
