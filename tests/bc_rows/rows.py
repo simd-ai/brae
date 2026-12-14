@@ -15,6 +15,7 @@ A wrong form replaces exactly this condition and nothing else, so it is the cond
 decision D5 (2026-12-14). The gate's premise asserts the fixture can tell the two apart.
 """
 import json
+import os
 import sys
 
 import fixtures
@@ -748,9 +749,26 @@ def row_id(solver, typ):
     return '%s/%s' % (solver, typ.replace('::', '-'))
 
 
+def unit_types():
+    """TYPES and every unit's own table: a file rows_<unit>.py beside this one that defines TYPES in the same form
+    (closure, builder, solvers, restart) adds its rows, so a unit's rows live with that unit and two units never edit
+    one table. A type in two tables is an error, not an override."""
+    import glob
+    import importlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = dict(TYPES)
+    for path in sorted(glob.glob(os.path.join(here, 'rows_*.py'))):
+        mod = importlib.import_module(os.path.splitext(os.path.basename(path))[0])
+        for typ, entry in mod.TYPES.items():
+            if typ in out:
+                sys.exit('%s: %s is already a row type' % (os.path.basename(path), typ))
+            out[typ] = entry
+    return out
+
+
 def rows():
     out = {}
-    for typ, (closure, builder, solvers, restart) in TYPES.items():
+    for typ, (closure, builder, solvers, restart) in unit_types().items():
         for s in solvers.split():
             out[row_id(s, typ)] = (s, typ, closure, builder, restart)
     return out
@@ -776,9 +794,24 @@ def spec(rid):
     return out
 
 
+def red():
+    """red.txt: the rows whose gate is red, each with why; they are not registered"""
+    out = {}
+    for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'red.txt')):
+        if line.strip() and not line.startswith('#'):
+            row, _, why = line.rstrip('\n').partition('\t')
+            out[row] = why
+    return out
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--list']:
         print('\n'.join(sorted(rows())))
+    elif sys.argv[1:2] == ['--list-registered']:
+        unknown = sorted(set(red()) - set(rows()))
+        if unknown:
+            sys.exit('red.txt names rows rows.py does not have: ' + ' '.join(unknown))
+        print('\n'.join(sorted(set(rows()) - set(red()))))
     elif sys.argv[1:2] == ['--show']:
         print(json.dumps(spec(sys.argv[2]), indent=1, default=lambda f: '<a profile along the patch>'))
     else:
