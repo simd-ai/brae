@@ -1,6 +1,10 @@
 // interFoam's createFields -- see inter_case_cpp.cuh for the provenance and for the four things the
 // order of this file encodes.
 #include "inter_case_cpp.cuh"
+#include "interface_compression_cpp.cuh"
+#include "inter_fan_pressure_cpp.cuh"
+#include "inter_uniform_fixed_value_cpp.cuh"
+#include "inter_driver_cpp.cuh"   // startTimeOf
 #include "time_instances.cuh"
 #include "inter_amr_cpp.cuh"
 #include "frozen_bc_guard.cuh"
@@ -946,6 +950,31 @@ std::vector<ClaimedTangentialVelocity> claimTangentialVelocity(
 }   // namespace
 
 
+// freestreamVelocity and freestreamPressure are mixed conditions whose updateCoeffs sets the valueFraction from the
+// patch velocity at every assembly: 0.5 - 0.5*(Up & nf)/mag(Up) with Up the U patch's own stored value
+// (freestreamVelocityFvPatchVectorField.C:97-108), 0.5 + 0.5*(Up & nf)/mag(Up) with Up U's patch field
+// (freestreamPressureFvPatchScalarField.C:109-121). Neither interFoam loop runs that update (only the SIMPLE drivers
+// call updateMixedFreestream / deviceUpdateMixedFreestream), so the valueFraction would stay at its construction seed
+// and the patch would keep the file's value: run that way, the bc_row fixtures interFoam/freestreamPressure and
+// interFoam/freestreamVelocity were U 1.003e+00 from OpenFOAM after 20 steps (Arrhenius job 6704005). Refused by name.
+template <class T>
+void refuseFreestreamMixed(
+    const FieldData<T>& data,
+    const std::string& field)
+{
+    for (const auto& b : data.boundary)
+    {
+        if (b.type == "freestreamVelocity" || b.type == "freestreamPressure")
+        {
+            throw std::runtime_error(
+                "brae interFoam: " + field + " patch `" + b.name + "` is `" + b.type + "`, whose updateCoeffs sets "
+                "its valueFraction from the patch velocity at every assembly. interFoam's loops do not run that "
+                "update, so the patch would keep the file's value; refused rather than run a fixed blend.");
+        }
+    }
+}
+
+
 InterFields buildInterFields(const std::string&          caseDir,
                              const std::string&          startDir,
                              const PrimitiveMesh&        m,
@@ -1718,10 +1747,18 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false);
+    refuseFreestreamMixed(UData, "U");
     f.waves = readInterWaves(caseDir, startDir, alphaData, UData, patches, f.g, f.alphaName);
     const std::vector<ClaimedTangentialVelocity> tvClaims = claimTangentialVelocity(UData, patches, caseDir);
+    // interfaceCompression on alpha, claimed as the waves are: the shared factory does not build it
+    const std::vector<std::size_t> icClaims = claimInterfaceCompression(alphaData, patches);
+    // ...and a uniformFixedValue over a time table on U, which both loops update at the momentum assembly
+    const std::vector<ClaimedUniformFixedValue> ufvClaims =
+        claimUniformFixedValueTable(UData, startDir + "/U", patches, startTimeOf(startDir));
     f.alpha1 = buildField<scalar>(alphaData, patches, nC);
+    installInterfaceCompression(f.alpha1, icClaims, patches);
     f.U = buildField<vector>(UData, patches, nC);
+    installUniformFixedValueTable(f.U, ufvClaims, patches);
     for (const ClaimedTangentialVelocity& c : tvClaims)
     {
         auto* piov = dynamic_cast<PressureInletOutletVelocityPatchField<vector>*>(f.U.boundary[c.pi].get());
@@ -1756,10 +1793,15 @@ InterFields buildInterFields(const std::string&          caseDir,
             f.movingWallVelocityPatch[pi] = 1;
         }
     }
-    const FieldData<scalar> prghData = readField<scalar>(startDir + "/p_rgh");
+    FieldData<scalar> prghData = readField<scalar>(startDir + "/p_rgh");
+    // fanPressure IS maintained here (inter_fan_pressure_cpp.cuh): claimed before the guard, which refuses it for
+    // every driver that leaves p0 where the file put it
+    const std::vector<ClaimedFanPressure> fanClaims = claimFanPressure(prghData, startDir + "/p_rgh", patches);
     refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false);
+    refuseFreestreamMixed(prghData, "p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
     f.p_rgh  = buildField<scalar>(prghData, patches, nC);
+    installFanPressure(f.p_rgh, fanClaims, patches);
     f.alpha1.evaluateBoundary();
     // alpha2 IS CONSTRUCTED HERE, as 1.0 - alpha1 (twoPhaseMixture.C:55-64): its patch values are alpha1's as
     // alpha1's own construction left them, BEFORE interfaceProperties' first curvature pass moves a contact

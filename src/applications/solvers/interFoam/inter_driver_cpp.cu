@@ -4,6 +4,7 @@
 #include <filesystem>
 #include "inter_phase_time.cuh"
 #include "inter_driver_cpp.cuh"
+#include "inter_uniform_fixed_value_cpp.cuh"
 #include "inter_amr_cpp.cuh"
 #include "inter_correct_phi_cpp.cuh"
 #include "inter_solve_cpp.cuh"
@@ -1620,6 +1621,8 @@ RunReport runInterFoam(
                     // brae's largest velocity was 1.9e-04 m/s against OpenFOAM's 0.21 -- U 100% out, with
                     // no notice. waterChannel's volumetric inlet carries no `value`, so its constructor
                     // had already built the right one.
+                    // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh)
+                    updateUniformFixedValueTables(f.U, rep.time);
                     for (std::size_t pi = 0; pi < patches.size(); ++pi)
                     {
                         if (f.U.boundary[pi]->isFlowRateInlet())

@@ -680,6 +680,24 @@ inline void setP0Table(PatchFieldData<T>& p, std::vector<std::pair<scalar, scala
     }
 }
 
+// A table Function1's list of (x y) pairs, `N ( ... )` or `( ... )` (ListIO.C), up to and including its ')'.
+template <typename T>
+inline void readFanCurveValues(TokenStream& ts, PatchFieldData<T>& p)
+{
+    if (isFoamNumber(ts.peek())) ts.next();   // a list size
+    ts.expect("(");
+    p.fanCurveValues.clear();
+    while (!ts.eof() && ts.peek() != ")")
+    {
+        ts.expect("(");
+        const scalar x = ts.nextScalar();
+        const scalar y = ts.nextScalar();
+        ts.expect(")");
+        p.fanCurveValues.emplace_back(x, y);
+    }
+    ts.expect(")");
+}
+
 // fanPressure's curve dictionary, from after its '{' up to (not including) its '}': `type`, `file`, `values`,
 // `outOfBounds`, `interpolationScheme` kept for the writer; anything else skipped. The driver reads the curve
 // itself (fan_pressure.cuh); this only carries the entries through to the written field.
@@ -702,18 +720,7 @@ inline void readFanCurveCoeffs(TokenStream& ts, PatchFieldData<T>& p)
         }
         else if (ck == "values")
         {
-            if (isFoamNumber(ts.peek())) ts.next();   // a list size
-            ts.expect("(");
-            p.fanCurveValues.clear();
-            while (!ts.eof() && ts.peek() != ")")
-            {
-                ts.expect("(");
-                const scalar x = ts.nextScalar();
-                const scalar y = ts.nextScalar();
-                ts.expect(")");
-                p.fanCurveValues.emplace_back(x, y);
-            }
-            ts.expect(")");
+            readFanCurveValues(ts, p);
             ts.expect(";");
         }
         else if (ck == "outOfBounds" || ck == "interpolationScheme")
@@ -1817,6 +1824,19 @@ inline FieldData<T> readField(const std::string& path)
                         else
                         {
                             p.fanCurveType = ts.next();
+                            // THE INLINE FORM, `fanCurve table ((0 0) (0.01 20));`: Table.C:44-56 skips the
+                            // leading word and reads the list from the same entry. Expecting `;` after the
+                            // word stopped every solver's reader on it ("expected ';' got '('").
+                            if (p.fanCurveType == "table" && ts.peek() != ";")
+                            {
+                                readFanCurveValues(ts, p);
+                            }
+                            // any other inline Function1 (`constant 20`, ...) is carried by its type alone;
+                            // the drivers read the curve themselves and refuse what they do not evaluate
+                            else if (ts.peek() != ";")
+                            {
+                                skipToSemicolon(ts);   // stops at the entry's `;`, leaving it
+                            }
                             ts.expect(";");
                         }
                     }
