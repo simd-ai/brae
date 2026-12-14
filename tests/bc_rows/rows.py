@@ -616,8 +616,11 @@ def b_interface_compression(fx, base):
     updateCoeffs). The water starts as a dam reaching x = 1.8 m, 0.6 H deep, whose front arrives at the outlet within
     the run, so the outlet cells cross 0.5. Wrong: zeroGradient; and the condition frozen at its first value (0 on every
     face, the outlet dry at the start), which only the per-step update tells apart (on the fixture's own 0.2 H layer
-    the outlet's cells never crossed 0.5 in 20 steps, and a frozen patch passed too: Arrhenius 6705314)"""
-    e = [('alpha.water', 'outlet', 'type interfaceCompression;')]
+    the outlet's cells never crossed 0.5 in 20 steps, and a frozen patch passed too: Arrhenius 6705314). p_rgh is
+    fixedValue at the outlet, as in the outletInlet row: under the fixture's fixedFluxPressure the outlet flux of an
+    inflow face is pinned to Sf&U_b = 0 and U's inletOutlet turns on round-off (U outlet 1.3e-02, job 6711137)"""
+    e = [('alpha.water', 'outlet', 'type interfaceCompression;'),
+         ('p_rgh', 'outlet', 'type fixedValue; value uniform 0;')]
     return ([arm('alpha_outlet', 'alpha.water', 'outlet', e, [('alpha.water', 'outlet', 'type zeroGradient;')]),
              arm('alpha_outlet_update', 'alpha.water', 'outlet', e,
                  [('alpha.water', 'outlet', 'type fixedValue; value uniform 0;')])],
