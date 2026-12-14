@@ -780,6 +780,39 @@ def unit_types():
     return out
 
 
+# The suite's case-solver variables (tests/default_path_run.sh): the only switches a row may run brae under, by the user's
+# decision D4 (2026-12-14), which approved them for validation where they alter neither a boundary condition's semantics
+# nor the update order. Each selects a LINEAR SOLVER or a sweep order, nothing a condition reads.
+CASE_SOLVER_VARS = ('BRAE_PRESSURE_CASE_SOLVER', 'BRAE_TURBULENCE_CASE_SOLVER', 'BRAE_SIMPLE_CASE_SOLVER')
+
+# row -> (variable, why): a row whose gate runs brae under one case-solver variable rather than the default path. The why
+# carries both measurements, the default path's and the case solver's, so what the switch hides is on record.
+CASE_SOLVER = {}
+
+
+def case_solver():
+    """CASE_SOLVER and every unit's own (rows_<unit>.py), checked: a known row, one of CASE_SOLVER_VARS, a reason"""
+    import glob
+    import importlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = dict(CASE_SOLVER)
+    for path in sorted(glob.glob(os.path.join(here, 'rows_*.py'))):
+        mod = importlib.import_module(os.path.splitext(os.path.basename(path))[0])
+        for rid, entry in getattr(mod, 'CASE_SOLVER', {}).items():
+            if rid in out:
+                sys.exit('%s: %s already runs under a case solver' % (os.path.basename(path), rid))
+            out[rid] = entry
+    known = set(rows())
+    for rid, (var, why) in out.items():
+        if rid not in known:
+            sys.exit('CASE_SOLVER names %s, which rows.py does not have' % rid)
+        if var not in CASE_SOLVER_VARS:
+            sys.exit('%s: %s is not one of the case-solver variables %s' % (rid, var, ' '.join(CASE_SOLVER_VARS)))
+        if not why.strip():
+            sys.exit('%s: a case-solver row says why' % rid)
+    return out
+
+
 def rows():
     out = {}
     for typ, (closure, builder, solvers, restart) in unit_types().items():
@@ -805,6 +838,9 @@ def spec(rid):
     out = dict(solver=s, type=typ, fixture=fxn, steps=steps, restart=steps // 2 if restart else None,
                arms=arms, doc=(builder.__doc__ or '').strip(), libs=libs)
     out.update(extra)
+    cs = case_solver().get(rid)
+    if cs:
+        out['case_solver'] = cs
     return out
 
 
@@ -837,7 +873,11 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['--list']:
         print('\n'.join(sorted(rows())))
     elif sys.argv[1:2] == ['--list-registered']:
-        print('\n'.join(registered()))
+        cs = case_solver()
+        print('\n'.join(r for r in registered() if r not in cs))
+    elif sys.argv[1:2] == ['--list-registered-case-solver']:
+        cs = case_solver()
+        print('\n'.join(r for r in registered() if r in cs))
     elif sys.argv[1:2] == ['--show']:
         print(json.dumps(spec(sys.argv[2]), indent=1, default=lambda f: '<a profile along the patch>'))
     else:
