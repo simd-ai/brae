@@ -68,3 +68,14 @@ TYPES = {
     'waveAlpha': ('any', b_wave_alpha, 'interFoam', False),
     'waveVelocity': ('any', b_wave_velocity, 'interFoam', False),
 }
+
+# The wave rows run brae with the case's own p_rgh solver (BRAE_PRESSURE_CASE_SOLVER), which selects the linear solver
+# only. On the default path brae solves p_rgh with its AMG-PCG and OpenFOAM with the case's PCG/DIC: two iterates of
+# one system, both at tolerance 1e-12, which the free surface and the paddle's level feedback carry into U.
+WHY = ('default path 5.6e-8 (U internal, largest on the free-surface row; the inlet 1.9e-9): brae\'s AMG-PCG and the '
+       'case\'s PCG/DIC stop at different iterates of the same p_rgh system and the moving free surface carries the '
+       'difference; with the case\'s solver 2.7e-12, the inlet 5.5e-15 (Arrhenius 6705077, 6705566)')
+CASE_SOLVER = {
+    'interFoam/waveAlpha': ('BRAE_PRESSURE_CASE_SOLVER', WHY),
+    'interFoam/waveVelocity': ('BRAE_PRESSURE_CASE_SOLVER', WHY),
+}
