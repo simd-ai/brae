@@ -5831,7 +5831,9 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
 //
 // `Up` is the patch's CURRENT velocity, i.e. whatever the previous evaluate left there, so calling this
 // before the field is re-evaluated reproduces OpenFOAM's own one-iteration lag. A face with no flow
-// (mag(Up) == 0) has no flow angle to blend on and keeps 0.5, which is what the seed already is.
+// (mag(Up) == 0) is refused by name: OpenFOAM divides by mag(Up) unguarded
+// (freestreamVelocityFvPatchVectorField.C:106, freestreamPressureFvPatchScalarField.C:119), and the 0.5 this
+// kept there is a blend it never forms. CONTROL BRAE_CONTROL_FREESTREAM_ZERO_UP_HALF=1: the 0.5, as before.
 //
 // Only patches that ARE mixed are touched; everything else is left alone.
 template <typename T>
@@ -5854,13 +5856,26 @@ void updateMixedFreestream(
         if (mp->bcCategory() != 5) continue;
         if (pi >= Ubnd.size() || Ubnd[pi].size() != static_cast<std::size_t>(patches[pi].size)) continue;
 
+        static const bool zeroUpHalf = std::getenv("BRAE_CONTROL_FREESTREAM_ZERO_UP_HALF") != nullptr;
         const scalar sign = mp->mixedVelocitySign() ? -1.0 : 1.0;
         std::vector<scalar> vf(patches[pi].size, 0.5);
         for (label i = 0; i < patches[pi].size; ++i)
         {
             const vector& Up = Ubnd[pi][i];
             const scalar mu = mag(Up);
-            if (mu > 0.0) vf[i] = 0.5 + sign * 0.5 * dot(Up, patches[pi].nf[i]) / mu;
+            if (mu > 0.0)
+            {
+                vf[i] = 0.5 + sign * 0.5 * dot(Up, patches[pi].nf[i]) / mu;
+            }
+            else if (!zeroUpHalf)
+            {
+                throw std::runtime_error(
+                    "brae: " + std::string(mp->mixedVelocitySign() ? "freestreamVelocity" : "freestreamPressure")
+                    + " on patch " + patches[pi].name + ": the patch velocity is zero on face " + std::to_string(i)
+                    + ". OpenFOAM's valueFraction there divides by mag(Up) = 0 "
+                    "(freestreamVelocityFvPatchVectorField.C:106, freestreamPressureFvPatchScalarField.C:119), which it "
+                    "does not guard; refused rather than taking 0.5.");
+            }
         }
         mp->setValueFraction(std::move(vf));
     }

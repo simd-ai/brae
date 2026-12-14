@@ -226,6 +226,18 @@ int main(int argc, char** argv)
         U.evaluateBoundary();
         p.evaluateBoundary();
         T.evaluateBoundary();
+        // a uniformNormalFixedValue, rotatingWallVelocity or timeVaryingMappedFixedValue patch on U or p with a `value` holds
+        // it until the field's first update (fvPatchField::startFromValue; DeviceSimpleSolver::applyMappedStart at the first
+        // momentum and pressure assemblies, the shared ones rhoSimpleStep runs): OpenFOAM's dictionary constructors read the
+        // value and evaluate only without one (uniformNormalFixedValueFvPatchVectorField.C:56-63,
+        // rotatingWallVelocityFvPatchVectorField.C:63-67), so compressibleCreatePhi.H's flux and validate()'s grad(U) read it,
+        // and the first fvMatrix on the field replaces it (fvMatrix.C:396). This driver evaluated it here, as simpleFoam's
+        // did before. T is not handed over at an update on this path, so it keeps its evaluate. MEASURED on the bc_rows
+        // rhoSimpleFoam/rotatingWallVelocity row: nut 7.8e-06 from OpenFOAM's at iteration 20 with the evaluated value from
+        // the start, 2.8e-12 with the file's (Arrhenius 6706493, 6708647). CONTROLS (in the patches):
+        // BRAE_CONTROL_START_VALUE_EVALUATED=1, BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1.
+        startMappedFromValue<vector>(U.boundary);
+        startMappedFromValue<scalar>(p.boundary);
 
         // Initial density, so the starting flux is a MASS flux like every later one. Without this the
         // first pressure equation sees a volumetric phiHbyA and the first iteration is inconsistent.

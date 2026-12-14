@@ -1320,6 +1320,7 @@ private:
     bool advOld2CopyPending_ = false;
     int advScheme_ = -1;
     void updateAdvective();
+    void updatePermeableU();
     // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
     // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
     struct DfmInlet
@@ -1578,6 +1579,14 @@ private:
     // U's assignable fixedGradient faces (1) on the uncoupled boundary layout: HbyA's patch value there is its cell's
     bool   hasFixedGradientU_ = false;
     DeviceBuffer<label> fgHbyAMaskU_;
+    // U's permeableAlphaPressureInletOutletVelocity faces (1) on the uncoupled boundary layout and their unit normals:
+    // refValue and valueFraction rebuilt from the flux at every update (updatePermeableU), HbyA's patch value its cell's
+    // (the patch is assignable)
+    bool   hasPermeableU_ = false;
+    DeviceBuffer<label>  permMaskU_;
+    DeviceBuffer<scalar> permNx_;
+    DeviceBuffer<scalar> permNy_;
+    DeviceBuffer<scalar> permNz_;
     bool   hasMixed_ = false;
     // U's STORED patch values (OpenFOAM's U.boundaryField(): what the last evaluate left), on the uncoupled
     // boundary layout, for the freestream family. freestreamVelocity and freestreamPressure take their
