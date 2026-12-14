@@ -405,12 +405,19 @@ def b_kqr(fx, base):
                 [('k', p, 'type fixedValue; value uniform 0;')])]
 
 
+def walls(fx):
+    """every wall of the fixture: interFoam's floor, the channel's top and bottom"""
+    return ['bottom'] if fx['fluid'] == 'twoPhase' else ['top', 'bottom']
+
+
 def b_nut_wf(typ, wrong, extra=''):
     def b(fx, base):
-        """Wrong: the neighbouring wall function, its law of the wall in place of this one's"""
-        p = wall(fx)
-        return [arm('nut_' + p, 'nut', p, [('nut', p, 'type %s; %svalue uniform 0;' % (typ, extra))],
-                    [('nut', p, 'type %s; value uniform 0;' % wrong)])]
+        """on every wall, as a case that uses it does (the incompressible and rhoSimpleFoam drivers apply one nut wall
+        function to every wall and refuse two different ones by name). Wrong: the neighbouring wall function, its law
+        of the wall in place of this one's"""
+        e = [('nut', p, 'type %s; %svalue uniform 0;' % (typ, extra)) for p in walls(fx)]
+        w = [('nut', p, 'type %s; value uniform 0;' % wrong) for p in walls(fx)]
+        return [arm('nut_walls', 'nut', walls(fx)[0], e, w)]
     return b
 
 
@@ -587,10 +594,14 @@ def b_interface_compression(fx, base):
 
 
 def b_variable_height_flow_rate(fx, base):
-    """alpha on the outlet bounded between 0 and 0.9 by the flux. Wrong: zeroGradient, the bounds left out"""
-    return [arm('alpha_outlet', 'alpha.water', 'outlet',
-                [('alpha.water', 'outlet', 'type variableHeightFlowRate; lowerBound 0; upperBound 0.9; value uniform 0;')],
-                [('alpha.water', 'outlet', 'type zeroGradient;')])]
+    """alpha on the inlet the water comes in by: on an inflow face fixed at 0 where the cell is below 0.3, at 1 above
+    0.7, at the cell's value between (variableHeightFlowRateFvPatchField.C, updateCoeffs); zeroGradient on outflow,
+    so on the fixture's outlet it never acts (premise 1.05e-5 there, measured). Wrong: zeroGradient, the bounds left
+    out"""
+    return [arm('alpha_inlet', 'alpha.water', 'inlet',
+                [('alpha.water', 'inlet',
+                  'type variableHeightFlowRate; lowerBound 0.3; upperBound 0.7; value uniform 0;')],
+                [('alpha.water', 'inlet', 'type zeroGradient;')])]
 
 
 def half_water(centres):
