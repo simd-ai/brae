@@ -46,7 +46,33 @@ def b_coded_mixed(fx, base):
              '        #};' % (u, u, shear(fx)))
     wrong = ('type mixed; refValue uniform (%r 0 0); refGradient uniform (0 0 0); valueFraction uniform 0.5; '
              'value uniform (%r 0 0);' % (u, u))
-    return [rows.arm('U_inlet', 'U', 'inlet', [('U', 'inlet', entry)], [('U', 'inlet', wrong)])]
+    return [rows.arm('U_inlet', 'U', 'inlet', [('U', 'inlet', entry)], [('U', 'inlet', wrong)]),
+            rows.arm('U_inlet_grad', 'U', 'inlet', [('U', 'inlet', coded_mixed(fx, 'shearInletGrad', grad=True))],
+                     [('U', 'inlet', coded_mixed(fx, 'shearInletGrad', grad=False))]),
+            rows.arm('U_inlet_dict_fraction', 'U', 'inlet',
+                     [('U', 'inlet', coded_mixed(fx, 'shearInletKeep', fraction=0.25))],
+                     [('U', 'inlet', coded_mixed(fx, 'shearInletKeep', fraction=0.5))])]
+
+
+def coded_mixed(fx, name, grad=None, fraction=None):
+    """a codedMixed inlet whose snippet sets refValue (the shear) and, with grad given, refGrad: (4 U/H 0 0) when
+    True, Zero when False. Without grad the snippet sets refGrad Zero too; with fraction given it leaves valueFraction
+    alone, so the dictionary's stays (mixedFvPatchField.C, readMixedEntries: refValue, refGradient and valueFraction
+    are read; codedMixedFvPatchField.C, redirectPatchField: the redirected field is built once from them and keeps
+    them between updates), else it sets valueFraction 0.5. The two arms' wrong forms: the gradient left out (a port
+    that drops refGrad), and a valueFraction of 0.5 where the dictionary says 0.25 (a port that seeds its own)"""
+    u = rows.u_speed(fx)
+    g = '(%r, 0, 0)' % (4.0 * u / fixtures.H) if grad else 'Zero'
+    lines = ['            const vector axis(0, 0, 1);',
+             '            this->refValue() = %r*this->patch().Cf() ^ axis;' % shear(fx),
+             '            this->refGrad() = %s;' % ('vector' + g if grad else 'Zero')]
+    if fraction is None:
+        lines.append('            this->valueFraction() = 0.5;')
+    return ('type codedMixed; refValue uniform (%r 0 0); refGradient uniform (0 0 0); valueFraction uniform %r;\n'
+            '        value uniform (%r 0 0); name %s;\n'
+            '        code\n'
+            '        #{\n%s\n'
+            '        #};' % (u, 0.5 if fraction is None else fraction, u, name, '\n'.join(lines)))
 
 
 TYPES = {
