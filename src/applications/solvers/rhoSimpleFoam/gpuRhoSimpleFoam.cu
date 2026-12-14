@@ -238,6 +238,15 @@ int main(int argc, char** argv)
         // BRAE_CONTROL_START_VALUE_EVALUATED=1, BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1.
         startMappedFromValue<vector>(U.boundary);
         startMappedFromValue<scalar>(p.boundary);
+        // ...and T's uniformFixedGradient and uniformMixed patches with a `value` (fvPatchField::keepsFileValue), which
+        // OpenFOAM's dictionary constructors read (uniformFixedGradientFvPatchField.C:74-81, uniformMixedFvPatchField.C
+        // :111-118) and its thermo is built on (heThermo.C:79): the energy boundary holds he of that value until the first
+        // energy solve (DeviceSimpleSolver::holdEnergyStart, below). MEASURED on the bc_rows rhoSimpleFoam/
+        // uniformFixedGradient row (T's top, uniformGradient 2000, value 350): k 8.9e-05 from OpenFOAM at iteration 20 with
+        // T evaluated from the start, and OpenFOAM's own plain fixedGradient on the same entries 2.9e-12 from that brae run
+        // (Arrhenius 6712045, a local v2412 run); held, 2.9e-12 (6715316), and uniformMixed's two T arms 2.8e-12 (6715584).
+        // CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: evaluated, as before (8.927e-05 and 1.669e-04 again, 6715593).
+        startHeldFromValue<scalar>(T.boundary);
 
         // Initial density, so the starting flux is a MASS flux like every later one. Without this the
         // first pressure equation sees a volumetric phiHbyA and the first iteration is inconsistent.
@@ -772,6 +781,43 @@ int main(int argc, char** argv)
             pBndD.copyFrom(pb);
         }
         deviceEnergyBoundaryFromT(dbT, tc, dbHe, pBndD.size() ? &pBndD : nullptr);
+        // he of the file's T on T's held patches (startHeldFromValue above), on the device boundary's layout, converted as
+        // the energy boundary's reference values are
+        std::vector<label> heldTIdx;
+        std::vector<scalar> heldHe;
+        {
+            DeviceBoundary dbTv = buildDeviceBoundary(T, fvp, g);
+            std::vector<scalar> tv = dbTv.refValue.host();
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                if (T.boundary[pi]->startHeldToEvaluate())
+                {
+                    const std::vector<scalar>& v = T.boundary[pi]->value();
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        heldTIdx.push_back(off + i);
+                        tv[static_cast<std::size_t>(off + i)] = v[static_cast<std::size_t>(i)];
+                    }
+                }
+                off += fvp[pi].size;
+            }
+            if (!heldTIdx.empty())
+            {
+                dbTv.refValue.copyFrom(tv);
+                DeviceBoundary dbHev = buildDeviceBoundary(T, fvp, g);
+                deviceEnergyBoundaryFromT(dbTv, tc, dbHev, pBndD.size() ? &pBndD : nullptr);
+                const std::vector<scalar> hv = dbHev.refValue.host();
+                for (const label j : heldTIdx)
+                {
+                    heldHe.push_back(hv[static_cast<std::size_t>(j)]);
+                }
+            }
+        }
         // OF re-evaluates the turbulent-inlet BCs every updateCoeffs; give the solver the per-face
         // masks so it refreshes them each iteration instead of freezing the set-up value.
         solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
@@ -798,6 +844,7 @@ int main(int argc, char** argv)
         }
         mark__("solver constructed");
         solver.setCompressible(tc, rc, std::move(dbHe));
+        solver.holdEnergyStart(heldTIdx, heldHe);
         mark__("setCompressible done");
         // T's `expression` patches: the function T's patch parsed, its fvPatch, and its first face in the flat
         // boundary arrays, which run over the non-coupled patches in mesh order (buildDeviceBoundary)

@@ -295,6 +295,21 @@ public:
     virtual bool startPending() const { return false; }
     // the values the first update gives, while the file's value stands; the current value otherwise
     virtual const std::vector<T>& firstUpdateValues() const { return value_; }
+    // A pending start whose first update moves the COEFFICIENTS and leaves the file's value standing until the field's
+    // first evaluate: OpenFOAM's uniformFixedGradient and uniformMixed with a `value`. Their dictionary constructors bypass
+    // the base class's (uniformFixedGradientFvPatchField.C:66 takes fixedGradientFvPatchField(p, iF), gradient_ zero at
+    // fixedGradientFvPatchField.C:68-76; uniformMixedFvPatchField.C:70 takes mixedFvPatchField(p, iF, Foam::zero),
+    // refValue, refGrad and valueFraction zero at mixedFvPatchField.C:97-110), read the value and evaluate only without one
+    // (uniformFixedGradientFvPatchField.C:74-81, uniformMixedFvPatchField.C:111-118). updateCoeffs sets the coefficients
+    // (uniformFixedGradientFvPatchField.C:131-151, uniformMixedFvPatchField.C:174-216) and does not touch the value, which
+    // only evaluate() replaces (fixedGradientFvPatchField.C:182-195, mixedFvPatchField.C:232-250). So a driver that
+    // honours this holds the value on the device past the first update, with the coefficients zero before it. A driver
+    // that cannot must not call startFromValue (startMappedFromValue). Not firstUpdateValues: that is a fixed-value hook.
+    virtual bool startHeldToEvaluate() const { return false; }
+    // ...and whether startFromValue would start such a hold: the patch carries a `value` OpenFOAM keeps until the first
+    // evaluate. For a driver that runs the hold on a field it does not hand over at an update (rhoSimpleFoam's T, through
+    // the energy boundary), so it can start these patches and no other (startHeldFromValue)
+    virtual bool keepsFileValue() const { return false; }
 
     // OF's turbulent inlets RECOMPUTE their refValue in updateCoeffs, from the patch fields as they stand
     // at that moment -- they do not carry the value the case file was written with:
@@ -1385,6 +1400,22 @@ inline void startMappedFromValue(PatchList& boundary)
     }
 }
 
+// startFromValue on the patches of a field that keep their file value until its first evaluate
+// (fvPatchField::keepsFileValue: uniformFixedGradient, uniformMixed) and on no other: for a driver that holds those on a
+// field whose mapped and normal-ramp starts it does not hand over (rhoSimpleFoam's T, held through the energy boundary)
+template <typename T, typename PatchList>
+inline void startHeldFromValue(PatchList& boundary)
+{
+    for (auto& pf : boundary)
+    {
+        fvPatchField<T>* f = static_cast<fvPatchField<T>*>(pf.get());
+        if (f->keepsFileValue())
+        {
+            f->startFromValue();
+        }
+    }
+}
+
 // zeroGradient: boundary value == adjacent internal cell value.
 template <typename T>
 class ZeroGradientPatchField : public fvPatchField<T>
@@ -1486,7 +1517,33 @@ public:
         this->value_.resize(pif.size());
         for (std::size_t i = 0; i < pif.size(); ++i)
             this->value_[i] = pif[i] + grad_[i] / this->patch_.deltaCoeffs[i];
+        // the evaluate has replaced the file's value (startFromValue)
+        startPending_ = false;
     }
+    // uniformFixedGradient's `value` (finishGenericEntry gives the entry fixedGradient's type; the factory hands the value
+    // over only under that genericType): the file's value until U's or p's first evaluate, the gradient zero until the
+    // first update (fvPatchField::startHeldToEvaluate). MEASURED on the bc_rows channel (uniformGradient 100 on p's inlet,
+    // value 0): simpleFoam p 1.588e-02 from OpenFOAM at step 20 with the evaluated value from the start, and OpenFOAM's own
+    // plain fixedGradient on the same entries 4.9e-12 from that brae run (Arrhenius 6712045, a local v2412 run); held,
+    // 3.0e-12 (6715969). CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: the evaluated value from the start, as before
+    // (1.588e-02 again, 6715593).
+    void setStartValue(std::vector<T> v)
+    {
+        startValue_ = std::move(v);
+    }
+    void startFromValue() override
+    {
+        static const bool atConstruction = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
+        if (atConstruction || startPending_ || startValue_.size() != static_cast<std::size_t>(this->patch_.size))
+        {
+            return;
+        }
+        this->value_ = startValue_;
+        startPending_ = true;
+    }
+    bool startPending() const override { return startPending_; }
+    bool startHeldToEvaluate() const override { return startPending_; }
+    bool keepsFileValue() const override { return startValue_.size() == static_cast<std::size_t>(this->patch_.size); }
     bool fixesValue() const override { return false; }          // the VALUE is not fixed; the gradient is
     // cell + gradient/delta: repeats while nothing moves the gradient (a contact angle answers for itself)
     bool evaluateRepeats() const override { return true; }
@@ -1546,6 +1603,8 @@ private:
     bool uniform_;
     T gUniform_;
     std::vector<T> gValues_;
+    std::vector<T> startValue_;   // uniformFixedGradient's `value`, empty otherwise
+    bool startPending_ = false;
 };
 
 // fixedFluxPressure (OF fixedFluxPressureFvPatchScalarField): a fixedGradient p whose gradient the
@@ -2448,7 +2507,32 @@ public:
             if (!refGrad_.empty()) inner = inner + refGrad_[i] * (1.0 / this->patch_.deltaCoeffs[i]);
             this->value_[i] = inner * (1.0 - vf_[i]) + this->refValue(i) * vf_[i];
         }
+        // the evaluate has replaced the file's value (startFromValue)
+        startPending_ = false;
     }
+    // uniformMixed's `value` (finishGenericEntry gives the entry mixed's type; the factory hands the value over only under
+    // that genericType): the file's value until the field's first evaluate, refValue, refGrad and valueFraction zero until
+    // the first update (fvPatchField::startHeldToEvaluate). MEASURED on the bc_rows channel (p's inlet, uniformValue 30,
+    // uniformGradient 0, uniformValueFraction 0.3, value 30): simpleFoam p 4.649e-02 from OpenFOAM at step 20 with the
+    // blend from the start (Arrhenius 6712045); held, 3.8e-11 (6715969). CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: the
+    // blend from the start (4.649e-02 again, 6715593).
+    void setStartValue(std::vector<T> v)
+    {
+        startValue_ = std::move(v);
+    }
+    void startFromValue() override
+    {
+        static const bool atConstruction = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
+        if (atConstruction || startPending_ || startValue_.size() != static_cast<std::size_t>(this->patch_.size))
+        {
+            return;
+        }
+        this->value_ = startValue_;
+        startPending_ = true;
+    }
+    bool startPending() const override { return startPending_; }
+    bool startHeldToEvaluate() const override { return startPending_; }
+    bool keepsFileValue() const override { return startValue_.size() == static_cast<std::size_t>(this->patch_.size); }
     const std::vector<scalar>* valueFractionPtr() const override { return &vf_; }
     // mixedEnergy / an external-convection wall carries refGradient beside refValue. Stored per face and
     // handed to DeviceBoundary::refGrad through the same hook fixedGradient uses (B5); the kernels apply
@@ -2558,6 +2642,8 @@ private:
     bool                ctorFullyFixed_ = false;   // seedValueFraction(1): the constructor's valueFraction is 1
 
     std::vector<T> refGrad_;
+    std::vector<T> startValue_;   // uniformMixed's `value`, empty otherwise
+    bool           startPending_ = false;
 };
 
 // variableHeightFlowRate (OF variableHeightFlowRateFvPatchScalarField): the phase fraction at an inlet
@@ -4616,7 +4702,21 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     {
         if (!d.hasGradient)
             throw std::runtime_error("brae: patch " + p.name + " is fixedGradient but has no 'gradient' entry.");
-        return std::make_unique<FixedGradientPatchField<T>>(p, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
+        auto fg = std::make_unique<FixedGradientPatchField<T>>(p, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
+        // uniformFixedGradient reads its `value` (uniformFixedGradientFvPatchField.C:74-81); plain fixedGradient does not
+        // (NO_READ, fixedGradientFvPatchField.C:88) and evaluates at once (:91-94)
+        if (d.genericType == "uniformFixedGradient" && d.hasValue)
+        {
+            if (d.valueUniform)
+            {
+                fg->setStartValue(std::vector<T>(static_cast<std::size_t>(p.size), d.uniformValue));
+            }
+            else if (d.values.size() == static_cast<std::size_t>(p.size))
+            {
+                fg->setStartValue(d.values);
+            }
+        }
+        return fg;
     }
     if (d.type == "pressureInletOutletVelocity" && d.hasTangentialVelocity)
     {
@@ -5633,6 +5733,19 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             if (!d.gradientUniform)
                 for (std::size_t i = 0; i < g.size() && i < d.gradientValues.size(); ++i) g[i] = d.gradientValues[i];
             mp->setRefGrad(std::move(g));
+        }
+        // uniformMixed reads its `value` (uniformMixedFvPatchField.C:111-118); plain mixed does not (NO_READ,
+        // mixedFvPatchField.C:123) and evaluates at once (:129-136)
+        if (d.genericType == "uniformMixed" && d.hasValue)
+        {
+            if (d.valueUniform)
+            {
+                mp->setStartValue(std::vector<T>(static_cast<std::size_t>(p.size), d.uniformValue));
+            }
+            else if (d.values.size() == static_cast<std::size_t>(p.size))
+            {
+                mp->setStartValue(d.values);
+            }
         }
         return mp;
     }

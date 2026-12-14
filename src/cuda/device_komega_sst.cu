@@ -420,8 +420,7 @@ void wallOmegaG0Kernel(
     scalar Cmu25,
     scalar kappa,
     scalar E,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     scalar beta1,
     int nutWall,
     scalar* __restrict__ omega0,
@@ -457,7 +456,7 @@ void wallOmegaG0Kernel(
         }
         else
             g0 += wallProductionG0(c, wf, y, dc, kc, iN, wux, wuy, wuz, Ux, Uy, Uz, nuw,
-                                   yplLam, Cmu25, kappa, E, atmZ0, atmBoundNut, nutWall);
+                                   yplLam, Cmu25, kappa, E, atm, nutWall);
         // beta1*(y*y), as OpenFOAM's sqr() makes it -- see the host twin for the measurement
         const scalar omegaVis = 6.0 * nuw / (beta1 * (y * y));
         const scalar omegaLog = sqrt(kc) / (Cmu25 * kappa * y);
@@ -970,8 +969,7 @@ void deviceWallOmegaG0(
     DeviceBuffer<scalar>& G0,
     const KOmegaSSTCoeffs& co,
     int nutWall,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     const DeviceBuffer<scalar>* nuFace,   // compressible: nu = mu_b/rho_b per WALL face (OF nu(patchi))
     const DeviceBuffer<scalar>* nutwStored)   // the STORED wall nut, wall-face order; null -> recompute
 {
@@ -991,7 +989,7 @@ void deviceWallOmegaG0(
         wallOmegaG0Kernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                                    w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
                                                    w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), k.data(), Ux.data(),
-                                                   Uy.data(), Uz.data(), nu, yplLam, Cmu25, co.kappa, co.E, atmZ0, atmBoundNut, co.beta1,
+                                                   Uy.data(), Uz.data(), nu, yplLam, Cmu25, co.kappa, co.E, atm, co.beta1,
                                                    nutWall, omega0.data(), G0.data(),
                                                    (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
                                                    (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr);
@@ -1202,8 +1200,7 @@ void deviceKOmegaSSTCorrect(
     DeviceCyclic* cyc,
     const scalar* gammaIntEff,
     int nutWall,
-    scalar atmZ0,
-    bool atmBoundNut,
+    AtmNutkWall atm,
     const ScalarDdt& kDdt,
     const ScalarDdt& sDdt,
     bool des,
@@ -1312,7 +1309,7 @@ void deviceKOmegaSSTCorrect(
     // grad(omega)/CDkOmega/F1/F2 and the reaction all see the wall-corrected omega (matches kOmegaSSTBase::correct).
     DeviceBuffer<scalar> omega0, G0;
     DeviceBuffer<scalar> nutwStored;
-    deviceWallOmegaG0(wall, k, Ux, Uy, Uz, nu, omega0, G0, co, nutWall, atmZ0, atmBoundNut, nuWallFace,
+    deviceWallOmegaG0(wall, k, Ux, Uy, Uz, nu, omega0, G0, co, nutWall, atm, nuWallFace,
                       deviceStoredWallNut(wall, nutBnd, nutwStored, "kOmegaSST"));
     overrideKernel<<<nBlocks(nC), TPB>>>(nC, wall.isWallCell.data(), G0.data(), omega0.data(), G.data(), omega.data(),
                                           wall.wallW.size() ? wall.wallW.data() : nullptr);

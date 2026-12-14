@@ -17,6 +17,7 @@
 #include "geometric_field.cuh"
 #include "near_wall_dist.cuh"
 #include "komega_sst_coeffs.cuh"
+#include "nut_wall_function.cuh"   // AtmNutkWall, the walls' atmNutkWallFunction entries
 #include "spalart_coeffs.cuh"
 #include "device_pcg.cuh"     // DeviceSolverPerf (turbulence solve report)
 #include "grad_u_memo.cuh"   // GradUMemo, the memo described below (its own header so a caller can hold
@@ -451,7 +452,7 @@ inline void fillEpsilonWallCoeffs(
 void deviceWallEpsG0(const DeviceWallData& w, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& Ux,
                      const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz, scalar nu,
                      DeviceBuffer<scalar>& eps0, DeviceBuffer<scalar>& G0, const KEpsilonCoeffs& co = {}, int nutWall = 0,
-                     scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction (rough) for the G0 wall nut
+                     AtmNutkWall atm = {},   // atmNutkWallFunction (rough) on the walls for the G0 wall nut, when on
                      const DeviceBuffer<scalar>* nuFace = nullptr,       // compressible: nu = mu_b/rho_b per WALL face
                      // The STORED wall nut in WALL-face order (the nut boundary as it entered correct()).
                      // OpenFOAM's epsilonWallFunction reads nutw[facei] from the nut patch field -- the
@@ -515,7 +516,7 @@ void deviceLMAddReaction(const DeviceMesh& dm, const DeviceBuffer<scalar>& sp, c
 // true wall eddy viscosity for the momentum boundary nuEff (vs the cell-value approximation).
 void deviceBoundaryNut(const DeviceBoundary& db, const DeviceBuffer<label>& isWall, const DeviceBuffer<scalar>& y,
                        const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& nut, scalar nu, DeviceBuffer<scalar>& nutBnd,
-                       const KEpsilonCoeffs& co = {}, scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction
+                       const KEpsilonCoeffs& co = {}, AtmNutkWall atm = {},   // atmNutkWallFunction on the walls, when on
                        const DeviceBuffer<scalar>* nuFace = nullptr,   // compressible: per-face nu = mu_b/rho_b
                        // kEpsilon: on a 'calculated' nut patch OF carries Cmu*k_b^2/eps_b, not the cell value.
                        const DeviceBuffer<label>*  calcMask = nullptr,
@@ -595,7 +596,7 @@ void deviceKEpsilonCorrect(const DeviceMesh& dm, const DeviceWallData& wall, con
                            bool linearUpwindK = false, bool linearUpwindEps = false, bool nonOrth = false,
                            bool gsK = false, bool gsEps = false, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,
                            int nutWall = 0,   // 0=nutk 1=nutUSpalding 2=nutUBlended: near-wall G0 uses the BC-chosen nutw
-                           scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction (rough wall)
+                           AtmNutkWall atm = {},   // atmNutkWallFunction (rough wall), when on
                            const ScalarDdt& kDdt = {}, const ScalarDdt& eDdt = {},
                             const DeviceBuffer<scalar>* rho = nullptr,          // compressible: alpha*rho weighting
                             const DeviceBuffer<scalar>* muLam = nullptr,        // compressible: laminar dynamic mu
@@ -664,7 +665,7 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             bool gsK = false, bool gsEps = false, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,
                             const scalar* gammaIntEff = nullptr,   // kOmegaSSTLM transition: scales k Pk/epsilonByk
                             int nutWall = 0,   // 0=nutk 1=nutUSpalding 2=nutUBlended: near-wall G0 uses the BC-chosen nutw
-                            scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction (rough wall)
+                            AtmNutkWall atm = {},   // atmNutkWallFunction (rough wall), when on
                             const ScalarDdt& kDdt = {}, const ScalarDdt& sDdt = {},   // transient fvm::ddt(k)/ddt(omega)
                             bool des = false,   // kOmegaSSTDDES: DES limiter on the k destruction
                             bool iddes = false,   // kOmegaSSTIDDES: the improved (WMLES) length scale (needs hmax+hwn)

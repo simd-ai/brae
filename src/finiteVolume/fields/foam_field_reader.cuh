@@ -388,6 +388,9 @@ struct PatchFieldData
     // field) constructor starts at true (.C:133), and no case file reaches that one. This was true, so a case that
     // left boundNut out had its negative wall nut clipped to 0 where OpenFOAM keeps it.
     bool   atmBoundNut = false;
+    // whether the entry named z0: atmNutkWallFunction's roughness has no default (PatchFunction1::New(p.patch(), "z0", dict),
+    // atmNutkWallFunctionFvPatchScalarField.C:161), so the entry is refused without it and ablZ0's 0.1 never stands in
+    bool   hasAblZ0 = false;
     // nutUSpaldingWallFunction's Newton controls, OpenFOAM's defaults when the entry is absent
     // (nutUSpaldingWallFunctionFvPatchScalarField.C:256-257, getOrDefault maxIter 10, tolerance 0.01). Recorded on every entry
     // that carries them; only the Spalding patch reads them. brae used to stop every Newton at these defaults whatever the case
@@ -1289,6 +1292,7 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "z0")
                     {
+                        p.hasAblZ0 = true;
                         if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
                         {
                             p.ablZ0 = ts.nextScalar();
@@ -2588,6 +2592,16 @@ inline FieldData<T> readField(const std::string& path)
                              ? ". brae wrote p0 as `inletValue`, its value at t = 0, before 2026-11-19: copy the p0 table "
                                "from the case's 0/ file in its place"
                              : std::string()));
+                // An atmNutkWallFunction with no z0 ran here on a z0 of 0.1 where OpenFOAM stops at the read with
+                // "Missing or invalid PatchFunction1 entry: z0" (ctest bc_row_atmNutkWallFunction_entries, four drivers,
+                // Arrhenius 6715583). CONTROL BRAE_CONTROL_ATM_Z0_DEFAULT=1: the 0.1, as before
+                static const bool atmZ0Default = std::getenv("BRAE_CONTROL_ATM_Z0_DEFAULT") != nullptr;
+                if (p.type == "atmNutkWallFunction" && !p.hasAblZ0 && !atmZ0Default)
+                {
+                    throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is an atmNutkWallFunction "
+                        "with no `z0` entry, which OpenFOAM requires (atmNutkWallFunctionFvPatchScalarField.C:161, "
+                        "PatchFunction1::New with no default)");
+                }
                 if (p.type == "uniformMixed" && p.hasUniformFn1 && !p.hasUmValue)
                     throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is a uniformMixed whose "
                         "`uniformValue` comes before its `type`; brae reads the generic family's entries after the type");

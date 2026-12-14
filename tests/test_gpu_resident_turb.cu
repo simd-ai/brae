@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
                               /*co*/{}, /*keCheckEvery*/1,
                               /*linearUpwindK*/false, /*linearUpwindEps*/false, /*nonOrth*/false,
                               /*gsK*/false, /*gsEps*/false, /*ami*/nullptr, /*cyc*/nullptr,
-                              /*nutWall*/0, /*atmZ0*/0.0, /*atmBoundNut*/true,
+                              /*nutWall*/0, /*atm*/AtmNutkWall{},
                               /*kDdt*/{}, /*eDdt*/{},
                               /*rho*/nullptr, /*muLam*/nullptr, /*rhoBnd*/nullptr, /*nuWallFace*/nullptr,
                               &dNutB, /*muBnd*/nullptr, unlimited);
