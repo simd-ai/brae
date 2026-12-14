@@ -179,7 +179,9 @@ int main(int argc, char** argv)
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
         if (perStepGuard)
         {
-            refuseFrozenPerStepBC(UFd, "U", frozenWho, false);
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, false, /*fluxVelocityMaintained=*/true);
+            // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
+            // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
             refuseFrozenPerStepBC(pFd, "p", frozenWho, false);
             refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
         }

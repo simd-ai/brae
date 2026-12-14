@@ -517,7 +517,7 @@ int main(int argc, char** argv)
         // those two would freeze at the file `value`. Refuse them here, where the type still exists.
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
-        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true);
+        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/true);
         // surfaceNormalFixedValue's `ramp` (simpleCar's airIntake): this driver applies it at every update of U
         // (DeviceSimpleSolver::updateNormalRamps, on the time the loop below hands the solver each iteration), so the
         // reader's refusal is lifted here, on that type only, and the patch starts at ramp(startTime) as OpenFOAM's

@@ -1765,7 +1765,7 @@ InterFields buildInterFields(const std::string&          caseDir,
     // `codedMaintained = false`: interFoam has no NVRTC coded path of its own.
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
-    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false);
+    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true);
     f.waves = readInterWaves(caseDir, startDir, alphaData, UData, patches, f.g, f.alphaName);
     const std::vector<ClaimedTangentialVelocity> tvClaims = claimTangentialVelocity(UData, patches, caseDir);
     // interfaceCompression on alpha, claimed as the waves are: the shared factory does not build it
@@ -1839,6 +1839,19 @@ InterFields buildInterFields(const std::string&          caseDir,
         }
     }
     f.U.evaluateBoundary();
+    // ...but a geometric velocity inlet and uniformNormalFixedValue keep the file's `value` until U's first
+    // updateCoeffs, the momentum assembly (their dictionary constructors read it: swirlInletVelocity...C:76,
+    // cylindricalInletVelocity...C:80, swirlFlowRateInletVelocity...C:63, uniformNormalFixedValue...C:56-63), and
+    // createPhi's flux below reads it; initCorrectPhi does not evaluate U on a static mesh (correctUphiBCs.C:41).
+    // The assembly forms it (startPending, in both loops' U updates there).
+    for (auto& pf : f.U.boundary)
+    {
+        fvPatchField<vector>* b = static_cast<fvPatchField<vector>*>(pf.get());
+        if (dynamic_cast<GeometricInletVelocityPatchField*>(b) || dynamic_cast<SurfaceNormalFixedValuePatchField*>(b))
+        {
+            b->startFromValue();
+        }
+    }
     f.p_rgh.evaluateBoundary();
 
     // 3: createAlphaFluxes.H READS phi when it is there. A restart continues from the WRITTEN flux,

@@ -947,6 +947,67 @@ inline void writePatchEntry(
         formatFoamValue(os, T{});
         os << ";\n";
     }
+    // the pressure-driven velocity inlets' own entries before the value: pressureNormalInletOutletVelocity writes phi and
+    // rho always (pressureNormalInletOutletVelocityFvPatchVectorField.C:157-158), the directed pair their inletDirection,
+    // which their dictionary constructors require (pressureDirectedInletVelocityFvPatchVectorField.C:178,
+    // pressureDirectedInletOutletVelocityFvPatchVectorField.C:198)
+    if (d.type == "pressureNormalInletOutletVelocity")
+    {
+        os << "        phi             " << d.phiName << ";\n";
+        os << "        rho             " << d.flowRateRhoName << ";\n";
+    }
+    if ((d.type == "pressureDirectedInletVelocity" || d.type == "pressureDirectedInletOutletVelocity")
+        && d.hasInletDirection)
+    {
+        os << "        inletDirection  ";
+        writeFieldValue(os, d.inletDirectionUniform, d.inletDirectionUniformValue, d.inletDirectionValues);
+    }
+    // the geometric velocity inlets' entries before the value, as read (swirlInletVelocityFvPatchVectorField.C:157-166,
+    // cylindricalInletVelocityFvPatchVectorField.C:156-165, swirlFlowRateInletVelocityFvPatchVectorField.C:204-215): origin,
+    // axis and the Function1s. swirlFlowRate without origin or axis is written without them, and its restart forms the
+    // same defaults from the patch.
+    if (d.type == "swirlInletVelocity" || d.type == "cylindricalInletVelocity" || d.type == "swirlFlowRateInletVelocity")
+    {
+        auto vec = [&](const char* k, const vector& v)
+        {
+            os << "        " << k << std::string(16 - std::string(k).size(), ' ');
+            formatFoamValue(os, v);
+            os << ";\n";
+        };
+        if (d.hasGeomOrigin)
+        {
+            vec("origin", d.geomOrigin);
+        }
+        if (d.hasGeomAxis)
+        {
+            vec("axis", d.geomAxis);
+        }
+        for (const auto& kv : d.geomF1)
+        {
+            os << "        " << kv.first << std::string(kv.first.size() < 16 ? 16 - kv.first.size() : 1, ' ');
+            const Function1& f = kv.second;
+            const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+            if (!f.isPolynomial() && pts.size() == 1)
+            {
+                os << "constant ";
+                formatFoamValue(os, pts.front().second);
+            }
+            else
+            {
+                os << (f.isPolynomial() ? "polynomial (" : "table (");
+                for (const auto& e : pts)
+                {
+                    os << '(';
+                    formatFoamValue(os, e.first);
+                    os << ' ';
+                    formatFoamValue(os, e.second);
+                    os << ')';
+                }
+                os << ')';
+            }
+            os << ";\n";
+        }
+    }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's
     // output back. The gradient is an input that the solve does not change, so echo what was read --
@@ -1069,6 +1130,32 @@ inline void writePatchEntry(
             if (d.flowRateRhoName != "rho")
                 os << "        rho             " << d.flowRateRhoName << ";\n";
             if (d.rhoInlet >= 0) os << "        rhoInlet        " << d.rhoInlet << ";\n";
+            // flowRateOutletVelocity's fallback density, written when given (flowRateOutletVelocityFvPatchVectorField.C:
+            // 229-233, writeEntryIfDifferent against -VGREAT)
+            if (d.type == "flowRateOutletVelocity" && d.rhoOutlet >= 0)
+            {
+                os << "        rhoOutlet       " << d.rhoOutlet << ";\n";
+            }
+        }
+        // ...and the extrapolated profile, which OpenFOAM writes when it is on (flowRateInletVelocity...C:250-253): lost,
+        // a restart would take the uniform profile
+        if (d.type == "flowRateInletVelocity" && d.extrapolateProfile)
+        {
+            os << "        extrapolateProfile true;\n";
+        }
+    }
+    // matchedFlowRateOutletVelocity: inletPatch, and for a mass rate `volumetric false` and a rho that is not the default
+    // (matchedFlowRateOutletVelocityFvPatchVectorField.C:238-251); inletPatch is MUST_READ
+    if (d.type == "matchedFlowRateOutletVelocity")
+    {
+        os << "        inletPatch      " << d.inletPatchName << ";\n";
+        if (!d.matchedVolumetric)
+        {
+            os << "        volumetric      false;\n";
+            if (d.flowRateRhoName != "rho")
+            {
+                os << "        rho             " << d.flowRateRhoName << ";\n";
+            }
         }
     }
     // turbulentIntensityKineticEnergyInlet and turbulentMixingLength{DissipationRate,Frequency}Inlet take

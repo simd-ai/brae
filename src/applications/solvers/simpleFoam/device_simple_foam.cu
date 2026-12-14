@@ -902,6 +902,214 @@ SimplecSnGrad simplecSnGrad(
                 permNz_.copyFrom(nz);
             }
         }
+        // U's pressure-driven velocity inlets (see updatePressureFluxU)
+        {
+            std::vector<label> kind;
+            std::vector<label> mask;
+            std::vector<scalar> nk[3];
+            std::vector<scalar> dk[3];
+            std::vector<label> uStart;
+            std::vector<label> uCount;
+            label offset = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const auto* pf = dynamic_cast<const PressureFluxVelocityPatchField*>(U.boundary[pi].get());
+                const label k = pf ? static_cast<label>(pf->kind()) : 0;
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    kind.push_back(k);
+                    mask.push_back(pf ? 1 : 0);
+                    nk[0].push_back(fvp[pi].nf[i].x);
+                    nk[1].push_back(fvp[pi].nf[i].y);
+                    nk[2].push_back(fvp[pi].nf[i].z);
+                    const vector d = (pf && !pf->direction().empty()) ? pf->direction()[i] : vector{0, 0, 0};
+                    dk[0].push_back(d.x);
+                    dk[1].push_back(d.y);
+                    dk[2].push_back(d.z);
+                }
+                if (pf && pf->kind() == PressureFluxKind::InletUniform && fvp[pi].size > 0)
+                {
+                    uStart.push_back(offset);
+                    uCount.push_back(fvp[pi].size);
+                }
+                hasPressureFluxU_ = hasPressureFluxU_ || (pf && fvp[pi].size > 0);
+                offset += fvp[pi].size;
+            }
+            if (hasPressureFluxU_)
+            {
+                pfKindU_.copyFrom(kind);
+                pfMaskU_.copyFrom(mask);
+                std::vector<label> fixedKind(kind.size(), 0);
+                for (std::size_t i = 0; i < kind.size(); ++i)
+                {
+                    const bool fixedValueKind = kind[i] == static_cast<label>(PressureFluxKind::Inlet)
+                                             || kind[i] == static_cast<label>(PressureFluxKind::InletUniform)
+                                             || kind[i] == static_cast<label>(PressureFluxKind::Directed);
+                    fixedKind[i] = fixedValueKind ? 1 : 0;
+                    pfHasFixedKind_ = pfHasFixedKind_ || fixedValueKind;
+                }
+                pfFixedU_.copyFrom(fixedKind);
+                for (int c = 0; c < 3; ++c)
+                {
+                    pfN_[c].copyFrom(nk[c]);
+                    pfDir_[c].copyFrom(dk[c]);
+                }
+                pfUniformStart_.copyFrom(uStart);
+                pfUniformCount_.copyFrom(uCount);
+            }
+        }
+        // U's swirlFlowRateInletVelocity patches (see updateSwirlFlowRateMassU)
+        {
+            std::vector<label> mask;
+            std::vector<scalar> tk[3];
+            std::vector<scalar> nk[3];
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const auto* gi = dynamic_cast<const GeometricInletVelocityPatchField*>(U.boundary[pi].get());
+                const bool swirl = gi && gi->kind() == GeometricInletKind::SwirlFlowRate;
+                std::vector<vector> tang;
+                std::vector<vector> normal;
+                if (swirl)
+                {
+                    gi->swirlFlowRateTerms(tang, normal);
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    const std::size_t f = static_cast<std::size_t>(i);
+                    const vector t = swirl ? tang[f] : vector{0, 0, 0};
+                    const vector nn = swirl ? normal[f] : vector{0, 0, 0};
+                    mask.push_back(swirl ? 1 : 0);
+                    tk[0].push_back(t.x);
+                    tk[1].push_back(t.y);
+                    tk[2].push_back(t.z);
+                    nk[0].push_back(nn.x);
+                    nk[1].push_back(nn.y);
+                    nk[2].push_back(nn.z);
+                }
+                hasSwirlFlowRateU_ = hasSwirlFlowRateU_ || (swirl && fvp[pi].size > 0);
+            }
+            if (hasSwirlFlowRateU_)
+            {
+                swMask_.copyFrom(mask);
+                for (int c = 0; c < 3; ++c)
+                {
+                    swTang_[c].copyFrom(tk[c]);
+                    swNormal_[c].copyFrom(nk[c]);
+                }
+            }
+        }
+        // U's flow-rate outlets and extrapolated flowRateInletVelocity patches (see updateScaledProfileU)
+        {
+            std::vector<label> pStart;
+            std::vector<label> pCount;
+            std::vector<scalar> pSign;
+            std::vector<scalar> pRate;
+            std::vector<label> pInStart;
+            std::vector<label> pInCount;
+            std::vector<scalar> nk[3];
+            std::vector<label> offsetOf(fvp.size(), -1);
+            label offset = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                offsetOf[pi] = offset;
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    nk[0].push_back(fvp[pi].nf[i].x);
+                    nk[1].push_back(fvp[pi].nf[i].y);
+                    nk[2].push_back(fvp[pi].nf[i].z);
+                }
+                offset += fvp[pi].size;
+            }
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const auto* sp = dynamic_cast<const ScaledProfileVelocityPatchField*>(U.boundary[pi].get());
+                if (!sp || offsetOf[pi] < 0)
+                {
+                    continue;
+                }
+                label inStart = -1;
+                label inCount = 0;
+                if (sp->kind() == ScaledProfileKind::MatchedOutlet)
+                {
+                    std::size_t qi = fvp.size();
+                    for (std::size_t q = 0; q < fvp.size(); ++q)
+                    {
+                        if (fvp[q].name == sp->inletPatch())
+                        {
+                            qi = q;
+                        }
+                    }
+                    if (qi == fvp.size() || offsetOf[qi] < 0)
+                    {
+                        throw std::runtime_error("brae: matchedFlowRateOutletVelocity on patch " + fvp[pi].name
+                                                 + " names inletPatch '" + sp->inletPatch() + "', which is not an "
+                                                 "uncoupled patch of this mesh (OpenFOAM stops on a missing one, "
+                                                 "matchedFlowRateOutletVelocityFvPatchVectorField.C:199-204)");
+                    }
+                    // the rate is read off the inlet's patch value, which the device holds in refValue for a fixedValue
+                    // face and a valueFraction-1 mixed one
+                    const int cat = U.boundary[qi]->bcCategory();
+                    const bool readable = cat == 1 || cat == 9
+                                       || dynamic_cast<const ScaledProfileVelocityPatchField*>(U.boundary[qi].get());
+                    if (!readable)
+                    {
+                        throw std::runtime_error("brae: matchedFlowRateOutletVelocity on patch " + fvp[pi].name
+                                                 + " matches inletPatch '" + sp->inletPatch() + "', whose condition "
+                                                 "keeps its value where this driver does not read it; brae matches a "
+                                                 "fixedValue-family inlet only");
+                    }
+                    inStart = offsetOf[qi];
+                    inCount = fvp[qi].size;
+                }
+                pStart.push_back(offsetOf[pi]);
+                pCount.push_back(fvp[pi].size);
+                pSign.push_back(sp->sign());
+                pRate.push_back(sp->rate());
+                pInStart.push_back(inStart);
+                pInCount.push_back(inCount);
+                spName_.push_back(fvp[pi].name);
+                spMass_.push_back(sp->mass() ? 1 : 0);
+                spRhoFallback_.push_back(sp->rhoFallback());
+                spMatched_.push_back(inStart >= 0 ? 1 : 0);
+            }
+            hasScaledProfileU_ = !pStart.empty();
+            if (hasScaledProfileU_)
+            {
+                std::vector<label> faces(static_cast<std::size_t>(offset), 0);
+                for (std::size_t k = 0; k < pStart.size(); ++k)
+                {
+                    for (label j = 0; j < pCount[k]; ++j)
+                    {
+                        faces[static_cast<std::size_t>(pStart[k] + j)] = 1;
+                    }
+                }
+                spFaceU_.copyFrom(faces);
+                spStart_.copyFrom(pStart);
+                spCount_.copyFrom(pCount);
+                spSign_.copyFrom(pSign);
+                spRate_.copyFrom(pRate);
+                spMassD_.copyFrom(spMass_);
+                spRhoFallbackD_.copyFrom(spRhoFallback_);
+                spInStart_.copyFrom(pInStart);
+                spInCount_.copyFrom(pInCount);
+                for (int c = 0; c < 3; ++c)
+                {
+                    spN_[c].copyFrom(nk[c]);
+                }
+            }
+        }
         // any freestreamVelocity/Pressure (mixed) far-field patch present -> run the per-step valueFraction update.
         // A wedge also reports category 5 and must NOT count: its valueFraction is geometry, not a flux sign
         // (see the mixedMask comment in buildDeviceVectorBoundary), so a purely axisymmetric case has no
@@ -3350,6 +3558,9 @@ SimplecSnGrad simplecSnGrad(
         }
         if (hasPiov_)  deviceUpdatePressureInletOutletVelocity(dbU_, phiBnd_, Uk_[0], Uk_[1], Uk_[2], /*directionMixed=*/true);
         updatePermeableU();   // its updateCoeffs inside this assembly's fvMatrix constructor (fvMatrix.C:396)
+        updatePressureFluxU();   // the same, for the pressure-driven velocity inlets
+        updateSwirlFlowRateMassU();   // ...and a swirlFlowRateInletVelocity under a mass flux
+        updateScaledProfileU();   // ...and for the flow-rate outlets, from the cells as the iteration starts
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // axisymmetric: the rotated cell velocity
         // totalPressure p, on rhoSimpleStep: here, from U's patch values as the start of the iteration left them.
@@ -4802,6 +5013,26 @@ SimplecSnGrad simplecSnGrad(
                     c.data(),
                     hb[k]->data());
                 cudaCheck(cudaGetLastError(), "permeable HbyA");
+            }
+        }
+        // ...and at the pressure-driven velocity inlets, every kind assignable (pressureInletVelocityFvPatchVectorField.H:155
+        // and the others'), so constrainHbyA.C:56-69 leaves rAU*UEqn.H()'s extrapolated cell value there too.
+        // CONTROL BRAE_CONTROL_PRESSURE_FLUX_U_HBYA_U=1: U_b, as the mixed rule above leaves it.
+        static const bool pfHbyAU = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_HBYA_U") != nullptr;
+        if (hasPressureFluxU_ && !pfHbyAU)
+        {
+            DeviceBuffer<scalar>* hb[3] = {&hxb, &hyb, &hzb};
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBuffer<scalar> c;
+                deviceGatherPatchInternal(dbU_.comp[k], HbyA[k], c);
+                const int n = static_cast<int>(hb[k]->size());
+                takeMaskedK<<<nBlocks(n), TPB>>>(
+                    n,
+                    pfMaskU_.data(),
+                    c.data(),
+                    hb[k]->data());
+                cudaCheck(cudaGetLastError(), "pressure-flux HbyA");
             }
         }
         if (stageDumpActive() && stageDumpFirstOnly("HbyAb")) stageDump3("stage_HbyAb", hxb, hyb, hzb);
@@ -6494,6 +6725,45 @@ SimplecSnGrad simplecSnGrad(
         if (!permAfterStored)
         {
             updatePermeableU();
+        }
+        // ...and the pressure-driven velocity inlets, by the same rule: the solve's evaluate cleared updated(), so this
+        // U.correctBoundaryConditions() runs their updateCoeffs on the corrected flux (fvPatchField::evaluate,
+        // mixedFvPatchField.C:234-237), and the value it leaves is what the next assembly's grad(U) and the write read.
+        // The first corrector of a pass with no momentum predictor is the exception, as for advective above: nothing has
+        // evaluated U since the assembly, so the patch is still updated() and keeps the assembly's coefficients.
+        // CONTROL BRAE_CONTROL_PRESSURE_FLUX_U_ASSEMBLY_ONLY=1: the momentum assembly's coefficients for the whole pass.
+        static const bool pfAssemblyOnly = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_ASSEMBLY_ONLY") != nullptr;
+        if (!pfAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updatePressureFluxU();
+        }
+        // ...but where the patch is still updated() a fixedValue kind keeps what the corrector's `U = HbyA -
+        // rAtU*fvc::grad(p)` assigns it through its own operator=, n*(n & U_b) or its kin
+        // (pressureInletVelocityFvPatchVectorField.C:152-158, pressureInletUniformVelocity...C:109-115,
+        // pressureDirectedInletVelocity...C:188-194), U_b that assignment's patch value. This driver does not form it
+        // (interFoam's loops do, from their own assignment: assignFromCellsWhileUpdated), so it refuses by name rather
+        // than keep the assembly's value.
+        else if (pfHasFixedKind_ && !pfAssemblyOnly)
+        {
+            throw std::runtime_error("brae: a pressureInletVelocity, pressureInletUniformVelocity or "
+                                     "pressureDirectedInletVelocity U patch under `momentumPredictor no`: at the first "
+                                     "corrector OpenFOAM keeps the value U's assignment gives it through the condition's "
+                                     "operator=, which this driver does not form. Refusing rather than keeping the "
+                                     "momentum assembly's value.");
+        }
+        // ...and a swirlFlowRateInletVelocity under a mass flux, by the same rule: its updateCoeffs reads rho's patch values
+        // as they stand (swirlFlowRateInletVelocityFvPatchVectorField.C:181-184)
+        if (ctl_.innerCorrector > 0 || ctl_.momentumPredictor)
+        {
+            updateSwirlFlowRateMassU();
+        }
+        // ...and the flow-rate outlets, by the same rule, from the corrected cells (their updateCoeffs reads
+        // patchInternalField, flowRateOutletVelocityFvPatchVectorField.C:154). CONTROL
+        // BRAE_CONTROL_SCALED_PROFILE_U_ASSEMBLY_ONLY=1: the momentum assembly's profile for the whole pass.
+        static const bool spAssemblyOnly = std::getenv("BRAE_CONTROL_SCALED_PROFILE_U_ASSEMBLY_ONLY") != nullptr;
+        if (!spAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updateScaledProfileU();
         }
         // ...and the freestream faces: that evaluate finds them not updated() (the momentum solve's evaluate
         // cleared the flag), so it runs updateCoeffs first -- the valueFraction from the stored Up the momentum
@@ -8584,6 +8854,113 @@ SimplecSnGrad simplecSnGrad(
             rhoB = &rhoBndP_;
         }
         deviceUpdatePermeableAlphaPiov(dbU_, permMaskU_, permNx_, permNy_, permNz_, phiBnd_, rhoB);
+    }
+
+    // The pressure-driven velocity inlets (PressureFluxVelocityPatchField): their updateCoeffs on the boundary flux as it
+    // stands -- refValue n*phi/magSf, inletDir*phi/((n & inletDir)*magSf), divided by rho_b under a mass flux, and
+    // valueFraction 1 or neg(phi) by kind; pressureInletUniformVelocity's mean over its patch -- at the points
+    // updatePermeableU runs. CONTROL BRAE_CONTROL_PRESSURE_FLUX_U_FROZEN=1: the dictionary's state for the whole run.
+    void DeviceSimpleSolver::updatePressureFluxU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_FROZEN") != nullptr;
+        if (!hasPressureFluxU_ || frozen)
+        {
+            return;
+        }
+        const DeviceBuffer<scalar>* rhoB = nullptr;
+        if (compressible_)
+        {
+            if (rhoBndP_.size() != static_cast<std::size_t>(dbU_.comp[0].n))
+            {
+                throw std::runtime_error("brae: a pressure-driven velocity inlet under a mass flux reached its update "
+                                         "before the registered rho's patch values were set");
+            }
+            rhoB = &rhoBndP_;
+        }
+        deviceUpdatePressureFluxVelocity(dbU_, pfKindU_, pfN_, pfDir_, phiBnd_, rhoB, pfUniformStart_, pfUniformCount_);
+        // The three fixedValue kinds end their updateCoeffs in operator== (pressureInletVelocityFvPatchVectorField.C:119,
+        // pressureInletUniformVelocityFvPatchVectorField.C:103, pressureDirectedInletVelocityFvPatchVectorField.C:151): the
+        // STORED value moves with it, and the momentum assembly's fvc::grad(U) reads the stored values on the mixed-mask
+        // faces (UbStored_, deviceStoredFreestreamValues), these among them. The inlet-outlet pair are mixed: their stored
+        // value waits for the evaluate. MEASURED on the bc_rows simpleFoam channel, pressureDirectedInletVelocity with
+        // inletDirection (1 0.2 0) and value (10 0 0), whose first update forms (10 2 0): U 5.6e-02 (relative) from
+        // OpenFOAM after one iteration and the row's gate 1.9e-02 at iteration 20 (Arrhenius 6715582, 6715943); with the
+        // file's value (10 2 0), 1.7e-13 after one (6715977); with the stored value moved here, the gate 4.2e-12
+        // (6716067). CONTROL BRAE_CONTROL_PRESSURE_FLUX_U_STORED_AS_READ=1: the stored value left until the corrector's
+        // evaluate
+        static const bool storedAsRead = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_STORED_AS_READ") != nullptr;
+        if (freestreamStored() && !storedAsRead)
+        {
+            deviceStoreRefValues(dbU_, pfFixedU_, UbStored_);
+        }
+    }
+
+    // swirlFlowRateInletVelocity's updateCoeffs where phi is a mass flux: tangentialVelocity + n*avgU/rho_b, rho_b the
+    // registered rho's patch values (rhoBndP_, what lookupPatchField returns) at every call
+    // (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184). A volumetric flux needs nothing here: the condition's value
+    // is constant in time and formed at its first update (.C:176). CONTROL BRAE_CONTROL_SWIRL_FLOW_RATE_VOLUMETRIC=1: the
+    // volumetric form under a mass flux too
+    void DeviceSimpleSolver::updateSwirlFlowRateMassU()
+    {
+        static const bool volumetric = std::getenv("BRAE_CONTROL_SWIRL_FLOW_RATE_VOLUMETRIC") != nullptr;
+        if (!hasSwirlFlowRateU_ || !compressible_ || volumetric)
+        {
+            return;
+        }
+        if (rhoBndP_.size() != static_cast<std::size_t>(dbU_.comp[0].n))
+        {
+            throw std::runtime_error("brae: swirlFlowRateInletVelocity under a mass flux reached its update before the "
+                                     "registered rho's patch values were set");
+        }
+        deviceSetRefValuesOverRho(dbU_, swMask_, swTang_, swNormal_, rhoBndP_);
+    }
+
+    // The flow-rate outlets and flowRateInletVelocity's extrapolated profile (ScaledProfileVelocityPatchField): their
+    // updateCoeffs on the cells as they stand, a mass rate weighted by the registered rho's patch values (rhoBndP_, the
+    // field lookupPatchField returns) or, on a solver that registers none, by the condition's rhoOutlet|rhoInlet; the
+    // matched outlets after the others, off their inlet patch's value. CONTROL BRAE_CONTROL_SCALED_PROFILE_U_FROZEN=1:
+    // the file's value for the whole run.
+    void DeviceSimpleSolver::updateScaledProfileU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_SCALED_PROFILE_U_FROZEN") != nullptr;
+        if (!hasScaledProfileU_ || frozen)
+        {
+            return;
+        }
+        const bool registered = compressible_;
+        if (registered && rhoBndP_.size() != static_cast<std::size_t>(dbU_.comp[0].n))
+        {
+            throw std::runtime_error("brae: a flow-rate velocity patch under a mass rate reached its update before the "
+                                     "registered rho's patch values were set");
+        }
+        for (std::size_t k = 0; k < spName_.size(); ++k)
+        {
+            if (!spMass_[k] || registered)
+            {
+                continue;
+            }
+            // flowRateOutletVelocityFvPatchVectorField.C:209-215 and flowRateInletVelocity...C:225-231: no registered rho
+            // and no positive constant; matchedFlowRateOutletVelocity...C:228-231: no registered rho at all
+            if (spMatched_[k] || spRhoFallback_[k] < 0)
+            {
+                throw std::runtime_error("brae: the flow-rate velocity patch '" + spName_[k] + "' gives a mass rate and "
+                                         "this solver registers no density field" + std::string(spMatched_[k] ? "" :
+                                         ", nor does the patch give a positive rhoOutlet|rhoInlet")
+                                         + "; OpenFOAM stops there.");
+            }
+        }
+        deviceUpdateScaledProfileVelocity(dbU_, spStart_, spCount_, spSign_, spRate_, spMassD_, spRhoFallbackD_,
+                                          spInStart_, spInCount_, spN_, Uk_[0], Uk_[1], Uk_[2],
+                                          registered ? &rhoBndP_ : nullptr);
+        // each is a fixedValue whose updateCoeffs ends in operator== (flowRateOutletVelocityFvPatchVectorField.C:181,
+        // matchedFlowRateOutletVelocity...C:184, flowRateInletVelocity...C:191): the stored value the assembly's
+        // fvc::grad(U) reads moves with it, as updatePressureFluxU's fixedValue kinds' does.
+        // CONTROL BRAE_CONTROL_SCALED_PROFILE_U_STORED_AS_READ=1: the stored value left until the corrector's evaluate
+        static const bool storedAsRead = std::getenv("BRAE_CONTROL_SCALED_PROFILE_U_STORED_AS_READ") != nullptr;
+        if (freestreamStored() && !storedAsRead)
+        {
+            deviceStoreRefValues(dbU_, spFaceU_, UbStored_);
+        }
     }
 
     void DeviceSimpleSolver::updateAdvective()
