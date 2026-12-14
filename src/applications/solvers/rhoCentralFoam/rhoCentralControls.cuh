@@ -129,6 +129,16 @@ struct Case
     bool piovU = false;
     std::vector<char> tpRho;
 
+    // the shared factory's T conditions beyond fixedValue and zeroGradient (rhoCentralControls.cu, isAcceptedSharedType):
+    // a fixedGradient T is gradientEnergy on e with the gradient Cpv*snGrad(Tw) (gradientEnergyFvPatchScalarField.C:
+    // 95-119), a plain mixed T is mixedEnergy (mixedEnergyFvPatchScalarField.C:103-131). The CUDA arm runs them (e_b and
+    // the e corrector's patch coefficients); the host reference refuses them.
+    bool Tgradient = false, Tmixed = false;
+    // flowRateInletVelocity on U, the volumetric form: the CUDA arm sets its value at the first U.correctBC (:232)
+    bool frU = false;
+    // freestreamVelocity on U, freestreamPressure on p: their valueFraction from the patch velocity at each update
+    bool fsU = false, fsP = false;
+
     // the dictionaries every reader of the case asks its questions of, kept for the unread-entry audit (dict_audit.cuh):
     // one object per file, so an entry one reader takes is not reported as unread by another's copy
     std::shared_ptr<FoamDict> fvSolution, turbulenceProperties, thermophysicalProperties;

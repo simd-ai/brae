@@ -86,6 +86,9 @@ private:
     DeviceBuffer<label> wfMask_, f1One_, nutCalc_, nutKind_, alphatMask_, wfBnd_, constraint_, bCell_;
     void constrainPatches();   // nut's and alphat's constraint patches after correctNut
     DeviceBuffer<scalar> yCell_, yBnd_, nutCmu25_, nutKappa_, nutE_, nutYplLam_, alphatPrt_;
+    // atmNutkWallFunction's z0 and boundNut per boundary face (Case::atmZ0, atmBoundNut)
+    DeviceBuffer<scalar> atmZ0_;
+    DeviceBuffer<label>  atmBoundNut_;
     // per call
     DeviceBuffer<scalar> nuC_, nuB_, nuW_, nutBIn_, nutWIn_, rhoF_, phiByRhoI_, phiByRhoB_;
     cpu::EqnDivScheme omegaDiv_;

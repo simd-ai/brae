@@ -71,6 +71,29 @@ State createFields(const Case& cs, PatchFields& pf, int control)
     evaluatePatches(pf.U, s.U, cs, s.UB);
     for (label k = 0; k < cs.nB; ++k)   // a transform face's construction-time evaluate, in OpenFOAM's arithmetic
         if (cs.bUTransform[k]) s.UB[k] = transformPatchU(cs.bUTransform[k], cs.bUR[k], s.U[cs.bCell[k]], controlNone);
+    // A U patch whose dictionary constructor keeps the file's `value` and runs no updateCoeffs when the entry is there
+    // holds that value until the first U.correctBoundaryConditions() (rhoCentralFoam.C:232): rotatingWallVelocity
+    // (rotatingWallVelocityFvPatchVectorField.C:63-67) and uniformNormalFixedValue (uniformNormalFixedValueFvPatch
+    // VectorField.C:60-63). brae's classes form the wall or normal velocity at construction or at evaluate
+    // (fv_patch_field.cuh), which the device takes as the value :232 evaluates to; the start state, rhoU_b with it,
+    // takes the file's value. Measured on the row fixture (Arrhenius 6708149): the computed value from the start was
+    // 7.2e-04 (rotatingWallVelocity) and 3.6e-03 (uniformNormalFixedValue) off OpenFOAM's p after 200 steps.
+    {
+        const FieldData<vector> Ufd = readField<vector>(dir + "/U");
+        label k0 = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+        {
+            const FvPatch& p = cs.patches[pi];
+            const PatchFieldData<vector>* d = findPatchEntry(Ufd, p);
+            const bool keepsFileValue = d && d->hasValue
+                                     && (d->type == "rotatingWallVelocity" || d->type == "uniformNormalFixedValue");
+            if (keepsFileValue)
+                for (label i = 0; i < p.size; ++i)
+                    s.UB[static_cast<std::size_t>(k0 + i)] = d->valueUniform ? d->uniformValue
+                                                                            : d->values[static_cast<std::size_t>(i)];
+            k0 += p.size;
+        }
+    }
     // An inletOutlet patch keeps the file's `value` (inletOutletFvPatchField's dictionary constructor; brae's class keeps
     // it until a flux has switched it). On a restart that value is the step before's evaluation -- on an outflow face of T,
     // the cell's T a step older than the cell's own. THE CONTROL restartIoExtrapolate takes the cells instead.
