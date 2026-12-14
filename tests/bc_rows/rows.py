@@ -592,9 +592,16 @@ def b_smoluchowski(fx, base):
 # the volume of fluid's own conditions, and the permeable outlet in single-phase solvers
 
 def b_interface_compression(fx, base):
-    """alpha on the outlet the free surface leaves by. Wrong: zeroGradient"""
-    return [arm('alpha_outlet', 'alpha.water', 'outlet', [('alpha.water', 'outlet', 'type interfaceCompression;')],
-                [('alpha.water', 'outlet', 'type zeroGradient;')])]
+    """alpha on the outlet: pos0(alpha_c - 0.5) at every update (interfaceCompressionFvPatchScalarField.C,
+    updateCoeffs). The water starts as a dam reaching x = 1.8 m, 0.6 H deep, whose front arrives at the outlet within
+    the run, so the outlet cells cross 0.5. Wrong: zeroGradient; and the condition frozen at its first value (0 on every
+    face, the outlet dry at the start), which only the per-step update tells apart (on the fixture's own 0.2 H layer
+    the outlet's cells never crossed 0.5 in 20 steps, and a frozen patch passed too: Arrhenius 6705314)"""
+    e = [('alpha.water', 'outlet', 'type interfaceCompression;')]
+    return ([arm('alpha_outlet', 'alpha.water', 'outlet', e, [('alpha.water', 'outlet', 'type zeroGradient;')]),
+             arm('alpha_outlet_update', 'alpha.water', 'outlet', e,
+                 [('alpha.water', 'outlet', 'type fixedValue; value uniform 0;')])],
+            {'set_box': (-1, -1, 1.8, 0.6 * fixtures.H)})
 
 
 def b_variable_height_flow_rate(fx, base):
