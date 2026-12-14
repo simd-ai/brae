@@ -728,7 +728,7 @@ TYPES = {
     'extrapolatedCalculated': ('ras', b_extrapolated_calculated,
                                'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'outletInlet': ('any', b_outlet_inlet, 'simpleFoam rhoSimpleFoam interFoam', False),
-    'uniformFixedValue': ('any', b_uniform_fixed_value, 'rhoSimpleFoam interFoam', True),
+    'uniformFixedValue': ('any', b_uniform_fixed_value, 'rhoSimpleFoam interFoam rhoCentralFoam', True),
     'mixed': ('any', b_mixed, 'rhoSimpleFoam interFoam', False),
     'inletOutlet': ('any', b_inlet_outlet, 'interFoam', False),
     'noSlip': ('any', b_no_slip, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),

@@ -4396,6 +4396,98 @@ private:
     bool startPending_ = false;
 };
 
+// fixedProfile's profile at x (see the factory's branch): a table linear between its bracketing points with the
+// weights linearInterpolationWeights::valueWeights forms, (1 - w) v_i + w v_i+1, clamped outside; a polynomial term by
+// term per component
+template <typename T>
+inline T genericProfileValue(
+    const PatchFieldData<T>& d,
+    scalar x)
+{
+    if (d.profileIsPolynomial)
+    {
+        T y{};
+        for (const auto& term : d.profilePolynomial)
+        {
+            if constexpr (std::is_same_v<T, scalar>)
+            {
+                y = y + term.first * std::pow(x, term.second);
+            }
+            else if constexpr (std::is_same_v<T, vector>)
+            {
+                y.x = y.x + term.first.x * std::pow(x, term.second.x);
+                y.y = y.y + term.first.y * std::pow(x, term.second.y);
+                y.z = y.z + term.first.z * std::pow(x, term.second.z);
+            }
+            else
+            {
+                throw std::runtime_error("brae: fixedProfile's polynomial on patch " + d.name + " is carried for "
+                                         "scalar and vector fields only.");
+            }
+        }
+        return y;
+    }
+    const auto& tb = d.profileTable;
+    if (x <= tb.front().first) return tb.front().second;
+    if (x >= tb.back().first) return tb.back().second;
+    for (std::size_t i = 1; i < tb.size(); ++i)
+    {
+        if (x <= tb[i].first)
+        {
+            const scalar w = (x - tb[i - 1].first) / (tb[i].first - tb[i - 1].first);
+            if constexpr (std::is_same_v<T, scalar> || std::is_same_v<T, vector>)
+            {
+                return (scalar(1) - w) * tb[i - 1].second + w * tb[i].second;
+            }
+            else
+            {
+                throw std::runtime_error("brae: fixedProfile's table on patch " + d.name + " is carried for scalar "
+                                         "and vector fields only.");
+            }
+        }
+    }
+    return tb.back().second;
+}
+
+// fixedProfile: a fixedValue whose face values are profile((dir & Cf) - origin), dir normalised, at construction and
+// at every updateCoeffs (fixedProfileFvPatchField.C:72-88, :129-140) -- the same values every time on a static mesh.
+// The `value` entry is not read (NO_READ, :71)
+template <typename T>
+inline std::unique_ptr<fvPatchField<T>> makeFixedProfile(
+    const FvPatch& p,
+    const PatchFieldData<T>& d)
+{
+    const scalar magDir = std::sqrt(d.profileDirection.x * d.profileDirection.x
+                                    + d.profileDirection.y * d.profileDirection.y
+                                    + d.profileDirection.z * d.profileDirection.z);
+    if (magDir < scalar(1e-15))
+        throw std::runtime_error("brae: patch " + p.name + " is fixedProfile with a zero `direction`, which OpenFOAM "
+                                 "stops on (fixedProfileFvPatchField.C:76-81).");
+    const vector dir = d.profileDirection * (scalar(1) / magDir);
+    if (!d.profileIsPolynomial)
+    {
+        if (d.profileTable.empty())
+            throw std::runtime_error("brae: patch " + p.name + " is fixedProfile with an empty table.");
+        for (std::size_t i = 1; i < d.profileTable.size(); ++i)
+        {
+            if (!(d.profileTable[i].first > d.profileTable[i - 1].first))
+                throw std::runtime_error("brae: patch " + p.name + " is fixedProfile with a table whose x is not "
+                                         "strictly ascending, which OpenFOAM's TableBase::check stops on.");
+        }
+    }
+    // BRAE_CONTROL_FIXED_PROFILE_FLAT=1: a gate's CONTROL, deliberately wrong -- every face takes the profile at the
+    // patch's first face, the variation along the patch left out
+    static const bool flat = std::getenv("BRAE_CONTROL_FIXED_PROFILE_FLAT") != nullptr;
+    std::vector<T> v(static_cast<std::size_t>(p.size));
+    for (label i = 0; i < p.size; ++i)
+    {
+        const vector& c = p.Cf[flat ? 0 : i];
+        const scalar x = dir.x * c.x + dir.y * c.y + dir.z * c.z - d.profileOrigin;
+        v[i] = genericProfileValue<T>(d, x);
+    }
+    return std::make_unique<FixedValuePatchField<T>>(p, false, T{}, v);
+}
+
 template <typename T>
 std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const PatchFieldData<T>& d);
 
@@ -4423,6 +4515,9 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "turbulentDFSEMInlet", "turbulentDigitalFilterInlet", "turbulentInlet", "turbulentIntensityKineticEnergyInlet", "turbulentMixingLengthDissipationRateInlet",
         "turbulentMixingLengthFrequencyInlet", "uniformFixedValue", "uniformNormalFixedValue", "uniformTotalPressure",
         "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "wedge", "zeroGradient", "nonuniformTransformCyclic",
+        // the generic family (U14): the first four reach the factory under their own name only in a form brae does not
+        // evaluate (their constant forms arrive as their base classes, foam_field_reader.cuh finishGenericEntry)
+        "uniformFixedGradient", "uniformInletOutlet", "uniformMixed", "scaledFixedValue", "fixedProfile",
     };
     return names;
 }
@@ -4588,6 +4683,29 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             "Running would silently substitute the patch's `value` entry, so it is refused. Replace it "
             "with a constant, or use codedFixedValue.");
     }
+    // THE GENERIC FAMILY (U14) in a form brae does not evaluate. Its constant forms never get here: the reader gives
+    // them their base class's type (foam_field_reader.cuh, finishGenericEntry), which they are exactly at every time.
+    // A table, polynomial, sine, ... of time is a condition each driver would have to re-evaluate at every
+    // updateCoeffs, and none does: refused by name rather than frozen at one value
+    if (d.type == "uniformFixedGradient" || d.type == "uniformInletOutlet" || d.type == "uniformMixed"
+     || d.type == "scaledFixedValue")
+    {
+        throw std::runtime_error(
+            "brae: patch " + p.name + " is " + d.type + " with `" + d.unsupportedFunction1 + "`. brae evaluates this "
+            "condition's Function1s in their constant forms only (constant, uniform, a bare value, a nonuniform list "
+            "where OpenFOAM takes a PatchFunction1), and a scaledFixedValue's refValue as a plain fixedValue; a form "
+            "that varies would be frozen at one value, so it is refused.");
+    }
+    // fixedProfile reaches the factory under its own name only without a form brae evaluates (finishGenericEntry gives
+    // a complete one fixedValue's type; the fixedValue branch builds it, makeFixedProfile)
+    if (d.type == "fixedProfile")
+    {
+        throw std::runtime_error("brae: patch " + p.name + " is fixedProfile with `"
+                                 + (d.unsupportedFunction1.empty() ? std::string("an incomplete entry")
+                                                                   : d.unsupportedFunction1)
+                                 + "`; brae evaluates a `table` or a `polynomial` profile, with `direction` and "
+                                 "`origin` (both required, fixedProfileFvPatchField.C:72-74).");
+    }
     // fixedMean: a fixedValue whose face values are the adjacent cell values, shifted or scaled so their
     // area-weighted mean equals `meanValue` (OF fixedMeanFvPatchField). Seeded from `value`; ONLY
     // gpuPimpleFoam recomputes it per step (collectFixedMean / collectFanPressure, and setupCodedBCs on
@@ -4597,6 +4715,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // unhonoured-contract pattern this tree keeps finding, with the freeze silent.
     if (d.type == "fixedMean")
         return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    if (d.type == "fixedValue" && d.hasProfile)
+        return makeFixedProfile<T>(p, d);
     if (d.type == "fixedValue" || d.type == "uniformFixedValue" || d.type == "codedFixedValue"
      || d.type == "fixedEnergy")   // fixedEnergy: fixedValue on he -- see the energy-family note above
         // uniformFixedValue: steady constant = fixedValue. codedFixedValue: seed with `value`; the NVRTC device kernel

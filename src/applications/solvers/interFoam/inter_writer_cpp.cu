@@ -1846,6 +1846,140 @@ void volPatch(
         wordEntry(os, 8, "type", type);
         listEntry(os, 8, "value", value, precision);
     }
+    // THE GENERIC FAMILY (U14), run as its base class in a constant form (foam_field_reader.cuh finishGenericEntry),
+    // written through its own write(): uniformFixedGradientFvPatchField.C:170-180 (fixedGradient's write, then
+    // uniformGradient, then value), each PatchFunction1 in the ConstantField form
+    else if (type == "uniformFixedGradient")
+    {
+        const std::vector<T>* grad = bc.refGradPtr();
+        if (!grad)
+        {
+            refuseWrite(field, p, "a uniformFixedGradient patch object carries no gradient");
+        }
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        listEntry(os, 8, "gradient", *grad, precision);
+        listEntry(os, 8, "uniformGradient", *grad, precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // uniformInletOutletFvPatchField.C:180-186: fvPatchField's write, [phi], uniformInletValue (a Function1: the
+    // `constant` form), value
+    else if (type == "uniformInletOutlet")
+    {
+        const std::vector<T>& ref = bc.refValues();
+        if (ref.empty())
+        {
+            refuseWrite(field, p, "a uniformInletOutlet patch object carries no inflow value");
+        }
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        const std::string phiName = leafWord(*pd, "phi", "phi");
+        if (phiName != "phi")
+        {
+            wordEntry(os, 8, "phi", phiName);
+        }
+        keyword(os, 8, "uniformInletValue");
+        os << "constant " << fmt(ref[0], precision) << ";\n";
+        listEntry(os, 8, "value", value, precision);
+    }
+    // uniformMixedFvPatchField.C:247-266: fvPatchField's write, then the PatchFunction1s the file gave, then value
+    else if (type == "uniformMixed")
+    {
+        const std::vector<scalar>* fraction = bc.valueFractionPtr();
+        const std::vector<T>* grad = bc.refGradPtr();
+        if (!fraction || !grad)
+        {
+            refuseWrite(field, p, "the patch object carries no valueFraction or no refGradient");
+        }
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        const bool hasValue = pd->find("uniformValue") || pd->subDict("uniformValue");
+        const bool hasGradient = pd->find("uniformGradient") || pd->subDict("uniformGradient");
+        if (hasValue)
+        {
+            listEntry(os, 8, "uniformValue", bc.refValues(), precision);
+        }
+        if (hasGradient)
+        {
+            listEntry(os, 8, "uniformGradient", *grad, precision);
+        }
+        if (hasValue && hasGradient)
+        {
+            listEntry(os, 8, "uniformValueFraction", *fraction, precision);
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
+    // scaledFixedValueFvPatchField.C:182-192: fvPatchField's write, scale, and the refValue condition's own write in a
+    // block (a fixedValue: type and value); no value entry of its own. The patch holds scale*refValue, so refValue is
+    // its value over the constant scale the reader took
+    else if (type == "scaledFixedValue")
+    {
+        const std::vector<std::string>* sc = pd->find("scale");
+        if (!sc || sc->empty() || sc->size() > 2)
+        {
+            refuseWrite(field, p, "its `scale` is not a constant, which brae does not write");
+        }
+        const scalar s = std::stod(sc->back());
+        if (s == scalar(0))
+        {
+            refuseWrite(field, p, "its scale is zero, so its refValue cannot be recovered from the patch");
+        }
+        std::vector<T> ref(value.size());
+        for (std::size_t i = 0; i < value.size(); ++i)
+        {
+            ref[i] = value[i] * (scalar(1) / s);
+        }
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        keyword(os, 8, "scale");
+        os << "constant " << fmt(s, precision) << ";\n";
+        os << "        refValue\n        {\n";
+        wordEntry(os, 12, "type", "fixedValue");
+        listEntry(os, 12, "value", ref, precision);
+        os << "        }\n";
+    }
+    // fixedProfileFvPatchField.C:143-151: fvPatchField's write, the profile Function1, direction, origin, value. The
+    // profile, direction and origin are inputs the run does not change: echoed as the case gave them
+    else if (type == "fixedProfile")
+    {
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        for (const char* k : {"profile", "direction", "origin"})
+        {
+            const std::vector<std::string>* toks = pd->find(k);
+            if (!toks)
+            {
+                refuseWrite(field, p, std::string("its `") + k + "` is not a plain entry, which brae does not write");
+            }
+            keyword(os, 8, k);
+            for (std::size_t i = 0; i < toks->size(); ++i)
+            {
+                os << (i ? " " : "") << (*toks)[i];
+            }
+            os << ";\n";
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
     else
     {
         refuseWrite(field, p, "its condition `" + type + "` has no transcribed write()");
