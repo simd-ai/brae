@@ -188,6 +188,13 @@ public:
     void correctPressureVelocity(
         DeviceSimpleResidual& res,
         bool releaseMomentumMatrix = false);
+    // constrainPressure (constrainPressure.C:37-78) on every fixedFluxPressure face of p: the gradient becomes
+    // (phiHbyA_b - rho_b (Sf_b & U_b)) / (magSf_b den_b), rho_b one (the incompressible overload) or the registered rho's
+    // patch value, den_b rAtU_b or rho_b rAtU_b. A no-op without such a face.
+    void constrainPressureGradients(
+        const DeviceMesh& dm,
+        const DeviceBuffer<scalar>& phiHb,
+        const DeviceBuffer<scalar>& rAtU);
 
     // Moves every boundary update to OpenFOAM's point for the steps that take them (ofUpdatePoints_), seeding the
     // inletOutlet faces' stored values once.
@@ -883,6 +890,50 @@ public:
     // pressure equation (phiHbyA is rho-weighted with it). Not derivable from the T/p descriptors here,
     // which is why it needs its own accessor rather than boundaryOf().
     std::vector<scalar> rhoBoundary() const { return compressible_ ? rhoBnd_.host() : std::vector<scalar>{}; }
+    // rho on the boundary as OpenFOAM WRITES it: the solver's registered `rho` (rhoSimpleFoam createFields.H:12-23,
+    // AUTO_WRITE), which pEqn.H:105-110 (pcEqn.H:118-123) assigns from thermo.rho() and relaxes at the tail of every
+    // iteration, patch values included: rhoBndP_. rhoBnd_ above is thermo's boundary rho, refreshed at other points of
+    // the step. MEASURED on the bc_rows rho fixture (rhoSimpleFoam/noSlip, 20 iterations): rhoBnd_ on the zeroGradient-T
+    // outlet 1.0e-04 from OpenFOAM's written rho there (1.14193 against 1.14182 on the first face, OpenFOAM's
+    // p_b/(R T_cell) to 1e-8), every other patch and the cells within 5e-12 (Arrhenius 6698956).
+    std::vector<scalar> registeredRhoBoundary() const
+    {
+        if (!compressible_)
+        {
+            return {};
+        }
+        if (rhoBndP_.size() == rhoBnd_.size())
+        {
+            return rhoBndP_.host();
+        }
+        return rhoBnd_.host();
+    }
+    // alphat's patch values as the last correctNut leaves them (EddyDiffusivity.C:37-38 `alphat_ = rho*nut/Prt;
+    // alphat_.correctBoundaryConditions()`, alphatWallFunctionFvPatchScalarField.C:119-121 `operator==(rhow*tnutw/Prt_)`):
+    // rho_b*nut_b/Prt_b, rho the turbulence model's rho_ (the registered rho, registeredRhoBoundary), nut_b correctNut's
+    // patch nut (nutBndAll_, what nut is written with), Prt_b the alphatWallFunction's own on its patches and the model's
+    // elsewhere (setAlphatPrt). The same product deviceAlphaEffBoundary adds to the energy's patch diffusivity. Empty while
+    // laminar or before setAlphatPrt.
+    std::vector<scalar> alphatBoundary() const
+    {
+        if (!compressible_ || !nutBndAll_.size() || prtBnd_.size() != nutBndAll_.size())
+        {
+            return {};
+        }
+        const std::vector<scalar> rho = registeredRhoBoundary();
+        const std::vector<scalar> nut = nutBndAll_.host();
+        const std::vector<scalar> prt = prtBnd_.host();
+        if (rho.size() != nut.size())
+        {
+            return {};
+        }
+        std::vector<scalar> out(nut.size());
+        for (std::size_t i = 0; i < out.size(); ++i)
+        {
+            out[i] = rho[i] * nut[i] / prt[i];
+        }
+        return out;
+    }
 
     // CrankNicolson ddt0 (stored old ddt) persistence -- get/set for seamless restart (the driver writes+reads these).
     bool isCrankNicolson() const { return ddtScheme_ == DdtScheme::CrankNicolson; }
@@ -1440,6 +1491,16 @@ public:
     };
     // After setFixedBoundaryT and setCompressible: every face of each patch must be a fixed-value T face of dbHe_.
     void setTExpressions(const std::vector<TExpressionPatch>& patches);
+    // A `table` uniformValue under uniformFixedValue on a T patch: the Function1 and the patch's faces in the flat
+    // boundary arrays. rhoSimpleStep evaluates it where it evaluates the expressions, uniform over the patch
+    // (uniformFixedValueFvPatchField.C:171-182, `operator==(refValueFunc_->value(t))`). The same precondition.
+    struct TTablePatch
+    {
+        label     bndOffset = 0;
+        label     nFaces    = 0;
+        Function1 fn;
+    };
+    void setTTables(const std::vector<TTablePatch>& patches);
     // The time uniformFixedValue::updateCoeffs hands the function (timeOutputValue) and deltaT, read by the T
     // expressions' time() and deltaT() only; time_ (uniformTotalPressure, the coded BCs) is not touched.
     void setExpressionTime(
@@ -1452,6 +1513,11 @@ public:
 private:
     void evaluateTExpressions();
     std::vector<TExpressionPatch>    tExpr_;
+    std::vector<TTablePatch>         tTable_;
+    // he_b = HE(p_b, T_b) and T_b on the fixed-value faces [off, off + Tw.size()) (fixedEnergyFvPatchScalarField.C:105-109)
+    void setFixedPatchT(
+        std::size_t off,
+        const std::vector<scalar>& TwNew);
     std::vector<DeviceBuffer<label>> tExprFaceCells_;
     scalar exprTime_ = std::numeric_limits<scalar>::quiet_NaN();
     scalar exprDeltaT_ = std::numeric_limits<scalar>::quiet_NaN();
@@ -1530,6 +1596,9 @@ private:
     DeviceBuffer<scalar> pbStored_;
     DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
     DeviceBuffer<scalar> fmPrev_;   // the same, for the fixedMean faces' prevIter
+    // p's boundary values at storePrevIterFields, every face; the fixedFluxPressure faces' are the prevIter that
+    // p.relax() blends the corrector's boundary value with (correctPressureVelocity)
+    DeviceBuffer<scalar> ffpPrev_;
     DeviceBuffer<scalar> pbPrev_;
     // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result

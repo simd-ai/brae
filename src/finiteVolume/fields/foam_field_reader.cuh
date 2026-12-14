@@ -120,6 +120,11 @@ struct PatchFieldData
     bool           hasPatchExpr = false;
     Function1      p0Function1;              // uniformTotalPressure p0(t); empty unless hasP0Function1
     bool           hasP0Function1 = false;
+    // uniformFixedValue's scalar `uniformValue table ((t v) ...)`, kept for a driver that evaluates it at every
+    // updateCoeffs (uniformFixedValueFvPatchField.C:171-182) and for the writer to echo. unsupportedFunction1 stays
+    // "table" beside it, so the factory still refuses it on every driver that does not claim it.
+    Function1      uniformValueTable;
+    bool           hasUniformValueTable = false;
     // pressureInletOutletVelocity's optional `tangentialVelocity`, read as OpenFOAM reads it:
     // vectorField("tangentialVelocity", dict, p.size()) (pressureInletOutletVelocityFvPatchVectorField.C:90),
     // `uniform`, `nonuniform` or `$internalField`. OpenFOAM turns it into refValue = tv - n*(n & tv) once,
@@ -1471,6 +1476,26 @@ inline FieldData<T> readField(const std::string& path)
                             // form `uniformValue { ... }` may be followed by one in a hand-written file.
                             if (ts.peek() == ";") ts.next();
                             continue;
+                        }
+                        else if (m == "table" && std::is_same_v<T, scalar> && ts.peek() == "(")
+                        {
+                            // OF Function1 `table ((t v) ...)` (TableBase.C, linear and clamped, as p0's above): the
+                            // points are kept (uniformValueTable) and the entry still named unsupported, so only a
+                            // driver that evaluates it per updateCoeffs clears the refusal
+                            ts.expect("(");
+                            std::vector<std::pair<scalar, scalar>> pts;
+                            while (!ts.eof() && ts.peek() != ")")
+                            {
+                                ts.expect("(");
+                                const scalar tt = ts.nextScalar();
+                                const scalar vv = ts.nextScalar();
+                                ts.expect(")");
+                                pts.emplace_back(tt, vv);
+                            }
+                            ts.expect(")");
+                            p.uniformValueTable = Function1::table(std::move(pts));
+                            p.hasUniformValueTable = true;
+                            p.unsupportedFunction1 = m;
                         }
                         else   // table / polynomial / coded / csvFile ...: skip the entry, then REFUSE.
                         {

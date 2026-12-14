@@ -529,7 +529,7 @@ SimplecSnGrad simplecSnGrad(
         mappedStartPending_[0] = collectMappedStart(U, fvp, mappedStartIdx_[0], mappedStartVal_[0]);
         mappedStartPending_[1] = collectMappedStart(p, fvp, mappedStartIdx_[1], mappedStartVal_[1]);
         // fixedFluxPressure: the pressure corrector runs constrainPressure on every assembly (constrainPressure.C:60-77),
-        // incompressible only -- setCompressible refuses it, where the compressible drivers' divisor and mass flux differ.
+        // rho-weighted under rhoSimpleFoam (constrainPressureGradients).
         // nSnGradFaces counts exactly the updateable-snGrad faces, so a plain fixedGradient (legitimately
         // construction-frozen) is not one.
         // pcorr's boundary, for CorrectPhi. OF builds it as zeroGradient EVERYWHERE except the patches
@@ -2516,6 +2516,27 @@ SimplecSnGrad simplecSnGrad(
 
     namespace
     {
+    // dst[i] = cell[faceCell[i]] wherever the face is extrapolated (bcType 0) with a nonzero gradient: a fixedGradient
+    // face, whose descriptor value is cell + gradient/deltaCoeffs
+    __global__ void gradientFacesCellValueK(
+        int n,
+        const label* __restrict__ bcType,
+        const label* __restrict__ faceCell,
+        const scalar* __restrict__ refGrad,
+        const scalar* __restrict__ cell,
+        scalar* __restrict__ dst)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n)
+        {
+            return;
+        }
+        if (bcType[i] == 0 && refGrad[i] != scalar(0))
+        {
+            dst[i] = cell[faceCell[i]];
+        }
+    }
+
     // dst[i] = src[i] wherever mask[i]
     __global__ void takeMaskedK(
         int n,
@@ -2601,6 +2622,23 @@ SimplecSnGrad simplecSnGrad(
             TioHeld_.data(),
             TBnd.data());
         cudaCheck(cudaGetLastError(), "holdInletOutletT");
+        // ...and a plain mixed T the same way: its Tw.evaluate() inside the same updateCoeffs blends refValue with the
+        // PRE-solve cell (vf Tref + (1 - vf)(T_c + refGrad/deltaCoeffs)), and thermo keeps that until the next EEqn. TioHeld_
+        // holds it there: deviceThermoTBoundary before the solve, which inletOutletTK leaves alone off the ioMask. MEASURED
+        // on the bc_rows rho fixture's mixed row (valueFraction 0.3, refValue 350, the walls' T 300 at the start), every
+        // iteration written: iteration 1 T internal within 9.4e-13 of OpenFOAM, T on the patch 2.6e-04 off (OpenFOAM's 315
+        // = 0.3 x 350 + 0.7 x 300, brae's from the solved cells), rho there the same, nut on it 2.3e-05 (Arrhenius 6704680).
+        // CONTROL BRAE_CONTROL_RHO_T_MIXED_POST_SOLVE=1: the mixed faces' T_b from the solved energy, as before.
+        static const bool mixedPostSolve = std::getenv("BRAE_CONTROL_RHO_T_MIXED_POST_SOLVE") != nullptr;
+        if (!mixedPostSolve && dbHe_.mixedMask.size() == TBnd.size())
+        {
+            takeMaskedK<<<nBlocks(n), TPB>>>(
+                n,
+                dbHe_.mixedMask.data(),
+                TioHeld_.data(),
+                TBnd.data());
+            cudaCheck(cudaGetLastError(), "holdMixedT");
+        }
     }
 
     // CompressibleTurbulenceModel reads the solver's rho through rho_: nu(patchi) = mu_b/rho_b (CompressibleTurbulenceModel.H),
@@ -2983,6 +3021,8 @@ SimplecSnGrad simplecSnGrad(
         if (freestreamStored()) deviceCopy(pbPrev_, pbStored_);
         if (hasTotalP_) deviceCopy(tpPrev_, dbP_.refValue);
         if (!fixedMean_.empty()) deviceCopy(fmPrev_, dbP_.refValue);
+        // ...and a fixedFluxPressure face's: p_c + gradient/deltaCoeffs, the last evaluate's
+        if (dbP_.nSnGradFaces > 0) deviceBCValue(dbP_, dp_, ffpPrev_);
         // mixed freestreamVelocity: updateCoeffs inside the momentum fvMatrix constructor rebuilds its
         // valueFraction from the STORED patch velocity (UbStored_, what the last evaluate left). Its pressure
         // partner moves at the pressure assembly instead (correctPressureVelocity). The control re-derives
@@ -4040,6 +4080,75 @@ SimplecSnGrad simplecSnGrad(
         if (mvfActive_) { mvfGradP0_ += mvfDGradP_; mvfDGradP_ = 0; }
     }
 
+    // constrainPressure (constrainPressure.C:37-78): each fixedFluxPressure face's gradient becomes
+    //     (phiHbyA_b - rho_b (Sf_b & U_b)) / (magSf_b * den_b)
+    // rAtU_b the owner cell's (rAtU is calculated, from 1/A's extrapolatedCalculated). Incompressible (simpleFoam's and
+    // pimpleFoam's pEqn.H, the geometricOneField overload): rho_b = 1, den_b = rAtU_b. rhoSimpleFoam (pEqn.H:12
+    // constrainPressure(p, rho, U, phiHbyA, rhorAUf, MRF), pcEqn.H:16 with rhorAtU): rho_b the registered rho's patch value
+    // that weighted phiHbyA (rhoBndP_), den_b = rho_b rAtU_b, since fvc::interpolate(rho*rAU) on a patch face and rhorAtU's
+    // patch value are both the product's patch value. The driver refused the patch before: run without this it would keep
+    // its construction-time gradient, zeroGradient under the boundary's name. Where U fixes the value the two fluxes are the
+    // same number (constrainHbyA puts U_b in HbyA_b, ddtCorr is zero there), so the gradient is zero and only another U
+    // condition moves it. U's patch values are the stored ones, as U.boundaryField() holds them. CONTROL
+    // BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1: the file's gradient, never updated.
+    void DeviceSimpleSolver::constrainPressureGradients(
+        const DeviceMesh& dm,
+        const DeviceBuffer<scalar>& phiHb,
+        const DeviceBuffer<scalar>& rAtU)
+    {
+        if (dbP_.nSnGradFaces == 0)
+        {
+            return;
+        }
+        static const bool fixedFluxFrozen = std::getenv("BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN") != nullptr;
+        // MRF.relative belongs inside constrainPressure (constrainPressure.C:70) and is not in the kernel: on a
+        // rotating zone the relative flux at a wall does not cancel
+        if (mrf_.active)
+        {
+            throw std::runtime_error(
+                "brae: fixedFluxPressure together with MRF needs MRF.relative inside constrainPressure "
+                "(constrainPressure.C:70), which is not ported. Refusing rather than setting the gradient from the "
+                "absolute flux.");
+        }
+        if (compressible_ && rhoBndP_.size() != static_cast<std::size_t>(dbP_.n))
+        {
+            throw std::logic_error("brae: the compressible constrainPressure has no registered boundary rho (rhoBndP_)");
+        }
+        if (fixedFluxFrozen)
+        {
+            return;
+        }
+        DeviceBuffer<scalar> ub[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
+        }
+        if (freestreamStored())
+        {
+            const DeviceBuffer<scalar>* stored[3] = {&UbStored_[0], &UbStored_[1], &UbStored_[2]};
+            deviceStoredFreestreamValues(dbU_, stored, ub);
+        }
+        if (ioStoredU())
+        {
+            const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
+            deviceStoredInletOutletValues(dbU_, io, ub);
+        }
+        DeviceBuffer<scalar> sfUBnd;
+        DeviceBuffer<scalar> rAtUBnd;
+        deviceBoundaryFlux(dm, ub[0], ub[1], ub[2], sfUBnd);
+        deviceOwnerGather(dm, rAtU, rAtUBnd);
+        if (compressible_)
+        {
+            DeviceBuffer<scalar> den;
+            deviceHadamard(den, rhoBndP_, rAtUBnd);
+            deviceConstrainPressure(dbP_, phiHb, sfUBnd, rhoBndP_.data(), den);
+        }
+        else
+        {
+            deviceConstrainPressure(dbP_, phiHb, sfUBnd, nullptr, rAtUBnd);
+        }
+    }
+
     void DeviceSimpleSolver::correctPressureVelocity(
         DeviceSimpleResidual& res,
         bool releaseMomentumMatrix)
@@ -4293,6 +4402,34 @@ SimplecSnGrad simplecSnGrad(
         // itself, so this is what pEqn.H's fvc::flux(HbyA) sees on the wedge planes -- and it makes that
         // flux identically zero, as the constraint requires.
         if (hasWedge_) deviceWedgeFaceValue(dbU_, HbyA[0], HbyA[1], HbyA[2], hxb, hyb, hzb);
+        // ...and on a fixedGradient U face HbyA_b is rAU*UEqn.H()'s own patch value, extrapolatedCalculated (fvMatrix.C
+        // A() and H()), i.e. the CELL's HbyA: fixedGradient is assignable (fvPatchField.H default), so constrainHbyA leaves
+        // it (constrainHbyA.C:57-67). U's descriptor gave HbyA_c + gradient/deltaCoeffs, and phiHbyA_b that much too large.
+        // MEASURED on the bc_rows rho fixture's fixedGradient U_outlet row (gradient (4 0 0)), every iteration written:
+        // iteration 1 U 1.2e-04 and the outlet flux 8.7e-05 from OpenFOAM, T within 9.4e-13 (Arrhenius 6704680). rhoSimpleFoam
+        // only here; the incompressible drivers share the evaluation. CONTROL BRAE_CONTROL_RHO_FIXED_GRADIENT_HBYA_DESCRIPTOR=1:
+        // HbyA_b through U's descriptor, as before.
+        static const bool fgHbyADescriptor = std::getenv("BRAE_CONTROL_RHO_FIXED_GRADIENT_HBYA_DESCRIPTOR") != nullptr;
+        if (compressible_ && !fgHbyADescriptor)
+        {
+            DeviceBuffer<scalar>* hb[3] = {&hxb, &hyb, &hzb};
+            for (int k = 0; k < 3; ++k)
+            {
+                const DeviceBoundary& c = dbU_.comp[k];
+                if (c.n == 0 || c.refGrad.size() != static_cast<std::size_t>(c.n))
+                {
+                    continue;
+                }
+                gradientFacesCellValueK<<<nBlocks(c.n), TPB>>>(
+                    c.n,
+                    c.bcType.data(),
+                    c.faceCell.data(),
+                    c.refGrad.data(),
+                    HbyA[k].data(),
+                    hb[k]->data());
+                cudaCheck(cudaGetLastError(), "fixedGradient HbyA_b");
+            }
+        }
         // constrainHbyA at mixed velocity faces (OF resets phiHbyA_b = U_b.Sf at fixesValue patches): use U_b not HbyA_b.
         if (hasMixed_) deviceConstrainMixedHbyA(dbU_, Uk_[0], Uk_[1], Uk_[2], hxb, hyb, hzb);
         // ...and those are U's STORED patch values (constrainHbyA.C:58-69, HbyAbf[patchi] = U.boundaryField()[patchi]), what
@@ -5046,6 +5183,15 @@ SimplecSnGrad simplecSnGrad(
         if (stageDumpActive() && stageDumpFirstOnly("phiHbyA")) stageDump("stage_phiHbyA", phiHi);
         if (stageDumpActive() && stageDumpFirstOnly("phiHbyAb")) stageDump("stage_phiHbyAb", phiHb);
         if (mrf_.active) deviceMrfApplyFrameFlux(mrf_, +1.0, phiHi, phiHb);   // MRF.makeRelative(phiHbyA) before pressure
+        // rhoSimpleFoam's constrainPressure(p, rho, U, phiHbyA, rhorAUf|rhorAtU, MRF), on the mass flux just weighted and
+        // BEFORE adjustPhi and the SIMPLEC flux (pEqn.H:8-12 then :54, pcEqn.H:10-16 then :62-64), where the incompressible
+        // pEqn.H calls it after both: the SIMPLEC term's snGrad(p) reads the gradient set here. MEASURED on the bc_rows
+        // rho fixture's fixedFluxPressure row before this, refused at start-up (Arrhenius 6698956). CONTROL
+        // BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1: the file's gradient, never updated.
+        if (compressible_)
+        {
+            constrainPressureGradients(dm, phiHb, rAtU);
+        }
         // adjustPhi (OF order: after flux(HbyA), before the SIMPLEC correction): enforce global continuity by
         // scaling the adjustable outflow when there is no pressure reference (closed/all-velocity domains).
         // On a moving mesh it adjusts the RELATIVE flux: pimpleFoam's pEqn.H:13-18 brackets adjustPhi with fvc::makeRelative
@@ -5328,53 +5474,10 @@ SimplecSnGrad simplecSnGrad(
         }
 
         // constrainPressure(p, U, phiHbyA, rAtU(), MRF) -- pimpleFoam's and simpleFoam's pEqn.H, after adjustPhi and the
-        // SIMPLEC flux, before the pressure equation: each fixedFluxPressure face's gradient becomes
-        //     (phiHbyA_b - (Sf_b & U_b)) / (magSf_b * rAtU_b)
-        // (constrainPressure.C:60-77), rAtU_b the owner cell's (rAtU is calculated, from 1/A's extrapolatedCalculated).
-        // The driver refused the patch before: run without this it would keep its construction-time gradient, zeroGradient
-        // under the boundary's name. Where U fixes the value the two fluxes are the same number (constrainHbyA puts U_b in
-        // HbyA_b, ddtCorr is zero there), so the gradient is zero and only another U condition moves it. U's patch values
-        // are the stored ones, as U.boundaryField() holds them. CONTROL BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN=1: the
-        // file's gradient, never updated.
-        if (dbP_.nSnGradFaces > 0)
+        // SIMPLEC flux, before the pressure equation (constrainPressureGradients). rhoSimpleFoam's runs earlier, above.
+        if (!compressible_)
         {
-            static const bool fixedFluxFrozen = std::getenv("BRAE_CONTROL_FIXED_FLUX_PRESSURE_FROZEN") != nullptr;
-            if (compressible_)
-            {
-                throw std::logic_error("brae: fixedFluxPressure reached the compressible corrector (setCompressible refuses it)");
-            }
-            // MRF.relative belongs inside constrainPressure (constrainPressure.C:70) and is not in the kernel: on a
-            // rotating zone the relative flux at a wall does not cancel
-            if (mrf_.active)
-            {
-                throw std::runtime_error(
-                    "brae: fixedFluxPressure together with MRF needs MRF.relative inside constrainPressure "
-                    "(constrainPressure.C:70), which is not ported. Refusing rather than setting the gradient from the "
-                    "absolute flux.");
-            }
-            if (!fixedFluxFrozen)
-            {
-                DeviceBuffer<scalar> ub[3];
-                for (int k = 0; k < 3; ++k)
-                {
-                    deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
-                }
-                if (freestreamStored())
-                {
-                    const DeviceBuffer<scalar>* stored[3] = {&UbStored_[0], &UbStored_[1], &UbStored_[2]};
-                    deviceStoredFreestreamValues(dbU_, stored, ub);
-                }
-                if (ioStoredU())
-                {
-                    const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
-                    deviceStoredInletOutletValues(dbU_, io, ub);
-                }
-                DeviceBuffer<scalar> sfUBnd;
-                DeviceBuffer<scalar> rAtUBnd;
-                deviceBoundaryFlux(dm, ub[0], ub[1], ub[2], sfUBnd);
-                deviceOwnerGather(dm, rAtU, rAtUBnd);
-                deviceConstrainPressure(dbP_, phiHb, sfUBnd, nullptr, rAtUBnd);
-            }
+            constrainPressureGradients(dm, phiHb, rAtU);
         }
         // pressure matrix buffers are PERSISTENT members: their addresses stay fixed across SIMPLE steps (only the
         // values change), so the V-cycle CUDA graph (keyed on diagCp_) is captured once and replayed every step.
@@ -5939,6 +6042,33 @@ SimplecSnGrad simplecSnGrad(
             }
             dbP_.refValue.copyFrom(rv);
         }
+        // ...and a fixedFluxPressure face too: p.relax() assigns it prevIter + alpha*(solved - prevIter) (operator==), and
+        // U = HbyA - rAU*grad(p) reads that blend; only then does `if (pLimited) p.correctBoundaryConditions()` set it back
+        // to p_c + gradient/deltaCoeffs (rhoSimpleFoam pEqn.H:83-103, pcEqn.H:97-115; pressureControl.C:231-258 returns
+        // true whenever pMin or pMax is set). brae read p_c + gradient/deltaCoeffs at the correction, which differs by
+        // (1 - alpha)(g_new - g_prevIter)/deltaCoeffs. MEASURED on the bc_rows rho fixture's fixedFluxPressure row (p
+        // relaxation 0.3), every iteration written: iteration 1 within 2.8e-12 of OpenFOAM in every field (the gradient
+        // starts and stays ~0), iteration 2 p and phi within 2.5e-11 but U 1.9e-04 off, 6.6e-02 in k by iteration 20
+        // (Arrhenius 6703550, 6703247). Under no pressure limit OpenFOAM keeps the blend until the next solve, which this
+        // does not carry, so it is taken only where the limit re-evaluates. CONTROL BRAE_CONTROL_FIXED_FLUX_PRESSURE_UNRELAXED=1:
+        // p_c + gradient/deltaCoeffs at the correction, as before.
+        static const bool ffpUnrelaxed = std::getenv("BRAE_CONTROL_FIXED_FLUX_PRESSURE_UNRELAXED") != nullptr;
+        const bool ffpRelax = compressible_
+                           && (rc_.limitMaxP || rc_.limitMinP)
+                           && ofUpdatePoints_
+                           && !ffpUnrelaxed
+                           && ctl_.pRelax() < 1
+                           && dbP_.nSnGradFaces > 0
+                           && ffpPrev_.size() == static_cast<std::size_t>(dbP_.n);
+        DeviceBuffer<scalar> ffpBlend;
+        if (ffpRelax)
+        {
+            // GeometricField::relax's order of operations: prevIter + alpha*(this - prevIter)
+            deviceBCValue(dbP_, dp_, ffpBlend);
+            deviceAxpy(-1.0, ffpPrev_, ffpBlend);
+            deviceScale(ffpBlend, ctl_.pRelax());
+            deviceAxpy(1.0, ffpPrev_, ffpBlend);
+        }
         deviceScale(dp_, ctl_.pRelax());
         deviceAxpy(1.0 - ctl_.pRelax(), pPrev, dp_);
         if (stageDumpActive() && stageDumpFirstOnly("pRelaxed")) stageDump("stage_pRelaxed", dp_);
@@ -5946,6 +6076,15 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> pbv2;
         deviceBCValue(dbP_, dp_, pbv2);
         if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv2);
+        if (ffpRelax)
+        {
+            takeMaskedK<<<nBlocks(dbP_.n), TPB>>>(
+                dbP_.n,
+                dbP_.snGradMask.data(),
+                ffpBlend.data(),
+                pbv2.data());
+            cudaCheck(cudaGetLastError(), "fixedFluxPressure relaxed boundary");
+        }
         if (pTraceActive()) pTraceDump("P5_pBoundary", pTraceIt_, pbv2);   // after BC evaluation
         DeviceBuffer<scalar> gnx,gny,gnz;
         deviceGradOf(dm, dp_, pbv2, ctl_.gradPLeastSq, scalar(0), gnx, gny, gnz);
@@ -8666,15 +8805,8 @@ SimplecSnGrad simplecSnGrad(
         dbHe_ = std::move(dbHe);
         th_.allocate(dm_.nCells);
         compressible_ = true;
-        // The corrector's constrainPressure is the incompressible one (pEqn.H). rhoSimpleFoam's divides by rho*rAtU or
-        // rhorAUf and takes the mass flux (pEqn.H:12, pcEqn.H:16), which this driver does not hand it.
-        if (dbP_.nSnGradFaces > 0)
-        {
-            throw std::runtime_error(
-                "brae: p carries a fixedFluxPressure patch, and this compressible driver does not run constrainPressure "
-                "(rhoSimpleFoam pEqn.H/pcEqn.H divide by rho*rAtU or rhorAUf). Run the case through the OF-mirror path "
-                "(BRAE_RHOSIMPLEFOAM_MIRROR) or change the boundary condition.");
-        }
+        // fixedFluxPressure: correctPressureVelocity runs rhoSimpleFoam's constrainPressure, rho-weighted
+        // (constrainPressureGradients), where it refused the patch here before.
     }
 
     DeviceSolverPerf DeviceSimpleSolver::solvePassiveScalar(
@@ -8974,6 +9106,81 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    void DeviceSimpleSolver::setTTables(const std::vector<TTablePatch>& patches)
+    {
+        tTable_.clear();
+        if (patches.empty()) return;
+        const std::size_t nB = static_cast<std::size_t>(dbHe_.n);
+        if (!compressible_
+            || TFixMask_.size() != nB
+            || TFixBnd_.size() != nB
+            || dbHe_.refValue.size() != nB
+            || dbHe_.bcType.size() != nB)
+        {
+            throw std::runtime_error("brae: a `table` uniformValue on T needs the fixed-value T faces "
+                                     "(setFixedBoundaryT) and the energy boundary (setCompressible) before it is bound.");
+        }
+        const std::vector<label> fixed = TFixMask_.host();
+        const std::vector<label> heType = dbHe_.bcType.host();
+        for (const TTablePatch& e : patches)
+        {
+            const std::size_t first = static_cast<std::size_t>(e.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(e.nFaces);
+            if (first + n > nB)
+            {
+                throw std::runtime_error("brae: a `table` uniformValue on T: its faces fall outside the device boundary arrays.");
+            }
+            // The evaluation writes TFixBnd_ and dbHe_.refValue, which only a fixed-value face reads.
+            for (std::size_t i = first; i < first + n; ++i)
+            {
+                if (!fixed[i] || heType[i] != 1)
+                {
+                    throw std::runtime_error("brae: a `table` uniformValue on T on a face this driver does not hold as a "
+                                             "fixed-value T and energy face.");
+                }
+            }
+            tTable_.push_back(e);
+        }
+    }
+
+    void DeviceSimpleSolver::setFixedPatchT(
+        std::size_t off,
+        const std::vector<scalar>& TwNew)
+    {
+        if (TwNew.empty()) return;
+        const std::size_t bytes = TwNew.size() * sizeof(scalar);
+        // he_b = HE(p_b, T_b): p_b is read only by the liquid's internal-energy form, e = h(T) - p/rho(T)
+        std::vector<scalar> heNew(TwNew.size());
+        if (tc_.model == ThermoModel::liquidH2O)
+        {
+            const EnergyForm form = tc_.internalEnergy ? EnergyForm::sensibleInternalEnergy
+                                                       : EnergyForm::sensibleEnthalpy;
+            std::vector<scalar> pw(TwNew.size(), scalar(0));
+            if (tc_.internalEnergy && dbP_.n == dbHe_.n)
+            {
+                DeviceBuffer<scalar> pB;
+                deviceBCValue(dbP_, dp_, pB);
+                cudaCheck(cudaMemcpy(pw.data(), pB.data() + off, bytes, cudaMemcpyDeviceToHost),
+                          "T patch p_b D2H");
+            }
+            for (std::size_t i = 0; i < heNew.size(); ++i)
+            {
+                heNew[i] = h2oEnergy(form, pw[i], TwNew[i]);
+            }
+        }
+        else
+        {
+            for (std::size_t i = 0; i < heNew.size(); ++i)
+            {
+                heNew[i] = hConstTToHe(TwNew[i], tc_);
+            }
+        }
+        cudaCheck(cudaMemcpy(TFixBnd_.data() + off, TwNew.data(), bytes, cudaMemcpyHostToDevice),
+                  "T patch value H2D");
+        cudaCheck(cudaMemcpy(dbHe_.refValue.data() + off, heNew.data(), bytes, cudaMemcpyHostToDevice),
+                  "T patch energy value H2D");
+    }
+
     // uniformFixedValueFvPatchField::updateCoeffs (uniformFixedValueFvPatchField.C:171-182) at the point rhoSimpleFoam
     // reaches it: the EEqn's fvMatrix constructor updates he's patches (fvMatrix.C:396), fixedEnergy::updateCoeffs
     // evaluates T's patch and sets he_b = HE(p_b, T_b) from it (fixedEnergyFvPatchScalarField.C:105-109). Once per
@@ -9016,36 +9223,14 @@ SimplecSnGrad simplecSnGrad(
                 std::move(Tc),
                 std::move(Uc));
             const std::vector<scalar> TwNew = e.fn->value(exprTime_, ctx, n);
-            // he_b = HE(p_b, T_b): p_b is read only by the liquid's internal-energy form, e = h(T) - p/rho(T)
-            std::vector<scalar> heNew(TwNew.size());
-            if (tc_.model == ThermoModel::liquidH2O)
-            {
-                const EnergyForm form = tc_.internalEnergy ? EnergyForm::sensibleInternalEnergy
-                                                           : EnergyForm::sensibleEnthalpy;
-                std::vector<scalar> pw(TwNew.size(), scalar(0));
-                if (tc_.internalEnergy && dbP_.n == dbHe_.n)
-                {
-                    DeviceBuffer<scalar> pB;
-                    deviceBCValue(dbP_, dp_, pB);
-                    cudaCheck(cudaMemcpy(pw.data(), pB.data() + off, bytes, cudaMemcpyDeviceToHost),
-                              "T expression p_b D2H");
-                }
-                for (std::size_t i = 0; i < heNew.size(); ++i)
-                {
-                    heNew[i] = h2oEnergy(form, pw[i], TwNew[i]);
-                }
-            }
-            else
-            {
-                for (std::size_t i = 0; i < heNew.size(); ++i)
-                {
-                    heNew[i] = hConstTToHe(TwNew[i], tc_);
-                }
-            }
-            cudaCheck(cudaMemcpy(TFixBnd_.data() + off, TwNew.data(), bytes, cudaMemcpyHostToDevice),
-                      "T expression patch value H2D");
-            cudaCheck(cudaMemcpy(dbHe_.refValue.data() + off, heNew.data(), bytes, cudaMemcpyHostToDevice),
-                      "T expression energy patch value H2D");
+            setFixedPatchT(off, TwNew);
+        }
+        // a `table` uniformValue, uniform over its patch: refValueFunc_->value(t) (uniformFixedValueFvPatchField.C:178)
+        for (const TTablePatch& e : tTable_)
+        {
+            if (e.nFaces == 0) continue;
+            const std::vector<scalar> TwNew(static_cast<std::size_t>(e.nFaces), e.fn.value(exprTime_));
+            setFixedPatchT(static_cast<std::size_t>(e.bndOffset), TwNew);
         }
     }
 
