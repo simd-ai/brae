@@ -1,28 +1,54 @@
 # Rows whose gate is red, so tests/cmake/bc_rows.cmake does not register them: the row, then why (the job it was
 # measured in). A row moves to green.txt when its gate passes on Arrhenius.
 interFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 9.483e-04 (k bottom), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
+interFoam/copiedFixedValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+interFoam/directionMixed	refused by name in the reader (foam_field_reader.cuh, directionMixed; job 6713409); it crashed on an unnamed stod before
+interFoam/fixedInternalValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+interFoam/fixedMean	refused by name: frozen_bc_guard.cuh (fixedMean is not updated on this driver; job 6712045)
+interFoam/fixedMeanOutletInlet	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
 interFoam/interfaceCompression	fixture: p_rgh fixedValue at the outlet now (premise 8.4e-02 / 5.8e-01), to rerun; with the fixture's fixedFluxPressure the dam front made U's outlet switch turn on round-off (U outlet 1.261e-02, job 6711137)
 interFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
+interFoam/uniformFixedGradient	U_outlet arm (vector gradient) gate 8.673e-01 with the wrong form 8.746e-01 away: brae runs neither; cause not found; the p_rgh arm passes at 6.127e-11 (job 6712045)
 interFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
 pimpleFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 9.505e+00 (p internal; on top 7.271e-03), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
 pimpleFoam/codedMixed	brae compiles codedMixed in its own grammar (out, vf), not OpenFOAM's refValue()/refGrad()/valueFraction(): NVRTC refuses the snippet (job 6709462, OpenFOAM in of2412dev.sif)
+pimpleFoam/copiedFixedValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+pimpleFoam/directionMixed	refused by name in the reader (foam_field_reader.cuh, directionMixed; job 6713409); it crashed on an unnamed stod before
+pimpleFoam/fixedInternalValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+pimpleFoam/fixedMean	refused by name on U (fan_pressure.cuh): pimpleFoam carries fixedMean on p only, where the fixture cannot tell the forms apart (premise 5.5e-7)
+pimpleFoam/fixedMeanOutletInlet	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
 pimpleFoam/freestream	gate 2.738e-03 (k internal, job 6711691), not localised
 pimpleFoam/porousBafflePressure	refused by name: ported in interFoam's host loop only, the pair not coupled on this path (job 6703484)
+pimpleFoam/uniformFixedGradient	gate 1.104e-04 (U_outlet), 1.394e-05 (p_inlet): OpenFOAM keeps the file's value until the first update (uniformFixedGradientFvPatchField.C:74-82, uniformMixedFvPatchField.C:118-125); brae's fixedGradient and mixed patches evaluate at start-up (OpenFOAM's uniformFixedGradient against fixedGradient alone differs by the same figures); the start-from-value hook covers fixed-value patches only (job 6712045)
 pimpleFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
+pimpleFoam/uniformMixed	gate 1.076e-02 (three-entry arm), 1.394e-05 (gradient arm): OpenFOAM keeps the file's value until the first update (uniformFixedGradientFvPatchField.C:74-82, uniformMixedFvPatchField.C:118-125); brae's fixedGradient and mixed patches evaluate at start-up (OpenFOAM's uniformFixedGradient against fixedGradient alone differs by the same figures); the start-from-value hook covers fixed-value patches only (job 6712045); the three-entry arm's cause not measured
 rhoCentralFoam/atmBoundaryLayerInletK	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
 rhoCentralFoam/atmBoundaryLayerInletOmega	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
 rhoCentralFoam/atmBoundaryLayerInletVelocity	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
 rhoCentralFoam/atmNutkWallFunction	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
+rhoCentralFoam/copiedFixedValue	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/cyclic	refused by name: rhoCentralFoam runs no cyclic mesh patch (rhoCentralControls.cu) (job 6703926)
 rhoCentralFoam/cyclicSlip	refused by name: rhoCentralFoam runs no cyclic mesh patch (rhoCentralControls.cu) (job 6703296)
+rhoCentralFoam/directionMixed	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/externalWallHeatFluxTemperature	refused by rhoCentralFoam's own boundary-condition list (job 6700032)
 rhoCentralFoam/extrapolatedCalculated	refused by name: rhoCentralFoam's compressible RAS carries calculated and nutkWallFunction on nut (job 6703296)
 rhoCentralFoam/fanPressure	the inline Function1 form `fanCurve table (...)` is not parsed (job 6700032)
+rhoCentralFoam/fixedInternalValue	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
+rhoCentralFoam/fixedMean	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
+rhoCentralFoam/fixedMeanOutletInlet	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/nonuniformTransformCyclic	refused by name: rhoCentralFoam runs no cyclic mesh patch (rhoCentralControls.cu) (job 6703296)
 rhoCentralFoam/permeableAlphaPressureInletOutletVelocity	refused by rhoCentralFoam's own boundary-condition list (job 6700032)
 rhoCentralFoam/porousBafflePressure	fixture: OpenFOAM's right and wrong forms come out identical on this fixture (premise 0), to investigate (local premise run)
+rhoCentralFoam/uniformFixedGradient	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
+rhoCentralFoam/uniformFixedValue	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/uniformJump	fixture: OpenFOAM's right and wrong forms come out identical on this fixture (premise 0), to investigate (local premise run)
+rhoCentralFoam/uniformMixed	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoSimpleFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 7.406e-03 (k bottom), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
+rhoSimpleFoam/copiedFixedValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+rhoSimpleFoam/directionMixed	refused by name in the reader (foam_field_reader.cuh, directionMixed; job 6713409); it crashed on an unnamed stod before
+rhoSimpleFoam/fixedInternalValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+rhoSimpleFoam/fixedMean	refused by name: frozen_bc_guard.cuh (fixedMean is not updated on this driver; job 6712045)
+rhoSimpleFoam/fixedMeanOutletInlet	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
 rhoSimpleFoam/freestream	gate 6.035e-06 (k bottom, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
 rhoSimpleFoam/freestreamPressure	gate 2.830e-05 (alphat outlet, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
 rhoSimpleFoam/freestreamVelocity	gate 2.830e-05 (alphat outlet, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
@@ -30,9 +56,19 @@ rhoSimpleFoam/maxwellSlipU	refused by name (unsupported BC type, job 6711691): n
 rhoSimpleFoam/porousBafflePressure	fixture: OpenFOAM's own rhoSimpleFoam diverges on it (jump -1e300 at step 20), to resize (local premise run)
 rhoSimpleFoam/smoluchowskiJumpT	refused by name (unsupported BC type, job 6711691): ported with maxwellSlipU
 rhoSimpleFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
+rhoSimpleFoam/uniformFixedGradient	gate 8.927e-05 (T_top), 1.019e-07 (U_outlet): OpenFOAM keeps the file's value until the first update (uniformFixedGradientFvPatchField.C:74-82, uniformMixedFvPatchField.C:118-125); brae's fixedGradient and mixed patches evaluate at start-up (OpenFOAM's uniformFixedGradient against fixedGradient alone differs by the same figures); the start-from-value hook covers fixed-value patches only (job 6712045)
+rhoSimpleFoam/uniformInletOutlet	T_inlet arm gate 3.681e-03 (U internal; 5.244e-05 on the inlet), cause not found (job 6712045)
 rhoSimpleFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
+rhoSimpleFoam/uniformMixed	gate 1.669e-04 (T_top), 8.914e-05 (gradient arm): OpenFOAM keeps the file's value until the first update (uniformFixedGradientFvPatchField.C:74-82, uniformMixedFvPatchField.C:118-125); brae's fixedGradient and mixed patches evaluate at start-up (OpenFOAM's uniformFixedGradient against fixedGradient alone differs by the same figures); the start-from-value hook covers fixed-value patches only (job 6712045)
 simpleFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 7.819e+00 (p internal; on top 7.369e-03), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
 simpleFoam/codedMixed	brae compiles codedMixed in its own grammar (out, vf), not OpenFOAM's refValue()/refGrad()/valueFraction(): NVRTC refuses the snippet (job 6709462, OpenFOAM in of2412dev.sif)
+simpleFoam/copiedFixedValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+simpleFoam/directionMixed	refused by name in the reader (foam_field_reader.cuh, directionMixed; job 6713409); it crashed on an unnamed stod before
+simpleFoam/fixedInternalValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+simpleFoam/fixedMean	refused by name: frozen_bc_guard.cuh (fixedMean is not updated on this driver; job 6712045)
+simpleFoam/fixedMeanOutletInlet	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
 simpleFoam/porousBafflePressure	refused by name: ported in interFoam's host loop only, the pair not coupled on this path (job 6703484)
 simpleFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
+simpleFoam/uniformFixedGradient	gate 1.588e-02 (p_inlet), 3.178e-03 (U_outlet): OpenFOAM keeps the file's value until the first update (uniformFixedGradientFvPatchField.C:74-82, uniformMixedFvPatchField.C:118-125); brae's fixedGradient and mixed patches evaluate at start-up (OpenFOAM's uniformFixedGradient against fixedGradient alone differs by the same figures); the start-from-value hook covers fixed-value patches only (job 6712045)
 simpleFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
+simpleFoam/uniformMixed	gate 4.649e-02 (three-entry arm), 1.588e-02 (gradient arm): OpenFOAM keeps the file's value until the first update (uniformFixedGradientFvPatchField.C:74-82, uniformMixedFvPatchField.C:118-125); brae's fixedGradient and mixed patches evaluate at start-up (OpenFOAM's uniformFixedGradient against fixedGradient alone differs by the same figures); the start-from-value hook covers fixed-value patches only (job 6712045); the three-entry arm's cause not measured
