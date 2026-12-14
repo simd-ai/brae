@@ -20,6 +20,7 @@ interFoam/freestream	job 6709194 (gate 1.814e-10, U outlet; interFoam unit 2 b0f
 interFoam/freestreamPressure	job 6709194 (gate 1.015e-09, U top; interFoam unit 2 b0fa6d84)
 interFoam/freestreamVelocity	job 6709194 (gate 1.015e-09, U top; interFoam unit 2 b0fa6d84)
 interFoam/inletOutlet	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)
+interFoam/interfaceCompression	job 6714335 (gate 1.892e-09, U top; control 8.310e-02 / 5.571e-01; outlet p_rgh fixedValue, 5ac75db0)
 interFoam/kqRWallFunction	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)
 interFoam/mixed	job 6706493 (gate 4.705e-10, U outlet; integrated stack 2ce2d697)
 interFoam/movingWallVelocity	job 6703074 (ctest, harness 71c9aad4 on develop b4476d2c)

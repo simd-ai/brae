@@ -6,7 +6,6 @@ interFoam/directionMixed	refused by name in the reader (foam_field_reader.cuh, d
 interFoam/fixedInternalValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
 interFoam/fixedMean	refused by name: frozen_bc_guard.cuh (fixedMean is not updated on this driver; job 6712045)
 interFoam/fixedMeanOutletInlet	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
-interFoam/interfaceCompression	fixture: p_rgh fixedValue at the outlet now (premise 8.4e-02 / 5.8e-01), to rerun; with the fixture's fixedFluxPressure the dam front made U's outlet switch turn on round-off (U outlet 1.261e-02, job 6711137)
 interFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 interFoam/uniformFixedGradient	U_outlet arm (vector gradient) gate 8.673e-01 with the wrong form 8.746e-01 away: brae runs neither; cause not found; the p_rgh arm passes at 6.127e-11 (job 6712045)
 interFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
