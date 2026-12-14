@@ -25,7 +25,7 @@ pimpleFoam/uniformMixed	gate 1.076e-02 (three-entry arm), 1.394e-05 (gradient ar
 rhoCentralFoam/atmBoundaryLayerInletK	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
 rhoCentralFoam/atmBoundaryLayerInletOmega	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
 rhoCentralFoam/atmBoundaryLayerInletVelocity	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
-rhoCentralFoam/atmNutkWallFunction	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
+rhoCentralFoam/atmNutkWallFunction	arm nut_walls green, 4.256e-12 (alphat top, job 6711069, rcf unit); arm nut_walls_unbounded (07cf69fe) not yet run on rhoCentralFoam
 rhoCentralFoam/copiedFixedValue	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/cyclic	refused by name: rhoCentralFoam runs no cyclic mesh patch (rhoCentralControls.cu) (job 6703926)
 rhoCentralFoam/cyclicSlip	refused by name: rhoCentralFoam runs no cyclic mesh patch (rhoCentralControls.cu) (job 6703296)
