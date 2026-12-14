@@ -1,9 +1,10 @@
 # Rows whose gate is red, so tests/cmake/bc_rows.cmake does not register them: the row, then why (the job it was
 # measured in). A row moves to green.txt when its gate passes on Arrhenius.
-interFoam/interfaceCompression	fixture reworked to witness the per-step update (a dam front reaches the outlet; frozen form 0.58 away), to rerun; it passed the old fixture, which could not tell the update from a frozen patch (job 6706493)
-interFoam/outletInlet	fixture changed: p_rgh fixedValue at the outlet (premise 0.35, smallest outlet |phi| 2e-6 at 0.2 s), to rerun; with the fixture's fixedFluxPressure, phi_b was pinned to Sf&U_b = 0 and U's inletOutlet flipped on the sign of round-off (OpenFOAM did not reproduce itself from its own 0.17 write; alpha 6.886e-01, job 6706493)
+interFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 9.483e-04 (k bottom), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
+interFoam/interfaceCompression	fixture: p_rgh fixedValue at the outlet now (premise 8.4e-02 / 5.8e-01), to rerun; with the fixture's fixedFluxPressure the dam front made U's outlet switch turn on round-off (U outlet 1.261e-02, job 6711137)
 interFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 interFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
+pimpleFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 9.505e+00 (p internal; on top 7.271e-03), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
 pimpleFoam/codedMixed	brae compiles codedMixed in its own grammar (out, vf), not OpenFOAM's refValue()/refGrad()/valueFraction(): NVRTC refuses the snippet (job 6709462, OpenFOAM in of2412dev.sif)
 pimpleFoam/freestream	gate 2.738e-03 (k internal, job 6711691), not localised
 pimpleFoam/porousBafflePressure	refused by name: ported in interFoam's host loop only, the pair not coupled on this path (job 6703484)
@@ -21,6 +22,7 @@ rhoCentralFoam/nonuniformTransformCyclic	refused by name: rhoCentralFoam runs no
 rhoCentralFoam/permeableAlphaPressureInletOutletVelocity	refused by rhoCentralFoam's own boundary-condition list (job 6700032)
 rhoCentralFoam/porousBafflePressure	fixture: OpenFOAM's right and wrong forms come out identical on this fixture (premise 0), to investigate (local premise run)
 rhoCentralFoam/uniformJump	fixture: OpenFOAM's right and wrong forms come out identical on this fixture (premise 0), to investigate (local premise run)
+rhoSimpleFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 7.406e-03 (k bottom), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
 rhoSimpleFoam/freestream	gate 6.035e-06 (k bottom, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
 rhoSimpleFoam/freestreamPressure	gate 2.830e-05 (alphat outlet, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
 rhoSimpleFoam/freestreamVelocity	gate 2.830e-05 (alphat outlet, job 6711691); iteration 1 matches to ~1e-12 but p on the freestreamPressure face (2.6e-08); from iteration 2 it spreads (job 6711094 against local OpenFOAM); candidates: the face value after p.relax(), the instant of Up under compressible
@@ -29,6 +31,7 @@ rhoSimpleFoam/porousBafflePressure	fixture: OpenFOAM's own rhoSimpleFoam diverge
 rhoSimpleFoam/smoluchowskiJumpT	refused by name (unsupported BC type, job 6711691): ported with maxwellSlipU
 rhoSimpleFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
 rhoSimpleFoam/uniformJump	uniformJump is not implemented (unsupported BC type) (job 6703484)
+simpleFoam/atmNutkWallFunction	arm nut_walls_unbounded (boundNut left at its default false, z0 1e-300, so OpenFOAM's wall nut is negative, about -0.7 nu): gate 7.819e+00 (p internal; on top 7.369e-03), while the wrong form (boundNut true) is 0.8 away too, so brae runs neither; arm nut_walls (the law of the wall) passes. To localise: what reads a negative wall nut (job 6711137)
 simpleFoam/codedMixed	brae compiles codedMixed in its own grammar (out, vf), not OpenFOAM's refValue()/refGrad()/valueFraction(): NVRTC refuses the snippet (job 6709462, OpenFOAM in of2412dev.sif)
 simpleFoam/porousBafflePressure	refused by name: ported in interFoam's host loop only, the pair not coupled on this path (job 6703484)
 simpleFoam/timeVaryingMappedFixedValue	two boundaryData times refused (brae holds one directory) (job 6700032)
