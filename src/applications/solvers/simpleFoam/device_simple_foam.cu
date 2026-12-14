@@ -2583,27 +2583,6 @@ SimplecSnGrad simplecSnGrad(
 
     namespace
     {
-    // dst[i] = cell[faceCell[i]] wherever the face is extrapolated (bcType 0) with a nonzero gradient: a fixedGradient
-    // face, whose descriptor value is cell + gradient/deltaCoeffs
-    __global__ void gradientFacesCellValueK(
-        int n,
-        const label* __restrict__ bcType,
-        const label* __restrict__ faceCell,
-        const scalar* __restrict__ refGrad,
-        const scalar* __restrict__ cell,
-        scalar* __restrict__ dst)
-    {
-        const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i >= n)
-        {
-            return;
-        }
-        if (bcType[i] == 0 && refGrad[i] != scalar(0))
-        {
-            dst[i] = cell[faceCell[i]];
-        }
-    }
-
     // dst[i] = src[i] wherever mask[i]
     __global__ void takeMaskedK(
         int n,
@@ -4471,34 +4450,6 @@ SimplecSnGrad simplecSnGrad(
         // itself, so this is what pEqn.H's fvc::flux(HbyA) sees on the wedge planes -- and it makes that
         // flux identically zero, as the constraint requires.
         if (hasWedge_) deviceWedgeFaceValue(dbU_, HbyA[0], HbyA[1], HbyA[2], hxb, hyb, hzb);
-        // ...and on a fixedGradient U face HbyA_b is rAU*UEqn.H()'s own patch value, extrapolatedCalculated (fvMatrix.C
-        // A() and H()), i.e. the CELL's HbyA: fixedGradient is assignable (fvPatchField.H default), so constrainHbyA leaves
-        // it (constrainHbyA.C:57-67). U's descriptor gave HbyA_c + gradient/deltaCoeffs, and phiHbyA_b that much too large.
-        // MEASURED on the bc_rows rho fixture's fixedGradient U_outlet row (gradient (4 0 0)), every iteration written:
-        // iteration 1 U 1.2e-04 and the outlet flux 8.7e-05 from OpenFOAM, T within 9.4e-13 (Arrhenius 6704680). rhoSimpleFoam
-        // only here; the incompressible drivers share the evaluation. CONTROL BRAE_CONTROL_RHO_FIXED_GRADIENT_HBYA_DESCRIPTOR=1:
-        // HbyA_b through U's descriptor, as before.
-        static const bool fgHbyADescriptor = std::getenv("BRAE_CONTROL_RHO_FIXED_GRADIENT_HBYA_DESCRIPTOR") != nullptr;
-        if (compressible_ && !fgHbyADescriptor)
-        {
-            DeviceBuffer<scalar>* hb[3] = {&hxb, &hyb, &hzb};
-            for (int k = 0; k < 3; ++k)
-            {
-                const DeviceBoundary& c = dbU_.comp[k];
-                if (c.n == 0 || c.refGrad.size() != static_cast<std::size_t>(c.n))
-                {
-                    continue;
-                }
-                gradientFacesCellValueK<<<nBlocks(c.n), TPB>>>(
-                    c.n,
-                    c.bcType.data(),
-                    c.faceCell.data(),
-                    c.refGrad.data(),
-                    HbyA[k].data(),
-                    hb[k]->data());
-                cudaCheck(cudaGetLastError(), "fixedGradient HbyA_b");
-            }
-        }
         // constrainHbyA at mixed velocity faces (OF resets phiHbyA_b = U_b.Sf at fixesValue patches): use U_b not HbyA_b.
         if (hasMixed_) deviceConstrainMixedHbyA(dbU_, Uk_[0], Uk_[1], Uk_[2], hxb, hyb, hzb);
         // ...and those are U's STORED patch values (constrainHbyA.C:58-69, HbyAbf[patchi] = U.boundaryField()[patchi]), what
@@ -4559,7 +4510,9 @@ SimplecSnGrad simplecSnGrad(
         // (fvMatrix.C:1321, :1335-1340), not the cell plus gradient/deltaCoeffs U's descriptor gave above, which put
         // g/deltaCoeffs*Sf more on every face of phiHbyA. MEASURED on the bc_rows channel's outlet (U fixedGradient
         // (2 0 0), 0.05 m cells, p fixedValue 0): p 0.205 (simpleFoam) and 0.397 (pimpleFoam) from OpenFOAM at step 20, a
-        // near-uniform 0.25 offset set at the outlet column (Arrhenius 6698956).
+        // near-uniform 0.25 offset set at the outlet column (Arrhenius 6698956); on rhoSimpleFoam's (gradient (4 0 0))
+        // iteration 1 was U 1.2e-04 and the outlet flux 8.7e-05 from OpenFOAM (Arrhenius 6704680). Every driver on this
+        // solver takes it, rhoSimpleFoam included.
         // CONTROL BRAE_CONTROL_FIXED_GRADIENT_HBYA_DESCRIPTOR=1: through U's descriptor, as before.
         static const bool fgHbyADescriptor = std::getenv("BRAE_CONTROL_FIXED_GRADIENT_HBYA_DESCRIPTOR") != nullptr;
         if (hasFixedGradientU_ && !fgHbyADescriptor)
