@@ -299,8 +299,9 @@ SimplecSnGrad simplecSnGrad(
 
     namespace
     {
-    // the device boundary faces (uncoupled patches in order, the device boundary's layout) of `f`'s
-    // timeVaryingMappedFixedValue patches that start from the file's value, and their mapped values per component
+    // the device boundary faces (uncoupled patches in order, the device boundary's layout) of `f`'s patches that start
+    // from the file's value (fvPatchField::startFromValue: timeVaryingMappedFixedValue, uniformNormalFixedValue,
+    // rotatingWallVelocity), and the values their first update gives, per component
     template <typename T>
     bool collectMappedStart(
         const GeometricField<T>& f,
@@ -315,10 +316,10 @@ SimplecSnGrad simplecSnGrad(
             {
                 continue;
             }
-            const auto* tvm = dynamic_cast<const TimeVaryingMappedPatchField<T>*>(f.boundary[pi].get());
-            if (tvm && tvm->startPending())
+            const fvPatchField<T>& pf = *f.boundary[pi];
+            if (pf.startPending())
             {
-                const std::vector<T>& mv = tvm->mappedValues();
+                const std::vector<T>& mv = pf.firstUpdateValues();
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
                     idx.push_back(off + i);
@@ -722,6 +723,28 @@ SimplecSnGrad simplecSnGrad(
                 hasInletOutletU_ = true;
                 break;
             }
+        // U's fixedGradient faces, where HbyA keeps its own extrapolated value (see fgHbyAMaskU_)
+        {
+            std::vector<label> fg;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const bool isFg = dynamic_cast<const FixedGradientPatchField<vector>*>(U.boundary[pi].get()) != nullptr
+                               && U.boundary[pi]->assignable();
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    fg.push_back(isFg ? 1 : 0);
+                }
+                hasFixedGradientU_ = hasFixedGradientU_ || (isFg && fvp[pi].size > 0);
+            }
+            if (hasFixedGradientU_)
+            {
+                fgHbyAMaskU_.copyFrom(fg);
+            }
+        }
         // any freestreamVelocity/Pressure (mixed) far-field patch present -> run the per-step valueFraction update.
         // A wedge also reports category 5 and must NOT count: its valueFraction is geometry, not a flux sign
         // (see the mixedMask comment in buildDeviceVectorBoundary), so a purely axisymmetric case has no
@@ -970,6 +993,45 @@ SimplecSnGrad simplecSnGrad(
                                          + std::to_string(ub[0].size()) + " faces against "
                                          + std::to_string(dbU_.comp[0].n) + ")");
             for (int k = 0; k < 3; ++k) UbRead_[k].copyFrom(ub[k]);
+            // ...and the value whose (v - U_c)*deltaCoeffs is each face's snGrad() as its dictionary constructor leaves the
+            // coefficients, for the patch half of validate()'s fvc::grad(U): gaussGrad::correctBoundaryConditions takes the
+            // patch's snGrad() (gaussGrad.C:157-167), which a mixed patch forms from valueFraction, refValue and refGrad
+            // (mixedFvPatchField.C:255-263, directionMixedFvPatchField.C:139-153), not from the stored value. The constructors
+            // of inletOutlet (inletOutletFvPatchField.C:77-79), outletInlet (outletInletFvPatchField.C:77-79) and
+            // pressureInletOutletVelocity (pressureInletOutletVelocityFvPatchVectorField.C:95-96) leave valueFraction 0 and
+            // refGrad 0, so the snGrad is 0 until the first updateCoeffs whatever value was read: the cell's value here. Every
+            // other face keeps its value as read (fixedValue's snGrad is value-based, fvPatchField.C; atmBoundaryLayerInlet's
+            // valueFraction 1 with value = refValue under initABL). MEASURED on the bc_rows simpleFoam/uniformTotalPressure
+            // restart from iteration 10: OpenFOAM's own restart left its continuous run by p 3.1e-06 at iteration 11 (a local
+            // v2412 run), brae's restart equalled brae's continuous one exactly, 2.3e-08 off OpenFOAM's restart at step 20
+            // (Arrhenius 6700032). CONTROL BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1: the value as read, as before.
+            static const bool snAsRead = std::getenv("BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ") != nullptr;
+            std::vector<scalar> sn[3] = {ub[0], ub[1], ub[2]};
+            label bi = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const fvPatchField<vector>& pf = *U.boundary[pi];
+                const int cat = pf.bcCategory();
+                const bool zeroCoeffs = (cat == 6) || ((cat == 3 || cat == 4) && !pf.constructedFullyFixed());
+                for (label i = 0; i < fvp[pi].size; ++i, ++bi)
+                {
+                    if (zeroCoeffs && !snAsRead)
+                    {
+                        const vector& uc = U.internal[fvp[pi].faceCells[i]];
+                        sn[0][bi] = uc.x;
+                        sn[1][bi] = uc.y;
+                        sn[2][bi] = uc.z;
+                    }
+                }
+            }
+            for (int k = 0; k < 3; ++k)
+            {
+                UbReadSn_[k].copyFrom(sn[k]);
+            }
         }
         // any pressureInletOutletVelocity (directionMixed) U patch present -> run its per-step updateCoeffs.
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -1349,11 +1411,13 @@ SimplecSnGrad simplecSnGrad(
             {
                 dbK_   = buildDeviceBoundary(*k, fvp, g);        // SA: the "k" slot holds nuTilda
                 dk_.copyFrom(k->internal);
+                ioFreshCtor_[0] = ioFreshAtConstruction(*k, fvp);
                 mappedStartPending_[2] = collectMappedStart(*k, fvp, mappedStartIdx_[2], mappedStartVal_[2]);
                 if (!ctl_.sa)
                 {
                     dbEps_ = buildDeviceBoundary(*eps, fvp, g);
                     de_.copyFrom(eps->internal);   // 2nd scalar (omega/eps); SA has none
+                    ioFreshCtor_[1] = ioFreshAtConstruction(*eps, fvp);
                     mappedStartPending_[3] = collectMappedStart(*eps, fvp, mappedStartIdx_[3], mappedStartVal_[3]);
                 }
                 if (ctl_.sst || ctl_.sa)
@@ -2365,10 +2429,13 @@ SimplecSnGrad simplecSnGrad(
         if (ctl_.gradULimitK > 0.0 && !sstNutUnlimited)
             deviceCellLimitGradU(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUs, ctl_.gradULimitK,
                                  hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, asRead);
+        // the patch snGrad from the constructor's coefficients while U's values are as read (UbReadSn_, set beside UbRead_)
+        const DeviceBuffer<scalar>* readSn[3] = {&UbReadSn_[0], &UbReadSn_[1], &UbReadSn_[2]};
+        const DeviceBuffer<scalar>* const* asReadSn = (asRead && UbReadSn_[0].size()) ? readSn : asRead;
         deviceSSTNutBoundary(dbU_, kBs, omBs, y_,   // CELL wall distance (bndY_ is 0 off-wall)
                              compressible_ ? &nuWallBnd_ : nullptr, ctl_.nu,
                              gradUs, nC_, Uk_[0], Uk_[1], Uk_[2],
-                             nutCalcMask_, ctl_.ksstCoeffs, dnut_, nutBnd, asRead);
+                             nutCalcMask_, ctl_.ksstCoeffs, dnut_, nutBnd, asReadSn);
     }
 
     // correctNut's nut_.correctBoundaryConditions() on the faces of every patch that is not a wall: each face takes what its
@@ -2974,6 +3041,7 @@ SimplecSnGrad simplecSnGrad(
             for (int k = 0; k < 3; ++k)
             {
                 UbRead_[k] = DeviceBuffer<scalar>();
+                UbReadSn_[k] = DeviceBuffer<scalar>();
             }
         }
         // inletOutlet BCs: resolve each IO face to fixedValue|zeroGradient from the PREVIOUS step's boundary flux
@@ -3167,6 +3235,7 @@ SimplecSnGrad simplecSnGrad(
                 for (int k = 0; k < 3; ++k)
                 {
                     UbRead_[k] = DeviceBuffer<scalar>();
+                    UbReadSn_[k] = DeviceBuffer<scalar>();
                 }
             }
         }
@@ -4485,6 +4554,30 @@ SimplecSnGrad simplecSnGrad(
         // non-assignable patch, NOT the projected HbyA. Project the cell U (HbyA_b = U_c - n(n.U_c) = U_b), matching
         // OF byte-for-byte and the mixed path above (both use U_b). Wall flux is still exactly 0 (normal removed).
         if (hasSym_) deviceConstrainSymmetryHbyA(dbU_, Uk_[0], Uk_[1], Uk_[2], hxb, hyb, hzb);
+        // ...and at fixedGradient, assignable too (fvPatchField.H:193, which fixedGradientFvPatchField.H does not
+        // override, so constrainHbyA.C:56-69 leaves it): HbyA_b is rAU*UEqn.H()'s own extrapolated cell value
+        // (fvMatrix.C:1321, :1335-1340), not the cell plus gradient/deltaCoeffs U's descriptor gave above, which put
+        // g/deltaCoeffs*Sf more on every face of phiHbyA. MEASURED on the bc_rows channel's outlet (U fixedGradient
+        // (2 0 0), 0.05 m cells, p fixedValue 0): p 0.205 (simpleFoam) and 0.397 (pimpleFoam) from OpenFOAM at step 20, a
+        // near-uniform 0.25 offset set at the outlet column (Arrhenius 6698956).
+        // CONTROL BRAE_CONTROL_FIXED_GRADIENT_HBYA_DESCRIPTOR=1: through U's descriptor, as before.
+        static const bool fgHbyADescriptor = std::getenv("BRAE_CONTROL_FIXED_GRADIENT_HBYA_DESCRIPTOR") != nullptr;
+        if (hasFixedGradientU_ && !fgHbyADescriptor)
+        {
+            DeviceBuffer<scalar>* hb[3] = {&hxb, &hyb, &hzb};
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBuffer<scalar> c;
+                deviceGatherPatchInternal(dbU_.comp[k], HbyA[k], c);
+                const int n = static_cast<int>(hb[k]->size());
+                takeMaskedK<<<nBlocks(n), TPB>>>(
+                    n,
+                    fgHbyAMaskU_.data(),
+                    c.data(),
+                    hb[k]->data());
+                cudaCheck(cudaGetLastError(), "fixedGradient HbyA");
+            }
+        }
         if (stageDumpActive() && stageDumpFirstOnly("HbyAb")) stageDump3("stage_HbyAb", hxb, hyb, hzb);
         DeviceBuffer<scalar> phiHb;
         deviceBoundaryFlux(dm,hxb,hyb,hzb,phiHb);
@@ -6264,6 +6357,27 @@ SimplecSnGrad simplecSnGrad(
         makeFluxRelative(fvp_, dm_.nInternalFaces);
     }
 
+    // 1 on an inletOutlet face of f whose dictionary constructor leaves valueFraction 0, on the uncoupled boundary layout
+    std::vector<label> DeviceSimpleSolver::ioFreshAtConstruction(
+        const GeometricField<scalar>& f,
+        const std::vector<FvPatch>& fvp)
+    {
+        std::vector<label> fresh;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const bool isFresh = f.boundary[pi]->bcCategory() == 3 && !f.boundary[pi]->constructedFullyFixed();
+            for (label i = 0; i < fvp[pi].size; ++i)
+            {
+                fresh.push_back(isFresh ? 1 : 0);
+            }
+        }
+        return fresh;
+    }
+
     void DeviceSimpleSolver::enterOpenFoamUpdatePoints()
     {
         if (ofUpdatePoints_)
@@ -6281,8 +6395,29 @@ SimplecSnGrad simplecSnGrad(
         static const bool turbSwitchAtMomentum = std::getenv("BRAE_CONTROL_TURB_SWITCH_AT_MOMENTUM") != nullptr;
         if (!turbSwitchAtMomentum && switchesAtTurbulenceCorrection(ctl_) && ioStoredEnabled())
         {
-            dbK_.ioFresh.copyFrom(dbK_.ioMask.host());
-            dbEps_.ioFresh.copyFrom(dbEps_.ioMask.host());
+            // ...but not a face whose constructor fixed it (valueFraction 1, atmBoundaryLayerInletK and Omega): its snGrad() is
+            // (refValue - cell)*deltaCoeffs from the start, which a fresh face's 0 replaced in F1's CDkOmega at the first
+            // turbulence correction. MEASURED on the bc_rows atmBoundaryLayerInlet rows (k and omega ABL inlets, kOmegaSST):
+            // simpleFoam p 1.8e-05, pimpleFoam k 3.1e-04, the pimpleFoam error a pulse leaving the inlet at the first step;
+            // the kEpsilon rows, which have no F1, at 1e-11 (Arrhenius 6698956, 6703936).
+            // CONTROL BRAE_CONTROL_IO_FRESH_ALL=1: every inletOutlet face fresh, as before.
+            static const bool freshAll = std::getenv("BRAE_CONTROL_IO_FRESH_ALL") != nullptr;
+            if (freshAll || ioFreshCtor_[0].empty())
+            {
+                dbK_.ioFresh.copyFrom(dbK_.ioMask.host());
+            }
+            else
+            {
+                dbK_.ioFresh.copyFrom(ioFreshCtor_[0]);
+            }
+            if (freshAll || ioFreshCtor_[1].empty())
+            {
+                dbEps_.ioFresh.copyFrom(dbEps_.ioMask.host());
+            }
+            else
+            {
+                dbEps_.ioFresh.copyFrom(ioFreshCtor_[1]);
+            }
         }
         ofUpdatePoints_ = true;
     }
