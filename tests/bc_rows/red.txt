@@ -1,6 +1,7 @@
 # Rows whose gate is red, so tests/cmake/bc_rows.cmake does not register them: the row, then why (the job it was
 # measured in). A row moves to green.txt when its gate passes on Arrhenius.
 interFoam/copiedFixedValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
+interFoam/cyclicPeriodicAMI	refused by name at start-up (inter_case_cpp.cu: "its coupling is not attached"): interFoam's loops carry a translational cyclic and cyclicAMI, not the periodic AMI's tiled weights (job 6737824)
 interFoam/directionMixed	refused by name in the reader (foam_field_reader.cuh, directionMixed; job 6713409); it crashed on an unnamed stod before
 interFoam/fixedInternalValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
 interFoam/fixedMean	refused by name: frozen_bc_guard.cuh (fixedMean is not updated on this driver; job 6712045)
@@ -30,6 +31,9 @@ rhoCentralFoam/atmBoundaryLayerInletVelocity	refused by rhoCentralFoam's own bou
 rhoCentralFoam/atmNutkWallFunction	arm nut_walls green, 4.256e-12 (job 6711069); arm nut_walls_unbounded needs fix3's underflow reading (OpenFOAM reads z0 1e-300 as 0), to run on the integrated stack
 rhoCentralFoam/copiedFixedValue	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/cyclic	refused by name: rhoCentralFoam runs no cyclic mesh patch (rhoCentralControls.cu) (job 6703926)
+rhoCentralFoam/cyclicACMI	refused by name (rhoCentralControls.cu): rhoCentralFoam's flux kernel takes internal and boundary faces only, no coupled pair (job 6737824)
+rhoCentralFoam/cyclicAMI	refused by name (rhoCentralControls.cu): rhoCentralFoam's flux kernel takes internal and boundary faces only, no coupled pair (job 6737824)
+rhoCentralFoam/cyclicPeriodicAMI	refused by name (rhoCentralControls.cu): rhoCentralFoam's flux kernel takes internal and boundary faces only, no coupled pair (job 6737824)
 rhoCentralFoam/cyclicSlip	refused by name: rhoCentralFoam runs no cyclic mesh patch (rhoCentralControls.cu) (job 6703296)
 rhoCentralFoam/cylindricalInletVelocity	premise passes; brae refused at rhoCentralFoam's start-up on the vin tree (before the rcf unit); to rerun on the integrated stack (job 6716067)
 rhoCentralFoam/directionMixed	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
