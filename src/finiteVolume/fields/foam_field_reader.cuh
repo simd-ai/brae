@@ -24,6 +24,7 @@
 #include <vector>
 #include <filesystem>
 #include <map>
+#include <utility>
 
 namespace brae {
 
@@ -192,6 +193,22 @@ struct PatchFieldData
     scalar         roughCsUniformValue = 0;
     std::vector<scalar> roughCsValues;
     std::string    roughFormError;
+    // nutURoughWallFunction's three roughness entries, each `dict.get<scalar>` (MUST_READ,
+    // nutURoughWallFunctionFvPatchScalarField.C:277-279), and atmNutWallFunction's z0Min (getCheckOrDefault SMALL, >= 0,
+    // atmNutWallFunctionFvPatchScalarField.C:165-172). The has* flags let the factory refuse a missing one by name.
+    bool           hasRoughnessHeight = false;
+    scalar         roughnessHeight = 0;
+    bool           hasRoughnessConstant = false;
+    scalar         roughnessConstant = 0;
+    bool           hasRoughnessFactor = false;
+    scalar         roughnessFactor = 0;
+    bool           hasZ0Min = false;
+    scalar         z0Min = 0;
+    // Whether the entry named `tolerance` and `boundNut` at all: nutURoughWallFunction's tolerance defaults to 1e-4 (.C:281)
+    // where nutUSpalding's is 0.01, and atmNutUWallFunction's boundNut to true (atmNutUWallFunctionFvPatchScalarField.C:152)
+    // where atmNutk's is false, so the reader's one default cannot stand for both
+    bool           hasNutTolerance = false;
+    bool           hasAtmBoundNut = false;
     bool           vfUniform        = false;
     scalar         vfUniformValue   = 0;
     std::vector<scalar> vfValues;
@@ -431,6 +448,14 @@ struct PatchFieldData
     // log form to the VISCOUS one AND drops that face's wall production entirely -- see kEpsilon_cpp.
     bool   epsLowRe = false;
     vector ablFlowDir{1, 0, 0}, ablZDir{0, 0, 1};
+    // whether an atmBoundaryLayerInlet* entry named each of the profile's entries. atmBoundaryLayer's dictionary
+    // constructor reads all six with no default (atmBoundaryLayer.C:75-80: Function1::New for flowDir, zDir, Uref and Zref,
+    // PatchFunction1::New for z0 and d), so OpenFOAM stops at the read without one; the defaults above never stand in.
+    bool   hasAblFlowDir = false;
+    bool   hasAblZDir = false;
+    bool   hasAblUref = false;
+    bool   hasAblZref = false;
+    bool   hasAblD = false;
     // THE GENERIC FAMILY (unit U14). uniformFixedGradient, uniformInletOutlet, uniformMixed and scaledFixedValue with
     // their Function1s in a constant form ARE fixedGradient, inletOutlet, mixed and fixedValue: each one's updateCoeffs
     // sets its base class's coefficients from the Function1 at the current time and calls the base's
@@ -577,7 +602,7 @@ template <>
 inline scalar readBareFoamValue<scalar>(TokenStream& ts, const std::string& first)
 {
     (void)ts;
-    return static_cast<scalar>(std::strtod(first.c_str(), nullptr));
+    return static_cast<scalar>(foamRoundUnderflow(std::strtod(first.c_str(), nullptr)));
 }
 
 template <>
@@ -1338,6 +1363,7 @@ inline FieldData<T> readField(const std::string& path)
                     // keys parse always; the generic-named ones (d/kappa/Cmu) only when this is an ABL entry.
                     else if (key == "Uref")
                     {
+                        p.hasAblUref = true;
                         if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
                         {
                             p.ablUref = ts.nextScalar();
@@ -1346,6 +1372,7 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "Zref")
                     {
+                        p.hasAblZref = true;
                         if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
                         {
                             p.ablZref = ts.nextScalar();
@@ -1371,6 +1398,7 @@ inline FieldData<T> readField(const std::string& path)
                     {
                         const std::string v = ts.next();
                         p.atmBoundNut = ofSwitchToken(v, "boundNut");
+                        p.hasAtmBoundNut = true;
                         ts.expect(";");
                     }
                     else if (key == "lowReCorrection")   // epsilonWallFunction: resolved-sublayer branch
@@ -1381,6 +1409,8 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "flowDir" || key == "zDir")
                     {
+                        if (key == "flowDir") p.hasAblFlowDir = true;
+                        else p.hasAblZDir = true;
                         if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
                         {
                             ts.expect("(");
@@ -1393,6 +1423,7 @@ inline FieldData<T> readField(const std::string& path)
                     }
                     else if (key == "d" && p.hasABL)
                     {
+                        p.hasAblD = true;
                         if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
                         {
                             p.ablD = ts.nextScalar();
@@ -1456,6 +1487,7 @@ inline FieldData<T> readField(const std::string& path)
                         if (key == "tolerance")
                         {
                             p.nutTolerance = v;
+                            p.hasNutTolerance = true;
                         }
                         else
                         {
@@ -2022,7 +2054,7 @@ inline FieldData<T> readField(const std::string& path)
                         }
                         if (isFoamNumber(w))
                         {
-                            p.geomF1[key] = Function1::constant(std::stod(w));
+                            p.geomF1[key] = Function1::constant(foamReadScalar(w));
                             ts.expect(";");
                         }
                         else if (w == "table" || w == "polynomial")
@@ -2084,7 +2116,7 @@ inline FieldData<T> readField(const std::string& path)
                                 "brae: rotatingWallVelocity on patch " + p.name + " gives `omega` starting `" + w
                                 + "`. It is a Function1 of time and brae reads `constant <value>` and a bare "
                                 "value; refusing rather than holding a varying rate fixed.");
-                        p.rwOmega = std::stod(w);
+                        p.rwOmega = foamReadScalar(w);
                         p.hasRwOmega = true;
                         ts.expect(";");
                     }
@@ -2121,7 +2153,7 @@ inline FieldData<T> readField(const std::string& path)
                                     "brae: " + p.type + " '" + key + "' on patch " + p.name + " starts `" + w +
                                     "`. brae evaluates `constant <value>`, a bare value and `{ type coded; }` there; "
                                     "refusing rather than approximating any other Function1.");
-                            p.flowRate = std::stod(w);
+                            p.flowRate = foamReadScalar(w);
                             p.flowRateFunction1 = Function1::constant(p.flowRate);
                             ts.expect(";");
                         }
@@ -2137,13 +2169,13 @@ inline FieldData<T> readField(const std::string& path)
                                 "brae reads `constant <value>` and a bare value there; refusing rather than "
                                 "holding a time-varying rate fixed.");
                         p.hasVhFlowRate = true;
-                        p.vhFlowRateFunction1 = Function1::constant(std::stod(w));
+                        p.vhFlowRateFunction1 = Function1::constant(foamReadScalar(w));
                         ts.expect(";");
                     }
                     else if (key == "Umean")      // outletPhaseMeanVelocity's target mean speed
                     {
                         p.hasOpmvUmean = true;
-                        p.opmvUmean = std::stod(ts.next());
+                        p.opmvUmean = foamReadScalar(ts.next());
                         ts.expect(";");
                     }
                     else if (key == "alpha")      // ...and the phase field it weights the inlet by
@@ -2159,12 +2191,12 @@ inline FieldData<T> readField(const std::string& path)
                         {
                             if (key == "D")
                             {
-                                p.baffleD = std::stod(w);
+                                p.baffleD = foamReadScalar(w);
                                 p.hasBaffleD = true;
                             }
                             else
                             {
-                                p.baffleI = std::stod(w);
+                                p.baffleI = foamReadScalar(w);
                                 p.hasBaffleI = true;
                             }
                             ts.expect(";");
@@ -2257,7 +2289,7 @@ inline FieldData<T> readField(const std::string& path)
                             if (w == "constant") w = ts.next();
                             if (isFoamNumber(w))
                             {
-                                p.fanJumpTable = Function1::constant(std::stod(w));
+                                p.fanJumpTable = Function1::constant(foamReadScalar(w));
                                 p.hasFanJumpTable = true;
                                 ts.expect(";");
                             }
@@ -2297,7 +2329,7 @@ inline FieldData<T> readField(const std::string& path)
                         if (w == "uniform" || w == "constant") w = ts.next();
                         if (isFoamNumber(w))
                         {
-                            p.prghP = std::stod(w);
+                            p.prghP = foamReadScalar(w);
                             p.hasPrghP = true;
                             ts.expect(";");
                         }
@@ -2505,7 +2537,12 @@ inline FieldData<T> readField(const std::string& path)
                     // T `mixed` onto it), and it is what OF WRITES into an he output file -- so a
                     // restart that read `type mixedEnergy` through a mixed-only gate lost its refValue
                     // and rebuilt the patch around zero.
-                    else if (key == "refValue" && (p.type == "mixed" || p.type == "mixedEnergy"))
+                    // ...and codedMixed's, whose dictionary constructor is mixed's (codedMixedFvPatchField.C:167,
+                    // mixedFvPatchField.C:113-137): the factory builds it from all three, as a mixed
+                    // ...and exprMixed's, which reads it when present (exprMixedFvPatchField.C:172-184)
+                    else if (key == "refValue"
+                             && (p.type == "mixed" || p.type == "mixedEnergy" || p.type == "codedMixed"
+                                 || p.type == "exprMixed"))
                     {
                         readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
                         p.hasRefValue = true;
@@ -2528,7 +2565,7 @@ inline FieldData<T> readField(const std::string& path)
                         {
                             ts.next();
                             p.vfUniform = true;
-                            p.vfUniformValue = std::stod(ts.next());
+                            p.vfUniformValue = foamReadScalar(ts.next());
                         }
                         else
                         {
@@ -2537,11 +2574,41 @@ inline FieldData<T> readField(const std::string& path)
                             const int n = std::stoi(ts.next());
                             ts.expect("(");
                             p.vfValues.resize(static_cast<std::size_t>(n));
-                            for (int i = 0; i < n; ++i) p.vfValues[static_cast<std::size_t>(i)] = std::stod(ts.next());
+                            for (int i = 0; i < n; ++i) p.vfValues[static_cast<std::size_t>(i)] = foamReadScalar(ts.next());
                             ts.expect(")");
                         }
                         p.hasValueFraction = true;
                         ts.expect(";");
+                    }
+                    // nutURoughWallFunction's roughness entries and atmNutWallFunction's z0Min: plain scalars (dict.get /
+                    // getCheckOrDefault). A value that is not a number is left to the unhandled-key skip, and the factory
+                    // then refuses the missing entry by name.
+                    else if ((key == "roughnessHeight" || key == "roughnessConstant" || key == "roughnessFactor"
+                              || key == "z0Min")
+                             && isFoamNumber(ts.peek()))
+                    {
+                        const scalar v = ts.nextScalar();
+                        ts.expect(";");
+                        if (key == "roughnessHeight")
+                        {
+                            p.roughnessHeight = v;
+                            p.hasRoughnessHeight = true;
+                        }
+                        else if (key == "roughnessConstant")
+                        {
+                            p.roughnessConstant = v;
+                            p.hasRoughnessConstant = true;
+                        }
+                        else if (key == "roughnessFactor")
+                        {
+                            p.roughnessFactor = v;
+                            p.hasRoughnessFactor = true;
+                        }
+                        else
+                        {
+                            p.z0Min = v;
+                            p.hasZ0Min = true;
+                        }
                     }
                     else if (key == "Ks" || key == "Cs")    // nutkRoughWallFunction's per-face scalarFields
                     {
@@ -2554,7 +2621,7 @@ inline FieldData<T> readField(const std::string& path)
                         {
                             ts.next();
                             uni = true;
-                            uval = std::stod(ts.next());
+                            uval = foamReadScalar(ts.next());
                             ts.expect(";");
                         }
                         else if (w == "nonuniform")
@@ -2564,7 +2631,7 @@ inline FieldData<T> readField(const std::string& path)
                             const int n = std::stoi(ts.next());
                             ts.expect("(");
                             vals.resize(static_cast<std::size_t>(n));
-                            for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = std::stod(ts.next());
+                            for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = foamReadScalar(ts.next());
                             ts.expect(")");
                             ts.expect(";");
                         }
@@ -2889,6 +2956,32 @@ inline FieldData<T> readField(const std::string& path)
                     throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is an atmNutkWallFunction "
                         "with no `z0` entry, which OpenFOAM requires (atmNutkWallFunctionFvPatchScalarField.C:161, "
                         "PatchFunction1::New with no default)");
+                }
+                // An atmBoundaryLayerInlet* with no z0 ran here on a z0 of 0.1 (and with no d on 0, no Uref or Zref on 0, no
+                // flowDir on (1 0 0), no zDir on (0 0 1)) where OpenFOAM stops at the read: atmBoundaryLayer's dictionary
+                // constructor takes all six with no default (atmBoundaryLayer.C:75-80). Gate tests/bc_rows/abl_inlet_entries.py.
+                // CONTROL BRAE_CONTROL_ABL_ENTRY_DEFAULTS=1: the defaults, as before
+                static const bool ablEntryDefaults = std::getenv("BRAE_CONTROL_ABL_ENTRY_DEFAULTS") != nullptr;
+                if (p.type.rfind("atmBoundaryLayerInlet", 0) == 0 && !ablEntryDefaults)
+                {
+                    const std::pair<const char*, bool> required[] = {
+                        {"flowDir", p.hasAblFlowDir},
+                        {"zDir", p.hasAblZDir},
+                        {"Uref", p.hasAblUref},
+                        {"Zref", p.hasAblZref},
+                        {"z0", p.hasAblZ0},
+                        {"d", p.hasAblD},
+                    };
+                    for (const std::pair<const char*, bool>& r : required)
+                    {
+                        if (r.second)
+                        {
+                            continue;
+                        }
+                        throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is an " + p.type
+                            + " with no `" + r.first + "` entry, which OpenFOAM requires (atmBoundaryLayer.C:75-80, "
+                            "read with no default)");
+                    }
                 }
                 if (p.type == "uniformMixed" && p.hasUniformFn1 && !p.hasUmValue)
                     throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is a uniformMixed whose "

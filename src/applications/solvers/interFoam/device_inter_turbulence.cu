@@ -289,6 +289,14 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     // null boundary pointers.
     const bool les = (t.model == cpu::interFoam::InterRasModel::KEqnLES);
     const GeometricField<scalar>& second = sst ? t.omega : t.epsilon;
+    if (sst)
+    {
+        const std::vector<label> fiv = fixedInternalValueCells<scalar>(t.omega.boundary, patches, m.nCells());
+        if (!fiv.empty())
+        {
+            d.omegaFivMask.copyFrom(fiv);
+        }
+    }
     std::vector<char> wfPatch(patches.size(), 0);
     for (std::size_t pi = 0; pi < patches.size() && !les; ++pi)
     {
@@ -412,6 +420,8 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     std::vector<scalar> atmZ0;
     std::vector<label> atmBoundNut;
     bool anyAtm = false;
+    std::vector<NutWallLawCase> lawFaces;
+    bool anyLaw = false;
     const bool nutkSmoothControl = std::getenv("BRAE_CONTROL_NUTK_SMOOTH") != nullptr
                                 || std::getenv("BRAE_CONTROL_NUTK_SMOOTH_DEVICE") != nullptr;
     label bndIdx = 0;
@@ -473,6 +483,23 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
             anyAtm = anyAtm || z0 != nullptr;
             atmZ0.push_back(z0 ? (*z0)[static_cast<std::size_t>(i)] : scalar(0));
             atmBoundNut.push_back((z0 && t.nut.boundary[pi]->atmNutkBoundNut()) ? 1 : 0);
+            // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: the patch's own law (nutWallLawCaseOf); the
+            // kEpsilon reader refuses the three, so only kOmegaSST's kinds reach here
+            // ...and nutUSpaldingWallFunction / nutUBlendedWallFunction, whose magGradU the kernel forms as deltaCoeffs*(U_wall -
+            // U_cell): that is U's snGrad on a fixedValue wall only, so another U condition there is refused by name
+            const bool seededFace = nwk == static_cast<int>(NutWall::Spalding) || nwk == static_cast<int>(NutWall::Blended);
+            if (seededFace && isWF && !U.boundary[pi]->fixesValue())
+            {
+                throw std::runtime_error(
+                    "brae interFoam (device): nut patch `" + patches[pi].name + "` is a velocity wall function whose U "
+                    "condition does not fix the value; the device forms mag(snGrad U) as deltaCoeffs*(U_wall - U_cell), "
+                    "which is that condition's snGrad only on a fixedValue wall. Refused rather than run another shear.");
+            }
+            const bool lawFace = nwk == static_cast<int>(NutWall::NutURough) || nwk == static_cast<int>(NutWall::AtmNut)
+                              || nwk == static_cast<int>(NutWall::AtmNutU) || seededFace;
+            anyLaw = anyLaw || lawFace;
+            lawFaces.push_back(lawFace ? nutWallLawCaseOf(*t.nut.boundary[pi], static_cast<std::size_t>(i))
+                                       : NutWallLawCase{});
             kind.push_back(nwk >= 0 ? nwk : static_cast<int>(NutWall::Nutk));
             if (!isWF) continue;
             // A PATCH beta1 IS NOT PORTED HERE. omegaWallFunction reads its own `beta1` from the patch
@@ -521,6 +548,11 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     {
         d.nutWfAtmZ0Bnd.copyFrom(atmZ0);
         d.nutWfAtmBoundNutBnd.copyFrom(atmBoundNut);
+    }
+    d.hasLawWall = anyLaw;
+    if (anyLaw)
+    {
+        d.nutWfLawBnd.copyFrom(lawFaces);
     }
     // the gate's controls on the rough wall, read once here and announced once
     d.nutkRoughNoHistory = anyRough && std::getenv("BRAE_CONTROL_NUTKROUGH_NOHISTORY") != nullptr;
@@ -972,6 +1004,7 @@ void deviceCorrectInterTurbulence(
         sin.nutWallFace = (d.nWallFaces > 0) ? &d.nutWallIn : nullptr;
         sin.wfBndMask = &d.wfBndMask;
         sin.wallYBndFace = &d.wallYBndFace;
+        sin.omegaManipMask = d.omegaFivMask.size() ? &d.omegaFivMask : nullptr;
         sin.f1OneMask = &d.f1OneMask;
         sin.nutCalcMask = &d.nutCalcMask;
         sin.nutWfKindBnd = &d.nutWfKindBnd;
@@ -982,6 +1015,7 @@ void deviceCorrectInterTurbulence(
         sin.nutkRoughNoHistory = d.nutkRoughNoHistory;
         sin.nutWfAtmZ0Bnd       = d.hasAtmWall ? &d.nutWfAtmZ0Bnd : nullptr;
         sin.nutWfAtmBoundNutBnd = d.hasAtmWall ? &d.nutWfAtmBoundNutBnd : nullptr;
+        sin.nutWfLawBnd         = d.hasLawWall ? &d.nutWfLawBnd : nullptr;
         sin.nutWfCmu25Bnd = &d.nutWfCmu25Bnd;
         sin.nutWfKappaBnd = &d.nutWfKappaBnd;
         sin.nutWfEBnd = &d.nutWfEBnd;

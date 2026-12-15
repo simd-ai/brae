@@ -5,6 +5,7 @@
 // y is the near-wall distance (OF turbModel.y() = wallDist field), passed in by the caller.
 #include "cf_types.cuh"
 #include "fv_patch.cuh"
+#include <cmath>
 #include <vector>
 
 namespace brae {
@@ -19,7 +20,26 @@ namespace brae {
 // loops -- the host's correctNutField (kOmegaSST_cpp.cu) and the device's wallNutDispatchKernel (kOmegaSST.cu,
 // through nutkRoughWallValue below); kEpsilon's reader refuses it before any closure is built.
 // AtmNutk is appended the same way: the kOmegaSST closures carry it on both loops (atmNutkWallValue below).
-enum class NutWall { Nutk = 0, Spalding = 1, Blended = 2, NutU = 3, LowRe = 4, NutkRough = 5, AtmNutk = 6 };
+// NutURough (nutURoughWallFunction), AtmNut (atmNutWallFunction) and AtmNutU (atmNutUWallFunction) are appended the same
+// way; their one-face laws are nutURoughWallValue, atmNutWallValue and atmNutUWallValue below.
+enum class NutWall
+{
+    Nutk = 0,
+    Spalding = 1,
+    Blended = 2,
+    NutU = 3,
+    LowRe = 4,
+    NutkRough = 5,
+    AtmNutk = 6,
+    NutURough = 7,
+    AtmNut = 8,
+    AtmNutU = 9
+};
+// fv_patch_field.cuh's factory writes these three codes into NutWallLawSpec::kind, which cannot see this enum
+static_assert(static_cast<int>(NutWall::NutURough) == 7 && static_cast<int>(NutWall::AtmNut) == 8
+              && static_cast<int>(NutWall::AtmNutU) == 9 && static_cast<int>(NutWall::NutU) == 3
+              && static_cast<int>(NutWall::LowRe) == 4 && static_cast<int>(NutWall::Spalding) == 1
+              && static_cast<int>(NutWall::Blended) == 2, "NutWallLawSpec::kind codes");
 
 // Single source of truth for the OF nutkWallFunction value (the log-law wall viscosity, 0 in the viscous sublayer).
 // Shared by the host nutkWallFunction below AND the device wall kernels (kEpsilon wallFnKernel/boundaryNutKernel,
@@ -103,6 +123,139 @@ BRAE_HD inline scalar atmNutkWallValue(
     if (boundNut)
     {
         return (nutw > scalar(0)) ? nutw : scalar(0);
+    }
+    return nutw;
+}
+
+// Foam::max and Foam::min on doubleScalars, as the laws below take them: comparisons, which fmax is not on a NaN
+BRAE_HD inline scalar wfMax(
+    scalar a,
+    scalar b)
+{
+    return (a > b) ? a : b;
+}
+
+// nutURoughWallFunction's calcNut for ONE face (nutURoughWallFunctionFvPatchScalarField.C:38-80 with calcYPlus :83-216),
+// line by line. yPlus comes from the patch's own fixed-point iteration: with a roughness height (> 0, :112) the extra term
+// G of the law of the wall and its derivative in the regime KsPlus = yPlus*roughnessHeight/y*roughnessFactor falls in
+// (:144-166), else the smooth form (:186-212); each stops when the step moves yPlus by no more than `tolerance` of
+// yPlusLam, after `maxIter` passes, or (rough) when yPlus is not above VSMALL (:175-177, :207-208). Then nut =
+// nuw*(yPlus^2/Re - 1) above yPlusLam, Re = magUp*y/nuw + ROOTVSMALL, and 0 below (:70-77). The constants c_1..c_4 are
+// :115-118's. magUp = |U_cell - U_wall|; VSMALL and ROOTVSMALL are doubleScalar.H's 1e-300 and 1e-150.
+BRAE_HD inline scalar nutURoughWallValue(
+    scalar magUp,
+    scalar y,
+    scalar nuw,
+    scalar kappa,
+    scalar E,
+    scalar yPlusLam,
+    scalar roughnessHeight,
+    scalar roughnessConstant,
+    scalar roughnessFactor,
+    int    maxIter,
+    scalar tolerance)
+{
+    const scalar vSmall = scalar(1e-300);
+    const scalar Re0 = magUp*y/nuw;
+    const scalar kappaRe = kappa*Re0;
+    scalar yp = yPlusLam;
+    const scalar ryPlusLam = scalar(1.0)/yp;
+    int iter = 0;
+    scalar yPlusLast = scalar(0);
+    if (roughnessHeight > scalar(0))
+    {
+        const scalar c_1 = scalar(1.0)/(scalar(90.0) - scalar(2.25)) + roughnessConstant;
+        const scalar c_2 = scalar(2.25)/(scalar(90.0) - scalar(2.25));
+        const scalar c_3 = scalar(2.0)*atan(scalar(1.0))/log(scalar(90.0)/scalar(2.25));
+        const scalar c_4 = c_3*log(scalar(2.25));
+        scalar dKsPlusdYPlus = roughnessHeight/y;
+        dKsPlusdYPlus *= roughnessFactor;
+        do
+        {
+            yPlusLast = yp;
+            const scalar KsPlus = yp*dKsPlusdYPlus;
+            scalar G = scalar(0);
+            scalar yPlusGPrime = scalar(0);
+            if (KsPlus >= scalar(90.0))
+            {
+                const scalar t_1 = scalar(1) + roughnessConstant*KsPlus;
+                G = log(t_1);
+                yPlusGPrime = roughnessConstant*KsPlus/t_1;
+            }
+            else if (KsPlus > scalar(2.25))
+            {
+                const scalar t_1 = c_1*KsPlus - c_2;
+                const scalar t_2 = c_3*log(KsPlus) - c_4;
+                const scalar sint_2 = sin(t_2);
+                const scalar logt_1 = log(t_1);
+                G = logt_1*sint_2;
+                yPlusGPrime = (c_1*sint_2*KsPlus/t_1) + (c_3*logt_1*cos(t_2));
+            }
+            const scalar denom = scalar(1.0) + log(E*yp) - G - yPlusGPrime;
+            if (fabs(denom) > vSmall)
+            {
+                yp = (kappaRe + yp*(scalar(1) - yPlusGPrime))/denom;
+            }
+        }
+        while (fabs(ryPlusLam*(yp - yPlusLast)) > tolerance && ++iter < maxIter && yp > vSmall);
+    }
+    else
+    {
+        do
+        {
+            yPlusLast = yp;
+            yp = (kappaRe + yp)/(scalar(1.0) + log(E*yp));
+        }
+        while (fabs(ryPlusLam*(yp - yPlusLast)) > tolerance && ++iter < maxIter);
+    }
+    const scalar yPlus = wfMax(scalar(0), yp);
+    if (yPlusLam < yPlus)
+    {
+        const scalar Re = magUp*y/nuw + scalar(1e-150);
+        return nuw*((yPlus*yPlus)/Re - scalar(1));
+    }
+    return scalar(0);
+}
+
+// atmNutWallFunction's calcNut for ONE face (atmNutWallFunctionFvPatchScalarField.C:88-109): Edash = (y + z0)/(z0 + z0Min),
+// uStarU = magUp*kappa/log(max(Edash, 1 + SMALL)), uStarK = Cmu25*sqrt(k_cell), nut = max(uStarU*uStarK*y/max(magUp, SMALL)
+// - nuw, 0). Cmu25 is pow025(Cmu) (:67), the patch's own Cmu and kappa (:67-68); SMALL is doubleScalar.H's 1e-15. No yPlusLam
+// switch and no blending: calcNut consults neither.
+BRAE_HD inline scalar atmNutWallValue(
+    scalar magUp,
+    scalar kNearWall,
+    scalar y,
+    scalar nuw,
+    scalar z0,
+    scalar z0Min,
+    scalar Cmu25,
+    scalar kappa)
+{
+    const scalar small = scalar(1e-15);
+    const scalar Edash = (y + z0)/(z0 + z0Min);
+    const scalar uStarU = magUp*kappa/log(wfMax(Edash, scalar(1) + small));
+    const scalar uStarK = Cmu25*sqrt(kNearWall);
+    const scalar tauw = uStarU*uStarK;
+    return wfMax(tauw*y/(wfMax(magUp, small)) - nuw, scalar(0.0));
+}
+
+// atmNutUWallFunction's calcNut for ONE face (atmNutUWallFunctionFvPatchScalarField.C:57-96): magUpn the tangential part of
+// U_cell - U_wall, |Up - (Up & nf) nf| (:57-59), Edash = (y + z0)/(z0 + 1e-4), uStar = magUpn*kappa/log(max(Edash,
+// 1 + 1e-4)), nut = uStar^2/max(magUpn, 1e-6)*y - nuw, and max(nut, 0) under boundNut (:93-96).
+BRAE_HD inline scalar atmNutUWallValue(
+    scalar magUpn,
+    scalar y,
+    scalar nuw,
+    scalar z0,
+    scalar kappa,
+    bool   boundNut)
+{
+    const scalar Edash = (y + z0)/(z0 + scalar(1e-4));
+    const scalar uStar = magUpn*kappa/log(wfMax(Edash, scalar(1.0 + 1e-4)));
+    const scalar nutw = (uStar*uStar)/wfMax(magUpn, scalar(1e-6))*y - nuw;
+    if (boundNut)
+    {
+        return wfMax(nutw, scalar(0));
     }
     return nutw;
 }
@@ -342,5 +495,181 @@ std::vector<scalar> nutkRoughWallFunction(
     scalar Cmu,
     scalar kappa,
     scalar E);
+
+// One NutURough / AtmNut / AtmNutU face's law and what it reads: the patch's wall coefficients (Cmu25 = pow025(Cmu), kappa,
+// E, yPlusLam, wallFunctionCoefficients.C:73-79) and its own dictionary entries (NutWallLawSpec, fv_patch_field.cuh). Plain
+// data, so a driver hands it to a kernel by value (one case-wide law) or as one entry per boundary face.
+struct NutWallLawCase
+{
+    int    kind = static_cast<int>(NutWall::NutURough);
+    scalar Cmu25 = scalar(0.5477225575051661);
+    scalar kappa = scalar(0.41);
+    scalar E = scalar(9.8);
+    scalar yPlusLam = scalar(11.53);
+    scalar roughnessHeight = 0;
+    scalar roughnessConstant = 0;
+    scalar roughnessFactor = 0;
+    int    maxIter = 10;
+    scalar tolerance = scalar(1.0e-4);
+    scalar z0 = 0;
+    scalar z0Min = scalar(1.0e-15);
+    int    boundNut = 1;
+    // nutUBlendedWallFunction's exponent (nutUBlendedWallFunctionFvPatchScalarField.C:173, 4 by default)
+    scalar blendN = scalar(4);
+};
+
+// Face i's law on a nut patch field that carries one (nutWallLaw() not null): its wall coefficients and its entries.
+// Cmu25 is pow025, sqrt(sqrt(Cmu)) (Scalar.H:368-371).
+template <typename NutPatchField>
+inline NutWallLawCase nutWallLawCaseOf(
+    const NutPatchField& pf,
+    std::size_t          i)
+{
+    const auto* spec = pf.nutWallLaw();
+    const auto& co = pf.wallCoeffs();
+    NutWallLawCase law;
+    law.kind = spec->kind;
+    law.Cmu25 = std::sqrt(std::sqrt(co.Cmu));
+    law.kappa = co.kappa;
+    law.E = co.E;
+    law.yPlusLam = co.yPlusLam();
+    law.roughnessHeight = spec->roughnessHeight;
+    law.roughnessConstant = spec->roughnessConstant;
+    law.roughnessFactor = spec->roughnessFactor;
+    law.maxIter = static_cast<int>(spec->maxIter);
+    law.tolerance = spec->tolerance;
+    law.z0 = (i < spec->z0.size()) ? spec->z0[i] : scalar(0);
+    law.z0Min = spec->z0Min;
+    law.boundNut = spec->boundNut ? 1 : 0;
+    law.blendN = spec->blendN;
+    return law;
+}
+
+// The wall nut of such a face (or of a nutUWallFunction / nutLowReWallFunction one) from Up = U_cell - U_wall, the face's unit normal (atmNutU's tangential part), k in the
+// face's cell (atmNut) and the face's y and nu_w
+BRAE_HD inline scalar nutWallLawValue(
+    const NutWallLawCase& law,
+    scalar upx,
+    scalar upy,
+    scalar upz,
+    scalar nx,
+    scalar ny,
+    scalar nz,
+    scalar kCell,
+    scalar y,
+    scalar nuw)
+{
+    if (law.kind == static_cast<int>(NutWall::AtmNutU))
+    {
+        const scalar un = upx*nx + upy*ny + upz*nz;
+        const scalar tx = upx - un*nx;
+        const scalar ty = upy - un*ny;
+        const scalar tz = upz - un*nz;
+        return atmNutUWallValue(sqrt(tx*tx + ty*ty + tz*tz), y, nuw, law.z0, law.kappa, law.boundNut != 0);
+    }
+    if (law.kind == static_cast<int>(NutWall::LowRe))
+    {
+        // nutLowReWallFunction's calcNut is Zero (nutLowReWallFunctionFvPatchScalarField.C:38-42)
+        return scalar(0);
+    }
+    const scalar magUp = sqrt(upx*upx + upy*upy + upz*upz);
+    if (law.kind == static_cast<int>(NutWall::NutU))
+    {
+        return nutUWallValue(magUp, y, nuw, law.kappa, law.E, law.yPlusLam);
+    }
+    if (law.kind == static_cast<int>(NutWall::AtmNut))
+    {
+        return atmNutWallValue(magUp, kCell, y, nuw, law.z0, law.z0Min, law.Cmu25, law.kappa);
+    }
+    return nutURoughWallValue(magUp,
+                              y,
+                              nuw,
+                              law.kappa,
+                              law.E,
+                              law.yPlusLam,
+                              law.roughnessHeight,
+                              law.roughnessConstant,
+                              law.roughnessFactor,
+                              law.maxIter,
+                              law.tolerance);
+}
+
+// nutUBlendedWallFunction, one face: calcUTau (nutUBlendedWallFunctionFvPatchScalarField.C:61-124) from ut =
+// sqrt((nutSeed + nu_w)*magGradU), nutSeed the face's nut as calcNut is entered (`nutw = *this`, :95), while it is above
+// ROOTVSMALL: at most 10 under-relaxed steps on the n-norm of the viscous and log friction velocities, stopping when one
+// moves ut by no more than 1e-3 of itself; then calcNut (:36-61), max(0, sqr(uTau)/(magGradU + ROOTVSMALL) - nu_w). magUp is
+// the TANGENTIAL part of U_cell - U_wall (:86-90). GREAT is doubleScalar.H's 1e15, ROOTVSMALL its 1e-150
+BRAE_HD inline scalar nutUBlendedWallValue(
+    scalar magUp,
+    scalar magGradU,
+    scalar y,
+    scalar nuw,
+    scalar kappa,
+    scalar E,
+    scalar n,
+    scalar nutSeed)
+{
+    const scalar rootVSmall = scalar(1e-150);
+    scalar ut = sqrt((nutSeed + nuw)*magGradU);
+    if (fabs(ut) > rootVSmall)
+    {
+        scalar error = scalar(1e15);
+        int iter = 0;
+        while (iter++ < 10 && error > scalar(0.001))
+        {
+            const scalar yPlus = y*ut/nuw;
+            const scalar uTauVis = magUp/yPlus;
+            const scalar uTauLog = kappa*magUp/log(wfMax(E*yPlus, scalar(1) + scalar(1e-4)));
+            const scalar utNew = pow(pow(uTauVis, n) + pow(uTauLog, n), scalar(1.0)/n);
+            error = fabs(ut - utNew)/(ut + rootVSmall);
+            ut = scalar(0.5)*(ut + utNew);
+        }
+    }
+    return wfMax(scalar(0), ut*ut/(magGradU + rootVSmall) - nuw);
+}
+
+// The wall nut of a nutUSpaldingWallFunction or nutUBlendedWallFunction face, the two laws that start from the face's own
+// nut (nutSeed, its value as calcNut is entered). Up = U_cell - U_wall; magGradU = mag(Uw.snGrad()), U's own patch
+// snGrad, which on a fixedValue wall is deltaCoeffs*(U_wall - U_cell) (fvPatchField.C:219-223); n the face's unit normal.
+// Spalding reads the whole |Up| (nutUSpaldingWallFunctionFvPatchScalarField.C:126) and its own maxIter and tolerance
+// (:256-257); Blended the tangential part and its exponent
+BRAE_HD inline scalar nutWallLawSeededValue(
+    const NutWallLawCase& law,
+    scalar upx,
+    scalar upy,
+    scalar upz,
+    scalar nx,
+    scalar ny,
+    scalar nz,
+    scalar magGradU,
+    scalar y,
+    scalar nuw,
+    scalar nutSeed)
+{
+    if (law.kind == static_cast<int>(NutWall::Spalding))
+    {
+        return spaldingNutValue(sqrt(upx*upx + upy*upy + upz*upz),
+                                magGradU,
+                                y,
+                                nuw,
+                                law.kappa,
+                                law.E,
+                                nutSeed,
+                                law.tolerance,
+                                law.maxIter);
+    }
+    const scalar un = nx*upx + ny*upy + nz*upz;
+    const scalar tx = upx - nx*un;
+    const scalar ty = upy - ny*un;
+    const scalar tz = upz - nz*un;
+    return nutUBlendedWallValue(sqrt(tx*tx + ty*ty + tz*tz),
+                                magGradU,
+                                y,
+                                nuw,
+                                law.kappa,
+                                law.E,
+                                law.blendN,
+                                nutSeed);
+}
 
 } // namespace brae

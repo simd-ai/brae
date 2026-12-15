@@ -726,7 +726,10 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             // OF's divU on a MOVING mesh, fvc::div(fvc::absolute(phi, U)) (kEpsilon.C, kOmegaSSTBase.C:517-519):
                             // the flux here is relative there, so the caller passes the absolute flux's divergence. Null
                             // on a static mesh: the convective flux's own, as before.
-                            const DeviceBuffer<scalar>* divUAbsolute = nullptr);
+                            const DeviceBuffer<scalar>* divUAbsolute = nullptr,
+                            // the cells of omega's fixedInternalValue patches, held in the omega equation at their values
+                            // (kOmegaSSTBase.C:592 boundaryManipulate; fixedInternalValueCells). Null: none.
+                            const DeviceBuffer<label>* omegaManipMask = nullptr);
 
 // nuWall[i] = nuBnd[wfBndIdx[i]] -- OF nu(patchi) re-indexed from boundary-face into wall-face ordering.
 // The wall functions' wall velocity re-gathered from U's boundary values at the current U, where the struct asks for it
@@ -911,6 +914,24 @@ void deviceBoundaryNutU(const DeviceVectorBoundary& dbU, const DeviceBuffer<labe
                         DeviceBuffer<scalar>& nutBnd,
                         const DeviceBuffer<scalar>* nuFace = nullptr,
     const DeviceBuffer<scalar>* nutFile = nullptr);
+
+// nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction (law.kind): the wall faces' nut from nutWallLawValue, from
+// |U_cell - U_wall| (atmNutU: its tangential part, on U's face normals), k in the wall cell (atmNut) and the face's y and nu;
+// every other face as deviceBoundaryNutU leaves it (the patch's own nut, else the cell's) for nonWallNutPatches to finish
+void deviceBoundaryNutLaw(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& kCell,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const NutWallLawCase&       law,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile);
 
 // nutUSpaldingWallFunction's Newton controls per boundary face, in DeviceBoundary order (every patch that is not a coupled
 // interface): each Spalding patch's own `tolerance` and `maxIter` (NutUSpaldingPatchField, read from the case with OpenFOAM's

@@ -2938,8 +2938,13 @@ RunReport runInterFoamDevice(
         // the deltaT syringePressure and plenumPressure integrate their state over
         setPressureFamilyClock(f.p_rgh.boundary, stepTime, stepDeltaT);
         // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms its own at the
-        // first call, the assembly, as the host loop does there; every later call finds none pending
-        f.U.evaluateBoundaryWhere([&](std::size_t pi) { return f.U.boundary[pi]->startPending(); });
+        // first call, the assembly, as the host loop does there; every later call finds none pending. Not one held to the
+        // first evaluate (startHeldToEvaluate: its updateCoeffs moves only its coefficients; this call's evaluate, or the
+        // first corrector's, replaces its value)
+        f.U.evaluateBoundaryWhere([&](std::size_t pi)
+        {
+            return f.U.boundary[pi]->startPending() && !f.U.boundary[pi]->startHeldToEvaluate();
+        });
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
             if (f.U.boundary[pi]->isFlowRateInlet())

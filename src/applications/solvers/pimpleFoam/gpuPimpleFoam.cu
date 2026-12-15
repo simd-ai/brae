@@ -38,6 +38,7 @@
 #include "forces.cuh"               // wallForces + forceCoeffs (shared with gpuSimpleFoam)
 #include "device_simple_foam.cuh"
 #include "coded_bc_setup.cuh"       // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuSimpleFoam)
+#include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam)
 #include "acmi_area_scaling.cuh"
 #include "solid_body_motion.cuh"
 #include "time_instances.cuh"   // findInstance: a solid body's points0 file, refused by name
@@ -576,13 +577,18 @@ try
     // Info's precision: Time sets IOstream::defaultPrecision from writePrecision (Time.C readDict), so OpenFOAM's log lines
     // carry the case's digits
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
+    // exprFixedValue / exprMixed: this driver evaluates them at every update (setupExprBCs below), so the factory builds
+    // them
+    patchExpressionsEvaluated() = true;
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
     refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     GeometricField<vector> U = buildField<vector>(UFd, fvp, nC); U.evaluateBoundary();
     // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until U's
     // first update (DeviceSimpleSolver::applyMappedStart): createPhi's flux below reads it, as OpenFOAM's does
     startMappedFromValue<vector>(U.boundary);
-    const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    // a `table` uniformValue under uniformFixedValue on p, set at every pressure assembly (DeviceSimpleSolver::PTable)
+    std::vector<DeviceSimpleSolver::PTable> pTables = DeviceSimpleSolver::takePTables(pFd, fvp, startTime);
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     refuseUseImplicit(pFd, "p", "gpuPimpleFoam");
     // rotatingTotalPressure's rotation, syringePressure's and plenumPressure's state on p are carried by DeviceSimpleSolver
@@ -938,6 +944,7 @@ try
     // measured on pimpleFoam/RAS/TJunction as inlet p FALLING 9.32 -> 8.62 where the table asks
     // for 13.09 -> 15.11, i.e. a case that runs and silently ignores the prescribed ramp.
     solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+    solver.setPTables(std::move(pTables));
     // fanPressure: the curve lives in the case (often an external file), so it is read here rather than in
     // the field parser, which has no case directory. Empty for every case that has no fan patch.
     {
@@ -1354,6 +1361,7 @@ try
     // codedFixedValue / codedMixed on U / p / turbulence scalars -> NVRTC device kernel per coded patch (compiled once;
     // applied each step in the momentum predictor). Runs fully on the GPU -- no host-side per-step BC evaluation.
     setupCodedBCs(solver, fieldDir, fvp, ctl, secondName, "gpuPimpleFoam");
+    setupExprBCs(solver, fieldDir, fvp, ctl, secondName, "gpuPimpleFoam");
 
     std::printf("gpuPimpleFoam: deltaT=%g endTime=%g ddt=%s nOuterCorrectors=%d nCorrectors=%d nNonOrth=%d nu=%g "
                 "turbulence=%s nCells=%d\n\n",
@@ -1565,8 +1573,12 @@ try
         // a cyclicAMI patch's evaluated value, as cyclicAMIFvPatchField::write writes it (DeviceSimpleSolver::amiPatchValues)
         using AmiF = DeviceSimpleSolver::AmiValueField;
         const auto amiU = solver.amiPatchValuesU(fvp);
-        writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr, nullptr, nullptr,
-                      nullptr, amiU.empty() ? nullptr : &amiU);
+        // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
+        const auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+        const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
+        const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
+        writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,
+                      codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
         // a fan pair's patches carry their own jump and evaluated value (writeFanPatchEntry)
         const auto fanP = solver.fanPatchValues(fvp);
         // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
@@ -1592,6 +1604,11 @@ try
         for (const auto& se : solver.pressureFamilyStateEntries())
         {
             pExtra[se.first] += se.second;
+        }
+        // ...and a codedMixed patch its state
+        for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, precision))
+        {
+            pExtra[ce.first] += ce.second;
         }
         const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
         writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
@@ -1716,14 +1733,14 @@ try
                           nullptr, nullptr, nullptr, nullptr, amiNp);
         } else if (ctl.sa) {
             writeVolField(fieldDir + "/nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary(),
-                          nullptr, nullptr, nullptr, nullptr, amiKp);
+                          nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
             writeVolField(fieldDir + "/nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary(),
                           nullptr, nullptr, nullptr, nullptr, amiNp);
         } else if (ctl.turbulent) {
             writeVolField(fieldDir + "/k",          outDir + "/k",          solver.k(),   fvp, precision, solver.kBoundary(),
-                          nullptr, nullptr, nullptr, nullptr, amiKp);
+                          nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
             writeVolField(fieldDir + "/" + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary(),
-                          nullptr, nullptr, nullptr, nullptr, amiEp);
+                          nullptr, codedE.empty() ? nullptr : &codedE, nullptr, nullptr, amiEp);
             writeVolField(fieldDir + "/nut",        outDir + "/nut",        solver.nut(), fvp, precision, solver.nutBoundary(),
                           nullptr, nullptr, nullptr, nullptr, amiNp);
             if (ctl.lm) {
@@ -1813,8 +1830,11 @@ try
             static const bool noOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
             if (!noOldWrite && solver.oldLevelsWritten())
             {
+                // a codedMixed or exprMixed patch's refValue, refGradient and valueFraction: the current ones, which the
+                // solver holds; the old level's own (the last update of the step before) is not stored
+                const auto codedU0 = codedMixedWriteEntries<vector>(solver, 0, precision);
                 writeVolField(fieldDir + "/U", outDir + "/U_0", solver.Uold(), fvp, precision, solver.UoldBoundary(),
-                              nullptr, nullptr, "U_0");
+                              nullptr, codedU0.empty() ? nullptr : &codedU0, "U_0");
                 if (!movingPhiOld && (solver.isBackward() ? solver.ddtCorrOn() : solver.cnPhiOldWritten()))
                 {
                     std::map<std::string, std::vector<scalar>> ifPhi0;
@@ -1830,15 +1850,19 @@ try
                 }
                 if (ctl.sa)
                 {
+                    const auto codedK0 = codedMixedWriteEntries<scalar>(solver, 2, precision);
                     writeVolField(fieldDir + "/nuTilda", outDir + "/nuTilda_0", solver.kOld(), fvp, precision,
-                                  solver.kOldBoundary(), nullptr, nullptr, "nuTilda_0");
+                                  solver.kOldBoundary(), nullptr, codedK0.empty() ? nullptr : &codedK0, "nuTilda_0");
                 }
                 else if (ctl.turbulent && !ctl.les)
                 {
+                    const auto codedK0 = codedMixedWriteEntries<scalar>(solver, 2, precision);
+                    const auto codedE0 = codedMixedWriteEntries<scalar>(solver, 3, precision);
                     writeVolField(fieldDir + "/k", outDir + "/k_0", solver.kOld(), fvp, precision, solver.kOldBoundary(),
-                                  nullptr, nullptr, "k_0");
+                                  nullptr, codedK0.empty() ? nullptr : &codedK0, "k_0");
                     writeVolField(fieldDir + "/" + secondName, outDir + "/" + secondName + "_0", solver.e2Old(), fvp, precision,
-                                  solver.e2OldBoundary(), nullptr, nullptr, (secondName + "_0").c_str());
+                                  solver.e2OldBoundary(), nullptr, codedE0.empty() ? nullptr : &codedE0,
+                                  (secondName + "_0").c_str());
                 }
             }
         }

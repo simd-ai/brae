@@ -70,6 +70,13 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     dbOmega_ = buildDeviceBoundary(c.omega, patches, g, /*storedIoSeed=*/true);
     wall_ = buildDeviceWallData(m, g, patches, U, c.wfPatch);
     wfMask_.copyFrom(c.wfMask);
+    {
+        const std::vector<label> fiv = fixedInternalValueCells<scalar>(c.omega.boundary, patches, m.nCells());
+        if (!fiv.empty())
+        {
+            omegaFivMask_.copyFrom(fiv);
+        }
+    }
     f1One_.copyFrom(c.f1One);
     nutCalc_.copyFrom(c.nutCalc);
     nutKind_.copyFrom(c.nutKind);
@@ -77,6 +84,16 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     {
         atmZ0_.copyFrom(c.atmZ0);
         atmBoundNut_.copyFrom(c.atmBoundNut);
+    }
+    if (c.anyNutLaw)
+    {
+        nutLaw_.copyFrom(c.nutLaw);
+    }
+    if (c.anyRough)
+    {
+        roughKs_.copyFrom(c.roughKs);
+        roughCs_.copyFrom(c.roughCs);
+        roughCmu25_.copyFrom(c.roughCmu25);
     }
     alphatMask_.copyFrom(c.alphatMask);
     yCell_.copyFrom(c.yCell);
@@ -131,11 +148,16 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     in_.omegaSolve = &svOmega_;
     in_.wfBndMask = &wfMask_;
     in_.wallYBndFace = &yBnd_;
+    in_.omegaManipMask = omegaFivMask_.size() ? &omegaFivMask_ : nullptr;
     in_.f1OneMask = &f1One_;
     in_.nutCalcMask = &nutCalc_;
     in_.nutWfKindBnd = &nutKind_;
     in_.nutWfAtmZ0Bnd = c.anyAtmNutk ? &atmZ0_ : nullptr;
     in_.nutWfAtmBoundNutBnd = c.anyAtmNutk ? &atmBoundNut_ : nullptr;
+    in_.nutWfLawBnd = c.anyNutLaw ? &nutLaw_ : nullptr;
+    in_.nutWfKsBnd = c.anyRough ? &roughKs_ : nullptr;
+    in_.nutWfCsBnd = c.anyRough ? &roughCs_ : nullptr;
+    in_.nutWfRoughCmu25Bnd = c.anyRough ? &roughCmu25_ : nullptr;
     in_.nutWfCmu25Bnd = &nutCmu25_;
     in_.nutWfKappaBnd = &nutKappa_;
     in_.nutWfEBnd = &nutE_;

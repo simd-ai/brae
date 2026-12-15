@@ -47,6 +47,8 @@
 #include "of_residual_log.cuh"   // BRAE_OF_LOG=1: OF-format per-solve residuals, for iteration-by-iteration diffing
 #include "scheme_parse.cuh"        // parseFvSchemesControls
 #include "linear_solver_setup.cuh" // readLinearSolverControls + readEnergySolverControls (shared with gpuSimpleFoam)
+#include "coded_bc_setup.cuh"       // setupCodedBCs, codedMixedWriteEntries (shared with gpuSimpleFoam and gpuPimpleFoam)
+#include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include <cstdio>
 #include <chrono>
 #include <filesystem>   // READ_IF_PRESENT probe for rho
@@ -172,22 +174,28 @@ int main(int argc, char** argv)
         // The ABSOLUTE time this run begins at. endTime is absolute too (OF's Time::run() tests
         // value() < endTime - 0.5*deltaT), so the run length is endTime - startTime -- see the loop.
         const scalar tStart = static_cast<scalar>(start.value);
-        // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure, the coded pair:
-        // gpuPimpleFoam's collect* and setupCodedBCs are not wired here) or evaluates an `expression` uniformValue on p;
-        // each would hold its file `value` for the whole run. Refused by name where the type still exists
-        // (frozen_bc_guard.cuh). BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before. An
+        // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure: gpuPimpleFoam's collect*
+        // are not wired here) or evaluates an `expression` uniformValue on p; each would hold its file `value` for the
+        // whole run. Refused by name where the type still exists (frozen_bc_guard.cuh). The coded pair is maintained on
+        // U, p, k and epsilon|omega (setupCodedBCs below, in rhoSimpleStep's momentum assembly, as gpuSimpleFoam's), and
+        // refused on T, whose energy assembly runs no snippet. CONTROL BRAE_CONTROL_RHO_CODED_UNWIRED=1: refused on every
+        // field, as before. BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before. An
         // `expression` on T is evaluated at the EEqn (DeviceSimpleSolver::evaluateTExpressions, bound below).
         const bool perStepGuard = std::getenv("BRAE_CONTROL_RHO_PER_STEP_UNGUARDED") == nullptr;
         const char* const frozenWho = "rhoSimpleFoam's default device path";
+        // exprFixedValue / exprMixed: this path evaluates them at every update (setupExprBCs below), so the factory builds
+        // them; CONTROL BRAE_CONTROL_RHO_CODED_UNWIRED=1 refuses them with the coded pair
+        static const bool codedUnwired = std::getenv("BRAE_CONTROL_RHO_CODED_UNWIRED") != nullptr;
+        patchExpressionsEvaluated() = !codedUnwired;
         const FieldData<vector> UFd = readField<vector>(t0 + "/U");
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
         if (perStepGuard)
         {
-            refuseFrozenPerStepBC(UFd, "U", frozenWho, false, /*fluxVelocityMaintained=*/true);
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/true);
             // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
-            refuseFrozenPerStepBC(pFd, "p", frozenWho, false);
+            refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired);
             refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
         }
         refuseFrozenExpressionBC(pFd, "p", frozenWho);
@@ -733,7 +741,8 @@ int main(int argc, char** argv)
         const EnergySolverControls eSolve = readEnergySolverControls(fvSolution, tc.internalEnergy);
 
         TurbulenceFields tf;
-        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr, false);
+        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr,
+                                                     !codedUnwired);
 
         // Per-boundary-face Prt from 0/alphat. OF keeps two DIFFERENT turbulent Prandtl numbers in one
         // case: alphatWallFunction reads its own from the patch (default 0.85) while the turbulence model
@@ -759,6 +768,15 @@ int main(int argc, char** argv)
                     const PatchFieldData<scalar>* pb = findPatchEntry(alphatFd.boundary, q);
                     if (pb && (pb->type == "compressible::alphatWallFunction" || pb->type == "alphatWallFunction"))
                         prt = pb->Prt;
+                    // Any other alphat wall function is another law of the wall heat flux, which this driver does not
+                    // carry: it wrote rho*nut/Prt on the patch under the case's type name. MEASURED on the bc_rows
+                    // compressible::alphatJayatillekeWallFunction row, alphat 6.2e-03 off OpenFOAM on the wall (Arrhenius
+                    // 6727374). Refused by name.
+                    else if (pb && pb->type.find("WallFunction") != std::string::npos)
+                        throw std::runtime_error(
+                            "brae: alphat patch '" + q.name + "' is " + pb->type + ", which this driver does not carry "
+                            "(it has compressible::alphatWallFunction). Refusing rather than run alphat = rho*nut/Prt "
+                            "under its name.");
                 }
                 prtFace.insert(prtFace.end(), static_cast<std::size_t>(q.size), prt);
             }
@@ -780,6 +798,13 @@ int main(int argc, char** argv)
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
         solver.setTime(tStart);   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
+        // codedFixedValue / codedMixed on U, p, k and epsilon|omega: an NVRTC device kernel per coded patch, run at
+        // rhoSimpleStep's momentum assembly (solveMomentumPredictor), as gpuSimpleFoam does
+        if (!codedUnwired)
+        {
+            setupCodedBCs(solver, t0, fvp, ctl, second, "gpuRhoSimpleFoam");
+            setupExprBCs(solver, t0, fvp, ctl, second, "gpuRhoSimpleFoam");
+        }
 
         // he boundary: built from the case's 0/T, then converted. brae never reads a 0/he, exactly as OF
         // never asks a user to write one.
@@ -803,6 +828,16 @@ int main(int argc, char** argv)
         {
             DeviceBoundary dbTv = buildDeviceBoundary(T, fvp, g);
             std::vector<scalar> tv = dbTv.refValue.host();
+            // ...and T's inletOutlet patches (uniformInletOutlet's constant form is one, finishGenericEntry): OpenFOAM's
+            // dictionary constructors keep the file's `value` with valueFraction 0 (inletOutletFvPatchField.C:64-85,
+            // uniformInletOutletFvPatchField.C:66-75), the thermo is built on it (heThermo.C:79), and the flux switch first
+            // runs in the first EEqn assembly (mixedEnergyFvPatchScalarField.C:118). The energy boundary seeded those faces
+            // at fixedValue(inletValue) (device_boundary.cuh, ioStored), so createFields' rho_b and the first flux took
+            // the inletValue's. MEASURED on the bc_rows rhoSimpleFoam/uniformInletOutlet T_inlet arm (uniformInletValue
+            // 330, value 300): phi 1.000e-01 from OpenFOAM's at iteration 1, everywhere (rho_b of 330 K for 300 K), and U
+            // 3.681e-03 at iteration 20 (Arrhenius 6725371, 6724525). CONTROL BRAE_CONTROL_T_INLETOUTLET_START_INLETVALUE=1:
+            // the inletValue from the start, as before.
+            static const bool ioStartInletValue = std::getenv("BRAE_CONTROL_T_INLETOUTLET_START_INLETVALUE") != nullptr;
             label off = 0;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
@@ -810,7 +845,8 @@ int main(int argc, char** argv)
                 {
                     continue;
                 }
-                if (T.boundary[pi]->startHeldToEvaluate())
+                const bool ioHeld = !ioStartInletValue && T.boundary[pi]->isInletOutlet();
+                if (T.boundary[pi]->startHeldToEvaluate() || ioHeld)
                 {
                     const std::vector<scalar>& v = T.boundary[pi]->value();
                     for (label i = 0; i < fvp[pi].size; ++i)
@@ -1020,6 +1056,15 @@ int main(int argc, char** argv)
         // ResidualControl, and its dict lookup is regex-aware, which matters here: every stock tutorial
         // writes its turbulence criteria as a pattern, e.g. `"(k|omega|e)" 1e-4`.
         const FoamDict* simpleDict = fvSolution.subDict("SIMPLE");
+        // SIMPLE/momentumPredictor: simpleControl reads it (solutionControl.C:48-49, a Switch, so a word that is not
+        // one stops the read), and rhoSimpleFoam's UEqn.H:19 then solves the momentum equation whatever it says --
+        // unlike simpleFoam's UEqn.H:19-24. Read here for that refusal, and so the unread audit does not list an entry
+        // this driver follows exactly; the momentum solve does not depend on it
+        // (tests/simple_momentum_predictor_vs_openfoam.py, rhoSimpleFoam arm).
+        if (simpleDict)
+        {
+            (void)simpleDict->switchOr("momentumPredictor", true);
+        }
         ResidualControl resControl(simpleDict ? simpleDict->subDict("residualControl") : nullptr);
         // OF names the energy field by the case's own energy variable; the solve reports it as "he".
         const std::string heName = tc.internalEnergy ? "e" : "h";
@@ -1096,8 +1141,10 @@ int main(int argc, char** argv)
             const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
             const auto amiT = solver.amiPatchValues(th.T, fvp);
             const auto amiRho = solver.amiPatchValues(th.rho, fvp);
-            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary(), nullptr, nullptr, nullptr,
-                          nullptr, amiU.empty() ? nullptr : &amiU);
+            // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
+            const auto codedU = codedMixedWriteEntries<vector>(solver, 0, 12);
+            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary(), nullptr,
+                          codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
             {
                 // a fixedFluxPressure patch writes the `gradient` constrainPressure last set, before its value
                 // (fixedGradientFvPatchField::write), as gpuPimpleFoam's writer does: a restart, OpenFOAM's or brae's, takes the
@@ -1122,6 +1169,11 @@ int main(int argc, char** argv)
                 for (const auto& se : solver.pressureFamilyStateEntries())
                 {
                     pExtra[se.first] += se.second;
+                }
+                // ...and a codedMixed patch its state
+                for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, 12))
+                {
+                    pExtra[ce.first] += ce.second;
                 }
                 writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary(), nullptr,
                               pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
@@ -1153,11 +1205,13 @@ int main(int argc, char** argv)
                 const auto amiK = solver.amiPatchValues(AmiF::k, fvp);
                 const auto amiE = solver.amiPatchValues(AmiF::eps, fvp);
                 const auto amiN = solver.amiPatchValues(AmiF::nut, fvp);
-                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, 12, solver.kBoundary(), nullptr, nullptr, nullptr,
-                              nullptr, amiK.empty() ? nullptr : &amiK);
+                const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, 12);
+                const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, 12);
+                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, 12, solver.kBoundary(), nullptr,
+                              codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiK.empty() ? nullptr : &amiK);
                 // the 2nd turbulence scalar shares one slot: omega on kOmegaSST, epsilon on kEpsilon
                 writeVolField(wsrc + second, outDir + "/" + second, solver.eps(), fvp, 12, solver.epsBoundary(), nullptr,
-                              nullptr, nullptr, nullptr, amiE.empty() ? nullptr : &amiE);
+                              codedE.empty() ? nullptr : &codedE, nullptr, nullptr, amiE.empty() ? nullptr : &amiE);
                 writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, 12, solver.nutBoundary(), nullptr, nullptr,
                               nullptr, nullptr, amiN.empty() ? nullptr : &amiN);
                 // alphat: the compressible eddy diffusivity is MUST_READ and AUTO_WRITE (EddyDiffusivity.C:72-86), so

@@ -1932,6 +1932,17 @@ InterFields buildInterFields(const std::string&          caseDir,
             b->startFromValue();
         }
     }
+    // ...and a uniformFixedGradient or uniformMixed with a `value` keeps that value until U's first EVALUATE, not its
+    // first update: their dictionary constructors read it and evaluate only without one
+    // (uniformFixedGradientFvPatchField.C:74-81, uniformMixedFvPatchField.C:111-118), and updateCoeffs moves only the
+    // coefficients (uniformFixedGradientFvPatchField.C:131-151). So createPhi's flux below, the first assembly's
+    // grad(U) and the step's old-time U read the file's value; the first U.correctBoundaryConditions() (pEqn.H, or the
+    // predictor's solve) evaluates it. MEASURED on the bc_rows interFoam fixture (uniformGradient (0.04 0 0) on U's
+    // outlet, value (0 0 0)): U 8.673e-01 from OpenFOAM at step 20 with the evaluated value from the start, and
+    // OpenFOAM's own plain fixedGradient 4.9e-10 from that brae run (Arrhenius 6712045). The two loops' assembly-time
+    // evaluate of a pending start leaves these out (startHeldToEvaluate). CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1:
+    // the evaluated value from the start, as before (the classes' startFromValue).
+    startHeldFromValue<vector>(f.U.boundary);
     f.p_rgh.evaluateBoundary();
     // uniformDensityHydrostaticPressure p_rgh patches: the device boundary holds the values the class formed on the face
     // centres the mesh starts with, where OpenFOAM's updateCoeffs reads patch().Cf() as it moves

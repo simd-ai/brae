@@ -99,6 +99,9 @@ struct KOmegaSSTInput
     // carries them -- omegaWallFunction reads the NUT patch's coefficients for its G0 the same way.
     const DeviceBuffer<label>*  wfBndMask    = nullptr;
     const DeviceBuffer<scalar>* wallYBndFace = nullptr;
+    // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
+    // boundaryManipulate; fixedInternalValueCells). Null: none.
+    const DeviceBuffer<label>*  omegaManipMask = nullptr;
     // Per boundary face: 1 where F1 is 1 by construction (a wall or empty patch). See rhoCreateFields.cuh.
     const DeviceBuffer<label>*  f1OneMask    = nullptr;
 
@@ -131,6 +134,11 @@ struct KOmegaSSTInput
     // null when no face is one. wallNutDispatchKernel runs atmNutkWallValue on a face whose kind is AtmNutk.
     const DeviceBuffer<scalar>* nutWfAtmZ0Bnd       = nullptr;
     const DeviceBuffer<label>*  nutWfAtmBoundNutBnd = nullptr;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's law (nutWallLawCaseOf), one
+    // per boundary face, any entry on a face of another kind; null when no face is one. wallNutDispatchKernel runs
+    // nutWallLawValue on a face whose kind is NutURough, AtmNut or AtmNutU, with U's face normals for atmNutU's
+    // tangential velocity.
+    const DeviceBuffer<NutWallLawCase>* nutWfLawBnd = nullptr;
     // Which boundary faces nut's own patch FILLS (a `calculated` nut), so correctNut writes those and
     // leaves a pinned fixedValue alone.
     const DeviceBuffer<label>*  nutCalcMask    = nullptr;

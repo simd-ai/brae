@@ -528,6 +528,9 @@ struct DeviceSimpleControls
                                                    // so nutUBlended/nutUSpalding are honoured on kEpsilon/kOmegaSST like OF.
     AtmNutkWall atmNutk;                           // atmNutkWallFunction on the walls (k-based path): on, z0, boundNut, read
                                                    // from the 0/nut wall BC; off -> smooth nutkWallFunction
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction on the walls (nutWall NutURough, AtmNut, AtmNutU): the
+    // law and its entries, read from the 0/nut wall BC by selectNutWall
+    NutWallLawCase nutLaw;
     bool   needRef = false;                        // no fixedValue-p patch -> singular pressure: adjustPhi + setReference.
     label  pRefCell = 0;
     scalar pRefValue = 0.0;                        // pressure reference (fvSolution SIMPLE.pRefCell/pRefValue).

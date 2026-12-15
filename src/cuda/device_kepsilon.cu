@@ -1892,6 +1892,96 @@ void deviceBoundaryNutU(
 }
 
 namespace {
+// deviceBoundaryNutLaw's faces; the non-wall faces as nutUWallKernel leaves them
+__global__
+void nutWallLawKernel(
+    int n,
+    const label* __restrict__ fc,
+    const label* __restrict__ isWall,
+    const scalar* __restrict__ y,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    const scalar* __restrict__ kCell,
+    const scalar* __restrict__ nutCell,
+    scalar nu,
+    NutWallLawCase law,
+    scalar* __restrict__ nutBnd,
+    const scalar* __restrict__ nuFace,
+    const scalar* __restrict__ nutFile)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = fc[i];
+    if (!isWall[i])
+    {
+        nutBnd[i] = nutFile ? nutFile[i] : nutCell[c];
+        return;
+    }
+    const scalar upx = Ubx ? Ux[c] - Ubx[i] : Ux[c];
+    const scalar upy = Uby ? Uy[c] - Uby[i] : Uy[c];
+    const scalar upz = Ubz ? Uz[c] - Ubz[i] : Uz[c];
+    const scalar nuw = nuFace ? nuFace[i] : nu;
+    nutBnd[i] = nutWallLawValue(law, upx, upy, upz, nx[i], ny[i], nz[i], kCell[c], y[i], nuw);
+}
+}   // namespace
+
+void deviceBoundaryNutLaw(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& kCell,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const NutWallLawCase&       law,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile)
+{
+    const int n = dbU.comp[0].n;
+    if (!n) return;
+    if (static_cast<int>(nutBnd.size()) != n) nutBnd.resize(n);
+    if (static_cast<int>(dbU.nx.size()) != n || static_cast<int>(dbU.ny.size()) != n
+        || static_cast<int>(dbU.nz.size()) != n)
+    {
+        throw std::runtime_error("brae: the nutURough/atmNut/atmNutU wall nut: U's boundary carries "
+                                 + std::to_string(dbU.nx.size()) + " face normals for " + std::to_string(n) + " faces");
+    }
+    DeviceBuffer<scalar> ub[3];
+    const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
+    nutWallLawKernel<<<nBlocks(n), TPB>>>(n,
+                                          dbU.comp[0].faceCell.data(),
+                                          isWall.data(),
+                                          y.data(),
+                                          Ux.data(),
+                                          Uy.data(),
+                                          Uz.data(),
+                                          moving ? ub[0].data() : nullptr,
+                                          moving ? ub[1].data() : nullptr,
+                                          moving ? ub[2].data() : nullptr,
+                                          dbU.nx.data(),
+                                          dbU.ny.data(),
+                                          dbU.nz.data(),
+                                          kCell.data(),
+                                          nutCell.data(),
+                                          nu,
+                                          law,
+                                          nutBnd.data(),
+                                          nuFace ? nuFace->data() : nullptr,
+                                          nutFile ? nutFile->data() : nullptr);
+    cudaCheck(cudaGetLastError(), "nutWallLaw");
+}
+
+namespace {
 // correctNut's nut_.correctBoundaryConditions() on a face whose nut condition is not a wall function: see deviceNutPatchEvaluate
 __global__
 void nutPatchEvaluateKernel(

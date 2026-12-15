@@ -22,6 +22,7 @@
 #include "geometric_field.cuh"
 #include "foam_dict.cuh"
 #include "komega_sst_coeffs.cuh"
+#include "nut_wall_function.cuh"   // NutWallLawCase, the nutURough/atmNut/atmNutU law per boundary face
 #include "primitive_mesh.cuh"
 #include <string>
 #include <vector>
@@ -71,6 +72,16 @@ struct Case
     std::vector<scalar> atmZ0;
     std::vector<label>  atmBoundNut;
     bool                anyAtmNutk = false;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's law (nutWallLawCaseOf), a
+    // default entry off such a patch; any = some nut patch is one
+    std::vector<NutWallLawCase> nutLaw;
+    bool                anyNutLaw = false;
+    // nutkRoughWallFunction: Ks, Cs and pow025(Cmu) per boundary face, zero off such a patch; any = some nut patch is one.
+    // Its limiter's history is the wall nut as correctNut is entered (KOmegaSSTInput::nutBndFace)
+    std::vector<scalar> roughKs;
+    std::vector<scalar> roughCs;
+    std::vector<scalar> roughCmu25;
+    bool                anyRough = false;
     std::vector<char>   wfPatch;       // per patch: omega's patch is a turbulence wall function
     // fvSchemes, fvSolution
     DivScheme kDiv, omegaDiv;

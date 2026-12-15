@@ -1251,7 +1251,8 @@ void deviceKOmegaSSTCorrect(
     const DeviceBuffer<scalar>* kBndStored,
     const DeviceBuffer<scalar>* omegaBndStored,
     const std::function<void()>* kUpdateAtKEqn,
-    const DeviceBuffer<scalar>* divUAbsolute)
+    const DeviceBuffer<scalar>* divUAbsolute,
+    const DeviceBuffer<label>* omegaManipMask)
 {
     requireTurbGradLimits(gradLim, "deviceKOmegaSSTCorrect");
     const int nC = dm.nCells;
@@ -1561,7 +1562,8 @@ void deviceKOmegaSSTCorrect(
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
                                /*boundFloor*/co.omegaMin, oEqnGradLimit, luStored ? &obv : nullptr, lapLimit,
-                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq);
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq,
+                               omegaManipMask);
 
     // deviceSolveScalarTransport just bound omega, as it binds every transported field here: a second bound would find
     // nothing below the floor and forget bound.C:59's patch half (deviceBoundCap).
@@ -1575,6 +1577,12 @@ void deviceKOmegaSSTCorrect(
     if (kUpdateAtKEqn && *kUpdateAtKEqn)
     {
         (*kUpdateAtKEqn)();
+        // ...which may have moved the stored values themselves: a fixedValue kind's updateCoeffs assigns its patch value,
+        // and kEqn's gradients read it (the driver's kUpdate writes those faces into kBndStored; the rest are as taken)
+        if (kStoredGiven)
+        {
+            deviceCopy(kbv, *kBndStored);
+        }
     }
 
     // k equation (loose solve)

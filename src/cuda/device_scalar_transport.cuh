@@ -349,7 +349,11 @@ void deviceSolveScalarTransport(
     // what its base scheme returns (cellLimitedGrad.C:86). No coupled interface is carried by the fit, so either is
     // refused beside one. Trailing, so every existing call is unchanged (both Gauss).
     bool luLeastSquares = false,
-    bool fieldLeastSquares = false)
+    bool fieldLeastSquares = false,
+    // boundaryManipulate's other patches (fvMatrix.C:1267-1276): the cells of the field's fixedInternalValue patches, held
+    // at the field's own values (fixedInternalValueFvPatchField.C:93-101, setValues(faceCells, patchInternalField())). Null:
+    // none. Trailing, so every existing call is unchanged.
+    const DeviceBuffer<label>* manipMask = nullptr)
 {
     const int nC = dm.nCells;
     DeviceBuffer<scalar> Df;
@@ -693,6 +697,28 @@ void deviceSolveScalarTransport(
         if (ami && ami->n) interfaceZeroWallIfCoeff(*ami, wall->isWallCell);   // wall/interface cells: don't perturb the fixed eps
         if (cyc && cyc->n) interfaceZeroWallIfCoeff(*cyc, wall->isWallCell);
         cudaCheck(cudaGetLastError(), "setValues");
+    }
+    // fixedInternalValue's setValues, after the wall block. On a cell both claim the two values are one: the wall function
+    // wrote its value into the field before the assembly (the override above this function), and this takes the field.
+    if (manipMask && manipMask->size() == static_cast<std::size_t>(nC))
+    {
+        svGatherKernel<<<nBlocks(nC), TPB>>>(nC, dm.owner.data(), dm.nei.data(), dm.ownerStart.data(),
+                                            dm.losort.data(), dm.losortStart.data(), manipMask->data(), field.data(),
+                                            aU.data(), aL.data(), src.data());
+        svZeroFaceKernel<<<nBlocks(dm.nInternalFaces), TPB>>>(dm.nInternalFaces, dm.owner.data(), dm.nei.data(),
+                                                              manipMask->data(), aU.data(), aL.data());
+        svBndKernel<<<nBlocks(dm.nBndFaces), TPB>>>(dm.nBndFaces, dm.bndCell.data(), manipMask->data(), aIC.data(),
+                                                    aBC.data());
+        svCellKernel<<<nBlocks(nC), TPB>>>(nC, manipMask->data(), aRD.data(), field.data(), src.data());
+        if (ami && ami->n)
+        {
+            interfaceZeroWallIfCoeff(*ami, *manipMask);
+        }
+        if (cyc && cyc->n)
+        {
+            interfaceZeroWallIfCoeff(*cyc, *manipMask);
+        }
+        cudaCheck(cudaGetLastError(), "fixedInternalValue setValues");
     }
     // FP-10: THE FOLDED SYSTEM IS PERSISTENT, per mesh and per field. It was two locals, so the view the
     // Krylov solve is handed carried a fresh diagonal and right-hand side on every call, and the solve

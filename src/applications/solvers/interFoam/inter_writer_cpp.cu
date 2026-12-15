@@ -969,9 +969,11 @@ void volPatch(
     // write the base's (emptyFvPatchField.C:127-131, noSlipFvPatchVectorField.C:90-93,
     // cyclicFvPatchField.C:244-247). cyclicSlip and nonuniformTransformCyclic are cyclicFvPatchField under
     // their own TypeName with nothing overridden (cyclicSlipFvPatchField.H, nonuniformTransformCyclicFvPatchField.H),
-    // so cyclic's write under the file's own type name.
+    // so cyclic's write under the file's own type name. fixedInternalValue is zeroGradient's with no write() of its own
+    // (fixedInternalValueFvPatchField.H)
     if (type == "empty" || type == "wedge" || type == "symmetryPlane" || type == "symmetry"
-     || type == "cyclic" || isCyclicAliasType(type) || type == "zeroGradient" || type == "noSlip")
+     || type == "cyclic" || isCyclicAliasType(type) || type == "zeroGradient" || type == "noSlip"
+     || type == "fixedInternalValue")
     {
         wordEntry(os, 8, "type", type);
     }
@@ -1774,6 +1776,103 @@ void volPatch(
         wallCoefficientEntries(os, *pd, precision);
         listEntry(os, 8, "Cs", *Cs, precision);
         listEntry(os, 8, "Ks", *Ks, precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // nutUWallFunction, nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction and atmNutUWallFunction:
+    // nutWallFunction's write first -- type, [U], the coefficients that differ (nutWallFunctionFvPatchScalarField.C:
+    // 73-80, :188-195) -- then each one's own entries, then the value:
+    //   nutU: its blending, stepwise and n 4 by default (nutUWallFunctionFvPatchScalarField.C:216-222, :259, :331-339);
+    //   nutLowRe: nothing of its own (nutLowReWallFunctionFvPatchScalarField.C:134-141);
+    //   nutURough: the three roughness values always, maxIter and tolerance where they differ from 10 and 1e-4
+    //   (nutURoughWallFunctionFvPatchScalarField.C:219-229, :339-347);
+    //   atmNut: z0Min where it differs from SMALL, then z0 (atmNutWallFunctionFvPatchScalarField.C:115-126, :235-240);
+    //   atmNutU: boundNut where it is not true, a bool written as a label, then z0
+    //   (atmNutUWallFunctionFvPatchScalarField.C:102-113, :214-219). atmNut and atmNutU skip their base's write, so
+    //   neither writes a blending entry;
+    //   nutUSpalding: maxIter and tolerance where they differ from 10 and 0.01
+    //   (nutUSpaldingWallFunctionFvPatchScalarField.C:199-206, :346-354);
+    //   nutUBlended: n where it differs from 4 (nutUBlendedWallFunctionFvPatchScalarField.C:127-133, :228-236).
+    else if (type == "nutUWallFunction" || type == "nutLowReWallFunction" || type == "nutURoughWallFunction"
+             || type == "atmNutWallFunction" || type == "atmNutUWallFunction" || type == "nutUSpaldingWallFunction"
+             || type == "nutUBlendedWallFunction")
+    {
+        const NutWallLawSpec* law = bc.nutWallLaw();
+        if (!law)
+        {
+            refuseWrite(field, p, "the patch object carries no wall-function law");
+        }
+        const bool atm = type == "atmNutWallFunction" || type == "atmNutUWallFunction";
+        if (atm && hasCoordinateScaling(*pd, "z0"))
+        {
+            refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
+        }
+        wordEntry(os, 8, "type", type);
+        const std::string UName = leafWord(*pd, "U", "");
+        if (!UName.empty())
+        {
+            wordEntry(os, 8, "U", UName);
+        }
+        wallCoefficientEntries(os, *pd, precision);
+        if (type == "nutUWallFunction")
+        {
+            blendingEntries(
+                os,
+                *pd,
+                "stepwise",
+                scalar(4),
+                precision);
+        }
+        if (type == "nutURoughWallFunction")
+        {
+            scalarEntry(os, 8, "roughnessHeight", law->roughnessHeight, precision);
+            scalarEntry(os, 8, "roughnessConstant", law->roughnessConstant, precision);
+            scalarEntry(os, 8, "roughnessFactor", law->roughnessFactor, precision);
+            if (law->maxIter != 10)
+            {
+                keyword(os, 8, "maxIter");
+                os << law->maxIter << ";\n";
+            }
+            if (law->tolerance != scalar(0.0001))
+            {
+                scalarEntry(os, 8, "tolerance", law->tolerance, precision);
+            }
+        }
+        if (type == "nutUSpaldingWallFunction")
+        {
+            if (law->maxIter != 10)
+            {
+                keyword(os, 8, "maxIter");
+                os << law->maxIter << ";\n";
+            }
+            if (law->tolerance != scalar(0.01))
+            {
+                scalarEntry(os, 8, "tolerance", law->tolerance, precision);
+            }
+        }
+        if (type == "nutUBlendedWallFunction" && law->blendN != scalar(4))
+        {
+            scalarEntry(os, 8, "n", law->blendN, precision);
+        }
+        if (type == "atmNutWallFunction" && law->z0Min != scalar(1.0e-15))
+        {
+            scalarEntry(os, 8, "z0Min", law->z0Min, precision);
+        }
+        if (type == "atmNutUWallFunction" && !law->boundNut)
+        {
+            keyword(os, 8, "boundNut");
+            os << "0;\n";
+        }
+        if (atm)
+        {
+            constantFunction1Entry<scalar>(
+                os,
+                field,
+                p,
+                *pd,
+                "z0",
+                true,
+                precision);
+        }
         listEntry(os, 8, "value", value, precision);
     }
     // atmNutkWallFunctionFvPatchScalarField.C:222-227: nutWallFunction's write -- type, [U], the coefficients that

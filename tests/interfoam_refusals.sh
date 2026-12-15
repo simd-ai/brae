@@ -306,6 +306,11 @@ arm frozen_fixedMean_alpha  refused "fixedMean"   "" "sed -i '0,/type  *zeroGrad
 arm frozen_fixedMean_U      refused "fixedMean"   "" "sed -i '0,/type  *noSlip;/s//type fixedMean; meanValue (0 0 0); value uniform (0 0 0);/' 0/U"
 arm frozen_fanPressure      refused "fanPressure" "" "sed -i '0,/type  *fixedFluxPressure;/s//type fanPressure; value uniform 0;/' 0/p_rgh"
 arm frozen_codedFixedValue  refused "codedFixedValue" "" "sed -i '0,/type  *zeroGradient;/s//type codedFixedValue; name f; value uniform 0.5;/' 0/alpha.water"
+# ...and codedMixed, and the expression pair (exprFixedValue, exprMixed), whose expressions OpenFOAM evaluates at every
+# updateCoeffs (exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383) and interFoam does not
+arm frozen_codedMixed       refused "codedMixed" "" "sed -i '0,/type  *zeroGradient;/s//type codedMixed; name f; refValue uniform 0.5; refGradient uniform 0; valueFraction uniform 0.5; value uniform 0.5;/' 0/alpha.water"
+arm frozen_exprFixedValue   refused "exprFixedValue" "" "sed -i '0,/type  *zeroGradient;/s//type exprFixedValue; valueExpr \"0.5\"; value uniform 0.5;/' 0/alpha.water"
+arm frozen_exprMixed        refused "exprMixed" "" "sed -i '0,/type  *zeroGradient;/s//type exprMixed; valueExpr \"0.5\"; gradientExpr \"0\"; fractionExpr \"1\"; value uniform 0.5;/' 0/alpha.water"
 
 # interpolationSchemes. interFoam NEVER READ THIS BLOCK -- zero references in its tree -- so brae
 # interpolated `linear` whatever the case named, with no throw and no notice. All 44 shipped tutorials
@@ -699,7 +704,9 @@ arm sst_wallDistNoCorrect   runs    -                        "" "$SSTBASE; sed -
 arm sst_decayControl        refused "decayControl"            "" "$SSTBASE; sed -i 's/RASModel .*/&\\n    kOmegaSSTCoeffs { decayControl yes; kInf 1e-5; omegaInf 1; }/' constant/turbulenceProperties"
 arm sst_F3                  refused "F3"                      "" "$SSTBASE; sed -i 's/RASModel .*/&\\n    kOmegaSSTCoeffs { F3 yes; }/' constant/turbulenceProperties"
 arm sst_blending            refused "blending stepwise"       "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/omegaWallFunction;\\n        blending        stepwise;/' 0/omega"
-arm sst_nutU                refused "nutUWallFunction"        "" "$SSTBASE; sed -i '0,/nutkWallFunction/ s/nutkWallFunction/nutUWallFunction/' 0/nut"
+# nutUWallFunction is carried under kOmegaSST (the row gate bc_row_interFoam_nutUWallFunction holds it to OpenFOAM),
+# so the same edit runs; a refusal would fail this arm
+arm sst_nutU                runs    -                        "" "$SSTBASE; sed -i '0,/nutkWallFunction/ s/nutkWallFunction/nutUWallFunction/' 0/nut"
 arm sst_wallWithoutOmegaWF  refused "omegaWallFunction"       "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/zeroGradient;/' 0/omega"
 # a k turbulentIntensityKineticEnergyInlet under kOmegaSST: refused by the shared reader. On RAS/waterChannel's atmosphere it
 # sits 6.3e-05 off OpenFOAM in k at a wall/atmosphere corner on both closures (tests/interfoam_write/turb_inlet/

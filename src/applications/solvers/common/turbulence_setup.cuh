@@ -81,7 +81,9 @@ inline bool isNutWallFnType(const std::string& t)
     return t == "nutkWallFunction"      || t == "nutUSpaldingWallFunction"
         || t == "nutLowReWallFunction"  || t == "nutUBlendedWallFunction"
         || t == "nutUWallFunction"      || t == "atmNutkWallFunction"
-        || t == "nutkRoughWallFunction";
+        || t == "nutkRoughWallFunction" || t == "nutURoughWallFunction"
+        || t == "atmNutWallFunction"    || t == "atmNutUWallFunction"
+        || t == "nutTabulatedWallFunction";
 }
 
 inline void selectNutWall(
@@ -90,7 +92,8 @@ inline void selectNutWall(
     bool                        sa,
     const std::string&          modelName,
     NutWall&                    nutWall,
-    AtmNutkWall&                atmNutk)
+    AtmNutkWall&                atmNutk,
+    NutWallLawCase*             nutLaw = nullptr)
 {
 
             std::string wallFnSeen;   // the first wall function seen; a second, different one refuses
@@ -116,8 +119,94 @@ inline void selectNutWall(
                         + " closure of this driver does not carry (the interFoam host kOmegaSST closure does). "
                         "Refusing rather than run it as nutkWallFunction.");
                 }
-                if (pb.type == "nutUSpaldingWallFunction") { nutWall = NutWall::Spalding; }
-                else if (pb.type == "nutUBlendedWallFunction") { nutWall = NutWall::Blended; }
+                // nutURoughWallFunction, atmNutWallFunction, atmNutUWallFunction: velocity laws of the patch's own entries
+                // (nutWallLawValue), carried by a driver that hands nutLaw in. One law serves every wall here, so a second
+                // patch of the same type with other entries is refused below, as a second type is. SpalartAllmaras would
+                // run Spalding's law over every wall in its branch of the driver, so it is refused here by name.
+                // nutTabulatedWallFunction reads u+ from a uniformInterpolationTable in constant/
+                // (nutUTabulatedWallFunctionFvPatchScalarField.C:109-121), a reader brae does not have
+                if (pb.type == "nutTabulatedWallFunction")
+                {
+                    throw std::runtime_error(
+                        "brae: nut patch '" + pb.name + "' is nutTabulatedWallFunction, which is not implemented: it "
+                        "reads u+ from a uniformInterpolationTable in constant/, which brae has no reader for. Refusing "
+                        "rather than run another wall law.");
+                }
+                const bool lawType = pb.type == "nutURoughWallFunction" || pb.type == "atmNutWallFunction"
+                                  || pb.type == "atmNutUWallFunction";
+                if (lawType)
+                {
+                    if (!nutLaw || sa)
+                    {
+                        throw std::runtime_error(
+                            "brae: nut patch '" + pb.name + "' is " + pb.type + ", which the " + modelName
+                            + " closure of this driver does not carry. Refusing rather than run another wall law.");
+                    }
+                    NutWallLawCase law;
+                    WallFunctionCoeffs co;
+                    co.Cmu = pb.wfCmu;
+                    co.kappa = pb.wfKappa;
+                    co.E = pb.wfE;
+                    law.Cmu25 = std::sqrt(std::sqrt(co.Cmu));
+                    law.kappa = co.kappa;
+                    law.E = co.E;
+                    law.yPlusLam = co.yPlusLam();
+                    if (pb.type == "nutURoughWallFunction")
+                    {
+                        // MUST_READ entries (nutURoughWallFunctionFvPatchScalarField.C:277-281); the factory refuses a
+                        // missing one by name when the field is built
+                        law.kind = static_cast<int>(NutWall::NutURough);
+                        law.roughnessHeight = pb.roughnessHeight;
+                        law.roughnessConstant = pb.roughnessConstant;
+                        law.roughnessFactor = pb.roughnessFactor;
+                        law.maxIter = static_cast<int>(pb.nutMaxIter);
+                        law.tolerance = pb.hasNutTolerance ? pb.nutTolerance : scalar(1.0e-4);
+                        nutWall = NutWall::NutURough;
+                    }
+                    else
+                    {
+                        // z0 (MUST_READ), z0Min (atmNut, default SMALL) and boundNut (atmNutU, default true):
+                        // atmNutWallFunctionFvPatchScalarField.C:165-174, atmNutUWallFunctionFvPatchScalarField.C:152-153
+                        const bool atmNut = (pb.type == "atmNutWallFunction");
+                        law.kind = atmNut ? static_cast<int>(NutWall::AtmNut) : static_cast<int>(NutWall::AtmNutU);
+                        law.z0 = pb.ablZ0;
+                        law.z0Min = pb.hasZ0Min ? pb.z0Min : scalar(1.0e-15);
+                        law.boundNut = (pb.hasAtmBoundNut ? pb.atmBoundNut : true) ? 1 : 0;
+                        nutWall = atmNut ? NutWall::AtmNut : NutWall::AtmNutU;
+                    }
+                    const bool same = wallFnSeen != pb.type
+                                   || (nutLaw->Cmu25 == law.Cmu25 && nutLaw->kappa == law.kappa && nutLaw->E == law.E
+                                       && nutLaw->roughnessHeight == law.roughnessHeight
+                                       && nutLaw->roughnessConstant == law.roughnessConstant
+                                       && nutLaw->roughnessFactor == law.roughnessFactor
+                                       && nutLaw->maxIter == law.maxIter && nutLaw->tolerance == law.tolerance
+                                       && nutLaw->z0 == law.z0 && nutLaw->z0Min == law.z0Min
+                                       && nutLaw->boundNut == law.boundNut);
+                    if (!same)
+                    {
+                        throw std::runtime_error(
+                            "brae: 0/nut carries " + pb.type + " on more than one wall patch with different entries ('"
+                            + pb.name + "' differs). This driver applies ONE wall law to every wall; OpenFOAM honours "
+                            "each patch's own. Refusing rather than run one patch's entries on another.");
+                    }
+                    *nutLaw = law;
+                    printf("  nut wall function: %s (velocity-based, honoured on %s per the BC)\n",
+                           pb.type.c_str(),
+                           modelName.c_str());
+                }
+                else if (pb.type == "nutUSpaldingWallFunction") { nutWall = NutWall::Spalding; }
+                // nutUBlendedWallFunction's exponent is the patch's `n`, 4 by default (nutUBlendedWallFunctionFvPatchScalarField.C:
+                // 173); this driver's blendedNutValue takes 4, so another is refused rather than run as 4
+                else if (pb.type == "nutUBlendedWallFunction")
+                {
+                    if (pb.hasWfBlendN && pb.wfBlendN != scalar(4))
+                    {
+                        throw std::runtime_error(
+                            "brae: nut patch '" + pb.name + "' is nutUBlendedWallFunction with n " + std::to_string(pb.wfBlendN)
+                            + "; this driver's blended law takes OpenFOAM's default n 4 only. Refusing rather than run 4.");
+                    }
+                    nutWall = NutWall::Blended;
+                }
                 // nutUWallFunction: OF's default blender is STEPWISE (nutUWallFunctionFvPatchScalarField.C:259,
                 // wallFunctionBlenders(dict, blenderType::STEPWISE, 4)). Any other blender is a different
                 // formula, so it is refused rather than approximated by the stepwise one.
@@ -171,7 +260,9 @@ inline void selectNutWall(
                         "picking whichever the boundary list happens to end on.");
                 if (isNutWallFnType(pb.type)) wallFnSeen = pb.type;
             }
-            if (!sa && nutWall != NutWall::Nutk)
+            const bool lawSelected = nutWall == NutWall::NutURough || nutWall == NutWall::AtmNut
+                                  || nutWall == NutWall::AtmNutU;
+            if (!sa && nutWall != NutWall::Nutk && !lawSelected)
             {
                 // LowRe is NOT velocity-based, so it cannot ride the ternary below -- labelling it
                 // `nutUBlendedWallFunction (velocity-based)` would misreport the one case this branch
@@ -901,7 +992,9 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
     {
         if (frozenGuardDriver)
         {
-            refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained);
+            // a coded condition is maintained on k, nuTilda and epsilon|omega only: setupCodedBCs registers no nut
+            // (coded_bc_setup.cuh), so one there would hold its file `value`
+            refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained && nm != "nut");
             refuseUseImplicit(fd, nm, frozenGuardDriver);
         }
         // no driver that reads its turbulence fields here evaluates an `expression` uniformValue
@@ -977,7 +1070,7 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
         // The nut wall-function family, in one place so the refusal below and guardWallFn cannot drift.
         auto isNutWallFn = [](const std::string& t) { return isNutWallFnType(t); };
         auto setNutWall = [&](const FieldData<scalar>& fd) {
-            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmNutk);
+            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmNutk, &ctl.nutLaw);
         };
         GeometricField<scalar> k, eps, nut, ReThetat, gammaInt;   // ReThetat/gammaInt: kOmegaSSTLM transition
         if (ctl.les)   // pure LES Smagorinsky: ONLY nut (algebraic sub-grid viscosity); no k/epsilon/omega/nuTilda transport.

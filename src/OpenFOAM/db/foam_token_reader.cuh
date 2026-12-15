@@ -8,8 +8,46 @@
 #include <vector>
 #include <utility>
 #include <cstddef>
+#include <cerrno>
+#include <cstdlib>
+#include <stdexcept>
 
 namespace brae {
+
+// OpenFOAM's tokenizer rounds a scalar within VSMALL (1e-300) of zero to zero as it reads it (ISstream.C:782, readScalar ->
+// readDouble, Scalar.C:104-109: `parsed >= -ScalarVSMALL && parsed <= ScalarVSMALL ? 0`; doubleScalar.H:64). Every read
+// path that turns a case's text into a scalar takes it here: TokenStream::nextScalar, the dictionary's scalarOr and
+// scalarListOr, the field reader's entries and the polyMesh points scan. CONTROL BRAE_CONTROL_SCALAR_UNDERFLOW_KEPT=1: the
+// value as strtod reads it.
+inline double foamRoundUnderflow(double parsed)
+{
+    static const bool underflowKept = std::getenv("BRAE_CONTROL_SCALAR_UNDERFLOW_KEPT") != nullptr;
+    if (!underflowKept && parsed >= -1.0e-300 && parsed <= 1.0e-300)
+    {
+        return 0.0;
+    }
+    return parsed;
+}
+
+// One token as OpenFOAM's readScalar reads it, for the paths that called std::stod: the same std::invalid_argument when the
+// token starts with no number and std::out_of_range on an overflow, but no throw on an underflow. glibc's strtod flags a
+// result below the smallest normal double with ERANGE too, so std::stod("1e-310") threw where OpenFOAM reads 0.
+inline double foamReadScalar(const std::string& token)
+{
+    const char* begin = token.c_str();
+    char* end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin)
+    {
+        throw std::invalid_argument("stod");
+    }
+    if (errno == ERANGE && (parsed > 1.0 || parsed < -1.0))
+    {
+        throw std::out_of_range("stod");
+    }
+    return foamRoundUnderflow(parsed);
+}
 
 // Slurp a whole file, transparently handling gzip and resolving <base> -> <base>.gz when <base> is absent
 // (OF writeCompression). maxBytes>0 stops early (header sniffing). Throws "cannot open" if neither exists.

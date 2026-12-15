@@ -1633,8 +1633,12 @@ RunReport runInterFoam(
                     // integrate their state over
                     setPressureFamilyClock(f.p_rgh.boundary, rep.time, rep.deltaT);
                     // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms
-                    // its own: its updateCoeffs ends in operator==, so the stored value moves here
-                    f.U.evaluateBoundaryWhere([&](std::size_t pi) { return f.U.boundary[pi]->startPending(); });
+                    // its own: its updateCoeffs ends in operator==, so the stored value moves here. Not one held to
+                    // the first evaluate (startHeldToEvaluate: its updateCoeffs moves only its coefficients)
+                    f.U.evaluateBoundaryWhere([&](std::size_t pi)
+                    {
+                        return f.U.boundary[pi]->startPending() && !f.U.boundary[pi]->startHeldToEvaluate();
+                    });
                     for (std::size_t pi = 0; pi < patches.size(); ++pi)
                     {
                         if (f.U.boundary[pi]->isFlowRateInlet())

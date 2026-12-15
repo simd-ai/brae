@@ -595,6 +595,52 @@ public:
                     if (io[k]) ty[k] = 0;
                 dbU_.comp[c].bcType.copyFrom(ty);
             }
+        // ...and a uniformFixedGradient U with a `value` starts with its gradient ZERO: its dictionary constructor takes
+        // fixedGradientFvPatchField(p, iF), gradient_ Zero (uniformFixedGradientFvPatchField.C:66, fixedGradientFvPatchField
+        // .C:68-76), and only its first updateCoeffs, inside :232's U.correctBoundaryConditions(), sets uniformGradient
+        // (:131-151). :218's fvc::grad(U) for tauMC reads it first, through gaussGrad's patch correction (snGrad() =
+        // gradient_). MEASURED on the bc_rows supersonic channel (U_outlet arm, mu 0.5): with the file's value held and the
+        // gradient from the start, every field 1e-6 from OpenFOAM at step one and U 2.5e-08 at step 200. The faces take
+        // their gradient back where :232 runs (switchInletOutlet). CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: neither
+        // the value nor the gradient held (rhoCentralCreateFields_cpp.cu).
+        static const bool heldEvaluated = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
+        if (!heldEvaluated)
+        {
+            label k0 = 0;
+            for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+            {
+                const fvPatchField<vector>& b = *pf.U.boundary[pi];
+                const label n = cs.patches[pi].size;
+                if (b.keepsFileValue() && dynamic_cast<const FixedGradientPatchField<vector>*>(&b) != nullptr)
+                {
+                    for (label i = 0; i < n; ++i)
+                    {
+                        heldGradFaces_.push_back(k0 + i);
+                    }
+                }
+                k0 += n;
+            }
+            for (int c = 0; c < 3; ++c)
+            {
+                if (dbU_.comp[c].refGrad.size() != static_cast<std::size_t>(nB))
+                {
+                    heldGradFaces_.clear();
+                }
+            }
+            if (!heldGradFaces_.empty())
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    heldGrad_[c] = dbU_.comp[c].refGrad.host();
+                    std::vector<scalar> zeroed = heldGrad_[c];
+                    for (const label k : heldGradFaces_)
+                    {
+                        zeroed[static_cast<std::size_t>(k)] = 0;
+                    }
+                    dbU_.comp[c].refGrad.copyFrom(zeroed);
+                }
+            }
+        }
         dbP_ = buildDeviceBoundary(pf.p, cs.patches, cs.g);
         dbT_ = buildDeviceBoundary(pf.T, cs.patches, cs.g);
         // the freestream family's valueFraction as OpenFOAM's dictionary constructors set it, 1 on freestreamVelocity
@@ -1195,6 +1241,15 @@ public:
         const Case& cs = cs_;
         const int nB = cs.nB;
         if (cs.frU && !frDone_) applyFlowRateInlets();
+        // a held uniformFixedGradient's first updateCoeffs (above dbU_'s build)
+        if (!heldGradFaces_.empty())
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                dbU_.comp[c].refGrad.copyFrom(heldGrad_[c]);
+            }
+            heldGradFaces_.clear();
+        }
         // freestreamVelocity's updateCoeffs inside U.correctBoundaryConditions() at :232: Up is the patch's own value as
         // its last evaluate left it (freestreamVelocityFvPatchVectorField.C:104-106), held in the boundary buffers
         if (cs.fsU) updateFreestream(1);
@@ -1713,6 +1768,9 @@ private:
     DeviceBuffer<scalar> phiCtrl_;   // the controls' switch flux: -phi, or the step before's phi
     bool lagPrimed_ = false;
     bool frDone_ = false;   // flowRateInletVelocity's value set (the first :232)
+    // the faces of a held uniformFixedGradient U and the gradient they take at the first :232 (empty once taken)
+    std::vector<label> heldGradFaces_;
+    std::vector<scalar> heldGrad_[3];
     DeviceBuffer<scalar> Told_, TbEval_, coCell_;
     std::unique_ptr<ViscousCorrectors> vis_;   // mu > 0 (milestone G)
     std::unique_ptr<SlipWalls> slip_;          // maxwellSlipU and smoluchowskiJumpT (milestone I)

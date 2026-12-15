@@ -161,6 +161,10 @@ bool isRhoCentralOwnType(const std::string& field, const std::string& t)
 //   syringePressure, plenumPressure  p: fixedValues whose updateCoeffs advance a state on the patch's mass flux, phi
 //                   at :287 (syringePressureFvPatchScalarField.C:187-228, plenumPressureFvPatchScalarField.C:179-301),
 //                   set by the CUDA arm (cs.pfState); plenumPressure without `rho`, as a mass flux needs (:213-243)
+//   outletInlet     p: inletOutlet's switch inverted, valueFraction = pos0(phi) on rhoCentralFoam's `phi`
+//                   (outletInletFvPatchField.C:114-127), at :287's p.correctBoundaryConditions(); constructed with
+//                   valueFraction 0 and the file's `value` (:64-85), as inletOutlet is, and switched where inletOutlet's
+//                   p faces are (switchInletOutlet; the device's oioMask, deviceUpdateInletOutlet)
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
 {
     if (field == "U" && t == "translatingWallVelocity") return true;
@@ -173,7 +177,7 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
     if (field == "p")
         return t == "totalPressure" || t == "freestreamPressure" || t == "uniformDensityHydrostaticPressure"
             || t == "uniformTotalPressure" || t == "rotatingTotalPressure" || t == "syringePressure"
-            || t == "plenumPressure";
+            || t == "plenumPressure" || t == "outletInlet";
     return false;
 }
 
@@ -194,6 +198,10 @@ std::string refusedSharedType(const std::string& t)
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
         {"codedFixedValue", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
         {"codedMixed", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
+        {"exprFixedValue", "the expressions are evaluated at every updateCoeffs (exprFixedValueFvPatchField.C:187-223), "
+                           "which this solver does not wire"},
+        {"exprMixed", "the expressions are evaluated at every updateCoeffs (exprMixedFvPatchField.C:285-383), which this "
+                      "solver does not wire"},
         {"fanPressure", "the fan curve is read at every updateCoeffs on the patch's flow rate "
                         "(fanPressureFvPatchScalarField.C), which this solver does not update"},
         {"fixedFluxPressure", "its gradient is set by constrainPressure, which rhoCentralFoam (no pressure equation) "
@@ -204,8 +212,8 @@ std::string refusedSharedType(const std::string& t)
         {"fixedMean", "the mean is re-imposed on the cells at every updateCoeffs (fixedMeanFvPatchField.C), which this "
                       "solver does not update"},
         {"mapped", "the sampled values are re-mapped at every updateCoeffs, which this solver does not update"},
-        {"outletInlet", "the flux switch (outletInletFvPatchField.C, updateCoeffs) is not wired into this solver's "
-                        "switch, which runs inletOutlet only"},
+        {"outletInlet", "this solver switches it on p only (isAcceptedSharedType); on U the start of its faces before "
+                        ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
         {"permeableAlphaPressureInletOutletVelocity", "its refValue from phi at every updateCoeffs, which this solver "
                                                       "does not update"},
         {"timeVaryingMappedFixedValue", "the boundary data is interpolated in time at every updateCoeffs, which this "
@@ -347,6 +355,14 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
                 if (d->advLInf > 0 && !d->hasAdvFieldInf)
                     refuse(w + " with lInf and no fieldInf (advectiveFvPatchField.C requires fieldInf with lInf).");
             }
+        }
+        if (type == "outletInlet")
+        {
+            // outletInletFvPatchField.C:64-85: refValue from the mandatory `outletValue` (the factory requires it); the
+            // switch reads the surfaceScalarField its `phi` entry names, as inletOutlet's does
+            if (d->phiName != "phi")
+                refuse(field + " patch '" + p.name + "' is `outletInlet` on `phi " + d->phiName + "`. This stage "
+                       "switches it on rhoCentralFoam's mass flux `phi` (rhoCentralFoam.C:195) only.");
         }
         if (type == "inletOutlet" || type == "freestream")
         {
@@ -1135,7 +1151,8 @@ Case readRhoCentralCase(const std::string& caseDir)
         }
         cs.fsU = cs.fsU || Ut == "freestreamVelocity";
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
-        const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream", ptypes[pi] == "inletOutlet",
+        const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream",
+                            ptypes[pi] == "inletOutlet" || ptypes[pi] == "outletInlet",
                             Ttypes[pi] == "inletOutlet"};
         cs.ioU = cs.ioU || io[0];
         cs.ioP = cs.ioP || io[1];

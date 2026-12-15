@@ -145,6 +145,9 @@ struct FanCurve
     }
 };
 
+// declared with NutWallLawPatchField below; the base class hands out a pointer to it
+struct NutWallLawSpec;
+
 template <typename T>
 class fvPatchField
 {
@@ -408,6 +411,9 @@ public:
     // kOmegaSST closures' correctNut reads them to form the wall nut (atmNutkWallFunctionFvPatchScalarField.C:44-103).
     virtual const std::vector<scalar>* atmNutkZ0() const { return nullptr; }
     virtual bool atmNutkBoundNut() const { return false; }
+    // Is this nut patch a nutURoughWallFunction, atmNutWallFunction or atmNutUWallFunction? What its dictionary
+    // constructor read when it is (NutWallLawSpec), null otherwise: the closures' correctNut reads it to form the wall nut.
+    virtual const NutWallLawSpec* nutWallLaw() const { return nullptr; }
     // The wall-function coefficients THIS patch carries (see WallFunctionCoeffs): set from the patch's
     // own dictionary by makePatchField, read by the model's wall treatment for the field it belongs to.
     const WallFunctionCoeffs& wallCoeffs() const { return wallCoeffs_; }
@@ -1460,6 +1466,75 @@ public:
     bool autoMapComplete() const override { return true; }
 
 };
+
+// fixedInternalValue: zeroGradient in every coefficient and evaluate (it derives from zeroGradientFvPatchField and adds
+// one member, fixedInternalValueFvPatchField.H), and a manipulateMatrix that holds the patch's cells at their current
+// values, `matrix.setValues(patch().faceCells(), patchInternalField())` (fixedInternalValueFvPatchField.C:93-101). Only an
+// equation that calls fvMatrix::boundaryManipulate (fvMatrix.C:1267-1276) reaches it, and among the equations brae solves
+// those are the epsilon and omega equations of the RAS models (kOmegaSSTBase.C:592, kEpsilon.C:267). Everywhere else it is
+// zeroGradient exactly. A solver that takes it on epsilon or omega builds the cells' mask with fixedInternalValueCells and
+// sets the values there itself; one that does not refuses it by name (refuseFixedInternalValue).
+template <typename T>
+class FixedInternalValuePatchField : public ZeroGradientPatchField<T>
+{
+public:
+    explicit FixedInternalValuePatchField(const FvPatch& p) : ZeroGradientPatchField<T>(p) {}
+};
+
+// 1 on every cell next to one of the field's fixedInternalValue patches, 0 elsewhere: the cells its manipulateMatrix holds.
+// Empty when the field has none. CONTROL BRAE_CONTROL_FIXED_INTERNAL_VALUE_UNHELD=1: empty always, the patches run as the
+// zeroGradient they derive from (the rows' wrong form)
+template <typename T, typename Boundary>
+std::vector<label> fixedInternalValueCells(
+    const Boundary& boundary,
+    const std::vector<FvPatch>& fvp,
+    label nCells)
+{
+    static const bool unheld = std::getenv("BRAE_CONTROL_FIXED_INTERNAL_VALUE_UNHELD") != nullptr;
+    std::vector<label> mask;
+    if (unheld)
+    {
+        return mask;
+    }
+    for (std::size_t pi = 0; pi < boundary.size() && pi < fvp.size(); ++pi)
+    {
+        if (dynamic_cast<const FixedInternalValuePatchField<T>*>(boundary[pi].get()) == nullptr)
+        {
+            continue;
+        }
+        if (mask.empty())
+        {
+            mask.assign(static_cast<std::size_t>(nCells), 0);
+        }
+        for (const label c : fvp[pi].faceCells)
+        {
+            mask[static_cast<std::size_t>(c)] = 1;
+        }
+    }
+    return mask;
+}
+
+// A field's fixedInternalValue patch refused where its equation calls boundaryManipulate and the solver does not hold
+// the cells: zeroGradient would stand in for OpenFOAM's setValues.
+template <typename T, typename Boundary>
+void refuseFixedInternalValue(
+    const Boundary& boundary,
+    const std::vector<FvPatch>& fvp,
+    const std::string& field,
+    const std::string& where)
+{
+    for (std::size_t pi = 0; pi < boundary.size() && pi < fvp.size(); ++pi)
+    {
+        if (dynamic_cast<const FixedInternalValuePatchField<T>*>(boundary[pi].get()) == nullptr)
+        {
+            continue;
+        }
+        throw std::runtime_error("brae: patch " + fvp[pi].name + " of " + field + " is fixedInternalValue, whose "
+                                 "manipulateMatrix holds the patch's cells at their values in " + field + "'s equation "
+                                 "(fixedInternalValueFvPatchField.C:93-101, through boundaryManipulate). " + where
+                                 + " does not, and zeroGradient would stand in for it; refused.");
+    }
+}
 
 // extrapolatedCalculated: a calculated patch whose value is the cell's, a zero gradient. Its dictionary constructor
 // ignores `value` and extrapolates (extrapolatedCalculatedFvPatchField.C:54-58), and every evaluate extrapolates again
@@ -2954,6 +3029,81 @@ public:
 private:
     std::vector<scalar> z0_;
     bool boundNut_;
+};
+
+// What the dictionary constructors of the three velocity-based wall nuts read, with OpenFOAM's defaults:
+//   nutURoughWallFunction  roughnessHeight, roughnessConstant, roughnessFactor (MUST_READ), maxIter 10, tolerance 1e-4
+//                          (nutURoughWallFunctionFvPatchScalarField.C:277-281)
+//   atmNutWallFunction     z0 (a PatchFunction1, MUST_READ), z0Min SMALL (atmNutWallFunctionFvPatchScalarField.C:165-174)
+//   atmNutUWallFunction    z0 (MUST_READ), boundNut true (atmNutUWallFunctionFvPatchScalarField.C:152-153)
+// `kind` is the NutWall code of nut_wall_function.cuh (7, 8, 9; 3, 4 for nutUWallFunction and nutLowReWallFunction, which
+// read none of the entries here; 1 and 2 for nutUSpaldingWallFunction, maxIter 10 and tolerance 0.01 by default, and
+// nutUBlendedWallFunction, blendN); z0 is the uniform value brae reads, per face.
+struct NutWallLawSpec
+{
+    int    kind = 0;
+    scalar roughnessHeight = 0;
+    scalar roughnessConstant = 0;
+    scalar roughnessFactor = 0;
+    label  maxIter = 10;
+    scalar tolerance = 1.0e-4;
+    std::vector<scalar> z0;
+    scalar z0Min = 1.0e-15;
+    bool   boundNut = true;
+    // nutUBlendedWallFunction's exponent n, 4 by default (nutUBlendedWallFunctionFvPatchScalarField.C:173); kind 2
+    scalar blendN = 4;
+};
+
+// The three of them: `calculated` to the matrix and to every evaluate, like nutUWallFunction, the closure writing the wall
+// nut at each correctNut. None keeps history (each calcNut is a function of U, k and y alone). autoMap is NOT complete for
+// the two atm ones -- z0 would need mapping -- so a refining mesh refuses them by name.
+template <typename T>
+class NutWallLawPatchField : public CalculatedPatchField<T>
+{
+public:
+    NutWallLawPatchField(
+        const FvPatch& p,
+        bool uniform,
+        T uval,
+        std::vector<T> vals,
+        NutWallLawSpec spec)
+        : CalculatedPatchField<T>(p, uniform, uval, std::move(vals)),
+          spec_(std::move(spec))
+    {
+    }
+    bool autoMapComplete() const override { return spec_.z0.empty(); }
+    const NutWallLawSpec* nutWallLaw() const override { return &spec_; }
+
+private:
+    NutWallLawSpec spec_;
+};
+
+// nutUSpaldingWallFunction with its law said: NutUSpaldingPatchField (the SA closures' isNutUSpalding and the Newton
+// controls) that also answers nutWallLaw() with kind 1 (NutWall::Spalding) and the same maxIter and tolerance, so a
+// kOmegaSST closure that dispatches on the patch runs Spalding's law there. The law starts from the face's own nut
+// (nutUSpaldingWallFunctionFvPatchScalarField.C:135, :145), so a closure writes it with setStoredValues: it has to
+// survive every later evaluate, as OpenFOAM's operator== keeps it.
+template <typename T>
+class NutUSpaldingLawPatchField : public NutUSpaldingPatchField<T>
+{
+public:
+    NutUSpaldingLawPatchField(
+        const FvPatch& p,
+        bool valueUniform,
+        const T& uniformValue,
+        const std::vector<T>& values,
+        scalar tolerance,
+        label maxIter)
+        : NutUSpaldingPatchField<T>(p, valueUniform, uniformValue, values, tolerance, maxIter)
+    {
+        spec_.kind = 1;
+        spec_.tolerance = tolerance;
+        spec_.maxIter = maxIter;
+    }
+    const NutWallLawSpec* nutWallLaw() const override { return &spec_; }
+
+private:
+    NutWallLawSpec spec_;
 };
 
 // mixed (Robin) BC, OF mixedFvPatchField (refGrad = 0). value = (1-vf)*internal + vf*refValue; the per-face
@@ -6480,12 +6630,29 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
 // here, or a name here with no branch, is a FAIL). A branch may still refuse a listed type on its entries -- totalPressure with
 // psi, pressureInletOutletVelocity with tangentialVelocity, a non-constant Function1 -- or always
 // (patchFieldTypesAlwaysRefused): those refusals stay in the branch, where `brae check --setup` reaches them.
+// exprFixedValue and exprMixed are built only in a process whose driver evaluates their expressions at every update
+// (setupExprBCs, expr_bc_setup.cuh): gpuSimpleFoam, gpuPimpleFoam and gpuRhoSimpleFoam set this before they read their
+// fields. Anywhere else the patch would hold its file value for the run, so the factory refuses the type by name there.
+inline bool& patchExpressionsEvaluated()
+{
+    static bool evaluated = false;
+    return evaluated;
+}
+
+// ...and every one it built, by the field file it was read from and its patch: setupExprBCs refuses any it does not
+// evaluate (a field it does not carry, or a file it cannot read the expressions from)
+inline std::vector<std::pair<std::string, std::string>>& builtExprPatches()
+{
+    static std::vector<std::pair<std::string, std::string>> built;
+    return built;
+}
+
 inline const std::vector<std::string>& patchFieldTypeNames()
 {
     static const std::vector<std::string> names = {
         "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
-        "codedFixedValue", "codedMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
+        "codedFixedValue", "codedMixed", "exprFixedValue", "exprMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
         "cyclicPeriodicAMI", "cyclicSlip", "empty", "extrapolatedCalculated", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy", "freeSurfacePressure", "freeSurfaceVelocity",
         "fixedFluxPressure", "fixedGradient", "fixedMean", "fixedValue", "flowRateInletVelocity", "freestream",
@@ -6515,6 +6682,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the pressure family (U11)
         "fixedFluxExtrapolatedPressure", "uniformDensityHydrostaticPressure", "rotatingTotalPressure", "plenumPressure",
         "syringePressure",
+        // zeroGradient with a boundaryManipulate setValues (FixedInternalValuePatchField)
+        "fixedInternalValue",
+        // the velocity-based rough and atmospheric wall nuts (NutWallLawPatchField), and the tabulated one, refused by name
+        "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutTabulatedWallFunction",
     };
     return names;
 }
@@ -6524,7 +6695,8 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"externalWallHeatFluxTemperature",
                                                    "compressible::externalWallHeatFluxTemperature",
-                                                   "freeSurfacePressure", "freeSurfaceVelocity"};
+                                                   "freeSurfacePressure", "freeSurfaceVelocity",
+                                                   "nutTabulatedWallFunction"};
     return names;
 }
 
@@ -6781,10 +6953,118 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         // (device_coded_bc) OVERWRITES this patch's refValue each step from the compiled `code` snippet (the driver
         // parses the code + wires the solver's coded-BC apply). Building it as fixedValue makes buildField/buildDeviceBoundary succeed.
         return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
-    if (d.type == "codedMixed")   // Robin: seeded as mixed (vf=0.5); the NVRTC device kernel overwrites refValue + valueFraction each step
-        return std::make_unique<MixedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, false);
+    // codedMixed: OpenFOAM's dictionary constructor is mixed's (codedMixedFvPatchField.C:160-187, parent_bctype(p, iF,
+    // dict)), which REQUIRES refValue, refGradient and valueFraction, does not read `value`, and evaluates the blend at
+    // once (mixedFvPatchField.C:33-77 readMixedEntries with MUST_READ, :113-137). The snippet then runs at every
+    // updateCoeffs on the three as they stand (the NVRTC kernel, device_coded_bc.cu), so they are the patch's state
+    // from the start. This seeded the patch from `value` with a valueFraction of 0.5 and no refGradient, which the first
+    // update overwrote only where the snippet set all three. CONTROL BRAE_CONTROL_CODED_MIXED_VALUE_SEED=1: that seed.
+    if (d.type == "codedMixed")
+    {
+        static const bool valueSeed = std::getenv("BRAE_CONTROL_CODED_MIXED_VALUE_SEED") != nullptr;
+        if (valueSeed)
+        {
+            return std::make_unique<MixedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, false);
+        }
+        if (!d.hasRefValue || !d.hasGradient || !d.hasValueFraction)
+        {
+            std::string missing;
+            if (!d.hasRefValue) missing += " 'refValue'";
+            if (!d.hasGradient) missing += " 'refGradient'";
+            if (!d.hasValueFraction) missing += " 'valueFraction'";
+            throw std::runtime_error("brae: codedMixed patch " + p.name + ": required entries" + missing + " missing "
+                                     "(mixedFvPatchField.C:55-69, readMixedEntries).");
+        }
+        auto mp = std::make_unique<MixedPatchField<T>>(p, d.refValueUniform, d.refValueUniformValue, d.refValues,
+                                                      /*velocitySign*/ true);
+        std::vector<scalar> f(static_cast<std::size_t>(p.size), d.vfUniform ? d.vfUniformValue : scalar(0));
+        if (!d.vfUniform)
+        {
+            for (std::size_t i = 0; i < f.size() && i < d.vfValues.size(); ++i)
+            {
+                f[i] = d.vfValues[i];
+            }
+        }
+        mp->setValueFraction(std::move(f));
+        std::vector<T> g(static_cast<std::size_t>(p.size), d.gradientUniform ? d.gradientUniformValue : T{});
+        if (!d.gradientUniform)
+        {
+            for (std::size_t i = 0; i < g.size() && i < d.gradientValues.size(); ++i)
+            {
+                g[i] = d.gradientValues[i];
+            }
+        }
+        mp->setRefGrad(std::move(g));
+        return mp;
+    }
+    // exprFixedValue and exprMixed (exprFixedValueFvPatchField.C:80-149, exprMixedFvPatchField.C:83-247): fixedValue's and
+    // mixed's patches, from the file, which DeviceSimpleSolver::evaluateExprBCs moves at every update from the expressions
+    // (setupExprBCs reads them and refuses what it does not carry, `value` absent included)
+    if (d.type == "exprFixedValue" || d.type == "exprMixed")
+    {
+        if (!patchExpressionsEvaluated())
+        {
+            throw std::runtime_error("brae: unsupported BC type '" + d.type + "' on patch " + p.name + ": this solver does "
+                                     "not evaluate patch expressions at each update (exprFixedValueFvPatchField.C:187-223, "
+                                     "exprMixedFvPatchField.C:285-383); simpleFoam, pimpleFoam and rhoSimpleFoam do, on p, "
+                                     "k|nuTilda and epsilon|omega. Refusing rather than hold the patch at its file value.");
+        }
+        builtExprPatches().emplace_back(d.sourcePath, p.name);
+        if (d.type == "exprFixedValue")
+        {
+            if (!d.hasValue)
+            {
+                throw std::runtime_error("brae: exprFixedValue patch " + p.name + " has no `value`: OpenFOAM starts from "
+                                         "the patch internal field (exprFixedValueFvPatchField.C:130-139), which brae does "
+                                         "not carry");
+            }
+            return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+        }
+        // refValue, else `value` (exprMixedFvPatchField.C:181-206); refGradient, else Zero (:209-219); valueFraction, else
+        // 1 (:221-228); then mixed's evaluate (:236-246), as MixedPatchField's
+        std::unique_ptr<MixedPatchField<T>> mp;
+        if (d.hasRefValue)
+        {
+            mp = std::make_unique<MixedPatchField<T>>(p, d.refValueUniform, d.refValueUniformValue, d.refValues,
+                                                     /*velocitySign*/ true);
+        }
+        else if (d.hasValue)
+        {
+            mp = std::make_unique<MixedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, /*velocitySign*/ true);
+        }
+        else
+        {
+            throw std::runtime_error("brae: exprMixed patch " + p.name + " has no `refValue` or `value`: OpenFOAM starts "
+                                     "from the patch internal field (exprMixedFvPatchField.C:192-206), which brae does not "
+                                     "carry");
+        }
+        std::vector<scalar> f(static_cast<std::size_t>(p.size), scalar(1));
+        if (d.hasValueFraction)
+        {
+            for (std::size_t i = 0; i < f.size(); ++i)
+            {
+                f[i] = d.vfUniform ? d.vfUniformValue : (i < d.vfValues.size() ? d.vfValues[i] : scalar(0));
+            }
+        }
+        mp->setValueFraction(std::move(f));
+        std::vector<T> g(static_cast<std::size_t>(p.size), T{});
+        if (d.hasGradient)
+        {
+            for (std::size_t i = 0; i < g.size(); ++i)
+            {
+                g[i] = d.gradientUniform ? d.gradientUniformValue
+                                         : (i < d.gradientValues.size() ? d.gradientValues[i] : T{});
+            }
+        }
+        mp->setRefGrad(std::move(g));
+        return mp;
+    }
     if (d.type == "noSlip")          return std::make_unique<NoSlipPatchField<T>>(p);
     if (d.type == "zeroGradient")    return std::make_unique<ZeroGradientPatchField<T>>(p);
+    if (d.type == "fixedInternalValue")
+    {
+        return std::make_unique<FixedInternalValuePatchField<T>>(p);
+    }
     // fixedFluxPressure. The old mapping to zeroGradient leaned on the constrainHbyA cancellation --
     // at a NON-assignable-U patch phiHbyA_b == rho_b*(Sf&U_b) identically, so the gradient is exactly 0
     // -- which is real, but only where it holds: at an assignable-U patch (inletOutlet,
@@ -8169,15 +8449,111 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             d.ablZ0,
             d.atmBoundNut);
     }
+    // nutURoughWallFunction, atmNutWallFunction and atmNutUWallFunction: what each dictionary constructor reads (NutWallLawSpec),
+    // a missing MUST_READ entry refused by name as OpenFOAM's dict.get refuses it. Which closures run the law is each driver's
+    // own question; one that does not carries a refusal naming the type.
+    if (d.type == "nutURoughWallFunction" || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction")
+    {
+        const std::string who = "brae: " + d.type + " on patch " + p.name + ": ";
+        NutWallLawSpec spec;
+        if (d.type == "nutURoughWallFunction")
+        {
+            spec.kind = 7;
+            if (!d.hasRoughnessHeight || !d.hasRoughnessConstant || !d.hasRoughnessFactor)
+            {
+                throw std::runtime_error(who + "roughnessHeight, roughnessConstant and roughnessFactor are each required "
+                                         "(nutURoughWallFunctionFvPatchScalarField.C:277-279, dict.get), as a number.");
+            }
+            spec.roughnessHeight = d.roughnessHeight;
+            spec.roughnessConstant = d.roughnessConstant;
+            spec.roughnessFactor = d.roughnessFactor;
+            spec.maxIter = d.nutMaxIter;
+            spec.tolerance = d.hasNutTolerance ? d.nutTolerance : scalar(1.0e-4);
+        }
+        else
+        {
+            spec.kind = (d.type == "atmNutWallFunction") ? 8 : 9;
+            if (!d.hasAblZ0)
+            {
+                throw std::runtime_error(who + "Required entry 'z0' : missing (a PatchFunction1 OpenFOAM requires).");
+            }
+            if (d.unsupportedFunction1.rfind("z0", 0) == 0)
+            {
+                throw std::runtime_error(who + "`" + d.unsupportedFunction1 + "` -- brae reads z0 as `uniform <v>`, "
+                                         "`constant <v>` or a bare value; refused rather than run another roughness.");
+            }
+            spec.z0.assign(static_cast<std::size_t>(p.size), d.ablZ0);
+            if (d.hasZ0Min && d.z0Min < 0)
+            {
+                throw std::runtime_error(who + "z0Min " + std::to_string(d.z0Min) + " is below 0, which OpenFOAM's "
+                                         "getCheckOrDefault refuses (atmNutWallFunctionFvPatchScalarField.C:167-171).");
+            }
+            spec.z0Min = d.hasZ0Min ? d.z0Min : scalar(1.0e-15);
+            spec.boundNut = d.hasAtmBoundNut ? d.atmBoundNut : true;
+        }
+        return std::make_unique<NutWallLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            std::move(spec));
+    }
+    // nutTabulatedWallFunction reads u+ from a uniformInterpolationTable in constant/ (uPlusTable, a MUST_READ word,
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:149, the table read at :109-121 and interpolated in log10 at :82). That
+    // reader is a port of its own (uniformInterpolationTable.C), so the type is refused by name rather than run as another
+    // velocity law.
+    if (d.type == "nutTabulatedWallFunction")
+    {
+        throw std::runtime_error(
+            "brae: nutTabulatedWallFunction is not implemented (patch " + p.name + "). It reads u+ from a "
+            "uniformInterpolationTable in constant/, which brae has no reader for; refusing rather than run another "
+            "wall law.");
+    }
     // SA wall nut. Device: deviceBoundaryNutSpalding. Host: the model's correctNut recomputes it -- see
     // isNutUSpalding, and SpalartAllmaras_cpp.cu for what taking the field assignment there costs.
+    // ...and says its law (NutUSpaldingLawPatchField, kind 1) for the kOmegaSST closures that dispatch on the patch
     if (d.type == "nutUSpaldingWallFunction")
-        return std::make_unique<NutUSpaldingPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, d.nutTolerance, d.nutMaxIter);
+    {
+        return std::make_unique<NutUSpaldingLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            d.nutTolerance,
+            d.nutMaxIter);
+    }
     // nutLowReWallFunction: OF calcNut()=0 (resolved viscous sublayer). cf's nutkWallFunction already yields nut=0 for
     // yPlus<yPlusLam, so on the low-Re mesh this BC is used on it is the same; nutUBlendedWallFunction is the same
     // log-law wall-nut family as nutk. Both -> Calculated (device wall nut from deviceBoundaryNut). Validated vs OF.
-    if (d.type == "nutUWallFunction" || d.type == "nutLowReWallFunction" || d.type == "nutUBlendedWallFunction")
-        return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    // nutUWallFunction and nutLowReWallFunction also say which they are (NutWallLawSpec kind 3 and 4, NutWall::NutU and
+    // ::LowRe), so a closure that dispatches on the patch -- the kOmegaSST host's correctNutField -- can tell them from
+    // nutkWallFunction; the drivers that dispatch on the type they read keep doing so.
+    if (d.type == "nutUWallFunction" || d.type == "nutLowReWallFunction")
+    {
+        NutWallLawSpec spec;
+        spec.kind = (d.type == "nutUWallFunction") ? 3 : 4;
+        return std::make_unique<NutWallLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            std::move(spec));
+    }
+    // nutUBlendedWallFunction says its law too (kind 2, NutWall::Blended) with its own exponent n, 4 by default
+    // (nutUBlendedWallFunctionFvPatchScalarField.C:173). The law starts from the face's own nut (:95, :103), so a closure
+    // that runs it writes the value with setStoredValues.
+    if (d.type == "nutUBlendedWallFunction")
+    {
+        NutWallLawSpec spec;
+        spec.kind = 2;
+        spec.blendN = d.hasWfBlendN ? d.wfBlendN : scalar(4);
+        return std::make_unique<NutWallLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            std::move(spec));
+    }
     // cyclic: the device-resident solver couples it via appended internal faces (DeviceMesh), so the host patch
     // field is a no-op placeholder here (its value is unused; the FvPatch type "cyclic" drives the device skip).
     // ...EXCEPT in the OF-mirror tree, where the driver has attached the coupling to the mesh patch and

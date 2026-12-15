@@ -84,11 +84,20 @@ private:
     DeviceBoundary dbK_, dbOmega_;
     DeviceWallData wall_;
     DeviceBuffer<label> wfMask_, f1One_, nutCalc_, nutKind_, alphatMask_, wfBnd_, constraint_, bCell_;
+    // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
+    // boundaryManipulate); empty when omega has none
+    DeviceBuffer<label> omegaFivMask_;
     void constrainPatches();   // nut's and alphat's constraint patches after correctNut
     DeviceBuffer<scalar> yCell_, yBnd_, nutCmu25_, nutKappa_, nutE_, nutYplLam_, alphatPrt_;
     // atmNutkWallFunction's z0 and boundNut per boundary face (Case::atmZ0, atmBoundNut)
     DeviceBuffer<scalar> atmZ0_;
     DeviceBuffer<label>  atmBoundNut_;
+    // the nutURough / atmNut / atmNutU law per boundary face (Case::nutLaw)
+    DeviceBuffer<NutWallLawCase> nutLaw_;
+    // nutkRoughWallFunction's Ks, Cs and pow025(Cmu) per boundary face (Case::roughKs, roughCs, roughCmu25)
+    DeviceBuffer<scalar> roughKs_;
+    DeviceBuffer<scalar> roughCs_;
+    DeviceBuffer<scalar> roughCmu25_;
     // per call
     DeviceBuffer<scalar> nuC_, nuB_, nuW_, nutBIn_, nutWIn_, rhoF_, phiByRhoI_, phiByRhoB_;
     cpu::EqnDivScheme omegaDiv_;

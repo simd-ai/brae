@@ -132,6 +132,16 @@ row sod_inletOutletPhi shockTube yes "is \`inletOutlet\` on \`phi phiEp\`" \
     0/T '/sides/,/\}/ s/zeroGradient;/inletOutlet; inletValue uniform 300; phi phiEp;/'
 row sod_inletOutletNoInletValue shockTube yes "is \`inletOutlet\` without \`inletValue\`" \
     0/p '/sides/,/\}/ s/zeroGradient;/inletOutlet;/'
+# the coded and expression conditions: their updateCoeffs runs at every update, which this solver does not wire
+# (rhoCentralControls.cu, refusedSharedType)
+row sod_codedFixedValue shockTube yes "is \`codedFixedValue\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/codedFixedValue; value uniform 348.4; name sidesT; code #{ operator==(348.4); #};/'
+row sod_codedMixed shockTube yes "is \`codedMixed\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/codedMixed; refValue uniform 348.4; refGradient uniform 0; valueFraction uniform 1; value uniform 348.4; name sidesTm; code #{ this->valueFraction() = 1.0; #};/'
+row sod_exprFixedValue shockTube yes "is \`exprFixedValue\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/exprFixedValue; valueExpr "348.4"; value uniform 348.4;/'
+row sod_exprMixed shockTube yes "is \`exprMixed\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/exprMixed; valueExpr "348.4"; gradientExpr "0"; fractionExpr "1"; refValue uniform 348.4; refGradient uniform 0; valueFraction uniform 1; value uniform 348.4;/'
 # milestone J: kOmegaSST runs (tests/rho_central_turb_vs_openfoam.sh); what its port leaves out, on its cases.
 # turbrow <name> <kind> <expected words> [file sed-expression | rm file]...: the case staged as that gate stages it
 # (LadenburgJet60psi's system/ and constant/, its 0.orig for jet_sst, tests/rho_central_turb.py setup <kind>), then edited

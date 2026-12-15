@@ -1501,6 +1501,8 @@ int runSimpleFoamV2(const std::string& caseDir)
         dbNut = buildDeviceBoundary(nutF, fvp, g);
         if (!saModel)
         {
+            // the default path's DeviceSimpleSolver holds omega's fixedInternalValue cells; this rebuild does not
+            refuseFixedInternalValue<scalar>(epsF.boundary, fvp, secondField, "brae simpleFoam's rebuild path");
             dEps.copyFrom(epsF.internal);
             dbEps = buildDeviceBoundary(epsF, fvp, g, /*storedIoSeed=*/true);
         }

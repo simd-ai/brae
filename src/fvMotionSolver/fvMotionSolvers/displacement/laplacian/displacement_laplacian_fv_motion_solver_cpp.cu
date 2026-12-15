@@ -361,6 +361,15 @@ void DisplacementLaplacianFvMotionSolver::attach(
             pp.waveMaker.reset(new WaveMakerPointPatchVectorField(*d, p.name, localPoints, g_, startTime_));
             pp.value.assign(pp.meshPoints.size(), uniformVector(*d, "value", "pointDisplacement patch " + p.name));
         }
+        else if (type == "surfaceSlipDisplacement")
+        {
+            throw std::runtime_error(
+                std::string(WHO) + "pointDisplacement's patch `" + p.name + "` is `surfaceSlipDisplacement`, which "
+                "projects the patch's points onto the surfaces its `geometry` dictionary names, searched as "
+                "searchableSurfaces read from constant/triSurface (nearest, along the point normals, or along a fixed "
+                "normal: surfaceSlipDisplacementPointPatchVectorField.C:53-296, 413-451). brae ports no surface "
+                "search, so the points would not slide on the surface; refused.");
+        }
         else
         {
             throw std::runtime_error(

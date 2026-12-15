@@ -271,8 +271,13 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
         }
     };
     check(kd, "k", {"fixedValue", "zeroGradient", "inletOutlet", "kqRWallFunction"});
-    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction"});
-    check(nd, "nut", {"calculated", "nutkWallFunction", "atmNutkWallFunction"});
+    // fixedInternalValue: zeroGradient whose cells the omega equation holds (KOmegaSST::omegaFivMask_, kOmegaSSTBase.C:592)
+    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction", "fixedInternalValue"});
+    // nutUWallFunction, nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction and atmNutUWallFunction: the
+    // patch's own law (NutWallLawSpec), which the kOmegaSST device kernel's wall-nut dispatch runs (nutWallLawValue)
+    check(nd, "nut", {"calculated", "nutkWallFunction", "atmNutkWallFunction", "nutUWallFunction", "nutLowReWallFunction",
+                      "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutUSpaldingWallFunction",
+                      "nutUBlendedWallFunction", "nutkRoughWallFunction"});
     check(ad, "alphat", {"calculated", "compressible::alphatWallFunction"});
     c.k = buildField(kd, patches, nC);
     c.omega = buildField(wd, patches, nC);
@@ -415,7 +420,41 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
             // dispatch carries its calcNut, atmNutkWallFunctionFvPatchScalarField.C:52-88, with the patch's z0 and
             // boundNut below)
             const std::vector<scalar>* z0 = (nt == "atmNutkWallFunction") ? c.nut.boundary[pi]->atmNutkZ0() : nullptr;
-            c.nutKind.push_back(z0 ? static_cast<label>(NutWall::AtmNutk) : static_cast<label>(NutWall::Nutk));
+            const NutWallLawSpec* law = c.nut.boundary[pi]->nutWallLaw();
+            // nutkRoughWallFunction: the kernel's rough branch (nutkRoughWallValue, nutkRoughWallFunctionFvPatchScalarField.C:
+            // 58-127) from the patch's Ks and Cs (:179-180), limited against the wall nut as correctNut is entered
+            const std::vector<scalar>* rKs = (nt == "nutkRoughWallFunction") ? c.nut.boundary[pi]->nutkRoughKs() : nullptr;
+            const std::vector<scalar>* rCs = rKs ? c.nut.boundary[pi]->nutkRoughCs() : nullptr;
+            if (rKs && !rCs)
+            {
+                refuse("nut patch '" + p.name + "' is nutkRoughWallFunction and its patch object carries no Cs.");
+            }
+            c.roughKs.push_back(rKs ? (*rKs)[static_cast<std::size_t>(i)] : scalar(0));
+            c.roughCs.push_back(rCs ? (*rCs)[static_cast<std::size_t>(i)] : scalar(0));
+            // pow025 (Scalar.H:368-371), as the host's nutkRoughWallFunction forms it
+            c.roughCmu25.push_back(std::sqrt(std::sqrt(nc.Cmu)));
+            c.anyRough = c.anyRough || rKs != nullptr;
+            c.nutKind.push_back(rKs ? static_cast<label>(NutWall::NutkRough)
+                                : law ? static_cast<label>(law->kind)
+                                : z0 ? static_cast<label>(NutWall::AtmNutk) : static_cast<label>(NutWall::Nutk));
+            // ...and the law of a nutURough / atmNut / atmNutU face, its entries and the patch's coefficients
+            // ...and of a nutUSpalding / nutUBlended face, whose magGradU the kernel forms as deltaCoeffs*(U_wall - U_cell):
+            // U's snGrad on a fixedValue wall only, so another U condition there is refused by name
+            const bool seededFace = law && (law->kind == static_cast<int>(NutWall::Spalding)
+                                            || law->kind == static_cast<int>(NutWall::Blended));
+            if (seededFace && wf && !U.boundary[pi]->fixesValue())
+            {
+                refuse("nut patch '" + p.name + "' is `" + nt + "` and its U condition does not fix the value; the device "
+                       "forms mag(snGrad U) as deltaCoeffs*(U_wall - U_cell), that condition's snGrad only on a fixedValue "
+                       "wall.");
+            }
+            const bool lawFace = law && (law->kind == static_cast<int>(NutWall::NutURough)
+                                         || law->kind == static_cast<int>(NutWall::AtmNut)
+                                         || law->kind == static_cast<int>(NutWall::AtmNutU)
+                                         || seededFace);
+            c.nutLaw.push_back(lawFace ? nutWallLawCaseOf(*c.nut.boundary[pi], static_cast<std::size_t>(i))
+                                       : NutWallLawCase{});
+            c.anyNutLaw = c.anyNutLaw || lawFace;
             c.atmZ0.push_back(z0 ? (*z0)[static_cast<std::size_t>(i)] : scalar(0));
             c.atmBoundNut.push_back((z0 && c.nut.boundary[pi]->atmNutkBoundNut()) ? 1 : 0);
             c.anyAtmNutk = c.anyAtmNutk || z0 != nullptr;
