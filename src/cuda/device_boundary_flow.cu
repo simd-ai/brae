@@ -189,6 +189,48 @@ void piovUpdateKernel(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || !piov[i]) return;
 
+    if (piov[i] >= 2 && rvx)
+    {
+        // fixedNormalInletOutletVelocity (piovMask 2, or 3 with fixTangentialInflow), its updateCoeffs and evaluate
+        // (fixedNormalInletOutletVelocityFvPatchVectorField.C:155-176): valueFraction n n, the normal component fixed
+        // to n (n & refValue) and the tangential ones the cell's -- fixedNormalSlip's descriptor -- and with
+        // fixTangentialInflow on an inflow face valueFraction I, every component fixed to refValue -- partialSlip's at
+        // fraction 1. Both through transformSlipComponents, as the slip faces' update forms them.
+        const int c = fc[i];
+        // piovMask 4: the fail-proof's every-face fixedValue (FixedNormalInletOutletVelocityPatchField::fixEveryComponent)
+        const bool fixAll = piov[i] == 4 || (piov[i] == 3 && phiB[i] < 0.0);
+        const scalar v = fixAll ? scalar(1) : scalar(0);
+        const scalar un = fixAll ? scalar(0) : nx[i]*rvx[i] + ny[i]*rvy[i] + nz[i]*rvz[i];
+        scalar vfk[3];
+        scalar refk[3];
+        scalar valk[3];
+        transformSlipComponents(
+            nx[i],
+            ny[i],
+            nz[i],
+            Ux[c],
+            Uy[c],
+            Uz[c],
+            v,
+            rvx[i],
+            rvy[i],
+            rvz[i],
+            un,
+            vfk,
+            refk,
+            valk);
+        ty0[i] = 5;
+        ty1[i] = 5;
+        ty2[i] = 5;
+        vf0[i] = vfk[0];
+        vf1[i] = vfk[1];
+        vf2[i] = vfk[2];
+        r0[i] = refk[0];
+        r1[i] = refk[1];
+        r2[i] = refk[2];
+        return;
+    }
+
     if (phiB[i] >= 0.0)   // outflow -> zeroGradient on every component
     {
         ty0[i] = ty1[i] = ty2[i] = 0;
@@ -270,12 +312,33 @@ void symUpdateKernel(
     scalar* __restrict__ vf2,
     scalar* __restrict__ r0,
     scalar* __restrict__ r1,
-    scalar* __restrict__ r2)
+    scalar* __restrict__ r2,
+    const scalar* __restrict__ slipV,
+    const scalar* __restrict__ slipRx,
+    const scalar* __restrict__ slipRy,
+    const scalar* __restrict__ slipRz,
+    const scalar* __restrict__ slipUn)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || !sym[i]) return;
 
     const int c = fc[i];
+    // partialSlip / fixedNormalSlip (symMask 2): their descriptor from the cell velocity (device_boundary.cuh)
+    if (sym[i] == 2 && slipV)
+    {
+        scalar f[3];
+        scalar r[3];
+        scalar v[3];
+        transformSlipComponents(nx[i], ny[i], nz[i], Ux[c], Uy[c], Uz[c], slipV[i], slipRx[i], slipRy[i], slipRz[i],
+                                slipUn[i], f, r, v);
+        vf0[i] = f[0];
+        vf1[i] = f[1];
+        vf2[i] = f[2];
+        r0[i] = r[0];
+        r1[i] = r[1];
+        r2[i] = r[2];
+        return;
+    }
     const scalar nU = nx[i] * Ux[c] + ny[i] * Uy[c] + nz[i] * Uz[c];               // n . U_cell
     const scalar sgx = (nx[i] > 0) - (nx[i] < 0), sgy = (ny[i] > 0) - (ny[i] < 0), sgz = (nz[i] > 0) - (nz[i] < 0);
     vf0[i] = fabs(nx[i]);
@@ -304,12 +367,31 @@ void symHbyAKernel(
     const scalar* __restrict__ Hz,
     scalar* __restrict__ hxb,
     scalar* __restrict__ hyb,
-    scalar* __restrict__ hzb)
+    scalar* __restrict__ hzb,
+    const scalar* __restrict__ slipV,
+    const scalar* __restrict__ slipRx,
+    const scalar* __restrict__ slipRy,
+    const scalar* __restrict__ slipRz,
+    const scalar* __restrict__ slipUn)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || !sym[i]) return;
 
     const int c = fc[i];
+    // partialSlip / fixedNormalSlip (symMask 2): U_b itself, whose normal part v*(n & R) + un carries the wall flux
+    // (constrainHbyA on a non-assignable patch); the caller hands U's cells here, as for symmetry
+    if (sym[i] == 2 && slipV)
+    {
+        scalar f[3];
+        scalar r[3];
+        scalar v[3];
+        transformSlipComponents(nx[i], ny[i], nz[i], Hx[c], Hy[c], Hz[c], slipV[i], slipRx[i], slipRy[i], slipRz[i],
+                                slipUn[i], f, r, v);
+        hxb[i] = v[0];
+        hyb[i] = v[1];
+        hzb[i] = v[2];
+        return;
+    }
     const scalar nH = nx[i] * Hx[c] + ny[i] * Hy[c] + nz[i] * Hz[c];
     hxb[i] = Hx[c] - nx[i] * nH;
     hyb[i] = Hy[c] - ny[i] * nH;
@@ -870,6 +952,16 @@ void deviceSelectFixedFlux(const DeviceBuffer<label>& adjustable,
 }
 
 
+// a partialSlip / fixedNormalSlip array, or null where the boundary carries none (a symMask 2 face then updates as
+// symmetry: the control BRAE_CONTROL_SLIP_TRANSFORM_AS_SYMMETRY)
+static const scalar* slipOrNull(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& b)
+{
+    return static_cast<int>(b.size()) == dbU.n && dbU.n > 0 ? b.data() : nullptr;
+}
+
+
 void deviceUpdateSymmetry(
     DeviceVectorBoundary& dbU,
     const DeviceBuffer<scalar>& Ux,
@@ -881,7 +973,10 @@ void deviceUpdateSymmetry(
     symUpdateKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].symMask.data(), dbU.comp[0].faceCell.data(),
                                          dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), Ux.data(), Uy.data(), Uz.data(),
                                          dbU.comp[0].valueFraction.data(), dbU.comp[1].valueFraction.data(), dbU.comp[2].valueFraction.data(),
-                                         dbU.comp[0].refValue.data(), dbU.comp[1].refValue.data(), dbU.comp[2].refValue.data());
+                                         dbU.comp[0].refValue.data(), dbU.comp[1].refValue.data(), dbU.comp[2].refValue.data(),
+                                         slipOrNull(dbU, dbU.slipFraction), slipOrNull(dbU, dbU.slipRef[0]),
+                                         slipOrNull(dbU, dbU.slipRef[1]), slipOrNull(dbU, dbU.slipRef[2]),
+                                         slipOrNull(dbU, dbU.slipNormalSpeed));
     cudaCheck(cudaGetLastError(), "symUpdate");
 }
 
@@ -899,7 +994,10 @@ void deviceConstrainSymmetryHbyA(
     if (n == 0) return;
     symHbyAKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].symMask.data(), dbU.comp[0].faceCell.data(),
                                        dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), Hx.data(), Hy.data(), Hz.data(),
-                                       hbx.data(), hby.data(), hbz.data());
+                                       hbx.data(), hby.data(), hbz.data(),
+                                       slipOrNull(dbU, dbU.slipFraction), slipOrNull(dbU, dbU.slipRef[0]),
+                                       slipOrNull(dbU, dbU.slipRef[1]), slipOrNull(dbU, dbU.slipRef[2]),
+                                       slipOrNull(dbU, dbU.slipNormalSpeed));
     cudaCheck(cudaGetLastError(), "constrainSymmetryHbyA");
 }
 
@@ -1163,7 +1261,8 @@ void permeableAlphaPiovKernel(
     scalar* __restrict__ v2)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n || !mask[i])
+    // mask 2 is a pressureInletOutletParSlipVelocity face, which parSlipPiovKernel below updates
+    if (i >= n || mask[i] != 1)
     {
         return;
     }
@@ -1218,6 +1317,109 @@ void deviceUpdatePermeableAlphaPiov(
                                                   dbU.comp[1].valueFraction.data(),
                                                   dbU.comp[2].valueFraction.data());
     cudaCheck(cudaGetLastError(), "permeableAlphaPiovUpdate");
+}
+
+// pressureInletOutletParSlipVelocityFvPatchVectorField::updateCoeffs (.C:117-156) on the faces where mask is 2: the cell's
+// velocity less its normal component (:130-131), plus the flux's normal velocity, n*phip/magSf for a volumetric flux
+// (:133-136) or n*phip/(rhop*magSf) for a mass flux (:137-142), in that order of operations; valueFraction neg(phip)
+// (:153), strict. No evaluate follows (:155, mixed's updateCoeffs): the stored value moves at the next one.
+__global__
+void parSlipPiovKernel(
+    int n,
+    const label* __restrict__ mask,
+    const scalar* __restrict__ phiBnd,
+    const scalar* __restrict__ rhoBnd,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    const scalar* __restrict__ cx,
+    const scalar* __restrict__ cy,
+    const scalar* __restrict__ cz,
+    scalar* __restrict__ r0,
+    scalar* __restrict__ r1,
+    scalar* __restrict__ r2,
+    scalar* __restrict__ v0,
+    scalar* __restrict__ v1,
+    scalar* __restrict__ v2)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || mask[i] != 2)
+    {
+        return;
+    }
+    const scalar ph = phiBnd[i];
+    const scalar fx = nx[i];
+    const scalar fy = ny[i];
+    const scalar fz = nz[i];
+    scalar tx = scalar(0);
+    scalar ty = scalar(0);
+    scalar tz = scalar(0);
+    if (cx)
+    {
+        const scalar ux = cx[i];
+        const scalar uy = cy[i];
+        const scalar uz = cz[i];
+        const scalar un = ux*fx + uy*fy + uz*fz;
+        tx = ux - fx*un;
+        ty = uy - fy*un;
+        tz = uz - fz*un;
+    }
+    const scalar d = rhoBnd ? rhoBnd[i]*magSf[i] : magSf[i];
+    r0[i] = tx + (fx*ph)/d;
+    r1[i] = ty + (fy*ph)/d;
+    r2[i] = tz + (fz*ph)/d;
+    const scalar vf = (ph < scalar(0)) ? scalar(1) : scalar(0);
+    v0[i] = vf;
+    v1[i] = vf;
+    v2[i] = vf;
+}
+
+void deviceUpdateParSlipPiov(
+    DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>& mask,
+    const DeviceBuffer<scalar>& nx,
+    const DeviceBuffer<scalar>& ny,
+    const DeviceBuffer<scalar>& nz,
+    const DeviceBuffer<scalar>& phiBnd,
+    const DeviceBuffer<scalar>* rhoBnd,
+    const DeviceBuffer<scalar>* cells)
+{
+    const int n = dbU.comp[0].n;
+    if (n == 0)
+    {
+        return;
+    }
+    const std::size_t un = static_cast<std::size_t>(n);
+    bool sized = mask.size() == un && phiBnd.size() == un && nx.size() == un && ny.size() == un && nz.size() == un;
+    sized = sized && (!rhoBnd || rhoBnd->size() == un) && dbU.comp[0].magSf.size() == un;
+    for (int k = 0; k < 3; ++k)
+    {
+        sized = sized && dbU.comp[k].refValue.size() == un && dbU.comp[k].valueFraction.size() == un;
+        sized = sized && (!cells || cells[k].size() == un);
+    }
+    if (!sized)
+    {
+        throw std::runtime_error("brae: deviceUpdateParSlipPiov was handed boundary arrays of the wrong size");
+    }
+    parSlipPiovKernel<<<nBlocks(n), TPB>>>(n,
+                                           mask.data(),
+                                           phiBnd.data(),
+                                           rhoBnd ? rhoBnd->data() : nullptr,
+                                           dbU.comp[0].magSf.data(),
+                                           nx.data(),
+                                           ny.data(),
+                                           nz.data(),
+                                           cells ? cells[0].data() : nullptr,
+                                           cells ? cells[1].data() : nullptr,
+                                           cells ? cells[2].data() : nullptr,
+                                           dbU.comp[0].refValue.data(),
+                                           dbU.comp[1].refValue.data(),
+                                           dbU.comp[2].refValue.data(),
+                                           dbU.comp[0].valueFraction.data(),
+                                           dbU.comp[1].valueFraction.data(),
+                                           dbU.comp[2].valueFraction.data());
+    cudaCheck(cudaGetLastError(), "parSlipPiovUpdate");
 }
 
 // The pressure-driven velocity inlets' updateCoeffs, face by face, in each class's own arithmetic:

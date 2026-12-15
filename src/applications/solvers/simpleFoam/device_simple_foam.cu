@@ -672,6 +672,7 @@ SimplecSnGrad simplecSnGrad(
             dbPcorr_ = buildDeviceBoundary(pc, fvp, g);
         }
         wall_ = buildDeviceWallData(m, g, fvp, U, ctl_.turbWallPatch);
+        wall_.refreshUw = wallVelocityMovesWithCells(U, fvp);
         applyEpsilonWallCoeffs();
         // a patch whose nut carries a wall function: a `wall` whose 0/nut condition is one (DeviceSimpleControls::nutWallFnPatch;
         // the patch type alone when the caller gave no mask). Every other patch's nut takes its own condition, a wall's included:
@@ -885,14 +886,19 @@ SimplecSnGrad simplecSnGrad(
                                              "' names `alpha " + pa->alphaFieldName() + "`, a phase fraction this "
                                              "single-phase solver does not have; OpenFOAM's lookup of it fails the same way");
                 }
+                // ...and its pressureInletOutletParSlipVelocity faces (2), the same update with the cells' tangential
+                // velocity in the refValue (deviceUpdateParSlipPiov)
+                const auto* ps =
+                    dynamic_cast<const PressureInletOutletParSlipVelocityPatchField*>(U.boundary[pi].get());
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
-                    pm.push_back(pa ? 1 : 0);
+                    pm.push_back(pa ? 1 : (ps ? 2 : 0));
                     nx.push_back(fvp[pi].nf[i].x);
                     ny.push_back(fvp[pi].nf[i].y);
                     nz.push_back(fvp[pi].nf[i].z);
                 }
-                hasPermeableU_ = hasPermeableU_ || (pa && fvp[pi].size > 0);
+                hasPermeableU_ = hasPermeableU_ || ((pa || ps) && fvp[pi].size > 0);
+                hasParSlipU_ = hasParSlipU_ || (ps && fvp[pi].size > 0);
             }
             if (hasPermeableU_)
             {
@@ -8854,6 +8860,29 @@ SimplecSnGrad simplecSnGrad(
             rhoB = &rhoBndP_;
         }
         deviceUpdatePermeableAlphaPiov(dbU_, permMaskU_, permNx_, permNy_, permNz_, phiBnd_, rhoB);
+        // pressureInletOutletParSlipVelocity reads U's cells as they stand at its updateCoeffs (.C:130-131), and this is
+        // called at those instants. CONTROL BRAE_CONTROL_PARSLIP_NO_TANGENTIAL=1: the cells left out, so the refValue is
+        // the flux's normal velocity alone (the permeable wall's form)
+        if (hasParSlipU_)
+        {
+            static const bool noTangential = std::getenv("BRAE_CONTROL_PARSLIP_NO_TANGENTIAL") != nullptr;
+            DeviceBuffer<scalar> cells[3];
+            if (!noTangential)
+            {
+                for (int k = 0; k < 3; ++k)
+                {
+                    deviceGatherPatchInternal(dbU_.comp[k], Uk_[k], cells[k]);
+                }
+            }
+            deviceUpdateParSlipPiov(dbU_,
+                                    permMaskU_,
+                                    permNx_,
+                                    permNy_,
+                                    permNz_,
+                                    phiBnd_,
+                                    rhoB,
+                                    noTangential ? nullptr : cells);
+        }
     }
 
     // The pressure-driven velocity inlets (PressureFluxVelocityPatchField): their updateCoeffs on the boundary flux as it
@@ -9285,7 +9314,9 @@ SimplecSnGrad simplecSnGrad(
                 if (f < rvx.size()) wallU[pi][i] = vector{rvx[f], rvy[f], rvz[f]};
             }
         }
+        const bool refreshUw = wall_.refreshUw;
         wall_ = buildDeviceWallData(m, g, fvp, wallU, ctl_.turbWallPatch);
+        wall_.refreshUw = refreshUw;
         applyEpsilonWallCoeffs();
         // ...and the nut wall functions' y, turbulenceModel::y_ (nearWallDist), which OpenFOAM recalculates at the turbulence
         // correction whenever the mesh is changing (turbulenceModel.C:92-98, nearWallDist::correct), before correctNut evaluates

@@ -526,6 +526,16 @@ public:
     // is reflected = fixedValue 0, the tangential components are zeroGradient). The device builder keys on
     // this flag + the face normal; scalars are plain zeroGradient so it is a no-op for them.
     virtual bool isSymmetry() const { return false; }
+    // partialSlip and fixedNormalSlip (TransformSlipPatchField below), the two transform conditions that are
+    // symmetry's projection plus a value: per face the slip fraction v, the reference R it pulls towards and the
+    // normal speed un it imposes, value = (1 - v)*(I - nn).U_c + v*R + n*un. Null on every other patch (and on a
+    // symmetry or slip, where v = un = 0), so the device's symmetry faces keep their own update untouched.
+    virtual const std::vector<scalar>* slipFractionPtr() const { return nullptr; }
+    virtual const std::vector<vector>* slipReferencePtr() const { return nullptr; }
+    virtual const std::vector<scalar>* slipNormalSpeedPtr() const { return nullptr; }
+    // fixedNormalInletOutletVelocity (FixedNormalInletOutletVelocityPatchField below): 1 with fixTangentialInflow false,
+    // 2 with it true, 0 on every other patch. Its refValue, the normalVelocity's value, is slipReferencePtr().
+    virtual int fixedNormalInletOutletMode() const { return 0; }
 
     // Convection/value matrix coupling: faceValue = valueInternalCoeffs * phi_P
     // + valueBoundaryCoeffs. Default (zeroGradient/empty/calculated) = (1, 0).
@@ -2092,6 +2102,489 @@ private:
 // came out equal to value_ and gradientBoundaryCoeffs came out exactly zero. Kept as a comment because
 // "the value is right so evaluate() is right" is what made this take a while to find.
 
+// partialSlip and fixedNormalSlip (unit U12): the two transform conditions that are the symmetry projection plus a
+// value, on a vector field. OpenFOAM v2412:
+//
+//   partialSlip      value = lerp((I - nn) & pif, refValue, valueFraction)      partialSlipFvPatchField.C:160-184
+//                    snGradTransformDiag = vf*one + (1 - vf)*cmptMag(n)          :187-197
+//   fixedNormalSlip  value = n (n & fixedValue) + (I - nn) & pif                fixedNormalSlipFvPatchField.C:148-168
+//                    snGradTransformDiag = cmptMag(n)                           :171-178
+//
+// and transformFvPatchField's coefficients over that diagonal (transformFvPatchField.C:100-150): valueInternalCoeffs
+// 1 - diag, valueBoundaryCoeffs value - cmptMultiply(vic, pif), gradientInternalCoeffs -deltaCoeffs*diag,
+// gradientBoundaryCoeffs snGrad() - cmptMultiply(gic, pif). Both are NOT assignable (partialSlipFvPatchField.H:167,
+// fixedNormalSlipFvPatchField.H:179): constrainHbyA puts U's patch value into HbyA, so the wall flux is
+// v*(n & refValue) and (n & fixedValue) per unit area, which the symmetry projection's zero does not give for the second.
+// One class holds both as value = (1 - v)*((I - nn) & pif) + v*R + n*un, partialSlip with un = 0 and fixedNormalSlip
+// with v = 0, R = 0 and un = n & fixedValue; the device's symmetry update takes the same three per face.
+class TransformSlipPatchField : public fvPatchField<vector>
+{
+public:
+    TransformSlipPatchField(
+        const FvPatch& p,
+        bool partial,
+        std::vector<scalar> fraction,
+        std::vector<vector> reference,
+        std::vector<vector> fixedValue)
+        : fvPatchField<vector>(p),
+          partial_(partial),
+          fraction_(std::move(fraction)),
+          reference_(std::move(reference)),
+          fixedValue_(std::move(fixedValue))
+    {
+        const std::size_t n = static_cast<std::size_t>(p.size);
+        if (fraction_.size() != n || reference_.size() != n || fixedValue_.size() != n)
+        {
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' (" + typeName() + ") has an entry that is not one value per face.");
+        }
+        normalSpeed_.resize(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            normalSpeed_[i] = partial_ ? scalar(0) : dot(p.nf[i], fixedValue_[i]);
+        }
+    }
+
+    // the value of either condition from the patch internal field
+    void evaluate(const std::vector<vector>& internal) override
+    {
+        pif_ = this->patchInternalField(internal);
+        this->value_ = transformedValue(pif_);
+    }
+
+    std::vector<vector> valueInternalCoeffs() const override
+    {
+        const std::vector<vector> diag = transformDiag();
+        std::vector<vector> r(diag.size());
+        for (std::size_t i = 0; i < diag.size(); ++i)
+        {
+            r[i] = vector{scalar(1) - diag[i].x, scalar(1) - diag[i].y, scalar(1) - diag[i].z};
+        }
+        return r;
+    }
+    std::vector<vector> valueBoundaryCoeffs() const override
+    {
+        const std::vector<vector> vic = valueInternalCoeffs();
+        std::vector<vector> r(vic.size());
+        for (std::size_t i = 0; i < vic.size(); ++i)
+        {
+            const vector& c = pifAt(i);
+            r[i] = vector{this->value_[i].x - vic[i].x*c.x,
+                          this->value_[i].y - vic[i].y*c.y,
+                          this->value_[i].z - vic[i].z*c.z};
+        }
+        return r;
+    }
+    std::vector<vector> gradientInternalCoeffs() const override
+    {
+        const std::vector<vector> diag = transformDiag();
+        std::vector<vector> r(diag.size());
+        for (std::size_t i = 0; i < diag.size(); ++i)
+        {
+            const scalar dc = this->patch_.deltaCoeffs[i];
+            r[i] = vector{-dc*diag[i].x, -dc*diag[i].y, -dc*diag[i].z};
+        }
+        return r;
+    }
+    std::vector<vector> gradientBoundaryCoeffs() const override
+    {
+        const std::vector<vector> gic = gradientInternalCoeffs();
+        const std::vector<vector> t = transformedValue(pif_);
+        std::vector<vector> r(gic.size());
+        for (std::size_t i = 0; i < gic.size(); ++i)
+        {
+            const vector& c = pifAt(i);
+            const scalar dc = this->patch_.deltaCoeffs[i];
+            const vector sn = (t[i] - c)*dc;
+            r[i] = vector{sn.x - gic[i].x*c.x, sn.y - gic[i].y*c.y, sn.z - gic[i].z*c.z};
+        }
+        return r;
+    }
+    std::vector<vector> snGrad(const std::vector<vector>& internal) const override
+    {
+        const std::vector<vector> c = this->patchInternalField(internal);
+        const std::vector<vector> t = transformedValue(c);
+        std::vector<vector> r(t.size());
+        for (std::size_t i = 0; i < t.size(); ++i)
+        {
+            r[i] = (t[i] - c[i])*this->patch_.deltaCoeffs[i];
+        }
+        return r;
+    }
+
+    bool fixesValue() const override { return false; }
+    bool assignable() const override { return false; }
+    bool evaluateRepeats() const override { return true; }
+    bool isSymmetry() const override { return true; }
+    const std::vector<scalar>* slipFractionPtr() const override { return &fraction_; }
+    const std::vector<vector>* slipReferencePtr() const override { return &reference_; }
+    const std::vector<scalar>* slipNormalSpeedPtr() const override { return &normalSpeed_; }
+
+    bool partial() const { return partial_; }
+    const std::vector<vector>& fixedValue() const { return fixedValue_; }
+
+private:
+    std::string typeName() const { return partial_ ? "partialSlip" : "fixedNormalSlip"; }
+
+    // the evaluate() formula on a given patch internal field, in OpenFOAM's operation order
+    std::vector<vector> transformedValue(const std::vector<vector>& c) const
+    {
+        std::vector<vector> v(c.size());
+        for (std::size_t i = 0; i < c.size(); ++i)
+        {
+            const vector& n = this->patch_.nf[i];
+            // transform(I - sqr(n), c) = (I - nn) & c, row by row of the tensor
+            const vector t{(scalar(1) - n.x*n.x)*c[i].x + (-n.x*n.y)*c[i].y + (-n.x*n.z)*c[i].z,
+                           (-n.y*n.x)*c[i].x + (scalar(1) - n.y*n.y)*c[i].y + (-n.y*n.z)*c[i].z,
+                           (-n.z*n.x)*c[i].x + (-n.z*n.y)*c[i].y + (scalar(1) - n.z*n.z)*c[i].z};
+            if (partial_)
+            {
+                const scalar f = fraction_[i];
+                v[i] = t*(scalar(1) - f) + reference_[i]*f;
+            }
+            else
+            {
+                v[i] = n*dot(n, fixedValue_[i]) + t;
+            }
+        }
+        return v;
+    }
+    std::vector<vector> transformDiag() const
+    {
+        std::vector<vector> d(static_cast<std::size_t>(this->patch_.size));
+        for (std::size_t i = 0; i < d.size(); ++i)
+        {
+            const vector& n = this->patch_.nf[i];
+            const vector m{std::fabs(n.x), std::fabs(n.y), std::fabs(n.z)};
+            if (partial_)
+            {
+                const scalar f = fraction_[i];
+                d[i] = vector{f, f, f} + m*(scalar(1) - f);
+            }
+            else
+            {
+                d[i] = m;
+            }
+        }
+        return d;
+    }
+    const vector& pifAt(std::size_t i) const
+    {
+        static const vector zero{0, 0, 0};
+        return i < pif_.size() ? pif_[i] : zero;
+    }
+
+    bool partial_;
+    std::vector<scalar> fraction_;      // partialSlip's valueFraction (0 for fixedNormalSlip)
+    std::vector<vector> reference_;     // partialSlip's refValue (0 for fixedNormalSlip)
+    std::vector<vector> fixedValue_;    // fixedNormalSlip's fixedValue (0 for partialSlip)
+    std::vector<scalar> normalSpeed_;   // n & fixedValue per face (0 for partialSlip)
+    std::vector<vector> pif_;
+};
+
+// translatingWallVelocity (unit U12): a fixedValue whose value is U(t) - n (n & U(t)) at every updateCoeffs
+// (translatingWallVelocityFvPatchVectorField.C:102-117); the dictionary constructor reads no `value` and calls
+// updateCoeffs (:47-60), so the patch starts at that value whatever the file says. U is a Function1 of time; brae
+// takes its constant forms only (the factory refuses the others), so the value moves only with the normals.
+class TranslatingWallVelocityPatchField : public FixedValuePatchField<vector>
+{
+public:
+    TranslatingWallVelocityPatchField(
+        const FvPatch& p,
+        const vector& U)
+        : FixedValuePatchField<vector>(p, false, vector{0, 0, 0}, wallVelocity(p, U)),
+          U_(U)
+    {
+        this->value_ = wallVelocity(p, U);
+    }
+    void evaluate(const std::vector<vector>& internal) override
+    {
+        // setStoredValues stores and evaluates, which lands back here: the inner call is fixedValue's own
+        if (storing_)
+        {
+            FixedValuePatchField<vector>::evaluate(internal);
+            return;
+        }
+        storing_ = true;
+        this->setStoredValues(wallVelocity(this->patch_, U_));
+        storing_ = false;
+    }
+    const vector& wallU() const { return U_; }
+
+private:
+    static std::vector<vector> wallVelocity(
+        const FvPatch& p,
+        const vector& U)
+    {
+        // CONTROL BRAE_CONTROL_TRANSLATING_WALL_UNPROJECTED=1: U itself, its normal component left in (the row's
+        // wrong form, fixedValue at U): the bc_rows translatingWallVelocity rows, 7.0e-12 (simpleFoam) to 3.5e-14
+        // (rhoCentralFoam) from OpenFOAM, go to their premise's distance, 1.96e+01 to 1.19e-01 (Arrhenius 6715930, 6715932)
+        static const bool unprojected = std::getenv("BRAE_CONTROL_TRANSLATING_WALL_UNPROJECTED") != nullptr;
+        std::vector<vector> v(static_cast<std::size_t>(p.size));
+        for (std::size_t i = 0; i < v.size(); ++i)
+        {
+            const vector& n = p.nf[i];
+            v[i] = unprojected ? U : U - n*dot(n, U);
+        }
+        return v;
+    }
+    vector U_;
+    bool storing_ = false;
+};
+
+// fixedNormalInletOutletVelocity (unit U12): a directionMixed whose refValue is its normalVelocity condition's value and
+// whose valueFraction is n n, plus neg(phi)*(I - n n) where fixTangentialInflow is set
+// (fixedNormalInletOutletVelocityFvPatchVectorField.C:155-176): the normal component fixed to the normalVelocity's
+// everywhere, and the tangential ones extrapolated on outflow and, with fixTangentialInflow, fixed on inflow. Its
+// updateCoeffs ends in evaluate (:174-175), as pressureInletOutletVelocity's does, so it takes the flux at the same
+// instants and the device updates it in the same kernel (piovMask 2 or 3, deviceUpdatePressureInletOutletVelocity).
+// directionMixed's evaluate, snGrad and transform diagonal sqrt|vf_kk| (directionMixedFvPatchField.C:139-201) over
+// transformFvPatchField's coefficients (transformFvPatchField.C:100-150). Assignable (the .H:188 override; the base's
+// is false, directionMixedFvPatchField.H:133) and fixing a value (directionMixedFvPatchField.H:130). The valueFraction
+// is zero until the first updateCoeffs (.C:77): until the first flux the value is the file's, and the snGrad zero.
+// normalVelocity is brae's fixedValue only, its value constant; the factory refuses any other.
+class FixedNormalInletOutletVelocityPatchField : public fvPatchField<vector>
+{
+public:
+    FixedNormalInletOutletVelocityPatchField(
+        const FvPatch& p,
+        bool fixTangentialInflow,
+        std::vector<vector> normalVelocity,
+        std::vector<vector> value)
+        : fvPatchField<vector>(p),
+          fixTangentialInflow_(fixTangentialInflow),
+          normalVelocity_(std::move(normalVelocity))
+    {
+        this->value_ = std::move(value);
+        if (normalVelocity_.size() != static_cast<std::size_t>(p.size)
+            || this->value_.size() != static_cast<std::size_t>(p.size))
+        {
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' (fixedNormalInletOutletVelocity): normalVelocity or value is not one "
+                "vector per face.");
+        }
+    }
+
+    int bcCategory() const override { return 6; }
+    bool fixesValue() const override { return true; }
+    bool assignable() const override { return true; }
+    bool updateCoeffsEvaluates() const override { return true; }
+    int fixedNormalInletOutletMode() const override
+    {
+        if (fixEveryComponent())
+        {
+            return 3;
+        }
+        return fixTangential() ? 2 : 1;
+    }
+    const std::vector<vector>* slipReferencePtr() const override { return &normalVelocity_; }
+
+    void updateFromFlux(const std::vector<scalar>& phip) override
+    {
+        phi_ = phip;
+        started_ = true;
+    }
+
+    void evaluate(const std::vector<vector>& internal) override
+    {
+        if (internal.empty())
+        {
+            return;
+        }
+        pif_ = this->patchInternalField(internal);
+        if (!started_)
+        {
+            return;
+        }
+        for (std::size_t i = 0; i < pif_.size(); ++i)
+        {
+            this->value_[i] = directionMixedValue(i, pif_[i]);
+        }
+    }
+
+    // Its updateCoeffs ends in directionMixed's evaluate (.C:175-176), so the value moves at the momentum assembly too,
+    // where interFoam's loops evaluate no patch: they hand the cells' velocity here instead
+    // (updateVelocityPatchesFromCells), as they do pressureInletOutletVelocity's. Without it the first step's assembly
+    // read the file's value: MEASURED on bc_rows interFoam/fixedNormalInletOutletVelocity, U 2.3e-04 from OpenFOAM at
+    // step 20 (Arrhenius 6716119). CONTROL BRAE_CONTROL_FNIOV_NO_ASSEMBLY_EVALUATE=1: the update skipped, as before.
+    void updateFromPatchVelocity(
+        const std::vector<vector>& /*Ub*/,
+        const std::vector<vector>& Ucell,
+        const std::vector<scalar>& /*rhob*/) override
+    {
+        static const bool skip = std::getenv("BRAE_CONTROL_FNIOV_NO_ASSEMBLY_EVALUATE") != nullptr;
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (skip || n == 0)
+        {
+            return;
+        }
+        if (Ucell.size() < n)
+        {
+            throw std::runtime_error(
+                "brae fixedNormalInletOutletVelocity: patch `" + this->patch_.name + "` has " + std::to_string(n)
+                + " faces and was handed the velocity of " + std::to_string(Ucell.size()) + " face cells.");
+        }
+        pif_.assign(Ucell.begin(), Ucell.begin() + static_cast<std::ptrdiff_t>(n));
+        started_ = true;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            this->value_[i] = directionMixedValue(i, pif_[i]);
+        }
+    }
+    bool readsPatchCellVelocity() const override
+    {
+        return true;
+    }
+
+    std::vector<vector> snGrad(const std::vector<vector>& internal) const override
+    {
+        const std::vector<vector> c = this->patchInternalField(internal);
+        std::vector<vector> r(c.size(), vector{0, 0, 0});
+        if (!started_)
+        {
+            return r;
+        }
+        for (std::size_t i = 0; i < c.size(); ++i)
+        {
+            r[i] = (directionMixedValue(i, c[i]) - c[i])*this->patch_.deltaCoeffs[i];
+        }
+        return r;
+    }
+    std::vector<vector> valueInternalCoeffs() const override
+    {
+        std::vector<vector> r(static_cast<std::size_t>(this->patch_.size));
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector d = transformDiag(i);
+            r[i] = vector{scalar(1) - d.x, scalar(1) - d.y, scalar(1) - d.z};
+        }
+        return r;
+    }
+    std::vector<vector> valueBoundaryCoeffs() const override
+    {
+        const std::vector<vector> vic = valueInternalCoeffs();
+        std::vector<vector> r(vic.size());
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector& c = pifAt(i);
+            r[i] = vector{this->value_[i].x - vic[i].x*c.x,
+                          this->value_[i].y - vic[i].y*c.y,
+                          this->value_[i].z - vic[i].z*c.z};
+        }
+        return r;
+    }
+    std::vector<vector> gradientInternalCoeffs() const override
+    {
+        std::vector<vector> r(static_cast<std::size_t>(this->patch_.size));
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector d = transformDiag(i);
+            const scalar dc = this->patch_.deltaCoeffs[i];
+            r[i] = vector{-dc*d.x, -dc*d.y, -dc*d.z};
+        }
+        return r;
+    }
+    std::vector<vector> gradientBoundaryCoeffs() const override
+    {
+        const std::vector<vector> gic = gradientInternalCoeffs();
+        std::vector<vector> r(gic.size());
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector& c = pifAt(i);
+            const vector sn = started_ ? (directionMixedValue(i, c) - c)*this->patch_.deltaCoeffs[i] : vector{0, 0, 0};
+            r[i] = vector{sn.x - gic[i].x*c.x, sn.y - gic[i].y*c.y, sn.z - gic[i].z*c.z};
+        }
+        return r;
+    }
+
+    bool fixTangentialInflow() const { return fixTangentialInflow_; }
+    const std::vector<vector>& normalVelocity() const { return normalVelocity_; }
+
+private:
+    // CONTROL BRAE_CONTROL_FNIOV_FLIP_TANGENTIAL=1: fixTangentialInflow read the other way (the row's wrong form), on the
+    // host and on the device (fixedNormalInletOutletMode)
+    bool fixTangential() const
+    {
+        static const bool flip = std::getenv("BRAE_CONTROL_FNIOV_FLIP_TANGENTIAL") != nullptr;
+        return flip ? !fixTangentialInflow_ : fixTangentialInflow_;
+    }
+    // CONTROL BRAE_CONTROL_FNIOV_FIX_ALL=1: valueFraction I on every face whatever the flux, a fixedValue at normalVelocity's
+    // value (the outflow arm's wrong form), on the host and on the device (mode 3, piovMask 4)
+    static bool fixEveryComponent()
+    {
+        static const bool all = std::getenv("BRAE_CONTROL_FNIOV_FIX_ALL") != nullptr;
+        return all;
+    }
+    // valueFraction = sqr(nf), += neg(phi)*(I - valueFraction) with fixTangentialInflow (.C:165-173), as a symmetric
+    // tensor xx xy xz yy yz zz; zero before the first updateCoeffs
+    void valueFraction(
+        std::size_t i,
+        scalar vf[6]) const
+    {
+        for (int k = 0; k < 6; ++k)
+        {
+            vf[k] = scalar(0);
+        }
+        if (!started_)
+        {
+            return;
+        }
+        const vector& n = this->patch_.nf[i];
+        vf[0] = n.x*n.x;
+        vf[1] = n.x*n.y;
+        vf[2] = n.x*n.z;
+        vf[3] = n.y*n.y;
+        vf[4] = n.y*n.z;
+        vf[5] = n.z*n.z;
+        const bool inflow = i < phi_.size() && phi_[i] < scalar(0);
+        if ((fixTangential() && inflow) || fixEveryComponent())
+        {
+            const scalar one = scalar(1);
+            vf[0] = vf[0] + (one - vf[0]);
+            vf[1] = vf[1] + (-vf[1]);
+            vf[2] = vf[2] + (-vf[2]);
+            vf[3] = vf[3] + (one - vf[3]);
+            vf[4] = vf[4] + (-vf[4]);
+            vf[5] = vf[5] + (one - vf[5]);
+        }
+    }
+    // directionMixed's evaluate (directionMixedFvPatchField.C:164-172): (vf & refValue) + ((I - vf) & (pif + 0))
+    vector directionMixedValue(
+        std::size_t i,
+        const vector& c) const
+    {
+        scalar vf[6];
+        valueFraction(i, vf);
+        const vector& R = normalVelocity_[i];
+        const scalar one = scalar(1);
+        const vector a{vf[0]*R.x + vf[1]*R.y + vf[2]*R.z,
+                       vf[1]*R.x + vf[3]*R.y + vf[4]*R.z,
+                       vf[2]*R.x + vf[4]*R.y + vf[5]*R.z};
+        const vector b{(one - vf[0])*c.x + (-vf[1])*c.y + (-vf[2])*c.z,
+                       (-vf[1])*c.x + (one - vf[3])*c.y + (-vf[4])*c.z,
+                       (-vf[2])*c.x + (-vf[4])*c.y + (one - vf[5])*c.z};
+        return a + b;
+    }
+    // directionMixedFvPatchField.C:180-201: sqrt(mag(vf_kk)) per component
+    vector transformDiag(std::size_t i) const
+    {
+        scalar vf[6];
+        valueFraction(i, vf);
+        return vector{std::sqrt(std::fabs(vf[0])), std::sqrt(std::fabs(vf[3])), std::sqrt(std::fabs(vf[5]))};
+    }
+    const vector& pifAt(std::size_t i) const
+    {
+        static const vector zero{0, 0, 0};
+        return i < pif_.size() ? pif_[i] : zero;
+    }
+
+    bool fixTangentialInflow_;
+    std::vector<vector> normalVelocity_;
+    std::vector<scalar> phi_;
+    std::vector<vector> pif_;
+    bool started_ = false;
+};
+
 // wedge (OF wedgeFvPatchField) -- the AXISYMMETRIC constraint patch. The mesh is one cell thick in the
 // azimuthal direction and the two bounding planes are related by a rotation about the symmetry axis, so
 // the patch value is the CELL value ROTATED onto the patch plane:
@@ -3552,6 +4045,49 @@ private:
     std::vector<vector> startValue_;    // the file's `value`
     std::vector<vector> firstUpdate_;   // the formed value, while the file's value stands (startPending_)
     bool startPending_ = false;
+};
+
+// pressureInletOutletParSlipVelocity (unit U12): a mixed condition that lets the flow in with the cell's tangential
+// velocity and the flux's normal one, and lets it out at zero gradient. Its updateCoeffs (.C:117-156) sets
+//     refValue      = (I - nn) & pif + n*phi/magSf        (n*phi/(rho*magSf) under a mass flux)
+//     valueFraction = neg(phi)
+// and does NOT evaluate: the stored value moves at the next evaluate, which blends with that refValue whatever the cells
+// have become since. The dictionary constructor reads `value` MUST_READ, and starts refValue at it and valueFraction at
+// 0 (.C:83-86); assignment is fvPatchField's own (.C:172-178), and the patch is assignable (.H:165). Only the device
+// drivers of simpleFoam, pimpleFoam and rhoSimpleFoam carry the update (DeviceSimpleSolver::updatePermeableU), from U's
+// cells at the instant OpenFOAM's updateCoeffs reads them; the host classes' updateFromFlux has no cells to read and
+// refuses by name.
+class PressureInletOutletParSlipVelocityPatchField : public MixedPatchField<vector>
+{
+public:
+    PressureInletOutletParSlipVelocityPatchField(
+        const FvPatch& p,
+        std::vector<vector> readValue)
+        : MixedPatchField<vector>(p,
+                                  /*uniform=*/false,
+                                  vector{0, 0, 0},
+                                  readValue,
+                                  /*velocitySign=*/true,
+                                  /*freestream=*/false,
+                                  readValue)
+    {
+        this->vf_.assign(static_cast<std::size_t>(p.size), scalar(0));
+    }
+    bool assignable() const override
+    {
+        return true;
+    }
+    bool ofAssignmentWritesValue() const override
+    {
+        return true;
+    }
+    void updateFromFlux(const std::vector<scalar>&) override
+    {
+        throw std::runtime_error(
+            "brae: patch " + this->patch_.name + " is pressureInletOutletParSlipVelocity, whose update reads U's cells "
+            "(.C:130-131), which this path does not hand it; only the device drivers of simpleFoam, pimpleFoam and "
+            "rhoSimpleFoam carry it.");
+    }
 };
 
 // prghPermeableAlphaTotalPressure (OF prghPermeableAlphaTotalPressureFvPatchScalarField): the pressure
@@ -5138,6 +5674,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "swirlInletVelocity", "cylindricalInletVelocity", "swirlFlowRateInletVelocity",
         // the flow-rate outlets (ScaledProfileVelocityPatchField)
         "flowRateOutletVelocity", "matchedFlowRateOutletVelocity",
+        // the wall velocities of unit U12 (half B)
+        "translatingWallVelocity", "partialSlip", "fixedNormalSlip", "rotatingPressureInletOutletVelocity",
+        "fixedNormalInletOutletVelocity",
+        "pressureInletOutletParSlipVelocity",
     };
     return names;
 }
@@ -6813,6 +7353,186 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         else
         {
             throw std::runtime_error("brae: rotatingWallVelocity is a vector condition (patch " + p.name + ").");
+        }
+    }
+    // the wall velocities of unit U12 (half B): TranslatingWallVelocityPatchField and TransformSlipPatchField above
+    if (d.type == "translatingWallVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            if (!d.twUForm.empty())
+            {
+                throw std::runtime_error(
+                    "brae: translatingWallVelocity on patch " + p.name + " gives `U` as `" + d.twUForm + " ...`. It is "
+                    "a Function1 of time (translatingWallVelocityFvPatchVectorField.C:56, :110-111) and brae reads its "
+                    "`constant` form only; refusing rather than holding a varying wall velocity fixed.");
+            }
+            if (!d.hasTwU)
+            {
+                throw std::runtime_error(
+                    "brae: translatingWallVelocity on patch " + p.name + " has no `U` entry, which OpenFOAM requires "
+                    "(translatingWallVelocityFvPatchVectorField.C:56).");
+            }
+            return std::make_unique<TranslatingWallVelocityPatchField>(p, d.twU);
+        }
+        else
+        {
+            throw std::runtime_error("brae: translatingWallVelocity is a vector condition (patch " + p.name + ").");
+        }
+    }
+    if (d.type == "fixedNormalInletOutletVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const std::string who = "brae: fixedNormalInletOutletVelocity on patch " + p.name + ": ";
+            // fixTangentialInflow is dict.lookup (mandatory), normalVelocity dict.subDict (mandatory) and value
+            // MUST_READ (fixedNormalInletOutletVelocityFvPatchVectorField.C:68-75)
+            if (!d.hasFniovTangential)
+            {
+                throw std::runtime_error(who + "no `fixTangentialInflow`, which OpenFOAM requires (.C:68).");
+            }
+            if (!d.hasFniovNormal)
+            {
+                throw std::runtime_error(who + "no `normalVelocity` dictionary, which OpenFOAM requires (.C:69-72).");
+            }
+            if (d.fniovNormalType != "fixedValue" || !d.fniovNormalOther.empty())
+            {
+                throw std::runtime_error(
+                    who + "its `normalVelocity` is `" + d.fniovNormalType + "`"
+                    + (d.fniovNormalOther.empty() ? std::string() : " with `" + d.fniovNormalOther + "`")
+                    + "; brae runs it with a plain fixedValue normalVelocity only, whose value does not move "
+                    "(normalVelocity_->evaluate() at every updateCoeffs, .C:162).");
+            }
+            if (!d.hasFniovNormalValue)
+            {
+                throw std::runtime_error(who + "its fixedValue `normalVelocity` has no `value`.");
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "no `value`, which OpenFOAM requires (readValueEntry MUST_READ, .C:74).");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            std::vector<vector> normal(n);
+            std::vector<vector> value(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                normal[i] = d.fniovNormalUniform ? d.fniovNormalUniformValue : d.fniovNormalValues.at(i);
+                value[i] = d.valueUniform ? d.uniformValue : d.values.at(i);
+            }
+            return std::make_unique<FixedNormalInletOutletVelocityPatchField>(
+                p,
+                d.fniovTangential,
+                std::move(normal),
+                std::move(value));
+        }
+        else
+        {
+            throw std::runtime_error(
+                "brae: fixedNormalInletOutletVelocity is a vector condition (patch " + p.name + ").");
+        }
+    }
+    if (d.type == "pressureInletOutletParSlipVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const std::string who = "brae: pressureInletOutletParSlipVelocity on patch " + p.name + ": ";
+            // value MUST_READ (pressureInletOutletParSlipVelocityFvPatchVectorField.C:83)
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "no `value`, which OpenFOAM requires (readValueEntry MUST_READ, .C:83).");
+            }
+            // phi and rho name the fields its updateCoeffs looks up (.C:79-80, :124, :139); the drivers that carry it
+            // hand it their own flux and registered rho
+            if (d.phiName != "phi")
+            {
+                throw std::runtime_error(who + "names `phi " + d.phiName + "`; brae hands it the solver's own flux, phi.");
+            }
+            if (d.flowRateRhoName != "rho")
+            {
+                throw std::runtime_error(who + "names `rho " + d.flowRateRhoName + "`; brae hands it the registered rho.");
+            }
+            std::vector<vector> readValue = d.valueUniform
+                ? std::vector<vector>(static_cast<std::size_t>(p.size), d.uniformValue)
+                : d.values;
+            return std::make_unique<PressureInletOutletParSlipVelocityPatchField>(
+                p,
+                std::move(readValue));
+        }
+        else
+        {
+            throw std::runtime_error(
+                "brae: pressureInletOutletParSlipVelocity is a vector condition (patch " + p.name + ").");
+        }
+    }
+    if (d.type == "rotatingPressureInletOutletVelocity")
+    {
+        // pressureInletOutletVelocity whose refValue is the tangential part of -omega ^ (Cf - axis (axis & Cf)), set at
+        // construction (rotatingPressureInletOutletVelocityFvPatchVectorField.C:35-50, :92-94): the tangentialVelocity
+        // the piov branch above refuses for every solver but interFoam, which claims this entry before the factory
+        // runs (inter_case_cpp.cu, claimTangentialVelocity) and builds it as that pressureInletOutletVelocity
+        throw std::runtime_error(
+            "brae: patch " + p.name + " is rotatingPressureInletOutletVelocity, a pressureInletOutletVelocity with a "
+            "tangential inflow velocity from `omega`, which this solver does not apply -- it would silently run with zero "
+            "tangential velocity. Only interFoam carries it.");
+    }
+    if (d.type == "partialSlip" || d.type == "fixedNormalSlip")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            const bool partial = d.type == "partialSlip";
+            std::vector<scalar> fraction(n, scalar(0));
+            std::vector<vector> reference(n, vector{0, 0, 0});
+            std::vector<vector> fixedValue(n, vector{0, 0, 0});
+            if (partial)
+            {
+                // valueFraction is MUST_READ (partialSlipFvPatchField.C:74); refValue LAZY_READ, zero when absent
+                // (:73, :79-80)
+                if (!d.hasValueFraction)
+                {
+                    throw std::runtime_error(
+                        "brae: partialSlip on patch " + p.name + " has no `valueFraction`, which OpenFOAM requires "
+                        "(partialSlipFvPatchField.C:74).");
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    fraction[i] = d.vfUniform ? d.vfUniformValue : d.vfValues.at(i);
+                }
+                if (d.hasRefValue)
+                {
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        reference[i] = d.refValueUniform ? d.refValueUniformValue : d.refValues.at(i);
+                    }
+                }
+            }
+            else
+            {
+                if (!d.hasFnsValue)
+                {
+                    throw std::runtime_error(
+                        "brae: fixedNormalSlip on patch " + p.name + " has no `fixedValue`, which OpenFOAM requires "
+                        "(fixedNormalSlipFvPatchField.C:71).");
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    fixedValue[i] = d.fnsUniform ? d.fnsUniformValue : d.fnsValues.at(i);
+                }
+            }
+            return std::make_unique<TransformSlipPatchField>(
+                p,
+                partial,
+                std::move(fraction),
+                std::move(reference),
+                std::move(fixedValue));
+        }
+        else
+        {
+            // OpenFOAM instantiates both for every type; on a scalar the transform is the identity and the condition
+            // a different one (a lerp to refValue, or the fixedValue's normal part of nothing), which brae does not build
+            throw std::runtime_error(
+                "brae: " + d.type + " on patch " + p.name + " of a non-vector field; brae builds it on a velocity "
+                "only.");
         }
     }
     throw std::runtime_error("brae: unsupported BC type '" + d.type + "' on patch " + p.name);

@@ -2118,6 +2118,130 @@ void volPatch(
         }
         listEntry(os, 8, "value", value, precision);
     }
+    // the wall velocities of unit U12 (half B). translatingWallVelocityFvPatchVectorField.C:120-125: fvPatchField's write
+    // (type, [patchType]), U's writeData (`U constant v`), the value. partialSlipFvPatchField.C:200-214 and
+    // fixedNormalSlipFvPatchField.C:181-194: fvPatchField's write, `writeValue true` when set, refValue and
+    // valueFraction (partialSlip) or fixedValue (fixedNormalSlip), and the value only under writeValue
+    else if (type == "translatingWallVelocity")
+    {
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        constantFunction1Entry<vector>(
+            os,
+            field,
+            p,
+            *pd,
+            "U",
+            false,
+            precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // rotatingPressureInletOutletVelocityFvPatchVectorField.C:127-136: fvPatchField's write (type, [patchType]: the
+    // base's dictionary constructor runs readDict, pressureInletOutletVelocityFvPatchVectorField.C:82), phi always,
+    // omega's writeData (`omega constant v`), the value. Built as the pressureInletOutletVelocity it derives from
+    // (claimTangentialVelocity, inter_case_cpp.cu)
+    else if (type == "rotatingPressureInletOutletVelocity")
+    {
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        wordEntry(os, 8, "phi", leafWord(*pd, "phi", "phi"));
+        constantFunction1Entry<vector>(
+            os,
+            field,
+            p,
+            *pd,
+            "omega",
+            false,
+            precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // fixedNormalInletOutletVelocityFvPatchVectorField.C:180-194: fvPatchField's write (type, [patchType]: readDict runs,
+    // :73), phi where it is not `phi`, fixTangentialInflow, the normalVelocity condition in its block (a fixedValue:
+    // type, value), the value
+    else if (type == "fixedNormalInletOutletVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const auto* fn = dynamic_cast<const FixedNormalInletOutletVelocityPatchField*>(&bc);
+            if (!fn)
+            {
+                refuseWrite(field, p, "it is not built as fixedNormalInletOutletVelocity");
+            }
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            const std::string phiName = leafWord(*pd, "phi", "phi");
+            if (phiName != "phi")
+            {
+                wordEntry(os, 8, "phi", phiName);
+            }
+            wordEntry(os, 8, "fixTangentialInflow", leafWord(*pd, "fixTangentialInflow", ""));
+            os << "        normalVelocity\n        {\n";
+            wordEntry(os, 12, "type", "fixedValue");
+            listEntry(os, 12, "value", fn->normalVelocity(), precision);
+            os << "        }\n";
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, "fixedNormalInletOutletVelocity is a vector condition");
+        }
+    }
+    else if (type == "partialSlip" || type == "fixedNormalSlip")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const TransformSlipPatchField* slip = dynamic_cast<const TransformSlipPatchField*>(&bc);
+            if (!slip)
+            {
+                refuseWrite(field, p, "the template names " + type + " but the patch object is not one");
+            }
+            const int wv = ofSwitchToken(leafWord(*pd, "writeValue", "false"));
+            if (wv < 0)
+            {
+                refuseWrite(field, p, "`writeValue` is not a switch");
+            }
+            const bool writeValue = wv == 1;
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            if (writeValue)
+            {
+                wordEntry(os, 8, "writeValue", "true");
+            }
+            if (slip->partial())
+            {
+                listEntry(os, 8, "refValue", *slip->slipReferencePtr(), precision);
+                listEntry(os, 8, "valueFraction", *slip->slipFractionPtr(), precision);
+            }
+            else
+            {
+                listEntry(os, 8, "fixedValue", slip->fixedValue(), precision);
+            }
+            if (writeValue)
+            {
+                listEntry(os, 8, "value", value, precision);
+            }
+        }
+        else
+        {
+            refuseWrite(field, p, type + " on a field that is not a velocity");
+        }
+    }
     else
     {
         refuseWrite(field, p, "its condition `" + type + "` has no transcribed write()");

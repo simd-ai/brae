@@ -1605,6 +1605,8 @@ private:
     DeviceBuffer<scalar> permNx_;
     DeviceBuffer<scalar> permNy_;
     DeviceBuffer<scalar> permNz_;
+    // ...of which pressureInletOutletParSlipVelocity faces (permMaskU_ 2), whose refValue also takes U's cells
+    bool   hasParSlipU_ = false;
     // U's pressure-driven velocity inlet faces (PressureFluxVelocityPatchField) on the uncoupled boundary layout: the
     // kind (PressureFluxKind, 0 elsewhere), the unit normals and inletDirection; refValue and valueFraction rebuilt from
     // the flux at every update (updatePressureFluxU), HbyA's patch value its cell's (every kind is assignable). The

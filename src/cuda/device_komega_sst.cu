@@ -647,6 +647,32 @@ void deviceGatherWallNu(
     cudaCheck(cudaGetLastError(), "gatherWallNu");
 }
 
+void deviceRefreshWallVelocity(
+    const DeviceWallData& w,
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz)
+{
+    static const bool snapshot = std::getenv("BRAE_CONTROL_WALL_U_SNAPSHOT") != nullptr;
+    if (!w.refreshUw || w.nWF == 0 || snapshot)
+    {
+        return;
+    }
+    if (static_cast<int>(w.wfBnd.size()) != w.nWF)
+    {
+        throw std::runtime_error("brae: deviceRefreshWallVelocity: the wall faces' boundary indices are not built.");
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        const DeviceBuffer<scalar>& Uk = (k == 0) ? Ux : (k == 1) ? Uy : Uz;
+        DeviceBuffer<scalar>& out = (k == 0) ? w.wfUwx : (k == 1) ? w.wfUwy : w.wfUwz;
+        DeviceBuffer<scalar> ub;
+        deviceBCValue(dbU.comp[k], Uk, ub);
+        deviceGatherWallNu(w.wfBnd, ub, out);
+    }
+}
+
 const DeviceBuffer<scalar>* deviceStoredWallNut(
     const DeviceWallData& wall,
     const DeviceBuffer<scalar>* nutBnd,
@@ -1309,6 +1335,7 @@ void deviceKOmegaSSTCorrect(
     // grad(omega)/CDkOmega/F1/F2 and the reaction all see the wall-corrected omega (matches kOmegaSSTBase::correct).
     DeviceBuffer<scalar> omega0, G0;
     DeviceBuffer<scalar> nutwStored;
+    deviceRefreshWallVelocity(wall, dbU, Ux, Uy, Uz);
     deviceWallOmegaG0(wall, k, Ux, Uy, Uz, nu, omega0, G0, co, nutWall, atm, nuWallFace,
                       deviceStoredWallNut(wall, nutBnd, nutwStored, "kOmegaSST"));
     overrideKernel<<<nBlocks(nC), TPB>>>(nC, wall.isWallCell.data(), G0.data(), omega0.data(), G.data(), omega.data(),

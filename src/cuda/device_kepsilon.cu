@@ -1431,6 +1431,7 @@ void deviceKEpsilonCorrect(
     }
     DeviceBuffer<scalar> eps0, G0;
     DeviceBuffer<scalar> nutwStored;
+    deviceRefreshWallVelocity(wall, dbU, Ux, Uy, Uz);
     deviceWallEpsG0(wall, k, Ux, Uy, Uz, nu, eps0, G0, co, nutWall, atm, nuWallFace,
                     deviceStoredWallNut(wall, nutBnd, nutwStored, "kEpsilon"));
     // BRAE_DUMP_TERMS: the wall-function inputs, BEFORE the override rewrites eps/eps0. eps0 is the raw

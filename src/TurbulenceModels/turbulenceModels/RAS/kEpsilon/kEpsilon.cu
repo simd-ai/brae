@@ -1304,6 +1304,7 @@ void correct(
     }
 
     production(st, dm, dbU, nut, in);
+    deviceRefreshWallVelocity(wall, dbU, *in.Ux, *in.Uy, *in.Uz);
     wallTreatment(st, epsilon, dm, wall, k, in);
     if (dbEps.n && in.wfBndMask && in.wfBndMask->size() == static_cast<std::size_t>(dbEps.n))
     {

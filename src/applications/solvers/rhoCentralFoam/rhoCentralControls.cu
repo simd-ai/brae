@@ -151,8 +151,12 @@ bool isRhoCentralOwnType(const std::string& field, const std::string& t)
 //                   (freestreamPressureFvPatchScalarField.C:109-122), at :287's p.correctBoundaryConditions()
 //   freestream      U: inletOutlet to freestreamValue on rhoCentralFoam's `phi` (freestreamFvPatchField.C:58, its
 //                   updateCoeffs inletOutlet's), switched as inletOutlet is; a freestreamBC sub-dictionary is refused
+//   translatingWallVelocity  U: a fixedValue U - n(n & U) from a constant U (the factory refuses a varying Function1)
+//                   and the normals, the same at every update on a static mesh
+//                   (translatingWallVelocityFvPatchVectorField.C:102-117); no `value` is read (:55-59)
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
 {
+    if (field == "U" && t == "translatingWallVelocity") return true;
     if (t == "zeroGradient" || t == "fixedValue" || t == "slip" || t == "inletOutlet") return true;
     if (t == "fixedGradient" || t == "mixed" || t == "uniformFixedValue") return true;
     if (field == "U")
@@ -198,6 +202,25 @@ std::string refusedSharedType(const std::string& t)
         {"turbulentInlet", "a new value at every time index, which this solver does not draw"},
         {"uniformTotalPressure", "p0 is a Function1 of time sampled at every updateCoeffs, which this solver does not "
                                  "update"},
+        {"partialSlip", "a transform condition, lerp((I - nn) & U_c, refValue, valueFraction) at every evaluate "
+                        "(partialSlipFvPatchField.C:160-184); this solver's slip transform (bUTransform) is the mirror "
+                        "of symmetry and slip only, and its partial form is maxwellSlipU's own"},
+        {"rotatingPressureInletOutletVelocity", "pressureInletOutletVelocity with a tangential inflow velocity from "
+                                                "omega (rotatingPressureInletOutletVelocityFvPatchVectorField.C:35-50); "
+                                                "this solver's directionMixed switch (piovU) carries no refValue, and the "
+                                                "shared factory refuses the tangential velocity for every solver but "
+                                                "interFoam"},
+        {"fixedNormalInletOutletVelocity", "a directionMixed whose valueFraction is n n, plus neg(phi) (I - n n) with "
+                                           "fixTangentialInflow, at every updateCoeffs "
+                                           "(fixedNormalInletOutletVelocityFvPatchVectorField.C:155-176); this solver's "
+                                           "directionMixed switch (piovU) is pressureInletOutletVelocity's alone"},
+        {"fixedNormalSlip", "a transform condition, n (n & fixedValue) + (I - nn) & U_c at every evaluate "
+                            "(fixedNormalSlipFvPatchField.C:148-168); this solver's slip transform (bUTransform) is the "
+                            "mirror of symmetry and slip only"},
+        {"pressureInletOutletParSlipVelocity", "a mixed whose refValue is the cells' tangential velocity plus "
+                                               "n phi/(rho magSf), valueFraction neg(phi), at every updateCoeffs "
+                                               "(pressureInletOutletParSlipVelocityFvPatchVectorField.C:117-156), which "
+                                               "this solver does not update"},
     };
     for (const auto& e : table)
         if (t == e.type) return e.why;
@@ -1048,7 +1071,8 @@ Case readRhoCentralCase(const std::string& caseDir)
     // the surface-normal and rotating-wall velocities are formed once from the patch geometry as read (fv_patch_field.cuh)
     if (cs.motion)
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
-            if (Utypes[pi] == "rotatingWallVelocity" || Utypes[pi] == "surfaceNormalFixedValue"
+            if (Utypes[pi] == "rotatingWallVelocity" || Utypes[pi] == "translatingWallVelocity"
+                || Utypes[pi] == "surfaceNormalFixedValue"
                 || Utypes[pi] == "uniformNormalFixedValue" || Utypes[pi] == "flowRateInletVelocity" || Utypes[pi] == "freestreamVelocity"
                 || ptypes[pi] == "freestreamPressure")
                 refuse("patch '" + cs.patches[pi].name + "' (U " + Utypes[pi] + ", p " + ptypes[pi] + ") on a moving "

@@ -190,7 +190,14 @@ struct DeviceWallData
     // ...and the weight itself, for the partially blocked faces in between: OF blends rather than
     // switches, G[c] = (1-w)*G[c] + w*G0[c] and the same for epsilon (epsilonWallFunction.C:592).
     DeviceBuffer<scalar> wallW;
-    DeviceBuffer<scalar> wfY, wfDc, wfUwx, wfUwy, wfUwz, invNw;
+    DeviceBuffer<scalar> wfY, wfDc;
+    // the wall faces' velocity, U's patch value: a snapshot at the build, which is U's value at every later instant on a
+    // wall that fixes it. On a wall whose U is a transform of its cells (slip, partialSlip, fixedNormalSlip) the value
+    // moves with them, and refreshUw asks the closures to re-gather it from U's boundary before the wall functions read
+    // it (deviceRefreshWallVelocity) -- hence mutable: the closures hold this struct const
+    mutable DeviceBuffer<scalar> wfUwx, wfUwy, wfUwz;
+    bool                 refreshUw = false;
+    DeviceBuffer<scalar> invNw;
     // epsilonWallFunction's OWN Cmu^0.25, Cmu^0.75, kappa, E and yPlusLam per WALL face (from the
     // epsilon patch's entry, WallFunctionCoeffs; item 16h-port). Empty -> the kernels use the
     // model-wide KEpsilonCoeffs values, which is what the legacy drivers still hand them.
@@ -722,6 +729,37 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             const DeviceBuffer<scalar>* divUAbsolute = nullptr);
 
 // nuWall[i] = nuBnd[wfBndIdx[i]] -- OF nu(patchi) re-indexed from boundary-face into wall-face ordering.
+// The wall functions' wall velocity re-gathered from U's boundary values at the current U, where the struct asks for it
+// (DeviceWallData::refreshUw), before omegaWallFunction / epsilonWallFunction read their G0. OpenFOAM's reads
+// mag(Uw.snGrad()) (omegaWallFunctionFvPatchScalarField.C:329, epsilonWallFunctionFvPatchScalarField.C:331), and a
+// transform patch's snGrad is formed from the patch internal field at the call (partialSlipFvPatchField.C:143-157,
+// fixedNormalSlipFvPatchField.C:136-145): the snapshot taken at the build put k on a partialSlip wall 3.7e-03 and on a
+// fixedNormalSlip wall 2.5e-02 off OpenFOAM after 20 SIMPLE iterations (bc_rows simpleFoam, Arrhenius 6715562), and with
+// the refresh every field 8.1e-12 and 9.6e-13 (6715930). CONTROL BRAE_CONTROL_WALL_U_SNAPSHOT=1: the snapshot, as
+// before (the same k figures again, 6715934).
+void deviceRefreshWallVelocity(
+    const DeviceWallData& w,
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz);
+
+// Whether a `wall` patch's U is a transform of its cells (isSymmetry: slip, partialSlip, fixedNormalSlip), the walls
+// whose velocity the snapshot does not hold
+inline bool wallVelocityMovesWithCells(
+    const GeometricField<vector>& U,
+    const std::vector<FvPatch>& fvp)
+{
+    for (std::size_t pi = 0; pi < fvp.size() && pi < U.boundary.size(); ++pi)
+    {
+        if (fvp[pi].type == "wall" && U.boundary[pi]->isSymmetry())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void deviceGatherWallNu(const DeviceBuffer<label>& wfBndIdx, const DeviceBuffer<scalar>& nuBnd,
                         DeviceBuffer<scalar>& nuWall);
 

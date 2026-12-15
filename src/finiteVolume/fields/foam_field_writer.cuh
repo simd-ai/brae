@@ -1008,6 +1008,56 @@ inline void writePatchEntry(
             os << ";\n";
         }
     }
+    // the wall velocities of unit U12 (half B), with the entries their dictionary constructors require, as their write()
+    // emits them: partialSlip's writeValue, refValue and valueFraction (partialSlipFvPatchField.C:200-214),
+    // fixedNormalSlip's writeValue and fixedValue (fixedNormalSlipFvPatchField.C:181-194), translatingWallVelocity's U
+    // as a constant Function1 (translatingWallVelocityFvPatchVectorField.C:120-125). Inputs the solve does not change
+    if (d.type == "partialSlip" || d.type == "fixedNormalSlip")
+    {
+        if (d.slipWriteValue)
+        {
+            os << "        writeValue      true;\n";
+        }
+        if (d.type == "partialSlip")
+        {
+            os << "        refValue        ";
+            if (d.hasRefValue)
+            {
+                writeFieldValue(os, d.refValueUniform, d.refValueUniformValue, d.refValues);
+            }
+            else
+            {
+                os << "uniform ";
+                formatFoamValue(os, T{});
+                os << ";\n";
+            }
+            os << "        valueFraction   ";
+            writeFieldValue(os, d.vfUniform, d.vfUniformValue, d.vfValues);
+        }
+        else
+        {
+            os << "        fixedValue      ";
+            writeFieldValue(os, d.fnsUniform, d.fnsUniformValue, d.fnsValues);
+        }
+    }
+    // fixedNormalInletOutletVelocityFvPatchVectorField.C:180-194: [phi], fixTangentialInflow as read, the normalVelocity
+    // condition's own write in its block (a fixedValue: type, value), then the value
+    if (d.type == "fixedNormalInletOutletVelocity" && d.hasFniovTangential && d.hasFniovNormal)
+    {
+        os << "        fixTangentialInflow " << d.fniovTangentialToken << ";\n";
+        os << "        normalVelocity\n";
+        os << "        {\n";
+        os << "            type            " << d.fniovNormalType << ";\n";
+        os << "            value           ";
+        writeFieldValue(os, d.fniovNormalUniform, d.fniovNormalUniformValue, d.fniovNormalValues);
+        os << "        }\n";
+    }
+    if (d.type == "translatingWallVelocity" && d.hasTwU)
+    {
+        os << "        U               constant ";
+        formatFoamValue(os, d.twU);
+        os << ";\n";
+    }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's
     // output back. The gradient is an input that the solve does not change, so echo what was read --
