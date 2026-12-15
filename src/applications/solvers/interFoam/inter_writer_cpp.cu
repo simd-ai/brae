@@ -2382,6 +2382,48 @@ void volPatch(
             refuseWrite(field, p, "fixedNormalInletOutletVelocity is a vector condition");
         }
     }
+    // directionMixedFvPatchField.C:204-211: fvPatchField's write (type, [patchType]: transformFvPatchField's dictionary
+    // constructor runs readDict, transformFvPatchField.C:58-67), refValue, refGradient, valueFraction, value. None of the
+    // three changes after the constructor (no updateCoeffs of its own), so the patch object's are the file's.
+    else if (type == "directionMixed")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const auto* dm = dynamic_cast<const DirectionMixedPatchField*>(&bc);
+            if (!dm)
+            {
+                refuseWrite(field, p, "it is not built as directionMixed");
+            }
+            const std::vector<symmTensor>& vf = dm->directionValueFraction();
+            bool uniformVf = !vf.empty();
+            for (std::size_t i = 1; uniformVf && i < vf.size(); ++i)
+            {
+                uniformVf = vf[i].xx == vf[0].xx && vf[i].xy == vf[0].xy && vf[i].xz == vf[0].xz
+                         && vf[i].yy == vf[0].yy && vf[i].yz == vf[0].yz && vf[i].zz == vf[0].zz;
+            }
+            if (!uniformVf)
+            {
+                refuseWrite(field, p, "its valueFraction is not uniform; brae writes a uniform symmTensor only");
+            }
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            listEntry(os, 8, "refValue", dm->directionRefValue(), precision);
+            listEntry(os, 8, "refGradient", dm->directionRefGrad(), precision);
+            keyword(os, 8, "valueFraction");
+            os << "uniform (" << fmt(vf[0].xx, precision) << " " << fmt(vf[0].xy, precision) << " "
+               << fmt(vf[0].xz, precision) << " " << fmt(vf[0].yy, precision) << " " << fmt(vf[0].yz, precision)
+               << " " << fmt(vf[0].zz, precision) << ");\n";
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, "directionMixed is carried on a vector field only");
+        }
+    }
     else if (type == "partialSlip" || type == "fixedNormalSlip")
     {
         if constexpr (std::is_same<T, vector>::value)

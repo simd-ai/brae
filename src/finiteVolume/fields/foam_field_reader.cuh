@@ -524,6 +524,20 @@ struct PatchFieldData
     T              fniovNormalUniformValue{};
     std::vector<T> fniovNormalValues;
     std::string    fniovNormalOther;
+    // directionMixed's symmTensor valueFraction (directionMixedFvPatchField.C:84, `valueFraction_("valueFraction", dict,
+    // p.size())`): read into its own slot, not the scalar mixed fraction's
+    bool                    hasDmVf = false;
+    bool                    dmVfUniform = true;
+    symmTensor              dmVfUniformValue{};
+    std::vector<symmTensor> dmVfValues;
+    // fixedMean's and fixedMeanOutletInlet's `meanValue`, a Function1<Type> OpenFOAM requires (fixedMeanFvPatchField.C:54,
+    // fixedMeanOutletInletFvPatchField.C:55). The constant forms, a bare value or `constant <value>`, are held;
+    // meanValueForm names any other (a table, a sine, a sub-dictionary) for the refusal of the driver that would update it.
+    bool           hasMeanValue = false;
+    T              meanValue{};
+    std::string    meanValueForm;
+    // copiedFixedValue's `sourceFieldName` (copiedFixedValueFvPatchScalarField.C:54, mandatory)
+    std::string    sourceFieldName;
 };
 
 template <typename T>
@@ -2623,23 +2637,58 @@ inline FieldData<T> readField(const std::string& path)
                     // ...and codedMixed's, whose dictionary constructor is mixed's (codedMixedFvPatchField.C:167,
                     // mixedFvPatchField.C:113-137): the factory builds it from all three, as a mixed
                     // ...and exprMixed's, which reads it when present (exprMixedFvPatchField.C:172-184)
+                    // ...and directionMixed's (directionMixedFvPatchField.C:73-87)
                     else if (key == "refValue"
                              && (p.type == "mixed" || p.type == "mixedEnergy" || p.type == "codedMixed"
-                                 || p.type == "exprMixed"))
+                                 || p.type == "exprMixed" || p.type == "directionMixed"))
                     {
                         readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
                         p.hasRefValue = true;
+                        ts.expect(";");
+                    }
+                    // fixedMean's and fixedMeanOutletInlet's meanValue (Function1<Type>::New): a bare value or `constant
+                    // <value>` is a Constant (Function1New.C:82-100), and `uniform <value>` the Uniform that derives from
+                    // it (Uniform.H:67), whose leading word Constant's constructor skips (Constant.C:66-69); any other form
+                    // is named for the refusal of the driver that would make the update
+                    else if (key == "meanValue" && (p.type == "fixedMean" || p.type == "fixedMeanOutletInlet"))
+                    {
+                        const std::string w = ts.peek();
+                        const bool bare = w == "(" || isFoamNumber(w);
+                        const bool constantWord = w == "constant" || w == "uniform";
+                        if (constantWord)
+                        {
+                            ts.next();
+                        }
+                        if (bare || constantWord)
+                        {
+                            p.meanValue = readFoamValue<T>(ts);
+                            p.hasMeanValue = true;
+                            ts.expect(";");
+                        }
+                        else
+                        {
+                            p.meanValueForm = (w == "{") ? std::string("a sub-dictionary") : w;
+                            if (!skipToSemicolon(ts))
+                            {
+                                ts.expect(";");
+                            }
+                        }
+                    }
+                    else if (key == "sourceFieldName" && p.type == "copiedFixedValue")
+                    {
+                        p.sourceFieldName = ts.next();
                         ts.expect(";");
                     }
                     else if (key == "valueFraction")
                     {
                         if (p.type == "directionMixed")
                         {
-                            // directionMixed's valueFraction is a symmTensor field
-                            // (directionMixedFvPatchField.H:68), which the scalar read below ends in an unnamed
-                            // std::stod error on (measured: Arrhenius 6712179, all four solvers). The factory has no
-                            // directionMixed either, so the type is named here, where the read would fail first.
-                            throw std::runtime_error("brae: unsupported BC type 'directionMixed' on patch " + p.name);
+                            // directionMixed's valueFraction is a symmTensor field (directionMixedFvPatchField.H:68,
+                            // read at .C:84), which the scalar read below would end in an unnamed std::stod error on
+                            readUniformOrList(ts, p.dmVfUniform, p.dmVfUniformValue, p.dmVfValues);
+                            p.hasDmVf = true;
+                            ts.expect(";");
+                            continue;
                         }
                         // Always a SCALAR field, even on a vector patch (OF blends component-wise with one
                         // fraction), so it cannot go through readValueOrInternal<T>.

@@ -31,7 +31,10 @@ inline void refuseFrozenPerStepBC(
     // fan and fanPressure on p: kept where the driver runs DeviceSimpleSolver's pressure corrector with their updates wired
     // (computeFanJump/applyFanJump for the fan's jump, setFanPressure for fanPressure's p0) -- gpuSimpleFoam's; under
     // rhoSimpleFoam the solver itself refuses the mass-flux forms by name (DeviceSimpleSolver::setCompressible)
-    bool                 fanMaintained = false)
+    bool                 fanMaintained = false,
+    // fixedMean: kept where the driver updates the patch from its cells at the field's updateCoeffs -- DeviceSimpleSolver on
+    // U (updateFixedMeanU) and on p (updateFixedMean) on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
+    bool                 fixedMeanMaintained = false)
 {
     for (const auto& b : fd.boundary)
     {
@@ -73,7 +76,7 @@ inline void refuseFrozenPerStepBC(
         // which only gpuPimpleFoam's device path draws (DeviceSimpleSolver::updateDfmInlets); turbulentDFSEMInlet the same
         // (turbulentDFSEMInletFvPatchVectorField.C:870-953)
         const bool frozen =
-            b.type == "fixedMean"
+            (b.type == "fixedMean" && !fixedMeanMaintained)
          || (b.type == "fanPressure" && !fanMaintained)
          || (b.type == "fan" && !fanMaintained)
          || b.type == "advective"

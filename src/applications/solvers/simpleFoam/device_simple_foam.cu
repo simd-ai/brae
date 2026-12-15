@@ -1300,12 +1300,16 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
+        // fixedMean, fixedMeanOutletInlet, copiedFixedValue and directionMixed (setGenericUpdates)
+        setGenericUpdates(fvp, U, p, k);
         // any freestreamVelocity/Pressure (mixed) far-field patch present -> run the per-step valueFraction update.
         // A wedge also reports category 5 and must NOT count: its valueFraction is geometry, not a flux sign
         // (see the mixedMask comment in buildDeviceVectorBoundary), so a purely axisymmetric case has no
-        // per-step valueFraction to update at all.
+        // per-step valueFraction to update at all. Nor does directionMixed, whose valueFraction is the file's, and
+        // whose HbyA constraint is taken by its own mask (dmixFaceU_)
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
-            if ((U.boundary[pi]->bcCategory() == 5 && !U.boundary[pi]->wedgeFaceT())
+            if ((U.boundary[pi]->bcCategory() == 5 && !U.boundary[pi]->wedgeFaceT()
+                 && !dynamic_cast<const DirectionMixedPatchField*>(U.boundary[pi].get()))
              || p.boundary[pi]->bcCategory() == 5)
             {
                 hasMixed_ = true;
@@ -1607,7 +1611,13 @@ SimplecSnGrad simplecSnGrad(
             }
         // ...and the SHARED DIAGONAL's question, which is a different one: does any patch give the
         // three components DIFFERENT boundary coefficients? See DeviceSimpleSolver::hasCmptBC_.
-        hasCmptBC_ = hasSym_ || hasWedge_ || hasPiov_;
+        // A directionMixed's are too: its fixed components take a fixedValue's and its free ones a fixedGradient's (the
+        // transform diagonal sqrt|vf_kk|, directionMixedFvPatchField.C:178-199), and fvMatrix::relax adds cmptMax(cmptMag)
+        // of them and removes cmptMin (fvMatrix.C:1145-1150, 1218-1238). MEASURED on the bc rows' inlet (x fixed, y and z
+        // zero-gradient) with iC[0] folded alone: p 1.2e-02 (simpleFoam), 1.7e-02 (pimpleFoam), U 1.1e-03 (rhoSimpleFoam)
+        // from OpenFOAM at step 20 (Arrhenius 6740246). CONTROL BRAE_CONTROL_DIRECTION_MIXED_SHARED_DIAG=1: iC[0] alone
+        static const bool dmixSharedDiag = std::getenv("BRAE_CONTROL_DIRECTION_MIXED_SHARED_DIAG") != nullptr;
+        hasCmptBC_ = hasSym_ || hasWedge_ || hasPiov_ || (hasDirectionMixedU_ && !dmixSharedDiag);
         // flowRateInletVelocity, EITHER form: one masked-magSf buffer per such patch, plus the outward
         // normals over all boundary faces. Both are geometric and built once.
         {
@@ -3094,6 +3104,7 @@ SimplecSnGrad simplecSnGrad(
         static const bool kUpdateBeforeF1 = std::getenv("BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1") != nullptr;
         const std::function<void()> kUpdate = [&]()
         {
+            updateCopiedK();
             if (switchHere)
             {
                 deviceUpdateInletOutlet(dbK_, phiBnd_);
@@ -4664,6 +4675,7 @@ SimplecSnGrad simplecSnGrad(
         updatePressureFluxU();   // the same, for the pressure-driven velocity inlets
         updateSwirlFlowRateMassU();   // ...and a swirlFlowRateInletVelocity under a mass flux
         updateScaledProfileU();   // ...and for the flow-rate outlets, from the cells as the iteration starts
+        updateFixedMeanU();   // ...and fixedMean / fixedMeanOutletInlet on U, the same
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // axisymmetric: the rotated cell velocity
         // totalPressure p, on rhoSimpleStep: here, from U's patch values as the start of the iteration left them.
@@ -6129,6 +6141,29 @@ SimplecSnGrad simplecSnGrad(
                     c.data(),
                     hb[k]->data());
                 cudaCheck(cudaGetLastError(), "fixedGradient HbyA");
+            }
+        }
+        // ...and at directionMixed, which is not assignable (directionMixedFvPatchField.H:133), so constrainHbyA.C:56-69 takes
+        // U_b on every component: on a component the descriptor gave HbyA_c + refGrad/deltaCoeffs for, U_c + refGrad/deltaCoeffs.
+        // U_b is what the last evaluate left, which on this solver's points is the cells' blend as they stand. MEASURED on the
+        // bc rows' outlet arm (y held, x free) through the descriptor: p 9.8e-03 (simpleFoam), 8.3e-03 (pimpleFoam), U 8.4e-05
+        // (rhoSimpleFoam) from OpenFOAM at step 20; the inlet arm, whose free components carry no flux, cannot see it
+        // (Arrhenius 6740599). CONTROL BRAE_CONTROL_DIRECTION_MIXED_HBYA_DESCRIPTOR=1: through U's descriptor
+        static const bool dmixHbyADescriptor = std::getenv("BRAE_CONTROL_DIRECTION_MIXED_HBYA_DESCRIPTOR") != nullptr;
+        if (hasDirectionMixedU_ && !dmixHbyADescriptor)
+        {
+            DeviceBuffer<scalar>* hb[3] = {&hxb, &hyb, &hzb};
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBuffer<scalar> ub;
+                deviceBCValue(dbU_.comp[k], Uk_[k], ub);
+                const int n = static_cast<int>(hb[k]->size());
+                takeMaskedK<<<nBlocks(n), TPB>>>(
+                    n,
+                    dmixFaceU_.data(),
+                    ub.data(),
+                    hb[k]->data());
+                cudaCheck(cudaGetLastError(), "directionMixed HbyA");
             }
         }
         // ...and at permeableAlphaPressureInletOutletVelocity, assignable as well (its .H:185 overrides mixed's false, so
@@ -8005,6 +8040,16 @@ SimplecSnGrad simplecSnGrad(
         if (!spAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
         {
             updateScaledProfileU();
+        }
+        // ...and fixedMean / fixedMeanOutletInlet on U, by the same rule: their updateCoeffs reads patchInternalField
+        // (fixedMeanFvPatchField.C:108, fixedMeanOutletInletFvPatchField.C:117), so U.correctBoundaryConditions() after
+        // U = HbyA - rAU*grad(p) takes the corrected cells. MEASURED on the bc rows' inlet with the assembly's values kept:
+        // U 4.8e-04 (simpleFoam) and p 1.9e-03 (pimpleFoam) from OpenFOAM at step 20 (Arrhenius 6740253). CONTROL
+        // BRAE_CONTROL_FIXED_MEAN_U_ASSEMBLY_ONLY=1: the momentum assembly's values for the whole pass
+        static const bool fmUAssemblyOnly = std::getenv("BRAE_CONTROL_FIXED_MEAN_U_ASSEMBLY_ONLY") != nullptr;
+        if (!fmUAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updateFixedMeanU();
         }
         // ...and the freestream faces: that evaluate finds them not updated() (the momentum solve's evaluate
         // cleared the flag), so it runs updateCoeffs first -- the valueFraction from the stored Up the momentum
@@ -10250,6 +10295,197 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    // fixedMean and fixedMeanOutletInlet on U and p, copiedFixedValue on k, directionMixed on U: what the patch fields the
+    // factory built for them carry, on the uncoupled boundary layout. p's two take updateFixedMean's entries (the pressure
+    // assembly's update and p.relax()'s blend), and replace a driver's earlier setFixedMean with the same patches.
+    void DeviceSimpleSolver::setGenericUpdates(
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U,
+        const GeometricField<scalar>& p,
+        const GeometricField<scalar>* k)
+    {
+        // a meanValue the factory did not hold (a Function1 other than a constant, or none): refused here, with the field,
+        // in collectFixedMean's words (fan_pressure.cuh)
+        const auto refuseUnheld = [&](
+            const std::string& unheld,
+            const std::string& type,
+            const std::string& field,
+            std::size_t pi)
+        {
+            if (unheld.empty())
+            {
+                return;
+            }
+            throw std::runtime_error(
+                "brae: " + type + " on patch " + fvp[pi].name + " of " + field + " -- its `meanValue` is "
+                + (unheld == "missing" ? std::string("missing") : "not a constant (`" + unheld + "`)")
+                + ". brae holds a constant mean only (a value, `constant <value>` or `uniform <value>`); a time-varying "
+                  "Function1 is not supported.");
+        };
+        std::vector<FixedMean> pMeans;
+        std::vector<label> fixedFaces;
+        std::vector<label> copiedFaces;
+        std::vector<label> dmixFaces;
+        label offset = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const label n = fvp[pi].size;
+            const fvPatchField<vector>* u = U.boundary[pi].get();
+            const auto* uMean = dynamic_cast<const FixedMeanPatchField<vector>*>(u);
+            const auto* uMeanOi = dynamic_cast<const FixedMeanOutletInletPatchField<vector>*>(u);
+            if (uMean || uMeanOi)
+            {
+                refuseUnheld(
+                    uMean ? uMean->meanUnheld() : uMeanOi->meanUnheld(),
+                    uMean ? "fixedMean" : "fixedMeanOutletInlet",
+                    "U",
+                    pi);
+                FixedMeanU e;
+                e.start = offset;
+                e.count = n;
+                e.meanValue = uMean ? uMean->meanValue() : uMeanOi->meanValue();
+                fixedMeanU_.push_back(e);
+            }
+            fixedFaces.insert(fixedFaces.end(), static_cast<std::size_t>(n), uMean ? 1 : 0);
+            hasFixedMeanFixedU_ = hasFixedMeanFixedU_ || (uMean && n > 0);
+            const bool dmix = dynamic_cast<const DirectionMixedPatchField*>(u) != nullptr;
+            dmixFaces.insert(dmixFaces.end(), static_cast<std::size_t>(n), dmix ? 1 : 0);
+            hasDirectionMixedU_ = hasDirectionMixedU_ || (dmix && n > 0);
+            const fvPatchField<scalar>* pp = p.boundary[pi].get();
+            const auto* pMean = dynamic_cast<const FixedMeanPatchField<scalar>*>(pp);
+            const auto* pMeanOi = dynamic_cast<const FixedMeanOutletInletPatchField<scalar>*>(pp);
+            if (pMean || pMeanOi)
+            {
+                refuseUnheld(
+                    pMean ? pMean->meanUnheld() : pMeanOi->meanUnheld(),
+                    pMean ? "fixedMean" : "fixedMeanOutletInlet",
+                    "p",
+                    pi);
+                FixedMean e;
+                e.start = offset;
+                e.count = n;
+                e.meanValue = pMean ? pMean->meanValue() : pMeanOi->meanValue();
+                pMeans.push_back(e);
+            }
+            const auto* kCopied = k ? dynamic_cast<const CopiedFixedValuePatchField*>(k->boundary[pi].get()) : nullptr;
+            if (kCopied)
+            {
+                // the copy is made from nut's patch values as correctNut left them (nutBndAll_); no other source field
+                // has its patch values at k's updateCoeffs here
+                if (kCopied->sourceFieldName() != "nut" || !ctl_.turbulent || ctl_.les || ctl_.sa)
+                {
+                    throw std::runtime_error(
+                        "brae: k patch '" + fvp[pi].name + "' is copiedFixedValue from `" + kCopied->sourceFieldName()
+                        + "`; this solver copies nut's patch values into a k-epsilon or k-omega model's k only.");
+                }
+                hasCopiedK_ = hasCopiedK_ || n > 0;
+            }
+            copiedFaces.insert(copiedFaces.end(), static_cast<std::size_t>(n), kCopied ? 1 : 0);
+            offset += n;
+        }
+        // CONTROL BRAE_CONTROL_FIXED_MEAN_P_FROZEN=1: p's fixedMean and fixedMeanOutletInlet left at the file's value
+        static const bool pFrozen = std::getenv("BRAE_CONTROL_FIXED_MEAN_P_FROZEN") != nullptr;
+        if (!pMeans.empty())
+        {
+            fixedMean_ = pFrozen ? std::vector<FixedMean>() : pMeans;
+        }
+        if (hasFixedMeanFixedU_)
+        {
+            fmFixedFaceU_.copyFrom(fixedFaces);
+        }
+        if (hasCopiedK_)
+        {
+            copiedFaceK_.copyFrom(copiedFaces);
+        }
+        if (hasDirectionMixedU_)
+        {
+            dmixFaceU_.copyFrom(dmixFaces);
+        }
+    }
+
+    // fixedMean's and fixedMeanOutletInlet's updateCoeffs on U (fixedMeanFvPatchField.C:98-127,
+    // fixedMeanOutletInletFvPatchField.C:107-136): the cells' values held to the patch's area-weighted mean, into refValue,
+    // which is the value on a fixedMean face and on an outletInlet face the switch fixes. The patch-wide sums are made on
+    // the host over the small boundary gather. CONTROL BRAE_CONTROL_FIXED_MEAN_U_FROZEN=1: the file's value for the run.
+    void DeviceSimpleSolver::updateFixedMeanU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_FIXED_MEAN_U_FROZEN") != nullptr;
+        if (fixedMeanU_.empty() || frozen)
+        {
+            return;
+        }
+        std::vector<scalar> c[3];
+        std::vector<scalar> rv[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            DeviceBuffer<scalar> pin;
+            deviceGatherPatchInternal(dbU_.comp[k], Uk_[k], pin);
+            c[k] = pin.host();
+            rv[k] = dbU_.comp[k].refValue.host();
+        }
+        const std::vector<scalar> aSf = dbU_.comp[0].magSf.host();
+        for (const FixedMeanU& e : fixedMeanU_)
+        {
+            if (e.start < 0 || e.start + e.count > static_cast<label>(aSf.size()))
+            {
+                throw std::runtime_error("brae: a fixedMean U patch lies outside U's boundary faces");
+            }
+            std::vector<vector> pif(static_cast<std::size_t>(e.count));
+            std::vector<vector> out(static_cast<std::size_t>(e.count));
+            for (label j = 0; j < e.count; ++j)
+            {
+                const std::size_t q = static_cast<std::size_t>(e.start + j);
+                pif[static_cast<std::size_t>(j)] = vector{c[0][q], c[1][q], c[2][q]};
+            }
+            fixedMeanValues(e.meanValue, aSf.data() + e.start, pif.data(), e.count, out.data());
+            for (label j = 0; j < e.count; ++j)
+            {
+                const std::size_t q = static_cast<std::size_t>(e.start + j);
+                rv[0][q] = out[static_cast<std::size_t>(j)].x;
+                rv[1][q] = out[static_cast<std::size_t>(j)].y;
+                rv[2][q] = out[static_cast<std::size_t>(j)].z;
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            dbU_.comp[k].refValue.copyFrom(rv[k]);
+        }
+        // fixedMean ends in fixedValue's operator== (.C:124-126): the stored value the assembly's fvc::grad(U) reads moves
+        // with it, as updateScaledProfileU's does. outletInlet's update moves refValue and the switch only.
+        if (freestreamStored() && hasFixedMeanFixedU_)
+        {
+            deviceStoreRefValues(dbU_, fmFixedFaceU_, UbStored_);
+        }
+    }
+
+    // copiedFixedValue's updateCoeffs on k, operator==(lookupPatchField(sourceFieldName))
+    // (copiedFixedValueFvPatchScalarField.C:95-108), in kEqn's constructor: nut's patch values as the last correctNut left
+    // them, or validate()'s on the first correction. CONTROL BRAE_CONTROL_COPIED_FIXED_VALUE_FROZEN=1: the file's value.
+    void DeviceSimpleSolver::updateCopiedK()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_COPIED_FIXED_VALUE_FROZEN") != nullptr;
+        if (!hasCopiedK_ || frozen)
+        {
+            return;
+        }
+        const int n = dbK_.n;
+        if (nutBndAll_.size() != static_cast<std::size_t>(n) || copiedFaceK_.size() != static_cast<std::size_t>(n))
+        {
+            throw std::runtime_error("brae: a copiedFixedValue k patch reached its copy before nut's patch values were "
+                                     "made on k's boundary faces");
+        }
+        takeMaskedK<<<nBlocks(n), TPB>>>(
+            n,
+            copiedFaceK_.data(),
+            nutBndAll_.data(),
+            dbK_.refValue.data());
+        cudaCheck(cudaGetLastError(), "copiedFixedValue k");
+    }
+
     void DeviceSimpleSolver::updateAdvective()
     {
         if (!hasAdvective_)
@@ -11778,6 +12014,16 @@ SimplecSnGrad simplecSnGrad(
             {
                 evaluateExprBCs(1u << 1);
             }
+        }
+        // ...and fixedMean's and fixedMeanOutletInlet's: that evaluate finds them not updated() and runs their updateCoeffs on
+        // the relaxed, limited cells (fixedMeanFvPatchField.C:98-127, fixedMeanOutletInletFvPatchField.C:107-136), which
+        // replaces p.relax()'s blend of the face. MEASURED on the bc rows' outlet (p relaxation 0.3, pMinFactor 0.1) with
+        // the blend kept: U 1.9e-06 from OpenFOAM at iteration 20 (Arrhenius 6740246). CONTROL
+        // BRAE_CONTROL_RHO_FIXED_MEAN_RELAXED_KEPT=1: the blend kept
+        static const bool fmRelaxedKept = std::getenv("BRAE_CONTROL_RHO_FIXED_MEAN_RELAXED_KEPT") != nullptr;
+        if ((rc_.limitMaxP || rc_.limitMinP) && ofUpdatePoints_ && !pLimitNoEval && !fmRelaxedKept && !fixedMean_.empty())
+        {
+            updateFixedMean();
         }
         // ...and a freestreamPressure face: that evaluate finds it not updated() (the solve's evaluate cleared the flag), so
         // its updateCoeffs takes the valueFraction from U's patch values as U.correctBoundaryConditions() just left them

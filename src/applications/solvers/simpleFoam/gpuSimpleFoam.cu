@@ -536,15 +536,17 @@ int main(int argc, char** argv)
         timeRegistry.store("patches", &fvp);
         const label nC = m.nCells();
 
-        // This driver maintains the coded pair per step (setupCodedBCs below), fanPressure (collectFanPressure below) and
-        // the fan's jump (DeviceSimpleSolver::computeFanJump), but NOT fixedMean -- collectFixedMean is wired in
-        // gpuPimpleFoam only -- so it would freeze at the file `value`. Refuse it here, where the type still exists.
+        // This driver maintains the coded pair per step (setupCodedBCs below), fanPressure (collectFanPressure below), the
+        // fan's jump (DeviceSimpleSolver::computeFanJump) and fixedMean on U, but NOT fixedMean on p -- collectFixedMean is
+        // wired in gpuPimpleFoam only -- so it would freeze at the file `value`. Refuse it here, where the type still exists.
         // exprFixedValue / exprMixed: this driver evaluates them at every update (setupExprBCs below), so the factory
         // builds them
         patchExpressionsEvaluated() = true;
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
-        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/true);
+        // fixedMean on U: DeviceSimpleSolver::updateFixedMeanU at U's updateCoeffs
+        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/true, /*fanMaintained=*/false,
+                              /*fixedMeanMaintained=*/true);
         // surfaceNormalFixedValue's `ramp` (simpleCar's airIntake): this driver applies it at every update of U
         // (DeviceSimpleSolver::updateNormalRamps, on the time the loop below hands the solver each iteration), so the
         // reader's refusal is lifted here, on that type only, and the patch starts at ramp(startTime) as OpenFOAM's
@@ -557,7 +559,13 @@ int main(int argc, char** argv)
                 b.unsupportedFunction1.clear();
             }
         }
-        GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
+        // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), so the factory is told
+        // this driver builds it
+        GeometricField<vector> U = [&]()
+        {
+            GenericUpdateScope carried(carriesFixedMeanOutletInlet);
+            return buildField<vector>(UFd, fvp, nC);
+        }();
         std::vector<DeviceSimpleSolver::NormalRamp> normalRamps;
         {
             label start = 0;
@@ -679,7 +687,7 @@ int main(int argc, char** argv)
             refuseDeviceDriverLeastSquares(caseDir, deviceDriverLeastSquares(ctl, false, coupled), "simpleFoam");
         }
         TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
-                                                   "gpuSimpleFoam", true);
+                                                   "gpuSimpleFoam", true, /*copiedKMaintained=*/true);
         startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
         startMappedFromValue<scalar>(tf.eps.boundary);
 

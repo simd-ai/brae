@@ -726,7 +726,8 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
                         && f.boundary[pi]->tangentialRefPtr() == nullptr
                         && f.boundary[pi]->fixedNormalInletOutletMode() == 0
                         && f.boundary[pi]->refGradPtr() == nullptr
-                        && !(catEarly == 5 && f.boundary[pi]->valueFractionPtr());
+                        && !(catEarly == 5 && f.boundary[pi]->valueFractionPtr())
+                        && dynamic_cast<const DirectionMixedPatchField*>(f.boundary[pi].get()) == nullptr;
         if (plain)
         {
             const std::size_t np = static_cast<std::size_t>(fvp[pi].size);
@@ -860,6 +861,32 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
         // fixedGradient on a VECTOR field: the gradient is a vector, so it splits per component -- each
         // DeviceBoundary in comp[] carries its own refGrad, exactly as each carries its own refValue.
         const std::vector<vector>* rgv = f.boundary[pi]->refGradPtr();
+        // directionMixed: with a diagonal valueFraction of 0s and 1s, (vf & refValue) + ((I - vf) & (pif +
+        // refGrad/deltaCoeffs)) is refValue_k on a component whose vf_kk is 1 and pif_k + refGrad_k/deltaCoeffs on one
+        // whose vf_kk is 0, and the transform diagonal sqrt|vf_kk| is vf_kk, so transformFvPatchField's coefficients
+        // (transformFvPatchField.C:93-136) are a fixedValue's and a fixedGradient's, component by component. Any other
+        // valueFraction couples the components or weighs the value by vf_kk and the matrix by sqrt(vf_kk), which one
+        // mixed fraction per component cannot carry: refused by name.
+        const DirectionMixedPatchField* dmix = dynamic_cast<const DirectionMixedPatchField*>(f.boundary[pi].get());
+        if (dmix)
+        {
+            for (const symmTensor& t : dmix->directionValueFraction())
+            {
+                const bool diagonal = t.xy == scalar(0) && t.xz == scalar(0) && t.yz == scalar(0);
+                const auto zeroOrOne = [](scalar v)
+                {
+                    return v == scalar(0) || v == scalar(1);
+                };
+                if (!diagonal || !zeroOrOne(t.xx) || !zeroOrOne(t.yy) || !zeroOrOne(t.zz))
+                {
+                    throw std::runtime_error(
+                        "brae: patch " + fvp[pi].name + " is directionMixed with a valueFraction that is not "
+                        "diagonal with entries 0 or 1; the device carries each component as a fixedValue or a "
+                        "fixedGradient only, and any other fraction blends the value by vf and the matrix by "
+                        "sqrt|vf_kk| (directionMixedFvPatchField.C:178-199).");
+                }
+            }
+        }
         for (label i = 0; i < fvp[pi].size; ++i)
         {
             if (!stateOnly)
@@ -879,9 +906,11 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
             // planes. On movingCone that put nuEff*magSf*deltaCoeffs (which scales as 1/r^2 at the axis)
             // into the momentum diagonal: rAU fell 17x in the first radial row, so U = HbyA - rAU*grad(p)
             // came out 7x short of OpenFOAM's on a pressure field that agreed to 2%.
+            // ...nor is a directionMixed: its components take a fixedValue's or a fixedGradient's coefficients (ty above),
+            // not the mixed slot, and its valueFraction is the file's for the run
             if (!stateOnly)
             {
-                mx.push_back((cat == 5 && !wedge) ? 1 : 0);
+                mx.push_back((cat == 5 && !wedge && dmix == nullptr) ? 1 : 0);
                 fsm.push_back((cat == 5 && !wedge
                                && (controlMixedValueFractionFreestream() || f.boundary[pi]->freestreamValueFraction())) ? 1 : 0);
                 pv.push_back(cat == 6 ? 1 + fniovMode : 0);
@@ -969,6 +998,25 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
                     // never an io face, but ioStored must have one entry per face like every other array:
                     // a shorter one was read past its end on a case with a symmetry patch (an illegal
                     // address in test_mean_velocity_force).
+                    iost[k].push_back(0.0);
+                }
+            }
+            else if (dmix)   // a fixedValue (vf_kk 1) or a fixedGradient (vf_kk 0) per component, as checked above
+            {
+                const std::size_t q = static_cast<std::size_t>(i);
+                const symmTensor& t = dmix->directionValueFraction()[q];
+                const vector& R = dmix->directionRefValue()[q];
+                const vector& G = dmix->directionRefGrad()[q];
+                const scalar d[3] = {t.xx, t.yy, t.zz};
+                const scalar r3[3] = {R.x, R.y, R.z};
+                const scalar g3[3] = {G.x, G.y, G.z};
+                for (int k = 0; k < 3; ++k)
+                {
+                    const bool fixed = d[k] == scalar(1);
+                    ty[k].push_back(fixed ? 1 : 0);
+                    vf[k].push_back(scalar(0));
+                    ref[k].push_back(r3[k]);
+                    rg[k].back() = fixed ? scalar(0) : g3[k];
                     iost[k].push_back(0.0);
                 }
             }

@@ -6771,6 +6771,323 @@ inline std::unique_ptr<fvPatchField<T>> makeFixedProfile(
     return std::make_unique<FixedValuePatchField<T>>(p, false, T{}, v);
 }
 
+// directionMixed (directionMixedFvPatchField): refValue, refGradient and a symmTensor valueFraction, read once by the
+// dictionary constructor (.C:73-87), which evaluates the value from the cells there: `value` is not read
+// (transformFvPatchField.C:58-67, NO_READ). No updateCoeffs of its own moves any of them. evaluate and snGrad
+// (.C:136-175), the transform diagonal sqrt|vf_kk| (.C:178-199), transformFvPatchField's coefficients over it
+// (transformFvPatchField.C:93-136); it fixes a value and is not assignable (directionMixedFvPatchField.H:130, 133). A
+// vector field only (the factory refuses another). The host evaluates any valueFraction; the device builder carries
+// a diagonal one whose entries are 0 or 1, where every component is a fixedValue or a fixedGradient
+// (deviceVectorBoundaryArrays), and refuses any other by name.
+class DirectionMixedPatchField : public fvPatchField<vector>
+{
+public:
+    DirectionMixedPatchField(
+        const FvPatch& p,
+        std::vector<vector> refValue,
+        std::vector<vector> refGrad,
+        std::vector<symmTensor> valueFraction)
+        : fvPatchField<vector>(p),
+          refValue_(std::move(refValue)),
+          refGrad_(std::move(refGrad)),
+          valueFraction_(std::move(valueFraction))
+    {
+        const std::size_t n = static_cast<std::size_t>(p.size);
+        if (refValue_.size() != n || refGrad_.size() != n || valueFraction_.size() != n)
+        {
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' (directionMixed): refValue, refGradient or valueFraction is not one "
+                "value per face.");
+        }
+        // until the first evaluate with cells: the refValue blend over a zero cell value, which no read reaches
+        // before the drivers' first evaluateBoundary
+        this->value_ = refValue_;
+    }
+
+    int bcCategory() const override { return 5; }
+    bool fixesValue() const override { return true; }
+    bool assignable() const override { return false; }
+
+    void evaluate(const std::vector<vector>& internal) override
+    {
+        if (internal.empty())
+        {
+            return;
+        }
+        pif_ = this->patchInternalField(internal);
+        for (std::size_t i = 0; i < pif_.size(); ++i)
+        {
+            this->value_[i] = directionMixedValue(i, pif_[i]);
+        }
+    }
+    std::vector<vector> snGrad(const std::vector<vector>& internal) const override
+    {
+        const std::vector<vector> c = this->patchInternalField(internal);
+        std::vector<vector> r(c.size());
+        for (std::size_t i = 0; i < c.size(); ++i)
+        {
+            r[i] = (directionMixedValue(i, c[i]) - c[i])*this->patch_.deltaCoeffs[i];
+        }
+        return r;
+    }
+    std::vector<vector> valueInternalCoeffs() const override
+    {
+        std::vector<vector> r(static_cast<std::size_t>(this->patch_.size));
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector d = transformDiag(i);
+            r[i] = vector{scalar(1) - d.x, scalar(1) - d.y, scalar(1) - d.z};
+        }
+        return r;
+    }
+    std::vector<vector> valueBoundaryCoeffs() const override
+    {
+        const std::vector<vector> vic = valueInternalCoeffs();
+        std::vector<vector> r(vic.size());
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector& c = pifAt(i);
+            r[i] = vector{this->value_[i].x - vic[i].x*c.x,
+                          this->value_[i].y - vic[i].y*c.y,
+                          this->value_[i].z - vic[i].z*c.z};
+        }
+        return r;
+    }
+    std::vector<vector> gradientInternalCoeffs() const override
+    {
+        std::vector<vector> r(static_cast<std::size_t>(this->patch_.size));
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector d = transformDiag(i);
+            const scalar dc = this->patch_.deltaCoeffs[i];
+            r[i] = vector{-dc*d.x, -dc*d.y, -dc*d.z};
+        }
+        return r;
+    }
+    std::vector<vector> gradientBoundaryCoeffs() const override
+    {
+        const std::vector<vector> gic = gradientInternalCoeffs();
+        std::vector<vector> r(gic.size());
+        for (std::size_t i = 0; i < r.size(); ++i)
+        {
+            const vector& c = pifAt(i);
+            const vector sn = (directionMixedValue(i, c) - c)*this->patch_.deltaCoeffs[i];
+            r[i] = vector{sn.x - gic[i].x*c.x, sn.y - gic[i].y*c.y, sn.z - gic[i].z*c.z};
+        }
+        return r;
+    }
+
+    const std::vector<vector>& directionRefValue() const { return refValue_; }
+    const std::vector<vector>& directionRefGrad() const { return refGrad_; }
+    const std::vector<symmTensor>& directionValueFraction() const { return valueFraction_; }
+
+private:
+    // .C:164-172: transform(vf, refValue) + transform(I - vf, pif + refGrad/deltaCoeffs), transform(S, v) = S & v
+    vector directionMixedValue(
+        std::size_t i,
+        const vector& c) const
+    {
+        const symmTensor& f = valueFraction_[i];
+        const vector& R = refValue_[i];
+        const scalar dc = this->patch_.deltaCoeffs[i];
+        const vector g{c.x + refGrad_[i].x/dc, c.y + refGrad_[i].y/dc, c.z + refGrad_[i].z/dc};
+        const scalar one = scalar(1);
+        const vector a{f.xx*R.x + f.xy*R.y + f.xz*R.z,
+                       f.xy*R.x + f.yy*R.y + f.yz*R.z,
+                       f.xz*R.x + f.yz*R.y + f.zz*R.z};
+        const vector b{(one - f.xx)*g.x + (-f.xy)*g.y + (-f.xz)*g.z,
+                       (-f.xy)*g.x + (one - f.yy)*g.y + (-f.yz)*g.z,
+                       (-f.xz)*g.x + (-f.yz)*g.y + (one - f.zz)*g.z};
+        return a + b;
+    }
+    // .C:178-199: sqrt(mag(vf_kk)) per component
+    vector transformDiag(std::size_t i) const
+    {
+        const symmTensor& f = valueFraction_[i];
+        return vector{std::sqrt(std::fabs(f.xx)), std::sqrt(std::fabs(f.yy)), std::sqrt(std::fabs(f.zz))};
+    }
+    const vector& pifAt(std::size_t i) const
+    {
+        static const vector zero{0, 0, 0};
+        return i < pif_.size() ? pif_[i] : zero;
+    }
+
+    std::vector<vector> refValue_;
+    std::vector<vector> refGrad_;
+    std::vector<symmTensor> valueFraction_;
+    std::vector<vector> pif_;
+};
+
+// fixedMean's and fixedMeanOutletInlet's update over one patch (fixedMeanFvPatchField.C:106-124,
+// fixedMeanOutletInletFvPatchField.C:115-133), in OpenFOAM's order: the area-weighted mean of the cells' values, then
+// the values scaled by |meanValue|/|mean| (a scalar formed first) where |meanValue| > SMALL and |mean| > 0.5 |meanValue|,
+// shifted by meanValue - mean otherwise. pif and out are the patch's faces; out may be pif.
+inline scalar fixedMeanMagnitude(scalar v)
+{
+    return std::fabs(v);
+}
+
+inline scalar fixedMeanMagnitude(const vector& v)
+{
+    return mag(v);
+}
+
+template <typename T>
+inline void fixedMeanValues(
+    const T& meanValue,
+    const scalar* magSf,
+    const T* pif,
+    label n,
+    T* out)
+{
+    T sumV{};
+    scalar sumA = 0;
+    for (label i = 0; i < n; ++i)
+    {
+        sumV = sumV + magSf[i]*pif[i];
+        sumA += magSf[i];
+    }
+    const T meanValuePsi = sumV/sumA;
+    // BRAE_CONTROL_FIXED_MEAN_SHIFT_ONLY=1: a gate's CONTROL, deliberately wrong -- the shift branch on every update,
+    // the scale never taken
+    static const bool shiftOnly = std::getenv("BRAE_CONTROL_FIXED_MEAN_SHIFT_ONLY") != nullptr;
+    if (!shiftOnly && fixedMeanMagnitude(meanValue) > scalar(1.0e-15)
+        && fixedMeanMagnitude(meanValuePsi) > scalar(0.5)*fixedMeanMagnitude(meanValue))
+    {
+        const scalar s = fixedMeanMagnitude(meanValue)/fixedMeanMagnitude(meanValuePsi);
+        for (label i = 0; i < n; ++i)
+        {
+            out[i] = pif[i]*s;
+        }
+    }
+    else
+    {
+        const T shift = meanValue - meanValuePsi;
+        for (label i = 0; i < n; ++i)
+        {
+            out[i] = pif[i] + shift;
+        }
+    }
+}
+
+// fixedMean (fixedMeanFvPatchField): a fixedValue whose updateCoeffs sets the cells' values held to an area-weighted
+// mean (.C:98-127). Its dictionary constructor reads `value` as fixedValue's does and the meanValue Function1 (.C:46-56);
+// nothing is evaluated at construction. The update is the driver's, at its field's updateCoeffs
+// (DeviceSimpleSolver::updateFixedMeanU, and for the pressure updateFixedMean); between them it is the fixedValue it
+// derives from.
+template <typename T>
+class FixedMeanPatchField : public FixedValuePatchField<T>
+{
+public:
+    FixedMeanPatchField(
+        const FvPatch& p,
+        bool uniform,
+        T uval,
+        std::vector<T> vals,
+        T meanValue,
+        std::string meanUnheld)
+        : FixedValuePatchField<T>(p, uniform, uval, std::move(vals)),
+          meanValue_(meanValue),
+          meanUnheld_(std::move(meanUnheld))
+    {
+    }
+    const T& meanValue() const { return meanValue_; }
+    // empty when meanValue is a constant brae holds; else "missing" or the Function1's form, for the driver that makes
+    // the update to refuse by name with its field (DeviceSimpleSolver::setGenericUpdates)
+    const std::string& meanUnheld() const { return meanUnheld_; }
+
+private:
+    T meanValue_;
+    std::string meanUnheld_;
+};
+
+// fixedMeanOutletInlet (fixedMeanOutletInletFvPatchField): outletInlet with a refValue the cells' values held to an
+// area-weighted mean at every updateCoeffs (.C:107-136), before outletInlet's switch valueFraction = pos0(phi)
+// (outletInletFvPatchField.C:113-127). Built with outletInlet's (p, iF) constructor, `value` MUST_READ, refValue = value,
+// refGrad 0 and valueFraction 0 (.C:47-65): no `outletValue` is read. The update is the driver's, as fixedMean's.
+template <typename T>
+class FixedMeanOutletInletPatchField : public OutletInletPatchField<T>
+{
+public:
+    FixedMeanOutletInletPatchField(
+        const FvPatch& p,
+        bool uniform,
+        T uval,
+        std::vector<T> vals,
+        T meanValue,
+        std::string meanUnheld)
+        : OutletInletPatchField<T>(p, uniform, uval, vals,
+                                   uniform ? std::vector<T>(static_cast<std::size_t>(p.size), uval) : vals),
+          meanValue_(meanValue),
+          meanUnheld_(std::move(meanUnheld))
+    {
+    }
+    const T& meanValue() const { return meanValue_; }
+    // as FixedMeanPatchField's
+    const std::string& meanUnheld() const { return meanUnheld_; }
+
+private:
+    T meanValue_;
+    std::string meanUnheld_;
+};
+
+// copiedFixedValue (libreactingMultiphaseSystem, copiedFixedValueFvPatchScalarField): a scalar fixedValue whose
+// updateCoeffs copies another field's patch values, operator==(lookupPatchField(sourceFieldName)) (.C:95-108). Its
+// dictionary constructor reads `value` and the mandatory `sourceFieldName` (.C:46-55). The copy is the driver's, at the
+// field's updateCoeffs (DeviceSimpleSolver::updateCopiedK, from nut).
+class CopiedFixedValuePatchField : public FixedValuePatchField<scalar>
+{
+public:
+    CopiedFixedValuePatchField(
+        const FvPatch& p,
+        bool uniform,
+        scalar uval,
+        std::vector<scalar> vals,
+        std::string sourceFieldName)
+        : FixedValuePatchField<scalar>(p, uniform, uval, std::move(vals)),
+          sourceFieldName_(std::move(sourceFieldName))
+    {
+    }
+    const std::string& sourceFieldName() const { return sourceFieldName_; }
+
+private:
+    std::string sourceFieldName_;
+};
+
+// The conditions above whose updates a driver makes (fixedMeanOutletInlet, copiedFixedValue): the factory builds them
+// only while a driver that makes the update holds a GenericUpdateScope naming them, so a driver that does not is never
+// handed one to hold at its file value. fixedMean keeps its older rule: built as a fixedValue, refused by the drivers
+// that do not maintain it (frozen_bc_guard.cuh).
+enum GenericUpdateCarried : unsigned
+{
+    carriesFixedMeanOutletInlet = 1u,
+    carriesCopiedFixedValue = 2u
+};
+
+inline unsigned& genericUpdateCarried()
+{
+    static unsigned carried = 0;
+    return carried;
+}
+
+struct GenericUpdateScope
+{
+    explicit GenericUpdateScope(unsigned carried)
+        : previous_(genericUpdateCarried())
+    {
+        genericUpdateCarried() = carried;
+    }
+    ~GenericUpdateScope()
+    {
+        genericUpdateCarried() = previous_;
+    }
+    GenericUpdateScope(const GenericUpdateScope&) = delete;
+    GenericUpdateScope& operator=(const GenericUpdateScope&) = delete;
+
+private:
+    unsigned previous_;
+};
+
 template <typename T>
 std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const PatchFieldData<T>& d);
 
@@ -6829,6 +7146,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "translatingWallVelocity", "partialSlip", "fixedNormalSlip", "rotatingPressureInletOutletVelocity",
         "fixedNormalInletOutletVelocity",
         "pressureInletOutletParSlipVelocity",
+        // the generic family of unit gen3: the factory builds the second and third only under a GenericUpdateScope
+        "fixedMeanOutletInlet", "copiedFixedValue", "directionMixed",
         // the pressure family (U11)
         "fixedFluxExtrapolatedPressure", "uniformDensityHydrostaticPressure", "rotatingTotalPressure", "plenumPressure",
         "syringePressure",
@@ -7099,8 +7418,128 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // sites via frozen_bc_guard.cuh -- this factory cannot, because it does not know its caller, and
     // the earlier version of this comment claimed "the solver" did it unconditionally: the
     // unhonoured-contract pattern this tree keeps finding, with the freeze silent.
-    if (d.type == "fixedMean")
-        return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    if (d.type == "fixedMean" || d.type == "fixedMeanOutletInlet")
+    {
+        // meanValue is a Function1<Type> both constructors require (fixedMeanFvPatchField.C:54,
+        // fixedMeanOutletInletFvPatchField.C:55); brae holds its constant form. Any other is carried as unheld and refused
+        // by name, with the field, where a driver would make the update (DeviceSimpleSolver::setGenericUpdates,
+        // collectFixedMean) or by the guard of a driver that does not (frozen_bc_guard.cuh)
+        const std::string meanUnheld = !d.meanValueForm.empty() ? d.meanValueForm
+                                     : !d.hasMeanValue          ? std::string("missing")
+                                                                : std::string();
+        // `value` is MUST_READ in both (fixedValueFvPatchField's dictionary constructor;
+        // fixedMeanOutletInletFvPatchField.C:59)
+        if (!d.hasValue)
+        {
+            throw std::runtime_error("brae: " + d.type + " on patch " + p.name + " has no `value`, which OpenFOAM "
+                                     "requires.");
+        }
+        if (d.type == "fixedMean")
+        {
+            return std::make_unique<FixedMeanPatchField<T>>(
+                p,
+                d.valueUniform,
+                d.uniformValue,
+                d.values,
+                d.meanValue,
+                meanUnheld);
+        }
+        if (!(genericUpdateCarried() & carriesFixedMeanOutletInlet))
+        {
+            throw std::runtime_error(
+                "brae: patch " + p.name + " is fixedMeanOutletInlet, whose refValue OpenFOAM holds to the cells' "
+                "area-weighted mean at every updateCoeffs (fixedMeanOutletInletFvPatchField.C:107-136); this solver "
+                "does not make that update on this field. Refusing rather than hold the patch at its file value.");
+        }
+        return std::make_unique<FixedMeanOutletInletPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            d.meanValue,
+            meanUnheld);
+    }
+    if (d.type == "copiedFixedValue")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            if (!(genericUpdateCarried() & carriesCopiedFixedValue))
+            {
+                throw std::runtime_error(
+                    "brae: patch " + p.name + " is copiedFixedValue, which copies " +
+                    (d.sourceFieldName.empty() ? std::string("another field's") : "`" + d.sourceFieldName + "`'s")
+                    + " patch values at every updateCoeffs (copiedFixedValueFvPatchScalarField.C:95-108); this "
+                    "solver does not make that copy on this field. Refusing rather than hold the patch at its file "
+                    "value.");
+            }
+            if (d.sourceFieldName.empty())
+            {
+                throw std::runtime_error("brae: copiedFixedValue on patch " + p.name + " has no `sourceFieldName`, "
+                                         "which OpenFOAM requires (copiedFixedValueFvPatchScalarField.C:54).");
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error("brae: copiedFixedValue on patch " + p.name + " has no `value`, which "
+                                         "OpenFOAM requires.");
+            }
+            return std::make_unique<CopiedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values,
+                                                                d.sourceFieldName);
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is copiedFixedValue on a field that is not a scalar; "
+                                     "OpenFOAM declares it for scalar fields only "
+                                     "(copiedFixedValueFvPatchScalarField.C:121-128).");
+        }
+    }
+    if (d.type == "directionMixed")
+    {
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            // refValue, refGradient and valueFraction are all read with Field(name, dict, size), which requires
+            // them (directionMixedFvPatchField.C:82-84)
+            if (!d.hasRefValue || !d.hasGradient || !d.hasDmVf)
+            {
+                throw std::runtime_error("brae: directionMixed on patch " + p.name + " lacks `refValue`, "
+                                         "`refGradient` or `valueFraction`, which OpenFOAM requires "
+                                         "(directionMixedFvPatchField.C:82-84).");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            const auto perFace = [&](bool uniform, const auto& u, const auto& list, const char* what)
+            {
+                using V = std::decay_t<decltype(u)>;
+                if (uniform)
+                {
+                    return std::vector<V>(n, u);
+                }
+                if (list.size() != n)
+                {
+                    throw std::runtime_error("brae: directionMixed on patch " + p.name + ": `" + what + "` has "
+                                             + std::to_string(list.size()) + " values for " + std::to_string(n)
+                                             + " faces.");
+                }
+                return std::vector<V>(list.begin(), list.end());
+            };
+            // BRAE_CONTROL_DIRECTION_MIXED_FIX_ALL=1: a gate's CONTROL, deliberately wrong -- valueFraction I on every
+            // face, every component fixed at refValue (the bc row's wrong form)
+            static const bool fixAll = std::getenv("BRAE_CONTROL_DIRECTION_MIXED_FIX_ALL") != nullptr;
+            std::vector<symmTensor> vf = perFace(d.dmVfUniform, d.dmVfUniformValue, d.dmVfValues, "valueFraction");
+            if (fixAll)
+            {
+                vf.assign(n, symmTensor{1, 0, 0, 1, 0, 1});
+            }
+            return std::make_unique<DirectionMixedPatchField>(
+                p,
+                perFace(d.refValueUniform, d.refValueUniformValue, d.refValues, "refValue"),
+                perFace(d.gradientUniform, d.gradientUniformValue, d.gradientValues, "refGradient"),
+                std::move(vf));
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is directionMixed on a field that is not a vector; "
+                                     "brae carries directionMixed on a vector field only.");
+        }
+    }
     if (d.type == "fixedValue" && d.hasProfile)
         return makeFixedProfile<T>(p, d);
     if (d.type == "fixedValue" || d.type == "uniformFixedValue" || d.type == "codedFixedValue"

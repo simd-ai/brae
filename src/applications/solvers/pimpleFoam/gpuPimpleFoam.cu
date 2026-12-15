@@ -582,7 +582,14 @@ try
     patchExpressionsEvaluated() = true;
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
     refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
-    GeometricField<vector> U = buildField<vector>(UFd, fvp, nC); U.evaluateBoundary();
+    // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), so the factory is told this
+    // driver builds it
+    GeometricField<vector> U = [&]()
+    {
+        GenericUpdateScope carried(carriesFixedMeanOutletInlet);
+        return buildField<vector>(UFd, fvp, nC);
+    }();
+    U.evaluateBoundary();
     // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until U's
     // first update (DeviceSimpleSolver::applyMappedStart): createPhi's flux below reads it, as OpenFOAM's does
     startMappedFromValue<vector>(U.boundary);
@@ -652,7 +659,8 @@ try
     else
         phi = fvc::flux(U, m, g, fvp);
 
-    TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U);
+    TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U, nullptr, false,
+                                               /*copiedKMaintained=*/true);
     startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
     startMappedFromValue<scalar>(tf.eps.boundary);
 
@@ -959,7 +967,7 @@ try
     }
     {
         std::vector<DeviceSimpleSolver::FixedMean> fm =
-            collectFixedMean(fieldDir, fvp, {"U", "k", "epsilon", "omega", "nuTilda", "nut"});
+            collectFixedMean(fieldDir, fvp, {"k", "epsilon", "omega", "nuTilda", "nut"});   // U's: updateFixedMeanU
         if (!fm.empty()) std::printf("  fixedMean: %zu pressure patch(es)\n", fm.size());
         solver.setFixedMean(std::move(fm));
     }
@@ -1126,7 +1134,12 @@ try
             if (present("U_0"))
             {
                 const FieldData<vector> U0d = readField<vector>(fieldDir + "/U_0");
-                GeometricField<vector> U0f = buildField<vector>(U0d, fvp, nC);
+                // U_0 carries U's patch types, fixedMeanOutletInlet's among them (U's own build above)
+                GeometricField<vector> U0f = [&]()
+                {
+                    GenericUpdateScope carried(carriesFixedMeanOutletInlet);
+                    return buildField<vector>(U0d, fvp, nC);
+                }();
                 r.U0 = U0f.internal;
                 // ...and its patch values, which the old-old level is at the first restarted step: on every face under
                 // backward and CrankNicolson (their fvc::ddtCorr), else on an advective patch. They are what OpenFOAM's constructors leave: a
@@ -1188,6 +1201,8 @@ try
             }
             if (turbLevels && present(turbName + "_0"))
             {
+                // k_0 carries k's patch types, copiedFixedValue's among them (readTurbulenceFields)
+                GenericUpdateScope carried(carriesCopiedFixedValue);
                 r.k0 = buildField<scalar>(readField<scalar>(fieldDir + "/" + turbName + "_0"), fvp, nC).internal;
                 read += " " + turbName + "_0";
             }

@@ -195,7 +195,9 @@ int main(int argc, char** argv)
             refuseFrozenPerStepBC(UFd, "U", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/true);
             // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
-            refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired);
+            // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it
+            refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/false,
+                                  /*fanMaintained=*/false, /*fixedMeanMaintained=*/true);
             refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
         }
         refuseFrozenExpressionBC(pFd, "p", frozenWho);
@@ -245,6 +247,8 @@ int main(int argc, char** argv)
             // refused by name at setCompressible
             PressureFamilyScope carried(carriesTotalPressurePsi | carriesRotatingTotalPressure | carriesSyringePressure
                                         | carriesPlenumPressure | carriesJumpCyclic, tStart);
+            // ...and fixedMeanOutletInlet's refValue on p, updated with fixedMean's (setGenericUpdates)
+            GenericUpdateScope genericCarried(carriesFixedMeanOutletInlet);
             return buildField<scalar>(pFd, fvp, nC);
         }();
         GeometricField<scalar> T = buildField<scalar>(TFdBuild, fvp, nC);
@@ -765,7 +769,7 @@ int main(int argc, char** argv)
 
         TurbulenceFields tf;
         if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr,
-                                                     !codedUnwired);
+                                                     !codedUnwired, /*copiedKMaintained=*/true);
 
         // Per-boundary-face Prt from 0/alphat. OF keeps two DIFFERENT turbulent Prandtl numbers in one
         // case: alphatWallFunction reads its own from the patch (default 0.85) while the turbulence model

@@ -1541,6 +1541,31 @@ private:
     void updatePressureFluxU();
     void updateScaledProfileU();
     void updateSwirlFlowRateMassU();
+    // fixedMean and fixedMeanOutletInlet on U (FixedMeanPatchField, FixedMeanOutletInletPatchField), one entry a patch on the
+    // uncoupled boundary layout: its run of faces and its constant meanValue; refValue rebuilt from the cells at U's
+    // updateCoeffs (updateFixedMeanU). fmFixedFaceU_ marks the fixedMean faces, whose operator== moves the stored value
+    // (UbStored_). copiedFaceK_ marks k's copiedFixedValue faces, which take nut's patch values at k's updateCoeffs
+    // (updateCopiedK). dmixFaceU_ marks U's directionMixed faces, where constrainHbyA takes U_b.
+    struct FixedMeanU
+    {
+        label start = 0;
+        label count = 0;
+        vector meanValue{0, 0, 0};
+    };
+    std::vector<FixedMeanU> fixedMeanU_;
+    DeviceBuffer<label>     fmFixedFaceU_;
+    bool                    hasFixedMeanFixedU_ = false;
+    DeviceBuffer<label>     copiedFaceK_;
+    bool                    hasCopiedK_ = false;
+    DeviceBuffer<label>     dmixFaceU_;
+    bool                    hasDirectionMixedU_ = false;
+    void setGenericUpdates(
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U,
+        const GeometricField<scalar>& p,
+        const GeometricField<scalar>* k);
+    void updateFixedMeanU();
+    void updateCopiedK();
     // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
     // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
     struct DfmInlet

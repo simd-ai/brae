@@ -1074,6 +1074,39 @@ inline void writePatchEntry(
         formatFoamValue(os, T{});
         os << ";\n";
     }
+    // directionMixed writes refValue, refGradient and valueFraction before the value (directionMixedFvPatchField.C:202-210),
+    // which its dictionary constructor requires (.C:82-84); fixedMean and fixedMeanOutletInlet their meanValue
+    // (fixedMeanFvPatchField.C:130-136, fixedMeanOutletInletFvPatchField.C:139-145), a Constant as `constant <value>`;
+    // copiedFixedValue its sourceFieldName (copiedFixedValueFvPatchScalarField.C:111-117). Inputs the solve does not
+    // change, echoed as read, so a restart from brae's write reads them.
+    if (d.type == "directionMixed")
+    {
+        if (d.hasRefValue)
+        {
+            os << "        refValue        ";
+            writeFieldValue(os, d.refValueUniform, d.refValueUniformValue, d.refValues);
+        }
+        if (d.hasGradient)
+        {
+            os << "        refGradient     ";
+            writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
+        }
+        if (d.hasDmVf)
+        {
+            os << "        valueFraction   ";
+            writeFieldValue(os, d.dmVfUniform, d.dmVfUniformValue, d.dmVfValues);
+        }
+    }
+    if ((d.type == "fixedMean" || d.type == "fixedMeanOutletInlet") && d.hasMeanValue)
+    {
+        os << "        meanValue       constant ";
+        formatFoamValue(os, d.meanValue);
+        os << ";\n";
+    }
+    if (d.type == "copiedFixedValue" && !d.sourceFieldName.empty())
+    {
+        os << "        sourceFieldName " << d.sourceFieldName << ";\n";
+    }
     // the pressure-driven velocity inlets' own entries before the value: pressureNormalInletOutletVelocity writes phi and
     // rho always (pressureNormalInletOutletVelocityFvPatchVectorField.C:157-158), the directed pair their inletDirection,
     // which their dictionary constructors require (pressureDirectedInletVelocityFvPatchVectorField.C:178,
@@ -1192,7 +1225,9 @@ inline void writePatchEntry(
     // entry over in `extra` and the file's is stale.
     const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure");
     // (codedMixed's refGradient is read into the same slot, and written with its state in `extra`, below)
-    if (d.hasGradient && !mixed && !solvedGradient && d.type != "codedMixed" && d.type != "exprMixed")
+    // ...and directionMixed's is its refGradient, written above
+    if (d.hasGradient && !mixed && !solvedGradient && d.type != "codedMixed" && d.type != "exprMixed"
+        && d.type != "directionMixed")
     {
         os << "        gradient        ";
         writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
