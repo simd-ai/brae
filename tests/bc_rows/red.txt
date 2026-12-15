@@ -54,7 +54,6 @@ rhoCentralFoam/swirlInletVelocity	premise passes; brae refused at rhoCentralFoam
 rhoCentralFoam/uniformFixedGradient	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/uniformFixedValue	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoCentralFoam/uniformJump	fixture: OpenFOAM's right and wrong forms come out identical on this fixture (premise 0), to investigate (local premise run)
-rhoCentralFoam/uniformMixed	refused by rhoCentralFoam's own start-up list (waiting on the rcf unit; job 6712179)
 rhoSimpleFoam/copiedFixedValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
 rhoSimpleFoam/directionMixed	refused by name in the reader (foam_field_reader.cuh, directionMixed; job 6713409); it crashed on an unnamed stod before
 rhoSimpleFoam/fixedInternalValue	refused by name: unsupported BC type (fv_patch_field.cuh factory; job 6713409)
