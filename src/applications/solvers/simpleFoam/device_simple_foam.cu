@@ -4017,9 +4017,11 @@ SimplecSnGrad simplecSnGrad(
         static const bool mixedPostSolve = std::getenv("BRAE_CONTROL_RHO_T_MIXED_POST_SOLVE") != nullptr;
         if (!mixedPostSolve && dbHe_.mixedMask.size() == TBnd.size())
         {
+            // mixedHoldMask_: the mixed faces less externalWallHeatFluxTemperature's (setThermalPatches)
+            const DeviceBuffer<label>& hold = mixedHoldMask_.size() == TBnd.size() ? mixedHoldMask_ : dbHe_.mixedMask;
             takeMaskedK<<<nBlocks(n), TPB>>>(
                 n,
-                dbHe_.mixedMask.data(),
+                hold.data(),
                 TioHeld_.data(),
                 TBnd.data());
             cudaCheck(cudaGetLastError(), "holdMixedT");
@@ -4795,6 +4797,7 @@ SimplecSnGrad simplecSnGrad(
         updateSwirlFlowRateMassU();   // ...and a swirlFlowRateInletVelocity under a mass flux
         updateScaledProfileU();   // ...and for the flow-rate outlets, from the cells as the iteration starts
         updateFixedMeanU();   // ...and fixedMean / fixedMeanOutletInlet on U, the same
+        updateMaxwellSlipU();   // ...and maxwellSlipU's valueFraction, before the symmetry update blends it
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // axisymmetric: the rotated cell velocity
         // totalPressure p, on rhoSimpleStep: here, from U's patch values as the start of the iteration left them.
@@ -4945,15 +4948,25 @@ SimplecSnGrad simplecSnGrad(
         // take the value the last evaluate left (UbIo_). MEASURED on incompressible/pimpleFoam/LES/vortexShed laminar,
         // nOuterCorrectors 1, its outlet `inletOutlet` with value (0 0 0) over cells at 0.025: U 3.7e-03 from OpenFOAM's
         // after one step, 1.2e-12 with that value set to the cells' or the patch zeroGradient (Arrhenius 5899218, 5899286).
+        // ...and so are the maxwellSlipU faces, whose valueFraction this assembly has just recomputed from rho_b, which
+        // pEqn.H's tail moved since the last evaluate; at the first iteration they hold the read value (setMaxwellSlip).
+        // CONTROL BRAE_CONTROL_MAXWELL_SLIP_GRAD_FRESH=1: the blend under the new valueFraction
+        static const bool maxwellGradFresh = std::getenv("BRAE_CONTROL_MAXWELL_SLIP_GRAD_FRESH") != nullptr;
+        const bool maxwellStored = !maxwell_.empty() && !maxwellGradFresh;
         DeviceBuffer<scalar> gradUBnd[3];
         const DeviceBuffer<scalar>* gradUBndP[3] = {nullptr, nullptr, nullptr};
-        const bool gradUStored = freestreamStored() || ioStoredU();
+        const bool gradUStored = freestreamStored() || ioStoredU() || maxwellStored;
         if (gradUStored)
         {
             for (int k = 0; k < 3; ++k)
             {
                 deviceBCValue(dbU_.comp[k], Uk_[k], gradUBnd[k]);
                 gradUBndP[k] = &gradUBnd[k];
+            }
+            if (maxwellStored)
+            {
+                const DeviceBuffer<scalar>* stored[3] = {&UbMaxwell_[0], &UbMaxwell_[1], &UbMaxwell_[2]};
+                deviceStoredMaskedValues(maxwellMask_, stored, gradUBnd);
             }
             if (freestreamStored())
             {
@@ -8086,7 +8099,19 @@ SimplecSnGrad simplecSnGrad(
         // pEqn.H's U.correctBoundaryConditions() evaluates a held face (the first, with no momentum predictor)
         releaseHeldStart(0);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // pEqn.H's U.correctBoundaryConditions()
+        // maxwellSlipU: the solve's evaluate cleared updated(), so this evaluate runs its updateCoeffs first, on T_b as this
+        // iteration's thermo.correct() left it (maxwellSlipUFvPatchVectorField.C:148-192); the value it leaves is what the
+        // next assembly's fvc::grad(U) reads (UbMaxwell_). setMaxwellSlip refuses the pass with no momentum predictor,
+        // where the patch would still be updated() here
+        updateMaxwellSlipU();
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]); // ...for the symmetry patches too (item 13)
+        if (!maxwell_.empty())
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceBCValue(dbU_.comp[k], Uk_[k], UbMaxwell_[k]);
+            }
+        }
         // advective, before the stored values below take the blend: that same evaluate finds the patch not updated() whenever
         // U was evaluated since the assembly -- by the momentum solve, or by the corrector before -- and runs updateCoeffs on
         // the flux this corrector made before it blends (mixedFvPatchField.C:234-237). The first corrector of a pass with no
@@ -11949,6 +11974,487 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    void DeviceSimpleSolver::setThermalPatches(std::vector<ThermalPatch> patches)
+    {
+        thermal_.clear();
+        if (patches.empty())
+        {
+            return;
+        }
+        const ThermalPatch& first = patches.front();
+        const std::string who = "brae: T patch '" + first.name + "' (" + first.type + "): ";
+        const std::size_t nB = static_cast<std::size_t>(dbHe_.n);
+        // the perfect gas's linear he(T) turns the coefficients into he's (mixedEnergyFvPatchScalarField.C:118-129); the
+        // liquid's correlations are not carried for these conditions
+        if (!compressible_ || tc_.model != ThermoModel::perfectGas)
+        {
+            throw std::runtime_error(who + "this driver carries the thermal conditions on a perfect gas (hConst) only.");
+        }
+        bool needMixed = false;
+        for (const ThermalPatch& tp : patches)
+        {
+            needMixed = needMixed || (tp.kind != ThermalPatchKind::totalTemperature
+                                      && tp.kind != ThermalPatchKind::inletOutletTotalTemperature);
+        }
+        if (TFixMask_.size() != nB
+            || TFixBnd_.size() != nB
+            || dbHe_.bcType.size() != nB
+            || dbHe_.refValue.size() != nB
+            || dbHe_.deltaCoeffs.size() != nB
+            || dbHe_.magSf.size() != nB
+            || dbHe_.faceCell.size() != nB
+            || (needMixed && (dbHe_.mixedMask.size() != nB
+                              || dbHe_.valueFraction.size() != nB
+                              || dbHe_.refGrad.size() != nB)))
+        {
+            throw std::runtime_error(who + "the thermal conditions need the fixed-value T faces (setFixedBoundaryT) and the "
+                                     "energy boundary (setCompressible) before they are bound.");
+        }
+        const std::vector<label> heType = dbHe_.bcType.host();
+        const std::vector<label> io = dbHe_.ioMask.size() == nB ? dbHe_.ioMask.host() : std::vector<label>(nB, 0);
+        const std::vector<label> mixed = needMixed ? dbHe_.mixedMask.host() : std::vector<label>(nB, 0);
+        const std::vector<label> fixed = TFixMask_.host();
+        const std::vector<label> faceCell = dbHe_.faceCell.host();
+        std::vector<label> cells;
+        for (const ThermalPatch& tp : patches)
+        {
+            const std::size_t off = static_cast<std::size_t>(tp.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(tp.nFaces);
+            if (off + n > nB)
+            {
+                throw std::runtime_error("brae: T patch '" + tp.name + "': its faces fall outside the device boundary arrays.");
+            }
+            for (std::size_t i = off; i < off + n; ++i)
+            {
+                bool held = false;
+                if (tp.kind == ThermalPatchKind::totalTemperature)
+                {
+                    held = fixed[i] && heType[i] == 1 && !io[i];
+                }
+                else if (tp.kind == ThermalPatchKind::inletOutletTotalTemperature)
+                {
+                    held = io[i] != 0;
+                }
+                else
+                {
+                    held = heType[i] == 5 && mixed[i];
+                }
+                if (!held)
+                {
+                    throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + "): a face this driver does not "
+                                             "hold as the condition's base type in the energy boundary.");
+                }
+                cells.push_back(faceCell[i]);
+            }
+        }
+        thermalFaceCells_.copyFrom(cells);
+        // externalWallHeatFluxTemperature does not fix T's value (externalWallHeatFluxTemperatureFvPatchScalarField.H:
+        // 255-258), so heRhoThermo::calculate inverts its T_b from the solved he_b (heRhoThermo.C:112-141) where every
+        // other mixed T keeps the assembly's evaluate: its faces leave the mixed hold (holdInletOutletT). MEASURED on the
+        // bc_rows rho fixture's power arm, iteration 1: OpenFOAM's T_b 353.237-353.382 across the patch (the solved cells
+        // plus refGrad/deltaCoeffs), brae's held 353.1075 on every face (the start's uniform 300 plus the same), T top
+        // 1.1e-03 off with T internal within 9.5e-13.
+        // CONTROL BRAE_CONTROL_THERMAL_EWHF_HELD=1: those faces held as every other mixed T's
+        static const bool ewhfHeld = std::getenv("BRAE_CONTROL_THERMAL_EWHF_HELD") != nullptr;
+        if (needMixed)
+        {
+            std::vector<label> hold = mixed;
+            for (const ThermalPatch& tp : patches)
+            {
+                if (tp.kind != ThermalPatchKind::externalPower
+                    && tp.kind != ThermalPatchKind::externalFlux
+                    && tp.kind != ThermalPatchKind::externalCoefficient)
+                {
+                    continue;
+                }
+                for (label i = 0; i < tp.nFaces && !ewhfHeld; ++i)
+                {
+                    hold[static_cast<std::size_t>(tp.bndOffset + i)] = 0;
+                }
+            }
+            mixedHoldMask_.copyFrom(hold);
+        }
+        thermal_ = std::move(patches);
+    }
+
+    // The thermal conditions' updateCoeffs where rhoSimpleFoam runs them: the EEqn's fvMatrix constructor updates he's
+    // patches (fvMatrix.C:396), and mixedEnergy::updateCoeffs evaluates T's patch first (Tw.evaluate(), mixedEnergyFvPatch
+    // ScalarField.C:118), which runs the condition's updateCoeffs on what stands at that moment: the cells' T and T's patch
+    // values of the last thermo.correct(), alpha_b of it and alphat_b of the last turbulence correct (kappaEff(patchi),
+    // alphaEff(patchi)), the flux of the last pEqn, U's patch values after the momentum solve, psi_b of the last
+    // thermo.correct(). mixedEnergy then takes refValue = he(p_b, Tw.refValue), refGrad = Cpv Tw.refGrad (+ deltaCoeffs (he(Tw)
+    // - he(Tw on the face cells)), which is 0 for a single-specie mixture) and valueFraction (:120-129); fixedEnergy he(T_b)
+    // (fixedEnergyFvPatchScalarField.C:105-109, setFixedPatchT). Nothing else in the iteration updates T's patches.
+    // CONTROL BRAE_CONTROL_THERMAL_PATCHES_FROZEN=1: the coefficients the patches were built with, never updated.
+    void DeviceSimpleSolver::updateThermalPatches(const DeviceBuffer<scalar>& alphaEffBnd, const DeviceBuffer<scalar>& rhoBnd)
+    {
+        if (thermal_.empty())
+        {
+            return;
+        }
+        static const bool frozen = std::getenv("BRAE_CONTROL_THERMAL_PATCHES_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        const std::size_t nB = static_cast<std::size_t>(dbHe_.n);
+        if (alphaEffBnd.size() != nB || TBnd_.size() != nB || phiBnd_.size() != nB || rhoBnd.size() != nB
+            || muBnd_.size() != nB)
+        {
+            throw std::runtime_error("brae: the thermal conditions on T need alphaEff's, T's, the flux's, rho's and mu's "
+                                     "patch values on every boundary face.");
+        }
+        // a patch's run of the device boundary arrays on the host (a 2-D mesh's empty patches stay on the device)
+        auto slice = [](const DeviceBuffer<scalar>& b, std::size_t off, std::size_t n)
+        {
+            std::vector<scalar> h(n);
+            if (n)
+            {
+                cudaCheck(cudaMemcpy(h.data(), b.data() + off, n * sizeof(scalar), cudaMemcpyDeviceToHost),
+                          "thermal patch slice D2H");
+            }
+            return h;
+        };
+        auto put = [](DeviceBuffer<scalar>& b, std::size_t off, const std::vector<scalar>& h)
+        {
+            if (!h.empty())
+            {
+                cudaCheck(cudaMemcpy(b.data() + off, h.data(), h.size() * sizeof(scalar), cudaMemcpyHostToDevice),
+                          "thermal patch slice H2D");
+            }
+        };
+        DeviceBuffer<scalar> gathered;
+        deviceGatherIndexed(th_.T, thermalFaceCells_, gathered);
+        const std::vector<scalar> TcAll = gathered.host();
+        bool needU = false;
+        for (const ThermalPatch& tp : thermal_)
+        {
+            needU = needU || tp.kind == ThermalPatchKind::totalTemperature
+                 || tp.kind == ThermalPatchKind::inletOutletTotalTemperature;
+        }
+        DeviceBuffer<scalar> ub[3];
+        if (needU)
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
+            }
+        }
+        const scalar Cpv = tc_.internalEnergy ? thermoCv(tc_) : tc_.Cp;
+        std::size_t cellOff = 0;
+        for (ThermalPatch& tp : thermal_)
+        {
+            const std::size_t off = static_cast<std::size_t>(tp.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(tp.nFaces);
+            const std::vector<scalar> Tb = slice(TBnd_, off, n);
+            const std::vector<scalar> aEff = slice(alphaEffBnd, off, n);
+            const std::vector<scalar> phi = slice(phiBnd_, off, n);
+            const std::vector<scalar> dc = slice(dbHe_.deltaCoeffs, off, n);
+            const std::vector<scalar> magSf = slice(dbHe_.magSf, off, n);
+            // smoluchowskiJumpT's mu_b and rho_b: thermo:mu's patch values of the last thermo.correct(), and the solver's
+            // registered rho as pEqn.H left it (the field lookupPatchField("rho") finds, the one alphat's update reads)
+            std::vector<scalar> muB;
+            std::vector<scalar> rhoB;
+            if (tp.kind == ThermalPatchKind::smoluchowski)
+            {
+                muB = slice(muBnd_, off, n);
+                rhoB = slice(rhoBnd, off, n);
+            }
+            const std::vector<scalar> Tc(TcAll.begin() + static_cast<std::ptrdiff_t>(cellOff),
+                                         TcAll.begin() + static_cast<std::ptrdiff_t>(cellOff + n));
+            cellOff += n;
+            std::vector<scalar> ux, uy, uz, psi;
+            if (needU)
+            {
+                ux = slice(ub[0], off, n);
+                uy = slice(ub[1], off, n);
+                uz = slice(ub[2], off, n);
+            }
+            // psi = 1/(R T) (perfectGas.H), at the T_b of the last thermo.correct()
+            psi.resize(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                psi[i] = 1.0/(tc_.R*Tb[i]);
+            }
+            ThermalPatchInputs in;
+            in.Tb = Tb.data();
+            in.Tc = Tc.data();
+            in.alphaEff = aEff.data();
+            in.Cp = tc_.Cp;
+            in.CpByCpv = thermoCpByCpv(tc_);
+            in.phi = phi.data();
+            in.Ux = needU ? ux.data() : nullptr;
+            in.Uy = needU ? uy.data() : nullptr;
+            in.Uz = needU ? uz.data() : nullptr;
+            in.psi = psi.data();
+            in.muB = muB.empty() ? nullptr : muB.data();
+            in.rhoB = rhoB.empty() ? nullptr : rhoB.data();
+            in.Pr = tc_.Pr;
+            in.deltaCoeffs = dc.data();
+            in.magSf = magSf.data();
+            in.deltaT = pfDeltaT_;
+            in.timeIndex = pfTimeIndex_;
+            ThermalPatchCoeffs c;
+            thermalPatchCoeffs(tp, in, c);
+            if (tp.kind == ThermalPatchKind::totalTemperature || tp.kind == ThermalPatchKind::inletOutletTotalTemperature)
+            {
+                // fixedEnergy's he_b, and inletOutlet's inletValue (the switch on neg(phi) is the energy boundary's own)
+                setFixedPatchT(off, c.refValue);
+                continue;
+            }
+            std::vector<scalar> heRef(n);
+            std::vector<scalar> heGrad(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                heRef[i] = hConstTToHe(c.refValue[i], tc_);
+                heGrad[i] = Cpv*c.refGrad[i];
+            }
+            put(dbHe_.valueFraction, off, c.valueFraction);
+            put(dbHe_.refValue, off, heRef);
+            put(dbHe_.refGrad, off, heGrad);
+        }
+    }
+
+    // maxwellSlipU (rhoCentralFoam's BCs) under this driver: partialSlip faces of the device boundary (symMask 2), whose
+    // slip fraction and reference the symmetry update turns into the per-component blend (transformSlipComponents);
+    // updateMaxwellSlipU writes the two at each of the patch's updates
+    void DeviceSimpleSolver::setMaxwellSlip(std::vector<MaxwellSlipPatch> patches)
+    {
+        maxwell_.clear();
+        if (patches.empty())
+        {
+            return;
+        }
+        const std::string who = "brae: U patch '" + patches.front().name + "' (maxwellSlipU): ";
+        // psi_b = 1/(R T_b) (perfectGas.H) is the only equation of state carried here
+        if (!compressible_ || tc_.model != ThermoModel::perfectGas)
+        {
+            throw std::runtime_error(who + "this driver carries it on a perfect gas only.");
+        }
+        // Without a momentum predictor OpenFOAM does not evaluate U between the assembly's update and the corrector's
+        // U.correctBoundaryConditions(), which then finds the patch updated() and keeps the assembly's coefficients
+        // (fvPatchField::evaluate); the patch's values in between are the last iteration's. Not carried here
+        if (!ctl_.momentumPredictor)
+        {
+            throw std::runtime_error(who + "momentumPredictor is off, under which the patch keeps the previous iteration's "
+                                     "values through the assembly; not carried by this driver.");
+        }
+        const std::size_t nB = static_cast<std::size_t>(dbU_.n);
+        if (dbU_.slipFraction.size() != nB
+            || dbU_.slipRef[0].size() != nB
+            || dbU_.slipRef[1].size() != nB
+            || dbU_.slipRef[2].size() != nB
+            || dbU_.comp[0].symMask.size() != nB)
+        {
+            throw std::runtime_error(who + "the device boundary carries no partialSlip faces to update.");
+        }
+        // thermal creep's fvc::grad(T) is Gauss linear on the cells and T's patch values (the driver refuses another
+        // grad(T) scheme); across a coupled interface the gradient takes the neighbour's cells, not carried here
+        bool creep = false;
+        for (const MaxwellSlipPatch& mp : patches)
+        {
+            creep = creep || mp.thermalCreep;
+        }
+        if (creep && (hasCyclic_ || hasAMI_))
+        {
+            throw std::runtime_error(who + "thermalCreep on a mesh with a coupled interface: its fvc::grad(T) across the "
+                                     "interface is not carried here.");
+        }
+        const std::vector<label> sym = dbU_.comp[0].symMask.host();
+        const std::vector<label> faceCell = dbU_.comp[0].faceCell.host();
+        std::vector<label> cells;
+        std::vector<label> mask(nB, 0);
+        std::vector<scalar> ub[3] = {std::vector<scalar>(nB, 0), std::vector<scalar>(nB, 0), std::vector<scalar>(nB, 0)};
+        for (const MaxwellSlipPatch& mp : patches)
+        {
+            const std::size_t off = static_cast<std::size_t>(mp.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(mp.nFaces);
+            if (off + n > nB || mp.Uwall.size() != n || mp.value.size() != n)
+            {
+                throw std::runtime_error("brae: U patch '" + mp.name + "' (maxwellSlipU): its faces fall outside the device "
+                                         "boundary arrays.");
+            }
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                if (sym[off + i] != 2)
+                {
+                    throw std::runtime_error("brae: U patch '" + mp.name + "' (maxwellSlipU): face " + std::to_string(i)
+                                             + " is not a partialSlip face of the device boundary.");
+                }
+                mask[off + i] = 1;
+                cells.push_back(faceCell[off + i]);
+                // the value it was read with, which the first assembly's fvc::grad(U) reads
+                ub[0][off + i] = mp.value[i].x;
+                ub[1][off + i] = mp.value[i].y;
+                ub[2][off + i] = mp.value[i].z;
+            }
+        }
+        maxwellMask_.copyFrom(mask);
+        maxwellCells_.copyFrom(cells);
+        for (int k = 0; k < 3; ++k)
+        {
+            UbMaxwell_[k].copyFrom(ub[k]);
+        }
+        maxwell_ = std::move(patches);
+    }
+
+    // maxwellSlipUFvPatchVectorField::updateCoeffs (.C:148-192), curvature off (the factory refuses it):
+    //     C1 = sqrt(psi_b*piByTwo)*(2 - a)/a, valueFraction = 1/(1 + deltaCoeffs*C1*(mu_b/rho_b)), refValue = Uwall
+    //     thermalCreep: refValue -= 3 nu/(4 T_b) transform(I - n n, grad(T)_b)
+    // in OpenFOAM's operation order. grad(T)_b is gaussGrad's patch value, the face cell's gradient plus
+    // n (snGrad(T) - n & it) (gaussGrad.C, correctBoundaryConditions), with T's snGrad taken as (T_b - T_c) deltaCoeffs,
+    // whose normal part (I - n n) removes, as rhoCentralFoam's port does (rhoCentralSlipBCs.cu). mu_b and psi_b are thermo:mu's and thermo:psi's patch values, from T_b as the last
+    // thermo.correct() left it (TBnd_); rho_b is the registered rho's (lookupPatchField("rho"), rhoBndP_), which pEqn.H
+    // assigns after the corrector's U.correctBoundaryConditions(), so both updates of an iteration read the previous tail's.
+    // CONTROL BRAE_CONTROL_MAXWELL_SLIP_FROZEN=1: the constructor's valueFraction 1 and refValue the read value for the
+    // whole run, a no-slip wall for a wall at rest
+    void DeviceSimpleSolver::updateMaxwellSlipU()
+    {
+        if (maxwell_.empty())
+        {
+            return;
+        }
+        static const bool frozen = std::getenv("BRAE_CONTROL_MAXWELL_SLIP_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        const std::size_t nB = static_cast<std::size_t>(dbU_.n);
+        if (TBnd_.size() != nB || rhoBndP_.size() != nB || dbU_.comp[0].deltaCoeffs.size() != nB)
+        {
+            throw std::runtime_error("brae: maxwellSlipU needs T's and the registered rho's patch values on every boundary "
+                                     "face.");
+        }
+        DeviceBuffer<scalar> muB;
+        deviceThermoMuBoundary(TBnd_, tc_, muB);
+        auto slice = [](const DeviceBuffer<scalar>& b, std::size_t off, std::size_t n)
+        {
+            std::vector<scalar> h(n);
+            if (n)
+            {
+                cudaCheck(cudaMemcpy(h.data(), b.data() + off, n * sizeof(scalar), cudaMemcpyDeviceToHost),
+                          "maxwellSlipU slice D2H");
+            }
+            return h;
+        };
+        auto put = [](DeviceBuffer<scalar>& b, std::size_t off, const std::vector<scalar>& h)
+        {
+            if (!h.empty())
+            {
+                cudaCheck(cudaMemcpy(b.data() + off, h.data(), h.size() * sizeof(scalar), cudaMemcpyHostToDevice),
+                          "maxwellSlipU slice H2D");
+            }
+        };
+        // thermal creep's fvc::grad(T): Gauss linear on thermo's T and its patch values as they stand, at the faces' cells
+        bool creep = false;
+        for (const MaxwellSlipPatch& mp : maxwell_)
+        {
+            creep = creep || mp.thermalCreep;
+        }
+        std::vector<scalar> gc[3];
+        std::vector<scalar> TcAll;
+        if (creep)
+        {
+            DeviceBuffer<scalar> g[3];
+            deviceGaussGrad(dm_, th_.T, TBnd_, g[0], g[1], g[2]);
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBuffer<scalar> gathered;
+                deviceGatherIndexed(g[k], maxwellCells_, gathered);
+                gc[k] = gathered.host();
+            }
+            DeviceBuffer<scalar> gathered;
+            deviceGatherIndexed(th_.T, maxwellCells_, gathered);
+            TcAll = gathered.host();
+        }
+        // constant::mathematical::piByTwo
+        const scalar piByTwo = 0.5*M_PI;
+        std::size_t cellOff = 0;
+        for (const MaxwellSlipPatch& mp : maxwell_)
+        {
+            const std::size_t off = static_cast<std::size_t>(mp.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(mp.nFaces);
+            const std::vector<scalar> Tb = slice(TBnd_, off, n);
+            const std::vector<scalar> rho = slice(rhoBndP_, off, n);
+            const std::vector<scalar> mu = slice(muB, off, n);
+            const std::vector<scalar> dc = slice(dbU_.comp[0].deltaCoeffs, off, n);
+            std::vector<scalar> nf[3];
+            if (mp.thermalCreep)
+            {
+                nf[0] = slice(dbU_.nx, off, n);
+                nf[1] = slice(dbU_.ny, off, n);
+                nf[2] = slice(dbU_.nz, off, n);
+            }
+            const scalar a = mp.accommodationCoeff;
+            std::vector<scalar> vf(n);
+            std::vector<scalar> r[3] = {std::vector<scalar>(n), std::vector<scalar>(n), std::vector<scalar>(n)};
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                // perfectGas::psi = 1/(R T)
+                const scalar psi = 1.0/(tc_.R*Tb[i]);
+                const scalar C1 = std::sqrt(psi*piByTwo)*(2.0 - a)/a;
+                const scalar nu = mu[i]/rho[i];
+                vf[i] = 1.0/(1.0 + dc[i]*C1*nu);
+                scalar R[3] = {mp.Uwall[i].x, mp.Uwall[i].y, mp.Uwall[i].z};
+                if (mp.thermalCreep)
+                {
+                    const std::size_t j = cellOff + i;
+                    const scalar nv[3] = {nf[0][i], nf[1][i], nf[2][i]};
+                    const scalar g[3] = {gc[0][j], gc[1][j], gc[2][j]};
+                    const scalar sn = (Tb[i] - TcAll[j])*dc[i];
+                    const scalar d = sn - (nv[0]*g[0] + nv[1]*g[1] + nv[2]*g[2]);
+                    scalar gb[3];
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        gb[k] = g[k] + nv[k]*d;
+                    }
+                    // (I - n n) & grad(T)_b, row by row of the tensor
+                    const scalar f = (3.0*nu)/(4.0*Tb[i]);
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        scalar t = 0;
+                        for (int l = 0; l < 3; ++l)
+                        {
+                            const scalar Ikl = k == l ? scalar(1) : scalar(0);
+                            t += (Ikl - nv[k]*nv[l])*gb[l];
+                        }
+                        R[k] = R[k] - f*t;
+                    }
+                }
+                r[0][i] = R[0];
+                r[1][i] = R[1];
+                r[2][i] = R[2];
+            }
+            cellOff += n;
+            put(dbU_.slipFraction, off, vf);
+            for (int k = 0; k < 3; ++k)
+            {
+                put(dbU_.slipRef[k], off, r[k]);
+            }
+        }
+    }
+
+    void DeviceSimpleSolver::maxwellSlipState(
+        std::size_t i,
+        std::vector<scalar>& valueFraction,
+        std::vector<vector>& refValue) const
+    {
+        const MaxwellSlipPatch& mp = maxwell_.at(i);
+        const std::size_t off = static_cast<std::size_t>(mp.bndOffset);
+        const std::size_t n = static_cast<std::size_t>(mp.nFaces);
+        const std::vector<scalar> vf = dbU_.slipFraction.host();
+        const std::vector<scalar> rx = dbU_.slipRef[0].host();
+        const std::vector<scalar> ry = dbU_.slipRef[1].host();
+        const std::vector<scalar> rz = dbU_.slipRef[2].host();
+        valueFraction.assign(vf.begin() + static_cast<std::ptrdiff_t>(off),
+                             vf.begin() + static_cast<std::ptrdiff_t>(off + n));
+        refValue.resize(n);
+        for (std::size_t j = 0; j < n; ++j)
+        {
+            refValue[j] = vector{rx[off + j], ry[off + j], rz[off + j]};
+        }
+    }
+
     void DeviceSimpleSolver::setFixedPatchT(
         std::size_t off,
         const std::vector<scalar>& TwNew)
@@ -12227,6 +12733,12 @@ SimplecSnGrad simplecSnGrad(
                                    ctl_.turbulent ? &nutBndAll_ : nullptr,
                                    prtBnd_.size() ? &prtBnd_ : nullptr,
                                    TBnd_, tc_, alphaEffBnd);
+        // the thermal conditions' updateCoeffs in the EEqn's construction (updateThermalPatches), before the assembly and the
+        // evaluate of T's patches below read their coefficients
+        if (compressible_)
+        {
+            updateThermalPatches(alphaEffBnd, alphatRho);
+        }
         // the energy's laplacian under `limited corrected <psi>`: deviceSolveEnergy carries no cap, so it is refused rather than
         // run the whole correction; rhoSimpleFoam's mirror (BRAE_RHOSIMPLEFOAM_MIRROR=cuda) carries it on he
         if (ctl_.nonOrth && lapLimit(ctl_, "energy") < scalar(1))

@@ -400,6 +400,10 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         if (!cs.pfState.empty())
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "advance syringePressure's or plenumPressure's state; the CUDA arm does.");
+        if (!cs.thermal.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update T's thermal conditions (" + cs.thermal.front().type + " on patch "
+                                     + cs.thermal.front().name + "); the CUDA arm does.");
         if (cs.Tgradient || cs.Tmixed || cs.frU || cs.fsU || cs.fsP)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "

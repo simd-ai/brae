@@ -120,9 +120,17 @@ bool isTransformConstraint(const std::string& t) { return t == "symmetryPlane" |
 // and the nozzle boundaries milestone H ports here: not the shared factory's, built by this solver's own code
 bool isRhoCentralOwnType(const std::string& field, const std::string& t)
 {
+    // (the factory's thermal family holds totalTemperature and smoluchowskiJumpT too, for rhoSimpleFoam; this solver
+    // keeps its own, sharedThermalT below)
     return (field == "U" && t == "maxwellSlipU")
         || (field == "T" && (t == "smoluchowskiJumpT" || t == "totalTemperature"))
         || (field == "p" && t == "waveTransmissive");
+}
+
+// the factory's thermal conditions (isThermalPatchType) this solver takes from it: all but its own two
+static bool sharedThermalT(const std::string& t)
+{
+    return isThermalPatchType(t) && t != "totalTemperature" && t != "smoluchowskiJumpT";
 }
 
 // The shared factory's conditions (patchFieldTypeNames, fv_patch_field.cuh) this solver runs on U, p and T, each in
@@ -170,6 +178,9 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
     if (field == "U" && t == "translatingWallVelocity") return true;
     if (t == "zeroGradient" || t == "fixedValue" || t == "slip" || t == "inletOutlet") return true;
     if (t == "fixedGradient" || t == "mixed" || t == "uniformFixedValue") return true;
+    // the thermal conditions of T (thermal_patch_fields.cuh; totalTemperature is this solver's own, above), recomputed by
+    // the CUDA arm at :265's e.correctBoundaryConditions() and at the e matrix's construction (updateThermalPatches)
+    if (field == "T" && sharedThermalT(t)) return true;
     if (field == "U")
         return t == "noSlip" || t == "movingWallVelocity" || t == "pressureInletOutletVelocity"
             || t == "rotatingWallVelocity" || t == "surfaceNormalFixedValue" || t == "uniformNormalFixedValue"
@@ -279,8 +290,12 @@ std::string refusedSharedType(const std::string& t)
     if (t == "fixedEnergy" || t == "gradientEnergy" || t == "mixedEnergy")
         return "the energy field's own condition, which basicThermo derives from T's (basicThermo.C:198-233); written "
                "on T it is not a temperature condition";
-    if (t == "externalWallHeatFluxTemperature" || t == "compressible::externalWallHeatFluxTemperature")
-        return "the factory refuses it on every solver (patchFieldTypesAlwaysRefused, fv_patch_field.cuh)";
+    if (t == "compressible::externalWallHeatFluxTemperature")
+        return "a spelling OpenFOAM v2412 does not register (its type is externalWallHeatFluxTemperature)";
+    if (isThermalPatchType(t))
+        return "a temperature condition (thermoTools; totalTemperature, finiteVolume), which this solver carries on T only";
+    if (!thermalRefusal(t).empty())
+        return thermalRefusal(t);
     if (t == "cellMotion")
         return "a mesh-motion solver's cellMotionU condition, not one of U, p or T";
     const char* coupled[] = {
@@ -1129,6 +1144,32 @@ Case readRhoCentralCase(const std::string& caseDir)
                     cs.ttGamma.push_back(d->gammaTP);
                 }
             }
+            // the thermal conditions (thermal_patch_fields.cuh), each with its own entry read again. The kappa and alpha
+            // the CUDA arm hands them are constTransport's laminar ones, Cp (mu/Pr + 0) and CpByCpv (mu/Pr + 0)
+            // (heThermo.C:847-864, :882-899): sutherland's and janaf's are T_b-dependent and a RAS model's alphat_b is
+            // the model's, none of which this port reads there
+            if (sharedThermalT(Ttypes[pi]))
+            {
+                const std::string w = "T patch '" + p.name + "' is `" + Ttypes[pi] + "`";
+                if (cs.ras)
+                    refuse(w + " under a RAS model: its kappaEff and alphaEff take the model's alphat_b (heThermo.C:"
+                           "847-864), which this port does not hand the condition; it runs on a laminar case.");
+                if (cs.gas.sutherland || cs.gas.janaf)
+                    refuse(w + " with sutherland transport or janaf thermo: its kappaEff is Cp(T_b)(alpha_b + alphat_b) "
+                           "at the patch's own T (heThermo.C:847-864); this port carries constTransport with hConst.");
+                const PatchFieldData<scalar>* d = findPatchEntry(Tfd, p);
+                if (!d)
+                {
+                    refuse(w + ": its entry could not be read again.");
+                }
+                std::vector<scalar> v(static_cast<std::size_t>(p.size), scalar(1));
+                if (d->hasValue)
+                {
+                    v = d->valueUniform ? std::vector<scalar>(static_cast<std::size_t>(p.size), d->uniformValue)
+                                        : d->values;
+                }
+                cs.thermal.push_back(readThermalPatch(*d, p, k0, v));
+            }
         }
         // milestone K: movingWallVelocity's faces (a fixedValue the motion sets) and pressureInletOutletVelocity
         // (directionMixed on rhoCentralFoam's phi; a tangentialVelocity refused by the shared factory)
@@ -1153,7 +1194,10 @@ Case readRhoCentralCase(const std::string& caseDir)
             cs.frU = true;
         }
         cs.Tgradient = cs.Tgradient || Ttypes[pi] == "fixedGradient";
-        cs.Tmixed = cs.Tmixed || Ttypes[pi] == "mixed";
+        // the thermal conditions are mixed on T between updates, inletOutletTotalTemperature an inletOutlet
+        const bool thermalT = sharedThermalT(Ttypes[pi]);
+        const bool thermalIo = Ttypes[pi] == "inletOutletTotalTemperature";
+        cs.Tmixed = cs.Tmixed || Ttypes[pi] == "mixed" || (thermalT && !thermalIo);
         // freestream: an inletOutlet to freestreamValue (freestreamFvPatchField.C), unless a freestreamBC stands in
         // for it (:76-77), which is not ported
         if (Ut == "freestream")
@@ -1169,7 +1213,7 @@ Case readRhoCentralCase(const std::string& caseDir)
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
         const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream",
                             ptypes[pi] == "inletOutlet" || ptypes[pi] == "outletInlet",
-                            Ttypes[pi] == "inletOutlet"};
+                            Ttypes[pi] == "inletOutlet" || thermalIo};
         cs.ioU = cs.ioU || io[0];
         cs.ioP = cs.ioP || io[1];
         cs.ioT = cs.ioT || io[2];
@@ -1203,8 +1247,8 @@ Case readRhoCentralCase(const std::string& caseDir)
     // a plain mixed T beside smoluchowskiJumpT: both are mixedEnergy on e, and the e corrector takes one refValue buffer
     // (the slip walls' own, rhoCentralSlipBCs.cu); the two together are not ported
     if (cs.Tmixed && !cs.sjFaces.empty())
-        refuse("T has a `mixed` patch beside smoluchowskiJumpT: both are mixedEnergy on e, and this port fills the e "
-               "corrector's refValue from one of them only.");
+        refuse("T has a mixed patch (`mixed`, or a thermal condition built as one) beside smoluchowskiJumpT: both are "
+               "mixedEnergy on e, and this port fills the e corrector's refValue from one of them only.");
     // the surface-normal and rotating-wall velocities are formed once from the patch geometry as read (fv_patch_field.cuh)
     if (cs.motion)
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)

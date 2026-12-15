@@ -18,6 +18,7 @@
 #include "rhoCentralSlipBCs.cuh"
 
 #include "device_boundary.cuh"
+#include "device_blas.cuh"            // deviceGatherIndexed: the thermal conditions' cells
 #include "device_fvc_smooth.cuh"      // fvc::smooth for LTS (milestone I)
 #include "fvc_smooth_cpp.cuh"         // ...and the host wave, its oracle
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"   // mesh.update() (milestone K)
@@ -212,6 +213,28 @@ scalar gradientEnergyFace(
     return eCell + g/dc;
 }
 
+// mixedEnergy's evaluate on a face whose T does not fix its value (externalWallHeatFluxTemperature, its fixesValue()
+// false, externalWallHeatFluxTemperatureFvPatchScalarField.H:255-258): e_b = lerp(e_P + refGrad/deltaCoeffs, refValue,
+// valueFraction) (mixedFvPatchField.C:239-247; lerp = (1 - t)a + tb, Scalar.H:326-329) with refValue = he(p_b,
+// Tw.refValue) and refGrad = Cpv(p_b, Tw)*Tw.refGrad() + deltaCoeffs*(he(p_b, Tw) - he(p_b, Tw)) (mixedEnergyFvPatch
+// ScalarField.C:118-129), the two he one mixture's same arithmetic, so their difference exactly 0. thermo.correct() then
+// inverts T_b from it (hePsiThermo.C:97-137), as for a zeroGradient T
+__device__ __forceinline__
+scalar mixedEnergyFace(
+    scalar eCell,
+    scalar pB,
+    scalar Tw,
+    scalar vf,
+    scalar TrefValue,
+    scalar refGradT,
+    scalar dc,
+    const GasCoeffs& gas)
+{
+    const scalar eRef = gasEs(pB, TrefValue, gas);
+    const scalar g = __dmul_rn(gasCv(pB, Tw, gas), refGradT) + __dmul_rn(dc, scalar(0));
+    return (scalar(1) - vf)*(eCell + g/dc) + vf*eRef;
+}
+
 // ioCount: the inletOutlet diagnostic, over the faces where U, p or T is inletOutlet -- [0] the face-steps whose phi was
 // negative (inflow), [1] all of them. gradT and dcT (null when no T patch is fixedGradient): T's refGrad and deltaCoeffs,
 // for gradientEnergy's e_b on a face whose T does not fix its value
@@ -219,7 +242,9 @@ __global__ void patchKernel(int nB, int slot, GasCoeffs gas, int ctrl, const lab
                             const int* __restrict__ TfixesValue, const scalar* __restrict__ eCell, PatchState B,
                             PatchTransforms X, int* __restrict__ status, const scalar* __restrict__ phiB,
                             const char* __restrict__ ioFace, unsigned long long* __restrict__ ioCount,
-                            const scalar* __restrict__ gradT, const scalar* __restrict__ dcT)
+                            const scalar* __restrict__ gradT, const scalar* __restrict__ dcT,
+                            const char* __restrict__ freeMixedT, const scalar* __restrict__ vfT,
+                            const scalar* __restrict__ refValueT, const scalar* __restrict__ refGradT)
 {
     const int k = blockIdx.x*blockDim.x + threadIdx.x;
     if (k >= nB) return;
@@ -237,9 +262,13 @@ __global__ void patchKernel(int nB, int slot, GasCoeffs gas, int ctrl, const lab
         B.Uz[k] = Ub.z;
     }
     const scalar Tseed = X.TseedOwn[k] ? B.T[k] : B.TbEval[k];
-    const scalar eP = (gradT && !TfixesValue[k] && !X.TseedOwn[k])
-                    ? gradientEnergyFace(eCell[c], B.p[k], B.TbEval[k], gradT[k], dcT[k], gas)
-                    : eCell[c];
+    scalar eP = (gradT && !TfixesValue[k] && !X.TseedOwn[k])
+              ? gradientEnergyFace(eCell[c], B.p[k], B.TbEval[k], gradT[k], dcT[k], gas)
+              : eCell[c];
+    if (freeMixedT && freeMixedT[k])
+    {
+        eP = mixedEnergyFace(eCell[c], B.p[k], B.TbEval[k], vfT[k], refValueT[k], refGradT[k], dcT[k], gas);
+    }
     const PatchNew b = updatePatchFace(TfixesValue[k], patchRhoMid(X.rhoConstraint[k], X.rhoC[c], B.rho[k], ctrl),
                                        B.Ux[k], B.Uy[k], B.Uz[k], eP, Tseed, B.p[k], gas);
     B.rhoUx[k] = b.rhoUx;
@@ -703,6 +732,56 @@ public:
             uhValue_.copyFrom(cs.uhValue);
         }
         pfState_ = cs.pfState;   // syringePressure and plenumPressure on p, their state advanced here
+        // the thermal conditions on T (updateThermalPatches): the mixed four on mixed faces, inletOutletTotalTemperature on
+        // inletOutlet ones, and every face's cell for the gather of the cells' T
+        if (!cs.thermal.empty())
+        {
+            const std::vector<label> ty = dbT_.bcType.host();
+            const std::vector<label> io = dbT_.ioMask.size() == static_cast<std::size_t>(nB) ? dbT_.ioMask.host()
+                                                                                          : std::vector<label>(nB, 0);
+            std::vector<label> cells;
+            for (const ThermalPatch& tp : cs.thermal)
+            {
+                const bool ioKind = tp.kind == ThermalPatchKind::inletOutletTotalTemperature;
+                for (label i = 0; i < tp.nFaces; ++i)
+                {
+                    const std::size_t k = static_cast<std::size_t>(tp.bndOffset + i);
+                    if (ioKind ? !io[k] : ty[k] != 5)
+                        throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' (" + tp.type + "): a "
+                                                 "face the device boundary does not hold as the condition's base type.");
+                    cells.push_back(cs.bCell[k]);
+                }
+            }
+            if (cs.Tmixed && (dbT_.valueFraction.size() != static_cast<std::size_t>(nB)
+                              || dbT_.refGrad.size() != static_cast<std::size_t>(nB)))
+                throw std::runtime_error("brae rhoCentralFoam: T's mixed faces carry no valueFraction or refGrad on the "
+                                         "device boundary.");
+            thermal_ = cs.thermal;
+            thermalCells_.copyFrom(cells);
+            // externalWallHeatFluxTemperature's faces: T does not fix its value there (TfixesValue_ 0, from the
+            // factory's patch), and e_b is mixedEnergy's blend (patchKernel, mixedEnergyFace)
+            std::vector<char> free(static_cast<std::size_t>(nB), 0);
+            bool anyFree = false;
+            for (const ThermalPatch& tp : cs.thermal)
+            {
+                const bool external = tp.kind == ThermalPatchKind::externalPower
+                                   || tp.kind == ThermalPatchKind::externalFlux
+                                   || tp.kind == ThermalPatchKind::externalCoefficient;
+                for (label i = 0; i < tp.nFaces && external; ++i)
+                {
+                    const std::size_t k = static_cast<std::size_t>(tp.bndOffset + i);
+                    if (pf.T.boundary[cs.bPatch[k]]->fixesValue())
+                        throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' (" + tp.type + ") fixes "
+                                                 "its value here; OpenFOAM's does not.");
+                    free[k] = 1;
+                    anyFree = true;
+                }
+            }
+            if (anyFree)
+            {
+                thermalFree_.copyFrom(free);
+            }
+        }
         bCell_.copyFrom(cs.bCell);
         pf_ = &pf;
         if (cs.motion)   // milestone K
@@ -846,6 +925,7 @@ public:
             deviceBCValue(dbU_.comp[2], F.Uz, F.UzB);
             // :265, Tw.evaluate() on the cells' old T, before thermo.correct() (the control: on the new)
             updateTotalTemperature();
+            updateThermalPatches(control_ == controlInletOutletNewT ? F.T : Told_, deltaT, false);
             deviceBCValue(dbT_, control_ == controlInletOutletNewT ? F.T : Told_, TbEval_);
             const PatchState B{F.rhoB.data(), F.rhoUxB.data(), F.rhoUyB.data(), F.rhoUzB.data(), F.rhoEB.data(),
                                F.eB.data(), F.TB.data(), F.psiB.data(), F.UxB.data(), F.UyB.data(), F.UzB.data(),
@@ -854,7 +934,8 @@ public:
                                     uR_.data(), rhoConstraint_.data(), TseedOwn_.data()};
             patchKernel<<<blocksFor(nB), kTPB>>>(nB, pending_, cs.gas, control_, bCell_.data(), TfixesValue_.data(),
                                                  F.e.data(), B, X, status_.data(), X_.phiB.data(), ioFace_.data(),
-                                                 ioCount_.data(), gradT(), dbT_.deltaCoeffs.data());
+                                                 ioCount_.data(), gradT(), dbT_.deltaCoeffs.data(), freeMixedT(), vfT(),
+                                                 dbT_.refValue.data(), refGradT());
             cudaCheck(cudaGetLastError(), "rhoCentral patches");
             updatePressureBoundaries(deltaT);
             if (cs.fsP) updateFreestream(2);           // freestreamPressure's updateCoeffs, on U's patch values
@@ -995,6 +1076,113 @@ public:
         negateKernel<<<blocksFor(cs_.nB), kTPB>>>(cs_.nB, X_.phiB.data(), phiInv_.data());
         cudaCheck(cudaGetLastError(), "rhoCentral -phi (nozzle)");
         return phiInv_;
+    }
+    // The thermal conditions' updateCoeffs (thermal_patch_fields.cuh) where rhoCentralFoam runs them: mixedEnergy's and
+    // inletOutlet's Tw.evaluate() inside :265's e.correctBoundaryConditions(), on the cells' T the step started from, and
+    // again at the e matrix's construction (fvMatrix's constructor updates e's patches, :273-277), on the cells' T of the
+    // first thermo.correct(); each time on T_b, phi, U_b and psi_b as they stand there. kappaEff(patchi) =
+    // Cp (alpha_b + alphat_b) and alphaEff(patchi) = CpByCpv (alpha_b + alphat_b) (heThermo.C:847-864, :882-899) with
+    // constTransport's alpha = mu/Pr (constTransportI.H) and a laminar alphat 0, the one form rhoCentralControls.cu lets
+    // through. The coefficients go to T's faces in T: energyBoundaryKernel forms e's from them (mixedEnergyFvPatchScalar
+    // Field.C:118-129), and at the matrix's construction an inletOutletTotalTemperature face on inflow, a fixed value
+    // there, takes e_b = he(p_b, T_b) at its new reference, as fixedEnergy's updateCoeffs gives (fixedEnergyFvPatchScalar
+    // Field.C:105-109). On the host: a patch's faces are few.
+    // CONTROL BRAE_CONTROL_THERMAL_PATCHES_FROZEN=1: the coefficients the patches were built with, never updated
+    void updateThermalPatches(const DeviceBuffer<scalar>& Tcells, scalar deltaT, bool atMatrix)
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_THERMAL_PATCHES_FROZEN") != nullptr;
+        if (thermal_.empty() || frozen)
+        {
+            return;
+        }
+        const GasCoeffs& g = cs_.gas;
+        DeviceFields& F = F_;
+        const std::vector<scalar> Tb = F.TB.host();
+        const std::vector<scalar> phi = X_.phiB.host();
+        const std::vector<scalar> ux = F.UxB.host();
+        const std::vector<scalar> uy = F.UyB.host();
+        const std::vector<scalar> uz = F.UzB.host();
+        const std::vector<scalar> psi = F.psiB.host();
+        const std::vector<scalar> dc = dbT_.deltaCoeffs.host();
+        const std::vector<scalar> magSf = dbT_.magSf.host();
+        DeviceBuffer<scalar> gathered;
+        deviceGatherIndexed(Tcells, thermalCells_, gathered);
+        const std::vector<scalar> TcAll = gathered.host();
+        std::vector<scalar> refValue = dbT_.refValue.host();
+        std::vector<scalar> vf;
+        std::vector<scalar> refGrad;
+        if (cs_.Tmixed)
+        {
+            vf = dbT_.valueFraction.host();
+            refGrad = dbT_.refGrad.host();
+        }
+        const scalar alpha = g.mu*g.rPr;
+        const scalar CpByCpv = gasGamma(g);
+        bool ioMoved = false;
+        std::size_t cellOff = 0;
+        for (ThermalPatch& tp : thermal_)
+        {
+            const std::size_t off = static_cast<std::size_t>(tp.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(tp.nFaces);
+            const std::vector<scalar> aEff(n, CpByCpv*(alpha + scalar(0)));
+            ThermalPatchInputs in;
+            in.Tb = Tb.data() + off;
+            in.Tc = TcAll.data() + cellOff;
+            in.alphaEff = aEff.data();
+            in.Cp = gasCp(g);
+            in.CpByCpv = CpByCpv;
+            in.phi = phi.data() + off;
+            in.Ux = ux.data() + off;
+            in.Uy = uy.data() + off;
+            in.Uz = uz.data() + off;
+            in.psi = psi.data() + off;
+            in.deltaCoeffs = dc.data() + off;
+            in.magSf = magSf.data() + off;
+            in.deltaT = deltaT;
+            in.timeIndex = pfIndex_;
+            cellOff += n;
+            ThermalPatchCoeffs c;
+            thermalPatchCoeffs(tp, in, c);
+            const bool ioKind = tp.kind == ThermalPatchKind::inletOutletTotalTemperature;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                refValue[off + i] = c.refValue[i];
+                if (!ioKind)
+                {
+                    vf[off + i] = c.valueFraction[i];
+                    refGrad[off + i] = c.refGrad[i];
+                }
+            }
+            ioMoved = ioMoved || ioKind;
+        }
+        dbT_.refValue.copyFrom(refValue);
+        if (cs_.Tmixed)
+        {
+            dbT_.valueFraction.copyFrom(vf);
+            dbT_.refGrad.copyFrom(refGrad);
+        }
+        if (atMatrix && ioMoved)
+        {
+            const std::vector<label> ty = dbT_.bcType.host();
+            const std::vector<scalar> pB = F.pB.host();
+            std::vector<scalar> eB = F.eB.host();
+            for (const ThermalPatch& tp : thermal_)
+            {
+                if (tp.kind != ThermalPatchKind::inletOutletTotalTemperature)
+                {
+                    continue;
+                }
+                for (label i = 0; i < tp.nFaces; ++i)
+                {
+                    const std::size_t k = static_cast<std::size_t>(tp.bndOffset + i);
+                    if (ty[k] == 1)
+                    {
+                        eB[k] = gasEs(pB[k], refValue[k], g);
+                    }
+                }
+            }
+            F.eB.copyFrom(eB);
+        }
     }
     // totalTemperature: Tw.evaluate() inside e.correctBoundaryConditions() -- this step's phi, U_b, the psi_b as it is
     void updateTotalTemperature()
@@ -1329,7 +1517,8 @@ public:
         patchKernel<<<blocksFor(nB), kTPB>>>(nB, pending_, cs_.gas, control_, bCell_.data(), TfixesValue_.data(),
                                              F.e.data(), B, X, status_.data(), X_.phiB.data(), ioFace_.data(),
                                              countInletOutlet ? ioCount_.data() : nullptr, gradT(),
-                                             dbT_.deltaCoeffs.data());
+                                             dbT_.deltaCoeffs.data(), freeMixedT(), vfT(), dbT_.refValue.data(),
+                                             refGradT());
         cudaCheck(cudaGetLastError(), "rhoCentral patches");
     }
 
@@ -1413,6 +1602,7 @@ public:
                                               control_ == controlNoSigmaDotU ? nullptr : dS.data(), S,
                                               status_.data(), rDT, V0());     // :258-266
         cudaCheck(cudaGetLastError(), "rhoCentral energy");
+        updateThermalPatches(control_ == controlInletOutletNewT ? F.T : Told_, deltaT, false);   // inside :265
         patchUpdate(control_ == controlInletOutletNewT ? F.T : Told_);        // :265-271
         // fvMatrix's constructor updates e's patches (fixedEnergy::updateCoeffs -> Tw.evaluate()) on the psi_b the first
         // thermo.correct() left: a totalTemperature face's T_b moves, and its he_b with it
@@ -1432,6 +1622,9 @@ public:
             deviceBCValue(dbT_, F.T, TbEval_);
             slip_->keepTb(TbEval_);
         }
+        // the thermal conditions' second update, at the e matrix's construction (lumpedMassWallTemperature's once a time
+        // index: its wall temperature moved at :265)
+        updateThermalPatches(F.T, deltaT, true);
         // gradientEnergy's gradient and mixedEnergy's refValue and refGrad at the e matrix's construction: Tw evaluated
         // on the cells' T of the first thermo.correct(), p_b the step before's
         if (cs.Tgradient || cs.Tmixed)
@@ -1799,6 +1992,11 @@ private:
     DeviceBuffer<scalar> TwMat_, eGradE_, eRefE_;
     // T's refGrad, for gradientEnergy's e_b in the patch update: null when no T patch is fixedGradient
     const scalar* gradT() const { return cs_.Tgradient ? dbT_.refGrad.data() : nullptr; }
+    // the mixed T faces that do not fix their value (externalWallHeatFluxTemperature): null when there are none, and
+    // T's valueFraction, refValue and refGrad for their mixedEnergy e_b in the patch update
+    const char* freeMixedT() const { return thermalFree_.size() ? thermalFree_.data() : nullptr; }
+    const scalar* vfT() const { return thermalFree_.size() ? dbT_.valueFraction.data() : nullptr; }
+    const scalar* refGradT() const { return thermalFree_.size() ? dbT_.refGrad.data() : nullptr; }
     DeviceBuffer<label> tpFaces_, ttFaces_, wtFaces_;   // the nozzle boundaries (milestone H)
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
     scalar time_ = 0;                                   // runTime's value this step (setTime)
@@ -1808,6 +2006,9 @@ private:
     DeviceBuffer<label> uhFaces_;                       // uniformDensityHydrostaticPressure's faces on p
     DeviceBuffer<scalar> uhValue_;                      // ...and its formula's values
     std::vector<Case::PfState> pfState_;                // syringePressure's and plenumPressure's state on p
+    std::vector<ThermalPatch> thermal_;                 // T's thermal conditions, lumpedMassWallTemperature's state
+    DeviceBuffer<label> thermalCells_;                  // ...and their faces' cells, patch after patch
+    DeviceBuffer<char> thermalFree_;                    // 1 on the faces whose T does not fix its value (nB, or empty)
     scalar pfTime_ = -std::numeric_limits<scalar>::max();
     long pfIndex_ = 0;
     bool tpRhoAny_ = false;
