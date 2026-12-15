@@ -24,6 +24,8 @@
 #include "fv_patch_field.cuh"   // VectorFunction1, rotatingTotalPressure's omega
 #include "function1.cuh"        // uniformTotalPressure's p0
 #include "thermal_patch_fields.cuh"   // the thermal conditions on T (Case::thermal)
+#include "coded_bc_specs.cuh"     // CodedBCSpec: a codedFixedValue or codedMixed as its field file holds it
+#include "expr_bc_specs.cuh"      // ExprBCSpec, ExprPatchPlan: an exprFixedValue or exprMixed and what its update evaluates
 
 #include <optional>
 
@@ -192,6 +194,25 @@ struct Case
     bool frU = false;
     // freestreamVelocity on U, freestreamPressure on p: their valueFraction from the patch velocity at each update
     bool fsU = false, fsP = false;
+    // codedFixedValue and codedMixed on U and p, exprFixedValue and exprMixed on p: each patch's run of boundary faces
+    // and what its updates run, set by the CUDA arm at OpenFOAM's update points (rhoCentralStep.cu, DeviceArm); the host
+    // reference refuses them
+    struct CodedPatch
+    {
+        CodedBCSpec spec;
+        bool onU = false;
+        label first = 0;
+        label count = 0;
+    };
+    std::vector<CodedPatch> codedPatches;
+    struct ExprPatch
+    {
+        ExprBCSpec spec;
+        ExprPatchPlan plan;
+        label first = 0;
+        label count = 0;
+    };
+    std::vector<ExprPatch> exprPatches;
 
     // the dictionaries every reader of the case asks its questions of, kept for the unread-entry audit (dict_audit.cuh):
     // one object per file, so an entry one reader takes is not reported as unread by another's copy

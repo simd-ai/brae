@@ -448,6 +448,13 @@ RunReport runInterFoam(
                 "device loop (`brae <case>`, -device) carries it; this host reference loop does not.");
         }
     }
+    // the coded and expression conditions run on the device loop only (inter_coded_bc_cpp.cuh)
+    if (!f.codedU.empty() || !f.codedPrgh.empty() || !f.exprPrgh.empty())
+    {
+        throw std::runtime_error(
+            "brae interFoam: the host loop does not run codedFixedValue, codedMixed, exprFixedValue or exprMixed (their "
+            "snippet and expressions at every update); the device loop (-device, what `brae -case` runs) does.");
+    }
     if (writer)
     {
         registerUnwritten(*writer, f, patches);

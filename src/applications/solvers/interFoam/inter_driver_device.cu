@@ -23,6 +23,7 @@
 #include "inter_case_cpp.cuh"
 #include "interface_compression_cpp.cuh"
 #include "inter_uniform_fixed_value_cpp.cuh"
+#include "inter_coded_bc_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
 #include "inter_freestream_cpp.cuh"
 #include "inter_ueqn_cpp.cuh"
@@ -466,6 +467,17 @@ RunReport runInterFoamDevice(
     // fine grid of 10,000 cells or fewer
     amgMergeSmallMeshes(10000);
     InterFields f = buildInterFields(caseDir, startDir, m, g, fvp);
+    // the coded and expression conditions on U and p_rgh (inter_coded_bc_cpp.cuh), updated in the hooks below. A moving
+    // mesh is refused: mesh.update() moves the face centres the snippet reads and evaluates U's patches at the motion's
+    // instant, where this port runs no update
+    if (f.dynamicMesh && (!f.codedU.empty() || !f.codedPrgh.empty() || !f.exprPrgh.empty()))
+    {
+        throw std::runtime_error(
+            "brae interFoam (device): codedFixedValue, codedMixed, exprFixedValue or exprMixed on a moving mesh. "
+            "mesh.update() moves the face centres a snippet reads and evaluates U's patches at the motion's instant "
+            "(interFoam.C:112-147, correctUphiBCs.C:40-58), where this port does not run the condition's update.");
+    }
+    InterCodedConditions coded(f, fvp, g);
     if (writer)
     {
         registerUnwritten(*writer, f, fvp);
@@ -2917,6 +2929,17 @@ RunReport runInterFoamDevice(
         {
             updateAdvectivePatches(f.U, stepDeltaT);
         }
+        // the coded U patches (inter_coded_bc_cpp.cuh): their updateCoeffs at the momentum assembly (fvMatrix.C:396),
+        // their evaluate at every U.correctBoundaryConditions() -- the one where OpenFOAM's are still updated() included,
+        // which the redirect's flags carry -- on U's cells as f.U.internal holds them since uDown
+        if (call == DeviceUBoundaryCall::assembly)
+        {
+            coded.uAssembly(stepTime, stepDeltaT);
+        }
+        else
+        {
+            coded.uEvaluate(stepTime, stepDeltaT);
+        }
         // pEqn.H's `U = HbyA + ...` on a patch still updated() from the assembly, where a fixedValue class that
         // overrides operator= keeps the assigned value through the evaluate (fvPatchField::assignFromCellsWhileUpdated):
         // the cells' velocity, which f.U.internal holds since uDown
@@ -4088,6 +4111,9 @@ RunReport runInterFoamDevice(
         // ...and U10's prghPressure, prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure, from the same
         // rho, flux and U, as the host pEqn does at the same point
         updatePrghFamily(f.p_rgh, f.U, f.phi, &f.rhoBnd, &f.g, f.ghRefValue, fvp);
+        // ...and the coded and expression p_rgh patches' (inter_coded_bc_cpp.cuh), on p_rgh's cells as the last
+        // corrector left them in f.p_rgh.internal
+        coded.prghAssembly(stepTime, stepDeltaT);
         // porousBafflePressure::updateCoeffs, which the fvMatrix constructor runs at THIS assembly:
         // the OWNER's jump from phi as it stands -- the last corrector's, not phiHbyA -- and from the
         // stored patch values of the laminar nu and of rho; the other side takes the owner's. The
@@ -4402,6 +4428,8 @@ RunReport runInterFoamDevice(
         hookPart.emplace("p hook: p_rgh down to the host field");
         pr.copyTo(f.p_rgh.internal);
         hookPart.emplace("p hook: p_rgh's patches evaluated (host)");
+        // the coded p_rgh patches' evaluate in the solve's p_rgh.correctBoundaryConditions() (inter_coded_bc_cpp.cuh)
+        coded.prghEvaluate(stepTime, stepDeltaT);
         if (pEmptyFromHost)
         {
             f.p_rgh.evaluateBoundary();

@@ -19,9 +19,11 @@ import rows
 
 
 def time_rate(fx):
-    """1/T, T the fixture's run length: a factor (1 + t/T) goes from 1 to 2 over the run"""
+    """1/T, T the fixture's run length (rows.spec: 200 steps on the supersonic channel, 20 elsewhere): a factor (1 + t/T)
+    goes from 1 to 2 over the run"""
     dt = fixtures.time_step(fx) if fx['transient'] else 1.0
-    return 1.0 / (20 * dt)
+    steps = 200 if fx['fluid'] == 'supersonic' else 20
+    return 1.0 / (steps * dt)
 
 
 def k_in(fx):
@@ -29,10 +31,17 @@ def k_in(fx):
 
 
 def p_level(fx):
-    """the outlet's p and a rise over the run of the order of the dynamic pressure"""
-    if fx['fluid'] == 'compressible':
+    """the outlet's p (p_rgh in interFoam) and a rise over the run of the order of the dynamic pressure"""
+    if fx['fluid'] in ('compressible', 'supersonic'):
         return 100000.0, 200.0
     return 0.0, 5.0
+
+
+def on_pressure(fx):
+    """interFoam's and rhoCentralFoam's laminar channels carry no k: their arms are on the outlet's p_rgh and p, the scalar
+    field the solver updates the patch of at each pressure corrector (pEqn.H:43-50) or at p.correctBoundaryConditions()
+    (rhoCentralFoam.C:287)"""
+    return fx['fluid'] in ('twoPhase', 'supersonic')
 
 
 def expr_fixed(value_expr, value, variables=None):
@@ -55,9 +64,19 @@ def b_expr_fixed_value(fx, base):
     (exprFixedValueFvPatchField.C:187-223). Arms: k at the inlet from two variables in one `;`-separated string, k
     growing with time(), and p at the outlet growing with time(), which p.relax() blends (GeometricField::relax). Wrong:
     the expression without the variable that doubles it, or at the start's time"""
-    k = k_in(fx)
     rate = time_rate(fx)
     lvl, rise = p_level(fx)
+    if on_pressure(fx):
+        # the level times a variable, 1.002 on the supersonic channel's 1e5 and 2 on p_rgh's 5
+        p = rows.pressure(fx)
+        a, b = (lvl, 1.002) if fx['fluid'] == 'supersonic' else (rise, 2.0)
+        return [rows.arm('p_outlet_variables', p, 'outlet',
+                         [(p, 'outlet', expr_fixed('a*b', a, '"a = %r; b = %r"' % (a, b)))],
+                         [(p, 'outlet', expr_fixed('a', a, '"a = %r; b = %r"' % (a, b)))]),
+                rows.arm('p_outlet_time', p, 'outlet',
+                         [(p, 'outlet', expr_fixed('%r + %r*time()' % (lvl, rise * rate), lvl))],
+                         [(p, 'outlet', expr_fixed('%r' % lvl, lvl))])]
+    k = k_in(fx)
     return [rows.arm('k_inlet', 'k', 'inlet',
                      [('k', 'inlet', expr_fixed('a*b', k, '"a = %r; b = 2"' % k))],
                      [('k', 'inlet', expr_fixed('a', k, '"a = %r; b = 2"' % k))]),
@@ -74,8 +93,10 @@ def b_expr_mixed(fx, base):
     then mixed's evaluate blends them (exprMixedFvPatchField.C:285-383). One arm per variant of fractionExpr, on k at
     the inlet: an expression (a variable), absent, "0", "1" (beside a gradientExpr that names a field, which is then not
     evaluated) and one of time(). Wrong: the same condition with another fraction"""
-    k = k_in(fx)
     rate = time_rate(fx)
+    if on_pressure(fx):
+        return p_mixed_arms(fx, rate)
+    k = k_in(fx)
     v2 = '%r' % (2 * k)
     # a gradient into the domain keeps k's patch positive where the fraction is 0: with -5 k the inlet went below zero by
     # step 9, where OpenFOAM's bound(k) also bounds the patch (bound.C:24), which a plain mixed shares and this row does
@@ -98,7 +119,38 @@ def b_expr_mixed(fx, base):
                      [('k', 'inlet', expr_mixed(v2, '0', '1', k))])]
 
 
+def p_mixed_arms(fx, rate):
+    """exprMixed's variants on the outlet's p (rhoCentralFoam) or p_rgh (interFoam), as the k arms run them: the value
+    above the level, a gradient out of the domain (2000 Pa/m on the supersonic channel, 25 on p_rgh: 50 and 0.6 Pa over
+    the half cell), the fractions an expression, absent, "0", "1" beside a gradientExpr that names the field, and one of
+    time()"""
+    p = rows.pressure(fx)
+    lvl, rise = p_level(fx)
+    ref = lvl
+    if fx['fluid'] == 'supersonic':
+        v2, g = '%r' % (lvl + rise), '2000'
+    else:
+        v2, g = '%r' % (2 * rise), '25'
+    return [rows.arm('p_outlet_fraction', p, 'outlet',
+                     [(p, 'outlet', expr_mixed(v2, g, 'f', ref, variables='("f = 0.5")'))],
+                     [(p, 'outlet', expr_mixed(v2, g, '1', ref, variables='("f = 0.5")'))]),
+            rows.arm('p_outlet_no_fraction', p, 'outlet',
+                     [(p, 'outlet', expr_mixed(v2, g, None, ref, fraction_in_file=0.5))],
+                     [(p, 'outlet', expr_mixed(v2, g, '0.5', ref, fraction_in_file=0.5))]),
+            rows.arm('p_outlet_fraction_zero', p, 'outlet',
+                     [(p, 'outlet', expr_mixed(v2, g, '0', ref))],
+                     [(p, 'outlet', expr_mixed(v2, g, '1', ref))]),
+            rows.arm('p_outlet_fraction_one', p, 'outlet',
+                     [(p, 'outlet', expr_mixed(v2, 'snGrad(%s)' % p, '1', ref, fraction_in_file=0.5))],
+                     [(p, 'outlet', expr_mixed(v2, '0', '0.5', ref, fraction_in_file=0.5))]),
+            rows.arm('p_outlet_fraction_time', p, 'outlet',
+                     [(p, 'outlet', expr_mixed(v2, '0', '%r*time()' % rate, ref))],
+                     [(p, 'outlet', expr_mixed(v2, '0', '1', ref))])]
+
+
+# interFoam and rhoCentralFoam run them on their laminar channels' outlet pressure (on_pressure)
+SOLVERS = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
 TYPES = {
-    'exprFixedValue': ('any', b_expr_fixed_value, 'simpleFoam pimpleFoam rhoSimpleFoam', True),
-    'exprMixed': ('any', b_expr_mixed, 'simpleFoam pimpleFoam rhoSimpleFoam', True),
+    'exprFixedValue': ('any', b_expr_fixed_value, SOLVERS, True),
+    'exprMixed': ('any', b_expr_mixed, SOLVERS, True),
 }

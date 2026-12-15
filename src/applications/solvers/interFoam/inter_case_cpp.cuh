@@ -59,6 +59,8 @@
 #include "inter_waves_cpp.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
 #include "mules_cpp.cuh"
+#include "coded_bc_specs.cuh"    // CodedBCSpec: a codedFixedValue or codedMixed as its field file holds it
+#include "expr_bc_specs.cuh"     // ExprBCSpec, ExprPatchPlan: an exprFixedValue or exprMixed and what its update evaluates
 #include <memory>
 #include <map>
 #include <string>
@@ -257,6 +259,17 @@ struct InterFields
     // mesh update (movingWallVelocityFvPatchVectorField::updateCoeffs). The shared factory builds
     // them as fixedValue, which is what they are on a mesh that does not move.
     std::vector<char> movingWallVelocityPatch;
+    // codedFixedValue and codedMixed on U and p_rgh, exprFixedValue and exprMixed on p_rgh: the patch index and what
+    // its updates run, read from the field files' text (coded_bc_specs.cuh, expr_bc_specs.cuh). The device loop runs
+    // them at OpenFOAM's update points (inter_coded_bc_cpp.cuh); the host loop refuses them
+    struct ExprPatch
+    {
+        ExprBCSpec spec;
+        ExprPatchPlan plan;
+    };
+    std::vector<std::pair<std::size_t, CodedBCSpec>> codedU;
+    std::vector<std::pair<std::size_t, CodedBCSpec>> codedPrgh;
+    std::vector<std::pair<std::size_t, ExprPatch>> exprPrgh;
     // fvc::interpolate(U) at the start and fvc::correctUf's result after every pressure corrector
     // (createUfIfPresent.H, pEqn.H:70): the face velocity a moving mesh's ddtCorr reads at its OLD
     // time. Empty on a mesh that does not move.

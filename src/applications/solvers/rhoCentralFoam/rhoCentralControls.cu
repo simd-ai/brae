@@ -198,9 +198,17 @@ static bool sharedThermalT(const std::string& t)
 //                   (outletInletFvPatchField.C:114-127), at :287's p.correctBoundaryConditions(); constructed with
 //                   valueFraction 0 and the file's `value` (:64-85), as inletOutlet is, and switched where inletOutlet's
 //                   p faces are (switchInletOutlet; the device's oioMask, deviceUpdateInletOutlet)
+//   codedFixedValue, codedMixed  U and p: the compiled snippet at every updateCoeffs and evaluate, through OpenFOAM's
+//                   redirected patch (codedFixedValueFvPatchField.C:277-313, codedMixedFvPatchField.C:272-311); the CUDA
+//                   arm runs them at :232's U.correctBoundaryConditions(), the U matrix's construction and its solve's
+//                   evaluate, and :287's p.correctBoundaryConditions() (Case::codedPatches)
+//   exprFixedValue, exprMixed  p: the expressions at every updateCoeffs (exprFixedValueFvPatchField.C:187-223,
+//                   exprMixedFvPatchField.C:285-383), at :287 (Case::exprPatches)
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
 {
     if (field == "U" && t == "translatingWallVelocity") return true;
+    if ((field == "U" || field == "p") && (t == "codedFixedValue" || t == "codedMixed")) return true;
+    if (field == "p" && (t == "exprFixedValue" || t == "exprMixed")) return true;
     if (t == "zeroGradient" || t == "fixedValue" || t == "slip" || t == "inletOutlet") return true;
     if (t == "fixedGradient" || t == "mixed" || t == "uniformFixedValue") return true;
     // the thermal conditions of T (thermal_patch_fields.cuh; totalTemperature is this solver's own, above), recomputed by
@@ -249,12 +257,22 @@ std::string refusedSharedType(const std::string& t)
         {"calculated", "a primary field's calculated patch keeps whatever is assigned to it, and nothing in "
                        "rhoCentralFoam.C assigns U, p or T patches; its thermo.correct() branch is not verified"},
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
-        {"codedFixedValue", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
-        {"codedMixed", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
-        {"exprFixedValue", "the expressions are evaluated at every updateCoeffs (exprFixedValueFvPatchField.C:187-223), "
-                           "which this solver does not wire"},
-        {"exprMixed", "the expressions are evaluated at every updateCoeffs (exprMixedFvPatchField.C:285-383), which this "
-                      "solver does not wire"},
+        // only T reaches these two: U and p run them (isAcceptedSharedType)
+        {"codedFixedValue", "on T the snippet runs inside the energy's update, Tw.evaluate() in fixedEnergy's updateCoeffs "
+                            "(fixedEnergyFvPatchScalarField.C:95-108) at e.correctBoundaryConditions() and the e "
+                            "matrix's construction, which this port does not wire; it runs the condition on U and p"},
+        {"codedMixed", "on T the snippet runs inside the energy's update, Tw.evaluate() in mixedEnergy's updateCoeffs "
+                       "(mixedEnergyFvPatchScalarField.C:103-118) at e.correctBoundaryConditions() and the e matrix's "
+                       "construction, which this port does not wire; it runs the condition on U and p"},
+        // ...and U or T these two: p runs them
+        {"exprFixedValue", "the expressions are evaluated at every updateCoeffs (exprFixedValueFvPatchField.C:187-223) by "
+                           "brae's patch-expression evaluator, which returns scalars (patchExprFunction1.cuh), so not on "
+                           "U; on T inside the energy's update (fixedEnergyFvPatchScalarField.C:95-108), which this port "
+                           "does not wire. It runs the condition on p"},
+        {"exprMixed", "the expressions are evaluated at every updateCoeffs (exprMixedFvPatchField.C:285-383) by brae's "
+                      "patch-expression evaluator, which returns scalars (patchExprFunction1.cuh), so not on U; on T "
+                      "inside the energy's update (mixedEnergyFvPatchScalarField.C:103-118), which this port does not "
+                      "wire. It runs the condition on p"},
         {"fanPressure", "the fan curve is read at every updateCoeffs on the patch's flow rate "
                         "(fanPressureFvPatchScalarField.C), which this solver does not update"},
         {"fixedFluxPressure", "its gradient is set by constrainPressure, which rhoCentralFoam (no pressure equation) "
@@ -961,6 +979,89 @@ Case readRhoCentralCase(const std::string& caseDir)
     const FieldData<scalar> pfd = readField<scalar>(dir + "/p");
     const FieldData<scalar> Tfd = readField<scalar>(dir + "/T");
     const FieldData<vector> Ufd = readField<vector>(dir + "/U");
+    // the coded conditions on U and p and the expression conditions on p (isAcceptedSharedType): each patch's faces and
+    // what its updates run, read from the field file's text as DeviceSimpleSolver's drivers read them (coded_bc_specs.cuh,
+    // expr_bc_specs.cuh). A patch whose type comes from an entry that is not its own name's (a pattern, a group) is
+    // refused: the snippet and the expressions are read from the patch's own entry
+    {
+        const std::vector<CodedBCSpec> codedU = parseCodedBCs(dir + "/U");
+        const std::vector<CodedBCSpec> codedP = parseCodedBCs(dir + "/p");
+        const std::vector<ExprBCSpec> exprP = parseExprBCs(dir + "/p");
+        label k0 = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+        {
+            const FvPatch& p = cs.patches[pi];
+            for (const char* field : {"U", "p"})
+            {
+                const bool onU = std::string(field) == "U";
+                const std::string& t = onU ? Utypes[pi] : ptypes[pi];
+                if (t != "codedFixedValue" && t != "codedMixed" && t != "exprFixedValue" && t != "exprMixed")
+                {
+                    continue;
+                }
+                // mesh.update() evaluates U's patches at the motion's instant (dynamicMotionSolverFvMesh's
+                // U.correctBoundaryConditions(), the arm's moveMesh), where this port runs no snippet
+                if (cs.motion)
+                {
+                    refuse(std::string(field) + " patch '" + p.name + "' is `" + t + "` on a moving mesh: mesh.update() "
+                           "evaluates U's patches at the motion's instant, where this port does not run the "
+                           "condition's update.");
+                }
+                if (t == "exprFixedValue" || t == "exprMixed")
+                {
+                    const ExprBCSpec* hit = nullptr;
+                    for (const ExprBCSpec& e : exprP)
+                    {
+                        if (e.patch == p.name)
+                        {
+                            hit = &e;
+                        }
+                    }
+                    if (!hit)
+                    {
+                        refuse("p patch '" + p.name + "' is `" + t + "` from an entry that is not keyed by the patch's "
+                               "own name (a pattern or a group); this port reads the expressions from the patch's own "
+                               "entry only.");
+                    }
+                    Case::ExprPatch e;
+                    e.spec = *hit;
+                    e.plan = exprPatchPlan(*hit, "brae rhoCentralFoam");
+                    e.first = k0;
+                    e.count = p.size;
+                    cs.exprPatches.push_back(std::move(e));
+                    continue;
+                }
+                const std::vector<CodedBCSpec>& specs = onU ? codedU : codedP;
+                const CodedBCSpec* hit = nullptr;
+                for (const CodedBCSpec& c : specs)
+                {
+                    if (c.patch == p.name)
+                    {
+                        hit = &c;
+                    }
+                }
+                if (!hit || hit->mixed != (t == "codedMixed"))
+                {
+                    refuse(std::string(field) + " patch '" + p.name + "' is `" + t + "` from an entry that is not keyed "
+                           "by the patch's own name (a pattern or a group); this port reads the snippet from the patch's "
+                           "own entry only.");
+                }
+                Case::CodedPatch c;
+                c.spec = *hit;
+                c.onU = onU;
+                c.first = k0;
+                c.count = p.size;
+                cs.codedPatches.push_back(std::move(c));
+            }
+            k0 += p.size;
+        }
+        // the shared factory builds an expression patch only where its driver evaluates the expressions at every update
+        // (fv_patch_field.cuh, patchExpressionsEvaluated): the CUDA arm does, on p
+        if (!cs.exprPatches.empty())
+        {
+            patchExpressionsEvaluated() = true;
+        }
+    }
     // the rarefied-gas walls (milestone I; rhoCentralFoam/BCs, built into librhoCentralFoam): their own keywords, from
     // the field files' dictionaries
     const bool anySlipWall = std::find(Utypes.begin(), Utypes.end(), "maxwellSlipU") != Utypes.end()

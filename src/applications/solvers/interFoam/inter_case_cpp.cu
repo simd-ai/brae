@@ -1880,14 +1880,15 @@ InterFields buildInterFields(const std::string&          caseDir,
     // updateCoeffs to hold the prescribed mean (fixedMeanFvPatchField.C), and brae held the file's
     // value for the whole run with nothing said. simpleFoam and rhoSimpleFoam have called this guard
     // at their read sites for exactly this reason; interFoam was the driver that did not.
-    // `codedMaintained = false`: interFoam has no NVRTC coded path of its own.
+    // `codedMaintained`: the device loop runs codedFixedValue and codedMixed on U and p_rgh, and exprFixedValue and
+    // exprMixed on p_rgh (inter_coded_bc_cpp.cuh); not on alpha, whose patches the MULES sub-cycles update
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
     // the synthetic-turbulence inlets on U: both loops draw them once a time index at UEqn's assembly
     // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
     // advective and acousticWaveTransmissive ARE maintained on U: the device loop's U hook rebuilds them where OpenFOAM's
     // updateCoeffs runs (updateAdvectivePatches); the host loop refuses them at its start (inter_driver_cpp.cu)
-    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true,
+    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/true,
                           /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/false,
                           /*advectiveMaintained=*/true, /*turbulentInletMaintained=*/true);
     for (const auto& b : UData.boundary)
@@ -1924,6 +1925,19 @@ InterFields buildInterFields(const std::string&          caseDir,
         {
             throw std::runtime_error(w + " on `phi " + b.phiName + "`; this loop hands it interFoam's volume flux `phi` "
                                      "only.");
+        }
+    }
+    // ...but the expression pair on U is not run: brae's patch-expression evaluator returns scalars
+    // (patchExprFunction1.cuh), and U's expressions are vectors
+    for (const auto& b : UData.boundary)
+    {
+        if (b.type == "exprFixedValue" || b.type == "exprMixed")
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + b.name + "` is " + b.type + ", whose expressions OpenFOAM evaluates at every "
+                "updateCoeffs (exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383); brae's "
+                "patch-expression evaluator returns scalars, and U's are vectors. interFoam runs the expression conditions "
+                "on p_rgh. Refusing rather than hold the patch at its file value.");
         }
     }
     // pressureInletOutletParSlipVelocity's updateCoeffs reads U's cells (.C:130-131); interFoam's patch updates run on the
@@ -2003,7 +2017,7 @@ InterFields buildInterFields(const std::string&          caseDir,
     const std::vector<ClaimedFanPressure> fanClaims = claimFanPressure(prghData, startDir + "/p_rgh", patches);
     // a fan's jump IS maintained here too: both loops' pressure assemblies set it from the curve (inter_peqn_cpp.cu,
     // inter_driver_device.cu), so the guard is told this driver keeps fan and fanPressure
-    refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/false,
+    refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/false,
                           /*fanMaintained=*/true);
     refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
@@ -2019,7 +2033,85 @@ InterFields buildInterFields(const std::string&          caseDir,
                                     {
                                         return startTimeOf(startDir);
                                     }));
-        f.p_rgh = buildField<scalar>(prghData, patches, nC);
+        // the shared factory builds an expression patch only where its driver evaluates the expressions at every
+        // update (fv_patch_field.cuh, patchExpressionsEvaluated): this one does on p_rgh, and on no other field it builds
+        const bool exprBefore = patchExpressionsEvaluated();
+        patchExpressionsEvaluated() = true;
+        try
+        {
+            f.p_rgh = buildField<scalar>(prghData, patches, nC);
+        }
+        catch (...)
+        {
+            patchExpressionsEvaluated() = exprBefore;
+            throw;
+        }
+        patchExpressionsEvaluated() = exprBefore;
+    }
+    // the coded patches of U and p_rgh and the expression patches of p_rgh: what each one's updates run, from the field
+    // files' text. A patch whose type comes from an entry not keyed by its own name (a pattern, a group) is refused: the
+    // snippet and the expressions are read from the patch's own entry
+    {
+        auto readCoded = [&](const std::string& field,
+                             const auto& data,
+                             std::vector<std::pair<std::size_t, CodedBCSpec>>& out)
+        {
+            const std::vector<CodedBCSpec> specs = parseCodedBCs(startDir + "/" + field);
+            for (std::size_t pi = 0; pi < patches.size(); ++pi)
+            {
+                const auto* entry = findPatchEntry(data, patches[pi]);
+                if (!entry || (entry->type != "codedFixedValue" && entry->type != "codedMixed"))
+                {
+                    continue;
+                }
+                const CodedBCSpec* hit = nullptr;
+                for (const CodedBCSpec& c : specs)
+                {
+                    if (c.patch == patches[pi].name)
+                    {
+                        hit = &c;
+                    }
+                }
+                if (!hit || hit->mixed != (entry->type == "codedMixed"))
+                {
+                    throw std::runtime_error(
+                        "brae interFoam: " + field + " patch `" + patches[pi].name + "` is " + entry->type + " from an "
+                        "entry that is not keyed by the patch's own name (a pattern or a group); the snippet is read from "
+                        "the patch's own entry only.");
+                }
+                out.emplace_back(pi, *hit);
+            }
+        };
+        readCoded("U", UData, f.codedU);
+        readCoded("p_rgh", prghData, f.codedPrgh);
+        const std::vector<ExprBCSpec> exprSpecs = parseExprBCs(startDir + "/p_rgh");
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            const auto* entry = findPatchEntry(prghData, patches[pi]);
+            if (!entry || (entry->type != "exprFixedValue" && entry->type != "exprMixed"))
+            {
+                continue;
+            }
+            const ExprBCSpec* hit = nullptr;
+            for (const ExprBCSpec& e : exprSpecs)
+            {
+                if (e.patch == patches[pi].name)
+                {
+                    hit = &e;
+                }
+            }
+            if (!hit)
+            {
+                throw std::runtime_error(
+                    "brae interFoam: p_rgh patch `" + patches[pi].name + "` is " + entry->type + " from an entry that is "
+                    "not keyed by the patch's own name (a pattern or a group); the expressions are read from the patch's "
+                    "own entry only.");
+            }
+            InterFields::ExprPatch e;
+            e.spec = *hit;
+            e.plan = exprPatchPlan(*hit, "brae interFoam");
+            f.exprPrgh.emplace_back(pi, std::move(e));
+        }
     }
     // the dictionary constructors' valueFraction, read by the coefficients until the first updateCoeffs
     seedFreestreamValueFraction(f.p_rgh.boundary);

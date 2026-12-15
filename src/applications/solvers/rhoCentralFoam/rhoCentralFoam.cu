@@ -189,7 +189,8 @@ void slipWallEntries(const Case& cs, int prec, const std::vector<vector>* msRef,
 void writeTime(const Case& cs, const State& s, const RunClock& clock, bool uniformTime,
                const std::vector<scalar>* rDeltaT = nullptr, const Arm::TurbulenceOut* turb = nullptr,
                const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr,
-               const std::map<std::string, std::string>* pExtra = nullptr)
+               const std::map<std::string, std::string>* pExtra = nullptr,
+               const std::map<std::string, std::string>* uMixed = nullptr)
 {
     const std::string& timeName = clock.timeName();
     const std::string src = cs.caseDir + "/" + cs.startName + "/";
@@ -203,6 +204,14 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
     // every patch value, in patch order (writeVolField's flat layout; no coupled patch is accepted here)
     std::map<std::string, std::string> uExtra, tExtra;
     slipWallEntries(cs, prec, msRef, msVf, uExtra, tExtra);
+    // ...and a codedMixed U patch's state (Arm::mixedStateEntries)
+    if (uMixed)
+    {
+        for (const auto& e : *uMixed)
+        {
+            uExtra[e.first] += e.second;
+        }
+    }
     writeVolField(src + "U", out + "/U", s.U, cs.patches, prec, s.UB, nullptr, uExtra.empty() ? nullptr : &uExtra);
     // ...p with the state syringePressure and plenumPressure carry (Arm::pressureFamilyEntries)
     writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB, nullptr,
@@ -404,6 +413,10 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "update T's thermal conditions (" + cs.thermal.front().type + " on patch "
                                      + cs.thermal.front().name + "); the CUDA arm does.");
+        if (!cs.codedPatches.empty() || !cs.exprPatches.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "run codedFixedValue, codedMixed, exprFixedValue or exprMixed (their snippet and "
+                                     "expressions at every update); the CUDA arm does.");
         if (cs.Tgradient || cs.Tmixed || cs.frU || cs.fsU || cs.fsP)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "
@@ -559,9 +572,16 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             std::vector<vector> msRef;
             std::vector<scalar> msVf;
             const bool ms = arm->maxwellSlipState(msRef, msVf);
-            const std::map<std::string, std::string> pExtra = arm->pressureFamilyEntries(cs.writePrecision);
+            std::map<std::string, std::string> pExtra = arm->pressureFamilyEntries(cs.writePrecision);
+            // ...and the codedMixed and exprMixed patches' state, which a restart's mixed constructor builds them from
+            // (codedMixedFvPatchField.C:315-321, exprMixedFvPatchField.C:386-393, mixedFvPatchField.C:113-137)
+            for (const auto& e : arm->mixedStateEntries("p", cs.writePrecision))
+            {
+                pExtra[e.first] += e.second;
+            }
+            const std::map<std::string, std::string> uMixed = arm->mixedStateEntries("U", cs.writePrecision);
             writeTime(cs, s, clock, control != controlNoUniformTime, arm->rDeltaT(), turb ? &to : nullptr,
-                      ms ? &msRef : nullptr, ms ? &msVf : nullptr, &pExtra);
+                      ms ? &msRef : nullptr, ms ? &msVf : nullptr, &pExtra, &uMixed);
             purge.written(cs.caseDir, clock.timeName());
             std::printf("written %s\n", clock.timeName().c_str());
             interPhase::mark("loop: write");
