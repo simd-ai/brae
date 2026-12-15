@@ -228,7 +228,15 @@ int main(int argc, char** argv)
             }
         }
         GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
-        GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
+        // totalPressure's high-speed branch (psi named), rotatingTotalPressure's rotation, syringePressure's and
+        // plenumPressure's state on p are carried by DeviceSimpleSolver (updateTotalPressure with setTotalPressurePsi below,
+        // updatePressureFamilyState), so the factory is told this driver builds them
+        GeometricField<scalar> p = [&]()
+        {
+            PressureFamilyScope carried(carriesTotalPressurePsi | carriesRotatingTotalPressure | carriesSyringePressure
+                                        | carriesPlenumPressure, tStart);
+            return buildField<scalar>(pFd, fvp, nC);
+        }();
         GeometricField<scalar> T = buildField<scalar>(TFdBuild, fvp, nC);
         U.evaluateBoundary();
         p.evaluateBoundary();
@@ -851,6 +859,7 @@ int main(int argc, char** argv)
         }
         mark__("solver constructed");
         solver.setCompressible(tc, rc, std::move(dbHe));
+        solver.setTotalPressurePsi(DeviceSimpleSolver::collectTotalPressurePsi(pFd, fvp));
         solver.holdEnergyStart(heldTIdx, heldHe);
         mark__("setCompressible done");
         // T's `expression` patches: the function T's patch parsed, its fvPatch, and its first face in the flat
@@ -1109,6 +1118,11 @@ int main(int argc, char** argv)
                     writeFieldValue(os, uniform, uniform ? gr.front() : scalar(0), gr);
                     pExtra[fg.first] = os.str();
                 }
+                // ...and a syringePressure or plenumPressure patch the state the solver advanced
+                for (const auto& se : solver.pressureFamilyStateEntries())
+                {
+                    pExtra[se.first] += se.second;
+                }
                 writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary(), nullptr,
                               pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
             }
@@ -1225,6 +1239,18 @@ int main(int argc, char** argv)
             clearTurbulenceReport();
             // the iteration's time, as runTime holds it inside simple.loop(): what T's expressions read
             solver.setExpressionTime(time.timeValue(), time.deltaT());
+            // ...and what every boundary sampling a Function1 of time reads in its updateCoeffs: uniformTotalPressure's p0
+            // (uniformTotalPressureFvPatchScalarField.C:151), surfaceNormalFixedValue's ramp, a coded snippet's t.
+            // gpuSimpleFoam's loop advances it; this one set it at the start time only, so a p0 table ran frozen at p0(0):
+            // bc row rhoSimpleFoam/uniformTotalPressure_forms, brae 3.2e-12 from that wrong form and 5.1e-02 from
+            // OpenFOAM (U inlet; Arrhenius 6724051). CONTROL BRAE_CONTROL_SIMPLE_TIME_FROZEN=1: the start time throughout
+            static const bool simpleTimeFrozen = std::getenv("BRAE_CONTROL_SIMPLE_TIME_FROZEN") != nullptr;
+            if (!simpleTimeFrozen)
+            {
+                solver.setTime(time.timeValue());
+            }
+            // ...and the iteration's index and deltaT, which syringePressure and plenumPressure advance their state by
+            solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
             const DeviceSimpleResidual r = solver.rhoSimpleStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;

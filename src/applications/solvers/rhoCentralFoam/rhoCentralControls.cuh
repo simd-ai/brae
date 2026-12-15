@@ -21,6 +21,8 @@
 #include "run_clock.cuh"
 #include "time_controls.cuh"
 #include "foam_dict.cuh"
+#include "fv_patch_field.cuh"   // VectorFunction1, rotatingTotalPressure's omega
+#include "function1.cuh"        // uniformTotalPressure's p0
 
 #include <optional>
 
@@ -108,6 +110,39 @@ struct Case
     std::vector<label>  tpFaces, wtFaces, ttFaces;
     std::vector<scalar> tpP0, tpGamma, wtFieldInf, wtLInf, wtGamma, ttT0, ttGamma;
     bool nozzleBoundaries() const { return !tpFaces.empty() || !wtFaces.empty() || !ttFaces.empty(); }
+    // uniformTotalPressure and rotatingTotalPressure on p, among tpFaces (`first` indexes them): p0(t) re-sampled at every
+    // update (uniformTotalPressureFvPatchScalarField.C:151), and the rotation velocity om ^ (Cf - axisHat*(axisHat & Cf))
+    // added to U_b (rotatingTotalPressureFvPatchScalarField.C:101-122), om = omega(t), on the face centres the mesh starts
+    // with (a moving mesh is refused)
+    struct TpTimed
+    {
+        label first = 0, count = 0;
+        Function1 p0;
+    };
+    struct TpRotating
+    {
+        label first = 0;
+        std::vector<vector> Cf;
+        VectorFunction1 omega;
+    };
+    std::vector<TpTimed>    tpTimed;
+    std::vector<TpRotating> tpRotating;
+    // uniformDensityHydrostaticPressure on p: its faces and the formula's values (rhoCentralControls.cu), set by the CUDA
+    // arm at every p.correctBoundaryConditions() from the first on
+    std::vector<label>  uhFaces;
+    std::vector<scalar> uhValue;
+    // syringePressure and plenumPressure on p: each patch's run of boundary faces and the state its updateCoeffs advances
+    // at :287's p.correctBoundaryConditions() on the step's mass flux (syringePressureFvPatchScalarField.C:187-228,
+    // plenumPressureFvPatchScalarField.C:179-301), set by the CUDA arm
+    struct PfState
+    {
+        std::string name;
+        label first = 0, count = 0;
+        bool syringe = false;
+        SyringeState sy;
+        PlenumState pl;
+    };
+    std::vector<PfState> pfState;
 
     // the rarefied-gas walls of rhoCentralFoam/BCs (milestone I, biconic25-55Run35), flat boundary-face lists:
     // maxwellSlipU on U (a partialSlip whose refValue and valueFraction it sets from mu, rho, psi, T, grad(T) and

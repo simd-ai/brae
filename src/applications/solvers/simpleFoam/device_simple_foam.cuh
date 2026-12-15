@@ -169,6 +169,9 @@ public:
     // totalPressure's updateCoeffs: p0(t), then p_b = p0 - 0.5 neg(phi_b)|U_b|^2 from U's patch values and
     // the flux as they stand at the call. See pimpleStep for where each driver calls it.
     void updateTotalPressure();
+    // uniformDensityHydrostaticPressure's updateCoeffs on p (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142):
+    // its formula into the refValue of its faces, at every point OpenFOAM updates p's patches
+    void updateHydrostaticP();
     void updateNormalRamps();
     void updateFixedMean();
     // timeVaryingMappedFixedValue with a `value`: the device boundary carries the file's value until the field's first
@@ -1150,6 +1153,66 @@ public:
         }
         return out;
     }
+    // totalPressure's (and uniformTotalPressure's) high-speed branch, psi named (totalPressureFvPatchScalarField.C:175-197),
+    // on rhoSimpleFoam's p: the faces in DeviceBoundary order and each patch's gamma. updateTotalPressure overwrites their
+    // low-speed value with p0/pow(1 + 0.5*psi_b*gM1ByG*neg(phi)*|U_b|^2, 1/gM1ByG), or p0/(1 + 0.5*psi_b*neg(phi)*|U_b|^2)
+    // for gamma <= 1, psi_b thermo's 1/(R T_b) (perfectGas.H) from the last thermo.correct().
+    struct TotalPressurePsi
+    {
+        label start = 0, count = 0;
+        scalar gamma = 1;
+    };
+    void setTotalPressurePsi(const std::vector<TotalPressurePsi>& v);
+    // syringePressure's and plenumPressure's clock: runTime.timeIndex() and deltaTValue() of this step (iteration), which
+    // their updateCoeffs read (syringePressureFvPatchScalarField.C:194-199, plenumPressureFvPatchScalarField.C:194-205)
+    void setPressureFamilyClock(
+        long timeIndex,
+        scalar deltaT)
+    {
+        pfTimeIndex_ = timeIndex;
+        pfDeltaT_ = deltaT;
+    }
+    // ...and their state as their write() emits it, per patch name, for the driver's writer (`extra`): ams
+    // (syringePressure...C:241), plenumDensity and plenumTemperature (plenumPressure...C:313-314)
+    std::map<std::string, std::string> pressureFamilyStateEntries() const;
+    static std::vector<TotalPressurePsi> collectTotalPressurePsi(
+        const FieldData<scalar>& pFd,
+        const std::vector<FvPatch>& patches)
+    {
+        std::vector<TotalPressurePsi> out;
+        label start = 0;
+        for (const FvPatch& fp : patches)
+        {
+            if (isCoupledInterfaceType(fp.type))
+            {
+                continue;
+            }
+            for (const auto& b : pFd.boundary)
+            {
+                const bool total = b.type == "totalPressure" || b.type == "uniformTotalPressure"
+                                || b.type == "rotatingTotalPressure";
+                if (b.name != fp.name || !total || b.psiName == "none")
+                {
+                    continue;
+                }
+                // the psi field it looks up by name (:192-195): thermo's is `thermo:psi`, and rhoSimpleFoam registers no
+                // other
+                if (b.psiName != "thermo:psi")
+                {
+                    throw std::runtime_error("brae: " + b.type + " on patch " + fp.name + " names psi `" + b.psiName
+                                             + "`; the only psi field rhoSimpleFoam registers is thermo's `thermo:psi`.");
+                }
+                TotalPressurePsi e;
+                e.start = start;
+                e.count = fp.size;
+                e.gamma = b.gammaTP;
+                out.push_back(e);
+                break;
+            }
+            start += fp.size;
+        }
+        return out;
+    }
     std::vector<vector> Uddt0() const
     {
         const auto x = Uddt0_[0].host(), y = Uddt0_[1].host(), z = Uddt0_[2].host();
@@ -1302,6 +1365,17 @@ private:
     // advanceTime(). steadyState + empty old-time buffers in the default steady SIMPLE path, where ddt is a no-op.
     DdtScheme ddtScheme_ = DdtScheme::steadyState;
     std::vector<TimeVaryingP0> tvP0_;   // uniformTotalPressure p0(t), empty for constant p0
+    // rotatingTotalPressure on p: each patch's faces (DeviceBoundary order), face centres and omega(t); updateTotalPressure
+    // adds the rotation velocity to U_b on them (rotatingTotalPressureFvPatchScalarField.C:101-122)
+    struct RotatingTotalP
+    {
+        label start = 0;
+        std::vector<vector> Cf;
+        VectorFunction1 omega;
+    };
+    std::vector<RotatingTotalP> rotTotalP_;
+    DeviceBuffer<label>  tpPsiFaces_;   // totalPressure's psi-named faces (setTotalPressurePsi), empty for none
+    DeviceBuffer<scalar> tpPsiGamma_;   // ...and each face's gamma
     std::vector<FanPressure>   fanP0_;  // fanPressure: p0 shifted by the fan curve each step
     std::vector<FixedMean>     fixedMean_;   // fixedMean: refValue re-derived from the adjacent cells each step
     std::vector<NormalRamp>    normalRamps_;   // surfaceNormalFixedValue ramp(t), re-applied at each update of U
@@ -1622,6 +1696,10 @@ private:
     DeviceBuffer<scalar> pfDir_[3];
     DeviceBuffer<label>  pfUniformStart_;
     DeviceBuffer<label>  pfUniformCount_;
+    // p's fixedFluxExtrapolatedPressure faces (1) on the uncoupled boundary layout where constrainHbyA leaves HbyA's own
+    // extrapolated value though U is not assignable (constrainHbyA.C:56-67, constrainHbyATakesU)
+    bool   hasFfepP_ = false;
+    DeviceBuffer<label>  ffepMaskP_;
     // U's flow-rate outlets and extrapolated flowRateInletVelocity patches (ScaledProfileVelocityPatchField), one entry a
     // patch on the uncoupled boundary layout: its run of faces, the clipping sign, the rate, a mass rate's fallback
     // density, and for a matched outlet its inlet patch's run; refValue rebuilt from the cells at every update
@@ -1678,6 +1756,31 @@ private:
     // where simple.loop() stores it, at the top of the iteration.
     DeviceBuffer<scalar> pbStored_;
     DeviceBuffer<scalar> tpPrev_;   // p's boundary refValue at storePrevIterFields: the totalPressure faces' prevIter
+    // uniformDensityHydrostaticPressure on p: its faces (DeviceBoundary order), the formula's values, and the faces'
+    // prevIter (updateHydrostaticP, and p.relax()'s blend in correctPressureVelocity)
+    std::vector<label>   uhFacesP_;
+    std::vector<scalar>  uhValueP_;
+    DeviceBuffer<scalar> uhPrev_;
+    std::vector<label>   relaxFacesP_;   // the faces p.relax() blends with uhPrev_: the hydrostatic, syringe and plenum ones
+    // syringePressure and plenumPressure on p: each patch's faces (DeviceBoundary order) and state, advanced at every update
+    // of p's patches (updatePressureFamilyState)
+    struct SyringeP
+    {
+        std::string name;
+        label start = 0, count = 0;
+        SyringeState st;
+    };
+    struct PlenumP
+    {
+        std::string name;
+        label start = 0, count = 0;
+        PlenumState st;
+    };
+    std::vector<SyringeP> syringeP_;
+    std::vector<PlenumP>  plenumP_;
+    long   pfTimeIndex_ = 0;
+    scalar pfDeltaT_ = 0;
+    void updatePressureFamilyState();
     DeviceBuffer<scalar> fmPrev_;   // the same, for the fixedMean faces' prevIter
     // p's boundary values at storePrevIterFields, every face; the fixedFluxPressure faces' are the prevIter that
     // p.relax() blends the corrector's boundary value with (correctPressureVelocity)

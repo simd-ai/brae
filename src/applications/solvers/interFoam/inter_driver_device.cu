@@ -1289,7 +1289,9 @@ RunReport runInterFoamDevice(
             {
                 aFixes.push_back(fx);
                 aFlag.push_back(fl);
-                takeU.push_back(f.U.boundary[pi]->assignable() ? 0 : 1);
+                // constrainHbyA.C:56-67: U's value where U is not assignable, but HbyA's own on a
+                // fixedFluxExtrapolatedPressure p_rgh patch
+                takeU.push_back(constrainHbyATakesU(*f.U.boundary[pi], *f.p_rgh.boundary[pi]) ? 1 : 0);
                 uFixes.push_back(f.U.boundary[pi]->fixesValue() ? 1 : 0);
                 uNamesRhoPhi.push_back(f.U.boundary[pi]->fluxName() == "rhoPhi" ? 1 : 0);
             }
@@ -2931,6 +2933,10 @@ RunReport runInterFoamDevice(
         // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh), as the host
         // driver does at the same point
         updateUniformFixedValueTables(f.U, stepTime);
+        // ...and the time uniformTotalPressure's p0 and rotatingTotalPressure's omega read at this step's pressure
+        // assemblies (uniformTotalPressureFvPatchScalarField.C:151, rotatingTotalPressureFvPatchScalarField.C:108), and
+        // the deltaT syringePressure and plenumPressure integrate their state over
+        setPressureFamilyClock(f.p_rgh.boundary, stepTime, stepDeltaT);
         // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms its own at the
         // first call, the assembly, as the host loop does there; every later call finds none pending
         f.U.evaluateBoundaryWhere([&](std::size_t pi) { return f.U.boundary[pi]->startPending(); });
@@ -4023,6 +4029,8 @@ RunReport runInterFoamDevice(
         // f.phi's are current (updateUBoundary ran after the last corrector and pushed the flux); a
         // totalPressure patch is never a contact-angle wall, so f.rhoBnd is exact on it.
         updatePressurePatchesFromVelocity(f.p_rgh, f.U, &f.rhoBnd, fvp);
+        // ...and syringePressure's and plenumPressure's, on the same current flux and U
+        updatePressureFamilyState(f.p_rgh, f.U, f.phi, fvp);
         // porousBafflePressure::updateCoeffs, which the fvMatrix constructor runs at THIS assembly:
         // the OWNER's jump from phi as it stands -- the last corrector's, not phiHbyA -- and from the
         // stored patch values of the laminar nu and of rho; the other side takes the owner's. The

@@ -577,7 +577,14 @@ int main(int argc, char** argv)
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
         refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
         refuseUseImplicit(pFd, "p", "gpuSimpleFoam");
-        GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
+        // rotatingTotalPressure's rotation, syringePressure's and plenumPressure's state on p are carried by
+        // DeviceSimpleSolver (updateTotalPressure, updatePressureFamilyState), so the factory is told this driver builds them
+        GeometricField<scalar> p = [&]()
+        {
+            PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure,
+                                        startTimeValue);
+            return buildField<scalar>(pFd, fvp, nC);
+        }();
         p.evaluateBoundary();
         startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
         // pressure needs a reference iff NO p patch fixes the value (singular all-Neumann system, e.g. closed
@@ -936,6 +943,11 @@ int main(int argc, char** argv)
                     pExtra[fg.first] = os.str();
                 }
             }
+            // ...and a syringePressure or plenumPressure patch the state the solver advanced
+            for (const auto& se : solver.pressureFamilyStateEntries())
+            {
+                pExtra[se.first] += se.second;
+            }
             writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
                           pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
             if (ctl.sa)   // one-equation: the k slot holds nuTilda
@@ -1047,6 +1059,8 @@ int main(int argc, char** argv)
             {
                 solver.setTime(time.timeValue());
             }
+            // ...and the iteration's index and deltaT, which syringePressure and plenumPressure advance their state by
+            solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
             const DeviceSimpleResidual r = solver.step();
             detail::devicePool().phase("output");
             if (iter <= 3 || iter == 5 || iter == 10 || iter % 25 == 0)

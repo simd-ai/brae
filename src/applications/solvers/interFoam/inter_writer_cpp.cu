@@ -999,7 +999,9 @@ void volPatch(
     }
     // fixedFluxPressureFvPatchScalarField.C:167-171 over fixedGradientFvPatchField.C:237-241: the
     // gradient the last assembly SET (constrainPressure), then the value
-    else if (type == "fixedFluxPressure")
+    // ...and fixedFluxExtrapolatedPressure, which writes as its base (it overrides no write,
+    // fixedFluxExtrapolatedPressureFvPatchScalarField.C)
+    else if (type == "fixedFluxPressure" || type == "fixedFluxExtrapolatedPressure")
     {
         const std::vector<T>* grad = bc.refGradPtr();
         if (!grad)
@@ -2241,6 +2243,155 @@ void volPatch(
         {
             refuseWrite(field, p, type + " on a field that is not a velocity");
         }
+    }
+    // uniformTotalPressureFvPatchScalarField.C:222-232: type, [U], [phi], rho, psi, gamma, p0 (the Function1, echoed from
+    // the start file's entry: it does not change in a run), value. rotatingTotalPressureFvPatchScalarField.C:125-129:
+    // totalPressure's write (.C:238-248: [U], [phi], rho, psi, gamma, p0 the field, value), then omega, echoed the same way
+    else if (type == "uniformTotalPressure" || type == "rotatingTotalPressure")
+    {
+        const bool rotating = type == "rotatingTotalPressure";
+        if (rotating ? !dynamic_cast<const RotatingTotalPressurePatchField*>(&bc)
+                     : !dynamic_cast<const TotalPressurePatchField<scalar>*>(&bc))
+        {
+            refuseWrite(field, p, "the patch object is not the total pressure it names");
+        }
+        // a Function1 entry token for token, with its `<key>Coeffs` or as its own dictionary
+        const auto echo = [&](const std::string& key)
+        {
+            bool any = false;
+            for (const auto& l : pd->leaves)
+            {
+                if (l.first != key)
+                {
+                    continue;
+                }
+                std::string tokens;
+                for (const std::string& t : l.second)
+                {
+                    tokens += (tokens.empty() ? "" : " ") + t;
+                }
+                keyword(os, 8, key);
+                os << tokens << ";\n";
+                any = true;
+            }
+            for (const std::string& sub : {key, key + "Coeffs"})
+            {
+                for (const auto& sd : pd->subs)
+                {
+                    if (sd.first != sub)
+                    {
+                        continue;
+                    }
+                    os << "        " << sub << "\n        {\n";
+                    for (const auto& l : sd.second.leaves)
+                    {
+                        std::string tokens;
+                        for (const std::string& t : l.second)
+                        {
+                            tokens += (tokens.empty() ? "" : " ") + t;
+                        }
+                        os << "            " << l.first << " " << tokens << ";\n";
+                    }
+                    os << "        }\n";
+                    any = true;
+                }
+            }
+            if (!any)
+            {
+                refuseWrite(field, p, "its `" + key + "` is in no form this writer echoes");
+            }
+        };
+        wordEntry(os, 8, "type", type);
+        const std::string UName = leafWord(*pd, "U", "U");
+        const std::string phiName = leafWord(*pd, "phi", "phi");
+        if (UName != "U")
+        {
+            wordEntry(os, 8, "U", UName);
+        }
+        if (phiName != "phi")
+        {
+            wordEntry(os, 8, "phi", phiName);
+        }
+        wordEntry(os, 8, "rho", leafWord(*pd, "rho", "rho"));
+        wordEntry(os, 8, "psi", leafWord(*pd, "psi", "none"));
+        scalar gamma = 1;
+        leafScalar(*pd, "gamma", gamma);
+        scalarEntry(os, 8, "gamma", gamma, precision);
+        if (rotating)
+        {
+            listEntry(os, 8, "p0", bc.refValues(), precision);
+            listEntry(os, 8, "value", value, precision);
+            echo("omega");
+        }
+        else
+        {
+            echo("p0");
+            listEntry(os, 8, "value", value, precision);
+        }
+    }
+    // uniformDensityHydrostaticPressureFvPatchScalarField.C:139-146: type, rho, pRefValue, pRefPoint, value
+    else if (type == "uniformDensityHydrostaticPressure")
+    {
+        const auto* h = dynamic_cast<const UniformDensityHydrostaticPressurePatchField*>(&bc);
+        if (!h)
+        {
+            refuseWrite(field, p, "the patch object is not the hydrostatic pressure");
+        }
+        wordEntry(os, 8, "type", type);
+        scalarEntry(os, 8, "rho", h->rho(), precision);
+        scalarEntry(os, 8, "pRefValue", h->pRefValue(), precision);
+        keyword(os, 8, "pRefPoint");
+        os << fmt(h->pRefPoint(), precision) << ";\n";
+        listEntry(os, 8, "value", value, precision);
+    }
+    // syringePressureFvPatchScalarField.C:231-248: type, Ap, Sp, VsI, tas, tae, tds, tde, psI, psi, ams, [phi], value
+    else if (type == "syringePressure")
+    {
+        const auto* sp = dynamic_cast<const SyringePressurePatchField*>(&bc);
+        if (!sp)
+        {
+            refuseWrite(field, p, "the patch object is not the syringe");
+        }
+        const SyringeState& st = sp->state();
+        wordEntry(os, 8, "type", type);
+        scalarEntry(os, 8, "Ap", st.Ap, precision);
+        scalarEntry(os, 8, "Sp", st.Sp, precision);
+        scalarEntry(os, 8, "VsI", st.VsI, precision);
+        scalarEntry(os, 8, "tas", st.tas, precision);
+        scalarEntry(os, 8, "tae", st.tae, precision);
+        scalarEntry(os, 8, "tds", st.tds, precision);
+        scalarEntry(os, 8, "tde", st.tde, precision);
+        scalarEntry(os, 8, "psI", st.psI, precision);
+        scalarEntry(os, 8, "psi", st.psi, precision);
+        scalarEntry(os, 8, "ams", st.ams, precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // plenumPressureFvPatchScalarField.C:305-325: type, gamma, R, supplyMassFlowRate, supplyTotalTemperature,
+    // plenumVolume, plenumDensity, plenumTemperature, [rho], inletAreaRatio, inletDischargeCoefficient, [timeScale 0 not
+    // written], [phi], [U], value
+    else if (type == "plenumPressure")
+    {
+        const auto* pp = dynamic_cast<const PlenumPressurePatchField*>(&bc);
+        if (!pp)
+        {
+            refuseWrite(field, p, "the patch object is not the plenum");
+        }
+        const PlenumState& st = pp->state();
+        wordEntry(os, 8, "type", type);
+        scalarEntry(os, 8, "gamma", st.gamma, precision);
+        scalarEntry(os, 8, "R", st.R, precision);
+        scalarEntry(os, 8, "supplyMassFlowRate", st.supplyMassFlowRate, precision);
+        scalarEntry(os, 8, "supplyTotalTemperature", st.supplyTotalTemperature, precision);
+        scalarEntry(os, 8, "plenumVolume", st.plenumVolume, precision);
+        scalarEntry(os, 8, "plenumDensity", st.plenumDensity, precision);
+        scalarEntry(os, 8, "plenumTemperature", st.plenumTemperature, precision);
+        if (st.hasRho)
+        {
+            scalarEntry(os, 8, "rho", st.rho, precision);
+        }
+        scalarEntry(os, 8, "inletAreaRatio", st.inletAreaRatio, precision);
+        scalarEntry(os, 8, "inletDischargeCoefficient", st.inletDischargeCoefficient, precision);
+        listEntry(os, 8, "value", value, precision);
     }
     else
     {

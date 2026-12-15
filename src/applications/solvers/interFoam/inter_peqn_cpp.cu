@@ -520,6 +520,36 @@ void updatePressurePatchesFromVelocity(
     }
 }
 
+void updatePressureFamilyState(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<FvPatch>& patches)
+{
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        auto* sp = dynamic_cast<SyringePressurePatchField*>(p_rgh.boundary[pi].get());
+        auto* pp = dynamic_cast<PlenumPressurePatchField*>(p_rgh.boundary[pi].get());
+        if (!sp && !pp)
+        {
+            continue;
+        }
+        if (phi.boundary.size() <= pi)
+        {
+            throw std::runtime_error("brae interFoam pEqn: p_rgh patch '" + patches[pi].name + "' is a "
+                                     "syringePressure or plenumPressure, and phi has no values on it.");
+        }
+        if (sp)
+        {
+            sp->advance(phi.boundary[pi], false);
+        }
+        if (pp)
+        {
+            pp->advance(phi.boundary[pi], U.boundary[pi]->value(), false);
+        }
+    }
+}
+
 bool adjustPhi(
     SurfaceScalarField& phi,
     const GeometricField<vector>& U,
@@ -722,7 +752,8 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
     {
         const FvPatch& q = patches[pi];
         HbyAb[pi].resize(static_cast<std::size_t>(q.size));
-        const bool takeU = !U.boundary[pi]->assignable();
+        // ...and not on a fixedFluxExtrapolatedPressure p_rgh patch (constrainHbyA.C:56-67, constrainHbyATakesU)
+        const bool takeU = constrainHbyATakesU(*U.boundary[pi], *p_rgh.boundary[pi]);
         const std::vector<vector>& ub = U.boundary[pi]->value();
         for (label i = 0; i < q.size; ++i)
             HbyAb[pi][i] = takeU ? ub[i] : HbyA[q.faceCells[i]];
@@ -1008,6 +1039,7 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
     {
         // the fvMatrix constructor's updateCoeffs -- see updatePressurePatchesFromVelocity
         updatePressurePatchesFromVelocity(p_rgh, U, in.rhoBnd, patches);
+        updatePressureFamilyState(p_rgh, U, phi, patches);
         // porousBafflePressure::updateCoeffs, which fvMatrix's constructor runs at THIS assembly: the
         // owner's jump from phi as it stands -- the last corrector's, not phiHbyA -- and from the
         // stored patch values of the laminar nu and of rho; the other side takes the owner's

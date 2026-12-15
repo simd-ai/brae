@@ -494,6 +494,15 @@ void updatePressurePatchesFromVelocity(
     const std::vector<std::vector<scalar>>* rhoBnd,
     const std::vector<FvPatch>& patches);
 
+// syringePressure's and plenumPressure's updateCoeffs on p_rgh in the same constructor: their state advanced on phi's
+// patch values as they stand (volumetric in interFoam) and, for the plenum, U's (syringePressureFvPatchScalarField.C:
+// 187-228, plenumPressureFvPatchScalarField.C:179-301). The clock is the step's (setPressureFamilyClock).
+void updatePressureFamilyState(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<FvPatch>& patches);
+
 // One pass of pEqn.H. p_rgh, U and phi are all updated in place; `p` is (re)built at the end.
 void pressureCorrector(GeometricField<scalar>&      p_rgh,
                        GeometricField<vector>&      U,
