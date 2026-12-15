@@ -66,6 +66,11 @@ struct Case
     // Conditions() after correctNut sets the patch to the face cell's value (a scalar's transform is the identity)
     std::vector<label>  constraintFace, bCell;
     std::vector<scalar> yBnd, nutCmu25, nutKappa, nutE, nutYplLam, alphatPrt;
+    // atmNutkWallFunction's z0 and boundNut per boundary face (atmNutkWallFunctionFvPatchScalarField.C:150-160), zero
+    // off such a patch; any = some nut patch is one, so the closure takes the two buffers
+    std::vector<scalar> atmZ0;
+    std::vector<label>  atmBoundNut;
+    bool                anyAtmNutk = false;
     std::vector<char>   wfPatch;       // per patch: omega's patch is a turbulence wall function
     // fvSchemes, fvSolution
     DivScheme kDiv, omegaDiv;

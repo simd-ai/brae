@@ -106,6 +106,9 @@ void deviceEnergyKineticSource(
     bool linearUpwind = false,              // div(phi,K|Ekp) Gauss linearUpwind (explicit term, so the
                                             // correction goes straight into the face value)
     scalar gradLimitK = 0.0,               // cellLimited coeff of grad(K|Ekp); 0 = unlimited
-    bool bounded = false);                 // div(phi,K|Ekp) `bounded` -> subtract surfaceIntegrate(phi)*Ekp
+    bool bounded = false,                  // div(phi,K|Ekp) `bounded` -> subtract surfaceIntegrate(phi)*Ekp
+    // the cyclic pair, whose faces are outside dbU: their flux cyc->phi carries Ekp across like an internal
+    // face's. Null: no pair. Upwind only; limitedLinear or linearUpwind with a pair throws.
+    const DeviceCyclic* cyc = nullptr);
 
 } // namespace brae

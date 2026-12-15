@@ -166,7 +166,8 @@ WEDGE_HALF_ANGLE = 2.5
 
 
 def block_mesh(patch_types, geometry=None):
-    """the channel (or, geometry 'wedge', its axisymmetric wedge); a patch type may carry its other keywords
+    """the channel (or, geometry 'wedge', its axisymmetric wedge; geometry 'xz', the channel turned +90 degrees about
+    x into the x-z plane, y empty, for gravity along -z); a patch type may carry its other keywords
     ('cyclic; neighbourPatch bottom')"""
     import math
     t = {'inlet': 'patch', 'outlet': 'patch', 'top': 'wall', 'bottom': 'wall', 'frontAndBack': 'empty',
@@ -187,6 +188,9 @@ def block_mesh(patch_types, geometry=None):
     else:
         faces['frontAndBack'] = '(0 3 2 1) (4 5 6 7)'
         corners = [(0, 0, 0), (L, 0, 0), (L, H, 0), (0, H, 0), (0, 0, D), (L, 0, D), (L, H, D), (0, H, D)]
+        if geometry == 'xz':
+            # (x, y, z) -> (x, -z, y), a proper rotation, so every face keeps its outward orientation
+            corners = [(x, -z, y) for x, y, z in corners]
     extra = {name: t[name] for name in faces}
     pts = '\n'.join('    (%r %r %r)' % p for p in corners)
     bnd = ''
@@ -428,14 +432,15 @@ boundaryField
 """ % (fdef['dims'], fdef['internal'], bf)
 
 
-def set_fields_dict(box=None):
+def set_fields_dict(box=None, geometry=None):
     """water below a fifth of the height at the start, so the free surface crosses the outlet and the walls (or in
-    `box`, (x0 y0 x1 y1))"""
+    `box`, (x0 y0 x1 y1), y the channel's height: z on geometry 'xz')"""
     x0, y0, x1, y1 = box or (-1, -1, L + 1, 0.2 * H)
+    lo, hi = ((x0, y0, -1), (x1, y1, 1)) if geometry != 'xz' else ((x0, -1, y0), (x1, 1, y1))
     return header('dictionary', 'setFieldsDict') + """
 defaultFieldValues ( volScalarFieldValue alpha.water 0 );
-regions ( boxToCell { box (%r %r -1) (%r %r 1); fieldValues ( volScalarFieldValue alpha.water 1 ); } );
-""" % (x0, y0, x1, y1)
+regions ( boxToCell { box (%r %r %r) (%r %r %r); fieldValues ( volScalarFieldValue alpha.water 1 ); } );
+""" % (lo + hi)
 
 
 def write_case(case, fx, fields, steps, write_at, dt, patch_types=None, extra_schemes=None, extra_solution=None,
@@ -449,12 +454,14 @@ def write_case(case, fx, fields, steps, write_at, dt, patch_types=None, extra_sc
     w('system/fvSchemes', schemes(fx, extra_schemes))
     w('system/fvSolution', solution(fx, extra_solution, p_solver))
     for name, text in constant_files(fx).items():
+        if name == 'g' and geometry == 'xz':
+            text = text.replace('value (0 -9.81 0);', 'value (0 0 -9.81);')
         w('constant/' + name, text)
     for name, text in (extra_constant or {}).items():
         os.makedirs(os.path.dirname(os.path.join(case, 'constant', name)), exist_ok=True)
         w('constant/' + name, text)
     if fx['fluid'] == 'twoPhase':
-        w('system/setFieldsDict', set_fields_dict(set_box))
+        w('system/setFieldsDict', set_fields_dict(set_box, geometry))
     # a mesh utility's own dictionary (createBafflesDict, topoSetDict): written as given
     for name, text in (extra_system or {}).items():
         w('system/' + name, text)

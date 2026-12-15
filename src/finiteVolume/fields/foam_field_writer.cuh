@@ -477,6 +477,82 @@ inline void writeWallFunctionEntries(
     }
 }
 
+// The generic family's own entries (U14), as each one's write() emits them: uniformFixedGradient's uniformGradient
+// (uniformFixedGradientFvPatchField.C:170-180), uniformInletOutlet's uniformInletValue (uniformInletOutletFvPatchField.C
+// :180-186), uniformMixed's three (uniformMixedFvPatchField.C:247-266), scaledFixedValue's scale and refValue dictionary
+// (scaledFixedValueFvPatchField.C:182-192), fixedProfile's profile, direction and origin (fixedProfileFvPatchField.C
+// :143-151). Each PatchFunction1 in the ConstantField form (`uniform`/`nonuniform`), each Function1 as `constant`
+template <typename T>
+inline void writeGenericEntries(
+    std::ostream& os,
+    const PatchFieldData<T>& d)
+{
+    if (d.genericType == "uniformFixedGradient")
+    {
+        os << "        uniformGradient ";
+        writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
+    }
+    else if (d.genericType == "uniformInletOutlet")
+    {
+        os << "        uniformInletValue constant ";
+        formatFoamValue(os, d.inletUniformValue);
+        os << ";\n";
+    }
+    else if (d.genericType == "uniformMixed")
+    {
+        if (d.hasUmValue)
+        {
+            os << "        uniformValue    ";
+            writeFieldValue(os, d.refValueUniform, d.refValueUniformValue, d.refValues);
+        }
+        if (d.hasUmGradient)
+        {
+            os << "        uniformGradient ";
+            writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
+        }
+        if (d.hasUmFraction)
+        {
+            os << "        uniformValueFraction ";
+            writeFieldValue(os, d.vfUniform, d.vfUniformValue, d.vfValues);
+        }
+    }
+    else if (d.genericType == "scaledFixedValue")
+    {
+        os << "        scale           constant " << d.scale << ";\n";
+        os << "        refValue\n        {\n            type            fixedValue;\n            value           ";
+        writeFieldValue(os, d.scaledRefUniform, d.scaledRefUniformValue, d.scaledRefValues);
+        os << "        }\n";
+    }
+    if (d.genericType == "fixedProfile" && d.hasProfile)
+    {
+        os << "        profile         " << (d.profileIsPolynomial ? "polynomial" : "table") << " (";
+        if (d.profileIsPolynomial)
+        {
+            for (const auto& term : d.profilePolynomial)
+            {
+                os << "(";
+                formatFoamValue(os, term.first);
+                os << " ";
+                formatFoamValue(os, term.second);
+                os << ") ";
+            }
+        }
+        else
+        {
+            for (const auto& e : d.profileTable)
+            {
+                os << "(" << e.first << " ";
+                formatFoamValue(os, e.second);
+                os << ") ";
+            }
+        }
+        os << ");\n";
+        os << "        direction       ";
+        formatFoamValue(os, d.profileDirection);
+        os << ";\n        origin          " << d.profileOrigin << ";\n";
+    }
+}
+
 template <typename T>
 inline void writePatchEntry(
     std::ostream& os,
@@ -487,7 +563,11 @@ inline void writePatchEntry(
     const std::string* extra = nullptr)   // entries a solver writes for this patch, before `value`; null: none
 {
     os << "    " << name << "\n    {\n";
-    os << "        type            " << (d.type.empty() ? "zeroGradient" : d.type) << ";\n";
+    // the generic family (U14) is read into its base class's slots and type; it is written under the case's own type,
+    // with the entries that type's write() emits (writeGenericEntries), so OpenFOAM and brae read it back as the case gave it
+    os << "        type            " << (!d.genericType.empty() ? d.genericType
+                                         : (d.type.empty() ? std::string("zeroGradient") : d.type)) << ";\n";
+    writeGenericEntries(os, d);
     // totalPressure, totalTemperature and waveTransmissive echo the entries OpenFOAM's readers require, under their own
     // names, so OpenFOAM restarts from brae's output. totalPressureFvPatchScalarField::write emits rho, psi, gamma and p0
     // in every form (.C:238-248), and its dictionary constructor REQUIRES p0: this wrote the psi form alone so (milestone
@@ -867,6 +947,67 @@ inline void writePatchEntry(
         formatFoamValue(os, T{});
         os << ";\n";
     }
+    // the pressure-driven velocity inlets' own entries before the value: pressureNormalInletOutletVelocity writes phi and
+    // rho always (pressureNormalInletOutletVelocityFvPatchVectorField.C:157-158), the directed pair their inletDirection,
+    // which their dictionary constructors require (pressureDirectedInletVelocityFvPatchVectorField.C:178,
+    // pressureDirectedInletOutletVelocityFvPatchVectorField.C:198)
+    if (d.type == "pressureNormalInletOutletVelocity")
+    {
+        os << "        phi             " << d.phiName << ";\n";
+        os << "        rho             " << d.flowRateRhoName << ";\n";
+    }
+    if ((d.type == "pressureDirectedInletVelocity" || d.type == "pressureDirectedInletOutletVelocity")
+        && d.hasInletDirection)
+    {
+        os << "        inletDirection  ";
+        writeFieldValue(os, d.inletDirectionUniform, d.inletDirectionUniformValue, d.inletDirectionValues);
+    }
+    // the geometric velocity inlets' entries before the value, as read (swirlInletVelocityFvPatchVectorField.C:157-166,
+    // cylindricalInletVelocityFvPatchVectorField.C:156-165, swirlFlowRateInletVelocityFvPatchVectorField.C:204-215): origin,
+    // axis and the Function1s. swirlFlowRate without origin or axis is written without them, and its restart forms the
+    // same defaults from the patch.
+    if (d.type == "swirlInletVelocity" || d.type == "cylindricalInletVelocity" || d.type == "swirlFlowRateInletVelocity")
+    {
+        auto vec = [&](const char* k, const vector& v)
+        {
+            os << "        " << k << std::string(16 - std::string(k).size(), ' ');
+            formatFoamValue(os, v);
+            os << ";\n";
+        };
+        if (d.hasGeomOrigin)
+        {
+            vec("origin", d.geomOrigin);
+        }
+        if (d.hasGeomAxis)
+        {
+            vec("axis", d.geomAxis);
+        }
+        for (const auto& kv : d.geomF1)
+        {
+            os << "        " << kv.first << std::string(kv.first.size() < 16 ? 16 - kv.first.size() : 1, ' ');
+            const Function1& f = kv.second;
+            const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+            if (!f.isPolynomial() && pts.size() == 1)
+            {
+                os << "constant ";
+                formatFoamValue(os, pts.front().second);
+            }
+            else
+            {
+                os << (f.isPolynomial() ? "polynomial (" : "table (");
+                for (const auto& e : pts)
+                {
+                    os << '(';
+                    formatFoamValue(os, e.first);
+                    os << ' ';
+                    formatFoamValue(os, e.second);
+                    os << ')';
+                }
+                os << ')';
+            }
+            os << ";\n";
+        }
+    }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's
     // output back. The gradient is an input that the solve does not change, so echo what was read --
@@ -894,6 +1035,17 @@ inline void writePatchEntry(
         os << "        uniformValue    constant ";
         formatFoamValue(os, d.uniformFn1Value);
         os << ";\n";
+    }
+    // ...and a `table` uniformValue the same way, its points as they were read (uniformFixedValueFvPatchField::write
+    // writes the PatchFunction1, uniformFixedValueFvPatchField.C:186-195), so a restart re-reads the same table
+    if (d.hasUniformValueTable && !d.hasUniformFn1)
+    {
+        os << "        uniformValue    table (";
+        for (const auto& e : d.uniformValueTable.entries())
+        {
+            os << "(" << e.first << " " << e.second << ") ";
+        }
+        os << ");\n";
     }
     if (d.hasPatchExpr) writePatchExprDict(os, d.patchExpr);
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: OF builds flowDir, zDir, Uref, Zref, z0 and d as
@@ -926,11 +1078,26 @@ inline void writePatchEntry(
     }
     // atmNutkWallFunction takes its roughness length as a PatchFunction1 that OF REQUIRES, and z0 IS the
     // terrain: a field written without it cannot be read back, and a z0 quietly lost would turn a rough
-    // wall into a smooth one. `boundNut` is echoed because its default (true) is not what every case asks.
+    // wall into a smooth one. `boundNut` is written as OpenFOAM writes it: only when true, as `1`, before z0
+    // (atmNutkWallFunctionFvPatchScalarField.C:115-120, writeEntryIfDifferent against false; a bool goes out as a label).
+    // The reader's default for an absent entry is the same false (.C:160), so a restart reads back the same switch.
+    // CONTROL BRAE_CONTROL_ATM_BOUNDNUT_ALWAYS=1: `boundNut true|false` after z0, as before
     if (d.type == "atmNutkWallFunction")
     {
-        os << "        z0              constant " << d.ablZ0 << ";\n"
-           << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
+        static const bool boundNutAlways = std::getenv("BRAE_CONTROL_ATM_BOUNDNUT_ALWAYS") != nullptr;
+        if (boundNutAlways)
+        {
+            os << "        z0              constant " << d.ablZ0 << ";\n"
+               << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
+        }
+        else
+        {
+            if (d.atmBoundNut)
+            {
+                os << "        boundNut        1;\n";
+            }
+            os << "        z0              constant " << d.ablZ0 << ";\n";
+        }
     }
     if (d.hasFlowRate)
     {
@@ -963,6 +1130,32 @@ inline void writePatchEntry(
             if (d.flowRateRhoName != "rho")
                 os << "        rho             " << d.flowRateRhoName << ";\n";
             if (d.rhoInlet >= 0) os << "        rhoInlet        " << d.rhoInlet << ";\n";
+            // flowRateOutletVelocity's fallback density, written when given (flowRateOutletVelocityFvPatchVectorField.C:
+            // 229-233, writeEntryIfDifferent against -VGREAT)
+            if (d.type == "flowRateOutletVelocity" && d.rhoOutlet >= 0)
+            {
+                os << "        rhoOutlet       " << d.rhoOutlet << ";\n";
+            }
+        }
+        // ...and the extrapolated profile, which OpenFOAM writes when it is on (flowRateInletVelocity...C:250-253): lost,
+        // a restart would take the uniform profile
+        if (d.type == "flowRateInletVelocity" && d.extrapolateProfile)
+        {
+            os << "        extrapolateProfile true;\n";
+        }
+    }
+    // matchedFlowRateOutletVelocity: inletPatch, and for a mass rate `volumetric false` and a rho that is not the default
+    // (matchedFlowRateOutletVelocityFvPatchVectorField.C:238-251); inletPatch is MUST_READ
+    if (d.type == "matchedFlowRateOutletVelocity")
+    {
+        os << "        inletPatch      " << d.inletPatchName << ";\n";
+        if (!d.matchedVolumetric)
+        {
+            os << "        volumetric      false;\n";
+            if (d.flowRateRhoName != "rho")
+            {
+                os << "        rho             " << d.flowRateRhoName << ";\n";
+            }
         }
     }
     // turbulentIntensityKineticEnergyInlet and turbulentMixingLength{DissipationRate,Frequency}Inlet take
@@ -1203,6 +1396,26 @@ struct FieldWriterNoDeduce
     using type = T;
 };
 
+// The type a patch's boundary file names: FvPatch and PatchInfo carry it as meshType (a cyclicSlip runs as a cyclic);
+// a patch record without one, or with it unset, is its type.
+template <typename Patch>
+auto patchMeshTypeImpl(const Patch& p, int) -> decltype(p.meshType, std::string())
+{
+    return p.meshType.empty() ? p.type : p.meshType;
+}
+
+template <typename Patch>
+std::string patchMeshTypeImpl(const Patch& p, long)
+{
+    return p.type;
+}
+
+template <typename Patch>
+std::string patchMeshType(const Patch& p)
+{
+    return patchMeshTypeImpl(p, 0);
+}
+
 template <typename T, typename Patch>
 inline void writeVolField(
     const std::string& origPath,
@@ -1347,8 +1560,10 @@ inline void writeVolField(
             synth.name = p.name;
             // A derived field takes NO boundary type from the template -- constraint patches keep their own
             // (OF writes `empty` as `empty`), everything else is `calculated`, exactly as OF writes rho.
+            // a constraint patch under its OWN name: a cyclicSlip runs as a cyclic but OpenFOAM reads `type cyclic` on it as
+            // an inconsistent patch field (fvPatchFieldNew.C, the dictionary New)
             synth.type = isConstraintPatchType(p.type)
-                       ? p.type
+                       ? patchMeshType(p)
                        : (derived ? (derived->patchType ? derived->patchType : "calculated") : "zeroGradient");
             d = &synth;
         }

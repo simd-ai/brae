@@ -1,12 +1,17 @@
 // interFoam's createFields -- see inter_case_cpp.cuh for the provenance and for the four things the
 // order of this file encodes.
 #include "inter_case_cpp.cuh"
+#include "interface_compression_cpp.cuh"
+#include "inter_fan_pressure_cpp.cuh"
+#include "inter_uniform_fixed_value_cpp.cuh"
+#include "inter_driver_cpp.cuh"   // startTimeOf
 #include "time_instances.cuh"
 #include "inter_amr_cpp.cuh"
 #include "frozen_bc_guard.cuh"
 #include <sstream>
 #include "crank_nicolson_ddt_scheme_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "brae_notice.cuh"
 #include "foam_field_reader.cuh"
 #include "mrf_read.cuh"   // readCellZones
@@ -946,6 +951,49 @@ std::vector<ClaimedTangentialVelocity> claimTangentialVelocity(
 }   // namespace
 
 
+// freestreamVelocity and freestreamPressure are maintained in both loops (inter_freestream_cpp.cuh). freestreamPressure
+// takes its velocity from the field its `U` entry names (freestreamPressureFvPatchScalarField.C:49, default `U`, looked
+// up at .C:115-116); interFoam hands it U, so another name is refused rather than read from U. The entry is read from
+// the file itself: the shared reader does not keep it.
+void refuseFreestreamPressureUName(
+    const FieldData<scalar>& data,
+    const std::string& path)
+{
+    bool any = false;
+    for (const auto& b : data.boundary)
+    {
+        any = any || b.type == "freestreamPressure";
+    }
+    if (!any)
+    {
+        return;
+    }
+    const FoamDict file = readDict(path);
+    const FoamDict* bf = file.subDict("boundaryField");
+    for (const auto& b : data.boundary)
+    {
+        if (b.type != "freestreamPressure")
+        {
+            continue;
+        }
+        const FoamDict* pd = bf ? bf->subDict(b.name) : nullptr;
+        if (!pd)
+        {
+            throw std::runtime_error(
+                "brae interFoam: p_rgh patch `" + b.name + "` is freestreamPressure and its entry is not under its own "
+                "name in " + path + "; brae cannot see which velocity field it names, and refuses rather than assume U.");
+        }
+        const std::string UName = pd->wordOr("U", "U");
+        if (UName != "U")
+        {
+            throw std::runtime_error(
+                "brae interFoam: p_rgh patch `" + b.name + "` is freestreamPressure naming `U " + UName + "`; interFoam "
+                "hands it U, so it is refused rather than run on another velocity.");
+        }
+    }
+}
+
+
 InterFields buildInterFields(const std::string&          caseDir,
                              const std::string&          startDir,
                              const PrimitiveMesh&        m,
@@ -1717,11 +1765,22 @@ InterFields buildInterFields(const std::string&          caseDir,
     // `codedMaintained = false`: interFoam has no NVRTC coded path of its own.
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
-    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false);
+    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true);
     f.waves = readInterWaves(caseDir, startDir, alphaData, UData, patches, f.g, f.alphaName);
     const std::vector<ClaimedTangentialVelocity> tvClaims = claimTangentialVelocity(UData, patches, caseDir);
+    // interfaceCompression on alpha, claimed as the waves are: the shared factory does not build it
+    const std::vector<std::size_t> icClaims = claimInterfaceCompression(alphaData, patches);
+    // ...and a uniformFixedValue over a time table on U, which both loops update at the momentum assembly
+    const std::vector<ClaimedUniformFixedValue> ufvClaims =
+        claimUniformFixedValueTable(UData, startDir + "/U", patches, [&startDir]()
+                                    {
+                                        return startTimeOf(startDir);
+                                    });
     f.alpha1 = buildField<scalar>(alphaData, patches, nC);
+    installInterfaceCompression(f.alpha1, icClaims, patches);
     f.U = buildField<vector>(UData, patches, nC);
+    seedFreestreamValueFraction(f.U.boundary);
+    installUniformFixedValueTable(f.U, ufvClaims, patches);
     for (const ClaimedTangentialVelocity& c : tvClaims)
     {
         auto* piov = dynamic_cast<PressureInletOutletVelocityPatchField<vector>*>(f.U.boundary[c.pi].get());
@@ -1756,10 +1815,17 @@ InterFields buildInterFields(const std::string&          caseDir,
             f.movingWallVelocityPatch[pi] = 1;
         }
     }
-    const FieldData<scalar> prghData = readField<scalar>(startDir + "/p_rgh");
+    FieldData<scalar> prghData = readField<scalar>(startDir + "/p_rgh");
+    // fanPressure IS maintained here (inter_fan_pressure_cpp.cuh): claimed before the guard, which refuses it for
+    // every driver that leaves p0 where the file put it
+    const std::vector<ClaimedFanPressure> fanClaims = claimFanPressure(prghData, startDir + "/p_rgh", patches);
     refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false);
+    refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
     f.p_rgh  = buildField<scalar>(prghData, patches, nC);
+    // the dictionary constructors' valueFraction, read by the coefficients until the first updateCoeffs
+    seedFreestreamValueFraction(f.p_rgh.boundary);
+    installFanPressure(f.p_rgh, fanClaims, patches);
     f.alpha1.evaluateBoundary();
     // alpha2 IS CONSTRUCTED HERE, as 1.0 - alpha1 (twoPhaseMixture.C:55-64): its patch values are alpha1's as
     // alpha1's own construction left them, BEFORE interfaceProperties' first curvature pass moves a contact
@@ -1776,6 +1842,19 @@ InterFields buildInterFields(const std::string&          caseDir,
         }
     }
     f.U.evaluateBoundary();
+    // ...but a geometric velocity inlet and uniformNormalFixedValue keep the file's `value` until U's first
+    // updateCoeffs, the momentum assembly (their dictionary constructors read it: swirlInletVelocity...C:76,
+    // cylindricalInletVelocity...C:80, swirlFlowRateInletVelocity...C:63, uniformNormalFixedValue...C:56-63), and
+    // createPhi's flux below reads it; initCorrectPhi does not evaluate U on a static mesh (correctUphiBCs.C:41).
+    // The assembly forms it (startPending, in both loops' U updates there).
+    for (auto& pf : f.U.boundary)
+    {
+        fvPatchField<vector>* b = static_cast<fvPatchField<vector>*>(pf.get());
+        if (dynamic_cast<GeometricInletVelocityPatchField*>(b) || dynamic_cast<SurfaceNormalFixedValuePatchField*>(b))
+        {
+            b->startFromValue();
+        }
+    }
     f.p_rgh.evaluateBoundary();
 
     // 3: createAlphaFluxes.H READS phi when it is there. A restart continues from the WRITTEN flux,

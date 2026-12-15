@@ -82,10 +82,19 @@ def foam(case, *commands, log):
     return r.returncode == 0
 
 
+# the case-solver variable a row runs brae under (rows.py CASE_SOLVER, the user's decision D4), set by main(); None is
+# the default path
+CASE_SOLVER_VAR = None
+
+
 def brae(case, log):
-    """the front door on the case, as a customer runs it; OpenFOAM's environment for #includeEtc"""
+    """the front door on the case, as a customer runs it; OpenFOAM's environment for #includeEtc. None of the suite's
+    case-solver variables reaches brae but the row's own, if it names one"""
     script = 'source "%s" > /dev/null 2>&1; cd "%s" && "%s" -case . > brae.log 2>&1' % (OFBASHRC, case, BRAE)
-    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL)
+    env = {k: v for k, v in os.environ.items() if k not in rows.CASE_SOLVER_VARS}
+    if CASE_SOLVER_VAR:
+        env[CASE_SOLVER_VAR] = '1'
+    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=env)
     if r.returncode != 0:
         text = open(os.path.join(case, 'brae.log'), errors='replace').read()
         # brae's refusal names itself on one line, often far above the log's tail
@@ -206,6 +215,11 @@ def main():
     print('== bc row %s: %s on fixture %s (%s), %d steps, bound %g%s' % (
         rid, spec['type'], spec['fixture'], fx['app'], steps, bound, ', restart at %d' % restart if restart else ''))
     print('   %s' % spec['doc'])
+    global CASE_SOLVER_VAR
+    if spec.get('case_solver'):
+        CASE_SOLVER_VAR, why = spec['case_solver']
+        print('   brae runs under %s=1, a case-solver variable (the user\'s decision D4, 2026-12-14): %s'
+              % (CASE_SOLVER_VAR, why))
     if fx['app'] != spec['solver']:
         print('FAIL: the fixture runs %s, the row is %s' % (fx['app'], spec['solver']))
         return 1

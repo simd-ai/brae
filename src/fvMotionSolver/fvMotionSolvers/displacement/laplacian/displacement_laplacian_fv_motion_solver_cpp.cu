@@ -382,9 +382,10 @@ void DisplacementLaplacianFvMotionSolver::attach(
             || p.type == "cyclic" || p.type == "cyclicSlip" || p.type == "cyclicAMI"
             || p.type == "cyclicACMI" || p.type == "nonuniformTransformCyclic")
         {
+            const std::string named = p.meshType.empty() ? p.type : p.meshType;
             throw std::runtime_error(
-                std::string(WHO) + "patch `" + p.name + "` is " + p.type + ", a constraint patch whose "
-                "point condition OpenFOAM replaces with its own " + p.type + " type; that point "
+                std::string(WHO) + "patch `" + p.name + "` is " + named + ", a constraint patch whose "
+                "point condition OpenFOAM replaces with its own " + named + " type; that point "
                 "constraint is not ported.");
         }
     }

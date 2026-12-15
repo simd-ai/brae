@@ -39,3 +39,33 @@ foreach(_row ${_bc_rows})
     set_tests_properties(bc_row_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                          LABELS "default-path;bc-row")
 endforeach()
+
+# A row whose gate runs brae under one of the suite's case-solver variables (rows.py CASE_SOLVER: the user's decision D4,
+# 2026-12-14, approved them for validation where they alter neither a condition's semantics nor the update order). It is
+# not a default-path test: row_gate.py sets the row's own variable for brae and removes the other two, and prints the
+# reason, which carries the default path's measured figure beside the case solver's.
+execute_process(COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/rows.py --list-registered-case-solver
+                OUTPUT_VARIABLE _bc_rows_cs
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _bc_rows_cs_rc)
+if(NOT _bc_rows_cs_rc EQUAL 0)
+    message(FATAL_ERROR "tests/bc_rows/rows.py --list-registered-case-solver failed (${_bc_rows_cs_rc})")
+endif()
+string(REPLACE "\n" ";" _bc_rows_cs "${_bc_rows_cs}")
+foreach(_row ${_bc_rows_cs})
+    string(REPLACE "/" "_" _name "${_row}")
+    string(REPLACE "-" "_" _name "${_name}")
+    add_test(NAME bc_row_${_name}
+             COMMAND ${CMAKE_COMMAND} -E env BRAE_BIN=$<TARGET_FILE:brae>
+                     ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/row_gate.py ${_row})
+    set_tests_properties(bc_row_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                         LABELS "case-solver;bc-row")
+endforeach()
+
+# atmNutkWallFunction's entries on the row's own cases (tests/bc_rows/atm_nutk_entries.py): a missing z0 refused by name as
+# OpenFOAM refuses it at the read, and boundNut written as OpenFOAM writes it, in the four drivers that carry the row
+add_test(NAME bc_row_atmNutkWallFunction_entries
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/atm_nutk_entries.py)
+set_tests_properties(bc_row_atmNutkWallFunction_entries PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                     LABELS "default-path;bc-row")

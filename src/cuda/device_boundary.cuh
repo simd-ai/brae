@@ -305,6 +305,62 @@ void deviceUpdateAdvective(DeviceVectorBoundary& dbU,
                            bool backward,
                            const DeviceBuffer<scalar>& lInf,
                            const DeviceBuffer<scalar>* const* fieldInf);
+// pressurePermeableAlphaInletOutletVelocityFvPatchVectorField::updateCoeffs with alpha `none`, on the faces of `mask`
+// (.C:127-176): refValue = (phi/magSf)*n, or (phi/(rho_b*magSf))*n for a mass flux (rhoBnd non-null), and valueFraction
+// neg(phi) on every component. nx/ny/nz: the faces' unit normals on the boundary layout.
+void deviceUpdatePermeableAlphaPiov(DeviceVectorBoundary& dbU,
+                                    const DeviceBuffer<label>& mask,
+                                    const DeviceBuffer<scalar>& nx,
+                                    const DeviceBuffer<scalar>& ny,
+                                    const DeviceBuffer<scalar>& nz,
+                                    const DeviceBuffer<scalar>& phiBnd,
+                                    const DeviceBuffer<scalar>* rhoBnd);
+// The pressure-driven velocity inlets' updateCoeffs (PressureFluxVelocityPatchField), on the faces whose kind is not 0
+// (PressureFluxKind): refValue (n*phi)/magSf, or (inletDir*phi)/((n & inletDir)*magSf) for the directed pair, the
+// denominator times rho_b for a mass flux (rhoBnd non-null); valueFraction 1, or neg(phi) for the inlet-outlet pair;
+// then, on each run of faces uniformStart/uniformCount (pressureInletUniformVelocity's patches), nf*gSum(Sf & ref)/
+// gSum(magSf) summed in face order. n, dir: unit normals and inletDirection on the boundary layout.
+void deviceUpdatePressureFluxVelocity(DeviceVectorBoundary& dbU,
+                                      const DeviceBuffer<label>& kind,
+                                      const DeviceBuffer<scalar> (&n)[3],
+                                      const DeviceBuffer<scalar> (&dir)[3],
+                                      const DeviceBuffer<scalar>& phiBnd,
+                                      const DeviceBuffer<scalar>* rhoBnd,
+                                      const DeviceBuffer<label>& uniformStart,
+                                      const DeviceBuffer<label>& uniformCount);
+
+// The flow-rate outlets and flowRateInletVelocity's extrapolated profile (ScaledProfileVelocityPatchField), one entry a
+// patch: start/count its run of uncoupled boundary faces, sign +1 (outflow clipped) or -1 (inflow), rate, mass (rho_b
+// weighting: rhoBnd's patch values where non-null, else rhoFallback), and for a matched outlet inStart/inCount its inlet's
+// run (-1: the patch's own rate), whose rate -gSum(rho_in*(Sf & U_in)) is read off refValue there. n the faces' unit
+// normals; Ux/Uy/Uz the cells. Writes refValue on the patches' faces; the matched ones go after the others.
+void deviceUpdateScaledProfileVelocity(DeviceVectorBoundary& dbU,
+                                       const DeviceBuffer<label>& start,
+                                       const DeviceBuffer<label>& count,
+                                       const DeviceBuffer<scalar>& sign,
+                                       const DeviceBuffer<scalar>& rate,
+                                       const DeviceBuffer<label>& mass,
+                                       const DeviceBuffer<scalar>& rhoFallback,
+                                       const DeviceBuffer<label>& inStart,
+                                       const DeviceBuffer<label>& inCount,
+                                       const DeviceBuffer<scalar> (&n)[3],
+                                       const DeviceBuffer<scalar>& Ux,
+                                       const DeviceBuffer<scalar>& Uy,
+                                       const DeviceBuffer<scalar>& Uz,
+                                       const DeviceBuffer<scalar>* rhoBnd);
+
+// stored[k] = refValue on the faces where mask is nonzero: a fixedValue condition carried as a mixed one with valueFraction
+// 1, whose updateCoeffs (operator==) moves the stored value the momentum assembly's fvc::grad(U) reads
+void deviceStoreRefValues(const DeviceVectorBoundary& dbU,
+                          const DeviceBuffer<label>& mask,
+                          DeviceBuffer<scalar> (&stored)[3]);
+
+// refValue[k] = a[k] + b[k]/rho on the faces where mask is nonzero (swirlFlowRateInletVelocity under a mass flux)
+void deviceSetRefValuesOverRho(DeviceVectorBoundary& dbU,
+                               const DeviceBuffer<label>& mask,
+                               const DeviceBuffer<scalar> (&a)[3],
+                               const DeviceBuffer<scalar> (&b)[3],
+                               const DeviceBuffer<scalar>& rho);
 // ub = stored on the faces of mask, unchanged elsewhere
 void deviceStoredMaskedValues(const DeviceBuffer<label>& mask,
                               const DeviceBuffer<scalar>* const* stored,

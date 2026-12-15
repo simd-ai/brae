@@ -53,6 +53,30 @@ inline std::vector<std::pair<scalar, scalar>> parseFanTable(const std::string& t
     return out;
 }
 
+// An inline table entry's tokens, `table [N] ( (x y) ... )` (Table.C:44-56, ListIO.C): the leading word and a
+// list size are not data. Sorted by x as parseFanTable sorts.
+inline std::vector<std::pair<scalar, scalar>> parseFanTableTokens(const std::vector<std::string>& toks)
+{
+    std::size_t k = 0;
+    if (k < toks.size() && toks[k] == "table") ++k;
+    if (k + 1 < toks.size() && toks[k] != "(" && toks[k + 1] == "(") ++k;   // a list size
+    std::vector<scalar> nums;
+    for (; k < toks.size(); ++k)
+    {
+        if (toks[k] == "(" || toks[k] == ")") continue;
+        std::size_t used = 0;
+        const scalar v = std::stod(toks[k], &used);
+        if (used != toks[k].size())
+            throw std::runtime_error("brae: fanPressure: the inline fanCurve table holds `" + toks[k]
+                                     + "`, which is not a number.");
+        nums.push_back(v);
+    }
+    std::vector<std::pair<scalar, scalar>> out;
+    for (std::size_t i = 0; i + 1 < nums.size(); i += 2) out.push_back({nums[i], nums[i+1]});
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
+}
+
 // One entry per patch whose p field says `type fanPressure`. timeDir is the directory the p field was
 // read from, so a restart picks up the same boundary specification the run is actually using.
 inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
@@ -84,6 +108,11 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                                          "requires (fanPressure is a totalPressure). brae wrote p0 as `inletValue` "
                                          "before 2026-11-19: rename that entry to `p0`.");
             e.p0    = b->scalarOr("p0", 0.0);
+            // `direction` has no default: the dictionary constructor reads it with fanFlowDirectionNames_.get
+            // (fanPressureFvPatchScalarField.C:91), and OpenFOAM stops when it is missing. brae took `in`.
+            if (!b->find("direction"))
+                throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has no `direction` entry, which "
+                                         "OpenFOAM requires (`in` or `out`, fanPressureFvPatchScalarField.C:91).");
             const std::string dirw = b->wordOr("direction", "in");
             if (dirw != "in" && dirw != "out")
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has direction '" + dirw
@@ -99,20 +128,29 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
             // OpenFOAM's output, or brae's, carries. The second was refused here as having no fanCurve entry.
             const FoamDict* fc = b->subDict("fanCurve");
             std::string ftype;
+            // ...or inline, `fanCurve table ((0 0) (0.01 20));`: Table.C:44-56 skips the leading word and reads
+            // the list from the same entry
+            const std::vector<std::string>* inlineCurve = fc ? nullptr : b->find("fanCurve");
+            const bool inlineTable = inlineCurve && inlineCurve->size() > 1 && inlineCurve->front() == "table";
             if (fc) ftype = fc->wordOr("type", "table");
+            else if (inlineTable) ftype = "table";
             else
             {
                 ftype = b->wordOr("fanCurve", "");
                 fc = ftype.empty() ? nullptr : b->subDict("fanCurveCoeffs");
             }
-            if (!fc)
+            if (inlineTable)
+            {
+                e.curve = parseFanTableTokens(*inlineCurve);
+            }
+            else if (!fc)
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has no `fanCurve` entry (neither "
                                          "`fanCurve { ... }` nor `fanCurve <type>;` with `fanCurveCoeffs { ... }`).");
             if (ftype != "table" && ftype != "tableFile")
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has fanCurve type '"
                                          + ftype + "'; only `table` is implemented.");
-            std::string file = fc->wordOr("file", "");
-            if (!file.empty())
+            std::string file = fc ? fc->wordOr("file", "") : std::string();
+            if (!inlineTable && !file.empty())
             {
                 for (char& c : file) if (c == '"') c = ' ';
                 const std::size_t a = file.find_first_not_of(" \t");
@@ -128,14 +166,18 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 const std::string txt((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
                 e.curve = parseFanTable(txt);
             }
-            else
+            else if (!inlineTable)
             {
-                // inline `values ((0 20) (0.0023 10) ...)`: scalarListOr already returns every numeric
-                // token in order, which is the (flowRate, deltaP) sequence.
-                const std::vector<scalar> n = fc->scalarListOr("values", {});
-                for (std::size_t i = 0; i + 1 < n.size(); i += 2) e.curve.push_back({n[i], n[i+1]});
-                std::sort(e.curve.begin(), e.curve.end(),
-                          [](const auto& a, const auto& b) { return a.first < b.first; });
+                // `values ((0 20) (0.0023 10) ...)`, or `values N (...)` as OpenFOAM writes it (Table.C:116,
+                // a List's size first). scalarListOr returned EVERY number, the size included, so a restart from
+                // OpenFOAM's own write read `values 2 ((0 0) (0.01 20))` as the points (2 0) (0 0.01).
+                const std::vector<std::string>* v = fc->find("values");
+                if (v)
+                {
+                    std::vector<std::string> toks{"table"};
+                    toks.insert(toks.end(), v->begin(), v->end());
+                    e.curve = parseFanTableTokens(toks);
+                }
             }
 
             if (e.curve.size() < 2)

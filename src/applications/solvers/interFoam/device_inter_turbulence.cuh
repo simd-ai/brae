@@ -74,6 +74,10 @@ struct DeviceInterTurbulence
     DeviceBuffer<scalar> nutWfCsBnd;
     DeviceBuffer<scalar> nutWfRoughCmu25Bnd;
     bool nutkRoughNoHistory = false;
+    // atmNutkWallFunction's per-face z0 and boundNut (KOmegaSSTInput::nutWfAtmZ0Bnd), filled when a wall carries it
+    bool hasAtmWall = false;
+    DeviceBuffer<scalar> nutWfAtmZ0Bnd;
+    DeviceBuffer<label> nutWfAtmBoundNutBnd;
     // wall-face order -> boundary-face index, the order buildDeviceWallData decided
     DeviceBuffer<label> wallFaceOfBnd;
     int nWallFaces = 0;

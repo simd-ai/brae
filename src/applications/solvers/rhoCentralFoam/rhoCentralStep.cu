@@ -190,12 +190,32 @@ struct PatchTransforms
     const char *rhoConstraint, *TseedOwn;
 };
 
+// gradientEnergy's evaluate (fixedGradientFvPatchField::evaluate on e): e_b = e_P + gradient/deltaCoeffs, with
+// gradient = Cpv(p_b, Tw)*Tw.snGrad() + deltaCoeffs*(he(p_b, Tw) - he(p_b, Tw)) (gradientEnergyFvPatchScalarField.C:
+// 111-116). Tw.snGrad() is a fixedGradient T's gradient (fixedGradientFvPatchField.H:204-207), 0 on a zeroGradient T;
+// the two he are one mixture's same arithmetic under pureMixture, so their difference is exactly 0. A zeroGradient T
+// keeps e_b = e_P to the bit (e_P + 0/deltaCoeffs).
+__device__ __forceinline__
+scalar gradientEnergyFace(
+    scalar eCell,
+    scalar pB,
+    scalar Tw,
+    scalar gradT,
+    scalar dc,
+    const GasCoeffs& gas)
+{
+    const scalar g = __dmul_rn(gasCv(pB, Tw, gas), gradT) + __dmul_rn(dc, scalar(0));
+    return eCell + g/dc;
+}
+
 // ioCount: the inletOutlet diagnostic, over the faces where U, p or T is inletOutlet -- [0] the face-steps whose phi was
-// negative (inflow), [1] all of them
+// negative (inflow), [1] all of them. gradT and dcT (null when no T patch is fixedGradient): T's refGrad and deltaCoeffs,
+// for gradientEnergy's e_b on a face whose T does not fix its value
 __global__ void patchKernel(int nB, int slot, GasCoeffs gas, int ctrl, const label* __restrict__ bCell,
                             const int* __restrict__ TfixesValue, const scalar* __restrict__ eCell, PatchState B,
                             PatchTransforms X, int* __restrict__ status, const scalar* __restrict__ phiB,
-                            const char* __restrict__ ioFace, unsigned long long* __restrict__ ioCount)
+                            const char* __restrict__ ioFace, unsigned long long* __restrict__ ioCount,
+                            const scalar* __restrict__ gradT, const scalar* __restrict__ dcT)
 {
     const int k = blockIdx.x*blockDim.x + threadIdx.x;
     if (k >= nB) return;
@@ -212,9 +232,12 @@ __global__ void patchKernel(int nB, int slot, GasCoeffs gas, int ctrl, const lab
         B.Uy[k] = Ub.y;
         B.Uz[k] = Ub.z;
     }
+    const scalar Tseed = X.TseedOwn[k] ? B.T[k] : B.TbEval[k];
+    const scalar eP = (gradT && !TfixesValue[k] && !X.TseedOwn[k])
+                    ? gradientEnergyFace(eCell[c], B.p[k], B.TbEval[k], gradT[k], dcT[k], gas)
+                    : eCell[c];
     const PatchNew b = updatePatchFace(TfixesValue[k], patchRhoMid(X.rhoConstraint[k], X.rhoC[c], B.rho[k], ctrl),
-                                       B.Ux[k], B.Uy[k], B.Uz[k], eCell[c], X.TseedOwn[k] ? B.T[k] : B.TbEval[k],
-                                       B.p[k], gas);
+                                       B.Ux[k], B.Uy[k], B.Uz[k], eP, Tseed, B.p[k], gas);
     B.rhoUx[k] = b.rhoUx;
     B.rhoUy[k] = b.rhoUy;
     B.rhoUz[k] = b.rhoUz;
@@ -236,6 +259,38 @@ __global__ void fixedEnergyFaceKernel(int n, const label* __restrict__ faces, Ga
     if (i >= n) return;
     const label k = faces[i];
     eB[k] = gasEs(pB[k], Tref[k], gas);
+}
+
+// e's patch coefficients at the e matrix's construction (rhoCentralFoam.C:273-277), where gradientEnergy's and
+// mixedEnergy's updateCoeffs run Tw.evaluate() on the cells' T of the first thermo.correct() (Tw here) with p_b still the
+// step before's: on a face whose T is not a transform, eGrad = Cpv(p_b, Tw)*Tw.snGrad() (a zeroGradient or fixedGradient
+// T's gradient, gradientEnergyFvPatchScalarField.C:111-116) or Cpv(p_b, Tw)*Tw.refGrad() (a mixed T,
+// mixedEnergyFvPatchScalarField.C:122-128), the deltaCoeffs*(he - he) term exactly 0 under pureMixture; and on a mixed T
+// face eRef = he(p_b, Tw.refValue()) (:121). refGradT is T's refGrad: a fixedGradient's gradient, a mixed's refGrad, 0
+// elsewhere.
+__global__
+void energyBoundaryKernel(
+    int nB,
+    GasCoeffs gas,
+    const label* __restrict__ Ttype,
+    const char* __restrict__ TseedOwn,
+    const scalar* __restrict__ pB,
+    const scalar* __restrict__ Tw,
+    const scalar* __restrict__ refGradT,
+    const scalar* __restrict__ refValueT,
+    scalar* __restrict__ eGrad,
+    scalar* __restrict__ eRef)
+{
+    const int k = blockIdx.x*blockDim.x + threadIdx.x;
+    if (k >= nB) return;
+    if (TseedOwn[k])
+    {
+        eGrad[k] = 0;
+        eRef[k] = 0;
+        return;
+    }
+    eGrad[k] = __dmul_rn(gasCv(pB[k], Tw[k], gas), refGradT[k]) + scalar(0);
+    eRef[k] = (Ttype[k] == 5) ? gasEs(pB[k], refValueT[k], gas) : scalar(0);
 }
 
 // the control inletOutletInverted: the switch fed -phi
@@ -503,6 +558,27 @@ public:
             }
         dbP_ = buildDeviceBoundary(pf.p, cs.patches, cs.g);
         dbT_ = buildDeviceBoundary(pf.T, cs.patches, cs.g);
+        // the freestream family's valueFraction as OpenFOAM's dictionary constructors set it, 1 on freestreamVelocity
+        // (freestreamVelocityFvPatchVectorField.C:55) and 0 on freestreamPressure (freestreamPressureFvPatchScalar
+        // Field.C:61), before any update: step one's fvc::grad(U) (:221) takes U's mixed snGrad with it. The shared
+        // builder seeds 0.5 (fv_patch_field.cuh, MixedPatchField), which its other callers update before any read.
+        // Measured on the row fixture (Arrhenius 6708149): with 0.5, p 2.4e-05 off OpenFOAM's after 200 steps.
+        if (cs.fsU || cs.fsP)
+        {
+            const std::vector<label> fsU = dbU_.comp[0].freestreamMask.host();
+            for (int c = 0; c < 3; ++c)
+            {
+                std::vector<scalar> vf = dbU_.comp[c].valueFraction.host();
+                for (label k = 0; k < nB; ++k)
+                    if (fsU[static_cast<std::size_t>(k)]) vf[static_cast<std::size_t>(k)] = 1;
+                dbU_.comp[c].valueFraction.copyFrom(vf);
+            }
+            const std::vector<label> fsP = dbP_.freestreamMask.host();
+            std::vector<scalar> vfP = dbP_.valueFraction.host();
+            for (label k = 0; k < nB; ++k)
+                if (fsP[static_cast<std::size_t>(k)]) vfP[static_cast<std::size_t>(k)] = 0;
+            dbP_.valueFraction.copyFrom(vfP);
+        }
         if (dbP_.n != nB || dbT_.n != nB || dbU_.comp[0].n != nB)
             throw std::runtime_error("brae rhoCentralFoam: the device boundary's face layout is not the case's.");
         {
@@ -620,6 +696,17 @@ public:
             slip_->emulate(dbU_, F_.Ux, F_.Uy, F_.Uz);
             if (slip_->smoluchowski()) vis_->setMixedEnergyRef(&slip_->eRef());
         }
+        // a fixedGradient or plain mixed T (gradientEnergy, mixedEnergy on e): the e corrector's gradient and, for a mixed
+        // T, its refValue, formed at every e matrix's construction (stepViscous). A mixed T beside smoluchowskiJumpT is
+        // refused (rhoCentralControls.cu)
+        if (vis_ && (cs.Tgradient || cs.Tmixed))
+        {
+            TwMat_.resize(nB);
+            eGradE_.resize(nB);
+            eRefE_.resize(nB);
+            vis_->setEnergyGradient(&eGradE_);
+            if (cs.Tmixed) vis_->setMixedEnergyRef(&eRefE_);
+        }
         cudaCheck(cudaDeviceSynchronize(), "rhoCentralFoam upload");
         bytes_ = brae::detail::devicePool().mallocBytes() - brae::detail::devicePool().freedBytes() - pool0;
     }
@@ -676,9 +763,10 @@ public:
                                     uR_.data(), rhoConstraint_.data(), TseedOwn_.data()};
             patchKernel<<<blocksFor(nB), kTPB>>>(nB, pending_, cs.gas, control_, bCell_.data(), TfixesValue_.data(),
                                                  F.e.data(), B, X, status_.data(), X_.phiB.data(), ioFace_.data(),
-                                                 ioCount_.data());
+                                                 ioCount_.data(), gradT(), dbT_.deltaCoeffs.data());
             cudaCheck(cudaGetLastError(), "rhoCentral patches");
             updatePressureBoundaries(deltaT);
+            if (cs.fsP) updateFreestream(2);           // freestreamPressure's updateCoeffs, on U's patch values
             deviceBCValue(dbP_, F.p, F.pB);             // :287
             rhoBKernel<<<blocksFor(nB), kTPB>>>(nB, F.psiB.data(), F.pB.data(), F.rhoB.data());   // :288
             cudaCheck(cudaGetLastError(), "rhoCentral rho_b");
@@ -850,12 +938,66 @@ public:
                                          F_.psiB, deltaT, control_ != controlWaveVolumeFlux);
     }
 
+    // the freestream family's valueFraction (deviceUpdateMixedFreestream, the shared update): which 1 freestreamVelocity
+    // on U, 2 freestreamPressure on p; Up the patch velocity as the boundary buffers hold it now
+    void updateFreestream(int which)
+    {
+        deviceUpdateMixedFreestream(
+            dbU_,
+            dbP_,
+            X_.phiB,
+            F_.Ux,
+            F_.Uy,
+            F_.Uz,
+            nullptr,
+            which,
+            &F_.UxB,
+            &F_.UyB,
+            &F_.UzB);
+    }
+
+    // flowRateInletVelocity (the volumetric form): OpenFOAM keeps the file's `value` until the first updateCoeffs, which
+    // U.correctBoundaryConditions() at :232 runs, and then sets -n*Q/gSum(magSf) (flowRateInletVelocity
+    // FvPatchVectorField.C:195-196, through :208-210 updateValues(one{})); with a constant rate on a static mesh (the
+    // others refused, rhoCentralControls.cu) every later update gives the same value. The host patch field's
+    // updateFromDensity is that arithmetic; its values become the faces' refValue.
+    void applyFlowRateInlets()
+    {
+        const Case& cs = cs_;
+        std::vector<scalar> ref[3];
+        for (int c = 0; c < 3; ++c) ref[c] = dbU_.comp[c].refValue.host();
+        label k0 = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+        {
+            fvPatchField<vector>& b = *pf_->U.boundary[pi];
+            const label n = cs.patches[pi].size;
+            if (b.isFlowRateInlet() && !b.flowRateIsMass())
+            {
+                b.updateFromDensity(std::vector<scalar>{});
+                const std::vector<vector> v = b.value();
+                for (label i = 0; i < n; ++i)
+                {
+                    ref[0][static_cast<std::size_t>(k0 + i)] = v[static_cast<std::size_t>(i)].x;
+                    ref[1][static_cast<std::size_t>(k0 + i)] = v[static_cast<std::size_t>(i)].y;
+                    ref[2][static_cast<std::size_t>(k0 + i)] = v[static_cast<std::size_t>(i)].z;
+                }
+            }
+            k0 += n;
+        }
+        for (int c = 0; c < 3; ++c) dbU_.comp[c].refValue.copyFrom(ref[c]);
+        frDone_ = true;
+    }
+
     // :195's phi decides every inletOutlet face of U, T and p before its evaluation (inletOutletFvPatchField::
     // updateCoeffs); the controls feed the switch another flux
     void switchInletOutlet()
     {
         const Case& cs = cs_;
         const int nB = cs.nB;
+        if (cs.frU && !frDone_) applyFlowRateInlets();
+        // freestreamVelocity's updateCoeffs inside U.correctBoundaryConditions() at :232: Up is the patch's own value as
+        // its last evaluate left it (freestreamVelocityFvPatchVectorField.C:104-106), held in the boundary buffers
+        if (cs.fsU) updateFreestream(1);
         // pressureInletOutletVelocity (milestone K): U.correctBoundaryConditions() at :232 updates it on this step's phi
         // (directionMixed, valueFraction neg(phi)*(I - nn)), on the cells' U as the explicit update left it
         if (cs.piovU && control_ != controlMotionPiovStatic)
@@ -931,7 +1073,8 @@ public:
                                 uR_.data(), rhoConstraint_.data(), TseedOwn_.data()};
         patchKernel<<<blocksFor(nB), kTPB>>>(nB, pending_, cs_.gas, control_, bCell_.data(), TfixesValue_.data(),
                                              F.e.data(), B, X, status_.data(), X_.phiB.data(), ioFace_.data(),
-                                             countInletOutlet ? ioCount_.data() : nullptr);
+                                             countInletOutlet ? ioCount_.data() : nullptr, gradT(),
+                                             dbT_.deltaCoeffs.data());
         cudaCheck(cudaGetLastError(), "rhoCentral patches");
     }
 
@@ -1003,6 +1146,9 @@ public:
         if (turb_ && control_ == controlRasCorrectFirst) correctTurbulence(rDeltaT, rep);   // the control
         ph.reset();
         ph.emplace("step: solve U (assembly, smoothSolver)");
+        // the U matrix's construction updates U's patches again (fvMatrix's constructor, psi.boundaryFieldRef().
+        // updateCoeffs()): freestreamVelocity's valueFraction from the patch values :232 left
+        if (cs.fsU) updateFreestream(1);
         vis_->solveU(F, dbU_, rDeltaT, rep, cs.lts ? &rDT_ : nullptr);        // :234-244
         ph.reset();
         ph.emplace("step: energy explicit, T's BCs");
@@ -1031,6 +1177,16 @@ public:
             deviceBCValue(dbT_, F.T, TbEval_);
             slip_->keepTb(TbEval_);
         }
+        // gradientEnergy's gradient and mixedEnergy's refValue and refGrad at the e matrix's construction: Tw evaluated
+        // on the cells' T of the first thermo.correct(), p_b the step before's
+        if (cs.Tgradient || cs.Tmixed)
+        {
+            deviceBCValue(dbT_, F.T, TwMat_);
+            energyBoundaryKernel<<<blocksFor(nB), kTPB>>>(nB, cs.gas, dbT_.bcType.data(), TseedOwn_.data(), F.pB.data(),
+                                                          TwMat_.data(), dbT_.refGrad.data(), dbT_.refValue.data(),
+                                                          eGradE_.data(), eRefE_.data());
+            cudaCheck(cudaGetLastError(), "gradientEnergy and mixedEnergy coefficients");
+        }
         // e's matrix: its construction's updateCoeffs ran Tw.evaluate() on every T patch (fixed-, gradient- and
         // mixedEnergy alike), on the cells' T of the first thermo.correct(), BEFORE turbulence->alphaEff() was called
         // -- the order OpenFOAM's build evaluates `fvm::ddt(rho, e) - fvc::ddt(rho, e) - fvm::laplacian(alphaEff, e)`
@@ -1054,6 +1210,7 @@ public:
         if (nB)
         {
             updatePressureBoundaries(deltaT);
+            if (cs.fsP) updateFreestream(2);   // freestreamPressure's updateCoeffs, on U's patch values after the U solve
             deviceBCValue(dbP_, F.p, F.pB);                                   // :287
             rhoBKernel<<<blocksFor(nB), kTPB>>>(nB, F.psiB.data(), F.pB.data(), F.rhoB.data());   // :288
             cudaCheck(cudaGetLastError(), "rhoCentral rho_b");
@@ -1355,6 +1512,7 @@ private:
     DeviceBuffer<unsigned long long> ioCount_;
     DeviceBuffer<scalar> phiCtrl_;   // the controls' switch flux: -phi, or the step before's phi
     bool lagPrimed_ = false;
+    bool frDone_ = false;   // flowRateInletVelocity's value set (the first :232)
     DeviceBuffer<scalar> Told_, TbEval_, coCell_;
     std::unique_ptr<ViscousCorrectors> vis_;   // mu > 0 (milestone G)
     std::unique_ptr<SlipWalls> slip_;          // maxwellSlipU and smoluchowskiJumpT (milestone I)
@@ -1378,6 +1536,11 @@ private:
     }
     DeviceBuffer<scalar> muLamC_, muLamB_;
     DeviceBuffer<scalar> TbGamma_;
+    // gradientEnergy and mixedEnergy on e (a fixedGradient or plain mixed T): Tw at the e matrix's construction, the
+    // gradient (or refGrad) and the mixed refValue it forms there
+    DeviceBuffer<scalar> TwMat_, eGradE_, eRefE_;
+    // T's refGrad, for gradientEnergy's e_b in the patch update: null when no T patch is fixedGradient
+    const scalar* gradT() const { return cs_.Tgradient ? dbT_.refGrad.data() : nullptr; }
     DeviceBuffer<label> tpFaces_, ttFaces_, wtFaces_;   // the nozzle boundaries (milestone H)
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
     bool tpRhoAny_ = false;

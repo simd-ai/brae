@@ -4,10 +4,12 @@
 #include <filesystem>
 #include "inter_phase_time.cuh"
 #include "inter_driver_cpp.cuh"
+#include "inter_uniform_fixed_value_cpp.cuh"
 #include "inter_amr_cpp.cuh"
 #include "inter_correct_phi_cpp.cuh"
 #include "inter_solve_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "time_controls.cuh"
 #include "foam_field_reader.cuh"
@@ -1457,6 +1459,9 @@ RunReport runInterFoam(
                     // step has just moved the flux: measured on damBreak, alpha 8.4e-11 from OpenFOAM
                     // and the p_rgh residuals 5e-07 from step two without it, 1.2e-12 with.
                     updateVelocityPatchesFromCells(f.U, patches);
+                    // ...and a freestreamVelocity's valueFraction, from its own stored value
+                    // (inter_freestream_cpp.cuh)
+                    updateFreestreamValueFraction(f.U.boundary, f.U, patches);
 
                     // UEqn.H uses mixture.surfaceTensionForce(), which reads the K the LAST
                     // mixture.correct() left -- it does not recompute one. An extra pass here would
@@ -1620,6 +1625,11 @@ RunReport runInterFoam(
                     // brae's largest velocity was 1.9e-04 m/s against OpenFOAM's 0.21 -- U 100% out, with
                     // no notice. waterChannel's volumetric inlet carries no `value`, so its constructor
                     // had already built the right one.
+                    // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh)
+                    updateUniformFixedValueTables(f.U, rep.time);
+                    // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms
+                    // its own: its updateCoeffs ends in operator==, so the stored value moves here
+                    f.U.evaluateBoundaryWhere([&](std::size_t pi) { return f.U.boundary[pi]->startPending(); });
                     for (std::size_t pi = 0; pi < patches.size(); ++pi)
                     {
                         if (f.U.boundary[pi]->isFlowRateInlet())
@@ -1654,6 +1664,9 @@ RunReport runInterFoam(
                                                               g.Sf(), g.magSf());
                         }
                     }
+                    // ...and the flow-rate outlets' and the extrapolated flowRateInletVelocity's, from the cells as the
+                    // step starts (ScaledProfileVelocityPatchField)
+                    updateScaledProfilePatches(f.U, f.rhoBnd, patches);
                     // ...and a cold start's U.oldTime(), created by this first assembly's fvm::ddt with the
                     // patch values updateCoeffs has just left -- see UOldCreationPending
                     if (cnDdt && UOldCreationPending)
@@ -1769,6 +1782,10 @@ RunReport runInterFoam(
                     pin.controlIgnoreUpdatedLag = opmvIgnoreLag;
                     pin.uUpdateCoeffsFromCells = [&]()
                     {
+                        // ...and a freestreamVelocity's, from the value the last evaluate left on the patch
+                        updateFreestreamValueFraction(f.U.boundary, f.U, patches);
+                        // ...and the flow-rate outlets', from the corrected cells
+                        updateScaledProfilePatches(f.U, f.rhoBnd, patches);
                         if (opmvFrozen) return;
                         for (std::size_t pi = 0; pi < patches.size(); ++pi)
                         {

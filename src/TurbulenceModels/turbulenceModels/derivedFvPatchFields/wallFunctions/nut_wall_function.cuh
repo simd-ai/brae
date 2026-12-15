@@ -18,7 +18,8 @@ namespace brae {
 // NutkRough is appended so the existing codes keep their values. The kOmegaSST closures carry it on both
 // loops -- the host's correctNutField (kOmegaSST_cpp.cu) and the device's wallNutDispatchKernel (kOmegaSST.cu,
 // through nutkRoughWallValue below); kEpsilon's reader refuses it before any closure is built.
-enum class NutWall { Nutk = 0, Spalding = 1, Blended = 2, NutU = 3, LowRe = 4, NutkRough = 5 };
+// AtmNutk is appended the same way: the kOmegaSST closures carry it on both loops (atmNutkWallValue below).
+enum class NutWall { Nutk = 0, Spalding = 1, Blended = 2, NutU = 3, LowRe = 4, NutkRough = 5, AtmNutk = 6 };
 
 // Single source of truth for the OF nutkWallFunction value (the log-law wall viscosity, 0 in the viscous sublayer).
 // Shared by the host nutkWallFunction below AND the device wall kernels (kEpsilon wallFnKernel/boundaryNutKernel,
@@ -81,21 +82,60 @@ BRAE_HD inline scalar nutkRoughWallValue(
     return (lo > scalar(0.5)*limiting) ? lo : scalar(0.5)*limiting;
 }
 
+// atmNutkWallFunction's calcNut for ONE face, line by line (atmNutkWallFunctionFvPatchScalarField.C:89-103): uStar,
+// then yPlus = uStar*y/nu, Edash = (y + z0)/z0, nut = nu*(yPlus*kappa/log(max(Edash, 1 + 1e-4)) - 1), and with
+// boundNut max(nut, 0). No yPlusLam switch and no blending: calcNut consults neither. Cmu25 is pow025(Cmu)
+// (Scalar.H:368-371), sqrt(sqrt(Cmu)), the patch's own Cmu; max is Foam::max's comparison.
+BRAE_HD inline scalar atmNutkWallValue(
+    scalar Cmu25,
+    scalar kNearWall,
+    scalar y,
+    scalar nu,
+    scalar z0,
+    scalar kappa,
+    bool boundNut)
+{
+    const scalar uStar = Cmu25*sqrt(kNearWall);
+    const scalar yPlus = uStar*y/nu;
+    const scalar Edash = (y + z0)/z0;
+    const scalar m = (Edash > scalar(1 + 1e-4)) ? Edash : scalar(1 + 1e-4);
+    const scalar nutw = nu*(yPlus*kappa/log(m) - scalar(1));
+    if (boundNut)
+    {
+        return (nutw > scalar(0)) ? nutw : scalar(0);
+    }
+    return nutw;
+}
+
 // atmNutkWallFunction (OpenFOAM atmosphericModels): atmospheric ROUGH-wall nut using surface roughness length z0.
 // Same k-based friction velocity as nutk (yPlus = Cmu^0.25*sqrt(k)*y/nu) but the log uses the roughness blend
 // Edash = (y+z0)/z0 instead of the smooth-wall E*yPlus, and there is no viscous-sublayer cut-off:
 //   nut = nu*(yPlus*kappa/log(max(Edash, 1+1e-4)) - 1);  boundNut -> max(nut, 0)  (OF atmNutkWallFunction.C).
 BRAE_HD inline scalar atmNutkWallFunctionValue(scalar yPlus, scalar y, scalar z0, scalar nu, scalar kappa, bool boundNut)
 {
-    const scalar Edash = (y + z0) / fmax(z0, scalar(1e-300));
+    // no floor on z0: OpenFOAM's has none (.C:96), and its z0 of 0 makes Edash infinite and the wall nut -nu
+    const scalar Edash = (y + z0) / z0;
     const scalar nutw  = nu * (yPlus * kappa / log(fmax(Edash, scalar(1.0 + 1e-4))) - scalar(1.0));
     return boundNut ? fmax(nutw, scalar(0.0)) : nutw;
 }
-// Wall nut for the k-based family: z0>0 selects atmNutkWallFunction (rough), else nutkWallFunction (smooth log law).
-BRAE_HD inline scalar kBasedWallNut(scalar yPlus, scalar y, scalar z0, bool atmBoundNut, scalar nu, scalar yplLam, scalar kappa, scalar E)
+// atmNutkWallFunction on the k-based path's walls: whether the walls carry it (the nut patch TYPE), and the dictionary's z0
+// and boundNut (atmNutkWallFunctionFvPatchScalarField.C:150-161). The law is selected by the type, not by z0 > 0: OpenFOAM
+// reads a z0 within 1e-300 of zero as 0 (Scalar.C:104-109) and runs the law on it, Edash infinite and the wall nut -nu.
+// On the bc_rows atmNutkWallFunction arm nut_walls_unbounded (z0 uniform 1e-300, OpenFOAM's 0) a selection by z0 > 0 runs
+// nutkWallFunction's smooth law. CONTROL BRAE_CONTROL_ATM_SELECT_BY_Z0=1 (selectNutWall): by z0 > 0, as before
+struct AtmNutkWall
 {
-    return (z0 > scalar(0.0)) ? atmNutkWallFunctionValue(yPlus, y, z0, nu, kappa, atmBoundNut)
-                              : nutkWallFunctionValue(yPlus, nu, yplLam, kappa, E);
+    bool   on = false;
+    scalar z0 = 0;
+    bool   boundNut = false;
+};
+
+// Wall nut for the k-based family: atmNutkWallFunction (rough) on the walls that carry it, else nutkWallFunction (smooth
+// log law)
+BRAE_HD inline scalar kBasedWallNut(scalar yPlus, scalar y, AtmNutkWall atm, scalar nu, scalar yplLam, scalar kappa, scalar E)
+{
+    return atm.on ? atmNutkWallFunctionValue(yPlus, y, atm.z0, nu, kappa, atm.boundNut)
+                  : nutkWallFunctionValue(yPlus, nu, yplLam, kappa, E);
 }
 
 // Velocity-based wall nut, SINGLE source of truth shared by the momentum wall kernels (spaldingNutKernel/
@@ -236,8 +276,7 @@ __device__ inline scalar wallProductionG0(
     scalar Cmu25,
     scalar kappa,
     scalar E,
-    scalar atmZ0,        // >0 -> atmNutkWallFunction (rough) for the k-based path; 0 -> nutkWallFunction (smooth)
-    bool   atmBoundNut,
+    AtmNutkWall atm,     // on -> atmNutkWallFunction (rough) for the k-based path; off -> nutkWallFunction (smooth)
     int nutWall)
 {
     const scalar dux = (wux[wf]-Ux[c])*dc, duy = (wuy[wf]-Uy[c])*dc, duz = (wuz[wf]-Uz[c])*dc;
@@ -245,8 +284,8 @@ __device__ inline scalar wallProductionG0(
     scalar nutw;
     if (nutWall == 4)                                        // nutLowReWallFunction: calcNut() is Zero,
         nutw = scalar(0.0);                                  // unconditionally (OF .C:38-42)
-    else if (nutWall == 0)                                   // k-based: nutk (smooth) or atmNutk (rough, z0>0)
-        nutw = kBasedWallNut(yPlusWall(Cmu25, y, kc, nu), y, atmZ0, atmBoundNut, nu, yplLam, kappa, E);
+    else if (nutWall == 0)                                   // k-based: nutk (smooth) or atmNutk (rough, atm.on)
+        nutw = kBasedWallNut(yPlusWall(Cmu25, y, kc, nu), y, atm, nu, yplLam, kappa, E);
     else if (nutWall == 3)                                   // nutUWallFunction (log-law yPlus, stepwise)
     {
         const scalar magUp = magG / fmax(dc, scalar(1e-300));

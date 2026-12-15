@@ -90,8 +90,7 @@ inline void selectNutWall(
     bool                        sa,
     const std::string&          modelName,
     NutWall&                    nutWall,
-    scalar&                     atmZ0,
-    bool&                       atmBoundNut)
+    AtmNutkWall&                atmNutk)
 {
 
             std::string wallFnSeen;   // the first wall function seen; a second, different one refuses
@@ -125,10 +124,17 @@ inline void selectNutWall(
                 else if (pb.type == "nutUWallFunction") { nutWall = NutWall::NutU; }
                 else if (pb.type == "atmNutkWallFunction")   // atmospheric rough-wall nut (k-based path + roughness z0)
                 {
-                    atmZ0 = pb.ablZ0;               // roughness length (from `z0` / $z0 include)
-                    atmBoundNut = pb.atmBoundNut;  // clamp nut>=0 option
+                    // the law by the patch type, a z0 of 0 included (AtmNutkWall): OpenFOAM's calcNut takes the patch's z0
+                    // whatever it is (atmNutkWallFunctionFvPatchScalarField.C:44-107), and a case's z0 1e-300 reads as 0
+                    // (TokenStream::nextScalar). CONTROL BRAE_CONTROL_ATM_SELECT_BY_Z0=1: only where z0 > 0, nutkWallFunction's
+                    // smooth law elsewhere, as before (the bc_rows nut_walls_unbounded arm, simpleFoam p 1.299e+03 off
+                    // OpenFOAM's, Arrhenius 6715595; 7.7e-10 by the type, 6715584)
+                    static const bool atmByZ0 = std::getenv("BRAE_CONTROL_ATM_SELECT_BY_Z0") != nullptr;
+                    atmNutk.on = !atmByZ0 || pb.ablZ0 > scalar(0);
+                    atmNutk.z0 = pb.ablZ0;               // roughness length (from `z0` / $z0 include)
+                    atmNutk.boundNut = pb.atmBoundNut;   // clamp nut>=0 option
                     printf("  nut wall function: atmNutkWallFunction (rough, z0=%g, boundNut=%s) on %s per the BC\n",
-                           (double)atmZ0, atmBoundNut ? "true" : "false", modelName.c_str());
+                           (double)atmNutk.z0, atmNutk.boundNut ? "true" : "false", modelName.c_str());
                 }
                 // nutLowReWallFunction: OF's calcNut() returns Zero UNCONDITIONALLY
                 // (nutLowReWallFunctionFvPatchScalarField.C:38-42 is the entire function). This used to
@@ -939,7 +945,7 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             auto carried = [](const std::string& t) {
                 return t == "calculated" || t == "fixedValue" || t == "zeroGradient" || t == "slip" || t == "symmetry"
                     || t == "symmetryPlane" || t == "wedge" || t == "empty" || t == "inletOutlet" || t == "freestream"
-                    || t == "outletInlet";
+                    || t == "outletInlet" || t == "extrapolatedCalculated";
             };
             // ...which includes a `wall` patch whose nut condition is not a wall function (ctl.nutWallFnPatch): its faces are
             // evaluated the same way
@@ -961,8 +967,8 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                     throw std::runtime_error(
                         "brae: patch '" + q.name + "' resolves its nut BC to key '" + e->name + "' of type '" + e->type
                         + "', which this driver does not evaluate on a patch without a nut wall function (it carries calculated, "
-                        "fixedValue, zeroGradient, slip, symmetry, symmetryPlane, wedge, empty, inletOutlet, freestream and "
-                        "outletInlet there). Refusing rather than keeping the file's value.");
+                        "fixedValue, zeroGradient, slip, symmetry, symmetryPlane, wedge, empty, inletOutlet, freestream, "
+                        "outletInlet and extrapolatedCalculated there). Refusing rather than keeping the file's value.");
             }
         };
         // Pick the nut wall function from the 0/nut wall-patch BC TYPE (OpenFOAM does this per-BC, not by model):
@@ -971,7 +977,7 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
         // The nut wall-function family, in one place so the refusal below and guardWallFn cannot drift.
         auto isNutWallFn = [](const std::string& t) { return isNutWallFnType(t); };
         auto setNutWall = [&](const FieldData<scalar>& fd) {
-            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmZ0, ctl.atmBoundNut);
+            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmNutk);
         };
         GeometricField<scalar> k, eps, nut, ReThetat, gammaInt;   // ReThetat/gammaInt: kOmegaSSTLM transition
         if (ctl.les)   // pure LES Smagorinsky: ONLY nut (algebraic sub-grid viscosity); no k/epsilon/omega/nuTilda transport.

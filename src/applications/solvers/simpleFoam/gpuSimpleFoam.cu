@@ -517,7 +517,7 @@ int main(int argc, char** argv)
         // those two would freeze at the file `value`. Refuse them here, where the type still exists.
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
-        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true);
+        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/true);
         // surfaceNormalFixedValue's `ramp` (simpleCar's airIntake): this driver applies it at every update of U
         // (DeviceSimpleSolver::updateNormalRamps, on the time the loop below hands the solver each iteration), so the
         // reader's refusal is lifted here, on that type only, and the patch starts at ramp(startTime) as OpenFOAM's
@@ -565,8 +565,8 @@ int main(int argc, char** argv)
             }
         }
         U.evaluateBoundary();
-        // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update
-        // (DeviceSimpleSolver::applyMappedStart); the start-up flux reads it, as OpenFOAM's createPhi does
+        // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until
+        // U's first update (DeviceSimpleSolver::applyMappedStart); the start-up flux reads it, as OpenFOAM's createPhi does
         startMappedFromValue<vector>(U.boundary);
         const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
@@ -1007,6 +1007,20 @@ int main(int argc, char** argv)
         memProbe.startUp();
         // `brae check --setup`: everything above is the run's own setup; stop before its first iteration
         if (cli::checkSetupDone("simpleFoam")) return 0;
+        // nut's patch values as turbulence->validate() leaves them (simpleFoam.C:92, before the loop): correctNut on the
+        // fields as read, U's patch values the file's (GeometricField.C:500-535 evaluates nothing on reading). The first
+        // momentum assembly reads them (divDevReff's nuEff) and step() holds them until its turbulence correction, as
+        // pimpleFoam's driver has (gpuPimpleFoam.cu, validateNutBoundary). Made at that first assembly instead, a
+        // `calculated` nut patch took fvc::grad(U) with U's first update already applied: on the bc_rows channel's
+        // flowRateInletVelocity inlet (volumetricFlowRate 0.3 over 0.025 m2, value (10 0 0)), p 5.0e-04 from OpenFOAM at
+        // iteration 20 where pimpleFoam's row is 1.2e-11 (Arrhenius 6698956). CONTROL
+        // BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1: made at the first assembly, as before; the legacy update points
+        // (BRAE_CONTROL_STEADY_UPDATE_POINTS_LEGACY=1) keep that too, as they hold nothing.
+        if (std::getenv("BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY") == nullptr
+            && std::getenv("BRAE_CONTROL_STEADY_UPDATE_POINTS_LEGACY") == nullptr)
+        {
+            solver.validateNutBoundary();
+        }
         // BRAE_PHASE_TIME: start-up to here (the benchmark protocol's B) and the loop's wall time (run_timing.cuh)
         double loopStart = 0;
         if (RunTiming::on())

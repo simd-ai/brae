@@ -1,6 +1,7 @@
 // interFoam's pressure corrector -- see inter_peqn_cpp.cuh for the provenance and for the four things
 // in it that are interFoam's own.
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "fvc_reconstruct_cpp.cuh"
 #include "inter_set_rdeltat_cpp.cuh"   // interpolateRDeltaT: localEuler's face rDeltaT
 #include <cmath>
@@ -352,6 +353,94 @@ const std::vector<scalar>& namedPatchFlux(
 }
 
 
+void updateScaledProfilePatches(
+    GeometricField<vector>& U,
+    const std::vector<std::vector<scalar>>& rhoBnd,
+    const std::vector<FvPatch>& patches)
+{
+    auto cellsOf = [&](std::size_t pi)
+    {
+        const FvPatch& q = patches[pi];
+        std::vector<vector> pif(static_cast<std::size_t>(q.size));
+        for (label i = 0; i < q.size; ++i)
+        {
+            pif[static_cast<std::size_t>(i)] = U.internal[q.faceCells[i]];
+        }
+        return pif;
+    };
+    // the matched outlets after the others: each reads its inlet patch's value after the inlet's own updateCoeffs
+    // (matchedFlowRateOutletVelocityFvPatchVectorField.C:163-166)
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (std::size_t pi = 0; pi < patches.size() && pi < U.boundary.size(); ++pi)
+        {
+            auto* sp = dynamic_cast<ScaledProfileVelocityPatchField*>(U.boundary[pi].get());
+            if (!sp || (sp->kind() == ScaledProfileKind::MatchedOutlet) != (pass == 1))
+            {
+                continue;
+            }
+            // interFoam registers `rho`, the mixture's (createFields.H), so a mass rate takes its patch values
+            if (sp->mass() && (pi >= rhoBnd.size() || rhoBnd[pi].size() != static_cast<std::size_t>(patches[pi].size)))
+            {
+                throw std::runtime_error("brae interFoam: the flow-rate velocity patch `" + patches[pi].name
+                                         + "` reached its update before rho's patch values were set");
+            }
+            static const std::vector<scalar> none;
+            const std::vector<scalar>& rhoB = sp->mass() ? rhoBnd[pi] : none;
+            scalar rate = sp->rate();
+            if (sp->kind() == ScaledProfileKind::MatchedOutlet)
+            {
+                std::size_t qi = patches.size();
+                for (std::size_t q = 0; q < patches.size(); ++q)
+                {
+                    if (patches[q].name == sp->inletPatch())
+                    {
+                        qi = q;
+                    }
+                }
+                if (qi == patches.size())
+                {
+                    throw std::runtime_error("brae interFoam: matchedFlowRateOutletVelocity on patch `" + patches[pi].name
+                                             + "` names inletPatch `" + sp->inletPatch() + "`, which this mesh does "
+                                             "not have (matchedFlowRateOutletVelocityFvPatchVectorField.C:199-204)");
+                }
+                const FvPatch& in = patches[qi];
+                const std::vector<vector>& Uin = U.boundary[qi]->value();
+                rate = 0;
+                for (label i = 0; i < in.size; ++i)
+                {
+                    const vector Sf = in.nf[i]*in.magSf[i];
+                    const scalar rho = sp->mass() ? rhoBnd[qi][static_cast<std::size_t>(i)] : scalar(1);
+                    rate -= rho*(Sf.x*Uin[i].x + Sf.y*Uin[i].y + Sf.z*Uin[i].z);
+                }
+            }
+            sp->updateFromCells(cellsOf(pi), rhoB, rate);
+        }
+    }
+}
+
+
+void assignPatchesFromCellsWhileUpdated(
+    GeometricField<vector>& U,
+    const std::vector<FvPatch>& patches)
+{
+    for (std::size_t pi = 0; pi < patches.size() && pi < U.boundary.size(); ++pi)
+    {
+        const FvPatch& q = patches[pi];
+        if (q.coupled || q.type == "empty")
+        {
+            continue;
+        }
+        std::vector<vector> pif(static_cast<std::size_t>(q.size));
+        for (label i = 0; i < q.size; ++i)
+        {
+            pif[static_cast<std::size_t>(i)] = U.internal[q.faceCells[i]];
+        }
+        U.boundary[pi]->assignFromCellsWhileUpdated(pif);
+    }
+}
+
+
 void updateVelocityPatchesFromCells(
     GeometricField<vector>& U,
     const std::vector<FvPatch>& patches)
@@ -410,6 +499,9 @@ void updatePressurePatchesFromVelocity(
     const std::vector<std::vector<scalar>>* rhoBnd,
     const std::vector<FvPatch>& patches)
 {
+    // freestreamPressure's updateCoeffs in the same constructor: its valueFraction from U's patch values
+    // (inter_freestream_cpp.cuh)
+    updateFreestreamValueFraction(p_rgh.boundary, U, patches);
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         // bcCategory 7 is totalPressure, the one p_rgh patch type here that reads the velocity
@@ -1134,6 +1226,12 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
             if (in.uUpdateCoeffsFromCells && (!in.uPatchesUpdatedAtEntry || in.controlIgnoreUpdatedLag))
             {
                 in.uUpdateCoeffsFromCells();
+            }
+            // ...and the assignment `U = HbyA + ...` made above, which a fixedValue class overriding operator= keeps
+            // through the evaluate of a patch still updated() (fvPatchField::assignFromCellsWhileUpdated)
+            if (in.uPatchesUpdatedAtEntry)
+            {
+                assignPatchesFromCellsWhileUpdated(U, patches);
             }
             U.evaluateBoundary();
 

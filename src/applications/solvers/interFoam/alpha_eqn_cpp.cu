@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <string>
 #include "alpha_eqn_cpp.cuh"
+#include "interface_compression_cpp.cuh"
 #include "limitedSchemes_cpp.cuh"
 #include "cellLimitedGrad_cpp.cuh"
 #include "fv_patch_field.cuh"
@@ -504,6 +505,9 @@ void alphaEqnStep(GeometricField<scalar>&                 alpha1,
         {
             in.updateModelledBoundary();
         }
+        // interfaceCompression's updateCoeffs there too: it marks the patch updated, so the solve's evaluate
+        // below keeps the value from the cells before the solve (interface_compression_cpp.cuh)
+        updateInterfaceCompression(alpha1);
         FvScalarMatrix M = fvm::div<scalar>(in.phiCN->internal, in.phiCN->boundary, alpha1, m, patches);
 
         // fvm::ddt(alpha1), Euler, rho == 1: diag += V/dt, source += V*alpha.oldTime()/dt -- and on

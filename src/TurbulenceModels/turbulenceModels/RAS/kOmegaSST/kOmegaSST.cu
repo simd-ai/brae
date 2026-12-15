@@ -334,6 +334,9 @@ void wallNutDispatchKernel(
     const scalar* __restrict__ roughCs,
     const scalar* __restrict__ roughCmu25,
     int                        noHistory,
+    // atmNutkWallFunction: per-face z0 and boundNut; null when no face is one
+    const scalar* __restrict__ atmZ0,
+    const label*  __restrict__ atmBoundNut,
     scalar*       __restrict__ nutBnd)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -349,6 +352,19 @@ void wallNutDispatchKernel(
         // kOmegaSST_cpp.cu correctNutField's rough branch; the caller has refused a null history or Ks
         nutBnd[i] = nutkRoughWallValue(roughCmu25[i], kCell[bndCell[i]], y[i], nuFace[i],
                                        noHistory ? scalar(0) : nutPrev[i], roughKs[i], roughCs[i], kappa, E);
+        return;
+    }
+    if (kind == static_cast<int>(NutWall::AtmNutk))
+    {
+        // kOmegaSST_cpp.cu correctNutField's atmNutk branch. Only interFoam's device closure sets this kind, and it
+        // hands z0 and boundNut over whenever it does (device_inter_turbulence.cu)
+        nutBnd[i] = atmNutkWallValue(Cmu25,
+                                     kCell[bndCell[i]],
+                                     y[i],
+                                     nuFace[i],
+                                     atmZ0[i],
+                                     kappa,
+                                     atmBoundNut[i] != 0);
         return;
     }
     if (kind == static_cast<int>(NutWall::NutU) && Ucx && Ubx)
@@ -612,7 +628,7 @@ void correct(
     // nutWallFace is the STORED nut boundary, which is what omegaWallFunction's G0 reads; with it the
     // /*nutWall=*/0 literal below is inert for G0, since the stored value already carries the family.
     deviceWallOmegaG0(wall, k, *in.Ux, *in.Uy, *in.Uz, scalar(0), omega0, G0, in.co,
-                      /*nutWall=*/0, /*atmZ0=*/0.0, /*atmBoundNut=*/true, in.nuWallFace,
+                      /*nutWall=*/0, /*atm=*/AtmNutkWall{}, in.nuWallFace,
                       in.nutWallFace);
     // The wall cells' production is the wall function's, not the strain's.
     if (wall.nWF > 0)
@@ -1059,6 +1075,15 @@ void correctNut(
                     throw std::runtime_error(
                         "kOmegaSST(cuda): a nutkRoughWallFunction face needs Ks, Cs, its Cmu25 and the wall nut as "
                         "correctNut was entered (nutBndFace), one per boundary face; the caller supplied fewer.");
+                const bool atm = in.nutWfAtmZ0Bnd != nullptr;
+                if (atm && (!in.nutWfAtmBoundNutBnd
+                            || static_cast<int>(in.nutWfAtmZ0Bnd->size()) != nB
+                            || static_cast<int>(in.nutWfAtmBoundNutBnd->size()) != nB))
+                {
+                    throw std::runtime_error(
+                        "kOmegaSST(cuda): an atmNutkWallFunction face needs its z0 and boundNut, one per boundary "
+                        "face; the caller supplied fewer.");
+                }
                 DeviceBuffer<scalar> uBx, uBy, uBz;
                 deviceBCValue(dbU.comp[0], *in.Ux, uBx);
                 deviceBCValue(dbU.comp[1], *in.Uy, uBy);
@@ -1078,6 +1103,8 @@ void correctNut(
                     rough ? in.nutWfCsBnd->data() : nullptr,
                     rough ? in.nutWfRoughCmu25Bnd->data() : nullptr,
                     in.nutkRoughNoHistory ? 1 : 0,
+                    atm ? in.nutWfAtmZ0Bnd->data() : nullptr,
+                    atm ? in.nutWfAtmBoundNutBnd->data() : nullptr,
                     nutBnd.data());
                 cudaCheck(cudaGetLastError(), "kOmegaSST wall nut");
             }

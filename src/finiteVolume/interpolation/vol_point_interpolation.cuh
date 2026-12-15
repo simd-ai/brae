@@ -56,6 +56,16 @@ public:
         std::vector<char> isPatchFace(nFaces, 0);
         for (const FvPatch& p : fvp)
         {
+            // a cyclicSlip or nonuniformTransformCyclic runs as a cyclic in the finite-volume solve, but its POINT patch is
+            // its own: cyclicSlipPointPatch.H applies a slip constraint (pointConstraints) that a cyclic does not, and
+            // brae ports neither
+            if (p.meshType != p.type && !p.meshType.empty())
+            {
+                throw std::runtime_error(
+                    "brae volPointInterpolation: patch `" + p.name + "` is " + p.meshType + ", which interpolates to its "
+                    "points under its own point constraint (" + p.meshType + "PointPatch), not a cyclic's; that "
+                    "constraint is not ported.");
+            }
             if (p.type == "empty" || isCoupledPatchType(p.type)) continue;
             for (label i = 0; i < p.size; ++i) isPatchFace[p.start + i] = 1;
         }

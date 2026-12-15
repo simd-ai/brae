@@ -408,6 +408,10 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     // nutkRoughWallFunction's per-face inputs, boundary-face order, zero off a rough patch
     std::vector<scalar> roughKs, roughCs, roughCmu25;
     bool anyRough = false;
+    // atmNutkWallFunction's per-face z0 and boundNut, boundary-face order, zero off an atmNutk patch
+    std::vector<scalar> atmZ0;
+    std::vector<label> atmBoundNut;
+    bool anyAtm = false;
     const bool nutkSmoothControl = std::getenv("BRAE_CONTROL_NUTK_SMOOTH") != nullptr
                                 || std::getenv("BRAE_CONTROL_NUTK_SMOOTH_DEVICE") != nullptr;
     label bndIdx = 0;
@@ -464,6 +468,11 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
             roughCs.push_back(rCs ? (*rCs)[static_cast<std::size_t>(i)] : scalar(0));
             // pow025 (Scalar.H:368-371), as the host's nutkRoughWallFunction forms it
             roughCmu25.push_back(std::sqrt(std::sqrt(nc.Cmu)));
+            const std::vector<scalar>* z0 = (nwk == static_cast<int>(NutWall::AtmNutk))
+                                          ? t.nut.boundary[pi]->atmNutkZ0() : nullptr;
+            anyAtm = anyAtm || z0 != nullptr;
+            atmZ0.push_back(z0 ? (*z0)[static_cast<std::size_t>(i)] : scalar(0));
+            atmBoundNut.push_back((z0 && t.nut.boundary[pi]->atmNutkBoundNut()) ? 1 : 0);
             kind.push_back(nwk >= 0 ? nwk : static_cast<int>(NutWall::Nutk));
             if (!isWF) continue;
             // A PATCH beta1 IS NOT PORTED HERE. omegaWallFunction reads its own `beta1` from the patch
@@ -506,6 +515,12 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
         d.nutWfKsBnd.copyFrom(roughKs);
         d.nutWfCsBnd.copyFrom(roughCs);
         d.nutWfRoughCmu25Bnd.copyFrom(roughCmu25);
+    }
+    d.hasAtmWall = anyAtm;
+    if (anyAtm)
+    {
+        d.nutWfAtmZ0Bnd.copyFrom(atmZ0);
+        d.nutWfAtmBoundNutBnd.copyFrom(atmBoundNut);
     }
     // the gate's controls on the rough wall, read once here and announced once
     d.nutkRoughNoHistory = anyRough && std::getenv("BRAE_CONTROL_NUTKROUGH_NOHISTORY") != nullptr;
@@ -965,6 +980,8 @@ void deviceCorrectInterTurbulence(
         sin.nutWfCsBnd         = d.hasRoughWall ? &d.nutWfCsBnd : nullptr;
         sin.nutWfRoughCmu25Bnd = d.hasRoughWall ? &d.nutWfRoughCmu25Bnd : nullptr;
         sin.nutkRoughNoHistory = d.nutkRoughNoHistory;
+        sin.nutWfAtmZ0Bnd       = d.hasAtmWall ? &d.nutWfAtmZ0Bnd : nullptr;
+        sin.nutWfAtmBoundNutBnd = d.hasAtmWall ? &d.nutWfAtmBoundNutBnd : nullptr;
         sin.nutWfCmu25Bnd = &d.nutWfCmu25Bnd;
         sin.nutWfKappaBnd = &d.nutWfKappaBnd;
         sin.nutWfEBnd = &d.nutWfEBnd;

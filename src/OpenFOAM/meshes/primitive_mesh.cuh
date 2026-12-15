@@ -61,6 +61,9 @@ struct PatchInfo
     // that evaluates it is the interFoam host loop's cyclic_acmi_cpp; applyACMIAreaScaling refuses it.
     bool                     acmiScaleCoded = false;
     CodedPatchFunction1Spec  acmiScaleCodedSpec;
+    // the type the boundary file names, where `type` is the one brae runs it as: a cyclicSlip or a
+    // nonuniformTransformCyclic is run as a cyclic (isCyclicAliasType). Every other patch: the same as type.
+    std::string meshType;
 };
 
 // A cyclicACMI's `scale` belongs to the PAIR, not to one patch. OF keeps it on the OWNER (the half with

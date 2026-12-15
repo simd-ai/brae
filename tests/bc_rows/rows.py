@@ -201,10 +201,15 @@ def b_extrapolated_calculated(fx, base):
 
 
 def b_outlet_inlet(fx, base):
-    """fixed on outflow, zeroGradient on inflow. Wrong: zeroGradient, the switch inverted"""
+    """fixed on outflow, zeroGradient on inflow. Wrong: zeroGradient, the switch inverted. interFoam's p_rgh outlet is
+    fixedValue here, not the fixture's fixedFluxPressure: that pins phi_b to Sf&U_b (constrainPressure.C:66-75, pEqn.H:54),
+    0 on an inflow face of U's inletOutlet (inletValue 0), so U's switch turns on the sign of round-off (neg,
+    inletOutletFvPatchField.C:124) and alpha's on pos0(0) = 1 (outletInletFvPatchField.C:124): OpenFOAM's continuous run
+    and its own restart from 17 digits at 0.17 s disagreed on face 0 at 0.18 s (alpha 6.9e-01 from brae, job 6706493)"""
     if fx['fluid'] == 'twoPhase':
         return [arm('alpha_outlet', 'alpha.water', 'outlet',
-                    [('alpha.water', 'outlet', 'type outletInlet; outletValue uniform 0; value uniform 0;')],
+                    [('alpha.water', 'outlet', 'type outletInlet; outletValue uniform 0; value uniform 0;'),
+                     ('p_rgh', 'outlet', 'type fixedValue; value uniform 0;')],
                     [('alpha.water', 'outlet', 'type zeroGradient;')])]
     lvl = '100000' if fx['fluid'] == 'compressible' else '0'
     return [arm('p_outlet', 'p', 'outlet',
@@ -358,7 +363,10 @@ def b_total_pressure(fx, base):
              ('U', 'outlet', 'type pressureInletOutletVelocity; value uniform (0 0 0);')]
         return [arm('p_rgh_outlet', 'p_rgh', 'outlet', e,
                     [('p_rgh', 'outlet', 'type fixedValue; value uniform 0;')])]
-    p0 = 0.6 * u_speed(fx) ** 2
+    # compressible: p is absolute, so p0 is the ambient 1e5 plus the dynamic head at the fixture's rho 1.16 (without
+    # the 1e5, OpenFOAM's own rhoSimpleFoam ran away: p from -6.2e6 to 2.0e8 within the 20 iterations)
+    comp = fx['fluid'] == 'compressible'
+    p0 = (100000 if comp else 0) + 0.6 * u_speed(fx) ** 2 * (1.16 if comp else 1)
     e = [('p', 'inlet', 'type totalPressure; p0 uniform %r; value uniform %r;' % (p0, p0)),
          ('U', 'inlet', 'type pressureInletOutletVelocity; value uniform (%r 0 0);' % u_speed(fx))]
     return [arm('p_inlet', 'p', 'inlet', e, [('p', 'inlet', 'type fixedValue; value uniform %r;' % p0)])]
@@ -421,6 +429,24 @@ def b_nut_wf(typ, wrong, extra=''):
         return [arm('nut_walls', 'nut', walls(fx)[0], e, w)]
     return b
 
+
+
+def b_atm_nutk(fx, base):
+    """atmNutkWallFunction on every wall: nutw = nuw*(yPlus*kappa/log(max(Edash, 1 + 1e-4)) - 1), Edash = (y + z0)/z0,
+    then max(nutw, 0) only under boundNut (atmNutkWallFunctionFvPatchScalarField.C:44-104), whose dictionary default is
+    false (:160). Arm nut_walls: the law of the wall, wrong form nutkWallFunction's. Arm nut_walls_unbounded: the
+    default left as it is, where the law gives a negative nut. The fixture's first cells sit at yPlus ~ 500, so
+    yPlus*kappa ~ 210 (more in rhoCentralFoam's faster channel), and no z0 that a terrain has makes log(Edash) larger:
+    z0 = 1e-150 left rhoCentralFoam's wall nut positive. The arm writes z0 1e-300, which OpenFOAM's tokenizer reads as
+    0 (|x| <= VSMALL rounds to zero: ISstream.C:782, Scalar.C:104-109, doubleScalar.H:64), so Edash is infinite and
+    OpenFOAM's wall nut is exactly -nu (its output writes z0 constant 0). The arm thereby also witnesses brae's reading
+    of that underflow. Its wrong form is the same wall with boundNut true, which a reader whose default is
+    true runs (brae's was, foam_field_reader.cuh, until 2026-12-14)"""
+    walls_ = walls(fx)
+    unb = [('nut', p, 'type atmNutkWallFunction; z0 uniform 1e-300; value uniform 0;') for p in walls_]
+    bnd = [('nut', p, 'type atmNutkWallFunction; z0 uniform 1e-300; boundNut true; value uniform 0;') for p in walls_]
+    return (b_nut_wf('atmNutkWallFunction', 'nutkWallFunction', 'z0 uniform 0.01; ')(fx, base)
+            + [arm('nut_walls_unbounded', 'nut', walls_[0], unb, bnd)])
 
 def b_eps_omega_wf(field, typ):
     def b(fx, base):
@@ -589,9 +615,19 @@ def b_smoluchowski(fx, base):
 # the volume of fluid's own conditions, and the permeable outlet in single-phase solvers
 
 def b_interface_compression(fx, base):
-    """alpha on the outlet the free surface leaves by. Wrong: zeroGradient"""
-    return [arm('alpha_outlet', 'alpha.water', 'outlet', [('alpha.water', 'outlet', 'type interfaceCompression;')],
-                [('alpha.water', 'outlet', 'type zeroGradient;')])]
+    """alpha on the outlet: pos0(alpha_c - 0.5) at every update (interfaceCompressionFvPatchScalarField.C,
+    updateCoeffs). The water starts as a dam reaching x = 1.8 m, 0.6 H deep, whose front arrives at the outlet within
+    the run, so the outlet cells cross 0.5. Wrong: zeroGradient; and the condition frozen at its first value (0 on every
+    face, the outlet dry at the start), which only the per-step update tells apart (on the fixture's own 0.2 H layer
+    the outlet's cells never crossed 0.5 in 20 steps, and a frozen patch passed too: Arrhenius 6705314). p_rgh is
+    fixedValue at the outlet, as in the outletInlet row: under the fixture's fixedFluxPressure the outlet flux of an
+    inflow face is pinned to Sf&U_b = 0 and U's inletOutlet turns on round-off (U outlet 1.3e-02, job 6711137)"""
+    e = [('alpha.water', 'outlet', 'type interfaceCompression;'),
+         ('p_rgh', 'outlet', 'type fixedValue; value uniform 0;')]
+    return ([arm('alpha_outlet', 'alpha.water', 'outlet', e, [('alpha.water', 'outlet', 'type zeroGradient;')]),
+             arm('alpha_outlet_update', 'alpha.water', 'outlet', e,
+                 [('alpha.water', 'outlet', 'type fixedValue; value uniform 0;')])],
+            {'set_box': (-1, -1, 1.8, 0.6 * fixtures.H)})
 
 
 def b_variable_height_flow_rate(fx, base):
@@ -633,8 +669,10 @@ def b_prgh_permeable_total(fx, base):
 
 
 def b_permeable_alpha_piov(fx, base):
-    """with no alpha named (single phase: alpha `none`, OpenFOAM's default) it is pressureInletOutletVelocity: the
-    inlet driven by a total pressure (supersonic: the top opened to the ambient pressure). Wrong: zeroGradient"""
+    """with no alpha named (single phase: alpha `none`, OpenFOAM's default) a mixed condition: where the flux enters,
+    U is the flux's normal velocity (phi/magSf)*n; where it leaves, zeroGradient
+    (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C, updateCoeffs). The inlet driven by a total
+    pressure (supersonic: the top opened to the ambient pressure). Wrong: zeroGradient"""
     entry = 'type permeableAlphaPressureInletOutletVelocity; value uniform (0 0 0);'
     if fx['fluid'] == 'supersonic':
         e = open_patch(base, fx, 'top', entry)
@@ -657,6 +695,15 @@ def b_fan_pressure(fx, base):
                            'value uniform 100000;')]
         return [arm('p_top', 'p', 'top', e,
                     [('p', 'top', 'type totalPressure; p0 uniform 100000; value uniform 100000;')], {'top': 'patch'})]
+    if fx['fluid'] == 'incompressible':
+        # on the outlet, blowing out: fanPressureFvPatchScalarField.C reads the curve at dir*gSum(phi), the outlet's
+        # own outflow Q = u H D for `direction out`, and sets totalPressure's p0 - pdFan. The curve reaches the dynamic
+        # head at 2Q, so the operating point lies inside the table and its slope acts
+        q = u_speed(fx) * fixtures.H * fixtures.D
+        e = [('p', 'outlet', 'type fanPressure; direction out; fanCurve table ((0 0) (%r %r)); p0 uniform 0; '
+                             'value uniform 0;' % (2 * q, 0.5 * u_speed(fx) ** 2)),
+             ('U', 'outlet', 'type pressureInletOutletVelocity; value uniform (0 0 0);')]
+        return [arm('p_outlet', 'p', 'outlet', e, [('p', 'outlet', 'type totalPressure; p0 uniform 0; value uniform 0;')])]
     # interFoam: on the outlet the water leaves by, blowing it out (on the inlet both forms diverged, NaN at step 1,
     # the full-height water inflow against a 0.1 m layer)
     e = [('p_rgh', 'outlet', 'type fanPressure; direction out; fanCurve table ((0 0) (0.01 20)); p0 uniform 0; '
@@ -679,39 +726,43 @@ TYPES = {
     'symmetryPlane': ('any', b_symmetry_like('symmetryPlane'), 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'fixedValue': ('any', b_fixed_value, 'simpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'zeroGradient': ('any', b_zero_gradient, 'simpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
-    'fixedGradient': ('any', b_fixed_gradient, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
+    'fixedGradient': ('any', b_fixed_gradient, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'calculated': ('ras', b_calculated, 'simpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'extrapolatedCalculated': ('ras', b_extrapolated_calculated,
                                'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'outletInlet': ('any', b_outlet_inlet, 'simpleFoam rhoSimpleFoam interFoam', False),
-    'uniformFixedValue': ('any', b_uniform_fixed_value, 'rhoSimpleFoam interFoam', True),
-    'mixed': ('any', b_mixed, 'rhoSimpleFoam interFoam', False),
+    'uniformFixedValue': ('any', b_uniform_fixed_value, 'rhoSimpleFoam interFoam rhoCentralFoam', True),
+    'mixed': ('any', b_mixed, 'rhoSimpleFoam interFoam rhoCentralFoam', False),
     'inletOutlet': ('any', b_inlet_outlet, 'interFoam', False),
     'noSlip': ('any', b_no_slip, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
-    'movingWallVelocity': ('any', b_moving_wall, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
-    'rotatingWallVelocity': ('any', b_rotating_wall, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
-    'flowRateInletVelocity': ('any', b_flow_rate, 'simpleFoam pimpleFoam interFoam', False),
-    'uniformNormalFixedValue': ('any', b_normal_fixed('uniformNormalFixedValue'), 'simpleFoam pimpleFoam', False),
-    'surfaceNormalFixedValue': ('any', b_normal_fixed('surfaceNormalFixedValue'), 'pimpleFoam', False),
-    'freestreamVelocity': ('any', b_freestream_velocity, 'simpleFoam rhoSimpleFoam interFoam', False),
-    'freestreamPressure': ('any', b_freestream_pressure, 'rhoSimpleFoam interFoam', False),
-    'freestream': ('any', b_freestream, 'rhoSimpleFoam interFoam', False),
-    'totalPressure': ('any', b_total_pressure, 'pimpleFoam interFoam', False),
+    'movingWallVelocity': ('any', b_moving_wall, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'rotatingWallVelocity': ('any', b_rotating_wall, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
+                             False),
+    'flowRateInletVelocity': ('any', b_flow_rate, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
+                              False),
+    'uniformNormalFixedValue': ('any', b_normal_fixed('uniformNormalFixedValue'),
+                                'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'surfaceNormalFixedValue': ('any', b_normal_fixed('surfaceNormalFixedValue'),
+                                'pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'freestreamVelocity': ('any', b_freestream_velocity, 'simpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'freestreamPressure': ('any', b_freestream_pressure, 'rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'freestream': ('any', b_freestream, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'totalPressure': ('any', b_total_pressure, 'pimpleFoam rhoSimpleFoam interFoam', False),
     'uniformTotalPressure': ('any', b_uniform_total_pressure, 'simpleFoam', True),
     'fixedFluxPressure': ('any', b_fixed_flux_pressure, 'pimpleFoam rhoSimpleFoam', True),
     'kqRWallFunction': ('ras', b_kqr, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'nutkWallFunction': ('ras', b_nut_wf('nutkWallFunction', 'nutUWallFunction'),
                          'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
-    'nutUWallFunction': ('ras', b_nut_wf('nutUWallFunction', 'nutkWallFunction'), 'simpleFoam', False),
+    'nutUWallFunction': ('ras', b_nut_wf('nutUWallFunction', 'nutkWallFunction'), 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'nutUBlendedWallFunction': ('ras', b_nut_wf('nutUBlendedWallFunction', 'nutUWallFunction'), 'simpleFoam', False),
     'nutLowReWallFunction': ('ras', b_nut_wf('nutLowReWallFunction', 'nutkWallFunction'),
                              'simpleFoam pimpleFoam rhoSimpleFoam', False),
-    'atmNutkWallFunction': ('ras', b_nut_wf('atmNutkWallFunction', 'nutkWallFunction', 'z0 uniform 0.01; '),
-                            'pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'atmNutkWallFunction': ('ras', b_atm_nutk,
+                            'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'omegaWallFunction': ('ras', b_eps_omega_wf('omega', 'omegaWallFunction'),
-                          'simpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+                          'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'epsilonWallFunction': ('ke', b_eps_omega_wf('epsilon', 'epsilonWallFunction'),
-                            'pimpleFoam rhoSimpleFoam interFoam', False),
+                            'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'compressible::alphatWallFunction': ('ras', b_alphat_wf, 'rhoCentralFoam', False),
     'atmBoundaryLayerInletVelocity': ('ras', b_abl('U'),
                                       'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
@@ -725,7 +776,7 @@ TYPES = {
                                                   'simpleFoam pimpleFoam rhoSimpleFoam interFoam', False),
     'turbulentMixingLengthFrequencyInlet': ('ras', b_mixing_length('omega', 'turbulentMixingLengthFrequencyInlet'),
                                             'simpleFoam rhoSimpleFoam interFoam', False),
-    'cyclic': ('lam', b_cyclic_like('cyclic'), 'simpleFoam', False),
+    'cyclic': ('lam', b_cyclic_like('cyclic'), 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'cyclicSlip': ('lam', b_cyclic_like('cyclicSlip'), 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
                    False),
     'nonuniformTransformCyclic': ('lam', b_cyclic_like('nonuniformTransformCyclic'),
@@ -733,7 +784,7 @@ TYPES = {
     'wedge': ('any', b_wedge, 'simpleFoam rhoSimpleFoam', False),
     'timeVaryingMappedFixedValue': ('any', b_time_varying_mapped, 'simpleFoam rhoSimpleFoam interFoam', True),
     'externalWallHeatFluxTemperature': ('any', b_external_heat_flux, 'rhoCentralFoam', False),
-    'maxwellSlipU': ('lam', b_maxwell_slip, 'rhoSimpleFoam', False),
+    'maxwellSlipU': ('lam', b_maxwell_slip, 'rhoSimpleFoam rhoCentralFoam', False),
     'smoluchowskiJumpT': ('lam', b_smoluchowski, 'rhoSimpleFoam', False),
     'interfaceCompression': ('any', b_interface_compression, 'interFoam', False),
     'variableHeightFlowRate': ('any', b_variable_height_flow_rate, 'interFoam', False),
@@ -741,7 +792,7 @@ TYPES = {
     'prghPermeableAlphaTotalPressure': ('any', b_prgh_permeable_total, 'interFoam', False),
     'permeableAlphaPressureInletOutletVelocity': ('any', b_permeable_alpha_piov,
                                                   'simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam', False),
-    'fanPressure': ('any', b_fan_pressure, 'interFoam rhoCentralFoam', False),
+    'fanPressure': ('any', b_fan_pressure, 'pimpleFoam interFoam rhoCentralFoam', False),
 }
 
 
@@ -763,6 +814,39 @@ def unit_types():
             if typ in out:
                 sys.exit('%s: %s is already a row type' % (os.path.basename(path), typ))
             out[typ] = entry
+    return out
+
+
+# The suite's case-solver variables (tests/default_path_run.sh): the only switches a row may run brae under, by the user's
+# decision D4 (2026-12-14), which approved them for validation where they alter neither a boundary condition's semantics
+# nor the update order. Each selects a LINEAR SOLVER or a sweep order, nothing a condition reads.
+CASE_SOLVER_VARS = ('BRAE_PRESSURE_CASE_SOLVER', 'BRAE_TURBULENCE_CASE_SOLVER', 'BRAE_SIMPLE_CASE_SOLVER')
+
+# row -> (variable, why): a row whose gate runs brae under one case-solver variable rather than the default path. The why
+# carries both measurements, the default path's and the case solver's, so what the switch hides is on record.
+CASE_SOLVER = {}
+
+
+def case_solver():
+    """CASE_SOLVER and every unit's own (rows_<unit>.py), checked: a known row, one of CASE_SOLVER_VARS, a reason"""
+    import glob
+    import importlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = dict(CASE_SOLVER)
+    for path in sorted(glob.glob(os.path.join(here, 'rows_*.py'))):
+        mod = importlib.import_module(os.path.splitext(os.path.basename(path))[0])
+        for rid, entry in getattr(mod, 'CASE_SOLVER', {}).items():
+            if rid in out:
+                sys.exit('%s: %s already runs under a case solver' % (os.path.basename(path), rid))
+            out[rid] = entry
+    known = set(rows())
+    for rid, (var, why) in out.items():
+        if rid not in known:
+            sys.exit('CASE_SOLVER names %s, which rows.py does not have' % rid)
+        if var not in CASE_SOLVER_VARS:
+            sys.exit('%s: %s is not one of the case-solver variables %s' % (rid, var, ' '.join(CASE_SOLVER_VARS)))
+        if not why.strip():
+            sys.exit('%s: a case-solver row says why' % rid)
     return out
 
 
@@ -791,6 +875,9 @@ def spec(rid):
     out = dict(solver=s, type=typ, fixture=fxn, steps=steps, restart=steps // 2 if restart else None,
                arms=arms, doc=(builder.__doc__ or '').strip(), libs=libs)
     out.update(extra)
+    cs = case_solver().get(rid)
+    if cs:
+        out['case_solver'] = cs
     return out
 
 
@@ -823,7 +910,11 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['--list']:
         print('\n'.join(sorted(rows())))
     elif sys.argv[1:2] == ['--list-registered']:
-        print('\n'.join(registered()))
+        cs = case_solver()
+        print('\n'.join(r for r in registered() if r not in cs))
+    elif sys.argv[1:2] == ['--list-registered-case-solver']:
+        cs = case_solver()
+        print('\n'.join(r for r in registered() if r in cs))
     elif sys.argv[1:2] == ['--show']:
         print(json.dumps(spec(sys.argv[2]), indent=1, default=lambda f: '<a profile along the patch>'))
     else:

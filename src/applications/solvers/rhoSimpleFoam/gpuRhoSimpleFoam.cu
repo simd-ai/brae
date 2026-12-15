@@ -51,6 +51,8 @@
 #include <chrono>
 #include <filesystem>   // READ_IF_PRESENT probe for rho
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <map>
@@ -177,7 +179,9 @@ int main(int argc, char** argv)
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
         if (perStepGuard)
         {
-            refuseFrozenPerStepBC(UFd, "U", frozenWho, false);
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, false, /*fluxVelocityMaintained=*/true);
+            // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
+            // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
             refuseFrozenPerStepBC(pFd, "p", frozenWho, false);
             refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
         }
@@ -197,12 +201,54 @@ int main(int argc, char** argv)
                                          "patch at its `value`.");
             }
         }
+        // uniformFixedValue on T with a `table` uniformValue: OpenFOAM evaluates it at every updateCoeffs
+        // (uniformFixedValueFvPatchField.C:171-182), which this path does where it evaluates T's expressions (setTTables,
+        // bound below). Claimed here, so the factory builds the patch as the fixed value it is between evaluations: the
+        // file's `value`, or without one the table at the start time, as the dictionary constructor evaluates it
+        // (uniformFixedValueFvPatchField.C:69-76). It refused the table by name before (Arrhenius 6698956). CONTROL
+        // BRAE_CONTROL_RHO_T_TABLE_FROZEN=1: built at that value and never evaluated again.
+        static const bool tTableFrozen = std::getenv("BRAE_CONTROL_RHO_T_TABLE_FROZEN") != nullptr;
+        FieldData<scalar> TFdBuild = readField<scalar>(t0 + "/T");
+        for (auto& b : TFdBuild.boundary)
+        {
+            if (b.type == "uniformFixedValue" && b.hasUniformValueTable && b.unsupportedFunction1 == "table")
+            {
+                b.unsupportedFunction1.clear();
+                if (!b.hasValue)
+                {
+                    b.valueUniform = true;
+                    b.uniformValue = b.uniformValueTable.value(static_cast<scalar>(start.value));
+                    b.hasValue = true;
+                }
+            }
+        }
         GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
         GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
-        GeometricField<scalar> T = buildField<scalar>(TFd, fvp, nC);
+        GeometricField<scalar> T = buildField<scalar>(TFdBuild, fvp, nC);
         U.evaluateBoundary();
         p.evaluateBoundary();
         T.evaluateBoundary();
+        // a uniformNormalFixedValue, rotatingWallVelocity or timeVaryingMappedFixedValue patch on U or p with a `value` holds
+        // it until the field's first update (fvPatchField::startFromValue; DeviceSimpleSolver::applyMappedStart at the first
+        // momentum and pressure assemblies, the shared ones rhoSimpleStep runs): OpenFOAM's dictionary constructors read the
+        // value and evaluate only without one (uniformNormalFixedValueFvPatchVectorField.C:56-63,
+        // rotatingWallVelocityFvPatchVectorField.C:63-67), so compressibleCreatePhi.H's flux and validate()'s grad(U) read it,
+        // and the first fvMatrix on the field replaces it (fvMatrix.C:396). This driver evaluated it here, as simpleFoam's
+        // did before. T is not handed over at an update on this path, so it keeps its evaluate. MEASURED on the bc_rows
+        // rhoSimpleFoam/rotatingWallVelocity row: nut 7.8e-06 from OpenFOAM's at iteration 20 with the evaluated value from
+        // the start, 2.8e-12 with the file's (Arrhenius 6706493, 6708647). CONTROLS (in the patches):
+        // BRAE_CONTROL_START_VALUE_EVALUATED=1, BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1.
+        startMappedFromValue<vector>(U.boundary);
+        startMappedFromValue<scalar>(p.boundary);
+        // ...and T's uniformFixedGradient and uniformMixed patches with a `value` (fvPatchField::keepsFileValue), which
+        // OpenFOAM's dictionary constructors read (uniformFixedGradientFvPatchField.C:74-81, uniformMixedFvPatchField.C
+        // :111-118) and its thermo is built on (heThermo.C:79): the energy boundary holds he of that value until the first
+        // energy solve (DeviceSimpleSolver::holdEnergyStart, below). MEASURED on the bc_rows rhoSimpleFoam/
+        // uniformFixedGradient row (T's top, uniformGradient 2000, value 350): k 8.9e-05 from OpenFOAM at iteration 20 with
+        // T evaluated from the start, and OpenFOAM's own plain fixedGradient on the same entries 2.9e-12 from that brae run
+        // (Arrhenius 6712045, a local v2412 run); held, 2.9e-12 (6715316), and uniformMixed's two T arms 2.8e-12 (6715584).
+        // CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: evaluated, as before (8.927e-05 and 1.669e-04 again, 6715593).
+        startHeldFromValue<scalar>(T.boundary);
 
         // Initial density, so the starting flux is a MASS flux like every later one. Without this the
         // first pressure equation sees a volumetric phiHbyA and the first iteration is inconsistent.
@@ -737,6 +783,43 @@ int main(int argc, char** argv)
             pBndD.copyFrom(pb);
         }
         deviceEnergyBoundaryFromT(dbT, tc, dbHe, pBndD.size() ? &pBndD : nullptr);
+        // he of the file's T on T's held patches (startHeldFromValue above), on the device boundary's layout, converted as
+        // the energy boundary's reference values are
+        std::vector<label> heldTIdx;
+        std::vector<scalar> heldHe;
+        {
+            DeviceBoundary dbTv = buildDeviceBoundary(T, fvp, g);
+            std::vector<scalar> tv = dbTv.refValue.host();
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                if (T.boundary[pi]->startHeldToEvaluate())
+                {
+                    const std::vector<scalar>& v = T.boundary[pi]->value();
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        heldTIdx.push_back(off + i);
+                        tv[static_cast<std::size_t>(off + i)] = v[static_cast<std::size_t>(i)];
+                    }
+                }
+                off += fvp[pi].size;
+            }
+            if (!heldTIdx.empty())
+            {
+                dbTv.refValue.copyFrom(tv);
+                DeviceBoundary dbHev = buildDeviceBoundary(T, fvp, g);
+                deviceEnergyBoundaryFromT(dbTv, tc, dbHev, pBndD.size() ? &pBndD : nullptr);
+                const std::vector<scalar> hv = dbHev.refValue.host();
+                for (const label j : heldTIdx)
+                {
+                    heldHe.push_back(hv[static_cast<std::size_t>(j)]);
+                }
+            }
+        }
         // OF re-evaluates the turbulent-inlet BCs every updateCoeffs; give the solver the per-face
         // masks so it refreshes them each iteration instead of freezing the set-up value.
         solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
@@ -763,6 +846,7 @@ int main(int argc, char** argv)
         }
         mark__("solver constructed");
         solver.setCompressible(tc, rc, std::move(dbHe));
+        solver.holdEnergyStart(heldTIdx, heldHe);
         mark__("setCompressible done");
         // T's `expression` patches: the function T's patch parsed, its fvPatch, and its first face in the flat
         // boundary arrays, which run over the non-coupled patches in mesh order (buildDeviceBoundary)
@@ -783,6 +867,25 @@ int main(int argc, char** argv)
                 if (!isCoupledInterfaceType(fvp[pi].type)) off += fvp[pi].size;
             }
             solver.setTExpressions(tExpr);
+        }
+        if (!tTableFrozen)
+        {
+            std::vector<DeviceSimpleSolver::TTablePatch> tTables;
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const PatchFieldData<scalar>* e = findPatchEntry(TFdBuild.boundary, fvp[pi]);
+                if (e && e->type == "uniformFixedValue" && e->hasUniformValueTable && !isCoupledInterfaceType(fvp[pi].type))
+                {
+                    DeviceSimpleSolver::TTablePatch tp;
+                    tp.bndOffset = off;
+                    tp.nFaces = fvp[pi].size;
+                    tp.fn = e->uniformValueTable;
+                    tTables.push_back(tp);
+                }
+                if (!isCoupledInterfaceType(fvp[pi].type)) off += fvp[pi].size;
+            }
+            solver.setTTables(tTables);
         }
         solver.setAlphatPrt(prtFace);
         // Hand the parsed options to the solver. Reading them and NOT doing this is precisely the silent
@@ -965,7 +1068,29 @@ int main(int argc, char** argv)
                 }
             }
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary());
-            writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary());
+            {
+                // a fixedFluxPressure patch writes the `gradient` constrainPressure last set, before its value
+                // (fixedGradientFvPatchField::write), as gpuPimpleFoam's writer does: a restart, OpenFOAM's or brae's, takes the
+                // file's gradient beside its value (fixedFluxPressureFvPatchScalarField.C, readGradientEntry/readValueEntry)
+                // and starts from zero without it
+                std::map<std::string, std::string> pExtra;
+                for (const auto& fg : solver.fixedFluxPressureGradients(fvp))
+                {
+                    const std::vector<scalar>& gr = fg.second;
+                    bool uniform = !gr.empty();
+                    for (const scalar v : gr)
+                    {
+                        uniform = uniform && v == gr.front();
+                    }
+                    std::ostringstream os;
+                    os << std::setprecision(17);
+                    os << "        gradient        ";
+                    writeFieldValue(os, uniform, uniform ? gr.front() : scalar(0), gr);
+                    pExtra[fg.first] = os.str();
+                }
+                writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary(), nullptr,
+                              pExtra.empty() ? nullptr : &pExtra);
+            }
             {
                 std::vector<scalar> Tout(nC);
                 th.T.copyTo(Tout);
@@ -980,7 +1105,11 @@ int main(int argc, char** argv)
                 static const DerivedFieldSpec rhoSpec{"rho", "dimensions      [1 -3 0 0 0 0 0];"};
                 std::vector<scalar> rhoOut(nC);
                 th.rho.copyTo(rhoOut);
-                writeVolField(wsrc + "T", outDir + "/rho", rhoOut, fvp, 12, solver.rhoBoundary(), &rhoSpec);
+                // the registered rho's patch values, which OpenFOAM writes (createFields.H:12-23, pEqn.H:105-110), not
+                // thermo's (registeredRhoBoundary). CONTROL BRAE_CONTROL_RHO_WRITE_THERMO_BOUNDARY=1: thermo's, as before.
+                static const bool rhoWriteThermo = std::getenv("BRAE_CONTROL_RHO_WRITE_THERMO_BOUNDARY") != nullptr;
+                writeVolField(wsrc + "T", outDir + "/rho", rhoOut, fvp, 12,
+                              rhoWriteThermo ? solver.rhoBoundary() : solver.registeredRhoBoundary(), &rhoSpec);
             }
             if (ctl.turbulent)
             {
@@ -988,6 +1117,26 @@ int main(int argc, char** argv)
                 // the 2nd turbulence scalar shares one slot: omega on kOmegaSST, epsilon on kEpsilon
                 writeVolField(wsrc + second, outDir + "/" + second, solver.eps(), fvp, 12, solver.epsBoundary());
                 writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, 12, solver.nutBoundary());
+                // alphat: the compressible eddy diffusivity is MUST_READ and AUTO_WRITE (EddyDiffusivity.C:72-86), so
+                // OpenFOAM writes it beside nut at every write, as the last correctNut left it (EddyDiffusivity.C:37-38):
+                // rho*nut/Prt in the cells, the patches DeviceSimpleSolver::alphatBoundary. This path never wrote it.
+                // CONTROL BRAE_CONTROL_RHO_ALPHAT_NOT_WRITTEN=1: not written, as before.
+                static const bool alphatNotWritten = std::getenv("BRAE_CONTROL_RHO_ALPHAT_NOT_WRITTEN") != nullptr;
+                const bool alphatTemplate = std::filesystem::exists(wsrc + "alphat")
+                                         || std::filesystem::exists(wsrc + "alphat.gz");
+                if (alphatTemplate && !alphatNotWritten)
+                {
+                    const std::vector<scalar> alphatB = solver.alphatBoundary();
+                    if (alphatB.empty())
+                    {
+                        throw std::runtime_error("brae: rhoSimpleFoam's default device path has no alphat patch values to "
+                                                 "write (no nut patch values or no per-face Prt); refusing rather than "
+                                                 "echoing the start directory's.");
+                    }
+                    std::vector<scalar> alphatOut(nC);
+                    th.alphat.copyTo(alphatOut);
+                    writeVolField(wsrc + "alphat", outDir + "/alphat", alphatOut, fvp, 12, alphatB);
+                }
             }
             // phi, so a restart RESUMES the conservative mass flux instead of rebuilding it. OF's
             // compressibleCreatePhi.H pairs READ_IF_PRESENT with AUTO_WRITE; brae read it (see
@@ -1000,7 +1149,7 @@ int main(int argc, char** argv)
             writeSurfaceField(outDir + "/phi", solver.phiInternal(), solver.phiBoundary(), fvp,
                               17, "[1 0 -1 0 0 0 0]");
             std::printf("written %s/{U,p,T,rho,phi%s}\n", outDir.c_str(),
-                        ctl.turbulent ? (ctl.sst ? ",k,omega,nut" : ",k,epsilon,nut") : "");
+                        ctl.turbulent ? (ctl.sst ? ",k,omega,nut,alphat" : ",k,epsilon,nut,alphat") : "");
             wc.recordWritten(caseDir, tname);
         };
 

@@ -54,9 +54,24 @@ inline bool isConstraintPatchType(const std::string& t)
 // cyclicACMI belongs here for the same reason it belongs on the device AMI path: it IS a cyclicAMI, plus
 // an area split with its coincident nonOverlapPatch wall. The wall half is an ordinary patch and is NOT
 // skipped -- it carries the uncovered fraction and needs its real boundary condition.
+//
+// cyclicSlip and nonuniformTransformCyclic are cyclics under another name (isCyclicAliasType), so a field entry that
+// names them is a coupled entry too.
+inline bool isCyclicAliasType(const std::string& t);
 inline bool isCoupledInterfaceType(const std::string& t)
 {
-    return t == "cyclic" || t == "cyclicAMI" || t == "cyclicACMI" || t == "cyclicPeriodicAMI";
+    return t == "cyclic" || t == "cyclicAMI" || t == "cyclicACMI" || t == "cyclicPeriodicAMI" || isCyclicAliasType(t);
+}
+
+// A cyclic under another name. Each adds only its TypeName to the cyclic class at every finite-volume level:
+// cyclicSlipPolyPatch.H and nonuniformTransformCyclicPolyPatch.H derive from cyclicPolyPatch (same transform, same
+// matching), cyclicSlipFvPatch.H / nonuniformTransformCyclicFvPatch.H from cyclicFvPatch, and their fvPatchFields from
+// cyclicFvPatchField with nothing overridden. They differ in the POINT patches only (cyclicSlipPointPatch.H applies a
+// slip constraint), which brae does not port: vol_point_interpolation.cuh refuses them. A mesh patch of either type is
+// read as a cyclic (primitive_mesh.cu) and remembers its own name in PatchInfo::meshType for what is written and said.
+inline bool isCyclicAliasType(const std::string& t)
+{
+    return t == "cyclicSlip" || t == "nonuniformTransformCyclic";
 }
 
 struct FoamDict
