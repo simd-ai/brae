@@ -435,6 +435,18 @@ RunReport runInterFoam(
     InterWriter* writer)
 {
     InterFields f = buildInterFields(caseDir, startDir, m, g, patches);
+    // advective and acousticWaveTransmissive on U are carried by the device loop's U hook (updateAdvectivePatches) and
+    // by no update of this loop's: refused by name rather than held at the dictionary constructor's state
+    for (std::size_t pi = 0; pi < f.U.boundary.size(); ++pi)
+    {
+        if (f.U.boundary[pi]->isAdvective())
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + patches[pi].name + "` is advective or acousticWaveTransmissive, whose "
+                "refValue and valueFraction updateCoeffs rebuilds every update (advectiveFvPatchField.C:171-319). The "
+                "device loop (`brae <case>`, -device) carries it; this host reference loop does not.");
+        }
+    }
     if (writer)
     {
         registerUnwritten(*writer, f, patches);

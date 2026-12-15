@@ -116,6 +116,16 @@ scalar reconstructLimiter(const std::string& stmt, const std::string& key, bool 
 // rhoE, e -- takes the constraint type there, calculatedFvPatchField or not).
 bool isTransformConstraint(const std::string& t) { return t == "symmetryPlane" || t == "symmetry" || t == "wedge"; }
 
+// the advective family on p (advectiveFvPatchField.C and the two classes derived from it): one update, its speed per
+// condition -- waveTransmissive phi_b/(rho_b |Sf|) + sqrt(gamma/psi_b) (waveTransmissiveFvPatchField.C:108-138), advective
+// phi_b/(rho_b |Sf|) (advectiveFvPatchField.C:151-167), acousticWaveTransmissive its constant advectiveSpeed
+// (acousticWaveTransmissiveFvPatchField.C:103-107) -- at p.correctBoundaryConditions() (rhoCentralFoam.C:287), the only
+// update of p's patches in the step (cs.wtFaces, deviceUpdateWaveTransmissive)
+bool isAdvectiveFamily(const std::string& t)
+{
+    return t == "waveTransmissive" || t == "advective" || t == "acousticWaveTransmissive";
+}
+
 // rhoCentralFoam's own conditions (applications/solvers/compressible/rhoCentralFoam/BCs, built into librhoCentralFoam)
 // and the nozzle boundaries milestone H ports here: not the shared factory's, built by this solver's own code
 bool isRhoCentralOwnType(const std::string& field, const std::string& t)
@@ -124,7 +134,7 @@ bool isRhoCentralOwnType(const std::string& field, const std::string& t)
     // keeps its own, sharedThermalT below)
     return (field == "U" && t == "maxwellSlipU")
         || (field == "T" && (t == "smoluchowskiJumpT" || t == "totalTemperature"))
-        || (field == "p" && t == "waveTransmissive");
+        || (field == "p" && isAdvectiveFamily(t));
 }
 
 // the factory's thermal conditions (isThermalPatchType) this solver takes from it: all but its own two
@@ -203,7 +213,11 @@ std::string refusedSharedType(const std::string& t)
 {
     const struct { const char* type; const char* why; } table[] = {
         {"advective", "its refValue and valueFraction from the old-time patch values and the flux at every updateCoeffs "
-                      "(advectiveFvPatchField.C:171-319); this solver ports that update for waveTransmissive on p only"},
+                      "(advectiveFvPatchField.C:171-319); this solver makes that update on p only, at "
+                      "p.correctBoundaryConditions() (rhoCentralFoam.C:287), the one update of p's patches in its step"},
+        {"acousticWaveTransmissive", "advective's update with a constant speed (acousticWaveTransmissiveFvPatchField.C:"
+                                     "103-107), which this solver makes on p only, at p.correctBoundaryConditions() "
+                                     "(rhoCentralFoam.C:287)"},
         {"activeBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic pair by the "
                                  "open fraction (activeBaffleVelocityFvPatchVectorField.C:214-286), a change of the "
                                  "mesh's geometry within the run; the factory refuses it on every solver"},
@@ -418,11 +432,35 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
             {
                 if (!d->advFieldName.empty() && d->advFieldName != "p")
                     refuse(w + " on field `" + d->advFieldName + "`; this stage ports waveTransmissive on p.");
-                if (d->flowRateRhoName != "rho")
-                    refuse(w + " with rho `" + d->flowRateRhoName + "`; this stage divides phi by rhoCentralFoam's rho.");
-                if (d->advLInf > 0 && !d->hasAdvFieldInf)
-                    refuse(w + " with lInf and no fieldInf (advectiveFvPatchField.C requires fieldInf with lInf).");
+                // gamma is required (waveTransmissiveFvPatchField.C:77, dict.get): the reader's default 1 would stand in
+                // for the case's gas
+                if (!d->gammaGiven)
+                    refuse(w + " without `gamma`, which OpenFOAM requires (waveTransmissiveFvPatchField.C:77).");
             }
+        }
+        // the advective family's own entries (advectiveFvPatchField.C:77-115, read by all three): rho where phi is a mass
+        // flux (:156-162; acousticWaveTransmissive reads no flux, acousticWaveTransmissiveFvPatchField.C:103-107), lInf
+        // with its required fieldInf and not negative (:101-114), and the `value` this solver starts the patch from
+        // (rhoCentralCreateFields_cpp.cu, asBuilt), where OpenFOAM without one extrapolates the cells (:91-95)
+        if (isAdvectiveFamily(type) && field == "p")
+        {
+            const std::string w = field + " patch '" + p.name + "' is `" + type + "`";
+            if (type != "acousticWaveTransmissive" && d->phiName != "phi")
+                refuse(w + " on `phi " + d->phiName + "`; this stage reads rhoCentralFoam's mass flux `phi`.");
+            if (type != "acousticWaveTransmissive" && d->flowRateRhoName != "rho")
+                refuse(w + " with rho `" + d->flowRateRhoName + "`; this stage divides phi by rhoCentralFoam's rho.");
+            if (type == "acousticWaveTransmissive" && !d->hasAdvSpeed)
+                refuse(w + " without `advectiveSpeed`, which OpenFOAM requires "
+                       "(acousticWaveTransmissiveFvPatchField.C:73).");
+            const bool hasLInf = d->advLInf > -1e299;
+            if (hasLInf && !d->hasAdvFieldInf)
+                refuse(w + " with lInf and no fieldInf (advectiveFvPatchField.C:101-103 requires fieldInf with lInf).");
+            if (hasLInf && d->advLInf < 0)
+                refuse(w + " with lInf < 0, which OpenFOAM stops on (\"unphysical lInf specified (lInf < 0)\", "
+                       "advectiveFvPatchField.C:105-113).");
+            if (!d->hasValue)
+                refuse(w + " without `value`. OpenFOAM then starts the patch from its cells (extrapolateInternal, "
+                       "advectiveFvPatchField.C:91-95); this solver starts it from the written value only.");
         }
         if (type == "outletInlet")
         {
@@ -1103,15 +1141,19 @@ Case readRhoCentralCase(const std::string& caseDir)
                 }
                 cs.pfState.push_back(st);
             }
-            if (ptypes[pi] == "waveTransmissive")
+            if (isAdvectiveFamily(ptypes[pi]))
             {
                 const PatchFieldData<scalar>* d = findPatchEntry(pfd, p);
+                // the speed's form (deviceUpdateWaveTransmissive): 0 waveTransmissive, 1 advective, 2 acousticWaveTransmissive
+                const label kind = ptypes[pi] == "waveTransmissive" ? 0 : (ptypes[pi] == "advective" ? 1 : 2);
                 for (label i = 0; i < p.size; ++i)
                 {
                     cs.wtFaces.push_back(k0 + i);
                     cs.wtFieldInf.push_back(d->advFieldInf);
                     cs.wtLInf.push_back(d->advLInf);
                     cs.wtGamma.push_back(d->gammaTP);
+                    cs.wtKind.push_back(kind);
+                    cs.wtSpeed.push_back(d->advSpeed);
                 }
             }
             // maxwellSlipU (maxwellSlipUFvPatchVectorField.C:77-117): accommodationCoeff (0 < |a| <= 2, OpenFOAM's
@@ -1305,11 +1347,25 @@ Case readRhoCentralCase(const std::string& caseDir)
                 refuse("patch '" + cs.patches[pi].name + "' (U " + Utypes[pi] + ", p " + ptypes[pi] + ") on a moving "
                        "mesh: the value or valueFraction is formed from the patch normals as read; not ported with "
                        "mesh motion.");
-    // waveTransmissive's advective update has its own localEuler branch (advectiveFvPatchField.C: alpha from the
-    // patch's rDeltaT), which milestone H did not port
+    // the advective family's update has its own localEuler branch (advectiveFvPatchField.C:233-256, :289-306: alpha from
+    // the patch's rDeltaT), which milestone H did not port
     if (cs.lts && !cs.wtFaces.empty())
-        refuse("waveTransmissive with ddtSchemes localEuler: the advective boundary's local-time-step branch "
-               "(advectiveFvPatchField.C, rDeltaT on the patch) is not ported.");
+        refuse("waveTransmissive with ddtSchemes localEuler (or advective, or acousticWaveTransmissive): the advective "
+               "boundary's local-time-step branch (advectiveFvPatchField.C:233-256, rDeltaT on the patch) is not ported.");
+    // ...and takes its form from the scheme p's own name looks up, mesh.ddtScheme("p") (advectiveFvPatchField.C:180-183),
+    // which no term of rhoCentralFoam's builds: Euler's and CrankNicolson's form is ported (:209-220, :269-278);
+    // backward's reads p.oldTime().oldTime()'s patch values (:222-232), which this solver does not keep; any other scheme
+    // is OpenFOAM's FatalError (:257-265, :307-315)
+    if (!cs.lts && !cs.wtFaces.empty())
+    {
+        const std::string ddtP = schemeStatement(caseDir, "ddtSchemes", "p");
+        const std::string word = ddtP.substr(0, ddtP.find(' '));
+        if (word != "Euler" && word != "CrankNicolson")
+            refuse("waveTransmissive, advective or acousticWaveTransmissive on p under the ddt scheme `" + ddtP + "` (the "
+                   "entry p's name looks up). OpenFOAM's advective forms Euler, CrankNicolson, backward and localEuler "
+                   "and stops on any other (advectiveFvPatchField.C:257-265); this solver ports the Euler and "
+                   "CrankNicolson form only.");
+    }
     // mesh motion (milestone K) with what its port has not gated, by name
     if (cs.motion)
     {
@@ -1328,7 +1384,7 @@ Case readRhoCentralCase(const std::string& caseDir)
             refuse("a RAS model on a moving mesh is not ported (the wall distance and the closure's geometry are "
                    "built once).");
         if (!cs.wtFaces.empty())
-            refuse("waveTransmissive on a moving mesh is not ported.");
+            refuse("waveTransmissive, advective or acousticWaveTransmissive on a moving mesh is not ported.");
     }
     return cs;
 }

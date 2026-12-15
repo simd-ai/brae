@@ -1393,6 +1393,7 @@ SimplecSnGrad simplecSnGrad(
         {
             std::vector<label> am;
             std::vector<scalar> al;
+            std::vector<scalar> as;
             std::vector<scalar> af[3];
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
@@ -1407,8 +1408,10 @@ SimplecSnGrad simplecSnGrad(
                 }
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
-                    am.push_back(adv ? 1 : 0);
+                    // 2: acousticWaveTransmissive, its speed the constant advectiveSpeed (advectiveUpdateKernel)
+                    am.push_back(adv ? (adv->constantSpeed() ? 2 : 1) : 0);
                     al.push_back(adv ? adv->lInf() : scalar(0));
+                    as.push_back(adv ? adv->advectiveSpeed() : scalar(0));
                     af[0].push_back(adv ? adv->fieldInf().x : scalar(0));
                     af[1].push_back(adv ? adv->fieldInf().y : scalar(0));
                     af[2].push_back(adv ? adv->fieldInf().z : scalar(0));
@@ -1429,6 +1432,7 @@ SimplecSnGrad simplecSnGrad(
                 }
                 advMask_.copyFrom(am);
                 advLInf_.copyFrom(al);
+                advSpeed_.copyFrom(as);
                 for (int k = 0; k < 3; ++k)
                 {
                     advFInf_[k].copyFrom(af[k]);
@@ -11494,7 +11498,7 @@ SimplecSnGrad simplecSnGrad(
         {
             noLInf.copyFrom(std::vector<scalar>(advLInf_.size(), scalar(-1.0e+15)));
         }
-        deviceUpdateAdvective(dbU_, advMask_, phiBnd_, o, backward ? oo : nullptr, deltaT_, backward,
+        deviceUpdateAdvective(dbU_, advMask_, advSpeed_, phiBnd_, o, backward ? oo : nullptr, deltaT_, backward,
                               lInfIgnored ? noLInf : advLInf_, f);
     }
 

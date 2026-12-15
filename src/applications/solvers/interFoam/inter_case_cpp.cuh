@@ -429,6 +429,16 @@ void pushAlphaToPatches(
     InterFields& f,
     const std::vector<FvPatch>& patches);
 
+// advective and acousticWaveTransmissive on U (AdvectivePatchField), carried by the device loop's U hook.
+// keepAdvectiveOldTime: field.oldTime().boundaryField() (advectiveFvPatchField.C:186-191, :275), the patch values as a time
+// step starts, taken at its top before any update of the step. updateAdvectivePatches: their updateCoeffs
+// (advectiveFvPatchField.C:171-319, Euler's form; buildInterFields refuses the schemes that take another) on the flux the
+// hook has just handed them, at every call where OpenFOAM's patches run updateCoeffs. True when the field has one.
+bool keepAdvectiveOldTime(GeometricField<vector>& U);
+void updateAdvectivePatches(
+    GeometricField<vector>& U,
+    scalar deltaT);
+
 // The case's dictionaries and fields -> InterFields. Throws, by name, on anything not ported.
 // Rebuild the boundary blends from alpha's current patch values. Called wherever mixture.correct()
 // is -- the patch values move with the contact angle every calculateK.

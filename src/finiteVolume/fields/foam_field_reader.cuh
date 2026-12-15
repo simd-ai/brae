@@ -270,6 +270,13 @@ struct PatchFieldData
     std::vector<std::pair<scalar, scalar>> fanCurveValues;
     std::string    fanCurveOutOfBounds, fanCurveInterpolation;
     std::string    advFieldName;
+    // acousticWaveTransmissive's `advectiveSpeed`, the constant speed its advectionSpeed() returns
+    // (acousticWaveTransmissiveFvPatchField.C:73, `dict.get<scalar>("advectiveSpeed")`: required)
+    bool           hasAdvSpeed  = false;
+    scalar         advSpeed     = 0;
+    // `gamma` was in the dictionary: waveTransmissive requires it (waveTransmissiveFvPatchField.C:77,
+    // `dict.get<scalar>("gamma")`), where gammaTP's default 1 would stand in for the case's gas
+    bool           gammaGiven   = false;
     bool           hasAdvFieldInf = false;
     scalar         advFieldInf  = 0;
     scalar         advLInf      = -1.0e300;
@@ -2568,6 +2575,13 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "gamma")   // totalPressure isentropic exponent
                     {
                         p.gammaTP = ts.nextScalar();
+                        p.gammaGiven = true;
+                        ts.expect(";");
+                    }
+                    else if (key == "advectiveSpeed")   // acousticWaveTransmissive's constant speed
+                    {
+                        p.advSpeed = ts.nextScalar();
+                        p.hasAdvSpeed = true;
                         ts.expect(";");
                     }
                     else if (key == "fanCurve")   // fanPressure: `{ type ...; ... }`, or a type word + fanCurveCoeffs

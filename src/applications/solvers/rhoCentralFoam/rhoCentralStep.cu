@@ -713,9 +713,14 @@ public:
             wtFaces_.copyFrom(cs.wtFaces);
             wtFieldInf_.copyFrom(cs.wtFieldInf);
             std::vector<scalar> li = cs.wtLInf;
-            if (control_ == controlWaveNoRelax) for (scalar& v : li) v = -1;
+            // CONTROL BRAE_CONTROL_ADVECTIVE_LINF_IGNORED=1: no relaxation towards fieldInf, as waveNoRelax, under the
+            // variable pimpleFoam's and interFoam's advective patches read
+            static const bool lInfIgnored = std::getenv("BRAE_CONTROL_ADVECTIVE_LINF_IGNORED") != nullptr;
+            if (control_ == controlWaveNoRelax || lInfIgnored) for (scalar& v : li) v = -1;
             wtLInf_.copyFrom(li);
             wtGamma_.copyFrom(cs.wtGamma);
+            wtKind_.copyFrom(cs.wtKind);
+            wtSpeed_.copyFrom(cs.wtSpeed);
             if (!cs.wtFaces.empty())   // waveTransmissive is advective's MIXED face: bcType 5, refGrad 0
             {
                 std::vector<label> ty = dbP_.bcType.host();
@@ -1355,9 +1360,13 @@ public:
                 cudaCheck(cudaGetLastError(), "totalPressure, rho form");
             }
         }
+        // CONTROL BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT=1: valueFraction 0 on the family's faces, zeroGradient (the rows'
+        // wrong form), under the variable pimpleFoam's and interFoam's advective patches read
+        static const bool advZeroGradient = std::getenv("BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT") != nullptr;
         if (!cs_.wtFaces.empty())
-            deviceUpdateWaveTransmissive(dbP_, wtFaces_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, X_.phiB, F_.rhoB,
-                                         F_.psiB, deltaT, control_ != controlWaveVolumeFlux);
+            deviceUpdateWaveTransmissive(dbP_, wtFaces_, wtFieldInf_, wtLInf_, wtGamma_, wtKind_, wtSpeed_, pBold_,
+                                         X_.phiB, F_.rhoB, F_.psiB, deltaT, control_ != controlWaveVolumeFlux,
+                                         advZeroGradient);
         updatePressureFamilyState(deltaT);
         // uniformDensityHydrostaticPressure: its formula from the first update on, the file's value standing until then
         if (!cs_.uhFaces.empty())
@@ -1998,6 +2007,8 @@ private:
     const scalar* vfT() const { return thermalFree_.size() ? dbT_.valueFraction.data() : nullptr; }
     const scalar* refGradT() const { return thermalFree_.size() ? dbT_.refGrad.data() : nullptr; }
     DeviceBuffer<label> tpFaces_, ttFaces_, wtFaces_;   // the nozzle boundaries (milestone H)
+    DeviceBuffer<label> wtKind_;                         // the advective family's speed form per wtFaces face
+    DeviceBuffer<scalar> wtSpeed_;                       // acousticWaveTransmissive's advectiveSpeed per wtFaces face
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
     scalar time_ = 0;                                   // runTime's value this step (setTime)
     DeviceBuffer<scalar> upB_[3];                       // U_b plus rotatingTotalPressure's rotation (U11)

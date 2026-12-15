@@ -110,6 +110,10 @@ struct Case
     // refuses them.
     std::vector<label>  tpFaces, wtFaces, ttFaces;
     std::vector<scalar> tpP0, tpGamma, wtFieldInf, wtLInf, wtGamma, ttT0, ttGamma;
+    // wtFaces carry the whole advective family on p (isAdvectiveFamily): each face's speed form, 0 waveTransmissive,
+    // 1 advective, 2 acousticWaveTransmissive, and the last's constant advectiveSpeed
+    std::vector<label>  wtKind;
+    std::vector<scalar> wtSpeed;
     bool nozzleBoundaries() const { return !tpFaces.empty() || !wtFaces.empty() || !ttFaces.empty(); }
     // uniformTotalPressure and rotatingTotalPressure on p, among tpFaces (`first` indexes them): p0(t) re-sampled at every
     // update (uniformTotalPressureFvPatchScalarField.C:151), and the rotation velocity om ^ (Cf - axisHat*(axisHat & Cf))

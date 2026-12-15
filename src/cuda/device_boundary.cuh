@@ -340,9 +340,11 @@ void deviceStoredFreestreamValues(const DeviceVectorBoundary& dbU,
                                   DeviceBuffer<scalar>* ub);
 // advectiveFvPatchField::updateCoeffs on the faces of `mask` (U's advective patches): refValue and valueFraction from
 // the old-time patch values (Uold, and Uold2 under backward), the boundary flux and deltaT; lInf and fieldInf per face.
-// See advectiveUpdateKernel.
+// A face whose mask is 2 is acousticWaveTransmissive's, its speed cSpeed's (the constant advectiveSpeed) where every
+// other face takes phi_b/|Sf|. See advectiveUpdateKernel.
 void deviceUpdateAdvective(DeviceVectorBoundary& dbU,
                            const DeviceBuffer<label>& mask,
+                           const DeviceBuffer<scalar>& cSpeed,
                            const DeviceBuffer<scalar>& phiBnd,
                            const DeviceBuffer<scalar>* const* Uold,
                            const DeviceBuffer<scalar>* const* Uold2,
@@ -587,11 +589,14 @@ void deviceUpdateTotalTemperature(DeviceBoundary& db, const DeviceBuffer<label>&
                                   const DeviceBuffer<scalar>& gamma, const DeviceBuffer<scalar>& phiB,
                                   const DeviceBuffer<scalar>& Uxb, const DeviceBuffer<scalar>& Uyb,
                                   const DeviceBuffer<scalar>& Uzb, const DeviceBuffer<scalar>& psiB);
+//   ...and the whole advective family on the same faces, each face's speed by its kind (0 waveTransmissive, 1 advective:
+//   phi_b/(rho_b*|Sf|), 2 acousticWaveTransmissive: its constant `speed`); zeroGradient: valueFraction 0 (a control).
 void deviceUpdateWaveTransmissive(DeviceBoundary& db, const DeviceBuffer<label>& faces,
                                   const DeviceBuffer<scalar>& fieldInf, const DeviceBuffer<scalar>& lInf,
-                                  const DeviceBuffer<scalar>& gamma, const DeviceBuffer<scalar>& fOldB,
+                                  const DeviceBuffer<scalar>& gamma, const DeviceBuffer<label>& kind,
+                                  const DeviceBuffer<scalar>& speed, const DeviceBuffer<scalar>& fOldB,
                                   const DeviceBuffer<scalar>& phiB, const DeviceBuffer<scalar>& rhoB,
-                                  const DeviceBuffer<scalar>& psiB, scalar deltaT, bool phiIsMass);
+                                  const DeviceBuffer<scalar>& psiB, scalar deltaT, bool phiIsMass, bool zeroGradient);
 // p.relax() on the totalPressure faces: refValue = prevIter + alpha*(refValue - prevIter) where tpMask is set; the other
 // faces are left as they are. prevIter is refValue as simple.loop()/pimple.loop() stored it (storePrevIterFields).
 void deviceRelaxTotalPressure(DeviceBoundary& db, const DeviceBuffer<scalar>& prevIter, scalar alpha);

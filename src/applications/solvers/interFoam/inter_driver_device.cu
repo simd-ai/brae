@@ -2883,6 +2883,15 @@ RunReport runInterFoamDevice(
         {
             updateScaledProfilePatches(f.U, f.rhoBnd, fvp);
         }
+        // advective's and acousticWaveTransmissive's updateCoeffs (advectiveFvPatchField.C:171-319): refValue and
+        // valueFraction from the step's old-time patch values and the flux pushFlux has just handed them, at the
+        // momentum assembly (the fvMatrix constructor) and at each corrector's U.correctBoundaryConditions() that finds
+        // the patch no longer updated() -- not at the one that still is (evaluateStillUpdated), whose evaluate blends with
+        // the assembly's coefficients
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            updateAdvectivePatches(f.U, stepDeltaT);
+        }
         // pEqn.H's `U = HbyA + ...` on a patch still updated() from the assembly, where a fixedValue class that
         // overrides operator= keeps the assigned value through the evaluate (fvPatchField::assignFromCellsWhileUpdated):
         // the cells' velocity, which f.U.internal holds since uDown
@@ -5979,6 +5988,11 @@ RunReport runInterFoamDevice(
         stepTime = rep.time + rep.deltaT;
         acmiRescaledThisStep = false;   // once per TIME STEP, not per outer corrector
         stepIndex = s + 1;
+        // advective and acousticWaveTransmissive U patches read field.oldTime().boundaryField()
+        // (advectiveFvPatchField.C:186-191, :275): the patch values as the step starts, which the last corrector's
+        // evaluate left on the host patches (at the first step, the values as read). Taken once a TIME STEP, before
+        // the hook's first update of it (updateAdvectivePatches)
+        keepAdvectiveOldTime(f.U);
         // Time::operator++ moves writeTimeIndex_ with the step's time and deltaT, BEFORE the step -- what
         // the next adjustDeltaT measures from, and under runTime/adjustableRunTime the write flag
         {

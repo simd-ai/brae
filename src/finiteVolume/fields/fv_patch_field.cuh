@@ -4649,6 +4649,11 @@ private:
 // dictionary constructor's state (.C:77-115): the value read, or the face cells without one, refValue = that value, refGrad 0 and
 // valueFraction 0. A velocity on gpuPimpleFoam is the one ported use; the factory refuses it on any other field, and the
 // drivers that do not maintain it refuse it by name (frozen_bc_guard.cuh).
+// acousticWaveTransmissive (acousticWaveTransmissiveFvPatchField.C) is this class with a constant speed: its advectionSpeed()
+// is the `advectiveSpeed` entry on every face (.C:103-107), its updateCoeffs advective's. constantSpeed() says which.
+// interFoam's patches are updated on the host (its U hook): updateFromFlux keeps the flux the patch would look up,
+// keepOldTimeValues the old-time level at the top of a step, and updateAdvectiveCoeffs forms refValue and valueFraction
+// from them as the device kernel does (advectiveUpdateKernel), Euler's form only (the driver refuses the others).
 template <typename T>
 class AdvectivePatchField : public MixedPatchField<T>
 {
@@ -4657,13 +4662,82 @@ public:
         const FvPatch& p,
         std::vector<T> readValue,
         scalar lInf,
-        T fieldInf)
+        T fieldInf,
+        bool constantSpeed = false,
+        scalar speed = 0)
         : MixedPatchField<T>(p, /*uniform=*/false, T{}, readValue, /*velocitySign=*/true, /*freestream=*/false, readValue),
           lInf_(lInf),
           fieldInf_(fieldInf),
+          constantSpeed_(constantSpeed),
+          speed_(speed),
           extrapolatePending_(readValue.size() != static_cast<std::size_t>(p.size))
     {
         this->vf_.assign(p.size, 0.0);
+    }
+    // acousticWaveTransmissive: its advectionSpeed() is advectiveU_ on every face, the flux unread
+    // (acousticWaveTransmissiveFvPatchField.C:103-107)
+    bool constantSpeed() const
+    {
+        return constantSpeed_;
+    }
+    scalar advectiveSpeed() const
+    {
+        return speed_;
+    }
+    // the flux on the patch as OpenFOAM's advectionSpeed() would look it up (advectiveFvPatchField.C:153-154), handed over
+    // by the driver (pushFluxToPatches)
+    void updateFromFlux(const std::vector<scalar>& phip) override
+    {
+        phiB_ = phip;
+    }
+    // field.oldTime().boundaryField()[patchi] (.C:186-191, :275): the patch values as the step starts, which the driver
+    // takes at the top of each time step, before any update of the step
+    void keepOldTimeValues()
+    {
+        old_ = this->value();
+    }
+    // updateCoeffs on the host, Euler's (and CrankNicolson's) form (.C:195-220, :269-278): w = max(advectionSpeed, 0),
+    // alpha = w*deltaT*deltaCoeffs, then refValue and valueFraction, with the relaxation towards fieldInf where lInf > 0.
+    // A volumetric flux only: the driver that calls it (interFoam's) has no mass-flux U patch. lInfIgnored is the lInf
+    // arm's fail-proof (BRAE_CONTROL_ADVECTIVE_LINF_IGNORED)
+    void updateAdvectiveCoeffs(
+        scalar deltaT,
+        bool lInfIgnored)
+    {
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (old_.size() != n)
+        {
+            throw std::runtime_error("brae: advective patch '" + this->patch_.name + "' reached its update before the "
+                                     "step's old-time patch values were kept (keepOldTimeValues)");
+        }
+        if (!constantSpeed_ && phiB_.size() != n)
+        {
+            throw std::runtime_error("brae: advective patch '" + this->patch_.name + "' reached its update with no flux "
+                                     "(updateFromFlux)");
+        }
+        std::vector<T> ref(n);
+        std::vector<scalar> vf(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const scalar speed = constantSpeed_ ? speed_ : phiB_[i]/this->patch_.magSf[i];
+            const scalar w = (speed > scalar(0)) ? speed : scalar(0);
+            const scalar wdt = w*deltaT;
+            const scalar alpha = wdt*this->patch_.deltaCoeffs[i];
+            if (lInf_ > 0 && !lInfIgnored)
+            {
+                const scalar k = wdt/lInf_;
+                const T kf = k*fieldInf_;
+                ref[i] = (old_[i] + kf)/(1.0 + k);
+                vf[i] = (1.0 + k)/((1.0 + alpha) + k);
+            }
+            else
+            {
+                ref[i] = old_[i];
+                vf[i] = 1.0/(1.0 + alpha);
+            }
+        }
+        this->setRefValues(ref);
+        this->setValueFraction(vf);
     }
     // -GREAT (-1e+15, doubleScalar.H:58) when the entry is absent (.C:89), which is no relaxation (`if (lInf_ > 0)`)
     scalar lInf() const
@@ -4708,7 +4782,11 @@ public:
 private:
     scalar lInf_;
     T      fieldInf_;
+    bool   constantSpeed_ = false;
+    scalar speed_ = 0;
     bool   extrapolatePending_ = false;
+    std::vector<scalar> phiB_;
+    std::vector<T>      old_;
 };
 
 // turbulentDigitalFilterInlet on a velocity (turbulentDigitalFilterInletFvPatchField.C): a fixedValue holding the value
@@ -7603,7 +7681,7 @@ inline std::vector<std::pair<std::string, std::string>>& builtExprPatches()
 inline const std::vector<std::string>& patchFieldTypeNames()
 {
     static const std::vector<std::string> names = {
-        "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
+        "acousticWaveTransmissive", "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "exprFixedValue", "exprMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
@@ -10067,6 +10145,43 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             return std::make_unique<AdvectivePatchField<T>>(p, readValueOf(), hasLInf ? d.advLInf : scalar(-1.0e+15),
                                                             d.advFieldInfT);
+        }
+    }
+    // acousticWaveTransmissive: advective's dictionary constructor (acousticWaveTransmissiveFvPatchField.C:66-74 calls it,
+    // so lInf, fieldInf and the value are read as advective reads them), then its REQUIRED advectiveSpeed (:73). Built where
+    // advective is, on a velocity, and maintained by the same per-step update with the constant speed
+    if (d.type == "acousticWaveTransmissive")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' is `acousticWaveTransmissive` on a field that is not a velocity. brae ports "
+                "acousticWaveTransmissiveFvPatchField for U (gpuPimpleFoam, interFoam) and for p under rhoCentralFoam only; "
+                "refusing rather than running it as a mixed condition whose valueFraction nothing updates.");
+        }
+        else
+        {
+            const bool hasLInf = d.advLInf > -1e299;
+            if (!d.hasAdvSpeed)
+            {
+                throw std::runtime_error(
+                    "brae: acousticWaveTransmissive patch '" + p.name + "' has no `advectiveSpeed`, which OpenFOAM "
+                    "requires (acousticWaveTransmissiveFvPatchField.C:73, dict.get).");
+            }
+            if (hasLInf && !d.hasAdvFieldInf)
+            {
+                throw std::runtime_error(
+                    "brae: acousticWaveTransmissive patch '" + p.name + "' has `lInf` and no `fieldInf`. OpenFOAM requires "
+                    "fieldInf whenever lInf is given (advectiveFvPatchField.C:101-103, readEntry).");
+            }
+            if (hasLInf && d.advLInf < 0)
+            {
+                throw std::runtime_error(
+                    "brae: acousticWaveTransmissive patch '" + p.name + "' has lInf < 0, which OpenFOAM stops on "
+                    "(\"unphysical lInf specified (lInf < 0)\", advectiveFvPatchField.C:105-113).");
+            }
+            return std::make_unique<AdvectivePatchField<T>>(p, readValueOf(), hasLInf ? d.advLInf : scalar(-1.0e+15),
+                                                            d.advFieldInfT, /*constantSpeed=*/true, d.advSpeed);
         }
     }
     if (d.type == "inletOutlet")   // refValue = inletValue (fall back to value if inletValue omitted)

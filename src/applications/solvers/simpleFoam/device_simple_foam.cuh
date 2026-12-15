@@ -1522,7 +1522,8 @@ private:
     // under backward, the patch values U, k and epsilon|omega held at this step's top: the old levels' patch values as
     // OpenFOAM writes them (U_0, k_0, ...), snapshot in advanceTime
     DeviceBuffer<scalar> UbOld_[3], kbOld_, e2bOld_;
-    // ADVECTIVE U PATCHES. advMask_ is 1 on each face of one, on the uncoupled boundary layout; advLInf_ and advFInf_ their
+    // ADVECTIVE U PATCHES. advMask_ is 1 on each face of one (2 on acousticWaveTransmissive's), on the uncoupled boundary
+    // layout; advLInf_ and advFInf_ their
     // patch's lInf (-GREAT without one) and fieldInf. Their old-time patch values are UbOld_, taken at every step's top
     // when an advective patch exists (whatever the scheme), with these faces from the stored values (UbStored_, the last
     // evaluate: what OpenFOAM's U_0 copies), and under backward UbOld2_, the old-old ones (kept on every face whenever the
@@ -1533,6 +1534,7 @@ private:
     bool hasAdvective_ = false;
     DeviceBuffer<label>  advMask_;
     DeviceBuffer<scalar> advLInf_;
+    DeviceBuffer<scalar> advSpeed_;   // acousticWaveTransmissive's advectiveSpeed on its faces (mask 2), 0 elsewhere
     DeviceBuffer<scalar> advFInf_[3];
     DeviceBuffer<scalar> UbOld2_[3];
     bool advOld2CopyPending_ = false;

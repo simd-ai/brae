@@ -901,6 +901,13 @@ inline void writePatchEntry(
     // fieldInf and lInf only when the relaxation is on (lInf > 0), then the value. Not its mixed base's refValue,
     // refGradient or valueFraction: it writes through fvPatchField::write, so a restart starts from the dictionary
     // constructor's state, as OpenFOAM's does
+    // acousticWaveTransmissiveFvPatchField::write (acousticWaveTransmissiveFvPatchField.C:110-116): advectiveSpeed and the
+    // value, nothing of advective's -- so a restart from either code's write runs WITHOUT lInf and fieldInf, as
+    // OpenFOAM's own restart does
+    if (d.type == "acousticWaveTransmissive")
+    {
+        os << "        advectiveSpeed  " << d.advSpeed << ";\n";
+    }
     if (d.type == "advective")
     {
         if (d.phiName != "phi") os << "        phi             " << d.phiName << ";\n";

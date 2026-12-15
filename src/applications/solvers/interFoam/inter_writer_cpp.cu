@@ -2073,6 +2073,44 @@ void volPatch(
         listEntry(os, 8, "freestreamValue", bc.refValues(), precision);
         listEntry(os, 8, "value", value, precision);
     }
+    // advectiveFvPatchField.C:322-337: the type (its dictionary constructor builds mixed's (p, iF) base, :85, so no
+    // patchType), [phi], [rho], fieldInf and lInf only where the relaxation is on (lInf > 0), value -- not mixed's
+    // refValue or valueFraction, so a restart starts from the dictionary constructor's state as OpenFOAM's does.
+    // acousticWaveTransmissiveFvPatchField.C:110-116: the type, advectiveSpeed and the value, nothing of advective's, so
+    // a restart from it runs without lInf and fieldInf, as OpenFOAM's own does
+    else if (type == "advective" || type == "acousticWaveTransmissive")
+    {
+        const auto* adv = dynamic_cast<const AdvectivePatchField<T>*>(&bc);
+        if (!adv)
+        {
+            refuseWrite(field, p, "the patch object is not the advective condition its entry names");
+        }
+        wordEntry(os, 8, "type", type);
+        if (type == "acousticWaveTransmissive")
+        {
+            scalarEntry(os, 8, "advectiveSpeed", adv->advectiveSpeed(), precision);
+        }
+        else
+        {
+            const std::string phiName = leafWord(*pd, "phi", "phi");
+            const std::string rhoName = leafWord(*pd, "rho", "rho");
+            if (phiName != "phi")
+            {
+                wordEntry(os, 8, "phi", phiName);
+            }
+            if (rhoName != "rho")
+            {
+                wordEntry(os, 8, "rho", rhoName);
+            }
+            if (adv->lInf() > 0)
+            {
+                keyword(os, 8, "fieldInf");
+                os << fmt(adv->fieldInf(), precision) << ";\n";
+                scalarEntry(os, 8, "lInf", adv->lInf(), precision);
+            }
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
     // freestreamVelocityFvPatchVectorField.C:112-117: the type (mixed's (p, iF) base, .C:50), freestreamValue,
     // value
     else if (type == "freestreamVelocity")
