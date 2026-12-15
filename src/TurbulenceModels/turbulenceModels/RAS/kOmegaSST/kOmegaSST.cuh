@@ -134,6 +134,11 @@ struct KOmegaSSTInput
     // null when no face is one. wallNutDispatchKernel runs atmNutkWallValue on a face whose kind is AtmNutk.
     const DeviceBuffer<scalar>* nutWfAtmZ0Bnd       = nullptr;
     const DeviceBuffer<label>*  nutWfAtmBoundNutBnd = nullptr;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's law (nutWallLawCaseOf), one
+    // per boundary face, any entry on a face of another kind; null when no face is one. wallNutDispatchKernel runs
+    // nutWallLawValue on a face whose kind is NutURough, AtmNut or AtmNutU, with U's face normals for atmNutU's
+    // tangential velocity.
+    const DeviceBuffer<NutWallLawCase>* nutWfLawBnd = nullptr;
     // Which boundary faces nut's own patch FILLS (a `calculated` nut), so correctNut writes those and
     // leaves a pinned fixedValue alone.
     const DeviceBuffer<label>*  nutCalcMask    = nullptr;

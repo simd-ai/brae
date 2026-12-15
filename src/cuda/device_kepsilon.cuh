@@ -915,6 +915,24 @@ void deviceBoundaryNutU(const DeviceVectorBoundary& dbU, const DeviceBuffer<labe
                         const DeviceBuffer<scalar>* nuFace = nullptr,
     const DeviceBuffer<scalar>* nutFile = nullptr);
 
+// nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction (law.kind): the wall faces' nut from nutWallLawValue, from
+// |U_cell - U_wall| (atmNutU: its tangential part, on U's face normals), k in the wall cell (atmNut) and the face's y and nu;
+// every other face as deviceBoundaryNutU leaves it (the patch's own nut, else the cell's) for nonWallNutPatches to finish
+void deviceBoundaryNutLaw(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& kCell,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const NutWallLawCase&       law,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile);
+
 // nutUSpaldingWallFunction's Newton controls per boundary face, in DeviceBoundary order (every patch that is not a coupled
 // interface): each Spalding patch's own `tolerance` and `maxIter` (NutUSpaldingPatchField, read from the case with OpenFOAM's
 // defaults), OpenFOAM's defaults on every other face, which no Spalding evaluation reads. One builder for every driver

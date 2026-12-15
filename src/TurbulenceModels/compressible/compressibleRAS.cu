@@ -85,6 +85,16 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
         atmZ0_.copyFrom(c.atmZ0);
         atmBoundNut_.copyFrom(c.atmBoundNut);
     }
+    if (c.anyNutLaw)
+    {
+        nutLaw_.copyFrom(c.nutLaw);
+    }
+    if (c.anyRough)
+    {
+        roughKs_.copyFrom(c.roughKs);
+        roughCs_.copyFrom(c.roughCs);
+        roughCmu25_.copyFrom(c.roughCmu25);
+    }
     alphatMask_.copyFrom(c.alphatMask);
     yCell_.copyFrom(c.yCell);
     yBnd_.copyFrom(c.yBnd);
@@ -144,6 +154,10 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     in_.nutWfKindBnd = &nutKind_;
     in_.nutWfAtmZ0Bnd = c.anyAtmNutk ? &atmZ0_ : nullptr;
     in_.nutWfAtmBoundNutBnd = c.anyAtmNutk ? &atmBoundNut_ : nullptr;
+    in_.nutWfLawBnd = c.anyNutLaw ? &nutLaw_ : nullptr;
+    in_.nutWfKsBnd = c.anyRough ? &roughKs_ : nullptr;
+    in_.nutWfCsBnd = c.anyRough ? &roughCs_ : nullptr;
+    in_.nutWfRoughCmu25Bnd = c.anyRough ? &roughCmu25_ : nullptr;
     in_.nutWfCmu25Bnd = &nutCmu25_;
     in_.nutWfKappaBnd = &nutKappa_;
     in_.nutWfEBnd = &nutE_;

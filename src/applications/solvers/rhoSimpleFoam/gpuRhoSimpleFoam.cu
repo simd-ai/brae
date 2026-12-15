@@ -759,6 +759,15 @@ int main(int argc, char** argv)
                     const PatchFieldData<scalar>* pb = findPatchEntry(alphatFd.boundary, q);
                     if (pb && (pb->type == "compressible::alphatWallFunction" || pb->type == "alphatWallFunction"))
                         prt = pb->Prt;
+                    // Any other alphat wall function is another law of the wall heat flux, which this driver does not
+                    // carry: it wrote rho*nut/Prt on the patch under the case's type name. MEASURED on the bc_rows
+                    // compressible::alphatJayatillekeWallFunction row, alphat 6.2e-03 off OpenFOAM on the wall (Arrhenius
+                    // 6727374). Refused by name.
+                    else if (pb && pb->type.find("WallFunction") != std::string::npos)
+                        throw std::runtime_error(
+                            "brae: alphat patch '" + q.name + "' is " + pb->type + ", which this driver does not carry "
+                            "(it has compressible::alphatWallFunction). Refusing rather than run alphat = rho*nut/Prt "
+                            "under its name.");
                 }
                 prtFace.insert(prtFace.end(), static_cast<std::size_t>(q.size), prt);
             }

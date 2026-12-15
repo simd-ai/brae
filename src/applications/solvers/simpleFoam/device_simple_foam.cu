@@ -2822,8 +2822,12 @@ SimplecSnGrad simplecSnGrad(
             }
             else if (ctl_.sa || ctl_.nutWall == NutWall::Spalding)   // nutUSpaldingWallFunction (velocity-based Newton uTau): SA when the BC selects it (or names none), or the BC on any model
             {
+                // nu_w per face, turbulenceModel::nu(patchi) = mu_b/rho_b (nutUSpaldingWallFunctionFvPatchScalarField.C:55, :129),
+                // as the LES branch above and the nutU and nutUBlended branches below pass it. It was null here, so a
+                // compressible case ran Spalding's law on ctl_.nu: rhoSimpleFoam's nutUSpaldingWallFunction row 2.169e-02
+                // (k top) off OpenFOAM (Arrhenius 6727374).
                 deviceBoundaryNutSpalding(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu, ctl_.saCoeffs, dnutBndWall_, spaldingControls_,
-                                          nullptr, nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                                          compressible_ ? &nuWallBnd_ : nullptr, nutBndFile_.size() ? &nutBndFile_ : nullptr);
                 // SPALART-ALLMARAS: the `calculated` patches carry nuTilda_b*fv1(chi_b), which is what OF's
                 // correctNut leaves there -- `nut_ = nuTilda_*fv1` is a GeometricField assignment, so the
                 // patch value comes from nuTilda's PATCH value. brae had no SA branch here at all (the
@@ -2860,6 +2864,29 @@ SimplecSnGrad simplecSnGrad(
                 deviceBoundaryNutBlended(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu, ctl_.keCoeffs.kappa, ctl_.keCoeffs.E, dnutBndWall_,
                                          compressible_ ? &nuWallBnd_ : nullptr,
                                    nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                nonWallNutPatches(dnutBndWall_, false);
+                addWallNutToMuEff(dnutBndWall_, nuEffBnd);
+            }
+            else if (ctl_.nutWall == NutWall::NutURough || ctl_.nutWall == NutWall::AtmNut
+                     || ctl_.nutWall == NutWall::AtmNutU)
+            {
+                // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each a velocity law of the patch's
+                // own entries (ctl_.nutLaw, selectNutWall), computed where the other wall nuts are, from the same U and k
+                // (nutURoughWallFunctionFvPatchScalarField.C:38-80, atmNutWallFunctionFvPatchScalarField.C:88-109,
+                // atmNutUWallFunctionFvPatchScalarField.C:57-96)
+                deviceBoundaryNutLaw(dbU_,
+                                     bndIsWall_,
+                                     bndY_,
+                                     Uk_[0],
+                                     Uk_[1],
+                                     Uk_[2],
+                                     dk_,
+                                     dnut_,
+                                     ctl_.nu,
+                                     ctl_.nutLaw,
+                                     dnutBndWall_,
+                                     compressible_ ? &nuWallBnd_ : nullptr,
+                                     nutBndFile_.size() ? &nutBndFile_ : nullptr);
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }

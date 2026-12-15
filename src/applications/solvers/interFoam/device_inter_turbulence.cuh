@@ -32,6 +32,7 @@
 #include "device_colour_gauss_seidel.cuh"   // DeviceCellColouring: the turbulence rule's sweep order
 #include "device_crank_nicolson_ddt.cuh"
 #include "device_boundary.cuh"
+#include "nut_wall_function.cuh"   // NutWallLawCase, the nutURough/atmNut/atmNutU law per boundary face
 #include "device_buffer.cuh"
 #include "device_kepsilon.cuh"
 #include "device_mesh.cuh"
@@ -81,6 +82,10 @@ struct DeviceInterTurbulence
     bool hasAtmWall = false;
     DeviceBuffer<scalar> nutWfAtmZ0Bnd;
     DeviceBuffer<label> nutWfAtmBoundNutBnd;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's law (KOmegaSSTInput::nutWfLawBnd),
+    // filled when a wall carries one
+    bool hasLawWall = false;
+    DeviceBuffer<NutWallLawCase> nutWfLawBnd;
     // wall-face order -> boundary-face index, the order buildDeviceWallData decided
     DeviceBuffer<label> wallFaceOfBnd;
     int nWallFaces = 0;

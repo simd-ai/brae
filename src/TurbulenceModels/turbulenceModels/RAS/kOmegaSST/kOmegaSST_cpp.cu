@@ -1206,6 +1206,79 @@ void correctNutField(
         // atmNutkWallFunction, on the same dispatch: calcNut from the patch's own z0 and boundNut
         // (atmNutkWallFunctionFvPatchScalarField.C:44-103), the near-wall cell's k, the wall distance and the
         // patch's own Cmu and kappa. Every face is overwritten; the stored value is not read.
+        // nutUWallFunction, nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction, atmNutUWallFunction: the
+        // patch's own law (nutWallLawValue) from Up = U_cell - U_wall (atmNutU: its tangential part, on the face's unit
+        // normal Sf/|Sf|), the near-wall cell's k, the wall distance and nu_w. Every face is overwritten; the stored value
+        // is not read (nutUWallFunctionFvPatchScalarField.C:37-213, nutLowReWallFunctionFvPatchScalarField.C:38-42,
+        // nutURoughWallFunctionFvPatchScalarField.C:38-80, atmNutWallFunctionFvPatchScalarField.C:88-109,
+        // atmNutUWallFunctionFvPatchScalarField.C:57-96).
+        // nutUSpaldingWallFunction and nutUBlendedWallFunction on the same dispatch: each starts from the face's own nut as
+        // this call is entered (`nutw = *this`, nutUSpaldingWallFunctionFvPatchScalarField.C:135, :145,
+        // nutUBlendedWallFunctionFvPatchScalarField.C:95, :103) and reads mag(Uw.snGrad()), U's own patch snGrad
+        // (Spalding's .C:53, Blended's .C:51). The new value is STORED (setStoredValues), as operator== stores it, so the next call starts from it
+        // whatever evaluates the patch in between.
+        const NutWallLawSpec* seededLaw = nutField.boundary[pi]->nutWallLaw();
+        if (seededLaw && (seededLaw->kind == static_cast<int>(NutWall::Spalding)
+                          || seededLaw->kind == static_cast<int>(NutWall::Blended)))
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const std::vector<vector>& Uw = U.boundary[pi]->value();
+            const std::vector<vector> snU = U.boundary[pi]->snGrad(U.internal);
+            const std::vector<scalar> seed = nutField.boundary[pi]->value();
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                const label c = patches[pi].faceCells[i];
+                const label gf = patches[pi].start + i;
+                const vector& Uc = U.internal[static_cast<std::size_t>(c)];
+                const vector Sf = g.Sf()[gf];
+                const scalar magSf = g.magSf()[gf];
+                const scalar magGradU = std::sqrt(snU[f].x*snU[f].x + snU[f].y*snU[f].y + snU[f].z*snU[f].z);
+                nutw[f] = nutWallLawSeededValue(nutWallLawCaseOf(*nutField.boundary[pi], f),
+                                                Uc.x - Uw[f].x,
+                                                Uc.y - Uw[f].y,
+                                                Uc.z - Uw[f].z,
+                                                Sf.x/magSf,
+                                                Sf.y/magSf,
+                                                Sf.z/magSf,
+                                                magGradU,
+                                                yWall[pi][f],
+                                                nuw[f],
+                                                seed[f]);
+            }
+            nutField.boundary[pi]->setStoredValues(nutw);
+            continue;
+        }
+        if (nutField.boundary[pi]->nutWallLaw())
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const std::vector<vector>& Uw = U.boundary[pi]->value();
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                const label c = patches[pi].faceCells[i];
+                const label gf = patches[pi].start + i;
+                const vector& Uc = U.internal[static_cast<std::size_t>(c)];
+                const vector Sf = g.Sf()[gf];
+                const scalar magSf = g.magSf()[gf];
+                nutw[f] = nutWallLawValue(nutWallLawCaseOf(*nutField.boundary[pi], f),
+                                          Uc.x - Uw[f].x,
+                                          Uc.y - Uw[f].y,
+                                          Uc.z - Uw[f].z,
+                                          Sf.x/magSf,
+                                          Sf.y/magSf,
+                                          Sf.z/magSf,
+                                          k.internal[static_cast<std::size_t>(c)],
+                                          yWall[pi][f],
+                                          nuw[f]);
+            }
+            nutField.boundary[pi]->setValue(nutw);
+            continue;
+        }
         if (const std::vector<scalar>* z0 = nutField.boundary[pi]->atmNutkZ0())
         {
             const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]

@@ -145,6 +145,9 @@ struct FanCurve
     }
 };
 
+// declared with NutWallLawPatchField below; the base class hands out a pointer to it
+struct NutWallLawSpec;
+
 template <typename T>
 class fvPatchField
 {
@@ -408,6 +411,9 @@ public:
     // kOmegaSST closures' correctNut reads them to form the wall nut (atmNutkWallFunctionFvPatchScalarField.C:44-103).
     virtual const std::vector<scalar>* atmNutkZ0() const { return nullptr; }
     virtual bool atmNutkBoundNut() const { return false; }
+    // Is this nut patch a nutURoughWallFunction, atmNutWallFunction or atmNutUWallFunction? What its dictionary
+    // constructor read when it is (NutWallLawSpec), null otherwise: the closures' correctNut reads it to form the wall nut.
+    virtual const NutWallLawSpec* nutWallLaw() const { return nullptr; }
     // The wall-function coefficients THIS patch carries (see WallFunctionCoeffs): set from the patch's
     // own dictionary by makePatchField, read by the model's wall treatment for the field it belongs to.
     const WallFunctionCoeffs& wallCoeffs() const { return wallCoeffs_; }
@@ -3023,6 +3029,81 @@ public:
 private:
     std::vector<scalar> z0_;
     bool boundNut_;
+};
+
+// What the dictionary constructors of the three velocity-based wall nuts read, with OpenFOAM's defaults:
+//   nutURoughWallFunction  roughnessHeight, roughnessConstant, roughnessFactor (MUST_READ), maxIter 10, tolerance 1e-4
+//                          (nutURoughWallFunctionFvPatchScalarField.C:277-281)
+//   atmNutWallFunction     z0 (a PatchFunction1, MUST_READ), z0Min SMALL (atmNutWallFunctionFvPatchScalarField.C:165-174)
+//   atmNutUWallFunction    z0 (MUST_READ), boundNut true (atmNutUWallFunctionFvPatchScalarField.C:152-153)
+// `kind` is the NutWall code of nut_wall_function.cuh (7, 8, 9; 3, 4 for nutUWallFunction and nutLowReWallFunction, which
+// read none of the entries here; 1 and 2 for nutUSpaldingWallFunction, maxIter 10 and tolerance 0.01 by default, and
+// nutUBlendedWallFunction, blendN); z0 is the uniform value brae reads, per face.
+struct NutWallLawSpec
+{
+    int    kind = 0;
+    scalar roughnessHeight = 0;
+    scalar roughnessConstant = 0;
+    scalar roughnessFactor = 0;
+    label  maxIter = 10;
+    scalar tolerance = 1.0e-4;
+    std::vector<scalar> z0;
+    scalar z0Min = 1.0e-15;
+    bool   boundNut = true;
+    // nutUBlendedWallFunction's exponent n, 4 by default (nutUBlendedWallFunctionFvPatchScalarField.C:173); kind 2
+    scalar blendN = 4;
+};
+
+// The three of them: `calculated` to the matrix and to every evaluate, like nutUWallFunction, the closure writing the wall
+// nut at each correctNut. None keeps history (each calcNut is a function of U, k and y alone). autoMap is NOT complete for
+// the two atm ones -- z0 would need mapping -- so a refining mesh refuses them by name.
+template <typename T>
+class NutWallLawPatchField : public CalculatedPatchField<T>
+{
+public:
+    NutWallLawPatchField(
+        const FvPatch& p,
+        bool uniform,
+        T uval,
+        std::vector<T> vals,
+        NutWallLawSpec spec)
+        : CalculatedPatchField<T>(p, uniform, uval, std::move(vals)),
+          spec_(std::move(spec))
+    {
+    }
+    bool autoMapComplete() const override { return spec_.z0.empty(); }
+    const NutWallLawSpec* nutWallLaw() const override { return &spec_; }
+
+private:
+    NutWallLawSpec spec_;
+};
+
+// nutUSpaldingWallFunction with its law said: NutUSpaldingPatchField (the SA closures' isNutUSpalding and the Newton
+// controls) that also answers nutWallLaw() with kind 1 (NutWall::Spalding) and the same maxIter and tolerance, so a
+// kOmegaSST closure that dispatches on the patch runs Spalding's law there. The law starts from the face's own nut
+// (nutUSpaldingWallFunctionFvPatchScalarField.C:135, :145), so a closure writes it with setStoredValues: it has to
+// survive every later evaluate, as OpenFOAM's operator== keeps it.
+template <typename T>
+class NutUSpaldingLawPatchField : public NutUSpaldingPatchField<T>
+{
+public:
+    NutUSpaldingLawPatchField(
+        const FvPatch& p,
+        bool valueUniform,
+        const T& uniformValue,
+        const std::vector<T>& values,
+        scalar tolerance,
+        label maxIter)
+        : NutUSpaldingPatchField<T>(p, valueUniform, uniformValue, values, tolerance, maxIter)
+    {
+        spec_.kind = 1;
+        spec_.tolerance = tolerance;
+        spec_.maxIter = maxIter;
+    }
+    const NutWallLawSpec* nutWallLaw() const override { return &spec_; }
+
+private:
+    NutWallLawSpec spec_;
 };
 
 // mixed (Robin) BC, OF mixedFvPatchField (refGrad = 0). value = (1-vf)*internal + vf*refValue; the per-face
@@ -6586,6 +6667,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "syringePressure",
         // zeroGradient with a boundaryManipulate setValues (FixedInternalValuePatchField)
         "fixedInternalValue",
+        // the velocity-based rough and atmospheric wall nuts (NutWallLawPatchField), and the tabulated one, refused by name
+        "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutTabulatedWallFunction",
     };
     return names;
 }
@@ -6595,7 +6678,8 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"externalWallHeatFluxTemperature",
                                                    "compressible::externalWallHeatFluxTemperature",
-                                                   "freeSurfacePressure", "freeSurfaceVelocity"};
+                                                   "freeSurfacePressure", "freeSurfaceVelocity",
+                                                   "nutTabulatedWallFunction"};
     return names;
 }
 
@@ -8244,15 +8328,111 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             d.ablZ0,
             d.atmBoundNut);
     }
+    // nutURoughWallFunction, atmNutWallFunction and atmNutUWallFunction: what each dictionary constructor reads (NutWallLawSpec),
+    // a missing MUST_READ entry refused by name as OpenFOAM's dict.get refuses it. Which closures run the law is each driver's
+    // own question; one that does not carries a refusal naming the type.
+    if (d.type == "nutURoughWallFunction" || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction")
+    {
+        const std::string who = "brae: " + d.type + " on patch " + p.name + ": ";
+        NutWallLawSpec spec;
+        if (d.type == "nutURoughWallFunction")
+        {
+            spec.kind = 7;
+            if (!d.hasRoughnessHeight || !d.hasRoughnessConstant || !d.hasRoughnessFactor)
+            {
+                throw std::runtime_error(who + "roughnessHeight, roughnessConstant and roughnessFactor are each required "
+                                         "(nutURoughWallFunctionFvPatchScalarField.C:277-279, dict.get), as a number.");
+            }
+            spec.roughnessHeight = d.roughnessHeight;
+            spec.roughnessConstant = d.roughnessConstant;
+            spec.roughnessFactor = d.roughnessFactor;
+            spec.maxIter = d.nutMaxIter;
+            spec.tolerance = d.hasNutTolerance ? d.nutTolerance : scalar(1.0e-4);
+        }
+        else
+        {
+            spec.kind = (d.type == "atmNutWallFunction") ? 8 : 9;
+            if (!d.hasAblZ0)
+            {
+                throw std::runtime_error(who + "Required entry 'z0' : missing (a PatchFunction1 OpenFOAM requires).");
+            }
+            if (d.unsupportedFunction1.rfind("z0", 0) == 0)
+            {
+                throw std::runtime_error(who + "`" + d.unsupportedFunction1 + "` -- brae reads z0 as `uniform <v>`, "
+                                         "`constant <v>` or a bare value; refused rather than run another roughness.");
+            }
+            spec.z0.assign(static_cast<std::size_t>(p.size), d.ablZ0);
+            if (d.hasZ0Min && d.z0Min < 0)
+            {
+                throw std::runtime_error(who + "z0Min " + std::to_string(d.z0Min) + " is below 0, which OpenFOAM's "
+                                         "getCheckOrDefault refuses (atmNutWallFunctionFvPatchScalarField.C:167-171).");
+            }
+            spec.z0Min = d.hasZ0Min ? d.z0Min : scalar(1.0e-15);
+            spec.boundNut = d.hasAtmBoundNut ? d.atmBoundNut : true;
+        }
+        return std::make_unique<NutWallLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            std::move(spec));
+    }
+    // nutTabulatedWallFunction reads u+ from a uniformInterpolationTable in constant/ (uPlusTable, a MUST_READ word,
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:149, the table read at :109-121 and interpolated in log10 at :82). That
+    // reader is a port of its own (uniformInterpolationTable.C), so the type is refused by name rather than run as another
+    // velocity law.
+    if (d.type == "nutTabulatedWallFunction")
+    {
+        throw std::runtime_error(
+            "brae: nutTabulatedWallFunction is not implemented (patch " + p.name + "). It reads u+ from a "
+            "uniformInterpolationTable in constant/, which brae has no reader for; refusing rather than run another "
+            "wall law.");
+    }
     // SA wall nut. Device: deviceBoundaryNutSpalding. Host: the model's correctNut recomputes it -- see
     // isNutUSpalding, and SpalartAllmaras_cpp.cu for what taking the field assignment there costs.
+    // ...and says its law (NutUSpaldingLawPatchField, kind 1) for the kOmegaSST closures that dispatch on the patch
     if (d.type == "nutUSpaldingWallFunction")
-        return std::make_unique<NutUSpaldingPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, d.nutTolerance, d.nutMaxIter);
+    {
+        return std::make_unique<NutUSpaldingLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            d.nutTolerance,
+            d.nutMaxIter);
+    }
     // nutLowReWallFunction: OF calcNut()=0 (resolved viscous sublayer). cf's nutkWallFunction already yields nut=0 for
     // yPlus<yPlusLam, so on the low-Re mesh this BC is used on it is the same; nutUBlendedWallFunction is the same
     // log-law wall-nut family as nutk. Both -> Calculated (device wall nut from deviceBoundaryNut). Validated vs OF.
-    if (d.type == "nutUWallFunction" || d.type == "nutLowReWallFunction" || d.type == "nutUBlendedWallFunction")
-        return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    // nutUWallFunction and nutLowReWallFunction also say which they are (NutWallLawSpec kind 3 and 4, NutWall::NutU and
+    // ::LowRe), so a closure that dispatches on the patch -- the kOmegaSST host's correctNutField -- can tell them from
+    // nutkWallFunction; the drivers that dispatch on the type they read keep doing so.
+    if (d.type == "nutUWallFunction" || d.type == "nutLowReWallFunction")
+    {
+        NutWallLawSpec spec;
+        spec.kind = (d.type == "nutUWallFunction") ? 3 : 4;
+        return std::make_unique<NutWallLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            std::move(spec));
+    }
+    // nutUBlendedWallFunction says its law too (kind 2, NutWall::Blended) with its own exponent n, 4 by default
+    // (nutUBlendedWallFunctionFvPatchScalarField.C:173). The law starts from the face's own nut (:95, :103), so a closure
+    // that runs it writes the value with setStoredValues.
+    if (d.type == "nutUBlendedWallFunction")
+    {
+        NutWallLawSpec spec;
+        spec.kind = 2;
+        spec.blendN = d.hasWfBlendN ? d.wfBlendN : scalar(4);
+        return std::make_unique<NutWallLawPatchField<T>>(
+            p,
+            d.valueUniform,
+            d.uniformValue,
+            d.values,
+            std::move(spec));
+    }
     // cyclic: the device-resident solver couples it via appended internal faces (DeviceMesh), so the host patch
     // field is a no-op placeholder here (its value is unused; the FvPatch type "cyclic" drives the device skip).
     // ...EXCEPT in the OF-mirror tree, where the driver has attached the coupling to the mesh patch and

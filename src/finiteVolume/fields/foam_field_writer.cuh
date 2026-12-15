@@ -404,7 +404,9 @@ inline void writeWallFunctionEntries(
     }
     const bool omega = d.type == "omegaWallFunction";
     const bool epsilon = d.type == "epsilonWallFunction";
-    const bool nut = d.type.compare(0, 3, "nut") == 0;
+    // atmNutWallFunction and atmNutUWallFunction write nutWallFunction's entries too (their write() calls it first,
+    // atmNutWallFunctionFvPatchScalarField.C:235-240, atmNutUWallFunctionFvPatchScalarField.C:214-219)
+    const bool nut = d.type.compare(0, 3, "nut") == 0 || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction";
     const bool blended = omega || epsilon || d.type == "nutkWallFunction" || d.type == "nutUWallFunction";
     auto coefficients = [&]()
     {
@@ -438,6 +440,27 @@ inline void writeWallFunctionEntries(
         if (blended)
         {
             blending();
+        }
+        // nutURoughWallFunction's entries as its writeLocalEntries writes them, the three roughness values always and
+        // maxIter and tolerance where they differ from 10 and 1e-4 (nutURoughWallFunctionFvPatchScalarField.C:219-229)
+        if (d.type == "nutURoughWallFunction")
+        {
+            os << "        roughnessHeight " << d.roughnessHeight << ";\n"
+               << "        roughnessConstant " << d.roughnessConstant << ";\n"
+               << "        roughnessFactor " << d.roughnessFactor << ";\n";
+            if (d.nutMaxIter != 10)
+            {
+                os << "        maxIter         " << d.nutMaxIter << ";\n";
+            }
+            if (d.hasNutTolerance && d.nutTolerance != scalar(1.0e-4))
+            {
+                os << "        tolerance       " << d.nutTolerance << ";\n";
+            }
+        }
+        // nutUBlendedWallFunction's exponent where it differs from 4 (nutUBlendedWallFunctionFvPatchScalarField.C:127-133)
+        if (d.type == "nutUBlendedWallFunction" && d.hasWfBlendN && d.wfBlendN != scalar(4))
+        {
+            os << "        n               " << d.wfBlendN << ";\n";
         }
         if (d.type == "nutkRoughWallFunction")
         {
@@ -1251,6 +1274,21 @@ inline void writePatchEntry(
             }
             os << "        z0              constant " << d.ablZ0 << ";\n";
         }
+    }
+    // atmNutWallFunction and atmNutUWallFunction: z0, which OpenFOAM requires on reading, and the entry each writes where it
+    // differs from its default -- atmNut's z0Min against SMALL (atmNutWallFunctionFvPatchScalarField.C:115-126), atmNutU's
+    // boundNut against true, a bool going out as a label (atmNutUWallFunctionFvPatchScalarField.C:102-113)
+    if (d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction")
+    {
+        if (d.type == "atmNutWallFunction" && d.hasZ0Min && d.z0Min != scalar(1.0e-15))
+        {
+            os << "        z0Min           " << d.z0Min << ";\n";
+        }
+        if (d.type == "atmNutUWallFunction" && d.hasAtmBoundNut && !d.atmBoundNut)
+        {
+            os << "        boundNut        0;\n";
+        }
+        os << "        z0              constant " << d.ablZ0 << ";\n";
     }
     if (d.hasFlowRate)
     {

@@ -193,6 +193,22 @@ struct PatchFieldData
     scalar         roughCsUniformValue = 0;
     std::vector<scalar> roughCsValues;
     std::string    roughFormError;
+    // nutURoughWallFunction's three roughness entries, each `dict.get<scalar>` (MUST_READ,
+    // nutURoughWallFunctionFvPatchScalarField.C:277-279), and atmNutWallFunction's z0Min (getCheckOrDefault SMALL, >= 0,
+    // atmNutWallFunctionFvPatchScalarField.C:165-172). The has* flags let the factory refuse a missing one by name.
+    bool           hasRoughnessHeight = false;
+    scalar         roughnessHeight = 0;
+    bool           hasRoughnessConstant = false;
+    scalar         roughnessConstant = 0;
+    bool           hasRoughnessFactor = false;
+    scalar         roughnessFactor = 0;
+    bool           hasZ0Min = false;
+    scalar         z0Min = 0;
+    // Whether the entry named `tolerance` and `boundNut` at all: nutURoughWallFunction's tolerance defaults to 1e-4 (.C:281)
+    // where nutUSpalding's is 0.01, and atmNutUWallFunction's boundNut to true (atmNutUWallFunctionFvPatchScalarField.C:152)
+    // where atmNutk's is false, so the reader's one default cannot stand for both
+    bool           hasNutTolerance = false;
+    bool           hasAtmBoundNut = false;
     bool           vfUniform        = false;
     scalar         vfUniformValue   = 0;
     std::vector<scalar> vfValues;
@@ -1382,6 +1398,7 @@ inline FieldData<T> readField(const std::string& path)
                     {
                         const std::string v = ts.next();
                         p.atmBoundNut = ofSwitchToken(v, "boundNut");
+                        p.hasAtmBoundNut = true;
                         ts.expect(";");
                     }
                     else if (key == "lowReCorrection")   // epsilonWallFunction: resolved-sublayer branch
@@ -1470,6 +1487,7 @@ inline FieldData<T> readField(const std::string& path)
                         if (key == "tolerance")
                         {
                             p.nutTolerance = v;
+                            p.hasNutTolerance = true;
                         }
                         else
                         {
@@ -2556,6 +2574,36 @@ inline FieldData<T> readField(const std::string& path)
                         }
                         p.hasValueFraction = true;
                         ts.expect(";");
+                    }
+                    // nutURoughWallFunction's roughness entries and atmNutWallFunction's z0Min: plain scalars (dict.get /
+                    // getCheckOrDefault). A value that is not a number is left to the unhandled-key skip, and the factory
+                    // then refuses the missing entry by name.
+                    else if ((key == "roughnessHeight" || key == "roughnessConstant" || key == "roughnessFactor"
+                              || key == "z0Min")
+                             && isFoamNumber(ts.peek()))
+                    {
+                        const scalar v = ts.nextScalar();
+                        ts.expect(";");
+                        if (key == "roughnessHeight")
+                        {
+                            p.roughnessHeight = v;
+                            p.hasRoughnessHeight = true;
+                        }
+                        else if (key == "roughnessConstant")
+                        {
+                            p.roughnessConstant = v;
+                            p.hasRoughnessConstant = true;
+                        }
+                        else if (key == "roughnessFactor")
+                        {
+                            p.roughnessFactor = v;
+                            p.hasRoughnessFactor = true;
+                        }
+                        else
+                        {
+                            p.z0Min = v;
+                            p.hasZ0Min = true;
+                        }
                     }
                     else if (key == "Ks" || key == "Cs")    // nutkRoughWallFunction's per-face scalarFields
                     {

@@ -337,6 +337,15 @@ void wallNutDispatchKernel(
     // atmNutkWallFunction: per-face z0 and boundNut; null when no face is one
     const scalar* __restrict__ atmZ0,
     const label*  __restrict__ atmBoundNut,
+    // nutURough / atmNut / atmNutU: each face's law and U's face normals; null when no face is one
+    const NutWallLawCase* __restrict__ law,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    // nutUSpalding / nutUBlended: the wall nut as correctNut was entered (each law's seed) and U's patch deltaCoeffs;
+    // null when no face carries a law
+    const scalar* __restrict__ nutSeed,
+    const scalar* __restrict__ dcU,
     scalar*       __restrict__ nutBnd)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -365,6 +374,48 @@ void wallNutDispatchKernel(
                                      atmZ0[i],
                                      kappa,
                                      atmBoundNut[i] != 0);
+        return;
+    }
+    if ((kind == static_cast<int>(NutWall::Spalding) || kind == static_cast<int>(NutWall::Blended)) && law)
+    {
+        // kOmegaSST_cpp.cu correctNutField's seeded branch. magGradU = mag(dc*(U_wall - U_cell)), U's snGrad on a
+        // fixedValue wall, which the callers that set these kinds require; the seed is the entry snapshot, since
+        // deviceSSTNutBoundary has just written every calculated face of nutBnd
+        const int c = bndCell[i];
+        const scalar upx = Ucx[c] - Ubx[i];
+        const scalar upy = Ucy[c] - Uby[i];
+        const scalar upz = Ucz[c] - Ubz[i];
+        const scalar gx = dcU[i]*upx;
+        const scalar gy = dcU[i]*upy;
+        const scalar gz = dcU[i]*upz;
+        nutBnd[i] = nutWallLawSeededValue(law[i],
+                                          upx,
+                                          upy,
+                                          upz,
+                                          nx[i],
+                                          ny[i],
+                                          nz[i],
+                                          sqrt(gx*gx + gy*gy + gz*gz),
+                                          y[i],
+                                          nuFace[i],
+                                          nutSeed[i]);
+        return;
+    }
+    if (kind == static_cast<int>(NutWall::NutURough) || kind == static_cast<int>(NutWall::AtmNut)
+        || kind == static_cast<int>(NutWall::AtmNutU))
+    {
+        // the caller has refused a null law or normals where a face carries one of the three
+        const int c = bndCell[i];
+        nutBnd[i] = nutWallLawValue(law[i],
+                                    Ucx[c] - Ubx[i],
+                                    Ucy[c] - Uby[i],
+                                    Ucz[c] - Ubz[i],
+                                    nx[i],
+                                    ny[i],
+                                    nz[i],
+                                    kCell[c],
+                                    y[i],
+                                    nuFace[i]);
         return;
     }
     if (kind == static_cast<int>(NutWall::NutU) && Ucx && Ubx)
@@ -1085,6 +1136,20 @@ void correctNut(
                         "kOmegaSST(cuda): an atmNutkWallFunction face needs its z0 and boundNut, one per boundary "
                         "face; the caller supplied fewer.");
                 }
+                const bool lawFaces = in.nutWfLawBnd != nullptr;
+                if (lawFaces && (static_cast<int>(in.nutWfLawBnd->size()) != nB
+                                 || static_cast<int>(dbU.nx.size()) != nB
+                                 || static_cast<int>(dbU.ny.size()) != nB
+                                 || static_cast<int>(dbU.nz.size()) != nB
+                                 || !in.nutBndFace
+                                 || static_cast<int>(in.nutBndFace->size()) != nB
+                                 || static_cast<int>(dbU.comp[0].deltaCoeffs.size()) != nB))
+                {
+                    throw std::runtime_error(
+                        "kOmegaSST(cuda): a nutURough/atmNut/atmNutU/nutUSpalding/nutUBlended face needs its law, U's face "
+                        "normal and deltaCoeffs, and the wall nut as correctNut was entered (nutBndFace), one per boundary "
+                        "face; the caller supplied fewer.");
+                }
                 DeviceBuffer<scalar> uBx, uBy, uBz;
                 deviceBCValue(dbU.comp[0], *in.Ux, uBx);
                 deviceBCValue(dbU.comp[1], *in.Uy, uBy);
@@ -1106,6 +1171,12 @@ void correctNut(
                     in.nutkRoughNoHistory ? 1 : 0,
                     atm ? in.nutWfAtmZ0Bnd->data() : nullptr,
                     atm ? in.nutWfAtmBoundNutBnd->data() : nullptr,
+                    lawFaces ? in.nutWfLawBnd->data() : nullptr,
+                    lawFaces ? dbU.nx.data() : nullptr,
+                    lawFaces ? dbU.ny.data() : nullptr,
+                    lawFaces ? dbU.nz.data() : nullptr,
+                    lawFaces ? in.nutBndFace->data() : nullptr,
+                    lawFaces ? dbU.comp[0].deltaCoeffs.data() : nullptr,
                     nutBnd.data());
                 cudaCheck(cudaGetLastError(), "kOmegaSST wall nut");
             }
