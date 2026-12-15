@@ -334,6 +334,45 @@ __global__ void negateKernel(int n, const scalar* __restrict__ a, scalar* __rest
     if (k < n) b[k] = -a[k];
 }
 
+// permeableAlphaPressureInletOutletVelocity (`alpha none`) at :232's U.correctBoundaryConditions(): refValue
+// (phi/(rho_b*magSf))*n on this step's mass flux and valueFraction neg(phi), the same on every component
+// (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:140-158). rho_b is :288's of the step before (rho is
+// `calculated`, so :224's solve leaves its patches). The host arm's updatePermeableAlphaVelocity is the same arithmetic.
+// rhoDropped: the control BRAE_CONTROL_PERMEABLE_RHO_DROPPED, the mass flux taken as a volumetric one (phi/magSf).
+__global__
+void permeableVelocityKernel(
+    int n,
+    const label* __restrict__ faces,
+    const scalar* __restrict__ phiB,
+    const scalar* __restrict__ rhoB,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    int rhoDropped,
+    scalar* __restrict__ vf0,
+    scalar* __restrict__ vf1,
+    scalar* __restrict__ vf2,
+    scalar* __restrict__ r0,
+    scalar* __restrict__ r1,
+    scalar* __restrict__ r2)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n)
+    {
+        return;
+    }
+    const label k = faces[i];
+    const scalar un = rhoDropped ? phiB[k]/magSf[k] : phiB[k]/(rhoB[k]*magSf[k]);
+    const scalar f = (phiB[k] < scalar(0)) ? scalar(1) : scalar(0);
+    vf0[k] = f;
+    vf1[k] = f;
+    vf2[k] = f;
+    r0[k] = nx[k]*un;
+    r1[k] = ny[k]*un;
+    r2[k] = nz[k]*un;
+}
+
 // rho.boundaryFieldRef() == psi.boundaryField()*p.boundaryField(), rhoCentralFoam.C:288
 __global__ void rhoBKernel(int nB, const scalar* __restrict__ psiB, const scalar* __restrict__ pB,
                            scalar* __restrict__ rhoB)
@@ -740,6 +779,10 @@ public:
         {
             uhFaces_.copyFrom(cs.uhFaces);
             uhValue_.copyFrom(cs.uhValue);
+        }
+        if (!cs.permFaces.empty())   // permeableAlphaPressureInletOutletVelocity on U
+        {
+            permFaces_.copyFrom(cs.permFaces);
         }
         pfState_ = cs.pfState;   // syringePressure and plenumPressure on p, their state advanced here
         // the thermal conditions on T (updateThermalPatches): the mixed four on mixed faces, inletOutletTotalTemperature on
@@ -1508,6 +1551,10 @@ public:
         // (directionMixed, valueFraction neg(phi)*(I - nn)), on the cells' U as the explicit update left it
         if (cs.piovU && control_ != controlMotionPiovStatic)
             deviceUpdatePressureInletOutletVelocity(dbU_, X_.phiB, F_.Ux, F_.Uy, F_.Uz, true);
+        if (!cs.permFaces.empty())
+        {
+            updatePermeableAlphaVelocity();
+        }
         if (!(cs.ioU || cs.ioP || cs.ioT)) return;
         const DeviceBuffer<scalar>* phiSwitch = &X_.phiB;
         const cudaStream_t q = cudaStreamPerThread;
@@ -1531,6 +1578,29 @@ public:
         if (control_ == controlLaggedPhi)   // what the next step will switch on
             cudaCheck(cudaMemcpyAsync(phiCtrl_.data(), X_.phiB.data(), nB*sizeof(scalar),
                                       cudaMemcpyDeviceToDevice, q), "lagged phi");
+    }
+
+    // permeableAlphaPressureInletOutletVelocity's updateCoeffs at :232 (permeableVelocityKernel)
+    void updatePermeableAlphaVelocity()
+    {
+        static const bool rhoDropped = std::getenv("BRAE_CONTROL_PERMEABLE_RHO_DROPPED") != nullptr;
+        const int n = static_cast<int>(cs_.permFaces.size());
+        permeableVelocityKernel<<<blocksFor(n), kTPB>>>(n,
+                                                        permFaces_.data(),
+                                                        X_.phiB.data(),
+                                                        F_.rhoB.data(),
+                                                        dbU_.comp[0].magSf.data(),
+                                                        dbU_.nx.data(),
+                                                        dbU_.ny.data(),
+                                                        dbU_.nz.data(),
+                                                        rhoDropped ? 1 : 0,
+                                                        dbU_.comp[0].valueFraction.data(),
+                                                        dbU_.comp[1].valueFraction.data(),
+                                                        dbU_.comp[2].valueFraction.data(),
+                                                        dbU_.comp[0].refValue.data(),
+                                                        dbU_.comp[1].refValue.data(),
+                                                        dbU_.comp[2].refValue.data());
+        cudaCheck(cudaGetLastError(), "rhoCentral permeableAlphaPressureInletOutletVelocity");
     }
 
     // U.correctBoundaryConditions(): the shared boundary's faces, then the transform faces from the cells
@@ -2069,6 +2139,7 @@ private:
     DeviceBuffer<label> rotFaces_;
     DeviceBuffer<scalar> rotX_, rotY_, rotZ_;
     DeviceBuffer<label> uhFaces_;                       // uniformDensityHydrostaticPressure's faces on p
+    DeviceBuffer<label> permFaces_;                     // permeableAlphaPressureInletOutletVelocity's faces on U
     DeviceBuffer<scalar> uhValue_;                      // ...and its formula's values
     std::vector<Case::PfState> pfState_;                // syringePressure's and plenumPressure's state on p
     std::vector<ThermalPatch> thermal_;                 // T's thermal conditions, lumpedMassWallTemperature's state

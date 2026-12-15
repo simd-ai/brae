@@ -550,6 +550,34 @@ void updatePressureFamilyState(
     }
 }
 
+void updatePrghFamily(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<std::vector<scalar>>* rhoBnd,
+    const vector* gravity,
+    scalar ghRef,
+    const std::vector<FvPatch>& patches)
+{
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        if (!p_rgh.boundary[pi]->isPrghPressureFamily())
+        {
+            continue;
+        }
+        const std::size_t n = static_cast<std::size_t>(patches[pi].size);
+        if (!gravity || !rhoBnd || rhoBnd->size() <= pi || (*rhoBnd)[pi].size() != n || phi.boundary.size() <= pi)
+        {
+            throw std::runtime_error("brae interFoam pEqn: p_rgh patch '" + patches[pi].name + "' is a prghPressure, "
+                                     "prghTotalPressure, alphaFixedPressure or phaseHydrostaticPressure, which reads g, "
+                                     "rho's patch values and phi on the patch, and the pressure corrector was handed "
+                                     "none (PressureStepInput::gravity, ::rhoBnd).");
+        }
+        p_rgh.boundary[pi]->updatePrghPressure((*rhoBnd)[pi], phi.boundary[pi], U.boundary[pi]->value(), *gravity,
+                                               ghRef);
+    }
+}
+
 bool adjustPhi(
     SurfaceScalarField& phi,
     const GeometricField<vector>& U,
@@ -1040,6 +1068,7 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
         // the fvMatrix constructor's updateCoeffs -- see updatePressurePatchesFromVelocity
         updatePressurePatchesFromVelocity(p_rgh, U, in.rhoBnd, patches);
         updatePressureFamilyState(p_rgh, U, phi, patches);
+        updatePrghFamily(p_rgh, U, phi, in.rhoBnd, in.gravity, in.ghRef, patches);
         // porousBafflePressure::updateCoeffs, which fvMatrix's constructor runs at THIS assembly: the
         // owner's jump from phi as it stands -- the last corrector's, not phiHbyA -- and from the
         // stored patch values of the laminar nu and of rho; the other side takes the owner's

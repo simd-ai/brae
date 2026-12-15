@@ -173,6 +173,10 @@ struct Case
     std::vector<label> mwFaces;
     bool piovU = false;
     std::vector<char> tpRho;
+    // permeableAlphaPressureInletOutletVelocity on U, the `alpha none` form alone (rhoCentralControls.cu): its flat
+    // boundary faces, whose mixed refValue (phi/(rho_b*magSf))*n and valueFraction neg(phi) both arms set at :232's
+    // U.correctBoundaryConditions() (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:135-158)
+    std::vector<label> permFaces;
 
     // the shared factory's T conditions beyond fixedValue and zeroGradient (rhoCentralControls.cu, isAcceptedSharedType):
     // a fixedGradient T is gradientEnergy on e with the gradient Cpv*snGrad(Tw) (gradientEnergyFvPatchScalarField.C:

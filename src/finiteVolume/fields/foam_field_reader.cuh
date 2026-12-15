@@ -388,6 +388,12 @@ struct PatchFieldData
     bool           hasPrghP     = false;
     scalar         prghP        = 0.0;
     std::string    prghPUnsupported;
+    // the first word of `p` (uniform, nonuniform, constant, a number, ...), and its nonuniform list: prghPressure and
+    // alphaFixedPressure read p as a scalarField, which takes the two keywords only (Field.C:214-267)
+    std::string    prghPForm;
+    bool           prghPListUniform = false;
+    T              prghPListUniformValue{};
+    std::vector<T> prghPList;
     bool           extrapolateProfile = false;
     scalar         mixingLength = 0;
     // turbulentMixingLengthDissipationRateInlet's OWN `Cmu` (turbulentMixingLengthDissipationRateInlet-
@@ -2493,29 +2499,41 @@ inline FieldData<T> readField(const std::string& path)
                         p.hasAlphaMin = true;
                         ts.expect(";");
                     }
-                    else if (key == "p")           // prghPermeableAlphaTotalPressure's reference pressure
-                    {
-                        std::string w = ts.next();
-                        if (w == "uniform" || w == "constant") w = ts.next();
-                        if (isFoamNumber(w))
+                    else if (key == "p")           // prghPermeableAlphaTotalPressure's reference pressure, a
+                    {                              // PatchFunction1, and prghPressure's and alphaFixedPressure's, a
+                                                   // scalarField (uniform or nonuniform only, Field.C:214-267)
+                        p.prghPForm = ts.peek();
+                        if (p.prghPForm == "nonuniform" && std::is_same<T, scalar>::value)
                         {
-                            p.prghP = foamReadScalar(w);
-                            p.hasPrghP = true;
+                            readUniformOrList(ts, p.prghPListUniform, p.prghPListUniformValue, p.prghPList);
+                            // prghPermeableAlphaTotalPressure's dispatch refuses this form, as before
+                            p.prghPUnsupported = "nonuniform";
                             ts.expect(";");
                         }
                         else
                         {
-                            // named by the dispatch, not died on here: skip the entry whole
-                            p.prghPUnsupported = w;
-                            int depth = (w == "{" || w == "(") ? 1 : 0;
-                            while (!ts.eof() && !(depth == 0 && ts.peek() == ";"))
+                            std::string w = ts.next();
+                            if (w == "uniform" || w == "constant") w = ts.next();
+                            if (isFoamNumber(w))
                             {
-                                const std::string t = ts.next();
-                                if (t == "{" || t == "(") ++depth;
-                                else if (t == "}" || t == ")") --depth;
-                                if (depth == 0 && (t == "}")) break;
+                                p.prghP = foamReadScalar(w);
+                                p.hasPrghP = true;
+                                ts.expect(";");
                             }
-                            if (!ts.eof() && ts.peek() == ";") ts.next();
+                            else
+                            {
+                                // named by the dispatch, not died on here: skip the entry whole
+                                p.prghPUnsupported = w;
+                                int depth = (w == "{" || w == "(") ? 1 : 0;
+                                while (!ts.eof() && !(depth == 0 && ts.peek() == ";"))
+                                {
+                                    const std::string t = ts.next();
+                                    if (t == "{" || t == "(") ++depth;
+                                    else if (t == "}" || t == ")") --depth;
+                                    if (depth == 0 && (t == "}")) break;
+                                }
+                                if (!ts.eof() && ts.peek() == ";") ts.next();
+                            }
                         }
                     }
                     else if (key == "lowerBound")  // variableHeightFlowRate

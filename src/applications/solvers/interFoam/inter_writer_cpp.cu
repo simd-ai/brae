@@ -1317,6 +1317,45 @@ void volPatch(
         scalarEntry(os, 8, "theta0", theta0, precision);
         listEntry(os, 8, "value", value, precision);
     }
+    // dynamicAlphaContactAngleFvPatchScalarField.C:149-157 and timeVaryingAlphaContactAngleFvPatchScalarField.C:131-142
+    // over alphaContactAngleTwoPhaseFvPatchScalarField.C:154-161: type, gradient, limit, the class's scalars, value. The
+    // gradient as the constant angle's
+    else if (type == "dynamicAlphaContactAngle" || type == "timeVaryingAlphaContactAngle")
+    {
+        const std::vector<T>* grad = stored ? storedGradient : bc.refGradPtr();
+        if (!grad || grad->size() != value.size())
+        {
+            refuseWrite(field, p, stored ? "the old-time level's contact-angle gradient was not captured"
+                                         : "the contact-angle patch object carries no gradient");
+        }
+        const std::string limit = leafWord(*pd, "limit", "");
+        if (limit != "none" && limit != "gradient" && limit != "zeroGradient" && limit != "alpha")
+        {
+            refuseWrite(field, p, "`limit` is missing or not one of none/gradient/zeroGradient/alpha");
+        }
+        wordEntry(os, 8, "type", type);
+        listEntry(os, 8, "gradient", *grad, precision);
+        wordEntry(os, 8, "limit", limit);
+        if (const auto* da = dynamic_cast<const DynamicAlphaContactAnglePatchField*>(&bc))
+        {
+            scalarEntry(os, 8, "theta0", da->contactAngleTheta0(), precision);
+            scalarEntry(os, 8, "uTheta", da->uTheta(), precision);
+            scalarEntry(os, 8, "thetaA", da->thetaA(), precision);
+            scalarEntry(os, 8, "thetaR", da->thetaR(), precision);
+        }
+        else if (const auto* ta = dynamic_cast<const TimeVaryingAlphaContactAnglePatchField*>(&bc))
+        {
+            scalarEntry(os, 8, "t0", ta->t0(), precision);
+            scalarEntry(os, 8, "thetaT0", ta->contactAngleTheta0(), precision);
+            scalarEntry(os, 8, "te", ta->te(), precision);
+            scalarEntry(os, 8, "thetaTe", ta->thetaTe(), precision);
+        }
+        else
+        {
+            refuseWrite(field, p, "the patch object is not the moving contact angle");
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
     // variableHeightFlowRateFvPatchField.C:169-176: fvPatchField's write (the type), [phi], lowerBound,
     // upperBound, value -- not mixed's, so no refValue or valueFraction. Both bounds are read without a
     // default (.C:81-82) and never changed.
@@ -2673,6 +2712,56 @@ void volPatch(
         scalarEntry(os, 8, "pRefValue", h->pRefValue(), precision);
         keyword(os, 8, "pRefPoint");
         os << fmt(h->pRefPoint(), precision) << ";\n";
+        listEntry(os, 8, "value", value, precision);
+    }
+    // prghPressureFvPatchScalarField.C:165-171 (type, [rho], p, value), prghTotalPressureFvPatchScalarField.C:182-190
+    // (type, [U], [phi], [rho], p0, value), alphaFixedPressureFvPatchScalarField.C:151-159 (type, p, value). The factory
+    // refuses a rho, U or phi other than the default, so none is written
+    else if (type == "prghPressure" || type == "prghTotalPressure" || type == "alphaFixedPressure")
+    {
+        const auto* pp = dynamic_cast<const PrghFixedPressurePatchField*>(&bc);
+        if (!pp)
+        {
+            refuseWrite(field, p, "the patch object is not the p_rgh pressure condition");
+        }
+        wordEntry(os, 8, "type", type);
+        listEntry(os, 8, type == "prghTotalPressure" ? "p0" : "p", pp->mappedP0(), precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // phaseHydrostaticPressureFvPatchScalarField.C:156-164: type, [phaseFraction], rho, pRefValue, pRefPoint, value --
+    // fvPatchField's write, not mixed's, so no coefficients
+    else if (type == "phaseHydrostaticPressure")
+    {
+        const auto* h = dynamic_cast<const PhaseHydrostaticPressurePatchField*>(&bc);
+        if (!h)
+        {
+            refuseWrite(field, p, "the patch object is not the phase hydrostatic pressure");
+        }
+        wordEntry(os, 8, "type", type);
+        if (h->phaseFraction() != "alpha")
+        {
+            wordEntry(os, 8, "phaseFraction", h->phaseFraction());
+        }
+        scalarEntry(os, 8, "rho", h->rho(), precision);
+        scalarEntry(os, 8, "pRefValue", h->pRefValue(), precision);
+        keyword(os, 8, "pRefPoint");
+        os << fmt(h->pRefPoint(), precision) << ";\n";
+        listEntry(os, 8, "value", value, precision);
+    }
+    // interstitialInletVelocityFvPatchVectorField.C:145-151: type, [alpha], inletVelocity, value
+    else if (type == "interstitialInletVelocity")
+    {
+        const auto* iv = dynamic_cast<const InterstitialInletVelocityPatchField*>(&bc);
+        if (!iv)
+        {
+            refuseWrite(field, p, "the patch object is not the interstitial inlet");
+        }
+        wordEntry(os, 8, "type", type);
+        if (iv->alphaFieldName() != "alpha")
+        {
+            wordEntry(os, 8, "alpha", iv->alphaFieldName());
+        }
+        listEntry(os, 8, "inletVelocity", iv->inletVelocity(), precision);
         listEntry(os, 8, "value", value, precision);
     }
     // syringePressureFvPatchScalarField.C:231-248: type, Ap, Sp, VsI, tas, tae, tds, tde, psI, psi, ams, [phi], value

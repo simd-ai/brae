@@ -172,6 +172,11 @@ static bool sharedThermalT(const std::string& t)
 //   translatingWallVelocity  U: a fixedValue U - n(n & U) from a constant U (the factory refuses a varying Function1)
 //                   and the normals, the same at every update on a static mesh
 //                   (translatingWallVelocityFvPatchVectorField.C:102-117); no `value` is read (:55-59)
+//   permeableAlphaPressureInletOutletVelocity  U, `alpha none` (its default): mixed, refValue (phi/(rho_b*magSf))*n on
+//                   the mass flux, valueFraction neg(phi) (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:
+//                   140-158), at :232's U.correctBoundaryConditions() on rho_b as :288 left it; the matrix's construction
+//                   repeats it on the same phi and rho_b. Set by both arms (cs.permFaces). A named `alpha`, another
+//                   `rho` and a moving mesh are refused below
 //   uniformDensityHydrostaticPressure  p: a fixedValue whose updateCoeffs sets pRefValue + rho*((g & Cf) -
 //                   (g & pRefPoint)) (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142), the same at every
 //                   update on a static mesh; a file `value` stands until :287's p.correctBoundaryConditions(), where the
@@ -205,6 +210,10 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
         return t == "noSlip" || t == "movingWallVelocity" || t == "pressureInletOutletVelocity"
             || t == "rotatingWallVelocity" || t == "surfaceNormalFixedValue" || t == "uniformNormalFixedValue"
             || t == "flowRateInletVelocity" || t == "freestreamVelocity" || t == "freestream"
+            // permeableAlphaPressureInletOutletVelocity without `alpha`: a mixed on the mass flux, refValue
+            // (phi/(rho_b*magSf))*n, valueFraction neg(phi) at every updateCoeffs (pressurePermeableAlphaInletOutlet
+            // VelocityFvPatchVectorField.C:135-158), set by both arms at :232 (cs.permFaces); a named `alpha` refused
+            || t == "permeableAlphaPressureInletOutletVelocity"
             // directionMixed: refValue, refGradient and valueFraction fixed at construction, no updateCoeffs of its own
             // (directionMixedFvPatchField.C:73-87); every U.correctBoundaryConditions() only evaluates it, which the shared
             // boundary does per component (deviceVectorBoundaryArrays, a 0/1 diagonal valueFraction)
@@ -299,8 +308,6 @@ std::string refusedSharedType(const std::string& t)
                              "(copiedFixedValueFvPatchScalarField.C:95-108), which this solver does not make"},
         {"outletInlet", "this solver switches it on p only (isAcceptedSharedType); on U the start of its faces before "
                         ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
-        {"permeableAlphaPressureInletOutletVelocity", "its refValue from phi at every updateCoeffs, which this solver "
-                                                      "does not update"},
         {"timeVaryingMappedFixedValue", "the boundary data is interpolated in the run's time at every updateCoeffs "
                                         "(timeVaryingMappedFixedValueFvPatchField.C:171-190, MappedFile.C:655-757), "
                                         "which this solver's step does not re-evaluate"},
@@ -339,7 +346,9 @@ std::string refusedSharedType(const std::string& t)
                            "(compressibleRAS::readCase), not one of U, p or T";
     const char* multiphase[] = {
         "constantAlphaContactAngle", "outletPhaseMeanVelocity", "prghPermeableAlphaTotalPressure",
-        "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "freeSurfacePressure", "freeSurfaceVelocity"};
+        "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "freeSurfacePressure", "freeSurfaceVelocity",
+        "prghPressure", "prghTotalPressure", "alphaFixedPressure", "phaseHydrostaticPressure", "interstitialInletVelocity",
+        "dynamicAlphaContactAngle", "timeVaryingAlphaContactAngle"};
     for (const char* n : multiphase)
         if (t == n) return "a condition of a phase fraction or p_rgh solver (interFoam's family), with no meaning in a "
                            "single-phase psi thermo";
@@ -1276,6 +1285,34 @@ Case readRhoCentralCase(const std::string& caseDir)
                 refuse("U patch '" + p.name + "' is `pressureInletOutletVelocity` on `phi " + fd->phiName + "`; this "
                        "stage switches it on rhoCentralFoam's mass flux `phi`.");
             cs.piovU = true;
+        }
+        if (Ut == "permeableAlphaPressureInletOutletVelocity")
+        {
+            const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
+            const std::string alphaName = (fd && !fd->vhAlphaName.empty()) ? fd->vhAlphaName : std::string("none");
+            if (alphaName != "none")
+            {
+                refuse("U patch '" + p.name + "' is `permeableAlphaPressureInletOutletVelocity` with `alpha " + alphaName
+                       + "`, a phase fraction this single-phase solver does not have: OpenFOAM's updateCoeffs looks it "
+                       "up (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:160-163) and fails the same "
+                       "way. `alpha none` (the default) is the form this solver runs.");
+            }
+            if (fd && fd->flowRateRhoName != "rho")
+            {
+                refuse("U patch '" + p.name + "' is `permeableAlphaPressureInletOutletVelocity` on `rho "
+                       + fd->flowRateRhoName + "`; under this solver's mass flux its refValue divides by rho's patch "
+                       "field (.C:142-147), and this port takes the solver's own `rho`.");
+            }
+            if (cs.motion)
+            {
+                refuse("U patch '" + p.name + "' is `permeableAlphaPressureInletOutletVelocity` on a moving mesh: the "
+                       "motion's U.correctBoundaryConditions() updates it on the step before's phi, which this port "
+                       "has not gated.");
+            }
+            for (label i = 0; i < p.size; ++i)
+            {
+                cs.permFaces.push_back(k0 + i);
+            }
         }
         // flowRateInletVelocity: the volumetric form only (the factory's isMass rule: massFlowRate with rho not none)
         if (Ut == "flowRateInletVelocity")

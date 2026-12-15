@@ -439,6 +439,16 @@ void updateAdvectivePatches(
     GeometricField<vector>& U,
     scalar deltaT);
 
+
+// ...and to a moving contact angle (dynamicAlphaContactAngle, timeVaryingAlphaContactAngle) what its theta() reads at
+// the next curvature pass: U on the patch and in its face cells (U_.boundaryField()[patchi], interfaceProperties.C:
+// 72-75; Up.patchInternalField(), dynamicAlphaContactAngleFvPatchScalarField.C:132) and the time's value
+// (timeVaryingAlphaContactAngleFvPatchScalarField.C:109). Called before every pass.
+void tellContactAngles(
+    InterFields& f,
+    const std::vector<FvPatch>& patches,
+    scalar time);
+
 // The case's dictionaries and fields -> InterFields. Throws, by name, on anything not ported.
 // Rebuild the boundary blends from alpha's current patch values. Called wherever mixture.correct()
 // is -- the patch values move with the contact angle every calculateK.

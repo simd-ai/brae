@@ -112,7 +112,12 @@ download()  the state, for a write (the device arm copies it back; the host arm'
   brae fused them into an FMA until milestone D and got +-5e-15 there (`roundedProduct`, `rhoCentralFaceFlux.cuh`).
 - **U** is evaluated at 232: inletOutlet and pressureInletOutletVelocity read this step's `phi`, inletOutlet as
   `valueFraction = 1 - pos0(phi)` -- so phi exactly 0 takes the outflow branch. Slip and symmetry use per-face
-  normals, symmetryPlane the patch normal.
+  normals, symmetryPlane the patch normal. permeableAlphaPressureInletOutletVelocity (`alpha none` only) is a mixed
+  on the same phi, `valueFraction = neg(phi)` and `refValue = (phi/(rho_b*magSf))*n`, rho_b as 288 left it the step
+  before (`permeableVelocityKernel`, the host arm's `updatePermeableAlphaVelocity`). On a face where phi is rounding
+  noise its sign takes U_b between the cell's velocity and the normal flux velocity, so a fixture whose stream runs
+  along such a patch cannot be compared with OpenFOAM: OpenFOAM against itself, its start velocity moved by 1.7e-13,
+  is 0.30 apart in U after 200 steps there.
 - **e** is evaluated at 264 (`=`, which evaluates constraint patches) and at 265 (`correctBoundaryConditions`).
   - The energy BCs run `Tw.evaluate()` while the cell T is still the old one. On an inletOutlet T (mixedEnergy) that
     evaluate is the switch on this step's phi and the blend with the OLD cell T: an outflow face's T_b is last step's

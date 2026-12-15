@@ -1667,6 +1667,9 @@ RunReport runInterFoamDevice(
     };
     auto boundaryNHat = [&](SurfaceScalarField& nHb, const DeviceBuffer<scalar>& aDev)
     {
+        // a moving contact angle's U and time for this pass: the host's U is the last corrector's (each U hook brings
+        // it down), and the alpha hooks run inside a step, on its clock
+        tellContactAngles(f, fvp, stepTime);
         nHatStencilCurrent();
         if (!nHatFull && interfaceProps::nHatBoundaryOnlyApplies(f.interface, false, nHatStencil))
         {
@@ -3001,6 +3004,19 @@ RunReport runInterFoamDevice(
                 }
                 f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), stepTime);
             }
+            // ...and an interstitialInletVelocity, inletVelocity over the phase field it names, its stored values on
+            // this patch (interstitialInletVelocityFvPatchVectorField.C:131-142), as the host driver does there
+            if (f.U.boundary[pi]->isInterstitialInletVelocity())
+            {
+                if (f.U.boundary[pi]->alphaFieldName() != f.alphaName)
+                {
+                    throw std::runtime_error(
+                        "brae interFoam: U patch `" + fvp[pi].name + "` is an interstitialInletVelocity naming `alpha "
+                        + f.U.boundary[pi]->alphaFieldName() + "`, and this case's phase field is `" + f.alphaName
+                        + "`. OpenFOAM looks the named field up and stops without it.");
+                }
+                f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), stepTime);
+            }
         }
         // MRF.correctBoundaryVelocity(U), UEqn.H:1, where the host driver has it
         // (inter_driver_cpp.cu:741-745): it overwrites U's values on the INCLUDED patches with the frame
@@ -4069,6 +4085,9 @@ RunReport runInterFoamDevice(
         updatePressurePatchesFromVelocity(f.p_rgh, f.U, &f.rhoBnd, fvp);
         // ...and syringePressure's and plenumPressure's, on the same current flux and U
         updatePressureFamilyState(f.p_rgh, f.U, f.phi, fvp);
+        // ...and U10's prghPressure, prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure, from the same
+        // rho, flux and U, as the host pEqn does at the same point
+        updatePrghFamily(f.p_rgh, f.U, f.phi, &f.rhoBnd, &f.g, f.ghRefValue, fvp);
         // porousBafflePressure::updateCoeffs, which the fvMatrix constructor runs at THIS assembly:
         // the OWNER's jump from phi as it stands -- the last corrector's, not phiHbyA -- and from the
         // stored patch values of the laminar nu and of rho; the other side takes the owner's. The

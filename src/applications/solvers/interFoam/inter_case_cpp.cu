@@ -144,6 +144,28 @@ void pushAlphaToPatches(
     }
 }
 
+void tellContactAngles(
+    InterFields& f,
+    const std::vector<FvPatch>& patches,
+    scalar time)
+{
+    for (std::size_t pi = 0; pi < patches.size() && pi < f.alpha1.boundary.size(); ++pi)
+    {
+        fvPatchField<scalar>& ap = *f.alpha1.boundary[pi];
+        if (!ap.contactAngleNeedsTelling())
+        {
+            continue;
+        }
+        const FvPatch& q = patches[pi];
+        std::vector<vector> Uc(static_cast<std::size_t>(q.size));
+        for (label i = 0; i < q.size; ++i)
+        {
+            Uc[static_cast<std::size_t>(i)] = f.U.internal[static_cast<std::size_t>(q.faceCells[i])];
+        }
+        ap.tellContactAngle(f.U.boundary[pi]->value(), Uc, time);
+    }
+}
+
 GeometricField<scalar> rhoWithPatchValues(
     const std::vector<scalar>& rhoCells,
     const std::vector<std::vector<scalar>>& rhoBnd,
@@ -1929,7 +1951,16 @@ InterFields buildInterFields(const std::string&          caseDir,
                                     });
     f.alpha1 = buildField<scalar>(alphaData, patches, nC);
     installInterfaceCompression(f.alpha1, icClaims, patches);
-    f.U = buildField<vector>(UData, patches, nC);
+    {
+        // interstitialInletVelocity's division by the phase fraction, which both loops make at the momentum assembly
+        // (updateFromAlphaPatch)
+        PressureFamilyScope carried(carriesPhaseConditions,
+                                    std::function<scalar()>([&startDir]()
+                                    {
+                                        return startTimeOf(startDir);
+                                    }));
+        f.U = buildField<vector>(UData, patches, nC);
+    }
     seedFreestreamValueFraction(f.U.boundary);
     installUniformFixedValueTable(f.U, ufvClaims, patches);
     for (const ClaimedTangentialVelocity& c : tvClaims)
@@ -1980,8 +2011,10 @@ InterFields buildInterFields(const std::string&          caseDir,
         // rotatingTotalPressure's rotation on p_rgh is carried by both loops' totalPressure update (the patch object's
         // updateFromPatchVelocity, at the time setPressureFamilyTime gives it), so the factory is told this driver builds it
         // ...and fixedJump's and uniformJump's jump on a cyclic pair (JumpCyclicPatchField, updateUniformJumps)
+        // ...and U10's p_rgh conditions that read the mixture's rho, the phase fraction or g, which both loops update
+        // at every p_rgh assembly (updatePrghFamily)
         PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
-                                    | carriesJumpCyclic,
+                                    | carriesJumpCyclic | carriesPhaseConditions,
                                     std::function<scalar()>([&startDir]()
                                     {
                                         return startTimeOf(startDir);
@@ -2064,6 +2097,26 @@ InterFields buildInterFields(const std::string&          caseDir,
                 throw std::runtime_error("brae interFoam: a syringePressure or plenumPressure p_rgh patch on a moving or "
                                          "adaptive mesh is not ported (its state is integrated from phi, whose relative "
                                          "form there is not verified).");
+            }
+            // ...and U10's prghPressure, prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure, whose
+            // g & Cf is formed on the patch's face centres as the factory built it, where OpenFOAM's updateCoeffs
+            // reads patch().Cf() as it moves: not verified
+            if (b->isPrghPressureFamily())
+            {
+                throw std::runtime_error("brae interFoam: a prghPressure, prghTotalPressure, alphaFixedPressure or "
+                                         "phaseHydrostaticPressure p_rgh patch on a moving or adaptive mesh is not ported "
+                                         "(g & Cf on the moving face centres is not verified).");
+            }
+        }
+        // ...and a moving contact angle, whose angle is told before each curvature pass of a step: the pass a mesh
+        // motion or a refinement makes (inter_driver_cpp.cu, inter_amr_cpp.cu) would read the last step's
+        for (const auto& b : f.alpha1.boundary)
+        {
+            if (b->contactAngleNeedsTelling())
+            {
+                throw std::runtime_error("brae interFoam: a dynamicAlphaContactAngle or timeVaryingAlphaContactAngle "
+                                         "alpha patch on a moving or adaptive mesh is not ported (the curvature pass of "
+                                         "the mesh change would read the angle told for the previous step).");
             }
         }
     }
@@ -2629,7 +2682,19 @@ InterFields buildInterFields(const std::string&          caseDir,
     }
 
     // interfaceProperties' CONSTRUCTOR calls calculateK (interfaceProperties.C:196-210). That first
-    // pass is what leaves alpha's wall gradient non-zero for the second one to build on.
+    // pass is what leaves alpha's wall gradient non-zero for the second one to build on. A moving contact angle reads
+    // U as read and the start time there. Only then is the start directory's name read as a time: a case that carries
+    // no such angle may start from a directory that is not one (interfoam_createfields_vs_openfoam's fixture,
+    // brae_test_restart_index, where startTimeOf throws).
+    bool anyMovingAngle = false;
+    for (const auto& ap : f.alpha1.boundary)
+    {
+        anyMovingAngle = anyMovingAngle || ap->contactAngleNeedsTelling();
+    }
+    if (anyMovingAngle)
+    {
+        tellContactAngles(f, patches, startTimeOf(startDir));
+    }
     interfaceProps::calculateK(f.alpha1, f.interface, m, g, patches, false, f.nHatf, f.K);
 
     // rhoPhi AS createFields.H:59-71 BUILDS IT: fvc::interpolate(rho)*phi, from the phi as it was read --
