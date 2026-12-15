@@ -216,7 +216,7 @@ if echo " $PROFILES " | grep -q " piston "; then
     refuse slipPatch "is \`slip\`" \
         "$(printf "$SUB" 0/pointDisplacement '(top\s*\{\s*type\s+)zeroGradient;' '\1slip;')" || rc=1
     # a projection onto searchableSurfaces, which brae does not port, named rather than run as the generic refusal
-    refuse surfaceSlip "is \`surfaceSlipDisplacement\`, which projects" \
+    refuse surfaceSlip "is \`surfaceSlipDisplacement\`. It projects" \
         "$(printf "$SUB" 0/pointDisplacement '(top\s*\{\s*type\s+)zeroGradient;' '\1surfaceSlipDisplacement; geometry { box { type box; min (-1 -1 -1); max (1 1 1); } } projectMode nearest;')" || rc=1
     refuse motionType "knows piston, flap and solitary" \
         "$(printf "$SUB" 0/pointDisplacement 'motionType\s+piston;' 'motionType wiggle;')" || rc=1
