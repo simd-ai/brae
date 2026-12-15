@@ -50,9 +50,6 @@ pimpleFoam/uniformJumpAMI	refused by name (fv_patch_field.cuh:8125): its jump is
 pimpleFoam/value	OpenFOAM v2412 itself stops on it: the fv motion solver hands the cell motion field the point condition's type name (fvMotionSolverTemplates.C:36-67) and fvPatchField::New reports `Unknown patchField type` (fvPatchFieldNew.C:49), so the row's OpenFOAM run fails; brae refuses it by name (velocity_component_laplacian_fv_motion_solver_cpp.cu:324-332; job 6778246)
 rhoCentralFoam/activeBaffleVelocity	refused by name: rhoCentralFoam carries no coupled pair (rhoCentralControls.cu:822) (premise 7.261e-01) (job 6746091)
 rhoCentralFoam/activePressureForceBaffleVelocity	refused by name: rhoCentralFoam carries no coupled pair (rhoCentralControls.cu:822) (premise 7.342e-01) (job 6746091)
-rhoCentralFoam/atmBoundaryLayerInletK	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
-rhoCentralFoam/atmBoundaryLayerInletOmega	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
-rhoCentralFoam/atmBoundaryLayerInletVelocity	refused by rhoCentralFoam's own boundary-condition list (job 6698956)
 rhoCentralFoam/atmNutkWallFunction	arm nut_walls green, 4.256e-12 (job 6711069); arm nut_walls_unbounded needs fix3's underflow reading (OpenFOAM reads z0 1e-300 as 0), to run on the integrated stack
 rhoCentralFoam/atmOmegaWallFunction	refused by name (compressibleRAS_cpp.cu:262: the patch's type is not among the closure's ported conditions) (job 6740512)
 rhoCentralFoam/compressible-alphatJayatillekeWallFunction	refused by name (compressibleRAS_cpp.cu:262: the patch's type is not among the closure's ported conditions) (job 6740512)
