@@ -803,6 +803,16 @@ int main(int argc, char** argv)
         {
             DeviceBoundary dbTv = buildDeviceBoundary(T, fvp, g);
             std::vector<scalar> tv = dbTv.refValue.host();
+            // ...and T's inletOutlet patches (uniformInletOutlet's constant form is one, finishGenericEntry): OpenFOAM's
+            // dictionary constructors keep the file's `value` with valueFraction 0 (inletOutletFvPatchField.C:64-85,
+            // uniformInletOutletFvPatchField.C:66-75), the thermo is built on it (heThermo.C:79), and the flux switch first
+            // runs in the first EEqn assembly (mixedEnergyFvPatchScalarField.C:118). The energy boundary seeded those faces
+            // at fixedValue(inletValue) (device_boundary.cuh, ioStored), so createFields' rho_b and the first flux took
+            // the inletValue's. MEASURED on the bc_rows rhoSimpleFoam/uniformInletOutlet T_inlet arm (uniformInletValue
+            // 330, value 300): phi 1.000e-01 from OpenFOAM's at iteration 1, everywhere (rho_b of 330 K for 300 K), and U
+            // 3.681e-03 at iteration 20 (Arrhenius 6725371, 6724525). CONTROL BRAE_CONTROL_T_INLETOUTLET_START_INLETVALUE=1:
+            // the inletValue from the start, as before.
+            static const bool ioStartInletValue = std::getenv("BRAE_CONTROL_T_INLETOUTLET_START_INLETVALUE") != nullptr;
             label off = 0;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
@@ -810,7 +820,8 @@ int main(int argc, char** argv)
                 {
                     continue;
                 }
-                if (T.boundary[pi]->startHeldToEvaluate())
+                const bool ioHeld = !ioStartInletValue && T.boundary[pi]->isInletOutlet();
+                if (T.boundary[pi]->startHeldToEvaluate() || ioHeld)
                 {
                     const std::vector<scalar>& v = T.boundary[pi]->value();
                     for (label i = 0; i < fvp[pi].size; ++i)
@@ -1020,6 +1031,15 @@ int main(int argc, char** argv)
         // ResidualControl, and its dict lookup is regex-aware, which matters here: every stock tutorial
         // writes its turbulence criteria as a pattern, e.g. `"(k|omega|e)" 1e-4`.
         const FoamDict* simpleDict = fvSolution.subDict("SIMPLE");
+        // SIMPLE/momentumPredictor: simpleControl reads it (solutionControl.C:48-49, a Switch, so a word that is not
+        // one stops the read), and rhoSimpleFoam's UEqn.H:19 then solves the momentum equation whatever it says --
+        // unlike simpleFoam's UEqn.H:19-24. Read here for that refusal, and so the unread audit does not list an entry
+        // this driver follows exactly; the momentum solve does not depend on it
+        // (tests/simple_momentum_predictor_vs_openfoam.py, rhoSimpleFoam arm).
+        if (simpleDict)
+        {
+            (void)simpleDict->switchOr("momentumPredictor", true);
+        }
         ResidualControl resControl(simpleDict ? simpleDict->subDict("residualControl") : nullptr);
         // OF names the energy field by the case's own energy variable; the solve reports it as "he".
         const std::string heName = tc.internalEnergy ? "e" : "h";

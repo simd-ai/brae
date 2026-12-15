@@ -99,6 +99,9 @@ struct KOmegaSSTInput
     // carries them -- omegaWallFunction reads the NUT patch's coefficients for its G0 the same way.
     const DeviceBuffer<label>*  wfBndMask    = nullptr;
     const DeviceBuffer<scalar>* wallYBndFace = nullptr;
+    // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
+    // boundaryManipulate; fixedInternalValueCells). Null: none.
+    const DeviceBuffer<label>*  omegaManipMask = nullptr;
     // Per boundary face: 1 where F1 is 1 by construction (a wall or empty patch). See rhoCreateFields.cuh.
     const DeviceBuffer<label>*  f1OneMask    = nullptr;
 

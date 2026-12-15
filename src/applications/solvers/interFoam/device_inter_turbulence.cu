@@ -289,6 +289,14 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     // null boundary pointers.
     const bool les = (t.model == cpu::interFoam::InterRasModel::KEqnLES);
     const GeometricField<scalar>& second = sst ? t.omega : t.epsilon;
+    if (sst)
+    {
+        const std::vector<label> fiv = fixedInternalValueCells<scalar>(t.omega.boundary, patches, m.nCells());
+        if (!fiv.empty())
+        {
+            d.omegaFivMask.copyFrom(fiv);
+        }
+    }
     std::vector<char> wfPatch(patches.size(), 0);
     for (std::size_t pi = 0; pi < patches.size() && !les; ++pi)
     {
@@ -972,6 +980,7 @@ void deviceCorrectInterTurbulence(
         sin.nutWallFace = (d.nWallFaces > 0) ? &d.nutWallIn : nullptr;
         sin.wfBndMask = &d.wfBndMask;
         sin.wallYBndFace = &d.wallYBndFace;
+        sin.omegaManipMask = d.omegaFivMask.size() ? &d.omegaFivMask : nullptr;
         sin.f1OneMask = &d.f1OneMask;
         sin.nutCalcMask = &d.nutCalcMask;
         sin.nutWfKindBnd = &d.nutWfKindBnd;

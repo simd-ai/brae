@@ -899,7 +899,7 @@ void correct(
                                    // ...and the pair's off-diagonal, which deviceAmul applies as
                                    // Apsi[own] += ifCoeff*psi[nbr]: without it the solve runs a
                                    // different operator from the matrix it was handed
-                                   in.cyc);
+                                   in.cyc, in.omegaManipMask);
         // Foam::bound(omega_, omegaMin_) -- the mirror's area-weighted form, not a clamp.
         kEpsilonRAS::boundField(omega, dm, dbOmega, in.co.omegaMin, "omega");
         if (std::getenv("BRAE_SST_DEBUG"))

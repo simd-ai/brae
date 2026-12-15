@@ -271,7 +271,8 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
         }
     };
     check(kd, "k", {"fixedValue", "zeroGradient", "inletOutlet", "kqRWallFunction"});
-    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction"});
+    // fixedInternalValue: zeroGradient whose cells the omega equation holds (KOmegaSST::omegaFivMask_, kOmegaSSTBase.C:592)
+    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction", "fixedInternalValue"});
     check(nd, "nut", {"calculated", "nutkWallFunction", "atmNutkWallFunction"});
     check(ad, "alphat", {"calculated", "compressible::alphatWallFunction"});
     c.k = buildField(kd, patches, nC);

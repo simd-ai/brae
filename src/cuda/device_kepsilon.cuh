@@ -726,7 +726,10 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             // OF's divU on a MOVING mesh, fvc::div(fvc::absolute(phi, U)) (kEpsilon.C, kOmegaSSTBase.C:517-519):
                             // the flux here is relative there, so the caller passes the absolute flux's divergence. Null
                             // on a static mesh: the convective flux's own, as before.
-                            const DeviceBuffer<scalar>* divUAbsolute = nullptr);
+                            const DeviceBuffer<scalar>* divUAbsolute = nullptr,
+                            // the cells of omega's fixedInternalValue patches, held in the omega equation at their values
+                            // (kOmegaSSTBase.C:592 boundaryManipulate; fixedInternalValueCells). Null: none.
+                            const DeviceBuffer<label>* omegaManipMask = nullptr);
 
 // nuWall[i] = nuBnd[wfBndIdx[i]] -- OF nu(patchi) re-indexed from boundary-face into wall-face ordering.
 // The wall functions' wall velocity re-gathered from U's boundary values at the current U, where the struct asks for it

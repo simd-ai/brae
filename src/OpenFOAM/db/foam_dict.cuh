@@ -141,7 +141,7 @@ struct FoamDict
     scalar scalarOr(const std::string& name, scalar def) const
     {
         const auto* v = find(name);
-        return (v && !v->empty()) ? std::stod(v->back()) : def;
+        return (v && !v->empty()) ? foamReadScalar(v->back()) : def;
     }
     int intOr(const std::string& name, int def) const
     {
@@ -183,7 +183,7 @@ struct FoamDict
         for (const auto& s : *t) joined += " " + s;
         static const std::regex re(R"([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)");
         std::vector<scalar> v;
-        for (std::sregex_iterator it(joined.begin(), joined.end(), re), e; it != e; ++it) v.push_back(std::stod(it->str()));
+        for (std::sregex_iterator it(joined.begin(), joined.end(), re), e; it != e; ++it) v.push_back(foamReadScalar(it->str()));
         return v.empty() ? def : v;
     }
     std::vector<std::string> wordListOr(const std::string& name, const std::vector<std::string>& def) const

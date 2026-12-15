@@ -1461,6 +1461,75 @@ public:
 
 };
 
+// fixedInternalValue: zeroGradient in every coefficient and evaluate (it derives from zeroGradientFvPatchField and adds
+// one member, fixedInternalValueFvPatchField.H), and a manipulateMatrix that holds the patch's cells at their current
+// values, `matrix.setValues(patch().faceCells(), patchInternalField())` (fixedInternalValueFvPatchField.C:93-101). Only an
+// equation that calls fvMatrix::boundaryManipulate (fvMatrix.C:1267-1276) reaches it, and among the equations brae solves
+// those are the epsilon and omega equations of the RAS models (kOmegaSSTBase.C:592, kEpsilon.C:267). Everywhere else it is
+// zeroGradient exactly. A solver that takes it on epsilon or omega builds the cells' mask with fixedInternalValueCells and
+// sets the values there itself; one that does not refuses it by name (refuseFixedInternalValue).
+template <typename T>
+class FixedInternalValuePatchField : public ZeroGradientPatchField<T>
+{
+public:
+    explicit FixedInternalValuePatchField(const FvPatch& p) : ZeroGradientPatchField<T>(p) {}
+};
+
+// 1 on every cell next to one of the field's fixedInternalValue patches, 0 elsewhere: the cells its manipulateMatrix holds.
+// Empty when the field has none. CONTROL BRAE_CONTROL_FIXED_INTERNAL_VALUE_UNHELD=1: empty always, the patches run as the
+// zeroGradient they derive from (the rows' wrong form)
+template <typename T, typename Boundary>
+std::vector<label> fixedInternalValueCells(
+    const Boundary& boundary,
+    const std::vector<FvPatch>& fvp,
+    label nCells)
+{
+    static const bool unheld = std::getenv("BRAE_CONTROL_FIXED_INTERNAL_VALUE_UNHELD") != nullptr;
+    std::vector<label> mask;
+    if (unheld)
+    {
+        return mask;
+    }
+    for (std::size_t pi = 0; pi < boundary.size() && pi < fvp.size(); ++pi)
+    {
+        if (dynamic_cast<const FixedInternalValuePatchField<T>*>(boundary[pi].get()) == nullptr)
+        {
+            continue;
+        }
+        if (mask.empty())
+        {
+            mask.assign(static_cast<std::size_t>(nCells), 0);
+        }
+        for (const label c : fvp[pi].faceCells)
+        {
+            mask[static_cast<std::size_t>(c)] = 1;
+        }
+    }
+    return mask;
+}
+
+// A field's fixedInternalValue patch refused where its equation calls boundaryManipulate and the solver does not hold
+// the cells: zeroGradient would stand in for OpenFOAM's setValues.
+template <typename T, typename Boundary>
+void refuseFixedInternalValue(
+    const Boundary& boundary,
+    const std::vector<FvPatch>& fvp,
+    const std::string& field,
+    const std::string& where)
+{
+    for (std::size_t pi = 0; pi < boundary.size() && pi < fvp.size(); ++pi)
+    {
+        if (dynamic_cast<const FixedInternalValuePatchField<T>*>(boundary[pi].get()) == nullptr)
+        {
+            continue;
+        }
+        throw std::runtime_error("brae: patch " + fvp[pi].name + " of " + field + " is fixedInternalValue, whose "
+                                 "manipulateMatrix holds the patch's cells at their values in " + field + "'s equation "
+                                 "(fixedInternalValueFvPatchField.C:93-101, through boundaryManipulate). " + where
+                                 + " does not, and zeroGradient would stand in for it; refused.");
+    }
+}
+
 // extrapolatedCalculated: a calculated patch whose value is the cell's, a zero gradient. Its dictionary constructor
 // ignores `value` and extrapolates (extrapolatedCalculatedFvPatchField.C:54-58), and every evaluate extrapolates again
 // before calculated's (:101-113); on nut that is what correctNut's nut_.correctBoundaryConditions() leaves on the patch.
@@ -6515,6 +6584,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the pressure family (U11)
         "fixedFluxExtrapolatedPressure", "uniformDensityHydrostaticPressure", "rotatingTotalPressure", "plenumPressure",
         "syringePressure",
+        // zeroGradient with a boundaryManipulate setValues (FixedInternalValuePatchField)
+        "fixedInternalValue",
     };
     return names;
 }
@@ -6785,6 +6856,10 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         return std::make_unique<MixedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, false);
     if (d.type == "noSlip")          return std::make_unique<NoSlipPatchField<T>>(p);
     if (d.type == "zeroGradient")    return std::make_unique<ZeroGradientPatchField<T>>(p);
+    if (d.type == "fixedInternalValue")
+    {
+        return std::make_unique<FixedInternalValuePatchField<T>>(p);
+    }
     // fixedFluxPressure. The old mapping to zeroGradient leaned on the constrainHbyA cancellation --
     // at a NON-assignable-U patch phiHbyA_b == rho_b*(Sf&U_b) identically, so the gradient is exactly 0
     // -- which is real, but only where it holds: at an assignable-U patch (inletOutlet,

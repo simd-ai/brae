@@ -1905,6 +1905,19 @@ SimplecSnGrad simplecSnGrad(
                 mappedStartPending_[2] = collectMappedStart(*k, fvp, mappedStartIdx_[2], mappedStartVal_[2]);
                 if (!ctl_.sa)
                 {
+                    // fixedInternalValue on omega: the kOmegaSST family's omega equation holds the patch's cells
+                    // (deviceKOmegaSSTCorrect, omegaManipMask). The epsilon equations and kOmegaSSTLM's do not here.
+                    const std::vector<label> fiv = fixedInternalValueCells<scalar>(eps->boundary, fvp, nC_);
+                    if (!fiv.empty() && (!ctl_.sst || ctl_.lm))
+                    {
+                        refuseFixedInternalValue<scalar>(eps->boundary, fvp, ctl_.sst ? "omega" : "epsilon",
+                                                         std::string("This driver's ")
+                                                         + (ctl_.lm ? "kOmegaSSTLM" : "epsilon") + " equation");
+                    }
+                    if (!fiv.empty())
+                    {
+                        omegaFivMask_.copyFrom(fiv);
+                    }
                     dbEps_ = buildDeviceBoundary(*eps, fvp, g);
                     de_.copyFrom(eps->internal);   // 2nd scalar (omega/eps); SA has none
                     ioFreshCtor_[1] = ioFreshAtConstruction(*eps, fvp);
@@ -2599,7 +2612,8 @@ SimplecSnGrad simplecSnGrad(
                                        storedGrad ? &kStored : nullptr,     // k's and omega's patch values before the switches above
                                        storedGrad ? &epsStored : nullptr,
                                        kUpdateAtKEqn ? &kUpdate : nullptr,   // k's updateCoeffs at kEqn (above)
-                                       absoluteDivU(divUAbs) ? &divUAbs : nullptr);
+                                       absoluteDivU(divUAbs) ? &divUAbs : nullptr,
+                                       omegaFivMask_.size() ? &omegaFivMask_ : nullptr);
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
                                              ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.epsRelax(),
@@ -3703,6 +3717,31 @@ SimplecSnGrad simplecSnGrad(
         dbP_.refValue.copyFrom(rv);
     }
 
+    // uniformFixedValue's updateCoeffs on a p table, operator==(refValueFunc_->value(t)) at timeOutputValue()
+    // (uniformFixedValueFvPatchField.C:171-182). CONTROL BRAE_CONTROL_P_TABLE_FROZEN=1: the start value throughout
+    void DeviceSimpleSolver::updatePTables()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_P_TABLE_FROZEN") != nullptr;
+        if (pTables_.empty() || frozen)
+        {
+            return;
+        }
+        std::vector<scalar> rv = dbP_.refValue.host();
+        for (const PTable& e : pTables_)
+        {
+            if (e.start < 0 || e.start + e.count > static_cast<label>(rv.size()))
+            {
+                throw std::runtime_error("brae: a `table` uniformValue on p: its faces fall outside the device boundary arrays.");
+            }
+            const scalar v = e.fn.value(time_);
+            for (label i = e.start; i < e.start + e.count; ++i)
+            {
+                rv[static_cast<std::size_t>(i)] = v;
+            }
+        }
+        dbP_.refValue.copyFrom(rv);
+    }
+
     void DeviceSimpleSolver::updateTotalPressure()
     {
         // p0(t) BEFORE p_b, as uniformTotalPressure's updateCoeffs samples it (uniformTotalPressureFvPatchScalarField.C:151)
@@ -3909,6 +3948,7 @@ SimplecSnGrad simplecSnGrad(
         if (hasTotalP_) deviceCopy(tpPrev_, dbP_.refValue);
         if (!fixedMean_.empty()) deviceCopy(fmPrev_, dbP_.refValue);
         if (!relaxFacesP_.empty()) deviceCopy(uhPrev_, dbP_.refValue);
+        if (!pTables_.empty()) deviceCopy(ptPrev_, dbP_.refValue);
         // ...and a fixedFluxPressure face's: p_c + gradient/deltaCoeffs, the last evaluate's
         if (dbP_.nSnGradFaces > 0) deviceBCValue(dbP_, dp_, ffpPrev_);
         // mixed freestreamVelocity: updateCoeffs inside the momentum fvMatrix constructor rebuilds its
@@ -3961,6 +4001,11 @@ SimplecSnGrad simplecSnGrad(
         if (!fixedMean_.empty() && (!ofUpdatePoints_ || fixedMeanAtMomentumCtl))
         {
             updateFixedMean();
+        }
+        // a p table, on the same points
+        if (!pTables_.empty() && !ofUpdatePoints_)
+        {
+            updatePTables();
         }
         // surfaceNormalFixedValue's ramp(t), in U's fvMatrix constructor, as the coded BCs below
         if (!normalRamps_.empty())
@@ -6557,6 +6602,12 @@ SimplecSnGrad simplecSnGrad(
         // again (in the loop below). CONTROL BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM=1: the momentum assembly's point, as before.
         static const bool fixedMeanAtMomentum = std::getenv("BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM") != nullptr;
         const bool fixedMeanAtPressure = !fixedMean_.empty() && ofUpdatePoints_ && !fixedMeanAtMomentum;
+        // ...and a p table's, in the same constructor: its value at this time, the same for every non-orthogonal pass
+        const bool pTablesAtPressure = !pTables_.empty() && ofUpdatePoints_;
+        if (pTablesAtPressure)
+        {
+            updatePTables();
+        }
         if (fixedMeanAtPressure)
         {
             updateFixedMean();
@@ -6576,8 +6627,9 @@ SimplecSnGrad simplecSnGrad(
         // 7.4e-08); exact (9.7e-12) once those stored values are zero (Arrhenius 5872167, 5872277). CONTROL
         // BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE=1: the momentum predictor's gradient, as before.
         static const bool pass0GradBeforeTp = std::getenv("BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE") != nullptr;
-        // a fan's new jump moves the gradient on the pair's cells the same way
-        if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure)
+        // a fan's new jump moves the gradient on the pair's cells the same way, and so does a p table's new value
+        if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure
+             || pTablesAtPressure)
             && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;
@@ -7086,6 +7138,24 @@ SimplecSnGrad simplecSnGrad(
             {
                 // GeometricField::relax: prevIter + alpha*(value - prevIter)
                 rv[f] = prev[f] + alpha*(rv[f] - prev[f]);
+            }
+            dbP_.refValue.copyFrom(rv);
+        }
+        // ...and a p table's faces the same way (GeometricField::relax, GeometricField.C:1099-1114, boundary included).
+        // CONTROL BRAE_CONTROL_P_TABLE_UNRELAXED=1: the pressure assembly's value, unrelaxed
+        static const bool pTablesUnrelaxed = std::getenv("BRAE_CONTROL_P_TABLE_UNRELAXED") != nullptr;
+        if (pTablesAtPressure && !pTablesUnrelaxed && ctl_.pRelax() < 1 && ptPrev_.size() == dbP_.refValue.size())
+        {
+            const scalar alpha = ctl_.pRelax();
+            const std::vector<scalar> prev = ptPrev_.host();
+            std::vector<scalar> rv = dbP_.refValue.host();
+            for (const PTable& e : pTables_)
+            {
+                for (label i = e.start; i < e.start + e.count; ++i)
+                {
+                    const std::size_t j = static_cast<std::size_t>(i);
+                    rv[j] = prev[j] + alpha*(rv[j] - prev[j]);
+                }
             }
             dbP_.refValue.copyFrom(rv);
         }

@@ -440,6 +440,23 @@ int main(int argc, char** argv)
         readLinearSolverControls(fvSolution, second, ctl, "SIMPLE", "", runsAs);
 
         const FoamDict* simple = fvSolution.subDict("SIMPLE");
+        // SIMPLE/momentumPredictor, read by solutionControl with default true (solutionControl.C:48-49, a Switch).
+        // simpleFoam's UEqn.H:13-24 assembles and relaxes UEqn either way, rAU and HbyA come from it, and solves it
+        // only `if (simple.momentumPredictor())`; the device step skips just the solve (solveMomentumPredictor). This
+        // driver never read the entry, so `momentumPredictor no` printed `[unread]` and the predictor ran anyway: on
+        // the bc_rows simpleFoam fixture 9.439e-02 (p) from OpenFOAM's `no` after 20 iterations, exactly OpenFOAM's `yes`;
+        // honoured, 1.564e-12 (Arrhenius 6724237, tests/simple_momentum_predictor_vs_openfoam.py). rhoSimpleFoam's
+        // UEqn.H:19 solves unconditionally, so its drivers do not take this.
+        // CONTROL BRAE_CONTROL_SIMPLE_MOMENTUM_PREDICTOR_ALWAYS=1: the predictor solved whatever the case says, as before.
+        ctl.momentumPredictor = simple ? simple->switchOr("momentumPredictor", true) : true;
+        if (std::getenv("BRAE_CONTROL_SIMPLE_MOMENTUM_PREDICTOR_ALWAYS") != nullptr)
+        {
+            ctl.momentumPredictor = true;
+        }
+        if (!ctl.momentumPredictor)
+        {
+            std::printf("  SIMPLE momentumPredictor off: UEqn is assembled and relaxed (rAU, HbyA) but not solved\n");
+        }
         const FoamDict* resCtl = simple ? simple->subDict("residualControl") : nullptr;
         const bool hasRC = (resCtl != nullptr);
         const scalar rcP = resCtl ? resCtl->scalarOr("p", -1) : -1, rcU = resCtl ? resCtl->scalarOr("U", -1) : -1;
@@ -573,7 +590,10 @@ int main(int argc, char** argv)
         // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until
         // U's first update (DeviceSimpleSolver::applyMappedStart); the start-up flux reads it, as OpenFOAM's createPhi does
         startMappedFromValue<vector>(U.boundary);
-        const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+        FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+        // a `table` uniformValue under uniformFixedValue on p, set at every pressure assembly (DeviceSimpleSolver::PTable)
+        std::vector<DeviceSimpleSolver::PTable> pTables =
+            DeviceSimpleSolver::takePTables(pFd, fvp, static_cast<scalar>(std::strtod(startStr.c_str(), nullptr)));
         refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
         refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
         refuseUseImplicit(pFd, "p", "gpuSimpleFoam");
@@ -694,6 +714,7 @@ int main(int argc, char** argv)
             printBounding(b.field.c_str(), b.minValue, b.maxValue, b.average);
         clearBoundingReports();
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+        solver.setPTables(std::move(pTables));
         solver.setNormalRamps(std::move(normalRamps));
         solver.setTime(static_cast<scalar>(std::strtod(startStr.c_str(), nullptr)));   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve

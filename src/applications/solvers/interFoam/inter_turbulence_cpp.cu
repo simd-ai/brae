@@ -867,6 +867,9 @@ InterTurbulence readInterTurbulence(
 
     t.k = readTurbulenceField(startDir, "k", patches, nCells);
     t.epsilon = readTurbulenceField(startDir, "epsilon", patches, nCells);
+    // fixedInternalValue on epsilon: the epsilon equation's boundaryManipulate holds its cells (kEpsilon.C:267), which no
+    // interFoam epsilon closure carries; the kOmegaSST device closure carries omega's (deviceInterTurbulence)
+    refuseFixedInternalValue<scalar>(t.epsilon.boundary, patches, "epsilon", "brae interFoam's epsilon equation");
     t.nut = readTurbulenceField(startDir, "nut", patches, nCells);
     // kEpsilon.C:182-183, the constructor's bound: k first, epsilon second. See the SST branch.
     // A REFUSAL RATHER THAN A GUARD: `if (mesh && geometry)` here would silently skip the bound for a
@@ -1245,6 +1248,11 @@ void correctInterTurbulence(
             "brae interFoam: correctInterTurbulence was given no grad(U) registry. kOmegaSST::correct forms "
             "grad(U), and a case caching it reuses that one at the next UEqn; pass the case's, caching or not.");
     if (!t.on) return;
+    // fixedInternalValue on omega is held by the device closure only (buildDeviceInterTurbulence)
+    if (t.model == InterRasModel::KOmegaSST)
+    {
+        refuseFixedInternalValue<scalar>(t.omega.boundary, patches, "omega", "brae interFoam's host kOmegaSST closure");
+    }
     // `turbulence off`: kEpsilon.C:216-219, kOmegaSSTBase.C:502-505 and kEqn.C:141-144 each open
     // correct() with `if (!this->turbulence_) { return; }`. Nothing else in the model is gated -- the
     // constructor bound and validate()'s correctNut have already run -- so this is the whole of it.

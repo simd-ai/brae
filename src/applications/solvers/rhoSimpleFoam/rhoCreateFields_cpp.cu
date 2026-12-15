@@ -912,11 +912,16 @@ RhoSimpleFields createFields(
                 {
                     f.omega = buildField<scalar>(guardRead(readField<scalar>(timeDir + "/omega"), "omega"), patches, nC);
                     f.omega.evaluateBoundary();
+                    // the OF-mirror closures hold no fixedInternalValue cells (the default path does, DeviceSimpleSolver)
+                    refuseFixedInternalValue<scalar>(f.omega.boundary, patches, "omega",
+                                                     "brae rhoSimpleFoam's OF-mirror path");
                 }
                 else
                 {
                     f.epsilon = buildField<scalar>(guardRead(readField<scalar>(timeDir + "/epsilon"), "epsilon"), patches, nC);
                     f.epsilon.evaluateBoundary();
+                    refuseFixedInternalValue<scalar>(f.epsilon.boundary, patches, "epsilon",
+                                                     "brae rhoSimpleFoam's OF-mirror path");
                 }
                 // MUST_READ, as OpenFOAM's EddyDiffusivity constructs it (EddyDiffusivity.C:26): a
                 // turbulent compressible case without 0/alphat is a FATAL in OpenFOAM ("cannot find

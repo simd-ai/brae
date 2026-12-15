@@ -69,3 +69,11 @@ add_test(NAME bc_row_atmNutkWallFunction_entries
                  ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/atm_nutk_entries.py)
 set_tests_properties(bc_row_atmNutkWallFunction_entries PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                      LABELS "default-path;bc-row")
+
+# atmBoundaryLayerInlet*'s six profile entries (tests/bc_rows/abl_inlet_entries.py): each one missing refused by name, as
+# OpenFOAM refuses it at the read (atmBoundaryLayer.C:75-80, no default), in the four drivers that carry the row
+add_test(NAME bc_row_atmBoundaryLayerInlet_entries
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/abl_inlet_entries.py)
+set_tests_properties(bc_row_atmBoundaryLayerInlet_entries PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                     LABELS "default-path;bc-row")

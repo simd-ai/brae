@@ -582,7 +582,9 @@ try
     // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until U's
     // first update (DeviceSimpleSolver::applyMappedStart): createPhi's flux below reads it, as OpenFOAM's does
     startMappedFromValue<vector>(U.boundary);
-    const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    // a `table` uniformValue under uniformFixedValue on p, set at every pressure assembly (DeviceSimpleSolver::PTable)
+    std::vector<DeviceSimpleSolver::PTable> pTables = DeviceSimpleSolver::takePTables(pFd, fvp, startTime);
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     refuseUseImplicit(pFd, "p", "gpuPimpleFoam");
     // rotatingTotalPressure's rotation, syringePressure's and plenumPressure's state on p are carried by DeviceSimpleSolver
@@ -938,6 +940,7 @@ try
     // measured on pimpleFoam/RAS/TJunction as inlet p FALLING 9.32 -> 8.62 where the table asks
     // for 13.09 -> 15.11, i.e. a case that runs and silently ignores the prescribed ramp.
     solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+    solver.setPTables(std::move(pTables));
     // fanPressure: the curve lives in the case (often an external file), so it is read here rather than in
     // the field parser, which has no case directory. Empty for every case that has no fan patch.
     {

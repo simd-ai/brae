@@ -62,6 +62,9 @@ struct DeviceInterTurbulence
     // wall function's own kind and coefficients
     DeviceBuffer<label> wfBndMask;
     DeviceBuffer<scalar> wallYBndFace;
+    // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
+    // boundaryManipulate); empty when omega has none
+    DeviceBuffer<label> omegaFivMask;
     DeviceBuffer<label> nutWfKindBnd;
     DeviceBuffer<scalar> nutWfCmu25Bnd;
     DeviceBuffer<scalar> nutWfKappaBnd;

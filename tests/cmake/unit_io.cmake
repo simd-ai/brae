@@ -104,3 +104,10 @@ add_executable(test_fixed_mean ${PROJECT_SOURCE_DIR}/tests/test_fixed_mean.cu)
 target_include_directories(test_fixed_mean PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(test_fixed_mean PRIVATE brae_core)
 add_test(NAME fixed_mean COMMAND test_fixed_mean)
+
+# A scalar within 1e-300 of zero reads as 0 on the dictionary's and the field reader's paths, as OpenFOAM's readScalar
+# reads it (Scalar.C:104-109); foamDictionary is the oracle the test's expectations were taken from
+add_executable(test_scalar_underflow ${PROJECT_SOURCE_DIR}/tests/test_scalar_underflow.cu)
+target_include_directories(test_scalar_underflow PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_scalar_underflow PRIVATE brae_core)
+add_test(NAME scalar_underflow COMMAND test_scalar_underflow)

@@ -45,7 +45,9 @@ inline void switchInletOutlet(GeometricField<T>& f, const std::vector<scalar>& p
     for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
     {
         const std::size_t n = static_cast<std::size_t>(cs.patches[pi].size);
-        if (f.boundary[pi]->isInletOutlet())
+        // ...and outletInlet's, pos0(phip) (outletInletFvPatchField.C:114-127), which only p carries here
+        const bool switched = f.boundary[pi]->isInletOutlet() || f.boundary[pi]->bcCategory() == 4;
+        if (switched)
             f.boundary[pi]->updateFromFlux(std::vector<scalar>(phiB.begin() + k0, phiB.begin() + k0 + n));
         k0 += n;
     }

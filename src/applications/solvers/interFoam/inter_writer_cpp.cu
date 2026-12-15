@@ -969,9 +969,11 @@ void volPatch(
     // write the base's (emptyFvPatchField.C:127-131, noSlipFvPatchVectorField.C:90-93,
     // cyclicFvPatchField.C:244-247). cyclicSlip and nonuniformTransformCyclic are cyclicFvPatchField under
     // their own TypeName with nothing overridden (cyclicSlipFvPatchField.H, nonuniformTransformCyclicFvPatchField.H),
-    // so cyclic's write under the file's own type name.
+    // so cyclic's write under the file's own type name. fixedInternalValue is zeroGradient's with no write() of its own
+    // (fixedInternalValueFvPatchField.H)
     if (type == "empty" || type == "wedge" || type == "symmetryPlane" || type == "symmetry"
-     || type == "cyclic" || isCyclicAliasType(type) || type == "zeroGradient" || type == "noSlip")
+     || type == "cyclic" || isCyclicAliasType(type) || type == "zeroGradient" || type == "noSlip"
+     || type == "fixedInternalValue")
     {
         wordEntry(os, 8, "type", type);
     }

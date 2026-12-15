@@ -1114,6 +1114,57 @@ public:
     // codedFixedValue and fanPressure are.
     struct FixedMean { label start = 0, count = 0; scalar meanValue = 0; };
     void setFixedMean(std::vector<FixedMean> v) { fixedMean_ = std::move(v); }
+    // uniformFixedValue on p with a `table` uniformValue (the reader keeps its points, foam_field_reader.cuh): every
+    // updateCoeffs sets the patch to refValueFunc_->value(t) (uniformFixedValueFvPatchField.C:171-182), which on this
+    // solver's points is the pressure assembly's (fvMatrix.C:396), and p.relax() blends it with prevIter as it blends
+    // fixedMean's (updatePTables). takePTables clears the entry's refusal for the factory, here only, where the solver
+    // takes the entry: without a `value` the patch starts at the start time's value, as the dictionary constructor's
+    // evaluate gives it (:69-76). Faces in DeviceBoundary order, which skips the coupled patches
+    struct PTable
+    {
+        label     start = 0;
+        label     count = 0;
+        Function1 fn;
+    };
+    static std::vector<PTable> takePTables(
+        FieldData<scalar>& pFd,
+        const std::vector<FvPatch>& patches,
+        scalar startTime)
+    {
+        std::vector<PTable> out;
+        label start = 0;
+        for (const FvPatch& fp : patches)
+        {
+            if (isCoupledInterfaceType(fp.type))
+            {
+                continue;
+            }
+            for (auto& b : pFd.boundary)
+            {
+                if (b.name != fp.name || b.type != "uniformFixedValue" || !b.hasUniformValueTable
+                    || b.unsupportedFunction1 != "table")
+                {
+                    continue;
+                }
+                b.unsupportedFunction1.clear();
+                if (!b.hasValue)
+                {
+                    b.valueUniform = true;
+                    b.uniformValue = b.uniformValueTable.value(startTime);
+                    b.hasValue = true;
+                }
+                PTable e;
+                e.start = start;
+                e.count = fp.size;
+                e.fn = b.uniformValueTable;
+                out.push_back(std::move(e));
+                break;
+            }
+            start += fp.size;
+        }
+        return out;
+    }
+    void setPTables(std::vector<PTable> v) { pTables_ = std::move(v); }
     void setTimeVaryingP0(std::vector<TimeVaryingP0> v) { tvP0_ = std::move(v); }
     // surfaceNormalFixedValue's `ramp`: U_b = (refValue*nf)*ramp(t) at every updateCoeffs of U
     // (surfaceNormalFixedValueFvPatchVectorField.C:155-166). One entry per ramped patch, in DeviceBoundary face order;
@@ -1254,6 +1305,9 @@ private:
     DeviceMesh dm_;
     DeviceVectorBoundary dbU_;
     DeviceBoundary dbP_, dbK_, dbEps_, dbExtrap_, dbReThetat_, dbGammaInt_;   // dbReThetat_/dbGammaInt_: kOmegaSSTLM
+    // the cells of omega's fixedInternalValue patches, which the omega equation holds at their values
+    // (kOmegaSSTBase.C:592 boundaryManipulate); empty when omega has none
+    DeviceBuffer<label> omegaFivMask_;
     // pcorr (OF CorrectPhi): p's geometry, zeroGradient except fixedValue 0 where p fixes a value.
     DeviceBoundary dbPcorr_;
     DeviceWallData wall_;
@@ -1378,6 +1432,9 @@ private:
     DeviceBuffer<scalar> tpPsiGamma_;   // ...and each face's gamma
     std::vector<FanPressure>   fanP0_;  // fanPressure: p0 shifted by the fan curve each step
     std::vector<FixedMean>     fixedMean_;   // fixedMean: refValue re-derived from the adjacent cells each step
+    std::vector<PTable>        pTables_;     // uniformFixedValue p's `table` of time, set at the pressure assembly
+    DeviceBuffer<scalar>       ptPrev_;      // their faces' prevIter, for p.relax()
+    void updatePTables();
     std::vector<NormalRamp>    normalRamps_;   // surfaceNormalFixedValue ramp(t), re-applied at each update of U
     scalar    deltaT_ = 0, deltaT0_ = 0;
     scalar    ocCoeff_ = 1;         // CrankNicolson off-centring (fvSchemes "CrankNicolson <oc>"); 0=Euler-like, 1=pure CN

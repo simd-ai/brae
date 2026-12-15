@@ -66,14 +66,15 @@ struct FastScan
         p = q;
         return v;
     }
-    // Next float, skipping delimiters. '.' also starts a number (e.g. ".5").
+    // Next float, skipping delimiters. '.' also starts a number (e.g. ".5"). Rounded as OpenFOAM's readScalar rounds a
+    // point coordinate within 1e-300 of zero (foamRoundUnderflow).
     double nextDouble()
     {
         while (p < end && !(std::isdigit((unsigned char)*p) || *p == '-' || *p == '+' || *p == '.')) ++p;
         char* q = nullptr;
         const double v = std::strtod(p, &q);
         p = q;
-        return v;
+        return foamRoundUnderflow(v);
     }
 };
 

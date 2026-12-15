@@ -128,8 +128,18 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         {
             const FvPatch& p = cs.patches[pi];
             const PatchFieldData<vector>* d = findPatchEntry(Ufd, p);
+            // ...and a uniformFixedGradient or uniformMixed with a `value` (fvPatchField::keepsFileValue): their
+            // dictionary constructors read it and evaluate only without one (uniformFixedGradientFvPatchField.C:74-81,
+            // uniformMixedFvPatchField.C:111-118), so it too stands until :232, and the first step's rhoU_b, rhoE_b,
+            // directed interpolation and tauMC's grad(U) read it. MEASURED on the row fixture (uniformGradient
+            // (120 0 0) on U's outlet, value (0 0 0)): the evaluated value from the start was 1.784e-04 (U outlet) off
+            // OpenFOAM after 200 steps (Arrhenius 6717311). CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1: the evaluated
+            // value from the start, as before.
+            static const bool heldEvaluated = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
+            const bool heldToEvaluate = !heldEvaluated && pf.U.boundary[pi]->keepsFileValue();
             const bool keepsFileValue = d && d->hasValue
-                                     && (d->type == "rotatingWallVelocity" || d->type == "uniformNormalFixedValue");
+                                     && (d->type == "rotatingWallVelocity" || d->type == "uniformNormalFixedValue"
+                                      || heldToEvaluate);
             if (keepsFileValue)
                 for (label i = 0; i < p.size; ++i)
                     s.UB[static_cast<std::size_t>(k0 + i)] = d->valueUniform ? d->uniformValue

@@ -70,6 +70,13 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     dbOmega_ = buildDeviceBoundary(c.omega, patches, g, /*storedIoSeed=*/true);
     wall_ = buildDeviceWallData(m, g, patches, U, c.wfPatch);
     wfMask_.copyFrom(c.wfMask);
+    {
+        const std::vector<label> fiv = fixedInternalValueCells<scalar>(c.omega.boundary, patches, m.nCells());
+        if (!fiv.empty())
+        {
+            omegaFivMask_.copyFrom(fiv);
+        }
+    }
     f1One_.copyFrom(c.f1One);
     nutCalc_.copyFrom(c.nutCalc);
     nutKind_.copyFrom(c.nutKind);
@@ -131,6 +138,7 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     in_.omegaSolve = &svOmega_;
     in_.wfBndMask = &wfMask_;
     in_.wallYBndFace = &yBnd_;
+    in_.omegaManipMask = omegaFivMask_.size() ? &omegaFivMask_ : nullptr;
     in_.f1OneMask = &f1One_;
     in_.nutCalcMask = &nutCalc_;
     in_.nutWfKindBnd = &nutKind_;
