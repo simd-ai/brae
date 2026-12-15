@@ -1,4 +1,4 @@
-"""fix3's rows (SIM-107 phase 2): atmNutkWallFunction's boundNut over a restart. rows.py reads TYPES here (unit_types).
+"""fix3's rows (Phase 2): atmNutkWallFunction's boundNut over a restart. rows.py reads TYPES here (unit_types).
 
 The row is atmNutkWallFunction's nut_walls_unbounded arm turned round: boundNut true on every wall, with the z0 whose
 law gives a negative wall nut (z0 uniform 1e-300, which OpenFOAM's tokenizer reads as 0, Scalar.C:104-109, so its

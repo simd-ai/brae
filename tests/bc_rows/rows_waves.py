@@ -1,4 +1,4 @@
-"""interFoam's wave inlet conditions of WP1 (SIM-107 batch 3): a still tank 0.25 m deep with a StokesI paddle on the
+"""interFoam's wave inlet conditions of WP1 (Phase 2, batch 3): a still tank 0.25 m deep with a StokesI paddle on the
 inlet, as tutorials/multiphase/interFoam/laminar/waves/stokesI sets one up (constant/waveProperties, the inlet's waveAlpha
 and waveVelocity). rows.py reads TYPES here (unit_types).
 

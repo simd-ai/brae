@@ -1,4 +1,4 @@
-"""The velocity inlets and outlets of U12, half A (SIM-107 Phase 2): the conditions that form an inlet or outlet velocity
+"""The velocity inlets and outlets of U12, half A (Phase 2): the conditions that form an inlet or outlet velocity
 from the flux, a flow rate or the patch's geometry. rows.py reads TYPES here (unit_types).
 
 WHERE EACH ACTS. A pressure-driven inlet goes on the channel's inlet with p fixed there (the flow is driven by the

@@ -1,4 +1,4 @@
-"""The coded conditions of WP1 (SIM-107 batch 3): codedFixedValue and codedMixed on the inlet's velocity, with a snippet
+"""The coded conditions of WP1 (Phase 2, batch 3): codedFixedValue and codedMixed on the inlet's velocity, with a snippet
 written against OpenFOAM's own API, as a case writes one (tutorials/incompressible/simpleFoam/pipeCyclic's 0.orig/U).
 OpenFOAM compiles the snippet at run time (codedFixedValueFvPatchField.C, codedBase: dynamicCode and wmake); a machine
 whose OpenFOAM cannot compile it has no oracle for these rows. rows.py reads TYPES here (unit_types).

@@ -1,4 +1,4 @@
-"""The jump cyclics of WP1 (SIM-107 batch 3): a baffle cut across the channel at x = 1 by OpenFOAM's createBaffles, a
+"""The jump cyclics of WP1 (Phase 2, batch 3): a baffle cut across the channel at x = 1 by OpenFOAM's createBaffles, a
 cyclic pair whose pressure jumps across it. rows.py reads TYPES here (unit_types).
 
 createBaffles -overwrite, as TJunctionFan's Allrun runs it, with a searchableSurface plate as its createBafflesDict

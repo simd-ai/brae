@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """atmNutkWallFunction's dictionary entries in brae's reader and writer, on the bc_rows atmNutkWallFunction row's own
-cases, against serial OpenFOAM v2412 (SIM-107 phase 2, fix3 items 3 and 4).
+cases, against serial OpenFOAM v2412 (Phase 2, fix3 items 3 and 4).
 
     atm_nutk_entries.py [solver ...]     simpleFoam pimpleFoam rhoSimpleFoam interFoam when none is named
 
