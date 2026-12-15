@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -149,12 +150,14 @@ struct ClaimedUniformFixedValue
 
 // U's uniformFixedValue patches whose uniformValue is a table, read from the start file and handed to the factory as
 // the fixedValue they are between updates: the file's `value`, or the table at the start time when it has none
-// (.C:68-80). Any other non-constant uniformValue is left to the factory's refusal.
+// (.C:68-80). Any other non-constant uniformValue is left to the factory's refusal. The start time is asked for only
+// when a table needs it: a caller may build the fields from a directory that a time does not name (the unit test's
+// copy of the start directory, which checks that the time index is read from uniform/time).
 inline std::vector<ClaimedUniformFixedValue> claimUniformFixedValueTable(
     FieldData<vector>& UData,
     const std::string& UPath,
     const std::vector<FvPatch>& patches,
-    scalar startTime)
+    const std::function<scalar()>& startTimeOf)
 {
     std::vector<ClaimedUniformFixedValue> claimed;
     bool any = false;
@@ -166,6 +169,7 @@ inline std::vector<ClaimedUniformFixedValue> claimUniformFixedValueTable(
     {
         return claimed;
     }
+    const scalar startTime = startTimeOf();
     const FoamDict file = readDict(UPath);
     const FoamDict* bf = file.subDict("boundaryField");
     std::vector<const PatchFieldData<vector>*> done;

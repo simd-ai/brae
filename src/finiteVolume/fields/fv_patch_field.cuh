@@ -7157,7 +7157,9 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // ...EXCEPT in the OF-mirror tree, where the driver has attached the coupling to the mesh patch and
     // the host operators branch on it: there a cyclic is a real coupled patch field.
     // cyclicSlip and nonuniformTransformCyclic: cyclicFvPatchField with only a new TypeName (isCyclicAliasType)
-    if ((d.type == "cyclic" || isCyclicAliasType(d.type)) && p.coupled)
+    // the aliases spelled out, not isCyclicAliasType(d.type): tests/brae_patch_types_vs_factory.py reads the factory's
+    // branches by their literal type names and holds patchFieldTypeNames to them
+    if ((d.type == "cyclic" || d.type == "cyclicSlip" || d.type == "nonuniformTransformCyclic") && p.coupled)
     {
         return std::make_unique<CoupledCyclicPatchField<T>>(p);
     }
