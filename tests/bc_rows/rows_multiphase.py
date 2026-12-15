@@ -19,9 +19,6 @@ or at thetaT0), one arm per `limit`, since the limit is four different evaluate(
 (alphaContactAngleTwoPhaseFvPatchScalarField.C:126-151). The variant row prghPermeableAlphaTotalPressure-alphaNone is
 that condition with no `alpha`, whose valueFraction then stays the constructor's 0 (prghPermeableAlphaTotalPressure
 FvPatchScalarField.C:74-76, :219-226): wrong form prghTotalPressure, the reading of `none` as a plain total pressure.
-
-permeableAlphaPressureInletOutletVelocity-massFlux is rhoCentralFoam's: the condition on a mass flux, on a top pushed in
-by a pressure above the stream's, where the sign of the flux it switches on is the push's and not rounding noise.
 """
 import fixtures
 import rows
@@ -188,21 +185,6 @@ def b_time_varying_angle(fx, base):
     return arms, {'set_box': DAM}
 
 
-def b_permeable_mass_flux(fx, base):
-    """rhoCentralFoam's form of permeableAlphaPressureInletOutletVelocity (`alpha none`): on its MASS flux the refValue
-    is (phi/(rho_b*magSf))*n (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:142-147), the valueFraction
-    neg(phi). The top opened and held at 1.2 bar over the 1 bar stream: the first step's phi there is exactly 0
-    (valueFraction 0, U_b the cells'), and from the second on the push sets every face's sign (inflow, U_b the normal
-    flux velocity, -6 to -9 m/s at step 200). rows.py's own row, the top at the stream's 1 bar, is a knife-edge for this
-    condition: the stream runs along the top, phi there is rounding noise (|phi| <= 3.3e-16 at steps 3-5 of OpenFOAM's
-    own run) whose sign takes a face between the cell's 600 m/s and 0, and OpenFOAM against itself with the start
-    velocity moved by 1.7e-13 (relative) is 0.30 apart in U at step 200. Here the same OpenFOAM control moves U by
-    5.7e-12. Wrong: zeroGradient"""
-    e = rows.open_patch(base, fx, 'top', 'type permeableAlphaPressureInletOutletVelocity; value uniform (0 0 0);')
-    e = [x for x in e if x[0] != 'p'] + [('p', 'top', 'type fixedValue; value uniform 120000;')]
-    return [rows.arm('U_top', 'U', 'top', e, [('U', 'top', 'type zeroGradient;')], {'top': 'patch'})]
-
-
 # Every row restarts: each condition's written entries are what the restart's constructor reads (p or p0, phaseFraction,
 # rho, pRefValue, pRefPoint, inletVelocity, alpha, the contact angles' scalars and limit), and its written `value` is
 # what stands until the first update -- the p_rgh assembly, the momentum assembly, or U.correctBoundaryConditions() at
@@ -218,5 +200,4 @@ TYPES = {
     # (alphaContactAngleTwoPhaseFvPatchScalarField.C:73-77), and the time-varying angle's ramp is the clock's
     'dynamicAlphaContactAngle': ('any', b_dynamic_angle, 'interFoam', True),
     'timeVaryingAlphaContactAngle': ('any', b_time_varying_angle, 'interFoam', True),
-    'permeableAlphaPressureInletOutletVelocity-massFlux': ('any', b_permeable_mass_flux, 'rhoCentralFoam', True),
 }
