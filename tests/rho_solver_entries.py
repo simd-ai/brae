@@ -14,7 +14,9 @@
 #   zero    tolerance 1e30 relTol 1  -> the initial residual passes, the solve does NOTHING, the
 #           field keeps its pre-solve value. (A loosened relTol is NOT enough: the host's DILU-BiCGStab
 #           already meets relTol 0.1 in one sweep on this case, so relTol 0.9 changes nothing.)
-#   cap     tolerance 1e-300 relTol 0 with maxIter 1 against maxIter 5 -> one sweep against five.
+#   cap     tolerance 1e-200 relTol 0 with maxIter 1 against maxIter 5 -> one sweep against five. Not 1e-300:
+#           OpenFOAM reads any value within +-VSMALL (1e-300) as 0 (ScalarRead, Scalar.C:104-109), and so
+#           does brae, so 1e-300 printed as 0 and the printed-entry check below could not see the case's own.
 #   floor   tolerance 1e30 relTol 1 with minIter 4 against minIter 0 -> four sweeps against none.
 #
 # applied to the energy entry and the k|epsilon entry, plus `zero` on p as the CONTROL: p's entry was
@@ -92,13 +94,13 @@ def main():
         'base':      [],
         'pZero':     [('p', 'solver GAMG; smoother DICGaussSeidel; tolerance 1e30; relTol 1;')],
         'heZero':    [(he, PB + ' tolerance 1e30; relTol 1;')],
-        'heCap1':    [(he, PB + ' tolerance 1e-300; relTol 0; maxIter 1;')],
-        'heCap5':    [(he, PB + ' tolerance 1e-300; relTol 0; maxIter 5;')],
+        'heCap1':    [(he, PB + ' tolerance 1e-200; relTol 0; maxIter 1;')],
+        'heCap5':    [(he, PB + ' tolerance 1e-200; relTol 0; maxIter 5;')],
         'heFloor4':  [(he, PB + ' tolerance 1e30; relTol 1; minIter 4;')],
         'heFloor0':  [(he, PB + ' tolerance 1e30; relTol 1; minIter 0;')],
         'turbZero':  [(KE, PB + ' tolerance 1e30; relTol 1;')],
-        'turbCap1':  [(KE, PB + ' tolerance 1e-300; relTol 0; maxIter 1;')],
-        'turbCap5':  [(KE, PB + ' tolerance 1e-300; relTol 0; maxIter 5;')],
+        'turbCap1':  [(KE, PB + ' tolerance 1e-200; relTol 0; maxIter 1;')],
+        'turbCap5':  [(KE, PB + ' tolerance 1e-200; relTol 0; maxIter 5;')],
         'turbFloor4':[(KE, PB + ' tolerance 1e30; relTol 1; minIter 4;')],
         'turbFloor0':[(KE, PB + ' tolerance 1e30; relTol 1; minIter 0;')],
     }
@@ -132,7 +134,7 @@ def main():
     moved('k|epsilon minIter reaches the solve (4 vs 0)',      'turbFloor4', 'turbFloor0', ('k',))
     # The printed controls are the case's, per equation.
     log = open(os.path.join(dirs['heCap1'], 'run.log')).read()
-    pat = r'linear solver \(from fvSolution\): %s tol 1\.0e-300 relTol 0 maxIter 1 minIter 0' % re.escape(he)
+    pat = r'linear solver \(from fvSolution\): %s tol 1\.0e-200 relTol 0 maxIter 1 minIter 0' % re.escape(he)
     good = re.search(pat, log) is not None
     print('     %-42s %s' % ('the driver prints %s\'s own entry' % he, 'ok' if good else 'FAIL'))
     ok = ok and good
