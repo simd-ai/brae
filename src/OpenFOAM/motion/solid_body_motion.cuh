@@ -137,13 +137,14 @@ inline MeshMotion readMeshMotion(const std::string& caseDir)
     // velocityComponentLaplacian is a DIFFERENT motion solver, handled by its own reader
     // (velocity_component_laplacian.cuh). Returning inactive here lets the caller try that one instead
     // of this refusing on its behalf.
-    if (solver == "velocityComponentLaplacian") return mm;
+    if (solver == "velocityComponentLaplacian" || solver == "velocityLaplacian") return mm;
     if (solver != "solidBody")
         throw std::runtime_error(
             "brae: dynamicMeshDict motionSolver '" + solver + "' is not implemented. brae has "
-            "`solidBody` (a prescribed rigid transform) and `velocityComponentLaplacian` (a Laplace "
-            "equation for one component of the point motion). The rest solve a different motion "
-            "equation, so the mesh would deform differently -- refused rather than substituted.");
+            "`solidBody` (a prescribed rigid transform), `velocityComponentLaplacian` (a Laplace "
+            "equation for one component of the point motion) and `velocityLaplacian` (the same for all of it). "
+            "The rest solve a different motion equation, so the mesh would deform differently -- refused rather "
+            "than substituted.");
 
     // OF motionSolver::coeffDict(): the `<type>Coeffs` sub-dictionary if present, else the dict itself.
     const FoamDict* co = d.subDict("solidBodyCoeffs");

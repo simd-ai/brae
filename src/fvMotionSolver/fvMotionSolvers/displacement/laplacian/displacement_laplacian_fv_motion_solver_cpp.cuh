@@ -54,6 +54,7 @@
 #include "primitive_mesh.cuh"
 #include "two_d_point_corrector_cpp.cuh"
 #include "vol_point_interpolation_cpp.cuh"
+#include "displacement_point_patch_fields_cpp.cuh"
 #include "wave_maker_point_patch_vector_field_cpp.cuh"
 #include <functional>
 #include <memory>
@@ -159,7 +160,11 @@ public:
         fixedValue,
         zeroGradient,
         empty,
-        waveMaker
+        waveMaker,
+        // a fixedValue-derived condition computed from the time and the patch's points
+        // (displacement_point_patch_fields_cpp.cuh): oscillatingDisplacement, angularOscillatingDisplacement,
+        // waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, solidBodyMotionDisplacement
+        prescribed
     };
 
     struct PointPatch
@@ -170,12 +175,14 @@ public:
         std::vector<label> meshPoints;
         std::vector<vector> value;
         std::unique_ptr<WaveMakerPointPatchVectorField> waveMaker;
+        std::unique_ptr<DisplacementPointPatchCondition> prescribed;
         // the dictionary entry, kept until attach() has the patch's points
         const FoamDict* dict = nullptr;
         // cellMotionBoundaryTypes: fixedValue and what derives from it give the cell field cellMotion
         bool fixesValue() const
         {
-            return type == PointPatchType::fixedValue || type == PointPatchType::waveMaker;
+            return type == PointPatchType::fixedValue || type == PointPatchType::waveMaker
+                || type == PointPatchType::prescribed;
         }
     };
     // the point patches, in the mesh's patch order: what the writer echoes into pointDisplacement and
@@ -215,6 +222,9 @@ private:
         const std::vector<FvPatch>& patches);
 
     std::string caseDir_;
+    // a restart's: cellDisplacement in the start directory, and constant/polyMesh where points0 is read from
+    std::string cellDisplacementPath_;
+    std::string points0Dir_;
     FoamDict pointDisplacementDict_;
     std::vector<std::string> diffusivityPatches_;
     GamgControls controls_;

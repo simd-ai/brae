@@ -48,6 +48,25 @@ scalar number(std::string t, const std::string& where)
     return v;
 }
 
+// the point field's boundaryField entry for a patch, by its name or one of its groups, as the field reader resolves it
+FoamDict patchDict(
+    const std::string& path,
+    const FvPatch& p)
+{
+    const FoamDict d = readDict(path);
+    const FoamDict* bf = d.subDict("boundaryField");
+    const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+    for (std::size_t i = 0; bf && !e && i < p.inGroups.size(); ++i)
+    {
+        e = bf->subDict(p.inGroups[i]);
+    }
+    if (!e)
+    {
+        throw std::runtime_error(std::string(WHO) + path + " has no boundaryField entry for patch `" + p.name + "`.");
+    }
+    return *e;
+}
+
 } // namespace
 
 std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> VelocityComponentLaplacianFvMotionSolver::New(
@@ -58,6 +77,13 @@ std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> VelocityComponentLapla
     std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> s(new VelocityComponentLaplacianFvMotionSolver());
     s->caseDir_ = caseDir;
     s->startDir_ = startDir;
+    // the start's time, at which a timeVaryingUniformFixedValue's constructor evaluates its table
+    {
+        const std::string base = std::filesystem::path(startDir).filename().string();
+        char* end = nullptr;
+        const double t = std::strtod(base.c_str(), &end);
+        s->startTime_ = (base.empty() || end == base.c_str() || *end != '\0') ? scalar(0) : t;
+    }
 
     // componentVelocityMotionSolver: cmptName_(coeffDict().get<word>("component"))
     s->cmptName_ = coeffs.wordOr("component", "");
@@ -275,6 +301,36 @@ void VelocityComponentLaplacianFvMotionSolver::attach(
             }
             pp.value = e->uniformValue;   // `constant <v>` or a bare <v> (Function1 shorthand)
         }
+        else if (type == "timeVaryingUniformFixedValue")
+        {
+            // timeVaryingUniformFixedValuePointPatchField.C:66-78: the table (interpolationTable's dictionary
+            // constructor) and its value at the time; `value` is not read
+            pp.type = PointPatchType::timeVaryingUniformFixedValue;
+            pp.table = std::make_shared<InterpolationTable<scalar>>(
+                patchDict(pmPath, p),
+                caseDir_,
+                std::string(WHO) + "pointMotionU" + cmptName_ + "'s patch " + p.name);
+            pp.value = (*pp.table)(startTime_);
+        }
+        else if (type == "zeroFixedValue")
+        {
+            // zeroFixedValuePointPatchField.C: the dictionary constructor assigns Zero whatever `value` says.
+            // BRAE_CONTROL_ZERO_FIXED_VALUE_READS_VALUE=1 takes the `value` entry instead, the form a port that read
+            // the condition as a fixedValue would run; the zeroFixedValue rows of tests/bc_rows/rows_point.py go red
+            pp.type = PointPatchType::zeroFixedValue;
+            static const bool readsValue = std::getenv("BRAE_CONTROL_ZERO_FIXED_VALUE_READS_VALUE") != nullptr;
+            pp.value = (readsValue && e && e->hasValue && e->valueUniform) ? e->uniformValue : scalar(0);
+        }
+        else if (type == "value" || type == "exprValue")
+        {
+            // cellMotionBoundaryTypes (fvMotionSolverTemplates.C:36-67) gives the cell field the point condition's own
+            // type name when it is not fixedValue-derived, and fvPatchField::New stops on it (fvPatchFieldNew.C:49)
+            throw std::runtime_error(
+                std::string(WHO) + "pointMotionU" + cmptName_ + "'s patch `" + p.name + "` is `" + type + "`, a "
+                "valuePointPatchField that does not derive from fixedValue (" + type + "PointPatchField.H), so "
+                "OpenFOAM's fv motion solvers hand the cell motion field the type name `" + type + "` and stop: "
+                "`Unknown patchField type " + type + "` (fvPatchFieldNew.C:49). Refused.");
+        }
         else if (type == "zeroGradient") pp.type = PointPatchType::zeroGradient;
         else if (type == "slip") pp.type = PointPatchType::slip;
         else if (type == "symmetryPlane") pp.type = PointPatchType::symmetryPlane;
@@ -285,8 +341,8 @@ void VelocityComponentLaplacianFvMotionSolver::attach(
         {
             throw std::runtime_error(
                 std::string(WHO) + "pointMotionU" + cmptName_ + "'s patch `" + p.name + "` is `" + type + "`. "
-                "Ported: fixedValue, uniformFixedValue (constant), zeroGradient, slip, symmetryPlane, symmetry, "
-                "wedge, empty.");
+                "Ported: fixedValue, uniformFixedValue (constant), timeVaryingUniformFixedValue, zeroFixedValue, "
+                "zeroGradient, slip, symmetryPlane, symmetry, wedge, empty.");
         }
         // cellMotionBoundaryTypes: a fixedValue-derived point patch gives the cell field cellMotion; any other keeps
         // its point type's name (slip, wedge, ... as fvPatchField<scalar>: zeroGradient for a scalar)
@@ -367,12 +423,23 @@ void VelocityComponentLaplacianFvMotionSolver::solve(
     const FvGeometry& g,
     const std::vector<FvPatch>& patches)
 {
-    (void)time;   // uniformFixedValue's Function1 is a constant (the only one ported)
     std::optional<interPhase::Nested> ph;
     ph.emplace("motion solver: diffusivity, BCs, laplacian");
     diffusivityCorrect(g, patches);
 
-    // pointMotionU_.boundaryFieldRef().updateCoeffs(): each fixing patch writes its values into the point field
+    // pointMotionU_.boundaryFieldRef().updateCoeffs(): each fixing patch writes its values into the point field.
+    // uniformFixedValue's Function1 is a constant (the only one ported); timeVaryingUniformFixedValue takes its table's
+    // value at the time (timeVaryingUniformFixedValuePointPatchField.C:111-120, timeOutputValue: the time itself).
+    // BRAE_CONTROL_POINT_CONDITION_FROZEN=1 keeps the table's start value, as a port that never called its updateCoeffs
+    // would; the timeVaryingUniformFixedValue rows of tests/bc_rows/rows_point.py go red
+    static const bool frozen = std::getenv("BRAE_CONTROL_POINT_CONDITION_FROZEN") != nullptr;
+    for (PointPatch& pp : pointPatches_)
+    {
+        if (pp.type == PointPatchType::timeVaryingUniformFixedValue && !frozen)
+        {
+            pp.value = (*pp.table)(time);
+        }
+    }
     for (const PointPatch& pp : pointPatches_)
     {
         if (!pp.fixesValue()) continue;

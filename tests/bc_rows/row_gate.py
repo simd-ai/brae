@@ -30,7 +30,10 @@ THE BOUND. Both codes solve every linear system tight (fixtures.py), so they fol
 MEASURED figure beside it. A row that needs a looser bound says why in its spec, with the measurement.
 
 THE COMPARISON. tests/check_fields.py's relative L2 (a vector by its largest component), each patch's norm floored at
-the internal field's RMS, so a patch whose values are about zero reads its difference against the field's size.
+the internal field's RMS, so a patch whose values are about zero reads its difference against the field's size. A row
+whose spec says `point_fields` (a moving-mesh row, tests/bc_rows/rows_point.py) may also name `polyMesh/points` in its
+`compare` list: point_fields.py reads that file as the points' displacement from constant/polyMesh/points, held to the
+same bound. No other row's comparison changes.
 
 Exit 0 when every arm passes, 1 when one fails, 77 when brae or OpenFOAM is not available (ctest SKIP_RETURN_CODE).
 """
@@ -194,6 +197,10 @@ def main():
         return 2
     rid = args[0]
     spec = rows.spec(rid)
+    if spec.get('point_fields'):
+        # the mesh points as a field (point_fields.py), for this row's comparisons only
+        import point_fields
+        point_fields.install()
     if not premise_only and not os.access(BRAE, os.X_OK):
         print('SKIP: no brae at %s' % BRAE)
         return 77

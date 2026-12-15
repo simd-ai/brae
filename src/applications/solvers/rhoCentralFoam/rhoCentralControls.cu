@@ -571,10 +571,10 @@ Case readRhoCentralCase(const std::string& caseDir)
     {
         std::unique_ptr<DynamicMotionSolverFvMesh> mo =
             DynamicMotionSolverFvMesh::New(caseDir, caseDir + "/" + cs.startName, /*velocitySolvers=*/true);
-        if (mo && mo->motionType() != "velocityComponentLaplacian")
+        if (mo && mo->motionType() != "velocityComponentLaplacian" && mo->motionType() != "velocityLaplacian")
             refuse("constant/dynamicMeshDict asks for the `" + mo->motionType() + "` motion. rhoCentralFoam's port moves "
-                   "its mesh with velocityComponentLaplacian (movingCone) only; the shared class's other motions are "
-                   "not gated with this solver.");
+                   "its mesh with velocityComponentLaplacian (movingCone) and velocityLaplacian only; the shared class's "
+                   "other motions are not gated with this solver.");
         cs.motion = std::move(mo);
     }
     catch (const std::exception& e)
