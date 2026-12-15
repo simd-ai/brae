@@ -10,6 +10,7 @@
 #include "foam_token_reader.cuh"   // gzSlurp: the template field may be gzipped (OF writeCompression on)
 #include "fv_patch.cuh"            // FvPatch (name / type / inGroups)
 #include "field_write_format.cuh"   // FieldWriteFormat: binary, fast
+#include "coded_patch_entries.cuh"  // readPatchDicts, codedWriteEntries: a coded patch's name and code, echoed
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -1190,7 +1191,8 @@ inline void writePatchEntry(
     // but for fixedFluxPressure, whose gradient the solver sets (constrainPressure), the solver hands the
     // entry over in `extra` and the file's is stale.
     const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure");
-    if (d.hasGradient && !mixed && !solvedGradient)
+    // (codedMixed's refGradient is read into the same slot, and written with its state in `extra`, below)
+    if (d.hasGradient && !mixed && !solvedGradient && d.type != "codedMixed" && d.type != "exprMixed")
     {
         os << "        gradient        ";
         writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
@@ -1362,6 +1364,21 @@ inline void writePatchEntry(
     if (d.type == "turbulentMixingLengthDissipationRateInlet"
      || d.type == "turbulentMixingLengthFrequencyInlet")
         os << "        mixingLength    " << d.mixingLength << ";\n";
+    // codedMixed: the state the snippet last set, refValue, refGradient and valueFraction (and mixed's source), which
+    // mixedFvPatchField::write emits before the value and from which a restart's constructor builds the patch
+    // (codedMixedFvPatchField.C:315-321; mixedFvPatchField.C:113-137, 314-323). Only the solver holds it: a driver that
+    // writes the patch without it would restart both codes from the start's refValue
+    if (d.type == "codedMixed" && !extra)
+    {
+        throw std::runtime_error("brae: codedMixed patch '" + d.name + "' is written without the refValue, refGradient "
+                                 "and valueFraction its snippet last set; this driver does not hand them to the writer.");
+    }
+    // ...and exprMixed's, the three its expressions last set (exprMixedFvPatchField.C:385-391 writes mixed's entries first)
+    if (d.type == "exprMixed" && !extra)
+    {
+        throw std::runtime_error("brae: exprMixed patch '" + d.name + "' is written without the refValue, refGradient "
+                                 "and valueFraction its expressions last set; this driver does not hand them to the writer.");
+    }
     if (extra) os << *extra;
     if (computed && nComputed)
     {
@@ -1391,6 +1408,53 @@ inline void writePatchEntry(
     {
         os << "        value           ";
         writeFieldValue(os, d.valueUniform, d.uniformValue, d.values);
+    }
+    // codedFixedValue and codedMixed write, after the parent's entries, their `name` and the code entries as read
+    // (codedFixedValueFvPatchField.C:316-323, codedMixedFvPatchField.C:314-321, codedBase.C:88-96 writeCodeDict). They
+    // were dropped: brae's own write held `type codedFixedValue; value ...;` alone, which brae's next run took the snippet
+    // from (coded_bc_setup.cuh reads the start time's field file) and found none, and which OpenFOAM refuses (`name` is
+    // required). Taken from the file the entry was read from. CONTROL BRAE_CONTROL_CODED_WRITE_NO_CODE=1: dropped, as
+    // before
+    static const bool codedNoCode = std::getenv("BRAE_CONTROL_CODED_WRITE_NO_CODE") != nullptr;
+    if ((d.type == "codedFixedValue" || d.type == "codedMixed") && !codedNoCode)
+    {
+        const CodedPatchDict* cd = nullptr;
+        const std::vector<CodedPatchDict> dicts = readPatchDicts(d.sourcePath);
+        for (const CodedPatchDict& c : dicts)
+        {
+            if (c.key == d.name)
+            {
+                cd = &c;
+            }
+        }
+        if (!cd || codedName(*cd).empty())
+        {
+            throw std::runtime_error("brae: " + d.type + " patch '" + d.name + "': its `name` and `code` are not found in "
+                                     + d.sourcePath + ", which the writer echoes them from.");
+        }
+        os << codedWriteEntries(*cd);
+    }
+    // exprFixedValue and exprMixed write, after the parent's entries, their expressions and the driver's `variables` and
+    // Function1 tables (exprWriteEntries), from the file the entry was read from: the next run, brae's or OpenFOAM's,
+    // reads its expressions from the written time. CONTROL BRAE_CONTROL_EXPR_WRITE_NO_EXPR=1: dropped
+    static const bool exprNoExpr = std::getenv("BRAE_CONTROL_EXPR_WRITE_NO_EXPR") != nullptr;
+    if ((d.type == "exprFixedValue" || d.type == "exprMixed") && !exprNoExpr)
+    {
+        const CodedPatchDict* cd = nullptr;
+        const std::vector<CodedPatchDict> dicts = readPatchDicts(d.sourcePath);
+        for (const CodedPatchDict& c : dicts)
+        {
+            if (c.key == d.name)
+            {
+                cd = &c;
+            }
+        }
+        if (!cd || !cd->find("valueExpr"))
+        {
+            throw std::runtime_error("brae: " + d.type + " patch '" + d.name + "': its expressions are not found in "
+                                     + d.sourcePath + ", which the writer echoes them from.");
+        }
+        os << exprWriteEntries(*cd);
     }
     os << "    }\n";
 }

@@ -37,6 +37,7 @@
 #include "fvc.cuh"
 #include "device_simple_foam.cuh"
 #include "coded_bc_setup.cuh"         // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuPimpleFoam)
+#include "expr_bc_setup.cuh"          // setupExprBCs: exprFixedValue / exprMixed (shared with gpuPimpleFoam)
 #include "frozen_bc_guard.cuh"
 #include "brae_time.cuh"
 #include "forces_fo.cuh"   // OF functionObjects::forces and forceCoeffs, every step, on the device
@@ -537,6 +538,9 @@ int main(int argc, char** argv)
         // This driver maintains the coded pair per step (setupCodedBCs below) but NOT fixedMean or
         // fanPressure -- collectFixedMean/collectFanPressure are wired in gpuPimpleFoam only -- so
         // those two would freeze at the file `value`. Refuse them here, where the type still exists.
+        // exprFixedValue / exprMixed: this driver evaluates them at every update (setupExprBCs below), so the factory
+        // builds them
+        patchExpressionsEvaluated() = true;
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
         refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/true);
@@ -728,9 +732,10 @@ int main(int argc, char** argv)
         if (mrfCfg.active) solver.setMRF(mrfZone, m, g, mrfCfg.nonRotatingPatches);
 
         // codedFixedValue / codedMixed on U / p / turbulence scalars -> NVRTC device kernel per coded patch (compiled
-        // once; applied each SIMPLE iteration in the momentum predictor). Steady: the coded `t` stays 0 (position-based
-        // profiles); a codedFixedValue set here overrides its seed `value`. Fully device-resident.
+        // once; applied each SIMPLE iteration in the momentum predictor). The snippet's time is the iteration's (the loop
+        // below advances it, setTime). Fully device-resident.
         setupCodedBCs(solver, fieldDir, fvp, ctl, secondName, "gpuSimpleFoam");
+        setupExprBCs(solver, fieldDir, fvp, ctl, secondName, "gpuSimpleFoam");
 
         // fvOptions (system/fvOptions or constant/fvOptions), if present (else an empty no-op list)
         // Read cellZones only when an fvOptions file exists (avoids touching cellZones on cases that have none,
@@ -938,8 +943,12 @@ int main(int argc, char** argv)
             const std::map<std::string, std::vector<scalar>>* amiKp = amiK.empty() ? nullptr : &amiK;
             const std::map<std::string, std::vector<scalar>>* amiEp = amiE.empty() ? nullptr : &amiE;
             const std::map<std::string, std::vector<scalar>>* amiNp = amiN.empty() ? nullptr : &amiN;
-            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr, nullptr, nullptr,
-                          nullptr, amiU.empty() ? nullptr : &amiU);
+            // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
+            const auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+            const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
+            const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
+            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,
+                          codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
             // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
             // fixedGradientFvPatchField::write orders them and as the transient driver writes it (#126). Without it a
             // restart, OpenFOAM's or brae's, begins from the face cells' value and a zero gradient: the dictionary
@@ -969,21 +978,26 @@ int main(int argc, char** argv)
             {
                 pExtra[se.first] += se.second;
             }
+            // ...and a codedMixed patch its state
+            for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, precision))
+            {
+                pExtra[ce.first] += ce.second;
+            }
             writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
                           pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
             if (ctl.sa)   // one-equation: the k slot holds nuTilda
             {
                 writeVolField(wsrc + "nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary(),
-                              nullptr, nullptr, nullptr, nullptr, amiKp);
+                              nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
                 writeVolField(wsrc + "nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary(),
                               nullptr, nullptr, nullptr, nullptr, amiNp);
             }
             else if (ctl.turbulent)
             {
                 writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, precision, solver.kBoundary(),
-                              nullptr, nullptr, nullptr, nullptr, amiKp);
+                              nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
                 writeVolField(wsrc + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary(),
-                              nullptr, nullptr, nullptr, nullptr, amiEp);
+                              nullptr, codedE.empty() ? nullptr : &codedE, nullptr, nullptr, amiEp);
                 writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, precision, solver.nutBoundary(),
                               nullptr, nullptr, nullptr, nullptr, amiNp);
                 if (ctl.lm)   // kOmegaSSTLM transition fields

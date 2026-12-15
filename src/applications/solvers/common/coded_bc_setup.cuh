@@ -6,12 +6,19 @@
 
 #include "fv_patch.cuh"                // FvPatch
 #include "device_simple_foam.cuh"      // DeviceSimpleSolver + DeviceSimpleControls
+#include "coded_patch_entries.cuh"     // readPatchDicts: a coded patch's entries as text
+#include "foam_field_writer.cuh"       // writeFieldValue, formatFoamValue: the codedMixed state entries
 
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <algorithm>
+#include <iomanip>
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <string>
 #include <vector>
 
@@ -22,62 +29,113 @@ namespace brae {
 struct CodedBCSpec { std::string patch, code, name; bool mixed = false; };
 
 // Scan a field file's boundaryField for codedFixedValue / codedMixed patches, extracting each patch's code snippet +
-// name. Handles the OF verbatim `#{ ... #}` block (its braces do not count toward the patch's brace depth). Empty if none.
+// name, from the patch's own top-level entries (coded_patch_entries.cuh). This took the FIRST `#{` in the patch for
+// its code and the first "name" anywhere in it for its name: a `codeInclude #{ ... #}` written before `code` became
+// the snippet, and a snippet mentioning a name gave the kernel a piece of it. Refused by name: a condition without an
+// inline `code`, whose code OpenFOAM reads from system/codeDict (codedFixedValueFvPatchField.C:72-83,
+// codedMixedFvPatchField.C:72-83), which brae does not read -- it compiled an empty body before; and `localCode`, which
+// OpenFOAM compiles into the library beside the snippet (fixedValueFvPatchFieldTemplate.C and
+// mixedFvPatchFieldTemplate.C, `${localCode}`) and NVRTC never sees. Empty if none.
 inline std::vector<CodedBCSpec> parseCodedBCs(const std::string& fieldPath)
 {
     std::vector<CodedBCSpec> out;
-    std::ifstream f(fieldPath);
-    if (!f) return out;
-    const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    std::size_t bf = t.find("boundaryField");
-    if (bf == std::string::npos) return out;
-    std::size_t p = t.find('{', bf);
-    if (p == std::string::npos) return out;
-    ++p;
-    auto isws = [](char c) { return std::isspace((unsigned char)c) != 0; };
-    while (p < t.size())
+    for (const CodedPatchDict& d : readPatchDicts(fieldPath))
     {
-        while (p < t.size() && isws(t[p])) ++p;
-        if (p >= t.size() || t[p] == '}') break;                 // end of boundaryField
-        const std::size_t ns = p;
-        while (p < t.size() && !isws(t[p]) && t[p] != '{') ++p;
-        std::string pname = t.substr(ns, p - ns);
-        // A PREPROCESSOR DIRECTIVE is not a patch. OF tutorials routinely open boundaryField with
-        //     #includeEtc "caseDicts/setConstraintTypes"
-        // (pipeCyclic, and many others). Reading that as a patch name is not merely a wrong name: the
-        // scan then runs forward to the NEXT '{', which belongs to the first real patch, so that
-        // patch's body is consumed as the directive's and the patch itself disappears. pipeCyclic
-        // failed with "coded BC: patch '#includeEtc' not in the mesh boundary" -- the visible half of
-        // that. Directives are single-line, so skip to end of line.
-        if (!pname.empty() && pname.front() == '#')
+        const std::string* type = d.find("type");
+        if (!type || (*type != "codedFixedValue" && *type != "codedMixed"))
         {
-            while (p < t.size() && t[p] != '\n') ++p;
             continue;
         }
-        if (!pname.empty() && pname.front() == '"' && pname.back() == '"') pname = pname.substr(1, pname.size() - 2);
-        while (p < t.size() && t[p] != '{') ++p;
-        if (p >= t.size()) break;
-        const std::size_t bodyStart = ++p;
-        int depth = 1; std::size_t q = p;
-        while (q < t.size() && depth > 0)                        // find the matching '}', skipping #{ ... #} verbatim
+        CodedBCSpec s;
+        s.patch = d.key;
+        s.mixed = (*type == "codedMixed");
+        s.name = codedName(d);
+        const std::string* code = d.find("code");
+        if (!code || !verbatimBody(*code, s.code))
         {
-            if (t.compare(q, 2, "#{") == 0) { const std::size_t e = t.find("#}", q + 2); q = (e == std::string::npos ? t.size() : e + 2); continue; }
-            if (t[q] == '{') ++depth; else if (t[q] == '}') --depth;
-            ++q;
+            throw std::runtime_error("brae: " + *type + " patch '" + d.key + "' in " + fieldPath + " has no inline `code`; "
+                                     "OpenFOAM then reads it from system/codeDict (" + *type + "FvPatchField.C:72-83, "
+                                     "codeDict()), which brae does not read. Refusing rather than compiling an empty "
+                                     "snippet.");
         }
-        const std::string body = t.substr(bodyStart, (q - 1) - bodyStart);
-        p = q;
-        const bool isMixed = body.find("codedMixed") != std::string::npos;
-        if (isMixed || body.find("codedFixedValue") != std::string::npos)
+        if (d.find("localCode"))
         {
-            CodedBCSpec s; s.patch = pname; s.mixed = isMixed;
-            const std::size_t cs = body.find("#{");
-            if (cs != std::string::npos) { const std::size_t ce = body.find("#}", cs + 2); if (ce != std::string::npos) s.code = body.substr(cs + 2, ce - (cs + 2)); }
-            std::size_t nm = body.find("name");
-            if (nm != std::string::npos) { nm += 4; while (nm < body.size() && isws(body[nm])) ++nm; std::size_t ne = nm; while (ne < body.size() && !isws(body[ne]) && body[ne] != ';') ++ne; s.name = body.substr(nm, ne - nm); }
-            if (s.name.empty()) s.name = "coded_" + pname;
-            out.push_back(std::move(s));
+            throw std::runtime_error("brae: " + *type + " patch '" + d.key + "' in " + fieldPath + " has `localCode`, which "
+                                     "OpenFOAM compiles into the condition's library beside the snippet; brae compiles the "
+                                     "snippet alone on the device (NVRTC). Refusing rather than dropping it.");
         }
+        if (s.name.empty())
+        {
+            s.name = "coded_" + s.patch;
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// The codedMixed patches' state on one field, as the writer's `extra` entries: refValue, refGradient, valueFraction and
+// source, which mixedFvPatchField::write emits before the value (mixedFvPatchField.C:314-323; codedMixedFvPatchField.C:
+// 315-321 writes the parent's entries). A restart's mixed constructor builds the patch from the first three and
+// evaluates (mixedFvPatchField.C:113-137), so they must be the solver's, not the file's: the template's refValue would
+// restart OpenFOAM and brae alike from the start's refValue blended with the cells. T is the field's type (scalar or
+// vector); source is zero, as mixed's constructor sets it and nothing in v2412 changes it (mixedFvPatchField.C:93).
+template <typename T>
+inline std::map<std::string, std::string> codedMixedWriteEntries(
+    const DeviceSimpleSolver& solver,
+    int target,
+    int precision)
+{
+    std::map<std::string, std::string> out;
+    for (const DeviceSimpleSolver::CodedMixedState& st : solver.codedMixedState(target))
+    {
+        auto field = [&](const std::vector<scalar>& flat, int comps)
+        {
+            std::vector<T> v(flat.size() / static_cast<std::size_t>(comps));
+            for (std::size_t i = 0; i < v.size(); ++i)
+            {
+                if constexpr (std::is_same_v<T, vector>)
+                {
+                    v[i] = vector{flat[3 * i], flat[3 * i + 1], flat[3 * i + 2]};
+                }
+                else
+                {
+                    v[i] = flat[i];
+                }
+            }
+            return v;
+        };
+        // Field::writeEntry's choice: `uniform` when every element is equal
+        auto equal = [](const auto& a, const auto& b)
+        {
+            if constexpr (std::is_same_v<std::decay_t<decltype(a)>, vector>)
+            {
+                return a.x == b.x && a.y == b.y && a.z == b.z;
+            }
+            else
+            {
+                return a == b;
+            }
+        };
+        auto entry = [&](std::ostream& os, const char* key, const auto& v)
+        {
+            bool uniform = !v.empty();
+            for (const auto& x : v)
+            {
+                uniform = uniform && equal(x, v.front());
+            }
+            os << "        " << key << std::string(16 - std::string(key).size(), ' ');
+            using E = typename std::decay_t<decltype(v)>::value_type;
+            writeFieldValue(os, uniform, uniform ? v.front() : E{}, v);
+        };
+        std::ostringstream os;
+        os << std::setprecision(precision);
+        entry(os, "refValue", field(st.refValue, st.comps));
+        entry(os, "refGradient", field(st.refGrad, st.comps));
+        entry(os, "valueFraction", st.valueFraction);
+        os << "        source          uniform ";
+        formatFoamValue(os, T{});
+        os << ";\n";
+        out[st.patch] = os.str();
     }
     return out;
 }
@@ -85,7 +143,11 @@ inline std::vector<CodedBCSpec> parseCodedBCs(const std::string& fieldPath)
 // Register every coded (codedFixedValue / codedMixed) patch found in U / p / the turbulence scalar(s) as an NVRTC device
 // kernel on `solver` (compiled once here; applied each step in the momentum predictor). Each patch's flat-boundary face
 // range (offset,count) uses the same patch order (cyclic/cyclicAMI excluded) as the device boundary. `logPrefix` names the
-// solver in the banner. Shared by gpuSimpleFoam (steady; time stays 0 -> position-based coded BCs) and gpuPimpleFoam.
+// solver in the banner. Shared by gpuSimpleFoam, gpuPimpleFoam and gpuRhoSimpleFoam; each advances the solver's time
+// (setTime) and time step (setPressureFamilyClock) before every iteration, which the snippet reads as
+// this->db().time(): OpenFOAM's runTime++ comes before the assembly that runs updateCoeffs (simpleFoam.C,
+// pimpleFoam.C, rhoSimpleFoam.C: `while (simple.loop())` / `++runTime`), so the steady solvers' snippets see the
+// iteration's time too, not 0 as this said.
 inline void setupCodedBCs(DeviceSimpleSolver& solver,
                           const std::string& fieldDir,
                           const std::vector<FvPatch>& fvp,
@@ -105,11 +167,29 @@ inline void setupCodedBCs(DeviceSimpleSolver& solver,
                 off += (int)q.size;
             }
             if (cnt < 0) throw std::runtime_error("coded BC: patch '" + s.patch + "' not in the mesh boundary");
+            // p.relax() blends the patch VALUE each update moved with its previous iteration's (GeometricField::relax,
+            // operator==): a fixedValue p face is blended in correctPressureVelocity, a mixed one, rebuilt from refValue,
+            // refGrad and valueFraction, is not stored to blend
+            if (s.mixed && target == 1 && std::min(ctl.relaxP, ctl.relaxPFinal) < 1)
+            {
+                throw std::runtime_error("brae: codedMixed '" + s.name + "' on p patch '" + s.patch + "' under a p "
+                                         "relaxation factor below 1: p.relax() blends the patch value the snippet moved "
+                                         "(GeometricField::relax), which brae's mixed p patch does not store. Refusing "
+                                         "rather than run the unrelaxed blend.");
+            }
             solver.addCodedBC(s.name, s.code, off, cnt, target, s.mixed);
+            solver.setLastCodedPatch(s.patch);
             std::printf("%s: %s '%s' on '%s' (field %s) -> NVRTC device kernel (%d faces)\n",
                         logPrefix, s.mixed ? "codedMixed" : "codedFixedValue", s.name.c_str(), s.patch.c_str(), field.c_str(), cnt);
         }
     };
+    // nut is not one of the fields this registers: a coded patch there would hold its file `value`
+    for (const CodedBCSpec& s : parseCodedBCs(fieldDir + "/nut"))
+    {
+        throw std::runtime_error(std::string("brae: ") + logPrefix + ": " + (s.mixed ? "codedMixed" : "codedFixedValue")
+                                 + " '" + s.name + "' on nut patch '" + s.patch + "': the coded conditions run on U, p, "
+                                 "k|nuTilda and epsilon|omega here. Refusing rather than hold the patch at its file value.");
+    }
     registerCoded("U", 0);                        // U (vector)
     registerCoded("p", 1);                        // p (scalar)
     if (ctl.turbulent && !ctl.les)                // turbulence scalars (none for pure-LES Smagorinsky)

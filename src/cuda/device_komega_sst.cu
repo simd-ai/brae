@@ -1577,6 +1577,12 @@ void deviceKOmegaSSTCorrect(
     if (kUpdateAtKEqn && *kUpdateAtKEqn)
     {
         (*kUpdateAtKEqn)();
+        // ...which may have moved the stored values themselves: a fixedValue kind's updateCoeffs assigns its patch value,
+        // and kEqn's gradients read it (the driver's kUpdate writes those faces into kBndStored; the rest are as taken)
+        if (kStoredGiven)
+        {
+            deviceCopy(kbv, *kBndStored);
+        }
     }
 
     // k equation (loose solve)

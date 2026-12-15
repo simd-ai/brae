@@ -47,6 +47,8 @@
 #include "of_residual_log.cuh"   // BRAE_OF_LOG=1: OF-format per-solve residuals, for iteration-by-iteration diffing
 #include "scheme_parse.cuh"        // parseFvSchemesControls
 #include "linear_solver_setup.cuh" // readLinearSolverControls + readEnergySolverControls (shared with gpuSimpleFoam)
+#include "coded_bc_setup.cuh"       // setupCodedBCs, codedMixedWriteEntries (shared with gpuSimpleFoam and gpuPimpleFoam)
+#include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include <cstdio>
 #include <chrono>
 #include <filesystem>   // READ_IF_PRESENT probe for rho
@@ -172,22 +174,28 @@ int main(int argc, char** argv)
         // The ABSOLUTE time this run begins at. endTime is absolute too (OF's Time::run() tests
         // value() < endTime - 0.5*deltaT), so the run length is endTime - startTime -- see the loop.
         const scalar tStart = static_cast<scalar>(start.value);
-        // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure, the coded pair:
-        // gpuPimpleFoam's collect* and setupCodedBCs are not wired here) or evaluates an `expression` uniformValue on p;
-        // each would hold its file `value` for the whole run. Refused by name where the type still exists
-        // (frozen_bc_guard.cuh). BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before. An
+        // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure: gpuPimpleFoam's collect*
+        // are not wired here) or evaluates an `expression` uniformValue on p; each would hold its file `value` for the
+        // whole run. Refused by name where the type still exists (frozen_bc_guard.cuh). The coded pair is maintained on
+        // U, p, k and epsilon|omega (setupCodedBCs below, in rhoSimpleStep's momentum assembly, as gpuSimpleFoam's), and
+        // refused on T, whose energy assembly runs no snippet. CONTROL BRAE_CONTROL_RHO_CODED_UNWIRED=1: refused on every
+        // field, as before. BRAE_CONTROL_RHO_PER_STEP_UNGUARDED=1: the per-step guard off, as before. An
         // `expression` on T is evaluated at the EEqn (DeviceSimpleSolver::evaluateTExpressions, bound below).
         const bool perStepGuard = std::getenv("BRAE_CONTROL_RHO_PER_STEP_UNGUARDED") == nullptr;
         const char* const frozenWho = "rhoSimpleFoam's default device path";
+        // exprFixedValue / exprMixed: this path evaluates them at every update (setupExprBCs below), so the factory builds
+        // them; CONTROL BRAE_CONTROL_RHO_CODED_UNWIRED=1 refuses them with the coded pair
+        static const bool codedUnwired = std::getenv("BRAE_CONTROL_RHO_CODED_UNWIRED") != nullptr;
+        patchExpressionsEvaluated() = !codedUnwired;
         const FieldData<vector> UFd = readField<vector>(t0 + "/U");
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
         if (perStepGuard)
         {
-            refuseFrozenPerStepBC(UFd, "U", frozenWho, false, /*fluxVelocityMaintained=*/true);
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/true);
             // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
-            refuseFrozenPerStepBC(pFd, "p", frozenWho, false);
+            refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired);
             refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
         }
         refuseFrozenExpressionBC(pFd, "p", frozenWho);
@@ -733,7 +741,8 @@ int main(int argc, char** argv)
         const EnergySolverControls eSolve = readEnergySolverControls(fvSolution, tc.internalEnergy);
 
         TurbulenceFields tf;
-        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr, false);
+        if (ctl.turbulent) tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr,
+                                                     !codedUnwired);
 
         // Per-boundary-face Prt from 0/alphat. OF keeps two DIFFERENT turbulent Prandtl numbers in one
         // case: alphatWallFunction reads its own from the patch (default 0.85) while the turbulence model
@@ -789,6 +798,13 @@ int main(int argc, char** argv)
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
         solver.setTime(tStart);   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
+        // codedFixedValue / codedMixed on U, p, k and epsilon|omega: an NVRTC device kernel per coded patch, run at
+        // rhoSimpleStep's momentum assembly (solveMomentumPredictor), as gpuSimpleFoam does
+        if (!codedUnwired)
+        {
+            setupCodedBCs(solver, t0, fvp, ctl, second, "gpuRhoSimpleFoam");
+            setupExprBCs(solver, t0, fvp, ctl, second, "gpuRhoSimpleFoam");
+        }
 
         // he boundary: built from the case's 0/T, then converted. brae never reads a 0/he, exactly as OF
         // never asks a user to write one.
@@ -1125,8 +1141,10 @@ int main(int argc, char** argv)
             const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
             const auto amiT = solver.amiPatchValues(th.T, fvp);
             const auto amiRho = solver.amiPatchValues(th.rho, fvp);
-            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary(), nullptr, nullptr, nullptr,
-                          nullptr, amiU.empty() ? nullptr : &amiU);
+            // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
+            const auto codedU = codedMixedWriteEntries<vector>(solver, 0, 12);
+            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary(), nullptr,
+                          codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
             {
                 // a fixedFluxPressure patch writes the `gradient` constrainPressure last set, before its value
                 // (fixedGradientFvPatchField::write), as gpuPimpleFoam's writer does: a restart, OpenFOAM's or brae's, takes the
@@ -1151,6 +1169,11 @@ int main(int argc, char** argv)
                 for (const auto& se : solver.pressureFamilyStateEntries())
                 {
                     pExtra[se.first] += se.second;
+                }
+                // ...and a codedMixed patch its state
+                for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, 12))
+                {
+                    pExtra[ce.first] += ce.second;
                 }
                 writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary(), nullptr,
                               pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
@@ -1182,11 +1205,13 @@ int main(int argc, char** argv)
                 const auto amiK = solver.amiPatchValues(AmiF::k, fvp);
                 const auto amiE = solver.amiPatchValues(AmiF::eps, fvp);
                 const auto amiN = solver.amiPatchValues(AmiF::nut, fvp);
-                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, 12, solver.kBoundary(), nullptr, nullptr, nullptr,
-                              nullptr, amiK.empty() ? nullptr : &amiK);
+                const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, 12);
+                const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, 12);
+                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, 12, solver.kBoundary(), nullptr,
+                              codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiK.empty() ? nullptr : &amiK);
                 // the 2nd turbulence scalar shares one slot: omega on kOmegaSST, epsilon on kEpsilon
                 writeVolField(wsrc + second, outDir + "/" + second, solver.eps(), fvp, 12, solver.epsBoundary(), nullptr,
-                              nullptr, nullptr, nullptr, amiE.empty() ? nullptr : &amiE);
+                              codedE.empty() ? nullptr : &codedE, nullptr, nullptr, amiE.empty() ? nullptr : &amiE);
                 writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, 12, solver.nutBoundary(), nullptr, nullptr,
                               nullptr, nullptr, amiN.empty() ? nullptr : &amiN);
                 // alphat: the compressible eddy diffusivity is MUST_READ and AUTO_WRITE (EddyDiffusivity.C:72-86), so

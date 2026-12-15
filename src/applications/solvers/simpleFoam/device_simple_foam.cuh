@@ -41,6 +41,7 @@
 #include "device_generalized_newtonian.cuh"   // laminar generalizedNewtonian/powerLaw viscosity
 #include "device_smagorinsky.cuh"  // deviceSmagorinskyNut for the pure-LES (algebraic sub-grid nut) path
 #include "device_coded_bc.cuh"     // NVRTC device-resident coded (runtime-compiled) boundary conditions
+#include <memory>                  // ExprPatchBC's shared evaluators
 #include "cell_wall_dist.cuh"
 #include "cell_max_delta.cuh"      // cellMaxDeltaXYZ -> hmax_ (SA-IDDES filter width, maxDeltaxyz)
 #include "device_mrf.cuh"
@@ -1072,6 +1073,37 @@ public:
     // target: 0=U (vector), 1=p, 2=k/nuTilda, 3=second (omega/epsilon). mixed=true -> codedMixed (also writes valueFraction).
     void addCodedBC(const std::string& name, const std::string& code, int offset, int count, int target = 0, bool mixed = false);
     void setTime(scalar t) { time_ = t; }
+    // the patch a coded condition registered by addCodedBC is on, for codedMixedState: set on the last one added
+    void setLastCodedPatch(const std::string& patch);
+    // A codedMixed patch's state as its last update left it, which OpenFOAM's write() emits (codedMixedFvPatchField.C:315-
+    // 321, the parent's mixedFvPatchField::write: refValue, refGradient, valueFraction, mixedFvPatchField.C:314-323): one
+    // entry per codedMixed patch on `target` (0=U 1=p 2=k|nuTilda 3=omega|epsilon), per face, `comps` values per face for
+    // refValue and refGrad (3 on U), one for valueFraction. The driver's writer formats them (coded_bc_setup.cuh)
+    struct CodedMixedState
+    {
+        std::string patch;
+        int comps = 1;
+        std::vector<scalar> refValue;
+        std::vector<scalar> refGrad;
+        std::vector<scalar> valueFraction;
+    };
+    std::vector<CodedMixedState> codedMixedState(int target) const;
+    // exprFixedValue / exprMixed on p, k|nuTilda or epsilon|omega (expr_bc_setup.cuh): each expression evaluated on the
+    // host by brae's patch-expression evaluator at the coded conditions' update point, from time and deltaT, and pushed
+    // into the patch's refValue (and refGrad and valueFraction on exprMixed). A null expression is the constant beside it.
+    struct ExprPatchBC
+    {
+        std::string patch;
+        int offset = 0;
+        int count = 0;
+        int target = 1;   // 1=p 2=k|nuTilda 3=epsilon|omega
+        bool mixed = false;
+        std::shared_ptr<const PatchExprFunction1> value;      // null: Zero
+        std::shared_ptr<const PatchExprFunction1> gradient;   // null: Zero
+        std::shared_ptr<const PatchExprFunction1> fraction;   // null: fractionConstant
+        scalar fractionConstant = 1;
+    };
+    void addExprBC(ExprPatchBC bc);
 
     // uniformTotalPressure: p0 is a Function1 of time, so the device p0 must be refreshed each step
     // before deviceUpdateTotalPressure recomputes p_b. OF does the same -- updateCoeffs() calls
@@ -1440,8 +1472,47 @@ private:
     scalar    ocCoeff_ = 1;         // CrankNicolson off-centring (fvSchemes "CrankNicolson <oc>"); 0=Euler-like, 1=pure CN
     bool      cnWarm_  = false;     // CrankNicolson: the ddt0 recurrence has done its first (Euler-startup) update
     // NVRTC device-coded BCs (codedFixedValue). bndCf* = flat boundary face centres (patch order, cyclic excluded).
-    struct SolverCodedBC { CodedBcKernel kernel; int offset = 0, count = 0; int target = 0; bool mixed = false; };   // target: 0=U 1=p 2=k 3=second
+    struct SolverCodedBC
+    {
+        CodedBcKernel kernel;
+        int offset = 0, count = 0;
+        int target = 0;   // 0=U 1=p 2=k 3=second
+        bool mixed = false;
+        std::string patch;
+        // On U and p: OpenFOAM's redirect patch field, which the snippet runs on, and the two updated() flags
+        // (codedFixedValueFvPatchField.C:231-313, codedMixedFvPatchField.C:221-311): the redirect's state on the field's
+        // whole boundary layout (rRef, and rGrad and rFrac on codedMixed; p's in component 0), and whether the redirect
+        // and the coded patch are updated()
+        DeviceBuffer<scalar> rRef[3];
+        DeviceBuffer<scalar> rGrad[3];
+        DeviceBuffer<scalar> rFrac[3];
+        bool rUpdated = false;
+        bool cUpdated = false;
+    };
     std::vector<SolverCodedBC> codedBCs_;
+    std::vector<ExprPatchBC> exprBCs_;
+    // the conditions whose target's bit (1 << target: 1 p, 2 k|nuTilda, 3 epsilon|omega) is set in targetMask
+    void evaluateExprBCs(unsigned targetMask);
+    void launchCodedScalar(const SolverCodedBC& cbc);
+    // U's and p's coded patches (target 0 or 1): the coded patch's updateCoeffs, its redirect's, and the patch's evaluate
+    // (each correctBoundaryConditions of the field)
+    void codedUpdate(SolverCodedBC& cbc);
+    void codedRedirectUpdate(SolverCodedBC& cbc);
+    void codedEvaluate(int target);
+    static bool codedNoRedirect(int target);
+    // p's coded and expression conditions where OpenFOAM's pEqn constructor updates them (codedPAtPressure); true when
+    // there is one
+    bool updateCodedAndExprP();
+    bool codedPAtPressure() const;
+    // the coded and expression conditions on k|nuTilda (target 2) or epsilon|omega (3), where OpenFOAM's turbulence
+    // correction updates them (codedTurbulenceAtClosure)
+    void updateCodedAndExprTurbulence(int target);
+    bool codedTurbulenceAtClosure() const;
+    // the stored patch values the closures' gradients read (correctTurbulence's kStored, epsStored), on the coded and
+    // expression patches of fixedValue kind on that target: their updateCoeffs sets the stored value
+    void storeCodedAndExprFixedFaces(
+        int target,
+        DeviceBuffer<scalar>& stored);
     DeviceBuffer<scalar> bndCfX_, bndCfY_, bndCfZ_;
     scalar    time_ = 0;            // current time, fed to the coded-BC snippet's `t`
     DeviceBuffer<scalar> Uold_[3], Uold2_[3];

@@ -306,6 +306,11 @@ arm frozen_fixedMean_alpha  refused "fixedMean"   "" "sed -i '0,/type  *zeroGrad
 arm frozen_fixedMean_U      refused "fixedMean"   "" "sed -i '0,/type  *noSlip;/s//type fixedMean; meanValue (0 0 0); value uniform (0 0 0);/' 0/U"
 arm frozen_fanPressure      refused "fanPressure" "" "sed -i '0,/type  *fixedFluxPressure;/s//type fanPressure; value uniform 0;/' 0/p_rgh"
 arm frozen_codedFixedValue  refused "codedFixedValue" "" "sed -i '0,/type  *zeroGradient;/s//type codedFixedValue; name f; value uniform 0.5;/' 0/alpha.water"
+# ...and codedMixed, and the expression pair (exprFixedValue, exprMixed), whose expressions OpenFOAM evaluates at every
+# updateCoeffs (exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383) and interFoam does not
+arm frozen_codedMixed       refused "codedMixed" "" "sed -i '0,/type  *zeroGradient;/s//type codedMixed; name f; refValue uniform 0.5; refGradient uniform 0; valueFraction uniform 0.5; value uniform 0.5;/' 0/alpha.water"
+arm frozen_exprFixedValue   refused "exprFixedValue" "" "sed -i '0,/type  *zeroGradient;/s//type exprFixedValue; valueExpr \"0.5\"; value uniform 0.5;/' 0/alpha.water"
+arm frozen_exprMixed        refused "exprMixed" "" "sed -i '0,/type  *zeroGradient;/s//type exprMixed; valueExpr \"0.5\"; gradientExpr \"0\"; fractionExpr \"1\"; value uniform 0.5;/' 0/alpha.water"
 
 # interpolationSchemes. interFoam NEVER READ THIS BLOCK -- zero references in its tree -- so brae
 # interpolated `linear` whatever the case named, with no throw and no notice. All 44 shipped tutorials

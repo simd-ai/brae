@@ -198,6 +198,10 @@ std::string refusedSharedType(const std::string& t)
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
         {"codedFixedValue", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
         {"codedMixed", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
+        {"exprFixedValue", "the expressions are evaluated at every updateCoeffs (exprFixedValueFvPatchField.C:187-223), "
+                           "which this solver does not wire"},
+        {"exprMixed", "the expressions are evaluated at every updateCoeffs (exprMixedFvPatchField.C:285-383), which this "
+                      "solver does not wire"},
         {"fanPressure", "the fan curve is read at every updateCoeffs on the patch's flow rate "
                         "(fanPressureFvPatchScalarField.C), which this solver does not update"},
         {"fixedFluxPressure", "its gradient is set by constrainPressure, which rhoCentralFoam (no pressure equation) "

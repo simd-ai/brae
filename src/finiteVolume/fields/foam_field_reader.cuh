@@ -2537,7 +2537,12 @@ inline FieldData<T> readField(const std::string& path)
                     // T `mixed` onto it), and it is what OF WRITES into an he output file -- so a
                     // restart that read `type mixedEnergy` through a mixed-only gate lost its refValue
                     // and rebuilt the patch around zero.
-                    else if (key == "refValue" && (p.type == "mixed" || p.type == "mixedEnergy"))
+                    // ...and codedMixed's, whose dictionary constructor is mixed's (codedMixedFvPatchField.C:167,
+                    // mixedFvPatchField.C:113-137): the factory builds it from all three, as a mixed
+                    // ...and exprMixed's, which reads it when present (exprMixedFvPatchField.C:172-184)
+                    else if (key == "refValue"
+                             && (p.type == "mixed" || p.type == "mixedEnergy" || p.type == "codedMixed"
+                                 || p.type == "exprMixed"))
                     {
                         readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
                         p.hasRefValue = true;

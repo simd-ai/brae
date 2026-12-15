@@ -992,7 +992,9 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
     {
         if (frozenGuardDriver)
         {
-            refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained);
+            // a coded condition is maintained on k, nuTilda and epsilon|omega only: setupCodedBCs registers no nut
+            // (coded_bc_setup.cuh), so one there would hold its file `value`
+            refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained && nm != "nut");
             refuseUseImplicit(fd, nm, frozenGuardDriver);
         }
         // no driver that reads its turbulence fields here evaluates an `expression` uniformValue

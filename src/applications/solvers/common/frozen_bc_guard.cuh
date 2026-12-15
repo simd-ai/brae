@@ -4,7 +4,8 @@
 // The patch-field factory ACCEPTS fixedMean, fanPressure, codedFixedValue and codedMixed on the strength
 // of a per-step update its own comment promises -- "the solver recomputes refValue every step" -- and
 // only some drivers keep that promise: gpuPimpleFoam maintains all four (collectFixedMean /
-// collectFanPressure / setupCodedBCs), gpuSimpleFoam maintains the coded pair. On every other driver the
+// collectFanPressure / setupCodedBCs), gpuSimpleFoam and rhoSimpleFoam's default path the coded pair, and those
+// three the expression pair, exprFixedValue and exprMixed (setupExprBCs). On every other driver the
 // patch was built from the file `value` and never touched again: a frozen boundary where the case asked
 // for a maintained mean, a fan curve, or a compiled snippet -- the unhonoured-contract pattern this tree
 // keeps finding, with the refusal written (collectFixedMean's own message) but unreachable from the
@@ -76,16 +77,21 @@ inline void refuseFrozenPerStepBC(
          || b.type == "turbulentDFSEMInlet"
          || b.type == "turbulentInlet"
          || b.type == "mapped"
-         || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"));
+         || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"))
+            // ...and the expression pair, evaluated where the coded pair runs (setupExprBCs, expr_bc_setup.cuh;
+            // exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383)
+         || (!codedMaintained && (b.type == "exprFixedValue" || b.type == "exprMixed"));
         if (frozen)
             throw std::runtime_error(
                 std::string("brae: ") + driver + " builds " + fieldName + " patch '" + b.name
                 + "' of type '" + b.type + "' from its file `value` and never updates it, where "
                 "OpenFOAM recomputes it every updateCoeffs (fixedMeanFvPatchField / "
                 "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField / "
+                "exprFixedValueFvPatchField / "
                 "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField). "
                 "gpuPimpleFoam maintains these per step (the last three on U only), and "
-                "gpuSimpleFoam maintains the coded pair; this driver does not. Refusing rather than freezing the "
+                "gpuSimpleFoam maintains the coded and expression pairs; this driver does not. Refusing rather than "
+                "freezing the "
                 "boundary.");
     }
 }
