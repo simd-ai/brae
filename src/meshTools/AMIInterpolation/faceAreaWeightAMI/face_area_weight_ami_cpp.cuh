@@ -34,7 +34,7 @@
 // neighbours in, the 89-degree neighbour filter, the seeds the walk leaves for the next source face,
 // the octree's nearest face (found here by brute force over the same distance) when it stalls, and the
 // restart of faces left under 95% covered. What the front could add beyond that is refused rather than
-// reproduced: requireMatch false, a transform, lowWeightCorrection, a distributed patch. reverseTarget is taken.
+// reproduced: a transform, lowWeightCorrection, a distributed patch. reverseTarget and requireMatch false are taken.
 #include "cf_types.cuh"
 #include <vector>
 
@@ -82,18 +82,21 @@ vector faceAreaNormal(
     const std::vector<label>& f,
     const std::vector<vector>& points);
 
-// faceAreaWeightAMI::calculate for a serial pair with requireMatch true and no transform:
-// normaliseWeights(conformal = true)
+// faceAreaWeightAMI::calculate for a serial pair and no transform: normaliseWeights(conformal = requireMatch)
 // `srcKept`, `tgtKept`: each side's PatchTopology from the last update of this pair, read where it is this
 // patch's and written where it is not; null builds the face neighbours and keeps nothing.
 // `reverseTarget`: AMIInterpolation's flag (AMIInterpolation.C:563), false for a cyclicAMI, true for a digital-filter
 // inlet's virtual plane, whose faces point the way the patch's do
+// `requireMatch`: AMIInterpolation's (AMIInterpolation.C:562, default true; a cyclicPeriodicAMI sets it false,
+// cyclicPeriodicAMIPolyPatch.C:321). False: a source face the walk cannot reach is left uncovered rather than refused, and
+// each row is its overlaps over the face's area, not over their sum. lowWeightCorrection is not ported.
 Weights faceAreaWeight(
     const Patch& src,
     const Patch& tgt,
     PatchTopology* srcKept = nullptr,
     PatchTopology* tgtKept = nullptr,
-    bool reverseTarget = false);
+    bool reverseTarget = false,
+    bool requireMatch = true);
 
 } // namespace ami
 } // namespace cpu

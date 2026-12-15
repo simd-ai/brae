@@ -502,11 +502,13 @@ scalar interArea(
     return area;
 }
 
-// AMIInterpolation::normaliseWeights with conformal true
+// AMIInterpolation::normaliseWeights (AMIInterpolation.C:159-206): a row over its sum when `conformal` (requireMatch), over
+// the face's area when not (a cyclicPeriodicAMI's, cyclicPeriodicAMIPolyPatch.C:321); the sum over the area either way
 void normalise(
     const std::vector<scalar>& magSf,
     std::vector<std::vector<scalar>>& w,
-    std::vector<scalar>& wSum)
+    std::vector<scalar>& wSum,
+    bool conformal = true)
 {
     wSum.assign(w.size(), scalar(0));
     for (std::size_t f = 0; f < w.size(); ++f)
@@ -521,9 +523,10 @@ void normalise(
             s += x;
         }
         const scalar t = s/magSf[f];
+        const scalar denom = conformal ? s : magSf[f];
         for (scalar& x : w[f])
         {
-            x /= s;
+            x /= denom;
         }
         wSum[f] = t;
     }
@@ -1086,7 +1089,8 @@ public:
         label nFlagged,
         std::vector<label>& seedFaces,
         const std::vector<label>& visited,
-        SeededFaces& seeded) const
+        SeededFaces& seeded,
+        bool errorOnNotFound) const
     {
         if (nFlagged == 0)
         {
@@ -1200,7 +1204,12 @@ public:
             }
             facei = findNext(facei);
         }
-        // errorOnNotFound: requireMatch with no low-weight correction
+        // errorOnNotFound: requireMatch with no low-weight correction (mustMatchFaces, AMIInterpolationI.H:75-78);
+        // without it the walk ends here, the faces still unmapped left uncovered (faceAreaWeightAMI.C:361-369)
+        if (!errorOnNotFound)
+        {
+            return false;
+        }
         throw std::runtime_error(
             "brae AMI: unable to set a target face for source face " + std::to_string(s) + ". OpenFOAM stops "
             "on it (faceAreaWeightAMI::setNextFaces, requireMatch).");
@@ -1250,7 +1259,8 @@ Weights faceAreaWeight(
     const Patch& tgt,
     PatchTopology* srcKept,
     PatchTopology* tgtKept,
-    bool reverseTarget)
+    bool reverseTarget,
+    bool requireMatch)
 {
     std::optional<interPhase::Nested> part;
     part.emplace("ami weights: the walk's set-up (geometry, the patches' face neighbours)");
@@ -1304,7 +1314,7 @@ Weights faceAreaWeight(
             --nFlagged;
         }
         const Walk::SplitClock timed(tNext);
-        continueWalk = walk.setNextFaces(startSeedi, s, t, mapFlag, nFlagged, seedFaces, visited, seeded);
+        continueWalk = walk.setNextFaces(startSeedi, s, t, mapFlag, nFlagged, seedFaces, visited, seeded, requireMatch);
     } while (continueWalk);
     interPhase::charge("ami front: a source face walked over its target faces (processSourceFace)", tProcess,
                        walk.nNext_);
@@ -1339,9 +1349,10 @@ Weights faceAreaWeight(
     }
 
     part.emplace("ami weights: normalised and checked");
-    normalise(W.srcMagSf, W.srcWeights, W.srcWeightsSum);
-    normalise(W.tgtMagSf, W.tgtWeights, W.tgtWeightsSum);
-    for (std::size_t si = 0; si < nS; ++si)
+    // faceAreaWeightAMI.C:812, normaliseWeights(requireMatch_, true)
+    normalise(W.srcMagSf, W.srcWeights, W.srcWeightsSum, requireMatch);
+    normalise(W.tgtMagSf, W.tgtWeights, W.tgtWeightsSum, requireMatch);
+    for (std::size_t si = 0; si < nS && requireMatch; ++si)
     {
         if (W.srcAddress[si].empty())
         {

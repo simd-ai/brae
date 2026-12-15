@@ -466,6 +466,39 @@ struct PatchFieldData
     bool           hasUmValue = false;
     bool           hasUmGradient = false;
     bool           hasUmFraction = false;
+    // THE WALL VELOCITIES OF UNIT U12 (half B). translatingWallVelocity's `U`, a Function1<vector> of time
+    // (translatingWallVelocityFvPatchVectorField.C:56, Function1<vector>::New("U", dict)), read in its constant forms
+    // (`constant (x y z)` or the bare vector); any other form is named in twUForm and refused by the factory
+    bool           hasTwU = false;
+    vector         twU{0, 0, 0};
+    std::string    twUForm;
+    // fixedNormalSlip's `fixedValue`, a MUST_READ Field<Type> (fixedNormalSlipFvPatchField.C:71); partialSlip's
+    // `refValue` is the hasRefValue slots above (partialSlipFvPatchField.C:73, :79-80, LAZY_READ, zero when absent)
+    bool           hasFnsValue = false;
+    bool           fnsUniform = false;
+    T              fnsUniformValue{};
+    std::vector<T> fnsValues;
+    // `writeValue` (partialSlipFvPatchField.C:75, fixedNormalSlipFvPatchField.C:72, getOrDefault false)
+    bool           slipWriteValue = false;
+    // rotatingPressureInletOutletVelocity's `omega`, a Function1<vector> of time evaluated once, at construction
+    // (rotatingPressureInletOutletVelocityFvPatchVectorField.C:39, :92-94), read in its constant forms; any other form is
+    // named in rpOmegaForm and refused where the patch is claimed
+    bool           hasRpOmega = false;
+    vector         rpOmega{0, 0, 0};
+    std::string    rpOmegaForm;
+    // fixedNormalInletOutletVelocity: `fixTangentialInflow` (dict.lookup, a Switch, mandatory:
+    // fixedNormalInletOutletVelocityFvPatchVectorField.C:68) as read and as written back, and the `normalVelocity`
+    // sub-dictionary's condition (fvPatchVectorField::New, :69-72): its type, its value, and the first other key it holds
+    bool           hasFniovTangential = false;
+    bool           fniovTangential = false;
+    std::string    fniovTangentialToken;
+    bool           hasFniovNormal = false;
+    std::string    fniovNormalType;
+    bool           hasFniovNormalValue = false;
+    bool           fniovNormalUniform = false;
+    T              fniovNormalUniformValue{};
+    std::vector<T> fniovNormalValues;
+    std::string    fniovNormalOther;
 };
 
 template <typename T>
@@ -2591,6 +2624,115 @@ inline FieldData<T> readField(const std::string& path)
                             // not a vector field: no class of this type reads it
                             skipToSemicolon(ts);
                         }
+                    }
+                    // translatingWallVelocity's wall velocity: `U constant (x y z);` or `U (x y z);`. Any other Function1
+                    // (table, sine, ...) is named and skipped whole, and the factory refuses it
+                    else if (key == "U" && p.type == "translatingWallVelocity")
+                    {
+                        if (ts.peek() == "constant")
+                        {
+                            ts.next();
+                        }
+                        if (ts.peek() == "(")
+                        {
+                            ts.expect("(");
+                            p.twU = vector{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                            ts.expect(")");
+                            ts.expect(";");
+                            p.hasTwU = true;
+                        }
+                        else
+                        {
+                            p.twUForm = ts.peek();
+                            if (!skipToSemicolon(ts))
+                            {
+                                ts.expect(";");
+                            }
+                        }
+                    }
+                    else if (key == "fixTangentialInflow" && p.type == "fixedNormalInletOutletVelocity")
+                    {
+                        p.fniovTangentialToken = ts.next();
+                        p.fniovTangential = ofSwitchToken(p.fniovTangentialToken, "fixTangentialInflow");
+                        p.hasFniovTangential = true;
+                        ts.expect(";");
+                    }
+                    else if (key == "normalVelocity" && p.type == "fixedNormalInletOutletVelocity"
+                             && ts.peek() == "{")
+                    {
+                        ts.expect("{");
+                        p.hasFniovNormal = true;
+                        while (!ts.eof() && ts.peek() != "}")
+                        {
+                            const std::string nk = ts.next();
+                            if (nk == ";")
+                            {
+                                continue;
+                            }
+                            if (nk == "type")
+                            {
+                                p.fniovNormalType = ts.next();
+                                ts.expect(";");
+                            }
+                            else if (nk == "value")
+                            {
+                                readUniformOrList(ts, p.fniovNormalUniform, p.fniovNormalUniformValue, p.fniovNormalValues);
+                                p.hasFniovNormalValue = true;
+                                ts.expect(";");
+                            }
+                            else
+                            {
+                                if (p.fniovNormalOther.empty())
+                                {
+                                    p.fniovNormalOther = nk;
+                                }
+                                if (!skipToSemicolon(ts))
+                                {
+                                    ts.expect(";");
+                                }
+                            }
+                        }
+                        ts.expect("}");
+                    }
+                    else if (key == "omega" && p.type == "rotatingPressureInletOutletVelocity")
+                    {
+                        if (ts.peek() == "constant")
+                        {
+                            ts.next();
+                        }
+                        if (ts.peek() == "(")
+                        {
+                            ts.expect("(");
+                            p.rpOmega = vector{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                            ts.expect(")");
+                            ts.expect(";");
+                            p.hasRpOmega = true;
+                        }
+                        else
+                        {
+                            p.rpOmegaForm = ts.peek();
+                            if (!skipToSemicolon(ts))
+                            {
+                                ts.expect(";");
+                            }
+                        }
+                    }
+                    else if (key == "fixedValue" && p.type == "fixedNormalSlip")
+                    {
+                        readValueOrInternal(ts, fd, p.fnsUniform, p.fnsUniformValue, p.fnsValues);
+                        p.hasFnsValue = true;
+                        ts.expect(";");
+                    }
+                    else if (key == "refValue" && p.type == "partialSlip")
+                    {
+                        readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
+                        p.hasRefValue = true;
+                        ts.expect(";");
+                    }
+                    else if (key == "writeValue" && (p.type == "partialSlip" || p.type == "fixedNormalSlip"))
+                    {
+                        p.slipWriteValue = ofSwitchToken(ts.next(), "writeValue");
+                        ts.expect(";");
                     }
                     else if (key == "tangentialVelocity")   // pressureInletOutletVelocity, optional
                     {

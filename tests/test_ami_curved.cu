@@ -235,8 +235,9 @@ int main()
     //
     // THE TWO PATHS. This pair (translational, separationVector (0 0 0)) takes the faceAreaWeightAMI port, OpenFOAM's own
     // algorithm, whose weights are gated against OpenFOAM's elsewhere (test_face_area_weight_ami, the AMI coupling gate);
-    // the projected-polygon overlap the leg was written for is still production for a cyclicACMI, a cyclicPeriodicAMI and a
-    // rotational pair, and BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1 sends this pair there. Both must converge at second order.
+    // the projected-polygon overlap the leg was written for is still production for a cyclicACMI and a rotational pair (a
+    // translational cyclicPeriodicAMI takes the port's tiling now, periodicAMIWeights), and BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1
+    // sends this pair there. Both must converge at second order.
     // The finest-level bound, 2e-4, was measured on the projected overlap and stays on it; on the port the finest residual
     // is a measurement: 2.008e-04 and 1.785e-04, orders 2.01, 2.00, 2.00 (Arrhenius 6006441), a faceting constant 0.4 % over
     // the projected one's.

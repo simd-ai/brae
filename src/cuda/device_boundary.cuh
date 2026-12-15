@@ -81,6 +81,7 @@ struct DeviceBoundary
     // start's freestream valueFraction, 2.6e-05 at the first iteration and 2.3e-03 by the third (Arrhenius 5855534)
     DeviceBuffer<label>  freestreamMask;
     DeviceBuffer<label>  piovMask;          // 1 if the face is pressureInletOutletVelocity (bcType+refValue recomputed)
+                                            // 2/3 fixedNormalInletOutletVelocity (3: fixTangentialInflow), 4 its fail-proof
     DeviceBuffer<label>  symMask;            // 1 if the face is slip/symmetry (per-comp vf=|n_k|, ref recomputed each step)
     // wedge (axisymmetric constraint): 1 on a wedge face, with that patch's HALF-angle rotation packed
     // per face (9 per face, row-major). The valueFraction is geometry and set once; only refValue is
@@ -250,7 +251,51 @@ struct DeviceVectorBoundary
     // construction (pressureInletOutletVelocityFvPatchVectorField.C:120-126), and the inflow value is
     // directionMixed's (vf & refValue) + ((I - vf) & U_cell). Zero on every other face.
     DeviceBuffer<scalar> piovRef[3];
+    // partialSlip and fixedNormalSlip (unit U12): symMask is 2 on their faces, and per face the slip fraction v, the
+    // reference R and the normal speed un of TransformSlipPatchField (fv_patch_field.cuh), from which the symmetry
+    // update forms the per-component descriptor (transformSlipComponents below). EMPTY unless a patch carries one, so
+    // a symmetry face's update is untouched.
+    DeviceBuffer<scalar> slipFraction;
+    DeviceBuffer<scalar> slipRef[3];
+    DeviceBuffer<scalar> slipNormalSpeed;
 };
+
+// The per-component mixed descriptor of a partialSlip or fixedNormalSlip face from its cell velocity U_c: the value
+// (1 - v)*((I - nn) & U_c) + v*R + n*un (partialSlipFvPatchField.C:160-184, fixedNormalSlipFvPatchField.C:148-168) and
+// its transform diagonal vf_k = v + (1 - v)|n_k| (:187-197, :171-178), with ref_k the reference the device's mixed blend
+// vf_k*ref_k + (1 - vf_k)*U_c,k needs to give that value. The blend's coefficients are then OpenFOAM's
+// transformFvPatchField ones: 1 - vf_k, value_k - (1 - vf_k) U_c,k, -deltaCoeffs*vf_k. A component with vf_k = 0 is
+// the cell's (the value is then U_c,k exactly). The builder and the symmetry update both call it.
+BRAE_HD inline void transformSlipComponents(
+    scalar nx,
+    scalar ny,
+    scalar nz,
+    scalar ux,
+    scalar uy,
+    scalar uz,
+    scalar v,
+    scalar rx,
+    scalar ry,
+    scalar rz,
+    scalar un,
+    scalar* vf,
+    scalar* ref,
+    scalar* value)
+{
+    const scalar nU = nx*ux + ny*uy + nz*uz;
+    const scalar n[3] = {nx, ny, nz};
+    const scalar u[3] = {ux, uy, uz};
+    const scalar r[3] = {rx, ry, rz};
+    for (int k = 0; k < 3; ++k)
+    {
+        const scalar t = u[k] - n[k]*nU;
+        const scalar val = (scalar(1) - v)*t + v*r[k] + n[k]*un;
+        const scalar f = v + (scalar(1) - v)*fabs(n[k]);
+        vf[k] = f;
+        ref[k] = f > scalar(0) ? (val - (scalar(1) - f)*u[k])/f : u[k];
+        value[k] = val;
+    }
+}
 
 // inletOutlet on a vector field: same patch flux for all 3 components -> update each component's bcType.
 inline void deviceUpdateInletOutlet(DeviceVectorBoundary& db, const DeviceBuffer<scalar>& phiBnd)
@@ -315,6 +360,18 @@ void deviceUpdatePermeableAlphaPiov(DeviceVectorBoundary& dbU,
                                     const DeviceBuffer<scalar>& nz,
                                     const DeviceBuffer<scalar>& phiBnd,
                                     const DeviceBuffer<scalar>* rhoBnd);
+// pressureInletOutletParSlipVelocityFvPatchVectorField::updateCoeffs on the faces where mask is 2 (.C:117-156): refValue
+// the cell's tangential velocity plus n*phi/magSf (n*phi/(rho_b*magSf) for a mass flux, rhoBnd non-null), valueFraction
+// neg(phi). cells: U's three components gathered onto the boundary layout (deviceGatherPatchInternal) as they stand at
+// the call; null leaves the tangential part out (the fail-proof's form).
+void deviceUpdateParSlipPiov(DeviceVectorBoundary& dbU,
+                             const DeviceBuffer<label>& mask,
+                             const DeviceBuffer<scalar>& nx,
+                             const DeviceBuffer<scalar>& ny,
+                             const DeviceBuffer<scalar>& nz,
+                             const DeviceBuffer<scalar>& phiBnd,
+                             const DeviceBuffer<scalar>* rhoBnd,
+                             const DeviceBuffer<scalar>* cells);
 // The pressure-driven velocity inlets' updateCoeffs (PressureFluxVelocityPatchField), on the faces whose kind is not 0
 // (PressureFluxKind): refValue (n*phi)/magSf, or (inletDir*phi)/((n & inletDir)*magSf) for the directed pair, the
 // denominator times rho_b for a mass flux (rhoBnd non-null); valueFraction 1, or neg(phi) for the inlet-outlet pair;
@@ -553,6 +610,9 @@ struct DeviceVectorBoundaryHost
     // pressureInletOutletVelocity's refValue per face (DeviceVectorBoundary::piovRef)
     std::vector<scalar> prv[3];
     bool anyPiovRef = false;
+    // partialSlip / fixedNormalSlip per face (DeviceVectorBoundary::slipFraction, slipRef, slipNormalSpeed)
+    std::vector<scalar> sfr, sun, sref[3];
+    bool anySlipTransform = false;
 };
 
 inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
@@ -664,6 +724,7 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
                         && !f.boundary[pi]->isSymmetry()
                         && !(f.boundary[pi]->wedgeFaceT() && f.boundary[pi]->wedgeCellT())
                         && f.boundary[pi]->tangentialRefPtr() == nullptr
+                        && f.boundary[pi]->fixedNormalInletOutletMode() == 0
                         && f.boundary[pi]->refGradPtr() == nullptr
                         && !(catEarly == 5 && f.boundary[pi]->valueFractionPtr());
         if (plain)
@@ -699,7 +760,10 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
                 {
                     prv[k].insert(prv[k].end(), np, scalar(0));
                     nrm[k].resize(nrm[k].size() + np);
+                    h.sref[k].insert(h.sref[k].end(), np, scalar(0));
                 }
+                h.sfr.insert(h.sfr.end(), np, scalar(0));
+                h.sun.insert(h.sun.end(), np, scalar(0));
                 const std::size_t n0 = nrm[0].size() - np;
                 for (std::size_t i = 0; i < np; ++i)
                 {
@@ -748,7 +812,11 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
         // at construction goes up beside the normals, and the directionMixed kernel adds it to the inflow
         // value (deviceUpdatePressureInletOutletVelocity). The factory refuses the entry for every solver
         // that has not claimed it, so only interFoam reaches here with one.
-        const std::vector<vector>* piovRefHost = f.boundary[pi]->tangentialRefPtr();
+        // fixedNormalInletOutletVelocity (piovMask 2, or 3 with fixTangentialInflow): its refValue, the normalVelocity's
+        // value, in the same slot -- the kernel forms its directionMixed from it (deviceUpdatePressureInletOutletVelocity)
+        const int fniovMode = f.boundary[pi]->fixedNormalInletOutletMode();
+        const std::vector<vector>* piovRefHost =
+            fniovMode ? f.boundary[pi]->slipReferencePtr() : f.boundary[pi]->tangentialRefPtr();
         if (piovRefHost && piovRefHost->size() != static_cast<std::size_t>(fvp[pi].size))
         {
             throw std::runtime_error(
@@ -764,6 +832,18 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
             prv[2].push_back(rv.z);
         }
         const bool sym = f.boundary[pi]->isSymmetry();
+        // partialSlip / fixedNormalSlip: a symmetry face with a fraction, a reference and a normal speed (symMask 2)
+        const std::vector<scalar>* slipV = f.boundary[pi]->slipFractionPtr();
+        const std::vector<vector>* slipR = f.boundary[pi]->slipReferencePtr();
+        const std::vector<scalar>* slipUn = f.boundary[pi]->slipNormalSpeedPtr();
+        const bool slipX = sym && slipV && slipR && slipUn;
+        if (slipX && (slipV->size() != static_cast<std::size_t>(fvp[pi].size)
+                      || slipR->size() != static_cast<std::size_t>(fvp[pi].size)
+                      || slipUn->size() != static_cast<std::size_t>(fvp[pi].size)))
+        {
+            throw std::runtime_error("brae: patch " + fvp[pi].name + " carries slip data that is not one value per face.");
+        }
+        h.anySlipTransform = h.anySlipTransform || slipX;
         // wedge: the patch field carries the two rotation tensors; the valueFraction comes from the
         // FULL-angle one and the per-step refValue from the HALF-angle one.
         const tensor* wfT = f.boundary[pi]->wedgeFaceT();
@@ -804,8 +884,14 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
                 mx.push_back((cat == 5 && !wedge) ? 1 : 0);
                 fsm.push_back((cat == 5 && !wedge
                                && (controlMixedValueFractionFreestream() || f.boundary[pi]->freestreamValueFraction())) ? 1 : 0);
-                pv.push_back(cat == 6 ? 1 : 0);
-                sm.push_back(sym ? 1 : 0);   // mixed / piov / symmetry masks
+                pv.push_back(cat == 6 ? 1 + fniovMode : 0);
+                sm.push_back(sym ? (slipX ? 2 : 1) : 0);   // mixed / piov / symmetry masks
+                const std::size_t q = static_cast<std::size_t>(i);
+                h.sfr.push_back(slipX ? (*slipV)[q] : scalar(0));
+                h.sun.push_back(slipX ? (*slipUn)[q] : scalar(0));
+                h.sref[0].push_back(slipX ? (*slipR)[q].x : scalar(0));
+                h.sref[1].push_back(slipX ? (*slipR)[q].y : scalar(0));
+                h.sref[2].push_back(slipX ? (*slipR)[q].z : scalar(0));
             }
             const scalar seedVf = (cat == 5 && vfp) ? (*vfp)[i] : 0.0;
             {
@@ -839,6 +925,38 @@ inline DeviceVectorBoundaryHost deviceVectorBoundaryArrays(
                     vf[k].push_back(wdgVf[k]);
                     ref[k].push_back(rv[k]);
                     iost[k].push_back(0.0);   // never an io face; every per-face array is indexed alike
+                }
+            }
+            else if (slipX)   // mixed kernels; the descriptor of transformSlipComponents from the cell, per step too
+            {
+                const std::size_t q = static_cast<std::size_t>(i);
+                const label c = fvp[pi].faceCells[i];
+                const vector uc = (c >= 0 && static_cast<std::size_t>(c) < f.internal.size())
+                                ? f.internal[static_cast<std::size_t>(c)] : vector{0, 0, 0};
+                scalar fv[3];
+                scalar fr[3];
+                scalar fval[3];
+                transformSlipComponents(
+                    nrm[0].back(),
+                    nrm[1].back(),
+                    nrm[2].back(),
+                    uc.x,
+                    uc.y,
+                    uc.z,
+                    (*slipV)[q],
+                    (*slipR)[q].x,
+                    (*slipR)[q].y,
+                    (*slipR)[q].z,
+                    (*slipUn)[q],
+                    fv,
+                    fr,
+                    fval);
+                for (int k = 0; k < 3; ++k)
+                {
+                    ty[k].push_back(5);
+                    vf[k].push_back(fv[k]);
+                    ref[k].push_back(fr[k]);
+                    iost[k].push_back(0.0);
                 }
             }
             else if (sym)   // mixed kernels; vf_k=|n_k|, ref recomputed per step (init = host value v - n(n.v))
@@ -913,6 +1031,20 @@ inline DeviceVectorBoundary uploadDeviceVectorBoundary(const DeviceVectorBoundar
     db.nx.copyFrom(nrm[0]);
     db.ny.copyFrom(nrm[1]);
     db.nz.copyFrom(nrm[2]);
+    // partialSlip / fixedNormalSlip: their fraction, reference and normal speed, for the symmetry update
+    // CONTROL BRAE_CONTROL_SLIP_TRANSFORM_AS_SYMMETRY=1: left off the device, so a symMask-2 face updates as symmetry.
+    // The bc_rows partialSlip and fixedNormalSlip rows, 8.1e-12 to 5.4e-10 from OpenFOAM in simpleFoam, pimpleFoam,
+    // rhoSimpleFoam and interFoam (Arrhenius 6715930), go to 7.6e-06 (interFoam, whose host evaluates the patch) to 1.1
+    // (6715931)
+    if (h.anySlipTransform && std::getenv("BRAE_CONTROL_SLIP_TRANSFORM_AS_SYMMETRY") == nullptr)
+    {
+        db.slipFraction.copyFrom(h.sfr);
+        db.slipNormalSpeed.copyFrom(h.sun);
+        for (int k = 0; k < 3; ++k)
+        {
+            db.slipRef[k].copyFrom(h.sref[k]);
+        }
+    }
     for (int k = 0; k < 3; ++k)
     {
         db.comp[k].n = db.n;
@@ -1050,7 +1182,10 @@ inline DeviceVectorBoundaryShape deviceVectorBoundaryShape(
         if (isCoupledInterfaceType(fvp[pi].type)) continue;
         const int cat = (fvp[pi].type == "processor") ? 8 : f.boundary[pi]->bcCategory();
         k.kind.push_back(fvp[pi].type + "|" + std::to_string(cat) + "|"
-                         + (f.boundary[pi]->isSymmetry() ? "s" : "-"));
+                         + (f.boundary[pi]->isSymmetry() ? "s" : "-")
+                         + (f.boundary[pi]->fixedNormalInletOutletMode()
+                                ? "|n" + std::to_string(f.boundary[pi]->fixedNormalInletOutletMode())
+                                : std::string()));
         const tensor* wfT = f.boundary[pi]->wedgeFaceT();
         const tensor* wcT = f.boundary[pi]->wedgeCellT();
         for (const tensor* T : {wfT, wcT})

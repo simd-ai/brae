@@ -627,6 +627,7 @@ void correct(
 
     // nutWallFace is the STORED nut boundary, which is what omegaWallFunction's G0 reads; with it the
     // /*nutWall=*/0 literal below is inert for G0, since the stored value already carries the family.
+    deviceRefreshWallVelocity(wall, dbU, *in.Ux, *in.Uy, *in.Uz);
     deviceWallOmegaG0(wall, k, *in.Ux, *in.Uy, *in.Uz, scalar(0), omega0, G0, in.co,
                       /*nutWall=*/0, /*atm=*/AtmNutkWall{}, in.nuWallFace,
                       in.nutWallFace);

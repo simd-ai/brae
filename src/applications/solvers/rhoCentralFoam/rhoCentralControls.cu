@@ -151,15 +151,29 @@ bool isRhoCentralOwnType(const std::string& field, const std::string& t)
 //                   (freestreamPressureFvPatchScalarField.C:109-122), at :287's p.correctBoundaryConditions()
 //   freestream      U: inletOutlet to freestreamValue on rhoCentralFoam's `phi` (freestreamFvPatchField.C:58, its
 //                   updateCoeffs inletOutlet's), switched as inletOutlet is; a freestreamBC sub-dictionary is refused
+//   translatingWallVelocity  U: a fixedValue U - n(n & U) from a constant U (the factory refuses a varying Function1)
+//                   and the normals, the same at every update on a static mesh
+//                   (translatingWallVelocityFvPatchVectorField.C:102-117); no `value` is read (:55-59)
+//   uniformDensityHydrostaticPressure  p: a fixedValue whose updateCoeffs sets pRefValue + rho*((g & Cf) -
+//                   (g & pRefPoint)) (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142), the same at every
+//                   update on a static mesh; a file `value` stands until :287's p.correctBoundaryConditions(), where the
+//                   CUDA arm sets the formula (cs.uhFaces); a moving mesh is refused
+//   syringePressure, plenumPressure  p: fixedValues whose updateCoeffs advance a state on the patch's mass flux, phi
+//                   at :287 (syringePressureFvPatchScalarField.C:187-228, plenumPressureFvPatchScalarField.C:179-301),
+//                   set by the CUDA arm (cs.pfState); plenumPressure without `rho`, as a mass flux needs (:213-243)
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
 {
+    if (field == "U" && t == "translatingWallVelocity") return true;
     if (t == "zeroGradient" || t == "fixedValue" || t == "slip" || t == "inletOutlet") return true;
     if (t == "fixedGradient" || t == "mixed" || t == "uniformFixedValue") return true;
     if (field == "U")
         return t == "noSlip" || t == "movingWallVelocity" || t == "pressureInletOutletVelocity"
             || t == "rotatingWallVelocity" || t == "surfaceNormalFixedValue" || t == "uniformNormalFixedValue"
             || t == "flowRateInletVelocity" || t == "freestreamVelocity" || t == "freestream";
-    if (field == "p") return t == "totalPressure" || t == "freestreamPressure";
+    if (field == "p")
+        return t == "totalPressure" || t == "freestreamPressure" || t == "uniformDensityHydrostaticPressure"
+            || t == "uniformTotalPressure" || t == "rotatingTotalPressure" || t == "syringePressure"
+            || t == "plenumPressure";
     return false;
 }
 
@@ -184,6 +198,9 @@ std::string refusedSharedType(const std::string& t)
                         "(fanPressureFvPatchScalarField.C), which this solver does not update"},
         {"fixedFluxPressure", "its gradient is set by constrainPressure, which rhoCentralFoam (no pressure equation) "
                               "never calls; brae's class refuses at assembly on such a driver"},
+        {"fixedFluxExtrapolatedPressure", "fixedFluxPressure's gradient (its base class, fixedFluxExtrapolatedPressure"
+                                          "FvPatchScalarField.H), set by constrainPressure, which rhoCentralFoam (no "
+                                          "pressure equation) never calls"},
         {"fixedMean", "the mean is re-imposed on the cells at every updateCoeffs (fixedMeanFvPatchField.C), which this "
                       "solver does not update"},
         {"mapped", "the sampled values are re-mapped at every updateCoeffs, which this solver does not update"},
@@ -196,8 +213,25 @@ std::string refusedSharedType(const std::string& t)
         {"turbulentDFSEMInlet", "a new value at every time index, which this solver does not draw"},
         {"turbulentDigitalFilterInlet", "a new value at every time index, which this solver does not draw"},
         {"turbulentInlet", "a new value at every time index, which this solver does not draw"},
-        {"uniformTotalPressure", "p0 is a Function1 of time sampled at every updateCoeffs, which this solver does not "
-                                 "update"},
+        {"partialSlip", "a transform condition, lerp((I - nn) & U_c, refValue, valueFraction) at every evaluate "
+                        "(partialSlipFvPatchField.C:160-184); this solver's slip transform (bUTransform) is the mirror "
+                        "of symmetry and slip only, and its partial form is maxwellSlipU's own"},
+        {"rotatingPressureInletOutletVelocity", "pressureInletOutletVelocity with a tangential inflow velocity from "
+                                                "omega (rotatingPressureInletOutletVelocityFvPatchVectorField.C:35-50); "
+                                                "this solver's directionMixed switch (piovU) carries no refValue, and the "
+                                                "shared factory refuses the tangential velocity for every solver but "
+                                                "interFoam"},
+        {"fixedNormalInletOutletVelocity", "a directionMixed whose valueFraction is n n, plus neg(phi) (I - n n) with "
+                                           "fixTangentialInflow, at every updateCoeffs "
+                                           "(fixedNormalInletOutletVelocityFvPatchVectorField.C:155-176); this solver's "
+                                           "directionMixed switch (piovU) is pressureInletOutletVelocity's alone"},
+        {"fixedNormalSlip", "a transform condition, n (n & fixedValue) + (I - nn) & U_c at every evaluate "
+                            "(fixedNormalSlipFvPatchField.C:148-168); this solver's slip transform (bUTransform) is the "
+                            "mirror of symmetry and slip only"},
+        {"pressureInletOutletParSlipVelocity", "a mixed whose refValue is the cells' tangential velocity plus "
+                                               "n phi/(rho magSf), valueFraction neg(phi), at every updateCoeffs "
+                                               "(pressureInletOutletParSlipVelocityFvPatchVectorField.C:117-156), which "
+                                               "this solver does not update"},
     };
     for (const auto& e : table)
         if (t == e.type) return e.why;
@@ -278,23 +312,32 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
                    + ". Refusing rather than hold the patch at its file value.");
         }
         // the nozzle boundaries (milestone H): the forms ported, everything else of theirs refused by name
-        if (type == "totalPressure" || type == "totalTemperature" || type == "waveTransmissive")
+        // uniformTotalPressure and rotatingTotalPressure are totalPressure with p0(t) or a rotation (U11): its checks
+        const bool totalFamily = type == "totalPressure" || type == "uniformTotalPressure"
+                              || type == "rotatingTotalPressure";
+        if (totalFamily || type == "totalTemperature" || type == "waveTransmissive")
         {
             const std::string w = field + " patch '" + p.name + "' is `" + type + "`";
             // totalPressure: the psi form (milestone H) or, with psi none, the rho form on rhoCentralFoam's rho
             // (milestone K, movingCone: p0 - 0.5*rho_b*neg(phi)*|U_b|^2); the incompressible form (rho none) refused
-            const bool rhoForm = type == "totalPressure" && d->psiName == "none" && d->flowRateRhoName == "rho";
+            const bool rhoForm = totalFamily && d->psiName == "none" && d->flowRateRhoName == "rho";
             if (d->psiName != "thermo:psi" && !rhoForm)
-                refuse(w + " with psi `" + d->psiName + "`" + (type == "totalPressure" ? " and rho `" +
-                       d->flowRateRhoName + "`" : std::string()) + ". This stage ports " + (type == "totalPressure"
+                refuse(w + " with psi `" + d->psiName + "`" + (totalFamily ? " and rho `" +
+                       d->flowRateRhoName + "`" : std::string()) + ". This stage ports " + (totalFamily
                        ? "the isentropic form on rhoCentralFoam's thermo:psi and the rho form on its rho "
                          "(totalPressureFvPatchScalarField.C); the incompressible form is not ported"
                        : "the form on rhoCentralFoam's thermo:psi (its only form)") + ".");
             if (d->phiName != "phi")
                 refuse(w + " on `phi " + d->phiName + "`; this stage switches on rhoCentralFoam's mass flux `phi`.");
-            if (type != "waveTransmissive" && !(d->hasInletValue && !d->totalRefKey.empty()))
-                refuse(w + " without its `" + std::string(type == "totalPressure" ? "p0" : "T0") + "` (OpenFOAM "
+            if (type != "waveTransmissive" && type != "uniformTotalPressure"
+                && !(d->hasInletValue && !d->totalRefKey.empty()))
+                refuse(w + " without its `" + std::string(totalFamily ? "p0" : "T0") + "` (OpenFOAM "
                        "requires it).");
+            // uniformTotalPressure's p0 is a Function1 (uniformTotalPressureFvPatchScalarField.C:68): the reader's
+            // constant or table, else its named refusal
+            if (type == "uniformTotalPressure" && (!d->hasP0 || !d->unsupportedFunction1.empty()))
+                refuse(w + " whose p0 is " + (d->hasP0 ? "a `" + d->unsupportedFunction1 + "` Function1, which brae "
+                       "does not evaluate" : std::string("missing (OpenFOAM requires it)")) + ".");
             if (type == "waveTransmissive")
             {
                 if (!d->advFieldName.empty() && d->advFieldName != "p")
@@ -872,9 +915,11 @@ Case readRhoCentralCase(const std::string& caseDir)
             auto ref = [](const PatchFieldData<scalar>* d, label i) {
                 return d->inletUniform ? d->inletUniformValue : d->inletValues[static_cast<std::size_t>(i)];
             };
-            if (ptypes[pi] == "totalPressure")
+            if (ptypes[pi] == "totalPressure" || ptypes[pi] == "uniformTotalPressure"
+                || ptypes[pi] == "rotatingTotalPressure")
             {
                 const PatchFieldData<scalar>* d = findPatchEntry(pfd, p);
+                const label first = static_cast<label>(cs.tpFaces.size());
                 for (label i = 0; i < p.size; ++i)
                 {
                     cs.tpFaces.push_back(k0 + i);
@@ -882,6 +927,88 @@ Case readRhoCentralCase(const std::string& caseDir)
                     cs.tpGamma.push_back(d->gammaTP);
                     cs.tpRho.push_back(d->psiName == "none" ? 1 : 0);   // the rho form (milestone K)
                 }
+                // U11: uniformTotalPressure's p0(t), rotatingTotalPressure's omega(t)
+                if (ptypes[pi] == "rotatingTotalPressure" && cs.motion)
+                    refuse("p patch '" + p.name + "' is `rotatingTotalPressure` on a moving mesh; this solver forms the "
+                           "rotation on the face centres the mesh starts with.");
+                if (ptypes[pi] == "uniformTotalPressure" && d->hasP0Function1)
+                {
+                    cs.tpTimed.push_back(Case::TpTimed{first, p.size, d->p0Function1});
+                }
+                if (ptypes[pi] == "rotatingTotalPressure")
+                {
+                    const std::string who = "brae rhoCentralFoam: p patch '" + p.name + "' is `rotatingTotalPressure`: ";
+                    Case::TpRotating r;
+                    r.first = first;
+                    r.Cf.assign(p.Cf.begin(), p.Cf.begin() + p.size);
+                    try
+                    {
+                        r.omega = VectorFunction1::read(patchEntryDict(d->sourcePath, p.name, who), "omega", who);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        refuse(e.what());
+                    }
+                    cs.tpRotating.push_back(std::move(r));
+                }
+            }
+            // uniformDensityHydrostaticPressure: the formula on the patch's face centres, through the shared class
+            if (ptypes[pi] == "uniformDensityHydrostaticPressure")
+            {
+                if (cs.motion)
+                    refuse("p patch '" + p.name + "' is `uniformDensityHydrostaticPressure` on a moving mesh; this solver "
+                           "sets its formula once, on the face centres the mesh starts with.");
+                const PatchFieldData<scalar>* d = findPatchEntry(pfd, p);
+                const std::unique_ptr<fvPatchField<scalar>> f = makePatchField<scalar>(p, *d);
+                const auto* h = dynamic_cast<const UniformDensityHydrostaticPressurePatchField*>(f.get());
+                if (!h)
+                    refuse("p patch '" + p.name + "': the factory did not build the hydrostatic pressure.");
+                const std::vector<scalar> v = h->hydrostaticValues();
+                for (label i = 0; i < p.size; ++i)
+                {
+                    cs.uhFaces.push_back(k0 + i);
+                    cs.uhValue.push_back(v[static_cast<std::size_t>(i)]);
+                }
+            }
+            // syringePressure and plenumPressure: their state, read by the shared classes
+            if (ptypes[pi] == "syringePressure" || ptypes[pi] == "plenumPressure")
+            {
+                if (cs.motion)
+                    refuse("p patch '" + p.name + "' is `" + ptypes[pi] + "` on a moving mesh; this solver integrates its "
+                           "state from phi, whose form relative to the moving faces is not verified here.");
+                const PatchFieldData<scalar>* d = findPatchEntry(pfd, p);
+                Case::PfState st;
+                st.name = p.name;
+                st.first = k0;
+                st.count = p.size;
+                std::unique_ptr<fvPatchField<scalar>> f;
+                try
+                {
+                    PressureFamilyScope carried(carriesSyringePressure | carriesPlenumPressure, cs.startTime);
+                    f = makePatchField<scalar>(p, *d);
+                }
+                catch (const std::exception& e)
+                {
+                    refuse(e.what());
+                }
+                if (const auto* sp = dynamic_cast<const SyringePressurePatchField*>(f.get()))
+                {
+                    st.syringe = true;
+                    st.sy = sp->state();
+                }
+                else if (const auto* pp = dynamic_cast<const PlenumPressurePatchField*>(f.get()))
+                {
+                    st.pl = pp->state();
+                    if (st.pl.hasRho)
+                        refuse("p patch '" + p.name + "' is `plenumPressure` with `rho`; rhoCentralFoam's phi is a mass "
+                               "flux, and OpenFOAM stops on it: \"The density must be not specified when using a mass "
+                               "flux.\" (plenumPressureFvPatchScalarField.C:213-243)");
+                }
+                else
+                {
+                    refuse("p patch '" + p.name + "': the factory did not build the " + ptypes[pi] + ".");
+                }
+                cs.pfState.push_back(st);
             }
             if (ptypes[pi] == "waveTransmissive")
             {
@@ -1048,7 +1175,8 @@ Case readRhoCentralCase(const std::string& caseDir)
     // the surface-normal and rotating-wall velocities are formed once from the patch geometry as read (fv_patch_field.cuh)
     if (cs.motion)
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
-            if (Utypes[pi] == "rotatingWallVelocity" || Utypes[pi] == "surfaceNormalFixedValue"
+            if (Utypes[pi] == "rotatingWallVelocity" || Utypes[pi] == "translatingWallVelocity"
+                || Utypes[pi] == "surfaceNormalFixedValue"
                 || Utypes[pi] == "uniformNormalFixedValue" || Utypes[pi] == "flowRateInletVelocity" || Utypes[pi] == "freestreamVelocity"
                 || ptypes[pi] == "freestreamPressure")
                 refuse("patch '" + cs.patches[pi].name + "' (U " + Utypes[pi] + ", p " + ptypes[pi] + ") on a moving "

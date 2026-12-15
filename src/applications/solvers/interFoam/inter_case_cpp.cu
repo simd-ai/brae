@@ -882,6 +882,56 @@ std::vector<ClaimedTangentialVelocity> claimTangentialVelocity(
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         const PatchFieldData<vector>* entry = findPatchEntry(UData, patches[pi]);
+        // rotatingPressureInletOutletVelocity (unit U12): the pressureInletOutletVelocity it derives from, whose refValue
+        // is the tangential part of (-omega) ^ (Cf - axisHat*(axisHat & Cf)), axisHat = omega/mag(omega), formed once at
+        // construction (rotatingPressureInletOutletVelocityFvPatchVectorField.C:35-50, :92-94) and never updated; the
+        // velocity it is formed from is claimed here like a tangentialVelocity, and the entry built as that base class
+        if (entry && entry->type == "rotatingPressureInletOutletVelocity")
+        {
+            if (!entry->rpOmegaForm.empty() || !entry->hasRpOmega)
+            {
+                throw std::runtime_error(
+                    "brae interFoam: patch " + patches[pi].name + " is rotatingPressureInletOutletVelocity with "
+                    + (entry->hasRpOmega ? std::string("`omega` as `") + entry->rpOmegaForm + " ...`"
+                                         : std::string("no `omega`"))
+                    + "; OpenFOAM requires it (Function1<vector>::New, .C:92) and brae reads its `constant (x y z)` form "
+                    "only.");
+            }
+            if (!(mag(entry->rpOmega) > scalar(0)))
+            {
+                // OpenFOAM divides by mag(omega) unguarded (.C:41): the axis of a zero rate is undefined
+                throw std::runtime_error(
+                    "brae interFoam: patch " + patches[pi].name + " is rotatingPressureInletOutletVelocity with a zero "
+                    "`omega`, whose axis OpenFOAM forms as omega/mag(omega) (.C:41).");
+            }
+            if (caseAsksForAdaptiveMesh(caseDir))
+            {
+                throw std::runtime_error(
+                    "brae interFoam: patch " + patches[pi].name + " is rotatingPressureInletOutletVelocity and the mesh "
+                    "refines: the mapped constructor re-forms its refValue from the new faces (.C:69-79), which is not "
+                    "ported.");
+            }
+            ClaimedTangentialVelocity c;
+            c.pi = pi;
+            const vector om = entry->rpOmega;
+            const vector axisHat = om/mag(om);
+            const FvPatch& pp = patches[pi];
+            c.tv.resize(static_cast<std::size_t>(pp.size));
+            for (std::size_t i = 0; i < c.tv.size(); ++i)
+            {
+                const vector& cf = pp.Cf[i];
+                c.tv[i] = cross(om*scalar(-1), cf - axisHat*dot(axisHat, cf));
+            }
+            // bc_rows interFoam/rotatingPressureInletOutletVelocity: every field 3.2e-10 from OpenFOAM (Arrhenius 6715930).
+            // BRAE_CONTROL_ROTATING_PIOV_NO_ROTATION=1: the rotation left out, a plain pressureInletOutletVelocity --
+            // the row's wrong form, 7.8e-02 from OpenFOAM (6715933)
+            static const bool noRotation = std::getenv("BRAE_CONTROL_ROTATING_PIOV_NO_ROTATION") != nullptr;
+            if (!noRotation && pp.size > 0)
+            {
+                claims.push_back(std::move(c));
+            }
+            continue;
+        }
         if (!entry || entry->type != "pressureInletOutletVelocity" || !entry->hasTangentialVelocity)
         {
             continue;
@@ -939,6 +989,11 @@ std::vector<ClaimedTangentialVelocity> claimTangentialVelocity(
     }
     for (PatchFieldData<vector>& b : UData.boundary)
     {
+        // the rotating entries are built as the base class they derive from, after every patch they cover is claimed
+        if (b.type == "rotatingPressureInletOutletVelocity")
+        {
+            b.type = "pressureInletOutletVelocity";
+        }
         if (b.type == "pressureInletOutletVelocity")
         {
             b.hasTangentialVelocity = false;
@@ -1766,6 +1821,19 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true);
+    // pressureInletOutletParSlipVelocity's updateCoeffs reads U's cells (.C:130-131); interFoam's patch updates run on the
+    // host from the flux alone (pushFluxToPatches), which hands it none, so it is refused here by name rather than
+    // stopped at its first update
+    for (const auto& b : UData.boundary)
+    {
+        if (b.type == "pressureInletOutletParSlipVelocity")
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + b.name + "` is pressureInletOutletParSlipVelocity, whose refValue takes the "
+                "cells' tangential velocity at every updateCoeffs (pressureInletOutletParSlipVelocityFvPatchVectorField.C:"
+                "117-156); interFoam's patch updates do not carry the cells. simpleFoam, pimpleFoam and rhoSimpleFoam do.");
+        }
+    }
     f.waves = readInterWaves(caseDir, startDir, alphaData, UData, patches, f.g, f.alphaName);
     const std::vector<ClaimedTangentialVelocity> tvClaims = claimTangentialVelocity(UData, patches, caseDir);
     // interfaceCompression on alpha, claimed as the waves are: the shared factory does not build it
@@ -1822,7 +1890,16 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false);
     refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
-    f.p_rgh  = buildField<scalar>(prghData, patches, nC);
+    {
+        // rotatingTotalPressure's rotation on p_rgh is carried by both loops' totalPressure update (the patch object's
+        // updateFromPatchVelocity, at the time setPressureFamilyTime gives it), so the factory is told this driver builds it
+        PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure,
+                                    std::function<scalar()>([&startDir]()
+                                    {
+                                        return startTimeOf(startDir);
+                                    }));
+        f.p_rgh = buildField<scalar>(prghData, patches, nC);
+    }
     // the dictionary constructors' valueFraction, read by the coefficients until the first updateCoeffs
     seedFreestreamValueFraction(f.p_rgh.boundary);
     installFanPressure(f.p_rgh, fanClaims, patches);
@@ -1856,6 +1933,38 @@ InterFields buildInterFields(const std::string&          caseDir,
         }
     }
     f.p_rgh.evaluateBoundary();
+    // uniformDensityHydrostaticPressure p_rgh patches: the device boundary holds the values the class formed on the face
+    // centres the mesh starts with, where OpenFOAM's updateCoeffs reads patch().Cf() as it moves
+    // (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142). Refused by name on a dynamic mesh
+    if (f.meshIsDynamic)
+    {
+        for (const auto& b : f.p_rgh.boundary)
+        {
+            if (dynamic_cast<const UniformDensityHydrostaticPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae interFoam: a uniformDensityHydrostaticPressure p_rgh patch on a moving or "
+                                         "adaptive mesh is not ported (its values are formed once, on the face centres "
+                                         "the mesh starts with).");
+            }
+            // ...and rotatingTotalPressure's rotation, formed on the patch's face centres as built
+            // (rotatingTotalPressureFvPatchScalarField.C:108-119 reads patch().Cf() as it moves)
+            if (dynamic_cast<const RotatingTotalPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae interFoam: a rotatingTotalPressure p_rgh patch on a moving or adaptive mesh "
+                                         "is not ported (its rotation is formed on the face centres the mesh starts "
+                                         "with).");
+            }
+            // ...and syringePressure's and plenumPressure's state, integrated from phi, relative to the faces at one
+            // point of the step and absolute at another on a moving mesh: not verified
+            if (dynamic_cast<const SyringePressurePatchField*>(b.get())
+                || dynamic_cast<const PlenumPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae interFoam: a syringePressure or plenumPressure p_rgh patch on a moving or "
+                                         "adaptive mesh is not ported (its state is integrated from phi, whose relative "
+                                         "form there is not verified).");
+            }
+        }
+    }
 
     // 3: createAlphaFluxes.H READS phi when it is there. A restart continues from the WRITTEN flux,
     // which is not fvc::flux(U) -- U and phi disagree by the continuity error the pressure corrector

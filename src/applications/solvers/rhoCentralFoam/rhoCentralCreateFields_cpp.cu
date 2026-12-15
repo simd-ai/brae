@@ -19,10 +19,24 @@ using namespace brae::rhoCentral;
 // advective's mixed starts with valueFraction 0 and refValue = value, the same patch value). The CUDA arm recomputes
 // them each step where OpenFOAM's updateCoeffs runs (device_boundary.cuh: deviceUpdateTotalTemperature, and
 // deviceUpdateWaveTransmissive on a mixed face). The host reference arm refuses them.
-static FieldData<scalar> asBuilt(FieldData<scalar> fd)
+static FieldData<scalar> asBuilt(FieldData<scalar> fd, scalar startTime)
 {
     for (PatchFieldData<scalar>& e : fd.boundary)
     {
+        // uniformTotalPressure and rotatingTotalPressure, the same way: without a `value`, p0 at the start time
+        // (uniformTotalPressureFvPatchScalarField.C:70-74) or totalPressure's p0 (rotatingTotalPressure's constructor
+        // is totalPressure's, :57-72)
+        if ((e.type == "uniformTotalPressure" || e.type == "rotatingTotalPressure") && !e.hasValue)
+        {
+            e.hasValue = true;
+            e.valueUniform = e.inletUniform;
+            e.uniformValue = e.hasP0Function1 ? e.p0Function1.value(startTime) : e.inletUniformValue;
+            e.values = e.inletValues;
+        }
+        if (e.type == "uniformTotalPressure" || e.type == "rotatingTotalPressure")
+        {
+            e.type = "fixedValue";
+        }
         // totalPressure, both forms rhoCentralFoam runs (the psi form, milestone H; the rho form, milestone K): its
         // dictionary constructor takes `value` when written, else p0 (totalPressureFvPatchScalarField.C)
         if (e.type == "totalPressure" && !e.hasValue)
@@ -55,8 +69,14 @@ State createFields(const Case& cs, PatchFields& pf, int control)
     State s;
 
     // the thermo reads p and T (basicThermo.C), U is read by createFields.H; each patch is evaluated on construction
-    pf.p = buildField(asBuilt(readField<scalar>(dir + "/p")), cs.patches, cs.nC);
-    pf.T = buildField(asBuilt(readField<scalar>(dir + "/T")), cs.patches, cs.nC);
+    {
+        // syringePressure and plenumPressure are built as themselves: their value at the start is their own (the
+        // syringe's from its state at the start time, syringePressureFvPatchScalarField.C:70-71), and the CUDA arm
+        // advances their state (cs.pfState)
+        PressureFamilyScope carried(carriesSyringePressure | carriesPlenumPressure, cs.startTime);
+        pf.p = buildField(asBuilt(readField<scalar>(dir + "/p"), cs.startTime), cs.patches, cs.nC);
+    }
+    pf.T = buildField(asBuilt(readField<scalar>(dir + "/T"), cs.startTime), cs.patches, cs.nC);
     pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
     s.p = pf.p.internal;
     s.T = pf.T.internal;
@@ -67,6 +87,29 @@ State createFields(const Case& cs, PatchFields& pf, int control)
             brae::compressibleRAS::readCase(cs.caseDir, dir, cs.m, cs.g, cs.patches, pf.U, cs.lts,
                                              cs.fvSolution.get(), cs.turbulenceProperties.get()));
     evaluatePatches(pf.p, s.p, cs, s.pB);
+    // ...but uniformDensityHydrostaticPressure keeps its file `value` until :287's first p.correctBoundaryConditions():
+    // the dictionary constructor reads it and evaluates only without one (uniformDensityHydrostaticPressureFvPatch
+    // ScalarField.C:66-69), and createFields.H's thermo, rho and the first step's fluxes read it. The CUDA arm sets the
+    // formula at :287 (rhoCentralStep.cu, updatePressureBoundaries). MEASURED on the bc row rhoCentralFoam/
+    // uniformDensityHydrostaticPressure with the formula from the start: p 1.55e-05 from OpenFOAM (Arrhenius 6724584).
+    // CONTROL BRAE_CONTROL_START_VALUE_EVALUATED=1 (in the class): the formula from the start
+    {
+        std::size_t k = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+        {
+            fvPatchField<scalar>& b = *pf.p.boundary[pi];
+            if (dynamic_cast<UniformDensityHydrostaticPressurePatchField*>(&b))
+            {
+                b.startFromValue();
+                const std::vector<scalar>& v = b.value();
+                for (label i = 0; i < cs.patches[pi].size; ++i)
+                {
+                    s.pB[k + static_cast<std::size_t>(i)] = v[static_cast<std::size_t>(i)];
+                }
+            }
+            k += static_cast<std::size_t>(cs.patches[pi].size);
+        }
+    }
     evaluatePatches(pf.T, s.T, cs, s.TB);
     evaluatePatches(pf.U, s.U, cs, s.UB);
     for (label k = 0; k < cs.nB; ++k)   // a transform face's construction-time evaluate, in OpenFOAM's arithmetic

@@ -1627,6 +1627,11 @@ RunReport runInterFoam(
                     // had already built the right one.
                     // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh)
                     updateUniformFixedValueTables(f.U, rep.time);
+                    // ...and the time uniformTotalPressure's p0 and rotatingTotalPressure's omega read at this step's
+                    // pressure assemblies (db().time().timeOutputValue(), uniformTotalPressureFvPatchScalarField.C:151,
+                    // rotatingTotalPressureFvPatchScalarField.C:108), and the deltaT syringePressure and plenumPressure
+                    // integrate their state over
+                    setPressureFamilyClock(f.p_rgh.boundary, rep.time, rep.deltaT);
                     // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms
                     // its own: its updateCoeffs ends in operator==, so the stored value moves here
                     f.U.evaluateBoundaryWhere([&](std::size_t pi) { return f.U.boundary[pi]->startPending(); });

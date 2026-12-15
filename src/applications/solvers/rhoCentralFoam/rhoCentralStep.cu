@@ -34,6 +34,10 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <sstream>
 
 namespace brae {
 namespace gpu {
@@ -385,6 +389,41 @@ __global__ void totalPressureRhoKernel(int n, const label* __restrict__ faces, c
     ref[k] = p0[i] - t;
 }
 
+// uniformDensityHydrostaticPressure's updateCoeffs (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142): the
+// formula's values on its faces, formed once on the host (rhoCentralControls.cu) on a static mesh
+__global__
+void scatterValuesKernel(
+    int n,
+    const label* __restrict__ faces,
+    const scalar* __restrict__ values,
+    scalar* __restrict__ ref)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    ref[faces[i]] = values[i];
+}
+
+// rotatingTotalPressure's Up = U_b + rotation on its faces (rotatingTotalPressureFvPatchScalarField.C:115-119), into
+// copies of U's patch values the total-pressure kernels read
+__global__
+void addRotationKernel(
+    int n,
+    const label* __restrict__ faces,
+    const scalar* __restrict__ rx,
+    const scalar* __restrict__ ry,
+    const scalar* __restrict__ rz,
+    scalar* __restrict__ ux,
+    scalar* __restrict__ uy,
+    scalar* __restrict__ uz)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label k = faces[i];
+    ux[k] = ux[k] + rx[i];
+    uy[k] = uy[k] + ry[i];
+    uz[k] = uz[k] + rz[i];
+}
+
 // :222-232, the explicit rho and rhoU and U = rhoU/rho; keeps div(phiEp) (over V) for the energy stage and T as the
 // step starts (Tw.evaluate()'s and the e -> T inversion's seed)
 __global__ void momentumKernel(int nC, scalar rDeltaT0, int v0, int v1, int v2, const label* __restrict__ ownerStart,
@@ -612,6 +651,12 @@ public:
             zeroB_.copyFrom(std::vector<scalar>(nB, 0.0));
             phiInv_.resize(nB);
         }
+        if (!cs.uhFaces.empty())   // uniformDensityHydrostaticPressure on p
+        {
+            uhFaces_.copyFrom(cs.uhFaces);
+            uhValue_.copyFrom(cs.uhValue);
+        }
+        pfState_ = cs.pfState;   // syringePressure and plenumPressure on p, their state advanced here
         bCell_.copyFrom(cs.bCell);
         pf_ = &pf;
         if (cs.motion)   // milestone K
@@ -915,27 +960,182 @@ public:
     }
     // :287 p.correctBoundaryConditions(): totalPressure on this step's phi, U_b and the corrected psi_b;
     // waveTransmissive on p_b.oldTime, phi/rho_b (rho_b not yet updated, :288) and psi_b
+    void setTime(scalar time) override
+    {
+        // a new time is a new time index, which syringePressure's and plenumPressure's updates roll their old state on
+        if (time != pfTime_)
+        {
+            ++pfIndex_;
+            pfTime_ = time;
+        }
+        time_ = time;
+    }
+    std::map<std::string, std::string> pressureFamilyEntries(int precision) const override
+    {
+        std::map<std::string, std::string> out;
+        for (const Case::PfState& e : pfState_)
+        {
+            std::ostringstream os;
+            os << std::setprecision(precision);
+            if (e.syringe)
+            {
+                os << "        ams             " << e.sy.ams << ";\n";
+            }
+            else
+            {
+                os << "        plenumDensity   " << e.pl.plenumDensity << ";\n";
+                os << "        plenumTemperature " << e.pl.plenumTemperature << ";\n";
+            }
+            out[e.name] = os.str();
+        }
+        return out;
+    }
+    // syringePressure's and plenumPressure's updateCoeffs at :287's p.correctBoundaryConditions(): the state advanced on
+    // phi as the step formed it, a mass flux (syringePressureFvPatchScalarField.C:208-213, sum(phip); plenumPressure
+    // FvPatchScalarField.C:235-243, -gSum(phip)), and the faces' values from it; the plenum reads U's patch values as
+    // :232 left them and the face's own value (*this). On the host: a patch's faces are few and the update is a sum.
+    // CONTROL BRAE_CONTROL_PRESSURE_FAMILY_STATE_FROZEN=1: the values the patches start from, held
+    void updatePressureFamilyState(scalar deltaT)
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_PRESSURE_FAMILY_STATE_FROZEN") != nullptr;
+        if (pfState_.empty() || frozen)
+        {
+            return;
+        }
+        const std::vector<scalar> phi = X_.phiB.host();
+        std::vector<scalar> rv = dbP_.refValue.host();
+        const std::vector<scalar> ux = F_.UxB.host();
+        const std::vector<scalar> uy = F_.UyB.host();
+        const std::vector<scalar> uz = F_.UzB.host();
+        for (Case::PfState& e : pfState_)
+        {
+            scalar sum = 0;
+            for (label i = 0; i < e.count; ++i)
+            {
+                sum += phi[static_cast<std::size_t>(e.first + i)];
+            }
+            if (e.syringe)
+            {
+                const scalar ps = e.sy.update(pfIndex_, time_, deltaT, sum);
+                for (label i = 0; i < e.count; ++i)
+                {
+                    rv[static_cast<std::size_t>(e.first + i)] = ps;
+                }
+                continue;
+            }
+            const scalar plenumPressure = e.pl.advance(pfIndex_, deltaT, -sum);
+            for (label i = 0; i < e.count; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(e.first + i);
+                rv[f] = e.pl.faceValue(plenumPressure, vector{ux[f], uy[f], uz[f]}, rv[f], phi[f]);
+            }
+        }
+        dbP_.refValue.copyFrom(rv);
+    }
+    // U11 on the total pressures: uniformTotalPressure's p0 at this time into tpP0_ (uniformTotalPressureFvPatchScalar
+    // Field.C:151), and rotatingTotalPressure's Up = U_b + om ^ (Cf - axisHat*(axisHat & Cf)) into upB_ (rotatingTotal
+    // PressureFvPatchScalarField.C:101-122); false when no face rotates, and the kernels read U's patch values as before.
+    // CONTROLS BRAE_CONTROL_UNIFORM_TOTAL_PRESSURE_FROZEN=1: p0 at its file value; BRAE_CONTROL_ROTATING_TOTAL_PRESSURE_
+    // NO_ROTATION=1: U_b alone
+    bool updateTotalPressureFamily()
+    {
+        static const bool p0Frozen = std::getenv("BRAE_CONTROL_UNIFORM_TOTAL_PRESSURE_FROZEN") != nullptr;
+        static const bool noRotation = std::getenv("BRAE_CONTROL_ROTATING_TOTAL_PRESSURE_NO_ROTATION") != nullptr;
+        if (!cs_.tpTimed.empty() && !p0Frozen)
+        {
+            std::vector<scalar> p0 = cs_.tpP0;
+            for (const Case::TpTimed& e : cs_.tpTimed)
+            {
+                const scalar v = e.p0.value(time_);
+                for (label i = 0; i < e.count; ++i)
+                {
+                    p0[static_cast<std::size_t>(e.first + i)] = v;
+                }
+            }
+            tpP0_.copyFrom(p0);
+        }
+        if (cs_.tpRotating.empty() || noRotation)
+        {
+            return false;
+        }
+        std::vector<label> faces;
+        std::vector<scalar> rx;
+        std::vector<scalar> ry;
+        std::vector<scalar> rz;
+        for (const Case::TpRotating& e : cs_.tpRotating)
+        {
+            const std::vector<vector> rot = RotatingTotalPressurePatchField::rotationVelocity(
+                e.Cf,
+                static_cast<label>(e.Cf.size()),
+                e.omega.value(time_));
+            for (std::size_t i = 0; i < rot.size(); ++i)
+            {
+                faces.push_back(cs_.tpFaces[static_cast<std::size_t>(e.first) + i]);
+                rx.push_back(rot[i].x);
+                ry.push_back(rot[i].y);
+                rz.push_back(rot[i].z);
+            }
+        }
+        const std::size_t nB = F_.UxB.size();
+        DeviceBuffer<scalar>* up[3] = {&upB_[0], &upB_[1], &upB_[2]};
+        const DeviceBuffer<scalar>* ub[3] = {&F_.UxB, &F_.UyB, &F_.UzB};
+        for (int c = 0; c < 3; ++c)
+        {
+            up[c]->resize(nB);
+            cudaCheck(cudaMemcpy(up[c]->data(), ub[c]->data(), nB*sizeof(scalar), cudaMemcpyDeviceToDevice),
+                      "rotatingTotalPressure U_b");
+        }
+        rotFaces_.copyFrom(faces);
+        rotX_.copyFrom(rx);
+        rotY_.copyFrom(ry);
+        rotZ_.copyFrom(rz);
+        const int n = static_cast<int>(faces.size());
+        addRotationKernel<<<blocksFor(n), kTPB>>>(
+            n,
+            rotFaces_.data(),
+            rotX_.data(),
+            rotY_.data(),
+            rotZ_.data(),
+            upB_[0].data(),
+            upB_[1].data(),
+            upB_[2].data());
+        cudaCheck(cudaGetLastError(), "rotatingTotalPressure");
+        return true;
+    }
     void updatePressureBoundaries(scalar deltaT)
     {
         if (!cs_.tpFaces.empty())
         {
             const bool head = (control_ != controlNoDynamicHead);
-            deviceUpdateTotalPressurePsi(dbP_, tpFaces_, tpP0_, tpGamma_, nozzlePhi(), head ? F_.UxB : zeroB_,
-                                         head ? F_.UyB : zeroB_, head ? F_.UzB : zeroB_, F_.psiB);
+            const bool rotating = updateTotalPressureFamily();
+            const DeviceBuffer<scalar>& upX = head ? (rotating ? upB_[0] : F_.UxB) : zeroB_;
+            const DeviceBuffer<scalar>& upY = head ? (rotating ? upB_[1] : F_.UyB) : zeroB_;
+            const DeviceBuffer<scalar>& upZ = head ? (rotating ? upB_[2] : F_.UzB) : zeroB_;
+            deviceUpdateTotalPressurePsi(dbP_, tpFaces_, tpP0_, tpGamma_, nozzlePhi(), upX, upY, upZ, F_.psiB);
             if (tpRhoAny_)   // the rho form's faces (milestone K), on rho's patch values as they stand
             {
                 const int n = static_cast<int>(cs_.tpFaces.size());
                 totalPressureRhoKernel<<<blocksFor(n), kTPB>>>(n, tpFaces_.data(), tpRho_.data(), tpP0_.data(),
-                                                               nozzlePhi().data(), (head ? F_.UxB : zeroB_).data(),
-                                                               (head ? F_.UyB : zeroB_).data(),
-                                                               (head ? F_.UzB : zeroB_).data(), F_.rhoB.data(),
-                                                               dbP_.refValue.data());
+                                                               nozzlePhi().data(), upX.data(), upY.data(), upZ.data(),
+                                                               F_.rhoB.data(), dbP_.refValue.data());
                 cudaCheck(cudaGetLastError(), "totalPressure, rho form");
             }
         }
         if (!cs_.wtFaces.empty())
             deviceUpdateWaveTransmissive(dbP_, wtFaces_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, X_.phiB, F_.rhoB,
                                          F_.psiB, deltaT, control_ != controlWaveVolumeFlux);
+        updatePressureFamilyState(deltaT);
+        // uniformDensityHydrostaticPressure: its formula from the first update on, the file's value standing until then
+        if (!cs_.uhFaces.empty())
+        {
+            const int n = static_cast<int>(cs_.uhFaces.size());
+            scatterValuesKernel<<<blocksFor(n), kTPB>>>(
+                n,
+                uhFaces_.data(),
+                uhValue_.data(),
+                dbP_.refValue.data());
+            cudaCheck(cudaGetLastError(), "uniformDensityHydrostaticPressure");
+        }
     }
 
     // the freestream family's valueFraction (deviceUpdateMixedFreestream, the shared update): which 1 freestreamVelocity
@@ -1543,6 +1743,15 @@ private:
     const scalar* gradT() const { return cs_.Tgradient ? dbT_.refGrad.data() : nullptr; }
     DeviceBuffer<label> tpFaces_, ttFaces_, wtFaces_;   // the nozzle boundaries (milestone H)
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
+    scalar time_ = 0;                                   // runTime's value this step (setTime)
+    DeviceBuffer<scalar> upB_[3];                       // U_b plus rotatingTotalPressure's rotation (U11)
+    DeviceBuffer<label> rotFaces_;
+    DeviceBuffer<scalar> rotX_, rotY_, rotZ_;
+    DeviceBuffer<label> uhFaces_;                       // uniformDensityHydrostaticPressure's faces on p
+    DeviceBuffer<scalar> uhValue_;                      // ...and its formula's values
+    std::vector<Case::PfState> pfState_;                // syringePressure's and plenumPressure's state on p
+    scalar pfTime_ = -std::numeric_limits<scalar>::max();
+    long pfIndex_ = 0;
     bool tpRhoAny_ = false;
     DeviceBuffer<scalar> tpP0_, tpGamma_, ttT0_, ttGamma_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, zeroB_, phiInv_;
     DeviceBuffer<scalar> divPhiEp_;

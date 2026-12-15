@@ -319,7 +319,17 @@ try
     // buildPatches on a mesh without one.
     FvGeometry g;
     std::vector<FvPatch> fvpBuilt;
-    { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime); }
+    // a laminar Stokes case takes a cyclicACMI: buildPatches' refusal is about the k/epsilon transport (laminarStokesCase)
+    bool laminarACMI = true;
+    if (std::filesystem::exists(caseDir + "/constant/turbulenceProperties"))
+    {
+        const FoamDict turbPropsACMI = readDict(caseDir + "/constant/turbulenceProperties");
+        laminarACMI = laminarStokesCase(&turbPropsACMI);
+    }
+    {
+        std::vector<AMIInterface> amisInit;
+        buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime, laminarACMI);
+    }
     // not const: a moving mesh rebuilds the patches' geometry in place after every move (rebuildMovedPatches below), and the
     // patch fields hold references to these elements
     std::vector<FvPatch> fvp = std::move(fvpBuilt);
@@ -340,7 +350,7 @@ try
         {
             return;
         }
-        const std::vector<FvPatch> rebuilt = buildPatches(m, g);
+        const std::vector<FvPatch> rebuilt = buildPatches(m, g, false, laminarACMI);
         if (rebuilt.size() != fvp.size())
         {
             throw std::runtime_error("brae: the patch list changed size under a point motion.");
@@ -575,7 +585,15 @@ try
     const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     refuseUseImplicit(pFd, "p", "gpuPimpleFoam");
-    GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC); p.evaluateBoundary();
+    // rotatingTotalPressure's rotation, syringePressure's and plenumPressure's state on p are carried by DeviceSimpleSolver
+    // (updateTotalPressure, updatePressureFamilyState), so the factory is told this driver builds them
+    GeometricField<scalar> p = [&]()
+    {
+        PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure,
+                                    startTime);
+        return buildField<scalar>(pFd, fvp, nC);
+    }();
+    p.evaluateBoundary();
     startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
     // THE PRESSURE REFERENCE, which this driver never set. pimpleFoam/createFields.H:34-36 runs
     // setRefCell(p, pimple.dict(), pRefCell, pRefValue) and pEqn.H:13-16,46 then drives adjustPhi and
@@ -957,6 +975,36 @@ try
         const std::string advDdt = ddtSchemeFor(caseDir, advDdtDefault ? "default" : "U");
         solver.setAdvectiveDdtScheme(advDdt);
         std::printf("  advective U patch(es): ddt scheme `%s` (the entry `U` looks up)\n", advDdt.c_str());
+    }
+    // uniformDensityHydrostaticPressure and rotatingTotalPressure p patches: the device holds the values (the rotation)
+    // the classes formed on the face centres the mesh starts with, where OpenFOAM's updateCoeffs reads patch().Cf() as it
+    // moves (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142, rotatingTotalPressureFvPatchScalarField.C:
+    // 108-119). Refused by name on a moving mesh
+    if (meshMotion.active || vclMotion.active)
+    {
+        for (const auto& b : p.boundary)
+        {
+            if (dynamic_cast<const UniformDensityHydrostaticPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae: a uniformDensityHydrostaticPressure p patch on a moving mesh is not ported "
+                                         "(its values are formed once, on the face centres the mesh starts with).");
+            }
+            if (dynamic_cast<const RotatingTotalPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae: a rotatingTotalPressure p patch on a moving mesh is not ported (its "
+                                         "rotation is formed on the face centres the mesh starts with).");
+            }
+            // ...and syringePressure's and plenumPressure's state, integrated from phi's patch values, which on a moving
+            // mesh are the flux relative to the faces (fvc::makeRelative) at one point of the step and absolute at
+            // another: not verified, refused by name
+            if (dynamic_cast<const SyringePressurePatchField*>(b.get())
+                || dynamic_cast<const PlenumPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae: a syringePressure or plenumPressure p patch on a moving mesh is not "
+                                         "ported (its state is integrated from phi, whose relative form on a moving mesh "
+                                         "is not verified here).");
+            }
+        }
     }
     // turbulentDigitalFilterInlet U patches: FSM's correlation coefficients follow deltaT under adjustTimeStep; the digital
     // filter's do not, which OpenFOAM's constructor warns about and runs (turbulentDigitalFilterInletFvPatchField.C:277-283).
@@ -1540,6 +1588,11 @@ try
             writeFieldValue(os, uniform, uniform ? g.front() : scalar(0), g);
             pExtra[fg.first] = os.str();
         }
+        // ...and a syringePressure or plenumPressure patch the state the solver advanced
+        for (const auto& se : solver.pressureFamilyStateEntries())
+        {
+            pExtra[se.first] += se.second;
+        }
         const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
         writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
                       pExtra.empty() ? nullptr : &pExtra, nullptr, fanP.empty() ? nullptr : &fanP, amiP.empty() ? nullptr : &amiP);
@@ -1934,6 +1987,8 @@ try
         solver.setTime(t);   // feed the current time to any codedFixedValue snippet's `t`
         // runTime.timeIndex() of this step, which backward's first-step fvc::ddtCorr reads (DeviceSimpleSolver::setTimeIndex)
         solver.setTimeIndex(clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex);
+        // ...which syringePressure and plenumPressure advance their state by, with this step's deltaT
+        solver.setPressureFamilyClock(clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex, deltaT);
         // This step's write decision, taken once (Time::operator++ sets writeTime_ before the step): the mesh's
         // `updateControl writeTime` reads it before the solve, the write after it, and the fixed-step path's runTime
         // branch latches its index, so it must not be asked twice.

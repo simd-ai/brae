@@ -77,7 +77,8 @@ struct FastScan
     }
 };
 
-constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D34;   // "CFM4"
+constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D35;   // "CFM5"
+// Bumped CFM4 -> CFM5 when PatchInfo gained nTransforms/nSectors for cyclicPeriodicAMI.
 // Bumped again (CFM3 -> CFM4) when PatchInfo gained periodicPatch/maxIter/matchTolerance for
 // cyclicPeriodicAMI -- same reason.
 // Bumped CFM2 -> CFM3 when PatchInfo gained nonOverlapPatch: the record layout changed, so a cache
@@ -139,6 +140,8 @@ void PrimitiveMesh::writeBinary(const std::string& path) const
         wstr(f, p.periodicPatch);
         std::fwrite(&p.maxIter, sizeof(p.maxIter), 1, f);
         std::fwrite(&p.matchTolerance, sizeof(p.matchTolerance), 1, f);
+        std::fwrite(&p.nTransforms, sizeof(p.nTransforms), 1, f);
+        std::fwrite(&p.nSectors, sizeof(p.nSectors), 1, f);
         std::size_t ng = p.inGroups.size();
         std::fwrite(&ng, sizeof(ng), 1, f);
         for (const auto& g : p.inGroups) wstr(f, g);
@@ -169,7 +172,9 @@ bool PrimitiveMesh::loadBinary(const std::string& path)
                  && rstr(f, p.neighbourPatch) && rstr(f, p.nonOverlapPatch)
                  && rstr(f, p.periodicPatch)
                  && std::fread(&p.maxIter, sizeof(p.maxIter), 1, f) == 1
-                 && std::fread(&p.matchTolerance, sizeof(p.matchTolerance), 1, f) == 1;
+                 && std::fread(&p.matchTolerance, sizeof(p.matchTolerance), 1, f) == 1
+                 && std::fread(&p.nTransforms, sizeof(p.nTransforms), 1, f) == 1
+                 && std::fread(&p.nSectors, sizeof(p.nSectors), 1, f) == 1;
             std::size_t ng = 0;
             ok = ok && std::fread(&ng, sizeof(ng), 1, f) == 1;
             if (ok)
@@ -454,6 +459,8 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
             else if (key == "periodicPatch")  { pi.periodicPatch = ts.next(); ts.expect(";"); }
             else if (key == "maxIter")        { pi.maxIter = (label)ts.nextScalar(); ts.expect(";"); }
             else if (key == "matchTolerance") { pi.matchTolerance = ts.nextScalar(); ts.expect(";"); }
+            else if (key == "nTransforms")    { pi.nTransforms = (label)ts.nextScalar(); ts.expect(";"); }
+            else if (key == "nSectors")       { pi.nSectors = (label)ts.nextScalar(); ts.expect(";"); }
             else if (key == "transform")      { pi.transform = ts.next();      ts.expect(";"); }
             else if (key == "rotationAxis")   { ts.expect("("); pi.rotationAxis   = {ts.nextScalar(), ts.nextScalar(), ts.nextScalar()}; ts.expect(")"); ts.expect(";"); }
             else if (key == "rotationCentre") { ts.expect("("); pi.rotationCentre = {ts.nextScalar(), ts.nextScalar(), ts.nextScalar()}; ts.expect(")"); ts.expect(";"); }

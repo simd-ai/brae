@@ -553,6 +553,98 @@ inline void writeGenericEntries(
     }
 }
 
+// THE PRESSURE FAMILY OF U11: the inputs each condition's write() emits that the shared reader keeps no slot for,
+// echoed token for token from the entry they were read from (none of them changes in a run). The state a condition
+// carries (the plenum's density and temperature, the syringe's mass) is the solver's, handed over in `extra`.
+//   uniformDensityHydrostaticPressure  rho, pRefValue, pRefPoint (uniformDensityHydrostaticPressureFvPatchScalarField.C:141-145)
+//   rotatingTotalPressure              omega, a Function1<vector>, inline or with its omegaCoeffs (:125-129)
+//   syringePressure                    Ap, Sp, VsI, tas, tae, tds, tde, psI, psi (:231-248); its ams is the solver's
+//   plenumPressure                     gamma, R, supplyMassFlowRate, supplyTotalTemperature, plenumVolume, [rho],
+//                                      inletAreaRatio, inletDischargeCoefficient, [timeScale] (:305-325); its
+//                                      plenumDensity and plenumTemperature are the solver's
+template <typename T>
+inline void writePressureFamilyInputs(
+    std::ostream& os,
+    const PatchFieldData<T>& d)
+{
+    std::vector<std::string> keys;
+    if (d.type == "uniformDensityHydrostaticPressure")
+    {
+        keys = {"rho", "pRefValue", "pRefPoint"};
+    }
+    if (d.type == "rotatingTotalPressure")
+    {
+        keys = {"omega"};
+    }
+    if (d.type == "syringePressure")
+    {
+        keys = {"Ap", "Sp", "VsI", "tas", "tae", "tds", "tde", "psI", "psi"};
+    }
+    if (d.type == "plenumPressure")
+    {
+        keys = {"gamma", "R", "supplyMassFlowRate", "supplyTotalTemperature", "plenumVolume", "rho", "inletAreaRatio",
+                "inletDischargeCoefficient", "timeScale"};
+    }
+    if (keys.empty() || d.sourcePath.empty())
+    {
+        return;
+    }
+    const FoamDict file = readDict(d.sourcePath);
+    const FoamDict* bf = file.subDict("boundaryField");
+    const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+    if (!e)
+    {
+        return;
+    }
+    for (const std::string& key : keys)
+    {
+        const std::vector<std::string>* hit = nullptr;
+        for (const auto& l : e->leaves)
+        {
+            if (l.first == key)
+            {
+                hit = &l.second;
+            }
+        }
+        if (hit)
+        {
+            std::string tokens;
+            for (const std::string& t : *hit)
+            {
+                tokens += (tokens.empty() ? "" : " ") + t;
+            }
+            os << "        " << std::string(key).append(key.size() < 15 ? 15 - key.size() : 0, ' ') << " " << tokens
+               << ";\n";
+        }
+        for (const std::string& sub : {key, key + "Coeffs"})
+        {
+            const FoamDict* c = nullptr;
+            for (const auto& sd : e->subs)
+            {
+                if (sd.first == sub)
+                {
+                    c = &sd.second;
+                }
+            }
+            if (!c)
+            {
+                continue;
+            }
+            os << "        " << sub << "\n        {\n";
+            for (const auto& l : c->leaves)
+            {
+                std::string tokens;
+                for (const std::string& t : l.second)
+                {
+                    tokens += (tokens.empty() ? "" : " ") + t;
+                }
+                os << "            " << l.first << " " << tokens << ";\n";
+            }
+            os << "        }\n";
+        }
+    }
+}
+
 template <typename T>
 inline void writePatchEntry(
     std::ostream& os,
@@ -581,7 +673,8 @@ inline void writePatchEntry(
     // saying nothing (2026-11-19).
     const bool uniformTP = d.type == "uniformTotalPressure";
     const bool totalPsi  = d.type == "totalPressure" || uniformTP || d.type == "fanPressure"
-                        || d.type == "totalTemperature";
+                        || d.type == "totalTemperature"
+                        || d.type == "rotatingTotalPressure";   // totalPressure::write, then omega (rotatingTotal...C:125-129)
     if (totalPsi || d.type == "waveTransmissive")
     {
         if (d.type == "waveTransmissive" && !d.advFieldName.empty())
@@ -595,6 +688,16 @@ inline void writePatchEntry(
             if (d.hasAdvFieldInf) os << "        fieldInf        " << d.advFieldInf << ";\n";
             if (d.advLInf > -1e299) os << "        lInf            " << d.advLInf << ";\n";
         }
+    }
+    writePressureFamilyInputs(os, d);
+    // ...and the state they carry, which only the solver holds: written without it, a restart would read the start's
+    if ((d.type == "syringePressure" || d.type == "plenumPressure") && !extra)
+    {
+        throw std::runtime_error("brae: " + d.type + " patch '" + d.name + "' is written without the state the solver "
+                                 "advanced (" + (d.type == "syringePressure" ? std::string("ams")
+                                                                            : std::string("plenumDensity, "
+                                                                                          "plenumTemperature"))
+                                 + "); this driver does not hand it to the writer.");
     }
     // turbulentDigitalFilterInletFvPatchField::write (turbulentDigitalFilterInletFvPatchField.C:407-431): the `mean` and `R`
     // PatchFunction1s, the AMI's entries, the box's (fsm, n, L, kernelType), then the value. brae keeps no copy of the first
@@ -1008,12 +1111,62 @@ inline void writePatchEntry(
             os << ";\n";
         }
     }
+    // the wall velocities of unit U12 (half B), with the entries their dictionary constructors require, as their write()
+    // emits them: partialSlip's writeValue, refValue and valueFraction (partialSlipFvPatchField.C:200-214),
+    // fixedNormalSlip's writeValue and fixedValue (fixedNormalSlipFvPatchField.C:181-194), translatingWallVelocity's U
+    // as a constant Function1 (translatingWallVelocityFvPatchVectorField.C:120-125). Inputs the solve does not change
+    if (d.type == "partialSlip" || d.type == "fixedNormalSlip")
+    {
+        if (d.slipWriteValue)
+        {
+            os << "        writeValue      true;\n";
+        }
+        if (d.type == "partialSlip")
+        {
+            os << "        refValue        ";
+            if (d.hasRefValue)
+            {
+                writeFieldValue(os, d.refValueUniform, d.refValueUniformValue, d.refValues);
+            }
+            else
+            {
+                os << "uniform ";
+                formatFoamValue(os, T{});
+                os << ";\n";
+            }
+            os << "        valueFraction   ";
+            writeFieldValue(os, d.vfUniform, d.vfUniformValue, d.vfValues);
+        }
+        else
+        {
+            os << "        fixedValue      ";
+            writeFieldValue(os, d.fnsUniform, d.fnsUniformValue, d.fnsValues);
+        }
+    }
+    // fixedNormalInletOutletVelocityFvPatchVectorField.C:180-194: [phi], fixTangentialInflow as read, the normalVelocity
+    // condition's own write in its block (a fixedValue: type, value), then the value
+    if (d.type == "fixedNormalInletOutletVelocity" && d.hasFniovTangential && d.hasFniovNormal)
+    {
+        os << "        fixTangentialInflow " << d.fniovTangentialToken << ";\n";
+        os << "        normalVelocity\n";
+        os << "        {\n";
+        os << "            type            " << d.fniovNormalType << ";\n";
+        os << "            value           ";
+        writeFieldValue(os, d.fniovNormalUniform, d.fniovNormalUniformValue, d.fniovNormalValues);
+        os << "        }\n";
+    }
+    if (d.type == "translatingWallVelocity" && d.hasTwU)
+    {
+        os << "        U               constant ";
+        formatFoamValue(os, d.twU);
+        os << ";\n";
+    }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's
     // output back. The gradient is an input that the solve does not change, so echo what was read --
     // but for fixedFluxPressure, whose gradient the solver sets (constrainPressure), the solver hands the
     // entry over in `extra` and the file's is stale.
-    const bool solvedGradient = extra && d.type == "fixedFluxPressure";
+    const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure");
     if (d.hasGradient && !mixed && !solvedGradient)
     {
         os << "        gradient        ";

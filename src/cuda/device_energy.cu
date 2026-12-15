@@ -276,6 +276,27 @@ void kineticCyclicK(
     atomicAdd(&sumPhi[own[j]], f);
 }
 
+// The AMI pair's half: as the cyclic's, K_f upwind's with the neighbour value the AMI's interpolation of the neighbour
+// cells' K (cyclicAMIFvPatchField::patchNeighbourField: sum_k w_k K[nbr_k]), Knbr per source face. Every face of the
+// pair is a source face of its own side, so each side's owner cells take their own faces.
+__global__
+void kineticAmiK(
+    int n,
+    const label* __restrict__ own,
+    const scalar* __restrict__ phi,
+    const scalar* __restrict__ K,
+    const scalar* __restrict__ Knbr,
+    scalar* __restrict__ src,
+    scalar* __restrict__ sumPhi)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar f = phi[i];
+    const scalar Kf = (f >= scalar(0)) ? K[own[i]] : Knbr[i];
+    atomicAdd(&src[own[i]], f * Kf);
+    atomicAdd(&sumPhi[own[i]], f);
+}
+
 __global__
 void kineticBoundedK(
     int n,
@@ -307,16 +328,18 @@ void deviceEnergyKineticSource(
     bool linearUpwind,
     scalar gradLimitK,
     bool bounded,
-    const DeviceCyclic* cyc)
+    const DeviceCyclic* cyc,
+    const DeviceAMI* ami)
 {
     const bool hasCyc = cyc && cyc->n > 0;
+    const bool hasAmi = ami && ami->n > 0;
     // A limited or linearUpwind Ekp across the pair needs the pair's face weight and grad(K) with the pair's faces in
     // it (deviceGaussGrad above sees neither); neither is ported here.
-    if (hasCyc && (limited || linearUpwind))
+    if ((hasCyc || hasAmi) && (limited || linearUpwind))
     {
         throw std::runtime_error(
-            "brae: div(phi,K|Ekp) with a limitedLinear or linearUpwind scheme across a cyclic pair: only upwind is "
-            "carried across the pair's faces in the energy equation's kinetic term; refused rather than run it upwind");
+            "brae: div(phi,K|Ekp) with a limitedLinear or linearUpwind scheme across a cyclic or cyclicAMI pair: only upwind "
+            "is carried across the pair's faces in the energy equation's kinetic term; refused rather than run it upwind");
     }
     const bool ekp = (p && rho && p->size() && rho->size());
     const int nC = dm.nCells;
@@ -386,7 +409,7 @@ void deviceEnergyKineticSource(
 
     // K at boundary faces, from the boundary velocity (noSlip walls give K_b = 0, which is the point:
     // the flow gives up its kinetic energy there and OF puts that into the enthalpy equation).
-    if (nB > 0 || hasCyc)
+    if (nB > 0 || hasCyc || hasAmi)
     {
         DeviceBuffer<scalar> sumPhi;
         sumPhi.resize(nC);
@@ -406,6 +429,20 @@ void deviceEnergyKineticSource(
                                                          cyc->ownerRank(), cyc->ownerPass(ownerPass));
             }
             cudaCheck(cudaGetLastError(), "kineticCyclic");
+        }
+        if (hasAmi)
+        {
+            DeviceBuffer<scalar> Knbr;
+            deviceAmiInterpolate(*ami, K, Knbr);
+            kineticAmiK<<<nBlocks(ami->n), TPB>>>(
+                ami->n,
+                ami->ownCell.data(),
+                ami->phi.data(),
+                K.data(),
+                Knbr.data(),
+                src.data(),
+                sumPhi.data());
+            cudaCheck(cudaGetLastError(), "kineticAmi");
         }
         // THE bounded CORRECTION IS PART OF THE SCHEME, NOT OF fvc::div. OF writes
         //     fvc::div(phi, Ekp)

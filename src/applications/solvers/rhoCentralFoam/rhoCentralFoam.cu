@@ -182,7 +182,8 @@ void slipWallEntries(const Case& cs, int prec, const std::vector<vector>* msRef,
 
 void writeTime(const Case& cs, const State& s, const RunClock& clock, bool uniformTime,
                const std::vector<scalar>* rDeltaT = nullptr, const Arm::TurbulenceOut* turb = nullptr,
-               const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr)
+               const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr,
+               const std::map<std::string, std::string>* pExtra = nullptr)
 {
     const std::string& timeName = clock.timeName();
     const std::string src = cs.caseDir + "/" + cs.startName + "/";
@@ -197,7 +198,9 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
     std::map<std::string, std::string> uExtra, tExtra;
     slipWallEntries(cs, prec, msRef, msVf, uExtra, tExtra);
     writeVolField(src + "U", out + "/U", s.U, cs.patches, prec, s.UB, nullptr, uExtra.empty() ? nullptr : &uExtra);
-    writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB);
+    // ...p with the state syringePressure and plenumPressure carry (Arm::pressureFamilyEntries)
+    writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB, nullptr,
+                  pExtra && !pExtra->empty() ? pExtra : nullptr);
     writeVolField(src + "T", out + "/T", s.T, cs.patches, prec, s.TB, nullptr, tExtra.empty() ? nullptr : &tExtra);
     // rho is NO_READ, AUTO_WRITE with calculated patches (createFields.H:27-38)
     static const DerivedFieldSpec rhoSpec{"rho", "dimensions      [1 -3 0 0 0 0 0];"};
@@ -384,6 +387,13 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run totalPressure, totalTemperature or waveTransmissive; milestone H ports them on "
                                      "the CUDA arm.");
+        if (!cs.uhFaces.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "set uniformDensityHydrostaticPressure's formula at its first update; the CUDA arm "
+                                     "does.");
+        if (!cs.pfState.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "advance syringePressure's or plenumPressure's state; the CUDA arm does.");
         if (cs.Tgradient || cs.Tmixed || cs.frU || cs.fsU || cs.fsP)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "
@@ -479,6 +489,7 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             interPhase::mark("loop: mesh.update()");
         }
         const auto t0 = std::chrono::steady_clock::now();
+        arm->setTime(clock.value());
         arm->step(clock.deltaT());
         stepSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         interPhase::mark("loop: the step");
@@ -494,8 +505,9 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             std::vector<vector> msRef;
             std::vector<scalar> msVf;
             const bool ms = arm->maxwellSlipState(msRef, msVf);
+            const std::map<std::string, std::string> pExtra = arm->pressureFamilyEntries(cs.writePrecision);
             writeTime(cs, s, clock, control != controlNoUniformTime, arm->rDeltaT(), turb ? &to : nullptr,
-                      ms ? &msRef : nullptr, ms ? &msVf : nullptr);
+                      ms ? &msRef : nullptr, ms ? &msVf : nullptr, &pExtra);
             purge.written(cs.caseDir, clock.timeName());
             std::printf("written %s\n", clock.timeName().c_str());
             interPhase::mark("loop: write");
