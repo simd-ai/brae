@@ -1,5 +1,5 @@
-"""The mapped conditions of unit U04 (Phase 2). rows.py reads TYPES here (unit_types); timeVaryingMappedFixedValue's row is
-rows.py's own.
+"""The mapped conditions of units U04 and MAP2 (Phase 2). rows.py reads TYPES here (unit_types); timeVaryingMappedFixedValue's
+row is rows.py's own, its variants' row this file's.
 
 THE MESHES. Every arm samples the channel itself (sampleRegion the mesh's own, region0): a recycled inlet. The inlet is
 made a mappedPatch through the row's patch_types (fixtures.block_mesh writes the keywords after the type), or stays a
@@ -63,7 +63,26 @@ def b_mapped_mixed(fx, base):
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mappedMixed; value uniform (%r 0 0);' % u)]
     w = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
-    return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': face_patch()})]
+    arms = [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': face_patch()})]
+    if fx['closure'] != 'laminar':
+        arms.append(weighted_arm(fx, 'type mappedMixed; value uniform (%r 0 0);' % u, face_patch()))
+    # ...and its start: the file's `value` stands until the first evaluate (readValueEntry, no evaluate,
+    # mappedMixedFvPatchField.C:75-87), and the first assembly's fvc::grad(U) reads it after the update has rebuilt
+    # the coefficients. Wrong: a value equal to the cells', which the blend of the new coefficients gives
+    es = [('U', 'inlet', 'type mappedMixed; value uniform (%r 0 0);' % (0.5 * u))]
+    arms.append(rows.arm('U_inlet_start', 'U', 'inlet', es, e, {'inlet': face_patch()}))
+    return arms
+
+
+def weighted_arm(fx, entry, patch_type):
+    """the variants of the mixed pair: weightField k (each side's deltaCoeffs times k's cells there,
+    mappedPatchFieldBase.C:889-940) and setAverage with its average, which the pair reads (.C:357-358) and never applies
+    (mappedInternalField, .C:819-850, does not). Wrong: the same entry without them, the weights deltaCoeffs alone"""
+    u = rows.u_speed(fx)
+    extra = 'setAverage true; average (%r 0 0); weightField k; ' % u
+    typ, _, rest = entry.partition('; ')
+    return rows.arm('U_inlet_weight', 'U', 'inlet', [('U', 'inlet', typ + '; ' + extra + rest)], [('U', 'inlet', entry)],
+                    {'inlet': patch_type} if patch_type else None)
 
 
 def b_mapped_mixed_field(fx, base):
@@ -75,7 +94,19 @@ def b_mapped_mixed_field(fx, base):
     mix = 'refValue uniform (%r 0 0); refGradient uniform (0 0 0); valueFraction uniform 1;' % u
     e = [('U', 'inlet', 'type mappedMixedField; %s %s value uniform (%r 0 0);' % (s, mix, u))]
     w = [('U', 'inlet', 'type mappedField; %s value uniform (%r 0 0);' % (s, u))]
-    return [rows.arm('U_inlet', 'U', 'inlet', e, w)]
+    arms = [rows.arm('U_inlet', 'U', 'inlet', e, w)]
+    # ...and its start: mixed's dictionary constructor evaluates the file's coefficients over the cells
+    # (mixedFvPatchField.C:129-136), and the first assembly's fvc::grad(U) reads that blend after the update has rebuilt
+    # them. Wrong: a refValue equal to the cells'
+    ms = 'refValue uniform (%r 0 0); refGradient uniform (0 0 0); valueFraction uniform 1;' % (0.5 * u)
+    es = [('U', 'inlet', 'type mappedMixedField; %s %s value uniform (%r 0 0);' % (s, ms, u))]
+    arms.append(rows.arm('U_inlet_start', 'U', 'inlet', es, e))
+    if fx['closure'] != 'laminar':
+        # ...and mappedPatchBase's keys in the forms ported: sampleRegion the mesh's own, offsetMode uniform
+        s2 = 'sampleMode nearestPatchFace; sampleRegion region0; samplePatch outlet; offsetMode uniform; offset (%r 0 0);' \
+             % fixtures.L
+        arms.append(weighted_arm(fx, 'type mappedMixedField; %s %s value uniform (%r 0 0);' % (s2, mix, u), None))
+    return arms
 
 
 def b_mapped_fixed_internal(fx, base):
@@ -85,7 +116,12 @@ def b_mapped_fixed_internal(fx, base):
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mappedFixedInternalValue; value uniform (%r 0 0);' % u)]
     w = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
-    return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': face_patch()})]
+    # ...and its setAverage, on the sampled values the patch takes (mappedPatchFieldBase.C:788-802), not on the cells it
+    # writes (nbrIntFld, mappedFixedInternalValueFvPatchField.C:136-145). Wrong: the same without it
+    ea = [('U', 'inlet', 'type mappedFixedInternalValue; setAverage true; average (%r 0 0); value uniform (%r 0 0);'
+                         % (0.9 * u, u))]
+    return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': face_patch()}),
+            rows.arm('U_inlet_setAverage', 'U', 'inlet', ea, e, {'inlet': face_patch()})]
 
 
 def b_mapped_fixed_pushed(fx, base):
@@ -95,7 +131,12 @@ def b_mapped_fixed_pushed(fx, base):
     tail = 'interpolationScheme cell; setAverage true; average (%r 0 0); value uniform (%r 0 0);' % (u, u)
     e = [('U', 'inlet', 'type mappedFixedPushedInternalValue; ' + tail)]
     w = [('U', 'inlet', 'type mapped; ' + tail)]
-    return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': cell_patch()})]
+    # ...and sampling the outlet's values through nearestPatchFace (mappedPatchFieldBase.C:696-724), which a corrector
+    # takes from the outlet as `U = HbyA - rAtU*grad(p)` assigned it
+    ef = [('U', 'inlet', 'type mappedFixedPushedInternalValue; value uniform (%r 0 0);' % u)]
+    wf = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
+    return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': cell_patch()}),
+            rows.arm('U_inlet_face', 'U', 'inlet', ef, wf, {'inlet': face_patch()})]
 
 
 def b_mapped_flow_rate(fx, base):
@@ -139,6 +180,30 @@ def b_outlet_mapped_heat(fx, base):
     return [rows.arm('T_inlet', 'T', 'inlet', e, [('T', 'inlet', 'type fixedValue; value uniform 300;')])]
 
 
+def b_time_varying_mapped_variants(fx, base):
+    """timeVaryingMappedFixedValue's MappedFile entries a restart has to read back (MappedFile.C:774-819): a constant
+    `offset` added to the mapped values (MappedFile.C:743-747), and `mapMethod nearest` (MappedFile.C:117-130), each face
+    the nearest boundaryData point's value. The inlet's U from constant/boundaryData/inlet as rows.py's row has it, the
+    second plane of points at 1.2 D so that no face centre is as near to two points. Wrong: the same without the offset,
+    and planarInterpolation where the entry says nearest"""
+    u = rows.u_speed(fx)
+    t1 = 100 if not fx['transient'] else 1
+    ys = [fixtures.H * j / 8.0 for j in range(9)]
+    pts = [(0.0, y, z) for z in (0.0, 1.2 * fixtures.D) for y in ys]
+    vec = lambda vs: '%d\n(\n%s\n)\n' % (len(vs), '\n'.join('(%r %r %r)' % v for v in vs))
+    files = {'boundaryData/inlet/points': vec(pts),
+             'boundaryData/inlet/0/U': vec([(u * (1 + 0.3 * p[1] / fixtures.H), 0.0, 0.0) for p in pts]),
+             'boundaryData/inlet/%d/U' % t1: vec([(u * (1.3 + 0.3 * p[1] / fixtures.H), 0.0, 0.0) for p in pts])}
+    head = 'type timeVaryingMappedFixedValue; setAverage off; '
+    tail = 'value uniform (%r 0 0);' % u
+    off = [('U', 'inlet', head + 'offset (%r 0 0); ' % (0.1 * u) + tail)]
+    no_off = [('U', 'inlet', head + 'offset (0 0 0); ' + tail)]
+    near = [('U', 'inlet', head + 'mapMethod nearest; ' + tail)]
+    planar = [('U', 'inlet', head + 'mapMethod planarInterpolation; ' + tail)]
+    return [rows.arm('U_inlet_offset', 'U', 'inlet', off, no_off),
+            rows.arm('U_inlet_nearest', 'U', 'inlet', near, planar)], {'constant': files}
+
+
 ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
 
 # type -> (closure, builder, the solvers it is gated in, restart): rows.py's TYPES form. Restart where the solver's
@@ -146,12 +211,15 @@ ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
 TYPES = {
     'mapped': ('any', b_mapped, ALL, True),
     'mappedField': ('any', b_mapped_field, ALL, True),
-    'mappedMixed': ('any', b_mapped_mixed, ALL, False),
-    'mappedMixedField': ('any', b_mapped_mixed_field, ALL, False),
-    'mappedFixedInternalValue': ('any', b_mapped_fixed_internal, ALL, False),
-    'mappedFixedPushedInternalValue': ('any', b_mapped_fixed_pushed, ALL, False),
+    'mappedMixed': ('any', b_mapped_mixed, ALL, True),
+    'mappedMixedField': ('any', b_mapped_mixed_field, ALL, True),
+    'mappedFixedInternalValue': ('any', b_mapped_fixed_internal, ALL, True),
+    'mappedFixedPushedInternalValue': ('any', b_mapped_fixed_pushed, ALL, True),
     'mappedFlowRate': ('any', b_mapped_flow_rate, ALL, True),
-    'mappedVelocityFlux': ('any', b_mapped_velocity_flux, ALL, False),
+    'mappedVelocityFlux': ('any', b_mapped_velocity_flux, ALL, True),
     'outletMappedUniformInlet': ('any', b_outlet_mapped_uniform_inlet, ALL, True),
     'outletMappedUniformInletHeatAddition': ('any', b_outlet_mapped_heat, 'rhoSimpleFoam rhoCentralFoam', True),
+    # the shared writer's MappedFile entries (unit MAP2), with a restart that reads them back
+    'timeVaryingMappedFixedValue_variants': ('any', b_time_varying_mapped_variants,
+                                             'simpleFoam pimpleFoam rhoSimpleFoam interFoam', True),
 }

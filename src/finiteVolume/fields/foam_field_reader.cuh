@@ -2704,9 +2704,11 @@ inline FieldData<T> readField(const std::string& path)
                     // mixedFvPatchField.C:113-137): the factory builds it from all three, as a mixed
                     // ...and exprMixed's, which reads it when present (exprMixedFvPatchField.C:172-184)
                     // ...and directionMixed's (directionMixedFvPatchField.C:73-87)
+                    // ...and the mapped mixed pair's (mappedMixedFvPatchField.C:79-89, mappedMixedFieldFvPatchField.C:54-64)
                     else if (key == "refValue"
                              && (p.type == "mixed" || p.type == "mixedEnergy" || p.type == "codedMixed"
-                                 || p.type == "exprMixed" || p.type == "directionMixed"))
+                                 || p.type == "exprMixed" || p.type == "directionMixed" || p.type == "mappedMixed"
+                                 || p.type == "mappedMixedField"))
                     {
                         readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
                         p.hasRefValue = true;

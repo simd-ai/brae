@@ -205,7 +205,11 @@ int main(int argc, char** argv)
             // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it
             refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/false,
                                   /*fanMaintained=*/false, /*fixedMeanMaintained=*/true);
-            refuseFrozenPerStepBC(TFd, "T", frozenWho, false);
+            // ...and outletMappedUniformInletHeatAddition on T, updated at the EEqn (DeviceSimpleSolver::updateTHeatAddition);
+            // the factory builds no other member of the family on a scalar
+            refuseFrozenPerStepBC(TFd, "T", frozenWho, /*codedMaintained=*/false, /*fluxVelocityMaintained=*/false,
+                                  /*fanMaintained=*/false, /*fixedMeanMaintained=*/false,
+                                  /*mappedMaintained=*/mappedMaintained);
         }
         refuseFrozenExpressionBC(pFd, "p", frozenWho);
         // BRAE_CONTROL_EXPRESSION_FROZEN=1: T's expression is not bound and its patch holds the file `value`, as before
@@ -1070,6 +1074,58 @@ int main(int argc, char** argv)
                 off += fvp[pi].size;
             }
             solver.setMaxwellSlip(std::move(maxwell));
+        }
+        // outletMappedUniformInletHeatAddition on T (unit MAP2): its faces, its outlet's and the outlet's areas, in the flat
+        // boundary arrays as above; updated where the expressions are (DeviceSimpleSolver::updateTHeatAddition)
+        {
+            std::vector<label> start(fvp.size(), -1);
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                start[pi] = off;
+                off += fvp[pi].size;
+            }
+            std::vector<DeviceSimpleSolver::THeatAdditionPatch> heat;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const auto* h = dynamic_cast<const OutletHeatAdditionPatchField*>(T.boundary[pi].get());
+                if (!h)
+                {
+                    continue;
+                }
+                std::size_t oi = fvp.size();
+                for (std::size_t pj = 0; pj < fvp.size(); ++pj)
+                {
+                    if (fvp[pj].name == h->outletPatch())
+                    {
+                        oi = pj;
+                    }
+                }
+                if (oi == fvp.size() || start[oi] < 0 || start[pi] < 0)
+                {
+                    throw std::runtime_error("brae: outletMappedUniformInletHeatAddition patch '" + fvp[pi].name
+                                             + "': Unable to find outlet patch " + h->outletPatch() + " among the "
+                                             "uncoupled patches (OpenFOAM stops on a missing one, .C:144-149).");
+                }
+                DeviceSimpleSolver::THeatAdditionPatch e;
+                e.bndOffset = start[pi];
+                e.nFaces = fvp[pi].size;
+                e.outletOffset = start[oi];
+                e.outletFaces = fvp[oi].size;
+                for (label i = 0; i < fvp[oi].size; ++i)
+                {
+                    e.outletMagSf.push_back(g.magSf()[fvp[oi].start + i]);
+                }
+                e.Q = h->Q();
+                e.TMin = h->TMin();
+                e.TMax = h->TMax();
+                heat.push_back(std::move(e));
+            }
+            solver.setTHeatAddition(heat);
         }
         solver.setAlphatPrt(prtFace);
         // Hand the parsed options to the solver. Reading them and NOT doing this is precisely the silent

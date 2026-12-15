@@ -233,7 +233,43 @@ std::string refusedSharedType(const std::string& t)
                                           "pressure equation) never calls"},
         {"fixedMean", "the mean is re-imposed on the cells at every updateCoeffs (fixedMeanFvPatchField.C), which this "
                       "solver does not update"},
-        {"mapped", "the sampled values are re-mapped at every updateCoeffs, which this solver does not update"},
+        // The mapped family (unit MAP2). Each samples another patch at every updateCoeffs: on U at rhoCentralFoam.C:232's
+        // U.correctBoundaryConditions() and again in the viscous solve's fvMatrix, before the patches after it are
+        // evaluated, so the inlet reads the outlet's values as the previous evaluation left them. This solver's step
+        // (rhoCentralStep.cu, rhoCentralPatchUpdate.cuh) updates a face from its own patch's data only and carries no
+        // sampler of another patch; the mesh's mappedPatch is refused with these (below, where the mesh is read)
+        {"mapped", "the sampled patch's values re-mapped at every updateCoeffs (mappedFixedValueFvPatchField.C:114-135, "
+                   "mappedPatchFieldBase.C:696-724), at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the "
+                   "viscous solve; this solver's step updates a face from its own patch's data only and samples no "
+                   "other patch"},
+        {"mappedField", "the sampled patch's values re-mapped at every updateCoeffs (mappedFieldFvPatchField.C:167-187), "
+                        "at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the viscous solve; this solver's "
+                        "step samples no other patch"},
+        {"mappedFlowRate", "the sampled patch's flux re-read at every updateCoeffs (mappedFlowRateFvPatchVectorField.C:"
+                           "107-182), at U.correctBoundaryConditions() (rhoCentralFoam.C:232); this solver's step samples "
+                           "no other patch"},
+        {"outletMappedUniformInlet", "the outlet's flux-weighted mean re-read at every updateCoeffs "
+                                     "(outletMappedUniformInletFvPatchField.C:291-419), at the field's "
+                                     "correctBoundaryConditions(); this solver's step samples no other patch"},
+        {"mappedMixed", "refValue the sampled patch's cells and valueFraction its deltaCoeffs' weight at every "
+                        "updateCoeffs (mappedMixedFvPatchField.C:178-230), at U.correctBoundaryConditions() "
+                        "(rhoCentralFoam.C:232) and in the viscous solve; this solver's step samples no other patch"},
+        {"mappedMixedField", "refValue the sampled patch's cells at every updateCoeffs (mappedMixedFieldFvPatchField.C:"
+                             "136-173), at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the viscous "
+                             "solve; this solver's step samples no other patch"},
+        {"mappedFixedInternalValue", "the sampled patch's cells written into this patch's cells at every updateCoeffs "
+                                     "(mappedFixedInternalValueFvPatchField.C:98-184), after :227's rhoU solve has set "
+                                     "them; this solver's step samples no other patch and writes no cell from a patch"},
+        {"mappedFixedPushedInternalValue", "its patch values pushed into its cells at every updateCoeffs "
+                                           "(mappedFixedPushedInternalValueFvPatchField.C:98-111), after :227's rhoU "
+                                           "solve has set them; this solver's step writes no cell from a patch"},
+        {"mappedVelocityFlux", "U and phi both copied from the sampled patch at every updateCoeffs "
+                               "(mappedVelocityFluxFixedValueFvPatchField.C:141-229); rhoCentralFoam's phi is the "
+                               "Kurganov-Tadmor flux it rebuilds at :195, and this solver's step samples no other patch"},
+        {"outletMappedUniformInletHeatAddition", "T the outlet's flux-weighted mean plus Q/(sum(phi) Cp) at every "
+                                                 "updateCoeffs (outletMappedUniformInletHeatAdditionFvPatchField.C:"
+                                                 "123-188), through e's Tw.evaluate() at rhoCentralFoam.C:265; this "
+                                                 "solver's step samples no other patch"},
         {"fixedMeanOutletInlet", "its refValue is the cells' values held to an area-weighted mean at every updateCoeffs "
                                  "(fixedMeanOutletInletFvPatchField.C:107-136), on T through mixedEnergy's Tw.evaluate(), "
                                  "which this solver does not update"},
@@ -243,8 +279,9 @@ std::string refusedSharedType(const std::string& t)
                         ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
         {"permeableAlphaPressureInletOutletVelocity", "its refValue from phi at every updateCoeffs, which this solver "
                                                       "does not update"},
-        {"timeVaryingMappedFixedValue", "the boundary data is interpolated in time at every updateCoeffs, which this "
-                                        "solver does not update"},
+        {"timeVaryingMappedFixedValue", "the boundary data is interpolated in the run's time at every updateCoeffs "
+                                        "(timeVaryingMappedFixedValueFvPatchField.C:171-190, MappedFile.C:655-757), "
+                                        "which this solver's step does not re-evaluate"},
         {"turbulentDFSEMInlet", "a new value at every time index, which this solver does not draw"},
         {"turbulentDigitalFilterInlet", "a new value at every time index, which this solver does not draw"},
         {"turbulentInlet", "a new value at every time index, which this solver does not draw"},
@@ -832,12 +869,21 @@ Case readRhoCentralCase(const std::string& caseDir)
     cs.g.build(cs.m);
     cs.patches = buildPatches(cs.m, cs.g);
     for (const FvPatch& p : cs.patches)
+    {
+        // a mapped mesh patch only carries the sampling geometry of the mapped family's conditions, which
+        // refusedSharedType refuses on every field here: name it, rather than call it a coupled patch
+        if (p.type == "mappedPatch" || p.type == "mappedWall")
+            refuse("mesh patch '" + p.name + "' is of type `" + p.type + "`, the sampling geometry of the mapped "
+                   "conditions (mappedPatchBase.C). Their updateCoeffs samples another patch at every "
+                   "correctBoundaryConditions() (rhoCentralFoam.C:232, 265) and this solver's step samples no other "
+                   "patch (rhoCentralControls.cu, refusedSharedType).");
         if (p.type != "patch" && p.type != "wall" && p.type != "empty" && !isTransformConstraint(p.type))
             refuse("mesh patch '" + p.name + "' is of type `" + p.type + "`. This stage runs patch, wall, empty, "
                    "symmetryPlane, symmetry and wedge patches; cyclic, cyclicAMI and processor patches are not "
                    "ported: on a coupled face OpenFOAM's directed interpolate(vf, pos|neg) (directionInterpolate.H) "
                    "and the limiters' gradients take the neighbour cell across the pair, and rhoCentralFoam's flux "
                    "assembly (rhoCentralFlux.cu) carries no coupled face (ARCHITECTURE.md sec. 5c).");
+    }
     cs.sd  = solutionDirections(cs.patches);
     cs.nC  = cs.m.nCells();
     cs.nIF = cs.m.nInternalFaces();

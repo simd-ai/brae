@@ -35,9 +35,10 @@ inline void refuseFrozenPerStepBC(
     // fixedMean: kept where the driver updates the patch from its cells at the field's updateCoeffs -- DeviceSimpleSolver on
     // U (updateFixedMeanU) and on p (updateFixedMean) on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
     bool                 fixedMeanMaintained = false,
-    // the mapped family on U (mapped, mappedField, mappedFlowRate, outletMappedUniformInlet): kept where the driver
-    // re-samples the patch at every updateCoeffs OpenFOAM runs -- DeviceSimpleSolver::updateMappedInlets and
-    // updateOutletMappedU on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
+    // the mapped family on U (mapped, mappedField, mappedFlowRate, outletMappedUniformInlet; and, unit MAP2, mappedMixed,
+    // mappedMixedField, the two internal-value types and mappedVelocityFlux) and the heat-addition inlet on T: kept where
+    // the driver re-samples the patch at every updateCoeffs OpenFOAM runs -- DeviceSimpleSolver::updateMappedInlets,
+    // updateOutletMappedU and the MAP2 updates on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
     bool                 mappedMaintained = false)
 {
     for (const auto& b : fd.boundary)
@@ -94,6 +95,15 @@ inline void refuseFrozenPerStepBC(
             // time step (outletMappedUniformInletFvPatchField.C:291-419)
          || (!mappedMaintained && (b.type == "mappedField" || b.type == "mappedFlowRate"
                                    || b.type == "outletMappedUniformInlet"))
+            // ...and its other members (unit MAP2): the mixed pair's refValue and valueFraction from the sampled patch's
+            // cells (mappedMixedFvPatchField.C:178-215, mappedMixedFieldFvPatchField.C:136-173), the two internal-value
+            // types' writes into the patch's cells (mappedFixedInternalValueFvPatchField.C:98-183,
+            // mappedFixedPushedInternalValueFvPatchField.C:98-111), mappedVelocityFlux's U and flux
+            // (mappedVelocityFluxFixedValueFvPatchField.C:141-229) and, on T, the heat-addition inlet
+            // (outletMappedUniformInletHeatAdditionFvPatchField.C:123-188)
+         || (!mappedMaintained && (b.type == "mappedMixed" || b.type == "mappedMixedField"
+                                   || b.type == "mappedFixedInternalValue" || b.type == "mappedFixedPushedInternalValue"
+                                   || b.type == "mappedVelocityFlux" || b.type == "outletMappedUniformInletHeatAddition"))
          || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"))
             // ...and the expression pair, evaluated where the coded pair runs (setupExprBCs, expr_bc_setup.cuh;
             // exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383)
@@ -107,9 +117,12 @@ inline void refuseFrozenPerStepBC(
                 "exprFixedValueFvPatchField / "
                 "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField / "
                 "mappedFixedValueFvPatchField / mappedFieldFvPatchField / mappedFlowRateFvPatchVectorField / "
-                "outletMappedUniformInletFvPatchField). "
+                "outletMappedUniformInletFvPatchField / mappedMixedFvPatchField / mappedMixedFieldFvPatchField / "
+                "mappedFixedInternalValueFvPatchField / mappedFixedPushedInternalValueFvPatchField / "
+                "mappedVelocityFluxFixedValueFvPatchField / outletMappedUniformInletHeatAdditionFvPatchField). "
                 "gpuPimpleFoam maintains these per step (the last three and the mapped family on U only), "
                 "gpuSimpleFoam and rhoSimpleFoam's default path the coded and expression pairs and the mapped family on U, "
+                "rhoSimpleFoam's default path also the heat-addition inlet on T, "
                 "and gpuSimpleFoam also fan and fanPressure; this driver does not. Refusing rather than freezing the "
                 "boundary.");
     }

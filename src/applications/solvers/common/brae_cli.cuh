@@ -312,8 +312,11 @@ inline std::vector<Capability> capabilities()
                             || t == "turbulentInlet";
         if (advective) note = "on U only; refused by the other solvers and on any other field";
         // the mapped family: re-sampled by DeviceSimpleSolver, which runs these three solvers' default paths
+        // (unit MAP2: the mixed pair, the internal-value pair and mappedVelocityFlux too)
         const bool mappedFamily = t == "mapped" || t == "mappedField" || t == "mappedFlowRate"
-                               || t == "outletMappedUniformInlet";
+                               || t == "outletMappedUniformInlet" || t == "mappedMixed" || t == "mappedMixedField"
+                               || t == "mappedFixedInternalValue" || t == "mappedFixedPushedInternalValue"
+                               || t == "mappedVelocityFlux";
         if (mappedFamily) note = "on U only; refused by the other solvers and on any other field";
         const bool thermal = isThermalPatchType(t);
         if (thermal) note = "on T only, recomputed where the energy equation updates T's patches; refused by the other "
@@ -322,11 +325,16 @@ inline std::vector<Capability> capabilities()
         const bool maxwell = t == "maxwellSlipU";
         if (maxwell) note = "on U only; rhoSimpleFoam with curvature off, rhoCentralFoam its own; refused by the other "
                             "solvers";
+        // ...and the heat-addition inlet, on T under rhoSimpleFoam's default path
+        const bool heatAddition = t == "outletMappedUniformInletHeatAddition";
+        if (heatAddition) note = "on T only; refused by the other solvers";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
                         refused ? "" : (advective ? "pimpleFoam"
                                                   : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam"
-                                                                  : ((thermal || maxwell) ? "rhoSimpleFoam rhoCentralFoam"
-                                                                                          : "all"))),
+                                                                  : (heatAddition ? "rhoSimpleFoam"
+                                                                                  : ((thermal || maxwell)
+                                                                                         ? "rhoSimpleFoam rhoCentralFoam"
+                                                                                         : "all")))),
                         "1 GPU", note));
     }
     // div schemes: parseFvSchemesControls' rules
@@ -884,9 +892,14 @@ inline int checkCommand(int argc, char** argv)
                                       || t.second == "turbulentDFSEMInlet" || t.second == "turbulentInlet")
                                      && (app != "pimpleFoam" || field != "U"))
                                     || ((t.second == "mapped" || t.second == "mappedField" || t.second == "mappedFlowRate"
-                                         || t.second == "outletMappedUniformInlet")
+                                         || t.second == "outletMappedUniformInlet" || t.second == "mappedMixed"
+                                         || t.second == "mappedMixedField" || t.second == "mappedFixedInternalValue"
+                                         || t.second == "mappedFixedPushedInternalValue"
+                                         || t.second == "mappedVelocityFlux")
                                         && ((app != "pimpleFoam" && app != "simpleFoam" && app != "rhoSimpleFoam")
-                                            || field != "U"));
+                                            || field != "U"))
+                                    || (t.second == "outletMappedUniformInletHeatAddition"
+                                        && (app != "rhoSimpleFoam" || field != "T"));
                 // the thermal conditions: built only where the driver recomputes them (thermalPatchesCarried)
                 const bool thermal = isThermalPatchType(t.second)
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T");
@@ -898,7 +911,8 @@ inline int checkCommand(int argc, char** argv)
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
                                               : advective ? " is ported for U under pimpleFoam only (the mapped family: "
-                                                            "simpleFoam, pimpleFoam and rhoSimpleFoam)"
+                                                            "simpleFoam, pimpleFoam and rhoSimpleFoam; the heat-addition "
+                                                            "inlet: T under rhoSimpleFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
                                                        : " is built once and never updated by simpleFoam"));
