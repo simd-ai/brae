@@ -986,7 +986,10 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                                              // (frozen_bc_guard.cuh). gpuPimpleFoam maintains fixedMean
                                              // on k/epsilon/omega/nuTilda/nut and passes null.
                                              const char* frozenGuardDriver = nullptr,
-                                             bool frozenGuardCodedMaintained = false)
+                                             bool frozenGuardCodedMaintained = false,
+                                             // copiedFixedValue on k from nut: kept where the driver's DeviceSimpleSolver
+                                             // makes the copy at k's updateCoeffs (updateCopiedK)
+                                             bool copiedKMaintained = false)
 {
     auto guardFrozen = [&](const FieldData<scalar>& fd, const std::string& nm)
     {
@@ -1172,7 +1175,10 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             }
             const FieldData<scalar> sFD = readField<scalar>(fieldDir + "/" + secondName);
             guardFrozen(sFD, secondName);
-            k   = buildField<scalar>(kFD, fvp, nC);
+            {
+                GenericUpdateScope carried(copiedKMaintained ? unsigned(carriesCopiedFixedValue) : 0u);
+                k = buildField<scalar>(kFD, fvp, nC);
+            }
             k.evaluateBoundary();
             eps = buildField<scalar>(sFD, fvp, nC);
             eps.evaluateBoundary();

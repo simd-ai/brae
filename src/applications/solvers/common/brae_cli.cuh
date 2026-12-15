@@ -309,10 +309,16 @@ inline std::vector<Capability> capabilities()
         if (refused) note = "named so its refusal can say why; not implemented";
         // advective: rebuilt every updateCoeffs from the old-time patch values, which only gpuPimpleFoam's device path does
         const bool advective = t == "advective" || t == "turbulentDigitalFilterInlet" || t == "turbulentDFSEMInlet"
-                            || t == "turbulentInlet" || t == "mapped";
+                            || t == "turbulentInlet";
         if (advective) note = "on U only; refused by the other solvers and on any other field";
+        // the mapped family: re-sampled by DeviceSimpleSolver, which runs these three solvers' default paths
+        const bool mappedFamily = t == "mapped" || t == "mappedField" || t == "mappedFlowRate"
+                               || t == "outletMappedUniformInlet";
+        if (mappedFamily) note = "on U only; refused by the other solvers and on any other field";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
-                        refused ? "" : (advective ? "pimpleFoam" : "all"), "1 GPU", note));
+                        refused ? "" : (advective ? "pimpleFoam" : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam"
+                                                                                  : "all")),
+                        "1 GPU", note));
     }
     // div schemes: parseFvSchemesControls' rules
     for (const DivSchemeRule& r : divSchemeRules())
@@ -865,14 +871,19 @@ inline int checkCommand(int argc, char** argv)
                 const bool known = isPatchFieldTypeName(t.second);
                 const bool always = listHas(patchFieldTypesAlwaysRefused(), t.second);
                 const bool frozen = (app == "simpleFoam") && (t.second == "fixedMean" || t.second == "fanPressure");
-                const bool advective = (t.second == "advective" || t.second == "turbulentDigitalFilterInlet"
-                                     || t.second == "turbulentDFSEMInlet" || t.second == "turbulentInlet" || t.second == "mapped")
-                                    && (app != "pimpleFoam" || field != "U");
+                const bool advective = ((t.second == "advective" || t.second == "turbulentDigitalFilterInlet"
+                                      || t.second == "turbulentDFSEMInlet" || t.second == "turbulentInlet")
+                                     && (app != "pimpleFoam" || field != "U"))
+                                    || ((t.second == "mapped" || t.second == "mappedField" || t.second == "mappedFlowRate"
+                                         || t.second == "outletMappedUniformInlet")
+                                        && ((app != "pimpleFoam" && app != "simpleFoam" && app != "rhoSimpleFoam")
+                                            || field != "U"));
                 if (!known || always || frozen || advective)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
-                                              : advective ? " is ported for U under pimpleFoam only"
+                                              : advective ? " is ported for U under pimpleFoam only (the mapped family: "
+                                                            "simpleFoam, pimpleFoam and rhoSimpleFoam)"
                                                        : " is built once and never updated by simpleFoam"));
             }
         }

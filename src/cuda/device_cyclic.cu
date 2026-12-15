@@ -1012,6 +1012,39 @@ void deviceCyclicAddDiv(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& V, 
 }
 
 
+namespace {
+// out = a/b, face by face: the pair's mass flux over its face rho
+__global__
+void cyclicQuotientKernel(
+    int n,
+    const scalar* __restrict__ a,
+    const scalar* __restrict__ b,
+    scalar* __restrict__ out)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    out[j] = a[j] / b[j];
+}
+}   // namespace
+
+
+void deviceCyclicAddDivVolumetric(
+    const DeviceCyclic& cyc,
+    const DeviceBuffer<scalar>& rho,
+    const DeviceBuffer<scalar>& V,
+    DeviceBuffer<scalar>& div)
+{
+    if (cyc.n == 0) return;
+    DeviceBuffer<scalar> rhoF;
+    deviceCyclicFaceValue(cyc, rho, rhoF);
+    DeviceBuffer<scalar> phiVol;
+    phiVol.resize(cyc.n);
+    cyclicQuotientKernel<<<nBlocks(cyc.n), TPB>>>(cyc.n, cyc.phi.data(), rhoF.data(), phiVol.data());
+    cudaCheck(cudaGetLastError(), "cyclicDivVolumetric");
+    deviceCyclicAddDivFlux(cyc, phiVol, V, div);
+}
+
+
 
 
 namespace {

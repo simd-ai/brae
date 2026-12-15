@@ -619,6 +619,14 @@ void deviceCyclicAddDiv(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& V, 
 // is a different array from the one the pair carries.
 void deviceCyclicAddDivFlux(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& phi,
                             const DeviceBuffer<scalar>& V, DeviceBuffer<scalar>& div);
+// ...and the divergence of the VOLUMETRIC flux where the pair carries a MASS flux: phi/fvc::interpolate(rho) on its
+// faces, the flux a compressible turbulence model's divU takes (compressibleTurbulenceModel.C:65-75), the face's rho
+// interpolated on the pair's own weights, w*rho[own] + (1-w)*rho[nbr] (surfaceInterpolationScheme.C:284-293)
+void deviceCyclicAddDivVolumetric(
+    const DeviceCyclic& cyc,
+    const DeviceBuffer<scalar>& rho,
+    const DeviceBuffer<scalar>& V,
+    DeviceBuffer<scalar>& div);
 // epsilon setValues: zero the cyclic interface off-diagonal for wall-cell owners (their eps is fixed = eps0).
 void deviceCyclicZeroWallIfCoeff(DeviceCyclic& cyc, const DeviceBuffer<label>& isWallCell);
 // pressure-correction flux: phi[j] -= ifCoeff[j]*(p[nbr]-p[own])  (the snGrad(p) flux across the periodic face).

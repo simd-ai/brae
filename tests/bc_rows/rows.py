@@ -784,7 +784,8 @@ TYPES = {
     'nonuniformTransformCyclic': ('lam', b_cyclic_like('nonuniformTransformCyclic'),
                                   'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'wedge': ('any', b_wedge, 'simpleFoam rhoSimpleFoam', False),
-    'timeVaryingMappedFixedValue': ('any', b_time_varying_mapped, 'simpleFoam rhoSimpleFoam interFoam', True),
+    'timeVaryingMappedFixedValue': ('any', b_time_varying_mapped,
+                                    'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', True),
     'externalWallHeatFluxTemperature': ('any', b_external_heat_flux, 'rhoCentralFoam', False),
     'maxwellSlipU': ('lam', b_maxwell_slip, 'rhoSimpleFoam rhoCentralFoam', False),
     'smoluchowskiJumpT': ('lam', b_smoluchowski, 'rhoSimpleFoam', False),
@@ -794,7 +795,7 @@ TYPES = {
     'prghPermeableAlphaTotalPressure': ('any', b_prgh_permeable_total, 'interFoam', False),
     'permeableAlphaPressureInletOutletVelocity': ('any', b_permeable_alpha_piov,
                                                   'simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam', False),
-    'fanPressure': ('any', b_fan_pressure, 'pimpleFoam interFoam rhoCentralFoam', False),
+    'fanPressure': ('any', b_fan_pressure, 'simpleFoam pimpleFoam interFoam rhoCentralFoam', False),
 }
 
 

@@ -1541,6 +1541,31 @@ private:
     void updatePressureFluxU();
     void updateScaledProfileU();
     void updateSwirlFlowRateMassU();
+    // fixedMean and fixedMeanOutletInlet on U (FixedMeanPatchField, FixedMeanOutletInletPatchField), one entry a patch on the
+    // uncoupled boundary layout: its run of faces and its constant meanValue; refValue rebuilt from the cells at U's
+    // updateCoeffs (updateFixedMeanU). fmFixedFaceU_ marks the fixedMean faces, whose operator== moves the stored value
+    // (UbStored_). copiedFaceK_ marks k's copiedFixedValue faces, which take nut's patch values at k's updateCoeffs
+    // (updateCopiedK). dmixFaceU_ marks U's directionMixed faces, where constrainHbyA takes U_b.
+    struct FixedMeanU
+    {
+        label start = 0;
+        label count = 0;
+        vector meanValue{0, 0, 0};
+    };
+    std::vector<FixedMeanU> fixedMeanU_;
+    DeviceBuffer<label>     fmFixedFaceU_;
+    bool                    hasFixedMeanFixedU_ = false;
+    DeviceBuffer<label>     copiedFaceK_;
+    bool                    hasCopiedK_ = false;
+    DeviceBuffer<label>     dmixFaceU_;
+    bool                    hasDirectionMixedU_ = false;
+    void setGenericUpdates(
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U,
+        const GeometricField<scalar>& p,
+        const GeometricField<scalar>* k);
+    void updateFixedMeanU();
+    void updateCopiedK();
     // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
     // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
     struct DfmInlet
@@ -1590,6 +1615,52 @@ private:
         const PatchInfo& info,
         const MappedFixedValuePatchField& field,
         label offset);
+    // ...and the timeVaryingMappedFixedValue U patches carrying a boundaryData time table: valueAt(time_) at every update of
+    // U, from a copy of the host patch, which keeps the table
+    struct TimeVaryingMappedU
+    {
+        label offset = 0;
+        label count = 0;
+        std::shared_ptr<const TimeVaryingMappedPatchField<vector>> field;
+    };
+    std::vector<TimeVaryingMappedU> tvMappedU_;
+    void updateTimeVaryingMappedU();
+    // ...and the outletMappedUniformInlet U patches: each outlet's faces on the uncoupled boundary layout and its fraction
+    // and offset; set once a time index (outletMappedU_ last at outletMappedTime_)
+    struct OutletMappedU
+    {
+        label offset = 0;
+        label count = 0;
+        std::vector<label> outletStart;
+        std::vector<label> outletCount;
+        std::vector<std::vector<scalar>> outletMagSf;
+        std::vector<scalar> fraction;
+        std::vector<vector> shift;
+    };
+    std::vector<OutletMappedU> outletMappedU_;
+    scalar outletMappedTime_ = 0;
+    bool   outletMappedDone_ = false;
+    void updateOutletMappedU();
+    // ...and the mappedFlowRate U patches: each face's sampled face on the uncoupled boundary layout (nearestPatchFace on
+    // the mappedPatch's samplePatch), its unit normal and area
+    struct MappedFlowRateU
+    {
+        label offset = 0;
+        label count = 0;
+        std::vector<label> sampled;
+        std::vector<vector> nf;
+        std::vector<scalar> magSf;
+    };
+    std::vector<MappedFlowRateU> mappedFlowRateU_;
+    void updateMappedFlowRateU();
+    // mappedPatchBase's NEARESTPATCHFACE sampling of one patch on another of the same mesh (mappedPatchBase.C:380-449): the
+    // index, within the sampled patch, of the face each face's centre plus the offset lands on
+    static std::vector<label> nearestPatchFaces(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const FvPatch& p,
+        const PatchInfo& info,
+        const std::vector<FvPatch>& patches);
     bool dfmAdjustTimeStep_ = false;
     void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
@@ -1958,6 +2029,10 @@ private:
     struct FanPair
     {
         FanCurve            curve;
+        // fixedJump, uniformJump or porousBafflePressure on the pair in place of a fan (the owner's JumpCyclicSpec): the
+        // same pJump_ carries it, computed by its own rule (computeFanJump)
+        bool                isFan = true;
+        JumpCyclicSpec      spec;
         label               ownPatch = -1;
         label               nbrPatch = -1;
         label               ownStart = 0;
@@ -1976,6 +2051,11 @@ private:
     // calcFanJump (fanFvPatchFields.C:45-161) reads `phi` as the pressure assembly finds it -- the previous corrector's
     // flux -- which brae's cyc_.phi holds only until phiHbyA replaces it. So it is computed at the corrector's top ...
     void computeFanJump();
+    // the OWNER's jump of a uniformJump or porousBafflePressure pair (JumpCyclicSpec) at this pressure assembly, from the
+    // time or from the pair's flux phip as computeFanJump finds it
+    std::vector<scalar> jumpPairJump(
+        const FanPair& f,
+        const std::vector<scalar>& phip) const;
     // ... and applied where OpenFOAM's fvm::laplacian(rAtU, p) runs p's updateCoeffs (fvMatrix.C:396): the momentum
     // predictor's grad(p) and the SIMPLEC snGrad(p) before it read the previous jump. True when a value moved.
     bool applyFanJump();

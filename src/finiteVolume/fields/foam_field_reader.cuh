@@ -16,6 +16,7 @@
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -404,6 +405,12 @@ struct PatchFieldData
     bool                hasMapData = false;
     std::vector<vector> mapPoints;
     std::vector<T>      mapValues;
+    // ...and with more than one boundaryData time (MappedFile.C:520, every numeric directory a sample time), on a field a
+    // driver interpolates in time (timeVaryingMappedTableFields): the times ascending, each one's sample values, and the
+    // run's start time, the field file's own directory. Empty with one time, where mapValues is the whole profile.
+    std::vector<scalar>         mapTimes;
+    std::vector<std::vector<T>> mapTimeValues;
+    scalar                      mapStartTime = 0;
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: log-law ABL profile params (the BC evaluates the profile per
     // face from Cf). u* = kappa*|Uref|/ln((Zref+z0)/z0); U(z)=(u*/kappa)ln((z-d+z0)/z0)*flowDir; k=u*^2/sqrt(Cmu);
     // eps=u*^3/(kappa(z-d+z0)); omega=u*/(sqrt(Cmu)kappa(z-d+z0)); z = Cf.zDir.
@@ -524,6 +531,20 @@ struct PatchFieldData
     T              fniovNormalUniformValue{};
     std::vector<T> fniovNormalValues;
     std::string    fniovNormalOther;
+    // directionMixed's symmTensor valueFraction (directionMixedFvPatchField.C:84, `valueFraction_("valueFraction", dict,
+    // p.size())`): read into its own slot, not the scalar mixed fraction's
+    bool                    hasDmVf = false;
+    bool                    dmVfUniform = true;
+    symmTensor              dmVfUniformValue{};
+    std::vector<symmTensor> dmVfValues;
+    // fixedMean's and fixedMeanOutletInlet's `meanValue`, a Function1<Type> OpenFOAM requires (fixedMeanFvPatchField.C:54,
+    // fixedMeanOutletInletFvPatchField.C:55). The constant forms, a bare value or `constant <value>`, are held;
+    // meanValueForm names any other (a table, a sine, a sub-dictionary) for the refusal of the driver that would update it.
+    bool           hasMeanValue = false;
+    T              meanValue{};
+    std::string    meanValueForm;
+    // copiedFixedValue's `sourceFieldName` (copiedFixedValueFvPatchScalarField.C:54, mandatory)
+    std::string    sourceFieldName;
 };
 
 template <typename T>
@@ -938,6 +959,15 @@ inline std::vector<V> readBoundaryDataList(const std::string& file)
         vals[i] = readFoamValue<V>(ts);
     return vals;   // closing ')' not required by the mapper
 }
+// The fields whose timeVaryingMappedFixedValue patches the running driver interpolates in time at every update of the
+// field (TimeVaryingMappedPatchField::valueAt): a driver that does names them before it reads the field; on any other
+// field, and under any other driver, a boundaryData directory with more than one time is refused (readTimeVaryingMapped)
+inline std::vector<std::string>& timeVaryingMappedTableFields()
+{
+    static std::vector<std::string> fields;
+    return fields;
+}
+
 // Read constant/boundaryData/<patch>/{points, <earliestTime>/<field>}. Steady simpleFoam: the earliest boundaryData
 // time IS the (constant) profile (no time interpolation). The BC then maps these points->faces (nearest).
 template <typename T>
@@ -979,12 +1009,50 @@ inline void readTimeVaryingMapped(
         if (!e.is_directory()) continue;
         try { (void)std::stod(e.path().filename().string()); ++nDirs; } catch (...) {}
     }
-    if (nDirs > 1)
+    // ...unless the driver interpolates this field in time at every update (timeVaryingMappedTableFields): then every time
+    // is read, ascending, and the patch carries the table (TimeVaryingMappedPatchField::setTimeTable).
+    // CONTROL BRAE_CONTROL_TVMAPPED_ONE_TIME=1: the table refused on every field, as before
+    static const bool oneTime = std::getenv("BRAE_CONTROL_TVMAPPED_ONE_TIME") != nullptr;
+    bool tableField = false;
+    for (const std::string& f : timeVaryingMappedTableFields())
+    {
+        tableField = tableField || f == field;
+    }
+    if (nDirs > 1 && tableField && !oneTime)
+    {
+        std::vector<std::pair<double, std::string>> times;
+        for (const auto& e : fs::directory_iterator(bd))
+        {
+            if (!e.is_directory()) continue;
+            try
+            {
+                times.emplace_back(std::stod(e.path().filename().string()), e.path().filename().string());
+            }
+            catch (...) {}
+        }
+        std::sort(times.begin(), times.end());
+        for (std::size_t k = 1; k < times.size(); ++k)
+        {
+            if (!(times[k].first > times[k - 1].first))
+            {
+                throw std::runtime_error(
+                    "brae: timeVaryingMappedFixedValue on patch '" + patchName + "': the boundaryData directories '"
+                    + times[k - 1].second + "' and '" + times[k].second + "' name the same time.");
+            }
+        }
+        for (const auto& t : times)
+        {
+            p.mapTimes.push_back(static_cast<scalar>(t.first));
+            p.mapTimeValues.push_back(readBoundaryDataList<T>(bd + "/" + t.second + "/" + field));
+        }
+    }
+    else if (nDirs > 1)
         throw std::runtime_error(
             "brae: timeVaryingMappedFixedValue on patch '" + patchName + "' has " +
-            std::to_string(nDirs) + " boundaryData time directories. A steady solver would "
-            "interpolate the profile in ITERATION COUNT (MappedFile.C value()); brae holds one "
-            "directory exactly and refuses a table. Keep a single time directory.");
+            std::to_string(nDirs) + " boundaryData time directories, a table OpenFOAM interpolates in the "
+            "run's time at every update (MappedFile.C:655-757; on a steady solver, in ITERATION COUNT). brae "
+            "interpolates it on U under simpleFoam, pimpleFoam, rhoSimpleFoam and interFoam only, and holds "
+            "one directory exactly elsewhere: refused. Keep a single time directory.");
     // OF FATALS when the run time is below the smallest sample time (instant::findRange ->
     // MappedFile.C:593-604); brae used to run silently there. The field's own time dir is t0.
     {
@@ -1000,6 +1068,18 @@ inline void readTimeVaryingMapped(
     p.mapPoints = readBoundaryDataList<vector>(bd + "/points");
     p.mapValues = readBoundaryDataList<T>(bd + "/" + best + "/" + field);
     p.hasMapData = (p.mapPoints.size() == p.mapValues.size() && !p.mapPoints.empty());
+    if (!p.mapTimes.empty())
+    {
+        try
+        {
+            p.mapStartTime = static_cast<scalar>(std::stod(timeP.substr(timeP.rfind('/') + 1)));
+        }
+        catch (...)
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + patchName + "': the field's "
+                                     "directory names no time, and the boundaryData table needs the start time.");
+        }
+    }
 }
 
 // One COMPONENT of a symmTensor field, as a scalar FieldData -- so a `sigma` read from 0/sigma can go
@@ -2222,11 +2302,23 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "jump")
                     {
                         std::string w = ts.next();
-                        if (w == "uniform")
+                        if (w == "uniform" && ts.peek() == "(")
+                        {
+                            // a vector jump (fixedJump or swirlFanVelocity on U): named, refused where the patch is built
+                            p.baffleUnsupported = "a vector `jump`";
+                            if (!skipToSemicolon(ts)) ts.expect(";");
+                        }
+                        else if (w == "uniform")
                         {
                             p.jumpUniform = ts.nextScalar();
                             p.hasJump = true;
                             ts.expect(";");
+                        }
+                        else if (w == "nonuniform" && ts.peek() != "List<scalar>")
+                        {
+                            // a list of vectors (or of anything but scalars): named, refused where the patch is built
+                            p.baffleUnsupported = "a `jump` list of " + ts.peek();
+                            if (!skipToSemicolon(ts)) ts.expect(";");
                         }
                         else if (w == "nonuniform")
                         {
@@ -2261,6 +2353,13 @@ inline FieldData<T> readField(const std::string& path)
                                 const std::string t = ts.next();
                                 depth += (t == "{") ? 1 : (t == "}") ? -1 : 0;
                             }
+                        }
+                        // ...or as OpenFOAM writes a table (Function1::writeData, TableBase): `jumpTable table;` and the
+                        // points in a jumpTableCoeffs sub-dictionary (read below); until that is read the table is missing
+                        else if (w == "table" && ts.peek() == ";")
+                        {
+                            ts.expect(";");
+                            p.fanUnsupported = "`jumpTable table;` with no jumpTableCoeffs entry";
                         }
                         else if (w == "polynomial" || w == "table")
                         {
@@ -2299,6 +2398,70 @@ inline FieldData<T> readField(const std::string& path)
                                                    "table or a constant";
                                 if (!skipToSemicolon(ts)) ts.expect(";");
                             }
+                        }
+                    }
+                    else if (key == "jumpTableCoeffs" && ts.peek() == "{")   // the written table, as p0Coeffs above
+                    {
+                        // `values` (a List of (t v), written with its size), and optionally interpolationScheme (linear,
+                        // TableBase's default) and outOfBounds (clamp, TableBase.C:76); anything else is named
+                        ts.expect("{");
+                        std::vector<std::pair<scalar, scalar>> pts;
+                        bool haveValues = false;
+                        std::string bad;
+                        while (!ts.eof() && ts.peek() != "}")
+                        {
+                            const std::string ck = ts.next();
+                            if (ck == "values")
+                            {
+                                if (isFoamNumber(ts.peek()))
+                                {
+                                    ts.next();   // the list size OpenFOAM writes
+                                }
+                                ts.expect("(");
+                                while (!ts.eof() && ts.peek() != ")")
+                                {
+                                    ts.expect("(");
+                                    const scalar tt = ts.nextScalar();
+                                    const scalar vv = ts.nextScalar();
+                                    ts.expect(")");
+                                    pts.emplace_back(tt, vv);
+                                }
+                                ts.expect(")");
+                                ts.expect(";");
+                                haveValues = true;
+                            }
+                            else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                            {
+                                const std::string v = ts.next();
+                                ts.expect(";");
+                                const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                                if (!okv)
+                                {
+                                    bad = "`jumpTable` with " + ck + " " + v;
+                                }
+                            }
+                            else
+                            {
+                                bad = "`jumpTableCoeffs` entry " + ck;
+                                if (!skipToSemicolon(ts))
+                                {
+                                    ts.expect(";");
+                                }
+                            }
+                        }
+                        ts.expect("}");
+                        if (!bad.empty())
+                        {
+                            p.fanUnsupported = bad;
+                        }
+                        else if (haveValues)
+                        {
+                            if (p.fanUnsupported == "`jumpTable table;` with no jumpTableCoeffs entry")
+                            {
+                                p.fanUnsupported.clear();
+                            }
+                            p.fanJumpTable = Function1::table(std::move(pts));
+                            p.hasFanJumpTable = true;
                         }
                     }
                     else if (key == "mode")   // fan's operating mode
@@ -2540,23 +2703,58 @@ inline FieldData<T> readField(const std::string& path)
                     // ...and codedMixed's, whose dictionary constructor is mixed's (codedMixedFvPatchField.C:167,
                     // mixedFvPatchField.C:113-137): the factory builds it from all three, as a mixed
                     // ...and exprMixed's, which reads it when present (exprMixedFvPatchField.C:172-184)
+                    // ...and directionMixed's (directionMixedFvPatchField.C:73-87)
                     else if (key == "refValue"
                              && (p.type == "mixed" || p.type == "mixedEnergy" || p.type == "codedMixed"
-                                 || p.type == "exprMixed"))
+                                 || p.type == "exprMixed" || p.type == "directionMixed"))
                     {
                         readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
                         p.hasRefValue = true;
+                        ts.expect(";");
+                    }
+                    // fixedMean's and fixedMeanOutletInlet's meanValue (Function1<Type>::New): a bare value or `constant
+                    // <value>` is a Constant (Function1New.C:82-100), and `uniform <value>` the Uniform that derives from
+                    // it (Uniform.H:67), whose leading word Constant's constructor skips (Constant.C:66-69); any other form
+                    // is named for the refusal of the driver that would make the update
+                    else if (key == "meanValue" && (p.type == "fixedMean" || p.type == "fixedMeanOutletInlet"))
+                    {
+                        const std::string w = ts.peek();
+                        const bool bare = w == "(" || isFoamNumber(w);
+                        const bool constantWord = w == "constant" || w == "uniform";
+                        if (constantWord)
+                        {
+                            ts.next();
+                        }
+                        if (bare || constantWord)
+                        {
+                            p.meanValue = readFoamValue<T>(ts);
+                            p.hasMeanValue = true;
+                            ts.expect(";");
+                        }
+                        else
+                        {
+                            p.meanValueForm = (w == "{") ? std::string("a sub-dictionary") : w;
+                            if (!skipToSemicolon(ts))
+                            {
+                                ts.expect(";");
+                            }
+                        }
+                    }
+                    else if (key == "sourceFieldName" && p.type == "copiedFixedValue")
+                    {
+                        p.sourceFieldName = ts.next();
                         ts.expect(";");
                     }
                     else if (key == "valueFraction")
                     {
                         if (p.type == "directionMixed")
                         {
-                            // directionMixed's valueFraction is a symmTensor field
-                            // (directionMixedFvPatchField.H:68), which the scalar read below ends in an unnamed
-                            // std::stod error on (measured: Arrhenius 6712179, all four solvers). The factory has no
-                            // directionMixed either, so the type is named here, where the read would fail first.
-                            throw std::runtime_error("brae: unsupported BC type 'directionMixed' on patch " + p.name);
+                            // directionMixed's valueFraction is a symmTensor field (directionMixedFvPatchField.H:68,
+                            // read at .C:84), which the scalar read below would end in an unnamed std::stod error on
+                            readUniformOrList(ts, p.dmVfUniform, p.dmVfUniformValue, p.dmVfValues);
+                            p.hasDmVf = true;
+                            ts.expect(";");
+                            continue;
                         }
                         // Always a SCALAR field, even on a vector patch (OF blends component-wise with one
                         // fraction), so it cannot go through readValueOrInternal<T>.

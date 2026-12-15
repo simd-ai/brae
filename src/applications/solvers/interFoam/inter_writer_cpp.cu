@@ -956,6 +956,7 @@ void volPatch(
     // them say so; everywhere else a file that sets one is refused rather than written without it.
     const bool writesPatchType = type == "slip" || type == "turbulentIntensityKineticEnergyInlet"
                               || type == "cyclicACMI" || type == "porousBafflePressure"
+                              || type == "fixedJump" || type == "uniformJump" || type == "fan"
                               || type == "permeableAlphaPressureInletOutletVelocity"
                               || type == "fixedGradient" || type == "mixed" || type == "freestream"
                               || type == "outletInlet";
@@ -1431,6 +1432,88 @@ void volPatch(
         // a bool is written as a label (bool.C:60-66)
         keyword(os, 8, "uniformJump");
         os << uniformJump << ";\n";
+    }
+    // fixedJumpFvPatchField.C:243-271: type, patchType (the file's, else cyclic), the OWNER's jump, value; uniformJump's
+    // write adds the owner's jumpTable (uniformJumpFvPatchField.C:128-137), echoed token for token from the start file's
+    // entry (it does not change in a run). relax/jump0/minJump are refused at construction.
+    else if (type == "fixedJump" || type == "uniformJump" || type == "fan")
+    {
+        if (!(type == "fan" ? bc.fanCurve() != nullptr : bc.jumpSpec() != nullptr) || !bc.coupled())
+        {
+            refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
+        }
+        if (type == "fan" && (leaf(*pd, "rpm") || leaf(*pd, "dm")))
+        {
+            refuseWrite(field, p, "a nonDimensional fan's rpm and dm are not written");
+        }
+        if (setsUseImplicit(*pd) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
+        {
+            refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
+        }
+        wordEntry(os, 8, "type", type);
+        wordEntry(os, 8, "patchType", leafWord(*pd, "patchType", "cyclic"));
+        if (p.owner)
+        {
+            const std::vector<T>* jump = bc.coupledJump();
+            if (!jump)
+            {
+                refuseWrite(field, p, "the owner side's patch object carries no jump");
+            }
+            listEntry(os, 8, "jump", *jump, precision);
+        }
+        listEntry(os, 8, "value", value, precision);
+        // fanFvPatchField::write (fanFvPatchField.C:196-210): uniformJump's, then [phi], [rho], mode. The jumpTable token
+        // for token, with the jumpTableCoeffs sub-dictionary OpenFOAM writes a table into (`jumpTable table;`)
+        if ((type == "uniformJump" || type == "fan") && p.owner)
+        {
+            const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
+            if (!toks)
+            {
+                refuseWrite(field, p, "its `jumpTable` is in no form this writer echoes");
+            }
+            std::string tokens;
+            for (const std::string& t : *toks)
+            {
+                tokens += (tokens.empty() ? "" : " ") + t;
+            }
+            keyword(os, 8, "jumpTable");
+            os << tokens << ";\n";
+            for (const auto& sd : pd->subs)
+            {
+                if (sd.first != "jumpTableCoeffs")
+                {
+                    continue;
+                }
+                os << "        jumpTableCoeffs\n        {\n";
+                for (const auto& l : sd.second.leaves)
+                {
+                    std::string ct;
+                    for (const std::string& t : l.second)
+                    {
+                        ct += (ct.empty() ? "" : " ") + t;
+                    }
+                    os << "            " << l.first << " " << ct << ";\n";
+                }
+                os << "        }\n";
+            }
+        }
+        if (type == "fan")
+        {
+            for (const char* k : {"phi", "rho"})
+            {
+                const std::string w = leafWord(*pd, k, k);
+                if (w != k)
+                {
+                    wordEntry(os, 8, k, w);
+                }
+            }
+            // the operating mode: the file's, else uniformJump's switch picks it (fanFvPatchField.C:83-107)
+            const FanCurve* fc = bc.fanCurve();
+            const char* mode = fc->mode == FanCurve::Mode::UniformVelocity ? "uniformVelocity"
+                             : fc->mode == FanCurve::Mode::VolFlowRate     ? "volumeFlowRate"
+                                                                            : "velocity";
+            wordEntry(os, 8, "mode", mode);
+        }
     }
     // prghPermeableAlphaTotalPressureFvPatchScalarField.C:262-278 over mixedFvPatchField.C:315-323: type,
     // refValue, refGradient, valueFraction, source, value, [phi], [rho], [U], [alpha], [alphaMin], p. Its
@@ -2299,6 +2382,48 @@ void volPatch(
             refuseWrite(field, p, "fixedNormalInletOutletVelocity is a vector condition");
         }
     }
+    // directionMixedFvPatchField.C:204-211: fvPatchField's write (type, [patchType]: transformFvPatchField's dictionary
+    // constructor runs readDict, transformFvPatchField.C:58-67), refValue, refGradient, valueFraction, value. None of the
+    // three changes after the constructor (no updateCoeffs of its own), so the patch object's are the file's.
+    else if (type == "directionMixed")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const auto* dm = dynamic_cast<const DirectionMixedPatchField*>(&bc);
+            if (!dm)
+            {
+                refuseWrite(field, p, "it is not built as directionMixed");
+            }
+            const std::vector<symmTensor>& vf = dm->directionValueFraction();
+            bool uniformVf = !vf.empty();
+            for (std::size_t i = 1; uniformVf && i < vf.size(); ++i)
+            {
+                uniformVf = vf[i].xx == vf[0].xx && vf[i].xy == vf[0].xy && vf[i].xz == vf[0].xz
+                         && vf[i].yy == vf[0].yy && vf[i].yz == vf[0].yz && vf[i].zz == vf[0].zz;
+            }
+            if (!uniformVf)
+            {
+                refuseWrite(field, p, "its valueFraction is not uniform; brae writes a uniform symmTensor only");
+            }
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            listEntry(os, 8, "refValue", dm->directionRefValue(), precision);
+            listEntry(os, 8, "refGradient", dm->directionRefGrad(), precision);
+            keyword(os, 8, "valueFraction");
+            os << "uniform (" << fmt(vf[0].xx, precision) << " " << fmt(vf[0].xy, precision) << " "
+               << fmt(vf[0].xz, precision) << " " << fmt(vf[0].yy, precision) << " " << fmt(vf[0].yz, precision)
+               << " " << fmt(vf[0].zz, precision) << ");\n";
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, "directionMixed is carried on a vector field only");
+        }
+    }
     else if (type == "partialSlip" || type == "fixedNormalSlip")
     {
         if constexpr (std::is_same<T, vector>::value)
@@ -2490,6 +2615,41 @@ void volPatch(
         }
         scalarEntry(os, 8, "inletAreaRatio", st.inletAreaRatio, precision);
         scalarEntry(os, 8, "inletDischargeCoefficient", st.inletDischargeCoefficient, precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // timeVaryingMappedFixedValue (timeVaryingMappedFixedValueFvPatchField.C:194-202): fvPatchField's write, the
+    // MappedFile's entries (MappedFile.C:774-819: fieldTable, points, mapMethod, setAverage, perturb, the filter pair,
+    // offset), then the value the last update set. The entries are inputs the run does not change: echoed as the
+    // start's file gives them; the boundaryData stays in constant/
+    else if (type == "timeVaryingMappedFixedValue")
+    {
+        wordEntry(os, 8, "type", type);
+        for (const char* k : {"fieldTable", "points", "mapMethod", "setAverage", "perturb", "filterRadius",
+                              "filterSweeps", "offset"})
+        {
+            if (pd->subDict(k))
+            {
+                refuseWrite(field, p, std::string("its `") + k + "` is a dictionary, not written");
+            }
+            std::string joined;
+            bool found = false;
+            for (const auto& l : pd->leaves)
+            {
+                if (l.first == k)
+                {
+                    found = true;
+                    joined.clear();
+                    for (const std::string& t : l.second)
+                    {
+                        joined += (joined.empty() ? "" : " ") + t;
+                    }
+                }
+            }
+            if (found)
+            {
+                wordEntry(os, 8, k, joined);
+            }
+        }
         listEntry(os, 8, "value", value, precision);
     }
     else

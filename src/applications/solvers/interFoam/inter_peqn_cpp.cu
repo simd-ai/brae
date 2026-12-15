@@ -1057,6 +1057,20 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
             p_rgh.boundary[pi]->setOwnerJump(jump);
             p_rgh.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(jump);
         }
+        // ...and uniformJump's, its table at the step's time (uniformJumpFvPatchField.C:111-125)
+        updateUniformJumps(p_rgh.boundary, patches);
+        // ...and a fan's, its curve at the owner's flux as it stands (fanFvPatchFields.C:44-161, a volumetric phi: no rho,
+        // and no rho on the jump, which is the table's in p_rgh's units). CONTROL BRAE_CONTROL_FAN_JUMP_IGNORED=1: none
+        static const bool fanIgnored = std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") != nullptr;
+        for (std::size_t pi = 0; pi < patches.size() && !fanIgnored; ++pi)
+        {
+            const FanCurve* fc = p_rgh.boundary[pi]->fanCurve();
+            if (!patches[pi].owner || !fc || !p_rgh.boundary[pi]->coupled()) continue;
+            const std::vector<scalar> jump = fc->jump(
+                patches[pi], namedPatchFlux("phi", pi, patches[pi].name, phi, in.rhoPhi));
+            p_rgh.boundary[pi]->setOwnerJump(jump);
+            p_rgh.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(jump);
+        }
         if (in.taps)
         {
             // jumpBnd is this corrector's, jumpHistory is every corrector's by design -- it is the

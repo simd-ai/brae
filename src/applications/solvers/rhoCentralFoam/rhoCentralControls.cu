@@ -173,7 +173,11 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
     if (field == "U")
         return t == "noSlip" || t == "movingWallVelocity" || t == "pressureInletOutletVelocity"
             || t == "rotatingWallVelocity" || t == "surfaceNormalFixedValue" || t == "uniformNormalFixedValue"
-            || t == "flowRateInletVelocity" || t == "freestreamVelocity" || t == "freestream";
+            || t == "flowRateInletVelocity" || t == "freestreamVelocity" || t == "freestream"
+            // directionMixed: refValue, refGradient and valueFraction fixed at construction, no updateCoeffs of its own
+            // (directionMixedFvPatchField.C:73-87); every U.correctBoundaryConditions() only evaluates it, which the shared
+            // boundary does per component (deviceVectorBoundaryArrays, a 0/1 diagonal valueFraction)
+            || t == "directionMixed";
     if (field == "p")
         return t == "totalPressure" || t == "freestreamPressure" || t == "uniformDensityHydrostaticPressure"
             || t == "uniformTotalPressure" || t == "rotatingTotalPressure" || t == "syringePressure"
@@ -189,6 +193,13 @@ std::string refusedSharedType(const std::string& t)
     const struct { const char* type; const char* why; } table[] = {
         {"advective", "its refValue and valueFraction from the old-time patch values and the flux at every updateCoeffs "
                       "(advectiveFvPatchField.C:171-319); this solver ports that update for waveTransmissive on p only"},
+        {"activeBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic pair by the "
+                                 "open fraction (activeBaffleVelocityFvPatchVectorField.C:214-286), a change of the "
+                                 "mesh's geometry within the run; the factory refuses it on every solver"},
+        {"activePressureForceBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic "
+                                              "pair by the open fraction (activePressureForceBaffleVelocityFvPatch"
+                                              "VectorField.C:242-354), a change of the mesh's geometry within the "
+                                              "run; the factory refuses it on every solver"},
         {"atmBoundaryLayerInletVelocity", "an inletOutlet on phi in OpenFOAM (atmBoundaryLayerInletVelocityFvPatch"
                                           "VectorField.C:62-79, 111-121) whose profile, initABL start and flux switch "
                                           "this solver's inletOutlet switch does not carry; its row needs "
@@ -212,6 +223,11 @@ std::string refusedSharedType(const std::string& t)
         {"fixedMean", "the mean is re-imposed on the cells at every updateCoeffs (fixedMeanFvPatchField.C), which this "
                       "solver does not update"},
         {"mapped", "the sampled values are re-mapped at every updateCoeffs, which this solver does not update"},
+        {"fixedMeanOutletInlet", "its refValue is the cells' values held to an area-weighted mean at every updateCoeffs "
+                                 "(fixedMeanOutletInletFvPatchField.C:107-136), on T through mixedEnergy's Tw.evaluate(), "
+                                 "which this solver does not update"},
+        {"copiedFixedValue", "a copy of another field's patch values at every updateCoeffs "
+                             "(copiedFixedValueFvPatchScalarField.C:95-108), which this solver does not make"},
         {"outletInlet", "this solver switches it on p only (isAcceptedSharedType); on U the start of its faces before "
                         ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
         {"permeableAlphaPressureInletOutletVelocity", "its refValue from phi at every updateCoeffs, which this solver "
@@ -269,7 +285,7 @@ std::string refusedSharedType(const std::string& t)
         return "a mesh-motion solver's cellMotionU condition, not one of U, p or T";
     const char* coupled[] = {
         "cyclic", "cyclicACMI", "cyclicAMI", "cyclicPeriodicAMI", "cyclicSlip", "nonuniformTransformCyclic", "fan",
-        "porousBafflePressure"};
+        "porousBafflePressure", "fixedJump", "uniformJump", "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity"};
     for (const char* n : coupled)
         if (t == n) return "a coupled pair's condition: the central fluxes' directed interpolation takes the neighbour "
                            "cell across the pair, which this solver's flux assembly does not carry (ARCHITECTURE.md "

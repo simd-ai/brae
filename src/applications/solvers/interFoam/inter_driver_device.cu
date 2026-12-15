@@ -2933,6 +2933,8 @@ RunReport runInterFoamDevice(
         // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh), as the host
         // driver does at the same point
         updateUniformFixedValueTables(f.U, stepTime);
+        // ...and a timeVaryingMappedFixedValue, its first mapped value or its boundaryData table at this time
+        updateTimeVaryingMappedU(f.U, stepTime);
         // ...and the time uniformTotalPressure's p0 and rotatingTotalPressure's omega read at this step's pressure
         // assemblies (uniformTotalPressureFvPatchScalarField.C:151, rotatingTotalPressureFvPatchScalarField.C:108), and
         // the deltaT syringePressure and plenumPressure integrate their state over
@@ -4057,6 +4059,20 @@ RunReport runInterFoamDevice(
             const std::vector<scalar> jump = f.p_rgh.boundary[pi]->porousBaffleJump(
                 namedPatchFlux(f.p_rgh.boundary[pi]->fluxName(), pi, fvp[pi].name, f.phi, &f.rhoPhi),
                 f.nuBnd[pi], f.rhoBnd[pi]);
+            f.p_rgh.boundary[pi]->setOwnerJump(jump);
+            f.p_rgh.boundary[static_cast<std::size_t>(fvp[pi].nbrPatch)]->setOwnerJump(jump);
+        }
+        // ...and uniformJump's, its table at the step's time (uniformJumpFvPatchField.C:111-125), as the host pEqn does
+        updateUniformJumps(f.p_rgh.boundary, fvp);
+        // ...and a fan's, its curve at the owner's flux as it stands (fanFvPatchFields.C:44-161), as the host pEqn does.
+        // CONTROL BRAE_CONTROL_FAN_JUMP_IGNORED=1: none
+        static const bool fanIgnored = std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") != nullptr;
+        for (std::size_t pi = 0; pi < fvp.size() && !fanIgnored; ++pi)
+        {
+            const FanCurve* fc = f.p_rgh.boundary[pi]->fanCurve();
+            if (!fvp[pi].owner || !fc || !f.p_rgh.boundary[pi]->coupled()) continue;
+            const std::vector<scalar> jump = fc->jump(
+                fvp[pi], namedPatchFlux("phi", pi, fvp[pi].name, f.phi, &f.rhoPhi));
             f.p_rgh.boundary[pi]->setOwnerJump(jump);
             f.p_rgh.boundary[static_cast<std::size_t>(fvp[pi].nbrPatch)]->setOwnerJump(jump);
         }
