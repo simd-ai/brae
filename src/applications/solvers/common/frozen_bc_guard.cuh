@@ -27,7 +27,11 @@ inline void refuseFrozenPerStepBC(
     // the pressure-driven velocity inlets (PressureFluxVelocityPatchField): kept where the driver hands U's patches
     // the flux at every update -- DeviceSimpleSolver::updatePressureFluxU on simpleFoam's, pimpleFoam's and
     // rhoSimpleFoam's default paths, pushFluxToPatches on interFoam's
-    bool                 fluxVelocityMaintained = false)
+    bool                 fluxVelocityMaintained = false,
+    // fan and fanPressure on p: kept where the driver runs DeviceSimpleSolver's pressure corrector with their updates wired
+    // (computeFanJump/applyFanJump for the fan's jump, setFanPressure for fanPressure's p0) -- gpuSimpleFoam's; under
+    // rhoSimpleFoam the solver itself refuses the mass-flux forms by name (DeviceSimpleSolver::setCompressible)
+    bool                 fanMaintained = false)
 {
     for (const auto& b : fd.boundary)
     {
@@ -60,8 +64,8 @@ inline void refuseFrozenPerStepBC(
                 "updateCoeffs. simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths and interFoam maintain it; "
                 "this driver does not. Refusing rather than freezing the boundary.");
         }
-        // fan: its jump is recomputed from the curve at every pressure assembly (fanFvPatchFields.C:45-161), which only
-        // gpuPimpleFoam's device path does (DeviceSimpleSolver::updateFanJump); no caller of this guard maintains it
+        // fan: its jump is recomputed from the curve at every pressure assembly (fanFvPatchFields.C:45-161), which
+        // DeviceSimpleSolver does (computeFanJump) on gpuPimpleFoam's path and on gpuSimpleFoam's (fanMaintained)
         // advective: its refValue and valueFraction are rebuilt from the old-time patch values and the flux at every
         // updateCoeffs (advectiveFvPatchField.C:171-319), which only gpuPimpleFoam's device path does, on U
         // (DeviceSimpleSolver::updateAdvective); on a steady driver OpenFOAM itself stops at that updateCoeffs.
@@ -70,8 +74,8 @@ inline void refuseFrozenPerStepBC(
         // (turbulentDFSEMInletFvPatchVectorField.C:870-953)
         const bool frozen =
             b.type == "fixedMean"
-         || b.type == "fanPressure"
-         || b.type == "fan"
+         || (b.type == "fanPressure" && !fanMaintained)
+         || (b.type == "fan" && !fanMaintained)
          || b.type == "advective"
          || b.type == "turbulentDigitalFilterInlet"
          || b.type == "turbulentDFSEMInlet"
@@ -90,9 +94,8 @@ inline void refuseFrozenPerStepBC(
                 "exprFixedValueFvPatchField / "
                 "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField). "
                 "gpuPimpleFoam maintains these per step (the last three on U only), and "
-                "gpuSimpleFoam maintains the coded and expression pairs; this driver does not. Refusing rather than "
-                "freezing the "
-                "boundary.");
+                "gpuSimpleFoam maintains the coded and expression pairs, fan and fanPressure; this driver does not. "
+                "Refusing rather than freezing the boundary.");
     }
 }
 

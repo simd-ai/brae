@@ -1887,13 +1887,18 @@ InterFields buildInterFields(const std::string&          caseDir,
     // fanPressure IS maintained here (inter_fan_pressure_cpp.cuh): claimed before the guard, which refuses it for
     // every driver that leaves p0 where the file put it
     const std::vector<ClaimedFanPressure> fanClaims = claimFanPressure(prghData, startDir + "/p_rgh", patches);
-    refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false);
+    // a fan's jump IS maintained here too: both loops' pressure assemblies set it from the curve (inter_peqn_cpp.cu,
+    // inter_driver_device.cu), so the guard is told this driver keeps fan and fanPressure
+    refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/false,
+                          /*fanMaintained=*/true);
     refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
     {
         // rotatingTotalPressure's rotation on p_rgh is carried by both loops' totalPressure update (the patch object's
         // updateFromPatchVelocity, at the time setPressureFamilyTime gives it), so the factory is told this driver builds it
-        PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure,
+        // ...and fixedJump's and uniformJump's jump on a cyclic pair (JumpCyclicPatchField, updateUniformJumps)
+        PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
+                                    | carriesJumpCyclic,
                                     std::function<scalar()>([&startDir]()
                                     {
                                         return startTimeOf(startDir);

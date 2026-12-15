@@ -189,6 +189,13 @@ std::string refusedSharedType(const std::string& t)
     const struct { const char* type; const char* why; } table[] = {
         {"advective", "its refValue and valueFraction from the old-time patch values and the flux at every updateCoeffs "
                       "(advectiveFvPatchField.C:171-319); this solver ports that update for waveTransmissive on p only"},
+        {"activeBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic pair by the "
+                                 "open fraction (activeBaffleVelocityFvPatchVectorField.C:214-286), a change of the "
+                                 "mesh's geometry within the run; the factory refuses it on every solver"},
+        {"activePressureForceBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic "
+                                              "pair by the open fraction (activePressureForceBaffleVelocityFvPatch"
+                                              "VectorField.C:242-354), a change of the mesh's geometry within the "
+                                              "run; the factory refuses it on every solver"},
         {"atmBoundaryLayerInletVelocity", "an inletOutlet on phi in OpenFOAM (atmBoundaryLayerInletVelocityFvPatch"
                                           "VectorField.C:62-79, 111-121) whose profile, initABL start and flux switch "
                                           "this solver's inletOutlet switch does not carry; its row needs "
@@ -269,7 +276,7 @@ std::string refusedSharedType(const std::string& t)
         return "a mesh-motion solver's cellMotionU condition, not one of U, p or T";
     const char* coupled[] = {
         "cyclic", "cyclicACMI", "cyclicAMI", "cyclicPeriodicAMI", "cyclicSlip", "nonuniformTransformCyclic", "fan",
-        "porousBafflePressure"};
+        "porousBafflePressure", "fixedJump", "uniformJump", "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity"};
     for (const char* n : coupled)
         if (t == n) return "a coupled pair's condition: the central fluxes' directed interpolation takes the neighbour "
                            "cell across the pair, which this solver's flux assembly does not carry (ARCHITECTURE.md "

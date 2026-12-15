@@ -1958,6 +1958,10 @@ private:
     struct FanPair
     {
         FanCurve            curve;
+        // fixedJump, uniformJump or porousBafflePressure on the pair in place of a fan (the owner's JumpCyclicSpec): the
+        // same pJump_ carries it, computed by its own rule (computeFanJump)
+        bool                isFan = true;
+        JumpCyclicSpec      spec;
         label               ownPatch = -1;
         label               nbrPatch = -1;
         label               ownStart = 0;
@@ -1976,6 +1980,11 @@ private:
     // calcFanJump (fanFvPatchFields.C:45-161) reads `phi` as the pressure assembly finds it -- the previous corrector's
     // flux -- which brae's cyc_.phi holds only until phiHbyA replaces it. So it is computed at the corrector's top ...
     void computeFanJump();
+    // the OWNER's jump of a uniformJump or porousBafflePressure pair (JumpCyclicSpec) at this pressure assembly, from the
+    // time or from the pair's flux phip as computeFanJump finds it
+    std::vector<scalar> jumpPairJump(
+        const FanPair& f,
+        const std::vector<scalar>& phip) const;
     // ... and applied where OpenFOAM's fvm::laplacian(rAtU, p) runs p's updateCoeffs (fvMatrix.C:396): the momentum
     // predictor's grad(p) and the SIMPLEC snGrad(p) before it read the previous jump. True when a value moved.
     bool applyFanJump();

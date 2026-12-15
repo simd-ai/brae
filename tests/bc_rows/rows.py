@@ -794,7 +794,7 @@ TYPES = {
     'prghPermeableAlphaTotalPressure': ('any', b_prgh_permeable_total, 'interFoam', False),
     'permeableAlphaPressureInletOutletVelocity': ('any', b_permeable_alpha_piov,
                                                   'simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam', False),
-    'fanPressure': ('any', b_fan_pressure, 'pimpleFoam interFoam rhoCentralFoam', False),
+    'fanPressure': ('any', b_fan_pressure, 'simpleFoam pimpleFoam interFoam rhoCentralFoam', False),
 }
 
 

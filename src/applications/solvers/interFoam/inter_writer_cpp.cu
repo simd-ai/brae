@@ -956,6 +956,7 @@ void volPatch(
     // them say so; everywhere else a file that sets one is refused rather than written without it.
     const bool writesPatchType = type == "slip" || type == "turbulentIntensityKineticEnergyInlet"
                               || type == "cyclicACMI" || type == "porousBafflePressure"
+                              || type == "fixedJump" || type == "uniformJump" || type == "fan"
                               || type == "permeableAlphaPressureInletOutletVelocity"
                               || type == "fixedGradient" || type == "mixed" || type == "freestream"
                               || type == "outletInlet";
@@ -1431,6 +1432,88 @@ void volPatch(
         // a bool is written as a label (bool.C:60-66)
         keyword(os, 8, "uniformJump");
         os << uniformJump << ";\n";
+    }
+    // fixedJumpFvPatchField.C:243-271: type, patchType (the file's, else cyclic), the OWNER's jump, value; uniformJump's
+    // write adds the owner's jumpTable (uniformJumpFvPatchField.C:128-137), echoed token for token from the start file's
+    // entry (it does not change in a run). relax/jump0/minJump are refused at construction.
+    else if (type == "fixedJump" || type == "uniformJump" || type == "fan")
+    {
+        if (!(type == "fan" ? bc.fanCurve() != nullptr : bc.jumpSpec() != nullptr) || !bc.coupled())
+        {
+            refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
+        }
+        if (type == "fan" && (leaf(*pd, "rpm") || leaf(*pd, "dm")))
+        {
+            refuseWrite(field, p, "a nonDimensional fan's rpm and dm are not written");
+        }
+        if (setsUseImplicit(*pd) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
+        {
+            refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
+        }
+        wordEntry(os, 8, "type", type);
+        wordEntry(os, 8, "patchType", leafWord(*pd, "patchType", "cyclic"));
+        if (p.owner)
+        {
+            const std::vector<T>* jump = bc.coupledJump();
+            if (!jump)
+            {
+                refuseWrite(field, p, "the owner side's patch object carries no jump");
+            }
+            listEntry(os, 8, "jump", *jump, precision);
+        }
+        listEntry(os, 8, "value", value, precision);
+        // fanFvPatchField::write (fanFvPatchField.C:196-210): uniformJump's, then [phi], [rho], mode. The jumpTable token
+        // for token, with the jumpTableCoeffs sub-dictionary OpenFOAM writes a table into (`jumpTable table;`)
+        if ((type == "uniformJump" || type == "fan") && p.owner)
+        {
+            const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
+            if (!toks)
+            {
+                refuseWrite(field, p, "its `jumpTable` is in no form this writer echoes");
+            }
+            std::string tokens;
+            for (const std::string& t : *toks)
+            {
+                tokens += (tokens.empty() ? "" : " ") + t;
+            }
+            keyword(os, 8, "jumpTable");
+            os << tokens << ";\n";
+            for (const auto& sd : pd->subs)
+            {
+                if (sd.first != "jumpTableCoeffs")
+                {
+                    continue;
+                }
+                os << "        jumpTableCoeffs\n        {\n";
+                for (const auto& l : sd.second.leaves)
+                {
+                    std::string ct;
+                    for (const std::string& t : l.second)
+                    {
+                        ct += (ct.empty() ? "" : " ") + t;
+                    }
+                    os << "            " << l.first << " " << ct << ";\n";
+                }
+                os << "        }\n";
+            }
+        }
+        if (type == "fan")
+        {
+            for (const char* k : {"phi", "rho"})
+            {
+                const std::string w = leafWord(*pd, k, k);
+                if (w != k)
+                {
+                    wordEntry(os, 8, k, w);
+                }
+            }
+            // the operating mode: the file's, else uniformJump's switch picks it (fanFvPatchField.C:83-107)
+            const FanCurve* fc = bc.fanCurve();
+            const char* mode = fc->mode == FanCurve::Mode::UniformVelocity ? "uniformVelocity"
+                             : fc->mode == FanCurve::Mode::VolFlowRate     ? "volumeFlowRate"
+                                                                            : "velocity";
+            wordEntry(os, 8, "mode", mode);
+        }
     }
     // prghPermeableAlphaTotalPressureFvPatchScalarField.C:262-278 over mixedFvPatchField.C:315-323: type,
     // refValue, refGradient, valueFraction, source, value, [phi], [rho], [U], [alpha], [alphaMin], p. Its

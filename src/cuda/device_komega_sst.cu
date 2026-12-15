@@ -1296,8 +1296,9 @@ void deviceKOmegaSSTCorrect(
         if (nB > 0) nuFromMuRhoK<<<nBlocks(nB), TPB>>>(nB, phiBnd.data(), rhoBnd->data(), phiVolBnd.data());
         cudaCheck(cudaGetLastError(), "phiVolBnd");
         deviceDiv(dm, phiVolInt, phiVolBnd, divU);
-        if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);
-        if (cyc && cyc->n) interfaceAddDiv(*cyc, dm.V, divU);
+        // ...and the pair's faces, whose flux is the MASS flux too (interfaceAddDivVolumetric)
+        if (ami && ami->n) interfaceAddDivVolumetric(*ami, *rho, dm.V, divU);
+        if (cyc && cyc->n) interfaceAddDivVolumetric(*cyc, *rho, dm.V, divU);
     }
     else if (divUAbsolute)
     {

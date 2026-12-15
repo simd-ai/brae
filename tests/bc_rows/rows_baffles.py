@@ -50,12 +50,19 @@ def jump_arm(fx, jump):
 
 
 def b_uniform_jump(fx, base):
-    """a fixed pressure jump across the baffle, 20 % of the inlet's dynamic head (uniformJumpFvPatchField.C, its
-    jumpTable). Wrong: the baffle with no jump"""
+    """a pressure jump across the baffle, a Function1 of time (uniformJumpFvPatchField.C:111-125, its jumpTable), zero
+    until the first update (its constructor reads no `jump`, :59-83): a ramp to 40 % of the inlet's dynamic head at the
+    end. Wrong: the baffle with no jump"""
     u = rows.u_speed(fx)
     rho = 1.0 if fx['fluid'] == 'incompressible' else (1000.0 if fx['fluid'] == 'twoPhase' else 1.16)
     dp = 0.2 * 0.5 * rho * u * u
-    a = jump_arm(fx, 'type uniformJump; patchType cyclic; jumpTable constant %r; value uniform 0;' % -dp)
+    # a ramp in time from no jump at the start to twice the 20 % at the end, so the restart reads the time; the patch's
+    # `value` the fixture's own pressure level (a jump patch's value read as 0 Pa made rhoSimpleFoam's rho zero on the
+    # baffle at the start, rows_jump.py)
+    steps = 200 if fx['fluid'] == 'supersonic' else 20
+    t_end = steps * (fixtures.time_step(fx) if fx['transient'] else 1)
+    a = jump_arm(fx, 'type uniformJump; patchType cyclic; jumpTable table ((0 0) (%r %r)); value %s;'
+                 % (t_end, -2 * dp, base[rows.pressure(fx)]['internal']))
     return [a], {'mesh_utils': ['createBaffles -overwrite']}
 
 
@@ -64,7 +71,8 @@ def b_porous_baffle(fx, base):
     times rho on a pressure in Pa: I*length = 0.2 makes the inertial part 20 % of the dynamic head, D = 1e5 adds a viscous
     part of about 2 % (D 2, I 100 made it ten dynamic heads and pimpleFoam diverged, measured). Wrong: the baffle with no
     jump"""
-    jump = 'type porousBafflePressure; patchType cyclic; D 1e5; I 2; length 0.1; jump uniform 0; value uniform 0;'
+    jump = ('type porousBafflePressure; patchType cyclic; D 1e5; I 2; length 0.1; jump uniform 0; value %s;'
+            % base[rows.pressure(fx)]['internal'])
     return [jump_arm(fx, jump)], {'mesh_utils': ['createBaffles -overwrite']}
 
 

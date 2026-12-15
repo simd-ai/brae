@@ -166,6 +166,13 @@ void deviceAmiFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& Hx, const DeviceB
 void deviceAmiFaceValue(const DeviceAMI& ami, const DeviceBuffer<scalar>& cell, DeviceBuffer<scalar>& out);
 // continuity: div[own] += phi[i]/V.
 void deviceAmiAddDiv(const DeviceAMI& ami, const DeviceBuffer<scalar>& V, DeviceBuffer<scalar>& div);
+// ...and the divergence of the VOLUMETRIC flux where the interface carries a MASS flux: phi/fvc::interpolate(rho) on its
+// faces (compressibleTurbulenceModel.C:65-75), rho on the faces as deviceAmiFaceValue interpolates it
+void deviceAmiAddDivVolumetric(
+    const DeviceAMI& ami,
+    const DeviceBuffer<scalar>& rho,
+    const DeviceBuffer<scalar>& V,
+    DeviceBuffer<scalar>& div);
 // epsilon setValues: zero the interface off-diagonal for wall-cell owners (their eps is fixed = eps0).
 void deviceAmiZeroWallIfCoeff(DeviceAMI& ami, const DeviceBuffer<label>& isWallCell);
 // gaussGrad (scalar psi): grad[own] += Sf*(w*psi[own]+(1-w)*interp(psi))/V.

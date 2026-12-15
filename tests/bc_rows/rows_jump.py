@@ -1,0 +1,254 @@
+"""The jump conditions of unit U03 (Phase 2): the cyclic baffles whose pressure (or velocity) jumps across them, and the
+baffles that open. rows.py reads TYPES here (unit_types); uniformJump and porousBafflePressure are rows_baffles.py's.
+
+THE BAFFLE. As rows_baffles.py cuts it: createBaffles -overwrite with a searchableSurface plate at x = 1.001, so the 16
+faces at x = 1 become the cyclic pair `baffle_master` / `baffle_slave` (master the owner, the lower patch index). The
+condition is the patch field of its field there (patchFields), every other field the plain cyclic createBaffles gives it.
+The AMI jumps sit on the cyclicAMI cut of rows_coupled.py instead (the channel cut at x = 1 into blocks of 16 and 12
+cells across, `ami_a` the owner): the AMI weights carry the neighbour, and the jump is added after them
+(jumpCyclicAMIFvPatchField.C:96-133).
+
+A jump patch's `value` is the fixture's own pressure level: OpenFOAM reads it (readValueEntry) and builds the thermo on
+it, so `value uniform 0` on a pressure in Pa made rho zero on the baffle at the start, and porousBafflePressure's
+Un = phi/(magSf rho) infinite (rhoSimpleFoam's jump reached -1e300 by step 20, measured).
+
+THE WRONG FORM of every jump is the same baffle with no jump on that field (a plain cyclic, or cyclicAMI), the form a
+port that ignored the condition would run (the user's decision D5, 2026-12-14). The opening baffles' wrong form is the
+wall left a plain wall (noSlip), the areas never rescaled.
+"""
+import fixtures
+import rows
+import rows_coupled
+
+
+def p_level(fx, base):
+    """the pressure field's internal value, the level a jump patch's `value` starts at"""
+    return base[rows.pressure(fx)]['internal']
+
+
+def head(fx):
+    """the inlet's dynamic head in the units of the fixture's pressure field: kinematic in the incompressible solvers,
+    Pa in the others (water's density in interFoam's p_rgh)"""
+    u = rows.u_speed(fx)
+    rho = {'incompressible': 1.0, 'twoPhase': 1000.0}.get(fx['fluid'], 1.16)
+    return 0.5 * rho * u * u
+
+
+def baffles_dict(entries):
+    """createBaffles' dictionary (rows_baffles.baffles_dict) with several fields' patchFields: entries {field: text}"""
+    body = '\n'.join('                %s { %s }' % (f, e) for f, e in sorted(entries.items()))
+    return fixtures.header('dictionary', 'createBafflesDict') + """
+internalFacesOnly true;
+
+baffles
+{
+    baffle
+    {
+        type        searchableSurface;
+        surface     plate;
+        origin      (1.001 -1 -1);
+        span        (0 3 3);
+
+        patchPairs
+        {
+            type            cyclic;
+
+            patchFields
+            {
+%s
+            }
+        }
+    }
+}
+""" % body
+
+
+def baffle_arm(fx, field, right, wrong, name=None):
+    """the arm: `right` (the condition's entry) on `field` across the baffle, `wrong` in its place in the wrong form"""
+    a = rows.arm(name or (field + '_baffle'), field, 'baffle_master', [], [])
+    a['system'] = {'createBafflesDict': baffles_dict({field: right})}
+    a['wrong_system'] = {'createBafflesDict': baffles_dict({field: wrong})}
+    return a
+
+
+BAFFLES = {'mesh_utils': ['createBaffles -overwrite']}
+
+
+def b_fixed_jump(fx, base):
+    """a fixed pressure jump across the baffle, read once on the owner side (fixedJumpFvPatchField.C:67-100: `jump`
+    MUST_READ) and held: 20 % of the inlet's dynamic head, a drop in the flow's direction. Wrong: the baffle with no
+    jump"""
+    pf = rows.pressure(fx)
+    jump = 'type fixedJump; patchType cyclic; jump uniform %r; value %s;' % (-0.2 * head(fx), p_level(fx, base))
+    return [baffle_arm(fx, pf, jump, 'type cyclic;')], dict(BAFFLES)
+
+
+def b_fan(fx, base):
+    """a fan across the baffle: its pressure rise read off the curve of the face's normal velocity at every pressure
+    assembly (fanFvPatchFields.C:45-161, mode velocity; a mass flux divided by the patch's rho), from zero until the
+    first (fanFvPatchField.C:74-127 reads no `jump`). The curve falls with the flow, 40 % of the dynamic head at rest and
+    20 % at the inlet's speed, so its slope acts. Wrong: the baffle with no jump
+
+    interFoam's slope is a tenth of that: its baffle passes air, whose face velocity answers a jump a thousand times
+    faster than the water the head is reckoned in, and the jump is lagged a corrector, so the full slope fed back
+    unstably. Measured on OpenFOAM alone, PCG against GAMG at the same 1e-12: U moved 2.6e-04 by step 20 at the full
+    slope (brae was 1.4e-04 from OpenFOAM), 5.4e-10 at a tenth"""
+    pf = rows.pressure(fx)
+    dp = 0.2 * head(fx)
+    u = rows.u_speed(fx)
+    slope = -dp / u
+    if fx['fluid'] == 'twoPhase':
+        slope = 0.1 * slope
+    jump = 'type fan; patchType cyclic; jumpTable polynomial 2((%r 0) (%r 1)); value %s;' % (
+        2 * dp, slope, p_level(fx, base))
+    return [baffle_arm(fx, pf, jump, 'type cyclic;')], dict(BAFFLES)
+
+
+def ami_arm(fx, base, right):
+    """the cyclicAMI cut of rows_coupled.py, every field cyclicAMI on it but the pressure, which takes `right` on the
+    owner `ami_a` (with its jump) and on `ami_b`; the wrong form a plain cyclicAMI there too"""
+    pf = rows.pressure(fx)
+    e = rows_coupled.values(base, 'ami_a', 'cyclicAMI') + rows_coupled.values(base, 'ami_b', 'cyclicAMI')
+    e = [x for x in e if x[0] != pf]
+    level = p_level(fx, base)
+    owner, other = right
+    e += [(pf, 'ami_a', owner + ' value %s;' % level), (pf, 'ami_b', other + ' value %s;' % level)]
+    w = [(pf, side, 'type cyclicAMI; value %s;' % level) for side in ('ami_a', 'ami_b')]
+    a = rows.arm(pf + '_ami', pf, 'ami_a', e, w)
+    a['system'] = {'blockMeshDict': rows_coupled.ami_cut_mesh(True)}
+    a['wrong_system'] = {'blockMeshDict': rows_coupled.ami_cut_mesh(True)}
+    return a
+
+
+def b_fixed_jump_ami(fx, base):
+    """a fixed pressure jump across the cyclicAMI cut, 20 % of the dynamic head: the owner's `jump` read
+    (fixedJumpAMIFvPatchField.C:57-78), the neighbour's the owner's interpolated (:106-134), subtracted after the AMI's
+    interpolation (jumpCyclicAMIFvPatchField.C:96-133). Wrong: the cut a plain cyclicAMI"""
+    j = -0.2 * head(fx)
+    right = ('type fixedJumpAMI; patchType cyclicAMI; jump uniform %r;' % j, 'type fixedJumpAMI; patchType cyclicAMI;')
+    return [ami_arm(fx, base, right)]
+
+
+def t_end(fx):
+    """the fixture's end time: 20 steps (200 supersonic) of its deltaT, or of 1 in a steady solver"""
+    steps = 200 if fx['fluid'] == 'supersonic' else 20
+    return steps * (fixtures.time_step(fx) if fx['transient'] else 1)
+
+
+def b_uniform_jump_ami(fx, base):
+    """the AMI cut's jump as a Function1 of time (uniformJumpAMIFvPatchField.C:107-121), zero until the first update
+    (its constructor starts fixedJumpAMI's jump at zero, :59-79): a ramp from 0 at the start to 40 % of the dynamic
+    head at the end, so the restart reads the time. Wrong: the cut a plain cyclicAMI"""
+    j = -0.4 * head(fx)
+    right = ('type uniformJumpAMI; patchType cyclicAMI; jumpTable table ((0 0) (%r %r));' % (t_end(fx), j),
+             'type uniformJumpAMI; patchType cyclicAMI;')
+    return [ami_arm(fx, base, right)]
+
+
+def b_swirl_fan(fx, base):
+    """a fan's swirl on the velocity across the baffle: the tangential velocity |p_owner - p_slave|/(fanEff rEff omega)
+    about the baffle's mean normal (swirlFanVelocityFvPatchField.C:37-119), a jump of U, from the pressure jump of a fan
+    on p across the same baffle (a constant curve, 20 % of the dynamic head). Wrong: U a plain cyclic, the fan on p
+    kept"""
+    pf = rows.pressure(fx)
+    fan = 'type fan; patchType cyclic; jumpTable constant %r; value %s;' % (0.2 * head(fx), p_level(fx, base))
+    # the swirl's speed: deltaP/(rEff omega) with deltaP the fan's (in Pa divided by rho under a mass flux), a fifth of
+    # the inlet's speed at rEff 0.1 m
+    rpm = 0.2 * head(fx) / (0.2 * rows.u_speed(fx) * 0.1) * 60 / (2 * 3.141592653589793)
+    if fx['fluid'] in ('compressible', 'supersonic'):
+        rpm /= 1.16
+    swirl = ('type swirlFanVelocity; patchType cyclic; jump uniform (0 0 0); rpm constant %r; rEff 0.1; '
+             'value uniform %s;' % (rpm, fixtures.vec(rows.u_speed(fx))))
+    a = rows.arm('U_baffle', 'U', 'baffle_master', [], [])
+    a['system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': swirl})}
+    a['wrong_system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': 'type cyclic;'})}
+    return [a], dict(BAFFLES)
+
+
+def plain_baffle():
+    """the baffle a plain cyclic on every field (createBaffles' own, no patchFields)"""
+    return fixtures.header('dictionary', 'createBafflesDict') + """
+internalFacesOnly true;
+
+baffles
+{
+    baffle
+    {
+        type        searchableSurface;
+        surface     plate;
+        origin      (1.001 -1 -1);
+        span        (0 3 3);
+
+        patchPairs
+        {
+            type            cyclic;
+        }
+    }
+}
+"""
+
+
+def change_dict(field, patch, entry):
+    """changeDictionary's dictionary: `entry` merged into the field's patch"""
+    return fixtures.header('dictionary', 'changeDictionaryDict') + """
+%s
+{
+    boundaryField
+    {
+        %s
+        {
+            %s
+        }
+    }
+}
+""" % (field, patch, entry)
+
+
+def opening_arm(fx, base, entry):
+    """the wall's velocity the opening condition, naming the baffle's cyclic pair, which every field crosses plainly;
+    the wrong form the wall's own noSlip, the areas never rescaled. The condition's constructor looks its cyclic patch up
+    (activeBaffleVelocityFvPatchVectorField.C:93-106), which exists only once createBaffles has cut it, and createBaffles
+    constructs every field it finds, so U's entry is put on the wall after it, by changeDictionary"""
+    w = rows.wall(fx)
+    a = rows.arm('U_' + w, 'U', w, [], [])
+    a['system'] = {'createBafflesDict': plain_baffle(), 'changeDictionaryDict': change_dict('U', w, entry)}
+    a['wrong_system'] = {'changeDictionaryDict': change_dict('U', w, 'type noSlip;')}
+    return a
+
+
+OPENING = {'mesh_utils': ['createBaffles -overwrite', 'changeDictionary']}
+
+
+def b_active_baffle(fx, base):
+    """a baffle that opens on the net pressure force across its cyclic pair: the open fraction moves by
+    min(deltaT/openingTime, maxOpenFractionDelta) sign(F) once per time step, and the WALL's face areas are rescaled by
+    1 - openFraction and the pair's by openFraction (activeBaffleVelocityFvPatchVectorField.C:214-286). Wrong: the wall
+    a plain noSlip, no area rescaled"""
+    dt = fixtures.time_step(fx) if fx['transient'] else 1
+    entry = ('type activeBaffleVelocity; cyclicPatch baffle_master; orientation 1; openFraction 0.5; openingTime %r; '
+             'maxOpenFractionDelta 0.02; value uniform (0 0 0);' % (20 * dt))
+    return [opening_arm(fx, base, entry)], dict(OPENING)
+
+
+def b_active_pressure_force_baffle(fx, base):
+    """a baffle that opens once the pressure difference across its cyclic pair passes a threshold
+    (activePressureForceBaffleVelocityFvPatchVectorField.C:242-354, forceBased false, opening true), rescaling the
+    WALL's and the pair's face areas as activeBaffleVelocity does. Wrong: the wall a plain noSlip, no area rescaled"""
+    dt = fixtures.time_step(fx) if fx['transient'] else 1
+    entry = ('type activePressureForceBaffleVelocity; cyclicPatch baffle_master; orientation 1; openFraction 0.5; '
+             'openingTime %r; maxOpenFractionDelta 0.02; minThresholdValue 0; forceBased false; opening true; '
+             'value uniform (0 0 0);' % (20 * dt))
+    return [opening_arm(fx, base, entry)], dict(OPENING)
+
+
+ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
+
+TYPES = {
+    'fixedJump': ('any', b_fixed_jump, ALL, True),
+    'fan': ('any', b_fan, ALL, True),
+    'fixedJumpAMI': ('any', b_fixed_jump_ami, ALL, True),
+    'uniformJumpAMI': ('any', b_uniform_jump_ami, ALL, True),
+    'swirlFanVelocity': ('ras', b_swirl_fan, ALL, False),
+    'activeBaffleVelocity': ('any', b_active_baffle, ALL, True),
+    'activePressureForceBaffleVelocity': ('any', b_active_pressure_force_baffle, ALL, True),
+}

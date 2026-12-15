@@ -595,7 +595,10 @@ try
     // (updateTotalPressure, updatePressureFamilyState), so the factory is told this driver builds them
     GeometricField<scalar> p = [&]()
     {
-        PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure,
+        // ...and fixedJump, uniformJump and porousBafflePressure on a cyclic pair, whose jump DeviceSimpleSolver carries
+        // as a fan's (computeFanJump)
+        PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
+                                    | carriesJumpCyclic,
                                     startTime);
         return buildField<scalar>(pFd, fvp, nC);
     }();

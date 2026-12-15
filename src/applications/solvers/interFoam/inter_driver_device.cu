@@ -4060,6 +4060,20 @@ RunReport runInterFoamDevice(
             f.p_rgh.boundary[pi]->setOwnerJump(jump);
             f.p_rgh.boundary[static_cast<std::size_t>(fvp[pi].nbrPatch)]->setOwnerJump(jump);
         }
+        // ...and uniformJump's, its table at the step's time (uniformJumpFvPatchField.C:111-125), as the host pEqn does
+        updateUniformJumps(f.p_rgh.boundary, fvp);
+        // ...and a fan's, its curve at the owner's flux as it stands (fanFvPatchFields.C:44-161), as the host pEqn does.
+        // CONTROL BRAE_CONTROL_FAN_JUMP_IGNORED=1: none
+        static const bool fanIgnored = std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") != nullptr;
+        for (std::size_t pi = 0; pi < fvp.size() && !fanIgnored; ++pi)
+        {
+            const FanCurve* fc = f.p_rgh.boundary[pi]->fanCurve();
+            if (!fvp[pi].owner || !fc || !f.p_rgh.boundary[pi]->coupled()) continue;
+            const std::vector<scalar> jump = fc->jump(
+                fvp[pi], namedPatchFlux("phi", pi, fvp[pi].name, f.phi, &f.rhoPhi));
+            f.p_rgh.boundary[pi]->setOwnerJump(jump);
+            f.p_rgh.boundary[static_cast<std::size_t>(fvp[pi].nbrPatch)]->setOwnerJump(jump);
+        }
         // fvm::laplacian's PATCH coefficients alone (fvm.cuh, the uncoupled branch): gamma*magSf times the
         // patch field's gradient coefficients. The pair's are the interface's, and nothing here reads the
         // internal faces, so the whole-mesh assembly this was is not built.

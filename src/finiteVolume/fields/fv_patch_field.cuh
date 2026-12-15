@@ -145,6 +145,43 @@ struct FanCurve
     }
 };
 
+// The other jump cyclics on p, carried by a driver that does not couple its host patches (DeviceSimpleSolver's: simpleFoam,
+// pimpleFoam and rhoSimpleFoam) through a placeholder patch (JumpPlaceholderPatchField), as a fan's FanCurve is:
+//   Fixed    fixedJump (fixedJumpFvPatchField.C:67-100): the owner's `jump`, read MUST_READ, and held. It is the jump
+//            from the field's construction, so the first momentum predictor's grad(p) reads it
+//   Uniform  uniformJump (uniformJumpFvPatchField.C:59-125): ZERO from construction (its dictionary constructor hands
+//            needValue = false to fixedJump, which then reads no `jump`), and jumpTable(t) at every updateCoeffs: the
+//            pressure assembly's fvMatrix constructor (fvMatrix.C:396)
+//   Porous   porousBafflePressure (porousBafflePressureFvPatchField.C:52-197): zero from construction (the same
+//            needValue = false, :60), and at every updateCoeffs
+//                Un = phi_p/magSf (divided by rho_p under a mass flux), gAverage(Un) on every face under uniformJump
+//                jump = -sign(Un)*(D*nu_p + I*0.5*|Un|)*|Un|*length, times rho_p on a pressure in Pa
+// Only the OWNER reads its entries (fixedJumpFvPatchField.C:83-91, uniformJumpFvPatchField.C:73-76); the other side's
+// jump is the owner's negated (jumpCyclicFvPatchField.C:104-108). The driver knows which side is the owner, the factory
+// does not, so each side carries what its own entry gave and the driver checks the owner's.
+struct JumpCyclicSpec
+{
+    enum class Kind { Fixed, Uniform, Porous };
+
+    Kind                kind = Kind::Fixed;
+    // Fixed: the file's `jump`, one value per face (empty when the entry has none)
+    std::vector<scalar> fileJump;
+    bool                hasJump = false;
+    // Uniform: jumpTable, a Function1 of time
+    Function1           table;
+    bool                hasTable = false;
+    // Porous: D and I (constant Function1s), length and uniformJump
+    scalar              D = 0;
+    scalar              I = 0;
+    scalar              length = 0;
+    bool                uniformJump = false;
+
+    const char* typeName() const
+    {
+        return kind == Kind::Fixed ? "fixedJump" : kind == Kind::Uniform ? "uniformJump" : "porousBafflePressure";
+    }
+};
+
 // declared with NutWallLawPatchField below; the base class hands out a pointer to it
 struct NutWallLawSpec;
 
@@ -634,6 +671,9 @@ public:
     // fan: its jump curve (FanCurve), from which the driver computes the OWNER's jump at every pressure assembly and hands
     // the other side its negative; null on every other patch field
     virtual const FanCurve* fanCurve() const { return nullptr; }
+    // fixedJump, uniformJump and porousBafflePressure on a patch the driver does not couple on the host (JumpCyclicSpec);
+    // null on every other patch field
+    virtual const JumpCyclicSpec* jumpSpec() const { return nullptr; }
     const FvPatch&        patch() const { return patch_; }
 
     std::vector<T> patchInternalField(const std::vector<T>& internal) const
@@ -5575,6 +5615,87 @@ private:
     FanCurve curve_;
 };
 
+// fixedJump or uniformJump on a pair the driver couples on the host (interFoam's): the base's jump_, from the owner's `jump`
+// for fixedJump (MUST_READ, fixedJumpFvPatchField.C:83-88), zero for uniformJump until the first pressure assembly sets it
+// from the table at the step's time (uniformJumpFvPatchField.C:111-125; setPressureFamilyClock gives the time, the driver's
+// pressure assembly calls uniformJumpNow and stores the owner's jump on both sides, as it does porousBafflePressure's)
+class JumpCyclicPatchField : public CoupledCyclicPatchField<scalar>
+{
+public:
+    JumpCyclicPatchField(
+        const FvPatch& p,
+        JumpCyclicSpec spec)
+        : CoupledCyclicPatchField<scalar>(p),
+          spec_(std::move(spec))
+    {
+        const std::size_t n = static_cast<std::size_t>(p.size);
+        this->setOwnerJump(spec_.hasJump && !jumpIgnored() ? spec_.fileJump : std::vector<scalar>(n, scalar(0)));
+    }
+
+    const JumpCyclicSpec* jumpSpec() const override { return &spec_; }
+    // FALSE, as porousBafflePressure's: the blocker is the coupled base's map, not this class's state
+    bool autoMapComplete() const override { return false; }
+
+    void setJumpTime(scalar t)
+    {
+        time_ = t;
+        timeSet_ = true;
+    }
+
+    // uniformJump's updateCoeffs on the owner: jumpTable at the time the driver gave.
+    // CONTROL BRAE_CONTROL_UNIFORM_JUMP_FROZEN=1: the table at the first update's time, held
+    std::vector<scalar> uniformJumpNow()
+    {
+        if (!timeSet_)
+        {
+            throw std::runtime_error("brae: uniformJump on patch '" + this->patch_.name + "' was updated before the "
+                                     "driver gave it the step's time (setPressureFamilyClock).");
+        }
+        static const bool frozen = std::getenv("BRAE_CONTROL_UNIFORM_JUMP_FROZEN") != nullptr;
+        if (!firstSet_)
+        {
+            firstTime_ = time_;
+            firstSet_ = true;
+        }
+        const scalar v = jumpIgnored() ? scalar(0) : spec_.table.value(frozen ? firstTime_ : time_);
+        return std::vector<scalar>(static_cast<std::size_t>(this->patch_.size), v);
+    }
+
+    // CONTROL BRAE_CONTROL_JUMP_IGNORED=1: no jump on the pair, the plain cyclic (the bc rows' fail-proof)
+    static bool jumpIgnored()
+    {
+        static const bool ignored = std::getenv("BRAE_CONTROL_JUMP_IGNORED") != nullptr;
+        return ignored;
+    }
+
+private:
+    JumpCyclicSpec spec_;
+    scalar time_ = 0;
+    bool timeSet_ = false;
+    scalar firstTime_ = 0;
+    bool firstSet_ = false;
+};
+
+// uniformJump's updateCoeffs on every host-coupled pair at a pressure assembly (fvMatrix's constructor runs it,
+// fvMatrix.C:396): the owner's jump from its table, the other side the owner's, as the drivers store porousBafflePressure's
+template <typename PatchList>
+inline void updateUniformJumps(
+    PatchList& boundary,
+    const std::vector<FvPatch>& patches)
+{
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        auto* jp = dynamic_cast<JumpCyclicPatchField*>(boundary[pi].get());
+        if (!jp || !patches[pi].owner || jp->jumpSpec()->kind != JumpCyclicSpec::Kind::Uniform)
+        {
+            continue;
+        }
+        const std::vector<scalar> jump = jp->uniformJumpNow();
+        boundary[pi]->setOwnerJump(jump);
+        boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(jump);
+    }
+}
+
 // fan on a patch the driver does NOT couple on the host -- gpuPimpleFoam's, whose device solver carries every cyclic pair
 // (CyclicInterface) and the fan's jump with it (DeviceSimpleSolver::computeFanJump): the host placeholder a plain cyclic
 // gets there (zeroGradient, isCoupledInterfaceType), carrying the curve
@@ -5593,6 +5714,27 @@ public:
 
 private:
     FanCurve curve_;
+};
+
+// fixedJump, uniformJump or porousBafflePressure on a patch the driver does NOT couple on the host: the host placeholder a
+// plain cyclic gets there (zeroGradient, isCoupledInterfaceType), carrying the jump's spec for the device solver, which
+// carries the pair (DeviceSimpleSolver::computeFanJump). Built only for a driver that says it carries them
+// (carriesJumpCyclic); every other refuses the type by name in the factory.
+class JumpPlaceholderPatchField : public ZeroGradientPatchField<scalar>
+{
+public:
+    JumpPlaceholderPatchField(
+        const FvPatch& p,
+        JumpCyclicSpec spec)
+        : ZeroGradientPatchField<scalar>(p),
+          spec_(std::move(spec))
+    {
+    }
+
+    const JumpCyclicSpec* jumpSpec() const override { return &spec_; }
+
+private:
+    JumpCyclicSpec spec_;
 };
 
 // inletOutlet / totalPressure take their operating value from the inletValue slot, falling back to the plain `value`
@@ -5737,7 +5879,10 @@ enum PressureFamilyCarried : unsigned
     carriesTotalPressurePsi = 1u,
     carriesRotatingTotalPressure = 2u,
     carriesPlenumPressure = 4u,
-    carriesSyringePressure = 8u
+    carriesSyringePressure = 8u,
+    // fixedJump, uniformJump and porousBafflePressure on a pair the driver does not couple on the host
+    // (JumpPlaceholderPatchField): DeviceSimpleSolver carries their jump
+    carriesJumpCyclic = 16u
 };
 
 inline unsigned& pressureFamilyCarried()
@@ -6518,6 +6663,11 @@ inline void setPressureFamilyClock(
     setPressureFamilyTime(boundary, t);
     for (auto& b : boundary)
     {
+        // ...and uniformJump's table on a host-coupled pair (JumpCyclicPatchField)
+        if (auto* jp = dynamic_cast<JumpCyclicPatchField*>(b.get()))
+        {
+            jp->setJumpTime(t);
+        }
         if (auto* sp = dynamic_cast<SyringePressurePatchField*>(b.get()))
         {
             sp->setClock(t, deltaT);
@@ -6686,6 +6836,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "fixedInternalValue",
         // the velocity-based rough and atmospheric wall nuts (NutWallLawPatchField), and the tabulated one, refused by name
         "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutTabulatedWallFunction",
+        // the jump cyclics of unit U03 beside fan and porousBafflePressure (JumpCyclicSpec)
+        "fixedJump", "uniformJump",
+        // ...and the ones refused by name (patchFieldTypesAlwaysRefused)
+        "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
     };
     return names;
 }
@@ -6696,7 +6850,9 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
     static const std::vector<std::string> names = {"externalWallHeatFluxTemperature",
                                                    "compressible::externalWallHeatFluxTemperature",
                                                    "freeSurfacePressure", "freeSurfaceVelocity",
-                                                   "nutTabulatedWallFunction"};
+                                                   "nutTabulatedWallFunction",
+                                                   "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity",
+                                                   "activeBaffleVelocity", "activePressureForceBaffleVelocity"};
     return names;
 }
 
@@ -7523,11 +7679,136 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             throw std::runtime_error("brae: fan on patch " + p.name + " is ported for a SCALAR field (p) only.");
         }
     }
+    // The jump cyclics no driver carries, refused by name with the reason
+    if (d.type == "fixedJumpAMI" || d.type == "uniformJumpAMI")
+    {
+        throw std::runtime_error(
+            "brae: " + d.type + " on patch " + p.name + " is not implemented. Its jump is subtracted from the AMI-"
+            "interpolated neighbour values (jumpCyclicAMIFvPatchField.C:96-133) and added to the AMI's matrix update "
+            "(jumpCyclicAMIFvPatchFields.C:44-95); no brae pressure operator over a cyclicAMI pair carries a jump.");
+    }
+    if (d.type == "swirlFanVelocity")
+    {
+        throw std::runtime_error(
+            "brae: swirlFanVelocity on patch " + p.name + " is not implemented. It is a vector fixedJump on U whose jump "
+            "is a swirl formed from the pressure difference across the pair at every updateCoeffs "
+            "(swirlFanVelocityFvPatchField.C:37-119, :242-250); no brae driver carries a jump on U.");
+    }
+    if (d.type == "activeBaffleVelocity" || d.type == "activePressureForceBaffleVelocity")
+    {
+        throw std::runtime_error(
+            "brae: " + d.type + " on patch " + p.name + " is not implemented. Its updateCoeffs rescales the face areas "
+            "of its own wall and of its cyclic pair by the open fraction "
+            "(activeBaffleVelocityFvPatchVectorField.C:214-286, activePressureForceBaffleVelocityFvPatchVectorField.C:"
+            "242-354): a change of the mesh's geometry within the run, which brae's static mesh does not carry.");
+    }
+    if (d.type == "fixedJump" || d.type == "uniformJump")
+    {
+        // fixedJump and uniformJump (JumpCyclicSpec): a jump cyclic on p, carried by DeviceSimpleSolver on the pair its
+        // driver does not couple on the host. A vector jump (fixedJump on U, say) is not carried by any driver.
+        const std::string who = "brae: " + d.type + " on patch " + p.name;
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            if (!(pressureFamilyCarried() & carriesJumpCyclic))
+            {
+                throw std::runtime_error(
+                    who + " is a jump cyclic whose jump this driver does not carry: simpleFoam's, pimpleFoam's and "
+                    "rhoSimpleFoam's default paths carry it on p (DeviceSimpleSolver), interFoam on p_rgh, and no other "
+                    "driver does. Refused rather than run as the plain cyclic.");
+            }
+            if (!d.baffleUnsupported.empty())
+                throw std::runtime_error(who + " has " + d.baffleUnsupported + ", which is not ported.");
+            if (d.hasJumpRelax || d.hasMinJump)
+                throw std::runtime_error(
+                    who + " sets `relax` or `minJump`. fixedJump's relaxation of the jump, and its floor "
+                    "(fixedJumpFvPatchField.C:136-213), are not ported.");
+            JumpCyclicSpec s;
+            if (d.type == "fixedJump")
+            {
+                s.kind = JumpCyclicSpec::Kind::Fixed;
+                const std::size_t nf = static_cast<std::size_t>(p.size);
+                if (d.hasJump && !d.jumpIsUniform && d.jumpValues.size() != nf)
+                    throw std::runtime_error(who + " has a `jump` of " + std::to_string(d.jumpValues.size())
+                                             + " values on a patch of " + std::to_string(nf) + " faces.");
+                s.hasJump = d.hasJump;
+                if (d.hasJump)
+                {
+                    s.fileJump = d.jumpIsUniform ? std::vector<scalar>(nf, d.jumpUniform) : d.jumpValues;
+                }
+            }
+            else
+            {
+                s.kind = JumpCyclicSpec::Kind::Uniform;
+                if (!d.fanUnsupported.empty())
+                    throw std::runtime_error(who + " has " + d.fanUnsupported + ", which is not ported.");
+                s.table = d.fanJumpTable;
+                s.hasTable = d.hasFanJumpTable;
+                // without a `value` the constructor evaluates the patch (uniformJumpFvPatchField.C:77-80), and
+                // coupledFvPatchField::evaluate runs updateCoeffs first: the jump is the table at the start time from
+                // the field's construction, where with a `value` it is zero until the first updateCoeffs
+                if (!d.hasValue && d.hasFanJumpTable)
+                {
+                    s.hasJump = true;
+                    s.fileJump.assign(static_cast<std::size_t>(p.size), d.fanJumpTable.value(pressureFamilyStartTime()));
+                }
+            }
+            // a pair the driver couples on the host (interFoam's): the owner's entries checked here, the device solver's
+            // pair loop checks them for the placeholder
+            if (p.coupled)
+            {
+                if (p.owner && s.kind == JumpCyclicSpec::Kind::Fixed && !s.hasJump)
+                    throw std::runtime_error(who + " has no `jump`, which OpenFOAM reads MUST_READ on the owner side "
+                                             "(fixedJumpFvPatchField.C:87).");
+                if (p.owner && s.kind == JumpCyclicSpec::Kind::Uniform && !s.hasTable)
+                    throw std::runtime_error(who + " has no `jumpTable`, which OpenFOAM reads on the owner side "
+                                             "(uniformJumpFvPatchField.C:75).");
+                return std::make_unique<JumpCyclicPatchField>(p, std::move(s));
+            }
+            return std::make_unique<JumpPlaceholderPatchField>(p, std::move(s));
+        }
+        else
+        {
+            throw std::runtime_error(who + " is a jump of a non-scalar field. A jump cyclic is carried on p only "
+                                     "(DeviceSimpleSolver); refused rather than run as the plain cyclic.");
+        }
+    }
     if (d.type == "porousBafflePressure")
     {
         if constexpr (std::is_same_v<T, scalar>)
         {
             const std::string who = "brae: porousBafflePressure on patch " + p.name;
+            // DeviceSimpleSolver's drivers (carriesJumpCyclic): the pair is carried on the device, the host patch a
+            // placeholder with the spec. The checks below are the coupled path's, on the entries OpenFOAM reads.
+            if (!p.coupled && (pressureFamilyCarried() & carriesJumpCyclic))
+            {
+                if (!d.baffleUnsupported.empty())
+                    throw std::runtime_error(who + " has " + d.baffleUnsupported + ", which is not ported.");
+                if (!d.hasBaffleD || !d.hasBaffleI || !d.hasBaffleLength)
+                    throw std::runtime_error(
+                        who + " needs `D`, `I` and `length`; OpenFOAM reads all three without a default "
+                        "(porousBafflePressureFvPatchField.C:61-63).");
+                // without `value` the constructor evaluates the patch (:66-71), whose updateCoeffs looks up `phi` and the
+                // turbulence model, which the solver creates after p: OpenFOAM stops there
+                if (!d.hasValue)
+                    throw std::runtime_error(who + " has no `value`. OpenFOAM's constructor then evaluates the patch "
+                                             "before `phi` exists and stops.");
+                if (d.hasJumpRelax || d.hasMinJump)
+                    throw std::runtime_error(
+                        who + " sets `relax` or `minJump`. fixedJump's relaxation of the jump, and its floor, "
+                        "are not ported.");
+                if (d.phiName != "phi")
+                    throw std::runtime_error(who + " names `phi " + d.phiName + "`; only the solver's `phi` is ported.");
+                if (!d.flowRateRhoName.empty() && d.flowRateRhoName != "rho")
+                    throw std::runtime_error(who + " names `rho " + d.flowRateRhoName + "`; only the solver's `rho` is "
+                                             "ported.");
+                JumpCyclicSpec s;
+                s.kind = JumpCyclicSpec::Kind::Porous;
+                s.D = d.baffleD;
+                s.I = d.baffleI;
+                s.length = d.baffleLength;
+                s.uniformJump = d.uniformJump;
+                return std::make_unique<JumpPlaceholderPatchField>(p, std::move(s));
+            }
             if (!p.coupled)
                 throw std::runtime_error(
                     who + " needs the cyclic pair it sits on COUPLED, and this patch is not (its mesh type is `"

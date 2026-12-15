@@ -408,6 +408,40 @@ void deviceAmiFaceValue(const DeviceAMI& ami, const DeviceBuffer<scalar>& cell, 
 }
 
 
+namespace {
+// out = a/b, face by face: the interface's mass flux over its face rho
+__global__
+void amiQuotientKernel(
+    int n,
+    const scalar* __restrict__ a,
+    const scalar* __restrict__ b,
+    scalar* __restrict__ out)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = a[i] / b[i];
+}
+}   // namespace
+
+
+void deviceAmiAddDivVolumetric(
+    const DeviceAMI& ami,
+    const DeviceBuffer<scalar>& rho,
+    const DeviceBuffer<scalar>& V,
+    DeviceBuffer<scalar>& div)
+{
+    if (ami.n == 0) return;
+    DeviceBuffer<scalar> rhoF;
+    deviceAmiFaceValue(ami, rho, rhoF);
+    DeviceBuffer<scalar> phiVol;
+    phiVol.resize(ami.n);
+    amiQuotientKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.phi.data(), rhoF.data(), phiVol.data());
+    cudaCheck(cudaGetLastError(), "amiDivVolumetric quotient");
+    amiDivAddKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), phiVol.data(), V.data(), div.data());
+    cudaCheck(cudaGetLastError(), "amiDivVolumetric");
+}
+
+
 void deviceAmiAddGrad(
     const DeviceAMI& ami,
     const DeviceBuffer<scalar>& psi,

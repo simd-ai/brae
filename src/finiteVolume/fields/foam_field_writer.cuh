@@ -1532,6 +1532,91 @@ inline void writeFanPatchEntry(
     os << "    }\n";
 }
 
+// fixedJump, uniformJump and porousBafflePressure pairs carried by DeviceSimpleSolver (JumpCyclicSpec), in their write()s'
+// order: fixedJumpFvPatchField.C:243-271 (type and patchType; on the OWNER side its `jump`; `value`), then uniformJump's
+// jumpTable on the owner side (uniformJumpFvPatchField.C:128-137), porousBafflePressure's D, I, length and uniformJump on
+// both (porousBafflePressureFvPatchField.C:200-209). A restart reads the fixedJump's `jump` back (MUST_READ on the owner);
+// uniformJump and porousBafflePressure read none (their constructors start the jump at zero).
+inline void writeJumpCyclicPatchEntry(
+    std::ostream& os,
+    const std::string& name,
+    const PatchFieldData<scalar>& d,
+    bool owner,
+    const std::vector<scalar>& value,
+    const std::vector<scalar>& jump)
+{
+    auto list = [&](const std::vector<scalar>& v)
+    {
+        bool same = !v.empty();
+        for (const scalar x : v)
+        {
+            same = same && (x == v.front());
+        }
+        if (same)
+        {
+            os << "uniform ";
+            formatFoamValue(os, v.front());
+            os << ";\n";
+        }
+        else
+        {
+            os << "nonuniform " << foamListType(scalar{}) << " \n" << v.size() << "\n(\n";
+            writeFoamValues(os, v.data(), v.size(), '\n');
+            os << ")\n;\n";
+        }
+    };
+    os << "    " << name << "\n    {\n";
+    os << "        type            " << d.type << ";\n";
+    os << "        patchType       cyclic;\n";
+    if (owner)
+    {
+        os << "        jump            ";
+        list(jump);
+    }
+    os << "        value           ";
+    list(value);
+    if (owner && d.type == "uniformJump" && d.hasFanJumpTable)
+    {
+        const Function1& f = d.fanJumpTable;
+        if (f.isPolynomial() || f.entries().size() > 1)
+        {
+            const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+            os << "        jumpTable       " << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size()
+               << "(";
+            for (std::size_t i = 0; i < pts.size(); ++i)
+            {
+                os << (i ? " (" : "(");
+                formatFoamValue(os, pts[i].first);
+                os << ' ';
+                formatFoamValue(os, pts[i].second);
+                os << ')';
+            }
+            os << ");\n";
+        }
+        else
+        {
+            os << "        jumpTable       constant ";
+            formatFoamValue(os, f.value(0));
+            os << ";\n";
+        }
+    }
+    if (d.type == "porousBafflePressure")
+    {
+        os << "        D               constant ";
+        formatFoamValue(os, d.baffleD);
+        os << ";\n";
+        os << "        I               constant ";
+        formatFoamValue(os, d.baffleI);
+        os << ";\n";
+        os << "        length          ";
+        formatFoamValue(os, d.baffleLength);
+        os << ";\n";
+        // a bool is written as a label (bool.C:60-66)
+        os << "        uniformJump     " << (d.uniformJump ? 1 : 0) << ";\n";
+    }
+    os << "    }\n";
+}
+
 // Splice the solved internalField into a fully-resolved OpenFOAM field written for `patches`.
 // A DERIVED field -- one brae computes but the case has no 0/ file for, e.g. rho. It still needs a
 // template for the FoamFile header, but taking the template's identity with it is wrong: rho written from
@@ -1842,6 +1927,18 @@ inline void writeVolField(
                 {
                     // the owner side carries the jump; the neighbour's entry has none (fixedJumpFvPatchField.C:254-263)
                     writeFanPatchEntry(out, p.name, *d, !it->second.second.empty(), it->second.first, it->second.second);
+                    wroteFan = true;
+                }
+            }
+            // ...and the other jump cyclics DeviceSimpleSolver carries the same way (fanPatchValues hands them in too)
+            const bool otherJump = d->type == "fixedJump" || d->type == "uniformJump" || d->type == "porousBafflePressure";
+            if (fanEntries && coupled && otherJump)
+            {
+                const auto it = fanEntries->find(p.name);
+                if (it != fanEntries->end())
+                {
+                    writeJumpCyclicPatchEntry(out, p.name, *d, !it->second.second.empty(), it->second.first,
+                                              it->second.second);
                     wroteFan = true;
                 }
             }

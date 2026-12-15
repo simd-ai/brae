@@ -569,14 +569,27 @@ SimplecSnGrad simplecSnGrad(
             {
                 const std::size_t pi = static_cast<std::size_t>(c.patch);
                 const std::size_t ni = static_cast<std::size_t>(c.nbrPatch);
-                const bool fanHere = p.boundary[pi]->fanCurve() != nullptr;
-                const bool fanThere = p.boundary[ni]->fanCurve() != nullptr;
+                // a fan, or fixedJump, uniformJump or porousBafflePressure (jumpSpec): the jump cyclics this pair carries
+                const JumpCyclicSpec* specHere = p.boundary[pi]->jumpSpec();
+                const JumpCyclicSpec* specThere = p.boundary[ni]->jumpSpec();
+                const bool fanHere = p.boundary[pi]->fanCurve() != nullptr || specHere != nullptr;
+                const bool fanThere = p.boundary[ni]->fanCurve() != nullptr || specThere != nullptr;
                 if (fanHere != fanThere)
                 {
                     throw std::runtime_error(
-                        "brae: patch '" + fvp[fanHere ? pi : ni].name + "' of p is a fan and its cyclic neighbour '"
+                        "brae: patch '" + fvp[fanHere ? pi : ni].name + "' of p is a jump cyclic and its cyclic neighbour '"
                         + fvp[fanHere ? ni : pi].name + "' is not. A jump cyclic carries its jump on both sides "
                         "(jumpCyclicFvPatchField.C:104-108); refused rather than apply it to one.");
+                }
+                // the other side reads the owner's jump through its own class (fixedJumpFvPatchField.C:156-170 refCasts
+                // the neighbour): one kind on both sides
+                if (fanHere && ((specHere == nullptr) != (specThere == nullptr)
+                                || (specHere && specHere->kind != specThere->kind)))
+                {
+                    throw std::runtime_error(
+                        "brae: the cyclic pair '" + fvp[pi].name + "' / '" + fvp[ni].name + "' of p carries two different "
+                        "jump conditions; each side reads the owner's jump through its own class "
+                        "(fixedJumpFvPatchField.C:156-170), which brae does not mix. Refused.");
                 }
                 // the OWNER side, as cyclicPolyPatch::owner(): index() < neighbPatchID(). This driver does not couple its
                 // host patches (FvPatch::owner stays unset), so it is read off the pair
@@ -584,10 +597,30 @@ SimplecSnGrad simplecSnGrad(
                 {
                     continue;
                 }
-                if (!p.boundary[pi]->fanCurve()->hasTable)
+                if (!specHere && !p.boundary[pi]->fanCurve()->hasTable)
                 {
                     throw std::runtime_error("brae: fan on patch '" + fvp[pi].name + "' has no `jumpTable`, which OpenFOAM's "
                                              "uniformJump reads on the owner side.");
+                }
+                // the entries only the owner reads (fixedJumpFvPatchField.C:83-91, uniformJumpFvPatchField.C:71-76)
+                if (specHere && specHere->kind == JumpCyclicSpec::Kind::Fixed && !specHere->hasJump)
+                {
+                    throw std::runtime_error("brae: fixedJump on patch '" + fvp[pi].name + "' has no `jump`, which OpenFOAM "
+                                             "reads MUST_READ on the owner side (fixedJumpFvPatchField.C:87).");
+                }
+                if (specHere && specHere->kind == JumpCyclicSpec::Kind::Uniform && !specHere->hasTable)
+                {
+                    throw std::runtime_error("brae: uniformJump on patch '" + fvp[pi].name + "' has no `jumpTable`, which "
+                                             "OpenFOAM reads on the owner side (uniformJumpFvPatchField.C:75).");
+                }
+                // porousBafflePressure's laminar nu on the patch is the viscosity model's (turbModel.nu(patchi),
+                // porousBafflePressureFvPatchField.C:152-169): the constant nu of a Newtonian fluid is what this solver
+                // carries; a generalized-Newtonian nu varies with the strain rate on the patch
+                if (specHere && specHere->kind == JumpCyclicSpec::Kind::Porous && ctl_.gnPowerLaw)
+                {
+                    throw std::runtime_error("brae: porousBafflePressure on patch '" + fvp[pi].name + "' reads the laminar "
+                                             "nu on the patch, which a generalized-Newtonian viscosity makes the strain "
+                                             "rate's; not carried. Refused.");
                 }
                 const CyclicInterface* nc = byPatch[ni];
                 if (!nc || nc->faceCells.size() != c.faceCells.size() || c.ami || !c.amiOffsets.empty())
@@ -597,7 +630,15 @@ SimplecSnGrad simplecSnGrad(
                         "size, and the device carries a jump across a one-to-one pair only.");
                 }
                 FanPair f;
-                f.curve = *p.boundary[pi]->fanCurve();
+                if (specHere)
+                {
+                    f.isFan = false;
+                    f.spec = *specHere;
+                }
+                else
+                {
+                    f.curve = *p.boundary[pi]->fanCurve();
+                }
                 f.ownPatch = static_cast<label>(pi);
                 f.nbrPatch = static_cast<label>(ni);
                 f.ownStart = start[pi];
@@ -624,6 +665,10 @@ SimplecSnGrad simplecSnGrad(
                 {
                     for (const FanPair& f : fanPairs_)
                     {
+                        if (!f.isFan)
+                        {
+                            continue;
+                        }
                         for (label i = 0; i < f.n; ++i)
                         {
                             const scalar J = f.curve.fileJump[static_cast<std::size_t>(i)];
@@ -634,8 +679,37 @@ SimplecSnGrad simplecSnGrad(
                     std::printf("  *** CONTROL MODE (BRAE_CONTROL_FAN_FILE_JUMP): the fan starts from the file's jump. "
                                 "This run is deliberately wrong. ***\n");
                 }
+                // fixedJump: the owner's `jump` from the field's construction (fixedJumpFvPatchField.C:83-88), so the first
+                // momentum predictor's grad(p) reads it; uniformJump and porousBafflePressure start at zero, as the fan,
+                // but for a uniformJump with no `value`, which its constructor evaluated (the factory's fileJump)
+                for (const FanPair& f : fanPairs_)
+                {
+                    if (f.isFan || f.spec.kind == JumpCyclicSpec::Kind::Porous || !f.spec.hasJump)
+                    {
+                        continue;
+                    }
+                    for (label i = 0; i < f.n; ++i)
+                    {
+                        const scalar J = f.spec.fileJump[static_cast<std::size_t>(i)];
+                        pJumpHost_[static_cast<std::size_t>(f.ownStart + i)] = J;
+                        pJumpHost_[static_cast<std::size_t>(f.nbrStart + i)] = -J;
+                    }
+                }
                 pJumpPending_ = pJumpHost_;
-                if (std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") == nullptr)
+                // CONTROL BRAE_CONTROL_JUMP_IGNORED=1: no fixedJump, uniformJump or porousBafflePressure jump anywhere, the
+                // plain cyclic (the bc rows' fail-proof)
+                static const bool jumpIgnored = std::getenv("BRAE_CONTROL_JUMP_IGNORED") != nullptr;
+                bool anyJump = false;
+                for (const FanPair& f : fanPairs_)
+                {
+                    anyJump = anyJump || !f.isFan;
+                }
+                if (jumpIgnored && anyJump)
+                {
+                    std::printf("  *** CONTROL MODE (BRAE_CONTROL_JUMP_IGNORED): the jump cyclics' jump is never applied. "
+                                "This run is deliberately wrong. ***\n");
+                }
+                else if (std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") == nullptr)
                 {
                     pJump_.copyFrom(pJumpHost_);
                 }
@@ -4362,7 +4436,9 @@ SimplecSnGrad simplecSnGrad(
         // has to be re-derived from THIS step's boundary flux before the total-pressure update runs.
         // OF does the same inside fanPressureFvPatchScalarField::updateCoeffs, which then defers to
         // totalPressure with the shifted p0.
-        if (!fanP0_.empty())
+        // CONTROL BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED=1: p0 never shifted, totalPressure at the file's p0
+        static const bool fanUnshifted = std::getenv("BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED") != nullptr;
+        if (!fanP0_.empty() && !fanUnshifted)
         {
             const std::vector<scalar> phih = phiBnd_.host();
             std::vector<scalar> p0h = dbP_.p0.host();
@@ -10857,6 +10933,23 @@ SimplecSnGrad simplecSnGrad(
                                      "and the transonic phiHbyA are not formed on the pair's faces; refused rather than run the "
                                      "pair subsonic");
         }
+        // a fan's and a porousBafflePressure's jump read the pair's flux as a VOLUMETRIC one: under rhoSimpleFoam's mass flux
+        // OpenFOAM divides it by rho's patch value on the owner side (fanFvPatchFields.C:60-64,
+        // porousBafflePressureFvPatchField.C:141-144) and multiplies the porous jump by it (:174-180), and that patch value
+        // of a coupled face (thermo's p_b/(R T_b) on the pair, a lagged relaxed state) is not kept here. fixedJump and
+        // uniformJump read no flux and are carried
+        for (const FanPair& f : fanPairs_)
+        {
+            if (f.isFan || f.spec.kind == JumpCyclicSpec::Kind::Porous)
+            {
+                throw std::runtime_error(std::string("brae: rhoSimpleFoam: ") + (f.isFan ? "fan" : "porousBafflePressure")
+                                         + " on patch '" + fvp_[static_cast<std::size_t>(f.ownPatch)].name
+                                         + "' reads the pair's mass flux divided by rho's patch value on the pair "
+                                         "(fanFvPatchFields.C:60-64, porousBafflePressureFvPatchField.C:141-144), which "
+                                         "this path does not keep on a coupled face. Refused rather than read the mass "
+                                         "flux as a volumetric one.");
+            }
+        }
         tc_ = tc;
         rc_ = rc;
         dbHe_ = std::move(dbHe);
@@ -12353,13 +12446,63 @@ SimplecSnGrad simplecSnGrad(
         for (const FanPair& f : fanPairs_)
         {
             const std::vector<scalar> phip(phiCyc.begin() + f.ownStart, phiCyc.begin() + f.ownStart + f.n);
-            const std::vector<scalar> J = f.curve.jump(fvp_[static_cast<std::size_t>(f.ownPatch)], phip);
+            // fixedJump: held from construction; uniformJump and porousBafflePressure: their own rule (jumpPairJump)
+            if (!f.isFan && f.spec.kind == JumpCyclicSpec::Kind::Fixed)
+            {
+                continue;
+            }
+            const std::vector<scalar> J = f.isFan ? f.curve.jump(fvp_[static_cast<std::size_t>(f.ownPatch)], phip)
+                                                  : jumpPairJump(f, phip);
             for (label i = 0; i < f.n; ++i)
             {
                 pJumpPending_[static_cast<std::size_t>(f.ownStart + i)] = J[static_cast<std::size_t>(i)];
                 pJumpPending_[static_cast<std::size_t>(f.nbrStart + i)] = -J[static_cast<std::size_t>(i)];
             }
         }
+    }
+
+    std::vector<scalar> DeviceSimpleSolver::jumpPairJump(
+        const FanPair& f,
+        const std::vector<scalar>& phip) const
+    {
+        const FvPatch& pp = fvp_[static_cast<std::size_t>(f.ownPatch)];
+        const std::size_t n = static_cast<std::size_t>(f.n);
+        std::vector<scalar> J(n, scalar(0));
+        if (f.spec.kind == JumpCyclicSpec::Kind::Uniform)
+        {
+            // uniformJumpFvPatchField.C:111-125: setJump(jumpTable(t)) with t the time of this assembly.
+            // CONTROL BRAE_CONTROL_UNIFORM_JUMP_FROZEN=1: the table read at the first assembly's time and held
+            static const bool frozen = std::getenv("BRAE_CONTROL_UNIFORM_JUMP_FROZEN") != nullptr;
+            static const scalar firstTime = time_;
+            const scalar v = f.spec.table.value(frozen ? firstTime : time_);
+            std::fill(J.begin(), J.end(), v);
+            return J;
+        }
+        // porousBafflePressureFvPatchField.C:137-180 on the incompressible path (setCompressible refuses it under a mass
+        // flux): Un = phi_p/magSf, its patch average under uniformJump (gAverage, the plain mean of the faces' values),
+        // and the kinematic p takes the jump as it is (no rho, :174-180). nu_p is the constant laminar nu. sign() is
+        // OpenFOAM's, +1 at zero
+        std::vector<scalar> Un(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            Un[i] = phip[i]/pp.magSf[i];
+        }
+        if (f.spec.uniformJump && n > 0)
+        {
+            scalar sum = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                sum += Un[i];
+            }
+            std::fill(Un.begin(), Un.end(), sum/static_cast<scalar>(n));
+        }
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const scalar magUn = std::fabs(Un[i]);
+            const scalar sgn = (Un[i] >= scalar(0)) ? scalar(1) : scalar(-1);
+            J[i] = -sgn*(f.spec.D*ctl_.nu + f.spec.I*scalar(0.5)*magUn)*magUn*f.spec.length;
+        }
+        return J;
     }
 
     bool DeviceSimpleSolver::applyFanJump()

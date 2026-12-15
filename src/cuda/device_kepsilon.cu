@@ -1420,8 +1420,9 @@ void deviceKEpsilonCorrect(
         if (nB > 0) divideFaceK<<<nBlocks(nB), TPB>>>(nB, phiBnd.data(), rhoBnd->data(), pvB.data());
         cudaCheck(cudaGetLastError(), "keVolFlux");
         deviceDiv(dm, pvI, pvB, divU);
-        if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);
-        if (cyc && cyc->n) interfaceAddDiv(*cyc, dm.V, divU);
+        // ...and the pair's faces, whose flux is the MASS flux too (interfaceAddDivVolumetric)
+        if (ami && ami->n) interfaceAddDivVolumetric(*ami, *rho, dm.V, divU);
+        if (cyc && cyc->n) interfaceAddDivVolumetric(*cyc, *rho, dm.V, divU);
     }
     else if (divUAbsolute) deviceCopy(divU, *divUAbsolute);   // a moving mesh: the absolute flux's (see the declaration)
     else deviceCopy(divU, divPhi);

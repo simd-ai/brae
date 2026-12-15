@@ -2222,11 +2222,23 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "jump")
                     {
                         std::string w = ts.next();
-                        if (w == "uniform")
+                        if (w == "uniform" && ts.peek() == "(")
+                        {
+                            // a vector jump (fixedJump or swirlFanVelocity on U): named, refused where the patch is built
+                            p.baffleUnsupported = "a vector `jump`";
+                            if (!skipToSemicolon(ts)) ts.expect(";");
+                        }
+                        else if (w == "uniform")
                         {
                             p.jumpUniform = ts.nextScalar();
                             p.hasJump = true;
                             ts.expect(";");
+                        }
+                        else if (w == "nonuniform" && ts.peek() != "List<scalar>")
+                        {
+                            // a list of vectors (or of anything but scalars): named, refused where the patch is built
+                            p.baffleUnsupported = "a `jump` list of " + ts.peek();
+                            if (!skipToSemicolon(ts)) ts.expect(";");
                         }
                         else if (w == "nonuniform")
                         {
@@ -2261,6 +2273,13 @@ inline FieldData<T> readField(const std::string& path)
                                 const std::string t = ts.next();
                                 depth += (t == "{") ? 1 : (t == "}") ? -1 : 0;
                             }
+                        }
+                        // ...or as OpenFOAM writes a table (Function1::writeData, TableBase): `jumpTable table;` and the
+                        // points in a jumpTableCoeffs sub-dictionary (read below); until that is read the table is missing
+                        else if (w == "table" && ts.peek() == ";")
+                        {
+                            ts.expect(";");
+                            p.fanUnsupported = "`jumpTable table;` with no jumpTableCoeffs entry";
                         }
                         else if (w == "polynomial" || w == "table")
                         {
@@ -2299,6 +2318,70 @@ inline FieldData<T> readField(const std::string& path)
                                                    "table or a constant";
                                 if (!skipToSemicolon(ts)) ts.expect(";");
                             }
+                        }
+                    }
+                    else if (key == "jumpTableCoeffs" && ts.peek() == "{")   // the written table, as p0Coeffs above
+                    {
+                        // `values` (a List of (t v), written with its size), and optionally interpolationScheme (linear,
+                        // TableBase's default) and outOfBounds (clamp, TableBase.C:76); anything else is named
+                        ts.expect("{");
+                        std::vector<std::pair<scalar, scalar>> pts;
+                        bool haveValues = false;
+                        std::string bad;
+                        while (!ts.eof() && ts.peek() != "}")
+                        {
+                            const std::string ck = ts.next();
+                            if (ck == "values")
+                            {
+                                if (isFoamNumber(ts.peek()))
+                                {
+                                    ts.next();   // the list size OpenFOAM writes
+                                }
+                                ts.expect("(");
+                                while (!ts.eof() && ts.peek() != ")")
+                                {
+                                    ts.expect("(");
+                                    const scalar tt = ts.nextScalar();
+                                    const scalar vv = ts.nextScalar();
+                                    ts.expect(")");
+                                    pts.emplace_back(tt, vv);
+                                }
+                                ts.expect(")");
+                                ts.expect(";");
+                                haveValues = true;
+                            }
+                            else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                            {
+                                const std::string v = ts.next();
+                                ts.expect(";");
+                                const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                                if (!okv)
+                                {
+                                    bad = "`jumpTable` with " + ck + " " + v;
+                                }
+                            }
+                            else
+                            {
+                                bad = "`jumpTableCoeffs` entry " + ck;
+                                if (!skipToSemicolon(ts))
+                                {
+                                    ts.expect(";");
+                                }
+                            }
+                        }
+                        ts.expect("}");
+                        if (!bad.empty())
+                        {
+                            p.fanUnsupported = bad;
+                        }
+                        else if (haveValues)
+                        {
+                            if (p.fanUnsupported == "`jumpTable table;` with no jumpTableCoeffs entry")
+                            {
+                                p.fanUnsupported.clear();
+                            }
+                            p.fanJumpTable = Function1::table(std::move(pts));
+                            p.hasFanJumpTable = true;
                         }
                     }
                     else if (key == "mode")   // fan's operating mode

@@ -241,8 +241,10 @@ int main(int argc, char** argv)
         // updatePressureFamilyState), so the factory is told this driver builds them
         GeometricField<scalar> p = [&]()
         {
+            // ...and fixedJump and uniformJump on a cyclic pair (computeFanJump); porousBafflePressure's mass-flux form is
+            // refused by name at setCompressible
             PressureFamilyScope carried(carriesTotalPressurePsi | carriesRotatingTotalPressure | carriesSyringePressure
-                                        | carriesPlenumPressure, tStart);
+                                        | carriesPlenumPressure | carriesJumpCyclic, tStart);
             return buildField<scalar>(pFd, fvp, nC);
         }();
         GeometricField<scalar> T = buildField<scalar>(TFdBuild, fvp, nC);
@@ -476,7 +478,28 @@ int main(int argc, char** argv)
             }
             phiStart = fvc::flux(rhoU, rhoUPatch, m, g, fvp);
         }
-        const SurfaceScalarField phi = readPhiIfPresent(t0, fvp, m.nInternalFaces(), std::move(phiStart));
+        // ...read strictly first, to know whether every coupled pair's face flux came with it (a coupled fvsPatchField's
+        // `value` is MUST_READ, coupledFvsPatchField.H:89): only then is the pair's flux restored after the solver is
+        // built (below), as gpuSimpleFoam does. A write without it is read as before. One read in the usual case.
+        bool phiPairsValued = false;
+        const SurfaceScalarField phi = [&]()
+        {
+            const std::string phiPath = t0 + "/phi";
+            if (std::filesystem::exists(phiPath) || std::filesystem::exists(phiPath + ".gz"))
+            {
+                try
+                {
+                    SurfaceScalarField strict = readSurfaceField(phiPath, fvp, m.nInternalFaces(), true);
+                    phiPairsValued = true;
+                    return strict;
+                }
+                catch (const std::runtime_error&)
+                {
+                    // a pair with no value, or any other defect, which the plain read below reports again
+                }
+            }
+            return readPhiIfPresent(t0, fvp, m.nInternalFaces(), std::move(phiStart));
+        }();
 
         // Resolve pMaxFactor/pMinFactor into absolute limits the way OF does: the reference is taken from
         // the p BOUNDARY values (pressureControl.C scans p.boundaryField() over patches that fix a value).
@@ -795,6 +818,28 @@ int main(int argc, char** argv)
         // solver. Without this the parsed table sat unused and p0 stayed frozen at its seed --
         // measured on pimpleFoam/RAS/TJunction as inlet p FALLING 9.32 -> 8.62 where the table asks
         // for 13.09 -> 15.11, i.e. a case that runs and silently ignores the prescribed ramp.
+        // ...and a restart's coupled interface flux: the constructor rebuilds the pair's flux from rho*U, where OpenFOAM's
+        // createPhi reads the written one. MEASURED on the bc rows' cyclic baffle (kOmegaSST), rhoSimpleFoam restarted at
+        // step 10 against OpenFOAM restarted: 1.756e-05 (U) rebuilt and 1.756e-05 restored, so the restart's remaining
+        // gap is not this flux. CONTROL BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT=1: rebuilt, and not written, as before
+        static const bool cyclicPhiRebuilt = std::getenv("BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT") != nullptr;
+        if (phiPairsValued && !cyclicPhiRebuilt)
+        {
+            std::vector<std::pair<label, std::vector<scalar>>> ifPhi;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type) && !phi.boundary[pi].empty())
+                {
+                    ifPhi.push_back({static_cast<label>(pi), phi.boundary[pi]});
+                }
+            }
+            if (!ifPhi.empty())
+            {
+                solver.setInterfacePatchFlux(ifPhi);
+                std::printf("  restart: the coupled interface flux restored from the written phi (%zu patches)\n",
+                            ifPhi.size());
+            }
+        }
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
         solver.setTime(tStart);   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
@@ -1175,8 +1220,12 @@ int main(int argc, char** argv)
                 {
                     pExtra[ce.first] += ce.second;
                 }
+                // ...and a jump cyclic's patches (fixedJump, uniformJump) their own jump and evaluated value
+                // (writeJumpCyclicPatchEntry)
+                const auto fanP = solver.fanPatchValues(fvp);
                 writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary(), nullptr,
-                              pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
+                              pExtra.empty() ? nullptr : &pExtra, nullptr, fanP.empty() ? nullptr : &fanP,
+                              amiP.empty() ? nullptr : &amiP);
             }
             {
                 std::vector<scalar> Tout(nC);
@@ -1243,8 +1292,19 @@ int main(int argc, char** argv)
             // [1 0 -1 0 0 0 0] (kg/s), not the incompressible volumetric default.
             // 17 digits, not the 12 the vol fields use: this field is read back to seed a restart, so it
             // wants an exact double round-trip rather than display precision.
+            // ...with the coupled pairs' face fluxes, which phi's coupled patches write as their `value` and the restart
+            // above restores (none under BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT, as before)
+            static const bool cyclicPhiUnwritten = std::getenv("BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT") != nullptr;
+            std::map<std::string, std::vector<scalar>> ifPhi;
+            for (auto& b : solver.interfacePatchFlux())
+            {
+                if (!cyclicPhiUnwritten && b.first >= 0 && b.first < static_cast<label>(fvp.size()))
+                {
+                    ifPhi[fvp[b.first].name] = std::move(b.second);
+                }
+            }
             writeSurfaceField(outDir + "/phi", solver.phiInternal(), solver.phiBoundary(), fvp,
-                              17, "[1 0 -1 0 0 0 0]");
+                              17, "[1 0 -1 0 0 0 0]", ifPhi);
             std::printf("written %s/{U,p,T,rho,phi%s}\n", outDir.c_str(),
                         ctl.turbulent ? (ctl.sst ? ",k,omega,nut,alphat" : ",k,epsilon,nut,alphat") : "");
             wc.recordWritten(caseDir, tname);
