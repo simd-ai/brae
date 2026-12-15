@@ -1807,6 +1807,9 @@ InterFields buildInterFields(const std::string&          caseDir,
     // THE WAVE CONDITIONS ARE CLAIMED HERE, on this reader's own copy of the file data, and nowhere
     // else: the shared factory refuses both type names, so no other solver can build one frozen.
     FieldData<scalar> alphaData = readField<scalar>(startDir + "/" + f.alphaName);
+    // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: both loops interpolate it at the step's
+    // time at the momentum assembly (updateTimeVaryingMappedU), so the reader reads the table on U
+    timeVaryingMappedTableFields() = {"U"};
     FieldData<vector> UData = readField<vector>(startDir + "/U");
     // THE FROZEN-BC GUARD, which interFoam did not have. The shared factory ACCEPTS fixedMean,
     // fanPressure, codedFixedValue and codedMixed on the strength of a per-step update its own comment
@@ -1932,7 +1935,10 @@ InterFields buildInterFields(const std::string&          caseDir,
     for (auto& pf : f.U.boundary)
     {
         fvPatchField<vector>* b = static_cast<fvPatchField<vector>*>(pf.get());
-        if (dynamic_cast<GeometricInletVelocityPatchField*>(b) || dynamic_cast<SurfaceNormalFixedValuePatchField*>(b))
+        // ...and timeVaryingMappedFixedValue (.C:69-76), whose mapped values updateTimeVaryingMappedU hands over there.
+        // CONTROL BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1 keeps it mapped at construction (startFromValue does nothing)
+        if (dynamic_cast<GeometricInletVelocityPatchField*>(b) || dynamic_cast<SurfaceNormalFixedValuePatchField*>(b)
+            || dynamic_cast<TimeVaryingMappedPatchField<vector>*>(b))
         {
             b->startFromValue();
         }

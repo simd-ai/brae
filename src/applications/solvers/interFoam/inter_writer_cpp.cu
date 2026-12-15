@@ -2617,6 +2617,41 @@ void volPatch(
         scalarEntry(os, 8, "inletDischargeCoefficient", st.inletDischargeCoefficient, precision);
         listEntry(os, 8, "value", value, precision);
     }
+    // timeVaryingMappedFixedValue (timeVaryingMappedFixedValueFvPatchField.C:194-202): fvPatchField's write, the
+    // MappedFile's entries (MappedFile.C:774-819: fieldTable, points, mapMethod, setAverage, perturb, the filter pair,
+    // offset), then the value the last update set. The entries are inputs the run does not change: echoed as the
+    // start's file gives them; the boundaryData stays in constant/
+    else if (type == "timeVaryingMappedFixedValue")
+    {
+        wordEntry(os, 8, "type", type);
+        for (const char* k : {"fieldTable", "points", "mapMethod", "setAverage", "perturb", "filterRadius",
+                              "filterSweeps", "offset"})
+        {
+            if (pd->subDict(k))
+            {
+                refuseWrite(field, p, std::string("its `") + k + "` is a dictionary, not written");
+            }
+            std::string joined;
+            bool found = false;
+            for (const auto& l : pd->leaves)
+            {
+                if (l.first == k)
+                {
+                    found = true;
+                    joined.clear();
+                    for (const std::string& t : l.second)
+                    {
+                        joined += (joined.empty() ? "" : " ") + t;
+                    }
+                }
+            }
+            if (found)
+            {
+                wordEntry(os, 8, k, joined);
+            }
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
     else
     {
         refuseWrite(field, p, "its condition `" + type + "` has no transcribed write()");

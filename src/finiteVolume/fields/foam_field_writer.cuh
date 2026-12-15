@@ -1025,6 +1025,107 @@ inline void writePatchEntry(
         }
         os << "        interpolationScheme cell;\n";
     }
+    // the rest of the mapped family on U, echoed from the entry it was read from (none of its inputs changes in the run):
+    // mappedFieldFvPatchField::write (.C:191-197) = mappedPatchBase::write (mappedPatchBase.C:2024-2090: sampleMode,
+    // sampleRegion -- its own region's name when the entry gave none, region0 --, samplePatch, then offsetMode and offset
+    // unless a nearestPatchFace sample is collocated) and mappedPatchFieldBase::write as mapped's above;
+    // mappedFlowRateFvPatchVectorField::write (.C:185-195) nbrPhi (phi and rho are refused when they differ from their
+    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset and
+    // fraction and the two history lists, empty without a timeDelay (.C:388-396)
+    if ((d.type == "mappedField" || d.type == "mappedFlowRate" || d.type == "outletMappedUniformInlet")
+        && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        auto literalIn = [](const FoamDict* dict, const char* key) -> std::string
+        {
+            std::string out;
+            if (dict)
+            {
+                for (const auto& l : dict->leaves)
+                {
+                    if (l.first == key)
+                    {
+                        out.clear();
+                        for (const std::string& t : l.second)
+                        {
+                            out += (out.empty() ? "" : " ") + t;
+                        }
+                        out += out.empty() ? "" : " ";
+                    }
+                }
+            }
+            if (!out.empty())
+            {
+                out.pop_back();
+            }
+            return out;
+        };
+        if (d.type == "mappedField")
+        {
+            const std::string mode = literalIn(e, "sampleMode");
+            const std::string region = literalIn(e, "sampleRegion");
+            const std::string patch = literalIn(e, "samplePatch");
+            const std::string offsetMode = literalIn(e, "offsetMode");
+            const std::string offset = literalIn(e, "offset");
+            os << "        sampleMode      " << mode << ";\n";
+            os << "        sampleRegion    " << (region.empty() ? "region0" : region) << ";\n";
+            if (!patch.empty())
+            {
+                os << "        samplePatch     " << patch << ";\n";
+            }
+            if (!offset.empty())
+            {
+                os << "        offsetMode      " << (offsetMode.empty() ? "uniform" : offsetMode) << ";\n";
+                os << "        offset          " << offset << ";\n";
+            }
+            if (literalIn(e, "setAverage") == "true" || literalIn(e, "setAverage") == "yes"
+                || literalIn(e, "setAverage") == "on")
+            {
+                os << "        setAverage      true;\n";
+                os << "        average         " << literalIn(e, "average") << ";\n";
+            }
+            if (mode == "nearestCell")
+            {
+                os << "        interpolationScheme cell;\n";
+            }
+        }
+        if (d.type == "mappedFlowRate")
+        {
+            const std::string nbr = literalIn(e, "nbrPhi");
+            os << "        nbrPhi          " << (nbr.empty() ? "phi" : nbr) << ";\n";
+        }
+        if (d.type == "outletMappedUniformInlet")
+        {
+            const FoamDict* outlets = e ? e->subDict("outlets") : nullptr;
+            os << "        outlets\n        {\n";
+            if (outlets)
+            {
+                for (const auto& sub : outlets->subs)
+                {
+                    os << "            " << sub.first << "\n            {\n";
+                    for (const char* k : {"offset", "fraction"})
+                    {
+                        std::string v = literalIn(&sub.second, k);
+                        if (v.rfind("constant ", 0) == 0)
+                        {
+                            v = v.substr(9);
+                        }
+                        if (!v.empty())
+                        {
+                            os << "                " << k << std::string(16 - std::strlen(k), ' ') << "constant " << v
+                               << ";\n";
+                        }
+                    }
+                    os << "                mapField        List<vector> 0();\n";
+                    os << "                mapTime         List<scalar> 0();\n";
+                    os << "            }\n";
+                }
+            }
+            os << "        }\n";
+        }
+    }
     if (d.type == "fanPressure")
     {
         // fanCurve_->writeData (`fanCurve table;` + `fanCurveCoeffs`) and `direction`, which pimpleFoam reads back from

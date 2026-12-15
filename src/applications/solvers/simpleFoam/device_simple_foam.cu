@@ -1481,13 +1481,126 @@ SimplecSnGrad simplecSnGrad(
                 const auto* mp = dynamic_cast<const MappedFixedValuePatchField*>(U.boundary[pi].get());
                 if (mp)
                 {
-                    mapped_.push_back(mappedInletOf(m, g, fvp[pi], m.patches()[pi], *mp, offset));
+                    // mappedField: the sampling its own dictionary gives, in place of the mesh patch's
+                    // (mappedFieldFvPatchField.C:47-58)
+                    PatchInfo info = m.patches()[pi];
+                    if (const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp))
+                    {
+                        const MappedSampling& s = mf->sampling();
+                        info.type = "mappedPatch";
+                        info.mappedSampleMode = s.mode;
+                        info.mappedSampleRegion = s.region;
+                        info.mappedSamplePatch = s.patch;
+                        info.mappedOffsetMode = s.offsetMode;
+                        info.mappedOffset = s.offset;
+                        info.hasMappedOffset = s.hasOffset;
+                        info.mappedOther = s.other;
+                    }
+                    mapped_.push_back(mappedInletOf(m, g, fvp[pi], info, *mp, offset));
                 }
                 offset += fvp[pi].size;
             }
             if ((!dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty() || !mapped_.empty()) && offset != dbU_.comp[0].n)
             {
                 throw std::runtime_error("brae: the digital-filter inlets' faces do not span the device boundary");
+            }
+        }
+        // THE REST OF THE MAPPED FAMILY ON U (unit U04): timeVaryingMappedFixedValue's time table, outletMappedUniformInlet
+        // and mappedFlowRate, each on the uncoupled boundary layout of dbU_ (the coupled patches skipped, as above)
+        {
+            std::vector<label> start(fvp.size(), -1);
+            label offset = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                start[pi] = offset;
+                offset += fvp[pi].size;
+            }
+            auto patchIndex = [&](const std::string& name) -> label
+            {
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (fvp[pi].name == name)
+                    {
+                        return static_cast<label>(pi);
+                    }
+                }
+                return -1;
+            };
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (start[pi] < 0)
+                {
+                    continue;
+                }
+                const auto* tv = dynamic_cast<const TimeVaryingMappedPatchField<vector>*>(U.boundary[pi].get());
+                if (tv && tv->hasTimeTable())
+                {
+                    TimeVaryingMappedU e;
+                    e.offset = start[pi];
+                    e.count = fvp[pi].size;
+                    e.field = std::make_shared<const TimeVaryingMappedPatchField<vector>>(*tv);
+                    tvMappedU_.push_back(e);
+                }
+                const auto* om = dynamic_cast<const OutletMappedUniformInletPatchField*>(U.boundary[pi].get());
+                if (om)
+                {
+                    OutletMappedU e;
+                    e.offset = start[pi];
+                    e.count = fvp[pi].size;
+                    for (const OutletMappedUniformInletPatchField::Outlet& o : om->outlets())
+                    {
+                        const label oi = patchIndex(o.name);
+                        // .C:315-323: an outlet that is no patch of the mesh is a fatal error
+                        if (oi < 0)
+                        {
+                            throw std::runtime_error("brae: outletMappedUniformInlet patch '" + fvp[pi].name
+                                                     + "': unable to find outlet patch " + o.name + ".");
+                        }
+                        if (start[static_cast<std::size_t>(oi)] < 0)
+                        {
+                            throw std::runtime_error("brae: outletMappedUniformInlet patch '" + fvp[pi].name
+                                                     + "': its outlet '" + o.name + "' is a coupled patch, whose values "
+                                                     "this solver does not keep on the uncoupled layout; refused.");
+                        }
+                        const FvPatch& op = fvp[static_cast<std::size_t>(oi)];
+                        e.outletStart.push_back(start[static_cast<std::size_t>(oi)]);
+                        e.outletCount.push_back(op.size);
+                        std::vector<scalar> a;
+                        for (label i = 0; i < op.size; ++i)
+                        {
+                            a.push_back(g.magSf()[op.start + i]);
+                        }
+                        e.outletMagSf.push_back(std::move(a));
+                        e.fraction.push_back(o.fraction);
+                        e.shift.push_back(o.offset);
+                    }
+                    outletMappedU_.push_back(std::move(e));
+                }
+                if (dynamic_cast<const MappedFlowRatePatchField*>(U.boundary[pi].get()))
+                {
+                    const PatchInfo& info = m.patches()[pi];
+                    const std::vector<label> sampled = nearestPatchFaces(m, g, fvp[pi], info, fvp);
+                    const label si = patchIndex(info.mappedSamplePatch);
+                    if (si < 0 || start[static_cast<std::size_t>(si)] < 0)
+                    {
+                        throw std::runtime_error("brae: mappedFlowRate patch '" + fvp[pi].name + "': its samplePatch '"
+                                                 + info.mappedSamplePatch + "' is not an uncoupled patch of this mesh.");
+                    }
+                    MappedFlowRateU e;
+                    e.offset = start[pi];
+                    e.count = fvp[pi].size;
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        e.sampled.push_back(start[static_cast<std::size_t>(si)] + sampled[static_cast<std::size_t>(i)]);
+                        e.nf.push_back(fvp[pi].nf[i]);
+                        e.magSf.push_back(g.magSf()[fvp[pi].start + i]);
+                    }
+                    mappedFlowRateU_.push_back(std::move(e));
+                }
             }
         }
         // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
@@ -4663,6 +4776,12 @@ SimplecSnGrad simplecSnGrad(
         {
             updateMappedInlets();
         }
+        // the rest of the mapped family on U, in the same constructor: mappedFlowRate from the flux the last corrector left,
+        // outletMappedUniformInlet from it and the outlets' values (the first update of the time index), the
+        // timeVaryingMappedFixedValue table at the iteration's time
+        updateMappedFlowRateU();
+        updateOutletMappedU();
+        updateTimeVaryingMappedU();
         // advective: its updateCoeffs runs inside this assembly's fvMatrix constructor, on the flux the last corrector left and
         // this step's old-time patch values (advectiveFvPatchField.C:171-319). The assembly's fvc::grad(U) then reads the
         // stored values on its faces (they are in the mixed mask), not the new blend
@@ -7982,6 +8101,12 @@ SimplecSnGrad simplecSnGrad(
         {
             updateMappedInlets();
         }
+        // ...and mappedFlowRate, from the corrected flux (mappedFlowRateFvPatchVectorField.C:107-182). outletMappedUniformInlet
+        // keeps its value through the time index (.C:298) and the timeVaryingMappedFixedValue table its time: neither moves
+        if (!mappedFlowRateU_.empty() && !mappedAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updateMappedFlowRateU();
+        }
         if (hasAdvective_ && !advAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
         {
             updateAdvective();
@@ -10045,6 +10170,13 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::updateMappedInlets()
     {
+        // CONTROL BRAE_CONTROL_MAPPED_FROZEN=1: never sampled, the patch held at its file `value` (the fail-proof of the
+        // mapped and mappedField rows, tests/bc_rows/rows_map.py)
+        static const bool frozen = std::getenv("BRAE_CONTROL_MAPPED_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
         for (MappedInlet& in : mapped_)
         {
             // mappedPatchFieldBase::mappedField (.C:630-690, NEARESTCELL with interpolationScheme cell): each face takes
@@ -10112,6 +10244,243 @@ SimplecSnGrad simplecSnGrad(
                           "mapped inlet values");
             }
         }
+    }
+
+    namespace
+    {
+    // a patch's values into U's three refValue arrays at its faces of the uncoupled boundary layout
+    void putURefValues(
+        DeviceVectorBoundary& dbU,
+        label offset,
+        const std::vector<vector>& v,
+        const char* what)
+    {
+        std::vector<scalar> c(v.size());
+        for (int k = 0; k < 3; ++k)
+        {
+            for (std::size_t i = 0; i < v.size(); ++i)
+            {
+                c[i] = k == 0 ? v[i].x : (k == 1 ? v[i].y : v[i].z);
+            }
+            cudaCheck(cudaMemcpy(dbU.comp[k].refValue.data() + offset, c.data(), c.size()*sizeof(scalar),
+                                 cudaMemcpyHostToDevice),
+                      what);
+        }
+    }
+    } // namespace
+
+    // timeVaryingMappedFixedValueFvPatchField::updateCoeffs (.C:171-190): operator==(MappedFile::value(t)) at the run's time,
+    // in U's fvMatrix constructor; the corrector's evaluate repeats it at the same time, so once here is the whole of it.
+    // CONTROL BRAE_CONTROL_TVMAPPED_FROZEN=1: the value of the first update held for the run
+    void DeviceSimpleSolver::updateTimeVaryingMappedU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_TVMAPPED_FROZEN") != nullptr;
+        if (tvMappedU_.empty() || frozen)
+        {
+            return;
+        }
+        for (const TimeVaryingMappedU& e : tvMappedU_)
+        {
+            const std::vector<vector> v = e.field->valueAt(time_);
+            if (static_cast<label>(v.size()) != e.count)
+            {
+                throw std::runtime_error("brae: a timeVaryingMappedFixedValue U patch's table does not cover its faces.");
+            }
+            putURefValues(dbU_, e.offset, v, "timeVaryingMappedFixedValue values");
+        }
+    }
+
+    // outletMappedUniformInletFvPatchField::updateCoeffs (.C:291-419), once a time index (:298, curTimeIndex_): for each
+    // outlet, with the solver's phi on it, gSum(phi*U_b)/gSum(phi)*fraction + offset when gSum(phi) > SMALL, else
+    // gSum(magSf*U_b)/gSum(magSf) (:340-374); with no timeDelay the stored history is that one value at t, which
+    // interpolateXY returns as it is (interpolateXY.C:106-109); the inlet takes the sum over the outlets (:379-401). U_b is
+    // the outlet's patch value as the last evaluate left it, rebuilt here from the cells that evaluate read, the sums run
+    // in face order as gSum's. CONTROL BRAE_CONTROL_OUTLET_MAPPED_FROZEN=1: never updated, the file's `value` held
+    void DeviceSimpleSolver::updateOutletMappedU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_FROZEN") != nullptr;
+        if (outletMappedU_.empty() || frozen)
+        {
+            return;
+        }
+        if (outletMappedDone_ && outletMappedTime_ == time_)
+        {
+            return;
+        }
+        outletMappedDone_ = true;
+        outletMappedTime_ = time_;
+        DeviceBuffer<scalar> ub[3];
+        std::vector<scalar> uh[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
+            uh[k] = ub[k].host();
+        }
+        const std::vector<scalar> phi = phiBnd_.host();
+        // OpenFOAM's SMALL for a double-precision scalar (doubleScalar.H)
+        const scalar small = 1.0e-15;
+        for (const OutletMappedU& e : outletMappedU_)
+        {
+            vector inletFld{0, 0, 0};
+            for (std::size_t o = 0; o < e.outletStart.size(); ++o)
+            {
+                const label s0 = e.outletStart[o];
+                scalar sumPhi = 0;
+                for (label i = 0; i < e.outletCount[o]; ++i)
+                {
+                    sumPhi += phi[static_cast<std::size_t>(s0 + i)];
+                }
+                vector v{0, 0, 0};
+                if (sumPhi > small)
+                {
+                    vector acc{0, 0, 0};
+                    for (label i = 0; i < e.outletCount[o]; ++i)
+                    {
+                        const std::size_t f = static_cast<std::size_t>(s0 + i);
+                        const vector pu{phi[f]*uh[0][f], phi[f]*uh[1][f], phi[f]*uh[2][f]};
+                        acc = acc + pu;
+                    }
+                    const vector mean{acc.x/sumPhi, acc.y/sumPhi, acc.z/sumPhi};
+                    v = mean*e.fraction[o] + e.shift[o];
+                }
+                else
+                {
+                    scalar sumA = 0;
+                    vector acc{0, 0, 0};
+                    for (label i = 0; i < e.outletCount[o]; ++i)
+                    {
+                        const std::size_t f = static_cast<std::size_t>(s0 + i);
+                        const scalar a = e.outletMagSf[o][static_cast<std::size_t>(i)];
+                        const vector au{a*uh[0][f], a*uh[1][f], a*uh[2][f]};
+                        acc = acc + au;
+                    }
+                    for (label i = 0; i < e.outletCount[o]; ++i)
+                    {
+                        sumA += e.outletMagSf[o][static_cast<std::size_t>(i)];
+                    }
+                    v = vector{acc.x/sumA, acc.y/sumA, acc.z/sumA};
+                }
+                inletFld = inletFld + v;
+            }
+            putURefValues(dbU_, e.offset, std::vector<vector>(static_cast<std::size_t>(e.count), inletFld),
+                          "outletMappedUniformInlet values");
+        }
+    }
+
+    // mappedFlowRateFvPatchVectorField::updateCoeffs (.C:107-182): the sampled faces' flux, U = -phi/magSf on this patch's
+    // faces, then n*U for a volumetric flux or n*U/rho_b for a mass flux, rho the registered field's patch values
+    // (lookupPatchField(rhoName_), :151) -- this solver's phi is a mass flux exactly where it is compressible. At every
+    // updateCoeffs OpenFOAM runs, as mapped's: the momentum assembly and each corrector's U.correctBoundaryConditions().
+    // CONTROL BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN=1: never updated, the file's `value` held
+    void DeviceSimpleSolver::updateMappedFlowRateU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN") != nullptr;
+        if (mappedFlowRateU_.empty() || frozen)
+        {
+            return;
+        }
+        const std::vector<scalar> phi = phiBnd_.host();
+        std::vector<scalar> rho;
+        if (compressible_)
+        {
+            if (rhoBndP_.size() != static_cast<std::size_t>(dbU_.comp[0].n))
+            {
+                throw std::runtime_error("brae: a mappedFlowRate U patch under a mass flux reached its update before the "
+                                         "registered rho's patch values were set");
+            }
+            rho = rhoBndP_.host();
+        }
+        for (const MappedFlowRateU& e : mappedFlowRateU_)
+        {
+            std::vector<vector> v(static_cast<std::size_t>(e.count));
+            for (label i = 0; i < e.count; ++i)
+            {
+                const std::size_t j = static_cast<std::size_t>(i);
+                const scalar U = -phi[static_cast<std::size_t>(e.sampled[j])]/e.magSf[j];
+                const vector nU{e.nf[j].x*U, e.nf[j].y*U, e.nf[j].z*U};
+                if (compressible_)
+                {
+                    const scalar r = rho[static_cast<std::size_t>(e.offset + i)];
+                    v[j] = vector{nU.x/r, nU.y/r, nU.z/r};
+                }
+                else
+                {
+                    v[j] = nU;
+                }
+            }
+            putURefValues(dbU_, e.offset, v, "mappedFlowRate values");
+        }
+    }
+
+    // mappedPatchBase's NEARESTPATCHFACE (mappedPatchBase.C:380-449): each face centre plus the offset (samplePoints,
+    // :1763-1795), and the face of samplePatch the boundary tree finds nearest to it. Ported where the sample lands on a
+    // face centre of samplePatch, which is then the nearest face at distance zero whatever the tree's order (the recycled
+    // inlet a length of channel away); a sample anywhere else, another sampleMode, region or offset form is refused by name
+    std::vector<label> DeviceSimpleSolver::nearestPatchFaces(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const FvPatch& p,
+        const PatchInfo& info,
+        const std::vector<FvPatch>& patches)
+    {
+        const std::string who = "brae: mapped patch '" + p.name + "': ";
+        if (info.type != "mappedPatch")
+        {
+            throw std::runtime_error(who + "the mesh patch is `" + info.type + "`, not a mappedPatch, which its condition "
+                                     "needs (refCast<const mappedPatchBase>).");
+        }
+        if (info.mappedSampleMode != "nearestPatchFace")
+        {
+            throw std::runtime_error(who + "sampleMode `" + info.mappedSampleMode + "` is not ported for this condition: "
+                                     "only nearestPatchFace.");
+        }
+        if (!info.mappedSampleRegion.empty() && info.mappedSampleRegion != "region0")
+        {
+            throw std::runtime_error(who + "it samples region `" + info.mappedSampleRegion + "`; only the patch's own mesh "
+                                     "is ported.");
+        }
+        if (!info.mappedOther.empty() || (!info.mappedOffsetMode.empty() && info.mappedOffsetMode != "uniform"))
+        {
+            throw std::runtime_error(who + "`" + (info.mappedOther.empty() ? "offsetMode " + info.mappedOffsetMode
+                                                                            : info.mappedOther)
+                                     + "` is not ported: only a uniform `offset` (or none).");
+        }
+        const FvPatch* sp = nullptr;
+        for (const FvPatch& q : patches)
+        {
+            if (q.name == info.mappedSamplePatch)
+            {
+                sp = &q;
+            }
+        }
+        if (!sp)
+        {
+            throw std::runtime_error(who + "unable to find sample patch `" + info.mappedSamplePatch + "` (mappedPatchFieldBase"
+                                     ".C:707-714 stops there).");
+        }
+        const vector off = info.hasMappedOffset ? info.mappedOffset : vector{0, 0, 0};
+        std::vector<label> out(static_cast<std::size_t>(p.size), -1);
+        for (label i = 0; i < p.size; ++i)
+        {
+            const vector x = g.Cf()[p.start + i] + off;
+            for (label j = 0; j < sp->size; ++j)
+            {
+                const label f = sp->start + j;
+                const vector d{x.x - g.Cf()[f].x, x.y - g.Cf()[f].y, x.z - g.Cf()[f].z};
+                if (std::sqrt(dot(d, d)) <= 1e-9*std::sqrt(g.magSf()[f]))
+                {
+                    out[static_cast<std::size_t>(i)] = j;
+                }
+            }
+            if (out[static_cast<std::size_t>(i)] < 0)
+            {
+                throw std::runtime_error(who + "face " + std::to_string(i) + "'s sample point is not the centre of a face of `"
+                                         + sp->name + "`; the boundary tree's nearest-face search (mappedPatchBase.C:419-446) "
+                                         "is ported only there. Refused.");
+            }
+        }
+        (void)m;
+        return out;
     }
 
     void DeviceSimpleSolver::setAdvectiveDdtScheme(const std::string& entry)

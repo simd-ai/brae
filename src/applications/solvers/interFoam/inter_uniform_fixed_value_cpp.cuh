@@ -285,6 +285,31 @@ inline void updateUniformFixedValueTables(
     }
 }
 
+// timeVaryingMappedFixedValueFvPatchField::updateCoeffs (.C:171-190) on U, at the momentum assembly as the tables above:
+// the condition still holding the file's `value` (buildInterFields' startFromValue, timeVaryingMappedFixedValue
+// FvPatchField.C:69-76) takes its mapped values, and one carrying a boundaryData time table (reader's
+// timeVaryingMappedTableFields, which buildInterFields names U in) takes MappedFile::value at the step's time
+// (MappedFile.C:655-757). CONTROL BRAE_CONTROL_TVMAPPED_FROZEN=1: the table's value at the start held for the run
+inline void updateTimeVaryingMappedU(
+    GeometricField<vector>& U,
+    scalar t)
+{
+    static const bool frozen = std::getenv("BRAE_CONTROL_TVMAPPED_FROZEN") != nullptr;
+    for (auto& b : U.boundary)
+    {
+        auto* tv = dynamic_cast<TimeVaryingMappedPatchField<vector>*>(b.get());
+        if (!tv)
+        {
+            continue;
+        }
+        tv->takeMapped();
+        if (tv->hasTimeTable() && !frozen)
+        {
+            tv->setStoredValues(tv->valueAt(t));
+        }
+    }
+}
+
 } // namespace interFoam
 } // namespace cpu
 } // namespace brae

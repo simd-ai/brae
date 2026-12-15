@@ -542,11 +542,17 @@ int main(int argc, char** argv)
         // exprFixedValue / exprMixed: this driver evaluates them at every update (setupExprBCs below), so the factory
         // builds them
         patchExpressionsEvaluated() = true;
+        // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at
+        // the iteration's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
+        timeVaryingMappedTableFields() = {"U"};
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
         // fixedMean on U: DeviceSimpleSolver::updateFixedMeanU at U's updateCoeffs
+        // the mapped family on U: DeviceSimpleSolver re-samples it at every updateCoeffs OpenFOAM runs (updateMappedInlets,
+        // updateOutletMappedU), as on pimpleFoam's path. CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before
+        const bool mappedMaintained = std::getenv("BRAE_CONTROL_MAPPED_UNMAINTAINED") == nullptr;
         refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/true, /*fanMaintained=*/false,
-                              /*fixedMeanMaintained=*/true);
+                              /*fixedMeanMaintained=*/true, mappedMaintained);
         // surfaceNormalFixedValue's `ramp` (simpleCar's airIntake): this driver applies it at every update of U
         // (DeviceSimpleSolver::updateNormalRamps, on the time the loop below hands the solver each iteration), so the
         // reader's refusal is lifted here, on that type only, and the patch starts at ramp(startTime) as OpenFOAM's

@@ -34,7 +34,11 @@ inline void refuseFrozenPerStepBC(
     bool                 fanMaintained = false,
     // fixedMean: kept where the driver updates the patch from its cells at the field's updateCoeffs -- DeviceSimpleSolver on
     // U (updateFixedMeanU) and on p (updateFixedMean) on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
-    bool                 fixedMeanMaintained = false)
+    bool                 fixedMeanMaintained = false,
+    // the mapped family on U (mapped, mappedField, mappedFlowRate, outletMappedUniformInlet): kept where the driver
+    // re-samples the patch at every updateCoeffs OpenFOAM runs -- DeviceSimpleSolver::updateMappedInlets and
+    // updateOutletMappedU on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
+    bool                 mappedMaintained = false)
 {
     for (const auto& b : fd.boundary)
     {
@@ -83,7 +87,13 @@ inline void refuseFrozenPerStepBC(
          || b.type == "turbulentDigitalFilterInlet"
          || b.type == "turbulentDFSEMInlet"
          || b.type == "turbulentInlet"
-         || b.type == "mapped"
+         || (!mappedMaintained && b.type == "mapped")
+            // ...and the rest of the family: mappedField samples like mapped from its own dictionary
+            // (mappedFieldFvPatchField.C:167-187), mappedFlowRate takes the sampled patch's flux
+            // (mappedFlowRateFvPatchVectorField.C:107-182), outletMappedUniformInlet an outlet's flux-weighted mean once a
+            // time step (outletMappedUniformInletFvPatchField.C:291-419)
+         || (!mappedMaintained && (b.type == "mappedField" || b.type == "mappedFlowRate"
+                                   || b.type == "outletMappedUniformInlet"))
          || (!codedMaintained && (b.type == "codedFixedValue" || b.type == "codedMixed"))
             // ...and the expression pair, evaluated where the coded pair runs (setupExprBCs, expr_bc_setup.cuh;
             // exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383)
@@ -95,10 +105,13 @@ inline void refuseFrozenPerStepBC(
                 "OpenFOAM recomputes it every updateCoeffs (fixedMeanFvPatchField / "
                 "fanPressureFvPatchScalarField / fanFvPatchField / codedFixedValueFvPatchField / "
                 "exprFixedValueFvPatchField / "
-                "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField). "
-                "gpuPimpleFoam maintains these per step (the last three on U only), and "
-                "gpuSimpleFoam maintains the coded and expression pairs, fan and fanPressure; this driver does not. "
-                "Refusing rather than freezing the boundary.");
+                "advectiveFvPatchField / turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField / "
+                "mappedFixedValueFvPatchField / mappedFieldFvPatchField / mappedFlowRateFvPatchVectorField / "
+                "outletMappedUniformInletFvPatchField). "
+                "gpuPimpleFoam maintains these per step (the last three and the mapped family on U only), "
+                "gpuSimpleFoam and rhoSimpleFoam's default path the coded and expression pairs and the mapped family on U, "
+                "and gpuSimpleFoam also fan and fanPressure; this driver does not. Refusing rather than freezing the "
+                "boundary.");
     }
 }
 

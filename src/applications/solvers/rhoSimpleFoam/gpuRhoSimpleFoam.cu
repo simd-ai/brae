@@ -187,12 +187,19 @@ int main(int argc, char** argv)
         // them; CONTROL BRAE_CONTROL_RHO_CODED_UNWIRED=1 refuses them with the coded pair
         static const bool codedUnwired = std::getenv("BRAE_CONTROL_RHO_CODED_UNWIRED") != nullptr;
         patchExpressionsEvaluated() = !codedUnwired;
+        // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at
+        // the iteration's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
+        timeVaryingMappedTableFields() = {"U"};
         const FieldData<vector> UFd = readField<vector>(t0 + "/U");
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");
         if (perStepGuard)
         {
-            refuseFrozenPerStepBC(UFd, "U", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/true);
+            // the mapped family on U, re-sampled by DeviceSimpleSolver as on simpleFoam's path (updateMappedInlets,
+            // updateOutletMappedU). CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before
+            const bool mappedMaintained = std::getenv("BRAE_CONTROL_MAPPED_UNMAINTAINED") == nullptr;
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/true, /*fanMaintained=*/false,
+                                  /*fixedMeanMaintained=*/false, mappedMaintained);
             // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
             // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it

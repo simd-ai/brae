@@ -16,6 +16,7 @@
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -404,6 +405,12 @@ struct PatchFieldData
     bool                hasMapData = false;
     std::vector<vector> mapPoints;
     std::vector<T>      mapValues;
+    // ...and with more than one boundaryData time (MappedFile.C:520, every numeric directory a sample time), on a field a
+    // driver interpolates in time (timeVaryingMappedTableFields): the times ascending, each one's sample values, and the
+    // run's start time, the field file's own directory. Empty with one time, where mapValues is the whole profile.
+    std::vector<scalar>         mapTimes;
+    std::vector<std::vector<T>> mapTimeValues;
+    scalar                      mapStartTime = 0;
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: log-law ABL profile params (the BC evaluates the profile per
     // face from Cf). u* = kappa*|Uref|/ln((Zref+z0)/z0); U(z)=(u*/kappa)ln((z-d+z0)/z0)*flowDir; k=u*^2/sqrt(Cmu);
     // eps=u*^3/(kappa(z-d+z0)); omega=u*/(sqrt(Cmu)kappa(z-d+z0)); z = Cf.zDir.
@@ -952,6 +959,15 @@ inline std::vector<V> readBoundaryDataList(const std::string& file)
         vals[i] = readFoamValue<V>(ts);
     return vals;   // closing ')' not required by the mapper
 }
+// The fields whose timeVaryingMappedFixedValue patches the running driver interpolates in time at every update of the
+// field (TimeVaryingMappedPatchField::valueAt): a driver that does names them before it reads the field; on any other
+// field, and under any other driver, a boundaryData directory with more than one time is refused (readTimeVaryingMapped)
+inline std::vector<std::string>& timeVaryingMappedTableFields()
+{
+    static std::vector<std::string> fields;
+    return fields;
+}
+
 // Read constant/boundaryData/<patch>/{points, <earliestTime>/<field>}. Steady simpleFoam: the earliest boundaryData
 // time IS the (constant) profile (no time interpolation). The BC then maps these points->faces (nearest).
 template <typename T>
@@ -993,12 +1009,50 @@ inline void readTimeVaryingMapped(
         if (!e.is_directory()) continue;
         try { (void)std::stod(e.path().filename().string()); ++nDirs; } catch (...) {}
     }
-    if (nDirs > 1)
+    // ...unless the driver interpolates this field in time at every update (timeVaryingMappedTableFields): then every time
+    // is read, ascending, and the patch carries the table (TimeVaryingMappedPatchField::setTimeTable).
+    // CONTROL BRAE_CONTROL_TVMAPPED_ONE_TIME=1: the table refused on every field, as before
+    static const bool oneTime = std::getenv("BRAE_CONTROL_TVMAPPED_ONE_TIME") != nullptr;
+    bool tableField = false;
+    for (const std::string& f : timeVaryingMappedTableFields())
+    {
+        tableField = tableField || f == field;
+    }
+    if (nDirs > 1 && tableField && !oneTime)
+    {
+        std::vector<std::pair<double, std::string>> times;
+        for (const auto& e : fs::directory_iterator(bd))
+        {
+            if (!e.is_directory()) continue;
+            try
+            {
+                times.emplace_back(std::stod(e.path().filename().string()), e.path().filename().string());
+            }
+            catch (...) {}
+        }
+        std::sort(times.begin(), times.end());
+        for (std::size_t k = 1; k < times.size(); ++k)
+        {
+            if (!(times[k].first > times[k - 1].first))
+            {
+                throw std::runtime_error(
+                    "brae: timeVaryingMappedFixedValue on patch '" + patchName + "': the boundaryData directories '"
+                    + times[k - 1].second + "' and '" + times[k].second + "' name the same time.");
+            }
+        }
+        for (const auto& t : times)
+        {
+            p.mapTimes.push_back(static_cast<scalar>(t.first));
+            p.mapTimeValues.push_back(readBoundaryDataList<T>(bd + "/" + t.second + "/" + field));
+        }
+    }
+    else if (nDirs > 1)
         throw std::runtime_error(
             "brae: timeVaryingMappedFixedValue on patch '" + patchName + "' has " +
-            std::to_string(nDirs) + " boundaryData time directories. A steady solver would "
-            "interpolate the profile in ITERATION COUNT (MappedFile.C value()); brae holds one "
-            "directory exactly and refuses a table. Keep a single time directory.");
+            std::to_string(nDirs) + " boundaryData time directories, a table OpenFOAM interpolates in the "
+            "run's time at every update (MappedFile.C:655-757; on a steady solver, in ITERATION COUNT). brae "
+            "interpolates it on U under simpleFoam, pimpleFoam, rhoSimpleFoam and interFoam only, and holds "
+            "one directory exactly elsewhere: refused. Keep a single time directory.");
     // OF FATALS when the run time is below the smallest sample time (instant::findRange ->
     // MappedFile.C:593-604); brae used to run silently there. The field's own time dir is t0.
     {
@@ -1014,6 +1068,18 @@ inline void readTimeVaryingMapped(
     p.mapPoints = readBoundaryDataList<vector>(bd + "/points");
     p.mapValues = readBoundaryDataList<T>(bd + "/" + best + "/" + field);
     p.hasMapData = (p.mapPoints.size() == p.mapValues.size() && !p.mapPoints.empty());
+    if (!p.mapTimes.empty())
+    {
+        try
+        {
+            p.mapStartTime = static_cast<scalar>(std::stod(timeP.substr(timeP.rfind('/') + 1)));
+        }
+        catch (...)
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + patchName + "': the field's "
+                                     "directory names no time, and the boundaryData table needs the start time.");
+        }
+    }
 }
 
 // One COMPONENT of a symmTensor field, as a scalar FieldData -- so a `sigma` read from 0/sigma can go

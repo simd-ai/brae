@@ -1615,6 +1615,52 @@ private:
         const PatchInfo& info,
         const MappedFixedValuePatchField& field,
         label offset);
+    // ...and the timeVaryingMappedFixedValue U patches carrying a boundaryData time table: valueAt(time_) at every update of
+    // U, from a copy of the host patch, which keeps the table
+    struct TimeVaryingMappedU
+    {
+        label offset = 0;
+        label count = 0;
+        std::shared_ptr<const TimeVaryingMappedPatchField<vector>> field;
+    };
+    std::vector<TimeVaryingMappedU> tvMappedU_;
+    void updateTimeVaryingMappedU();
+    // ...and the outletMappedUniformInlet U patches: each outlet's faces on the uncoupled boundary layout and its fraction
+    // and offset; set once a time index (outletMappedU_ last at outletMappedTime_)
+    struct OutletMappedU
+    {
+        label offset = 0;
+        label count = 0;
+        std::vector<label> outletStart;
+        std::vector<label> outletCount;
+        std::vector<std::vector<scalar>> outletMagSf;
+        std::vector<scalar> fraction;
+        std::vector<vector> shift;
+    };
+    std::vector<OutletMappedU> outletMappedU_;
+    scalar outletMappedTime_ = 0;
+    bool   outletMappedDone_ = false;
+    void updateOutletMappedU();
+    // ...and the mappedFlowRate U patches: each face's sampled face on the uncoupled boundary layout (nearestPatchFace on
+    // the mappedPatch's samplePatch), its unit normal and area
+    struct MappedFlowRateU
+    {
+        label offset = 0;
+        label count = 0;
+        std::vector<label> sampled;
+        std::vector<vector> nf;
+        std::vector<scalar> magSf;
+    };
+    std::vector<MappedFlowRateU> mappedFlowRateU_;
+    void updateMappedFlowRateU();
+    // mappedPatchBase's NEARESTPATCHFACE sampling of one patch on another of the same mesh (mappedPatchBase.C:380-449): the
+    // index, within the sampled patch, of the face each face's centre plus the offset lands on
+    static std::vector<label> nearestPatchFaces(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const FvPatch& p,
+        const PatchInfo& info,
+        const std::vector<FvPatch>& patches);
     bool dfmAdjustTimeStep_ = false;
     void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose

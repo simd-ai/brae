@@ -580,6 +580,9 @@ try
     // exprFixedValue / exprMixed: this driver evaluates them at every update (setupExprBCs below), so the factory builds
     // them
     patchExpressionsEvaluated() = true;
+    // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at the
+    // step's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
+    timeVaryingMappedTableFields() = {"U"};
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
     refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), so the factory is told this

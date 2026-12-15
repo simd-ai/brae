@@ -2933,6 +2933,8 @@ RunReport runInterFoamDevice(
         // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh), as the host
         // driver does at the same point
         updateUniformFixedValueTables(f.U, stepTime);
+        // ...and a timeVaryingMappedFixedValue, its first mapped value or its boundaryData table at this time
+        updateTimeVaryingMappedU(f.U, stepTime);
         // ...and the time uniformTotalPressure's p0 and rotatingTotalPressure's omega read at this step's pressure
         // assemblies (uniformTotalPressureFvPatchScalarField.C:151, rotatingTotalPressureFvPatchScalarField.C:108), and
         // the deltaT syringePressure and plenumPressure integrate their state over

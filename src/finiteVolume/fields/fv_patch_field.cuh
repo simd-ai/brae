@@ -1372,11 +1372,91 @@ public:
     // OpenFOAM does it: autoMap resets the interpolator and the next value() -- reached from updateCoeffs --
     // rebuilds it. Doing it inside the map would make brae's post-map state differ from OpenFOAM's, which is
     // what a mapper gate reads. This flag is brae's mapperPtr_.
-    bool autoMapComplete() const override { return true; }
+    // ...but the time table below is not re-interpolated through a mesh change: refused there
+    bool autoMapComplete() const override { return !hasTimeTable(); }
     void autoMap(const FvPatchFieldMapping& pm, const std::vector<T>& internal) override
     {
         FixedValuePatchField<T>::autoMap(pm, internal);
         interpDirty_ = true;
+    }
+
+    // MORE THAN ONE boundaryData TIME. MappedFile<Type>::value(x) (MappedFile.C:655-757) maps each bracketing time's sample
+    // values onto the faces (checkTable, :585-652, with the one interpolator built at :536-562) and interpolates them
+    // linearly in x, the run's time (timeVaryingMappedFixedValueFvPatchField.C:171-190), beyond the last time holding the
+    // last; then adds the offset (:743-747). setTimeTable maps every time once, on the patch as constructed, and puts the
+    // value at the start time in place of the earliest time's (the dictionary constructor's evaluate() when the entry has
+    // no `value`, timeVaryingMappedFixedValueFvPatchField.C:69-76; startFromValue still puts the file's `value` back). Only
+    // a driver that calls valueAt at every update of the field may build one (the reader refuses the table elsewhere,
+    // timeVaryingMappedTableFields).
+    void setTimeTable(
+        const std::vector<scalar>& times,
+        const std::vector<std::vector<T>>& sampleValues,
+        scalar startTime)
+    {
+        if (times.size() != sampleValues.size() || times.size() < 2)
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + this->patch_.name + "': a time table "
+                                     "needs two or more times, each with its values.");
+        }
+        times_ = times;
+        faceValues_.clear();
+        for (const std::vector<T>& v : sampleValues)
+        {
+            if (v.size() != pts_.size())
+            {
+                throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + this->patch_.name + "': a "
+                                         "boundaryData time holds " + std::to_string(v.size()) + " values for "
+                                         + std::to_string(pts_.size()) + " points (MappedFile.C:321-328 stops there).");
+            }
+            faceValues_.push_back(nearest_ ? mapNearest(this->patch_, pts_, v) : mapPlanar(this->patch_, pts_, v, perturb_));
+        }
+        this->setStoredValues(valueAt(startTime));
+    }
+    bool hasTimeTable() const
+    {
+        return times_.size() > 1;
+    }
+    // MappedFile::value(x) on the mapped table: instant::findRange (instant.C:60-94), the last time not above x and the next
+    // one; below the first a fatal error (MappedFile.C:593-605); s = (x - beg)/(end - beg), (1 - s)*first + s*second,
+    // field by field as OpenFOAM's operators round them; then the offset
+    std::vector<T> valueAt(scalar x) const
+    {
+        label lo = -1;
+        for (std::size_t k = 0; k < times_.size(); ++k)
+        {
+            if (x < times_[k])
+            {
+                break;
+            }
+            lo = static_cast<label>(k);
+        }
+        if (lo < 0)
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + this->patch_.name + "': no sampling "
+                                     "values at time " + std::to_string(x) + ", before the first boundaryData time "
+                                     "(MappedFile.C:593-605 stops there).");
+        }
+        std::vector<T> fld;
+        if (static_cast<std::size_t>(lo) + 1 >= times_.size())
+        {
+            fld = faceValues_[static_cast<std::size_t>(lo)];
+        }
+        else
+        {
+            const scalar beg = times_[static_cast<std::size_t>(lo)];
+            const scalar end = times_[static_cast<std::size_t>(lo) + 1];
+            const scalar s = (x - beg)/(end - beg);
+            const std::vector<T>& a = faceValues_[static_cast<std::size_t>(lo)];
+            const std::vector<T>& b = faceValues_[static_cast<std::size_t>(lo) + 1];
+            fld.resize(a.size());
+            for (std::size_t i = 0; i < a.size(); ++i)
+            {
+                const T first = (scalar(1) - s)*a[i];
+                const T second = s*b[i];
+                fld[i] = first + second;
+            }
+        }
+        return applyOffset(std::move(fld), hasOffset_, offset_);
     }
     void evaluate(const std::vector<T>& internal) override
     {
@@ -1451,6 +1531,9 @@ private:
     std::vector<T>      startValue_;           // the dictionary's `value`, empty when it has none
     std::vector<T>      mapped_;               // the mapped values while the file's value stands (startPending_)
     bool                startPending_ = false;
+    // the time table (setTimeTable): the boundaryData times, ascending, and each one's values mapped onto the faces
+    std::vector<scalar>         times_;
+    std::vector<std::vector<T>> faceValues_;
 };
 
 // startFromValue on every patch of a field's patch list (fvPatchField::startFromValue): the file's value back on each
@@ -4712,6 +4795,99 @@ private:
     vector average_{0, 0, 0};
 };
 
+// The sampling a mappedPatchBase reads from a dictionary (mappedPatchBase.C:1322-1421), as the mesh reader keeps a
+// mappedPatch's (PatchInfo, primitive_mesh.cuh): empty strings are keys the entry does not give, `other` the first key
+// read that the samplers do not interpret (sampleWorld, coupleGroup, sampleDatabase, offsets, distance, AMIMethod, ...),
+// so a consumer refuses it by name
+struct MappedSampling
+{
+    std::string mode;
+    std::string region;
+    std::string patch;
+    std::string offsetMode;
+    vector      offset{0, 0, 0};
+    bool        hasOffset = false;
+    std::string other;
+};
+
+// mappedField (mappedFieldFvPatchField, TypeName "mappedField"): mapped's update (mappedFieldFvPatchField.C:167-187,
+// mappedPatchFieldBase::mappedField) with the sampling read from the condition's own dictionary
+// (mappedFieldFvPatchField.C:47-58 constructs a mappedPatchBase from it) instead of the mesh patch's, so the mesh patch
+// may be of any type. Run by the same sampler as mapped (DeviceSimpleSolver::mappedInletOf), on U.
+class MappedFieldPatchField : public MappedFixedValuePatchField
+{
+public:
+    MappedFieldPatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals,
+        bool setAverage,
+        vector average,
+        MappedSampling sampling)
+        : MappedFixedValuePatchField(p, uniform, uval, std::move(vals), setAverage, average),
+          sampling_(std::move(sampling))
+    {
+    }
+    const MappedSampling& sampling() const
+    {
+        return sampling_;
+    }
+
+private:
+    MappedSampling sampling_;
+};
+
+// mappedFlowRate (mappedFlowRateFvPatchVectorField, TypeName "mappedFlowRate"): a fixedValue U whose updateCoeffs takes
+// the flux `nbrPhi` on the faces the mappedPatch samples, U = -phi_nbr/magSf, and sets n*U, or n*U/rho_b where `phi` is a
+// mass flux (.C:107-182). The mesh patch must be a mappedPatch (refCast at :119); the solver resolves the sampled faces and
+// keeps the value (DeviceSimpleSolver::updateMappedFlowRateU)
+class MappedFlowRatePatchField : public FixedValuePatchField<vector>
+{
+public:
+    MappedFlowRatePatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals)
+        : FixedValuePatchField<vector>(p, uniform, uval, std::move(vals))
+    {
+    }
+};
+
+// outletMappedUniformInlet (outletMappedUniformInletFvPatchField, TypeName "outletMappedUniformInlet"): a fixedValue whose
+// updateCoeffs, once a time index, sets the patch uniform to the sum over its outlets of the outlet's flux-weighted mean
+// value times `fraction` plus `offset` (the face-area mean, without either, when the outlet's net flux is not positive),
+// plus `uniformValue` (.C:291-419). Carried on U, the outlets' fraction and offset constant, no timeDelay, no uniformValue,
+// phi the solver's own; the solver keeps the value (DeviceSimpleSolver::updateOutletMappedU).
+class OutletMappedUniformInletPatchField : public FixedValuePatchField<vector>
+{
+public:
+    struct Outlet
+    {
+        std::string name;
+        scalar      fraction = 1;
+        vector      offset{0, 0, 0};
+    };
+    OutletMappedUniformInletPatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals,
+        std::vector<Outlet> outlets)
+        : FixedValuePatchField<vector>(p, uniform, uval, std::move(vals)),
+          outlets_(std::move(outlets))
+    {
+    }
+    const std::vector<Outlet>& outlets() const
+    {
+        return outlets_;
+    }
+
+private:
+    std::vector<Outlet> outlets_;
+};
+
 // The two RAS inlets that derive from inletOutlet in OpenFOAM and recompute their refValue every
 // updateCoeffs. They differ from a plain inletOutlet in exactly that: the flux switch is the base's, the
 // inflow VALUE is not read from the case file but computed from the current U (for k) or the current k
@@ -7159,6 +7335,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "fixedJump", "uniformJump",
         // ...and the ones refused by name (patchFieldTypesAlwaysRefused)
         "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
+        // the mapped family beside `mapped` (unit U04), on U
+        "mappedField", "mappedFlowRate", "outletMappedUniformInlet",
     };
     return names;
 }
@@ -7258,12 +7436,48 @@ std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFie
     return f;
 }
 
+// The factory's refusal of a type outside patchFieldTypeNames: the generic message, or, for the mapped family's members no
+// solver of brae ports (unit U04; OpenFOAM v2412, the files named, under src/finiteVolume and src/thermoTools), what each
+// would need
+inline std::string unsupportedPatchTypeMessage(
+    const std::string& patchName,
+    const std::string& type)
+{
+    const std::pair<const char*, const char*> mappedRefusals[] = {
+        {"mappedMixed", "a mixed condition whose refValue is the sampled cells' values and whose valueFraction "
+                        "weighs the two sides' weightField*deltaCoeffs at every updateCoeffs "
+                        "(mappedMixedFvPatchField.C:178-215)"},
+        {"mappedMixedField", "mixed's entries with the sampled values as refValue, refGradient and valueFraction "
+                             "set at every updateCoeffs (mappedMixedFieldFvPatchField.C:136-173)"},
+        {"mappedFixedInternalValue", "it writes the sampled value into the patch's own cells at every updateCoeffs "
+                                     "(mappedFixedInternalValueFvPatchField.C:178-183), an internal-field write no "
+                                     "solver of brae makes from a boundary update"},
+        {"mappedFixedPushedInternalValue", "it pushes the patch value into the patch's own cells at every "
+                                           "updateCoeffs (mappedFixedPushedInternalValueFvPatchField.C:98-111), an "
+                                           "internal-field write no solver of brae makes from a boundary update"},
+        {"mappedVelocityFlux", "it overwrites the boundary flux phi beside U from the sampled patch at every "
+                               "updateCoeffs (mappedVelocityFluxFixedValueFvPatchField.C:141-229)"},
+        {"outletMappedUniformInletHeatAddition", "its temperature adds Q/(sum(phi)*Cp) to the outlet's flux-weighted "
+                                                 "mean at every updateCoeffs "
+                                                 "(outletMappedUniformInletHeatAdditionFvPatchField.C:123-188), which "
+                                                 "no energy equation of brae updates"},
+    };
+    for (const auto& r : mappedRefusals)
+    {
+        if (type == r.first)
+        {
+            return "brae: patch '" + patchName + "' is `" + type + "`, which is not ported: " + r.second + ". Refused.";
+        }
+    }
+    return "brae: unsupported BC type '" + type + "' on patch " + patchName;
+}
+
 template <typename T>
 std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const PatchFieldData<T>& d)
 {
     // patchFieldTypeNames is the list of the branches below: a type outside it is refused here, with the message the end of the
     // chain gives (and gave alone before the list existed)
-    if (!isPatchFieldTypeName(d.type)) throw std::runtime_error("brae: unsupported BC type '" + d.type + "' on patch " + p.name);
+    if (!isPatchFieldTypeName(d.type)) throw std::runtime_error(unsupportedPatchTypeMessage(p.name, d.type));
     // THE ENERGY BOUNDARY FAMILY -- fixedEnergy, gradientEnergy, mixedEnergy -- handled by the three
     // branches they derive from. This is NOT a substitution. OpenFOAM's energy patch fields ARE their
     // base classes as far as the matrix is concerned:
@@ -8533,9 +8747,16 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             {
                 startValue = d.values;
             }
-            return std::make_unique<TimeVaryingMappedPatchField<T>>(
+            auto tv = std::make_unique<TimeVaryingMappedPatchField<T>>(
                 p, d.mapPoints, d.mapValues, d.mapMethodNearest, d.mapPerturb, d.hasMapOffset, d.mapOffsetValue,
                 startValue);
+            // more than one boundaryData time, on a field whose driver interpolates it at every update (the reader read
+            // the table only there, timeVaryingMappedTableFields)
+            if (!d.mapTimes.empty())
+            {
+                tv->setTimeTable(d.mapTimes, d.mapTimeValues, d.mapStartTime);
+            }
+            return tv;
         }
         // No mapped data: OF would FATAL here (the `value` entry is only the initial field, not a substitute for
         // boundaryData). Throw rather than silently degrade to fixedValue/zeroGradient -- masks a misconfigured case.
@@ -8785,16 +9006,18 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // mapped: mappedFixedValueFvPatchField's dictionary constructor reads the value (fixedValue's, required), and
     // mappedPatchFieldBase's (.C:340-390) `field` (default the field's own name), setAverage (default false), `average`
     // (required with setAverage) and, on a nearestCell patch, `interpolationScheme`
-    if (d.type == "mapped")
+    // mappedField reads the same entries (mappedFieldFvPatchField.C:47-58, the same mappedPatchFieldBase constructor) and
+    // mappedPatchBase's sampling keys beside them (mappedPatchBase.C:1322-1421), read below
+    if (d.type == "mapped" || d.type == "mappedField")
     {
         if constexpr (!std::is_same_v<T, vector>)
         {
-            throw std::runtime_error("brae: patch '" + p.name + "' is `mapped` on a field that is not a velocity: OpenFOAM "
-                                     "defines it for every field type, brae ports it on U only.");
+            throw std::runtime_error("brae: patch '" + p.name + "' is `" + d.type + "` on a field that is not a velocity: "
+                                     "OpenFOAM defines it for every field type, brae ports it on U only.");
         }
         else
         {
-            const std::string who = "brae: mapped patch '" + p.name + "': ";
+            const std::string who = "brae: " + d.type + " patch '" + p.name + "': ";
             if (d.sourcePath.empty())
             {
                 throw std::runtime_error(who + "its field file is not known");
@@ -8860,8 +9083,252 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             {
                 throw std::runtime_error(who + "Required entry 'value' : missing (fixedValueFvPatchField reads it).");
             }
+            if (d.type == "mappedField")
+            {
+                // mappedPatchBase's dictionary constructor (mappedPatchBase.C:1322-1421): sampleMode required (:1331),
+                // sampleRegion and samplePatch optional, the offset by offsetMode or by which of offset/offsets is given
+                // (:1382-1420). Keys the samplers do not interpret are kept to be refused by name there
+                MappedSampling sm;
+                const std::vector<std::string>* mode = literal("sampleMode");
+                if (!mode || mode->empty())
+                {
+                    throw std::runtime_error(who + "Required entry 'sampleMode' missing (mappedPatchBase.C:1331).");
+                }
+                sm.mode = mode->front();
+                if (const std::vector<std::string>* r = literal("sampleRegion"))
+                {
+                    sm.region = r->empty() ? std::string() : r->front();
+                }
+                if (const std::vector<std::string>* sp = literal("samplePatch"))
+                {
+                    sm.patch = sp->empty() ? std::string() : sp->front();
+                }
+                if (const std::vector<std::string>* om = literal("offsetMode"))
+                {
+                    sm.offsetMode = om->empty() ? std::string() : om->front();
+                }
+                if (literal("offset"))
+                {
+                    const std::vector<scalar> o = e->scalarListOr("offset", {});
+                    if (o.size() != 3)
+                    {
+                        throw std::runtime_error(who + "`offset` is not a vector of three components.");
+                    }
+                    sm.offset = vector{o[0], o[1], o[2]};
+                    sm.hasOffset = true;
+                }
+                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath", "offsets",
+                                      "distance", "AMIMethod", "reverseTarget", "flipNormals"})
+                {
+                    if (sm.other.empty() && literal(k))
+                    {
+                        sm.other = k;
+                    }
+                }
+                if (sm.other.empty() && e->subDict("surface"))
+                {
+                    sm.other = "surface";
+                }
+                return std::make_unique<MappedFieldPatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
+                                                               average, std::move(sm));
+            }
             return std::make_unique<MappedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
                                                                 average);
+        }
+    }
+    // mappedFlowRate (mappedFlowRateFvPatchVectorField.C:65-77): fixedValue's dictionary constructor (`value` required) and
+    // the names nbrPhi, phi and rho, defaults phi, phi and rho. The solver's flux is the one `phi` names (a volumetric or a
+    // mass flux by the solver, .C:144-177) and its density field rho, so another name would read a field brae does not
+    // keep: refused by name
+    if (d.type == "mappedFlowRate")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error("brae: patch '" + p.name + "' is `mappedFlowRate` on a field that is not a velocity, "
+                                     "which OpenFOAM does not define either.");
+        }
+        else
+        {
+            const std::string who = "brae: mappedFlowRate patch '" + p.name + "': ";
+            if (d.sourcePath.empty())
+            {
+                throw std::runtime_error(who + "its field file is not known");
+            }
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            if (!e)
+            {
+                throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
+            }
+            const std::pair<const char*, const char*> names[] = {
+                {"nbrPhi", "phi"},
+                {"phi", "phi"},
+                {"rho", "rho"},
+            };
+            for (const auto& key : names)
+            {
+                for (const auto& l : e->leaves)
+                {
+                    if (l.first == key.first && (l.second.empty() || l.second.front() != key.second))
+                    {
+                        throw std::runtime_error(who + "`" + key.first + " " + (l.second.empty() ? "" : l.second.front())
+                                                 + "` names a field brae does not keep; only `" + key.second + "` is "
+                                                 "ported.");
+                    }
+                }
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' : missing (fixedValueFvPatchField reads it).");
+            }
+            return std::make_unique<MappedFlowRatePatchField>(p, d.valueUniform, d.uniformValue, d.values);
+        }
+    }
+    // outletMappedUniformInlet (outletMappedUniformInletFvPatchField.C:57-169): fixedValue's dictionary constructor, an
+    // optional uniformValue PatchFunction1, `phi` (default phi) and the `outlets` dictionary, one sub-dictionary per outlet
+    // patch with optional Function1s offset, fraction and timeDelay and the stored mapField/mapTime lists. Carried: offset
+    // and fraction as constants; a timeDelay (the delayed history, .C:326-334, 378-401), a non-empty stored history and a
+    // uniformValue are refused by name
+    if (d.type == "outletMappedUniformInlet")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error("brae: patch '" + p.name + "' is `outletMappedUniformInlet` on a field that is not a "
+                                     "velocity: OpenFOAM defines it for every field type, brae ports it on U only.");
+        }
+        else
+        {
+            const std::string who = "brae: outletMappedUniformInlet patch '" + p.name + "': ";
+            if (d.sourcePath.empty())
+            {
+                throw std::runtime_error(who + "its field file is not known");
+            }
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            if (!e)
+            {
+                throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
+            }
+            auto literalIn = [](const FoamDict& dict, const char* key) -> const std::vector<std::string>*
+            {
+                const std::vector<std::string>* hit = nullptr;
+                for (const auto& l : dict.leaves)
+                {
+                    if (l.first == key)
+                    {
+                        hit = &l.second;
+                    }
+                }
+                return hit;
+            };
+            if (literalIn(*e, "uniformValue") || e->subDict("uniformValue"))
+            {
+                throw std::runtime_error(who + "a `uniformValue` added to the mapped value (.C:404-407) is not ported.");
+            }
+            if (const std::vector<std::string>* ph = literalIn(*e, "phi"))
+            {
+                if (ph->empty() || ph->front() != "phi")
+                {
+                    throw std::runtime_error(who + "`phi` names a flux brae does not keep; only the solver's `phi`.");
+                }
+            }
+            const FoamDict* outletsDict = e->subDict("outlets");
+            if (!outletsDict || outletsDict->subs.empty())
+            {
+                // .C:85-92: a missing or empty outlets dictionary is a fatal error; a non-dictionary entry too (:106-111)
+                throw std::runtime_error(who + "its `outlets` dictionary is missing or empty (outletMappedUniformInlet"
+                                         "FvPatchField.C:85-92).");
+            }
+            if (!outletsDict->leaves.empty())
+            {
+                throw std::runtime_error(who + "the outlets entry `" + outletsDict->leaves.front().first + "` is not a "
+                                         "dictionary (outletMappedUniformInletFvPatchField.C:106-111).");
+            }
+            // a constant Function1: `key v;` or `key constant v;`, a scalar or a (x y z)
+            auto constantTokens = [&](const FoamDict& od, const char* key, std::size_t n) -> std::vector<scalar>
+            {
+                if (od.subDict(key))
+                {
+                    throw std::runtime_error(who + "outlet `" + key + "` is a Function1 dictionary; only a constant is "
+                                             "ported.");
+                }
+                const std::vector<std::string>* t = literalIn(od, key);
+                std::vector<std::string> toks = t ? *t : std::vector<std::string>();
+                if (!toks.empty() && toks.front() == "constant")
+                {
+                    toks.erase(toks.begin());
+                }
+                std::vector<scalar> out;
+                for (const std::string& x : toks)
+                {
+                    if (x == "(" || x == ")")
+                    {
+                        continue;
+                    }
+                    char* end = nullptr;
+                    const double v = std::strtod(x.c_str(), &end);
+                    if (end == x.c_str() || *end != '\0')
+                    {
+                        throw std::runtime_error(who + "outlet `" + key + "` is `" + x + "`, not a constant; only a "
+                                                 "constant Function1 is ported.");
+                    }
+                    out.push_back(static_cast<scalar>(v));
+                }
+                if (out.size() != n)
+                {
+                    throw std::runtime_error(who + "outlet `" + key + "` does not read as a constant of "
+                                             + std::to_string(n) + " component(s).");
+                }
+                return out;
+            };
+            std::vector<OutletMappedUniformInletPatchField::Outlet> outlets;
+            for (const auto& sub : outletsDict->subs)
+            {
+                const FoamDict& od = sub.second;
+                OutletMappedUniformInletPatchField::Outlet o;
+                o.name = sub.first;
+                if (literalIn(od, "timeDelay") || od.subDict("timeDelay"))
+                {
+                    throw std::runtime_error(who + "outlet '" + o.name + "' has a `timeDelay`: the delayed history "
+                                             "(outletMappedUniformInletFvPatchField.C:326-334, 378-401) is not ported.");
+                }
+                // OpenFOAM writes both lists for every outlet, empty ones too (.C:447-454): `List<T> 0()` or `0()`
+                for (const char* k : {"mapField", "mapTime"})
+                {
+                    const std::vector<std::string>* h = literalIn(od, k);
+                    bool entries = false;
+                    if (h)
+                    {
+                        for (std::size_t j = 0; j + 1 < h->size(); ++j)
+                        {
+                            entries = entries || ((*h)[j] == "(" && (*h)[j + 1] != ")");
+                        }
+                    }
+                    if (entries)
+                    {
+                        throw std::runtime_error(who + "outlet '" + o.name + "' carries a stored `" + k + "` history, "
+                                                 "which only a timeDelay leaves (.C:378-401); not ported.");
+                    }
+                }
+                if (literalIn(od, "fraction") || od.subDict("fraction"))
+                {
+                    o.fraction = constantTokens(od, "fraction", 1)[0];
+                }
+                if (literalIn(od, "offset") || od.subDict("offset"))
+                {
+                    const std::vector<scalar> v = constantTokens(od, "offset", 3);
+                    o.offset = vector{v[0], v[1], v[2]};
+                }
+                outlets.push_back(std::move(o));
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' : missing (fixedValueFvPatchField reads it).");
+            }
+            return std::make_unique<OutletMappedUniformInletPatchField>(p, d.valueUniform, d.uniformValue, d.values,
+                                                                        std::move(outlets));
         }
     }
     // turbulentDFSEMInlet: the dictionary constructor (turbulentDFSEMInletFvPatchVectorField.C:655-698) reads the U, R and L
