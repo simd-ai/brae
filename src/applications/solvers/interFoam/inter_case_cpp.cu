@@ -1772,7 +1772,10 @@ InterFields buildInterFields(const std::string&          caseDir,
     const std::vector<std::size_t> icClaims = claimInterfaceCompression(alphaData, patches);
     // ...and a uniformFixedValue over a time table on U, which both loops update at the momentum assembly
     const std::vector<ClaimedUniformFixedValue> ufvClaims =
-        claimUniformFixedValueTable(UData, startDir + "/U", patches, startTimeOf(startDir));
+        claimUniformFixedValueTable(UData, startDir + "/U", patches, [&startDir]()
+                                    {
+                                        return startTimeOf(startDir);
+                                    });
     f.alpha1 = buildField<scalar>(alphaData, patches, nC);
     installInterfaceCompression(f.alpha1, icClaims, patches);
     f.U = buildField<vector>(UData, patches, nC);
