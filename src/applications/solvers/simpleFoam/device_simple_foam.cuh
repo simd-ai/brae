@@ -1067,6 +1067,26 @@ public:
     // deltaT; FSM's C1 and C2 follow deltaT under adjustTimeStep (IntegralScaleBox.C:466-473), which the caller says.
     bool hasDfmInlet() const { return !dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty() || !mapped_.empty(); }
     void setDfmAdjustTimeStep(bool on) { dfmAdjustTimeStep_ = on; }
+    // ...and the clock those three inlets (turbulentDigitalFilterInlet, turbulentDFSEMInlet, turbulentInlet) draw by on a
+    // STEADY driver: runTime.timeIndex() and deltaTValue() of the iteration, which simpleControl::loop advances once an
+    // iteration (runTime++), so each draws once a SIMPLE iteration, at U's first updateCoeffs of it -- the momentum
+    // assembly's fvMatrix constructor. The steady step keeps deltaT_ at 0 (it carries no ddt), so the inlets take this
+    // one; pimpleStep's clock is setTimeIndex and advanceTime's deltaT, as before.
+    // CONTROL BRAE_CONTROL_STEADY_INLET_ONCE=1: the clock stops at the run's first iteration, so each inlet draws there
+    // only and holds that value (the frozen boundary after one draw)
+    void setSteadyInletClock(
+        long timeIndex,
+        scalar deltaT)
+    {
+        static const bool once = std::getenv("BRAE_CONTROL_STEADY_INLET_ONCE") != nullptr;
+        if (once && steadyInletClock_)
+        {
+            return;
+        }
+        steadyInletClock_ = true;
+        steadyInletIndex_ = timeIndex;
+        steadyInletDeltaT_ = deltaT;
+    }
 
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
@@ -1722,6 +1742,10 @@ private:
         const PatchInfo& info,
         const std::vector<FvPatch>& patches);
     bool dfmAdjustTimeStep_ = false;
+    // setSteadyInletClock's: set = a steady driver hands the inlets its iteration's index and deltaT
+    bool   steadyInletClock_ = false;
+    long   steadyInletIndex_ = -1;
+    scalar steadyInletDeltaT_ = 0;
     void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
     // first step bootstraps to Euler as backwardDdtScheme does while timeIndex < 2)

@@ -1861,11 +1861,13 @@ InterFields buildInterFields(const std::string&          caseDir,
     // `codedMaintained = false`: interFoam has no NVRTC coded path of its own.
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
+    // the synthetic-turbulence inlets on U: both loops draw them once a time index at UEqn's assembly
+    // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
     // advective and acousticWaveTransmissive ARE maintained on U: the device loop's U hook rebuilds them where OpenFOAM's
     // updateCoeffs runs (updateAdvectivePatches); the host loop refuses them at its start (inter_driver_cpp.cu)
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true,
                           /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/false,
-                          /*advectiveMaintained=*/true);
+                          /*advectiveMaintained=*/true, /*turbulentInletMaintained=*/true);
     for (const auto& b : UData.boundary)
     {
         if (b.type != "advective" && b.type != "acousticWaveTransmissive") continue;

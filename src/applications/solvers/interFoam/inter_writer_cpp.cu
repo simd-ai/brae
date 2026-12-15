@@ -924,6 +924,75 @@ void wallCoefficientEntries(
     }
 }
 
+// a sub-dictionary of a patch entry, nested as it was read, its leaves token for token
+void echoSubDict(
+    std::ostringstream& os,
+    int indent,
+    const std::string& name,
+    const FoamDict& d)
+{
+    os << std::string(static_cast<std::size_t>(indent), ' ') << name << "\n"
+       << std::string(static_cast<std::size_t>(indent), ' ') << "{\n";
+    for (const auto& l : d.leaves)
+    {
+        std::string joined;
+        for (const std::string& t : l.second)
+        {
+            joined += (joined.empty() ? "" : " ") + t;
+        }
+        wordEntry(os, indent + 4, l.first, joined);
+    }
+    for (const auto& sub : d.subs)
+    {
+        echoSubDict(os, indent + 4, sub.first, sub.second);
+    }
+    os << std::string(static_cast<std::size_t>(indent), ' ') << "}\n";
+}
+
+// the entries `keys` of a patch's start-file dictionary that it gives, token for token, then the PatchFunction1s and
+// dictionaries `subs` in the form they were read: a sub-dictionary, or OpenFOAM's own write `<name> <type>;` with its
+// `<name>Coeffs` (Function1Base's writeData)
+void echoPatchEntries(
+    std::ostringstream& os,
+    const FoamDict& pd,
+    const std::vector<const char*>& keys,
+    const std::vector<const char*>& subs)
+{
+    for (const char* k : keys)
+    {
+        if (const std::vector<std::string>* v = leaf(pd, k))
+        {
+            std::string joined;
+            for (const std::string& t : *v)
+            {
+                joined += (joined.empty() ? "" : " ") + t;
+            }
+            wordEntry(os, 8, k, joined);
+        }
+    }
+    for (const char* k : subs)
+    {
+        if (const FoamDict* sd = pd.subDict(k))
+        {
+            echoSubDict(os, 8, k, *sd);
+            continue;
+        }
+        if (const std::vector<std::string>* v = leaf(pd, k))
+        {
+            std::string joined;
+            for (const std::string& t : *v)
+            {
+                joined += (joined.empty() ? "" : " ") + t;
+            }
+            wordEntry(os, 8, k, joined);
+        }
+        if (const FoamDict* c = pd.subDict(std::string(k) + "Coeffs"))
+        {
+            echoSubDict(os, 8, std::string(k) + "Coeffs", *c);
+        }
+    }
+}
+
 // One patch of a VOLUME field, through its condition's write(). `derived` is p: every non-constraint
 // patch `calculated` with the given values, exactly as OpenFOAM writes a field it built itself.
 template <typename T>
@@ -2687,6 +2756,40 @@ void volPatch(
             {
                 wordEntry(os, 8, k, joined);
             }
+        }
+        listEntry(os, 8, "value", value, precision);
+    }
+    // the synthetic-turbulence inlets: their write() (turbulentDFSEMInletFvPatchVectorField.C:987-1012: delta, the scalars
+    // that differ from their defaults, the U, R and L PatchFunction1s; turbulentDigitalFilterInletFvPatchField.C:407-429:
+    // mean and R, the AMI's entries, fsm, n, L, kernelType; turbulentInletFvPatchField.C:191-198: fluctuationScale,
+    // referenceField, alpha) then the value the last draw set. Every entry but the value is an input the run does not
+    // change: echoed from the start's file, token for token, as the shared writer does (foam_field_writer.cuh). The
+    // generators are not written, as OpenFOAM writes none: a restart seeds them afresh
+    else if (type == "turbulentDFSEMInlet" || type == "turbulentDigitalFilterInlet" || type == "turbulentInlet")
+    {
+        wordEntry(os, 8, "type", type);
+        std::vector<const char*> keys;
+        std::vector<const char*> subs;
+        if (type == "turbulentDFSEMInlet")
+        {
+            keys = {"delta", "d", "kappa", "Uref", "Lref", "scale", "m", "nCellPerEddy", "writeEddies"};
+            subs = {"U", "R", "L"};
+        }
+        else if (type == "turbulentDigitalFilterInlet")
+        {
+            keys = {"AMIMethod", "requireMatch", "reverseTarget", "lowWeightCorrection", "restartUncoveredSourceFace",
+                    "fsm", "n", "L", "kernelType"};
+            subs = {"mean", "R", "coordinateSystem"};
+        }
+        else
+        {
+            keys = {"fluctuationScale", "referenceField", "alpha"};
+        }
+        echoPatchEntries(os, *pd, keys, subs);
+        if (type == "turbulentInlet" && !leaf(*pd, "alpha"))
+        {
+            // write() emits alpha whatever the dictionary said (turbulentInletFvPatchField.C:196): its default
+            wordEntry(os, 8, "alpha", "0.1");
         }
         listEntry(os, 8, "value", value, precision);
     }

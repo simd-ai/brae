@@ -4792,7 +4792,8 @@ private:
 // turbulentDigitalFilterInlet on a velocity (turbulentDigitalFilterInletFvPatchField.C): a fixedValue holding the value
 // read until its first updateCoeffs, which initialises the generator (the box, its AMI) and then, at each new time index,
 // replaces the value with the generator's (cpu::dfm::Generator). The driver calls it at the momentum assembly, where
-// OpenFOAM's U boundary updates first in a step. Only gpuPimpleFoam does; the others refuse it (frozen_bc_guard.cuh).
+// OpenFOAM's U boundary updates first in a step: DeviceSimpleSolver (pimpleFoam, simpleFoam, rhoSimpleFoam's default path),
+// interFoam's loops and rhoCentralFoam's CUDA arm (TurbulentInletDraws); any other driver refuses it (frozen_bc_guard.cuh).
 class TurbulentDigitalFilterInletPatchField : public FixedValuePatchField<vector>
 {
 public:
@@ -4823,7 +4824,7 @@ private:
 
 // turbulentDFSEMInlet (turbulentDFSEMInletFvPatchVectorField.C): a fixedValue holding the value read until its first
 // updateCoeffs, which seeds the eddies (cpu::dfsem::Generator); each new time index then convects them and replaces the value.
-// Driven by gpuPimpleFoam at the momentum assembly, as the digital-filter inlet is; refused elsewhere (frozen_bc_guard.cuh).
+// Driven where the digital-filter inlet is, at the same point; refused elsewhere (frozen_bc_guard.cuh).
 class TurbulentDFSEMInletPatchField : public FixedValuePatchField<vector>
 {
 public:
@@ -4852,8 +4853,8 @@ private:
 
 // turbulentInlet on a vector field (turbulentInletFvPatchField.C; named apart from TurbulentInletPatchField, brae's class for
 // the RAS intensity and mixing-length inlets): a fixedValue whose updateCoeffs, once a time index, blends
-// the value it holds towards referenceField plus a random fluctuation (cpu::turbulentInlet::State). Driven by gpuPimpleFoam
-// at the momentum assembly, as the DFSEM inlet is; refused elsewhere (frozen_bc_guard.cuh).
+// the value it holds towards referenceField plus a random fluctuation (cpu::turbulentInlet::State). Driven where the DFSEM
+// inlet is, at the same point; refused elsewhere (frozen_bc_guard.cuh).
 class TurbulentFluctuationInletPatchField : public FixedValuePatchField<vector>
 {
 public:

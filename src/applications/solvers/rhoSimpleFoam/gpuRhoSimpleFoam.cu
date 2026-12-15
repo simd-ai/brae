@@ -198,8 +198,12 @@ int main(int argc, char** argv)
             // the mapped family on U, re-sampled by DeviceSimpleSolver as on simpleFoam's path (updateMappedInlets,
             // updateOutletMappedU). CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before
             const bool mappedMaintained = std::getenv("BRAE_CONTROL_MAPPED_UNMAINTAINED") == nullptr;
-            refuseFrozenPerStepBC(UFd, "U", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/true, /*fanMaintained=*/false,
-                                  /*fixedMeanMaintained=*/false, mappedMaintained);
+            // the synthetic-turbulence inlets on U: DeviceSimpleSolver draws them once an iteration at rhoSimpleStep's
+            // momentum assembly (updateDfmInlets), by the iteration's clock the loop below hands it (setSteadyInletClock)
+            refuseFrozenPerStepBC(UFd, "U", frozenWho, /*codedMaintained=*/!codedUnwired, /*fluxVelocityMaintained=*/true,
+                                  /*fanMaintained=*/false, /*fixedMeanMaintained=*/false,
+                                  /*mappedMaintained=*/mappedMaintained, /*advectiveMaintained=*/false,
+                                  /*turbulentInletMaintained=*/true);
             // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
             // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it
@@ -1551,6 +1555,8 @@ int main(int argc, char** argv)
             }
             // ...and the iteration's index and deltaT, which syringePressure and plenumPressure advance their state by
             solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
+            // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
+            solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
             const DeviceSimpleResidual r = solver.rhoSimpleStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;

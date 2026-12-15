@@ -179,6 +179,16 @@ static bool sharedThermalT(const std::string& t)
 //   syringePressure, plenumPressure  p: fixedValues whose updateCoeffs advance a state on the patch's mass flux, phi
 //                   at :287 (syringePressureFvPatchScalarField.C:187-228, plenumPressureFvPatchScalarField.C:179-301),
 //                   set by the CUDA arm (cs.pfState); plenumPressure without `rho`, as a mass flux needs (:213-243)
+//   turbulentDFSEMInlet, turbulentDigitalFilterInlet, turbulentInlet  U: a fixedValue the file's `value` holds until
+//                   the first updateCoeffs of a time index, :232's U.correctBoundaryConditions() (nothing updates U's
+//                   patches before it in a step: :218's fvc::grad(U) reads them), which draws the index's value
+//                   (turbulentDFSEMInletFvPatchVectorField.C:873-984, turbulentDigitalFilterInletFvPatchField.C:376-403,
+//                   turbulentInletFvPatchField.C:149-189); every later update of the index keeps it. The CUDA arm draws
+//                   there (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh); the host reference refuses them
+//   atmBoundaryLayerInletVelocity  U: inletOutlet on `phi` whose refValue is the profile U(Cf) and whose valueFraction
+//                   starts at 1 (atmBoundaryLayerInletVelocityFvPatchVectorField.C:55-79), not inletOutlet's 0: switched
+//                   at :232 as inletOutlet is (:111-121), its faces starting ON (cs.bIoStartsOn). The factory refuses a
+//                   profile that varies in time, so the refValue it forms once is every update's
 //   outletInlet     p: inletOutlet's switch inverted, valueFraction = pos0(phi) on rhoCentralFoam's `phi`
 //                   (outletInletFvPatchField.C:114-127), at :287's p.correctBoundaryConditions(); constructed with
 //                   valueFraction 0 and the file's `value` (:64-85), as inletOutlet is, and switched where inletOutlet's
@@ -198,7 +208,9 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
             // directionMixed: refValue, refGradient and valueFraction fixed at construction, no updateCoeffs of its own
             // (directionMixedFvPatchField.C:73-87); every U.correctBoundaryConditions() only evaluates it, which the shared
             // boundary does per component (deviceVectorBoundaryArrays, a 0/1 diagonal valueFraction)
-            || t == "directionMixed";
+            || t == "directionMixed"
+            || t == "turbulentDFSEMInlet" || t == "turbulentDigitalFilterInlet" || t == "turbulentInlet"
+            || t == "atmBoundaryLayerInletVelocity";
     if (field == "p")
         return t == "totalPressure" || t == "freestreamPressure" || t == "uniformDensityHydrostaticPressure"
             || t == "uniformTotalPressure" || t == "rotatingTotalPressure" || t == "syringePressure"
@@ -225,10 +237,6 @@ std::string refusedSharedType(const std::string& t)
                                               "pair by the open fraction (activePressureForceBaffleVelocityFvPatch"
                                               "VectorField.C:242-354), a change of the mesh's geometry within the "
                                               "run; the factory refuses it on every solver"},
-        {"atmBoundaryLayerInletVelocity", "an inletOutlet on phi in OpenFOAM (atmBoundaryLayerInletVelocityFvPatch"
-                                          "VectorField.C:62-79, 111-121) whose profile, initABL start and flux switch "
-                                          "this solver's inletOutlet switch does not carry; its row needs "
-                                          "atmBoundaryLayerInletK and Omega, which compressible RAS refuses"},
         {"calculated", "a primary field's calculated patch keeps whatever is assigned to it, and nothing in "
                        "rhoCentralFoam.C assigns U, p or T patches; its thermo.correct() branch is not verified"},
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
@@ -296,9 +304,6 @@ std::string refusedSharedType(const std::string& t)
         {"timeVaryingMappedFixedValue", "the boundary data is interpolated in the run's time at every updateCoeffs "
                                         "(timeVaryingMappedFixedValueFvPatchField.C:171-190, MappedFile.C:655-757), "
                                         "which this solver's step does not re-evaluate"},
-        {"turbulentDFSEMInlet", "a new value at every time index, which this solver does not draw"},
-        {"turbulentDigitalFilterInlet", "a new value at every time index, which this solver does not draw"},
-        {"turbulentInlet", "a new value at every time index, which this solver does not draw"},
         {"partialSlip", "a transform condition, lerp((I - nn) & U_c, refValue, valueFraction) at every evaluate "
                         "(partialSlipFvPatchField.C:160-184); this solver's slip transform (bUTransform) is the mirror "
                         "of symmetry and slip only, and its partial form is maxwellSlipU's own"},
@@ -1005,6 +1010,7 @@ Case readRhoCentralCase(const std::string& caseDir)
     cs.bUTransform.assign(cs.nB, transformNone);
     cs.bUR.assign(cs.nB, tensor{1, 0, 0, 0, 1, 0, 0, 0, 1});
     cs.bInletOutlet.assign(cs.nB, 0);
+    cs.bIoStartsOn.assign(cs.nB, 0);
     label k0 = 0;
     for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
     {
@@ -1281,6 +1287,8 @@ Case readRhoCentralCase(const std::string& caseDir)
                        "this port forms the volumetric rate only.");
             cs.frU = true;
         }
+        cs.turbulentInletU = cs.turbulentInletU || Ut == "turbulentDFSEMInlet" || Ut == "turbulentDigitalFilterInlet"
+                          || Ut == "turbulentInlet";
         cs.Tgradient = cs.Tgradient || Ttypes[pi] == "fixedGradient";
         // the thermal conditions are mixed on T between updates, inletOutletTotalTemperature an inletOutlet
         const bool thermalT = sharedThermalT(Ttypes[pi]);
@@ -1299,7 +1307,7 @@ Case readRhoCentralCase(const std::string& caseDir)
         }
         cs.fsU = cs.fsU || Ut == "freestreamVelocity";
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
-        const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream",
+        const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream" || Ut == "atmBoundaryLayerInletVelocity",
                             ptypes[pi] == "inletOutlet" || ptypes[pi] == "outletInlet",
                             Ttypes[pi] == "inletOutlet" || thermalIo};
         cs.ioU = cs.ioU || io[0];
@@ -1309,6 +1317,7 @@ Case readRhoCentralCase(const std::string& caseDir)
         {
             const label k = k0 + i;
             cs.bInletOutlet[k] = (io[0] || io[1] || io[2]) ? 1 : 0;
+            cs.bIoStartsOn[k] = (Ut == "atmBoundaryLayerInletVelocity") ? 1 : 0;
             cs.bRhoConstraint[k] = isTransformConstraint(p.type) ? 1 : 0;
             cs.bTseedOwn[k] = (isTransformConstraint(Ttypes[pi]) || Ttypes[pi] == "slip") ? 1 : 0;
             if (Ut == "wedge")

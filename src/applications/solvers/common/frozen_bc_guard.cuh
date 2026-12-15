@@ -43,7 +43,12 @@ inline void refuseFrozenPerStepBC(
     // advective and acousticWaveTransmissive on U: kept where the driver rebuilds refValue and valueFraction from the
     // old-time patch values at every updateCoeffs -- interFoam's device loop (its U hook, updateAdvectiveCoeffs);
     // gpuPimpleFoam's DeviceSimpleSolver::updateAdvective does it without passing through this guard
-    bool                 advectiveMaintained = false)
+    bool                 advectiveMaintained = false,
+    // the synthetic-turbulence inlets on U (turbulentDigitalFilterInlet, turbulentDFSEMInlet, turbulentInlet): kept where the
+    // driver draws them once a time index at U's first updateCoeffs -- DeviceSimpleSolver::updateDfmInlets on pimpleFoam's
+    // default path by its step's clock, and on simpleFoam's and rhoSimpleFoam's by the iteration's (setSteadyInletClock);
+    // interFoam's two loops at UEqn's assembly (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
+    bool                 turbulentInletMaintained = false)
 {
     for (const auto& b : fd.boundary)
     {
@@ -84,16 +89,15 @@ inline void refuseFrozenPerStepBC(
         // OpenFOAM itself stops at that updateCoeffs. acousticWaveTransmissive is advective with a constant speed
         // (acousticWaveTransmissiveFvPatchField.C:103-107), kept where advective is.
         // turbulentDigitalFilterInlet: a new value at each time index (turbulentDigitalFilterInletFvPatchField.C:376-403),
-        // which only gpuPimpleFoam's device path draws (DeviceSimpleSolver::updateDfmInlets); turbulentDFSEMInlet the same
-        // (turbulentDFSEMInletFvPatchVectorField.C:870-953)
+        // which DeviceSimpleSolver::updateDfmInlets draws (turbulentInletMaintained); turbulentDFSEMInlet the same
+        // (turbulentDFSEMInletFvPatchVectorField.C:873-984), and turbulentInlet (turbulentInletFvPatchField.C:149-189)
         const bool frozen =
             (b.type == "fixedMean" && !fixedMeanMaintained)
          || (b.type == "fanPressure" && !fanMaintained)
          || (b.type == "fan" && !fanMaintained)
          || (!advectiveMaintained && (b.type == "advective" || b.type == "acousticWaveTransmissive"))
-         || b.type == "turbulentDigitalFilterInlet"
-         || b.type == "turbulentDFSEMInlet"
-         || b.type == "turbulentInlet"
+         || (!turbulentInletMaintained && (b.type == "turbulentDigitalFilterInlet" || b.type == "turbulentDFSEMInlet"
+                                           || b.type == "turbulentInlet"))
          || (!mappedMaintained && b.type == "mapped")
             // ...and the rest of the family: mappedField samples like mapped from its own dictionary
             // (mappedFieldFvPatchField.C:167-187), mappedFlowRate takes the sampled patch's flux
@@ -123,13 +127,15 @@ inline void refuseFrozenPerStepBC(
                 "exprFixedValueFvPatchField / "
                 "advectiveFvPatchField / acousticWaveTransmissiveFvPatchField / "
                 "turbulentDigitalFilterInletFvPatchField / turbulentDFSEMInletFvPatchVectorField / "
+                "turbulentInletFvPatchField / "
                 "mappedFixedValueFvPatchField / mappedFieldFvPatchField / mappedFlowRateFvPatchVectorField / "
                 "outletMappedUniformInletFvPatchField / mappedMixedFvPatchField / mappedMixedFieldFvPatchField / "
                 "mappedFixedInternalValueFvPatchField / mappedFixedPushedInternalValueFvPatchField / "
                 "mappedVelocityFluxFixedValueFvPatchField / outletMappedUniformInletHeatAdditionFvPatchField). "
                 "gpuPimpleFoam maintains these per step (the last three and the mapped family on U only), interFoam "
-                "advective and acousticWaveTransmissive on U, "
-                "gpuSimpleFoam and rhoSimpleFoam's default path the coded and expression pairs and the mapped family on U, "
+                "advective, acousticWaveTransmissive and the synthetic-turbulence inlets on U, "
+                "gpuSimpleFoam and rhoSimpleFoam's default path the coded and expression pairs, the mapped family and the "
+                "synthetic-turbulence inlets on U, "
                 "rhoSimpleFoam's default path also the heat-addition inlet on T, "
                 "and gpuSimpleFoam also fan and fanPressure; this driver does not. Refusing rather than freezing the "
                 "boundary.");

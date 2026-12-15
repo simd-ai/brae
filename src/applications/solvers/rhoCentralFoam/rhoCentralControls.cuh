@@ -99,6 +99,11 @@ struct Case
     // step's phi before they are evaluated), and the faces where any of U, p, T does (the inflow diagnostic)
     bool ioU = false, ioP = false, ioT = false;
     std::vector<char>   bInletOutlet;
+    // 1 on a U face whose inletOutlet switch starts ON: atmBoundaryLayerInletVelocity's constructor sets valueFraction 1
+    // (atmBoundaryLayerInletVelocityFvPatchVectorField.C:55-79), where plain inletOutlet's sets 0
+    std::vector<char>   bIoStartsOn;
+    // a U patch draws a synthetic-turbulence inlet (turbulentDFSEMInlet, turbulentDigitalFilterInlet, turbulentInlet)
+    bool turbulentInletU = false;
 
     // the viscous correctors (milestone G): createFieldRefs.H's inviscid = !(max(mu) > 0). When viscous, the U and e
     // solves' controls; gas.mu and gas.rPr carry the transport, gasAlphaEff(gas) the e equation's diffusivity

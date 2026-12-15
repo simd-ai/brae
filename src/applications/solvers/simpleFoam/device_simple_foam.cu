@@ -10273,13 +10273,16 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::updateDfmInlets()
     {
-        if (timeIndex_ < 0)
+        // the clock: a steady driver's iteration (setSteadyInletClock), else pimpleStep's step
+        const long index = steadyInletClock_ ? steadyInletIndex_ : timeIndex_;
+        const scalar dt = steadyInletClock_ ? steadyInletDeltaT_ : deltaT_;
+        if (index < 0)
         {
             throw std::runtime_error("brae: a digital-filter inlet reached its update with no time index set (setTimeIndex)");
         }
         for (DfmInlet& in : dfm_)
         {
-            if (in.lastIndex == timeIndex_)
+            if (in.lastIndex == index)
             {
                 continue;
             }
@@ -10287,9 +10290,9 @@ SimplecSnGrad simplecSnGrad(
             // deltaT of the step that asks
             if (!in.gen->initialised())
             {
-                in.gen->initialise(in.data, deltaT_);
+                in.gen->initialise(in.data, dt);
             }
-            const std::vector<vector> v = in.gen->values(deltaT_, dfmAdjustTimeStep_);
+            const std::vector<vector> v = in.gen->values(dt, dfmAdjustTimeStep_);
             std::vector<scalar> c(static_cast<std::size_t>(in.count));
             for (int k = 0; k < 3; ++k)
             {
@@ -10302,13 +10305,13 @@ SimplecSnGrad simplecSnGrad(
                                      static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
                           "digital-filter inlet values");
             }
-            in.lastIndex = timeIndex_;
+            in.lastIndex = index;
         }
         // the DFSEM inlets: the first draw seeds the eddies (initialisePatch, initialiseEddyBox, initialiseEddies), each
         // new time index convects them by the step's deltaT and sums their fluctuations
         for (DfsemInlet& in : dfsem_)
         {
-            if (in.lastIndex == timeIndex_)
+            if (in.lastIndex == index)
             {
                 continue;
             }
@@ -10316,7 +10319,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 in.gen->initialise(in.data);
             }
-            const std::vector<vector> v = in.gen->values(deltaT_);
+            const std::vector<vector> v = in.gen->values(dt);
             std::vector<scalar> c(static_cast<std::size_t>(in.count));
             for (int k = 0; k < 3; ++k)
             {
@@ -10329,13 +10332,13 @@ SimplecSnGrad simplecSnGrad(
                                      static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
                           "DFSEM inlet values");
             }
-            in.lastIndex = timeIndex_;
+            in.lastIndex = index;
         }
         // the turbulentInlet patches: updateCoeffs once a time index (turbulentInletFvPatchField.C:116-152), from the value
         // each holds -- the last step's, on the first the file's
         for (TurbInlet& in : turbInlet_)
         {
-            if (!in.state->update(timeIndex_, in.value))
+            if (!in.state->update(index, in.value))
             {
                 continue;
             }

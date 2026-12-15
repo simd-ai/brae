@@ -409,6 +409,12 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
                                      "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "
                                      "flowRateInletVelocity, freestreamVelocity or freestreamPressure; the CUDA arm "
                                      "does.");
+        bool ablU = false;
+        for (const char f : cs.bIoStartsOn) ablU = ablU || f;
+        if (cs.turbulentInletU || ablU)
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "draw turbulentDFSEMInlet, turbulentDigitalFilterInlet or turbulentInlet at :232, "
+                                     "nor start atmBoundaryLayerInletVelocity's switch on; the CUDA arm does.");
         arm = cpu::rhoCentral::makeHostArm(cs, s, pf, patchControl ? control : controlNone);
     }
 

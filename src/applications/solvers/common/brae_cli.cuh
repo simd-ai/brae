@@ -310,10 +310,12 @@ inline std::vector<Capability> capabilities()
         // advective: rebuilt every updateCoeffs from the old-time patch values, which gpuPimpleFoam's device path does, and
         // interFoam's device loop for advective and acousticWaveTransmissive (rhoCentralFoam runs both on p, its own list)
         const bool advFamily = t == "advective" || t == "acousticWaveTransmissive";
-        const bool advective = advFamily || t == "turbulentDigitalFilterInlet" || t == "turbulentDFSEMInlet"
-                            || t == "turbulentInlet";
-        if (advective) note = "on U only; refused by the other solvers and on any other field";
         if (advFamily) note = "on U under pimpleFoam and interFoam, on p under rhoCentralFoam; refused elsewhere";
+        // the synthetic-turbulence inlets: drawn once a time index by DeviceSimpleSolver (simpleFoam, pimpleFoam,
+        // rhoSimpleFoam's default path), by interFoam's two loops and by rhoCentralFoam's CUDA arm
+        // (turbulent_inlet_draws_cpp.cuh)
+        const bool synthetic = t == "turbulentDigitalFilterInlet" || t == "turbulentDFSEMInlet" || t == "turbulentInlet";
+        if (synthetic) note = "on U only; refused by the other solvers and on any other field";
         // the mapped family: re-sampled by DeviceSimpleSolver, which runs these three solvers' default paths
         // (unit MAP2: the mixed pair, the internal-value pair and mappedVelocityFlux too)
         const bool mappedFamily = t == "mapped" || t == "mappedField" || t == "mappedFlowRate"
@@ -333,7 +335,7 @@ inline std::vector<Capability> capabilities()
         if (heatAddition) note = "on T only; refused by the other solvers";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
                         refused ? "" : (advFamily ? "pimpleFoam interFoam rhoCentralFoam"
-                                        : (advective ? "pimpleFoam"
+                                        : (synthetic ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                                      : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam"
                                                                      : (heatAddition ? "rhoSimpleFoam"
                                                                                      : ((thermal || maxwell)
@@ -897,9 +899,11 @@ inline int checkCommand(int argc, char** argv)
                 const bool advPairRun = ((app == "pimpleFoam" || app == "interFoam") && field == "U")
                                      || (app == "rhoCentralFoam" && field == "p");
                 const bool advective = (advPair && !advPairRun)
-                                    || ((t.second == "turbulentDigitalFilterInlet"
-                                      || t.second == "turbulentDFSEMInlet" || t.second == "turbulentInlet")
-                                     && (app != "pimpleFoam" || field != "U"))
+                                    || ((t.second == "turbulentDigitalFilterInlet" || t.second == "turbulentDFSEMInlet"
+                                         || t.second == "turbulentInlet")
+                                        && ((app != "pimpleFoam" && app != "simpleFoam" && app != "rhoSimpleFoam"
+                                             && app != "interFoam" && app != "rhoCentralFoam")
+                                            || field != "U"))
                                     || ((t.second == "mapped" || t.second == "mappedField" || t.second == "mappedFlowRate"
                                          || t.second == "outletMappedUniformInlet" || t.second == "mappedMixed"
                                          || t.second == "mappedMixedField" || t.second == "mappedFixedInternalValue"
@@ -923,7 +927,8 @@ inline int checkCommand(int argc, char** argv)
                                                           "rhoCentralFoam only"
                                               : advective ? " is ported for U under pimpleFoam only (the mapped family: "
                                                             "simpleFoam, pimpleFoam and rhoSimpleFoam; the heat-addition "
-                                                            "inlet: T under rhoSimpleFoam)"
+                                                            "inlet: T under rhoSimpleFoam; the synthetic-turbulence inlets: "
+                                                            "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
                                                        : " is built once and never updated by simpleFoam"));
