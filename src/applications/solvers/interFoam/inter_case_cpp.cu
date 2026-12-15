@@ -1894,7 +1894,10 @@ InterFields buildInterFields(const std::string&          caseDir,
         // rotatingTotalPressure's rotation on p_rgh is carried by both loops' totalPressure update (the patch object's
         // updateFromPatchVelocity, at the time setPressureFamilyTime gives it), so the factory is told this driver builds it
         PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure,
-                                    startTimeOf(startDir));
+                                    std::function<scalar()>([&startDir]()
+                                    {
+                                        return startTimeOf(startDir);
+                                    }));
         f.p_rgh = buildField<scalar>(prghData, patches, nC);
     }
     // the dictionary constructors' valueFraction, read by the coefficients until the first updateCoeffs

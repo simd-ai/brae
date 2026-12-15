@@ -18,6 +18,7 @@
 #include <ctime>
 #include <optional>
 #include <limits>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -5601,11 +5602,22 @@ inline bool totalPressurePsiCarried()
 }
 
 // the start time syringePressure's constructor evaluates its value at (db().time().value(), syringePressureFvPatch
-// ScalarField.C:70), for the factory: set by PressureFamilyScope
-inline scalar& pressureFamilyStartTime()
+// ScalarField.C:70), for the factory: set by PressureFamilyScope, and asked for only when a syringePressure is built --
+// a caller may build its fields from a directory a time does not name (interfoam_createfields' restart-index copy)
+inline std::function<scalar()>& pressureFamilyStartTimeOf()
 {
-    static scalar t = 0;
+    static std::function<scalar()> t;
     return t;
+}
+
+inline scalar pressureFamilyStartTime()
+{
+    if (!pressureFamilyStartTimeOf())
+    {
+        throw std::runtime_error("brae: the start time of a pressure-family condition was asked for outside a "
+                                 "PressureFamilyScope");
+    }
+    return pressureFamilyStartTimeOf()();
 }
 
 struct PressureFamilyScope
@@ -5615,12 +5627,22 @@ struct PressureFamilyScope
         scalar startTime)
     {
         pressureFamilyCarried() = carried;
-        pressureFamilyStartTime() = startTime;
+        pressureFamilyStartTimeOf() = [startTime]()
+        {
+            return startTime;
+        };
+    }
+    PressureFamilyScope(
+        unsigned carried,
+        std::function<scalar()> startTimeOf)
+    {
+        pressureFamilyCarried() = carried;
+        pressureFamilyStartTimeOf() = std::move(startTimeOf);
     }
     ~PressureFamilyScope()
     {
         pressureFamilyCarried() = 0;
-        pressureFamilyStartTime() = 0;
+        pressureFamilyStartTimeOf() = nullptr;
     }
     PressureFamilyScope(const PressureFamilyScope&) = delete;
     PressureFamilyScope& operator=(const PressureFamilyScope&) = delete;
