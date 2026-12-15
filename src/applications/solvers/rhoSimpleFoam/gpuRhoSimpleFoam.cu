@@ -149,7 +149,12 @@ int main(int argc, char** argv)
         // cyclicACMI splits the coincident interface faces' areas before cell volumes are computed;
         // on a mesh without one this is exactly g.build + buildPatches.
         std::vector<FvPatch> fvpBuilt;
-        { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit); }
+        // ...once: a scale that changes with time is refused (refuseACMITimeVaryingScale)
+        refuseACMITimeVaryingScale(m, "rhoSimpleFoam");
+        {
+            std::vector<AMIInterface> amisInit;
+            buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, 0, laminarStokesCase(&turbProps));
+        }
         mark__("geometry built");
         const std::vector<FvPatch> fvp = std::move(fvpBuilt);
         const label nC = m.nCells();
@@ -1067,7 +1072,23 @@ int main(int argc, char** argv)
                     }
                 }
             }
-            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary());
+            // A cyclicAMI, cyclicACMI or cyclicPeriodicAMI patch's `value`, as cyclicAMIFvPatchField::write and
+            // cyclicACMIFvPatchField::write write it: the patch evaluated on the field's final cells (coupledFvPatchField::
+            // evaluate, DeviceSimpleSolver::amiPatchValues). p and rho are relaxed at the tail of the iteration (pEqn.H:70,
+            // :95), and relax ends in correctLocalBoundaryConditions, which re-evaluates a coupled patch from the result's
+            // cells; T is thermo's, from he's patch value, the coupled evaluation of he, linear in T under hConst. This
+            // path wrote the template's entry: no value at all on a cyclicAMI (OpenFOAM writes one), the start value on a
+            // cyclicACMI, whose field cannot be read without one (cyclicACMIFvPatchField.C:92-124). CONTROL
+            // BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: the template, as before. rho too: OpenFOAM's written rho on the
+            // tests/bc_rows cyclicACMI fixture is the evaluation of its written cells to 3.7e-12, where the EOS at the
+            // written p and T patch values is 9.6e-06 off it (Arrhenius 6724678).
+            using AmiF = DeviceSimpleSolver::AmiValueField;
+            const auto amiU = solver.amiPatchValuesU(fvp);
+            const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
+            const auto amiT = solver.amiPatchValues(th.T, fvp);
+            const auto amiRho = solver.amiPatchValues(th.rho, fvp);
+            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary(), nullptr, nullptr, nullptr,
+                          nullptr, amiU.empty() ? nullptr : &amiU);
             {
                 // a fixedFluxPressure patch writes the `gradient` constrainPressure last set, before its value
                 // (fixedGradientFvPatchField::write), as gpuPimpleFoam's writer does: a restart, OpenFOAM's or brae's, takes the
@@ -1089,12 +1110,13 @@ int main(int argc, char** argv)
                     pExtra[fg.first] = os.str();
                 }
                 writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary(), nullptr,
-                              pExtra.empty() ? nullptr : &pExtra);
+                              pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
             }
             {
                 std::vector<scalar> Tout(nC);
                 th.T.copyTo(Tout);
-                writeVolField(wsrc + "T", outDir + "/T", Tout, fvp, 12, solver.TBoundary());
+                writeVolField(wsrc + "T", outDir + "/T", Tout, fvp, 12, solver.TBoundary(), nullptr, nullptr, nullptr,
+                              nullptr, amiT.empty() ? nullptr : &amiT);
             }
             {
                 // rho, so the gate can compare the EOS result directly rather than inferring it from p and T.
@@ -1109,14 +1131,21 @@ int main(int argc, char** argv)
                 // thermo's (registeredRhoBoundary). CONTROL BRAE_CONTROL_RHO_WRITE_THERMO_BOUNDARY=1: thermo's, as before.
                 static const bool rhoWriteThermo = std::getenv("BRAE_CONTROL_RHO_WRITE_THERMO_BOUNDARY") != nullptr;
                 writeVolField(wsrc + "T", outDir + "/rho", rhoOut, fvp, 12,
-                              rhoWriteThermo ? solver.rhoBoundary() : solver.registeredRhoBoundary(), &rhoSpec);
+                              rhoWriteThermo ? solver.rhoBoundary() : solver.registeredRhoBoundary(), &rhoSpec, nullptr,
+                              nullptr, nullptr, amiRho.empty() ? nullptr : &amiRho);
             }
             if (ctl.turbulent)
             {
-                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, 12, solver.kBoundary());
+                const auto amiK = solver.amiPatchValues(AmiF::k, fvp);
+                const auto amiE = solver.amiPatchValues(AmiF::eps, fvp);
+                const auto amiN = solver.amiPatchValues(AmiF::nut, fvp);
+                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, 12, solver.kBoundary(), nullptr, nullptr, nullptr,
+                              nullptr, amiK.empty() ? nullptr : &amiK);
                 // the 2nd turbulence scalar shares one slot: omega on kOmegaSST, epsilon on kEpsilon
-                writeVolField(wsrc + second, outDir + "/" + second, solver.eps(), fvp, 12, solver.epsBoundary());
-                writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, 12, solver.nutBoundary());
+                writeVolField(wsrc + second, outDir + "/" + second, solver.eps(), fvp, 12, solver.epsBoundary(), nullptr,
+                              nullptr, nullptr, nullptr, amiE.empty() ? nullptr : &amiE);
+                writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, 12, solver.nutBoundary(), nullptr, nullptr,
+                              nullptr, nullptr, amiN.empty() ? nullptr : &amiN);
                 // alphat: the compressible eddy diffusivity is MUST_READ and AUTO_WRITE (EddyDiffusivity.C:72-86), so
                 // OpenFOAM writes it beside nut at every write, as the last correctNut left it (EddyDiffusivity.C:37-38):
                 // rho*nut/Prt in the cells, the patches DeviceSimpleSolver::alphatBoundary. This path never wrote it.

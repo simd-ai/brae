@@ -504,7 +504,12 @@ int main(int argc, char** argv)
         // cyclicACMI splits the coincident interface faces' areas before cell volumes are computed;
         // on a mesh without one this is exactly g.build + buildPatches.
         std::vector<FvPatch> fvpBuilt;
-        { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit); }
+        // ...once: a scale that changes with time is refused (refuseACMITimeVaryingScale)
+        refuseACMITimeVaryingScale(m, "simpleFoam");
+        {
+            std::vector<AMIInterface> amisInit;
+            buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, 0, laminarStokesCase(&turbProps));
+        }
         _tsLap("geometry build");
         const std::vector<FvPatch> fvp = std::move(fvpBuilt);
         timeRegistry.store("mesh", &m);

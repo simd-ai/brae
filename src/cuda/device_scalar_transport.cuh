@@ -598,6 +598,12 @@ void deviceSolveScalarTransport(
     // reaching every turbulence scalar through this one call. Null for upwind and linearUpwind, whose
     // matrix IS upwind's.
     DeviceBuffer<scalar> ifWsch;
+    // A MESH WITH BOTH A CYCLIC AND AN AMI (a cyclicPeriodicAMI's periodicPatch is a cyclic) assembles, relaxes and solves
+    // across both, as OpenFOAM's matrix carries every coupled patch: the AMI's alone were taken and the cyclic's faces had
+    // no coefficient at all. CONTROL BRAE_CONTROL_CYCLIC_AMI_ONE_INTERFACE=1: the AMI's alone, as before.
+    static const bool oneInterface = std::getenv("BRAE_CONTROL_CYCLIC_AMI_ONE_INTERFACE") != nullptr;
+    const bool bothIf = ami && ami->n && cyc && cyc->n && !oneInterface;
+    DeviceBuffer<scalar> cycWsch;
     if (limited)
     {
         const DeviceBuffer<scalar>& lf = sharedLim ? *limField : field;
@@ -606,6 +612,10 @@ void deviceSolveScalarTransport(
         const DeviceBuffer<scalar>& lz = sharedLim ? *limGradZ : gz;
         if (ami && ami->n)      deviceAmiLimitedWeights(*ami, lf, lx, ly, lz, twoByk, ifWsch);
         else if (cyc && cyc->n) deviceCyclicLimitedWeights(*cyc, lf, lx, ly, lz, twoByk, ifWsch);
+        if (bothIf)
+        {
+            deviceCyclicLimitedWeights(*cyc, lf, lx, ly, lz, twoByk, cycWsch);
+        }
     }
     const DeviceBuffer<scalar>* ifW = ifWsch.size() ? &ifWsch : nullptr;
     DeviceBuffer<scalar> ifSumOff;
@@ -613,6 +623,11 @@ void deviceSolveScalarTransport(
         ifSumOff.copyFrom(std::vector<scalar>(nC, 0.0)); interfaceOffDiagSum(*ami, ifSumOff); }
     else if (cyc && cyc->n) { interfaceAssembleMomentum(*cyc, D, aD, ifW);
         ifSumOff.copyFrom(std::vector<scalar>(nC, 0.0)); interfaceOffDiagSum(*cyc, ifSumOff); }
+    if (bothIf)
+    {
+        interfaceAssembleMomentum(*cyc, D, aD, cycWsch.size() ? &cycWsch : nullptr);
+        interfaceOffDiagSum(*cyc, ifSumOff);
+    }
     // implicit fvm::ddt(f) (URANS transient turbulence): the diagonal into the assembled aD (BEFORE relax = OF assembles
     // ddt into the eqn then relaxes), the source (old-time) into src. steady (ddt.c.active==false) -> exact no-op, so this
     // stays byte-for-byte the steady scalar transport. rho=1 (incompressible). Matches the momentum ddt wiring.
@@ -696,7 +711,11 @@ void deviceSolveScalarTransport(
         stageDump(std::string("stage_") + fieldName + "Diff", D);
         stageDump(std::string("stage_") + fieldName + "Psi",  field);
     }
-    const DeviceLduView sv = (ami && ami->n)
+    const DeviceLduView sv = bothIf
+        ? deviceLduViewCyclicAmi(dm, diagC, aU, aL, cyc->n, cyc->ownCell.data(), cyc->nbrCell.data(), cyc->ifCoeff.data(),
+                                 ami->n, ami->ownCell.data(), ami->off.data(), ami->nbrCell.data(), ami->weight.data(),
+                                 ami->ifCoeff.data())
+        : (ami && ami->n)
         ? deviceLduViewAmi(dm, diagC, aU, aL, ami->n, ami->ownCell.data(), ami->off.data(), ami->nbrCell.data(), ami->weight.data(), ami->ifCoeff.data())
         : (cyc && cyc->n)
           ? deviceLduViewCyclic(dm, diagC, aU, aL, cyc->n, cyc->ownCell.data(), cyc->nbrCell.data(), cyc->ifCoeff.data())

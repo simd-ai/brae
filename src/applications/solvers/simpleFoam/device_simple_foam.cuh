@@ -1893,6 +1893,8 @@ private:
     bool   hasAMI_ = false;                                     // any cyclicAMI interface -> Jacobi-PCG pressure (no AMG)
     bool   amiNonConforming_ = false;                           // ...and a face with >1 partner -> BiCGStab (see below)
     DeviceAMI    ami_;                                          // cyclicAMI weighted-stencil coupling (translational path)
+    // ami_.phi came from the written phi (the constructor's restore), not from fvc::flux(U): revalidateAfterThermo keeps it
+    bool   amiPhiFromFile_ = false;
 };
 
 } // namespace brae

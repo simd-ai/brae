@@ -32,6 +32,10 @@ struct PatchInfo
     std::string periodicPatch;
     label       maxIter = 36;
     scalar      matchTolerance = 1e-4;
+    // ...and where the tiling starts: the periodic transforms already applied, and the sectors they wrap at
+    // (cyclicPeriodicAMIPolyPatch.C, the dictionary constructor: nTransforms and nSectors, default 0)
+    label       nTransforms = 0;
+    label       nSectors = 0;
     std::vector<std::string> inGroups;  // polyBoundaryMesh groups this patch belongs to (boundaryField group match)
     std::string transform;       // cyclic: "translational" / "rotational" / "unknown"
     vector      rotationAxis{0, 0, 1};    // cyclic rotational: axis direction

@@ -148,6 +148,12 @@ void attachCyclicCoupling(
 
 // mirrorACMI: the caller is the OF-mirror interFoam host loop, which couples a coincident cyclicACMI
 // pair itself (cpu::cyclicACMI::setup); every other caller has the refusal below.
-std::vector<FvPatch> buildPatches(const PrimitiveMesh& m, const FvGeometry& g, bool mirrorACMI = false);
+// laminarACMI: the caller's case is laminar Stokes (laminarStokesCase), so the k/epsilon transport the
+// refusal is about is not run; the momentum, pressure and interface-flux path it vouches for is.
+std::vector<FvPatch> buildPatches(
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    bool mirrorACMI = false,
+    bool laminarACMI = false);
 
 } // namespace brae

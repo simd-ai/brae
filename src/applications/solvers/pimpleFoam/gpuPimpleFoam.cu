@@ -319,7 +319,17 @@ try
     // buildPatches on a mesh without one.
     FvGeometry g;
     std::vector<FvPatch> fvpBuilt;
-    { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime); }
+    // a laminar Stokes case takes a cyclicACMI: buildPatches' refusal is about the k/epsilon transport (laminarStokesCase)
+    bool laminarACMI = true;
+    if (std::filesystem::exists(caseDir + "/constant/turbulenceProperties"))
+    {
+        const FoamDict turbPropsACMI = readDict(caseDir + "/constant/turbulenceProperties");
+        laminarACMI = laminarStokesCase(&turbPropsACMI);
+    }
+    {
+        std::vector<AMIInterface> amisInit;
+        buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime, laminarACMI);
+    }
     // not const: a moving mesh rebuilds the patches' geometry in place after every move (rebuildMovedPatches below), and the
     // patch fields hold references to these elements
     std::vector<FvPatch> fvp = std::move(fvpBuilt);
@@ -340,7 +350,7 @@ try
         {
             return;
         }
-        const std::vector<FvPatch> rebuilt = buildPatches(m, g);
+        const std::vector<FvPatch> rebuilt = buildPatches(m, g, false, laminarACMI);
         if (rebuilt.size() != fvp.size())
         {
             throw std::runtime_error("brae: the patch list changed size under a point motion.");

@@ -109,6 +109,8 @@ void deviceEnergyKineticSource(
     bool bounded = false,                  // div(phi,K|Ekp) `bounded` -> subtract surfaceIntegrate(phi)*Ekp
     // the cyclic pair, whose faces are outside dbU: their flux cyc->phi carries Ekp across like an internal
     // face's. Null: no pair. Upwind only; limitedLinear or linearUpwind with a pair throws.
-    const DeviceCyclic* cyc = nullptr);
+    const DeviceCyclic* cyc = nullptr,
+    // ...and the AMI pair, the same through its stencil (ami->phi, the neighbour's Ekp interpolated)
+    const DeviceAMI* ami = nullptr);
 
 } // namespace brae
