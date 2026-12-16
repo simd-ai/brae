@@ -43,7 +43,55 @@ def b_mapped(fx, base):
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mapped; interpolationScheme cell; setAverage true; average (%r 0 0); value uniform (%r 0 0);'
                         % (u, u))]
-    return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))], {'inlet': cell_patch()})]
+    # ...and sampling by nearestPatchFace (mappedPatchFieldBase.C:696-724): each inlet face the outlet face opposite's
+    # value. Wrong: fixedValue at the inflow. PREMISE/NOISE (as set_average_arms): 2.255e-01/1.6e-12 simpleFoam,
+    # 3.354e-02/1.8e-12 pimpleFoam, 4.538e-02/1.8e-12 rhoSimpleFoam, 7.575e-01/1.4e-12 interFoam, 2.914e-01/1.0e-12
+    # rhoCentralFoam
+    ef = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
+    return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))], {'inlet': cell_patch()}),
+            rows.arm('U_inlet_face', 'U', 'inlet', ef, [('U', 'inlet', fixed(u))], {'inlet': face_patch()})] \
+        + set_average_arms(fx, 'type mapped; interpolationScheme cell; ', cell_patch(), shift=True)
+
+
+def set_average_arms(fx, head, patch_type, shift=False):
+    """setAverage (mappedPatchFieldBase.C:357-358 reads it, .C:788-802 applies it to the sampled values): an average
+    below the sampled one, which takes the scaling (|averagePsi| > 0.5 |average|, .C:793-796), and with `shift` one
+    more than twice the sampled one, which takes the shift (.C:797-800). Wrong: the same entry without it, the
+    sampled values as they are. Measured (local OpenFOAM v2412, 2026-12-16; PREMISE wrong vs right, NOISE the
+    internal U moved by 1e-12 relative, at the row's last step): scaling on mapped 1.731e-01/4.8e-13 simpleFoam,
+    1.564e-01/1.1e-12 pimpleFoam, 1.444e-01/1.7e-13 rhoSimpleFoam, 2.281e-01/5.8e-13 interFoam, 6.692e-02/8.0e-13
+    rhoCentralFoam (mappedField the same figures); shift 7.338e-01/1.4e-13, 6.953e-01/1.7e-12, 5.990e-01/4.6e-14,
+    5.712e-01/4.9e-13; mappedFixedPushedInternalValue's scaling 1.759e-01, 1.581e-01, 1.442e-01, 3.635e-01, 6.651e-02,
+    noise at most 2.1e-12 (armed on simpleFoam, interFoam and rhoCentralFoam only: b_mapped_fixed_pushed)"""
+    u = rows.u_speed(fx)
+    tail = 'value uniform (%r 0 0);' % u
+    off = [('U', 'inlet', head + tail)]
+    pt = {'inlet': patch_type} if patch_type else None
+    arms = [rows.arm('U_inlet_setAverage', 'U', 'inlet',
+                     [('U', 'inlet', head + 'setAverage true; average (%r 0 0); ' % (0.9 * u) + tail)], off, pt)]
+    # The shift's inflow, 2.2 times the fixture's, is unstable to round-off in the supersonic channel: OpenFOAM against
+    # itself with U moved by 1e-12 (relative) drifted by 1.206e-03 at step 200 there, against 8.0e-13 for the scaling
+    # (local OpenFOAM v2412, 2026-12-16); the shift is the same function (mapped::setAverage) in every solver
+    if shift and fx['fluid'] != 'supersonic':
+        arms.append(rows.arm('U_inlet_setAverage_shift', 'U', 'inlet',
+                             [('U', 'inlet', head + 'setAverage true; average (%r 0 0); ' % (2.2 * u) + tail)], off,
+                             pt))
+    return arms
+
+
+def cell_offsets(dx):
+    """offsetMode nonuniform's `offsets` (mappedPatchBase.C:1395-1398, a pointField of the patch's size): each inlet face
+    moved `dx` along the channel and four rows up, the top four wrapping to the bottom rows, so that the sampled profile
+    is the column's own shifted (a callable entry: rows.py writes it once the mesh gives the faces' centres)"""
+    def offsets(centres):
+        ys = sorted(c[1] for c in centres)
+        rank = {y: k for k, y in enumerate(ys)}
+        out = []
+        for c in centres:
+            target = ys[(rank[c[1]] + 4) % len(ys)]
+            out.append('(%r %r 0)' % (dx, target - c[1]))
+        return 'nonuniform List<vector> %d(%s)' % (len(out), ' '.join(out))
+    return offsets
 
 
 def b_mapped_field(fx, base):
@@ -53,7 +101,37 @@ def b_mapped_field(fx, base):
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mappedField; sampleMode nearestCell; offset (%r 0 0); field U; interpolationScheme cell; '
                         'setAverage true; average (%r 0 0); value uniform (%r 0 0);' % (OFFSET_CELL, u, u))]
-    return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))])]
+    arms = [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))])]
+    # ...and sampleMode nearestPatchFace (mappedPatchFieldBase.C:696-724): each inlet face the outlet face opposite's
+    # value. Wrong: fixedValue at the inflow. PREMISE/NOISE (as set_average_arms): 2.255e-01/1.6e-12 simpleFoam,
+    # 3.354e-02/1.8e-12 pimpleFoam, 4.538e-02/1.8e-12 rhoSimpleFoam, 7.575e-01/1.4e-12 interFoam, 2.914e-01/1.0e-12
+    # rhoCentralFoam
+    ef = [('U', 'inlet', 'type mappedField; sampleMode nearestPatchFace; samplePatch outlet; offset (%r 0 0); field U; '
+                         'value uniform (%r 0 0);' % (fixtures.L, u))]
+    arms.append(rows.arm('U_inlet_face', 'U', 'inlet', ef, [('U', 'inlet', fixed(u))]))
+    head = 'type mappedField; sampleMode nearestCell; offset (%r 0 0); field U; interpolationScheme cell; ' % OFFSET_CELL
+    arms += set_average_arms(fx, head, None)
+    # ...and mappedPatchBase's offset forms (mappedPatchBase.C:1382-1420, applied by samplePoints, .C:1763-1795):
+    # `normal`, each face centre moved `distance` along its outward normal (the inlet's is -x, so -0.525 samples the
+    # column the uniform arm samples); wrong: a uniform offset into the first column, which a distance read as zero or
+    # along the inward normal would not reach. `nonuniform`, one offset per face (cell_offsets); wrong: the uniform
+    # offset into the same column. PREMISE/NOISE normal: 1.707e-01/1.7e-12 simpleFoam, 5.921e-01/1.2e-12 pimpleFoam,
+    # 1.589e-02/1.3e-12 rhoSimpleFoam, 4.224e+00/1.1e-12 interFoam, 6.020e-02/9.7e-13 rhoCentralFoam; nonuniform:
+    # 1.623e-01/1.5e-12, 4.530e-02/1.0e-12, 2.593e-02/1.3e-12, 2.480e-01/1.2e-12, 4.057e-01/2.3e-12
+    tail = 'field U; interpolationScheme cell; value uniform (%r 0 0);' % u
+    near = 'type mappedField; sampleMode nearestCell; offset (%r 0 0); ' % (0.5 * fixtures.L / fixtures.NX)
+    arms.append(rows.arm('U_inlet_normal', 'U', 'inlet',
+                         [('U', 'inlet', 'type mappedField; sampleMode nearestCell; offsetMode normal; distance %r; %s'
+                                         % (-OFFSET_CELL, tail))],
+                         [('U', 'inlet', near + tail)]))
+    # (the wrong form a callable too: row_gate.stage writes the callable entries after the strings, the wrong last)
+    offsets = cell_offsets(OFFSET_CELL)
+    uniform = head + 'value uniform (%r 0 0);' % u
+    arms.append(rows.arm('U_inlet_nonuniform', 'U', 'inlet',
+                         [('U', 'inlet', lambda c: 'type mappedField; sampleMode nearestCell; offsetMode nonuniform; '
+                                                   'offsets %s; %s' % (offsets(c), tail))],
+                         [('U', 'inlet', lambda c: uniform)]))
+    return arms
 
 
 def b_mapped_mixed(fx, base):
@@ -64,7 +142,7 @@ def b_mapped_mixed(fx, base):
     e = [('U', 'inlet', 'type mappedMixed; value uniform (%r 0 0);' % u)]
     w = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
     arms = [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': face_patch()})]
-    if fx['closure'] != 'laminar':
+    if fx['closure'] != 'laminar' or fx['fluid'] == 'supersonic':
         arms.append(weighted_arm(fx, 'type mappedMixed; value uniform (%r 0 0);' % u, face_patch()))
     # ...and its start: the file's `value` stands until the first evaluate (readValueEntry, no evaluate,
     # mappedMixedFvPatchField.C:75-87), and the first assembly's fvc::grad(U) reads it after the update has rebuilt
@@ -77,9 +155,13 @@ def b_mapped_mixed(fx, base):
 def weighted_arm(fx, entry, patch_type):
     """the variants of the mixed pair: weightField k (each side's deltaCoeffs times k's cells there,
     mappedPatchFieldBase.C:889-940) and setAverage with its average, which the pair reads (.C:357-358) and never applies
-    (mappedInternalField, .C:819-850, does not). Wrong: the same entry without them, the weights deltaCoeffs alone"""
+    (mappedInternalField, .C:819-850, does not). Wrong: the same entry without them, the weights deltaCoeffs alone.
+    rhoCentralFoam's laminar channel has no k: there the weight is T, which the heated walls make differ between the
+    inlet's cells and the outlet's (PREMISE 1.061e-03, NOISE 1.0e-12, on mappedMixed and mappedMixedField alike;
+    interFoam's weightField is still refused by name, inter_mapped_cpp.cuh, and its rows keep no weighted arm)"""
     u = rows.u_speed(fx)
-    extra = 'setAverage true; average (%r 0 0); weightField k; ' % u
+    weight = 'T' if fx['closure'] == 'laminar' else 'k'
+    extra = 'setAverage true; average (%r 0 0); weightField %s; ' % (u, weight)
     typ, _, rest = entry.partition('; ')
     return rows.arm('U_inlet_weight', 'U', 'inlet', [('U', 'inlet', typ + '; ' + extra + rest)], [('U', 'inlet', entry)],
                     {'inlet': patch_type} if patch_type else None)
@@ -101,11 +183,22 @@ def b_mapped_mixed_field(fx, base):
     ms = 'refValue uniform (%r 0 0); refGradient uniform (0 0 0); valueFraction uniform 1;' % (0.5 * u)
     es = [('U', 'inlet', 'type mappedMixedField; %s %s value uniform (%r 0 0);' % (s, ms, u))]
     arms.append(rows.arm('U_inlet_start', 'U', 'inlet', es, e))
-    if fx['closure'] != 'laminar':
+    if fx['closure'] != 'laminar' or fx['fluid'] == 'supersonic':
         # ...and mappedPatchBase's keys in the forms ported: sampleRegion the mesh's own, offsetMode uniform
         s2 = 'sampleMode nearestPatchFace; sampleRegion region0; samplePatch outlet; offsetMode uniform; offset (%r 0 0);' \
              % fixtures.L
         arms.append(weighted_arm(fx, 'type mappedMixedField; %s %s value uniform (%r 0 0);' % (s2, mix, u), None))
+    # ...and offsetMode nonuniform (mappedPatchBase.C:1395-1398): each inlet face the outlet face four rows up, the top
+    # four wrapping to the bottom rows. Wrong: the uniform offset, each face the outlet face opposite. PREMISE/NOISE:
+    # 3.278e-01/1.4e-12 simpleFoam, 7.200e-02/1.3e-12 pimpleFoam, 3.538e-02/1.9e-12 rhoSimpleFoam, 6.638e-01/3.1e-11
+    # interFoam, 3.441e-01/1.0e-12 rhoCentralFoam
+    # (the wrong form a callable too: row_gate.stage writes the callable entries after the strings, the wrong last)
+    offsets = cell_offsets(fixtures.L)
+    arms.append(rows.arm('U_inlet_nonuniform', 'U', 'inlet',
+                         [('U', 'inlet', lambda c: 'type mappedMixedField; sampleMode nearestPatchFace; samplePatch '
+                                                   'outlet; offsetMode nonuniform; offsets %s; %s value uniform (%r 0 0);'
+                                                   % (offsets(c), mix, u))],
+                         [('U', 'inlet', lambda c: e[0][2])]))
     return arms
 
 
@@ -135,8 +228,15 @@ def b_mapped_fixed_pushed(fx, base):
     # takes from the outlet as `U = HbyA - rAtU*grad(p)` assigned it
     ef = [('U', 'inlet', 'type mappedFixedPushedInternalValue; value uniform (%r 0 0);' % u)]
     wf = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
-    return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': cell_patch()}),
+    arms = [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': cell_patch()}),
             rows.arm('U_inlet_face', 'U', 'inlet', ef, wf, {'inlet': face_patch()})]
+    # ...and setAverage below the sampled mean (set_average_arms). Not on pimpleFoam and rhoSimpleFoam: there brae is
+    # 4.572e-05 (p internal) and 6.560e-05 (alphat inlet) from OpenFOAM at step 20 (job 6831241), an open defect of the
+    # pushed write, which U_inlet cannot see (its average is the inflow's, so its first push leaves the uniform cells
+    # as they were). Until it is fixed the variant stays ungated on those two solvers
+    if fx['app'] not in ('pimpleFoam', 'rhoSimpleFoam'):
+        arms += set_average_arms(fx, 'type mappedFixedPushedInternalValue; interpolationScheme cell; ', cell_patch())
+    return arms
 
 
 def b_mapped_flow_rate(fx, base):
@@ -253,6 +353,5 @@ TYPES = {
     'outletMappedUniformInlet': ('any', b_outlet_mapped_uniform_inlet, ALL, True),
     'outletMappedUniformInletHeatAddition': ('any', b_outlet_mapped_heat, 'rhoSimpleFoam rhoCentralFoam', True),
     # the shared writer's MappedFile entries (unit MAP2), with a restart that reads them back
-    'timeVaryingMappedFixedValue_variants': ('any', b_time_varying_mapped_variants,
-                                             'simpleFoam pimpleFoam rhoSimpleFoam interFoam', True),
+    'timeVaryingMappedFixedValue_variants': ('any', b_time_varying_mapped_variants, ALL, True),
 }

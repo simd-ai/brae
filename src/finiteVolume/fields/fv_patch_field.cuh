@@ -5880,8 +5880,9 @@ private:
 
 // The sampling a mappedPatchBase reads from a dictionary (mappedPatchBase.C:1322-1421), as the mesh reader keeps a
 // mappedPatch's (PatchInfo, primitive_mesh.cuh): empty strings are keys the entry does not give, `other` the first key
-// read that the samplers do not interpret (sampleWorld, coupleGroup, sampleDatabase, offsets, distance, AMIMethod, ...),
-// so a consumer refuses it by name
+// read that the samplers do not interpret (sampleWorld, coupleGroup, sampleDatabase, AMIMethod, ...), so a consumer
+// refuses it by name. The three offset forms (.C:1382-1420): `offset` (uniform), `offsets` (nonuniform, one per face,
+// read as the pointField it is) and `distance` (normal); which one applies is mapped::samplePoints's
 struct MappedSampling
 {
     std::string mode;
@@ -5890,8 +5891,71 @@ struct MappedSampling
     std::string offsetMode;
     vector      offset{0, 0, 0};
     bool        hasOffset = false;
+    std::vector<vector> offsets;
+    bool        hasOffsets = false;
+    scalar      distance = 0;
+    bool        hasDistance = false;
     std::string other;
 };
+
+// A pointField entry as Field<vector>::assign reads it (Field.C:214-267): `uniform (x y z)` for every face, or
+// `nonuniform List<vector> N(...)` of exactly the patch's size (a larger list is truncated only under
+// allowConstructFromLargerSize, which mappedPatchBase does not set). Every other form is OpenFOAM's FatalIOError, refused
+// here by name. `who` prefixes the refusal
+inline std::vector<vector> readPointFieldEntry(
+    const std::vector<std::string>& t,
+    std::size_t n,
+    const std::string& who,
+    const std::string& key)
+{
+    if (t.empty() || (t.front() != "uniform" && t.front() != "nonuniform"))
+    {
+        throw std::runtime_error(who + "`" + key + "` must start with `uniform` or `nonuniform` (Field.C:214-267 stops "
+                                 "on any other form).");
+    }
+    std::size_t k = 1;
+    long declared = -1;
+    if (t.front() == "nonuniform")
+    {
+        if (k < t.size() && t[k].rfind("List<", 0) == 0)
+        {
+            ++k;
+        }
+        if (k + 1 < t.size() && t[k] != "(" && t[k + 1] == "(")
+        {
+            declared = static_cast<long>(foamReadScalar(t[k]));
+            ++k;
+        }
+    }
+    std::vector<scalar> nums;
+    for (; k < t.size(); ++k)
+    {
+        if (t[k] == "(" || t[k] == ")")
+        {
+            continue;
+        }
+        nums.push_back(static_cast<scalar>(foamReadScalar(t[k])));
+    }
+    if (nums.size() % 3 != 0 || (t.front() == "uniform" && nums.size() != 3))
+    {
+        throw std::runtime_error(who + "`" + key + "` does not read as vectors.");
+    }
+    std::vector<vector> out;
+    for (std::size_t i = 0; i < nums.size(); i += 3)
+    {
+        out.push_back(vector{nums[i], nums[i + 1], nums[i + 2]});
+    }
+    if (t.front() == "uniform")
+    {
+        return std::vector<vector>(n, out.front());
+    }
+    if ((declared >= 0 && static_cast<std::size_t>(declared) != out.size()) || out.size() != n)
+    {
+        throw std::runtime_error(who + "`" + key + "`: Size " + std::to_string(out.size()) + " is not equal to the "
+                                 "given value of " + std::to_string(n) + " (Field.C:253-262).");
+    }
+    return out;
+}
 
 // mappedField (mappedFieldFvPatchField, TypeName "mappedField"): mapped's update (mappedFieldFvPatchField.C:167-187,
 // mappedPatchFieldBase::mappedField) with the sampling read from the condition's own dictionary
@@ -11654,8 +11718,24 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     sm.offset = vector{o[0], o[1], o[2]};
                     sm.hasOffset = true;
                 }
-                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath", "offsets",
-                                      "distance", "AMIMethod", "reverseTarget", "flipNormals"})
+                // offsetMode nonuniform's pointField and normal's distance (mappedPatchBase.C:1392-1405), read here
+                // and applied by mapped::samplePoints
+                if (const std::vector<std::string>* os = literal("offsets"))
+                {
+                    sm.offsets = readPointFieldEntry(*os, static_cast<std::size_t>(p.size), who, "offsets");
+                    sm.hasOffsets = true;
+                }
+                if (const std::vector<std::string>* ds = literal("distance"))
+                {
+                    if (ds->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`distance` is not a scalar.");
+                    }
+                    sm.distance = static_cast<scalar>(foamReadScalar(ds->front()));
+                    sm.hasDistance = true;
+                }
+                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath",
+                                      "AMIMethod", "reverseTarget", "flipNormals"})
                 {
                     if (sm.other.empty() && literal(k))
                     {
@@ -11770,8 +11850,24 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     sm.offset = vector{o[0], o[1], o[2]};
                     sm.hasOffset = true;
                 }
-                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath", "offsets",
-                                      "distance", "AMIMethod", "reverseTarget", "flipNormals"})
+                // offsetMode nonuniform's pointField and normal's distance (mappedPatchBase.C:1392-1405), read here
+                // and applied by mapped::samplePoints
+                if (const std::vector<std::string>* os = literal("offsets"))
+                {
+                    sm.offsets = readPointFieldEntry(*os, static_cast<std::size_t>(p.size), who, "offsets");
+                    sm.hasOffsets = true;
+                }
+                if (const std::vector<std::string>* ds = literal("distance"))
+                {
+                    if (ds->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`distance` is not a scalar.");
+                    }
+                    sm.distance = static_cast<scalar>(foamReadScalar(ds->front()));
+                    sm.hasDistance = true;
+                }
+                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath",
+                                      "AMIMethod", "reverseTarget", "flipNormals"})
                 {
                     if (sm.other.empty() && literal(k))
                     {

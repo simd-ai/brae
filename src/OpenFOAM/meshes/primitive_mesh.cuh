@@ -57,6 +57,13 @@ struct PatchInfo
     std::string mappedCoupleGroup;
     vector      mappedOffset{0, 0, 0};
     bool        hasMappedOffset = false;
+    // ...and the other two offset forms (mappedPatchBase.C:1382-1420): offsetMode nonuniform's `offsets`, one per face,
+    // and offsetMode normal's `distance`. Set only by mapped::ownSampling, from a condition's own dictionary
+    // (mappedField, mappedMixedField): this reader names both in mappedOther, refused, so the mesh cache never carries them
+    std::vector<vector> mappedOffsets;
+    bool        hasMappedOffsets = false;
+    scalar      mappedDistance = 0;
+    bool        hasMappedDistance = false;
     std::string mappedOther;
     // cyclicACMI `scale` (OF cyclicACMIPolyPatch: PatchFunction1<scalar>::NewIfPresent(*this, "scale")):
     // a PRESCRIBED open-area fraction multiplying the geometric overlap mask, re-evaluated every step:

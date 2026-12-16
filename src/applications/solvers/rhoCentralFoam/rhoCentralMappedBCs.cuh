@@ -142,8 +142,14 @@ private:
         std::vector<scalar> magSf;
         // mappedFlowRate: this patch's unit normals
         std::vector<vector> nf;
-        // the mixed pair: valueFraction nbrDelta/(nbrDelta + myDelta), the patches' deltaCoeffs
+        // the mixed pair: valueFraction nbrDelta/(nbrDelta + myDelta), the patches' deltaCoeffs; with a weightField (rho,
+        // T, p or e) each side's deltaCoeffs times that field's cells there, recomputed at every update (myDelta,
+        // nbrDelta, myCells)
         std::vector<scalar> valueFraction;
+        std::string weightField;
+        std::vector<scalar> myDelta;
+        std::vector<scalar> nbrDelta;
+        DeviceBuffer<label> myCells;
         // the internal-value pair: the cells written and the face each takes its value from (the last face on a cell)
         DeviceBuffer<label> writeCells;
         std::vector<label> writeFaces;

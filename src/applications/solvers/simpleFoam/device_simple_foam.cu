@@ -1955,13 +1955,16 @@ SimplecSnGrad simplecSnGrad(
                 if (mp && !dynamic_cast<const MappedInternalValuePatchField*>(mp))
                 {
                     // mappedField: the sampling its own dictionary gives, in place of the mesh patch's
-                    // (mappedFieldFvPatchField.C:47-58)
+                    // (mappedFieldFvPatchField.C:47-58). A nearestPatchFace sampler is a Mapped2U (kind Field) below
                     PatchInfo info = m.patches()[pi];
                     if (const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp))
                     {
                         info = mapped::ownSampling(info, mf->sampling());
                     }
-                    mapped_.push_back(mappedInletOf(m, g, fvp[pi], info, *mp, offset));
+                    if (!(info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace"))
+                    {
+                        mapped_.push_back(mappedInletOf(m, g, fvp[pi], info, *mp, offset));
+                    }
                 }
                 offset += fvp[pi].size;
             }
@@ -2101,14 +2104,31 @@ SimplecSnGrad simplecSnGrad(
                 const auto* mm = dynamic_cast<const MappedMixedPatchField*>(b);
                 const auto* iv = dynamic_cast<const MappedInternalValuePatchField*>(b);
                 const auto* fx = dynamic_cast<const MappedVelocityFluxPatchField*>(b);
-                if (!mm && !iv && !fx)
+                // mapped and mappedField sampling by nearestPatchFace: mappedFixedValueFvPatchField::updateCoeffs
+                // (.C:114-135), the sampled patch's values (mappedPatchFieldBase.C:696-724) and setAverage, which is the
+                // pushed type's update without its write (kind Field)
+                const auto* fv = iv ? nullptr : dynamic_cast<const MappedFixedValuePatchField*>(b);
+                const auto* fvField = fv ? dynamic_cast<const MappedFieldPatchField*>(fv) : nullptr;
+                bool fvFace = false;
+                if (fv)
+                {
+                    PatchInfo fi = m.patches()[pi];
+                    if (fvField)
+                    {
+                        fi = mapped::ownSampling(fi, fvField->sampling());
+                    }
+                    fvFace = fi.type == "mappedPatch" && fi.mappedSampleMode == "nearestPatchFace";
+                }
+                if (!mm && !iv && !fx && !fvFace)
                 {
                     continue;
                 }
                 const std::string who = "brae: " + std::string(mm ? (mm->ownSampling() ? "mappedMixedField" : "mappedMixed")
                                                                : (fx ? "mappedVelocityFlux"
-                                                                     : (iv->pushed() ? "mappedFixedPushedInternalValue"
-                                                                                     : "mappedFixedInternalValue")))
+                                                                     : (fvFace ? (fvField ? "mappedField" : "mapped")
+                                                                               : (iv->pushed()
+                                                                                  ? "mappedFixedPushedInternalValue"
+                                                                                  : "mappedFixedInternalValue"))))
                                         + " patch '" + fvp[pi].name + "': ";
                 if (start[pi] < 0)
                 {
@@ -2119,18 +2139,29 @@ SimplecSnGrad simplecSnGrad(
                 e.offset = start[pi];
                 e.count = fvp[pi].size;
                 e.kind = mm ? Mapped2U::Mixed
-                            : (fx ? Mapped2U::VelocityFlux : (iv->pushed() ? Mapped2U::Pushed : Mapped2U::InternalValue));
-                // mappedMixedField: the sampling its own dictionary gives, in place of the mesh patch's
-                // (mappedMixedFieldFvPatchField.C:54-64)
+                            : (fx ? Mapped2U::VelocityFlux
+                                  : (fvFace ? Mapped2U::Field
+                                            : (iv->pushed() ? Mapped2U::Pushed : Mapped2U::InternalValue)));
+                // mappedMixedField and mappedField: the sampling their own dictionary gives, in place of the mesh patch's
+                // (mappedMixedFieldFvPatchField.C:54-64, mappedFieldFvPatchField.C:47-58)
                 PatchInfo info = m.patches()[pi];
                 if (mm && mm->ownSampling())
                 {
                     info = mapped::ownSampling(info, mm->sampling());
                 }
+                if (fvField)
+                {
+                    info = mapped::ownSampling(info, fvField->sampling());
+                }
                 if (iv)
                 {
                     e.setAverage = iv->setAverage();
                     e.average = iv->average();
+                }
+                if (fvFace)
+                {
+                    e.setAverage = fv->setAverage();
+                    e.average = fv->average();
                 }
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
@@ -11357,6 +11388,8 @@ SimplecSnGrad simplecSnGrad(
         static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
         static const bool phiUnset = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET") != nullptr;
         static const bool storedAsCells = std::getenv("BRAE_CONTROL_MAPPED_STORED_AS_CELLS") != nullptr;
+        // BRAE_CONTROL_MAPPED_FROZEN=1 (updateMappedInlets' control): kind Field never sampled either
+        static const bool mappedFrozen = std::getenv("BRAE_CONTROL_MAPPED_FROZEN") != nullptr;
         if (mapped2U_.empty())
         {
             return;
@@ -11365,6 +11398,10 @@ SimplecSnGrad simplecSnGrad(
         bool phiChanged = false;
         for (Mapped2U& e : mapped2U_)
         {
+            if (e.kind == Mapped2U::Field && mappedFrozen)
+            {
+                continue;
+            }
             const std::size_t n = static_cast<std::size_t>(e.count);
             const DeviceBuffer<label>& from = e.cellSampling ? e.sampleCells : e.nbrCells;
             // the sampled cells' U (nearestCell's interpolationScheme cell, or the sampled patch's patchInternalField)

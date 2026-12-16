@@ -242,11 +242,17 @@ MappedPatches::MappedPatches(
                                          "which OpenFOAM does not define for that mode; only nearestPatchFace is ported. "
                                          "Refused.");
             }
-            if (!mm->weightField().empty())
+            // weightField (mappedPatchFieldBase::mappedWeightField, .C:889-940): each side's deltaCoeffs times the named
+            // volScalarField's cells there (lookupPatchField(...).patchInternalField()), looked up at the update. The
+            // solver's own fields are ported (rho, T, p, e: rhoCentralFoam's createFields and its thermo's); any other name
+            // is refused by name
+            const std::string& wf = mm->weightField();
+            if (!wf.empty() && wf != "rho" && wf != "T" && wf != "p" && wf != "e")
             {
-                throw std::runtime_error(who + "`weightField " + mm->weightField() + "` is not ported on rhoCentralFoam: "
-                                         "the deltaCoeffs' weights alone (mappedPatchFieldBase.C:889-940).");
+                throw std::runtime_error(who + "`weightField " + wf + "` is not ported on rhoCentralFoam: only the solver's "
+                                         "rho, T, p or e (mappedPatchFieldBase.C:889-940).");
             }
+            e.weightField = wf;
             const label si = sampleFaces();
             const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
             for (label i = 0; i < p.size; ++i)
@@ -255,7 +261,11 @@ MappedPatches::MappedPatches(
                 const scalar my = p.deltaCoeffs[static_cast<std::size_t>(i)];
                 const scalar nbr = sp.deltaCoeffs[static_cast<std::size_t>(j)];
                 e.valueFraction.push_back(nbr/(nbr + my));
+                e.myDelta.push_back(my);
+                e.nbrDelta.push_back(nbr);
             }
+            std::vector<label> mc(p.faceCells.begin(), p.faceCells.end());
+            e.myCells.copyFrom(mc);
             for (int k = 0; k < 3; ++k)
             {
                 if (dbU.comp[k].valueFraction.size() != nB || dbU.comp[k].refGrad.size() != nB)
@@ -321,12 +331,20 @@ MappedPatches::MappedPatches(
         }
         else if (mp)
         {
-            // mapped and mappedField: nearestCell with interpolationScheme cell (the factory refuses another scheme)
+            // mapped and mappedField: nearestCell with interpolationScheme cell (the factory refuses another scheme), or
+            // nearestPatchFace, the sampled patch's values (mappedPatchFieldBase.C:696-724) as the pushed type reads them
             e.kind = UPatch::Mapped;
             e.setAverage = mp->setAverage();
             e.average = mp->average();
-            e.sampleCells.copyFrom(mapped::nearestCells(cs.m, cs.g, p, info));
-            e.cellSampling = true;
+            if (info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace")
+            {
+                requireEarlierZeroGradient(sampleFaces());
+            }
+            else
+            {
+                e.sampleCells.copyFrom(mapped::nearestCells(cs.m, cs.g, p, info));
+                e.cellSampling = true;
+            }
         }
         else if (fr)
         {
@@ -454,6 +472,7 @@ MappedPatches::MappedPatches(
 //   BRAE_CONTROL_OUTLET_MAPPED_FROZEN=1          outletMappedUniformInlet never updated
 //   BRAE_CONTROL_TVMAPPED_FROZEN=1               timeVaryingMappedFixedValue never updated: the file's `value` held
 //   BRAE_CONTROL_MAPPED_MIXED_FROZEN=1           the mixed pair's coefficients never updated
+//   BRAE_CONTROL_MAPPED_WEIGHT_DROPPED=1         the mixed pair's weightField read and not applied (deltaCoeffs alone)
 //   BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN=1     the internal-value pair's cells never written
 //   BRAE_CONTROL_MAPPED_VELOCITY_FLUX_FROZEN=1   mappedVelocityFlux's velocity never sampled, the file's `value` held
 //   BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET=1  mappedVelocityFlux's flux never written
@@ -474,6 +493,7 @@ void MappedPatches::updateU(
     static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
     static const bool fluxFrozen = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_FROZEN") != nullptr;
     static const bool phiUnset = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET") != nullptr;
+    static const bool weightDropped = std::getenv("BRAE_CONTROL_MAPPED_WEIGHT_DROPPED") != nullptr;
     // the solver's phi (this step's, :195) and rho_b (the step before's :288), downloaded when an update reads them
     std::vector<scalar> phi;
     std::vector<scalar> rhoB;
@@ -495,8 +515,21 @@ void MappedPatches::updateU(
                 continue;
             }
             // mappedPatchFieldBase::mappedField (.C:630-694, NEARESTCELL with interpolationScheme cell): each face the
-            // sampled cell's value; setAverage (.C:788-802)
-            std::vector<vector> v = gatherU(F.Ux, F.Uy, F.Uz, e.sampleCells);
+            // sampled cell's value; NEARESTPATCHFACE (.C:696-724) the sampled patch's values, read as the pushed type
+            // reads them below; setAverage (.C:788-802)
+            std::vector<vector> v;
+            if (e.cellSampling)
+            {
+                v = gatherU(F.Ux, F.Uy, F.Uz, e.sampleCells);
+            }
+            else if (!atConstruction && !e.nbrLater)
+            {
+                v = gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells);
+            }
+            else
+            {
+                v = gatherU(F.UxB, F.UyB, F.UzB, e.nbrFaces);
+            }
             if (e.setAverage)
             {
                 mapped::setAverage(v, e.magSf, e.average, shiftOnly);
@@ -597,6 +630,24 @@ void MappedPatches::updateU(
             // (mappedMixedFvPatchField.C:178-215, mappedMixedFieldFvPatchField.C:136-173)
             const std::vector<vector> v = gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells);
             putRefValue(dbU, e.first, v, "mappedMixed refValue");
+            // ...and with a weightField, nbrKDelta/(nbrKDelta + myKDelta), KDelta each side's deltaCoeffs times the
+            // field's cells as they stand at this update. CONTROL BRAE_CONTROL_MAPPED_WEIGHT_DROPPED=1: the deltaCoeffs
+            // alone, the weightField read and not applied
+            if (!e.weightField.empty() && !weightDropped)
+            {
+                const DeviceBuffer<scalar>& w = e.weightField == "rho" ? F.rho
+                                              : e.weightField == "T" ? F.T
+                                              : e.weightField == "p" ? F.p
+                                              : F.e;
+                const std::vector<vector> wMy = gatherU(w, w, w, e.myCells);
+                const std::vector<vector> wNbr = gatherU(w, w, w, e.nbrCells);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const scalar my = e.myDelta[i]*wMy[i].x;
+                    const scalar nbr = e.nbrDelta[i]*wNbr[i].x;
+                    e.valueFraction[i] = nbr/(nbr + my);
+                }
+            }
             const std::vector<scalar> zero(n, scalar(0));
             for (int k = 0; k < 3; ++k)
             {

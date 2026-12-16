@@ -1260,7 +1260,19 @@ inline void writePatchEntry(
             {
                 os << "        samplePatch     " << patch << ";\n";
             }
-            if (!offset.empty())
+            // ...offsetMode and the one entry it reads (mappedPatchBase.C:2045-2075)
+            const std::string offsets = literalIn(e, "offsets");
+            if (offsetMode == "normal")
+            {
+                os << "        offsetMode      normal;\n";
+                os << "        distance        " << literalIn(e, "distance") << ";\n";
+            }
+            else if (offsetMode == "nonuniform" || (offsetMode.empty() && offset.empty() && !offsets.empty()))
+            {
+                os << "        offsetMode      nonuniform;\n";
+                os << "        offsets         " << offsets << ";\n";
+            }
+            else if (!offset.empty())
             {
                 os << "        offsetMode      " << (offsetMode.empty() ? "uniform" : offsetMode) << ";\n";
                 os << "        offset          " << offset << ";\n";
@@ -1366,9 +1378,22 @@ inline void writePatchEntry(
             echo("sampleMode", literal("sampleMode"));
             echo("sampleRegion", literal("sampleRegion").empty() ? std::string("region0") : literal("sampleRegion"));
             echo("samplePatch", literal("samplePatch"));
-            if (!offset.empty())
+            // ...offsetMode and the one entry it reads (mappedPatchBase.C:2045-2075)
+            const std::string offsetMode = literal("offsetMode");
+            const std::string offsets = literal("offsets");
+            if (offsetMode == "normal")
             {
-                echo("offsetMode", literal("offsetMode").empty() ? std::string("uniform") : literal("offsetMode"));
+                echo("offsetMode", offsetMode);
+                echo("distance", literal("distance"));
+            }
+            else if (offsetMode == "nonuniform" || (offsetMode.empty() && offset.empty() && !offsets.empty()))
+            {
+                echo("offsetMode", "nonuniform");
+                echo("offsets", offsets);
+            }
+            else if (!offset.empty())
+            {
+                echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                 echo("offset", offset);
             }
         }

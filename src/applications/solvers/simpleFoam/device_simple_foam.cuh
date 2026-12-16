@@ -1834,9 +1834,9 @@ private:
     std::vector<MappedFlowRateU> mappedFlowRateU_;
     void updateMappedFlowRateU();
     // ...and the rest of the family on U (unit MAP2): mappedMixed and mappedMixedField (kind Mixed), mappedFixedInternalValue
-    // (InternalValue), mappedFixedPushedInternalValue (Pushed) and mappedVelocityFlux (VelocityFlux), on the uncoupled
-    // boundary layout of dbU_. Each face's sampled face and its cell (nearestPatchFace), or its sampled cell (nearestCell,
-    // Pushed only)
+    // (InternalValue), mappedFixedPushedInternalValue (Pushed), mappedVelocityFlux (VelocityFlux), and mapped and mappedField
+    // sampling by nearestPatchFace (Field: the pushed type's update without its write), on the uncoupled boundary layout of
+    // dbU_. Each face's sampled face and its cell (nearestPatchFace), or its sampled cell (nearestCell, Pushed only)
     struct Mapped2U
     {
         enum Kind
@@ -1844,7 +1844,8 @@ private:
             Mixed,
             InternalValue,
             Pushed,
-            VelocityFlux
+            VelocityFlux,
+            Field
         };
         Kind kind = Mixed;
         std::string name;

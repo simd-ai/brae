@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -37,8 +38,91 @@ inline PatchInfo ownSampling(
     info.mappedOffsetMode = s.offsetMode;
     info.mappedOffset = s.offset;
     info.hasMappedOffset = s.hasOffset;
+    info.mappedOffsets = s.offsets;
+    info.hasMappedOffsets = s.hasOffsets;
+    info.mappedDistance = s.distance;
+    info.hasMappedDistance = s.hasDistance;
     info.mappedOther = s.other;
     return info;
+}
+
+// mappedPatchBase's sample points: each face centre plus the offset its offsetMode reads (mappedPatchBase.C:1382-1420)
+// and samplePoints applies (.C:1763-1795): uniform adds `offset`, nonuniform each face's entry of `offsets`, normal
+// `distance` times the face's outward unit normal (faceAreas/mag). With no offsetMode the dictionary's `offset` makes it
+// uniform, else its `offsets` nonuniform, else a nearestPatchFace sample is collocated (no offset) and every other mode
+// stops (.C:1406-1420); `distance` alone is not read. CONTROL BRAE_CONTROL_MAPPED_OFFSET_UNIFORM=1: the two forms
+// switched off, nonuniform adding the offsets' mean to every face and normal nothing (the fail-proof of their arms,
+// tests/bc_rows/rows_map.py)
+inline std::vector<vector> samplePoints(
+    const FvGeometry& g,
+    const FvPatch& p,
+    const PatchInfo& info,
+    bool collocatedAllowed,
+    const std::string& who)
+{
+    std::string mode = info.mappedOffsetMode;
+    if (mode.empty())
+    {
+        if (info.hasMappedOffset)
+        {
+            mode = "uniform";
+        }
+        else if (info.hasMappedOffsets)
+        {
+            mode = "nonuniform";
+        }
+        else if (!collocatedAllowed)
+        {
+            throw std::runtime_error(who + "Please supply the offsetMode as one of 3(uniform nonuniform normal) "
+                                     "(mappedPatchBase.C:1414-1420).");
+        }
+    }
+    if (!mode.empty() && mode != "uniform" && mode != "nonuniform" && mode != "normal")
+    {
+        throw std::runtime_error(who + "offsetMode `" + mode + "` is not one of 3(uniform nonuniform normal) "
+                                 "(mappedPatchBase.C:79-84).");
+    }
+    if ((mode == "uniform" && !info.hasMappedOffset) || (mode == "nonuniform" && !info.hasMappedOffsets)
+        || (mode == "normal" && !info.hasMappedDistance))
+    {
+        throw std::runtime_error(who + "Required entry '"
+                                 + (mode == "uniform" ? "offset" : (mode == "nonuniform" ? "offsets" : "distance"))
+                                 + "' missing (offsetMode " + mode + " reads it, mappedPatchBase.C:1384-1404).");
+    }
+    static const bool control = std::getenv("BRAE_CONTROL_MAPPED_OFFSET_UNIFORM") != nullptr;
+    vector mean{0, 0, 0};
+    if (mode == "nonuniform" && control)
+    {
+        for (const vector& o : info.mappedOffsets)
+        {
+            mean = mean + o;
+        }
+        const scalar w = scalar(1)/static_cast<scalar>(std::max<std::size_t>(info.mappedOffsets.size(), 1));
+        mean = vector{w*mean.x, w*mean.y, w*mean.z};
+    }
+    std::vector<vector> x(static_cast<std::size_t>(p.size));
+    for (label i = 0; i < p.size; ++i)
+    {
+        const label f = p.start + i;
+        vector d{0, 0, 0};
+        if (mode == "uniform")
+        {
+            d = info.mappedOffset;
+        }
+        else if (mode == "nonuniform")
+        {
+            d = control ? mean : info.mappedOffsets[static_cast<std::size_t>(i)];
+        }
+        else if (mode == "normal" && !control)
+        {
+            const vector sf = g.Sf()[f];
+            const scalar magSf = std::sqrt(dot(sf, sf));
+            const vector n{sf.x/magSf, sf.y/magSf, sf.z/magSf};
+            d = vector{info.mappedDistance*n.x, info.mappedDistance*n.y, info.mappedDistance*n.z};
+        }
+        x[static_cast<std::size_t>(i)] = g.Cf()[f] + d;
+    }
+    return x;
 }
 
 // What a refusal says of a mesh patch that is not a mappedPatch, by the boundary file's type (meshType): a mappedWall runs as
@@ -55,8 +139,8 @@ inline std::string notMappedPatch(const PatchInfo& info)
     return "the mesh patch is `" + named + "`, not a mappedPatch; ";
 }
 
-// mappedPatchBase's NEARESTCELL (mappedPatchBase.C:309-349): the cell holding each face centre plus the uniform offset.
-// Refused by name: another mode, region or offset form, a sample in no cell, on the boundary of two (where the cell
+// mappedPatchBase's NEARESTCELL (mappedPatchBase.C:309-349): the cell holding each sample point (samplePoints).
+// Refused by name: another mode or region, a sample in no cell, on the boundary of two (where the cell
 // tree's traversal order decides in OpenFOAM), or in a cell with a face off its plane (where the face-plane test ported
 // here and OpenFOAM's tet test can disagree)
 inline std::vector<label> nearestCells(
@@ -85,16 +169,12 @@ inline std::vector<label> nearestCells(
         throw std::runtime_error(who + "samplePatch `" + info.mappedSamplePatch + "` under nearestCell (OpenFOAM stops "
                                  "on it too, mappedPatchBase.C:311-316).");
     }
-    if (!info.mappedOther.empty() || (!info.mappedOffsetMode.empty() && info.mappedOffsetMode != "uniform"))
+    if (!info.mappedOther.empty())
     {
-        throw std::runtime_error(who + "`" + (info.mappedOther.empty() ? "offsetMode " + info.mappedOffsetMode
-                                                                        : info.mappedOther)
-                                 + "` is not ported: only a uniform `offset`.");
+        throw std::runtime_error(who + "`" + info.mappedOther + "` is not ported: only the offset forms (offset, "
+                                 "offsets, distance).");
     }
-    if (!info.hasMappedOffset)
-    {
-        throw std::runtime_error(who + "no `offset` (offsetMode uniform reads it, mappedPatchBase.C).");
-    }
+    const std::vector<vector> samples = samplePoints(g, p, info, false, who);
     // cell -> faces, for the face-plane test
     std::vector<std::vector<label>> cellFaces(static_cast<std::size_t>(m.nCells()));
     for (label f = 0; f < m.nFaces(); ++f)
@@ -142,8 +222,7 @@ inline std::vector<label> nearestCells(
     std::vector<label> cells(static_cast<std::size_t>(p.size), -1);
     for (label i = 0; i < p.size; ++i)
     {
-        const label f = p.start + i;
-        const vector x = g.Cf()[f] + info.mappedOffset;
+        const vector x = samples[static_cast<std::size_t>(i)];
         label found = -1;
         int hits = 0;
         for (label c = 0; c < m.nCells(); ++c)
@@ -176,10 +255,10 @@ inline std::vector<label> nearestCells(
     return cells;
 }
 
-// mappedPatchBase's NEARESTPATCHFACE (mappedPatchBase.C:380-449): each face centre plus the offset (samplePoints,
-// :1763-1795), and the face of samplePatch the boundary tree finds nearest to it. Ported where the sample lands on a
-// face centre of samplePatch, which is then the nearest face at distance zero whatever the tree's order (the recycled
-// inlet a length of channel away); a sample anywhere else, another sampleMode, region or offset form is refused by name.
+// mappedPatchBase's NEARESTPATCHFACE (mappedPatchBase.C:380-449): each sample point (samplePoints, :1763-1795), and the
+// face of samplePatch the boundary tree finds nearest to it. Ported where the sample lands on a face centre of
+// samplePatch, which is then the nearest face at distance zero whatever the tree's order (the recycled inlet a length of
+// channel away); a sample anywhere else, another sampleMode or region is refused by name.
 // Returns the index, within the sampled patch, of each face's sampled face
 inline std::vector<label> nearestPatchFaces(
     const PrimitiveMesh& m,
@@ -204,12 +283,12 @@ inline std::vector<label> nearestPatchFaces(
         throw std::runtime_error(who + "it samples region `" + info.mappedSampleRegion + "`; only the patch's own mesh "
                                  "is ported.");
     }
-    if (!info.mappedOther.empty() || (!info.mappedOffsetMode.empty() && info.mappedOffsetMode != "uniform"))
+    if (!info.mappedOther.empty())
     {
-        throw std::runtime_error(who + "`" + (info.mappedOther.empty() ? "offsetMode " + info.mappedOffsetMode
-                                                                        : info.mappedOther)
-                                 + "` is not ported: only a uniform `offset` (or none).");
+        throw std::runtime_error(who + "`" + info.mappedOther + "` is not ported: only the offset forms (offset, "
+                                 "offsets, distance) or none.");
     }
+    const std::vector<vector> samples = samplePoints(g, p, info, true, who);
     const FvPatch* sp = nullptr;
     for (const FvPatch& q : patches)
     {
@@ -223,11 +302,10 @@ inline std::vector<label> nearestPatchFaces(
         throw std::runtime_error(who + "unable to find sample patch `" + info.mappedSamplePatch + "` (mappedPatchFieldBase"
                                  ".C:707-714 stops there).");
     }
-    const vector off = info.hasMappedOffset ? info.mappedOffset : vector{0, 0, 0};
     std::vector<label> out(static_cast<std::size_t>(p.size), -1);
     for (label i = 0; i < p.size; ++i)
     {
-        const vector x = g.Cf()[p.start + i] + off;
+        const vector x = samples[static_cast<std::size_t>(i)];
         for (label j = 0; j < sp->size; ++j)
         {
             const label f = sp->start + j;

@@ -279,12 +279,22 @@ public:
             }
             else if (mp)
             {
-                // mapped and mappedField: nearestCell with interpolationScheme cell (the factory refuses another scheme)
+                // mapped and mappedField: nearestCell with interpolationScheme cell (the factory refuses another scheme),
+                // or nearestPatchFace, the sampled patch's values (mappedPatchFieldBase.C:696-724) as the pushed type reads
+                // them
                 e.kind = Kind::Mapped;
                 e.setAverage = mp->setAverage();
                 e.average = mp->average();
-                e.sampleCells = mapped::nearestCells(m, g, p, info);
-                e.cellSampling = true;
+                if (info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace")
+                {
+                    sampleFaces();
+                    e.sampledType = requireValueType(e.si, "samplePatch");
+                }
+                else
+                {
+                    e.sampleCells = mapped::nearestCells(m, g, p, info);
+                    e.cellSampling = true;
+                }
             }
             else if (fr)
             {
@@ -428,8 +438,10 @@ public:
                     continue;
                 }
                 // mappedPatchFieldBase::mappedField, NEARESTCELL with interpolationScheme cell (.C:630-694): each face the
-                // sampled cell's value; setAverage (.C:788-802); operator== (mappedFixedValueFvPatchField.C:131)
-                std::vector<vector> v = gatherCells(U, e.sampleCells);
+                // sampled cell's value; NEARESTPATCHFACE (.C:696-724) the sampled patch's values; setAverage (.C:788-802);
+                // operator== (mappedFixedValueFvPatchField.C:131)
+                std::vector<vector> v = e.cellSampling ? gatherCells(U, e.sampleCells)
+                                                       : sampledValues(e, atAssembly || sampledStored, U);
                 if (e.setAverage)
                 {
                     mapped::setAverage(v, e.magSf, e.average, shiftOnly);

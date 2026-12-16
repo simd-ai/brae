@@ -3260,9 +3260,22 @@ void volPatch(
                     const std::string region = literalIn(*pd, "sampleRegion");
                     echo("sampleRegion", region.empty() ? std::string("region0") : region);
                     echo("samplePatch", literalIn(*pd, "samplePatch"));
-                    if (!offset.empty())
+                    // mappedPatchBase::write (.C:2045-2075): offsetMode and the one entry it reads, as the shared
+                    // writer does
+                    const std::string offsetMode = literalIn(*pd, "offsetMode");
+                    const std::string offsets = literalIn(*pd, "offsets");
+                    if (offsetMode == "normal")
                     {
-                        const std::string offsetMode = literalIn(*pd, "offsetMode");
+                        echo("offsetMode", offsetMode);
+                        echo("distance", literalIn(*pd, "distance"));
+                    }
+                    else if (offsetMode == "nonuniform" || (offsetMode.empty() && offset.empty() && !offsets.empty()))
+                    {
+                        echo("offsetMode", "nonuniform");
+                        echo("offsets", offsets);
+                    }
+                    else if (!offset.empty())
+                    {
                         echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                         echo("offset", offset);
                     }
