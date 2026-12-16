@@ -552,7 +552,10 @@ void deviceRealizableNutBoundary(const DeviceVectorBoundary& dbU, const DeviceBu
                                  const DeviceBuffer<scalar>& eBnd, const DeviceBuffer<scalar>& gradU, int nC,
                                  const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy,
                                  const DeviceBuffer<scalar>& Uz, const DeviceBuffer<label>& calcMask, scalar A0,
-                                 DeviceBuffer<scalar>& nutBnd);
+                                 DeviceBuffer<scalar>& nutBnd,
+                                 const DeviceBuffer<scalar>* const* UbForSnGrad = nullptr);   // U's patch values to form
+                                                                                         // the snGrad from, when all three
+                                                                                         // are whole; else U's evaluate
 void deviceEpsReactionRealizable(const DeviceMesh& dm, const DeviceBuffer<scalar>& eps, const DeviceBuffer<scalar>& k,
                                  const DeviceBuffer<scalar>& magS, scalar nu, scalar C2,
                                  DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& source);
@@ -807,15 +810,26 @@ void deviceRefreshWallVelocity(
     const DeviceBuffer<scalar>& Uy,
     const DeviceBuffer<scalar>& Uz);
 
-// Whether a `wall` patch's U is a transform of its cells (isSymmetry: slip, partialSlip, fixedNormalSlip), the walls
-// whose velocity the snapshot does not hold
+// Whether a `wall` patch's U is a transform of its cells (isSymmetry: slip, partialSlip, fixedNormalSlip), or a
+// fixedShearStress whose value updateCoeffs re-forms from the cells and nuEff (fixedShearStressFvPatchVectorField.C:99-126):
+// the walls whose velocity the snapshot does not hold. MEASURED with the snapshot on a fixedShearStress wall: U on the
+// wall 2.9 (simpleFoam), 3.2 (pimpleFoam), 3.1 (rhoSimpleFoam) relative from OpenFOAM at step 20, the wall functions'
+// G0 formed from the build's wall velocity (bc rows, Arrhenius 6794041)
 inline bool wallVelocityMovesWithCells(
     const GeometricField<vector>& U,
     const std::vector<FvPatch>& fvp)
 {
     for (std::size_t pi = 0; pi < fvp.size() && pi < U.boundary.size(); ++pi)
     {
-        if (fvp[pi].type == "wall" && U.boundary[pi]->isSymmetry())
+        if (fvp[pi].type != "wall")
+        {
+            continue;
+        }
+        if (U.boundary[pi]->isSymmetry())
+        {
+            return true;
+        }
+        if (dynamic_cast<const FixedShearStressPatchField*>(U.boundary[pi].get()))
         {
             return true;
         }

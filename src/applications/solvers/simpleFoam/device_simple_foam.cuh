@@ -1589,6 +1589,82 @@ private:
         const GeometricField<scalar>* k);
     void updateFixedMeanU();
     void updateCopiedK();
+    // fixedShearStress on U (FixedShearStressPatchField), one entry a patch on the uncoupled boundary layout: its run of
+    // faces, its tau, and the faces' deltaCoeffs; refValue rebuilt at U's updateCoeffs from the cells and nuEff on the patch
+    // (updateFixedShearStressU). fssFaceU_ marks its faces, whose operator== moves the stored value (UbStored_).
+    struct FixedShearStressU
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        vector tau0{0, 0, 0};
+    };
+    std::vector<FixedShearStressU> fixedShearU_;
+    std::vector<scalar>            fssDeltaCoeffs_;
+    DeviceBuffer<label>            fssFaceU_;
+    // nuEff(patchi) of the momentum transport model on U's boundary faces as it stands: nut's patch values from the last
+    // correctNut plus nu(patchi), mu(patchi)/rho(patchi) of the registered rho on a compressible driver
+    std::vector<scalar> patchNuEffNow();
+    void updateFixedShearStressU();
+    // fluxCorrectedVelocity on U (FluxCorrectedVelocityPatchField): 1 on its faces on the uncoupled boundary layout. Those
+    // faces take zeroGradient's coefficients (bcType 0) and their value is held in ioStored with ioFresh set, so every
+    // evaluation of U's boundary returns what OpenFOAM's evaluate stored; updateFluxCorrectedU forms it at every evaluate of
+    // U from the cells and the boundary flux, and constrainHbyA leaves HbyA's cell value there (the patch is assignable)
+    DeviceBuffer<label> fcMaskU_;
+    bool                hasFluxCorrectedU_ = false;
+    void updateFluxCorrectedU();
+    // U's patch values with every fluxCorrectedVelocity face at its cell's value, for the kernels that form a patch's snGrad
+    // as (U_b - U_c)*deltaCoeffs: the class does not override zeroGradientFvPatchField::snGrad(), which is zero whatever the
+    // stored value holds (zeroGradientFvPatchField.H:136-139)
+    void fluxCorrectedSnGradValuesU(DeviceBuffer<scalar>* ub);
+    // pressurePIDControlInletVelocity on U (PressurePIDControlInletVelocityPatchField), one entry a patch on the uncoupled
+    // boundary layout: its run of faces, their nf and Sf, the controller's entries, its two faceZones' internal faces
+    // (owner, neighbour, interpolation weight, area, centre), and the controller's state, which OpenFOAM keeps in the
+    // patch: Q, error and errorIntegral as the last update left them, their values at the time index's first update
+    // (oldQ, oldError, oldErrorIntegral), and that time index. Rebuilt at U's updateCoeffs (updatePIDControlU).
+    struct PidZoneFace
+    {
+        label own = 0;
+        label nei = 0;
+        scalar w = 0;
+        scalar da = 0;
+        vector cf{0, 0, 0};
+    };
+    struct PidControlU
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        PressurePIDControlInletVelocityPatchField::Controls c;
+        std::vector<vector> nf;
+        std::vector<vector> Sf;
+        std::vector<scalar> magSf;
+        std::vector<PidZoneFace> up;
+        std::vector<PidZoneFace> down;
+        scalar Q = 0;
+        scalar error = 0;
+        scalar errorIntegral = 0;
+        scalar oldQ = 0;
+        scalar oldError = 0;
+        scalar oldErrorIntegral = 0;
+        long timeIndex = 0;
+    };
+    std::vector<PidControlU> pidU_;
+    DeviceBuffer<label>      pidFaceU_;
+    void setPidControlU(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U);
+    void updatePIDControlU();
+
+public:
+    // the entries a U patch's write() emits before `value` that only this solver holds, by patch name: fixedShearStress's
+    // tau (fixedShearStressFvPatchVectorField.C:129-134), pressurePIDControlInletVelocity's controller entries and state
+    // (pressurePIDControlInletVelocityFvPatchVectorField.C:351-371)
+    std::map<std::string, std::string> UPatchStateEntries(int precision) const;
+
+private:
     // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
     // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
     struct DfmInlet

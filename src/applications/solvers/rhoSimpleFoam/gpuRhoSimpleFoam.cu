@@ -253,10 +253,13 @@ int main(int argc, char** argv)
             }
         }
         // maxwellSlipU's valueFraction is recomputed at U's updates by DeviceSimpleSolver::updateMaxwellSlipU (bound below),
-        // so the factory is told this driver builds it
+        // and fixedShearStress's value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU)
+        // and rotatingPressureInletOutletVelocity's directionMixed value from its refValue
+        // (deviceUpdatePressureInletOutletVelocity) are made there too, so the factory is told this driver builds them
         GeometricField<vector> U = [&]()
         {
             MaxwellSlipScope carried;
+            GenericUpdateScope genericCarried(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesRotatingPiov);
             return buildField<vector>(UFd, fvp, nC);
         }();
         // totalPressure's high-speed branch (psi named), rotatingTotalPressure's rotation, syringePressure's and
@@ -1344,6 +1347,11 @@ int main(int argc, char** argv)
             const auto amiRho = solver.amiPatchValues(th.rho, fvp);
             // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
             auto codedU = codedMixedWriteEntries<vector>(solver, 0, 12);
+            // ...and fixedShearStress's tau (UPatchStateEntries)
+            for (const auto& se : solver.UPatchStateEntries(12))
+            {
+                codedU[se.first] += se.second;
+            }
             // ...and a maxwellSlipU patch the entries maxwellSlipUFvPatchVectorField::write emits before the value
             // (.C:195-216), the refValue and valueFraction as its last update left them (the names it reads are this
             // solver's own, which writeEntryIfDifferent leaves out; the factory refuses curvature on)

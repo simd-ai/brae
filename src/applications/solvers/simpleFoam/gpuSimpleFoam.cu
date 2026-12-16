@@ -568,11 +568,15 @@ int main(int argc, char** argv)
                 b.unsupportedFunction1.clear();
             }
         }
-        // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), so the factory is told
-        // this driver builds it
+        // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), and so are
+        // fixedShearStress's value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU),
+        // rotatingPressureInletOutletVelocity's directionMixed value from its refValue (deviceUpdatePressureInletOutletVelocity),
+        // and pressurePIDControlInletVelocity's controller (updatePIDControlU),
+        // so the factory is told this driver builds them
         GeometricField<vector> U = [&]()
         {
-            GenericUpdateScope carried(carriesFixedMeanOutletInlet);
+            GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
+                                       | carriesRotatingPiov | carriesPressurePIDControl);
             return buildField<vector>(UFd, fvp, nC);
         }();
         std::vector<DeviceSimpleSolver::NormalRamp> normalRamps;
@@ -1037,7 +1041,12 @@ int main(int argc, char** argv)
             const std::map<std::string, std::vector<scalar>>* amiEp = amiE.empty() ? nullptr : &amiE;
             const std::map<std::string, std::vector<scalar>>* amiNp = amiN.empty() ? nullptr : &amiN;
             // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
-            const auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+            auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+            // ...and fixedShearStress's tau, pressurePIDControlInletVelocity's entries and state (UPatchStateEntries)
+            for (const auto& se : solver.UPatchStateEntries(precision))
+            {
+                codedU[se.first] += se.second;
+            }
             const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
             const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,

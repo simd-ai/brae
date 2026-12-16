@@ -585,11 +585,15 @@ try
     timeVaryingMappedTableFields() = {"U"};
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
     refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
-    // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), so the factory is told this
-    // driver builds it
+    // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), and so are fixedShearStress's
+    // value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU),
+    // rotatingPressureInletOutletVelocity's directionMixed value from its refValue (deviceUpdatePressureInletOutletVelocity),
+    // and pressurePIDControlInletVelocity's controller (updatePIDControlU),
+    // so the factory is told this driver builds them
     GeometricField<vector> U = [&]()
     {
-        GenericUpdateScope carried(carriesFixedMeanOutletInlet);
+        GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
+                                   | carriesRotatingPiov | carriesPressurePIDControl);
         return buildField<vector>(UFd, fvp, nC);
     }();
     U.evaluateBoundary();
@@ -1147,7 +1151,8 @@ try
                 // U_0 carries U's patch types, fixedMeanOutletInlet's among them (U's own build above)
                 GeometricField<vector> U0f = [&]()
                 {
-                    GenericUpdateScope carried(carriesFixedMeanOutletInlet);
+                    GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress
+                                               | carriesFluxCorrectedVelocity | carriesRotatingPiov | carriesPressurePIDControl);
                     return buildField<vector>(U0d, fvp, nC);
                 }();
                 r.U0 = U0f.internal;
@@ -1621,7 +1626,12 @@ try
         using AmiF = DeviceSimpleSolver::AmiValueField;
         const auto amiU = solver.amiPatchValuesU(fvp);
         // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
-        const auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+        auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+        // ...and fixedShearStress's tau, pressurePIDControlInletVelocity's entries and state (UPatchStateEntries)
+        for (const auto& se : solver.UPatchStateEntries(precision))
+        {
+            codedU[se.first] += se.second;
+        }
         const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
         const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
         writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,

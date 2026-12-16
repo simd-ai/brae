@@ -1712,6 +1712,14 @@ inline void writePatchEntry(
         throw std::runtime_error("brae: exprMixed patch '" + d.name + "' is written without the refValue, refGradient "
                                  "and valueFraction its expressions last set; this driver does not hand them to the writer.");
     }
+    // rotatingPressureInletOutletVelocity: phi always, and omega's writeData, before the value
+    // (rotatingPressureInletOutletVelocityFvPatchVectorField.C:127-136); without omega a restart, OpenFOAM's or brae's,
+    // stops on the missing Function1. The factory builds the constant form only.
+    if (d.type == "rotatingPressureInletOutletVelocity" && d.hasRpOmega && d.rpOmegaForm.empty())
+    {
+        os << "        phi             " << d.phiName << ";\n";
+        os << "        omega           constant (" << d.rpOmega.x << " " << d.rpOmega.y << " " << d.rpOmega.z << ");\n";
+    }
     if (extra) os << *extra;
     if (computed && nComputed)
     {

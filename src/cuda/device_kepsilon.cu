@@ -500,7 +500,7 @@ namespace
 // raises a flag the value and gradient kernels test on entry -- no host read, so the launch queue
 // never drains. The first version read the fingerprint back and synchronised at every request; on T3A
 // that cost 4-5 ms per outer iteration, more than the gradients it saved.
-constexpr int FP_MAX = 24;   // 3 U components + V + 4 arrays per component boundary, with room to spare
+constexpr int FP_MAX = 32;   // 3 U components + V + magSf + 6 arrays per component boundary + 3 stored, with room to spare
 struct FpList
 {
     int n = 0;
@@ -659,6 +659,17 @@ const GradUMemo& deviceGradUShared(
             if (db.refValue.size())      add(db.refValue.data(), db.n, 0);
             if (db.valueFraction.size()) add(db.valueFraction.data(), db.n, 0);
             if (db.refGrad.size())       add(db.refGrad.data(), db.n, 0);
+            // ...and the stored value a face returns while ioFresh is set (bcValueKernel), which fluxCorrectedVelocity
+            // re-forms at every evaluate with the cells and every coefficient above unchanged: left out, a gradient taken
+            // between the cells' correction and that evaluate is handed back after it
+            if (db.ioFresh.size() == static_cast<std::size_t>(db.n))
+            {
+                add(db.ioFresh.data(), db.n, 1);
+                if (db.ioStored.size() == static_cast<std::size_t>(db.n))
+                {
+                    add(db.ioStored.data(), db.n, 0);
+                }
+            }
         }
         // ...and the STORED patch values where they are what the gradient reads, so that a stored
         // call never returns the bits a re-derived one left. NOT DISCRIMINATED by the gate that
@@ -1011,17 +1022,32 @@ void deviceRealizableNutBoundary(
     const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<label>& calcMask,
     scalar A0,
-    DeviceBuffer<scalar>& nutBnd)
+    DeviceBuffer<scalar>& nutBnd,
+    const DeviceBuffer<scalar>* const* UbForSnGrad)
 {
     const int nB = dbU.comp[0].n;
     if (nB == 0 || nutBnd.size() != static_cast<std::size_t>(nB))
     {
         return;
     }
+    bool given = UbForSnGrad != nullptr;
+    for (int k = 0; given && k < 3; ++k)
+    {
+        given = UbForSnGrad[k] && UbForSnGrad[k]->size() == static_cast<std::size_t>(nB);
+    }
     DeviceBuffer<scalar> uxb, uyb, uzb;
-    deviceBCValue(dbU.comp[0], Ux, uxb);
-    deviceBCValue(dbU.comp[1], Uy, uyb);
-    deviceBCValue(dbU.comp[2], Uz, uzb);
+    if (given)
+    {
+        deviceCopy(uxb, *UbForSnGrad[0]);
+        deviceCopy(uyb, *UbForSnGrad[1]);
+        deviceCopy(uzb, *UbForSnGrad[2]);
+    }
+    else
+    {
+        deviceBCValue(dbU.comp[0], Ux, uxb);
+        deviceBCValue(dbU.comp[1], Uy, uyb);
+        deviceBCValue(dbU.comp[2], Uz, uzb);
+    }
     rkeNutBoundaryK<<<nBlocks(nB), TPB>>>(nB, dbU.comp[0].faceCell.data(), kBnd.data(), eBnd.data(), gradU.data(), nC,
                                           dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), uxb.data(), uyb.data(), uzb.data(),
                                           Ux.data(), Uy.data(), Uz.data(), dbU.comp[0].deltaCoeffs.data(), calcMask.data(),

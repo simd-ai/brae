@@ -337,8 +337,19 @@ inline std::vector<Capability> capabilities()
         const bool wallFnScoped = isDeviceSimpleWallFunction(t);
         if (wallFnScoped) note = "set by the closure of simpleFoam, pimpleFoam and rhoSimpleFoam; refused by the other "
                                  "solvers";
+        // ...and the velocity conditions DeviceSimpleSolver updates (simpleFoam, pimpleFoam, rhoSimpleFoam's default path),
+        // which the factory refuses on the solvers whose loops do not carry them (GenericUpdateCarried)
+        const bool simpleDriversU = t == "fixedShearStress" || t == "fluxCorrectedVelocity";
+        if (simpleDriversU) note = "on U only; refused by interFoam and rhoCentralFoam";
+        const bool pid = t == "pressurePIDControlInletVelocity";
+        if (pid) note = "on U only, under a volumetric flux; refused by rhoSimpleFoam, interFoam and rhoCentralFoam";
+        const bool rotatingPiov = t == "rotatingPressureInletOutletVelocity";
+        if (rotatingPiov) note = "on U only, a constant omega; refused by rhoCentralFoam";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
-                        refused ? "" : (advFamily ? "pimpleFoam interFoam rhoCentralFoam"
+                        refused ? "" : (simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam"
+                                     : pid ? "simpleFoam pimpleFoam"
+                                     : rotatingPiov ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
+                                     : advFamily ? "pimpleFoam interFoam rhoCentralFoam"
                                         : (synthetic ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                                      : ((mappedFamily || wallFnScoped) ? "simpleFoam pimpleFoam rhoSimpleFoam"
                                                                      : (heatAddition ? "rhoSimpleFoam"
