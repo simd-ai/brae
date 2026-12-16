@@ -326,6 +326,11 @@ inline std::vector<Capability> capabilities()
         const bool thermal = isThermalPatchType(t);
         if (thermal) note = "on T only, recomputed where the energy equation updates T's patches; refused by the other "
                             "solvers";
+        // the coupled thermal conditions and fixedRho: rhoSimpleFoam's default path only (thermalCouplingCarried,
+        // fixedRhoCarried)
+        if (isThermalCouplingType(t)) note = "on T under rhoSimpleFoam only, the baffle pair in one mesh; refused by the "
+                                             "other solvers";
+        if (t == "fixedRho") note = "on rho under rhoSimpleFoam only, its value held; refused by the other solvers";
         // maxwellSlipU: recomputed at U's updates by rhoSimpleFoam's driver; rhoCentralFoam builds its own
         const bool maxwell = t == "maxwellSlipU";
         if (maxwell) note = "on U only; rhoSimpleFoam with curvature off, rhoCentralFoam its own; refused by the other "
@@ -947,13 +952,16 @@ inline int checkCommand(int argc, char** argv)
                 // the thermal conditions: built only where the driver recomputes them (thermalPatchesCarried)
                 const bool thermal = isThermalPatchType(t.second)
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T");
+                // ...and the coupled thermal conditions on T and fixedRho on rho, under rhoSimpleFoam only
+                const bool coupledThermal = (isThermalCouplingType(t.second) && (app != "rhoSimpleFoam" || field != "T"))
+                                         || (t.second == "fixedRho" && (app != "rhoSimpleFoam" || field != "rho"));
                 // ...and maxwellSlipU, on U where rhoSimpleFoam's driver recomputes it or rhoCentralFoam builds its own
                 const bool maxwell = t.second == "maxwellSlipU"
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "U");
                 // ...and swirlFanVelocity, on U where its jump is formed (carriesSwirlFanVelocity)
                 const bool swirl = t.second == "swirlFanVelocity"
                                 && ((app != "simpleFoam" && app != "pimpleFoam" && app != "interFoam") || field != "U");
-                if (!known || always || frozen || advective || thermal || maxwell || wallFnScoped || swirl)
+                if (!known || always || frozen || advective || thermal || coupledThermal || maxwell || wallFnScoped || swirl)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
@@ -964,6 +972,8 @@ inline int checkCommand(int argc, char** argv)
                                                             "inlet: T under rhoSimpleFoam; the synthetic-turbulence inlets: "
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
+                                              : coupledThermal ? " is ported under rhoSimpleFoam only (the coupled "
+                                                                 "thermal conditions on T, fixedRho on rho)"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
                                               : swirl ? " is ported for U under simpleFoam, pimpleFoam and interFoam only"
                                               : wallFnScoped ? (t.second == "nutTabulatedWallFunction"

@@ -1832,14 +1832,17 @@ private:
         const DeviceBuffer<scalar>& rAtU,
         DeviceBuffer<scalar>* const g[3],
         const DeviceBuffer<scalar>& pb);
+public:
     // mappedPatchBase's NEARESTPATCHFACE sampling of one patch on another of the same mesh (mappedPatchBase.C:380-449): the
-    // index, within the sampled patch, of the face each face's centre plus the offset lands on
+    // index, within the sampled patch, of the face each face's centre plus the offset lands on. Public for rhoSimpleFoam's
+    // driver, which resolves the coupled thermal conditions' pairs with it (coupleThermalPatches)
     static std::vector<label> nearestPatchFaces(
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const FvPatch& p,
         const PatchInfo& info,
         const std::vector<FvPatch>& patches);
+private:
     bool dfmAdjustTimeStep_ = false;
     // setSteadyInletClock's: set = a steady driver hands the inlets its iteration's index and deltaT
     bool   steadyInletClock_ = false;
@@ -2021,6 +2024,12 @@ public:
     // After setFixedBoundaryT and setCompressible: the mixed four must be mixed faces of dbHe_, totalTemperature fixed-value
     // T and energy faces, inletOutletTotalTemperature inletOutlet ones.
     void setThermalPatches(std::vector<ThermalPatch> patches);
+    // fixedRho on the solver's registered rho: its faces in the flat boundary arrays and the values they hold for the whole
+    // run (rhoSimpleFoam never updates rho's patches, and assignment leaves a fixedValue patch as it is). After
+    // revalidateAfterThermo has seeded the registered rho from the rho file
+    void setFixedRho(
+        std::vector<label> faces,
+        std::vector<scalar> values);
     // maxwellSlipU on U (MaxwellSlipUPatchField, fv_patch_field.cuh): its first face in the flat boundary arrays, its
     // accommodation coefficient, wall velocity, and the value it was read with
     struct MaxwellSlipPatch
@@ -2057,7 +2066,12 @@ private:
     // EEqn assembles them
     void updateThermalPatches(const DeviceBuffer<scalar>& alphaEffBnd, const DeviceBuffer<scalar>& rhoBnd);
     std::vector<ThermalPatch>        thermal_;
-    DeviceBuffer<label>              thermalFaceCells_;   // every thermal face's cell, patch after patch
+    DeviceBuffer<label>              thermalFaceCells_;   // every thermal face's cell, patch after patch, then the coupled
+                                                          // conditions' neighbours' face cells
+    DeviceBuffer<label>              fixedRhoFaces_;      // setFixedRho
+    DeviceBuffer<scalar>             fixedRhoValues_;
+    // rho_b on the fixedRho faces back to their values, where the registered rho is assigned from thermo's
+    void holdFixedRho();
     DeviceBuffer<label>              mixedHoldMask_;      // dbHe_.mixedMask less the faces whose T does not fix its value
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;

@@ -7285,9 +7285,9 @@ public:
 inline std::string thermalRefusal(const std::string& t)
 {
     const std::string coupled = "it couples T to the other side of a baffle through mappedPatchBase, the neighbour's T "
-                                "and kappa sampled across the pair at every update; brae samples no mapped neighbour "
-                                "in these solvers' energy, and a sampleRegion of another mesh is a multi-region "
-                                "solver's (chtMultiRegionFoam)";
+                                "and kappa sampled across the pair at every update; only rhoSimpleFoam's default path "
+                                "samples that neighbour in its energy (on T, the pair in one mesh), and a sampleRegion "
+                                "of another mesh is a multi-region solver's (chtMultiRegionFoam)";
     if (t == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
         || t == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
     {
@@ -7321,8 +7321,8 @@ inline std::string thermalRefusal(const std::string& t)
     }
     if (t == "fixedRho")
     {
-        return "not ported: rho_b = psi_b p_b on the solver's rho (rhoCentralFoam's BCs, fixedRhoFvPatchScalarField.C:"
-               "100-113)";
+        return "rho_b = psi_b p_b on the solver's rho (rhoCentralFoam's BCs, fixedRhoFvPatchScalarField.C:100-113): "
+               "only rhoSimpleFoam's default path carries it, on rho, where OpenFOAM holds the patch's value";
     }
     return "";
 }
@@ -7333,6 +7333,61 @@ inline bool isThermalPatchType(const std::string& t)
         || t == "totalFlowRateAdvectiveDiffusive" || t == "inletOutletTotalTemperature" || t == "totalTemperature"
         || t == "smoluchowskiJumpT";
 }
+
+// THE COUPLED THERMAL CONDITIONS OF UNIT TBAF on T: each samples the other side of a baffle pair at every update of T's
+// patches (thermal_patch_fields.cuh). Kept apart from isThermalPatchType, whose members rhoCentralFoam takes from the
+// factory (rhoCentralControls.cu sharedThermalT): only rhoSimpleFoam's default path carries these, inside a
+// ThermalCouplingScope, and everywhere else the factory refuses them with thermalRefusal's reason, as before.
+inline bool isThermalCouplingType(const std::string& t)
+{
+    return t == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+        || t == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>"
+        || t == "compressible::turbulentTemperatureCoupledBaffleMixed"
+        || t == "compressible::turbulentTemperatureRadCoupledMixed"
+        || t == "humidityTemperatureCoupledMixed";
+}
+
+inline bool& thermalCouplingCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct ThermalCouplingScope
+{
+    ThermalCouplingScope()
+    {
+        thermalCouplingCarried() = true;
+    }
+    ~ThermalCouplingScope()
+    {
+        thermalCouplingCarried() = false;
+    }
+    ThermalCouplingScope(const ThermalCouplingScope&) = delete;
+    ThermalCouplingScope& operator=(const ThermalCouplingScope&) = delete;
+};
+
+// fixedRho on the solver's rho, by the same rule: rhoSimpleFoam's default path reads its rho file inside a FixedRhoScope
+// and holds the patch's value (DeviceSimpleSolver::setFixedRho); rhoCentralFoam refuses it (thermalRefusal)
+inline bool& fixedRhoCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct FixedRhoScope
+{
+    FixedRhoScope()
+    {
+        fixedRhoCarried() = true;
+    }
+    ~FixedRhoScope()
+    {
+        fixedRhoCarried() = false;
+    }
+    FixedRhoScope(const FixedRhoScope&) = delete;
+    FixedRhoScope& operator=(const FixedRhoScope&) = delete;
+};
 
 // THE PRESSURE FAMILY OF U11: the patch's own dictionary in the field file it was read from (PatchFieldData::sourcePath),
 // for a condition whose entries the shared reader does not keep, and a key of it taken literally (FoamDict::find falls
@@ -8795,10 +8850,13 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "smoluchowskiJumpT",
         // ...and its velocity slip on U, here for rhoSimpleFoam (MaxwellSlipScope); rhoCentralFoam builds its own
         "maxwellSlipU",
-        // ...and the rest of that family, refused by name with the reason (thermalRefusal)
+        // ...and the coupled ones (unit TBAF), built only under rhoSimpleFoam's default path on T (thermalCouplingCarried),
+        // and fixedRho on its rho (fixedRhoCarried); refused elsewhere with thermalRefusal's reason
         "compressible::thermalBaffle1D<hConstSolidThermoPhysics>", "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
         "compressible::turbulentTemperatureCoupledBaffleMixed", "compressible::turbulentTemperatureRadCoupledMixed",
-        "humidityTemperatureCoupledMixed", "outletMachNumberPressure", "supersonicFreestream", "fixedRho",
+        "humidityTemperatureCoupledMixed", "fixedRho",
+        // ...and the rest of that family, refused by name with the reason (thermalRefusal)
+        "outletMachNumberPressure", "supersonicFreestream",
         // ...and its other members (unit MAP2): the mixed pair, the two internal-value types and mappedVelocityFlux on U,
         // the heat-addition inlet on T
         "mappedMixed", "mappedMixedField", "mappedFixedInternalValue", "mappedFixedPushedInternalValue",
@@ -8816,12 +8874,7 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
     static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
                                                    "freeSurfacePressure", "freeSurfaceVelocity",
                                                    "activeBaffleVelocity", "activePressureForceBaffleVelocity",
-                                                   "compressible::thermalBaffle1D<hConstSolidThermoPhysics>",
-                                                   "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
-                                                   "compressible::turbulentTemperatureCoupledBaffleMixed",
-                                                   "compressible::turbulentTemperatureRadCoupledMixed",
-                                                   "humidityTemperatureCoupledMixed", "outletMachNumberPressure",
-                                                   "supersonicFreestream", "fixedRho"};
+                                                   "outletMachNumberPressure", "supersonicFreestream"};
     return names;
 }
 
@@ -12180,6 +12233,88 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             "brae does not implement. On another mesh OpenFOAM runs it as a plain "
             + std::string(d.type == "freeSurfacePressure" ? "fixedValue" : "zero gradient")
             + " without saying so; brae refuses it instead.");
+    }
+    // THE COUPLED THERMAL CONDITIONS (thermalCouplingCarried): built as the mixed patch they are between updates, holding
+    // the `value` every one of their dictionary constructors requires (readValueEntry MUST_READ), with the constructors'
+    // coefficients where the entry carries no mixed ones: refValue the value, refGrad 0, valueFraction 1 (turbulent
+    // TemperatureCoupledBaffleMixedFvPatchScalarField.C:146-158, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C
+    // :300-310, humidityTemperatureCoupledMixedFvPatchScalarField.C:319-328), 0 for thermalBaffle1D (thermalBaffle1D
+    // FvPatchScalarField.C:130-140). A written restart's refValue, refGradient and valueFraction (readMixedEntries) are not
+    // read: rhoSimpleFoam reads none of them before the first update replaces all three, and the value is the file's.
+    if (isThermalCouplingType(d.type) && thermalCouplingCarried())
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' missing (readValueEntry MUST_READ).");
+            }
+            std::vector<scalar> value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            if (value.size() != n)
+            {
+                throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
+                                         + std::to_string(n) + " faces.");
+            }
+            auto mp = std::make_unique<MixedPatchField<scalar>>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                /*freestream*/ false, value);
+            const bool baffle1D = d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+                               || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>";
+            mp->seedValueFraction(baffle1D ? scalar(0) : scalar(1));
+            mp->setRefGrad(std::vector<scalar>(n, scalar(0)));
+            mp->setStartValue(value);
+            return mp;
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`, a condition of a scalar T.");
+        }
+    }
+    // fixedRho on the solver's rho (fixedRhoCarried): a fixedValue whose updateCoeffs sets psi_b p_b
+    // (fixedRhoFvPatchScalarField.C:100-113). rhoSimpleFoam never updates rho's patches: `rho = thermo.rho()` is
+    // GeometricField::operator=, which leaves a fixedValue patch as it is (fixedValueFvPatchField.H:202-216), and
+    // rho.relax()'s operator== blends it with its own prevIter. So the patch holds the file's value for the whole run
+    // (MEASURED, local OpenFOAM v2412 on the bc_rows rho fixture: the inlet's 1.5 written at iteration 20, where
+    // `calculated` wrote thermo's 1.1589). Its value is required (fixedValueFvPatchField's MUST_READ)
+    if (d.type == "fixedRho" && fixedRhoCarried())
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `fixedRho`: ";
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' missing (fixedValueFvPatchField MUST_READ).");
+            }
+            std::vector<scalar> value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            if (value.size() != n)
+            {
+                throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
+                                         + std::to_string(n) + " faces.");
+            }
+            // the names its updateCoeffs would look up: none is read on this path, but a case naming other fields
+            // states a condition this driver does not run (fixedRhoFvPatchScalarField.C:73-75)
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const std::vector<std::string>* pn = literalEntry(e, "p");
+            const std::vector<std::string>* psin = literalEntry(e, "psi");
+            if ((pn && !(pn->size() == 1 && pn->front() == "p"))
+                || (psin && !(psin->size() == 1 && psin->front() == "thermo:psi")))
+            {
+                throw std::runtime_error(who + "it names p or psi other than `p` and `thermo:psi`; this solver's are "
+                                         "those. Refused.");
+            }
+            // ...evaluated here: the base's value is only set by evaluate(), and the driver seeds the registered rho's
+            // boundary from value() before any evaluation (MEASURED: unevaluated, the inlet's rho_b was 0 and T NaN after the
+            // first energy solve, Ekp's p_b/rho_b; Arrhenius 6801182)
+            auto f = std::make_unique<FixedValuePatchField<scalar>>(p, false, scalar(0), value);
+            f->evaluate({});
+            return f;
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is `fixedRho`, a condition of a scalar rho.");
+        }
     }
     // the rest of U09's family, refused by name with the reason (thermalRefusal)
     if (d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"

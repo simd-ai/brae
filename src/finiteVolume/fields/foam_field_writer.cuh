@@ -681,6 +681,33 @@ inline void writePressureFamilyInputs(
     {
         keys = {"U", "rho", "psi", "mu", "accommodationCoeff", "Twall", "gamma"};
     }
+    // ...and the coupled ones of unit TBAF: temperatureCoupledBase::write's and each write()'s own (turbulentTemperature
+    // CoupledBaffleMixedFvPatchScalarField.C:441-470, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:957-990,
+    // humidityTemperatureCoupledMixedFvPatchScalarField.C:762-800, thermalBaffle1DFvPatchScalarField.C:423-440 with
+    // mappedPatchBase::write). None carries state (thermalBaffle1D's qrPrevious is 0 under qr none)
+    const std::vector<std::string> kappaKeys = {"kappaMethod", "kappa", "alpha", "alphaAni", "kappaValue", "alphaValue"};
+    if (d.type == "compressible::turbulentTemperatureCoupledBaffleMixed")
+    {
+        keys = {"Tnbr", "thicknessLayers", "kappaLayers"};
+        keys.insert(keys.end(), kappaKeys.begin(), kappaKeys.end());
+    }
+    if (d.type == "compressible::turbulentTemperatureRadCoupledMixed")
+    {
+        keys = {"Tnbr", "qrNbr", "qr", "thermalInertia", "useImplicit", "verbose", "logInterval", "thicknessLayers",
+                "kappaLayers"};
+        keys.insert(keys.end(), kappaKeys.begin(), kappaKeys.end());
+    }
+    if (d.type == "humidityTemperatureCoupledMixed")
+    {
+        keys = {"p", "U", "rho", "mu", "Tnbr", "qrNbr", "qr", "specie", "thicknessLayers", "kappaLayers"};
+        keys.insert(keys.end(), kappaKeys.begin(), kappaKeys.end());
+    }
+    if (d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+        || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
+    {
+        keys = {"sampleMode", "sampleRegion", "samplePatch", "coupleGroup", "baffleActivated", "thickness", "qs", "specie",
+                "transport", "thermodynamics", "equationOfState", "qr", "qrRelaxation"};
+    }
     if (keys.empty() || d.sourcePath.empty())
     {
         return;
@@ -2023,6 +2050,9 @@ struct DerivedFieldSpec
     const char* dimensions = nullptr;   // full entry text, e.g. "dimensions      [1 -3 0 0 0 0 0];"
     const char* patchType = nullptr;    // the non-constraint patches' type; null: `calculated` (rDeltaT's is
                                         // extrapolatedCalculated, createRDeltaT.H)
+    // ...and a named patch's own, where the solver keeps the type the field was read with (rhoSimpleFoam's rho from a rho
+    // file: a fixedRho patch is written as fixedRho, fixedRhoFvPatchScalarField.C:118-123); null: none
+    const std::map<std::string, std::string>* patchTypes = nullptr;
 };
 
 // A vol field's template as the writer takes it: the FoamFile header as written in the file, the dimensions line (empty: none) and
@@ -2298,6 +2328,14 @@ inline void writeVolField(
             synth.type = isConstraintPatchType(p.type)
                        ? patchMeshType(p)
                        : (derived ? (derived->patchType ? derived->patchType : "calculated") : "zeroGradient");
+            if (derived && derived->patchTypes && !isConstraintPatchType(p.type))
+            {
+                const auto it = derived->patchTypes->find(p.name);
+                if (it != derived->patchTypes->end())
+                {
+                    synth.type = it->second;
+                }
+            }
             d = &synth;
         }
         const bool coupled = (isCoupledInterfaceType(p.type));

@@ -7884,6 +7884,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBndP_);
             }
+            // ...but a fixedRho patch, which the assignment leaves as it is (holdFixedRho)
+            holdFixedRho();
         }
         // ...and the SIMPLEC flux's density: pcEqn.H:24 `fvc::interpolate(rho*(rAtU - rAU))` reads the rho line 1 has just
         // assigned, thermo's after this iteration's EEqn. drAtUFlux_ was weighted where rAtU is formed, above, with the
@@ -13974,6 +13976,38 @@ SimplecSnGrad simplecSnGrad(
                 cells.push_back(faceCell[i]);
             }
         }
+        // ...and, after every patch's own, each coupled condition's neighbour's face cells in the neighbour patch's face
+        // order, which its face map (nbrMap, nearestPatchFace) reads them by
+        for (ThermalPatch& tp : patches)
+        {
+            if (!isCoupledThermalKind(tp.kind))
+            {
+                continue;
+            }
+            const std::size_t noff = static_cast<std::size_t>(tp.nbrOffset);
+            const std::size_t nn = static_cast<std::size_t>(tp.nbrFaces);
+            if (tp.nbrThermal < 0
+                || static_cast<std::size_t>(tp.nbrThermal) >= patches.size()
+                || noff + nn > nB
+                || tp.nbrMap.size() != static_cast<std::size_t>(tp.nFaces))
+            {
+                throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + "): the pair it samples was not "
+                                         "resolved before the thermal conditions were bound.");
+            }
+            for (const label j : tp.nbrMap)
+            {
+                if (j < 0 || static_cast<std::size_t>(j) >= nn)
+                {
+                    throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + "): its face map points "
+                                             "outside the neighbour patch.");
+                }
+            }
+            tp.nbrCellOff = static_cast<label>(cells.size());
+            for (std::size_t j = noff; j < noff + nn; ++j)
+            {
+                cells.push_back(faceCell[j]);
+            }
+        }
         thermalFaceCells_.copyFrom(cells);
         // externalWallHeatFluxTemperature does not fix T's value (externalWallHeatFluxTemperatureFvPatchScalarField.H:
         // 255-258), so heRhoThermo::calculate inverts its T_b from the solved he_b (heRhoThermo.C:112-141) where every
@@ -14069,8 +14103,11 @@ SimplecSnGrad simplecSnGrad(
         }
         const scalar Cpv = tc_.internalEnergy ? thermoCv(tc_) : tc_.Cp;
         std::size_t cellOff = 0;
-        for (ThermalPatch& tp : thermal_)
+        // each coupled patch's T as its evaluate in this assembly leaves it, for a later patch of the pair to read
+        std::vector<std::vector<scalar>> evaluated(thermal_.size());
+        for (std::size_t k = 0; k < thermal_.size(); ++k)
         {
+            ThermalPatch& tp = thermal_[k];
             const std::size_t off = static_cast<std::size_t>(tp.bndOffset);
             const std::size_t n = static_cast<std::size_t>(tp.nFaces);
             const std::vector<scalar> Tb = slice(TBnd_, off, n);
@@ -14121,8 +14158,56 @@ SimplecSnGrad simplecSnGrad(
             in.magSf = magSf.data();
             in.deltaT = pfDeltaT_;
             in.timeIndex = pfTimeIndex_;
+            // the coupled conditions read the other patch of their pair, mapped face by face (mappedPatchBase::
+            // distribute): its face cells' T (patchInternalField), its alphaEff and deltaCoeffs (its kappa(), KDelta),
+            // and its T on the patch (thermalBaffle1D's nbrTp, thermalBaffle1DFvPatchScalarField.C:378-380). That last is
+            // the neighbour's evaluate in THIS assembly where the neighbour comes first: the energy's patches update in
+            // patch order (fvMatrix.C:396, GeometricBoundaryField::updateCoeffs), and mixedEnergy's update evaluates T's
+            // patch before the next one runs (mixedEnergyFvPatchScalarField.C:118); otherwise it is what the last
+            // thermo.correct() kept (the file's value before the first). CONTROLS: BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE=1
+            // reads this side's own arrays in place of the neighbour's (the sampling's fail-proof);
+            // BRAE_CONTROL_THERMAL_BAFFLE_NEIGHBOUR_LAST_ITERATION=1 reads the neighbour's T as the last thermo.correct()
+            // kept it whatever the order
+            std::vector<scalar> TcNbr;
+            std::vector<scalar> aNbr;
+            std::vector<scalar> dcNbr;
+            std::vector<scalar> TbNbr;
+            if (isCoupledThermalKind(tp.kind))
+            {
+                static const bool ownSide = std::getenv("BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE") != nullptr;
+                static const bool lastIteration =
+                    std::getenv("BRAE_CONTROL_THERMAL_BAFFLE_NEIGHBOUR_LAST_ITERATION") != nullptr;
+                const std::size_t nk = static_cast<std::size_t>(tp.nbrThermal);
+                const std::size_t noff = static_cast<std::size_t>(tp.nbrOffset);
+                const std::size_t nn = static_cast<std::size_t>(tp.nbrFaces);
+                const std::vector<scalar> aN = slice(alphaEffBnd, noff, nn);
+                const std::vector<scalar> dcN = slice(dbHe_.deltaCoeffs, noff, nn);
+                const bool fresh = nk < k && !lastIteration && evaluated[nk].size() == nn;
+                const std::vector<scalar> TbN = fresh ? evaluated[nk] : slice(TBnd_, noff, nn);
+                TcNbr.resize(n);
+                aNbr.resize(n);
+                dcNbr.resize(n);
+                TbNbr.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const std::size_t j = static_cast<std::size_t>(tp.nbrMap[i]);
+                    TcNbr[i] = ownSide ? Tc[i] : TcAll[static_cast<std::size_t>(tp.nbrCellOff) + j];
+                    aNbr[i] = ownSide ? aEff[i] : aN[j];
+                    dcNbr[i] = ownSide ? dc[i] : dcN[j];
+                    TbNbr[i] = ownSide ? Tb[i] : TbN[j];
+                }
+                in.nbr = &thermal_[nk];
+                in.TcNbr = TcNbr.data();
+                in.alphaEffNbr = aNbr.data();
+                in.deltaCoeffsNbr = dcNbr.data();
+                in.TbNbr = TbNbr.data();
+            }
             ThermalPatchCoeffs c;
             thermalPatchCoeffs(tp, in, c);
+            if (isCoupledThermalKind(tp.kind))
+            {
+                evaluated[k] = thermalEvaluate(c, in, n);
+            }
             if (tp.kind == ThermalPatchKind::totalTemperature || tp.kind == ThermalPatchKind::inletOutletTotalTemperature)
             {
                 // fixedEnergy's he_b, and inletOutlet's inletValue (the switch on neg(phi) is the energy boundary's own)
@@ -14140,6 +14225,42 @@ SimplecSnGrad simplecSnGrad(
             put(dbHe_.refValue, off, heRef);
             put(dbHe_.refGrad, off, heGrad);
         }
+    }
+
+    void DeviceSimpleSolver::setFixedRho(
+        std::vector<label> faces,
+        std::vector<scalar> values)
+    {
+        if (faces.size() != values.size())
+        {
+            throw std::logic_error("brae: setFixedRho: " + std::to_string(faces.size()) + " faces and "
+                                   + std::to_string(values.size()) + " values.");
+        }
+        for (const label f : faces)
+        {
+            if (f < 0 || f >= dbP_.n)
+            {
+                throw std::logic_error("brae: setFixedRho: a face outside the device boundary arrays.");
+            }
+        }
+        fixedRhoFaces_.copyFrom(faces);
+        fixedRhoValues_.copyFrom(values);
+    }
+
+    // `rho = thermo.rho()` is GeometricField::operator=, which leaves a fixedValue patch as it is (fixedValueFvPatchField.H:
+    // 202-216), and rho.relax()'s operator== then blends that value with its own prevIter, the same value: fixedRho's
+    // updateCoeffs (psi_b p_b, fixedRhoFvPatchScalarField.C:100-113) is never called in rhoSimpleFoam. So the registered
+    // rho's patch keeps the file's value, where brae assigned thermo's. MEASURED with local OpenFOAM v2412 on the bc_rows
+    // rho fixture's inlet (value 1.5): 1.5 written at iteration 20, against 1.1589 under `calculated`, nut on the inlet
+    // 8.4e-01 apart. CONTROL BRAE_CONTROL_FIXED_RHO_ASSIGNED=1: thermo's rho_b assigned there as on every other face
+    void DeviceSimpleSolver::holdFixedRho()
+    {
+        static const bool assigned = std::getenv("BRAE_CONTROL_FIXED_RHO_ASSIGNED") != nullptr;
+        if (assigned || fixedRhoFaces_.size() == 0 || rhoBndP_.size() != static_cast<std::size_t>(dbP_.n))
+        {
+            return;
+        }
+        deviceScatterCells(fixedRhoValues_, fixedRhoFaces_, rhoBndP_);
     }
 
     // maxwellSlipU (rhoCentralFoam's BCs) under this driver: partialSlip faces of the device boundary (symMask 2), whose
@@ -15036,6 +15157,8 @@ SimplecSnGrad simplecSnGrad(
             }
             if (rhoBndPPrev_.size() != rhoBndP_.size()) deviceCopy(rhoBndPPrev_, rhoBndP_);   // never on the
             deviceRhoRelaxBuffer(rhoBndP_, rhoBndPPrev_, tc_);                                 // seeded path
+            // a fixedRho patch keeps its value through both (holdFixedRho)
+            holdFixedRho();
         }
 
         // What kEpsilon|kOmegaSST::correct() reads at the patches: mu_b as the EEqn's thermo.correct() left it and nu(patchi)

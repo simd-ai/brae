@@ -65,6 +65,171 @@
 
 using namespace brae;
 
+namespace
+{
+
+// The pair each coupled thermal condition samples (unit TBAF), resolved as its mappedPatchBase resolves it: the mesh patch's
+// own (turbulentTemperatureCoupledBaffleMixed, turbulentTemperatureRadCoupledMixed and humidityTemperatureCoupledMixed
+// refCast it, and stop when the patch is not one), or thermalBaffle1D's, built from its T entry with NEARESTPATCHFACE and
+// no offset (thermalBaffle1DFvPatchScalarField.C:98, mappedPatchBase.C:1424-1494). The sample patch is the entry's
+// samplePatch, or the other patch of its coupleGroup (coupleGroupIdentifier::findOtherPatchID: the group's two patches in
+// this mesh), its faces matched by nearestPatchFace (DeviceSimpleSolver::nearestPatchFaces: a collocated face). The
+// neighbour's T must be the same condition (each refCasts it). thermalBaffle1D's owner, the lower patch index, holds the
+// solid, its thickness and qs; the other side takes them through its map (:190-291).
+void coupleThermalPatches(
+    std::vector<ThermalPatch>& thermal,
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    const std::vector<FvPatch>& fvp,
+    const std::vector<label>& bndOffsetOfPatch)
+{
+    const std::vector<PatchInfo>& infos = m.patches();
+    for (ThermalPatch& tp : thermal)
+    {
+        if (!isCoupledThermalKind(tp.kind))
+        {
+            continue;
+        }
+        const std::size_t pi = static_cast<std::size_t>(tp.patchIndex);
+        const std::string who = "brae: T patch '" + tp.name + "' (" + tp.type + "): ";
+        const PatchInfo& own = infos[pi];
+        // the patch itself, its sampling replaced below where the condition carries its own
+        PatchInfo sample = own;
+        std::string group;
+        if (tp.kind == ThermalPatchKind::baffle1D)
+        {
+            // thermalBaffle1D's mappedPatchBase is its entry's, not the mesh patch's: no offset, whatever the mesh says
+            sample.mappedOther.clear();
+            sample.mappedOffsetMode.clear();
+            sample.hasMappedOffset = false;
+            sample.mappedSampleMode = "nearestPatchFace";
+            sample.mappedSampleRegion = tp.sampleRegion;
+            sample.mappedSamplePatch = tp.samplePatch;
+            group = tp.coupleGroup;
+        }
+        else
+        {
+            const std::string meshType = own.meshType.empty() ? own.type : own.meshType;
+            if (meshType != "mappedWall" && meshType != "mappedPatch")
+            {
+                throw std::runtime_error(who + "patch type '" + meshType + "' not type 'mappedPatchBase' (the "
+                                         "condition's constructor stops there, e.g. turbulentTemperatureCoupledBaffle"
+                                         "MixedFvPatchScalarField.C:109-117).");
+            }
+            group = own.mappedCoupleGroup;
+        }
+        // sampleRegion() resolves through the coupleGroup when the region is not given, and sets the sample patch to the
+        // group's other patch (mappedPatchBaseI.H:42-63); samplePatch() otherwise, falling back to the group (:68-90)
+        std::string samplePatch = sample.mappedSamplePatch;
+        if (!group.empty() && (sample.mappedSampleRegion.empty() || samplePatch.empty()))
+        {
+            std::vector<std::size_t> members;
+            for (std::size_t q = 0; q < infos.size(); ++q)
+            {
+                if (std::find(infos[q].inGroups.begin(), infos[q].inGroups.end(), group) != infos[q].inGroups.end())
+                {
+                    members.push_back(q);
+                }
+            }
+            if (std::find(members.begin(), members.end(), pi) == members.end())
+            {
+                throw std::runtime_error(who + "Patch " + tp.name + " should be in patchGroup " + group
+                                         + " (coupleGroupIdentifier::findOtherPatchID).");
+            }
+            if (members.size() != 2)
+            {
+                throw std::runtime_error(who + "couple patchGroup " + group + " has " + std::to_string(members.size())
+                                         + " patches in this mesh; brae takes the pair in one mesh (a group of one "
+                                         "patch samples another region, a multi-region solver's).");
+            }
+            samplePatch = infos[members[0] == pi ? members[1] : members[0]].name;
+        }
+        else if (samplePatch.empty())
+        {
+            throw std::runtime_error(who + "Supply either a patchName or a coupleGroup (mappedPatchBaseI.H:72-79).");
+        }
+        sample.type = "mappedPatch";
+        sample.mappedSamplePatch = samplePatch;
+        // nearestPatchFaces takes a region of this mesh only, which a coupleGroup resolved in it is
+        if (!group.empty())
+        {
+            sample.mappedSampleRegion.clear();
+        }
+        tp.nbrMap = DeviceSimpleSolver::nearestPatchFaces(m, g, fvp[pi], sample, fvp);
+        std::size_t nbrPi = fvp.size();
+        for (std::size_t q = 0; q < fvp.size(); ++q)
+        {
+            if (fvp[q].name == samplePatch)
+            {
+                nbrPi = q;
+            }
+        }
+        tp.nbrThermal = -1;
+        for (std::size_t k = 0; k < thermal.size(); ++k)
+        {
+            if (static_cast<std::size_t>(thermal[k].patchIndex) == nbrPi)
+            {
+                tp.nbrThermal = static_cast<label>(k);
+            }
+        }
+        if (tp.nbrThermal < 0 || thermal[static_cast<std::size_t>(tp.nbrThermal)].type != tp.type)
+        {
+            throw std::runtime_error(who + "its neighbour patch '" + samplePatch + "' carries "
+                                     + (tp.nbrThermal < 0 ? std::string("another condition on T")
+                                                          : "`" + thermal[static_cast<std::size_t>(tp.nbrThermal)].type
+                                                            + "`")
+                                     + "; OpenFOAM refCasts the neighbour's T to this condition and stops otherwise.");
+        }
+        tp.nbrPatchIndex = static_cast<label>(nbrPi);
+        tp.nbrOffset = bndOffsetOfPatch[nbrPi];
+        tp.nbrFaces = fvp[nbrPi].size;
+    }
+    // thermalBaffle1D: the owner's solid, thickness and qs on both sides
+    for (ThermalPatch& tp : thermal)
+    {
+        if (tp.kind != ThermalPatchKind::baffle1D)
+        {
+            continue;
+        }
+        tp.owner = tp.patchIndex < tp.nbrPatchIndex;
+        const ThermalPatch& o = tp.owner ? tp : thermal[static_cast<std::size_t>(tp.nbrThermal)];
+        const std::string who = "brae: T patch '" + o.name + "' (" + o.type + "): ";
+        if (o.thickness.size() != static_cast<std::size_t>(o.nFaces))
+        {
+            throw std::runtime_error(who + "Field thickness has not been specified for patch " + o.name
+                                     + " (thermalBaffle1DFvPatchScalarField.C:233-240).");
+        }
+        if (!o.solidGiven)
+        {
+            throw std::runtime_error(who + "the owner of the pair carries no solid (transport, thermodynamics, "
+                                     "equationOfState, specie), which OpenFOAM constructs from its entry (:205).");
+        }
+    }
+    for (ThermalPatch& tp : thermal)
+    {
+        if (tp.kind != ThermalPatchKind::baffle1D || tp.owner)
+        {
+            continue;
+        }
+        const ThermalPatch& o = thermal[static_cast<std::size_t>(tp.nbrThermal)];
+        const std::size_t n = static_cast<std::size_t>(tp.nFaces);
+        tp.thickness.resize(n);
+        tp.qs.resize(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const std::size_t j = static_cast<std::size_t>(tp.nbrMap[i]);
+            tp.thickness[i] = o.thickness[j];
+            tp.qs[i] = o.qs[j];
+        }
+        tp.solidPower = o.solidPower;
+        tp.solidKappa = o.solidKappa;
+        tp.solidN0 = o.solidN0;
+        tp.solidTref = o.solidTref;
+    }
+}
+
+} // namespace
+
 int main(int argc, char** argv)
 {
     try
@@ -146,6 +311,21 @@ int main(int argc, char** argv)
 
         PrimitiveMesh m;
         m.read(caseDir + "/constant/polyMesh");
+        // A mappedWall is a wall (mappedWallPolyPatch derives from wallPolyPatch): OpenFOAM's wall distance, its wall
+        // functions (isA<wallFvPatch>) and its turbulence model take it as one, where brae keys them on type `wall` and ran
+        // the patch as a plain one. Run as a wall; the boundary file's type stays in meshType for the coupled thermal
+        // conditions that sample through it (coupleThermalPatches). CONTROL BRAE_CONTROL_MAPPED_WALL_AS_PATCH=1: a plain
+        // patch, as before
+        if (std::getenv("BRAE_CONTROL_MAPPED_WALL_AS_PATCH") == nullptr)
+        {
+            for (std::size_t i = 0; i < m.patches().size(); ++i)
+            {
+                if (m.patches()[i].type == "mappedWall")
+                {
+                    m.runPatchAs(i, "wall");
+                }
+            }
+        }
         mark__("mesh read");
         FvGeometry g;
         // cyclicACMI splits the coincident interface faces' areas before cell volumes are computed;
@@ -294,6 +474,9 @@ int main(int argc, char** argv)
         GeometricField<scalar> T = [&]()
         {
             ThermalPatchScope carried;
+            // ...and the coupled ones of unit TBAF (thermalBaffle1D, turbulentTemperatureCoupledBaffleMixed,
+            // turbulentTemperatureRadCoupledMixed, humidityTemperatureCoupledMixed), the same way over their pair
+            ThermalCouplingScope coupled;
             return buildField<scalar>(TFdBuild, fvp, nC);
         }();
         U.evaluateBoundary();
@@ -339,7 +522,14 @@ int main(int argc, char** argv)
         const std::string rhoPath = t0 + "/rho";
         const bool haveRhoFile = std::filesystem::exists(rhoPath);
         GeometricField<scalar> rhoIO;
-        if (haveRhoFile) rhoIO = buildField<scalar>(readField<scalar>(rhoPath), fvp, nC);
+        FieldData<scalar> rhoFd;
+        if (haveRhoFile)
+        {
+            // fixedRho holds its value on this path (DeviceSimpleSolver::setFixedRho, below)
+            FixedRhoScope fixedRho;
+            rhoFd = readField<scalar>(rhoPath);
+            rhoIO = buildField<scalar>(rhoFd, fvp, nC);
+        }
 
         // OF createFields.H: `volScalarField rho(IOobject(..., READ_IF_PRESENT, ...), thermo.rho())`.
         // thermo.rho() -- NOT p/(R*T). They coincide only for a perfect gas; for `properties liquid` the
@@ -1089,6 +1279,7 @@ int main(int argc, char** argv)
         // the thermal conditions on T, each with its own entry read again and its first face in the flat boundary arrays
         {
             std::vector<ThermalPatch> thermal;
+            std::vector<label> offsets(fvp.size(), 0);
             label off = 0;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
@@ -1096,13 +1287,16 @@ int main(int argc, char** argv)
                 {
                     continue;
                 }
+                offsets[pi] = off;
                 const PatchFieldData<scalar>* e = findPatchEntry(TFdBuild.boundary, fvp[pi]);
-                if (e && isThermalPatchType(e->type))
+                if (e && (isThermalPatchType(e->type) || isThermalCouplingType(e->type)))
                 {
                     thermal.push_back(readThermalPatch(*e, fvp[pi], off, T.boundary[pi]->value()));
+                    thermal.back().patchIndex = static_cast<label>(pi);
                 }
                 off += fvp[pi].size;
             }
+            coupleThermalPatches(thermal, m, g, fvp, offsets);
             solver.setThermalPatches(std::move(thermal));
         }
         // ...and maxwellSlipU on U, by the same offsets
@@ -1289,6 +1483,32 @@ int main(int argc, char** argv)
         // before, so correctNut ran against a placeholder inlet density. Redo it now that rho is real.
         mark__("pre-revalidate");
         solver.revalidateAfterThermo(haveRhoFile && !restartRhoBoundaryThermo ? &rhoBnd0 : nullptr);
+        // fixedRho on the rho file's patches: the registered rho holds their values for the whole run (setFixedRho)
+        if (haveRhoFile)
+        {
+            std::vector<label> faces;
+            std::vector<scalar> values;
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const PatchFieldData<scalar>* e = findPatchEntry(rhoFd.boundary, fvp[pi]);
+                if (e && e->type == "fixedRho")
+                {
+                    const std::vector<scalar>& v = rhoIO.boundary[pi]->value();
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        faces.push_back(off + i);
+                        values.push_back(v[static_cast<std::size_t>(i)]);
+                    }
+                }
+                off += fvp[pi].size;
+            }
+            solver.setFixedRho(std::move(faces), std::move(values));
+        }
 
         // What brae RESOLVED from the case, not what the dict says. A relaxation factor silently left at
         // 1.0 is invisible in the fields and fatal on a stiff case.
@@ -1504,7 +1724,18 @@ int main(int argc, char** argv)
                 // boundary entry are declared, not inherited. Written from T alone, rho came out as `object T`,
                 // dimensions of temperature, an inlet density of 300 and (once B5 landed) a fixedGradient
                 // density of 20000 kg/m^4, all of which OF reads back without complaint.
-                static const DerivedFieldSpec rhoSpec{"rho", "dimensions      [1 -3 0 0 0 0 0];"};
+                // a fixedRho patch of the rho file keeps its type, as OpenFOAM writes the field it read
+                std::map<std::string, std::string> rhoTypes;
+                for (const FvPatch& fp : fvp)
+                {
+                    const PatchFieldData<scalar>* e = findPatchEntry(rhoFd.boundary, fp);
+                    if (e && e->type == "fixedRho")
+                    {
+                        rhoTypes[fp.name] = e->type;
+                    }
+                }
+                const DerivedFieldSpec rhoSpec{"rho", "dimensions      [1 -3 0 0 0 0 0];", nullptr,
+                                               rhoTypes.empty() ? nullptr : &rhoTypes};
                 std::vector<scalar> rhoOut(nC);
                 th.rho.copyTo(rhoOut);
                 // the registered rho's patch values, which OpenFOAM writes (createFields.H:12-23, pEqn.H:105-110), not

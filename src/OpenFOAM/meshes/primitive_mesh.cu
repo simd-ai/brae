@@ -476,6 +476,7 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
             else if (key == "sampleMode")   { pi.mappedSampleMode = ts.next();   ts.expect(";"); }
             else if (key == "sampleRegion") { pi.mappedSampleRegion = ts.next(); ts.expect(";"); }
             else if (key == "samplePatch")  { pi.mappedSamplePatch = ts.next();  ts.expect(";"); }
+            else if (key == "coupleGroup")  { pi.mappedCoupleGroup = ts.next();  ts.expect(";"); }
             else if (key == "offsetMode")   { pi.mappedOffsetMode = ts.next();   ts.expect(";"); }
             else if (key == "offset")
             {
