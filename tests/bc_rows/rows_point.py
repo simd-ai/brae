@@ -306,15 +306,59 @@ def b_point_attraction(fx, base):
     return [paddle_arm('paddle', right, 'type zeroGradient;')], tank({'triSurface/paddle.eMesh': PADDLE_EMESH})
 
 
+def surface_displacement(plane, mode, extra=''):
+    """a surfaceDisplacement entry on the paddle: the plane (a searchable surface's dictionary body), the projectMode and
+    what follows it. velocity (0.1 0.1 0.1): each step's move clipped to |velocity*deltaT| = 1.73 mm (:449-462)"""
+    return ('type surfaceDisplacement; value uniform (0 0 0); velocity (0.1 0.1 0.1); geometry { front { %s } } '
+            'projectMode %s; %s' % (plane, mode, extra))
+
+
+# the plane x + 0.06 y = 0.04 in front of the paddle, in each form searchablePlane reads (plane.C:177-235). Tilted, so
+# the paddle reaches it from the top down: its top (1 cm away) by step 6, its foot (4 cm away) never in the run's
+# 3.46 cm of clipped motion, so at every step some points still move at the velocity limit and the others sit on the
+# plane. A plane parallel to the paddle (the row's first fixture, 2 cm in front) stopped all of it at step 12, and
+# meshPhi at the end was round-off on both sides (2.3e-17, job 6783729), which a relative L2 cannot compare
+PLANE_POINT_NORMAL = ('type searchablePlane; planeType pointAndNormal; '
+                      'pointAndNormalDict { point (0.04 0 0); normal (1 0.06 0); }')
+PLANE_EQUATION = 'type searchablePlane; planeType planeEquation; planeEquationDict { a 1; b 0.06; c 0; d -0.04; }'
+PLANE_EMBEDDED = ('type searchablePlane; planeType embeddedPoints; '
+                  'embeddedPointsDict { point1 (0.04 0 0); point2 (0.01 0.5 0); point3 (0.04 0 1); }')
+# ...and tilted across the empty direction too, x + 0.06 y + 0.3 z = 0.04, the `plane` alias with no planeType. Not
+# 0.2 z: the plane then passed through the paddle's top back corner (0, 0.5, 0.05), which the on-the-surface test
+# (within SMALL, :151-162) held still for the whole run, a knife edge a 1e-12 move of the plane would tip
+PLANE_TILTED_Z = 'type plane; point (0.04 0 0); normal (1 0.06 0.3);'
+
+
 def b_surface_displacement(fx, base):
-    """surfaceDisplacement: the paddle's points projected onto the surfaces of `geometry`, searchable surfaces, by
-    projectMode (the variant: nearest, pointNormal, fixedNormal; surfaceDisplacementPointPatchVectorField.C:325). Here a
-    plane 2 cm in front of the paddle, nearest. Wrong: fixedValue at rest"""
-    right = ('type surfaceDisplacement; value uniform (0 0 0); velocity (0.1 0.1 0.1); '
-             'geometry { front { type searchablePlane; planeType pointAndNormal; '
-             'pointAndNormalDict { point (0.02 0 0); normal (1 0 0); } } } projectMode nearest; '
-             'projectDirection (1 0 0); wedgePlane -1;')
-    return [paddle_arm('paddle', right, 'type fixedValue; value uniform (0 0 0);')], tank()
+    """surfaceDisplacement: the paddle's points projected onto the searchable surfaces of `geometry` by projectMode,
+    each step's move toward the projection clipped to |velocity*deltaT| (surfaceDisplacementPointPatchVectorField.C:
+    52-294, 428-466); here a plane tilted in front of the paddle, read in each planeType. One arm per projectMode and one
+    with wedgePlane, each with its own wrong form:
+      nearest      the nearest point on the plane, along its normal; wrong: projectDirection (staged, and ignored under
+                   nearest, :326-331) read as the direction, the fixedNormal projection along x
+      pointNormal  both ways along the patch's point normals, made at each step from the paddle as it stands (they tilt
+                   where the paddle bends onto the plane); wrong: the normals of the paddle as built, held -- fixedNormal
+                   along x
+      fixedNormal  both ways along projectDirection (-1 -0.2 0): the ray its way misses and the one the other way hits
+                   (:185-256); wrong: nearest, the direction dropped
+      wedgePlane   fixedNormal along x onto a plane tilted in z, with z (the empty direction) knocked out of the start
+                   and the ray and put back on the hit (:173-183, :261-264); wrong: wedgePlane dropped, the front and back
+                   points hitting the plane at different x
+    restart: the condition keeps nothing but the point field it reads (patchInternalField, :437), which the motion solver
+    writes and reads back, and a restart from 0/ would set out from the paddle as built: both codes restart half way"""
+    return [
+        paddle_arm('nearest',
+                   surface_displacement(PLANE_POINT_NORMAL, 'nearest', 'projectDirection (1 0 0);'),
+                   surface_displacement(PLANE_POINT_NORMAL, 'fixedNormal', 'projectDirection (1 0 0);')),
+        paddle_arm('pointNormal',
+                   surface_displacement(PLANE_EMBEDDED, 'pointNormal'),
+                   surface_displacement(PLANE_EMBEDDED, 'fixedNormal', 'projectDirection (1 0 0);')),
+        paddle_arm('fixedNormal',
+                   surface_displacement(PLANE_EQUATION, 'fixedNormal', 'projectDirection (-1 -0.2 0);'),
+                   surface_displacement(PLANE_EQUATION, 'nearest')),
+        paddle_arm('wedgePlane',
+                   surface_displacement(PLANE_TILTED_Z, 'fixedNormal', 'projectDirection (1 0 0); wedgePlane 2;'),
+                   surface_displacement(PLANE_TILTED_Z, 'fixedNormal', 'projectDirection (1 0 0);'))], tank()
 
 
 def b_lumped_point_displacement(fx, base):
@@ -470,7 +514,7 @@ TYPES = {
     'waveMaker': ('lam', b_wave_maker, 'interFoam', True),
     'edgeSlipDisplacement': ('lam', b_edge_slip_displacement, 'interFoam', False),
     'pointAttraction': ('lam', b_point_attraction, 'interFoam', False),
-    'surfaceDisplacement': ('lam', b_surface_displacement, 'interFoam', False),
+    'surfaceDisplacement': ('lam', b_surface_displacement, 'interFoam', True),
     'lumpedPointDisplacement': ('lam', b_lumped_point_displacement, 'interFoam', False),
     'uniformInterpolatedDisplacement': ('lam', b_uniform_interpolated_displacement, 'interFoam', False),
     'timeVaryingUniformFixedValue': ('lam', b_time_varying_uniform_fixed_value, 'interFoam pimpleFoam rhoCentralFoam',

@@ -121,14 +121,6 @@ vector uniformVector(
             "), and it does not derive from fixedValue, so OpenFOAM's fv motion solvers stop on it as on `value` "
             "(fvMotionSolverTemplates.C:36-67, fvPatchFieldNew.C:49). brae reads no edgeMesh; refused.");
     }
-    if (type == "surfaceDisplacement")
-    {
-        throw std::runtime_error(
-            at + "It projects the patch's points onto the searchable surfaces of its `geometry` dictionary along "
-            "`projectMode` -- nearest, pointNormal or fixedNormal (surfaceDisplacementPointPatchVectorField.C:"
-            "325) -- with a velocity limit. brae ports no searchable surface and no projection, for any "
-            "projectMode; refused.");
-    }
     if (type == "lumpedPointDisplacement")
     {
         throw std::runtime_error(
@@ -145,8 +137,8 @@ vector uniformVector(
     throw std::runtime_error(
         at + "Ported: fixedValue, zeroGradient, empty, waveMaker, oscillatingDisplacement, "
         "angularOscillatingDisplacement, waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, "
-        "solidBodyMotionDisplacement, uniformInterpolatedDisplacement. A constraint type (slip, symmetry, ...) also constrains the corner points "
-        "(pointConstraints), which is not.");
+        "solidBodyMotionDisplacement, uniformInterpolatedDisplacement, surfaceDisplacement. A constraint type (slip, "
+        "symmetry, ...) also constrains the corner points (pointConstraints), which is not.");
 }
 
 GamgControls readSolverEntry(
@@ -444,7 +436,8 @@ void DisplacementLaplacianFvMotionSolver::attach(
                 std::string(WHO) + "pointDisplacement has no boundaryField entry for patch `" + p.name + "`.");
         }
         pp.dict = d;
-        pp.meshPoints = primitivePatch(m, faceRange(p.start, p.size)).meshPoints;
+        const PrimitivePatchAddressing addressing = primitivePatch(m, faceRange(p.start, p.size));
+        pp.meshPoints = addressing.meshPoints;
         std::vector<vector> localPoints(pp.meshPoints.size());
         for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
         {
@@ -499,6 +492,31 @@ void DisplacementLaplacianFvMotionSolver::attach(
                     std::move(all));
             pp.type = PointPatchType::prescribed;
             pp.value = c->updateCoeffs(startTime_, localPoints);
+            pp.prescribed = std::move(c);
+        }
+        else if (type == "surfaceDisplacement")
+        {
+            // the patch's faces in mesh point labels, which its point normals are made from on the mesh as it stands
+            std::vector<std::vector<label>> faces(addressing.faces.size());
+            for (std::size_t fi = 0; fi < addressing.faces.size(); ++fi)
+            {
+                const label f = addressing.faces[fi];
+                for (label fp = 0; fp < m.faceSize(f); ++fp)
+                {
+                    faces[fi].push_back(m.faceVert(f, fp));
+                }
+            }
+            std::unique_ptr<SurfaceDisplacementPointPatchVectorField> c =
+                std::make_unique<SurfaceDisplacementPointPatchVectorField>(
+                    *d,
+                    std::string(WHO) + "pointDisplacement patch " + p.name + " (" + type + ")",
+                    p.name,
+                    pp.meshPoints,
+                    faces,
+                    addressing.pointFaces);
+            pp.type = PointPatchType::prescribed;
+            // the `value` the dictionary constructor reads (MUST_READ): nothing projects before the first solve
+            pp.value = c->startValue();
             pp.prescribed = std::move(c);
         }
         else if (std::unique_ptr<DisplacementPointPatchCondition> c = DisplacementPointPatchCondition::New(
@@ -748,6 +766,7 @@ void DisplacementLaplacianFvMotionSolver::sameAssembly(
 
 void DisplacementLaplacianFvMotionSolver::solve(
     scalar time,
+    scalar deltaT,
     bool finalIteration,
     const PrimitiveMesh& m,
     const FvGeometry& g,
@@ -778,7 +797,20 @@ void DisplacementLaplacianFvMotionSolver::solve(
             }
             pp.value = pp.waveMaker->updateCoeffs(time, localPoints);
         }
-        if (pp.type == PointPatchType::prescribed && !frozen)
+        const auto* surface = dynamic_cast<const SurfaceDisplacementPointPatchVectorField*>(pp.prescribed.get());
+        if (surface && !frozen)
+        {
+            // patchInternalField(): the point field at the patch's points as it stands -- the last curPoints', with
+            // the values of every patch updated before this one written over it
+            // (surfaceDisplacementPointPatchVectorField.C:437)
+            std::vector<vector> current(pp.meshPoints.size());
+            for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
+            {
+                current[i] = pointDisplacement_[static_cast<std::size_t>(pp.meshPoints[i])];
+            }
+            pp.value = surface->updateCoeffs(current, points0_, m.points(), deltaT);
+        }
+        else if (pp.type == PointPatchType::prescribed && !frozen)
         {
             std::vector<vector> localPoints(pp.meshPoints.size());
             for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
@@ -1014,6 +1046,7 @@ std::vector<vector> DisplacementLaplacianFvMotionSolver::curPoints(
 
 std::vector<vector> DisplacementLaplacianFvMotionSolver::newPoints(
     scalar time,
+    scalar deltaT,
     bool finalIteration,
     const PrimitiveMesh& m,
     const FvGeometry& g,
@@ -1024,7 +1057,7 @@ std::vector<vector> DisplacementLaplacianFvMotionSolver::newPoints(
     {
         throw std::runtime_error(std::string(WHO) + "newPoints() before attach().");
     }
-    solve(time, finalIteration, m, g, patches, agglomeration);
+    solve(time, deltaT, finalIteration, m, g, patches, agglomeration);
     return curPoints(m, g, patches);
 }
 
