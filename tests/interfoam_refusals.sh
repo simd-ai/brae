@@ -703,7 +703,9 @@ arm sst_wallDistPoisson     refused "wallDist { method Poisson; }" "" "$SSTBASE;
 arm sst_wallDistNoCorrect   runs    -                        "" "$SSTBASE; sed -i 's/^wallDist .*/wallDist { method meshWave; correctWalls false; }/' system/fvSchemes"
 arm sst_decayControl        refused "decayControl"            "" "$SSTBASE; sed -i 's/RASModel .*/&\\n    kOmegaSSTCoeffs { decayControl yes; kInf 1e-5; omegaInf 1; }/' constant/turbulenceProperties"
 arm sst_F3                  refused "F3"                      "" "$SSTBASE; sed -i 's/RASModel .*/&\\n    kOmegaSSTCoeffs { F3 yes; }/' constant/turbulenceProperties"
-arm sst_blending            refused "blending stepwise"       "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/omegaWallFunction;\\n        blending        stepwise;/' 0/omega"
+# omegaWallFunction's `blending` is carried (one blender for nutk, nutU, omega and epsilon), and the row gate
+# bc_row_interFoam_omegaWallFunction-blending holds every blender to OpenFOAM; a refusal would fail this arm
+arm sst_blending            runs    -                        "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/omegaWallFunction;\\n        blending        stepwise;/' 0/omega"
 # nutUWallFunction is carried under kOmegaSST (the row gate bc_row_interFoam_nutUWallFunction holds it to OpenFOAM),
 # so the same edit runs; a refusal would fail this arm
 arm sst_nutU                runs    -                        "" "$SSTBASE; sed -i '0,/nutkWallFunction/ s/nutkWallFunction/nutUWallFunction/' 0/nut"
@@ -746,7 +748,7 @@ arm sst_nutkRough           runs    -                        "" "$SSTBASE; ${ROU
 arm sst_nutkRoughBlendMax   runs    -                        "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks uniform 1e-4; Cs uniform 0.5; blending max;}"
 arm sst_nutkRoughNoKs       refused "Required entry 'Ks' : missing" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Cs uniform 0.5;}"
 arm sst_nutkRoughBareKs     refused "Ks 1e-4\` -- Ks and Cs are scalarFields" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks 1e-4; Cs uniform 0.5;}"
-arm sst_nutkRoughBlendBad   refused "not one of OpenFOAM's blenders" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks uniform 1e-4; Cs uniform 0.5; blending sideways;}"
+arm sst_nutkRoughBlendBad   refused "sets \`blending sideways\`, which is none of stepwise" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks uniform 1e-4; Cs uniform 0.5; blending sideways;}"
 arm sst_nutkRoughNoValue    refused "Required entry 'value' : missing" "" "$SSTBASE; python3 -c \"import re; p='0/nut'; t=open(p).read(); t=re.sub(r'leftWall\\s*\\{[^}]*\\}', 'leftWall { type nutkRoughWallFunction; Ks uniform 1e-4; Cs uniform 0.5; }', t, count=1); open(p,'w').write(t)\""
 # `correctWalls no|0|n` RUNS now -- brae skips patchWave's wall-cell override as OpenFOAM does,
 # gated on RAS/waterChannel `correctWallsOff`. `decayControl` is still refused: it adds two terms
