@@ -2,6 +2,7 @@
 // order of this file encodes.
 #include "inter_case_cpp.cuh"
 #include "interface_compression_cpp.cuh"
+#include "inter_fixed_mean_cpp.cuh"
 #include "inter_fan_pressure_cpp.cuh"
 #include "inter_uniform_fixed_value_cpp.cuh"
 #include "inter_driver_cpp.cuh"   // startTimeOf
@@ -54,7 +55,11 @@ void pushFluxToPatches(
         };
         // NOT U's where OpenFOAM runs no updateCoeffs before the next read (the declaration names the
         // two moments), unless the class evaluates inside updateCoeffs
-        const bool tellU = !uCoefficientsKept || f.U.boundary[pi]->updateCoeffsEvaluates();
+        // pressureInletOutletParSlipVelocity takes its flux in updateParSlip, beside the cells its refValue reads
+        // (inter_velocity_updates_cpp.cuh); its updateFromFlux has no cells and refuses
+        const bool parSlip = dynamic_cast<const PressureInletOutletParSlipVelocityPatchField*>(f.U.boundary[pi].get())
+                          != nullptr;
+        const bool tellU = !parSlip && (!uCoefficientsKept || f.U.boundary[pi]->updateCoeffsEvaluates());
         if (const std::vector<scalar>* q = tellU ? fluxFor(f.U.boundary[pi]->fluxName()) : nullptr)
         {
             f.U.boundary[pi]->updateFromFlux(*q);
@@ -1882,7 +1887,10 @@ InterFields buildInterFields(const std::string&          caseDir,
     // at their read sites for exactly this reason; interFoam was the driver that did not.
     // `codedMaintained`: the device loop runs codedFixedValue and codedMixed on U and p_rgh, and exprFixedValue and
     // exprMixed on p_rgh (inter_coded_bc_cpp.cuh); not on alpha, whose patches the MULES sub-cycles update
-    refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
+    // `fixedMeanMaintained`: the device loop's alpha hooks update fixedMean on alpha (inter_fixed_mean_cpp.cuh); the host
+    // loop refuses it at its start
+    refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false,
+                          /*fluxVelocityMaintained=*/false, /*fanMaintained=*/false, /*fixedMeanMaintained=*/true);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
     // the synthetic-turbulence inlets on U: both loops draw them once a time index at UEqn's assembly
     // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
@@ -1940,17 +1948,19 @@ InterFields buildInterFields(const std::string&          caseDir,
                 "on p_rgh. Refusing rather than hold the patch at its file value.");
         }
     }
-    // pressureInletOutletParSlipVelocity's updateCoeffs reads U's cells (.C:130-131); interFoam's patch updates run on the
-    // host from the flux alone (pushFluxToPatches), which hands it none, so it is refused here by name rather than
-    // stopped at its first update
+    // pressureInletOutletParSlipVelocity's updateCoeffs reads U's cells (.C:130-131), fluxCorrectedVelocity's evaluate
+    // and pressurePIDControlInletVelocity's updateCoeffs the flux (fluxCorrectedVelocityFvPatchVectorField.C:94-121,
+    // pressurePIDControlInletVelocityFvPatchVectorField.C:211-332): the device loop's U hook carries them
+    // (inter_velocity_updates_cpp.cuh) on interFoam's static mesh. On a moving mesh the flux the hook hands them is the
+    // absolute one at some calls and the relative one at others (tellUAbsoluteFlux), which is not verified for these
     for (const auto& b : UData.boundary)
     {
-        if (b.type == "pressureInletOutletParSlipVelocity")
+        if (f.meshIsDynamic && (b.type == "pressureInletOutletParSlipVelocity" || b.type == "fluxCorrectedVelocity"
+                                || b.type == "pressurePIDControlInletVelocity" || b.type == "fixedShearStress"))
         {
             throw std::runtime_error(
-                "brae interFoam: U patch `" + b.name + "` is pressureInletOutletParSlipVelocity, whose refValue takes the "
-                "cells' tangential velocity at every updateCoeffs (pressureInletOutletParSlipVelocityFvPatchVectorField.C:"
-                "117-156); interFoam's patch updates do not carry the cells. simpleFoam, pimpleFoam and rhoSimpleFoam do.");
+                "brae interFoam: U patch `" + b.name + "` is " + b.type + " on a moving or adaptive mesh, which is not "
+                "ported: its update reads the flux and the faces as they move.");
         }
     }
     f.waves = readInterWaves(caseDir, startDir, alphaData, UData, patches, f.g, f.alphaName);
@@ -1963,7 +1973,11 @@ InterFields buildInterFields(const std::string&          caseDir,
                                     {
                                         return startTimeOf(startDir);
                                     });
-    f.alpha1 = buildField<scalar>(alphaData, patches, nC);
+    {
+        // fixedMeanOutletInlet on alpha, whose refValue the device loop's alpha hooks update (inter_fixed_mean_cpp.cuh)
+        GenericUpdateScope updated(carriesFixedMeanOutletInlet);
+        f.alpha1 = buildField<scalar>(alphaData, patches, nC);
+    }
     installInterfaceCompression(f.alpha1, icClaims, patches);
     {
         // interstitialInletVelocity's division by the phase fraction, which both loops make at the momentum assembly
@@ -1973,6 +1987,9 @@ InterFields buildInterFields(const std::string&          caseDir,
                                     {
                                         return startTimeOf(startDir);
                                     }));
+        // ...and fixedShearStress, fluxCorrectedVelocity and pressurePIDControlInletVelocity, whose updates the device
+        // loop's U hook makes (inter_velocity_updates_cpp.cuh); the host loop refuses them at its start
+        GenericUpdateScope updated(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesPressurePIDControl);
         f.U = buildField<vector>(UData, patches, nC);
     }
     seedFreestreamValueFraction(f.U.boundary);
@@ -2117,6 +2134,15 @@ InterFields buildInterFields(const std::string&          caseDir,
     seedFreestreamValueFraction(f.p_rgh.boundary);
     installFanPressure(f.p_rgh, fanClaims, patches);
     f.alpha1.evaluateBoundary();
+    // fixedMean and fixedMeanOutletInlet on alpha, which the device loop's alpha hooks update
+    // (inter_fixed_mean_cpp.cuh): installed after that evaluate, which keeps the file's value as their dictionary
+    // constructors do
+    installFixedMeanAlpha(f.alpha1, patches, f.alphaName);
+    if (f.meshIsDynamic && hasFixedMeanAlpha(f.alpha1))
+    {
+        throw std::runtime_error("brae interFoam: fixedMean or fixedMeanOutletInlet on " + f.alphaName + " on a moving or "
+                                 "adaptive mesh is not ported (its mean is taken over the faces' areas as built).");
+    }
     // alpha2 IS CONSTRUCTED HERE, as 1.0 - alpha1 (twoPhaseMixture.C:55-64): its patch values are alpha1's as
     // alpha1's own construction left them, BEFORE interfaceProperties' first curvature pass moves a contact
     // angle's. The first corrector's compressive flux reads them (AlphaStepInput::alpha2Bnd), and

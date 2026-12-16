@@ -1044,7 +1044,10 @@ void volPatch(
                               || type == "permeableAlphaPressureInletOutletVelocity"
                               || type == "fixedGradient" || type == "mixed" || type == "freestream"
                               || type == "outletInlet" || type == "codedFixedValue" || type == "codedMixed"
-                              || type == "exprFixedValue" || type == "exprMixed";
+                              || type == "exprFixedValue" || type == "exprMixed" || type == "fixedShearStress"
+                              || type == "fluxCorrectedVelocity" || type == "pressureInletOutletParSlipVelocity"
+                              || type == "pressurePIDControlInletVelocity" || type == "fixedMean"
+                              || type == "fixedMeanOutletInlet" || type == "copiedFixedValue";
     if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || setsUseImplicit(*pd)))
     {
         refuseWrite(field, p, "it sets `patchType` or `useImplicit`, which this condition's branch does not write");
@@ -1231,6 +1234,59 @@ void volPatch(
         {
             wordEntry(os, 8, "extrapolateProfile", "true");
         }
+        listEntry(os, 8, "value", value, precision);
+    }
+    // atmEpsilonWallFunctionFvPatchScalarField.C:119-133 and :232-240, atmOmegaWallFunctionFvPatchScalarField.C:104-115
+    // and :216-224: their own writeLocalEntries in place of the base's -- epsilon's lowReCorrection where true, z0 (a
+    // PatchFunction1; the uniform one as `constant <v>`), the coefficients that differ -- then value; no blending, no beta1
+    else if (type == "atmEpsilonWallFunction" || type == "atmOmegaWallFunction")
+    {
+        const std::vector<scalar>* z0 = bc.atmWallZ0();
+        if (!z0)
+        {
+            refuseWrite(field, p, "it is not built as the atmospheric wall function its entry names");
+        }
+        for (const scalar z : *z0)
+        {
+            if (z != z0->front())
+            {
+                refuseWrite(field, p, "its z0 is not uniform, which this writer writes as a constant only");
+            }
+        }
+        wordEntry(os, 8, "type", type);
+        if (type == "atmEpsilonWallFunction" && leafBool(*pd, "lowReCorrection"))
+        {
+            refuseWrite(field, p, "it sets lowReCorrection, which this writer does not write");
+        }
+        keyword(os, 8, "z0");
+        os << "constant " << fmt(z0->empty() ? scalar(0) : z0->front(), precision) << ";\n";
+        wallCoefficientEntries(os, *pd, precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // kLowReWallFunctionFvPatchScalarField.C:36-46 and :200-208: Ceps2, Ck, Bk and C where they differ from 1.9, -0.416,
+    // 8.366 and 11, the wall coefficients that differ, value -- the value the closure set at the last kEqn
+    else if (type == "kLowReWallFunction")
+    {
+        const KLowReSpec* spec = bc.kLowReWall();
+        if (!spec)
+        {
+            refuseWrite(field, p, "it is not built as kLowReWallFunction");
+        }
+        wordEntry(os, 8, "type", type);
+        const struct
+        {
+            const char* k;
+            scalar dflt;
+            scalar v;
+        } own[] = {{"Ceps2", 1.9, spec->Ceps2}, {"Ck", -0.416, spec->Ck}, {"Bk", 8.366, spec->Bk}, {"C", 11.0, spec->C}};
+        for (const auto& c : own)
+        {
+            if (c.v != c.dflt)
+            {
+                scalarEntry(os, 8, c.k, c.v, precision);
+            }
+        }
+        wallCoefficientEntries(os, *pd, precision);
         listEntry(os, 8, "value", value, precision);
     }
     else if (type == "epsilonWallFunction")
@@ -2591,6 +2647,155 @@ void volPatch(
         else
         {
             refuseWrite(field, p, "fixedNormalInletOutletVelocity is a vector condition");
+        }
+    }
+    // fixedMeanFvPatchField.C:128-134 and fixedMeanOutletInletFvPatchField.C:139-145: fvPatchField's write (type,
+    // [patchType]: the fixedValue and outletInlet dictionary constructors run readDict), meanValue's writeData (a
+    // Constant: `meanValue constant <value>;`, Constant.C), value
+    else if (type == "fixedMean" || type == "fixedMeanOutletInlet")
+    {
+        const auto* fm = dynamic_cast<const FixedMeanPatchField<T>*>(&bc);
+        const auto* fmo = dynamic_cast<const FixedMeanOutletInletPatchField<T>*>(&bc);
+        if ((type == "fixedMean" && !fm) || (type == "fixedMeanOutletInlet" && !fmo))
+        {
+            refuseWrite(field, p, "it is not built as the condition its entry names");
+        }
+        if (!(fm ? fm->meanUnheld() : fmo->meanUnheld()).empty())
+        {
+            refuseWrite(field, p, "its meanValue is not a constant");
+        }
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        keyword(os, 8, "meanValue");
+        os << "constant " << fmt(fm ? fm->meanValue() : fmo->meanValue(), precision) << ";\n";
+        listEntry(os, 8, "value", value, precision);
+    }
+    // copiedFixedValueFvPatchScalarField.C:111-116: fvPatchField's write (type, [patchType]: fixedValue's dictionary
+    // constructor runs readDict), sourceFieldName, value -- the copy its last updateCoeffs made
+    else if (type == "copiedFixedValue")
+    {
+        const auto* cp = dynamic_cast<const CopiedFixedValuePatchField*>(&bc);
+        if (!cp)
+        {
+            refuseWrite(field, p, "it is not built as copiedFixedValue");
+        }
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        wordEntry(os, 8, "sourceFieldName", cp->sourceFieldName());
+        listEntry(os, 8, "value", value, precision);
+    }
+    // fixedShearStressFvPatchVectorField.C:129-134: fvPatchField's write (type, [patchType]: fixedValue's dictionary
+    // constructor runs readDict), tau, value -- the value its last updateCoeffs set
+    else if (type == "fixedShearStress")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const auto* fss = dynamic_cast<const FixedShearStressPatchField*>(&bc);
+            if (!fss)
+            {
+                refuseWrite(field, p, "it is not built as fixedShearStress");
+            }
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            keyword(os, 8, "tau");
+            os << fmt(fss->tau0(), precision) << ";\n";
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, "fixedShearStress is a vector condition");
+        }
+    }
+    // fluxCorrectedVelocityFvPatchVectorField.C:129-135 and pressureInletOutletParSlipVelocityFvPatchVectorField.C:
+    // 159-168: fvPatchField's write (type, [patchType]), phi and rho where they differ from `phi` and `rho`, value
+    else if (type == "fluxCorrectedVelocity" || type == "pressureInletOutletParSlipVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const bool built = type == "fluxCorrectedVelocity"
+                ? dynamic_cast<const FluxCorrectedVelocityPatchField*>(&bc) != nullptr
+                : dynamic_cast<const PressureInletOutletParSlipVelocityPatchField*>(&bc) != nullptr;
+            if (!built)
+            {
+                refuseWrite(field, p, "it is not built as the condition its entry names");
+            }
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            const std::string phiName = leafWord(*pd, "phi", "phi");
+            const std::string rhoName = leafWord(*pd, "rho", "rho");
+            if (phiName != "phi")
+            {
+                wordEntry(os, 8, "phi", phiName);
+            }
+            if (rhoName != "rho")
+            {
+                wordEntry(os, 8, "rho", rhoName);
+            }
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, type + " is a vector condition");
+        }
+    }
+    // pressurePIDControlInletVelocityFvPatchVectorField.C:334-357: fvPatchField's write (type, [patchType]), deltaP,
+    // upstream, downstream, shapeFactor, p and rho where they differ from `p` and `none`, P, I, D, the controller's
+    // error and errorIntegral as its last updateCoeffs left them (the dictionary's before the first), value
+    else if (type == "pressurePIDControlInletVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const auto* pid = dynamic_cast<const PressurePIDControlInletVelocityPatchField*>(&bc);
+            if (!pid)
+            {
+                refuseWrite(field, p, "it is not built as pressurePIDControlInletVelocity");
+            }
+            const PressurePIDControlInletVelocityPatchField::Controls& c = pid->controls();
+            const PressurePIDControlInletVelocityPatchField::State& st = pid->state();
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            scalarEntry(os, 8, "deltaP", c.deltaP, precision);
+            wordEntry(os, 8, "upstream", c.upstream);
+            wordEntry(os, 8, "downstream", c.downstream);
+            scalarEntry(os, 8, "shapeFactor", c.shapeFactor, precision);
+            if (c.pName != "p")
+            {
+                wordEntry(os, 8, "p", c.pName);
+            }
+            if (c.rhoName != "none")
+            {
+                wordEntry(os, 8, "rho", c.rhoName);
+            }
+            scalarEntry(os, 8, "P", c.P, precision);
+            scalarEntry(os, 8, "I", c.I, precision);
+            scalarEntry(os, 8, "D", c.D, precision);
+            scalarEntry(os, 8, "error", st.set ? st.error : c.error, precision);
+            scalarEntry(os, 8, "errorIntegral", st.set ? st.errorIntegral : c.errorIntegral, precision);
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, "pressurePIDControlInletVelocity is a vector condition");
         }
     }
     // directionMixedFvPatchField.C:204-211: fvPatchField's write (type, [patchType]: transformFvPatchField's dictionary

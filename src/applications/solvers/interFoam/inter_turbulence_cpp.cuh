@@ -447,6 +447,13 @@ void seedClosureCnRestart(
     InterTurbulence& t,
     const std::vector<FvPatch>& patches);
 
+// The first k, epsilon or omega patch whose update interFoam's device closure makes and the host closure does not
+// (copiedFixedValue and kLowReWallFunction on k, the atmospheric epsilon and omega wall functions), described for a
+// refusal; empty when there is none. The host closure and the host loop refuse such a case by name.
+std::string deviceOnlyTurbulencePatch(
+    const InterTurbulence& t,
+    const std::vector<FvPatch>& patches);
+
 void correctInterTurbulence(
     InterTurbulence& t,
     const InterTurbulenceStepInput& in,

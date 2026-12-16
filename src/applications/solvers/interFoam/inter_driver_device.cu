@@ -26,6 +26,8 @@
 #include "inter_coded_bc_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
 #include "inter_freestream_cpp.cuh"
+#include "inter_velocity_updates_cpp.cuh"
+#include "inter_fixed_mean_cpp.cuh"
 #include "inter_ueqn_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "two_phase_mixture_cpp.cuh"
@@ -647,6 +649,8 @@ RunReport runInterFoamDevice(
     const DeviceCyclic* cycForHooks = nullptr;
     // ...and the device's p_rgh, likewise
     const DeviceBuffer<scalar>* prghForHooks = nullptr;
+    // ...and its p, which pressurePIDControlInletVelocity's updateCoeffs reads (inter_velocity_updates_cpp.cuh)
+    const DeviceBuffer<scalar>* pForHooks = nullptr;
     // The pair's flux, for the HOST fields the hooks read. cyc.phi is the device's copy and the only
     // current one; a condition that looks phi up on a coupled patch -- porousBafflePressure computes
     // its jump from it -- reads f.phi.boundary there, which the unflatten deliberately does not touch
@@ -2572,6 +2576,8 @@ RunReport runInterFoamDevice(
         // remembers: the pre-solve's correctBoundaryConditions (the next alpha.updateBoundary) keeps the value
         // from these cells. Its value here is unchanged -- the evaluate above has just taken the same cells.
         updateInterfaceCompression(f.alpha1);
+        // ...and fixedMean's and fixedMeanOutletInlet's, which remember it the same way (inter_fixed_mean_cpp.cuh)
+        updateFixedMeanAlpha(f.alpha1);
         // fvm::div's PATCH coefficients alone (fvm.cuh, the uncoupled branch): the patch flux times the field's
         // valueInternal/BoundaryCoeffs, for the uncoupled patches in the device's boundary order -- every one of
         // them, or the ones that are not empty
@@ -2879,6 +2885,58 @@ RunReport runInterFoamDevice(
         throw std::runtime_error(std::string("brae interFoam: U's boundary kept on the GPU is not the host's: ")
                                  + line);
     };
+    // fixedShearStress, fluxCorrectedVelocity, pressureInletOutletParSlipVelocity and pressurePIDControlInletVelocity on
+    // U (inter_velocity_updates_cpp.cuh). fluxCorrectedVelocity's value is the flux's normal velocity where its
+    // coefficients are zeroGradient's, and the device closure takes U's patch values for its grad(U) from those
+    // coefficients (deviceBCValue on dbU) where OpenFOAM's closure reads the stored value: refused under it
+    const bool velocityShear = hasFixedShearStress(f.U);
+    const bool velocityPid = hasPidControl(f.U);
+    if (deviceClosure)
+    {
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (dynamic_cast<const FluxCorrectedVelocityPatchField*>(f.U.boundary[pi].get()))
+            {
+                throw std::runtime_error(
+                    "brae interFoam: U patch `" + fvp[pi].name + "` is fluxCorrectedVelocity under a turbulence model. "
+                    "Its value (fluxCorrectedVelocityFvPatchVectorField.C:94-121) is not what its zeroGradient "
+                    "coefficients give, and the device closure's grad(U) takes U's patch values from those "
+                    "coefficients; not ported.");
+            }
+        }
+    }
+    if (velocityPid)
+    {
+        startPidControl(f.U, m, g, fvp, static_cast<long>(f.startTimeIndex));
+    }
+    // p's cells as OpenFOAM's registered p stands at each U update: pEqn.H runs U.correctBoundaryConditions() BEFORE
+    // `p == p_rgh + rho*gh`, where the device step has formed the corrector's p before this hook, so the controller reads
+    // the p the hook's PREVIOUS call saw -- createFields' p at the first (createFields.H, p_rgh + rho*gh)
+    std::vector<scalar> pidP = velocityPid ? f.p : std::vector<scalar>();
+    // nuEff on U's patches, the momentum transport's nuEff(patchi): nut_b + the mixture's nu_b
+    // (incompressibleTwoPhaseMixture.H:151-154), the device closure's nut where it runs
+    auto velocityNuEff = [&]() -> std::vector<std::vector<scalar>>
+    {
+        std::vector<std::vector<scalar>> nuEffB;
+        if (deviceClosure)
+        {
+            std::vector<std::vector<scalar>> nutB;
+            unflatten(dTurb.nutBnd, nutB);
+            nuEffB = f.nuBnd;
+            for (std::size_t pi = 0; pi < nuEffB.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type) || fvp[pi].type == "empty") continue;
+                for (std::size_t i = 0; i < nuEffB[pi].size(); ++i)
+                {
+                    nuEffB[pi][i] = nutB[pi][i] + f.nuBnd[pi][i];
+                }
+            }
+            return nuEffB;
+        }
+        std::vector<scalar> nuEff;
+        interNuEff(f.turbulence, f.nu, f.nuBnd, nuEff, nuEffB);
+        return nuEffB;
+    };
     H.updateUBoundary =
         [&](const DeviceBuffer<scalar>& ux, const DeviceBuffer<scalar>& uy,
             const DeviceBuffer<scalar>& uz, DeviceVectorBoundary& db, DeviceBuffer<scalar>* ubOut,
@@ -2970,6 +3028,26 @@ RunReport runInterFoamDevice(
         {
             updateAdvectivePatches(f.U, stepDeltaT);
         }
+        // fixedShearStress's, pressureInletOutletParSlipVelocity's and pressurePIDControlInletVelocity's updateCoeffs at
+        // the same instants, on U's cells since uDown and the flux pushFlux has just brought down
+        // (inter_velocity_updates_cpp.cuh)
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            if (velocityShear)
+            {
+                updateFixedShearStress(f.U, velocityNuEff(), fvp);
+            }
+            updateParSlip(f.U, f.phi.boundary, g, fvp);
+            if (velocityPid)
+            {
+                updatePidControl(f.U, m, g, fvp, pidP, static_cast<long>(f.startTimeIndex) + static_cast<long>(stepIndex),
+                                 stepDeltaT);
+            }
+        }
+        if (velocityPid && pForHooks && pForHooks->size() == static_cast<std::size_t>(m.nCells()))
+        {
+            pForHooks->copyTo(pidP);
+        }
         // the coded U patches (inter_coded_bc_cpp.cuh): their updateCoeffs at the momentum assembly (fvMatrix.C:396),
         // their evaluate at every U.correctBoundaryConditions() -- the one where OpenFOAM's are still updated() included,
         // which the redirect's flags carry -- on U's cells as f.U.internal holds them since uDown
@@ -3020,6 +3098,8 @@ RunReport runInterFoamDevice(
                 f.U.evaluateBoundary();
                 uEmptyStale = false;
             }
+            // fluxCorrectedVelocity's evaluate past its zeroGradient one, at every U.correctBoundaryConditions()
+            evaluateFluxCorrected(f.U, f.phi.boundary, g, fvp);
         }
         updateVelocityPatches(f.U, fvp);
         // U.boundaryFieldRef().updateCoeffs() for a flowRateInletVelocity, which the fvMatrix constructor
@@ -5189,6 +5269,7 @@ RunReport runInterFoamDevice(
     DeviceBuffer<scalar> dPhiI(f.phi.internal);
     DeviceBuffer<scalar> dPrgh(f.p_rgh.internal), dP;
     prghForHooks = &dPrgh;
+    pForHooks = &dP;
     DeviceBuffer<scalar> dNH(f.nHatf.internal), dNHB(flattenPatches(f.nHatf.boundary, fvp));
     // ...and ON THE PAIR, seeded from the same field buildInterFields built: at the first step of a
     // run that normal is calculateK's own.

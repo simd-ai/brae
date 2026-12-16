@@ -86,6 +86,16 @@ struct DeviceInterTurbulence
     // filled when a wall carries one
     bool hasLawWall = false;
     DeviceBuffer<NutWallLawCase> nutWfLawBnd;
+    // copiedFixedValue on k (KOmegaSSTInput::copiedKMask): 1 on its faces in boundary-face order, filled when a k patch
+    // is one; its source is nut's patch values, nutBnd
+    bool hasCopiedK = false;
+    DeviceBuffer<label> copiedKMask;
+    // kLowReWallFunction on k (KOmegaSSTInput::kLowReMask): its faces, each face's coefficients and the near-wall y, in
+    // boundary-face order, filled when a k patch is one (fillInterKLowRe); y refreshed when the mesh moves
+    bool hasKLowRe = false;
+    DeviceBuffer<label> kLowReMask;
+    DeviceBuffer<KLowReWallCase> kLowReCo;
+    DeviceBuffer<scalar> kLowReY;
     // wall-face order -> boundary-face index, the order buildDeviceWallData decided
     DeviceBuffer<label> wallFaceOfBnd;
     int nWallFaces = 0;

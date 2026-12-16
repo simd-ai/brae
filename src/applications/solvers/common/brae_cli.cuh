@@ -333,21 +333,28 @@ inline std::vector<Capability> capabilities()
         // ...and the heat-addition inlet, on T under rhoSimpleFoam's default path
         const bool heatAddition = t == "outletMappedUniformInletHeatAddition";
         if (heatAddition) note = "on T only; refused by the other solvers";
-        // the wall functions DeviceSimpleSolver's closures set (WallFunctionScope in the three drivers it runs)
+        // the wall functions DeviceSimpleSolver's closures set (WallFunctionScope in the three drivers it runs), and all
+        // but nutTabulatedWallFunction interFoam's device closure (kLowReWallFunction under kOmegaSST)
         const bool wallFnScoped = isDeviceSimpleWallFunction(t);
-        if (wallFnScoped) note = "set by the closure of simpleFoam, pimpleFoam and rhoSimpleFoam; refused by the other "
-                                 "solvers";
+        const bool wallFnInter = wallFnScoped && t != "nutTabulatedWallFunction";
+        if (wallFnScoped) note = wallFnInter ? "set by the closure of simpleFoam, pimpleFoam, rhoSimpleFoam and interFoam's "
+                                               "device loop; refused by the other solvers"
+                                             : "set by the closure of simpleFoam, pimpleFoam and rhoSimpleFoam; refused by "
+                                               "the other solvers";
         // ...and the velocity conditions DeviceSimpleSolver updates (simpleFoam, pimpleFoam, rhoSimpleFoam's default path),
         // which the factory refuses on the solvers whose loops do not carry them (GenericUpdateCarried)
         const bool simpleDriversU = t == "fixedShearStress" || t == "fluxCorrectedVelocity";
-        if (simpleDriversU) note = "on U only; refused by interFoam and rhoCentralFoam";
+        if (simpleDriversU) note = "on U only; interFoam's device loop, fluxCorrectedVelocity laminar only; refused by "
+                                   "rhoCentralFoam";
         const bool pid = t == "pressurePIDControlInletVelocity";
-        if (pid) note = "on U only, under a volumetric flux; refused by rhoSimpleFoam, interFoam and rhoCentralFoam";
+        if (pid) note = "on U only, under a volumetric flux; interFoam's device loop; refused by rhoSimpleFoam and "
+                        "rhoCentralFoam";
         const bool rotatingPiov = t == "rotatingPressureInletOutletVelocity";
         if (rotatingPiov) note = "on U only, a constant omega; refused by rhoCentralFoam";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
-                        refused ? "" : (simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam"
-                                     : pid ? "simpleFoam pimpleFoam"
+                        refused ? "" : (simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
+                                     : pid ? "simpleFoam pimpleFoam interFoam"
+                                     : wallFnInter ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : rotatingPiov ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : advFamily ? "pimpleFoam interFoam rhoCentralFoam"
                                         : (synthetic ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
@@ -930,7 +937,8 @@ inline int checkCommand(int argc, char** argv)
                                         && (app != "rhoSimpleFoam" || field != "T"));
                 // the wall functions DeviceSimpleSolver's closures set: built only under its three drivers (WallFunctionScope)
                 const bool wallFnScoped = isDeviceSimpleWallFunction(t.second)
-                                       && app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam";
+                                       && app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam"
+                                       && !(app == "interFoam" && t.second != "nutTabulatedWallFunction");
                 // the thermal conditions: built only where the driver recomputes them (thermalPatchesCarried)
                 const bool thermal = isThermalPatchType(t.second)
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T");
@@ -949,7 +957,11 @@ inline int checkCommand(int argc, char** argv)
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
-                                              : wallFnScoped ? " is ported under simpleFoam, pimpleFoam and rhoSimpleFoam only"
+                                              : wallFnScoped ? (t.second == "nutTabulatedWallFunction"
+                                                                    ? " is ported under simpleFoam, pimpleFoam and "
+                                                                      "rhoSimpleFoam only"
+                                                                    : " is ported under simpleFoam, pimpleFoam, "
+                                                                      "rhoSimpleFoam and interFoam only")
                                                        : " is built once and never updated by simpleFoam"));
             }
         }
