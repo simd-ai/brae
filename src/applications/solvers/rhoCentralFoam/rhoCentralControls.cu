@@ -4,6 +4,7 @@
 
 #include "foam_constants.cuh"
 #include "interface/ami_interface.cuh"   // buildAMIInterfaces: a cyclicAMI side's stencil (Case::pairs)
+#include "interface/acmi_area_scaling.cuh"   // buildGeometryPatchesAndAMI: a cyclicACMI's split areas (Case::pairs)
 #include "compressibleRAS_cpp.cuh"
 #include "dict_audit.cuh"   // ofSchemeStatement: one fvSchemes lookup for the solver and its RAS model
 #include "foam_dict.cuh"
@@ -11,6 +12,7 @@
 #include "geometric_field.cuh"
 #include "scheme_parse.cuh"
 #include "start_time.cuh"
+#include "thermal_coupling.cuh"   // resolveThermalPairs: the coupled thermal conditions' pairs (Case::thermal)
 #include "time_instances.cuh"   // polyMesh's points instance (milestone K)
 #include "wedge_patch.cuh"
 #include "device_mesh.cuh"   // the limiter selectors (kVanLeerTwoByk and its kin)
@@ -139,10 +141,12 @@ bool isRhoCentralOwnType(const std::string& field, const std::string& t)
         || (field == "p" && isAdvectiveFamily(t));
 }
 
-// the factory's thermal conditions (isThermalPatchType) this solver takes from it: all but its own two
+// the factory's thermal conditions (isThermalPatchType) this solver takes from it: all but its own two; and the coupled
+// ones of unit TBAF (isThermalCouplingType), each sampling the other patch of its baffle pair (Case::thermal,
+// resolveThermalPairs)
 static bool sharedThermalT(const std::string& t)
 {
-    return isThermalPatchType(t) && t != "totalTemperature" && t != "smoluchowskiJumpT";
+    return (isThermalPatchType(t) && t != "totalTemperature" && t != "smoluchowskiJumpT") || isThermalCouplingType(t);
 }
 
 // The shared factory's conditions (patchFieldTypeNames, fv_patch_field.cuh) this solver runs on U, p and T, each in
@@ -243,6 +247,14 @@ static bool sharedThermalT(const std::string& t)
 //                   inletOutlet faces are, its refValue the cells' T held to the area-weighted mean at each Tw.evaluate()
 //                   (fixedMeanOutletInletFvPatchField.C:107-136), as fixedMean's (Case::fmT, the CUDA arm's
 //                   updateFixedMeanT); mixedEnergy on e (fixesValue(), basicThermo.C:218-220)
+//   activeBaffleVelocity, activePressureForceBaffleVelocity  U: zero on a wall whose faces a cyclic pair shares, and an
+//                   open fraction moved at the first updateCoeffs of a time index, :232's U.correctBoundaryConditions()
+//                   (activeBaffleVelocityFvPatchVectorField.C:214-289,
+//                   activePressureForceBaffleVelocityFvPatchVectorField.C:242-367), on the registered p's cells, which
+//                   :284-286 of the step before set to rho/psi; the wall's and the pair's areas split by it into the
+//                   mesh's own, which every later read in the step sees. Set by the CUDA arm (rhoCentralStep.cu,
+//                   updateActiveBaffles); refused below on a moving mesh, under LTS, RAS or a cyclicACMI, and with a p
+//                   or T condition on the wall that is not one of the plain five
 bool isFluxDrivenU(const std::string& t)
 {
     return t == "pressureInletVelocity" || t == "pressureInletUniformVelocity" || t == "pressureDirectedInletVelocity"
@@ -265,7 +277,8 @@ bool isMappedFamilyU(const std::string& t)
 bool isGenericUpdateU(const std::string& t)
 {
     return t == "rotatingPressureInletOutletVelocity" || t == "fluxCorrectedVelocity" || t == "fixedShearStress"
-        || t == "pressurePIDControlInletVelocity";
+        || t == "pressurePIDControlInletVelocity"
+        || t == "activeBaffleVelocity" || t == "activePressureForceBaffleVelocity";
 }
 
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
@@ -276,7 +289,8 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
     if (t == "zeroGradient" || t == "fixedValue" || t == "slip" || t == "inletOutlet") return true;
     if (t == "fixedGradient" || t == "mixed" || t == "uniformFixedValue") return true;
     // the thermal conditions of T (thermal_patch_fields.cuh; totalTemperature is this solver's own, above), recomputed by
-    // the CUDA arm at :265's e.correctBoundaryConditions() and at the e matrix's construction (updateThermalPatches)
+    // the CUDA arm at :265's e.correctBoundaryConditions() and at the e matrix's construction (updateThermalPatches);
+    // the coupled ones there too, each on the other side of its pair as it stands at that point
     if (field == "T" && sharedThermalT(t)) return true;
     // fixedMean on T: fixedEnergy on e (fixesValue), its updateCoeffs the cells' T scaled or shifted to the mean at each
     // Tw.evaluate() (fixedMeanFvPatchField.C:99-127), made by the CUDA arm at :265 and at the e matrix's construction
@@ -325,13 +339,6 @@ std::string refusedSharedType(const std::string& t)
         {"acousticWaveTransmissive", "advective's update with a constant speed (acousticWaveTransmissiveFvPatchField.C:"
                                      "103-107), which this solver makes on p only, at p.correctBoundaryConditions() "
                                      "(rhoCentralFoam.C:287)"},
-        {"activeBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic pair by the "
-                                 "open fraction (activeBaffleVelocityFvPatchVectorField.C:214-286), a change of the "
-                                 "mesh's geometry within the run; the factory refuses it on every solver"},
-        {"activePressureForceBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic "
-                                              "pair by the open fraction (activePressureForceBaffleVelocityFvPatch"
-                                              "VectorField.C:242-354), a change of the mesh's geometry within the "
-                                              "run; the factory refuses it on every solver"},
         {"calculated", "a primary field's calculated patch keeps whatever is assigned to it, and nothing in "
                        "rhoCentralFoam.C assigns U, p or T patches; its thermo.correct() branch is not verified"},
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
@@ -441,12 +448,15 @@ std::string refusedSharedType(const std::string& t)
         return "a spelling OpenFOAM v2412 does not register (its type is externalWallHeatFluxTemperature)";
     if (isThermalPatchType(t))
         return "a temperature condition (thermoTools; totalTemperature, finiteVolume), which this solver carries on T only";
+    if (isThermalCouplingType(t))
+        return "a temperature condition coupled across a baffle pair (thermoTools), which this solver carries on T only";
     if (!thermalRefusal(t).empty())
         return thermalRefusal(t);
     if (t == "cellMotion")
         return "a mesh-motion solver's cellMotionU condition, not one of U, p or T";
     // the coupled family: the pair's own field type is accepted on its own mesh patch (checkPatchFieldTypes), and a
-    // fixedJump or uniformJump on T across a cyclic; what is left is refused with its reason
+    // fixedJump or uniformJump on T across a cyclic, fixedJumpAMI or uniformJumpAMI on T across a cyclicAMI; what is
+    // left is refused with its reason
     const char* coupled[] = {
         "cyclic", "cyclicACMI", "cyclicAMI", "cyclicPeriodicAMI", "cyclicSlip", "nonuniformTransformCyclic"};
     for (const char* n : coupled)
@@ -462,8 +472,9 @@ std::string refusedSharedType(const std::string& t)
                "rhoCentralFoam builds p from rho/psi (rhoCentralFoam.C:285-288) and interpolates rho, rhoU, rPsi and e "
                "(:101-112), so a jump on p or U is not ported";
     if (t == "fixedJumpAMI" || t == "uniformJumpAMI")
-        return "a jump across a cyclicAMI pair (jumpCyclicAMIFvPatchField.C:96-133, energyJumpAMI on e); this solver "
-               "carries a jump across a one-to-one cyclic only";
+        return "a jump across a cyclicAMI pair, which this solver carries on T across a cyclicAMI only (e's energyJumpAMI, "
+               "basicThermo.C:226-229); rhoCentralFoam builds p from rho/psi (rhoCentralFoam.C:285-288) and interpolates "
+               "rho, rhoU, rPsi and e (:101-112), so a jump on p or U is not ported";
     return std::string();
 }
 
@@ -486,14 +497,19 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
         // a coupled mesh patch (a translational cyclic, rhoCentralControls.cu's mesh check): its field is the patch's
         // own constraint type, cyclicFvPatchField under the name the boundary file gives (cyclicSlipFvPatchField.H:71-78,
         // nonuniformTransformCyclicFvPatchField.H:62-69). Of the jumps on the pair, fixedJump and uniformJump on T across a
-        // cyclic (Case::tJumps); every other is refused with its reason (refusedSharedType)
+        // cyclic and fixedJumpAMI and uniformJumpAMI on T across a cyclicAMI (Case::tJumps); every other is refused with
+        // its reason (refusedSharedType)
         if (isCoupledInterfaceType(p.type))
         {
             const std::string own = p.meshType.empty() ? p.type : p.meshType;
             // a cyclicPeriodicAMI patch's fields are cyclicAMI's: its fvPatch is a cyclicAMIFvPatch (cyclicAMIFvPatch.C:
             // 41-48) and no fvPatchField takes the polyPatch's own name
             const bool amiField = own == "cyclicPeriodicAMI" && type == "cyclicAMI";
-            const bool tJump = field == "T" && own == "cyclic" && (type == "fixedJump" || type == "uniformJump");
+            // ...and fixedJumpAMI and uniformJumpAMI on T across a cyclicAMI (their patch field refCasts the patch to a
+            // cyclicAMIFvPatch, jumpCyclicAMIFvPatchField.H: a cyclicPeriodicAMI's is one, but its jump is not ported here)
+            const bool tJump = field == "T"
+                            && ((own == "cyclic" && (type == "fixedJump" || type == "uniformJump"))
+                                || (own == "cyclicAMI" && (type == "fixedJumpAMI" || type == "uniformJumpAMI")));
             if (type == own || amiField || tJump)
             {
                 types.push_back(type);
@@ -758,18 +774,19 @@ static void readViscousControls(const std::string& caseDir, Case& cs)
 // overlaps (faceAreaWeightAMI) and the coupled geometry of cyclicAMIFvPatch.C (makeWeights on the AMI-interpolated
 // neighbour deltas, delta = patchD - interpolate(nbrPatchD)), the stencil the legacy drivers' DeviceAMI reads; here it
 // is copied into a CyclicInterface's amiOffsets/amiNbrCells/amiWeights, which DeviceCyclic's stencil (cyclicNbrValue)
-// sums as AMIInterpolation::weightedSum does
-static std::vector<CyclicInterface> coupledPairs(const Case& cs)
+// sums as AMIInterpolation::weightedSum does. A cyclicACMI side's is an AMI side's on the split geometry
+// (buildGeometryPatchesAndAMI, `amis`): its coupled faces' areas scaled by the overlap mask (cyclicACMIPolyPatch.C:187-298,
+// :347-348) and its weights and deltas cyclicACMIFvPatch's (cyclicACMIFvPatch.C:94-136, :239-280), the AMI's; its
+// patchNeighbourField is the AMI's interpolate (cyclicACMIFvPatchField.C:291-327) and its value coupledFvPatchField's
+// lerp (:549-550), so it is carried as a cyclicAMI side is, on its scaled faces
+static std::vector<CyclicInterface> coupledPairs(
+    const Case& cs,
+    const std::vector<AMIInterface>& amis)
 {
     std::vector<CyclicInterface> out = buildCyclicInterfaces(cs.m, cs.g, cs.patches);
-    bool ami = false;
-    for (const FvPatch& p : cs.patches) ami = ami || p.type == "cyclicAMI" || p.type == "cyclicPeriodicAMI";
-    if (!ami) return out;
-    for (const AMIInterface& a : buildAMIInterfaces(cs.m, cs.g, cs.patches))
+    for (const AMIInterface& a : amis)
     {
         const std::string& name = cs.patches[static_cast<std::size_t>(a.patch)].name;
-        if (a.acmi)
-            refuse("mesh patch '" + name + "' is a cyclicACMI: not ported in rhoCentralFoam.");
         if (!a.translational)
             refuse("mesh patch '" + name + "': its AMI pair is not translational (a rotation across it, "
                    "cyclicAMIFvPatchField.C:316-319), which rhoCentralFoam does not carry.");
@@ -1082,20 +1099,52 @@ Case readRhoCentralCase(const std::string& caseDir)
         const cpu::timePaths::MeshInstances mi =
             cpu::timePaths::meshInstancesForStartDir(caseDir, caseDir + "/" + cs.startName);
         cs.m.read(mi.pointsDir(caseDir), mi.facesDir(caseDir), mi.boundaryDir(caseDir));
+        // A mappedWall is a wall that carries a mappedPatchBase: mappedWallPolyPatch derives from wallPolyPatch and
+        // mappedPatchBase (mappedWallPolyPatch.H:60-63), mappedWallFvPatch from wallFvPatch
+        // (mappedWallFvPatch.H:52-54), so OpenFOAM's wall distance and the wall functions of the RAS closure take it as
+        // a wall, where brae keys them on type `wall` (compressibleRAS_cpp.cu). Run as one; the boundary file's type
+        // stays in meshType for the coupled thermal conditions that sample through it (resolveThermalPairs). The mapped
+        // family's conditions on it are refused by the sampler, which takes a mappedPatch (mapped_patch_sampling.cuh).
+        // On a laminar case the type moves nothing else here: the viscous correctors and the energy boundary key on the
+        // field's condition, not on the mesh patch's type.
+        // CONTROL BRAE_CONTROL_MAPPED_WALL_AS_PATCH=1: a plain patch
+        {
+            static const bool asPatch = std::getenv("BRAE_CONTROL_MAPPED_WALL_AS_PATCH") != nullptr;
+            for (std::size_t i = 0; i < cs.m.patches().size(); ++i)
+            {
+                if (cs.m.patches()[i].type == "mappedWall")
+                {
+                    cs.m.runPatchAs(i, asPatch ? "patch" : "wall");
+                }
+            }
+        }
         if (!cs.motion && mi.points != "constant")
             refuse("the start time's points are in " + mi.points + "/polyMesh: a moved mesh, with no motion in "
                    "constant/dynamicMeshDict to continue it.");
     }
-    cs.g.build(cs.m);
-    cs.patches = buildPatches(cs.m, cs.g);
+    // the geometry, the patches and every AMI side's interface in the one order a cyclicACMI needs: its coupled and
+    // non-overlap faces split their area by the overlap mask before the cells' geometry is built from them
+    // (cyclicACMIPolyPatch.C:444-459, scalePatchFaceAreas at :187-298); without one it is g.build, buildPatches and the
+    // AMIs.
+    // laminarACMI: buildPatches' shared ACMI refusal is about the k-epsilon transport across the pair, which a laminar case
+    // runs none of (a RAS model with a coupled pair is refused below by name)
+    std::vector<AMIInterface> amis;
+    refuseACMITimeVaryingScale(cs.m, "rhoCentralFoam");
+    // a fail-proof, BRAE_CONTROL_RCF_ACMI_UNSCALED=1: the geometry built with no split, each cyclicACMI face and its
+    // non-overlap wall both at the whole face's area -- the pair's own patch fields and weights, the areas wrong
+    static const bool acmiUnscaled = std::getenv("BRAE_CONTROL_RCF_ACMI_UNSCALED") != nullptr;
+    if (acmiUnscaled)
+    {
+        cs.g.build(cs.m);
+        cs.patches = buildPatches(cs.m, cs.g, false, !cs.ras);
+        amis = buildAMIInterfaces(cs.m, cs.g, cs.patches);
+    }
+    else
+    {
+        buildGeometryPatchesAndAMI(cs.m, cs.g, cs.patches, amis, cs.startTime, !cs.ras);
+    }
     for (const FvPatch& p : cs.patches)
     {
-        // a mappedPatch is a plain patch carrying the sampling geometry of the mapped family's conditions
-        // (mappedPatchBase.C), which the CUDA arm resolves (rhoCentralMappedBCs.cuh); mappedWall, a wall that does, is
-        // not ported: name it, rather than call it a coupled patch
-        if (p.type == "mappedWall")
-            refuse("mesh patch '" + p.name + "' is of type `mappedWall`, a wall carrying the mapped conditions' sampling "
-                   "geometry (mappedWallPolyPatch.C); this solver runs the mapped family on mappedPatch only.");
         // a translational cyclic (and cyclicSlip, nonuniformTransformCyclic: cyclicFvPatchField under their own names,
         // run as a cyclic, isCyclicAliasType) is carried by the CUDA arm's coupled faces (rhoCentralFlux.cu,
         // coupledFaceKernel); a rotational one's transform of the neighbour's values and gradients is not
@@ -1149,15 +1198,22 @@ Case readRhoCentralCase(const std::string& caseDir)
             }
             continue;
         }
+        // a cyclicACMI: an AMI side on its split faces (coupledPairs), its non-overlap patch a patch of its own whose
+        // faces hold the rest of each face's area. Its scale is constant here (refuseACMITimeVaryingScale above); a
+        // rotational one's transform is not ported, as the cyclicAMI's
         if (p.type == "cyclicACMI")
-            refuse("mesh patch '" + p.name + "' is a cyclicACMI: its partly coupled faces (the AMI's coverage masking "
-                   "the pair's and the non-overlap wall's areas, cyclicACMIPolyPatch.C:98-117, 348) are not ported in "
-                   "rhoCentralFoam; a cyclic, cyclicAMI and cyclicPeriodicAMI are.");
+        {
+            const PatchInfo& info = cs.m.patches()[static_cast<std::size_t>(&p - cs.patches.data())];
+            if (info.transform == "rotational")
+                refuse("mesh patch '" + p.name + "' is a rotational cyclicACMI: the neighbour's values and gradients "
+                       "transformed across the pair are not ported in rhoCentralFoam; a translational pair is.");
+            continue;
+        }
         if (p.type != "patch" && p.type != "wall" && p.type != "empty" && p.type != "mappedPatch"
             && !isTransformConstraint(p.type))
             refuse("mesh patch '" + p.name + "' is of type `" + p.type + "`. This stage runs patch, wall, empty, "
-                   "mappedPatch, symmetryPlane, symmetry, wedge, and translational cyclic, cyclicAMI and "
-                   "cyclicPeriodicAMI patches; cyclicACMI and processor patches are not ported.");
+                   "mappedPatch, symmetryPlane, symmetry, wedge, and translational cyclic, cyclicAMI, "
+                   "cyclicPeriodicAMI and cyclicACMI patches; processor patches are not ported.");
     }
     cs.sd  = solutionDirections(cs.patches);
     cs.nC  = cs.m.nCells();
@@ -1657,6 +1713,8 @@ Case readRhoCentralCase(const std::string& caseDir)
                                         : d->values;
                 }
                 cs.thermal.push_back(readThermalPatch(*d, p, k0, v));
+                // the coupled ones name their neighbour by the mesh patch (resolveThermalPairs, after this loop)
+                cs.thermal.back().patchIndex = static_cast<label>(pi);
             }
         }
         // milestone K: movingWallVelocity's faces (a fixedValue the motion sets) and pressureInletOutletVelocity
@@ -1721,6 +1779,41 @@ Case readRhoCentralCase(const std::string& caseDir)
             || isGenericUpdateU(Ut))
         {
             cs.deviceOnlyU.push_back(p.name + " (" + Ut + ")");
+        }
+        // the opening baffles (rhoCentralStep.cu, updateActiveBaffles): what the port does not carry, refused by name.
+        // The coupled pair under them refuses LTS, RAS, a moving mesh and a cyclicACMI too (above); these name the
+        // baffle
+        if (Ut == "activeBaffleVelocity" || Ut == "activePressureForceBaffleVelocity")
+        {
+            const std::string w = "U patch '" + p.name + "' is `" + Ut + "`";
+            if (cs.motion)
+                refuse(w + " on a moving mesh: activePressureForceBaffleVelocity takes its starting areas again at "
+                       "every update there (activePressureForceBaffleVelocityFvPatchVectorField.C:325-337), and this "
+                       "port splits the mesh's areas as read.");
+            if (cs.lts)
+                refuse(w + " with ddtSchemes localEuler: the open fraction moves by deltaT/openingTime "
+                       "(activeBaffleVelocityFvPatchVectorField.C:251-260), runTime's deltaT, which a local-time-step "
+                       "run does not set; not ported.");
+            if (cs.ras)
+                refuse(w + " under a RAS model: the closure's gradients, wall distance and wall functions hold the "
+                       "areas as read, and this port refreshes the laminar step's only.");
+            for (const FvPatch& q : cs.patches)
+                if (q.type == "cyclicACMI")
+                    refuse(w + " on a mesh with the cyclicACMI '" + q.name + "': its areas are scaled by their overlap "
+                           "(cyclicACMIPolyPatch.C:98-132, 187-240), which this port does not compose with the "
+                           "baffle's split.");
+            // p's and T's conditions on the wall: the plain ones, whose updates read none of the areas the baffle
+            // moves. Another could hold its own copy of the wall's areas (outletMachNumberPressure's magSf, the thermal
+            // conditions' heat-flux sums), which the baffle's update would leave behind
+            const auto plain = [](const std::string& t)
+            {
+                return t == "zeroGradient" || t == "fixedValue" || t == "fixedGradient" || t == "mixed"
+                    || t == "uniformFixedValue";
+            };
+            if (!plain(ptypes[pi]) || !plain(Ttypes[pi]))
+                refuse(w + " with p `" + ptypes[pi] + "` and T `" + Ttypes[pi] + "` on its wall: this port carries "
+                       "the baffle's wall with zeroGradient, fixedValue, fixedGradient, mixed or uniformFixedValue on "
+                       "p and T, whose updates read none of the areas the baffle moves.");
         }
         if (Ttypes[pi] == "outletMappedUniformInletHeatAddition")
         {
@@ -1850,6 +1943,26 @@ Case readRhoCentralCase(const std::string& caseDir)
         }
         k0 += p.size;
     }
+    // the coupled thermal conditions' pairs (thermal_coupling.cuh, the mapped family's sampler): each side's neighbour
+    // entry, face map and first face in the flat boundary arrays, which skip the coupled patches (cs.coupledPatch)
+    const bool coupledThermal = std::any_of(cs.thermal.begin(), cs.thermal.end(), [](const ThermalPatch& tp)
+    {
+        return isCoupledThermalKind(tp.kind);
+    });
+    if (coupledThermal)
+    {
+        std::vector<label> first(cs.patches.size(), 0);
+        label kf = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+        {
+            first[pi] = kf;
+            if (!cs.coupledPatch(pi))
+            {
+                kf += cs.patches[pi].size;
+            }
+        }
+        resolveThermalPairs(cs.thermal, cs.m, cs.g, cs.patches, first, "rhoCentralFoam");
+    }
     // maxwellSlipU's thermal creep takes fvc::grad(T) (maxwellSlipUFvPatchVectorField.C:170-180), the scheme named
     // grad(T); the device forms it Gauss linear (rhoCentralSlipBCs.cu, updateMaxwell) and it was never checked
     if (std::find(cs.msCreep.begin(), cs.msCreep.end(), 1) != cs.msCreep.end()
@@ -1871,7 +1984,9 @@ Case readRhoCentralCase(const std::string& caseDir)
                 || Utypes[pi] == "fixedNormalSlip"
                 || Utypes[pi] == "uniformNormalFixedValue" || Utypes[pi] == "flowRateInletVelocity" || Utypes[pi] == "freestreamVelocity"
                 || ptypes[pi] == "freestreamPressure" || isMappedFamilyU(Utypes[pi])
-                || Ttypes[pi] == "outletMappedUniformInletHeatAddition")
+                || Ttypes[pi] == "outletMappedUniformInletHeatAddition"
+                // ...and the coupled thermal conditions, whose pair's face map is resolved once (resolveThermalPairs)
+                || isThermalCouplingType(Ttypes[pi]))
                 refuse("patch '" + cs.patches[pi].name + "' (U " + Utypes[pi] + ", p " + ptypes[pi] + ") on a moving "
                        "mesh: the value or valueFraction is formed from the patch normals as read; not ported with "
                        "mesh motion.");
@@ -1932,13 +2047,15 @@ Case readRhoCentralCase(const std::string& caseDir)
         if (cs.ras)
             refuse(w + "a RAS model: the closure's gradients, wall distance and transport equations are not carried "
                    "across the pair in rhoCentralFoam.");
-        cs.pairs = coupledPairs(cs);
-        // fixedJump and uniformJump on T across a cyclic (Case::TJump): the owner's entries, as OpenFOAM reads them
+        cs.pairs = coupledPairs(cs, amis);
+        // fixedJump and uniformJump on T across a cyclic, and fixedJumpAMI and uniformJumpAMI across a cyclicAMI
+        // (Case::TJump): the owner's entries, as OpenFOAM reads them
         for (const CyclicInterface& c : cs.pairs)
         {
             const std::size_t pi = static_cast<std::size_t>(c.patch);
             const std::string& t = Ttypes[pi];
-            if (t != "fixedJump" && t != "uniformJump")
+            const bool overAmi = t == "fixedJumpAMI" || t == "uniformJumpAMI";
+            if (t != "fixedJump" && t != "uniformJump" && !overAmi)
                 continue;
             const FvPatch& p = cs.patches[pi];
             const std::string w = "T patch '" + p.name + "' (" + t + ")";
@@ -1946,12 +2063,14 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (c.nbrPatch < 0 || Ttypes[ni] != t)
                 refuse(w + ": its neighbour patch's T is not the same jump; a pair whose two sides differ is not "
                        "ported.");
-            // cyclicPolyPatch::owner(): index() < neighbPatchID(); only the owner reads its entries
-            // (fixedJumpFvPatchField.C:83-91, uniformJumpFvPatchField.C:73-76)
+            // cyclicPolyPatch::owner() and cyclicAMIPolyPatch::owner() (cyclicAMIPolyPatch.C:967-970): index() <
+            // neighbPatchID(); only the owner reads its entries (fixedJumpFvPatchField.C:83-91,
+            // uniformJumpFvPatchField.C:73-76, fixedJumpAMIFvPatchField.C:69-72, uniformJumpAMIFvPatchField.C:70-73)
             if (pi > ni)
                 continue;
             const PatchFieldData<scalar>* d = findPatchEntry(Tfd, p);
-            if (d->hasJumpRelax || d->hasMinJump)
+            // fixedJump's relaxation and floor; fixedJumpAMI reads neither
+            if (!overAmi && (d->hasJumpRelax || d->hasMinJump))
                 refuse(w + " sets `relax` or `minJump`: fixedJump's relaxation of the jump and its floor "
                        "(fixedJumpFvPatchField.C:136-213) are not ported.");
             if (!d->baffleUnsupported.empty())
@@ -1959,11 +2078,28 @@ Case readRhoCentralCase(const std::string& caseDir)
             Case::TJump j;
             j.patch = pi;
             j.nbrPatch = ni;
-            if (t == "fixedJump")
+            if (overAmi)
+            {
+                // the other side's jump() is the owner's AMI-interpolated onto it (fixedJumpAMIFvPatchField.C:115-131):
+                // its stencil over the owner's faces, the neighbour patch's own AMI side (interpolateToTarget's
+                // addressing, which brae builds per direction)
+                const auto other = std::find_if(amis.begin(), amis.end(),
+                                                [&](const AMIInterface& a) { return a.patch == c.nbrPatch; });
+                if (other == amis.end() || other->nbrFace.size() != other->nbrCell.size()
+                    || other->srcOffset.size() != other->ownCell.size() + 1
+                    || other->ownCell.size() != static_cast<std::size_t>(cs.patches[ni].size))
+                    refuse(w + ": the neighbour side's AMI stencil carries no face addressing, which its "
+                           "interpolation of the owner's jump reads.");
+                j.ami = true;
+                j.nbrOff = other->srcOffset;
+                j.nbrFace = other->nbrFace;
+                j.nbrW = other->weight;
+            }
+            if (t == "fixedJump" || t == "fixedJumpAMI")
             {
                 if (!d->hasJump)
                     refuse(w + " has no `jump`, which OpenFOAM reads MUST_READ on the owner side "
-                           "(fixedJumpFvPatchField.C:87).");
+                           "(fixedJumpFvPatchField.C:87, fixedJumpAMIFvPatchField.C:71).");
                 const std::size_t nf = static_cast<std::size_t>(p.size);
                 if (!d->jumpIsUniform && d->jumpValues.size() != nf)
                     refuse(w + " has a `jump` of " + std::to_string(d->jumpValues.size()) + " values on a patch of "
@@ -1976,7 +2112,7 @@ Case readRhoCentralCase(const std::string& caseDir)
                     refuse(w + " has " + d->fanUnsupported + ", which is not ported.");
                 if (!d->hasFanJumpTable)
                     refuse(w + " has no `jumpTable`, which OpenFOAM reads on the owner side "
-                           "(uniformJumpFvPatchField.C:73-76).");
+                           "(uniformJumpFvPatchField.C:73-76, uniformJumpAMIFvPatchField.C:70-73).");
                 j.uniform = true;
                 j.table = d->fanJumpTable;
             }

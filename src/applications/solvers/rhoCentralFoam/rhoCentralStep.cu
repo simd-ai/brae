@@ -28,6 +28,8 @@
 #include "inter_phase_time.cuh"        // BRAE_INTER_PHASE_TIME (off by default)
 #include "turbulent_inlet_draws_cpp.cuh"   // the synthetic-turbulence inlets on U, drawn at :232
 #include "coded_bc_device.cuh"         // DeviceCodedPatch: codedFixedValue and codedMixed on U and p
+#include "active_baffle_velocity_cpp.cuh"   // the opening baffles' update (updateActiveBaffles)
+#include "device_cyclic.cuh"           // refreshDeviceCyclicAreas: the pair's areas after the baffles' split
 
 #include <cuda_runtime.h>
 #include <optional>
@@ -543,14 +545,17 @@ void scatterValuesKernel(
 // at place face[i] of the pair, its partner on the other side at twin[i]: T's patch evaluated first (Tbp.evaluate(),
 // coupledFvPatchField.C:134-150 on jumpCyclicFvPatchField.C:93-129's neighbour value, lerp(T_nbr - jump, T_own, w)),
 // then e's jump he(p_b, T_b + jump) - he(p_b, T_b), p_b p's cyclic patch value lerp(p_nbr, p_own, w), which its last
-// evaluate left on the same cells. The other side's jump is the owner's negated (jumpCyclicFvPatchField.C:104-108)
+// evaluate left on the same cells. The other side's jump is the owner's negated (jumpCyclicFvPatchField.C:104-108).
+// energyJumpAMI's is the same on the owner (energyJumpAMIFvPatchScalarField.C:95-128), the neighbour value the AMI's
+// weighted sum (jumpCyclicAMIFvPatchField.C:96-133, cyclicNbrValue: a cyclic's face one slot of weight 1, its cell to
+// the bit); its other side has no twin (twin -1) and takes the owner's interpolated (amiJumpSpreadKernel)
 __global__
 void energyJumpKernel(
     int n,
     const label* __restrict__ face,
     const label* __restrict__ twin,
     const label* __restrict__ own,
-    const label* __restrict__ nbr,
+    CyclicNbr nbr,
     const scalar* __restrict__ w,
     const scalar* __restrict__ tJump,
     const scalar* __restrict__ T,
@@ -563,11 +568,37 @@ void energyJumpKernel(
     const label j = face[i];
     const scalar t = w[j];
     const scalar jT = tJump[i];
-    const scalar Tb = (1 - t)*(T[nbr[j]] - jT) + t*T[own[j]];
-    const scalar pb = (1 - t)*p[nbr[j]] + t*p[own[j]];
+    const scalar Tb = (1 - t)*(cyclicNbrValue(nbr, T, j) - jT) + t*T[own[j]];
+    const scalar pb = (1 - t)*cyclicNbrValue(nbr, p, j) + t*p[own[j]];
     const scalar je = gasEs(pb, Tb + jT, gas) - gasEs(pb, Tb, gas);
     eJump[j] = je;
-    eJump[twin[i]] = -je;
+    if (twin[i] >= 0)
+    {
+        eJump[twin[i]] = -je;
+    }
+}
+
+// a jump cyclicAMI's other side: its jump() the owner's AMI-interpolated onto each of its faces, the weighted sum from
+// zero in slot order (fixedJumpAMIFvPatchField.C:115-131, AMIInterpolation's weightedSum), negated in its
+// patchNeighbourField (jumpCyclicAMIFvPatchField.C:126-132). Face q of that side at place to[q] of the pair, its slots
+// off[q] .. off[q + 1] of (the owner face's place, weight). After energyJumpKernel, which set the owner's
+__global__
+void amiJumpSpreadKernel(
+    int n,
+    const label* __restrict__ to,
+    const label* __restrict__ off,
+    const label* __restrict__ from,
+    const scalar* __restrict__ w,
+    scalar* __restrict__ eJump)
+{
+    const int q = blockIdx.x*blockDim.x + threadIdx.x;
+    if (q >= n) return;
+    scalar v = 0;
+    for (label k = off[q]; k < off[q + 1]; ++k)
+    {
+        v += w[k]*eJump[from[k]];
+    }
+    eJump[to[q]] = -v;
 }
 
 // rotatingTotalPressure's Up = U_b + rotation on its faces (rotatingTotalPressureFvPatchScalarField.C:115-119), into
@@ -1078,6 +1109,36 @@ public:
                 throw std::runtime_error("brae rhoCentralFoam: T's mixed faces carry no valueFraction or refGrad on the "
                                          "device boundary.");
             thermal_ = cs.thermal;
+            // ...and, after every patch's own, each coupled condition's neighbour's face cells in the neighbour patch's
+            // face order, which its face map (nbrMap, nearestPatchFace) reads them by (resolveThermalPairs)
+            for (ThermalPatch& tp : thermal_)
+            {
+                if (!isCoupledThermalKind(tp.kind))
+                {
+                    continue;
+                }
+                if (tp.nbrThermal < 0
+                    || static_cast<std::size_t>(tp.nbrThermal) >= thermal_.size()
+                    || tp.nbrOffset + tp.nbrFaces > nB
+                    || tp.nbrMap.size() != static_cast<std::size_t>(tp.nFaces))
+                {
+                    throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' (" + tp.type + "): the "
+                                             "pair it samples was not resolved before the thermal conditions were bound.");
+                }
+                for (const label j : tp.nbrMap)
+                {
+                    if (j < 0 || j >= tp.nbrFaces)
+                    {
+                        throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' (" + tp.type + "): its "
+                                                 "face map points outside the neighbour patch.");
+                    }
+                }
+                tp.nbrCellOff = static_cast<label>(cells.size());
+                for (label j = 0; j < tp.nbrFaces; ++j)
+                {
+                    cells.push_back(cs.bCell[static_cast<std::size_t>(tp.nbrOffset + j)]);
+                }
+            }
             thermalCells_.copyFrom(cells);
             // externalWallHeatFluxTemperature's faces: T does not fix its value there (TfixesValue_ 0, from the
             // factory's patch), and e_b is mixedEnergy's blend (patchKernel, mixedEnergyFace)
@@ -1116,6 +1177,7 @@ public:
             }
         }
         setupGenericU(pf);
+        setupActiveBaffles(pf);
         if (!cs.fmT.empty())
         {
             std::vector<label> st;
@@ -1281,6 +1343,9 @@ public:
         if (pending_ >= kReportWindow)
             throw std::logic_error("brae rhoCentralFoam: device step with a full report window; flush() first.");
         stepDeltaT_ = deltaT;
+        // ++runTime (rhoCentralFoam.C:93): a new time index; the opening baffles move their fraction once in each
+        ++abTimeIndex_;
+        gatherBaffleP();
         if (vis_)
         {
             stepViscous(deltaT);
@@ -1318,6 +1383,9 @@ public:
         if (nB)
         {
             switchInletOutlet();
+            // :232, the opening baffles' update: nothing later in this step reads the areas it moves (sigmaDotU is zero
+            // inviscid), the next step's fluxes do
+            updateActiveBaffles(deltaT);
             refreshSlipDescriptors();
             codedEvaluate(true);                        // :232, the coded U patches' evaluate
             evaluateFluxCorrectedU();                   // :232, fluxCorrectedVelocity's evaluate
@@ -1525,11 +1593,15 @@ public:
         const scalar CpByCpv = gasGamma(g);
         bool ioMoved = false;
         std::size_t cellOff = 0;
-        for (ThermalPatch& tp : thermal_)
+        // each coupled patch's T as its evaluate in this pass leaves it, for a later patch of its pair to read
+        std::vector<std::vector<scalar>> evaluated(thermal_.size());
+        for (std::size_t k = 0; k < thermal_.size(); ++k)
         {
+            ThermalPatch& tp = thermal_[k];
             const std::size_t off = static_cast<std::size_t>(tp.bndOffset);
             const std::size_t n = static_cast<std::size_t>(tp.nFaces);
             const std::vector<scalar> aEff(n, CpByCpv*(alpha + scalar(0)));
+            const std::size_t ownCellOff = cellOff;
             ThermalPatchInputs in;
             in.Tb = Tb.data() + off;
             in.Tc = TcAll.data() + cellOff;
@@ -1546,8 +1618,56 @@ public:
             in.deltaT = deltaT;
             in.timeIndex = pfIndex_;
             cellOff += n;
+            // the coupled conditions read the other patch of their pair, mapped face by face (mappedPatchBase::
+            // distribute): its face cells' T (patchInternalField, here the cells this update runs on), its alphaEff and
+            // deltaCoeffs (its kappa(), KDelta; alphaEff the laminar constant above on every face), and its T on the
+            // patch (thermalBaffle1D's nbrTp, thermalBaffle1DFvPatchScalarField.C:378-380). That last is the neighbour's
+            // evaluate in THIS pass where the neighbour comes first in patch order: e's patches update one after the
+            // other, at :265 (GeometricBoundaryField::evaluate) and at the matrix's construction (fvMatrix.C:396,
+            // GeometricBoundaryField::updateCoeffs), and mixedEnergy's update evaluates T's patch before the next patch
+            // runs (mixedEnergyFvPatchScalarField.C:118); otherwise it is the T_b the neighbour's last evaluate left
+            // (F.TB: the previous pass's, the file's value before the first). CONTROLS:
+            // BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE=1 reads this side's own values in place of the neighbour's (the
+            // sampling's fail-proof); BRAE_CONTROL_THERMAL_BAFFLE_NEIGHBOUR_LAST_ITERATION=1 reads the neighbour's T_b
+            // as its last evaluate left it whatever the order
+            std::vector<scalar> TcNbr;
+            std::vector<scalar> aNbr;
+            std::vector<scalar> dcNbr;
+            std::vector<scalar> TbNbr;
+            if (isCoupledThermalKind(tp.kind))
+            {
+                static const bool ownSide = std::getenv("BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE") != nullptr;
+                static const bool lastIteration =
+                    std::getenv("BRAE_CONTROL_THERMAL_BAFFLE_NEIGHBOUR_LAST_ITERATION") != nullptr;
+                const std::size_t nk = static_cast<std::size_t>(tp.nbrThermal);
+                const std::size_t noff = static_cast<std::size_t>(tp.nbrOffset);
+                const std::size_t nn = static_cast<std::size_t>(tp.nbrFaces);
+                const bool fresh = nk < k && !lastIteration && evaluated[nk].size() == nn;
+                TcNbr.resize(n);
+                aNbr.resize(n);
+                dcNbr.resize(n);
+                TbNbr.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const std::size_t j = static_cast<std::size_t>(tp.nbrMap[i]);
+                    const scalar TbN = fresh ? evaluated[nk][j] : Tb[noff + j];
+                    TcNbr[i] = ownSide ? TcAll[ownCellOff + i] : TcAll[static_cast<std::size_t>(tp.nbrCellOff) + j];
+                    aNbr[i] = CpByCpv*(alpha + scalar(0));
+                    dcNbr[i] = ownSide ? dc[off + i] : dc[noff + j];
+                    TbNbr[i] = ownSide ? Tb[off + i] : TbN;
+                }
+                in.nbr = &thermal_[nk];
+                in.TcNbr = TcNbr.data();
+                in.alphaEffNbr = aNbr.data();
+                in.deltaCoeffsNbr = dcNbr.data();
+                in.TbNbr = TbNbr.data();
+            }
             ThermalPatchCoeffs c;
             thermalPatchCoeffs(tp, in, c);
+            if (isCoupledThermalKind(tp.kind))
+            {
+                evaluated[k] = thermalEvaluate(c, in, n);
+            }
             const bool ioKind = tp.kind == ThermalPatchKind::inletOutletTotalTemperature;
             for (std::size_t i = 0; i < n; ++i)
             {
@@ -1643,17 +1763,17 @@ public:
         cudaCheck(cudaGetLastError(), "uniformFixedValue (T table)");
     }
 
-    // fixedJump and uniformJump on T across a cyclic (Case::tJumps): each owner face's place in the pair (DeviceCyclic
-    // lays the sides out in Case::pairs' order, each in face order) and its partner's, face i of a cyclic meeting face i
-    // of its neighbour. e's jump starts at zero, as energyJump's construction leaves it (the fixedJump (p, iF)
-    // constructor's jump_(p.size(), Zero); heThermo's init sets values only, heThermo.C:58-95), and T's jump at its
-    // file's on a fixedJump, at zero on a uniformJump until its first update (uniformJumpFvPatchField.C:59-83)
+    // fixedJump and uniformJump on T across a cyclic, fixedJumpAMI and uniformJumpAMI across a cyclicAMI
+    // (Case::tJumps): each owner face's place in the pair (DeviceCyclic lays the sides out in Case::pairs' order, each in
+    // face order) and its partner's, face i of a cyclic meeting face i of its neighbour; a cyclicAMI's other side has no
+    // partner face but a stencil over the owner's (jNbr*_). e's jump starts at zero, as energyJump's and energyJumpAMI's
+    // construction leaves it (the (p, iF) constructors' jump_(p.size(), Zero), fixedJumpFvPatchField.C and
+    // fixedJumpAMIFvPatchField.C:32-41; heThermo's init sets values only, heThermo.C:58-95), and T's jump at its file's on
+    // a fixedJump(AMI), at zero on a uniformJump(AMI) until its first update (uniformJumpFvPatchField.C:59-83,
+    // uniformJumpAMIFvPatchField.C:59-79)
     void setupEnergyJumps()
     {
         const Case& cs = cs_;
-        if (cyc_.stencil)
-            throw std::runtime_error("brae rhoCentralFoam: a jump on T across a cyclic on a mesh that also holds a "
-                                     "cyclicAMI pair; the pair's jump is carried on a one-to-one pair only.");
         std::vector<label> offset(cs.patches.size(), -1);
         label o = 0;
         for (const CyclicInterface& c : cs.pairs)
@@ -1663,37 +1783,107 @@ public:
         }
         jFaceHost_.clear();
         jTwinHost_.clear();
+        std::vector<label> nbrTo, nbrOff{0}, nbrFrom;
+        std::vector<scalar> nbrW;
         for (const Case::TJump& J : cs.tJumps)
         {
             const label n = cs.patches[J.patch].size;
             for (label i = 0; i < n; ++i)
             {
                 jFaceHost_.push_back(offset[J.patch] + i);
-                jTwinHost_.push_back(offset[J.nbrPatch] + i);
+                jTwinHost_.push_back(J.ami ? label(-1) : offset[J.nbrPatch] + i);
+            }
+            if (!J.ami)
+            {
+                continue;
+            }
+            const label m = cs.patches[J.nbrPatch].size;
+            for (label q = 0; q < m; ++q)
+            {
+                nbrTo.push_back(offset[J.nbrPatch] + q);
+                const std::size_t r = static_cast<std::size_t>(q);
+                for (label k = J.nbrOff[r]; k < J.nbrOff[r + 1]; ++k)
+                {
+                    nbrFrom.push_back(offset[J.patch] + J.nbrFace[static_cast<std::size_t>(k)]);
+                    nbrW.push_back(J.nbrW[static_cast<std::size_t>(k)]);
+                }
+                nbrOff.push_back(static_cast<label>(nbrFrom.size()));
             }
         }
         jFace_.copyFrom(jFaceHost_);
         jTwin_.copyFrom(jTwinHost_);
+        jNbrN_ = static_cast<int>(nbrTo.size());
+        if (jNbrN_)
+        {
+            jNbrTo_.copyFrom(nbrTo);
+            jNbrOff_.copyFrom(nbrOff);
+            jNbrFrom_.copyFrom(nbrFrom);
+            jNbrW_.copyFrom(nbrW);
+        }
         tJumpPair_.assign(static_cast<std::size_t>(cyc_.n), 0);
-        std::size_t k = 0;
+        std::vector<scalar> jT;
         for (const Case::TJump& J : cs.tJumps)
         {
             const std::size_t n = static_cast<std::size_t>(cs.patches[J.patch].size);
-            for (std::size_t i = 0; i < n; ++i, ++k)
+            for (std::size_t i = 0; i < n; ++i)
             {
-                const scalar v = J.uniform ? scalar(0) : J.jump[i];
-                tJumpPair_[static_cast<std::size_t>(jFaceHost_[k])] = v;
-                tJumpPair_[static_cast<std::size_t>(jTwinHost_[k])] = -v;
+                jT.push_back(J.uniform ? scalar(0) : J.jump[i]);
             }
         }
+        setTJumpPair(jT);
         eJump_.copyFrom(std::vector<scalar>(static_cast<std::size_t>(cyc_.n), 0));
     }
 
-    // energyJump::updateCoeffs on every T jump, on the cells' T given: at e.correctBoundaryConditions() (:265, the
-    // cells' T before thermo.correct()) and at the e matrix's construction (:273, after it). T's own jump first: held on
-    // a fixedJump, jumpTable at runTime's value on a uniformJump (uniformJumpFvPatchField.C:111-125, run by Tbp.evaluate()
-    // inside energyJump's update). Its fail-proof, BRAE_CONTROL_RCF_JUMP_IGNORED=1, leaves e's jump at zero: the pair
-    // run as the plain cyclic, the form the row's wrong arm writes
+    // T's signed jump on every face of the pair from the owners' jT (jFaceHost_'s order): the owner's +jT, a cyclic
+    // partner's -jT (jumpCyclicFvPatchField.C:104-108), a cyclicAMI's other side the owner's interpolated and negated
+    // (fixedJumpAMIFvPatchField.C:115-131, jumpCyclicAMIFvPatchField.C:126-132), summed as amiJumpSpreadKernel sums e's
+    void setTJumpPair(const std::vector<scalar>& jT)
+    {
+        const Case& cs = cs_;
+        std::vector<label> offset(cs.patches.size(), -1);
+        label o = 0;
+        for (const CyclicInterface& c : cs.pairs)
+        {
+            offset[static_cast<std::size_t>(c.patch)] = o;
+            o += static_cast<label>(c.faceCells.size());
+        }
+        std::size_t k0 = 0;
+        for (const Case::TJump& J : cs.tJumps)
+        {
+            const std::size_t n = static_cast<std::size_t>(cs.patches[J.patch].size);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                tJumpPair_[static_cast<std::size_t>(jFaceHost_[k0 + i])] = jT[k0 + i];
+                if (!J.ami)
+                {
+                    tJumpPair_[static_cast<std::size_t>(jTwinHost_[k0 + i])] = -jT[k0 + i];
+                }
+            }
+            if (J.ami)
+            {
+                const std::size_t m = static_cast<std::size_t>(cs.patches[J.nbrPatch].size);
+                for (std::size_t q = 0; q < m; ++q)
+                {
+                    scalar v = 0;
+                    for (label k = J.nbrOff[q]; k < J.nbrOff[q + 1]; ++k)
+                    {
+                        const std::size_t s = static_cast<std::size_t>(k);
+                        const std::size_t from = k0 + static_cast<std::size_t>(J.nbrFace[s]);
+                        v += J.nbrW[s]*jT[from];
+                    }
+                    tJumpPair_[static_cast<std::size_t>(offset[J.nbrPatch]) + q] = -v;
+                }
+            }
+            k0 += n;
+        }
+    }
+
+    // energyJump::updateCoeffs (and energyJumpAMI's) on every T jump, on the cells' T given: at
+    // e.correctBoundaryConditions() (:265, the cells' T before thermo.correct()) and at the e matrix's construction (:273,
+    // after it). T's own jump first: held on a fixedJump(AMI), jumpTable at runTime's value on a uniformJump(AMI)
+    // (uniformJumpFvPatchField.C:111-125, uniformJumpAMIFvPatchField.C:107-121, run by Tbp.evaluate() inside the energy
+    // jump's update). Its fail-proof, BRAE_CONTROL_RCF_JUMP_IGNORED=1, leaves e's jump at zero: the pair run as the plain
+    // cyclic (cyclicAMI), the form the row's wrong arm writes
     void updateEnergyJump(const DeviceBuffer<scalar>& T)
     {
         const Case& cs = cs_;
@@ -1712,11 +1902,7 @@ public:
                 jT.push_back(J.uniform ? u : J.jump[static_cast<std::size_t>(i)]);
             }
         }
-        for (std::size_t k = 0; k < jT.size(); ++k)
-        {
-            tJumpPair_[static_cast<std::size_t>(jFaceHost_[k])] = jT[k];
-            tJumpPair_[static_cast<std::size_t>(jTwinHost_[k])] = -jT[k];
-        }
+        setTJumpPair(jT);
         static const bool ignored = std::getenv("BRAE_CONTROL_RCF_JUMP_IGNORED") != nullptr;
         if (ignored)
         {
@@ -1729,7 +1915,7 @@ public:
             jFace_.data(),
             jTwin_.data(),
             cyc_.ownCell.data(),
-            cyc_.nbrCell.data(),
+            cyc_.nbr(),
             cyc_.weights.data(),
             jT_.data(),
             T.data(),
@@ -1737,6 +1923,17 @@ public:
             cs.gas,
             eJump_.data());
         cudaCheck(cudaGetLastError(), "energyJump");
+        if (jNbrN_)
+        {
+            amiJumpSpreadKernel<<<blocksFor(jNbrN_), kTPB>>>(
+                jNbrN_,
+                jNbrTo_.data(),
+                jNbrOff_.data(),
+                jNbrFrom_.data(),
+                jNbrW_.data(),
+                eJump_.data());
+            cudaCheck(cudaGetLastError(), "energyJumpAMI (the other side)");
+        }
     }
     const DeviceBuffer<scalar>* eJump() const { return eJump_.size() ? &eJump_ : nullptr; }
 
@@ -3150,6 +3347,181 @@ public:
             os << key("errorIntegral") << e.errorIntegral << ";\n";
             out[e.name] += os.str();
         }
+        // ...and the opening baffles' entries with the open fraction the last update left
+        // (activeBaffleVelocityFvPatchVectorField.C:292-302,
+        // activePressureForceBaffleVelocityFvPatchVectorField.C:370-383), which a restart's dictionary constructor
+        // reads back (.C:106, :104)
+        for (const activeBaffle::Baffle& b : baffles_)
+        {
+            out[b.name] += activeBaffle::writeEntries(b, precision, key);
+        }
+    }
+
+    // The opening baffles on U (active_baffle_velocity_cpp.cuh): each one's pair and its starting areas, the dictionary
+    // constructor's p.Sf() and the pair's (activeBaffleVelocityFvPatchVectorField.C:96-105,
+    // activePressureForceBaffleVelocityFvPatchVectorField.C:115-124) -- the mesh's areas as read, on a restart too,
+    // which writes none -- the cells whose p its update reads, and its wall's first face on the flat boundary layout
+    // (Case::bPatch; a coupled patch holds none, so a flat index is not a mesh face's offset). rhoCentralControls.cu
+    // refuses what this does not carry (a moving mesh, LTS, RAS, a cyclicACMI, another p or T condition on the wall).
+    void setupActiveBaffles(const PatchFields& pf)
+    {
+        const Case& cs = cs_;
+        baffles_ = activeBaffle::collect(cs.patches, cs.g, pf.U, cs.pairs);
+        if (baffles_.empty())
+        {
+            return;
+        }
+        std::vector<label> cells;
+        for (const activeBaffle::Baffle& b : baffles_)
+        {
+            abSideStart_.push_back(cells.size());
+            const std::vector<label> side = activeBaffle::sideCells(b, cs.patches);
+            cells.insert(cells.end(), side.begin(), side.end());
+            label first = 0;
+            while (first < cs.nB && cs.bPatch[static_cast<std::size_t>(first)] != static_cast<int>(b.wall))
+            {
+                ++first;
+            }
+            const label n = cs.patches[static_cast<std::size_t>(b.wall)].size;
+            if (first + n > cs.nB)
+            {
+                throw std::runtime_error("brae rhoCentralFoam: U patch '" + b.name + "' (" + b.type + "): its wall's "
+                                         "faces are not among the flat boundary faces.");
+            }
+            abWallFlat_.push_back(first);
+            std::printf("  %s on %s: the open fraction moved at :232 of each time step and the areas of the wall and "
+                        "of the pair %s/%s split by it (the device geometry refreshed in place)\n",
+                        b.type.c_str(),
+                        b.name.c_str(),
+                        cs.patches[static_cast<std::size_t>(b.cyclic)].name.c_str(),
+                        cs.patches[static_cast<std::size_t>(b.nbr)].name.c_str());
+        }
+        abSideCells_.copyFrom(cells);
+        abG_ = cs.g;
+    }
+
+    // p at the cells the baffles' updates read, as the step starts: the registered p, which :284-286 of the step before
+    // set to rho/psi (the file's at the first step) and nothing changes before :232. The inviscid step's fused cell
+    // update writes this step's p before it reaches :232, so the values are taken here
+    void gatherBaffleP()
+    {
+        if (baffles_.empty())
+        {
+            return;
+        }
+        deviceGatherIndexed(F_.p, abSideCells_, abSideP_);
+    }
+
+    // The opening baffles' updateCoeffs, at :232's U.correctBoundaryConditions(): the first update of U's patches in a
+    // step (rhoCentralFoam.C:101-221 read U's patch values and update none: the directed interpolates, fvc::grad(U)),
+    // and once a time index (curTimeIndex_, activeBaffleVelocityFvPatchVectorField.C:222,
+    // activePressureForceBaffleVelocityFvPatchVectorField.C:250). The fraction moves by the shared law
+    // (activeBaffle::update) on the p gatherBaffleP took, and the areas of the wall and the pair are split by it into
+    // the mesh's own (activeBaffleVelocityFvPatchVectorField.C:266-283: the wall through its polyPatch slice of
+    // faceAreas, the pair through its fvPatch Sf, slices of the list fvMesh::Sf() is sliced from,
+    // fvMeshGeometry.C:54-69, and each magSf set to mag(Sf)), so every later read of the mesh's Sf and magSf sees them.
+    // This arm holds them in abG_ and refreshes them in place in
+    //   the device mesh's Sf and magSf on the walls' faces: the central fluxes, the gradients, sigmaDotU's patch faces;
+    //   U's, p's and T's boundary magSf, and U's normals, Sf/|Sf| of the new area (fvPatch::nf): the correctors'
+    //   laplacian patch coefficients;
+    //   the pair's Sf and magSf (refreshDeviceCyclicAreas): its fluxes, gradient terms, laplacian and sigmaDotU terms;
+    //   Sf & tauMC and fvc::div(tauMC), which the viscous correctors formed at :221 and OpenFOAM forms at :241 and :252
+    //   (ViscousCorrectors::areasChanged).
+    // Read on the new areas in the step: the U corrector, sigmaDotU and the e corrector (viscous; inviscid, nothing:
+    // its fluxes are formed and sigmaDotU is zero), then the next step's fluxes, gradients and Courant number. What
+    // stays: the cell volumes and centres, the weights, delta coefficients and correction vectors (a static mesh never
+    // recomputes them, and a rescale keeps each face's direction), and the correctors' internal-face laplacian (no
+    // internal face moves). At the first step, and the first after a restart, the fluxes read the mesh's own areas, the
+    // wall's and the pair's whole, as OpenFOAM's do.
+    // CONTROL BRAE_CONTROL_ACTIVE_BAFFLE_FRACTION_FROZEN=1: the fraction held where it starts, the areas split by it
+    // (the rows' wrong form, maxOpenFractionDelta 0). CONTROL BRAE_CONTROL_ACTIVE_BAFFLE_AREAS_UNSCALED=1: the fraction
+    // moves and the areas stay the mesh's own.
+    void updateActiveBaffles(scalar deltaT)
+    {
+        if (baffles_.empty())
+        {
+            return;
+        }
+        static const bool frozen = std::getenv("BRAE_CONTROL_ACTIVE_BAFFLE_FRACTION_FROZEN") != nullptr;
+        static const bool unscaled = std::getenv("BRAE_CONTROL_ACTIVE_BAFFLE_AREAS_UNSCALED") != nullptr;
+        const Case& cs = cs_;
+        const std::vector<scalar> ps = abSideP_.host();
+        bool moved = false;
+        for (std::size_t k = 0; k < baffles_.size(); ++k)
+        {
+            const bool now = activeBaffle::update(baffles_[k],
+                                                  abTimeIndex_,
+                                                  deltaT,
+                                                  ps.data() + abSideStart_[k],
+                                                  cs.patches,
+                                                  frozen);
+            moved = moved || now;
+        }
+        if (!moved || unscaled)
+        {
+            return;
+        }
+        for (const activeBaffle::Baffle& b : baffles_)
+        {
+            activeBaffle::setAreas(b, cs.patches, abG_);
+        }
+        const auto put = [](
+            DeviceBuffer<scalar>& d,
+            std::size_t offset,
+            const std::vector<scalar>& v)
+        {
+            if (v.empty()) return;
+            if (offset + v.size() > d.size())
+            {
+                throw std::runtime_error("brae rhoCentralFoam: an opening baffle's areas fall outside a device array "
+                                         "they refresh.");
+            }
+            cudaCheck(cudaMemcpy(d.data() + offset, v.data(), v.size()*sizeof(scalar), cudaMemcpyHostToDevice),
+                      "active baffle areas");
+        };
+        for (std::size_t k = 0; k < baffles_.size(); ++k)
+        {
+            const FvPatch& W = cs.patches[static_cast<std::size_t>(baffles_[k].wall)];
+            const std::size_t n = static_cast<std::size_t>(W.size);
+            std::vector<scalar> sx(n), sy(n), sz(n), ms(n), nx(n), ny(n), nz(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(W.start) + i;
+                const vector sf = abG_.Sf()[f];
+                const scalar mg = abG_.magSf()[f];
+                sx[i] = sf.x;
+                sy[i] = sf.y;
+                sz[i] = sf.z;
+                ms[i] = mg;
+                // deviceBoundaryGeometry's normal, Sf/magSf by division (fvPatch::nf)
+                nx[i] = mg > 0 ? sf.x/mg : 0.0;
+                ny[i] = mg > 0 ? sf.y/mg : 0.0;
+                nz[i] = mg > 0 ? sf.z/mg : 0.0;
+            }
+            const std::size_t bnd = static_cast<std::size_t>(abWallFlat_[k]);
+            const std::size_t all = static_cast<std::size_t>(cs.nIF) + bnd;
+            put(dm_.Sfx, all, sx);
+            put(dm_.Sfy, all, sy);
+            put(dm_.Sfz, all, sz);
+            put(dm_.magSf, all, ms);
+            for (int c = 0; c < 3; ++c)
+            {
+                put(dbU_.comp[c].magSf, bnd, ms);
+            }
+            put(dbU_.nx, bnd, nx);
+            put(dbU_.ny, bnd, ny);
+            put(dbU_.nz, bnd, nz);
+            put(dbP_.magSf, bnd, ms);
+            put(dbT_.magSf, bnd, ms);
+        }
+        if (cyc_.n)
+        {
+            refreshDeviceCyclicAreas(cyc_, cs.pairs, abG_, cs.patches);
+        }
+        if (vis_)
+        {
+            vis_->areasChanged();
+        }
     }
 
     // partialSlip's and fixedNormalSlip's descriptor (the shared boundary's symMask-2 faces, transformSlipComponents) from
@@ -3454,6 +3826,8 @@ public:
                                                 dm_.V.data(), Fx, S, coCell_.data(), divPhiEp_.data(), rDT, V0());
         cudaCheck(cudaGetLastError(), "rhoCentral momentum");
         if (nB) switchInletOutlet();
+        // :232, the opening baffles' update, after :221's tauMC and before the U corrector reads the areas it moves
+        updateActiveBaffles(deltaT);
         codedEvaluate(true);                                                  // :232, the coded U patches' evaluate
         evaluateU(true);                                                      // :232
         keepOutletMachUOld();                                                 // the U solve's ddt creates U's old level
@@ -3874,6 +4248,10 @@ private:
     // T's jumps across the pair (setupEnergyJumps): the owner faces' places and their partners', T's jump on the owner
     // faces at the last update, and e's and T's signed jumps on every face of the pair (zero off a jump)
     std::vector<label> jFaceHost_, jTwinHost_;
+    // ...and a cyclicAMI jump's other side: its faces' places, and their stencils over the owner faces' places
+    int jNbrN_ = 0;
+    DeviceBuffer<label> jNbrTo_, jNbrOff_, jNbrFrom_;
+    DeviceBuffer<scalar> jNbrW_;
     DeviceBuffer<label> jFace_, jTwin_;
     DeviceBuffer<scalar> jT_, eJump_;
     std::vector<scalar> tJumpPair_;
@@ -4064,6 +4442,17 @@ private:
     int* hostStatus_ = nullptr;   // each pending step's deltaT, which its Courant numbers are scaled by
     int pending_ = 0;
     std::size_t bytes_ = 0;
+    // activeBaffleVelocity and activePressureForceBaffleVelocity on U (setupActiveBaffles, updateActiveBaffles): each
+    // baffle's state and starting areas, the cells whose p an update reads (both sides of each pair, in order,
+    // abSideStart_ the first of each baffle's) and p there as the step starts, this arm's copy of the face areas the
+    // updates move (abG_, the case's g), each wall's first flat boundary face, and the step's time index
+    std::vector<activeBaffle::Baffle> baffles_;
+    std::vector<std::size_t> abSideStart_;
+    DeviceBuffer<label> abSideCells_;
+    DeviceBuffer<scalar> abSideP_;
+    FvGeometry abG_;
+    std::vector<label> abWallFlat_;
+    long abTimeIndex_ = 0;
 };
 
 } // namespace

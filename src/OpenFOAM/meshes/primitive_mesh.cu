@@ -78,7 +78,10 @@ struct FastScan
     }
 };
 
-constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D35;   // "CFM5"
+constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D36;   // "CFM6"
+// Bumped CFM5 -> CFM6 when the record gained what readBoundary keeps and the record dropped: the mapped patches' sampling
+// (sampleMode, sampleRegion, samplePatch, offsetMode, offset, the unread key) and coupleGroup, and a translational
+// cyclicAMI's separationVector. A warm run read a different boundary than the cold one that wrote the cache.
 // Bumped CFM4 -> CFM5 when PatchInfo gained nTransforms/nSectors for cyclicPeriodicAMI.
 // Bumped again (CFM3 -> CFM4) when PatchInfo gained periodicPatch/maxIter/matchTolerance for
 // cyclicPeriodicAMI -- same reason.
@@ -117,6 +120,15 @@ bool rstr(std::FILE* f, std::string& s)
 
 void PrimitiveMesh::writeBinary(const std::string& path) const
 {
+    // A cyclicACMI's `scale` is a Function1 or a coded PatchFunction1, which the record does not hold: no cache for such
+    // a mesh, so every run parses its boundary (a warm one ran the interface at its geometric overlap alone)
+    for (const PatchInfo& p : patches_)
+    {
+        if (!p.acmiScale.empty() || p.acmiScaleCoded)
+        {
+            return;
+        }
+    }
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return;
     unsigned magic = BRAE_MESH_CACHE_MAGIC;
@@ -149,6 +161,21 @@ void PrimitiveMesh::writeBinary(const std::string& path) const
         wstr(f, p.transform);
         std::fwrite(&p.rotationAxis, sizeof(p.rotationAxis), 1, f);
         std::fwrite(&p.rotationCentre, sizeof(p.rotationCentre), 1, f);
+        // CONTROL BRAE_CONTROL_MESH_CACHE_DROP_MAPPED=1: these written as a default PatchInfo's, the layout kept, so a warm
+        // read loses them as the CFM5 record did
+        static const bool dropMapped = std::getenv("BRAE_CONTROL_MESH_CACHE_DROP_MAPPED") != nullptr;
+        const PatchInfo none;
+        const PatchInfo& q = dropMapped ? none : p;
+        std::fwrite(&q.separationVector, sizeof(q.separationVector), 1, f);
+        std::fwrite(&q.hasSeparationVector, sizeof(q.hasSeparationVector), 1, f);
+        wstr(f, q.mappedSampleMode);
+        wstr(f, q.mappedSampleRegion);
+        wstr(f, q.mappedSamplePatch);
+        wstr(f, q.mappedOffsetMode);
+        wstr(f, q.mappedCoupleGroup);
+        std::fwrite(&q.mappedOffset, sizeof(q.mappedOffset), 1, f);
+        std::fwrite(&q.hasMappedOffset, sizeof(q.hasMappedOffset), 1, f);
+        wstr(f, q.mappedOther);
     }
     std::fclose(f);
 }
@@ -185,7 +212,17 @@ bool PrimitiveMesh::loadBinary(const std::string& path)
             }
             ok = ok && rstr(f, p.transform)
                  && std::fread(&p.rotationAxis, sizeof(p.rotationAxis), 1, f) == 1
-                 && std::fread(&p.rotationCentre, sizeof(p.rotationCentre), 1, f) == 1;
+                 && std::fread(&p.rotationCentre, sizeof(p.rotationCentre), 1, f) == 1
+                 && std::fread(&p.separationVector, sizeof(p.separationVector), 1, f) == 1
+                 && std::fread(&p.hasSeparationVector, sizeof(p.hasSeparationVector), 1, f) == 1
+                 && rstr(f, p.mappedSampleMode)
+                 && rstr(f, p.mappedSampleRegion)
+                 && rstr(f, p.mappedSamplePatch)
+                 && rstr(f, p.mappedOffsetMode)
+                 && rstr(f, p.mappedCoupleGroup)
+                 && std::fread(&p.mappedOffset, sizeof(p.mappedOffset), 1, f) == 1
+                 && std::fread(&p.hasMappedOffset, sizeof(p.hasMappedOffset), 1, f) == 1
+                 && rstr(f, p.mappedOther);
             if (!ok) break;
             readCyclicAlias(p);
         }
@@ -583,10 +620,28 @@ void PrimitiveMesh::read(
         std::error_code ec;
         namespace fs = std::filesystem;
         const std::string ownerPath = facesDir + "/owner";
+        // ...and newer than the boundary file, which a patch edit rewrites alone (changeDictionary, a hand edit of a
+        // patch's type or sampling): a cache older than it holds the patches as they were. CONTROL
+        // BRAE_CONTROL_MESH_CACHE_OWNER_ONLY=1: owner alone decides, as before
+        static const bool ownerOnly = std::getenv("BRAE_CONTROL_MESH_CACHE_OWNER_ONLY") != nullptr;
+        const std::string boundaryPath = boundaryDir + "/boundary";
+        const bool boundaryOlder = ownerOnly || !fs::exists(boundaryPath, ec)
+                                || fs::last_write_time(cachePath, ec) >= fs::last_write_time(boundaryPath, ec);
         if (fs::exists(cachePath, ec) && fs::exists(ownerPath, ec)
             && fs::last_write_time(cachePath, ec) >= fs::last_write_time(ownerPath, ec)
+            && boundaryOlder
             && loadBinary(cachePath))
-            return;                                          // warm: reloaded from cache
+        {
+            // said once a process: the patches a warm run holds are the cache's, not the boundary file's
+            // (tests/bc_rows/defx_mesh_cache.py reads this line to know the warm run took this branch)
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                std::printf("brae: mesh read from its binary cache %s\n", cachePath.c_str());
+            }
+            return;
+        }
     }
     const bool writeCache = std::getenv("BRAE_MESH_CACHE") != nullptr;   // write only when asked
     readPoints(pointsDir);

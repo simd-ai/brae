@@ -90,3 +90,17 @@ foreach(_case rhoBox damBreak shockTube)
     set_tests_properties(default_path_determinism_${_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                          LABELS default-path ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 endforeach()
+
+# THE MESH CACHE ON A MAPPED MESH (tests/bc_rows/defx_mesh_cache.py): a row's case through `brae -case` twice, the mesh
+# cache cold (BRAE_MESH_CACHE=1 writes it) and then warm (the cache read in place of the ASCII mesh), every file written
+# byte-identical and each run within the row's own bound of OpenFOAM: a mappedPatch's offset (simpleFoam/mapped), a
+# cyclicAMI's separationVector (simpleFoam/cyclicAMI), a mappedWall pair's samplePatch from createBaffles
+# (rhoSimpleFoam's coupled baffle). The cache held none of them. Its control is BRAE_CONTROL_MESH_CACHE_DROP_MAPPED=1.
+# pimpleFoam is not among them: its runs are not bit-reproducible (the determinism block above).
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME default_path_mesh_cache_mapped_rows
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/defx_mesh_cache.py
+                 simpleFoam/mapped simpleFoam/cyclicAMI rhoSimpleFoam/compressible-turbulentTemperatureCoupledBaffleMixed)
+set_tests_properties(default_path_mesh_cache_mapped_rows PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                     LABELS default-path)

@@ -7,6 +7,7 @@
 #include "function1.cuh"   // cyclicACMI `scale`: the interface open-area fraction as a function of time
 #include "codedPatchFunction1.cuh"   // ...or a per-face coded one
 #include "foam_token_reader.cuh"
+#include <cstdlib>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -184,6 +185,28 @@ public:
         const std::string& type)
     {
         patches_.at(i).type = type;
+    }
+
+    // A mappedWall is a wall: mappedWallPolyPatch derives from wallPolyPatch (mappedWallPolyPatch.H:60-63) and
+    // mappedWallFvPatch from wallFvPatch (mappedWallFvPatch.H:52-54), so OpenFOAM's wall distance (findPatchIDs
+    // <wallPolyPatch>, wallDist.C:145, isA in polyBoundaryMeshTemplates.C:39), the wall functions' check (isA<wallFvPatch>,
+    // nutWallFunctionFvPatchScalarField.C:47) and the turbulence models take it as one. brae keys those on type `wall`
+    // and ran it as a plain patch. A solver that runs one calls this after its mesh read; meshType keeps `mappedWall`
+    // for what samples through it and what is written. rhoCentralFoam refuses a mappedWall by name instead
+    // (rhoCentralControls.cu) and does not call it. CONTROL BRAE_CONTROL_MAPPED_WALL_AS_PATCH=1: left as read, as before
+    void runMappedWallsAsWalls()
+    {
+        if (std::getenv("BRAE_CONTROL_MAPPED_WALL_AS_PATCH") != nullptr)
+        {
+            return;
+        }
+        for (PatchInfo& p : patches_)
+        {
+            if (p.type == "mappedWall")
+            {
+                p.type = "wall";
+            }
+        }
     }
 
     label faceSize(label f)  const { return faceOffsets_[f + 1] - faceOffsets_[f]; }

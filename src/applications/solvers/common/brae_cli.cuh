@@ -328,10 +328,11 @@ inline std::vector<Capability> capabilities()
         const bool thermal = isThermalPatchType(t);
         if (thermal) note = "on T only, recomputed where the energy equation updates T's patches; refused by the other "
                             "solvers";
-        // the coupled thermal conditions and fixedRho: rhoSimpleFoam's default path only (thermalCouplingCarried,
-        // fixedRhoCarried)
-        if (isThermalCouplingType(t)) note = "on T under rhoSimpleFoam only, the baffle pair in one mesh; refused by the "
-                                             "other solvers";
+        // the coupled thermal conditions: rhoSimpleFoam's default path and rhoCentralFoam's CUDA arm
+        // (thermalCouplingCarried); fixedRho: rhoSimpleFoam's default path only (fixedRhoCarried)
+        const bool coupledThermal = isThermalCouplingType(t);
+        if (coupledThermal) note = "on T only, the baffle pair in one mesh; rhoCentralFoam on a laminar case; refused by "
+                                   "the other solvers";
         if (t == "fixedRho") note = "on rho under rhoSimpleFoam only, its value held; refused by the other solvers";
         // maxwellSlipU: recomputed at U's updates by rhoSimpleFoam's driver; rhoCentralFoam builds its own
         const bool maxwell = t == "maxwellSlipU";
@@ -378,15 +379,16 @@ inline std::vector<Capability> capabilities()
         const bool alphatThermal = t == "compressible::alphatJayatillekeWallFunction" || t == "convectiveHeatTransfer";
         if (alphatThermal) note = "on alphat only, set at correctNut by rhoSimpleFoam's driver and rhoCentralFoam's "
                                   "compressible RAS closure; refused by the other solvers";
-        // the opening baffles: their open fraction and areas moved by DeviceSimpleSolver and interFoam's device loop
-        // (GenericUpdateScope)
+        // the opening baffles: their open fraction and areas moved by DeviceSimpleSolver, interFoam's device loop and
+        // rhoCentralFoam's CUDA arm (GenericUpdateScope)
         const bool openingBaffle = t == "activeBaffleVelocity" || t == "activePressureForceBaffleVelocity";
-        if (openingBaffle) note = "on U only, on a wall over a cyclic pair, on a static mesh; interFoam laminar only; "
-                                 "refused by rhoCentralFoam";
+        if (openingBaffle) note = "on U only, on a wall over a cyclic pair, on a static mesh; interFoam and "
+                                 "rhoCentralFoam laminar only";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
                         refused ? "" : (swirl ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
-                                     : openingBaffle ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
+                                     : openingBaffle ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : alphatThermal ? "rhoSimpleFoam rhoCentralFoam"
+                                     : coupledThermal ? "rhoSimpleFoam rhoCentralFoam"
                                      : simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : pid ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : (wallFnInter && wallFnCentral)
@@ -990,8 +992,10 @@ inline int checkCommand(int argc, char** argv)
                 // the thermal conditions: built only where the driver recomputes them (thermalPatchesCarried)
                 const bool thermal = isThermalPatchType(t.second)
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T");
-                // ...and the coupled thermal conditions on T and fixedRho on rho, under rhoSimpleFoam only
-                const bool coupledThermal = (isThermalCouplingType(t.second) && (app != "rhoSimpleFoam" || field != "T"))
+                // ...and the coupled thermal conditions on T, under rhoSimpleFoam and rhoCentralFoam, and fixedRho on rho,
+                // under rhoSimpleFoam only
+                const bool coupledThermal = (isThermalCouplingType(t.second)
+                                             && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T"))
                                          || (t.second == "fixedRho" && (app != "rhoSimpleFoam" || field != "rho"));
                 // ...and maxwellSlipU, on U where rhoSimpleFoam's driver recomputes it or rhoCentralFoam builds its own
                 const bool maxwell = t.second == "maxwellSlipU"
@@ -1006,12 +1010,12 @@ inline int checkCommand(int argc, char** argv)
                                 && ((app != "simpleFoam" && app != "pimpleFoam" && app != "interFoam"
                                      && app != "rhoSimpleFoam")
                                     || field != "U");
-                // ...and the opening baffles, on U where DeviceSimpleSolver or interFoam's device loop moves their
-                // areas (carriesActiveBaffle)
+                // ...and the opening baffles, on U where DeviceSimpleSolver, interFoam's device loop or
+                // rhoCentralFoam's CUDA arm moves their areas (carriesActiveBaffle)
                 const bool openingBaffle = (t.second == "activeBaffleVelocity"
                                            || t.second == "activePressureForceBaffleVelocity")
                                        && ((app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam"
-                                            && app != "interFoam")
+                                            && app != "interFoam" && app != "rhoCentralFoam")
                                            || field != "U");
                 if (!known || always || frozen || advective || thermal || coupledThermal || maxwell || machPair
                     || wallFnScoped || swirl || alphatThermal || openingBaffle)
@@ -1026,8 +1030,10 @@ inline int checkCommand(int argc, char** argv)
                                                             "the synthetic-turbulence inlets: "
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
-                                              : coupledThermal ? " is ported under rhoSimpleFoam only (the coupled "
-                                                                 "thermal conditions on T, fixedRho on rho)"
+                                              : coupledThermal ? (t.second == "fixedRho"
+                                                                      ? " is ported for rho under rhoSimpleFoam only"
+                                                                      : " is ported for T under rhoSimpleFoam and "
+                                                                        "rhoCentralFoam only")
                                               : alphatThermal ? " is ported for alphat under rhoSimpleFoam and "
                                                                 "rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
@@ -1039,7 +1045,7 @@ inline int checkCommand(int argc, char** argv)
                                               : swirl ? " is ported for U under simpleFoam, pimpleFoam, rhoSimpleFoam and "
                                                         "interFoam only"
                                               : openingBaffle ? " is ported for U under simpleFoam, pimpleFoam, "
-                                                               "rhoSimpleFoam and interFoam only"
+                                                               "rhoSimpleFoam, interFoam and rhoCentralFoam only"
                                               : wallFnScoped ? (t.second == "atmEpsilonWallFunction"
                                                                     ? " is ported under simpleFoam, pimpleFoam, "
                                                                       "rhoSimpleFoam and interFoam only"

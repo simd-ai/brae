@@ -527,14 +527,28 @@ def b_mixing_length(field, typ):
 # ---------------------------------------------------------------------------------------------------------------------
 # coupled patches, the wedge
 
-def sin_profile(u):
-    """the inlet velocity varying with height, periodic over it: the shear the periodic pair carries across"""
+def sin_profile(u, phase=None):
+    """the inlet velocity varying with height, periodic over it: the shear the periodic pair carries across; `phase`
+    (radians) moves its crest and trough off the mesh's faces"""
     import math
 
     def entry(centres):
+        if phase is None:
+            return 'type fixedValue; value %s;' % fixtures.nonuniform(
+                [(u * (1 + 0.4 * math.sin(2 * math.pi * c[1] / fixtures.H)), 0.0, 0.0) for c in centres])
         return 'type fixedValue; value %s;' % fixtures.nonuniform(
-            [(u * (1 + 0.4 * math.sin(2 * math.pi * c[1] / fixtures.H)), 0.0, 0.0) for c in centres])
+            [(u * (1 + 0.4 * math.sin(2 * math.pi * c[1] / fixtures.H + phase)), 0.0, 0.0) for c in centres])
     return entry
+
+
+# rhoCentralFoam's cyclic pair profile: its crest and trough a quarter cell from the nearest face and the nearest cell
+# centre. Unshifted, the crest (y = H/4) and trough (3H/4) fall on faces, so the two cells either side hold one value
+# to round-off and vanLeer's r (NVDTVD.H, gradf about 0) takes its sign from round-off there: OpenFOAM against itself
+# with the inlet U moved by 1e-12 grew from 3.3e-12 at step 15 to 1.1e-05 at step 29 in cells (0,3)-(0,4), and read
+# 2.633e-04 (p internal) at step 200 (2.708e-04 with the internal T moved instead). Shifted, the same checks read
+# 1.069e-12 and 6.152e-13 on cyclic, cyclicSlip and nonuniformTransformCyclic, the pair and its cut 1.066e-01 apart,
+# under the fixture's own vanLeer reconstruction (fixtures.py), measured on local OpenFOAM v2412
+SUPERSONIC_PAIR_PHASE = 2 * 3.141592653589793 * 0.25 / fixtures.NY
 
 
 def b_cyclic_like(typ):
@@ -554,7 +568,8 @@ def b_cyclic_like(typ):
                 extra['p_solver'] = 'PCG'
             return arms, extra
         a, b2 = 'top', 'bottom'
-        e = constraint(base, a, typ) + constraint(base, b2, typ) + [('U', 'inlet', sin_profile(u_speed(fx)))]
+        phase = SUPERSONIC_PAIR_PHASE if fx['fluid'] == 'supersonic' else None
+        e = constraint(base, a, typ) + constraint(base, b2, typ) + [('U', 'inlet', sin_profile(u_speed(fx), phase))]
         w = open_patch(base, fx, a, 'type slip;') + open_patch(base, fx, b2, 'type slip;')
         types = {a: '%s; neighbourPatch %s' % (typ, b2), b2: '%s; neighbourPatch %s' % (typ, a)}
         arms = [arm('U_pair', 'U', a, e, w, types, {a: 'patch', b2: 'patch'})]

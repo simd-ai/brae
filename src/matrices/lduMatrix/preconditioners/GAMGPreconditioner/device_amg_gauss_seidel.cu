@@ -571,6 +571,7 @@ struct HostGSCache
     std::vector<label>  cycOwn, cycNbr, amiOwn, amiOff, amiNbr;
     std::vector<scalar> cycCoeff[GS_FUSED_MAX], amiW, amiIfc[GS_FUSED_MAX];
     std::vector<scalar> cycJump[GS_FUSED_MAX];
+    std::vector<scalar> amiJump[GS_FUSED_MAX];
 };
 __global__ void hostGsNormK(int n, const scalar* __restrict__ sum, const scalar* __restrict__ nf, scalar* __restrict__ out)
 {
@@ -605,6 +606,7 @@ struct HostGSInterface
     const label*  amiNbr = nullptr;
     const scalar* amiW = nullptr;
     const scalar* amiIfc = nullptr;
+    const scalar* amiJump = nullptr;      // already signed, per source face (DeviceLduView::amiJump); the operand is psi
 };
 
 void hostSweep(
@@ -639,6 +641,12 @@ void hostSweep(
             for (label k = ifc->amiOff[i]; k < ifc->amiOff[i + 1]; ++k)
             {
                 acc += ifc->amiW[k]*psi[ifc->amiNbr[k]];
+            }
+            // ...and a jump cyclicAMI's jump, subtracted from the interpolated value on psi itself
+            // (jumpCyclicAMIFvPatchFields.C:63-86)
+            if (ifc->amiJump)
+            {
+                acc -= ifc->amiJump[i];
             }
             bPrime[ifc->amiOwn[i]] -= ifc->amiIfc[i]*acc;
         }
@@ -777,6 +785,13 @@ void hostSymGaussSeidelFused(
             c.amiIfc[k].resize((std::size_t)nAmi);
             cudaMemcpyAsync(c.amiIfc[k].data(), comps[k].A->amiIfc, (std::size_t)nAmi*sizeof(scalar),
                             cudaMemcpyDeviceToHost, cudaStreamPerThread);
+            c.amiJump[k].clear();
+            if (comps[k].A->amiJump)
+            {
+                c.amiJump[k].resize((std::size_t)nAmi);
+                cudaMemcpyAsync(c.amiJump[k].data(), comps[k].A->amiJump, (std::size_t)nAmi*sizeof(scalar),
+                                cudaMemcpyDeviceToHost, cudaStreamPerThread);
+            }
         }
     }
     scalar nf[GS_FUSED_MAX], init[GS_FUSED_MAX], fin[GS_FUSED_MAX];
@@ -860,6 +875,7 @@ void hostSymGaussSeidelFused(
             ifc.amiNbr = c.amiNbr.data();
             ifc.amiW = c.amiW.data();
             ifc.amiIfc = c.amiIfc[k].data();
+            ifc.amiJump = c.amiJump[k].empty() ? nullptr : c.amiJump[k].data();
             const bool haveIfc = (nCyc > 0 || nAmi > 0);
             const auto sweeps = [=, &topo]()
             {

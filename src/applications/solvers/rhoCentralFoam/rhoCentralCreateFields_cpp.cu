@@ -84,6 +84,11 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         // T's thermal conditions (Case::thermal) are built as what they are between updates; the CUDA arm recomputes them
         // (rhoCentralStep.cu, updateThermalPatches) and the host reference refuses them (rhoCentralFoam.cu)
         ThermalPatchScope carried;
+        // ...and the coupled ones of unit TBAF (thermalBaffle1D, turbulentTemperatureCoupledBaffleMixed,
+        // turbulentTemperatureRadCoupledMixed, humidityTemperatureCoupledMixed): built as the mixed patch they are between
+        // updates, holding the file's value until the first, :265's (fv_patch_field.cuh); the CUDA arm samples the other
+        // side of each pair there and at the e matrix's construction
+        ThermalCouplingScope coupled;
         // ...and fixedMeanOutletInlet, whose refValue the CUDA arm holds to the mean at each Tw.evaluate() (Case::fmT,
         // updateFixedMeanT) and whose switch is T's inletOutlet one (cs.ioT)
         GenericUpdateScope carriedMean(carriesFixedMeanOutletInlet);
@@ -115,8 +120,10 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         // isGenericUpdateU; rhoCentralStep.cu, updateGenericU and evaluateFluxCorrectedU); the host reference refuses them.
         // supersonicFreestream is built as the mixed it is between updates, its refValue the file's value and its
         // valueFraction 1 (supersonicFreestreamFvPatchVectorField.C:76-84); the CUDA arm sets both at :232 (Case::ssfU)
+        // The opening baffles are built with their dictionary's open fraction, which the CUDA arm moves at :232 with
+        // the areas of the wall and the pair (updateActiveBaffles)
         GenericUpdateScope carried(carriesRotatingPiov | carriesFluxCorrectedVelocity | carriesFixedShearStress
-                                   | carriesPressurePIDControl | carriesSupersonicFreestream);
+                                   | carriesPressurePIDControl | carriesSupersonicFreestream | carriesActiveBaffle);
         pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
     }
     s.p = pf.p.internal;

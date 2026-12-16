@@ -836,6 +836,19 @@ void ViscousCorrectors::beginStep(const DeviceFields& F, const DeviceVectorBound
     deviceBoundaryGradU(dm_, dbU, F.Ux, F.Uy, F.Uz, gradU_, gradB_, bv);
     deviceScaledDev2T(nC_, gradU_, muC_, tauC_);
     deviceScaledDev2T(nB_, gradB_, muB_, tauB_);
+    formTauFluxes();
+}
+
+// The opening baffles moved the areas of their walls and pairs at :232 (rhoCentralStep.cu, updateActiveBaffles), after
+// :221's tauMC and before the two reads of it that take the mesh's Sf: fvc::div(tauMC) at :241 and
+// fvc::dotInterpolate(mesh.Sf(), tauMC) at :252. tauMC is kept; its face field is formed again on the new areas
+void ViscousCorrectors::areasChanged()
+{
+    formTauFluxes();
+}
+
+void ViscousCorrectors::formTauFluxes()
+{
     // fvc::div(tauMC) (Gauss linear: surfaceIntegrate(dotInterpolate(Sf, tauMC))) and sigmaDotU's Sf & tauMC_f: the
     // same face field, from the same tauMC
     deviceDotInterpolateSf(dm_, tauC_, tauB_, dTau_, dTauB_);

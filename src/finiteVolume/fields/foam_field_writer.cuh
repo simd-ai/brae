@@ -421,6 +421,19 @@ inline void writeWallFunctionEntries(
         }
         return;
     }
+    // compressible::alphatWallFunction writes its Prt where it differs from 0.85 (alphatWallFunctionFvPatchScalarField.C
+    // :131-136, writeEntryIfDifferent), and its dictionary constructor reads it back with that default (:76). Dropped,
+    // a restart from brae's own write ran alphat_w = rho_w nut_w/0.85 where the case had said otherwise. CONTROL
+    // BRAE_CONTROL_ALPHAT_PRT_DROPPED=1: not written, as before
+    if (d.type == "compressible::alphatWallFunction" || d.type == "alphatWallFunction")
+    {
+        static const bool dropped = std::getenv("BRAE_CONTROL_ALPHAT_PRT_DROPPED") != nullptr;
+        if (!dropped && d.Prt != scalar(0.85))
+        {
+            os << "        Prt             " << d.Prt << ";\n";
+        }
+        return;
+    }
     const bool omega = d.type == "omegaWallFunction";
     const bool epsilon = d.type == "epsilonWallFunction";
     // atmNutWallFunction and atmNutUWallFunction write nutWallFunction's entries too (their write() calls it first,

@@ -109,13 +109,21 @@ struct Case
     // (energyJumpFvPatchScalarField.C:95-130). The owner (cyclicPolyPatch::owner, the lower patch index) holds T's jump:
     // fixedJump's `jump` (fixedJumpFvPatchField.C:67-100), or uniformJump's jumpTable at the update's time
     // (uniformJumpFvPatchField.C:111-125); the other side's is its negative (jumpCyclicFvPatchField.C:104-108)
+    // ...and fixedJumpAMI and uniformJumpAMI on T across a cyclicAMI: e's jump an energyJumpAMI (basicThermo.C:226-229),
+    // the owner's from its own faces' T_b and p_b (energyJumpAMIFvPatchScalarField.C:95-128), the other side's the
+    // owner's AMI-interpolated onto it (fixedJumpAMIFvPatchField.C:115-131), negated in its patchNeighbourField
+    // (jumpCyclicAMIFvPatchField.C:126-132) -- T's jump likewise
     struct TJump
     {
         std::size_t patch = 0;          // the owner side
         std::size_t nbrPatch = 0;
         bool uniform = false;
-        std::vector<scalar> jump;       // fixedJump: one value per face
-        Function1 table;                // uniformJump
+        std::vector<scalar> jump;       // fixedJump(AMI): one value per face
+        Function1 table;                // uniformJump(AMI)
+        bool ami = false;
+        // a jump cyclicAMI's other side, face by face: its stencil over the owner's faces (offsets, owner face, weight)
+        std::vector<label> nbrOff, nbrFace;
+        std::vector<scalar> nbrW;
     };
     std::vector<TJump> tJumps;
 
@@ -267,7 +275,8 @@ struct Case
     bool Tgradient = false, Tmixed = false;
     // the thermal conditions on T (thermal_patch_fields.cuh): wallHeatTransfer, externalWallHeatFluxTemperature,
     // lumpedMassWallTemperature and totalFlowRateAdvectiveDiffusive (mixed, in Tmixed), inletOutletTotalTemperature (an
-    // inletOutlet, in ioT), each with its first face in the flat boundary arrays. The CUDA arm recomputes them where
+    // inletOutlet, in ioT), each with its first face in the flat boundary arrays; and the coupled ones of unit TBAF
+    // (mixed, in Tmixed), each with its pair resolved (thermal_coupling.cuh). The CUDA arm recomputes them where
     // OpenFOAM's updateCoeffs runs; the host reference refuses them
     std::vector<ThermalPatch> thermal;
     // flowRateInletVelocity on U, the volumetric form: the CUDA arm sets its value at the first U.correctBC (:232)

@@ -116,13 +116,14 @@ def b_fan(fx, base):
     return [baffle_arm(fx, pf, jump, 'type cyclic;')], dict(BAFFLES)
 
 
-def ami_arm(fx, base, right):
+def ami_arm(fx, base, right, field=None):
     """the cyclicAMI cut of rows_coupled.py, every field cyclicAMI on it but the pressure, which takes `right` on the
     owner `ami_a` (with its jump) and on `ami_b`; the wrong form a plain cyclicAMI there too"""
-    pf = rows.pressure(fx)
+    # `field`: the jump's field where it is not the pressure (rhoCentralFoam's T, t_jump says why)
+    pf = field or rows.pressure(fx)
     e = rows_coupled.values(base, 'ami_a', 'cyclicAMI') + rows_coupled.values(base, 'ami_b', 'cyclicAMI')
     e = [x for x in e if x[0] != pf]
-    level = p_level(fx, base)
+    level = base[pf]['internal']
     owner, other = right
     e += [(pf, 'ami_a', owner + ' value %s;' % level), (pf, 'ami_b', other + ' value %s;' % level)]
     if fx['fluid'] == 'twoPhase':
@@ -153,6 +154,13 @@ def b_fixed_jump_ami(fx, base):
     """a fixed pressure jump across the cyclicAMI cut, 20 % of the dynamic head: the owner's `jump` read
     (fixedJumpAMIFvPatchField.C:57-78), the neighbour's the owner's interpolated (:106-134), subtracted after the AMI's
     interpolation (jumpCyclicAMIFvPatchField.C:96-133). Wrong: the cut a plain cyclicAMI"""
+    if fx['app'] == 'rhoCentralFoam':
+        # on T, as b_fixed_jump's arm: a jump on p never reaches rhoCentralFoam's fluxes (t_jump); heBoundaryTypes gives e
+        # an energyJumpAMI on a fixedJumpAMI T patch (basicThermo.C:226-229)
+        j = -t_jump(base)
+        right = ('type fixedJumpAMI; patchType cyclicAMI; jump uniform %r;' % j,
+                 'type fixedJumpAMI; patchType cyclicAMI;')
+        return [ami_arm(fx, base, right, 'T')]
     j = -0.2 * head(fx)
     right = ('type fixedJumpAMI; patchType cyclicAMI; jump uniform %r;' % j, 'type fixedJumpAMI; patchType cyclicAMI;')
     return [ami_arm(fx, base, right)]
@@ -168,6 +176,12 @@ def b_uniform_jump_ami(fx, base):
     """the AMI cut's jump as a Function1 of time (uniformJumpAMIFvPatchField.C:107-121), zero until the first update
     (its constructor starts fixedJumpAMI's jump at zero, :59-79): a ramp from 0 at the start to 40 % of the dynamic
     head at the end, so the restart reads the time. Wrong: the cut a plain cyclicAMI"""
+    if fx['app'] == 'rhoCentralFoam':
+        # on T, the same ramp to twice the fixed jump at the end, as rows_baffles.b_uniform_jump's arm
+        j = -2 * t_jump(base)
+        right = ('type uniformJumpAMI; patchType cyclicAMI; jumpTable table ((0 0) (%r %r));' % (t_end(fx), j),
+                 'type uniformJumpAMI; patchType cyclicAMI;')
+        return [ami_arm(fx, base, right, 'T')]
     j = -0.4 * head(fx)
     right = ('type uniformJumpAMI; patchType cyclicAMI; jumpTable table ((0 0) (%r %r));' % (t_end(fx), j),
              'type uniformJumpAMI; patchType cyclicAMI;')

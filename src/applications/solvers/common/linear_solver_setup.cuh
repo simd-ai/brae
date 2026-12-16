@@ -21,6 +21,7 @@
 #include <regex>
 #include "foam_dict.cuh"
 #include "brae_notice.cuh"   // noticeApproximated / noticeIgnored
+#include "solution_relaxation.cuh"   // fieldRelaxation, equationRelaxation: solution.C's lookup
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -898,8 +899,25 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     const FoamDict* rf  = fvSolution.subDict("relaxationFactors");
     const FoamDict* eqs = rf ? rf->subDict("equations") : nullptr;
     // B1: the pressure EQUATION relaxation, distinct from the pressure FIELD relaxation in fields{}.
-    // Only the transonic branch relaxes the pEqn, and only when the entry exists (OF fvMatrix::relax()).
-    if (eqs && eqs->found("p")) { ctl.hasRelaxPEqn = true; ctl.relaxPEqn = eqs->scalarOr("p", 1.0); }
+    // Only the transonic branch relaxes the pEqn, and only when the case names it (OF fvMatrix::relax()) -- by its name or
+    // a `default`, in the sub-dictionary or the flat form (equationRelaxation, solution.C:379-418). This read `p` in
+    // `equations` alone. CONTROL BRAE_CONTROL_RELAX_DEFAULT_PARTIAL=1: the name alone, as before (and the p field's,
+    // below, and rhoSimpleFoam's rho field and energy equation, thermo_parse.cuh and rho_simple_controls.cuh)
+    static const bool relaxPartial = std::getenv("BRAE_CONTROL_RELAX_DEFAULT_PARTIAL") != nullptr;
+    if (relaxPartial)
+    {
+        if (eqs && eqs->found("p"))
+        {
+            ctl.hasRelaxPEqn = true;
+            ctl.relaxPEqn = eqs->scalarOr("p", 1.0);
+        }
+    }
+    else
+    {
+        const RelaxFactor pEqn = equationRelaxation(fvSolution, "p");
+        ctl.hasRelaxPEqn = pEqn.on;
+        ctl.relaxPEqn = pEqn.factor;
+    }
     const FoamDict* fld = rf ? rf->subDict("fields") : nullptr;
     // OF accepts BOTH the modern nested {equations{} fields{}} and the legacy FLAT {p ..; U ..;} form. Fall
     // back to the flat keys when a sub-dict is absent, so a legacy case isn't silently left un-relaxed
@@ -917,7 +935,17 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     // LEGACY flat form a catch-all `".*" 0.7;` would otherwise field-relax the pressure. OF's legacy
     // branch never copies that key into fieldRelaxDict_, so it relaxes the equations only.
     ctl.relaxP   = 1.0;
-    relaxLookup(fldSrc, "p", ctl.relaxP, /*pOnly*/!fld);
+    // ...and its `default`, which solution::relaxField answers with where no entry names p (solution.C:337-376): a case
+    // relaxing its fields through `fields { default 0.3; }` ran p unrelaxed (fieldRelaxation). Under the control above,
+    // the name alone, as before
+    if (relaxPartial)
+    {
+        relaxLookup(fldSrc, "p", ctl.relaxP, /*pOnly*/!fld);
+    }
+    else
+    {
+        ctl.relaxP = fieldRelaxation(fvSolution, "p").factor;
+    }
     // ...and the FINAL-corrector factors, which brae had no notion of: it applied the ordinary factor on
     // every outer corrector including the last. OF does not, and in PIMPLE that is not a matter of
     // convergence rate -- the final corrector is what makes the step satisfy momentum and continuity
@@ -954,7 +982,16 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
         ctl.relaxEquationKFinal = true;
         ctl.relaxEquationEpsFinal = true;
     }
-    ctl.relaxPFinal = 1.0;   relaxLookup(fldSrc, "pFinal", ctl.relaxPFinal, /*pOnly*/!fld);
+    // the last corrector's p.relax() asks for pFinal (GeometricField.C:1099-1114), a `default` answering it as any name
+    ctl.relaxPFinal = 1.0;
+    if (relaxPartial)
+    {
+        relaxLookup(fldSrc, "pFinal", ctl.relaxPFinal, /*pOnly*/!fld);
+    }
+    else
+    {
+        ctl.relaxPFinal = fieldRelaxation(fvSolution, "pFinal").factor;
+    }
 
     // A relaxation factor <= 0 divides by zero in the diagonal-relaxation kernel (Inf diag -> NaN). OF's
     // fvMatrix::relax skips relaxation for alpha <= 0; match that (treat as 1.0 = no under-relaxation) + warn.
@@ -972,20 +1009,10 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     fixRelax(ctl.relaxEps, sName.c_str());
     fixRelax(ctl.relaxP, "p");
     // whether p.relax() runs at all, whatever its factor (DeviceSimpleControls::relaxFieldPNamed): p or pFinal by name or
-    // regex, or the fields sub-dictionary's `default` (solution.C:337-376; the flat form copies p-prefixed keys only)
-    scalar unusedFactor = 1;
-    ctl.relaxFieldPNamed = relaxLookup(fldSrc, "p", unusedFactor, /*pOnly*/!fld)
-                        || relaxLookup(fldSrc, "pFinal", unusedFactor, /*pOnly*/!fld);
-    if (fld)
-    {
-        for (const auto& lv : fld->leaves)
-        {
-            if (lv.first == "default")
-            {
-                ctl.relaxFieldPNamed = true;
-            }
-        }
-    }
+    // regex, or the fields sub-dictionary's `default` (solution.C:337-376; the flat form copies p-prefixed keys only), by
+    // the one lookup every relaxation reader uses
+    ctl.relaxFieldPNamed = fieldRelaxation(fvSolution, "p").on
+                        || fieldRelaxation(fvSolution, "pFinal").on;
 }
 
 // The energy equation's linear solver, which OF names "h" for sensibleEnthalpy and "e" for
