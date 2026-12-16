@@ -1009,20 +1009,10 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     fixRelax(ctl.relaxEps, sName.c_str());
     fixRelax(ctl.relaxP, "p");
     // whether p.relax() runs at all, whatever its factor (DeviceSimpleControls::relaxFieldPNamed): p or pFinal by name or
-    // regex, or the fields sub-dictionary's `default` (solution.C:337-376; the flat form copies p-prefixed keys only)
-    scalar unusedFactor = 1;
-    ctl.relaxFieldPNamed = relaxLookup(fldSrc, "p", unusedFactor, /*pOnly*/!fld)
-                        || relaxLookup(fldSrc, "pFinal", unusedFactor, /*pOnly*/!fld);
-    if (fld)
-    {
-        for (const auto& lv : fld->leaves)
-        {
-            if (lv.first == "default")
-            {
-                ctl.relaxFieldPNamed = true;
-            }
-        }
-    }
+    // regex, or the fields sub-dictionary's `default` (solution.C:337-376; the flat form copies p-prefixed keys only), by
+    // the one lookup every relaxation reader uses
+    ctl.relaxFieldPNamed = fieldRelaxation(fvSolution, "p").on
+                        || fieldRelaxation(fvSolution, "pFinal").on;
 }
 
 // The energy equation's linear solver, which OF names "h" for sensibleEnthalpy and "e" for
