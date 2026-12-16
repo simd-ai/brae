@@ -2356,6 +2356,14 @@ inline FieldData<T> readField(const std::string& path)
                             p.geomF1[key] = Function1::constant(foamReadScalar(w));
                             ts.expect(";");
                         }
+                        else if (w == "table" && ts.peek() == ";")
+                        {
+                            // `<key> table;` with its values in the sub-dictionary <key>Coeffs (Function1New.C:121-
+                            // 133), the form OpenFOAM writes every table in (Table.C:103-124): createBaffles' fan
+                            // patches carry it (unit VFUT). Read at <key>Coeffs below; refused by name if none follows
+                            ts.expect(";");
+                            p.geomF1Unparsed[key] = "table; (no " + key + "Coeffs entry)";
+                        }
                         else if (w == "table" || w == "polynomial")
                         {
                             if (ts.peek() != "(")
@@ -2395,6 +2403,74 @@ inline FieldData<T> readField(const std::string& path)
                                 skipToSemicolon(ts);
                                 ts.expect(";");
                             }
+                        }
+                    }
+                    else if (key.size() > 6
+                             && key.compare(key.size() - 6, 6, "Coeffs") == 0
+                             && p.geomF1Unparsed.count(key.substr(0, key.size() - 6)) != 0
+                             && p.geomF1Unparsed.at(key.substr(0, key.size() - 6))
+                                    == "table; (no " + key + " entry)"
+                             && ts.peek() == "{")
+                    {
+                        // the coefficients of a `<key> table;` above: Table's dictionary form (Table.C:58-86), `file`
+                        // before `values`, and TableBase's interpolationScheme (linear by default) and outOfBounds
+                        // (clamp by default, TableBase.C:348-365). brae evaluates a values list, linear and clamped:
+                        // anything else is left unparsed, for the claim to refuse by name (unit VFUT)
+                        const std::string stem = key.substr(0, key.size() - 6);
+                        ts.expect("{");
+                        std::vector<std::pair<scalar, scalar>> pts;
+                        bool haveValues = false;
+                        std::string bad;
+                        while (!ts.eof() && ts.peek() != "}")
+                        {
+                            const std::string ck = ts.next();
+                            if (ck == "values")
+                            {
+                                if (isFoamNumber(ts.peek()))
+                                {
+                                    ts.next();   // the list size OpenFOAM writes
+                                }
+                                ts.expect("(");
+                                while (!ts.eof() && ts.peek() != ")")
+                                {
+                                    ts.expect("(");
+                                    const scalar tt = ts.nextScalar();
+                                    const scalar vv = ts.nextScalar();
+                                    ts.expect(")");
+                                    pts.emplace_back(tt, vv);
+                                }
+                                ts.expect(")");
+                                ts.expect(";");
+                                haveValues = true;
+                            }
+                            else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                            {
+                                const std::string v = ts.next();
+                                ts.expect(";");
+                                const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                                if (!okv)
+                                {
+                                    bad = "table; with " + ck + " " + v;
+                                }
+                            }
+                            else
+                            {
+                                bad = "table; with `" + ck + "` in " + key;
+                                if (!skipToSemicolon(ts))
+                                {
+                                    ts.expect(";");
+                                }
+                            }
+                        }
+                        ts.expect("}");
+                        if (!bad.empty())
+                        {
+                            p.geomF1Unparsed[stem] = bad;
+                        }
+                        else if (haveValues)
+                        {
+                            p.geomF1Unparsed.erase(stem);
+                            p.geomF1[stem] = Function1::table(std::move(pts));
                         }
                     }
                     else if ((key == "origin" || key == "axis") && p.type == "rotatingWallVelocity")

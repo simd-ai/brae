@@ -14258,7 +14258,9 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
-    void DeviceSimpleSolver::setThermalPatches(std::vector<ThermalPatch> patches)
+    void DeviceSimpleSolver::setThermalPatches(
+        std::vector<ThermalPatch> patches,
+        bool pPrevIterRegistered)
     {
         thermal_.clear();
         if (patches.empty())
@@ -14274,6 +14276,40 @@ SimplecSnGrad simplecSnGrad(
         {
             throw std::runtime_error(who + "this driver carries the thermal conditions on a perfect gas (hConst) only.");
         }
+        // kappaMethod lookup of a field other than T: the fields this solver registers by the EEqn's construction, whose
+        // patch values updateThermalPatches hands in as the registry holds them there (unit VFUT). The registry there
+        // (MEASURED, local OpenFOAM v2412 on the bc_rows rho fixture, kOmegaSST and heRhoThermo, objectRegistry debug at the
+        // first update): T, e, p, rho, pPrevIter, rhoPrevIter, thermo:rho, thermo:psi, thermo:mu, thermo:alpha, alphat,
+        // nut, k, omega. thermo:rho is a heRhoThermo's (rhoThermo.C:44-60; psiThermo has none), pPrevIter and rhoPrevIter
+        // exist where the field is relaxed (solutionControlTemplates.C:36-50, solution.C:320-327), nut and alphat under a
+        // turbulence model, k and omega under kOmegaSST. Every other name is refused here: OpenFOAM stops on a name it
+        // does not register (temperatureCoupledBase.C:383-389), and another model's fields (epsilon, nuTilda, ...) are not
+        // carried
+        std::vector<std::string> carried = {"p", "rho", "thermo:psi", "thermo:mu", "thermo:alpha"};
+        carried.push_back(tc_.internalEnergy ? "e" : "h");
+        if (tc_.rhoThermoType)
+        {
+            carried.push_back("thermo:rho");
+        }
+        if (pPrevIterRegistered)
+        {
+            carried.push_back("pPrevIter");
+        }
+        if (tc_.rhoFieldRelaxed)
+        {
+            carried.push_back("rhoPrevIter");
+        }
+        if (ctl_.turbulent)
+        {
+            carried.push_back("nut");
+            carried.push_back("alphat");
+        }
+        if (ctl_.modelName == "kOmegaSST")
+        {
+            carried.push_back("k");
+            carried.push_back("omega");
+        }
+        checkThermalKappaLookup(patches, carried, "rhoSimpleFoam");
         bool needMixed = false;
         for (const ThermalPatch& tp : patches)
         {
@@ -14439,6 +14475,10 @@ SimplecSnGrad simplecSnGrad(
                           "thermal patch slice H2D");
             }
         };
+        auto slice2 = [](const std::vector<scalar>& all, std::size_t off, std::size_t n)
+        {
+            return std::vector<scalar>(all.begin() + off, all.begin() + off + n);
+        };
         DeviceBuffer<scalar> gathered;
         deviceGatherIndexed(th_.T, thermalFaceCells_, gathered);
         const std::vector<scalar> TcAll = gathered.host();
@@ -14457,6 +14497,115 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         const scalar Cpv = tc_.internalEnergy ? thermoCv(tc_) : tc_.Cp;
+        // thermalInertia's thermo->rho(patchi) (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:591, :617), and
+        // thermo:rho looked up: a heRhoThermo's rho_ boundary, which its last calculate() formed at the EEqn's
+        // thermo.correct() of the iteration before from the p_b of that moment (rhoThermo.C:239-242, heRhoThermo.C:
+        // 102-140; rhoBndEEqn_), the constructor's at this run's first iteration, p_b and T_b being the start's then
+        // (rhoBnd_); a hePsiThermo's p_b psi_b at the current p_b (psiThermo.C:156-159; rhoBnd_)
+        bool needRhoThermo = false;
+        for (const ThermalPatch& tp : thermal_)
+        {
+            const bool look = tp.kappaMethod == ThermalKappaMethod::lookupField;
+            needRhoThermo = needRhoThermo || tp.thermalInertia || (look && tp.kappaName == "thermo:rho");
+        }
+        const bool rhoThermoStored = tc_.rhoThermoType && rhoBndEEqn_.size() == nB;
+        const DeviceBuffer<scalar>& rhoThermo = rhoThermoStored ? rhoBndEEqn_ : rhoBnd_;
+        if (needRhoThermo && (!ofUpdatePoints_ || rhoThermo.size() != nB))
+        {
+            throw std::runtime_error("brae: thermalInertia and kappaMethod lookup of thermo:rho need the thermo's rho on every "
+                                     "boundary face at OpenFOAM's update points; this run has neither.");
+        }
+        // kappaMethod lookup of a registered field (checkThermalKappaLookup's names), every boundary face's value as the
+        // registry holds it at the EEqn's construction, formed once per name asked for. None of these moves in the pass
+        // (only T's patches do, which lookup of T reads apart). OpenFOAM's iteration is UEqn, EEqn, pEqn, turbulence
+        // ->correct() (rhoSimpleFoam.C:73-87), so at the EEqn:
+        // - p: p_b as pEqn.H's p.relax() and pressureControl left it (pBoundary, what p is written with); pPrevIter is
+        //   simpleControl::loop's copy of p at the iteration's top (simpleControl.C:157, solutionControlTemplates.C:36-53),
+        //   which nothing has moved since;
+        // - rho: the registered rho as pEqn.H's rho.relax() left it (rhoBnd), and rhoPrevIter its copy at the top;
+        // - thermo:rho: rhoThermo above;
+        // - thermo:psi, thermo:mu, thermo:alpha and e|h: what the last thermo.correct() formed from T_b (heRhoThermo.C:
+        //   102-145, hePsiThermo.C:97-138): psi = 1/(R T_b) (perfectGas.H), mu (muBnd_), alphah(mu) (transportAlpha), and
+        //   he itself, whose patch values the EEqn's solve left and T_b was inverted from (hConstTToHe of the T_b it gave,
+        //   the pass's entry values);
+        // - nut and alphat: the last correctNut's (nutBoundary, alphatBoundary: what each is written with);
+        // - k and omega: the last kOmegaSST::correct()'s (kBoundary, epsBoundary).
+        std::map<std::string, std::vector<scalar>> lookedUp;
+        const std::vector<scalar> TbAll = TBnd_.host();
+        auto lookupValues = [&](const std::string& name) -> const std::vector<scalar>&
+        {
+            auto hit = lookedUp.find(name);
+            if (hit != lookedUp.end())
+            {
+                return hit->second;
+            }
+            std::vector<scalar> v;
+            if (name == "p" || name == "pPrevIter")
+            {
+                v = pBoundary();
+            }
+            else if (name == "rho" || name == "rhoPrevIter")
+            {
+                v = rhoBnd.host();
+            }
+            else if (name == "thermo:rho")
+            {
+                v = rhoThermo.host();
+            }
+            else if (name == "thermo:psi")
+            {
+                v.resize(TbAll.size());
+                for (std::size_t i = 0; i < v.size(); ++i)
+                {
+                    v[i] = 1.0/(tc_.R*TbAll[i]);
+                }
+            }
+            else if (name == "thermo:mu" || name == "thermo:alpha")
+            {
+                v = muBnd_.host();
+                if (name == "thermo:alpha")
+                {
+                    for (scalar& x : v)
+                    {
+                        x = transportAlpha(x, tc_);
+                    }
+                }
+            }
+            else if (name == (tc_.internalEnergy ? "e" : "h"))
+            {
+                v.resize(TbAll.size());
+                for (std::size_t i = 0; i < v.size(); ++i)
+                {
+                    v[i] = hConstTToHe(TbAll[i], tc_);
+                }
+            }
+            else if (name == "nut")
+            {
+                v = nutBoundary();
+            }
+            else if (name == "alphat")
+            {
+                v = alphatBoundary();
+            }
+            else if (name == "k")
+            {
+                v = kBoundary();
+            }
+            else if (name == "omega")
+            {
+                v = epsBoundary();
+            }
+            else
+            {
+                throw std::logic_error("brae: kappaMethod lookup of `" + name + "` passed the start-up check unhandled.");
+            }
+            if (v.size() != nB)
+            {
+                throw std::runtime_error("brae: kappaMethod lookup of `" + name + "` found no patch values on every boundary "
+                                         "face at the energy's update.");
+            }
+            return lookedUp.emplace(name, std::move(v)).first->second;
+        };
         std::size_t cellOff = 0;
         // each coupled patch's T as its evaluate in this assembly leaves it, for a later patch of the pair to read
         std::vector<std::vector<scalar>> evaluated(thermal_.size());
@@ -14527,6 +14676,33 @@ SimplecSnGrad simplecSnGrad(
             std::vector<scalar> aNbr;
             std::vector<scalar> dcNbr;
             std::vector<scalar> TbNbr;
+            std::vector<scalar> kappaB;
+            std::vector<scalar> kappaBNbr;
+            if (tp.kappaMethod == ThermalKappaMethod::lookupField)
+            {
+                const std::vector<scalar>& all = lookupValues(tp.kappaName);
+                kappaB.assign(all.begin() + off, all.begin() + off + n);
+                in.kappaB = kappaB.data();
+            }
+            // thermalInertia's own side: Cp(p_b, Tp) is hConst's Cp (perfectGas adds nothing, hConstThermoI.H), rho the
+            // thermo's (rhoThermo above), and T's old-time patch values the patch's own Tp. rhoSimpleFoam forms one EEqn an
+            // iteration and touches T non-const only at thermo.correct() (heRhoThermo.C:66, :207-222), which stores no old
+            // time within its own time index (GeometricField.C:904-919): so the first condition to ask T.oldTime() in an
+            // iteration creates or stores it as T stands (:945-975), before any patch of the pass has moved, and every later
+            // one reads that copy, in which its own patch is still its Tp. A restart has no T_0 to read: created NO_WRITE
+            // (:949-958) and given no old level of its own, it is never written (:935-938)
+            std::vector<scalar> CpB;
+            std::vector<scalar> rhoThermoB;
+            std::vector<scalar> CpNbr;
+            std::vector<scalar> rhoThermoNbr;
+            if (tp.thermalInertia)
+            {
+                CpB.assign(n, tc_.Cp);
+                rhoThermoB = slice(rhoThermo, off, n);
+                in.TpOld = Tb.data();
+                in.CpB = CpB.data();
+                in.rhoThermoB = rhoThermoB.data();
+            }
             if (isCoupledThermalKind(tp.kind))
             {
                 static const bool ownSide = std::getenv("BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE") != nullptr;
@@ -14539,10 +14715,22 @@ SimplecSnGrad simplecSnGrad(
                 const std::vector<scalar> dcN = slice(dbHe_.deltaCoeffs, noff, nn);
                 const bool fresh = nk < k && !lastIteration && evaluated[nk].size() == nn;
                 const std::vector<scalar> TbN = fresh ? evaluated[nk] : slice(TBnd_, noff, nn);
+                // the neighbour's looked-up field on its own patch (nbrField.kappa(nbrField)), and thermalInertia's
+                // neighbour thermo rho there (:583-596): neither moves within the pass
+                const ThermalPatch& nbr = thermal_[nk];
+                const bool nbrLookup = nbr.kappaMethod == ThermalKappaMethod::lookupField;
+                const std::vector<scalar> kN = nbrLookup ? slice2(lookupValues(nbr.kappaName), ownSide ? off : noff,
+                                                                  ownSide ? n : nn)
+                                                         : std::vector<scalar>();
+                const std::vector<scalar> rhoN = tp.thermalInertia ? slice(rhoThermo, ownSide ? off : noff,
+                                                                           ownSide ? n : nn)
+                                                                   : std::vector<scalar>();
                 TcNbr.resize(n);
                 aNbr.resize(n);
                 dcNbr.resize(n);
                 TbNbr.resize(n);
+                kappaBNbr.resize(nbrLookup ? n : 0);
+                rhoThermoNbr.resize(tp.thermalInertia ? n : 0);
                 for (std::size_t i = 0; i < n; ++i)
                 {
                     const std::size_t j = static_cast<std::size_t>(tp.nbrMap[i]);
@@ -14550,12 +14738,27 @@ SimplecSnGrad simplecSnGrad(
                     aNbr[i] = ownSide ? aEff[i] : aN[j];
                     dcNbr[i] = ownSide ? dc[i] : dcN[j];
                     TbNbr[i] = ownSide ? Tb[i] : TbN[j];
+                    if (nbrLookup)
+                    {
+                        kappaBNbr[i] = kN[ownSide ? i : j];
+                    }
+                    if (tp.thermalInertia)
+                    {
+                        rhoThermoNbr[i] = rhoN[ownSide ? i : j];
+                    }
                 }
                 in.nbr = &thermal_[nk];
                 in.TcNbr = TcNbr.data();
                 in.alphaEffNbr = aNbr.data();
                 in.deltaCoeffsNbr = dcNbr.data();
                 in.TbNbr = TbNbr.data();
+                in.kappaBNbr = nbrLookup ? kappaBNbr.data() : nullptr;
+                if (tp.thermalInertia)
+                {
+                    CpNbr.assign(n, tc_.Cp);
+                    in.CpNbr = CpNbr.data();
+                    in.rhoThermoNbr = rhoThermoNbr.data();
+                }
             }
             ThermalPatchCoeffs c;
             thermalPatchCoeffs(tp, in, c);

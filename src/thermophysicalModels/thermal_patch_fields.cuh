@@ -73,12 +73,14 @@ inline bool isCoupledThermalKind(ThermalPatchKind k)
 
 // what temperatureCoupledBase::kappa(Tp) returns (temperatureCoupledBase.C:258-416): the turbulence model's kappaEff for
 // fluidThermo (:268-282), the kappaValue PatchFunction1 for function (:397-402), and for lookup the patch values of the
-// registered field `kappa` names (:347-389), which brae carries for T, the temperature these conditions update (unit VTP)
+// registered field `kappa` names (:347-389): T, the temperature these conditions update (unit VTP), or another registered
+// volScalarField whose patch values the driver hands in (lookupField, ThermalPatch::kappaName; unit VFUT)
 enum class ThermalKappaMethod : int
 {
     fluidThermo,
     function,
-    lookupT
+    lookupT,
+    lookupField
 };
 
 struct ThermalPatch
@@ -90,6 +92,9 @@ struct ThermalPatch
     label              nFaces = 0;
     ThermalKappaMethod kappaMethod = ThermalKappaMethod::fluidThermo;
     std::vector<scalar> kappaValue;      // kappaMethod function, per face
+    std::string         kappaName;       // kappaMethod lookup: the field `kappa` names
+    // turbulentTemperatureRadCoupledMixed's thermalInertia (:222, :569-644): the wall's heat capacity on both sides
+    bool                thermalInertia = false;
     std::vector<scalar> Tinf;            // wallHeatTransfer
     std::vector<scalar> alphaWall;
     scalar              Q = 0;           // externalWallHeatFluxTemperature: power
@@ -169,6 +174,19 @@ struct ThermalPatchInputs
     const scalar* alphaEffNbr = nullptr;
     const scalar* deltaCoeffsNbr = nullptr;
     const scalar* TbNbr = nullptr;
+    // kappaMethod lookup of a field other than T (lookupField): that field's patch values on this patch and on the
+    // neighbour's (mapped), as the registry holds them at this update (patch_.patchField(*ptr), temperatureCoupledBase.C:
+    // 355-364)
+    const scalar* kappaB = nullptr;
+    const scalar* kappaBNbr = nullptr;
+    // thermalInertia (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:569-644): T's old-time patch values
+    // (T.oldTime().boundaryField()[patchi], :631), Cp(p_b, Tp) and thermo->rho(patchi) on this patch (:613-620), and the
+    // neighbour's Cp(p_b, T_b) and rho on its patch (:583-596), mapped
+    const scalar* TpOld = nullptr;
+    const scalar* CpB = nullptr;
+    const scalar* rhoThermoB = nullptr;
+    const scalar* CpNbr = nullptr;
+    const scalar* rhoThermoNbr = nullptr;
 };
 
 // The coefficients in T (mixedEnergy turns them into he's, mixedEnergyFvPatchScalarField.C:118-129), or, for
@@ -402,7 +420,8 @@ inline std::vector<scalar> thermalScalarList(
 // start. lookup requires `kappa` (:152-162) and takes the patch values of the volScalarField it names, else n & K & n of a
 // volSymmTensorField's, else stops (:347-389). These solvers register no volSymmTensorField a case could name; of their
 // volScalarFields brae carries T, whose patch values the coupled update already holds on both sides (ThermalPatchInputs
-// Tb, TbNbr), and refuses any other name by name (unit VTP).
+// Tb, TbNbr; unit VTP), and any other name as lookupField: the driver hands in the patch values of the names it carries
+// and refuses every other by name at the start (checkThermalKappaLookup; unit VFUT).
 inline void readThermalKappa(
     ThermalPatch& tp,
     const FoamDict& e,
@@ -435,13 +454,8 @@ inline void readThermalKappa(
             throw std::runtime_error(who + "Did not find entry 'kappa' required for 'kappaMethod' lookup "
                                      "(temperatureCoupledBase.C:152-162).");
         }
-        if (k->front() != "T")
-        {
-            throw std::runtime_error(who + "kappaMethod lookup names the field `" + k->front() + "` (kappa), whose "
-                                     "patch values brae does not carry into this condition's update "
-                                     "(temperatureCoupledBase.C:347-389); brae carries lookup of `T`.");
-        }
-        tp.kappaMethod = ThermalKappaMethod::lookupT;
+        tp.kappaName = k->front();
+        tp.kappaMethod = tp.kappaName == "T" ? ThermalKappaMethod::lookupT : ThermalKappaMethod::lookupField;
         return;
     }
     if (method == "solidThermo" || method == "directionalSolidThermo")
@@ -452,6 +466,40 @@ inline void readThermalKappa(
     }
     throw std::runtime_error(who + "kappaMethod `" + method + "` is not one of fluidThermo, solidThermo, "
                              "directionalSolidThermo, lookup, function (temperatureCoupledBase.C:42-49).");
+}
+
+// kappaMethod lookup of a field other than T (temperatureCoupledBase.C:355-364): OpenFOAM takes the patch values of any
+// volScalarField the registry holds when the condition updates, n & K & n of a volSymmTensorField's (:367-379), and stops
+// when it finds neither (:384-389). The driver carries the patch values of `carried`, each in the state the registry holds
+// at its update (unit VFUT); any other name is refused here by name, at the start: a field the solver does not register
+// stops OpenFOAM, and one it registers is not handed in
+inline void checkThermalKappaLookup(
+    const std::vector<ThermalPatch>& thermal,
+    const std::vector<std::string>& carried,
+    const std::string& solver)
+{
+    for (const ThermalPatch& tp : thermal)
+    {
+        if (tp.kappaMethod != ThermalKappaMethod::lookupField)
+        {
+            continue;
+        }
+        bool found = false;
+        std::string names;
+        for (const std::string& c : carried)
+        {
+            found = found || c == tp.kappaName;
+            names += (names.empty() ? "" : ", ") + c;
+        }
+        if (!found)
+        {
+            throw std::runtime_error("brae " + solver + ": T patch '" + tp.name + "' (" + tp.type + "): kappaMethod "
+                                     "lookup names the field `" + tp.kappaName + "` (kappa). OpenFOAM takes the patch "
+                                     "values of a volScalarField of that name if the solver registers one, and stops "
+                                     "otherwise (temperatureCoupledBase.C:355-389); brae carries lookup of T, "
+                                     + names + " here.");
+        }
+    }
 }
 
 // The solid layers of a coupled condition: thicknessLayers and, with it, kappaLayers (readIfPresent then readEntry,
@@ -552,16 +600,22 @@ inline void readThermalCoupledPatch(
                                          "222-223, :314).");
             }
         };
-        if (readSwitch("thermalInertia"))
-        {
-            throw std::runtime_error(who + "thermalInertia on (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:"
-                                     "569-644) is not carried; brae carries thermalInertia false.");
-        }
+        tp.thermalInertia = readSwitch("thermalInertia");
+        // OpenFOAM runs it on a single region: heThermo gives he's patch T's useImplicit (heThermo.C:86), the energy
+        // matrix's checkImplicit names an lduAssembly (fvMatrix.C:322-350), and its solve (fvScalarMatrix.C:189-207)
+        // builds one matrix with a face from each master face's cell to the mapped slave cell (lduPrimitiveMeshAssembly
+        // Templates.C:58-104, :366-430, mappedWallPolyPatch.H:227-266), leaves both patches out of the boundary diagonal
+        // and source (globalPatchID -1, fvMatrix.H:354-368, fvMatrix.C:123-148) and moves their internal coefficients
+        // onto that face and their source() into the cell (fvMatrix.C:669-820, mixedEnergyFvPatchScalarField.C:134-243).
+        // MEASURED, local OpenFOAM v2412 on the bc_rows plate (unit VFUT): "Creating lduPrimitiveAssembly: lduAssembly56"
+        // on rhoSimpleFoam and rhoCentralFoam, the answer 2.2e-03 and 1.7e-02 from useImplicit false. brae's energy solve
+        // has one mesh's matrix: carrying it needs the assembled addressing (a new face per master face, sorted into
+        // upper-triangular order), the coefficient moves, and its solve on that matrix
         if (readSwitch("useImplicit"))
         {
             throw std::runtime_error(who + "useImplicit on assembles the pair in one coupled energy matrix (:653-662; "
-                                     "fvMatrix.C:322-346, :889-948, the lduPrimitiveMeshAssembly), which brae does not; "
-                                     "it carries useImplicit false.");
+                                     "fvMatrix.C:322-350, :915-967, the lduPrimitiveMeshAssembly), which brae's energy "
+                                     "solve does not; it carries useImplicit false.");
         }
         if (readSwitch("verbose"))
         {
@@ -781,7 +835,7 @@ inline ThermalPatch readThermalPatch(
                                      "TemperatureFvPatchScalarField.C:166-168); brae carries fluidThermo here.");
         }
         // lookup returns the field's patch values by reference (temperatureCoupledBase.C:355-364), the same const tmp
-        if (tp.kappaMethod == ThermalKappaMethod::lookupT)
+        if (tp.kappaMethod == ThermalKappaMethod::lookupT || tp.kappaMethod == ThermalKappaMethod::lookupField)
         {
             throw std::runtime_error(who + "kappaMethod lookup: OpenFOAM v2412 stops at this condition's first update "
                                      "(tkappa.ref() on the const tmp kappa(Tp) returns for a looked-up field's patch "
@@ -866,6 +920,14 @@ inline bool thermalKappaLookupAsFluid()
     return asFluid;
 }
 
+// CONTROL BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_FIELD_AS_T=1: kappaMethod lookup of a field other than T read as lookup of
+// T, the named field's patch values unread (unit VFUT)
+inline bool thermalKappaLookupFieldAsT()
+{
+    static const bool asT = std::getenv("BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_FIELD_AS_T") != nullptr;
+    return asT;
+}
+
 // kappa(Tp) per face (temperatureCoupledBase.C:258-416)
 inline scalar thermalKappa(
     const ThermalPatch& tp,
@@ -881,6 +943,20 @@ inline scalar thermalKappa(
     if (tp.kappaMethod == ThermalKappaMethod::lookupT && !thermalKappaLookupAsFluid())
     {
         return in.Tb[i];
+    }
+    // ...of another registered field: its patch values the driver handed in
+    if (tp.kappaMethod == ThermalKappaMethod::lookupField && !thermalKappaLookupAsFluid())
+    {
+        if (thermalKappaLookupFieldAsT())
+        {
+            return in.Tb[i];
+        }
+        if (!in.kappaB)
+        {
+            throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + "): kappaMethod lookup of `"
+                                     + tp.kappaName + "` reached the update without that field's patch values.");
+        }
+        return in.kappaB[i];
     }
     return in.Cp*(in.alphaEff[i]/in.CpByCpv);
 }
@@ -900,6 +976,21 @@ inline scalar thermalKappaNbr(
     if (in.nbr->kappaMethod == ThermalKappaMethod::lookupT && !thermalKappaLookupAsFluid())
     {
         return in.TbNbr[i];
+    }
+    // ...of another registered field: its patch values on the neighbour's patch, mapped
+    if (in.nbr->kappaMethod == ThermalKappaMethod::lookupField && !thermalKappaLookupAsFluid())
+    {
+        if (thermalKappaLookupFieldAsT())
+        {
+            return in.TbNbr[i];
+        }
+        if (!in.kappaBNbr)
+        {
+            throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + "): its neighbour's kappaMethod "
+                                     "lookup of `" + in.nbr->kappaName + "` reached the update without that field's "
+                                     "patch values.");
+        }
+        return in.kappaBNbr[i];
     }
     return in.Cp*(in.alphaEffNbr[i]/in.CpByCpv);
 }
@@ -1140,6 +1231,34 @@ inline void thermalPatchCoeffs(
                     KDeltaC += tp.thicknessLayers[l]/tp.kappaLayers[l];
                 }
                 KDeltaC = 1.0/(KDeltaC + SMALL);
+            }
+            // thermalInertia (:569-644): the wall's heat capacity on both sides, mCpDt = Cp(p_b, Tp) rho_b/deltaCoeffs/dt
+            // here and the neighbour's mapped, both pulling the face towards T's old-time value; the layers are not read.
+            // CONTROL BRAE_CONTROL_THERMAL_INERTIA_OFF=1: the coefficients without it, the explicit form above (unit VFUT)
+            static const bool inertiaOff = std::getenv("BRAE_CONTROL_THERMAL_INERTIA_OFF") != nullptr;
+            if (tp.thermalInertia && !inertiaOff)
+            {
+                if (!in.TpOld || !in.CpB || !in.rhoThermoB || !in.CpNbr || !in.rhoThermoNbr)
+                {
+                    throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + "): thermalInertia reached "
+                                             "the update without T's old-time values or the thermo's Cp and rho on both "
+                                             "sides.");
+                }
+                const scalar dt = in.deltaT;
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const scalar kappaTp = thermalKappa(tp, in, i);
+                    const scalar KDelta = kappaTp*in.deltaCoeffs[i];
+                    const scalar KDeltaNbr = thermalKappaNbr(tp, in, i)*in.deltaCoeffsNbr[i];
+                    const scalar mCpDtNbr = in.CpNbr[i]*in.rhoThermoNbr[i]/in.deltaCoeffsNbr[i]/dt;
+                    const scalar mCpDt = in.CpB[i]*in.rhoThermoB[i]/in.deltaCoeffs[i]/dt;
+                    const scalar alpha = KDeltaNbr + mCpDt + mCpDtNbr;
+                    out.valueFraction[i] = alpha/(alpha + KDelta);
+                    const scalar c = KDeltaNbr*in.TcNbr[i] + (mCpDt + mCpDtNbr)*in.TpOld[i];
+                    out.refValue[i] = c/alpha;
+                    out.refGrad[i] = (scalar(0) + scalar(0))/kappaTp;
+                }
+                break;
             }
             for (std::size_t i = 0; i < n; ++i)
             {

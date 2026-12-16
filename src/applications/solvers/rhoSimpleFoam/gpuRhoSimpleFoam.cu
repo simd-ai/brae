@@ -1409,7 +1409,9 @@ int main(int argc, char** argv)
                 off += fvp[pi].size;
             }
             coupleThermalPatches(thermal, m, g, fvp, offsets);
-            solver.setThermalPatches(std::move(thermal));
+            // pPrevIter is registered where p is a relaxed field (solutionControlTemplates.C:36-53, solution.C:320-327),
+            // which kappaMethod lookup may then name
+            solver.setThermalPatches(std::move(thermal), fieldRelaxation(fvSolution, "p").on);
         }
         // ...and maxwellSlipU on U, by the same offsets
         {

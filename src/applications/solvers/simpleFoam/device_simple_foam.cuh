@@ -2081,7 +2081,11 @@ public:
     // The thermal conditions on T (thermal_patch_fields.cuh), each parsed with its first face in the flat boundary arrays.
     // After setFixedBoundaryT and setCompressible: the mixed four must be mixed faces of dbHe_, totalTemperature fixed-value
     // T and energy faces, inletOutletTotalTemperature inletOutlet ones.
-    void setThermalPatches(std::vector<ThermalPatch> patches);
+    // pPrevIterRegistered: whether p is a relaxed field (solution::relaxField("p")), so that pPrevIter is registered and
+    // kappaMethod lookup may name it
+    void setThermalPatches(
+        std::vector<ThermalPatch> patches,
+        bool pPrevIterRegistered = false);
     // fixedRho on the solver's registered rho: its faces in the flat boundary arrays and the values they hold for the whole
     // run (rhoSimpleFoam never updates rho's patches, and assignment leaves a fixedValue patch as it is). After
     // revalidateAfterThermo has seeded the registered rho from the rho file

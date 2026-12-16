@@ -58,7 +58,7 @@ def t_fan_modes(fx, base):
     default mode velocity on the same curve (t_fan's): uniformVelocity, the curve at the patch's area-weighted mean of
     the face velocities, the same jump on every face; volumeFlowRate, the curve at the patch's flow rate gSum(max(phi_p,
     0)/rho_p) in m3/s (about 15 at the inlet's speed on the 0.025 m2 baffle, so a near-flat -1.97 t_jump). The fourth,
-    nonDimensional (rpm, dm), is refused by name (rhoCentralControls.cu, fv_patch_field.cuh's fan branch)
+    nonDimensional (rpm, dm), is t_fan_nondim's arms (unit VFUT)
 
     Measured on local OpenFOAM v2412 at step 200, each mode against the default on the same curve: uniformVelocity
     8.437e-03, volumeFlowRate 4.630e-02 (T at baffle_slave). OpenFOAM against itself with the inlet U moved by 1e-12:
@@ -66,7 +66,52 @@ def t_fan_modes(fx, base):
     near flat at the patch's 15 m3/s)"""
     fan = t_fan(fx, base)
     return [baffle_arm(fx, 'T', fan.replace('type fan;', 'type fan; mode %s;' % m), fan, name='T_baffle_' + m)
-            for m in ('uniformVelocity', 'volumeFlowRate')]
+            for m in ('uniformVelocity', 'volumeFlowRate')] + t_fan_nondim(fx, base)
+
+
+def t_fan_nondim(fx, base):
+    """rhoCentralFoam's fan in mode nonDimensional (fanFvPatchFields.C:119-147), as rows_vtp.b_fan_nondim's arms on the
+    other solvers: the curve read at 120 sum(Q)/(pi^3 dm^3 rpm) and its value made pdNonDim pi^4 (dm rpm)^2/1800, the
+    curve t_fan's line in the patch's flow rate (-2 t_jump + Q t_jump/(u H D), -15 K at the inlet's 15 m3/s) given in
+    rows_vtp's units (ND_RATE, ND_RISE). Arms _nonDimensional (`mode nonDimensional`) and _nonDimensional_compat (the
+    older switch `nonDimensional yes`, fanFvPatchField.C:93-100): wrong, the same curve under mode volumeFlowRate, read
+    unscaled. Arm _nonDimensional_rpmTable: rpm a table of time, ND_RPM at the start and 1.1 ND_RPM at the end, which
+    rpm_->value(timeOutputValue()) reads at every update (:125-126), so the restart and the step's time are witnessed;
+    wrong, rpm constant at ND_RPM. Arm _both_switches: `nonDimensional yes; uniformJump yes`, which the constructor ends
+    in uniformVelocity (:93-106); and arm _uniformJump: `mode velocity; uniformJump yes`, the same (the writer once
+    wrote it back as mode velocity); wrong, each t_fan's line under mode velocity
+
+    MEASURED at step 200, premise on local CPU OpenFOAM v2412 (Arrhenius' the same), gate and restart on one GH200 (job
+    6838864): _nonDimensional and _compat 5.246e-02 (T baffle) / 8.2e-14 / 8.3e-14; _both_switches and _uniformJump
+    8.437e-03 / 8.6e-14 / 8.6e-14; _rpmTable 1.570e-02, its gate pending (job 6840068: in 6838864 brae stopped on the
+    coefficient form createBaffles writes the table in, `rpm table; rpmCoeffs { values ...; }`, Table.C:103-124, which
+    foam_field_reader.cuh now reads). OpenFOAM against itself with rpm moved by 1e-12: 1.6e-13 (_nonDimensional) and
+    4.1e-14 (_rpmTable). A nearby setting, _nonDimensional with dm 1 % larger: 5.496e-02. Fail-proofs:
+    BRAE_CONTROL_FAN_NONDIMENSIONAL_UNSCALED=1 (job 6838871) GATE red 5.246e-02 on _nonDimensional and _compat (job
+    6840070 for _rpmTable, pending); BRAE_CONTROL_FAN_MODE_VELOCITY=1 (job 6838872) GATE red 8.437e-03 on _both_switches
+    and _uniformJump"""
+    import rows_vtp
+    tj = t_jump(base)
+    area = fixtures.H * fixtures.D
+    c0 = -2 * tj
+    c1 = tj / rows.u_speed(fx) / area
+    nd_table = 'jumpTable polynomial 2((%r 0) (%r 1));' % (c0 / rows_vtp.ND_RISE,
+                                                           c1 / (rows_vtp.ND_RATE * rows_vtp.ND_RISE))
+    level = base['T']['internal']
+    nd = 'type fan; patchType cyclic; mode nonDimensional; %s%s value %s;' % (rows_vtp.ND_KEYS, nd_table, level)
+    compat = 'type fan; patchType cyclic; nonDimensional yes; %s%s value %s;' % (rows_vtp.ND_KEYS, nd_table, level)
+    rate = 'type fan; patchType cyclic; mode volumeFlowRate; %s value %s;' % (nd_table, level)
+    rpm_table = 'rpm table ((0 %r) (%r %r)); dm %r; ' % (rows_vtp.ND_RPM, t_end(fx), 1.1 * rows_vtp.ND_RPM,
+                                                        rows_vtp.ND_DM)
+    timed = 'type fan; patchType cyclic; mode nonDimensional; %s%s value %s;' % (rpm_table, nd_table, level)
+    fan = t_fan(fx, base)
+    both = fan.replace('type fan;', 'type fan; nonDimensional yes; uniformJump yes; ' + rows_vtp.ND_KEYS.strip())
+    uniform = fan.replace('type fan;', 'type fan; mode velocity; uniformJump yes;')
+    return [baffle_arm(fx, 'T', nd, rate, 'T_baffle_nonDimensional'),
+            baffle_arm(fx, 'T', compat, rate, 'T_baffle_nonDimensional_compat'),
+            baffle_arm(fx, 'T', timed, nd, 'T_baffle_nonDimensional_rpmTable'),
+            baffle_arm(fx, 'T', both, fan, 'T_baffle_both_switches'),
+            baffle_arm(fx, 'T', uniform, fan, 'T_baffle_uniformJump')]
 
 
 def head(fx):

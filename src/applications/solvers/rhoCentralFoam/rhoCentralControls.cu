@@ -1991,6 +1991,16 @@ Case readRhoCentralCase(const std::string& caseDir)
         }
         resolveThermalPairs(cs.thermal, cs.m, cs.g, cs.patches, first, "rhoCentralFoam");
     }
+    // kappaMethod lookup of a field other than T: the fields this solver registers at :265 and at the e matrix's
+    // construction, whose patch values rhoCentralStep's updateThermalPatches hands in as the registry holds them there
+    // (unit VFUT). The registry at :265 (MEASURED, local OpenFOAM v2412 on the bc_rows rcf fixture, laminar,
+    // objectRegistry debug): T, e, p, rho, rhoE, rho_0, rhoE_0, thermo:psi, thermo:mu, thermo:alpha, rPsi, c, muEff. e,
+    // rhoE and rhoE_0 are refused here with every name the solver does not register: e's patch values at :265 are
+    // :264's assignment on the patches its correctBoundaryConditions() has not reached, and rhoE's those :267 or :281
+    // left, neither of which this port keeps apart
+    checkThermalKappaLookup(cs.thermal,
+                            {"p", "rho", "rho_0", "thermo:psi", "thermo:mu", "thermo:alpha", "muEff", "rPsi", "c"},
+                            "rhoCentralFoam");
     // maxwellSlipU's thermal creep takes fvc::grad(T) (maxwellSlipUFvPatchVectorField.C:170-180), the scheme named
     // grad(T); the device forms it Gauss linear (rhoCentralSlipBCs.cu, updateMaxwell) and it was never checked
     if (std::find(cs.msCreep.begin(), cs.msCreep.end(), 1) != cs.msCreep.end()
@@ -2167,9 +2177,10 @@ Case readRhoCentralCase(const std::string& caseDir)
                     if (!d->hasFanJumpTable)
                         refuse(w + " has no `jumpTable`, which OpenFOAM reads on the owner side "
                                "(fanFvPatchField.C:118-121).");
-                    if (d->fanNonDimensional || d->fanMode == "nonDimensional")
-                        refuse(w + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not "
-                               "ported.");
+                    // every operating mode runs (fanOperatingMode, the factory's FanCurve): nonDimensional reads rpm
+                    // and dm at this step's time, which updateFluxJumps hands the curve (unit VFUT). `nonDimensional
+                    // yes; uniformJump yes` ends in uniformVelocity (fanFvPatchField.C:93-106), which the refusal of
+                    // the older switch alone stopped here before
                     j.fan = true;
                 }
                 else
@@ -2237,9 +2248,7 @@ Case readRhoCentralCase(const std::string& caseDir)
                     refuse(w + " has " + d->fanUnsupported + ", which is not ported.");
                 if (!d->hasFanJumpTable)
                     refuse(w + " has no `jumpTable`, which OpenFOAM reads on the owner side (fanFvPatchField.C:118-121).");
-                if (d->fanNonDimensional || d->fanMode == "nonDimensional")
-                    refuse(w + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not "
-                           "ported.");
+                // every operating mode runs, nonDimensional at this step's time (updatePairFanPressure), unit VFUT
                 if (d->phiName != "phi")
                     refuse(w + " names `phi " + d->phiName + "`; rhoCentralFoam's flux is `phi`, the mass flux of "
                            "rhoCentralFoam.C:195.");
