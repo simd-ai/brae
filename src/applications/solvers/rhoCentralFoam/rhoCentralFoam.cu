@@ -15,6 +15,7 @@
 #include "foam_field_writer.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"   // milestone K
 #include "moving_mesh_write_cpp.cuh"
+#include "velocity_motion_write_cpp.cuh"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -126,6 +127,11 @@ void writeMotion(const Case& cs, const std::string& out, const std::string& time
             os << "    }\n";
         }
         os << "}\n\n\n// ************************************************************************* //\n";
+    }
+    // velocityLaplacian's cellMotionU and pointMotionU
+    if (mo.velocityVector())
+    {
+        writeVelocityMotion(out, timeName, prec, cs.patches, *mo.velocityVector());
     }
     if (!vc) return;
     writeVelocityComponentMotion(out, timeName, prec, cs.patches, *vc);
@@ -394,6 +400,10 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         if (!cs.pfState.empty())
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "advance syringePressure's or plenumPressure's state; the CUDA arm does.");
+        if (!cs.thermal.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update T's thermal conditions (" + cs.thermal.front().type + " on patch "
+                                     + cs.thermal.front().name + "); the CUDA arm does.");
         if (cs.Tgradient || cs.Tmixed || cs.frU || cs.fsU || cs.fsP)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "
@@ -416,6 +426,14 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     std::vector<SolverPerformance> unloggedMotion;
     const std::string motionField = (cs.motion && cs.motion->velocityComponent())
         ? "cellMotionU" + cs.motion->velocityComponent()->cmptName() : std::string();
+    // velocityLaplacian: the segregated solve's line for every component it solves, named psi.name() +
+    // componentNames[cmpt] (fvMatrixSolve.C:216-235); an empty direction's is not solved and has none
+    struct VectorMotionLog
+    {
+        SolverPerformance perf[3];
+        bool solved[3] = {false, false, false};
+    };
+    std::vector<VectorMotionLog> unloggedVectorMotion;
     std::printf("\nStarting time loop\n\n");
     // the log, OpenFOAM's lines a step: setDeltaT.H's "deltaT = " under adjustTimeStep, centralCourantNo.H's, Time
     auto flushArm = [&]()
@@ -434,6 +452,25 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
                 std::printf("DICPCG:  Solving for %s, Initial residual = %.*g, Final residual = %.*g, No Iterations %d\n",
                             motionField.c_str(), logPrec, (double)unloggedMotion[i].initialResidual, logPrec,
                             (double)unloggedMotion[i].finalResidual, unloggedMotion[i].nIterations);
+            if (!unloggedVectorMotion.empty())
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    if (!unloggedVectorMotion[i].solved[c])
+                    {
+                        continue;
+                    }
+                    const SolverPerformance& sp = unloggedVectorMotion[i].perf[c];
+                    std::printf("DICPCG:  Solving for cellMotionU%c, Initial residual = %.*g, Final residual = %.*g, "
+                                "No Iterations %d\n",
+                                "xyz"[c],
+                                logPrec,
+                                (double)sp.initialResidual,
+                                logPrec,
+                                (double)sp.finalResidual,
+                                sp.nIterations);
+                }
+            }
             std::printf("Mean and max Courant Numbers = %.*g %.*g\n", logPrec, (double)rep.meanCoNum, logPrec,
                         (double)rep.CoNum);
             if (cs.lts)   // setRDeltaT.H:26-28
@@ -464,6 +501,7 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         }
         unlogged.clear();
         unloggedMotion.clear();
+        unloggedVectorMotion.clear();
     };
     // rhoCentralFoam.C:85-97 and 288-294, !LTS: Time::run, setDeltaT.H, ++runTime, the step, runTime.write(). LTS
     // (milestone I): no setDeltaT.H -- runTime advances by the deltaT it holds (controlDict's, or the start time's
@@ -485,6 +523,16 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         {
             const auto m0 = std::chrono::steady_clock::now();
             unloggedMotion.push_back(arm->moveMesh(clock.value(), clock.deltaT(), clock.timeIndex()));
+            if (cs.motion->velocityVector())
+            {
+                VectorMotionLog l;
+                for (int c = 0; c < 3; ++c)
+                {
+                    l.perf[c] = cs.motion->velocityVector()->lastSolve(c);
+                    l.solved[c] = cs.motion->velocityVector()->solvedComponent(c);
+                }
+                unloggedVectorMotion.push_back(l);
+            }
             motionSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count();
             interPhase::mark("loop: mesh.update()");
         }

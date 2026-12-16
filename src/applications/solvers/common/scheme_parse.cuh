@@ -349,13 +349,58 @@ inline bool gradEntryIsLeastSquares(
     return false;
 }
 
-// One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block, the keyword's own entry if any,
-// else `default` (whitespace normalised, a quoted keyword unquoted). Keys such as `laplacian(diffusivity,cellMotionU)`
-// and `div(phi,k)` are matched as written, which FoamDict's key lookup does not do for them. Empty: neither found.
+// Every block of that name, their bodies one after the other. A dictionary read twice under one keyword is MERGED, the
+// later entries over the earlier ones (entry::globalInputMode is inputMode::MERGE, entry.C:42 and entryIO.C:348-351): a
+// case whose fvSchemes repeats `laplacianSchemes { ... }` has both blocks' entries, and a lookup that takes the LAST
+// statement of a keyword reads what OpenFOAM reads. fvSchemesBlock returns the first block alone.
+inline std::string fvSchemesBlocksMerged(
+    const std::string& all,
+    const std::string& name)
+{
+    std::string merged;
+    std::size_t from = 0;
+    while (from < all.size())
+    {
+        const std::size_t b = all.find(name, from);
+        if (b == std::string::npos)
+        {
+            break;
+        }
+        const std::size_t o = all.find('{', b);
+        if (o == std::string::npos)
+        {
+            break;
+        }
+        int depth = 0;
+        std::size_t i = o;
+        for (; i < all.size(); ++i)
+        {
+            if (all[i] == '{')
+            {
+                ++depth;
+            }
+            else if (all[i] == '}')
+            {
+                if (--depth == 0)
+                {
+                    break;
+                }
+            }
+        }
+        merged += all.substr(o + 1, (i < all.size() ? i - o - 1 : std::string::npos));
+        merged += ";\n";
+        from = (i < all.size()) ? i + 1 : all.size();
+    }
+    return merged;
+}
+
+// One fvSchemes entry by its STATEMENT: `<keyword> <tokens>;` inside the named block (every block of that name,
+// merged), the keyword's own entry if any, else `default` (whitespace normalised, a quoted keyword unquoted). Keys such
+// as `laplacian(diffusivity,cellMotionU)` and `div(phi,k)` are matched as written, which FoamDict's key lookup does
+// not do for them. Empty: neither found.
 inline std::string fvSchemesStatement(const std::string& caseDir, const char* block, const std::string& key)
 {
-    std::string body = fvSchemesBlock(readFvSchemesText(caseDir), block);
-    if (!body.empty() && body[0] == '{') body.erase(0, 1);
+    std::string body = fvSchemesBlocksMerged(readFvSchemesText(caseDir), block);
     std::string hit, def;
     std::size_t a = 0;
     while (a < body.size())
@@ -1777,13 +1822,34 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     if (hasWord(ln, "orthogonal")) return "orthogonal";
                     return ln.substr(ln.find_first_of(" \t") == std::string::npos ? 0 : ln.find_first_of(" \t") + 1);
                 };
+                // THE MOTION SOLVER'S OWN LAPLACIAN. velocityComponentLaplacian and velocityLaplacian solve
+                // fvm::laplacian(..., "laplacian(diffusivity,cellMotionU)"), the displacement solvers
+                // "laplacian(diffusivity,cellDisplacement)" (velocityLaplacianFvMotionSolver.C:142,
+                // velocityComponentLaplacianFvMotionSolver.C:142, displacementLaplacianFvMotionSolver.C:362). No
+                // equation of this driver takes that entry; the shared motion port reads it and refuses what it has
+                // not ported (fvSchemesStatement). Counted here, a moving wall's `uncorrected` motion entry beside a
+                // `corrected` default was refused as two schemes for the flow (job 6749113), and readSnGrad would
+                // have let it set the flow's flags.
+                bool motionLap = false;
                 if (inLap)
+                {
+                    std::istringstream words(ln);
+                    std::string kw;
+                    words >> kw;
+                    if (kw.size() > 1 && kw.front() == '"' && kw.back() == '"')
+                    {
+                        kw = kw.substr(1, kw.size() - 2);
+                    }
+                    motionLap = (kw == "laplacian(diffusivity,cellMotionU)"
+                                 || kw == "laplacian(diffusivity,cellDisplacement)");
+                }
+                if (inLap && !motionLap)
                 {
                     const std::string sg = lapSnGradOf(ln);
                     if (!sg.empty())
                         lapSnGrads.insert(sg);
                 }
-                if (inLap)    readSnGrad(ln, ctl.nonOrth, ctl.nonOrthLimit, ctl.nonOrthCoeffs);
+                if (inLap && !motionLap)    readSnGrad(ln, ctl.nonOrth, ctl.nonOrthLimit, ctl.nonOrthCoeffs);
                 if (inSnGrad)
                 {
                     // The block IS present, so its default is the file's, not OpenFOAM's `corrected`

@@ -50,6 +50,7 @@
 #include "device_amg.cuh"
 #include "device_colour_gauss_seidel.cuh"   // the colour rule's sweep (DeviceCellColouring)
 #include "fv_options.cuh"
+#include "thermal_patch_fields.cuh"   // the thermal conditions on T whose coefficients the energy assembly recomputes
 #include "device_fvoptions.cuh"
 #include "solver_controls.cuh"
 #include "time_controls.cuh"   // CourantNumbers   // NutWall, DeviceSimpleControls, DeviceSimpleResidual (moved out for reuse)
@@ -1802,8 +1803,48 @@ public:
         exprTime_ = t;
         exprDeltaT_ = deltaT;
     }
+    // The thermal conditions on T (thermal_patch_fields.cuh), each parsed with its first face in the flat boundary arrays.
+    // After setFixedBoundaryT and setCompressible: the mixed four must be mixed faces of dbHe_, totalTemperature fixed-value
+    // T and energy faces, inletOutletTotalTemperature inletOutlet ones.
+    void setThermalPatches(std::vector<ThermalPatch> patches);
+    // maxwellSlipU on U (MaxwellSlipUPatchField, fv_patch_field.cuh): its first face in the flat boundary arrays, its
+    // accommodation coefficient, wall velocity, and the value it was read with
+    struct MaxwellSlipPatch
+    {
+        std::string name;
+        label bndOffset = 0;
+        label nFaces = 0;
+        scalar accommodationCoeff = 1;
+        bool thermalCreep = false;
+        std::vector<vector> Uwall;
+        std::vector<vector> value;
+    };
+    // After the device boundary is built: the faces must be U's partialSlip faces (slipFraction, slipRef)
+    void setMaxwellSlip(std::vector<MaxwellSlipPatch> patches);
+    const std::vector<MaxwellSlipPatch>& maxwellSlipPatches() const
+    {
+        return maxwell_;
+    }
+    // patch i's valueFraction and refValue as its last update left them, which maxwellSlipUFvPatchVectorField::write emits
+    // before the value (.C:195-216)
+    void maxwellSlipState(
+        std::size_t i,
+        std::vector<scalar>& valueFraction,
+        std::vector<vector>& refValue) const;
 private:
+    // updateCoeffs of maxwellSlipU where U's updates run it (.C:148-192), from mu, rho and psi on the patch as they stand
+    void updateMaxwellSlipU();
+    std::vector<MaxwellSlipPatch>    maxwell_;
+    DeviceBuffer<label>              maxwellMask_;        // 1 on a maxwellSlipU face
+    DeviceBuffer<label>              maxwellCells_;       // ...their faces' cells, patch after patch
+    DeviceBuffer<scalar>             UbMaxwell_[3];       // U's values on those faces as the last evaluate left them
     void evaluateTExpressions();
+    // updateCoeffs of the thermal conditions where the EEqn's construction runs it, on alphaEff's patch values as this
+    // EEqn assembles them
+    void updateThermalPatches(const DeviceBuffer<scalar>& alphaEffBnd, const DeviceBuffer<scalar>& rhoBnd);
+    std::vector<ThermalPatch>        thermal_;
+    DeviceBuffer<label>              thermalFaceCells_;   // every thermal face's cell, patch after patch
+    DeviceBuffer<label>              mixedHoldMask_;      // dbHe_.mixedMask less the faces whose T does not fix its value
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;
     // he_b = HE(p_b, T_b) and T_b on the fixed-value faces [off, off + Tw.size()) (fixedEnergyFvPatchScalarField.C:105-109)

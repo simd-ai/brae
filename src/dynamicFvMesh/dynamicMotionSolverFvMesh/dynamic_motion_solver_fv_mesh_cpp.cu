@@ -120,14 +120,15 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::fromMotion
             "have to be carried through every topology change.");
     }
     if (solver != "solidBody" && solver != "displacementLaplacian" && solver != "rigidBodyMotion"
-        && !(velocitySolvers && solver == "velocityComponentLaplacian"))
+        && !(velocitySolvers && (solver == "velocityComponentLaplacian" || solver == "velocityLaplacian")))
     {
         throw std::runtime_error(
             std::string(WHO) + "constant/dynamicMeshDict asks for `motionSolver " + solver + "`. Only "
             "solidBody -- a prescribed rigid transformation of the points -- displacementLaplacian and "
-            "rigidBodyMotion are ported (velocityComponentLaplacian for rhoCentralFoam only). The others solve for the point motion "
-            "another way (velocityLaplacian, displacementSBRStress, ...) or integrate a body's equations of motion "
-            "another way (sixDoFRigidBodyMotion).");
+            "rigidBodyMotion are ported (velocityComponentLaplacian and velocityLaplacian for rhoCentralFoam only). "
+            "The others solve for the point motion another way (velocityLaplacian outside rhoCentralFoam, "
+            "displacementSBRStress, ...) or integrate a body's equations of motion another way "
+            "(sixDoFRigidBodyMotion).");
     }
 
     // motionSolver::coeffDict(): optionalSubDict(typeName + "Coeffs")
@@ -180,19 +181,36 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::fromMotion
     const std::filesystem::path constantDir = std::filesystem::path(caseDir)/"constant";
     const bool startIsConstant =
         std::filesystem::weakly_canonical(startDir) == std::filesystem::weakly_canonical(constantDir);
-    if (!startIsConstant && !(velocitySolvers && solver == "velocityComponentLaplacian")
+    // A RESTART OF A MOVED MESH: the driver reads the points from the start's time directory (polyMesh's points
+    // instance), and the motion must then take its points0 from constant/polyMesh (points0MotionSolver.C:42-76) and
+    // the fields it wrote. velocityComponentLaplacian and velocityLaplacian (rhoCentralFoam: cellMotionU READ_IF_PRESENT,
+    // pointMotionU's written values) and displacementLaplacian on a mesh that does
+    // not refine carry that (DisplacementLaplacianFvMotionSolver::New/attach: points0 from constant/polyMesh/points,
+    // pointDisplacement's written values, cellDisplacement READ_IF_PRESENT); the others are refused.
+    const bool restartCarried = (velocitySolvers && (solver == "velocityComponentLaplacian"
+                                                     || solver == "velocityLaplacian"))
+                             || (solver == "displacementLaplacian" && !listForm);
+    if (!startIsConstant && !restartCarried
         && (std::filesystem::exists(startDir + "/polyMesh/points")
             || std::filesystem::exists(startDir + "/polyMesh/points.gz")))
     {
         throw std::runtime_error(
             std::string(WHO) + startDir + "/polyMesh/points exists: this is a restart of a mesh that has "
             "already moved. OpenFOAM starts from those points and from the meshPhi and Uf written "
-            "beside them; brae reads the mesh from constant/polyMesh only.");
+            "beside them; brae restarts a moved mesh under displacementLaplacian (without refinement) and "
+            "rhoCentralFoam's velocityComponentLaplacian and velocityLaplacian only.");
     }
 
     if (solver == "velocityComponentLaplacian")
     {
         mesh->velocity_ = VelocityComponentLaplacianFvMotionSolver::New(coeffs, caseDir, startDir);
+        mesh->motionType_ = solver;
+        return mesh;
+    }
+    // velocityLaplacian: the vector form, every component the mesh solves for (velocityLaplacianFvMotionSolver.C)
+    if (solver == "velocityLaplacian")
+    {
+        mesh->velocityVector_ = VelocityLaplacianFvMotionSolver::New(coeffs, caseDir, startDir);
         mesh->motionType_ = solver;
         return mesh;
     }
@@ -335,6 +353,10 @@ void DynamicMotionSolverFvMesh::attach(
     {
         velocity_->attach(m, g, patches);
     }
+    if (velocityVector_)
+    {
+        velocityVector_->attach(m, g, patches);
+    }
     if (rigidBody_)
     {
         // rigidBodyMeshMotion.C:172-206: the blend is built ONCE, on points0
@@ -408,6 +430,11 @@ void DynamicMotionSolverFvMesh::update(
         // velocityComponentLaplacianFvMotionSolver::curPoints: the mesh's own points plus deltaT times the point
         // velocity, on the component it solves
         newPoints = velocity_->newPoints(time, deltaT, finalIteration, m, g, *patches_);
+    }
+    else if (velocityVector_)
+    {
+        // velocityLaplacianFvMotionSolver::curPoints: the mesh's own points plus deltaT times the point velocity
+        newPoints = velocityVector_->newPoints(time, deltaT, finalIteration, m, g, *patches_);
     }
     else
     {

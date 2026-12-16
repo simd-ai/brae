@@ -609,6 +609,36 @@ inline void writePressureFamilyInputs(
         keys = {"gamma", "R", "supplyMassFlowRate", "supplyTotalTemperature", "plenumVolume", "rho", "inletAreaRatio",
                 "inletDischargeCoefficient", "timeScale"};
     }
+    // ...and the thermal conditions of U09 on T, the same way: their write()s' inputs (wallHeatTransferFvPatchScalarField.C
+    // :170-176, externalWallHeatFluxTemperatureFvPatchScalarField.C:463-523 with temperatureCoupledBase::write,
+    // lumpedMassWallTemperatureFvPatchScalarField.C:218-228, totalFlowRateAdvectiveDiffusiveFvPatchScalarField.C:182-191,
+    // inletOutletTotalTemperatureFvPatchScalarField.C:185-195). lumpedMassWallTemperature's state is its value
+    if (d.type == "wallHeatTransfer")
+    {
+        keys = {"Tinf", "alphaWall"};
+    }
+    if (d.type == "externalWallHeatFluxTemperature")
+    {
+        keys = {"kappaMethod", "kappa", "alpha", "alphaAni", "kappaValue", "alphaValue", "mode", "Q", "q", "h", "Ta",
+                "thicknessLayers", "kappaLayers", "emissivity", "relaxation", "qr", "qrRelaxation"};
+    }
+    if (d.type == "lumpedMassWallTemperature")
+    {
+        keys = {"kappaMethod", "kappa", "alpha", "alphaAni", "kappaValue", "alphaValue", "Cp", "mass"};
+    }
+    if (d.type == "totalFlowRateAdvectiveDiffusive")
+    {
+        keys = {"phi", "rho", "massFluxFraction"};
+    }
+    if (d.type == "inletOutletTotalTemperature")
+    {
+        keys = {"U", "phi", "psi", "gamma", "T0"};
+    }
+    // smoluchowskiJumpTFvPatchScalarField.C:198-212; rhoCentralFoam writes its own (slipWallEntries, as `extra`)
+    if (d.type == "smoluchowskiJumpT")
+    {
+        keys = {"U", "rho", "psi", "mu", "accommodationCoeff", "Twall", "gamma"};
+    }
     if (keys.empty() || d.sourcePath.empty())
     {
         return;
@@ -713,7 +743,10 @@ inline void writePatchEntry(
             if (d.advLInf > -1e299) os << "        lInf            " << d.advLInf << ";\n";
         }
     }
-    writePressureFamilyInputs(os, d);
+    if (!(extra && d.type == "smoluchowskiJumpT"))
+    {
+        writePressureFamilyInputs(os, d);
+    }
     // ...and the state they carry, which only the solver holds: written without it, a restart would read the start's
     if ((d.type == "syringePressure" || d.type == "plenumPressure") && !extra)
     {
@@ -959,7 +992,8 @@ inline void writePatchEntry(
         writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
         os << "        alpha           " << alpha << ";\n";
     }
-    else if (d.hasInletValue)
+    // inletOutletTotalTemperature's T0 is in that slot too, echoed with its other inputs (writePressureFamilyInputs)
+    else if (d.hasInletValue && d.type != "inletOutletTotalTemperature")
     {
         // The slot under the key the type's own write() uses: outletInletFvPatchField.C:135 `outletValue`,
         // freestreamFvPatchField.C:202, freestreamPressureFvPatchScalarField.C:129 and freestreamVelocityFvPatchVectorField.C:115

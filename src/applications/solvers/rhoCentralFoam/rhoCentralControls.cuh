@@ -23,6 +23,7 @@
 #include "foam_dict.cuh"
 #include "fv_patch_field.cuh"   // VectorFunction1, rotatingTotalPressure's omega
 #include "function1.cuh"        // uniformTotalPressure's p0
+#include "thermal_patch_fields.cuh"   // the thermal conditions on T (Case::thermal)
 
 #include <optional>
 
@@ -169,6 +170,11 @@ struct Case
     // 95-119), a plain mixed T is mixedEnergy (mixedEnergyFvPatchScalarField.C:103-131). The CUDA arm runs them (e_b and
     // the e corrector's patch coefficients); the host reference refuses them.
     bool Tgradient = false, Tmixed = false;
+    // the thermal conditions on T (thermal_patch_fields.cuh): wallHeatTransfer, externalWallHeatFluxTemperature,
+    // lumpedMassWallTemperature and totalFlowRateAdvectiveDiffusive (mixed, in Tmixed), inletOutletTotalTemperature (an
+    // inletOutlet, in ioT), each with its first face in the flat boundary arrays. The CUDA arm recomputes them where
+    // OpenFOAM's updateCoeffs runs; the host reference refuses them
+    std::vector<ThermalPatch> thermal;
     // flowRateInletVelocity on U, the volumetric form: the CUDA arm sets its value at the first U.correctBC (:232)
     bool frU = false;
     // freestreamVelocity on U, freestreamPressure on p: their valueFraction from the patch velocity at each update

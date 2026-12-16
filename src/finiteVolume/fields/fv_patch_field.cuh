@@ -2512,6 +2512,47 @@ private:
     std::vector<vector> pif_;
 };
 
+// maxwellSlipU (rhoCentralFoam's BCs, librhoCentralFoam) where the solver does not build its own: a partialSlip whose
+// valueFraction and refValue its updateCoeffs recomputes from the patch's mu, rho and psi (maxwellSlipUFvPatchVectorField.C:
+// 148-192), which the driver does at those updates (DeviceSimpleSolver::updateMaxwellSlipU). Built as the partialSlip it is
+// between them, from the constructor's state (:76-123): refValue and valueFraction as written beside a value, else the
+// value and 1. It keeps the value it was read with: the first assembly's fvc::grad(U) reads it, nothing having evaluated U
+class MaxwellSlipUPatchField : public TransformSlipPatchField
+{
+public:
+    MaxwellSlipUPatchField(
+        const FvPatch& p,
+        std::vector<scalar> fraction,
+        std::vector<vector> reference,
+        std::vector<vector> Uwall,
+        scalar accommodationCoeff,
+        bool thermalCreep,
+        std::vector<vector> value)
+        : TransformSlipPatchField(
+              p,
+              true,
+              std::move(fraction),
+              std::move(reference),
+              std::vector<vector>(static_cast<std::size_t>(p.size), vector{0, 0, 0})),
+          Uwall_(std::move(Uwall)),
+          accommodationCoeff_(accommodationCoeff),
+          thermalCreep_(thermalCreep),
+          value0_(std::move(value))
+    {
+    }
+
+    const std::vector<vector>& Uwall() const { return Uwall_; }
+    scalar accommodationCoeff() const { return accommodationCoeff_; }
+    bool thermalCreep() const { return thermalCreep_; }
+    const std::vector<vector>& readValue() const { return value0_; }
+
+private:
+    std::vector<vector> Uwall_;
+    scalar accommodationCoeff_;
+    bool thermalCreep_;
+    std::vector<vector> value0_;
+};
+
 // translatingWallVelocity (unit U12): a fixedValue whose value is U(t) - n (n & U(t)) at every updateCoeffs
 // (translatingWallVelocityFvPatchVectorField.C:102-117); the dictionary constructor reads no `value` and calls
 // updateCoeffs (:47-60), so the patch starts at that value whatever the file says. U is a Function1 of time; brae
@@ -6119,6 +6160,115 @@ struct PressureFamilyScope
     PressureFamilyScope& operator=(const PressureFamilyScope&) = delete;
 };
 
+// THE THERMAL CONDITIONS OF U09 on T: wallHeatTransfer, externalWallHeatFluxTemperature, lumpedMassWallTemperature and
+// totalFlowRateAdvectiveDiffusive (mixed), inletOutletTotalTemperature (inletOutlet) and totalTemperature (fixedValue). Each
+// recomputes its coefficients at every update of T's patches from the turbulence model's kappaEff, the flux or U, which a
+// driver does where its energy assembly runs (thermal_patch_fields.cuh). A driver that does claims them while it builds T
+// (ThermalPatchScope); the factory refuses them by name everywhere else, which would hold the values they were built with.
+inline bool& thermalPatchesCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct ThermalPatchScope
+{
+    ThermalPatchScope()
+    {
+        thermalPatchesCarried() = true;
+    }
+    ~ThermalPatchScope()
+    {
+        thermalPatchesCarried() = false;
+    }
+    ThermalPatchScope(const ThermalPatchScope&) = delete;
+    ThermalPatchScope& operator=(const ThermalPatchScope&) = delete;
+};
+
+// maxwellSlipU on U, by the same rule: built only where a driver recomputes it (rhoSimpleFoam's, MaxwellSlipScope)
+inline bool& maxwellSlipCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct MaxwellSlipScope
+{
+    MaxwellSlipScope()
+    {
+        maxwellSlipCarried() = true;
+    }
+    ~MaxwellSlipScope()
+    {
+        maxwellSlipCarried() = false;
+    }
+    MaxwellSlipScope(const MaxwellSlipScope&) = delete;
+    MaxwellSlipScope& operator=(const MaxwellSlipScope&) = delete;
+};
+
+// externalWallHeatFluxTemperature: a mixed T that does not fix its value (externalWallHeatFluxTemperatureFvPatchScalar
+// Field.H:255-258), so the thermo inverts its T_b from the solved energy (heRhoThermo.C:112-141, hePsiThermo.C the same)
+// where every other mixed T keeps the evaluate of the energy assembly
+class NonFixingMixedPatchField : public MixedPatchField<scalar>
+{
+public:
+    using MixedPatchField<scalar>::MixedPatchField;
+    bool fixesValue() const override { return false; }
+};
+
+// The rest of the thermal family of U09, refused by name with the reason: why each is refused; empty for any other type
+inline std::string thermalRefusal(const std::string& t)
+{
+    const std::string coupled = "it couples T to the other side of a baffle through mappedPatchBase, the neighbour's T "
+                                "and kappa sampled across the pair at every update; brae samples no mapped neighbour "
+                                "in these solvers' energy, and a sampleRegion of another mesh is a multi-region "
+                                "solver's (chtMultiRegionFoam)";
+    if (t == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+        || t == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
+    {
+        return "a 1-D solid across a baffle pair (thermalBaffle1DFvPatchScalarField.C:98-130, :333-420): " + coupled;
+    }
+    if (t == "compressible::turbulentTemperatureCoupledBaffleMixed")
+    {
+        return "a conjugate wall (turbulentTemperatureCoupledBaffleMixedFvPatchScalarField.C:109-117, :305-403): "
+               + coupled;
+    }
+    if (t == "compressible::turbulentTemperatureRadCoupledMixed")
+    {
+        return "a conjugate wall with radiation (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:226-235, "
+               ":447-776): " + coupled + "; and its qr needs a radiation model these solvers do not have";
+    }
+    if (t == "humidityTemperatureCoupledMixed")
+    {
+        return "a condensing conjugate wall (humidityTemperatureCoupledMixedFvPatchScalarField.C:241-250, :420-759): "
+               + coupled + "; and it sets the gradient of the specie's mass fraction field, which a pureMixture "
+               "thermo does not carry";
+    }
+    if (t == "outletMachNumberPressure")
+    {
+        return "not ported: p from the patch's mean Mach number, p's old time and the choked branch "
+               "(outletMachNumberPressureFvPatchScalarField.C:142-242)";
+    }
+    if (t == "supersonicFreestream")
+    {
+        return "not ported: the far field turned by a Prandtl-Meyer expansion or an oblique shock from pInf, TInf and "
+               "UInf (supersonicFreestreamFvPatchVectorField.C:155-285)";
+    }
+    if (t == "fixedRho")
+    {
+        return "not ported: rho_b = psi_b p_b on the solver's rho (rhoCentralFoam's BCs, fixedRhoFvPatchScalarField.C:"
+               "100-113)";
+    }
+    return "";
+}
+
+inline bool isThermalPatchType(const std::string& t)
+{
+    return t == "wallHeatTransfer" || t == "externalWallHeatFluxTemperature" || t == "lumpedMassWallTemperature"
+        || t == "totalFlowRateAdvectiveDiffusive" || t == "inletOutletTotalTemperature" || t == "totalTemperature"
+        || t == "smoluchowskiJumpT";
+}
+
 // THE PRESSURE FAMILY OF U11: the patch's own dictionary in the field file it was read from (PatchFieldData::sourcePath),
 // for a condition whose entries the shared reader does not keep, and a key of it taken literally (FoamDict::find falls
 // back to a regex key, and a written file's nonuniform lists can match one)
@@ -7337,6 +7487,19 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
         // the mapped family beside `mapped` (unit U04), on U
         "mappedField", "mappedFlowRate", "outletMappedUniformInlet",
+        // the thermal conditions on T (unit U09), built only where a driver recomputes them (thermalPatchesCarried);
+        // externalWallHeatFluxTemperature is listed above
+        "wallHeatTransfer", "lumpedMassWallTemperature", "totalFlowRateAdvectiveDiffusive", "inletOutletTotalTemperature",
+        "totalTemperature",
+        // rhoCentralFoam's own temperature jump (its BCs, librhoCentralFoam), here for rhoSimpleFoam; rhoCentralFoam builds
+        // its own (rhoCentralCreateFields_cpp.cu)
+        "smoluchowskiJumpT",
+        // ...and its velocity slip on U, here for rhoSimpleFoam (MaxwellSlipScope); rhoCentralFoam builds its own
+        "maxwellSlipU",
+        // ...and the rest of that family, refused by name with the reason (thermalRefusal)
+        "compressible::thermalBaffle1D<hConstSolidThermoPhysics>", "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
+        "compressible::turbulentTemperatureCoupledBaffleMixed", "compressible::turbulentTemperatureRadCoupledMixed",
+        "humidityTemperatureCoupledMixed", "outletMachNumberPressure", "supersonicFreestream", "fixedRho",
     };
     return names;
 }
@@ -7344,12 +7507,17 @@ inline const std::vector<std::string>& patchFieldTypeNames()
 // Listed types whose branch always refuses (the type is named so its refusal can say why, not to run it)
 inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
-    static const std::vector<std::string> names = {"externalWallHeatFluxTemperature",
-                                                   "compressible::externalWallHeatFluxTemperature",
+    static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
                                                    "freeSurfacePressure", "freeSurfaceVelocity",
                                                    "nutTabulatedWallFunction",
                                                    "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity",
-                                                   "activeBaffleVelocity", "activePressureForceBaffleVelocity"};
+                                                   "activeBaffleVelocity", "activePressureForceBaffleVelocity",
+                                                   "compressible::thermalBaffle1D<hConstSolidThermoPhysics>",
+                                                   "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
+                                                   "compressible::turbulentTemperatureCoupledBaffleMixed",
+                                                   "compressible::turbulentTemperatureRadCoupledMixed",
+                                                   "humidityTemperatureCoupledMixed", "outletMachNumberPressure",
+                                                   "supersonicFreestream", "fixedRho"};
     return names;
 }
 
@@ -9890,21 +10058,120 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             + std::string(d.type == "freeSurfacePressure" ? "fixedValue" : "zero gradient")
             + " without saying so; brae refuses it instead.");
     }
-    if (d.type == "externalWallHeatFluxTemperature" || d.type == "compressible::externalWallHeatFluxTemperature")
+    // the rest of U09's family, refused by name with the reason (thermalRefusal)
+    if (d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+     || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>"
+     || d.type == "compressible::turbulentTemperatureCoupledBaffleMixed"
+     || d.type == "compressible::turbulentTemperatureRadCoupledMixed"
+     || d.type == "humidityTemperatureCoupledMixed" || d.type == "outletMachNumberPressure"
+     || d.type == "supersonicFreestream" || d.type == "fixedRho")
     {
-        // The other half of B5, and deliberately still a refusal. In `flux`/`power` mode this BC is
-        // exactly a fixedGradient with g = q/kappa -- which brae can now express -- but kappa is
-        // kappaEff, i.e. Cp*(alpha + alphat), so it varies per face AND changes every outer iteration as
-        // the turbulence develops. Freezing it at the initial value is not a mild approximation: alphat
-        // at a heated turbulent wall grows by orders of magnitude, so the imposed flux would drift far
-        // from the requested q while the run still converged and still looked physical. Refuse, and say
-        // what to substitute.
+        throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`: " + thermalRefusal(d.type)
+                                 + ". Refused.");
+    }
+    // THE THERMAL CONDITIONS OF U09 (thermalPatchesCarried): built as what they are between updates -- the mixed four as
+    // mixed, inletOutletTotalTemperature as inletOutlet, totalTemperature as fixedValue -- each holding its `value`, which
+    // OpenFOAM's dictionary constructors read (and the thermo is built on) until the first update (they do not evaluate
+    // when the value is given). The coefficients they are built with stand only until that update, which replaces every
+    // one before anything reads them; the driver sets them again at every update.
+    if (d.type == "wallHeatTransfer" || d.type == "externalWallHeatFluxTemperature"
+     || d.type == "lumpedMassWallTemperature" || d.type == "totalFlowRateAdvectiveDiffusive"
+     || d.type == "inletOutletTotalTemperature" || d.type == "totalTemperature" || d.type == "smoluchowskiJumpT")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            if (!thermalPatchesCarried())
+            {
+                throw std::runtime_error(who + "OpenFOAM recomputes it at every update of T's patches from the turbulence "
+                                         "model's kappaEff, the flux or U (thermoTools; totalTemperature, finiteVolume), and "
+                                         "only rhoSimpleFoam's default device path and rhoCentralFoam's CUDA arm carry it on "
+                                         "T; this solver or field would hold the values it was built with. Refused.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            std::vector<scalar> value;
+            if (d.hasValue)
+            {
+                value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+                if (value.size() != n)
+                {
+                    throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
+                                             + std::to_string(n) + " faces.");
+                }
+            }
+            if (d.type == "totalTemperature" || d.type == "inletOutletTotalTemperature")
+            {
+                if (!d.hasInletValue || d.totalRefKey != "T0")
+                {
+                    throw std::runtime_error(who + "Required entry 'T0' missing (totalTemperatureFvPatchScalarField.C:81).");
+                }
+                std::vector<scalar> T0 = d.inletUniform ? std::vector<scalar>(n, d.inletUniformValue) : d.inletValues;
+                if (T0.size() != n)
+                {
+                    throw std::runtime_error(who + "its T0 has " + std::to_string(T0.size()) + " entries for "
+                                             + std::to_string(n) + " faces.");
+                }
+                // without a value, T0 (totalTemperatureFvPatchScalarField.C:83-86, inletOutletTotalTemperature...C:91-94)
+                if (value.empty())
+                {
+                    value = T0;
+                }
+                if (d.type == "totalTemperature")
+                {
+                    return std::make_unique<FixedValuePatchField<scalar>>(p, false, scalar(0), value);
+                }
+                // refValue T0 where OpenFOAM's constructor sets 0 (:89): the first update replaces it on every face before
+                // anything reads it, and he(0) in the energy boundary's construction would be no temperature at all
+                return std::make_unique<InletOutletPatchField<scalar>>(p, false, scalar(0), T0, value, false);
+            }
+            if (value.empty())
+            {
+                // totalFlowRateAdvectiveDiffusive takes its refValue 1 (.C:73-77); the others require one, or evaluate
+                // from the cells at construction (wallHeatTransferFvPatchScalarField.C:79-82, smoluchowskiJumpTFvPatch
+                // ScalarField.C:106-110), which brae does not
+                if (d.type != "totalFlowRateAdvectiveDiffusive")
+                {
+                    throw std::runtime_error(who + "it gives no `value`; OpenFOAM "
+                                             + std::string(d.type == "wallHeatTransfer" || d.type == "smoluchowskiJumpT"
+                                                           ? "then evaluates it from the cells at construction, which brae "
+                                                             "does not. Give the patch a value."
+                                                           : "requires one (readValueEntry MUST_READ)."));
+                }
+                value.assign(n, scalar(1));
+            }
+            std::unique_ptr<MixedPatchField<scalar>> mp;
+            if (d.type == "externalWallHeatFluxTemperature")
+            {
+                mp = std::make_unique<NonFixingMixedPatchField>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                /*freestream*/ false, value);
+            }
+            else
+            {
+                mp = std::make_unique<MixedPatchField<scalar>>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                               /*freestream*/ false, value);
+            }
+            // valueFraction 1 and refValue the value (externalWallHeatFluxTemperature without mixed entries,
+            // lumpedMassWallTemperature), 0 for the other two (wallHeatTransferFvPatchScalarField.C:75-77,
+            // totalFlowRateAdvectiveDiffusiveFvPatchScalarField.C:70-72)
+            const bool fixed = d.type == "externalWallHeatFluxTemperature" || d.type == "lumpedMassWallTemperature";
+            mp->seedValueFraction(fixed ? scalar(1) : scalar(0));
+            mp->setRefGrad(std::vector<scalar>(n, scalar(0)));
+            mp->setStartValue(value);
+            return mp;
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`, a condition of a scalar T.");
+        }
+    }
+    if (d.type == "compressible::externalWallHeatFluxTemperature")
+    {
+        // OpenFOAM v2412 registers the condition as externalWallHeatFluxTemperature only (thermoTools'
+        // makePatchTypeField); this older spelling is not a type it reads
         throw std::runtime_error(
-            "brae: patch " + p.name + " uses externalWallHeatFluxTemperature, which brae does not "
-            "implement: its gradient is q/kappaEff and kappaEff = Cp*(alpha + alphat) changes every "
-            "iteration, so a frozen value would impose a flux the case never asked for. If kappa is "
-            "effectively constant for your case, compute g = q/kappa yourself and use "
-            "`type fixedGradient; gradient uniform <g>;` -- brae discretises that exactly (see B5).");
+            "brae: patch " + p.name + " uses compressible::externalWallHeatFluxTemperature, a spelling OpenFOAM v2412 "
+            "does not register (its type is externalWallHeatFluxTemperature, which rhoSimpleFoam and rhoCentralFoam "
+            "carry on T).");
     }
     // movingWallVelocity -- OF movingWallVelocityFvPatchVectorField. It IS a fixedValue: updateCoeffs()
     // does `vectorField::operator=(Uwall())` and then defers to fixedValueFvPatchVectorField, and on a
@@ -10065,6 +10332,99 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             "brae: patch " + p.name + " is rotatingPressureInletOutletVelocity, a pressureInletOutletVelocity with a "
             "tangential inflow velocity from `omega`, which this solver does not apply -- it would silently run with zero "
             "tangential velocity. Only interFoam carries it.");
+    }
+    // maxwellSlipU (rhoCentralFoam's BCs), on a solver that does not build its own: built where the driver recomputes it
+    // (MaxwellSlipScope, rhoSimpleFoam), from its dictionary constructor (maxwellSlipUFvPatchVectorField.C:76-123)
+    if (d.type == "maxwellSlipU")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const std::string who = "brae: U patch '" + p.name + "' (maxwellSlipU): ";
+            if (!maxwellSlipCarried())
+            {
+                throw std::runtime_error(who + "its valueFraction and refValue are recomputed from mu, rho and psi at "
+                                         "every update (maxwellSlipUFvPatchVectorField.C:148-192), which this driver does "
+                                         "not do; rhoSimpleFoam and rhoCentralFoam carry it. Refusing rather than hold the "
+                                         "patch at the values it was built with.");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const std::pair<const char*, const char*> names[] = {{"T", "T"}, {"rho", "rho"}, {"psi", "thermo:psi"},
+                                                                 {"mu", "thermo:mu"}, {"tauMC", "tauMC"}};
+            for (const auto& nm : names)
+            {
+                const std::vector<std::string>* v = literalEntry(e, nm.first);
+                if (v && !v->empty() && v->front() != nm.second)
+                {
+                    throw std::runtime_error(who + "it names " + nm.first + " `" + v->front() + "`; this solver's is `"
+                                             + nm.second + "`.");
+                }
+            }
+            const scalar a = requiredScalarEntry(e, "accommodationCoeff", who, "maxwellSlipUFvPatchVectorField.C:91");
+            if (std::fabs(a) < 1.0e-15 || std::fabs(a) > 2.0)
+            {
+                throw std::runtime_error(who + "unphysical accommodationCoeff_ specified(0 < accommodationCoeff_ <= 1) "
+                                         "(maxwellSlipUFvPatchVectorField.C:96-106).");
+            }
+            // thermalCreep and curvature default on (:93-94). The curvature term reads tauMC (:182-189), a field only
+            // rhoCentralFoam registers (rhoCentralFoam.C:221): OpenFOAM's rhoSimpleFoam stops at its first update with
+            // "failed lookup of tauMC" (v2412, run 2026-12-15). Thermal creep (:170-180) the driver forms
+            // (DeviceSimpleSolver::updateMaxwellSlipU)
+            if (e.switchOr("curvature", true))
+            {
+                throw std::runtime_error(who + "curvature is on (its default): the term reads tauMC, which only "
+                                         "rhoCentralFoam registers (rhoCentralFoam.C:221), so OpenFOAM's own run of this "
+                                         "solver stops at the patch's first update (failed lookup of tauMC).");
+            }
+            const bool thermalCreep = e.switchOr("thermalCreep", true);
+            // Uwall, a vectorField (:92): the uniform form, the one its write gives a uniform wall velocity
+            const std::vector<std::string>* uw = literalEntry(e, "Uwall");
+            std::vector<scalar> uwc;
+            if (uw && uw->size() > 1 && uw->front() == "uniform")
+            {
+                std::string joined;
+                for (std::size_t i = 1; i < uw->size(); ++i)
+                {
+                    joined += " " + (*uw)[i];
+                }
+                static const std::regex num(R"([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)");
+                for (std::sregex_iterator it(joined.begin(), joined.end(), num), end; it != end; ++it)
+                {
+                    uwc.push_back(foamReadScalar(it->str()));
+                }
+            }
+            if (uwc.size() != 3)
+            {
+                throw std::runtime_error(who + "its Uwall is not `uniform (x y z)`, the only form this port reads.");
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "it has no `value`: OpenFOAM's constructor then leaves the patch's values "
+                                         "unset (maxwellSlipUFvPatchVectorField.C:108-122).");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            const bool both = d.hasRefValue && d.hasValueFraction;
+            std::vector<vector> value(n);
+            std::vector<scalar> fraction(n);
+            std::vector<vector> reference(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                value[i] = d.valueUniform ? d.uniformValue : d.values.at(i);
+                fraction[i] = both ? (d.vfUniform ? d.vfUniformValue : d.vfValues.at(i)) : scalar(1);
+                reference[i] = both ? (d.refValueUniform ? d.refValueUniformValue : d.refValues.at(i)) : value[i];
+            }
+            return std::make_unique<MaxwellSlipUPatchField>(
+                p,
+                std::move(fraction),
+                std::move(reference),
+                std::vector<vector>(n, vector{uwc[0], uwc[1], uwc[2]}),
+                a,
+                thermalCreep,
+                std::move(value));
+        }
+        else
+        {
+            throw std::runtime_error("brae: maxwellSlipU on patch " + p.name + " of a non-vector field.");
+        }
     }
     if (d.type == "partialSlip" || d.type == "fixedNormalSlip")
     {

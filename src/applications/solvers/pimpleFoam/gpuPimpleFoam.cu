@@ -1439,12 +1439,25 @@ try
         const std::string mpPath = fieldDir + "/" + vclMotion.fieldName;
         if (!std::filesystem::exists(mpPath) && !std::filesystem::exists(mpPath + ".gz"))
             throw std::runtime_error(
-                "brae: velocityComponentLaplacian needs the point-motion field '" + vclMotion.fieldName +
+                std::string("brae: ") + (vclMotion.vectorForm ? "velocityLaplacian" : "velocityComponentLaplacian") +
+                " needs the point-motion field '" + vclMotion.fieldName +
                 "' in " + fieldDir + " -- it carries the prescribed wall motion, which is the whole "
                 "boundary condition of the motion equation.");
-        const FieldData<scalar> pmFd = readField<scalar>(mpPath);
-        cellMotionU = buildCellMotionField(pmFd, fvp, nC);
-        vclConstraints = pointMotionConstraints(m, fvp, pmFd);
+        // the driver's own copy's state, built for its control arm only: its builders refuse every point condition but
+        // fixedValue, uniformFixedValue, slip/symmetry/zeroGradient and empty by name, which stopped the shared solver's
+        // timeVaryingUniformFixedValue and zeroFixedValue before it ran (tests/bc_rows/rows_point.py)
+        static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
+        if (ownMotion && vclMotion.vectorForm)
+        {
+            throw std::runtime_error("brae: BRAE_CONTROL_VCL_MOTION_OWN runs the driver's own velocityComponentLaplacian, "
+                                     "which has no vector form; velocityLaplacian runs the shared port alone.");
+        }
+        if (ownMotion)
+        {
+            const FieldData<scalar> pmFd = readField<scalar>(mpPath);
+            cellMotionU = buildCellMotionField(pmFd, fvp, nC);
+            vclConstraints = pointMotionConstraints(m, fvp, pmFd);
+        }
         vpi.build(m, g, fvp);
         // The motion itself is the shared port of OpenFOAM's solver (fvMotionSolver/.../componentVelocity/laplacian, gated
         // against OpenFOAM on movingCone by tests/rho_central_moving_vs_openfoam.sh): cellMotionU<c> solved with the case's
@@ -1455,14 +1468,20 @@ try
         // with the driver's copy the moved points were 9.4e-09 from OpenFOAM's after the first step (it moves 5e-06) and
         // meshPhi 1.9e-03 of its scale; with this one 1.7e-18 and 2.1e-13 (Arrhenius 6036789); see
         // tests/pimple_moving_mesh_motion_vs_openfoam.sh. CONTROL BRAE_CONTROL_VCL_MOTION_OWN=1: the driver's own copy, as before.
-        static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
         if (!ownMotion)
         {
             vclSolver = std::make_unique<PimpleVclMotion>(caseDir, fieldDir, m, g, fvp);
         }
-        std::printf("  mesh motion: velocityComponentLaplacian, component %c, diffusivity (%g %g %g)\n",
-                    "xyz"[vclMotion.cmpt], vclMotion.diffusivity.x, vclMotion.diffusivity.y,
-                    vclMotion.diffusivity.z);
+        if (vclMotion.vectorForm)
+        {
+            std::printf("  mesh motion: velocityLaplacian\n");
+        }
+        else
+        {
+            std::printf("  mesh motion: velocityComponentLaplacian, component %c, diffusivity (%g %g %g)\n",
+                        "xyz"[vclMotion.cmpt], vclMotion.diffusivity.x, vclMotion.diffusivity.y,
+                        vclMotion.diffusivity.z);
+        }
     }
     std::vector<char> mwvPatch(fvp.size(), 0);
     if (meshMotion.active || vclMotion.active)

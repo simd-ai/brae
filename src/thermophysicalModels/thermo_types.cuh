@@ -77,11 +77,17 @@ struct ThermoCoeffs
 
     bool sutherland = true;  // false -> mu = mu0 everywhere
 
-    // Bounds applied after each update. OF calls these rhoMin/rhoMax/pMin in fvSolution; they exist
-    // because a diverging pressure iterate can drive rho negative long before the residuals show it.
-    scalar rhoMin = 1e-03;
-    scalar rhoMax = 1e+03;
-    scalar pMin = 1e+03;
+    // Bounds on rho and on the p the equation of state reads, applied after each update when the case's
+    // SIMPLE dictionary names rhoMin/rhoMax/pMin (readCommonSolutionControls). Unnamed, there is no bound,
+    // because OpenFOAM v2412 has none: heRhoThermo::calculate evaluates psi and rho from p and T as they
+    // are (heRhoThermo.C:87-88, :121-122, :139-140), rhoSimpleFoam takes rho = thermo.rho() and relaxes it
+    // (pEqn.H:105-109), and only pressureControl limits p, the field itself (pressureControl.C:231-253),
+    // which brae does apart (deviceLimitPressure). The old defaults 1e-3 / 1e3 / 1e3 Pa held the equation
+    // of state at 1000 Pa on a rarefied case at 10 Pa: rho 100x OpenFOAM's in every cell (rho R T =
+    // 1000.0003) and U 0.30 from OpenFOAM's at iteration 20 (Arrhenius 6778223, rhoSimpleFoam/maxwellSlipU).
+    scalar rhoMin = -1e300;
+    scalar rhoMax = 1e300;
+    scalar pMin = -1e300;
 
     // rho.relax() factor, fvSolution relaxationFactors.fields.rho. 1.0 = no relaxation.
     scalar relaxRho = 1.0;

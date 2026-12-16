@@ -123,10 +123,13 @@ def rd(p):
     v = [float(x) for x in m.group(1).replace('(', ' ').replace(')', ' ').split()]
     return v
 
+# (x-y)*(x-y), not (x-y)**2: a float's ** raises OverflowError past ~1.3e154 where * gives inf, so a diverged leg is
+# measured as inf (red) rather than crashing the comparison. The empty-face seed control below reached that once the
+# thermo stopped bounding rho by default (Arrhenius 6778355): the control was red, the gate crashed reading it.
 def l2(a, b):
     n = min(len(a), len(b))
     den = sum(x*x for x in a[:n])
-    return math.sqrt(sum((x-y)**2 for x, y in zip(a[:n], b[:n])) / den) if den > 0 else float('nan')
+    return math.sqrt(sum((x-y)*(x-y) for x, y in zip(a[:n], b[:n])) / den) if den > 0 else float('nan')
 
 bad, blind = 0, []
 for f in ("p", "T", "U", "rho"):

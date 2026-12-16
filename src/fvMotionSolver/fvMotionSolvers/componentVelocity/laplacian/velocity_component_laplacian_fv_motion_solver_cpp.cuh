@@ -48,6 +48,7 @@
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "fvc.cuh"   // SurfaceScalarField
+#include "interpolation_table_cpp.cuh"
 #include "pcg.cuh"
 #include "primitive_mesh.cuh"
 #include "two_d_point_corrector_cpp.cuh"
@@ -110,7 +111,11 @@ public:
         symmetryPlane,
         symmetry,
         wedge,
-        empty
+        empty,
+        // timeVaryingUniformFixedValuePointPatchField.C:111-120: the table's value at the time
+        timeVaryingUniformFixedValue,
+        // zeroFixedValuePointPatchField.C: zero, whatever `value` says (libsnappyHexMesh)
+        zeroFixedValue
     };
     struct PointPatch
     {
@@ -119,9 +124,12 @@ public:
         PointPatchType type = PointPatchType::zeroGradient;
         std::vector<label> meshPoints;
         scalar value = 0;       // fixedValue: its uniform value; uniformFixedValue: the constant Function1's
+        // timeVaryingUniformFixedValue's table (shared: the solver's point patches are copied by value)
+        std::shared_ptr<InterpolationTable<scalar>> table;
         bool fixesValue() const
         {
-            return type == PointPatchType::fixedValue || type == PointPatchType::uniformFixedValue;
+            return type == PointPatchType::fixedValue || type == PointPatchType::uniformFixedValue
+                || type == PointPatchType::timeVaryingUniformFixedValue || type == PointPatchType::zeroFixedValue;
         }
     };
     // the fields as the writer echoes them (AUTO_WRITE): pointMotionU<c> and cellMotionU<c> with their patches
@@ -167,6 +175,7 @@ private:
 
     std::string caseDir_;
     std::string startDir_;
+    scalar startTime_ = 0;
     int cmpt_ = 0;
     std::string cmptName_;
     bool directional_ = false;

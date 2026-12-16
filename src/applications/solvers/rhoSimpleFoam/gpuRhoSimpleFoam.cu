@@ -244,7 +244,13 @@ int main(int argc, char** argv)
                 }
             }
         }
-        GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
+        // maxwellSlipU's valueFraction is recomputed at U's updates by DeviceSimpleSolver::updateMaxwellSlipU (bound below),
+        // so the factory is told this driver builds it
+        GeometricField<vector> U = [&]()
+        {
+            MaxwellSlipScope carried;
+            return buildField<vector>(UFd, fvp, nC);
+        }();
         // totalPressure's high-speed branch (psi named), rotatingTotalPressure's rotation, syringePressure's and
         // plenumPressure's state on p are carried by DeviceSimpleSolver (updateTotalPressure with setTotalPressurePsi below,
         // updatePressureFamilyState), so the factory is told this driver builds them
@@ -258,7 +264,14 @@ int main(int argc, char** argv)
             GenericUpdateScope genericCarried(carriesFixedMeanOutletInlet);
             return buildField<scalar>(pFd, fvp, nC);
         }();
-        GeometricField<scalar> T = buildField<scalar>(TFdBuild, fvp, nC);
+        // T's thermal conditions (wallHeatTransfer, externalWallHeatFluxTemperature, lumpedMassWallTemperature,
+        // totalFlowRateAdvectiveDiffusive, totalTemperature, inletOutletTotalTemperature) are recomputed at every EEqn
+        // assembly by DeviceSimpleSolver::updateThermalPatches (bound below), so the factory is told this driver builds them
+        GeometricField<scalar> T = [&]()
+        {
+            ThermalPatchScope carried;
+            return buildField<scalar>(TFdBuild, fvp, nC);
+        }();
         U.evaluateBoundary();
         p.evaluateBoundary();
         T.evaluateBoundary();
@@ -806,6 +819,16 @@ int main(int argc, char** argv)
                     // carry: it wrote rho*nut/Prt on the patch under the case's type name. MEASURED on the bc_rows
                     // compressible::alphatJayatillekeWallFunction row, alphat 6.2e-03 off OpenFOAM on the wall (Arrhenius
                     // 6727374). Refused by name.
+                    // convectiveHeatTransfer sets the patch to a flat-plate heat-transfer coefficient from the turbulence
+                    // model's alphaEff(patchi), alphat_b included (convectiveHeatTransferFvPatchScalarField.C:106-158):
+                    // on alphat it feeds on itself, and this driver would write rho*nut/Prt there under its name.
+                    // MEASURED on the bc_rows rho fixture's alphat row: OpenFOAM's alphat on the patch 3.8e+14 at
+                    // iteration 20, brae's 4.8e-04 (Arrhenius 6748490). Refused by name.
+                    else if (pb && pb->type == "convectiveHeatTransfer")
+                        throw std::runtime_error(
+                            "brae: alphat patch '" + q.name + "' is convectiveHeatTransfer, a heat-transfer coefficient "
+                            "OpenFOAM computes into the field it is put on (thermoTools); this driver carries "
+                            "calculated and compressible::alphatWallFunction on alphat. Refused.");
                     else if (pb && pb->type.find("WallFunction") != std::string::npos)
                         throw std::runtime_error(
                             "brae: alphat patch '" + q.name + "' is " + pb->type + ", which this driver does not carry "
@@ -992,6 +1015,61 @@ int main(int argc, char** argv)
                 if (!isCoupledInterfaceType(fvp[pi].type)) off += fvp[pi].size;
             }
             solver.setTTables(tTables);
+        }
+        // the thermal conditions on T, each with its own entry read again and its first face in the flat boundary arrays
+        {
+            std::vector<ThermalPatch> thermal;
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const PatchFieldData<scalar>* e = findPatchEntry(TFdBuild.boundary, fvp[pi]);
+                if (e && isThermalPatchType(e->type))
+                {
+                    thermal.push_back(readThermalPatch(*e, fvp[pi], off, T.boundary[pi]->value()));
+                }
+                off += fvp[pi].size;
+            }
+            solver.setThermalPatches(std::move(thermal));
+        }
+        // ...and maxwellSlipU on U, by the same offsets
+        {
+            std::vector<DeviceSimpleSolver::MaxwellSlipPatch> maxwell;
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                const auto* ms = dynamic_cast<const MaxwellSlipUPatchField*>(U.boundary[pi].get());
+                if (ms)
+                {
+                    DeviceSimpleSolver::MaxwellSlipPatch mp;
+                    mp.name = fvp[pi].name;
+                    mp.bndOffset = off;
+                    mp.nFaces = fvp[pi].size;
+                    mp.accommodationCoeff = ms->accommodationCoeff();
+                    mp.thermalCreep = ms->thermalCreep();
+                    mp.Uwall = ms->Uwall();
+                    mp.value = ms->readValue();
+                    // thermal creep's fvc::grad(T) (maxwellSlipUFvPatchVectorField.C:170-180) is formed Gauss linear
+                    const std::string gT = resolveGradSchemeEntry(fvSchemesStatements(caseDir, "gradSchemes"), "grad(T)");
+                    if (mp.thermalCreep && gT != "Gauss linear")
+                    {
+                        throw std::runtime_error("brae: U patch '" + mp.name + "' (maxwellSlipU): gradSchemes resolves "
+                                                 "grad(T) to `" + gT + "`; its thermal creep takes fvc::grad(T) "
+                                                 "(maxwellSlipUFvPatchVectorField.C:170-180), which this port forms Gauss "
+                                                 "linear only.");
+                    }
+                    maxwell.push_back(std::move(mp));
+                }
+                off += fvp[pi].size;
+            }
+            solver.setMaxwellSlip(std::move(maxwell));
         }
         solver.setAlphatPrt(prtFace);
         // Hand the parsed options to the solver. Reading them and NOT doing this is precisely the silent
@@ -1198,7 +1276,48 @@ int main(int argc, char** argv)
             const auto amiT = solver.amiPatchValues(th.T, fvp);
             const auto amiRho = solver.amiPatchValues(th.rho, fvp);
             // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
-            const auto codedU = codedMixedWriteEntries<vector>(solver, 0, 12);
+            auto codedU = codedMixedWriteEntries<vector>(solver, 0, 12);
+            // ...and a maxwellSlipU patch the entries maxwellSlipUFvPatchVectorField::write emits before the value
+            // (.C:195-216), the refValue and valueFraction as its last update left them (the names it reads are this
+            // solver's own, which writeEntryIfDifferent leaves out; the factory refuses curvature on)
+            for (std::size_t i = 0; i < solver.maxwellSlipPatches().size(); ++i)
+            {
+                const DeviceSimpleSolver::MaxwellSlipPatch& mp = solver.maxwellSlipPatches()[i];
+                std::vector<scalar> vf;
+                std::vector<vector> ref;
+                solver.maxwellSlipState(i, vf, ref);
+                // Field::writeEntry writes `uniform` when every value is the first (Field.C, uniform())
+                auto uniformOf = [](const std::vector<vector>& v)
+                {
+                    bool u = !v.empty();
+                    for (const vector& x : v)
+                    {
+                        u = u && x.x == v.front().x && x.y == v.front().y && x.z == v.front().z;
+                    }
+                    return u;
+                };
+                auto uniformScalar = [](const std::vector<scalar>& v)
+                {
+                    bool u = !v.empty();
+                    for (const scalar x : v)
+                    {
+                        u = u && x == v.front();
+                    }
+                    return u;
+                };
+                std::ostringstream os;
+                os << std::setprecision(12);
+                os << "        accommodationCoeff " << mp.accommodationCoeff << ";\n";
+                os << "        Uwall           ";
+                writeFieldValue(os, uniformOf(mp.Uwall), mp.Uwall.empty() ? vector{0, 0, 0} : mp.Uwall.front(), mp.Uwall);
+                os << "        thermalCreep    " << (mp.thermalCreep ? "true" : "false") << ";\n";
+                os << "        curvature       false;\n";
+                os << "        refValue        ";
+                writeFieldValue(os, uniformOf(ref), ref.empty() ? vector{0, 0, 0} : ref.front(), ref);
+                os << "        valueFraction   ";
+                writeFieldValue(os, uniformScalar(vf), vf.empty() ? scalar(0) : vf.front(), vf);
+                codedU[mp.name] += os.str();
+            }
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary(), nullptr,
                           codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
             {

@@ -42,6 +42,8 @@ struct VelocityComponentLaplacianMotion
     int    cmpt   = 0;                  // 0=x 1=y 2=z, from `component x|y|z`
     vector diffusivity{1, 1, 1};        // `directional (dx dy dz)`; `uniform` -> (1,1,1)
     std::string fieldName;              // pointMotionUx / ...Uy / ...Uz
+    // velocityLaplacian: the vector form, every component (pointMotionU), run by the shared port alone
+    bool   vectorForm = false;
 };
 
 // constant/dynamicMeshDict for this solver. Returns active=false when the dict names another solver,
@@ -51,6 +53,15 @@ inline VelocityComponentLaplacianMotion readVelocityComponentLaplacian(const Foa
     VelocityComponentLaplacianMotion mm;
     std::string solver = d.wordOr("motionSolver", "");
     if (solver.empty()) solver = d.wordOr("solver", "");   // OF getCompat: `solver` is the older key
+    // velocityLaplacian: the shared port reads its own dictionary (velocityLaplacianFvMotionSolver.C); this says only
+    // that the mesh moves, and which point field carries the motion
+    if (solver == "velocityLaplacian")
+    {
+        mm.active = true;
+        mm.vectorForm = true;
+        mm.fieldName = "pointMotionU";
+        return mm;
+    }
     if (solver != "velocityComponentLaplacian") return mm;
 
     const std::string c = d.wordOr("component", "");

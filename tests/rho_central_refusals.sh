@@ -84,7 +84,9 @@ row movingCone_lts movingCone yes "with ddtSchemes localEuler: rhoCentralFoam th
     system/fvSchemes 's/^(\s*default\s+)Euler;/\1localEuler;/'
 row movingCone_refine movingCone no "asks for \`dynamicFvMesh dynamicRefineFvMesh\`" \
     constant/dynamicMeshDict 's/^(dynamicFvMesh\s+)\S+;/\1dynamicRefineFvMesh;/'
-row movingCone_velocityLaplacian movingCone no "asks for \`motionSolver velocityLaplacian\`" \
+# velocityLaplacian is ported (tests/bc_rows/rows_point.py); movingCone carries pointMotionUx, so the edit stops where
+# OpenFOAM's velocityMotionSolver stops, on the MUST_READ pointMotionU it does not have
+row movingCone_velocityLaplacian movingCone no "pointMotionU does not exist" \
     constant/dynamicMeshDict 's/^(motionSolver\s+)\S+;/\1velocityLaplacian;/'
 row movingCone_diffusivity movingCone no "\`diffusivity quadratic" \
     constant/dynamicMeshDict 's/^(diffusivity\s+)directional \(1 200 0\);/\1quadratic inverseDistance (movingWall);/'

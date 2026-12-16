@@ -3897,6 +3897,70 @@ void InterWriter::write(const InterWriteState& s)
             {
                 wordEntry(os, 8, "type", pp.type == PT::empty ? "empty" : "zeroGradient");
             }
+            else if (pp.type == PT::prescribed)
+            {
+                // each condition's write(): pointPatchField::write's type, its own entries, and the value
+                // (writeValueEntry) after them, or before them where fixedValuePointPatchField::write comes first
+                // (displacement_point_patch_fields_cpp.cuh)
+                const DisplacementPointPatchCondition* c = pp.prescribed.get();
+                if (!c)
+                {
+                    refuseWrite("pointDisplacement", patches_[pi], "a prescribed point condition without its model");
+                }
+                const auto* sbm = dynamic_cast<const SolidBodyMotionDisplacementPointPatch*>(c);
+                if (sbm && sbm->coeffsInline())
+                {
+                    refuseWrite("pointDisplacement", patches_[pi], "a solidBodyMotionDisplacement whose coefficients "
+                                "are not in a <type>Coeffs block (writeData would write the whole patch dictionary)");
+                }
+                wordEntry(os, 8, "type", c->type());
+                if (c->valueFirst())
+                {
+                    listEntry(os, 8, "value", pp.value, precision_);
+                }
+                for (const PointPatchEntry& e : c->entries())
+                {
+                    switch (e.kind)
+                    {
+                        case PointPatchEntry::Kind::scalarValue:
+                        {
+                            scalarEntry(os, 8, e.keyword, e.s, precision_);
+                            break;
+                        }
+                        case PointPatchEntry::Kind::vectorValue:
+                        {
+                            keyword(os, 8, e.keyword);
+                            os << fmt(e.v, precision_) << ";\n";
+                            break;
+                        }
+                        case PointPatchEntry::Kind::vectorList:
+                        {
+                            listEntry(os, 8, e.keyword, e.list, precision_);
+                            break;
+                        }
+                        case PointPatchEntry::Kind::quotedText:
+                        {
+                            keyword(os, 8, e.keyword);
+                            os << '"' << e.text << "\";\n";
+                            break;
+                        }
+                        case PointPatchEntry::Kind::raw:
+                        {
+                            wordEntry(os, 8, e.keyword, e.text);
+                            break;
+                        }
+                        case PointPatchEntry::Kind::block:
+                        {
+                            os << "        " << e.keyword << "\n        {\n" << e.text << "        }\n";
+                            break;
+                        }
+                    }
+                }
+                if (!c->valueFirst())
+                {
+                    listEntry(os, 8, "value", pp.value, precision_);
+                }
+            }
             else
             {
                 const WaveMakerPointPatchVectorField* w = pp.waveMaker.get();

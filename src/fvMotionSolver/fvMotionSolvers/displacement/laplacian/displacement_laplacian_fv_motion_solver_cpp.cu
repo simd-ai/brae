@@ -1,6 +1,9 @@
 #include "inter_phase_time.cuh"
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
+#include "uniform_interpolated_displacement_cpp.cuh"
 #include "face_cpp.cuh"
+#include "foam_field_reader.cuh"
+#include "time_instances.cuh"
 #include "fv_patch_field.cuh"
 #include "fvc.cuh"
 #include "fvm.cuh"
@@ -84,6 +87,68 @@ vector uniformVector(
     return vector{c[0], c[1], c[2]};
 }
 
+// A point condition this solver does not carry, refused by its name with what it needs. Under an fv motion solver
+// cellMotionBoundaryTypes (fvMotionSolverTemplates.C:36-67) gives the cell field `cellMotion` for a fixedValue-derived
+// point condition and the point condition's OWN type name otherwise, which fvPatchField::New then looks up: a point
+// condition with no fv counterpart stops OpenFOAM there (fvPatchFieldNew.C:49, `Unknown patchField type`; measured for
+// `value` and `exprValue` under displacementLaplacian in interFoam).
+[[noreturn]] void refuseUnported(
+    const std::string& type,
+    const std::string& patch)
+{
+    const std::string at = std::string(WHO) + "pointDisplacement's patch `" + patch + "` is `" + type + "`. ";
+    if (type == "surfaceSlipDisplacement")
+    {
+        throw std::runtime_error(
+            at + "It projects the patch's points onto the surfaces its `geometry` dictionary names, searched as "
+            "searchableSurfaces read from constant/triSurface (nearest, along the point normals, or along a fixed "
+            "normal: surfaceSlipDisplacementPointPatchVectorField.C:53-296, 413-451). brae ports no surface "
+            "search, so the points would not slide on the surface; refused.");
+    }
+    if (type == "value" || type == "exprValue")
+    {
+        throw std::runtime_error(
+            at + "It is a valuePointPatchField that does not derive from fixedValue (" + type +
+            "PointPatchField.H), so OpenFOAM's fv motion solvers hand the cell motion field the type name `" + type +
+            "` (fvMotionSolverTemplates.C:36-67) and stop: `Unknown patchField type " + type + "` "
+            "(fvPatchFieldNew.C:49). The point motion solvers that would take it are not ported; refused.");
+    }
+    if (type == "edgeSlipDisplacement" || type == "pointAttraction")
+    {
+        throw std::runtime_error(
+            at + "It moves the patch's points onto the feature edges or points of an edgeMesh file (" + type +
+            (type == "pointAttraction" ? "DisplacementPointPatchVectorField.H:30-40" : "PointPatchVectorField.C") +
+            "), and it does not derive from fixedValue, so OpenFOAM's fv motion solvers stop on it as on `value` "
+            "(fvMotionSolverTemplates.C:36-67, fvPatchFieldNew.C:49). brae reads no edgeMesh; refused.");
+    }
+    if (type == "surfaceDisplacement")
+    {
+        throw std::runtime_error(
+            at + "It projects the patch's points onto the searchable surfaces of its `geometry` dictionary along "
+            "`projectMode` -- nearest, pointNormal or fixedNormal (surfaceDisplacementPointPatchVectorField.C:"
+            "325) -- with a velocity limit. brae ports no searchable surface and no projection, for any "
+            "projectMode; refused.");
+    }
+    if (type == "lumpedPointDisplacement")
+    {
+        throw std::runtime_error(
+            at + "Its motion comes from a lumpedPointMovement model coupled to an external structural code "
+            "(lumpedPointDisplacementPointPatchVectorField.C, constant/lumpedPointMovement). brae ports neither "
+            "the model nor the coupling; refused.");
+    }
+    if (type == "oscillatingVelocity" || type == "angularOscillatingVelocity")
+    {
+        throw std::runtime_error(
+            at + "It is a velocity condition for a velocity motion solver's pointMotionU; on pointDisplacement it "
+            "would be read as a displacement. Refused.");
+    }
+    throw std::runtime_error(
+        at + "Ported: fixedValue, zeroGradient, empty, waveMaker, oscillatingDisplacement, "
+        "angularOscillatingDisplacement, waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, "
+        "solidBodyMotionDisplacement, uniformInterpolatedDisplacement. A constraint type (slip, symmetry, ...) also constrains the corner points "
+        "(pointConstraints), which is not.");
+}
+
 GamgControls readSolverEntry(
     const FoamDict& solvers,
     const std::string& name)
@@ -160,16 +225,25 @@ std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMoti
                 "is not ported.");
         }
     }
-    for (const char* field : {"pointLocation", "cellDisplacement"})
+    if (fileExists(startDir + "/pointLocation"))
     {
-        if (fileExists(startDir + "/" + field))
-        {
-            throw std::runtime_error(
-                std::string(WHO) + startDir + "/" + field + " exists. OpenFOAM reads it (" +
-                (std::string(field) == "pointLocation"
-                    ? "and applies its boundary conditions to the new point locations"
-                    : "as the displacement to start from") + "), which is not ported.");
-        }
+        throw std::runtime_error(
+            std::string(WHO) + startDir + "/pointLocation exists. OpenFOAM reads it and applies its boundary "
+            "conditions to the new point locations, which is not ported.");
+    }
+    // cellDisplacement: READ_IF_PRESENT (displacementLaplacianFvMotionSolver.C:71-84), a restart's -- the start of
+    // the first solve, and its zeroGradient patches' values the cells' (read in attach())
+    if (fileExists(startDir + "/cellDisplacement"))
+    {
+        s->cellDisplacementPath_ = startDir + "/cellDisplacement";
+    }
+    // points0: constant/polyMesh/points (points0MotionSolver::points0IO, points0MotionSolver.C:42-76; a points0 file
+    // is refused by DynamicMotionSolverFvMesh). The driver reads the mesh it starts on from the points' instance, a
+    // time directory once the mesh has moved (polyMesh.C:175-245), so points0 is read here then, and is the start
+    // mesh's own points otherwise
+    if (cpu::timePaths::meshInstancesForStartDir(caseDir, startDir).points != "constant")
+    {
+        s->points0Dir_ = caseDir + "/constant/polyMesh";
     }
     const std::string pdPath = startDir + "/pointDisplacement";
     if (!std::filesystem::exists(pdPath))
@@ -283,16 +357,56 @@ void DisplacementLaplacianFvMotionSolver::attach(
     const FvGeometry& g,
     const std::vector<FvPatch>& patches)
 {
-    points0_ = m.points();
+    points0_ = points0Dir_.empty() ? m.points() : PrimitiveMesh::readPointsAt(points0Dir_);
+    if (points0_.size() != m.points().size())
+    {
+        throw std::runtime_error(
+            std::string(WHO) + points0Dir_ + "/points holds " + std::to_string(points0_.size()) + " points for the "
+            "start mesh's " + std::to_string(m.points().size()) + ".");
+    }
 
     const FoamDict* bf = pointDisplacementDict_.subDict("boundaryField");
     if (!bf)
     {
         throw std::runtime_error(std::string(WHO) + "pointDisplacement has no boundaryField.");
     }
-    const vector internalValue = uniformVector(pointDisplacementDict_, "internalField", "pointDisplacement");
-    pointDisplacement_.assign(static_cast<std::size_t>(m.nPoints()), internalValue);
+    // `uniform (x y z)`, or a restart's `nonuniform List<vector> N (...)`: the last curPoints' displacement, which the
+    // next one overwrites
+    const std::vector<std::string>* internalTokens = pointDisplacementDict_.find("internalField");
+    if (internalTokens && !internalTokens->empty() && internalTokens->front() == "nonuniform")
+    {
+        const std::vector<scalar> c = pointDisplacementDict_.scalarListOr("internalField", {});
+        const std::size_t n = static_cast<std::size_t>(m.nPoints());
+        if (c.size() != 3*n + 1 || static_cast<std::size_t>(c[0]) != n)
+        {
+            throw std::runtime_error(
+                std::string(WHO) + "pointDisplacement's nonuniform internalField is not a List<vector> of the mesh's "
+                + std::to_string(n) + " points.");
+        }
+        pointDisplacement_.resize(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            pointDisplacement_[i] = vector{c[1 + 3*i], c[2 + 3*i], c[3 + 3*i]};
+        }
+    }
+    else
+    {
+        const vector internalValue = uniformVector(pointDisplacementDict_, "internalField", "pointDisplacement");
+        pointDisplacement_.assign(static_cast<std::size_t>(m.nPoints()), internalValue);
+    }
 
+    // the patch's points as the mesh was built (solidBodyMotionDisplacement's localPoints0, read from
+    // constant/polyMesh/points: solidBodyMotionDisplacementPointPatchVectorField.C:137-159), which points0_ is: the
+    // start mesh's own points, or that file read on a restart of a moved mesh
+    auto patchPoints0 = [&](const std::vector<label>& meshPoints)
+    {
+        std::vector<vector> out(meshPoints.size());
+        for (std::size_t i = 0; i < meshPoints.size(); ++i)
+        {
+            out[i] = points0_[static_cast<std::size_t>(meshPoints[i])];
+        }
+        return out;
+    };
     pointPatches_.clear();
     pointPatches_.resize(patches.size());
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -359,23 +473,51 @@ void DisplacementLaplacianFvMotionSolver::attach(
         {
             pp.type = PointPatchType::waveMaker;
             pp.waveMaker.reset(new WaveMakerPointPatchVectorField(*d, p.name, localPoints, g_, startTime_));
-            pp.value.assign(pp.meshPoints.size(), uniformVector(*d, "value", "pointDisplacement patch " + p.name));
+            // the constructor builds fixedValuePointPatchField with NO_READ (waveMakerPointPatchVectorField.C:167): the
+            // written `value` is not read and the field starts at zero (valuePointPatchField.C:121-125). A restart
+            // writes the flap's value point by point, which reading it as uniform refused.
+            pp.value.assign(pp.meshPoints.size(), vector{0, 0, 0});
         }
-        else if (type == "surfaceSlipDisplacement")
+        else if (type == "uniformInterpolatedDisplacement")
         {
-            throw std::runtime_error(
-                std::string(WHO) + "pointDisplacement's patch `" + p.name + "` is `surfaceSlipDisplacement`, which "
-                "projects the patch's points onto the surfaces its `geometry` dictionary names, searched as "
-                "searchableSurfaces read from constant/triSurface (nearest, along the point normals, or along a fixed "
-                "normal: surfaceSlipDisplacementPointPatchVectorField.C:53-296, 413-451). brae ports no surface "
-                "search, so the points would not slide on the surface; refused.");
+            // the whole point mesh: every point, and every point patch the read fields' conditions are evaluated on
+            std::vector<PointPatchPoints> all(patches.size());
+            for (std::size_t qi = 0; qi < patches.size(); ++qi)
+            {
+                all[qi].name = patches[qi].name;
+                all[qi].polyType = patches[qi].type;
+                all[qi].inGroups = patches[qi].inGroups;
+                all[qi].meshPoints = primitivePatch(m, faceRange(patches[qi].start, patches[qi].size)).meshPoints;
+            }
+            std::unique_ptr<DisplacementPointPatchCondition> c =
+                std::make_unique<UniformInterpolatedDisplacementPointPatch>(
+                    *d,
+                    std::string(WHO) + "pointDisplacement patch " + p.name + " (" + type + ")",
+                    caseDir_,
+                    pp.meshPoints,
+                    static_cast<std::size_t>(m.nPoints()),
+                    std::move(all));
+            pp.type = PointPatchType::prescribed;
+            pp.value = c->updateCoeffs(startTime_, localPoints);
+            pp.prescribed = std::move(c);
+        }
+        else if (std::unique_ptr<DisplacementPointPatchCondition> c = DisplacementPointPatchCondition::New(
+                     type,
+                     *d,
+                     std::string(WHO) + "pointDisplacement patch " + p.name,
+                     patchPoints0(pp.meshPoints),
+                     localPoints,
+                     caseDir_))
+        {
+            pp.type = PointPatchType::prescribed;
+            // the value before the first motion: updateCoeffs at the start (OpenFOAM's constructors read `value` or
+            // evaluate; nothing reads the point field before the first solve evaluates it again)
+            pp.value = c->updateCoeffs(startTime_, localPoints);
+            pp.prescribed = std::move(c);
         }
         else
         {
-            throw std::runtime_error(
-                std::string(WHO) + "pointDisplacement's patch `" + p.name + "` is `" + type + "`. Only "
-                "fixedValue, zeroGradient, empty and waveMaker are ported; a constraint type (slip, "
-                "symmetry, ...) also constrains the corner points (pointConstraints), which is not.");
+            refuseUnported(type, p.name);
         }
         if (p.type == "empty" && pp.type != PointPatchType::empty)
         {
@@ -406,6 +548,37 @@ void DisplacementLaplacianFvMotionSolver::attach(
     {
         if (pointPatches_[pi].type == PointPatchType::empty) continue;
         cellDisplacementBoundary_[pi].assign(static_cast<std::size_t>(patches[pi].size), vector{0, 0, 0});
+    }
+    // ...or a restart's, read: its cells start the first solve, and a zeroGradient patch's values are its cells' (the
+    // dictionary constructor evaluates it), which the first non-orthogonal correction's gradient reads. cellMotion's
+    // values are made again from the point field before they are read
+    if (!cellDisplacementPath_.empty())
+    {
+        const FieldData<vector> cd = readField<vector>(cellDisplacementPath_);
+        if (cd.internalUniform)
+        {
+            cellDisplacement_.assign(static_cast<std::size_t>(m.nCells()), cd.internalUniformValue);
+        }
+        else if (cd.internalField.size() == static_cast<std::size_t>(m.nCells()))
+        {
+            cellDisplacement_ = cd.internalField;
+        }
+        else
+        {
+            throw std::runtime_error(
+                std::string(WHO) + cellDisplacementPath_ + " has " + std::to_string(cd.internalField.size()) +
+                " values for " + std::to_string(m.nCells()) + " cells.");
+        }
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            if (pointPatches_[pi].type != PointPatchType::zeroGradient) continue;
+            const FvPatch& p = patches[pi];
+            for (label i = 0; i < p.size; ++i)
+            {
+                cellDisplacementBoundary_[pi][static_cast<std::size_t>(i)] =
+                    cellDisplacement_[static_cast<std::size_t>(p.faceCells[static_cast<std::size_t>(i)])];
+            }
+        }
     }
 
     // polyBoundaryMesh::patchSet(patchNames): names, groups and patterns -- the same selection interFoam
@@ -591,9 +764,12 @@ void DisplacementLaplacianFvMotionSolver::solve(
     // each fixing patch's values into the point field, patch by patch
     std::optional<interPhase::Nested> timedPart;
     timedPart.emplace("motion: assembly, the boundary values and the field");
+    // BRAE_CONTROL_POINT_CONDITION_FROZEN=1: the prescribed conditions and the wave maker keep their start values, as a
+    // port that never called their updateCoeffs would; every row of tests/bc_rows/rows_point.py that moves one goes red
+    static const bool frozen = std::getenv("BRAE_CONTROL_POINT_CONDITION_FROZEN") != nullptr;
     for (PointPatch& pp : pointPatches_)
     {
-        if (pp.type == PointPatchType::waveMaker)
+        if (pp.type == PointPatchType::waveMaker && !frozen)
         {
             std::vector<vector> localPoints(pp.meshPoints.size());
             for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
@@ -601,6 +777,15 @@ void DisplacementLaplacianFvMotionSolver::solve(
                 localPoints[i] = m.points()[static_cast<std::size_t>(pp.meshPoints[i])];
             }
             pp.value = pp.waveMaker->updateCoeffs(time, localPoints);
+        }
+        if (pp.type == PointPatchType::prescribed && !frozen)
+        {
+            std::vector<vector> localPoints(pp.meshPoints.size());
+            for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
+            {
+                localPoints[i] = m.points()[static_cast<std::size_t>(pp.meshPoints[i])];
+            }
+            pp.value = pp.prescribed->updateCoeffs(time, localPoints);
         }
         if (pp.fixesValue())
         {
@@ -636,6 +821,7 @@ void DisplacementLaplacianFvMotionSolver::solve(
         {
             case PointPatchType::fixedValue:
             case PointPatchType::waveMaker:
+            case PointPatchType::prescribed:
             {
                 D.boundary[pi].reset(new FixedValuePatchField<vector>(
                     p,

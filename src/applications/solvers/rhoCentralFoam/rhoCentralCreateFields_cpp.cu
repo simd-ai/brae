@@ -76,7 +76,12 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         PressureFamilyScope carried(carriesSyringePressure | carriesPlenumPressure, cs.startTime);
         pf.p = buildField(asBuilt(readField<scalar>(dir + "/p"), cs.startTime), cs.patches, cs.nC);
     }
-    pf.T = buildField(asBuilt(readField<scalar>(dir + "/T"), cs.startTime), cs.patches, cs.nC);
+    {
+        // T's thermal conditions (Case::thermal) are built as what they are between updates; the CUDA arm recomputes them
+        // (rhoCentralStep.cu, updateThermalPatches) and the host reference refuses them (rhoCentralFoam.cu)
+        ThermalPatchScope carried;
+        pf.T = buildField(asBuilt(readField<scalar>(dir + "/T"), cs.startTime), cs.patches, cs.nC);
+    }
     pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
     s.p = pf.p.internal;
     s.T = pf.T.internal;
