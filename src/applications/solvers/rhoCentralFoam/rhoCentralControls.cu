@@ -9,6 +9,7 @@
 #include "dict_audit.cuh"   // ofSchemeStatement: one fvSchemes lookup for the solver and its RAS model
 #include "foam_dict.cuh"
 #include "foam_field_reader.cuh"
+#include "frozen_bc_guard.cuh"   // refuseUseImplicit on U, p and T
 #include "geometric_field.cuh"
 #include "scheme_parse.cuh"
 #include "start_time.cuh"
@@ -1277,6 +1278,23 @@ Case readRhoCentralCase(const std::string& caseDir)
     const FieldData<scalar> pfd = readField<scalar>(dir + "/p");
     const FieldData<scalar> Tfd = readField<scalar>(dir + "/T");
     const FieldData<vector> Ufd = readField<vector>(dir + "/U");
+    // `useImplicit true` (refuseUseImplicit has where OpenFOAM reads it). rhoCentralFoam's matrices are rho's, rhoU's
+    // and rhoE's (rhoCentralFoam.C:224, :227, :259; fields made from rho, U and e, createFields.H:27-63, whose
+    // patches carry no flag), and, viscous only, U's and e's (:235-245, :273-282), e taking T's flags (heThermo.C:86).
+    // So U's flag stops OpenFOAM's viscous U solve (fvMatrixSolve.C:116-120), T's assembles e's
+    // (turbulentTemperatureRadCoupledMixed's this port carries: ThermalPatch::useImplicit, ViscousCorrectors), and p,
+    // never a solved field, is inert, as U and T are inviscid. k, omega, nut and alphat: compressibleRAS::readCase.
+    // They were read past before (unit VFUI)
+    {
+        const char* const who = "rhoCentralFoam";
+        const char* const inviscid = cs.viscous ? nullptr
+                                                : "an inviscid rhoCentralFoam solves no matrix of U or e "
+                                                  "(rhoCentralFoam.C:235, :273; createFieldRefs.H:5-8)";
+        refuseUseImplicit(Ufd, "U", who, nullptr, inviscid);
+        refuseUseImplicit(Tfd, "T", who, "compressible::turbulentTemperatureRadCoupledMixed", inviscid);
+        refuseUseImplicit(pfd, "p", who, nullptr,
+                          "rhoCentralFoam solves no matrix of p (it assigns p = rho/psi, rhoCentralFoam.C:284-287)");
+    }
     // the coded conditions on U and p and the expression conditions on p (isAcceptedSharedType): each patch's faces and
     // what its updates run, read from the field file's text as DeviceSimpleSolver's drivers read them (coded_bc_specs.cuh,
     // expr_bc_specs.cuh). A patch whose type comes from an entry that is not its own name's (a pattern, a group) is

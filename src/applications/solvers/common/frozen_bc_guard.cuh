@@ -11,6 +11,7 @@
 // keeps finding, with the refusal written (collectFixedMean's own message) but unreachable from the
 // drivers that needed it. So those drivers call this at their READ sites -- the last place the
 // dictionary type still exists -- and refuse by name.
+#include "brae_notice.cuh"         // noticeEquivalent: refuseUseImplicit's inert fields
 #include "foam_field_reader.cuh"
 #include <cstdlib>
 #include <stdexcept>
@@ -173,16 +174,29 @@ inline void refuseFrozenExpressionBC(
     }
 }
 
-// `useImplicit true` on a patch (fvPatchFieldBase::readDict, fvPatchFieldBase.C:109): OpenFOAM assembles that coupled patch
-// into its field's matrix implicitly. basic/simpleFoam/implicitAMI sets it on p's two cyclicAMI patches. This driver couples
-// through the interface instead and read past the entry: on validation/implicitAMI, brae restarted from OpenFOAM's write was
-// 1.2e-02 from OpenFOAM's own restart, and both codes started from the same p with the entry removed agreed to 1e-12
-// (Arrhenius 6099438). Refused by name, as interFoam's writer does. BRAE_CONTROL_USE_IMPLICIT_IGNORED=1: unrefused, as before.
+// `useImplicit true` on a patch (fvPatchFieldBase::readDict, fvPatchFieldBase.C:109, for every patch field).
+// OpenFOAM reads the flag in four places only: the matrix of the field it is on, at its construction
+// (fvMatrix::checkImplicit, fvMatrix.C:321-352, on psi's own patches) and its solve (a scalar's assembled solve,
+// fvScalarMatrix.C:189-214, which joins a coupled patch's faces implicitly and leaves any other patch out of the
+// boundary diagonal and source, lduPrimitiveMeshAssemblyTemplates.C:58-104, fvMatrix.C:122-221; a vector's or
+// tensor's solve stops on it, fvMatrixSolve.C:116-120); heThermo's copy of T's flags onto he (heThermo.C:86);
+// turbulentTemperatureRadCoupledMixed's own source (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:655-656);
+// and the write (fvPatchField.C:387-390). basic/simpleFoam/implicitAMI sets it on p's two cyclicAMI patches;
+// simpleFoam coupled through the interface and read past it: on validation/implicitAMI, brae restarted from
+// OpenFOAM's write was 1.2e-02 from OpenFOAM's own restart, and both codes started from the same p with the entry
+// removed agreed to 1e-12 (Arrhenius 6099438). Refused by name, as interFoam's writer does.
+// portedType: a condition type whose useImplicit the driver carries (rhoSimpleFoam's and rhoCentralFoam's
+// turbulentTemperatureRadCoupledMixed on T, thermal_patch_fields.cuh); null: none.
+// inertWhy: why no matrix of this driver has the field as its solved field, so OpenFOAM's answer does not depend on
+// the flag (the write above re-emits it, brae's does not): a notice naming the patch in place of the refusal; null:
+// refused. BRAE_CONTROL_USE_IMPLICIT_IGNORED=1: unrefused, as before.
 template<class T>
 inline void refuseUseImplicit(
     const FieldData<T>&  fd,
     const std::string&   fieldName,
-    const char*          driver)
+    const char*          driver,
+    const char*          portedType = nullptr,
+    const char*          inertWhy = nullptr)
 {
     if (std::getenv("BRAE_CONTROL_USE_IMPLICIT_IGNORED") != nullptr)
     {
@@ -190,15 +204,25 @@ inline void refuseUseImplicit(
     }
     for (const auto& b : fd.boundary)
     {
-        if (b.useImplicit)
+        if (!b.useImplicit) continue;
+        if (portedType && b.type == portedType) continue;
+        if (inertWhy)
         {
-            throw std::runtime_error(
-                std::string("brae: ") + driver + ": " + fieldName + " patch '" + b.name + "' sets `useImplicit true`, which "
-                "OpenFOAM honours by assembling the coupled patch into the matrix implicitly (fvPatchFieldBase.C:109, "
-                "lduPrimitiveMeshAssembly); brae couples it through the interface and does not port the implicit "
-                "assembly. Refusing rather than running another scheme: remove the entry from both codes' case to "
-                "compare them.");
+            noticeEquivalent(std::string(driver) + ": " + fieldName + " patch '" + b.name + "'",
+                             std::string("`useImplicit true` read past: ") + inertWhy
+                             + ", and OpenFOAM reads the flag only on a solved field's matrix (fvMatrix.C:321-352), "
+                             "so its answer is the same without it. OpenFOAM writes the entry back "
+                             "(fvPatchField.C:387-390); brae's write does not");
+            continue;
         }
+        throw std::runtime_error(
+            std::string("brae: ") + driver + ": " + fieldName + " patch '" + b.name + "' (type `" + b.type
+            + "`) sets `useImplicit true`, which OpenFOAM reads on every patch field (fvPatchFieldBase.C:109) and "
+            "honours in the solve of " + fieldName + "'s matrix: a scalar's solve assembles the patch "
+            "(fvMatrix.C:321-352, fvScalarMatrix.C:189-214; a coupled patch's faces joined implicitly, any other patch "
+            "left out of the boundary diagonal and source) and a vector's solve stops on it (fvMatrixSolve.C:116-120). "
+            "brae does not port that for this patch. Refusing rather than running another scheme: remove the entry "
+            "from both codes' case to compare them.");
     }
 }
 

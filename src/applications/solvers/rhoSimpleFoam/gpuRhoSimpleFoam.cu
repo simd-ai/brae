@@ -403,6 +403,16 @@ int main(int argc, char** argv)
                                   /*mappedMaintained=*/mappedMaintained);
         }
         refuseFrozenExpressionBC(pFd, "p", frozenWho);
+        // `useImplicit true` on the fields rhoSimpleFoam solves (refuseUseImplicit has where OpenFOAM reads it): U, whose
+        // momentum solve runs whatever momentumPredictor says (UEqn.H:19) and stops on it (fvMatrixSolve.C:116-120); p,
+        // whose pEqn/pcEqn solve assembles the patch (pEqn.H:44, :72, pcEqn.H:52, :83); T, whose flags he takes
+        // (heThermo.C:86) for the EEqn's assembled solve (EEqn.H:26), but for turbulentTemperatureRadCoupledMixed, whose
+        // useImplicit this path carries (ThermalPatch::useImplicit, DeviceSimpleSolver::setThermalPatches). k, epsilon,
+        // omega and nut: readTurbulenceFields' guard. rho and alphat: below, where they are read. They were read past
+        // before (unit VFUI)
+        refuseUseImplicit(UFd, "U", frozenWho);
+        refuseUseImplicit(pFd, "p", frozenWho);
+        refuseUseImplicit(TFd, "T", frozenWho, "compressible::turbulentTemperatureRadCoupledMixed");
         // BRAE_CONTROL_EXPRESSION_FROZEN=1: T's expression is not bound and its patch holds the file `value`, as before
         // this path evaluated it (tests/rho_default_t_expression_vs_openfoam.sh's control)
         const bool tExprFrozen = std::getenv("BRAE_CONTROL_EXPRESSION_FROZEN") != nullptr;
@@ -529,6 +539,9 @@ int main(int argc, char** argv)
             // fixedRho holds its value on this path (DeviceSimpleSolver::setFixedRho, below)
             FixedRhoScope fixedRho;
             rhoFd = readField<scalar>(rhoPath);
+            refuseUseImplicit(rhoFd, "rho", frozenWho, nullptr,
+                              "rhoSimpleFoam solves no matrix of rho (createFields.H:12-23 reads it, pEqn.H:105 and "
+                              "pcEqn.H:118 assign it)");
             rhoIO = buildField<scalar>(rhoFd, fvp, nC);
             // every other condition whose operator= is empty (the fixedValue and mixed families, mixedFvPatchField.H:
             // 303-317) is held by `rho = thermo.rho()` too (heldRhoPatch), at whatever its own construction set, which
@@ -1068,6 +1081,11 @@ int main(int argc, char** argv)
             bool haveAlphat = true;
             try { alphatFd = readField<scalar>(t0 + "/alphat"); }
             catch (const std::exception&) { haveAlphat = false; }
+            if (haveAlphat)
+            {
+                refuseUseImplicit(alphatFd, "alphat", frozenWho, nullptr,
+                                  "alphat is the turbulence model's diffusivity, never a solved matrix's field");
+            }
             FieldData<scalar> nutFd;
             bool haveNut = false;
 

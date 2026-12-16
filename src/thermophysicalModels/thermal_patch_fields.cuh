@@ -95,6 +95,10 @@ struct ThermalPatch
     std::string         kappaName;       // kappaMethod lookup: the field `kappa` names
     // turbulentTemperatureRadCoupledMixed's thermalInertia (:222, :569-644): the wall's heat capacity on both sides
     bool                thermalInertia = false;
+    // ...and its useImplicit (:313-317; heThermo.C:86 gives he's patch T's flag): the patch leaves the energy matrix's
+    // boundary diagonal and source at the solve (fvScalarMatrix.C:189-214, the global patch id -1) and, on a single-region
+    // solver, nothing takes its place (readThermalCoupledPatch has why). The driver reads it at its energy solve
+    bool                useImplicit = false;
     std::vector<scalar> Tinf;            // wallHeatTransfer
     std::vector<scalar> alphaWall;
     scalar              Q = 0;           // externalWallHeatFluxTemperature: power
@@ -601,21 +605,33 @@ inline void readThermalCoupledPatch(
             }
         };
         tp.thermalInertia = readSwitch("thermalInertia");
-        // OpenFOAM runs it on a single region: heThermo gives he's patch T's useImplicit (heThermo.C:86), the energy
-        // matrix's checkImplicit names an lduAssembly (fvMatrix.C:322-350), and its solve (fvScalarMatrix.C:189-207)
-        // builds one matrix with a face from each master face's cell to the mapped slave cell (lduPrimitiveMeshAssembly
-        // Templates.C:58-104, :366-430, mappedWallPolyPatch.H:227-266), leaves both patches out of the boundary diagonal
-        // and source (globalPatchID -1, fvMatrix.H:354-368, fvMatrix.C:123-148) and moves their internal coefficients
-        // onto that face and their source() into the cell (fvMatrix.C:669-820, mixedEnergyFvPatchScalarField.C:134-243).
-        // MEASURED, local OpenFOAM v2412 on the bc_rows plate (unit VFUT): "Creating lduPrimitiveAssembly: lduAssembly56"
-        // on rhoSimpleFoam and rhoCentralFoam, the answer 2.2e-03 and 1.7e-02 from useImplicit false. brae's energy solve
-        // has one mesh's matrix: carrying it needs the assembled addressing (a new face per master face, sorted into
-        // upper-triangular order), the coefficient moves, and its solve on that matrix
-        if (readSwitch("useImplicit"))
+        // useImplicit on a SINGLE-REGION solver. heThermo gives he's patch T's flag (heThermo.C:86), the energy matrix's
+        // checkImplicit names an lduAssembly (fvMatrix.C:321-352), and its solve builds it (fvScalarMatrix.C:189-208,
+        // fvMatrix.C:914-974). The assembly adds a face only for a patch whose masterImplicit() holds
+        // (lduPrimitiveMeshAssemblyTemplates.C:58-104, :366-430), which for a mapped wall is owner() (mappedWallPolyPatch.H:
+        // 261-265), mesh.name() < sampleRegion() (mappedPatchBaseI.H:301-304): false on both sides when the pair samples
+        // its own region (coupleGroupIdentifier.C:189, otherRegion = the mesh's name). So no face is added, every bound map
+        // stays empty, mixedEnergy::manipulateMatrix loops over none (mixedEnergyFvPatchScalarField.C:166-242), and the
+        // implicit patches are left out of addBoundaryDiag and addBoundarySource (global patch id -1, fvMatrix.C:122-221,
+        // fvMatrix.H:354-368). fvMatrix::relax still reads their internal coefficients (fvMatrix.C:1102-1246), which is
+        // on the matrix as built, before the solve. MEASURED, local OpenFOAM v2412 on the bc_rows plate with
+        // lduPrimitiveMeshAssembly debug 3: patchMap 7(0 1 2 3 4 -1 -1), "new Faces : 0", every bound map empty, the
+        // face map the identity (rhoSimpleFoam), and patchMap 7(0 1 2 3 4 -1 5) with the master alone implicit
+        // (rhoCentralFoam). The source() it forms (:655-664) is read by that empty loop alone; its written values are
+        // deltaH's round-off (1e-15, perfectGas). The driver carries the flag at its energy solve
+        // (DeviceSimpleSolver::setThermalPatches, rhoCentral::ViscousCorrectors)
+        tp.useImplicit = readSwitch("useImplicit");
+        // ...but alphaSfDelta() and beta() in that source() take temperatureCoupledBase::alpha (:812-860), which for
+        // kappaMethod lookup is the registered field the `alpha` entry names (temperatureCoupledBase.C:505-543, word::null
+        // when the entry is absent, :132): OpenFOAM stops there ("Did not find field") without one, and this port does not
+        // check a name it is given against the registry
+        if (tp.useImplicit
+            && (tp.kappaMethod == ThermalKappaMethod::lookupT || tp.kappaMethod == ThermalKappaMethod::lookupField))
         {
-            throw std::runtime_error(who + "useImplicit on assembles the pair in one coupled energy matrix (:653-662; "
-                                     "fvMatrix.C:322-350, :915-967, the lduPrimitiveMeshAssembly), which brae's energy "
-                                     "solve does not; it carries useImplicit false.");
+            throw std::runtime_error(who + "useImplicit with kappaMethod lookup: its source() takes alpha from the field the "
+                                     "`alpha` entry names (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:655-664, "
+                                     "temperatureCoupledBase.C:505-543), where OpenFOAM stops without one; brae carries "
+                                     "useImplicit with kappaMethod fluidThermo or function.");
         }
         if (readSwitch("verbose"))
         {

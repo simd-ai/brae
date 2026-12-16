@@ -14300,6 +14300,7 @@ SimplecSnGrad simplecSnGrad(
         bool pPrevIterRegistered)
     {
         thermal_.clear();
+        heImplicitOut_.resize(0);
         if (patches.empty())
         {
             return;
@@ -14462,6 +14463,32 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
             mixedHoldMask_.copyFrom(hold);
+        }
+        // useImplicit on turbulentTemperatureRadCoupledMixed (ThermalPatch::useImplicit, thermal_patch_fields.cuh has
+        // OpenFOAM's chain): on this single-region solver the assembly adds no face, so the patch's faces leave the energy
+        // matrix's boundary diagonal and source at the solve (fvScalarMatrix.C:189-214), after EEqn.relax() has read their
+        // internal coefficients (fvMatrix.C:1102-1246); deviceSolveScalarTransport's implicitOut. MEASURED, local OpenFOAM
+        // v2412 on the bc_rows rho fixture at iteration 20: 2.222e-03 from useImplicit false with both sides implicit,
+        // 2.203e-03 with the master alone (k bottom).
+        // CONTROL BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF=1: the faces kept in the matrix, useImplicit false's form
+        static const bool implicitOff = std::getenv("BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF") != nullptr;
+        std::vector<label> implicitOut(nB, 0);
+        bool anyImplicit = false;
+        for (const ThermalPatch& tp : patches)
+        {
+            if (!tp.useImplicit || implicitOff)
+            {
+                continue;
+            }
+            anyImplicit = true;
+            for (label i = 0; i < tp.nFaces; ++i)
+            {
+                implicitOut[static_cast<std::size_t>(tp.bndOffset + i)] = 1;
+            }
+        }
+        if (anyImplicit)
+        {
+            heImplicitOut_.copyFrom(implicitOut);
         }
         thermal_ = std::move(patches);
     }
@@ -15688,6 +15715,15 @@ SimplecSnGrad simplecSnGrad(
             throw std::runtime_error("brae: the energy equation under laplacianSchemes `limited corrected "
                                      + std::to_string(ctl_.nonOrthLimit) + "`: this driver's energy laplacian takes the whole "
                                        "non-orthogonal correction; refused (BRAE_RHOSIMPLEFOAM_MIRROR=cuda carries the cap)");
+        // useImplicit beside a coupled interface on the energy: OpenFOAM's assembled solve re-creates each coupled patch's
+        // interface as a plain cyclicFvPatchField or cyclicAMIFvPatchField on the assembly's patch (fvMatrix.C:477-552), a
+        // jump cyclic's jump not carried over, which this driver does not port and no gate holds
+        if (heImplicitOut_.size() && (eCyc || eAmi))
+        {
+            throw std::runtime_error("brae: a T patch sets useImplicit on a mesh with a cyclic or cyclicAMI pair in the "
+                                     "energy equation: OpenFOAM's assembled solve re-creates the pair's interface on the "
+                                     "assembly (fvMatrix.C:477-552), which this driver does not port; refused.");
+        }
         // T on its inletOutlet faces as this EEqn's assembly evaluates it, before the solve moves he (holdInletOutletT): the
         // inletValue on inflow, the cell's T on outflow, T's own values (inletOutletTK). deviceThermoTBoundary runs first for
         // the liquid's he refValue, which it re-derives on those faces at the current p_b (mixedEnergyFvPatchScalarField's
@@ -15741,7 +15777,8 @@ SimplecSnGrad simplecSnGrad(
             alphaEffBnd.size() ? &alphaEffBnd : nullptr,
             ctl_.gradHeLimitK,
             fixTActive_ ? &fixTMask_ : nullptr,   // fvOptions fixedTemperatureConstraint (OF eqn.setValues)
-            fixTActive_ ? &fixTHe_   : nullptr);   // grad(he) cellLimited coeff, from the gradient linearUpwind names
+            fixTActive_ ? &fixTHe_   : nullptr,   // grad(he) cellLimited coeff, from the gradient linearUpwind names
+            heImplicitOut_.size() ? &heImplicitOut_ : nullptr);   // useImplicit's faces (setThermalPatches)
 
         // the EEqn solve's he.correctBoundaryConditions() evaluates a held T patch's energy face (holdEnergyStart)
         setHeldEnergyFresh(0);

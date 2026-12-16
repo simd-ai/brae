@@ -179,6 +179,21 @@ void svBndKernel(
 }
 
 
+// useImplicit's faces out of the boundary coefficients the fold adds (implicitOut below)
+static __global__
+void implicitOutKernel(
+    int nB,
+    const label* __restrict__ out,
+    scalar* __restrict__ iC,
+    scalar* __restrict__ bC)
+{
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= nB || !out[bi]) return;
+    iC[bi] = 0.0;
+    bC[bi] = 0.0;
+}
+
+
 static __global__
 void wfRelaxICKernel(
     int nB,
@@ -353,7 +368,13 @@ void deviceSolveScalarTransport(
     // boundaryManipulate's other patches (fvMatrix.C:1267-1276): the cells of the field's fixedInternalValue patches, held
     // at the field's own values (fixedInternalValueFvPatchField.C:93-101, setValues(faceCells, patchInternalField())). Null:
     // none. Trailing, so every existing call is unchanged.
-    const DeviceBuffer<label>* manipMask = nullptr)
+    const DeviceBuffer<label>* manipMask = nullptr,
+    // The boundary faces of the patches whose useImplicit leaves them out of the matrix's boundary diagonal and source at
+    // the solve (1 on each, over db's faces): on a single-region solver OpenFOAM's assembly adds no face for them and
+    // addBoundaryDiag and addBoundarySource skip them (global patch id -1, fvScalarMatrix.C:189-214, fvMatrix.C:122-221),
+    // where fvMatrix::relax, on the matrix as built, still read their internal coefficients (fvMatrix.C:1102-1246).
+    // Null: none. Trailing, so every existing call is unchanged.
+    const DeviceBuffer<label>* implicitOut = nullptr)
 {
     const int nC = dm.nCells;
     DeviceBuffer<scalar> Df;
@@ -637,6 +658,25 @@ void deviceSolveScalarTransport(
     // stays byte-for-byte the steady scalar transport. rho=1 (incompressible). Matches the momentum ddt wiring.
     deviceFvmDdtDiag(dm.V, ddt.c, 1.0, aD);
     if (ddt.old) { DeviceBuffer<scalar> e2; deviceFvmDdtSource(ddt.V0 ? *ddt.V0 : dm.V, ddt.c, 1.0, *ddt.old, ddt.old2 ? *ddt.old2 : e2, src, ddt.ddt0, ddt.V00); }
+    // implicitOut's faces leave aIC and aBC after the relaxation, which reads them as OpenFOAM's does (before the fold,
+    // below). CONTROL BRAE_CONTROL_USE_IMPLICIT_BEFORE_RELAX=1: they leave before it, so the relaxation never sees them
+    static const bool implicitBeforeRelax = std::getenv("BRAE_CONTROL_USE_IMPLICIT_BEFORE_RELAX") != nullptr;
+    const bool implicitGiven = implicitOut && implicitOut->size();
+    if (implicitGiven && (implicitOut->size() != static_cast<std::size_t>(db.n) || aIC.size() != implicitOut->size()))
+    {
+        throw std::runtime_error(std::string("deviceSolveScalarTransport(") + fieldName + "): the useImplicit faces cover "
+                                 + std::to_string(implicitOut->size()) + " boundary faces, the field's boundary "
+                                 + std::to_string(db.n) + ".");
+    }
+    if (implicitGiven && implicitBeforeRelax)
+    {
+        implicitOutKernel<<<nBlocks(db.n), TPB>>>(
+            db.n,
+            implicitOut->data(),
+            aIC.data(),
+            aBC.data());
+        cudaCheck(cudaGetLastError(), "useImplicit faces out (before the relaxation)");
+    }
     DeviceBuffer<scalar> aRD, aDelta;
     if (relax > scalar(0))
     {
@@ -719,6 +759,20 @@ void deviceSolveScalarTransport(
             interfaceZeroWallIfCoeff(*cyc, *manipMask);
         }
         cudaCheck(cudaGetLastError(), "fixedInternalValue setValues");
+    }
+    // useImplicit: the patches out of the boundary diagonal and source the fold adds, as addBoundaryDiag and
+    // addBoundarySource leave them at the solve (fvScalarMatrix.C:210-214, fvMatrix.C:122-221: global patch id -1), after
+    // the relaxation above has read their internal coefficients. So such a cell's solved diagonal is the relaxed one
+    // less its ic (fvMatrix.C:1150, :1215, :1238, nothing adds it back) and its source carries that in (D - D0)*psi
+    // (:1245): aRD and aDelta as deviceRelaxDiag left them, the fold adding 0 on these faces
+    if (implicitGiven && !implicitBeforeRelax)
+    {
+        implicitOutKernel<<<nBlocks(db.n), TPB>>>(
+            db.n,
+            implicitOut->data(),
+            aIC.data(),
+            aBC.data());
+        cudaCheck(cudaGetLastError(), "useImplicit faces out");
     }
     // FP-10: THE FOLDED SYSTEM IS PERSISTENT, per mesh and per field. It was two locals, so the view the
     // Krylov solve is handed carried a fresh diagonal and right-hand side on every call, and the solve

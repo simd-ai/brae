@@ -2172,6 +2172,9 @@ private:
     // rho_b on the fixedRho faces back to their values, where the registered rho is assigned from thermo's
     void holdFixedRho();
     DeviceBuffer<label>              mixedHoldMask_;      // dbHe_.mixedMask less the faces whose T does not fix its value
+    // the faces of the thermal conditions carrying useImplicit (ThermalPatch::useImplicit), 1 on each, over dbHe_'s faces:
+    // left out of the energy matrix's boundary diagonal and source at its solve (setThermalPatches). Empty: none
+    DeviceBuffer<label>              heImplicitOut_;
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;
     std::vector<THeatAdditionPatch>  tHeat_;

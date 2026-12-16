@@ -492,7 +492,8 @@ void deviceSolveEnergy(
     const DeviceBuffer<scalar>* alphaEffBnd,
     scalar gradLimitK,
     const DeviceWallData* fixT,
-    const DeviceBuffer<scalar>* fixTHe)
+    const DeviceBuffer<scalar>* fixTHe,
+    const DeviceBuffer<label>* implicitOut)
 {
     if (th.n == 0) return;
 
@@ -538,7 +539,27 @@ void deviceSolveEnergy(
         ScalarDdt{},
         alphaEffBnd,
         gradLimitK,   // grad(he) cellLimited coeff, from the gradient `linearUpwind` names in fvSchemes
-        false);       // no bound(he) -- OF bounds only positive-definite quantities, and he is not one
+        false,        // no bound(he) -- OF bounds only positive-definite quantities, and he is not one
+        nullptr,      // fvoSetMask
+        nullptr,      // fvoSetVal
+        nullptr,      // limField
+        nullptr,      // limGradX
+        nullptr,      // limGradY
+        nullptr,      // limGradZ
+        nullptr,      // precon
+        1,            // nSweeps
+        true,         // gsSymmetric
+        1e-15,        // boundFloor
+        0.0,          // fieldGradLimitK
+        nullptr,      // storedBnd
+        1,            // lapLimit
+        nullptr,      // fieldGradX
+        nullptr,      // fieldGradY
+        nullptr,      // fieldGradZ
+        false,        // luLeastSquares
+        false,        // fieldLeastSquares
+        nullptr,      // manipMask
+        implicitOut); // useImplicit's faces, out of the boundary diagonal and source after the relaxation
 }
 
 } // namespace brae

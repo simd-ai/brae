@@ -52,6 +52,19 @@ __global__ void scaleKernel(int n, scalar s, const scalar* __restrict__ a, scala
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i < n) b[i] = s*a[i];   // gammaMagSf = gamma_f*magSf, gamma_f = linear interpolate(const) = const
 }
+// useImplicit's faces out of e's boundary coefficients before the fold (solveE)
+__global__
+void implicitOutEKernel(
+    int nB,
+    const label* __restrict__ out,
+    scalar* __restrict__ iC,
+    scalar* __restrict__ bC)
+{
+    const int k = blockIdx.x*blockDim.x + threadIdx.x;
+    if (k >= nB || !out[k]) return;
+    iC[k] = 0;
+    bC[k] = 0;
+}
 
 // fvm::ddt - fvc::ddt (already in diag and source) minus fvm::laplacian: diag -= lap.diag (lduMatrix::operator-=),
 // source -= lap.source (the corrected scheme's explicit part, when the mesh has one), then - fvc::div(tauMC):
@@ -768,6 +781,48 @@ ViscousCorrectors::ViscousCorrectors(const Case& cs, const DeviceMesh& dm, int c
     uKind_.copyFrom(cs.bUTransform);
     uR_.copyFrom(cs.bUR);
     bCell_.copyFrom(cs.bCell);
+    // useImplicit on turbulentTemperatureRadCoupledMixed (ThermalPatch::useImplicit, thermal_patch_fields.cuh has
+    // OpenFOAM's chain): on this single-region solver the assembly adds no face, so the patch's faces leave e's boundary
+    // diagonal and source at its solve (fvScalarMatrix.C:189-214, fvMatrix.C:122-221); the corrector has no relax.
+    // MEASURED, local OpenFOAM v2412 on the bc_rows rcf fixture at step 200: 1.736e-02 from useImplicit false with both
+    // sides implicit (p internal), 3.179e-02 with the master alone (T on the master).
+    // CONTROL BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF=1: the faces kept in the matrix, useImplicit false's form
+    {
+        static const bool implicitOff = std::getenv("BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF") != nullptr;
+        std::vector<label> out(static_cast<std::size_t>(nB_), 0);
+        bool any = false;
+        for (const auto& tp : cs.thermal)
+        {
+            if (!tp.useImplicit || implicitOff)
+            {
+                continue;
+            }
+            if (tp.bndOffset < 0 || tp.bndOffset + tp.nFaces > nB_)
+            {
+                throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' useImplicit: its faces ["
+                                         + std::to_string(tp.bndOffset) + ", "
+                                         + std::to_string(tp.bndOffset + tp.nFaces) + ") are not among the "
+                                         + std::to_string(nB_) + " boundary faces.");
+            }
+            any = true;
+            for (label i = 0; i < tp.nFaces; ++i)
+            {
+                out[static_cast<std::size_t>(tp.bndOffset + i)] = 1;
+            }
+        }
+        // ...beside a coupled pair: OpenFOAM's assembled solve re-creates the pair's interface on the assembly
+        // (fvMatrix.C:477-552), a jump cyclic's jump not carried over, which this port does not carry and no gate holds
+        if (any && pair_)
+        {
+            throw std::runtime_error("brae rhoCentralFoam: a T patch sets useImplicit on a mesh with a coupled pair: "
+                                     "OpenFOAM's assembled e solve re-creates the pair's interface on the assembly "
+                                     "(fvMatrix.C:477-552), which this port does not carry; refused.");
+        }
+        if (any)
+        {
+            implicitOutE_.copyFrom(out);
+        }
+    }
     cudaCheck(cudaDeviceSynchronize(), "viscous setup");
 }
 
@@ -1165,6 +1220,17 @@ void ViscousCorrectors::solveE(DeviceFields& F, const DeviceBoundary& dbT, scala
                                                           eRef_ ? eRef_->data() : nullptr,
                                                           eGrad_ ? eGrad_->data() : nullptr);
         cudaCheck(cudaGetLastError(), "e patch coefficients");
+    }
+    // useImplicit's faces out of the diagonal and source the fold adds, as addBoundaryDiag and addBoundarySource leave
+    // them (the constructor has why); account() and boundaryInflow() then read the matrix the solve had
+    if (implicitOutE_.size())
+    {
+        implicitOutEKernel<<<blocksFor(nB_), kTPB>>>(
+            nB_,
+            implicitOutE_.data(),
+            iCe_.data(),
+            bCe_.data());
+        cudaCheck(cudaGetLastError(), "useImplicit faces out of e");
     }
     deviceFold(dm_, diagE_, srcE_, iCe_, bCe_, diagCE_, bE_);
     if (pair_)

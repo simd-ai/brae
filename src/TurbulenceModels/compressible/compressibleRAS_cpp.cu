@@ -245,6 +245,14 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
         return readField<scalar>(p);
     };
     const FieldData<scalar> kd = read("k"), wd = read("omega"), nd = read("nut"), ad = read("alphat");
+    // `useImplicit true` (refuseUseImplicit has where OpenFOAM reads it): k's and omega's matrices assemble it at their
+    // solves (kOmegaSSTBase.C:593, :618), so refused; nut and alphat are no matrix's solved field (correctNut assigns
+    // nut, EddyDiffusivity.C:38 alphat), so inert. Read past before (unit VFUI)
+    refuseUseImplicit(kd, "k", "rhoCentralFoam");
+    refuseUseImplicit(wd, "omega", "rhoCentralFoam");
+    refuseUseImplicit(nd, "nut", "rhoCentralFoam", nullptr, "nut is assigned by the model's correctNut, never solved");
+    refuseUseImplicit(ad, "alphat", "rhoCentralFoam", nullptr,
+                      "alphat is assigned by EddyDiffusivity::correctNut, never solved");
     // the patch types this port runs, field by field (OpenFOAM's own classes; the rest refused by name)
     auto check = [&](const FieldData<scalar>& fd, const char* name, const std::vector<std::string>& ok) {
         for (const FvPatch& p : patches)
