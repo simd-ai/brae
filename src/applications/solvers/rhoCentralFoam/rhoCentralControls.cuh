@@ -230,6 +230,10 @@ struct Case
         label first = 0, count = 0, bndStart = 0;
         scalar dir = 1;
         Function1 curve;
+        // nonDimensional: the rate and the rise scaled by rpm and dm (FanNonDimensional, fanPressureFvPatchScalarField.C:
+        // 184-212), unit VTP
+        bool nonDimensional = false;
+        FanNonDimensional nd;
     };
     std::vector<TpTimed>    tpTimed;
     std::vector<TpRotating> tpRotating;

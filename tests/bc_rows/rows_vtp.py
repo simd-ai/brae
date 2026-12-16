@@ -32,6 +32,8 @@ import rows
 import rows_baffles
 import rows_jump
 import rows_prs
+import rows_tbaf
+import rows_thermal
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -180,6 +182,238 @@ def b_plenum_rho(fx, base):
     return [rows.arm(pf + '_' + patch, pf, patch, edits, [(pf, patch, e)])]
 
 
+
+# ---------------------------------------------------------------------------------------------------------------------
+# kappaMethod function on the three mapped couples (round 2 of unit VTP)
+
+COUPLED_TYPES = {
+    'compressible::turbulentTemperatureCoupledBaffleMixed': 'Tnbr T; ',
+    'compressible::turbulentTemperatureRadCoupledMixed': 'Tnbr T; qrNbr none; qr none; ',
+    'humidityTemperatureCoupledMixed': '',
+}
+
+
+def coupled_entry(typ, kappa, extra=''):
+    return 'type %s; %s%s %svalue uniform 300;' % (typ, COUPLED_TYPES[typ], kappa, extra)
+
+
+def kappa_function_builder(typ):
+    """kappaMethod function on the master side only (temperatureCoupledBase.C:169-182, :397-402): the master's kappa
+    the kappaValue PatchFunction1 in its own KDelta, and the slave's KDeltaNbr reads the master's kappa through
+    nbrField.kappa(nbrField) (turbulentTemperatureCoupledBaffleMixedFvPatchScalarField.C:350,
+    turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:496, humidityTemperatureCoupledMixedFvPatchScalarField
+    .C:471). On one side only because on the supersonic fixture's laminar plate both sides alike would leave the
+    valueFractions at 1/2 (rows_tbaf.b_coupled's layers). Wrong: the master's kappaMethod fluidThermo
+
+    MEASURED (Arrhenius job 6833930, one GH200, OpenFOAM v2412 serial, premise / gate): T_plate_kappa_function on
+    rhoSimpleFoam 1.342e-02 / 1.991e-13 (TTCBM), 3.021e-13 (TTRCM), 1.991e-13 (humidity); rhoCentralFoam 7.783e-02 /
+    4.089e-13, 4.134e-13, 4.090e-13. T_plate_false_spellings (TTRCM): rhoSimpleFoam 7.996e-03 / 2.164e-13,
+    rhoCentralFoam 3.078e-02 / 2.372e-13. Fail-proof BRAE_CONTROL_THERMAL_KAPPA_FUNCTION_AS_FLUID=1: every
+    T_plate_kappa_function arm red at its premise, T_plate_false_spellings green. OpenFOAM against itself with
+    kappaValue moved by 1e-12 (local CPU, rhoSimpleFoam TTCBM): 1.5e-13"""
+    def build(fx, base):
+        fluid = coupled_entry(typ, 'kappaMethod fluidThermo;')
+        func = coupled_entry(typ, rows_thermal.kappa_function(fx))
+        a = rows_tbaf.plate_arm(fx, base, 'T_plate_kappa_function', 'mappedWall', fluid, fluid)
+        a['edits'] = [x if x[1] != rows_tbaf.MASTER else ('T', rows_tbaf.MASTER, func) for x in a['edits']]
+        arms = [a]
+        if typ == 'compressible::turbulentTemperatureRadCoupledMixed':
+            # the three switches spelled as OpenFOAM's Switch takes false (Switch.C:92-137; bool.C reads a bool
+            # through it): thermalInertia f, useImplicit 0, verbose n, which brae refused as not false before round 2
+            # of unit VTP. Wrong: the plate adiabatic (rows_tbaf.b_rad_coupled's T_plate)
+            spelt = coupled_entry(typ, 'kappaMethod fluidThermo;', 'thermalInertia f; useImplicit 0; verbose n; ')
+            arms.append(rows_tbaf.plate_arm(fx, base, 'T_plate_false_spellings', 'mappedWall', spelt,
+                                            rows_tbaf.ADIABATIC))
+        return arms, dict(rows_tbaf.PLATE)
+    return build
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# fanPressure `direction in` on an inflow, simpleFoam, pimpleFoam and interFoam
+
+def b_fan_pressure_inflow(fx, base):
+    """fanPressure `direction in` on the patch the flow enters by, so that the curve is read at the inflow rate
+    -gSum(phi) > 0 and its slope acts (fanPressureFvPatchScalarField.C:160-176, :203, :214-218): p0 + curve(Q). The
+    curve falls from a head h0 at no flow to 0 at twice the fixture's flow rate, and p0 sits h0/2 under the inlet's
+    total pressure of rows_prs.total_site, so the operating point lies inside the table. Wrong: totalPressure at
+    p0 + h0, the curve read at no flow, so the arm holds the curve's slope times the rate alone. Not interFoam: the
+    fixture's only inflow is its inlet, whose full-height water inflow against the 0.1 m layer is ill-posed under a total
+    pressure (rows.py's fanPressure row); there, at p0 20 Pa against a baseline p_rgh of 1,175 to 3,288 Pa up the inlet,
+    the inlet swung to +-37 m/s and brae and OpenFOAM parted at 1.369e-05 (U inlet, job 6833930), where OpenFOAM
+    against itself with p0 moved by 1e-12 parts at 5.5e-09 (local CPU)
+
+    MEASURED (Arrhenius job 6833930, one GH200, OpenFOAM v2412 serial, premise / gate): simpleFoam 9.762e-01 /
+    4.047e-12, pimpleFoam 2.028e+00 / 4.821e-12; fail-proof BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED=1 red at
+    7.659e-01 and 1.949e+00. OpenFOAM against itself with p0 moved by 1e-12 (local CPU, simpleFoam): 1.2e-12"""
+    pf = rows.pressure(fx)
+    u = rows.u_speed(fx)
+    q = u * fixtures.H * fixtures.D
+    patch, ptot, u_entry = rows_prs.total_site(fx)
+    h0 = 0.4 * u * u
+    level = 0
+    p0 = ptot - 0.5 * h0
+    fan = ('type fanPressure; direction in; fanCurve table ((0 %r) (%r 0)); p0 uniform %r; value uniform %r;'
+           % (h0, 2 * q, p0, level))
+    wrong = 'type totalPressure; p0 uniform %r; value uniform %r;' % (p0 + h0, level)
+    return [rows.arm('%s_%s_inflow' % (pf, patch), pf, patch, [(pf, patch, fan), ('U', patch, u_entry)],
+                     [(pf, patch, wrong)])]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# psi and gamma named on a kinematic p
+
+def b_total_psi_kinematic(fx, base):
+    """totalPressure with psi and gamma named on simpleFoam's and pimpleFoam's kinematic p: OpenFOAM's updateCoeffs
+    takes the incompressible branch there and never reads psi (totalPressureFvPatchScalarField.C:203-207); the
+    constructor reads gamma because psi is named (:66). brae refused the case before round 2 of unit VTP. Arm: the
+    kinematic form with psi and gamma named; wrong, fixedValue at p0, the dynamic head left out (rows_prs.b_total_rcf's
+    wrong form), so the arm holds that the case runs as OpenFOAM runs it
+
+    MEASURED (Arrhenius job 6833930, one GH200, OpenFOAM v2412 serial, premise / gate): simpleFoam 2.553e+01 /
+    4.293e-12, pimpleFoam 7.231e+00 / 3.626e-12; fail-proof BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM=1 red at
+    3.441e-02 and 7.561e-03. OpenFOAM against itself with p0 moved by 1e-12 (local CPU, simpleFoam): 2.3e-12"""
+    patch, p0, u_entry = rows_prs.total_site(fx)
+    right = 'type totalPressure; psi thermo:psi; gamma 1.4; p0 uniform %r; value uniform 0;' % p0
+    return [rows.arm('p_%s_psi_ignored' % patch, 'p', patch, [('p', patch, right), ('U', patch, u_entry)],
+                     [('p', patch, 'type fixedValue; value uniform %r;' % p0)])]
+
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# nonDimensional: fanPressure's (fanPressureFvPatchScalarField.C:184-212) and fan's mode (fanFvPatchFields.C:119-147)
+
+# rpm and dm at which the rate's factor 120/(pi^3 dm^3 rpm) is 1/2 and the rise's factor pi^4 (rpm dm)^2/1800 is 4, so
+# that a curve given in the dimensional rate and rise, its rates halved and its rises quartered, is the same fan run
+# nonDimensional: the right form then runs the operating point of the dimensional row it is built from. The two factors'
+# product is not 1: at 1/2 and 2 a curve through the origin (rows.py's rhoSimpleFoam fan) reads the same either way, and
+# that row's premise was 1.250e-05 (local)
+ND_RPM = 9.060850033247018
+ND_DM = 0.9488499966575887
+ND_RATE = 0.5
+ND_RISE = 4.0
+ND_KEYS = 'rpm constant %r; dm %r; ' % (ND_RPM, ND_DM)
+
+
+def nondim_table(entry):
+    """`fanCurve table ((x y) ...)` with every x times ND_RATE and every y over ND_RISE"""
+    import re
+    m = re.search(r'fanCurve table \((.*?)\);', entry)
+    pts = re.findall(r'\(\s*(\S+)\s+(\S+)\s*\)', m.group(1))
+    body = ' '.join('(%r %r)' % (float(x) * ND_RATE, float(y) / ND_RISE) for x, y in pts)
+    return entry[:m.start()] + 'fanCurve table (%s);' % body + entry[m.end():]
+
+
+def b_fan_pressure_nondim(fx, base):
+    """fanPressure nonDimensional true, rpm and dm (fanPressureFvPatchScalarField.C:109-113, :184-212): the flow rate
+    made 120 Q/(pi^3 dm^3 rpm) before the curve and the curve's value made pd pi^4 (rpm dm)^2/1800 after it, the curve
+    that of the dimensional row (simpleFoam, pimpleFoam: fanPressure-inflow's; rhoSimpleFoam, rhoCentralFoam, interFoam:
+    rows.py's fanPressure row's) given in those units (ND_RATE, ND_RISE). Wrong: the same entry without nonDimensional,
+    its curve read as dimensional. interFoam also carries arm p_rgh_inlet_nondim_off: `nonDimensional n`, which brae's
+    interFoam refused as not false before round 2 of unit VTP; wrong, as rows.py's, totalPressure at p0
+
+    MEASURED (Arrhenius jobs 6833930 and 6834272 for interFoam, one GH200, OpenFOAM v2412 serial, premise / gate):
+    simpleFoam 6.529e-01 / 4.036e-12, pimpleFoam 1.907e+00 / 4.871e-12, rhoSimpleFoam 5.836e-04 / 2.066e-13,
+    rhoCentralFoam 1.407e-02 / 3.800e-14, interFoam 5.509e-01 / 2.024e-10 (_nondim_off 9.907e-01 / 2.024e-10). Fail-proof
+    BRAE_CONTROL_FAN_NONDIMENSIONAL_UNSCALED=1: every _nondim arm red at its premise, _nondim_off green. OpenFOAM
+    against itself with rpm moved by 1e-12 (local CPU): simpleFoam 1.6e-12, interFoam 1.0e-12"""
+    # interFoam: rows.py's site, the outlet blowing out; on the inlet (fanPressure-inflow's) the full-height water
+    # inflow against the fixture's layer is ill-posed (rows.py), and brae and OpenFOAM part at 1.4e-05 there (job 6833930)
+    if fx['fluid'] == 'incompressible':
+        src = b_fan_pressure_inflow(fx, base)[0]
+    else:
+        src = rows.b_fan_pressure(fx, base)[0]
+    pf = rows.pressure(fx) if fx['fluid'] != 'supersonic' else 'p'
+    patch = src['patch']
+    fan = [e for f, p, e in src['edits'] if f == pf and p == patch and 'fanPressure' in e][0]
+    nd = nondim_table(fan)
+    right = nd.replace('type fanPressure; ', 'type fanPressure; nonDimensional true; %s' % ND_KEYS)
+    a = dict(src)
+    a['name'] = '%s_%s_nondim' % (pf, patch)
+    a['edits'] = [(f, p, right if (f == pf and p == patch) else e) for f, p, e in src['edits']]
+    a['wrong'] = [(pf, patch, nd)]
+    arms = [a]
+    if fx['fluid'] == 'twoPhase':
+        off = dict(src)
+        off['name'] = '%s_%s_nondim_off' % (pf, patch)
+        off['edits'] = [(f, p, e.replace('type fanPressure; ', 'type fanPressure; nonDimensional n; ')
+                         if (f == pf and p == patch) else e) for f, p, e in src['edits']]
+        arms.append(off)
+    return arms
+
+
+def b_fan_nondim(fx, base):
+    """fan's mode nonDimensional (fanFvPatchFields.C:119-147): the curve read at 120 sum(Q)/(pi^3 dm^3 rpm) and its value
+    made pdNonDim pi^4 (dm rpm)^2/1800 on every face, the curve fan-modes' volumeFlowRate line given in those units
+    (ND_RATE, ND_RISE). Arm _nonDimensional: `mode nonDimensional`; arm _nonDimensional_compat: the older switch
+    `nonDimensional yes` with no mode (fanFvPatchField.C:93-100); wrong, each the same curve under mode volumeFlowRate,
+    read unscaled. Arm _both_switches: `nonDimensional yes; uniformJump yes`, which OpenFOAM's constructor ends in
+    uniformVelocity (:93-106) and brae refused before round 2 of unit VTP; wrong, fan-modes' velocity line under mode
+    velocity, as its uniformVelocity arm's
+
+    MEASURED (Arrhenius job 6833930, one GH200, OpenFOAM v2412 serial, premise / gate): _nonDimensional and
+    _compat on simpleFoam 1.130e+00 / 8.528e-12, pimpleFoam 1.117e+00 / 3.071e-12, rhoSimpleFoam 1.425e-03 /
+    4.167e-12, interFoam 6.624e-01 / 1.201e-10; _both_switches 1.994e-02 / 8.469e-12, 9.365e-03 / 3.071e-12,
+    2.486e-03 / 4.167e-12, 8.988e-02 / 1.201e-10; restart arms within 1.2e-10. Fail-proofs
+    BRAE_CONTROL_FAN_NONDIMENSIONAL_UNSCALED=1 (the nonDimensional arms red at their premise, _both_switches green)
+    and BRAE_CONTROL_FAN_MODE_VELOCITY=1 (every arm red). OpenFOAM against itself with rpm moved by 1e-12 (local
+    CPU, simpleFoam): 3.4e-12"""
+    pf = rows.pressure(fx)
+    dp = 0.2 * rows_jump.head(fx)
+    slope = -dp / rows.u_speed(fx)
+    if fx['fluid'] == 'twoPhase':
+        slope = 0.1 * slope
+    area = fixtures.H * fixtures.D
+    level = rows_jump.p_level(fx, base)
+    table = 'jumpTable polynomial 2((%r 0) (%r 1));' % (2 * dp / ND_RISE, slope / area / (ND_RATE * ND_RISE))
+    nd = 'type fan; patchType cyclic; mode nonDimensional; %s%s value %s;' % (ND_KEYS, table, level)
+    compat = 'type fan; patchType cyclic; nonDimensional yes; %s%s value %s;' % (ND_KEYS, table, level)
+    rate = 'type fan; patchType cyclic; mode volumeFlowRate; %s value %s;' % (table, level)
+    vel_table = 'jumpTable polynomial 2((%r 0) (%r 1));' % (2 * dp, slope)
+    both = 'type fan; patchType cyclic; nonDimensional yes; uniformJump yes; %s%s value %s;' % (ND_KEYS, vel_table, level)
+    vel = 'type fan; patchType cyclic; mode velocity; %s value %s;' % (vel_table, level)
+    return [rows_jump.baffle_arm(fx, pf, nd, rate, pf + '_baffle_nonDimensional'),
+            rows_jump.baffle_arm(fx, pf, compat, rate, pf + '_baffle_nonDimensional_compat'),
+            rows_jump.baffle_arm(fx, pf, both, vel, pf + '_baffle_both_switches')], dict(rows_jump.BAFFLES)
+
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# kappaMethod lookup (temperatureCoupledBase.C:152-162, :347-389), of T
+
+KAPPA_LOOKUP = 'kappaMethod lookup; kappa T;'
+
+
+def b_coupled_kappa_lookup(fx, base):
+    """compressible::turbulentTemperatureCoupledBaffleMixed with kappaMethod lookup of T on the master side only: the
+    master's kappa T's patch values there (patch_.patchField(T), :355-364), ~300 to 350 W/m/K, the slave's KDeltaNbr the
+    master's through nbrField.kappa(nbrField) (turbulentTemperatureCoupledBaffleMixedFvPatchScalarField.C:350). Wrong:
+    the master's kappaMethod fluidThermo
+
+    MEASURED (Arrhenius job 6833930, one GH200, OpenFOAM v2412 serial, premise / gate): rhoSimpleFoam 7.074e-02 /
+    3.162e-13, rhoCentralFoam 3.105e-02 / 5.418e-14; fail-proof BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_AS_FLUID=1 red
+    at the premise"""
+    typ = 'compressible::turbulentTemperatureCoupledBaffleMixed'
+    fluid = coupled_entry(typ, 'kappaMethod fluidThermo;')
+    look = coupled_entry(typ, KAPPA_LOOKUP)
+    a = rows_tbaf.plate_arm(fx, base, 'T_plate_kappa_lookup', 'mappedWall', fluid, fluid)
+    a['edits'] = [x if x[1] != rows_tbaf.MASTER else ('T', rows_tbaf.MASTER, look) for x in a['edits']]
+    return [a], dict(rows_tbaf.PLATE)
+
+
+def b_ewhf_kappa_lookup(fx, base):
+    """externalWallHeatFluxTemperature's flux mode with kappaMethod lookup of T: refGrad = q/kappa (:339-349), kappa T's
+    patch values (temperatureCoupledBase.C:355-364). Wrong: the same flux with the thermo's kappaEff
+
+    MEASURED (Arrhenius job 6833930, one GH200, OpenFOAM v2412 serial, premise / gate): rhoSimpleFoam 1.643e-01 /
+    1.293e-13, rhoCentralFoam 2.766e-02 / 2.763e-13; fail-proof BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_AS_FLUID=1 red
+    at the premise. OpenFOAM against itself with the flux moved by 1e-12 (local CPU, rhoSimpleFoam): 1.4e-13"""
+    p = 'top'
+    q = 2.0e5 if rows_thermal.sup(fx) else 2.0e3
+    flux = 'mode flux; q uniform %r;' % q
+    return [rows.arm('T_top_kappa_lookup', 'T', p, [('T', p, rows_thermal.ewhf(flux, KAPPA_LOOKUP))],
+                     [('T', p, rows_thermal.ewhf(flux))])]
+
+
 TYPES = {
     'fanPressure-in': ('any', b_fan_pressure_in, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
     'fanPressure-psi': ('any', b_fan_pressure_psi, 'rhoSimpleFoam rhoCentralFoam', False),
@@ -187,4 +421,18 @@ TYPES = {
     'porousBafflePressure-uniformJump': ('any', b_porous_uniform, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', True),
     'plenumPressure-rho': ('any', b_plenum_rho, 'simpleFoam pimpleFoam interFoam', True),
     'fan-modes': ('any', b_fan_modes, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', True),
+    'fanPressure-inflow': ('any', b_fan_pressure_inflow, 'simpleFoam pimpleFoam', False),
+    'fanPressure-nonDimensional': ('any', b_fan_pressure_nondim,
+                                   'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'fan-nonDimensional': ('any', b_fan_nondim, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', True),
+    'totalPressure-psi-kinematic': ('any', b_total_psi_kinematic, 'simpleFoam pimpleFoam', False),
+    'compressible::turbulentTemperatureCoupledBaffleMixed-kappaFunction':
+        ('any', kappa_function_builder('compressible::turbulentTemperatureCoupledBaffleMixed'), rows_tbaf.SOLVERS, False),
+    'compressible::turbulentTemperatureRadCoupledMixed-kappaFunction':
+        ('any', kappa_function_builder('compressible::turbulentTemperatureRadCoupledMixed'), rows_tbaf.SOLVERS, False),
+    'compressible::turbulentTemperatureCoupledBaffleMixed-kappaLookup':
+        ('any', b_coupled_kappa_lookup, rows_tbaf.SOLVERS, False),
+    'externalWallHeatFluxTemperature-kappaLookup': ('any', b_ewhf_kappa_lookup, rows_tbaf.SOLVERS, False),
+    'humidityTemperatureCoupledMixed-kappaFunction':
+        ('any', kappa_function_builder('humidityTemperatureCoupledMixed'), rows_tbaf.SOLVERS, False),
 }

@@ -1190,6 +1190,12 @@ public:
         label  start = 0, count = 0;
         scalar p0 = 0, dir = -1;
         std::vector<std::pair<scalar, scalar>> curve;
+        // nonDimensional: the rate and the rise scaled by rpm and dm (FanNonDimensional; fanPressureFvPatchScalarField.C:
+        // 184-212), as fanPressure's write echoes them (:229-234)
+        bool nonDimensional = false;
+        FanNonDimensional nd;
+        std::vector<std::string> rpmTokens;
+        std::vector<std::string> dmTokens;
         scalar dp(scalar q) const
         {
             if (curve.empty()) return 0;

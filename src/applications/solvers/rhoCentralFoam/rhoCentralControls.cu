@@ -1499,7 +1499,8 @@ Case readRhoCentralCase(const std::string& caseDir)
                     {
                         if (f.start == k0 && f.count == p.size)
                         {
-                            cs.tpFans.push_back(Case::TpFan{first, p.size, k0, f.dir, Function1::table(f.curve)});
+                            cs.tpFans.push_back(Case::TpFan{first, p.size, k0, f.dir, Function1::table(f.curve),
+                                                            f.nonDimensional, f.nd});
                             found = true;
                         }
                     }

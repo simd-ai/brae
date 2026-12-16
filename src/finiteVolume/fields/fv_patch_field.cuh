@@ -87,19 +87,73 @@ struct WallFunctionCoeffs
 //     velocity (default)   jump = jumpTable(q/magSf)                           per face
 //     uniformVelocity      jump = jumpTable(sum((q/magSf)*magSf)/sum(magSf))   on every face
 //     volumeFlowRate       jump = jumpTable(sum(q))                            on every face
+//     nonDimensional       jump = FanNonDimensional's rise of jumpTable(FanNonDimensional's rate of sum(q)), every face
 // then setJump (the other side reads its negative) and fixedJump's relax, off unless `relax` is set (refused).
-// nonDimensional (rpm, dm) is refused by name. The jump starts at ZERO, whatever the file's `jump` says: fan's dictionary
-// constructor hands needValue = false down to fixedJump (fanFvPatchField.C:63, uniformJumpFvPatchField.C:72), which then
-// never reads `jump` and starts at Zero (fixedJumpFvPatchField.C:84-101).
+// The jump starts at ZERO, whatever the file's `jump` says: fan's dictionary constructor hands needValue = false down to
+// fixedJump (fanFvPatchField.C:63, uniformJumpFvPatchField.C:72), which then never reads `jump` and starts at Zero
+// (fixedJumpFvPatchField.C:84-101).
+//
+// A fan's nonDimensional reading, shared by fan's mode nonDimensional (fanFvPatchFields.C:119-147) and fanPressure's
+// nonDimensional (fanPressureFvPatchScalarField.C:184-212), unit VTP: rpm and dm Function1s of the time's output value
+// (fanFvPatchField.C:111-115, fanPressureFvPatchScalarField.C:109-113); the flow rate made 120 Q over
+// stabilise(pow3(pi dm) rpm, VSMALL) (Scalar.H:457-467), the curve read there, and its non-dimensional rise made
+// pd pow4(pi) sqr(rpm dm)/1800. Each caller keeps its own order of operations: fanPressure divides 120 Q by the
+// stabilised term (:192-197), fan multiplies Q by 120 over it (:129-137). CONTROL BRAE_CONTROL_FAN_NONDIMENSIONAL_
+// UNSCALED=1: the curve read at Q and its value taken as the rise, rpm and dm left out, on fan and fanPressure alike
+struct FanNonDimensional
+{
+    Function1 rpm;
+    Function1 dm;
+
+    static bool unscaled()
+    {
+        static const bool off = std::getenv("BRAE_CONTROL_FAN_NONDIMENSIONAL_UNSCALED") != nullptr;
+        return off;
+    }
+
+    // stabilise(pow3(pi*meanDiam)*rpm, VSMALL), pow3(s) = s*sqr(s) (Scalar.H:344-347)
+    static scalar stabilised(
+        scalar rpm,
+        scalar dm)
+    {
+        const scalar piDm = 3.14159265358979323846*dm;
+        const scalar s = piDm*(piDm*piDm)*rpm;
+        return s >= 0 ? s + planarInterp::ofVSMALL : s - planarInterp::ofVSMALL;   // doubleScalar.H VSMALL
+    }
+
+    // pd*pow4(pi)*sqr(rpm*dm)/1800, pow4(s) = sqr(sqr(s)) (Scalar.H:350-353); fan's sqr(meanDiam*rpm) is the same product
+    static scalar rise(
+        scalar pd,
+        scalar rpm,
+        scalar dm)
+    {
+        const scalar pi = 3.14159265358979323846;
+        const scalar pi2 = pi*pi;
+        const scalar rd = rpm*dm;
+        return pd*(pi2*pi2)*(rd*rd)/1800.0;
+    }
+};
+
 struct FanCurve
 {
-    enum class Mode { Velocity, UniformVelocity, VolFlowRate };
+    enum class Mode { Velocity, UniformVelocity, VolFlowRate, NonDimensional };
 
     Function1           table;
     bool                hasTable = false;   // OpenFOAM reads `jumpTable` on the owner side only
     Mode                mode = Mode::Velocity;
+    FanNonDimensional   nonDim;             // mode NonDimensional: rpm and dm (read on both sides)
     // the file's `jump`, which OpenFOAM does not read for a fan; kept for BRAE_CONTROL_FAN_FILE_JUMP alone
     std::vector<scalar> fileJump;
+    // the time rpm and dm are read at, db().time().timeOutputValue() (fanFvPatchFields.C:125-126): set by the driver
+    // before each update (setPressureFamilyClock on a host-coupled pair, DeviceSimpleSolver::computeFanJump otherwise)
+    scalar              time = 0;
+    bool                timeSet = false;
+
+    void setTime(scalar t)
+    {
+        time = t;
+        timeSet = true;
+    }
 
     std::vector<scalar> jump(
         const FvPatch& p,
@@ -143,7 +197,7 @@ struct FanCurve
             const scalar v = table.value(sumUnA/area);
             std::fill(out.begin(), out.end(), v);
         }
-        else
+        else if (mode == Mode::VolFlowRate)
         {
             scalar sumQ = 0;
             for (std::size_t i = 0; i < n; ++i)
@@ -151,6 +205,29 @@ struct FanCurve
                 sumQ += q[i];
             }
             const scalar v = table.value(sumQ);
+            std::fill(out.begin(), out.end(), v);
+        }
+        else
+        {
+            if (!timeSet)
+            {
+                throw std::runtime_error("brae: fan on patch '" + p.name + "' in mode nonDimensional was updated before "
+                                         "the driver gave it the step's time, which rpm and dm are read at.");
+            }
+            scalar sumQ = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                sumQ += q[i];
+            }
+            const scalar rpm = nonDim.rpm.value(time);
+            const scalar dm = nonDim.dm.value(time);
+            const bool unscaled = FanNonDimensional::unscaled();
+            if (!unscaled)
+            {
+                sumQ *= (120.0/FanNonDimensional::stabilised(rpm, dm));
+            }
+            const scalar pdNonDim = table.value(sumQ);
+            const scalar v = unscaled ? pdNonDim : FanNonDimensional::rise(pdNonDim, rpm, dm);
             std::fill(out.begin(), out.end(), v);
         }
         return out;
@@ -6977,6 +7054,12 @@ public:
     // FALSE, as porousBafflePressure's: the blocker is the coupled base's map, not this class's state
     bool autoMapComplete() const override { return false; }
 
+    // the step's time, which mode nonDimensional reads rpm and dm at (setPressureFamilyClock)
+    void setFanTime(scalar t)
+    {
+        curve_.setTime(t);
+    }
+
 private:
     FanCurve curve_;
 };
@@ -7313,7 +7396,12 @@ enum PressureFamilyCarried : unsigned
     // outletMachNumberPressure on p: its value from the patch's mean Mach number, p's old time and U's patch values at
     // every update (outletMachNumberPressureFvPatchScalarField.C:142-242), set by rhoSimpleFoam's DeviceSimpleSolver and
     // rhoCentralFoam's CUDA arm (mach_number_patch_fields.cuh)
-    carriesOutletMachNumber = 64u
+    carriesOutletMachNumber = 64u,
+    // the p this driver builds is kinematic (dimPressure/dimDensity: simpleFoam's, pimpleFoam's): totalPressure's
+    // updateCoeffs takes its incompressible branch there and never reads psi (totalPressureFvPatchScalarField.C:203-207),
+    // though the constructor still requires gamma once psi is named (:66). On a dimPressure p without
+    // carriesTotalPressurePsi (interFoam's p_rgh) a named psi is looked up (:181) and refused
+    carriesKinematicPressure = 128u
 };
 
 inline unsigned& pressureFamilyCarried()
@@ -7325,6 +7413,11 @@ inline unsigned& pressureFamilyCarried()
 inline bool totalPressurePsiCarried()
 {
     return (pressureFamilyCarried() & carriesTotalPressurePsi) != 0;
+}
+
+inline bool kinematicPressureBuilt()
+{
+    return (pressureFamilyCarried() & carriesKinematicPressure) != 0;
 }
 
 // the start time syringePressure's constructor evaluates its value at (db().time().value(), syringePressureFvPatch
@@ -8316,6 +8409,11 @@ inline void setPressureFamilyClock(
         if (auto* jp = dynamic_cast<JumpCyclicPatchField*>(b.get()))
         {
             jp->setJumpTime(t);
+        }
+        // ...and a fan's rpm and dm in mode nonDimensional on a host-coupled pair (FanPatchField)
+        if (auto* fp = dynamic_cast<FanPatchField*>(b.get()))
+        {
+            fp->setFanTime(t);
         }
         if (auto* sp = dynamic_cast<SyringePressurePatchField*>(b.get()))
         {
@@ -9900,13 +9998,14 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "update (rotatingTotalPressureFvPatchScalarField.C:101-122). Refusing rather than "
                                          "run it as totalPressure.");
             }
-            if (d.psiName != "none" && !totalPressurePsiCarried())
+            // on a kinematic p psi is never read (totalPressureFvPatchScalarField.C:203-207): the case runs
+            if (d.psiName != "none" && !totalPressurePsiCarried() && !kinematicPressureBuilt())
             {
                 throw std::runtime_error(who + "it names psi '" + d.psiName + "' (the high-speed branch, "
                                          "totalPressureFvPatchScalarField.C:175-197), which this solver does not carry.");
             }
-            // with psi named, gamma is required (totalPressureFvPatchScalarField.C:66, dict.get): the reader's default 1
-            // would run the linearised form in place of the case's gas
+            // with psi named, gamma is required (totalPressureFvPatchScalarField.C:66, dict.get), on a kinematic p too:
+            // the reader's default 1 would run the linearised form in place of the case's gas
             if (d.psiName != "none" && !d.gammaGiven)
             {
                 throw std::runtime_error(who + "it names psi '" + d.psiName + "' without `gamma`, which OpenFOAM then "
@@ -10026,21 +10125,22 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         // compressible low-speed form with rho). The high-speed branch a named psi selects is different
         // physics, carried by rhoSimpleFoam (carriesTotalPressurePsi) and rhoCentralFoam (its own nozzle
         // update); anywhere else it is refused rather than approximated -- it would converge and be wrong at
-        // the inlet. On a kinematic p OpenFOAM ignores psi (totalPressureFvPatchScalarField.C:203-207) and
-        // in interFoam it stops on the lookup of thermo:psi (:181), so neither has a form to run.
-        // with psi named, gamma is required (totalPressureFvPatchScalarField.C:66, uniformTotalPressureFvPatchScalar
-        // Field.C:67, dict.get; fanPressure's is totalPressure's): the reader's default 1 would run the linearised form
-        // in place of the case's gas
-        if (d.psiName != "none" && totalPressurePsiCarried() && !d.gammaGiven)
+        // the inlet. On a kinematic p (simpleFoam's, pimpleFoam's: kinematicPressureBuilt) OpenFOAM never reads psi
+        // (totalPressureFvPatchScalarField.C:203-207) and the case runs the kinematic form, which brae does; interFoam's
+        // p_rgh is dimPressure, where OpenFOAM looks the named psi up (:181) and stops on a field interFoam does not
+        // register. With psi named, gamma is required (totalPressureFvPatchScalarField.C:66, uniformTotalPressure
+        // FvPatchScalarField.C:67, dict.get; fanPressure's is totalPressure's), on a kinematic p too: the reader's
+        // default 1 would run the linearised form in place of the case's gas, and OpenFOAM stops without it
+        if (d.psiName != "none" && (totalPressurePsiCarried() || kinematicPressureBuilt()) && !d.gammaGiven)
         {
             throw std::runtime_error("brae: " + d.type + " with psi '" + d.psiName + "' on patch " + p.name
                                      + " has no `gamma`, which OpenFOAM then requires (totalPressureFvPatchScalarField"
                                      ".C:66).");
         }
-        if (d.psiName != "none" && !totalPressurePsiCarried())
+        if (d.psiName != "none" && !totalPressurePsiCarried() && !kinematicPressureBuilt())
         {
             throw std::runtime_error(
-                "brae: totalPressure with psi '" + d.psiName + "' on patch " + p.name +
+                "brae: " + d.type + " with psi '" + d.psiName + "' on patch " + p.name +
                 " selects OpenFOAM's high-speed branch (p0/(1+0.5*psi*gM1ByG*|U|^2)^(1/gM1ByG)), which this "
                 "solver does not carry (rhoSimpleFoam and rhoCentralFoam do). Remove the psi entry to use the "
                 "low-speed form, which brae reproduces exactly.");
@@ -10248,18 +10348,37 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             if (p.coupled && p.owner && !d.hasFanJumpTable)
                 throw std::runtime_error(
                     who + " has no `jumpTable`, which OpenFOAM's uniformJump reads on the owner side.");
-            if (d.fanNonDimensional || d.fanMode == "nonDimensional")
-                throw std::runtime_error(
-                    who + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not ported.");
+            // the mode as OpenFOAM's constructor resolves it, the older switches included (fanOperatingMode)
+            const std::string mode = fanOperatingMode(d);
             FanCurve c;
-            c.mode = d.uniformJump ? FanCurve::Mode::UniformVelocity : FanCurve::Mode::Velocity;
-            if (d.fanMode == "uniformVelocity")
+            if (mode == "velocity")
+                c.mode = FanCurve::Mode::Velocity;
+            else if (mode == "uniformVelocity")
                 c.mode = FanCurve::Mode::UniformVelocity;
-            else if (d.fanMode == "volumeFlowRate")
+            else if (mode == "volumeFlowRate")
                 c.mode = FanCurve::Mode::VolFlowRate;
-            else if (!d.fanMode.empty() && d.fanMode != "velocity")
+            else if (mode == "nonDimensional")
+            {
+                // rpm and dm, Function1s of time, required on both sides (Function1<scalar>::New, fanFvPatchField.C:
+                // 111-115)
+                c.mode = FanCurve::Mode::NonDimensional;
+                for (const char* k : {"rpm", "dm"})
+                {
+                    const auto un = d.geomF1Unparsed.find(k);
+                    if (un != d.geomF1Unparsed.end())
+                        throw std::runtime_error(who + " in mode nonDimensional gives `" + std::string(k) + " "
+                                                 + un->second + " ...`; brae reads a Function1 of time as `constant "
+                                                 "<v>`, a bare value, an inline table or a polynomial.");
+                    if (d.geomF1.find(k) == d.geomF1.end())
+                        throw std::runtime_error(who + " in mode nonDimensional has no `" + std::string(k) + "`, which "
+                                                 "OpenFOAM then requires (fanFvPatchField.C:111-115).");
+                }
+                c.nonDim.rpm = d.geomF1.at("rpm");
+                c.nonDim.dm = d.geomF1.at("dm");
+            }
+            else
                 throw std::runtime_error(
-                    who + " names `mode " + d.fanMode + "`; OpenFOAM's are velocity, uniformVelocity, volumeFlowRate and "
+                    who + " names `mode " + mode + "`; OpenFOAM's are velocity, uniformVelocity, volumeFlowRate and "
                     "nonDimensional (fanFvPatchField.C:34-41).");
             if (d.hasJumpRelax || d.hasMinJump)
                 throw std::runtime_error(

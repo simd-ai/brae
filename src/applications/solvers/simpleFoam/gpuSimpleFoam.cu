@@ -632,8 +632,9 @@ int main(int argc, char** argv)
         // DeviceSimpleSolver (updateTotalPressure, updatePressureFamilyState), so the factory is told this driver builds them
         GeometricField<scalar> p = [&]()
         {
+            // ...and p is kinematic, where totalPressure never reads psi (carriesKinematicPressure)
             PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
-                                        | carriesJumpCyclic,
+                                        | carriesJumpCyclic | carriesKinematicPressure,
                                         startTimeValue);
             return buildField<scalar>(pFd, fvp, nC);
         }();

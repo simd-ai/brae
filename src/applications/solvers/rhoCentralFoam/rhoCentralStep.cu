@@ -2847,7 +2847,23 @@ public:
         for (std::size_t k = 0; k < cs_.tpFans.size(); ++k)
         {
             const Case::TpFan& f = cs_.tpFans[k];
-            const scalar pdFan = f.curve.value(std::max(f.dir*q[k], scalar(0)));
+            // nonDimensional (fanPressureFvPatchScalarField.C:184-212): the rate scaled before the curve, the rise after
+            // it, rpm and dm at this time (FanNonDimensional), unit VTP
+            scalar volFlowRate = f.dir*q[k];
+            scalar rpm = 0;
+            scalar meanDiam = 0;
+            const bool scaled = f.nonDimensional && !FanNonDimensional::unscaled();
+            if (scaled)
+            {
+                rpm = f.nd.rpm.value(time_);
+                meanDiam = f.nd.dm.value(time_);
+                volFlowRate = 120.0*volFlowRate/FanNonDimensional::stabilised(rpm, meanDiam);
+            }
+            scalar pdFan = f.curve.value(std::max(volFlowRate, scalar(0)));
+            if (scaled)
+            {
+                pdFan = FanNonDimensional::rise(pdFan, rpm, meanDiam);
+            }
             for (label i = 0; i < f.count; ++i)
             {
                 p0.push_back(cs_.tpP0[static_cast<std::size_t>(f.first + i)] - f.dir*pdFan);

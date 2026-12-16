@@ -10,6 +10,7 @@
 #include "inter_correct_phi_cpp.cuh"
 #include "inter_solve_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_fan_pressure_cpp.cuh"   // setFanPressureTime
 #include "inter_freestream_cpp.cuh"
 #include "inter_velocity_updates_cpp.cuh"
 #include "inter_mapped_cpp.cuh"
@@ -1717,6 +1718,8 @@ RunReport runInterFoam(
                     // rotatingTotalPressureFvPatchScalarField.C:108), and the deltaT syringePressure and plenumPressure
                     // integrate their state over
                     setPressureFamilyClock(f.p_rgh.boundary, rep.time, rep.deltaT);
+                    // ...and fanPressure's, which reads rpm and dm at it when nonDimensional
+                    interFoam::setFanPressureTime(f.p_rgh.boundary, rep.time);
                     // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms
                     // its own: its updateCoeffs ends in operator==, so the stored value moves here. Not one held to
                     // the first evaluate (startHeldToEvaluate: its updateCoeffs moves only its coefficients)

@@ -1666,10 +1666,6 @@ void volPatch(
         {
             refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
         }
-        if (type == "fan" && (leaf(*pd, "rpm") || leaf(*pd, "dm")))
-        {
-            refuseWrite(field, p, "a nonDimensional fan's rpm and dm are not written");
-        }
         if (setsUseImplicit(*pd) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
         {
             refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
@@ -1731,12 +1727,18 @@ void volPatch(
                     wordEntry(os, 8, k, w);
                 }
             }
-            // the operating mode: the file's, else uniformJump's switch picks it (fanFvPatchField.C:83-107)
+            // the operating mode: the file's, else the older switches pick it (fanFvPatchField.C:83-107); in mode
+            // nonDimensional rpm and dm follow, as read (fanFvPatchField.C:205-209, unit VTP)
             const FanCurve* fc = bc.fanCurve();
             const char* mode = fc->mode == FanCurve::Mode::UniformVelocity ? "uniformVelocity"
                              : fc->mode == FanCurve::Mode::VolFlowRate     ? "volumeFlowRate"
+                             : fc->mode == FanCurve::Mode::NonDimensional  ? "nonDimensional"
                                                                             : "velocity";
             wordEntry(os, 8, "mode", mode);
+            if (fc->mode == FanCurve::Mode::NonDimensional)
+            {
+                echoPatchEntries(os, *pd, {}, {"rpm", "dm"});
+            }
         }
     }
     // prghPermeableAlphaTotalPressureFvPatchScalarField.C:262-278 over mixedFvPatchField.C:315-323: type,
@@ -2454,7 +2456,8 @@ void volPatch(
     // type, [U], [phi], rho, psi, gamma, p0 -- the FILE's p0, not the one the fan shifted -- value), then the curve's
     // writeData, Table.C:103-124: `fanCurve table;` and a fanCurveCoeffs block holding [outOfBounds] and
     // [interpolationScheme] (TableBase.C:348-365, neither written at the defaults interFoam's fan carries) and
-    // `values` as a List writes it; then direction. nonDimensional is refused at start-up, so never written.
+    // `values` as a List writes it; then direction; then, nonDimensional, `nonDimensional true` and rpm and dm as read
+    // (.C:229-234, unit VTP).
     else if (type == "fanPressure")
     {
         const auto* fan = dynamic_cast<const FanPressurePatchField*>(&bc);
@@ -2491,6 +2494,11 @@ void volPatch(
         os << ")\n;\n";
         os << "        }\n";
         wordEntry(os, 8, "direction", fan->direction());
+        if (fan->nonDimensional())
+        {
+            wordEntry(os, 8, "nonDimensional", "true");
+            echoPatchEntries(os, *pd, {}, {"rpm", "dm"});
+        }
     }
     // interfaceCompressionFvPatchScalarField.C:108-115: the type (fixedValue's (p, iF) base, .C:55-58, so no
     // patchType) and the value updateCoeffs last set

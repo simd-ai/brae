@@ -810,6 +810,17 @@ BASE="$B"
 arm mompred_noUFinal        refused "UFinal"                  "" "sed -i 's/momentumPredictor  *no;/momentumPredictor yes;/' system/fvSolution"
 arm mompred_withUFinal      runs    -                        "" "sed -i 's/momentumPredictor  *no;/momentumPredictor yes;/; s/^\( *\)U\$/\1\"U.*\"/' system/fvSolution"
 
+# PSI ON p_rgh. p_rgh is dimPressure, so the totalPressure family's psi branch looks the named field up
+# (totalPressureFvPatchScalarField.C:165-199, the lookup at :181) and interFoam registers no psi: OpenFOAM
+# stops ("failed lookup of thermo:psi", measured 2026-12-16 on the bc_rows inter fixture). brae refuses it,
+# and the refusal names the condition the case wrote: it said `totalPressure` for fanPressure and
+# uniformTotalPressure too. The opposite: `psi none`, totalPressure's own default (:65), which OpenFOAM runs.
+PSI="psi             thermo:psi;\n        gamma           1.4;"
+arm psi_totalPressure       refused "totalPressure with psi" "" "sed -i '/type  *totalPressure;/a\        $PSI' 0/p_rgh"
+arm psi_uniformTotalPressure refused "uniformTotalPressure with psi" "" "sed -i 's/type  *totalPressure;/type            uniformTotalPressure;/; s/p0  *uniform 0;/p0              constant 0;\n        $PSI/' 0/p_rgh"
+arm psi_fanPressure         refused "fanPressure with psi"   "" "sed -i 's/type  *totalPressure;/type            fanPressure;\n        direction       in;\n        fanCurve        table ((0 20) (0.01 0));\n        $PSI\n        value           uniform 0;/' 0/p_rgh"
+arm psi_none                runs    -                        "" "sed -i '/type  *totalPressure;/a\        psi             none;' 0/p_rgh"
+
 # WAVES. The host runs waveAlpha and waveVelocity over StokesI and shallowWaterAbsorption, and
 # nothing else under those names.
 BASE="$BW"

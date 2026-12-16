@@ -5499,7 +5499,24 @@ SimplecSnGrad simplecSnGrad(
                         sum += rhoh.empty() ? phih[f] : phih[f]/rhoh[f];
                     }
                 }
-                const scalar v = e.p0 - e.dir * e.dp(std::max(e.dir * sum, scalar(0)));
+                // fanPressureFvPatchScalarField.C:184-218: nonDimensional scales the rate before the curve and the
+                // rise after it, rpm and dm at the step's time (FanNonDimensional)
+                scalar volFlowRate = e.dir * sum;
+                scalar rpm = 0;
+                scalar meanDiam = 0;
+                const bool scaled = e.nonDimensional && !FanNonDimensional::unscaled();
+                if (scaled)
+                {
+                    rpm = e.nd.rpm.value(time_);
+                    meanDiam = e.nd.dm.value(time_);
+                    volFlowRate = 120.0*volFlowRate/FanNonDimensional::stabilised(rpm, meanDiam);
+                }
+                scalar pdFan = e.dp(std::max(volFlowRate, scalar(0)));
+                if (scaled)
+                {
+                    pdFan = FanNonDimensional::rise(pdFan, rpm, meanDiam);
+                }
+                const scalar v = e.p0 - e.dir * pdFan;
                 for (label i = 0; i < e.count; ++i)
                 {
                     const label f = e.start + i;
@@ -16337,9 +16354,11 @@ SimplecSnGrad simplecSnGrad(
         {
             rhoCells = th_.rho.host();
         }
-        for (const FanPair& f : fanPairs_)
+        for (FanPair& f : fanPairs_)
         {
             std::vector<scalar> phip(phiCyc.begin() + f.ownStart, phiCyc.begin() + f.ownStart + f.n);
+            // mode nonDimensional reads rpm and dm at the step's time (fanFvPatchFields.C:125-126)
+            f.curve.setTime(time_);
             // fixedJump: held from construction; uniformJump and porousBafflePressure: their own rule (jumpPairJump)
             if (!f.isFan && f.spec.kind == JumpCyclicSpec::Kind::Fixed)
             {

@@ -709,6 +709,28 @@ inline symmTensor readBareFoamValue<symmTensor>(TokenStream& ts, const std::stri
     return t;
 }
 
+// fan's operating mode as its dictionary constructor resolves it (fanFvPatchField.C:82-110): `mode`, velocity by
+// default; when that is velocity (given or by default) the older switches apply in order, `nonDimensional` making it
+// nonDimensional and then `uniformJump` making it uniformVelocity, so both on end in uniformVelocity. Any other mode is
+// returned as written, for the factory to refuse by name
+template <typename T>
+inline std::string fanOperatingMode(const PatchFieldData<T>& p)
+{
+    std::string mode = p.fanMode.empty() ? std::string("velocity") : p.fanMode;
+    if (mode == "velocity")
+    {
+        if (p.fanNonDimensional)
+        {
+            mode = "nonDimensional";
+        }
+        if (p.uniformJump)
+        {
+            mode = "uniformVelocity";
+        }
+    }
+    return mode;
+}
+
 // One of swirlFanVelocity's entries (PatchFieldData::swirl*), `key` already taken: the names getOrDefault reads, origin,
 // the scalars, useRealRadius, rpm as Function1<scalar>::New's inline forms (Function1New.C: `constant <v>`, a bare value,
 // `table ((t v) ...)`, `polynomial ((c e) ...)`), and fixedJump's vector `jump`. fixedJump's relax, jump0 and minJump
@@ -2313,11 +2335,14 @@ inline FieldData<T> readField(const std::string& path)
                             p.hasGeomOrigin = true;
                         }
                     }
-                    else if ((key == "axialVelocity" || key == "radialVelocity" || key == "rpm"
-                              || (key == "tangentialVelocity" && p.type == "swirlInletVelocity")
-                              || (key == "flowRate" && p.type == "swirlFlowRateInletVelocity"))
-                             && (p.type == "swirlInletVelocity" || p.type == "cylindricalInletVelocity"
-                                 || p.type == "swirlFlowRateInletVelocity"))
+                    else if (((key == "axialVelocity" || key == "radialVelocity" || key == "rpm"
+                               || (key == "tangentialVelocity" && p.type == "swirlInletVelocity")
+                               || (key == "flowRate" && p.type == "swirlFlowRateInletVelocity"))
+                              && (p.type == "swirlInletVelocity" || p.type == "cylindricalInletVelocity"
+                                  || p.type == "swirlFlowRateInletVelocity"))
+                             // ...and a fan's and a fanPressure's nonDimensional rpm and dm (fanFvPatchField.C:111-115,
+                             // fanPressureFvPatchScalarField.C:109-113), unit VTP
+                             || ((key == "rpm" || key == "dm") && (p.type == "fan" || p.type == "fanPressure")))
                     {
                         // Function1<scalar>::New's inline forms (Function1New.C): `constant <v>`, a bare value,
                         // `table ((x y) ...)`, `polynomial ((c e) ...)`

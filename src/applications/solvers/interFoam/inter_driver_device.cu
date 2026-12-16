@@ -26,6 +26,7 @@
 #include "inter_uniform_fixed_value_cpp.cuh"
 #include "inter_coded_bc_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_fan_pressure_cpp.cuh"   // setFanPressureTime
 #include "inter_freestream_cpp.cuh"
 #include "inter_velocity_updates_cpp.cuh"
 #include "active_baffle_velocity_cpp.cuh"
@@ -3465,6 +3466,8 @@ RunReport runInterFoamDevice(
         // assemblies (uniformTotalPressureFvPatchScalarField.C:151, rotatingTotalPressureFvPatchScalarField.C:108), and
         // the deltaT syringePressure and plenumPressure integrate their state over
         setPressureFamilyClock(f.p_rgh.boundary, stepTime, stepDeltaT);
+        // ...and fanPressure's, which reads rpm and dm at it when nonDimensional
+        interFoam::setFanPressureTime(f.p_rgh.boundary, stepTime);
         // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms its own at the
         // first call, the assembly, as the host loop does there; every later call finds none pending. Not one held to the
         // first evaluate (startHeldToEvaluate: its updateCoeffs moves only its coefficients; this call's evaluate, or the

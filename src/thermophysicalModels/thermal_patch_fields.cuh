@@ -72,11 +72,13 @@ inline bool isCoupledThermalKind(ThermalPatchKind k)
 }
 
 // what temperatureCoupledBase::kappa(Tp) returns (temperatureCoupledBase.C:258-416): the turbulence model's kappaEff for
-// fluidThermo (:268-282), the kappaValue PatchFunction1 for function (:397-402)
+// fluidThermo (:268-282), the kappaValue PatchFunction1 for function (:397-402), and for lookup the patch values of the
+// registered field `kappa` names (:347-389), which brae carries for T, the temperature these conditions update (unit VTP)
 enum class ThermalKappaMethod : int
 {
     fluidThermo,
-    function
+    function,
+    lookupT
 };
 
 struct ThermalPatch
@@ -395,9 +397,12 @@ inline std::vector<scalar> thermalScalarList(
 }
 
 // temperatureCoupledBase's dictionary constructor (temperatureCoupledBase.C:124-196): kappaMethod is required; fluidThermo
-// and function are carried. solidThermo and directionalSolidThermo look up a solidThermo and lookup a kappa field in the
-// registry (:328-389), neither of which rhoSimpleFoam or rhoCentralFoam has: OpenFOAM stops at the first update there, and
-// brae refuses the method by name at the start.
+// and function are carried. solidThermo and directionalSolidThermo look up a solidThermo (:328-345), which rhoSimpleFoam
+// and rhoCentralFoam do not have: OpenFOAM stops at the first update there, and brae refuses the method by name at the
+// start. lookup requires `kappa` (:152-162) and takes the patch values of the volScalarField it names, else n & K & n of a
+// volSymmTensorField's, else stops (:347-389). These solvers register no volSymmTensorField a case could name; of their
+// volScalarFields brae carries T, whose patch values the coupled update already holds on both sides (ThermalPatchInputs
+// Tb, TbNbr), and refuses any other name by name (unit VTP).
 inline void readThermalKappa(
     ThermalPatch& tp,
     const FoamDict& e,
@@ -422,13 +427,28 @@ inline void readThermalKappa(
         (void)thermalFieldEntry(e, "alphaValue", tp.nFaces, who, true);
         return;
     }
-    if (method == "solidThermo" || method == "directionalSolidThermo" || method == "lookup")
+    if (method == "lookup")
     {
-        throw std::runtime_error(who + "kappaMethod " + method + " takes kappa from " +
-                                 (method == "lookup" ? std::string("a field named by `kappa` in the registry")
-                                                     : std::string("a solidThermo"))
-                                 + " (temperatureCoupledBase.C:328-389), which this solver does not have (OpenFOAM stops "
-                                 "at the first update); brae carries fluidThermo and function.");
+        const std::vector<std::string>* k = thermalEntry(e, "kappa");
+        if (!k || k->size() != 1)
+        {
+            throw std::runtime_error(who + "Did not find entry 'kappa' required for 'kappaMethod' lookup "
+                                     "(temperatureCoupledBase.C:152-162).");
+        }
+        if (k->front() != "T")
+        {
+            throw std::runtime_error(who + "kappaMethod lookup names the field `" + k->front() + "` (kappa), whose "
+                                     "patch values brae does not carry into this condition's update "
+                                     "(temperatureCoupledBase.C:347-389); brae carries lookup of `T`.");
+        }
+        tp.kappaMethod = ThermalKappaMethod::lookupT;
+        return;
+    }
+    if (method == "solidThermo" || method == "directionalSolidThermo")
+    {
+        throw std::runtime_error(who + "kappaMethod " + method + " takes kappa from a solidThermo "
+                                 "(temperatureCoupledBase.C:328-345), which this solver does not have (OpenFOAM stops "
+                                 "at the first update); brae carries fluidThermo, function and lookup of T.");
     }
     throw std::runtime_error(who + "kappaMethod `" + method + "` is not one of fluidThermo, solidThermo, "
                              "directionalSolidThermo, lookup, function (temperatureCoupledBase.C:42-49).");
@@ -516,24 +536,37 @@ inline void readThermalCoupledPatch(
         noRadiation("qr");
         noRadiation("qrNbr");
         // thermalInertia takes T's old time and the thermo's Cp and rho on both sides (:569-644); useImplicit couples the
-        // pair in one matrix (:653-662); verbose and logInterval write their own log (:668-776)
-        const std::string inertia = thermalWordOr(e, "thermalInertia", "false");
-        if (inertia != "false" && inertia != "off" && inertia != "no" && inertia != "n" && inertia != "none")
+        // pair in one matrix (:653-662); verbose and logInterval write their own log (:668-776). The three are read as
+        // OpenFOAM reads them, thermalInertia a Switch (:222), verbose a bool (:223) and useImplicit a bool
+        // (fvPatchFieldBase.C:109, here :314), and a bool's read is a Switch's (bool.C): every spelling of false runs,
+        // where `f`, `0` and the like were refused here as not false
+        const auto readSwitch = [&](const char* key)
         {
-            throw std::runtime_error(who + "thermalInertia `" + inertia + "` (turbulentTemperatureRadCoupledMixedFvPatch"
-                                     "ScalarField.C:569-644) is not carried; brae carries thermalInertia false.");
+            try
+            {
+                return ofSwitchToken(thermalWordOr(e, key, "false"), key);
+            }
+            catch (const std::exception& x)
+            {
+                throw std::runtime_error(who + x.what() + " (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:"
+                                         "222-223, :314).");
+            }
+        };
+        if (readSwitch("thermalInertia"))
+        {
+            throw std::runtime_error(who + "thermalInertia on (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:"
+                                     "569-644) is not carried; brae carries thermalInertia false.");
         }
-        const std::string implicit = thermalWordOr(e, "useImplicit", "false");
-        if (implicit != "false" && implicit != "off" && implicit != "no" && implicit != "n" && implicit != "none")
+        if (readSwitch("useImplicit"))
         {
-            throw std::runtime_error(who + "useImplicit `" + implicit + "` assembles the pair in one coupled energy matrix "
-                                     "(:653-662), which brae does not; it carries useImplicit false.");
+            throw std::runtime_error(who + "useImplicit on assembles the pair in one coupled energy matrix (:653-662; "
+                                     "fvMatrix.C:322-346, :889-948, the lduPrimitiveMeshAssembly), which brae does not; "
+                                     "it carries useImplicit false.");
         }
-        const std::string verbose = thermalWordOr(e, "verbose", "false");
-        if (verbose != "false" && verbose != "off" && verbose != "no" && verbose != "n" && verbose != "none")
+        if (readSwitch("verbose"))
         {
-            throw std::runtime_error(who + "verbose `" + verbose + "` writes the patch's heat balance to a log "
-                                     "(:668-776), which brae does not write.");
+            throw std::runtime_error(who + "verbose on writes the patch's heat balance to a log (:668-776), which brae "
+                                     "does not write.");
         }
         if (thermalScalarOr(e, "logInterval", -1, who) > 0)
         {
@@ -747,6 +780,14 @@ inline ThermalPatch readThermalPatch(
                                      "(tkappa.ref() on the const tmp the kappaValue function returns, lumpedMassWall"
                                      "TemperatureFvPatchScalarField.C:166-168); brae carries fluidThermo here.");
         }
+        // lookup returns the field's patch values by reference (temperatureCoupledBase.C:355-364), the same const tmp
+        if (tp.kappaMethod == ThermalKappaMethod::lookupT)
+        {
+            throw std::runtime_error(who + "kappaMethod lookup: OpenFOAM v2412 stops at this condition's first update "
+                                     "(tkappa.ref() on the const tmp kappa(Tp) returns for a looked-up field's patch "
+                                     "values, temperatureCoupledBase.C:355-364, lumpedMassWallTemperatureFvPatchScalar"
+                                     "Field.C:166-168); brae carries fluidThermo here.");
+        }
         tp.Cp = requiredScalarEntry(e, "Cp", who, "lumpedMassWallTemperatureFvPatchScalarField.C:84");
         tp.mass = requiredScalarEntry(e, "mass", who, "lumpedMassWallTemperatureFvPatchScalarField.C:85");
         tp.Tp = value;
@@ -809,15 +850,37 @@ inline ThermalPatch readThermalPatch(
     throw std::runtime_error(who + "not a condition of the thermal family.");
 }
 
+// CONTROL BRAE_CONTROL_THERMAL_KAPPA_FUNCTION_AS_FLUID=1: kappaMethod function read as fluidThermo, the kappaValue
+// unread (unit VTP)
+inline bool thermalKappaFunctionAsFluid()
+{
+    static const bool asFluid = std::getenv("BRAE_CONTROL_THERMAL_KAPPA_FUNCTION_AS_FLUID") != nullptr;
+    return asFluid;
+}
+
+// CONTROL BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_AS_FLUID=1: kappaMethod lookup read as fluidThermo, the named field unread
+// (unit VTP)
+inline bool thermalKappaLookupAsFluid()
+{
+    static const bool asFluid = std::getenv("BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_AS_FLUID") != nullptr;
+    return asFluid;
+}
+
 // kappa(Tp) per face (temperatureCoupledBase.C:258-416)
 inline scalar thermalKappa(
     const ThermalPatch& tp,
     const ThermalPatchInputs& in,
     std::size_t i)
 {
-    if (tp.kappaMethod == ThermalKappaMethod::function)
+    if (tp.kappaMethod == ThermalKappaMethod::function && !thermalKappaFunctionAsFluid())
     {
         return tp.kappaValue[i];
+    }
+    // lookup of T: T's patch values as the registry holds them at this update, this patch's own before it moves
+    // (patch_.patchField(*ptr), temperatureCoupledBase.C:355-364)
+    if (tp.kappaMethod == ThermalKappaMethod::lookupT && !thermalKappaLookupAsFluid())
+    {
+        return in.Tb[i];
     }
     return in.Cp*(in.alphaEff[i]/in.CpByCpv);
 }
@@ -829,9 +892,14 @@ inline scalar thermalKappaNbr(
     const ThermalPatchInputs& in,
     std::size_t i)
 {
-    if (in.nbr->kappaMethod == ThermalKappaMethod::function)
+    if (in.nbr->kappaMethod == ThermalKappaMethod::function && !thermalKappaFunctionAsFluid())
     {
         return in.nbr->kappaValue[static_cast<std::size_t>(tp.nbrMap[i])];
+    }
+    // ...lookup of T: the neighbour's T patch values as they stand at this update (TbNbr, mapped)
+    if (in.nbr->kappaMethod == ThermalKappaMethod::lookupT && !thermalKappaLookupAsFluid())
+    {
+        return in.TbNbr[i];
     }
     return in.Cp*(in.alphaEffNbr[i]/in.CpByCpv);
 }

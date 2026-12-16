@@ -653,6 +653,34 @@ inline void writeGenericEntries(
     }
 }
 
+// A Function1<scalar> of a fan's, as Function1::writeData forms it: `<key> constant <v>;` for a constant
+// (Constant.C:116-122), else `<key> table|polynomial N((x y) ...);` from its points
+inline void writeFanFunction1(
+    std::ostream& os,
+    const std::string& key,
+    const Function1& f)
+{
+    std::string pad(16 > key.size() ? 16 - key.size() : 1, ' ');
+    if (f.isPolynomial() || f.entries().size() > 1)
+    {
+        const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+        os << "        " << key << pad << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size() << "(";
+        for (std::size_t i = 0; i < pts.size(); ++i)
+        {
+            os << (i ? " (" : "(");
+            formatFoamValue(os, pts[i].first);
+            os << ' ';
+            formatFoamValue(os, pts[i].second);
+            os << ')';
+        }
+        os << ");\n";
+        return;
+    }
+    os << "        " << key << pad << "constant ";
+    formatFoamValue(os, f.value(0));
+    os << ";\n";
+}
+
 // THE PRESSURE FAMILY OF U11: the inputs each condition's write() emits that the shared reader keeps no slot for,
 // echoed token for token from the entry they were read from (none of them changes in a run). The state a condition
 // carries (the plenum's density and temperature, the syringe's mass) is the solver's, handed over in `extra`.
@@ -1416,6 +1444,21 @@ inline void writePatchEntry(
             os << "        }\n";
         }
         if (!d.fanDirection.empty()) os << "        direction       " << d.fanDirection << ";\n";
+        // nonDimensional, then rpm_ and dm_->writeData (fanPressureFvPatchScalarField.C:229-234), unit VTP
+        if (d.fanNonDimensional)
+        {
+            os << "        nonDimensional  true;\n";
+            for (const char* k : {"rpm", "dm"})
+            {
+                const auto it = d.geomF1.find(k);
+                if (it == d.geomF1.end())
+                {
+                    throw std::runtime_error("brae: fanPressure patch '" + d.name + "' is nonDimensional and carries no `"
+                                             + std::string(k) + "` to write.");
+                }
+                writeFanFunction1(os, k, it->second);
+            }
+        }
     }
     // Plain `mixed` (and mixedEnergy, its he spelling): OpenFOAM writes refValue, refGradient and valueFraction
     // (mixedFvPatchField.C write) and its reader REQUIRES all three, as brae's factory does ("is `mixed` but has no
@@ -1970,8 +2013,23 @@ inline void writeFanPatchEntry(
             os << ";\n";
         }
     }
-    const std::string mode = d.fanMode.empty() ? (d.uniformJump ? "uniformVelocity" : "velocity") : d.fanMode;
+    // the mode as the constructor resolved it, the older switches included (fanOperatingMode); in mode nonDimensional
+    // rpm and dm follow (fanFvPatchField.C:203-209), as read (unit VTP)
+    const std::string mode = fanOperatingMode(d);
     os << "        mode            " << mode << ";\n";
+    if (mode == "nonDimensional")
+    {
+        for (const char* k : {"rpm", "dm"})
+        {
+            const auto it = d.geomF1.find(k);
+            if (it == d.geomF1.end())
+            {
+                throw std::runtime_error("brae: fan patch '" + name + "' in mode nonDimensional carries no `"
+                                         + std::string(k) + "` to write.");
+            }
+            writeFanFunction1(os, k, it->second);
+        }
+    }
     os << "    }\n";
 }
 
