@@ -28,7 +28,7 @@ def p_level(fx, base):
 
 def t_jump(base):
     """rhoCentralFoam's jump, on T: 5 % of the fixture's temperature. rhoCentralFoam builds p from rho/psi
-    (rhoCentralFoam.C:116-117) and never interpolates it, so a jump on p cannot reach its fluxes (OpenFOAM's right and wrong
+    (rhoCentralFoam.C:117-118) and never interpolates it, so a jump on p cannot reach its fluxes (OpenFOAM's right and wrong
     forms were identical, premise 0). A jump on T does: heBoundaryTypes gives e an energyJump on a fixedJump T patch
     (basicThermo.C:222-224, uniformJump included, being a fixedJump), and e is interpolated across the pair
     (rhoCentralFoam.C:111-112)"""
