@@ -28,6 +28,8 @@
 #include "inter_phase_time.cuh"        // BRAE_INTER_PHASE_TIME (off by default)
 #include "turbulent_inlet_draws_cpp.cuh"   // the synthetic-turbulence inlets on U, drawn at :232
 #include "coded_bc_device.cuh"         // DeviceCodedPatch: codedFixedValue and codedMixed on U and p
+#include "active_baffle_velocity_cpp.cuh"   // the opening baffles' update (updateActiveBaffles)
+#include "device_cyclic.cuh"           // refreshDeviceCyclicAreas: the pair's areas after the baffles' split
 
 #include <cuda_runtime.h>
 #include <optional>
@@ -1175,6 +1177,7 @@ public:
             }
         }
         setupGenericU(pf);
+        setupActiveBaffles(pf);
         if (!cs.fmT.empty())
         {
             std::vector<label> st;
@@ -1340,6 +1343,9 @@ public:
         if (pending_ >= kReportWindow)
             throw std::logic_error("brae rhoCentralFoam: device step with a full report window; flush() first.");
         stepDeltaT_ = deltaT;
+        // ++runTime (rhoCentralFoam.C:93): a new time index; the opening baffles move their fraction once in each
+        ++abTimeIndex_;
+        gatherBaffleP();
         if (vis_)
         {
             stepViscous(deltaT);
@@ -1377,6 +1383,9 @@ public:
         if (nB)
         {
             switchInletOutlet();
+            // :232, the opening baffles' update: nothing later in this step reads the areas it moves (sigmaDotU is zero
+            // inviscid), the next step's fluxes do
+            updateActiveBaffles(deltaT);
             refreshSlipDescriptors();
             codedEvaluate(true);                        // :232, the coded U patches' evaluate
             evaluateFluxCorrectedU();                   // :232, fluxCorrectedVelocity's evaluate
@@ -3338,6 +3347,181 @@ public:
             os << key("errorIntegral") << e.errorIntegral << ";\n";
             out[e.name] += os.str();
         }
+        // ...and the opening baffles' entries with the open fraction the last update left
+        // (activeBaffleVelocityFvPatchVectorField.C:292-302,
+        // activePressureForceBaffleVelocityFvPatchVectorField.C:370-383), which a restart's dictionary constructor
+        // reads back (.C:106, :104)
+        for (const activeBaffle::Baffle& b : baffles_)
+        {
+            out[b.name] += activeBaffle::writeEntries(b, precision, key);
+        }
+    }
+
+    // The opening baffles on U (active_baffle_velocity_cpp.cuh): each one's pair and its starting areas, the dictionary
+    // constructor's p.Sf() and the pair's (activeBaffleVelocityFvPatchVectorField.C:96-105,
+    // activePressureForceBaffleVelocityFvPatchVectorField.C:115-124) -- the mesh's areas as read, on a restart too,
+    // which writes none -- the cells whose p its update reads, and its wall's first face on the flat boundary layout
+    // (Case::bPatch; a coupled patch holds none, so a flat index is not a mesh face's offset). rhoCentralControls.cu
+    // refuses what this does not carry (a moving mesh, LTS, RAS, a cyclicACMI, another p or T condition on the wall).
+    void setupActiveBaffles(const PatchFields& pf)
+    {
+        const Case& cs = cs_;
+        baffles_ = activeBaffle::collect(cs.patches, cs.g, pf.U, cs.pairs);
+        if (baffles_.empty())
+        {
+            return;
+        }
+        std::vector<label> cells;
+        for (const activeBaffle::Baffle& b : baffles_)
+        {
+            abSideStart_.push_back(cells.size());
+            const std::vector<label> side = activeBaffle::sideCells(b, cs.patches);
+            cells.insert(cells.end(), side.begin(), side.end());
+            label first = 0;
+            while (first < cs.nB && cs.bPatch[static_cast<std::size_t>(first)] != static_cast<int>(b.wall))
+            {
+                ++first;
+            }
+            const label n = cs.patches[static_cast<std::size_t>(b.wall)].size;
+            if (first + n > cs.nB)
+            {
+                throw std::runtime_error("brae rhoCentralFoam: U patch '" + b.name + "' (" + b.type + "): its wall's "
+                                         "faces are not among the flat boundary faces.");
+            }
+            abWallFlat_.push_back(first);
+            std::printf("  %s on %s: the open fraction moved at :232 of each time step and the areas of the wall and "
+                        "of the pair %s/%s split by it (the device geometry refreshed in place)\n",
+                        b.type.c_str(),
+                        b.name.c_str(),
+                        cs.patches[static_cast<std::size_t>(b.cyclic)].name.c_str(),
+                        cs.patches[static_cast<std::size_t>(b.nbr)].name.c_str());
+        }
+        abSideCells_.copyFrom(cells);
+        abG_ = cs.g;
+    }
+
+    // p at the cells the baffles' updates read, as the step starts: the registered p, which :284-286 of the step before
+    // set to rho/psi (the file's at the first step) and nothing changes before :232. The inviscid step's fused cell
+    // update writes this step's p before it reaches :232, so the values are taken here
+    void gatherBaffleP()
+    {
+        if (baffles_.empty())
+        {
+            return;
+        }
+        deviceGatherIndexed(F_.p, abSideCells_, abSideP_);
+    }
+
+    // The opening baffles' updateCoeffs, at :232's U.correctBoundaryConditions(): the first update of U's patches in a
+    // step (rhoCentralFoam.C:101-221 read U's patch values and update none: the directed interpolates, fvc::grad(U)),
+    // and once a time index (curTimeIndex_, activeBaffleVelocityFvPatchVectorField.C:222,
+    // activePressureForceBaffleVelocityFvPatchVectorField.C:250). The fraction moves by the shared law
+    // (activeBaffle::update) on the p gatherBaffleP took, and the areas of the wall and the pair are split by it into
+    // the mesh's own (activeBaffleVelocityFvPatchVectorField.C:266-283: the wall through its polyPatch slice of
+    // faceAreas, the pair through its fvPatch Sf, slices of the list fvMesh::Sf() is sliced from,
+    // fvMeshGeometry.C:54-69, and each magSf set to mag(Sf)), so every later read of the mesh's Sf and magSf sees them.
+    // This arm holds them in abG_ and refreshes them in place in
+    //   the device mesh's Sf and magSf on the walls' faces: the central fluxes, the gradients, sigmaDotU's patch faces;
+    //   U's, p's and T's boundary magSf, and U's normals, Sf/|Sf| of the new area (fvPatch::nf): the correctors'
+    //   laplacian patch coefficients;
+    //   the pair's Sf and magSf (refreshDeviceCyclicAreas): its fluxes, gradient terms, laplacian and sigmaDotU terms;
+    //   Sf & tauMC and fvc::div(tauMC), which the viscous correctors formed at :221 and OpenFOAM forms at :241 and :252
+    //   (ViscousCorrectors::areasChanged).
+    // Read on the new areas in the step: the U corrector, sigmaDotU and the e corrector (viscous; inviscid, nothing:
+    // its fluxes are formed and sigmaDotU is zero), then the next step's fluxes, gradients and Courant number. What
+    // stays: the cell volumes and centres, the weights, delta coefficients and correction vectors (a static mesh never
+    // recomputes them, and a rescale keeps each face's direction), and the correctors' internal-face laplacian (no
+    // internal face moves). At the first step, and the first after a restart, the fluxes read the mesh's own areas, the
+    // wall's and the pair's whole, as OpenFOAM's do.
+    // CONTROL BRAE_CONTROL_ACTIVE_BAFFLE_FRACTION_FROZEN=1: the fraction held where it starts, the areas split by it
+    // (the rows' wrong form, maxOpenFractionDelta 0). CONTROL BRAE_CONTROL_ACTIVE_BAFFLE_AREAS_UNSCALED=1: the fraction
+    // moves and the areas stay the mesh's own.
+    void updateActiveBaffles(scalar deltaT)
+    {
+        if (baffles_.empty())
+        {
+            return;
+        }
+        static const bool frozen = std::getenv("BRAE_CONTROL_ACTIVE_BAFFLE_FRACTION_FROZEN") != nullptr;
+        static const bool unscaled = std::getenv("BRAE_CONTROL_ACTIVE_BAFFLE_AREAS_UNSCALED") != nullptr;
+        const Case& cs = cs_;
+        const std::vector<scalar> ps = abSideP_.host();
+        bool moved = false;
+        for (std::size_t k = 0; k < baffles_.size(); ++k)
+        {
+            const bool now = activeBaffle::update(baffles_[k],
+                                                  abTimeIndex_,
+                                                  deltaT,
+                                                  ps.data() + abSideStart_[k],
+                                                  cs.patches,
+                                                  frozen);
+            moved = moved || now;
+        }
+        if (!moved || unscaled)
+        {
+            return;
+        }
+        for (const activeBaffle::Baffle& b : baffles_)
+        {
+            activeBaffle::setAreas(b, cs.patches, abG_);
+        }
+        const auto put = [](
+            DeviceBuffer<scalar>& d,
+            std::size_t offset,
+            const std::vector<scalar>& v)
+        {
+            if (v.empty()) return;
+            if (offset + v.size() > d.size())
+            {
+                throw std::runtime_error("brae rhoCentralFoam: an opening baffle's areas fall outside a device array "
+                                         "they refresh.");
+            }
+            cudaCheck(cudaMemcpy(d.data() + offset, v.data(), v.size()*sizeof(scalar), cudaMemcpyHostToDevice),
+                      "active baffle areas");
+        };
+        for (std::size_t k = 0; k < baffles_.size(); ++k)
+        {
+            const FvPatch& W = cs.patches[static_cast<std::size_t>(baffles_[k].wall)];
+            const std::size_t n = static_cast<std::size_t>(W.size);
+            std::vector<scalar> sx(n), sy(n), sz(n), ms(n), nx(n), ny(n), nz(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(W.start) + i;
+                const vector sf = abG_.Sf()[f];
+                const scalar mg = abG_.magSf()[f];
+                sx[i] = sf.x;
+                sy[i] = sf.y;
+                sz[i] = sf.z;
+                ms[i] = mg;
+                // deviceBoundaryGeometry's normal, Sf/magSf by division (fvPatch::nf)
+                nx[i] = mg > 0 ? sf.x/mg : 0.0;
+                ny[i] = mg > 0 ? sf.y/mg : 0.0;
+                nz[i] = mg > 0 ? sf.z/mg : 0.0;
+            }
+            const std::size_t bnd = static_cast<std::size_t>(abWallFlat_[k]);
+            const std::size_t all = static_cast<std::size_t>(cs.nIF) + bnd;
+            put(dm_.Sfx, all, sx);
+            put(dm_.Sfy, all, sy);
+            put(dm_.Sfz, all, sz);
+            put(dm_.magSf, all, ms);
+            for (int c = 0; c < 3; ++c)
+            {
+                put(dbU_.comp[c].magSf, bnd, ms);
+            }
+            put(dbU_.nx, bnd, nx);
+            put(dbU_.ny, bnd, ny);
+            put(dbU_.nz, bnd, nz);
+            put(dbP_.magSf, bnd, ms);
+            put(dbT_.magSf, bnd, ms);
+        }
+        if (cyc_.n)
+        {
+            refreshDeviceCyclicAreas(cyc_, cs.pairs, abG_, cs.patches);
+        }
+        if (vis_)
+        {
+            vis_->areasChanged();
+        }
     }
 
     // partialSlip's and fixedNormalSlip's descriptor (the shared boundary's symMask-2 faces, transformSlipComponents) from
@@ -3642,6 +3826,8 @@ public:
                                                 dm_.V.data(), Fx, S, coCell_.data(), divPhiEp_.data(), rDT, V0());
         cudaCheck(cudaGetLastError(), "rhoCentral momentum");
         if (nB) switchInletOutlet();
+        // :232, the opening baffles' update, after :221's tauMC and before the U corrector reads the areas it moves
+        updateActiveBaffles(deltaT);
         codedEvaluate(true);                                                  // :232, the coded U patches' evaluate
         evaluateU(true);                                                      // :232
         keepOutletMachUOld();                                                 // the U solve's ddt creates U's old level
@@ -4256,6 +4442,17 @@ private:
     int* hostStatus_ = nullptr;   // each pending step's deltaT, which its Courant numbers are scaled by
     int pending_ = 0;
     std::size_t bytes_ = 0;
+    // activeBaffleVelocity and activePressureForceBaffleVelocity on U (setupActiveBaffles, updateActiveBaffles): each
+    // baffle's state and starting areas, the cells whose p an update reads (both sides of each pair, in order,
+    // abSideStart_ the first of each baffle's) and p there as the step starts, this arm's copy of the face areas the
+    // updates move (abG_, the case's g), each wall's first flat boundary face, and the step's time index
+    std::vector<activeBaffle::Baffle> baffles_;
+    std::vector<std::size_t> abSideStart_;
+    DeviceBuffer<label> abSideCells_;
+    DeviceBuffer<scalar> abSideP_;
+    FvGeometry abG_;
+    std::vector<label> abWallFlat_;
+    long abTimeIndex_ = 0;
 };
 
 } // namespace

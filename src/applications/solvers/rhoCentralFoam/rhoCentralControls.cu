@@ -247,6 +247,14 @@ static bool sharedThermalT(const std::string& t)
 //                   inletOutlet faces are, its refValue the cells' T held to the area-weighted mean at each Tw.evaluate()
 //                   (fixedMeanOutletInletFvPatchField.C:107-136), as fixedMean's (Case::fmT, the CUDA arm's
 //                   updateFixedMeanT); mixedEnergy on e (fixesValue(), basicThermo.C:218-220)
+//   activeBaffleVelocity, activePressureForceBaffleVelocity  U: zero on a wall whose faces a cyclic pair shares, and an
+//                   open fraction moved at the first updateCoeffs of a time index, :232's U.correctBoundaryConditions()
+//                   (activeBaffleVelocityFvPatchVectorField.C:214-289,
+//                   activePressureForceBaffleVelocityFvPatchVectorField.C:242-367), on the registered p's cells, which
+//                   :284-286 of the step before set to rho/psi; the wall's and the pair's areas split by it into the
+//                   mesh's own, which every later read in the step sees. Set by the CUDA arm (rhoCentralStep.cu,
+//                   updateActiveBaffles); refused below on a moving mesh, under LTS, RAS or a cyclicACMI, and with a p
+//                   or T condition on the wall that is not one of the plain five
 bool isFluxDrivenU(const std::string& t)
 {
     return t == "pressureInletVelocity" || t == "pressureInletUniformVelocity" || t == "pressureDirectedInletVelocity"
@@ -269,7 +277,8 @@ bool isMappedFamilyU(const std::string& t)
 bool isGenericUpdateU(const std::string& t)
 {
     return t == "rotatingPressureInletOutletVelocity" || t == "fluxCorrectedVelocity" || t == "fixedShearStress"
-        || t == "pressurePIDControlInletVelocity";
+        || t == "pressurePIDControlInletVelocity"
+        || t == "activeBaffleVelocity" || t == "activePressureForceBaffleVelocity";
 }
 
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
@@ -330,13 +339,6 @@ std::string refusedSharedType(const std::string& t)
         {"acousticWaveTransmissive", "advective's update with a constant speed (acousticWaveTransmissiveFvPatchField.C:"
                                      "103-107), which this solver makes on p only, at p.correctBoundaryConditions() "
                                      "(rhoCentralFoam.C:287)"},
-        {"activeBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic pair by the "
-                                 "open fraction (activeBaffleVelocityFvPatchVectorField.C:214-286), a change of the "
-                                 "mesh's geometry within the run; the factory refuses it on every solver"},
-        {"activePressureForceBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic "
-                                              "pair by the open fraction (activePressureForceBaffleVelocityFvPatch"
-                                              "VectorField.C:242-354), a change of the mesh's geometry within the "
-                                              "run; the factory refuses it on every solver"},
         {"calculated", "a primary field's calculated patch keeps whatever is assigned to it, and nothing in "
                        "rhoCentralFoam.C assigns U, p or T patches; its thermo.correct() branch is not verified"},
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
@@ -1777,6 +1779,41 @@ Case readRhoCentralCase(const std::string& caseDir)
             || isGenericUpdateU(Ut))
         {
             cs.deviceOnlyU.push_back(p.name + " (" + Ut + ")");
+        }
+        // the opening baffles (rhoCentralStep.cu, updateActiveBaffles): what the port does not carry, refused by name.
+        // The coupled pair under them refuses LTS, RAS, a moving mesh and a cyclicACMI too (above); these name the
+        // baffle
+        if (Ut == "activeBaffleVelocity" || Ut == "activePressureForceBaffleVelocity")
+        {
+            const std::string w = "U patch '" + p.name + "' is `" + Ut + "`";
+            if (cs.motion)
+                refuse(w + " on a moving mesh: activePressureForceBaffleVelocity takes its starting areas again at "
+                       "every update there (activePressureForceBaffleVelocityFvPatchVectorField.C:325-337), and this "
+                       "port splits the mesh's areas as read.");
+            if (cs.lts)
+                refuse(w + " with ddtSchemes localEuler: the open fraction moves by deltaT/openingTime "
+                       "(activeBaffleVelocityFvPatchVectorField.C:251-260), runTime's deltaT, which a local-time-step "
+                       "run does not set; not ported.");
+            if (cs.ras)
+                refuse(w + " under a RAS model: the closure's gradients, wall distance and wall functions hold the "
+                       "areas as read, and this port refreshes the laminar step's only.");
+            for (const FvPatch& q : cs.patches)
+                if (q.type == "cyclicACMI")
+                    refuse(w + " on a mesh with the cyclicACMI '" + q.name + "': its areas are scaled by their overlap "
+                           "(cyclicACMIPolyPatch.C:98-132, 187-240), which this port does not compose with the "
+                           "baffle's split.");
+            // p's and T's conditions on the wall: the plain ones, whose updates read none of the areas the baffle
+            // moves. Another could hold its own copy of the wall's areas (outletMachNumberPressure's magSf, the thermal
+            // conditions' heat-flux sums), which the baffle's update would leave behind
+            const auto plain = [](const std::string& t)
+            {
+                return t == "zeroGradient" || t == "fixedValue" || t == "fixedGradient" || t == "mixed"
+                    || t == "uniformFixedValue";
+            };
+            if (!plain(ptypes[pi]) || !plain(Ttypes[pi]))
+                refuse(w + " with p `" + ptypes[pi] + "` and T `" + Ttypes[pi] + "` on its wall: this port carries "
+                       "the baffle's wall with zeroGradient, fixedValue, fixedGradient, mixed or uniformFixedValue on "
+                       "p and T, whose updates read none of the areas the baffle moves.");
         }
         if (Ttypes[pi] == "outletMappedUniformInletHeatAddition")
         {

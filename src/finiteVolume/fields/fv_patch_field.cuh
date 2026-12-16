@@ -8854,7 +8854,7 @@ enum GenericUpdateCarried : unsigned
     carriesSupersonicFreestream = 128u,
     // activeBaffleVelocity and activePressureForceBaffleVelocity on U: a driver that moves the open fraction at U's
     // first update of a time index and the areas of the wall and the pair with it (DeviceSimpleSolver's three drivers,
-    // interFoam's device loop)
+    // interFoam's device loop, rhoCentralFoam's CUDA arm)
     carriesActiveBaffle = 256u
 };
 

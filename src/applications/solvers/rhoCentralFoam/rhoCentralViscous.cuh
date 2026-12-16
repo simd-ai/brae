@@ -77,6 +77,9 @@ public:
     // correctors hold (the non-orthogonal switch, a constant mu's laplacian coefficients) rebuilt after a move
     void setMovingV0(const DeviceBuffer<scalar>* V0) { V0_ = V0; }
     void geometryChanged();
+    // the opening baffles moved some boundary and pair areas in the mesh and the pair (the caller's, in place) between
+    // :221 and :241: Sf & tauMC and its divergence formed again on them from the tauMC beginStep kept
+    void areasChanged();
     void laminarMu(const DeviceFields& F, DeviceBuffer<scalar>& muC, DeviceBuffer<scalar>& muB) const;
     const DeviceBuffer<scalar>& rhoOld() const { return rho0_; }
     // The step's viscous fluxes INTO the domain through the patches, times deltaT, added to inflow[0..3] (x, y, z
@@ -96,6 +99,8 @@ public:
 
 private:
     void geometry();
+    // Sf & tauMC on every face (dTau_, dTauB_, tauPair_) and fvc::div(tauMC) (divTau_), from tauC_ and tauB_
+    void formTauFluxes();
     // a coupled pair (Case::pCoupled): its faces' gradient terms, Sf & tauMC_f, the laplacians' interface coefficients
     // (held negated, DeviceLduView::cycCoeff) and sigmaDotU on them
     const DeviceCyclic* pair_ = nullptr;
