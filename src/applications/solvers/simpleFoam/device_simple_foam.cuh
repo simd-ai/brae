@@ -907,6 +907,11 @@ public:
         const std::vector<FvPatch>& fvp) const;
     // The inverse, for a restart: seed cyc_.phi / ami_.phi from the values just read out of phi's file.
     void setInterfacePatchFlux(const std::vector<std::pair<label, std::vector<scalar>>>& byPatch);
+    // A fan's or porousBafflePressure's p on its owner patch as constructed, per owner patch index: the file's `value`
+    // (fanFvPatchField.C:121-124, porousBafflePressureFvPatchField.C:78-84 read it). rhoSimpleFoam's rho on that pair
+    // starts as thermo.rho() there (createFields.H:12-23), rho(p_b, T_b) (heRhoThermo.C:102-140); revalidateAfterThermo
+    // forms it; a pair not named is refused there on a start with no rho file.
+    void setJumpPairStartPressure(const std::vector<std::pair<label, std::vector<scalar>>>& byOwnerPatch);
     // rho on the boundary -- the EOS result the solve actually used, already maintained per face by the
     // pressure equation (phiHbyA is rho-weighted with it). Not derivable from the T/p descriptors here,
     // which is why it needs its own accessor rather than boundaryOf().
@@ -2277,8 +2282,19 @@ private:
         std::vector<label>  nbrCells;
         std::vector<scalar> ownW;
         std::vector<scalar> nbrW;
+        // a fan's or porousBafflePressure's p `value` on the owner side as read (setJumpPairStartPressure), and rho's patch
+        // value there until the first rho.relax() on a start with no rho file (revalidateAfterThermo); empty otherwise
+        std::vector<scalar> pStart;
+        std::vector<scalar> rhoStart;
     };
     std::vector<FanPair>  fanPairs_;
+    // rho.relax() has run (rhoSimpleStep): rho's patch value on a pair is now the coupled evaluate of its relaxed cells
+    bool                  pairRhoRelaxed_ = false;
+    // rho's patch value on a jump pair's owner faces, as a fan's and a porousBafflePressure's updateCoeffs read it under the
+    // mass flux (fanFvPatchFields.C:60-64, porousBafflePressureFvPatchField.C:141-144)
+    std::vector<scalar> jumpPairRho(
+        const FanPair& f,
+        const std::vector<scalar>& rhoCells) const;
     std::vector<scalar>   pJumpHost_;          // the jump every p crossing of the pair reads (OpenFOAM's jump_)
     std::vector<scalar>   pJumpPending_;       // calcFanJump's result for this corrector, not yet applied
     DeviceBuffer<scalar>  pJump_;
@@ -2290,7 +2306,8 @@ private:
     // time or from the pair's flux phip as computeFanJump finds it
     std::vector<scalar> jumpPairJump(
         const FanPair& f,
-        const std::vector<scalar>& phip) const;
+        const std::vector<scalar>& phip,
+        const std::vector<scalar>& rhoB) const;
     // ... and applied where OpenFOAM's fvm::laplacian(rAtU, p) runs p's updateCoeffs (fvMatrix.C:396): the momentum
     // predictor's grad(p) and the SIMPLEC snGrad(p) before it read the previous jump. True when a value moved.
     bool applyFanJump();
@@ -2468,8 +2485,11 @@ private:
     bool   hasAMI_ = false;                                     // any cyclicAMI interface -> Jacobi-PCG pressure (no AMG)
     bool   amiNonConforming_ = false;                           // ...and a face with >1 partner -> BiCGStab (see below)
     DeviceAMI    ami_;                                          // cyclicAMI weighted-stencil coupling (translational path)
-    // ami_.phi came from the written phi (the constructor's restore), not from fvc::flux(U): revalidateAfterThermo keeps it
+    // ami_.phi came from the written phi (the constructor's restore, or setInterfacePatchFlux's), not from fvc::flux(U):
+    // revalidateAfterThermo keeps it
     bool   amiPhiFromFile_ = false;
+    // cyc_.phi came from the written phi (setInterfacePatchFlux, every face of every pair): revalidateAfterThermo keeps it
+    bool   cycPhiFromFile_ = false;
 };
 
 } // namespace brae

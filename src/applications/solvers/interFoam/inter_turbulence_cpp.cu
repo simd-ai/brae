@@ -51,7 +51,11 @@ GeometricField<scalar> readTurbulenceField(
     const std::string& startDir,
     const std::string& name,
     const std::vector<FvPatch>& patches,
-    label nCells)
+    label nCells,
+    // the GenericUpdateScope the field is built under: the conditions whose update the device closure makes on it
+    unsigned carried = 0,
+    // ...and the WallFunctionScope: the wall functions the device closure carries on it
+    unsigned wallFunctions = 0)
 {
     const std::string path = startDir + "/" + name;
     if (!std::filesystem::exists(path))
@@ -76,6 +80,8 @@ GeometricField<scalar> readTurbulenceField(
                 "value. Refusing rather than freeze the patch.");
         }
     }
+    GenericUpdateScope updated(carried);
+    WallFunctionScope carriedWallFunctions(wallFunctions);
     GeometricField<scalar> f = buildField<scalar>(fd, patches, nCells);
     f.evaluateBoundary();
     return f;
@@ -336,16 +342,20 @@ void requireSstWalls(
                 std::string(WHO) + "nut patch `" + p.name + "` carries `" + nutType + "` and its patch "
                 "type is `" + p.type + "`. A nut wall function's patch must be a `wall`; OpenFOAM stops "
                 "on this at construction (nutWallFunction checkType).");
-        if (wall && (!nutCarried || omegaType != "omegaWallFunction"))
+        // atmOmegaWallFunction derives from omegaWallFunction (atmOmegaWallFunctionFvPatchScalarField.H:104-106)
+        // and overrides only calculate (.C:37-101); the device closure's wall kernel takes its z0 per face
+        // (DeviceWallData::wfAtm, fillInterAtmWallZ0), so the patch is one of the closure's omega walls
+        const bool omegaWallFn = (omegaType == "omegaWallFunction" || omegaType == "atmOmegaWallFunction");
+        if (wall && (!nutCarried || !omegaWallFn))
             throw std::runtime_error(
                 std::string(WHO) + "wall patch `" + p.name + "` carries nut `" + nutType + "` and omega `"
                 + omegaType + "`. The kOmegaSST closure evaluates nutkWallFunction (or nutkRoughWallFunction, "
                 "atmNutkWallFunction) "
-                "and omegaWallFunction on every `wall` patch; a wall without them would get values "
-                "OpenFOAM does not compute there.");
-        if (!wall && omegaType == "omegaWallFunction")
+                "and omegaWallFunction (or atmOmegaWallFunction) on every `wall` patch; a wall without them "
+                "would get values OpenFOAM does not compute there.");
+        if (!wall && omegaWallFn)
             throw std::runtime_error(
-                std::string(WHO) + "omega patch `" + p.name + "` carries omegaWallFunction and its "
+                std::string(WHO) + "omega patch `" + p.name + "` carries " + omegaType + " and its "
                 "patch type is `" + p.type + "`; the closure applies it on `wall` patches only.");
         if (!wall) continue;
         for (const PatchFieldData<scalar>* b : {nb, ob})
@@ -386,14 +396,21 @@ void requireSstWalls(
             {
                 continue;
             }
-            if (isNut && (nutType == "nutkRoughWallFunction" || nutType == "atmNutkWallFunction"
-                          || nutType == "atmNutWallFunction" || nutType == "atmNutUWallFunction"))
+            // atmOmegaWallFunction reads `blending` through omegaWallFunction's dictionary constructor
+            // (omegaWallFunctionFvPatchScalarField.C:405, atmOmegaWallFunctionFvPatchScalarField.C:154) and
+            // its calculate (.C:37-101) never consults it: the blender lives in omegaWallFunction::calculate
+            // alone (omegaWallFunctionFvPatchScalarField.C:180-343), which it overrides
+            const bool atmOmega = (!isNut && omegaType == "atmOmegaWallFunction");
+            if (atmOmega
+             || (isNut && (nutType == "nutkRoughWallFunction" || nutType == "atmNutkWallFunction"
+                           || nutType == "atmNutWallFunction" || nutType == "atmNutUWallFunction")))
             {
                 const std::string& w = b->wfBlending;
                 if (!w.empty() && w != "stepwise" && w != "max" && w != "binomial" && w != "exponential"
                  && w != "tanh")
                     throw std::runtime_error(
-                        std::string(WHO) + "nut patch `" + p.name + "` names `blending " + w + "`, which is not "
+                        std::string(WHO) + (isNut ? "nut" : "omega") + " patch `" + p.name + "` names `blending " + w
+                        + "`, which is not "
                         "one of OpenFOAM's blenders (stepwise, max, binomial, exponential, tanh); OpenFOAM "
                         "stops on it too.");
                 continue;
@@ -772,7 +789,10 @@ InterTurbulence readInterTurbulence(
             }
         }
 
-        t.k = readTurbulenceField(startDir, "k", patches, nCells);
+        // copiedFixedValue and kLowReWallFunction on k: the device kOmegaSST closure sets both where kEqn is constructed
+        // (copiedFixedValueFvPatchScalarField.C:95-108, kLowReWallFunctionFvPatchScalarField.C:138-197;
+        // device_inter_turbulence.cu); the host closure refuses them (deviceOnlyTurbulencePatch)
+        t.k = readTurbulenceField(startDir, "k", patches, nCells, carriesCopiedFixedValue, carriesKLowRe);
         {
             // turbulentIntensityKineticEnergyInlet on k under kOmegaSST is refused. Staged on RAS/waterChannel's
             // atmosphere, with omega's turbulentMixingLengthFrequencyInlet, both closures agree with each other to
@@ -792,7 +812,8 @@ InterTurbulence readInterTurbulence(
                 }
             }
         }
-        t.omega = readTurbulenceField(startDir, "omega", patches, nCells);
+        // atmOmegaWallFunction: the device closure's omega wall treatment takes its z0 (DeviceWallData::wfAtmZ0)
+        t.omega = readTurbulenceField(startDir, "omega", patches, nCells, 0u, carriesAtmEpsilonOmega);
         t.nut = readTurbulenceField(startDir, "nut", patches, nCells);
         // kOmegaSSTBase.C:438-439, THE CONSTRUCTOR's bound -- k first, omega second. It runs whether or
         // not `turbulence` is on, and validate() then builds the first momentum equation's nut from the
@@ -901,7 +922,8 @@ InterTurbulence readInterTurbulence(
     readClosureDivScheme(caseDir, "epsilon", flux, t, /*first=*/false);
 
     t.k = readTurbulenceField(startDir, "k", patches, nCells);
-    t.epsilon = readTurbulenceField(startDir, "epsilon", patches, nCells);
+    // atmEpsilonWallFunction: the device closure's epsilon wall treatment takes its z0 (DeviceWallData::wfAtmZ0)
+    t.epsilon = readTurbulenceField(startDir, "epsilon", patches, nCells, 0u, carriesAtmEpsilonOmega);
     // fixedInternalValue on epsilon: the epsilon equation's boundaryManipulate holds its cells (kEpsilon.C:267), which no
     // interFoam epsilon closure carries; the kOmegaSST device closure carries omega's (deviceInterTurbulence)
     refuseFixedInternalValue<scalar>(t.epsilon.boundary, patches, "epsilon", "brae interFoam's epsilon equation");
@@ -1271,6 +1293,36 @@ void updateMeshInterTurbulence(
 }
 
 
+std::string deviceOnlyTurbulencePatch(
+    const InterTurbulence& t,
+    const std::vector<FvPatch>& patches)
+{
+    if (!t.on)
+    {
+        return std::string();
+    }
+    for (std::size_t pi = 0; pi < patches.size() && pi < t.k.boundary.size(); ++pi)
+    {
+        if (dynamic_cast<const CopiedFixedValuePatchField*>(t.k.boundary[pi].get()))
+        {
+            return "k patch `" + patches[pi].name + "` is copiedFixedValue";
+        }
+        if (t.k.boundary[pi]->kLowReWall())
+        {
+            return "k patch `" + patches[pi].name + "` is kLowReWallFunction";
+        }
+    }
+    const GeometricField<scalar>& second = (t.model == InterRasModel::KOmegaSST) ? t.omega : t.epsilon;
+    for (std::size_t pi = 0; pi < patches.size() && pi < second.boundary.size(); ++pi)
+    {
+        if (second.boundary[pi]->atmWallZ0())
+        {
+            return "patch `" + patches[pi].name + "` carries atmEpsilonWallFunction or atmOmegaWallFunction";
+        }
+    }
+    return std::string();
+}
+
 void correctInterTurbulence(
     InterTurbulence& t,
     const InterTurbulenceStepInput& in,
@@ -1287,6 +1339,15 @@ void correctInterTurbulence(
     if (t.model == InterRasModel::KOmegaSST)
     {
         refuseFixedInternalValue<scalar>(t.omega.boundary, patches, "omega", "brae interFoam's host kOmegaSST closure");
+    }
+    // ...and the conditions whose update the device closure alone makes (deviceOnlyTurbulencePatch)
+    {
+        const std::string only = deviceOnlyTurbulencePatch(t, patches);
+        if (!only.empty())
+        {
+            throw std::runtime_error(std::string(WHO) + only + ", whose update the device closure makes; the host "
+                                     "closure does not. Refusing rather than hold the patch at its file value.");
+        }
     }
     // `turbulence off`: kEpsilon.C:216-219, kOmegaSSTBase.C:502-505 and kEqn.C:141-144 each open
     // correct() with `if (!this->turbulence_) { return; }`. Nothing else in the model is gated -- the

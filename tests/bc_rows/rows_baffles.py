@@ -38,9 +38,9 @@ baffles
 """ % p_entry
 
 
-def jump_arm(fx, jump):
-    """the arm: p's jump on the baffle, every other field the cyclic createBaffles gives it"""
-    pf = rows.pressure(fx)
+def jump_arm(fx, jump, field=None):
+    """the arm: p's jump (or `field`'s) on the baffle, every other field the cyclic createBaffles gives it"""
+    pf = field or rows.pressure(fx)
     right = '%s { %s }' % (pf, jump)
     wrong = '%s { type cyclic; }' % pf
     a = rows.arm(pf + '_baffle', pf, 'baffle_master', [], [])
@@ -61,6 +61,12 @@ def b_uniform_jump(fx, base):
     # baffle at the start, rows_jump.py)
     steps = 200 if fx['fluid'] == 'supersonic' else 20
     t_end = steps * (fixtures.time_step(fx) if fx['transient'] else 1)
+    if fx['app'] == 'rhoCentralFoam':
+        # on T, as rows_jump.t_jump says why: the same ramp, to twice the fixed jump at the end
+        import rows_jump
+        a = jump_arm(fx, 'type uniformJump; patchType cyclic; jumpTable table ((0 0) (%r %r)); value %s;'
+                     % (t_end, -2 * rows_jump.t_jump(base), base['T']['internal']), 'T')
+        return [a], {'mesh_utils': ['createBaffles -overwrite']}
     a = jump_arm(fx, 'type uniformJump; patchType cyclic; jumpTable table ((0 0) (%r %r)); value %s;'
                  % (t_end, -2 * dp, base[rows.pressure(fx)]['internal']))
     return [a], {'mesh_utils': ['createBaffles -overwrite']}

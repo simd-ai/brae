@@ -157,6 +157,105 @@ void advanceDeviceTurbulenceOldTime(
     d.oldStepTimeIndex = timeIndex;
 }
 
+// atmEpsilonWallFunction / atmOmegaWallFunction: each patch's z0 into the wall data, where the shared wall treatment
+// (deviceWallEpsG0, deviceWallOmegaG0) takes epsilon (omega) and G over y + z0 (atmEpsilonWallFunctionFvPatchScalarField.C:
+// 91-110, atmOmegaWallFunctionFvPatchScalarField.C:76-95). Run after every buildDeviceWallData, which resets the wall data.
+// CONTROL BRAE_CONTROL_ATM_WALL_SMOOTH=1: no z0, so the smooth wall functions run there -- deliberately wrong (the variable
+// DeviceSimpleSolver reads)
+void fillInterAtmWallZ0(
+    DeviceInterTurbulence& d,
+    const GeometricField<scalar>& second,
+    const std::vector<FvPatch>& patches,
+    const std::vector<char>& wfPatch)
+{
+    std::vector<std::vector<scalar>> z0PerPatch;
+    for (std::size_t pi = 0; pi < patches.size() && pi < second.boundary.size(); ++pi)
+    {
+        const std::vector<scalar>* z0 = second.boundary[pi]->atmWallZ0();
+        if (!z0)
+        {
+            continue;
+        }
+        if (z0PerPatch.empty())
+        {
+            z0PerPatch.assign(patches.size(), std::vector<scalar>{});
+        }
+        z0PerPatch[pi] = *z0;
+    }
+    static const bool atmSmooth = std::getenv("BRAE_CONTROL_ATM_WALL_SMOOTH") != nullptr;
+    if (!z0PerPatch.empty() && atmSmooth)
+    {
+        std::printf("  *** CONTROL MODE: the atmospheric wall functions run without z0. This run is deliberately "
+                    "wrong. ***\n");
+        z0PerPatch.clear();
+    }
+    fillAtmWallZ0(d.wall, patches, wfPatch, z0PerPatch);
+}
+
+// kLowReWallFunction on k: its faces in boundary-face order with the patch's coefficients (pow025(Cmu), kappa, yPlusLam
+// from its wall coefficients; Ceps2, Ck, Bk, C its own, kLowReWallFunctionFvPatchScalarField.C:91-102, :163-165) and the
+// turbulence model's near-wall y (turbModel.y()[patchi], :156). Run by the build and by the moving-mesh refresh.
+void fillInterKLowRe(
+    DeviceInterTurbulence& d,
+    const cpu::interFoam::InterTurbulence& t,
+    const std::vector<FvPatch>& patches,
+    const std::vector<std::vector<scalar>>& yW)
+{
+    std::vector<label> mask;
+    std::vector<KLowReWallCase> co;
+    std::vector<scalar> y;
+    bool any = false;
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        if (isCoupledInterfaceType(patches[pi].type)) continue;
+        const KLowReSpec* spec = (pi < t.k.boundary.size()) ? t.k.boundary[pi]->kLowReWall() : nullptr;
+        if (spec && t.model != cpu::interFoam::InterRasModel::KOmegaSST)
+        {
+            throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is kLowReWallFunction "
+                                     "under a closure other than kOmegaSST, which does not set it.");
+        }
+        // nearWallDist measures wall patches only; OpenFOAM's y is zero on any other, which this closure does not hold
+        if (spec && patches[pi].type != "wall")
+        {
+            throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is kLowReWallFunction "
+                                     "on a `" + patches[pi].type + "`, not a `wall`; the closure measures y on walls "
+                                     "only.");
+        }
+        if (spec && (pi >= yW.size() || static_cast<label>(yW[pi].size()) != patches[pi].size))
+        {
+            throw std::runtime_error("brae interFoam (device): kLowReWallFunction on patch `" + patches[pi].name
+                                     + "` has no near-wall distance for its faces.");
+        }
+        KLowReWallCase c;
+        if (spec)
+        {
+            const WallFunctionCoeffs& wc = t.k.boundary[pi]->wallCoeffs();
+            c.Cmu25 = std::sqrt(std::sqrt(wc.Cmu));
+            c.kappa = wc.kappa;
+            c.yPlusLam = wc.yPlusLam();
+            c.Ceps2 = spec->Ceps2;
+            c.Ck = spec->Ck;
+            c.Bk = spec->Bk;
+            c.C = spec->C;
+        }
+        for (label i = 0; i < patches[pi].size; ++i)
+        {
+            mask.push_back(spec ? 1 : 0);
+            co.push_back(c);
+            y.push_back(spec ? yW[pi][static_cast<std::size_t>(i)] : scalar(0));
+            any = any || spec;
+        }
+    }
+    d.hasKLowRe = any;
+    if (!any)
+    {
+        return;
+    }
+    d.kLowReMask.copyFrom(mask);
+    d.kLowReCo.copyFrom(co);
+    d.kLowReY.copyFrom(y);
+}
+
 } // namespace
 
 
@@ -316,6 +415,36 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     d.nutBnd.copyFrom(patchValuesOf(t.nut, patches));
     // storedIoSeed: the closure reconstructs an inletOutlet patch's STORED value at its first step
     d.dbK = buildDeviceBoundary(t.k, patches, g, /*storedIoSeed=*/true);
+    // copiedFixedValue on k: the kOmegaSST closure copies nut's patch values in at the k equation's constructor
+    // (KOmegaSSTInput::copiedKMask); the reader builds the patch under kOmegaSST only (readInterTurbulence)
+    {
+        std::vector<label> copied;
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(patches[pi].type)) continue;
+            const auto* cp = dynamic_cast<const CopiedFixedValuePatchField*>(t.k.boundary[pi].get());
+            if (cp && !sst)
+            {
+                throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is copiedFixedValue "
+                                         "under a closure other than kOmegaSST, which does not carry its copy.");
+            }
+            if (cp && cp->sourceFieldName() != "nut")
+            {
+                throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is copiedFixedValue "
+                                         "from `" + cp->sourceFieldName() + "`; the closure copies nut's patch values "
+                                         "only.");
+            }
+            d.hasCopiedK = d.hasCopiedK || (cp && patches[pi].size > 0);
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                copied.push_back(cp ? 1 : 0);
+            }
+        }
+        if (d.hasCopiedK)
+        {
+            d.copiedKMask.copyFrom(copied);
+        }
+    }
     if (!les) d.dbEps = buildDeviceBoundary(second, patches, g, /*storedIoSeed=*/true);
     // nut's own: the closure writes every other kind of face, and this decides the inletOutlet ones
     d.dbNut = buildDeviceBoundary(t.nut, patches, g, /*storedIoSeed=*/false);
@@ -398,6 +527,11 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
         part.emplace("closure build: the wall faces' data from it");
         d.wall = buildDeviceWallData(m, g, patches, wallVelocityOf(U, patches), wfPatch, &yW);
     }
+    if (!les)
+    {
+        fillInterAtmWallZ0(d, second, patches, wfPatch);
+    }
+    fillInterKLowRe(d, t, patches, yW);
     part.emplace("closure build: the wall functions' face lists, the inlets and the rest");
     std::vector<label> mask;
     std::vector<label> kind;
@@ -727,6 +861,11 @@ void refreshDeviceInterTurbulenceGeometry(
         part.emplace("closure refresh: the wall faces' data from it");
         d.wall = buildDeviceWallData(m, g, patches, wallVelocityOf(U, patches), wfPatch, &yW);
     }
+    if (!les)
+    {
+        fillInterAtmWallZ0(d, second, patches, wfPatch);
+    }
+    fillInterKLowRe(d, t, patches, yW);
     part.emplace("closure refresh: the faces' y flattened and up, the cell fields up");
     std::vector<scalar> yBnd;
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -986,6 +1125,20 @@ void deviceCorrectInterTurbulence(
             sin.turbInletKInt    = &d.turbInletKInt;
             sin.turbInletOmegaMask = &d.turbInletEpsMask;
             sin.turbInletOmegaLen  = &d.turbInletEpsLen;
+        }
+        // ...and copiedFixedValue on k, from nut's patch values as the last correctNut left them
+        // (copiedFixedValueFvPatchScalarField.C:95-108)
+        if (d.hasCopiedK)
+        {
+            sin.copiedKMask = &d.copiedKMask;
+            sin.copiedKSource = &d.nutBnd;
+        }
+        // ...and kLowReWallFunction, from k's cells, y and the mixture's nu at the face (turbModel.nu(patchi))
+        if (d.hasKLowRe)
+        {
+            sin.kLowReMask = &d.kLowReMask;
+            sin.kLowReCo = &d.kLowReCo;
+            sin.kLowReY = &d.kLowReY;
         }
         sin.rDeltaT = scalar(1) / in.deltaT;
         // ...or localEuler's per-cell one, as the host's Compressible::rDeltaTCells
@@ -1508,6 +1661,28 @@ void downloadDeviceInterTurbulence(
     d.nut.copyTo(t.nut.internal);
     t.k.evaluateBoundary();
     if (t.model != cpu::interFoam::InterRasModel::KEqnLES) second.evaluateBoundary();
+    // ...but a copiedFixedValue or kLowReWallFunction k patch holds the value the closure set on the device, which the
+    // host patch's evaluate (its stored value) does not
+    if (d.hasCopiedK || d.hasKLowRe)
+    {
+        std::vector<scalar> kb;
+        d.dbK.refValue.copyTo(kb);
+        std::size_t off = 0;
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(patches[pi].type)) continue;
+            const std::size_t n = static_cast<std::size_t>(patches[pi].size);
+            if (auto* cp = dynamic_cast<CopiedFixedValuePatchField*>(t.k.boundary[pi].get()))
+            {
+                cp->setStoredValues(std::vector<scalar>(kb.begin() + off, kb.begin() + off + n));
+            }
+            else if (auto* kl = dynamic_cast<KLowReWallFunctionPatchField<scalar>*>(t.k.boundary[pi].get()))
+            {
+                kl->setStoredValues(std::vector<scalar>(kb.begin() + off, kb.begin() + off + n));
+            }
+            off += n;
+        }
+    }
     std::vector<scalar> nb;
     d.nutBnd.copyTo(nb);
     std::size_t off = 0;

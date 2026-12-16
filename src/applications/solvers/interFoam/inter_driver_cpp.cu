@@ -11,6 +11,8 @@
 #include "inter_solve_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
 #include "inter_freestream_cpp.cuh"
+#include "inter_velocity_updates_cpp.cuh"
+#include "inter_fixed_mean_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "time_controls.cuh"
 #include "foam_field_reader.cuh"
@@ -288,7 +290,8 @@ void interMeshUpdate(
     // through an empty stencil by every coupled field
     for (const FvPatch& q : *mutableMesh->patches)
     {
-        if (q.type == "cyclicAMI" && (!q.coupled || q.amiOffsets.size() != static_cast<std::size_t>(q.size) + 1))
+        if (cpu::cyclicAMIFvPatch::isCyclicAMIFvPatchType(q.type)
+            && (!q.coupled || q.amiOffsets.size() != static_cast<std::size_t>(q.size) + 1))
         {
             throw std::runtime_error(
                 "brae interFoam: the cyclicAMI patch `" + q.name + "` was not coupled again after "
@@ -446,6 +449,34 @@ RunReport runInterFoam(
                 "brae interFoam: U patch `" + patches[pi].name + "` is advective or acousticWaveTransmissive, whose "
                 "refValue and valueFraction updateCoeffs rebuilds every update (advectiveFvPatchField.C:171-319). The "
                 "device loop (`brae <case>`, -device) carries it; this host reference loop does not.");
+        }
+    }
+    // fixedShearStress, fluxCorrectedVelocity, pressureInletOutletParSlipVelocity and pressurePIDControlInletVelocity on
+    // U are carried by the device loop's U hook (inter_velocity_updates_cpp.cuh) and by no update of this loop's
+    {
+        const std::pair<std::string, std::string> carried = firstCarriedVelocityPatch(f.U, patches);
+        if (!carried.first.empty())
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + carried.first + "` is " + carried.second + ", whose update the device loop "
+                "(`brae <case>`, -device) makes at U's updateCoeffs and evaluate; this host reference loop does not.");
+        }
+    }
+    // ...and fixedMean and fixedMeanOutletInlet on alpha, which the device loop's alpha hooks update
+    // (inter_fixed_mean_cpp.cuh)
+    if (hasFixedMeanAlpha(f.alpha1))
+    {
+        throw std::runtime_error(
+            "brae interFoam: " + f.alphaName + " has a fixedMean or fixedMeanOutletInlet patch, whose value the device "
+            "loop (`brae <case>`, -device) holds to its mean at alpha's updateCoeffs; this host reference loop does not.");
+    }
+    // ...and the turbulence conditions whose update the device loop's closure makes (deviceOnlyTurbulencePatch)
+    {
+        const std::string only = deviceOnlyTurbulencePatch(f.turbulence, patches);
+        if (!only.empty())
+        {
+            throw std::runtime_error("brae interFoam: " + only + ", whose update the device loop's closure (`brae <case>`, "
+                                     "-device) makes; this host reference loop does not.");
         }
     }
     // the coded and expression conditions run on the device loop only (inter_coded_bc_cpp.cuh)
@@ -633,7 +664,7 @@ RunReport runInterFoam(
         bool hasAMI = false;
         for (const FvPatch& q : patches)
         {
-            hasAMI = hasAMI || q.type == "cyclicAMI";
+            hasAMI = hasAMI || cpu::cyclicAMIFvPatch::isCyclicAMIFvPatchType(q.type);
         }
         if (hasAMI && (!amiPairs || amiPairs->empty()))
         {

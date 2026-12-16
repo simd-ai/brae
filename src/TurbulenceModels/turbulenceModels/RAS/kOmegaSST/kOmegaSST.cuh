@@ -36,6 +36,7 @@
 #include "device_dilu.cuh"
 #include "device_colour_gauss_seidel.cuh"   // DeviceCellColouring (FP-1)
 #include "device_crank_nicolson_ddt.cuh"   // DeviceCnDdt0, deviceCnFvmDdt
+#include "nut_wall_function.cuh"         // KLowReWallCase, kLowReWallValue
 #include "device_cyclic.cuh"               // DeviceCyclic, the periodic pair
 #include "komega_sst_coeffs.cuh"
 #include "pEqn.cuh"
@@ -118,6 +119,17 @@ struct KOmegaSSTInput
     const DeviceBuffer<scalar>* turbInletOmegaLen  = nullptr;
     const DeviceBuffer<label>*  turbInletKMask     = nullptr;
     const DeviceBuffer<scalar>* turbInletKInt      = nullptr;
+    // copiedFixedValue on k (copiedFixedValueFvPatchScalarField.C:95-108): k's value on the masked boundary faces copied
+    // from the source field's patch values, nut's here, in the k equation's fvMatrix constructor (kOmegaSSTBase.C:600)
+    // -- after CDkOmega and F1 took k's boundary from the previous update. Both null where no k patch is one.
+    const DeviceBuffer<label>*  copiedKMask   = nullptr;
+    const DeviceBuffer<scalar>* copiedKSource = nullptr;
+    // kLowReWallFunction on k (kLowReWallFunctionFvPatchScalarField.C:138-197), set in the same constructor from k's cells,
+    // the face's y and nu at the face (nuBndFace): 1 on its faces, each face's coefficients and y, in boundary-face order.
+    // All null where no k patch is one.
+    const DeviceBuffer<label>*          kLowReMask = nullptr;
+    const DeviceBuffer<KLowReWallCase>* kLowReCo   = nullptr;
+    const DeviceBuffer<scalar>*         kLowReY    = nullptr;
     const DeviceBuffer<scalar>* nutWfCmu25Bnd  = nullptr;
     const DeviceBuffer<scalar>* nutWfKappaBnd  = nullptr;
     const DeviceBuffer<scalar>* nutWfEBnd      = nullptr;

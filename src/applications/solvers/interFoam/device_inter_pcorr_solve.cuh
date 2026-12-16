@@ -77,6 +77,12 @@ struct DevicePcorrSolver
     // The start mesh's is read from the case's cache (deviceAmgPcgHierarchy, .brae_amgcache_sa).
     bool fixedTopology = false;
 
+    // A NON-CONFORMING AMI, as the driver found it on the start mesh (amiSideNonConforming, cyclic_interface.cuh; the
+    // measurement is at the driver's rule, inter_driver_device.cu): the AMI patch's name, empty where there is none.
+    // Across one the operator is not self-adjoint, and a solve the AMG-PCG leaves short (amgPcgStalled) is redone
+    // from its starting field with Jacobi-BiCGStab, the legacy simpleFoam driver's solver there.
+    std::string nonConformingAmi;
+
     // pcorrEqn.solve() on the GPU, whatever its entry names (`asked`, for the notice): the boundary folded as
     // fvMatrix::solveSegregated folds it, then deviceAMGPCG with the entry's stopping controls.
     // A COUPLED PAIR (cyclic, cyclicAMI) goes with it: the pair's faces, each with its own cell, its neighbour

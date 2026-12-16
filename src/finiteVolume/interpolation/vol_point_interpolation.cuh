@@ -167,7 +167,9 @@ public:
 private:
     static bool isCoupledPatchType(const std::string& t)
     {
-        return t == "cyclic" || t == "cyclicAMI" || t == "cyclicACMI" || t == "processor";
+        // a cyclicPeriodicAMI's point patch is a cyclicAMIPointPatch (cyclicAMIPointPatch.C:44-51)
+        return t == "cyclic" || t == "cyclicAMI" || t == "cyclicACMI" || t == "cyclicPeriodicAMI"
+            || t == "processor";
     }
 
     std::vector<char>   isPatchPoint_;

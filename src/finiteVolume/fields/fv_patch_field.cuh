@@ -8321,9 +8321,27 @@ public:
     {
     }
     const Controls& controls() const { return c_; }
+    // The controller's state between updates, for a driver that keeps it on the patch (interFoam's U hook): the
+    // dictionary constructor's (.C:146-150: Q the flux of the value read, error and errorIntegral read, the old ones
+    // zero, the time index the construction's) until updateCoeffs rolls and sets it (.C:228-318). `set` is false until
+    // the driver has formed the constructor's Q, which needs the faces' areas.
+    struct State
+    {
+        scalar Q = 0;
+        scalar error = 0;
+        scalar errorIntegral = 0;
+        scalar oldQ = 0;
+        scalar oldError = 0;
+        scalar oldErrorIntegral = 0;
+        long timeIndex = 0;
+        bool set = false;
+    };
+    State& state() { return s_; }
+    const State& state() const { return s_; }
 
 private:
     Controls c_;
+    State s_;
 };
 
 // The conditions above whose updates a driver makes (fixedMeanOutletInlet, copiedFixedValue, fixedShearStress,
@@ -11638,8 +11656,14 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // cyclic's, on the areas the mask scaled
     if (d.type == "cyclicACMI" && p.coupled)     return std::make_unique<CoupledCyclicPatchField<T>>(p);
     // a cyclicAMI pair the interFoam host loop coupled (cyclic_ami_cpp): coupledFvPatchField's value and
-    // snGrad, with patchNeighbourField the AMI interpolate the patch's stencil carries
-    if (d.type == "cyclicAMI" && p.coupled)      return std::make_unique<CoupledCyclicPatchField<T>>(p);
+    // snGrad, with patchNeighbourField the AMI interpolate the patch's stencil carries.
+    // cyclicPeriodicAMI is the entry geometric_field.cuh synthesises for a periodic AMI patch the field file
+    // leaves out: OpenFOAM's setConstraintTypes takes such a patch through its cyclicAMI group, a
+    // cyclicAMIFvPatchField (cyclicAMIFvPatch.C:41-48 gives the mesh patch a cyclicAMIFvPatch)
+    if ((d.type == "cyclicAMI" || d.type == "cyclicPeriodicAMI") && p.coupled)
+    {
+        return std::make_unique<CoupledCyclicPatchField<T>>(p);
+    }
     if (isCoupledInterfaceType(d.type))          return std::make_unique<ZeroGradientPatchField<T>>(p);
     if (d.type == "empty")           return std::make_unique<EmptyPatchField<T>>(p);
     if (d.type == "symmetryPlane" || d.type == "symmetry" || d.type == "slip")

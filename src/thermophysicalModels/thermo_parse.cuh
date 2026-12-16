@@ -76,6 +76,10 @@ inline void readCommonSolutionControls(
     {
         const FoamDict* fields = relax->subDict("fields");
         if (fields) c.relaxRho = fields->scalarOr("rho", c.relaxRho);
+        if (fields)
+        {
+            c.rhoFieldRelaxed = fields->found("rho") || fields->found("default");
+        }
     }
 }
 

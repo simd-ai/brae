@@ -26,6 +26,15 @@ def p_level(fx, base):
     return base[rows.pressure(fx)]['internal']
 
 
+def t_jump(base):
+    """rhoCentralFoam's jump, on T: 5 % of the fixture's temperature. rhoCentralFoam builds p from rho/psi
+    (rhoCentralFoam.C:117-118) and never interpolates it, so a jump on p cannot reach its fluxes (OpenFOAM's right and wrong
+    forms were identical, premise 0). A jump on T does: heBoundaryTypes gives e an energyJump on a fixedJump T patch
+    (basicThermo.C:222-224, uniformJump included, being a fixedJump), and e is interpolated across the pair
+    (rhoCentralFoam.C:111-112)"""
+    return 0.05 * float(base['T']['internal'].split()[-1])
+
+
 def head(fx):
     """the inlet's dynamic head in the units of the fixture's pressure field: kinematic in the incompressible solvers,
     Pa in the others (water's density in interFoam's p_rgh)"""
@@ -78,6 +87,9 @@ def b_fixed_jump(fx, base):
     """a fixed pressure jump across the baffle, read once on the owner side (fixedJumpFvPatchField.C:67-100: `jump`
     MUST_READ) and held: 20 % of the inlet's dynamic head, a drop in the flow's direction. Wrong: the baffle with no
     jump"""
+    if fx['app'] == 'rhoCentralFoam':
+        jump = 'type fixedJump; patchType cyclic; jump uniform %r; value %s;' % (-t_jump(base), base['T']['internal'])
+        return [baffle_arm(fx, 'T', jump, 'type cyclic;')], dict(BAFFLES)
     pf = rows.pressure(fx)
     jump = 'type fixedJump; patchType cyclic; jump uniform %r; value %s;' % (-0.2 * head(fx), p_level(fx, base))
     return [baffle_arm(fx, pf, jump, 'type cyclic;')], dict(BAFFLES)
@@ -113,6 +125,13 @@ def ami_arm(fx, base, right):
     level = p_level(fx, base)
     owner, other = right
     e += [(pf, 'ami_a', owner + ' value %s;' % level), (pf, 'ami_b', other + ' value %s;' % level)]
+    if fx['fluid'] == 'twoPhase':
+        # interFoam's outlet U a zeroGradient, not the fixture's inletOutlet: on this cut an outlet face carries a
+        # round-off zero flux at the first step (-5.4e-20 in OpenFOAM, 0 in brae) and inletOutlet switches on its sign,
+        # so OpenFOAM against itself with the jump moved by 1e-12 read 1.067e-02 (phi outlet) at 0.1 and 5.308e-03 at
+        # 0.2; with the outlet a zeroGradient 1.018e-12 and 9.108e-13, its right and wrong forms 1.280e+00 and
+        # 1.227e+00 apart
+        e += [('U', 'outlet', 'type zeroGradient;')]
     w = [(pf, side, 'type cyclicAMI; value %s;' % level) for side in ('ami_a', 'ami_b')]
     a = rows.arm(pf + '_ami', pf, 'ami_a', e, w)
     a['system'] = {'blockMeshDict': rows_coupled.ami_cut_mesh(True)}

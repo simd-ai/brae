@@ -39,6 +39,41 @@ namespace {
 int nBlk(int n) { return (n + 255) / 256; }
 constexpr int TPB = 256;
 
+// copiedFixedValue's operator== on k's masked boundary faces (copiedFixedValueFvPatchScalarField.C:99-102)
+__global__ void copiedKKernel(
+    int n,
+    const label* __restrict__ mask,
+    const scalar* __restrict__ source,
+    scalar* __restrict__ refValue)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n || !mask[i])
+    {
+        return;
+    }
+    refValue[i] = source[i];
+}
+
+// kLowReWallFunction's updateCoeffs on k's masked boundary faces (kLowReWallFunctionFvPatchScalarField.C:171-192,
+// kLowReWallValue), from the face cell's k as it stands at kEqn
+__global__ void kLowReKKernel(
+    int n,
+    const label* __restrict__ mask,
+    const KLowReWallCase* __restrict__ co,
+    const scalar* __restrict__ y,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ k,
+    const scalar* __restrict__ nuBnd,
+    scalar* __restrict__ refValue)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n || !mask[i])
+    {
+        return;
+    }
+    refValue[i] = kLowReWallValue(co[i], k[faceCell[i]], y[i], nuBnd[i]);
+}
+
 void zeroed(DeviceBuffer<scalar>& b, int n)
 {
     b.resize(static_cast<std::size_t>(n));
@@ -1008,6 +1043,48 @@ void correct(
             deviceUpdateTurbulentInletK(dbU, *in.turbInletKMask, *in.turbInletKInt, dbK);
         }
         if (in.phiBnd) deviceUpdateInletOutlet(dbK, *in.phiBnd);
+        // copiedFixedValue's updateCoeffs in the same constructor. CONTROL BRAE_CONTROL_COPIED_FIXED_VALUE_FROZEN=1: the
+        // file's value (the variable DeviceSimpleSolver::updateCopiedK reads)
+        static const bool copiedFrozen = std::getenv("BRAE_CONTROL_COPIED_FIXED_VALUE_FROZEN") != nullptr;
+        if (in.copiedKMask && in.copiedKSource && !copiedFrozen)
+        {
+            const int nB = dbK.n;
+            if (static_cast<int>(in.copiedKMask->size()) != nB || static_cast<int>(in.copiedKSource->size()) != nB)
+            {
+                throw std::runtime_error("brae kOmegaSST (device): copiedFixedValue on k was handed a mask or a source "
+                                         "that is not one entry a boundary face of k.");
+            }
+            copiedKKernel<<<nBlk(nB), TPB>>>(
+                nB,
+                in.copiedKMask->data(),
+                in.copiedKSource->data(),
+                dbK.refValue.data());
+            cudaCheck(cudaGetLastError(), "kOmegaSST copiedFixedValue k");
+        }
+        // kLowReWallFunction's updateCoeffs there too. CONTROL BRAE_CONTROL_KLOWRE_FILE_VALUE=1: the file's value (the
+        // variable DeviceSimpleSolver::updateKLowReWall reads)
+        static const bool kLowReFileValue = std::getenv("BRAE_CONTROL_KLOWRE_FILE_VALUE") != nullptr;
+        if (in.kLowReMask && in.kLowReCo && in.kLowReY && !kLowReFileValue)
+        {
+            const int nB = dbK.n;
+            if (!in.nuBndFace || static_cast<int>(in.nuBndFace->size()) != nB
+                || static_cast<int>(in.kLowReMask->size()) != nB || static_cast<int>(in.kLowReCo->size()) != nB
+                || static_cast<int>(in.kLowReY->size()) != nB)
+            {
+                throw std::runtime_error("brae kOmegaSST (device): kLowReWallFunction on k was handed a mask, "
+                                         "coefficients, y or nu that is not one entry a boundary face of k.");
+            }
+            kLowReKKernel<<<nBlk(nB), TPB>>>(
+                nB,
+                in.kLowReMask->data(),
+                in.kLowReCo->data(),
+                in.kLowReY->data(),
+                dbK.faceCell.data(),
+                k.data(),
+                in.nuBndFace->data(),
+                dbK.refValue.data());
+            cudaCheck(cudaGetLastError(), "kOmegaSST kLowReWallFunction k");
+        }
 
         PressureMatrix M;
         if (sd.on && kBndLast.size()) sd.scalars("kBndLast", kBndLast.host());

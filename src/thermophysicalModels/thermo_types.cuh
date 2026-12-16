@@ -94,6 +94,10 @@ struct ThermoCoeffs
 
     // rho.relax() factor, fvSolution relaxationFactors.fields.rho. 1.0 = no relaxation.
     scalar relaxRho = 1.0;
+    // ...and whether relaxationFactors/fields names rho or a default at all: then rho.relax() runs (solution.C:337-375),
+    // factor 1 included, and its result re-evaluates a coupled patch from the cells (GeometricField.C:1094,
+    // GeometricFieldFunctions.C:99), which is what rho's patch value on a cyclic pair holds afterwards
+    bool rhoFieldRelaxed = false;
 
     // Turbulent Prandtl number, for alphat = rho*nut/Prt. OF's default is 1.0, NOT the 0.85 that is
     // conventional in the literature: EddyDiffusivity.C sets Prt_("Prt", dimless, 1.0, coeffDict()) and

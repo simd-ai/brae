@@ -50,6 +50,43 @@ struct CyclicInterface
     tensor              forwardT{1, 0, 0, 0, 1, 0, 0, 0, 1};   // rotational: nbr->own rotation (identity if translational)
 };
 
+// A NON-CONFORMING AMI SIDE: a face of it meets more than one face of the other side, so its stencil holds more
+// neighbour entries than the side has faces (OpenFOAM stores no overlap under faceAreaIntersect::tolerance() of the
+// face, faceAreaWeightAMI.C:228, so a conforming pair has one entry a face). IT MARKS WHERE THE PRESSURE OPERATOR IS
+// NOT SELF-ADJOINT: face i puts gamma_i*dc_i*overlap_ij at A[c_i][c_j], face j of the other side
+// gamma_j*dc_j*overlap_ij at A[c_j][c_i], and the two agree only where the faces' own coefficients do -- which faces
+// averaged over different sets of partners (their AMI delta, their interpolated gamma) do not. A conjugate gradient
+// can stall on such an operator; how far it is from self-adjoint decides, and this count does not measure that
+// (inter_driver_device.cu has the measurements). The legacy simpleFoam driver takes Jacobi-BiCGStab for the pressure
+// wherever this holds (device_simple_foam.cu, its constructor); interFoam's device loop redoes with it a pressure
+// solve its AMG-PCG leaves short there (inter_driver_device.cu, the non-conforming AMI rule).
+inline bool amiSideNonConforming(
+    std::size_t nFaces,
+    std::size_t nStencilEntries)
+{
+    return nStencilEntries > nFaces;
+}
+
+// The index in `cyclics` of the first coupled AMI side that does not conform (amiSideNonConforming on its stencil),
+// -1 when every one does. A coincident cyclicACMI carries no stencil, one neighbour cell a face, and conforms.
+inline label firstNonConformingAmi(
+    const std::vector<CyclicInterface>& cyclics)
+{
+    for (std::size_t k = 0; k < cyclics.size(); ++k)
+    {
+        const CyclicInterface& c = cyclics[k];
+        if (!c.ami || c.amiOffsets.empty())
+        {
+            continue;
+        }
+        if (amiSideNonConforming(c.faceCells.size(), c.amiNbrCells.size()))
+        {
+            return static_cast<label>(k);
+        }
+    }
+    return -1;
+}
+
 // Rodrigues rotation tensor R about a unit-normalised axis by `angle` (R & v rotates v right-handed).
 inline tensor rotationTensor(const vector& axis, scalar angle)
 {
@@ -115,7 +152,10 @@ inline std::vector<CyclicInterface> buildCyclicInterfaces(
         // setup). Its geometry is NOT re-derived here: the weights, delta, delta coefficients and
         // correction vectors are the ones cyclic_ami_cpp put on the patch from the AMI, taken as they
         // stand so the device and the host cannot drift apart. OPT-IN for the reason ACMI is.
-        if (includeCoupledAMI && fvp[pi].type == "cyclicAMI" && fvp[pi].coupled)
+        // A cyclicPeriodicAMI pair the caller coupled is one too: its fvPatch is a cyclicAMIFvPatch
+        // (cyclicAMIFvPatch.C:41-48) and only its stencil, the periodic tiling's, differs
+        if (includeCoupledAMI && (fvp[pi].type == "cyclicAMI" || fvp[pi].type == "cyclicPeriodicAMI")
+            && fvp[pi].coupled)
         {
             const FvPatch& P = fvp[pi];
             const std::size_t n = static_cast<std::size_t>(P.size);

@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <optional>
 #include "cyclic_ami_cpp.cuh"
+#include "interface/ami_interface.cuh"   // periodicAMIWeights: the periodic tiling, shared with the device loops
 #include <cmath>
 #include <fstream>
 #include <regex>
@@ -20,7 +21,8 @@ const char* const WHO = "brae cyclicAMI: ";
 // AMI keyword it does not know would otherwise be skipped silently by the mesh reader.
 void checkBoundaryEntry(
     const std::string& polyMeshDir,
-    const std::string& name)
+    const std::string& name,
+    bool periodic)
 {
     std::ifstream in(polyMeshDir + "/boundary");
     if (!in)
@@ -59,6 +61,18 @@ void checkBoundaryEntry(
         {
             continue;
         }
+        // the periodic tiling's own keywords, which periodicAMIWeights reads from the mesh's PatchInfo
+        // (periodicPatch cyclicAMIPolyPatch.C:667, the rest cyclicPeriodicAMIPolyPatch.C:583-585)
+        if (periodic
+         && (key == "periodicPatch" || key == "nTransforms" || key == "nSectors" || key == "maxIter"))
+        {
+            continue;
+        }
+        // a periodic AMI sets requireMatch false whatever its entry says (cyclicPeriodicAMIPolyPatch.C:588)
+        if (periodic && key == "requireMatch")
+        {
+            continue;
+        }
         // advancingFrontAMI's walk: whether an uncovered source face restarts the front. brae evaluates
         // every pair and refuses an uncovered face outright, so the value changes nothing it computes.
         if (key == "restartUncoveredSourceFace")
@@ -67,6 +81,13 @@ void checkBoundaryEntry(
         }
         if (key == "transform")
         {
+            // `unknown` is what OpenFOAM writes for a cyclicPeriodicAMI built without one; calcTransforms takes
+            // it, as noOrdering, through its default branch: a colocated pair, no transform
+            // (cyclicAMIPolyPatch.C:262-275)
+            if (value == "unknown" && periodic)
+            {
+                continue;
+            }
             if (value != "noOrdering")
             {
                 refuse("Only an untransformed pair (`noOrdering`) is ported; a rotational, translational or "
@@ -107,10 +128,11 @@ void checkBoundaryEntry(
 
 ami::Patch amiPatch(
     const PrimitiveMesh& m,
-    const FvPatch& p)
+    const FvPatch& p,
+    const std::vector<vector>* points = nullptr)
 {
     ami::Patch a;
-    a.points = &m.points();
+    a.points = points ? points : &m.points();
     a.faces.resize(static_cast<std::size_t>(p.size));
     for (label i = 0; i < p.size; ++i)
     {
@@ -201,6 +223,29 @@ void Interfaces::update(
         FvPatch& src = patches[static_cast<std::size_t>(pr.src)];
         FvPatch& tgt = patches[static_cast<std::size_t>(pr.tgt)];
         std::optional<interPhase::Nested> part;
+        if (pr.periodic)
+        {
+            // resetAMI on a moved mesh starts from the nTransforms_ the previous reset left
+            // (cyclicPeriodicAMIPolyPatch.C:326, 447), which the tiling here does not carry
+            if (!pr.weights.srcAddress.empty())
+            {
+                throw std::runtime_error(
+                    std::string(WHO) + "the cyclicPeriodicAMI pair `" + src.name + "` and `" + tgt.name
+                    + "` on a moving mesh: resetAMI's next tiling starts from the transforms the last one "
+                    "kept (cyclicPeriodicAMIPolyPatch.C:447), which is not ported.");
+            }
+            part.emplace("ami: the periodic tiling (cyclicPeriodicAMIPolyPatch::resetAMI)");
+            const auto ported = [&](const FvPatch& p, const std::vector<vector>* points)
+            {
+                return amiPatch(m, p, points);
+            };
+            pr.weights = periodicAMIWeights(m, g, patches, pr.src, pr.tgt, ported);
+            part.emplace("ami: the two patches coupled (stencils, deltas, weights)");
+            couple(src, tgt, pr.tgt, true, pr.weights.srcAddress, pr.weights.srcWeights, g);
+            couple(tgt, src, pr.src, false, pr.weights.tgtAddress, pr.weights.tgtWeights, g);
+            part.reset();
+            continue;
+        }
         part.emplace("ami: the two patches' faces and points gathered");
         const ami::Patch srcPatch = amiPatch(m, src);
         const ami::Patch tgtPatch = amiPatch(m, tgt);
@@ -230,9 +275,10 @@ Interfaces setup(
     const std::vector<PatchInfo>& info = m.patches();
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
-        if (info[pi].type != "cyclicAMI") continue;
-        checkBoundaryEntry(polyMeshDir, info[pi].name);
-        if (!info[pi].periodicPatch.empty())
+        if (!isCyclicAMIFvPatchType(info[pi].type)) continue;
+        const bool periodic = (info[pi].type == "cyclicPeriodicAMI");
+        checkBoundaryEntry(polyMeshDir, info[pi].name, periodic);
+        if (!periodic && !info[pi].periodicPatch.empty())
         {
             throw std::runtime_error(
                 std::string(WHO) + "patch `" + info[pi].name + "` names the periodicPatch `"
@@ -246,11 +292,11 @@ Interfaces setup(
                 nbr = static_cast<label>(qi);
             }
         }
-        if (nbr < 0 || info[static_cast<std::size_t>(nbr)].type != "cyclicAMI")
+        if (nbr < 0 || info[static_cast<std::size_t>(nbr)].type != info[pi].type)
         {
             throw std::runtime_error(
                 std::string(WHO) + "patch `" + info[pi].name + "` names the neighbourPatch `"
-                + info[pi].neighbourPatch + "`, which is not a cyclicAMI patch of the mesh.");
+                + info[pi].neighbourPatch + "`, which is not a " + info[pi].type + " patch of the mesh.");
         }
         // cyclicAMIPolyPatch::owner(): index() < neighbPatchID()
         if (static_cast<label>(pi) < nbr)
@@ -258,6 +304,7 @@ Interfaces setup(
             Pair pr;
             pr.src = static_cast<label>(pi);
             pr.tgt = nbr;
+            pr.periodic = periodic;
             I.pairs_.push_back(pr);
         }
     }

@@ -71,6 +71,11 @@ KOmegaSSTInput sstIn nutWfAtmZ0Bnd  # rhoTurbulenceHook.cu: rhoSimpleFoam's OF-m
 KOmegaSSTInput sstIn nutWfAtmBoundNutBnd  # same site, same refusal
 KOmegaSSTInput sstIn nutWfLawBnd  # same site, same refusal: nutURough, atmNut and atmNutU are among the refused
 KOmegaSSTInput sstIn omegaManipMask  # rhoTurbulenceHook.cu: the OF-mirror path refuses fixedInternalValue on omega by name (rhoCreateFields_cpp.cu:916, refuseFixedInternalValue)
+KOmegaSSTInput sstIn copiedKMask  # rhoTurbulenceHook.cu: the OF-mirror arm reads k with no GenericUpdateScope open (rhoCreateFields_cpp.cu:800, dispatched before gpuRhoSimpleFoam.cu opens any), so the factory refuses copiedFixedValue on k by name (fv_patch_field.cuh, carriesCopiedFixedValue); set by interFoam's builder only
+KOmegaSSTInput sstIn copiedKSource  # same site, same refusal
+KOmegaSSTInput sstIn kLowReMask  # rhoTurbulenceHook.cu: the OF-mirror arm reads k with no WallFunctionScope open (rhoCreateFields_cpp.cu:800), so the factory refuses kLowReWallFunction by name (fv_patch_field.cuh, carriesKLowRe); set by interFoam's builder only
+KOmegaSSTInput sstIn kLowReCo  # same site, same refusal
+KOmegaSSTInput sstIn kLowReY  # same site, same refusal
 NutWallLawCase law blendN  # turbulence_setup.cuh: this site builds the law for nutURough, atmNut and atmNutU only; blendN is nutUBlendedWallFunction's, set where that law is built (nut_wall_function.cuh:544)
 KOmegaSSTInput sin alphatPrtFace
 KOmegaSSTInput sin alphatWallMask
