@@ -8774,6 +8774,54 @@ private:
     State s_;
 };
 
+// activeBaffleVelocity and activePressureForceBaffleVelocity (activeBaffleVelocityFvPatchVectorField,
+// activePressureForceBaffleVelocityFvPatchVectorField): U zero on a wall whose faces a cyclic pair shares, and an open
+// fraction that updateCoeffs moves once a time index -- by the sign of the pressure force across the pair, or once the
+// pair's pressure difference has passed a threshold -- splitting the faces' starting areas between the wall
+// (1 - fraction) and the pair (fraction). The dictionary constructors (activeBaffleVelocity...C:86-113,
+// activePressureForceBaffleVelocity...C:88-126) read p ("p"), cyclicPatch, openFraction, openingTime and
+// maxOpenFractionDelta, and orientation, or minThresholdValue, forceBased and opening; never the value (NO_READ, then
+// operator=(Zero)). The update and the areas are the driver's (active_baffle_velocity_cpp.cuh); the factory builds the
+// patch only under a GenericUpdateScope naming it.
+class ActiveBaffleVelocityPatchField : public FixedValuePatchField<vector>
+{
+public:
+    struct Controls
+    {
+        bool pressureForce = false;
+        std::string pName = "p";
+        std::string cyclicPatch;
+        label orientation = 0;
+        scalar openFraction = 0;
+        scalar openingTime = 0;
+        scalar maxOpenFractionDelta = 0;
+        scalar minThresholdValue = 0;
+        bool forceBased = false;
+        bool opening = false;
+    };
+    ActiveBaffleVelocityPatchField(
+        const FvPatch& p,
+        Controls c)
+        : FixedValuePatchField<vector>(p, true, vector{0, 0, 0}, {}),
+          c_(std::move(c))
+    {
+    }
+    const Controls& controls() const { return c_; }
+    // the open fraction as the driver's last update left it, for a driver that writes U's patches from the patch objects
+    // (interFoam's writer): unset until the first update, when the dictionary's stands
+    struct State
+    {
+        bool set = false;
+        scalar openFraction = 0;
+    };
+    State& state() { return s_; }
+    const State& state() const { return s_; }
+
+private:
+    Controls c_;
+    State s_;
+};
+
 // The conditions above whose updates a driver makes (fixedMeanOutletInlet, copiedFixedValue, fixedShearStress,
 // fluxCorrectedVelocity, and rotatingPressureInletOutletVelocity's refValue): the factory builds them only while a driver
 // that makes the update holds a GenericUpdateScope naming them, so a driver that does not is never handed one to hold at
@@ -8796,7 +8844,11 @@ enum GenericUpdateCarried : unsigned
     // supersonicFreestream on U: a mixed whose refValue and valueFraction its updateCoeffs sets from p's, psi's and T's
     // patch values (supersonicFreestreamFvPatchVectorField.C:155-285), set by rhoSimpleFoam's DeviceSimpleSolver and
     // rhoCentralFoam's CUDA arm (mach_number_patch_fields.cuh)
-    carriesSupersonicFreestream = 128u
+    carriesSupersonicFreestream = 128u,
+    // activeBaffleVelocity and activePressureForceBaffleVelocity on U: a driver that moves the open fraction at U's
+    // first update of a time index and the areas of the wall and the pair with it (DeviceSimpleSolver's three drivers,
+    // interFoam's device loop)
+    carriesActiveBaffle = 256u
 };
 
 inline unsigned& genericUpdateCarried()
@@ -8951,7 +9003,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "fixedJump", "uniformJump", "fixedJumpAMI", "uniformJumpAMI",
         // swirlFanVelocity, a vector fixedJump on U whose jump DeviceSimpleSolver and interFoam form (SwirlFanSpec)
         "swirlFanVelocity",
-        // ...and the ones refused by name (patchFieldTypesAlwaysRefused)
+        // the opening baffles' wall velocity, built only under a GenericUpdateScope naming them (ActiveBaffleVelocityPatchField)
         "activeBaffleVelocity", "activePressureForceBaffleVelocity",
         // the mapped family beside `mapped` (unit U04), on U
         "mappedField", "mappedFlowRate", "outletMappedUniformInlet",
@@ -8987,8 +9039,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
 inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
-                                                   "freeSurfacePressure", "freeSurfaceVelocity",
-                                                   "activeBaffleVelocity", "activePressureForceBaffleVelocity"};
+                                                   "freeSurfacePressure", "freeSurfaceVelocity"};
     return names;
 }
 
@@ -10180,13 +10231,99 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                      "(swirlFanVelocityFvPatchField.H). Refused.");
         }
     }
+    // activeBaffleVelocity (activeBaffleVelocityFvPatchVectorField.C:86-113) and activePressureForceBaffleVelocity
+    // (activePressureForceBaffleVelocityFvPatchVectorField.C:88-126): their dictionary constructors' entries, the value
+    // zero whatever the file says
     if (d.type == "activeBaffleVelocity" || d.type == "activePressureForceBaffleVelocity")
     {
-        throw std::runtime_error(
-            "brae: " + d.type + " on patch " + p.name + " is not implemented. Its updateCoeffs rescales the face areas "
-            "of its own wall and of its cyclic pair by the open fraction "
-            "(activeBaffleVelocityFvPatchVectorField.C:214-286, activePressureForceBaffleVelocityFvPatchVectorField.C:"
-            "242-354): a change of the mesh's geometry within the run, which brae's static mesh does not carry.");
+        const std::string who = "brae: U patch '" + p.name + "' (" + d.type + "): ";
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            if (!(genericUpdateCarried() & carriesActiveBaffle))
+            {
+                throw std::runtime_error(
+                    who + "its updateCoeffs rescales the face areas of its own wall and of its cyclic pair by the open "
+                    "fraction once a time step (activeBaffleVelocityFvPatchVectorField.C:214-286, "
+                    "activePressureForceBaffleVelocityFvPatchVectorField.C:242-354), which this solver does not do. "
+                    "Refusing rather than hold the baffle at its starting areas.");
+            }
+            const bool pressureForce = d.type == "activePressureForceBaffleVelocity";
+            const std::string where = pressureForce ? "activePressureForceBaffleVelocityFvPatchVectorField.C:88-126"
+                                                    : "activeBaffleVelocityFvPatchVectorField.C:86-113";
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const auto word = [&](
+                const std::string& key,
+                bool required,
+                const std::string& dflt) -> std::string
+            {
+                const std::vector<std::string>* v = literalEntry(e, key);
+                if (!v || v->empty())
+                {
+                    if (required)
+                    {
+                        throw std::runtime_error(who + "Required entry '" + key + "' missing (" + where + ").");
+                    }
+                    return dflt;
+                }
+                return v->back();
+            };
+            // dict.get<bool>: a Switch word or 0/1 (OpenFOAM writes the two as 0 and 1)
+            const auto requiredBool = [&](const std::string& key) -> bool
+            {
+                const std::string v = word(key, true, "");
+                try
+                {
+                    return ofSwitchToken(v, key.c_str());
+                }
+                catch (const std::exception& ex)
+                {
+                    throw std::runtime_error(who + ex.what() + " (" + where + ").");
+                }
+            };
+            ActiveBaffleVelocityPatchField::Controls c;
+            c.pressureForce = pressureForce;
+            c.pName = word("p", false, "p");
+            c.cyclicPatch = word("cyclicPatch", true, "");
+            c.openFraction = requiredScalarEntry(e, "openFraction", who, where);
+            c.openingTime = requiredScalarEntry(e, "openingTime", who, where);
+            c.maxOpenFractionDelta = requiredScalarEntry(e, "maxOpenFractionDelta", who, where);
+            if (pressureForce)
+            {
+                c.minThresholdValue = requiredScalarEntry(e, "minThresholdValue", who, where);
+                c.forceBased = requiredBool("forceBased");
+                c.opening = requiredBool("opening");
+            }
+            else
+            {
+                // dict.get<label>: a whole number
+                const std::string o = word("orientation", true, "");
+                std::size_t used = 0;
+                long v = 0;
+                try
+                {
+                    v = std::stol(o, &used);
+                }
+                catch (const std::exception&)
+                {
+                    used = 0;
+                }
+                if (used != o.size() || o.empty())
+                {
+                    throw std::runtime_error(who + "entry 'orientation' is not a label (" + where + ").");
+                }
+                c.orientation = static_cast<label>(v);
+            }
+            // the drivers that carry it hand it their own p; another name would be another field
+            if (c.pName != "p")
+            {
+                throw std::runtime_error(who + "names `p " + c.pName + "`; brae hands it the solver's own p.");
+            }
+            return std::make_unique<ActiveBaffleVelocityPatchField>(p, std::move(c));
+        }
+        else
+        {
+            throw std::runtime_error(who + "it is a vector condition, on a velocity field.");
+        }
     }
     if (d.type == "fixedJump" || d.type == "uniformJump")
     {

@@ -1049,7 +1049,8 @@ void volPatch(
                               || type == "exprFixedValue" || type == "exprMixed" || type == "fixedShearStress"
                               || type == "fluxCorrectedVelocity" || type == "pressureInletOutletParSlipVelocity"
                               || type == "pressurePIDControlInletVelocity" || type == "fixedMean"
-                              || type == "fixedMeanOutletInlet" || type == "copiedFixedValue";
+                              || type == "fixedMeanOutletInlet" || type == "copiedFixedValue"
+                              || type == "activeBaffleVelocity" || type == "activePressureForceBaffleVelocity";
     if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || setsUseImplicit(*pd)))
     {
         refuseWrite(field, p, "it sets `patchType` or `useImplicit`, which this condition's branch does not write");
@@ -2857,6 +2858,52 @@ void volPatch(
         else
         {
             refuseWrite(field, p, "pressurePIDControlInletVelocity is a vector condition");
+        }
+    }
+    // activeBaffleVelocityFvPatchVectorField.C:292-302 and activePressureForceBaffleVelocityFvPatchVectorField.C:370-383:
+    // fvPatchField's write (type, [patchType]), p where it is not `p`, cyclicPatch, orientation (activeBaffleVelocity),
+    // openingTime, maxOpenFractionDelta, the open fraction as the device loop's last update left it (the dictionary's
+    // before the first), then minThresholdValue, forceBased and opening (activePressureForceBaffleVelocity, the two
+    // Switches written as labels, bool.C:60-66), value. baffleActivated_ is not written.
+    else if (type == "activeBaffleVelocity" || type == "activePressureForceBaffleVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const auto* ab = dynamic_cast<const ActiveBaffleVelocityPatchField*>(&bc);
+            if (!ab)
+            {
+                refuseWrite(field, p, "it is not built as " + type);
+            }
+            const ActiveBaffleVelocityPatchField::Controls& c = ab->controls();
+            baseEntries(
+                os,
+                field,
+                p,
+                *pd,
+                type);
+            if (c.pName != "p")
+            {
+                wordEntry(os, 8, "p", c.pName);
+            }
+            wordEntry(os, 8, "cyclicPatch", c.cyclicPatch);
+            if (!c.pressureForce)
+            {
+                wordEntry(os, 8, "orientation", std::to_string(c.orientation));
+            }
+            scalarEntry(os, 8, "openingTime", c.openingTime, precision);
+            scalarEntry(os, 8, "maxOpenFractionDelta", c.maxOpenFractionDelta, precision);
+            scalarEntry(os, 8, "openFraction", ab->state().set ? ab->state().openFraction : c.openFraction, precision);
+            if (c.pressureForce)
+            {
+                scalarEntry(os, 8, "minThresholdValue", c.minThresholdValue, precision);
+                wordEntry(os, 8, "forceBased", c.forceBased ? "1" : "0");
+                wordEntry(os, 8, "opening", c.opening ? "1" : "0");
+            }
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, type + " is a vector condition");
         }
     }
     // directionMixedFvPatchField.C:204-211: fvPatchField's write (type, [patchType]: transformFvPatchField's dictionary

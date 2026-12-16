@@ -376,8 +376,14 @@ inline std::vector<Capability> capabilities()
         const bool alphatThermal = t == "compressible::alphatJayatillekeWallFunction" || t == "convectiveHeatTransfer";
         if (alphatThermal) note = "on alphat only, set at correctNut by rhoSimpleFoam's driver and rhoCentralFoam's "
                                   "compressible RAS closure; refused by the other solvers";
+        // the opening baffles: their open fraction and areas moved by DeviceSimpleSolver and interFoam's device loop
+        // (GenericUpdateScope)
+        const bool openingBaffle = t == "activeBaffleVelocity" || t == "activePressureForceBaffleVelocity";
+        if (openingBaffle) note = "on U only, on a wall over a cyclic pair, on a static mesh; interFoam laminar only; "
+                                 "refused by rhoCentralFoam";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
                         refused ? "" : (swirl ? "simpleFoam pimpleFoam interFoam"
+                                     : openingBaffle ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : alphatThermal ? "rhoSimpleFoam rhoCentralFoam"
                                      : simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : pid ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
@@ -996,8 +1002,15 @@ inline int checkCommand(int argc, char** argv)
                 // ...and swirlFanVelocity, on U where its jump is formed (carriesSwirlFanVelocity)
                 const bool swirl = t.second == "swirlFanVelocity"
                                 && ((app != "simpleFoam" && app != "pimpleFoam" && app != "interFoam") || field != "U");
+                // ...and the opening baffles, on U where DeviceSimpleSolver or interFoam's device loop moves their
+                // areas (carriesActiveBaffle)
+                const bool openingBaffle = (t.second == "activeBaffleVelocity"
+                                           || t.second == "activePressureForceBaffleVelocity")
+                                       && ((app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam"
+                                            && app != "interFoam")
+                                           || field != "U");
                 if (!known || always || frozen || advective || thermal || coupledThermal || maxwell || machPair
-                    || wallFnScoped || swirl || alphatThermal)
+                    || wallFnScoped || swirl || alphatThermal || openingBaffle)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
@@ -1020,6 +1033,8 @@ inline int checkCommand(int argc, char** argv)
                                                                 : " is ported for U under rhoSimpleFoam and rhoCentralFoam "
                                                                   "only")
                                               : swirl ? " is ported for U under simpleFoam, pimpleFoam and interFoam only"
+                                              : openingBaffle ? " is ported for U under simpleFoam, pimpleFoam, "
+                                                               "rhoSimpleFoam and interFoam only"
                                               : wallFnScoped ? (t.second == "atmEpsilonWallFunction"
                                                                     ? " is ported under simpleFoam, pimpleFoam, "
                                                                       "rhoSimpleFoam and interFoam only"

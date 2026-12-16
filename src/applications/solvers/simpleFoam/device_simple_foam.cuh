@@ -51,6 +51,7 @@
 #include "device_amg.cuh"
 #include "device_colour_gauss_seidel.cuh"   // the colour rule's sweep (DeviceCellColouring)
 #include "fv_options.cuh"
+#include "active_baffle_velocity_cpp.cuh"   // the opening baffles' update (activeBaffles_)
 #include "thermal_patch_fields.cuh"   // the thermal conditions on T whose coefficients the energy assembly recomputes
 #include "device_fvoptions.cuh"
 #include "solver_controls.cuh"
@@ -1704,11 +1705,33 @@ private:
         const std::vector<FvPatch>& fvp,
         const GeometricField<vector>& U);
     void updatePIDControlU();
+    // activeBaffleVelocity and activePressureForceBaffleVelocity on U (active_baffle_velocity_cpp.cuh): each baffle's
+    // state and starting areas, the cells whose p an update reads (both sides of each pair, in order, abSideStart_ the
+    // first of each baffle's), this solver's copy of the face areas the updates move (abG_, the constructor's g), the
+    // cyclic interfaces abG_'s pair areas go to (refreshDeviceCyclicAreas), and each wall's first face on the uncoupled
+    // boundary layout (abWallBnd_). Updated at U's first assembly of a time index (updateActiveBaffles).
+    std::vector<activeBaffle::Baffle> activeBaffles_;
+    std::vector<std::size_t>          abSideStart_;
+    DeviceBuffer<label>               abSideCells_;
+    DeviceBuffer<scalar>              abSideP_;
+    FvGeometry                        abG_;
+    std::vector<CyclicInterface>      abCyclics_;
+    std::vector<label>                abWallBnd_;
+    void setActiveBaffles(
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U,
+        const std::vector<CyclicInterface>& cyclics);
+    void updateActiveBaffles();
+    // flux(U.oldTime()) and flux(U.oldTime().oldTime()) across the cyclic pairs on the areas as they stand
+    // (cycFluxUold_, cycFluxUold2_): advanceTime's, and again after updateActiveBaffles moves the pair's areas
+    void formPairOldFluxes();
 
 public:
     // the entries a U patch's write() emits before `value` that only this solver holds, by patch name: fixedShearStress's
     // tau (fixedShearStressFvPatchVectorField.C:129-134), pressurePIDControlInletVelocity's controller entries and state
-    // (pressurePIDControlInletVelocityFvPatchVectorField.C:351-371)
+    // (pressurePIDControlInletVelocityFvPatchVectorField.C:351-371), the opening baffles' entries and open fraction
+    // (activeBaffleVelocityFvPatchVectorField.C:292-302, activePressureForceBaffleVelocityFvPatchVectorField.C:370-383)
     std::map<std::string, std::string> UPatchStateEntries(int precision) const;
 
 private:

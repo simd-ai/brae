@@ -595,9 +595,10 @@ try
     const bool swirlCarried = !(meshMotion.active || vclMotion.active);
     GeometricField<vector> U = [&]()
     {
+        // ...and the opening baffles (updateActiveBaffles; DeviceSimpleSolver::moveMesh refuses them on a moving mesh)
         GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
                                    | carriesRotatingPiov | carriesPressurePIDControl
-                                   | (swirlCarried ? carriesSwirlFanVelocity : 0u));
+                                   | (swirlCarried ? carriesSwirlFanVelocity : 0u) | carriesActiveBaffle);
         return buildField<vector>(UFd, fvp, nC);
     }();
     U.evaluateBoundary();
@@ -1159,7 +1160,7 @@ try
                 {
                     GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress
                                                | carriesFluxCorrectedVelocity | carriesRotatingPiov | carriesPressurePIDControl
-                                               | (swirlCarried ? carriesSwirlFanVelocity : 0u));
+                                               | (swirlCarried ? carriesSwirlFanVelocity : 0u) | carriesActiveBaffle);
                     return buildField<vector>(U0d, fvp, nC);
                 }();
                 r.U0 = U0f.internal;

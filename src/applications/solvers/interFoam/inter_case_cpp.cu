@@ -2008,8 +2008,9 @@ InterFields buildInterFields(const std::string&          caseDir,
         // ...and fixedShearStress, fluxCorrectedVelocity and pressurePIDControlInletVelocity, whose updates the device
         // loop's U hook makes (inter_velocity_updates_cpp.cuh); the host loop refuses them at its start
         // ...and swirlFanVelocity, whose jump the device loop's U hook forms from p_rgh (InterSwirlFan)
+        // ...and the opening baffles, whose open fraction and areas the device loop moves (interBaffleUpdate)
         GenericUpdateScope updated(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesPressurePIDControl
-                                   | carriesSwirlFanVelocity);
+                                   | carriesSwirlFanVelocity | carriesActiveBaffle);
         f.U = buildField<vector>(UData, patches, nC);
     }
     seedFreestreamValueFraction(f.U.boundary);

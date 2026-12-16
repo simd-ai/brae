@@ -440,13 +440,15 @@ int main(int argc, char** argv)
         // and fixedShearStress's value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU)
         // and rotatingPressureInletOutletVelocity's directionMixed value from its refValue
         // (deviceUpdatePressureInletOutletVelocity) are made there too, so the factory is told this driver builds them;
-        // supersonicFreestream's refValue and valueFraction too (updateSupersonicFreestreamU), and
-        // pressurePIDControlInletVelocity's controller on the mass flux (updatePIDControlU)
+        // supersonicFreestream's refValue and valueFraction too (updateSupersonicFreestreamU),
+        // pressurePIDControlInletVelocity's controller on the mass flux (updatePIDControlU), and the opening baffles'
+        // open fraction and areas (updateActiveBaffles)
         GeometricField<vector> U = [&]()
         {
             MaxwellSlipScope carried;
             GenericUpdateScope genericCarried(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesRotatingPiov
-                                              | carriesSupersonicFreestream | carriesPressurePIDControl);
+                                              | carriesSupersonicFreestream | carriesPressurePIDControl
+                                              | carriesActiveBaffle);
             return buildField<vector>(UFd, fvp, nC);
         }();
         // totalPressure's high-speed branch (psi named), rotatingTotalPressure's rotation, syringePressure's and

@@ -571,12 +571,13 @@ int main(int argc, char** argv)
         // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), and so are
         // fixedShearStress's value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU),
         // rotatingPressureInletOutletVelocity's directionMixed value from its refValue (deviceUpdatePressureInletOutletVelocity),
-        // and pressurePIDControlInletVelocity's controller (updatePIDControlU),
-        // so the factory is told this driver builds them
+        // pressurePIDControlInletVelocity's controller (updatePIDControlU) and the opening baffles' open fraction and areas
+        // (updateActiveBaffles), so the factory is told this driver builds them
         GeometricField<vector> U = [&]()
         {
             GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
-                                       | carriesRotatingPiov | carriesPressurePIDControl | carriesSwirlFanVelocity);
+                                       | carriesRotatingPiov | carriesPressurePIDControl | carriesSwirlFanVelocity
+                                       | carriesActiveBaffle);
             return buildField<vector>(UFd, fvp, nC);
         }();
         std::vector<DeviceSimpleSolver::NormalRamp> normalRamps;
