@@ -83,13 +83,13 @@ def t_fan_nondim(fx, base):
 
     MEASURED at step 200, premise on local CPU OpenFOAM v2412 (Arrhenius' the same), gate and restart on one GH200 (job
     6838864): _nonDimensional and _compat 5.246e-02 (T baffle) / 8.2e-14 / 8.3e-14; _both_switches and _uniformJump
-    8.437e-03 / 8.6e-14 / 8.6e-14; _rpmTable 1.570e-02, its gate pending (job 6840068: in 6838864 brae stopped on the
-    coefficient form createBaffles writes the table in, `rpm table; rpmCoeffs { values ...; }`, Table.C:103-124, which
-    foam_field_reader.cuh now reads). OpenFOAM against itself with rpm moved by 1e-12: 1.6e-13 (_nonDimensional) and
-    4.1e-14 (_rpmTable). A nearby setting, _nonDimensional with dm 1 % larger: 5.496e-02. Fail-proofs:
-    BRAE_CONTROL_FAN_NONDIMENSIONAL_UNSCALED=1 (job 6838871) GATE red 5.246e-02 on _nonDimensional and _compat (job
-    6840070 for _rpmTable, pending); BRAE_CONTROL_FAN_MODE_VELOCITY=1 (job 6838872) GATE red 8.437e-03 on _both_switches
-    and _uniformJump"""
+    8.437e-03 / 8.6e-14 / 8.6e-14; _rpmTable 1.570e-02 / 9.4e-14 / 9.4e-14 (job 6840068; in 6838864 brae had stopped on
+    the coefficient form createBaffles writes the table in, `rpm table; rpmCoeffs { values ...; }`, Table.C:103-124,
+    which foam_field_reader.cuh now reads). OpenFOAM against itself with rpm moved by 1e-12: 1.6e-13 (_nonDimensional)
+    and 4.1e-14 (_rpmTable). A nearby setting, _nonDimensional with dm 1 % larger: 5.496e-02. Fail-proofs:
+    BRAE_CONTROL_FAN_NONDIMENSIONAL_UNSCALED=1 (job 6840070) GATE red 5.246e-02 on _nonDimensional and _compat and
+    6.834e-02 on _rpmTable, RESTART red too; BRAE_CONTROL_FAN_MODE_VELOCITY=1 (job 6838872) GATE red 8.437e-03 on
+    _both_switches and _uniformJump"""
     import rows_vtp
     tj = t_jump(base)
     area = fixtures.H * fixtures.D

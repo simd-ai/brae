@@ -81,10 +81,11 @@ def coupled_lookup_builder(typ, with_t=False, with_relaxed=False):
     and rhoPrevIter (nothing moves either between simpleControl's copy at the iteration's top and the EEqn), rho and
     thermo:rho under the fixture's rho factor 1, rho and rho_0, thermo:mu and muEff (laminar); every other pair of arms is
     more than 1e-8 apart. The _relaxed arms (rhoSimpleFoam, this type only) tell rho from thermo:rho: premise 1.589e-02
-    each, OpenFOAM's two results 6.480e-06 apart (alphat outlet), so a gate at 1e-8 on both holds brae to each name; their
-    gate is job 6840317. Fail-proof BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_FIELD_AS_T=1 (job 6838868): every field's GATE red,
-    3.3e-05 (omega) to 1.6e-01 on rhoSimpleFoam and 2.5e-03 (c) to 1.5e-01 on rhoCentralFoam; the T arms stay green
-    (the _relaxed arms: job 6840318)"""
+    each, OpenFOAM's two results 6.480e-06 apart (alphat outlet), so a gate at 1e-8 on both holds brae to each name:
+    GATE 3.5e-13 and 2.4e-13 (job 6840317, the final build, where the row's other 13 arms gave 1.9e-13 to 3.8e-13 again).
+    Fail-proof BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_FIELD_AS_T=1 (job 6838868): every field's GATE red, 3.3e-05 (omega) to
+    1.6e-01 on rhoSimpleFoam and 2.5e-03 (c) to 1.5e-01 on rhoCentralFoam; the T arms stay green; the _relaxed arms red
+    5.910e-02 each (job 6840318)"""
     def build(fx, base):
         fluid = rows_vtp.coupled_entry(typ, 'kappaMethod fluidThermo;')
         arms = []
@@ -134,10 +135,10 @@ def b_ewhf_lookup(fx, base):
       rhoCentralFoam, step 200: p 4.952e-02, rho 4.916e-02, rho_0 4.916e-02, thermo:psi 5.507e-02, thermo:mu 1.154e-02,
       thermo:alpha 8.253e-03, muEff 1.154e-02, rPsi 4.952e-02, c 6.041e-03 (T top).
     OpenFOAM against itself with q moved by 1e-12 (kappa p): 2.3e-13 and 1.1e-14. A nearby setting, kappa rho with q 1 %
-    larger: 5.543e-02 and 4.959e-02. Gate job 6840068; fail-proof BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_FIELD_AS_T=1 job
-    6840069 (at the flux scaled by size, job 6838868, every field's GATE went red: 9.0e-05 (omega) to 1.6e-01
-    (thermo:psi) on rhoSimpleFoam, 5.6e-04 (c) to 7.9e-02 (p) on rhoCentralFoam). Arms 0 apart by construction as in
-    coupled_lookup_builder"""
+    larger: 5.543e-02 and 4.959e-02. GATE on one GH200 (job 6840068): 1.5e-13 to 3.9e-13 on rhoSimpleFoam, 1.1e-13 to
+    8.3e-13 on rhoCentralFoam. Fail-proof BRAE_CONTROL_THERMAL_KAPPA_LOOKUP_FIELD_AS_T=1 (job 6840069): every arm's GATE
+    red, 9.0e-05 (omega) to 1.4e-01 (thermo:psi) on rhoSimpleFoam, 2.2e-04 (c) to 7.9e-02 (p) on rhoCentralFoam. Arms 0
+    apart by construction as in coupled_lookup_builder"""
     p = 'top'
     sup = rows_thermal.sup(fx)
     q_full = 2.0e5 if sup else 2.0e3
@@ -196,9 +197,10 @@ def b_rad_inertia_psi(fx, base):
     is then psiThermo's p_b psi_b at the update (psiThermo.C:156-159), not rhoThermo's stored rho_ boundary
     (rhoThermo.C:239-242), which b_rad_inertia's row runs
 
-    MEASURED, premise on local CPU OpenFOAM v2412 at iteration 20: _thermalInertia 8.220e-05 (k bottom), _master
-    8.115e-05, _lowKappa 7.688e-02 (T plate_slave); gate and restart job 6840356, fail-proof
-    BRAE_CONTROL_THERMAL_INERTIA_OFF=1 job 6840357"""
+    MEASURED at iteration 20, premise on local CPU OpenFOAM v2412 (Arrhenius' the same), gate and restart on one GH200
+    (job 6840356): _thermalInertia 8.220e-05 (k bottom) / 3.2e-13 / 2.7e-13, _master 8.115e-05 / 3.5e-13 / 3.3e-13,
+    _lowKappa 7.688e-02 (T plate_slave) / 2.8e-13 / 3.3e-13. Fail-proof BRAE_CONTROL_THERMAL_INERTIA_OFF=1 (job
+    6840357): GATE and RESTART red at each premise's figure"""
     arms, extra = b_rad_inertia(fx, base)
     props = fixtures.constant_files(fx)['thermophysicalProperties']
     assert 'type heRhoThermo;' in props
