@@ -24,6 +24,57 @@
 namespace brae {
 
 namespace {
+// kLowReWallFunction's updateCoeffs on each of its faces (kLowReWallFunctionFvPatchScalarField.C:156-192, kLowReWallValue):
+// k's patch value from the face cell's k, y and nu_w, written where the fixedValue's value lives (refValue) and, when the
+// closure reads stored patch values for its gradients, there too (kEqn's gradients read the new value)
+__global__
+void kLowReWallKernel(
+    int n,
+    const label* __restrict__ face,
+    const KLowReWallCase* __restrict__ co,
+    const scalar* __restrict__ y,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ k,
+    scalar nu,
+    const scalar* __restrict__ nuBnd,
+    scalar* __restrict__ refValue,
+    scalar* __restrict__ stored)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label f = face[i];
+    const scalar nuw = nuBnd ? nuBnd[f] : nu;
+    const scalar kw = kLowReWallValue(co[i], k[faceCell[f]], y[i], nuw);
+    refValue[f] = kw;
+    if (stored)
+    {
+        stored[f] = kw;
+    }
+}
+
+// nutkRoughWallValue on each nutkRoughWallFunction face (applyNutkRoughWall): k in the face's cell, the face's y and nu_w,
+// and the patch's previous nut
+__global__
+void nutkRoughWallKernel(
+    int n,
+    const label* __restrict__ face,
+    const NutkRoughFaceCase* __restrict__ co,
+    const scalar* __restrict__ y,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ k,
+    scalar nu,
+    const scalar* __restrict__ nuBnd,
+    const scalar* __restrict__ prev,
+    scalar* __restrict__ nutBnd)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label f = face[i];
+    const NutkRoughFaceCase c = co[i];
+    const scalar nuw = nuBnd ? nuBnd[f] : nu;
+    nutBnd[f] = nutkRoughWallValue(c.Cmu25, k[faceCell[f]], y[f], nuw, prev[f], c.Ks, c.Cs, c.kappa, c.E);
+}
+
 // out[i] = f[cells[i]]: a mapped inlet's sampled cell values
 __global__
 void gatherCellsK(
@@ -856,6 +907,42 @@ SimplecSnGrad simplecSnGrad(
             if (hasNutCalc_) { nutCalcMask_.copyFrom(cm); nutCalcSel_.copyFrom(cs); }
             if (hasNutFixed_) nutFixedMask_.copyFrom(fx);
             nutBndFile_.copyFrom(nb);
+            // nutkRoughWallFunction's faces (selectNutWall chose it for the walls): each face's index among the boundary
+            // faces, its patch's wall coefficients and its own Ks and Cs (applyNutkRoughWall)
+            if (ctl_.nutWall == NutWall::NutkRough)
+            {
+                std::vector<label> face;
+                std::vector<NutkRoughFaceCase> co;
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (isCoupledInterfaceType(fvp[pi].type) || !nutWallPatch(pi))
+                    {
+                        continue;
+                    }
+                    const fvPatchField<scalar>& pf = *nut->boundary[pi];
+                    const std::vector<scalar>* Ks = pf.nutkRoughKs();
+                    const std::vector<scalar>* Cs = pf.nutkRoughCs();
+                    if (!Ks || !Cs)
+                    {
+                        throw std::runtime_error("brae: nutkRoughWallFunction on the walls, and wall patch " + fvp[pi].name
+                                                 + " carries another nut condition.");
+                    }
+                    const WallFunctionCoeffs& wc = pf.wallCoeffs();
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        NutkRoughFaceCase c;
+                        c.Cmu25 = std::sqrt(std::sqrt(wc.Cmu));
+                        c.kappa = wc.kappa;
+                        c.E = wc.E;
+                        c.Ks = (*Ks)[i];
+                        c.Cs = (*Cs)[i];
+                        face.push_back(patchStart_[pi] + i);
+                        co.push_back(c);
+                    }
+                }
+                nutkRoughFace_.copyFrom(face);
+                nutkRoughCo_.copyFrom(co);
+            }
             // nut's own condition on each face of a patch that is not a wall, for nonWallNutPatches. The reader has refused
             // every other type there by name (turbulence_setup.cuh, guardNonWallNut) and a nut wall function there
             // (guardWallFn), as OpenFOAM's nutWallFunctionFvPatchScalarField::checkType does. A wall's faces stay with its
@@ -2035,6 +2122,60 @@ SimplecSnGrad simplecSnGrad(
             }
             bndIsWall_.copyFrom(isW);
             bndY_.copyFrom(yv);
+        }
+        // kLowReWallFunction on k: which faces, with what coefficients (the patch's wall coefficients and its own entries,
+        // kLowReWallFunctionFvPatchScalarField.C:91-102, :164-166), and their wall distance (setKLowReWallY)
+        if (k && ctl.turbulent && !ctl.sa && !ctl.les)
+        {
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const KLowReSpec* spec = k->boundary[pi]->kLowReWall();
+                if (!spec || fvp[pi].size == 0)
+                {
+                    continue;
+                }
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    throw std::runtime_error("brae: kLowReWallFunction on the coupled patch " + fvp[pi].name + ".");
+                }
+                // kOmegaSSTLM updates k's patches before F1, not at kEqn (correctTurbulence's kUpdateAtKEqn), which the
+                // low-Re value would then miss by one omega solve
+                if (ctl.lm)
+                {
+                    throw std::runtime_error("brae: kLowReWallFunction on patch " + fvp[pi].name + " under kOmegaSSTLM, "
+                                             "whose closure here updates k's patches before F1 rather than at kEqn "
+                                             "(kOmegaSSTBase.C:600). Refusing rather than set the wall k one omega solve "
+                                             "early.");
+                }
+                const WallFunctionCoeffs& wc = k->boundary[pi]->wallCoeffs();
+                KLowReWallCase co;
+                co.Cmu25 = std::sqrt(std::sqrt(wc.Cmu));
+                co.kappa = wc.kappa;
+                co.yPlusLam = wc.yPlusLam();
+                co.Ceps2 = spec->Ceps2;
+                co.Ck = spec->Ck;
+                co.Bk = spec->Bk;
+                co.C = spec->C;
+                kLowRePatches_.emplace_back(pi, co);
+            }
+            if (!kLowRePatches_.empty())
+            {
+                std::vector<label> face;
+                std::vector<KLowReWallCase> co;
+                for (const auto& e : kLowRePatches_)
+                {
+                    for (label i = 0; i < fvp[e.first].size; ++i)
+                    {
+                        face.push_back(patchStart_[e.first] + i);
+                        co.push_back(e.second);
+                    }
+                }
+                kLowReFace_.copyFrom(face);
+                kLowReCo_.copyFrom(co);
+                setKLowReWallY(m, g, fvp);
+                std::printf("  kLowReWallFunction on %zu patch(es): k's wall value set at every kEqn\n",
+                            kLowRePatches_.size());
+            }
         }
         // flat boundary face centres (patch order, cyclic/cyclicAMI excluded) -- the absolute-position Cf indexing used
         // by the NVRTC coded-BC kernels (aligned to the DeviceBoundary refValue/faceCell order). Built once at setup.
@@ -3498,6 +3639,8 @@ SimplecSnGrad simplecSnGrad(
         const std::function<void()> kUpdate = [&]()
         {
             updateCopiedK();
+            // kLowReWallFunction's updateCoeffs, from k's cells as they stand at kEqn
+            updateKLowReWall(storedGrad ? &kStored : nullptr);
             if (switchHere)
             {
                 deviceUpdateInletOutlet(dbK_, phiBnd_);
@@ -3917,6 +4060,47 @@ SimplecSnGrad simplecSnGrad(
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
+            else if (ctl_.nutWall == NutWall::Tabulated)
+            {
+                // nutTabulatedWallFunction: u+ from the walls' table at Re = |U_p - U_w| y/nu_w
+                // (nutUTabulatedWallFunctionFvPatchScalarField.C:37-86), computed where the other velocity laws are
+                if (nutTableData_.size() != ctl_.nutTableData.size())
+                {
+                    nutTableData_.copyFrom(ctl_.nutTableData);
+                }
+                // CONTROL BRAE_CONTROL_NUT_TABULATED_SHIFTED=1: the table's abscissa one interval late (x0 + dx), so u+ is
+                // read one interval early -- deliberately wrong. (Reading it without its log10 switch, the row's own wrong
+                // form, sends Re past the table's top, which brae refuses: see uPlusTableValue.)
+                static const bool tableShifted = std::getenv("BRAE_CONTROL_NUT_TABULATED_SHIFTED") != nullptr;
+                UPlusTableCase table = ctl_.nutTable;
+                if (tableShifted)
+                {
+                    static bool said = false;
+                    if (!said)
+                    {
+                        std::printf("  *** CONTROL MODE: nutTabulatedWallFunction reads its table one interval early. This "
+                                    "run is deliberately wrong. ***\n");
+                        said = true;
+                    }
+                    table.x0 = table.x0 + table.dx;
+                }
+                deviceBoundaryNutTabulated(dbU_,
+                                           bndIsWall_,
+                                           bndY_,
+                                           Uk_[0],
+                                           Uk_[1],
+                                           Uk_[2],
+                                           dnut_,
+                                           ctl_.nu,
+                                           table,
+                                           nutTableData_,
+                                           ctl_.nutTableName,
+                                           dnutBndWall_,
+                                           compressible_ ? &nuWallBnd_ : nullptr,
+                                           nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                nonWallNutPatches(dnutBndWall_, false);
+                addWallNutToMuEff(dnutBndWall_, nuEffBnd);
+            }
             else if (ctl_.nutWall == NutWall::NutURough || ctl_.nutWall == NutWall::AtmNut
                      || ctl_.nutWall == NutWall::AtmNutU)
             {
@@ -3996,6 +4180,10 @@ SimplecSnGrad simplecSnGrad(
                     // writes `keep` where the mask is 0, i.e. every NON-wall face keeps what the branch
                     // above computed; wall faces stay at the zero OpenFOAM gives them.
                     deviceSelectFixedFlux(bndIsWall_, keep, nutBnd);
+                }
+                if (ctl_.nutWall == NutWall::NutkRough)
+                {
+                    applyNutkRoughWall(nutBnd);
                 }
                 // ...then pin the faces whose nut BC fixes a value to that value. Last, so it overrides
                 // whatever the wall/calculated evaluation left there.
@@ -4127,6 +4315,20 @@ SimplecSnGrad simplecSnGrad(
     // writes its own.
     void DeviceSimpleSolver::applyEpsilonWallCoeffs()
     {
+        // atmEpsilonWallFunction / atmOmegaWallFunction on the wall faces (their z0), whichever closure the case runs.
+        // CONTROL BRAE_CONTROL_ATM_WALL_SMOOTH=1: none, so the smooth wall functions run there -- deliberately wrong
+        static const bool atmSmooth = std::getenv("BRAE_CONTROL_ATM_WALL_SMOOTH") != nullptr;
+        if (atmSmooth && !ctl_.atmWallZ0.empty())
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: atmEpsilonWallFunction / atmOmegaWallFunction run as the smooth wall "
+                            "functions, z0 left out. This run is deliberately wrong. ***\n");
+                said = true;
+            }
+        }
+        fillAtmWallZ0(wall_, fvp_, ctl_.turbWallPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : ctl_.atmWallZ0);
         static const bool modelWide = std::getenv("BRAE_CONTROL_EPS_WALL_COEFFS_MODEL") != nullptr;
         if (modelWide)
         {
@@ -11824,6 +12026,119 @@ SimplecSnGrad simplecSnGrad(
             }
             bndY_.copyFrom(yv);
         }
+        if (!yStale && !kLowRePatches_.empty())
+        {
+            setKLowReWallY(m, g, fvp);
+        }
+    }
+
+    // kLowReWallFunction's y, turbulenceModel::y()[patchi] (nearWallDist, kLowReWallFunctionFvPatchScalarField.C:156), per
+    // face of kLowReFace_
+    void DeviceSimpleSolver::setKLowReWallY(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp)
+    {
+        const std::vector<std::vector<scalar>> yW = nearWallDist(m, g, fvp);
+        std::vector<scalar> y;
+        for (const auto& e : kLowRePatches_)
+        {
+            for (label i = 0; i < fvp[e.first].size; ++i)
+            {
+                y.push_back(yW[e.first][i]);
+            }
+        }
+        kLowReY_.copyFrom(y);
+    }
+
+    // kLowReWallFunction::updateCoeffs on every face that carries it, from k's cells as they stand (the caller runs this where
+    // kEqn's fvMatrix is constructed, fvMatrix.C:396), and into `stored` too when the closure's gradients read stored patch
+    // values. nu_w is turbulenceModel::nu(patchi): mu_b/rho_b when compressible (nuWallBnd_), the constant nu otherwise.
+    // CONTROL BRAE_CONTROL_KLOWRE_FILE_VALUE=1: the wall k held at the file's value -- deliberately wrong
+    void DeviceSimpleSolver::updateKLowReWall(DeviceBuffer<scalar>* stored)
+    {
+        const int n = static_cast<int>(kLowReFace_.size());
+        if (n == 0)
+        {
+            return;
+        }
+        static const bool fileValue = std::getenv("BRAE_CONTROL_KLOWRE_FILE_VALUE") != nullptr;
+        if (fileValue)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: kLowReWallFunction holds the file's value. This run is deliberately "
+                            "wrong. ***\n");
+                said = true;
+            }
+            return;
+        }
+        if (compressible_ && nuWallBnd_.size() != dbK_.refValue.size())
+        {
+            throw std::runtime_error("brae: kLowReWallFunction needs nu at every boundary face on a compressible case; "
+                                     "the solver holds " + std::to_string(nuWallBnd_.size()) + " for "
+                                     + std::to_string(dbK_.refValue.size()));
+        }
+        const bool st = stored && stored->size() == dbK_.refValue.size();
+        kLowReWallKernel<<<nBlocks(n), TPB>>>(n,
+                                              kLowReFace_.data(),
+                                              kLowReCo_.data(),
+                                              kLowReY_.data(),
+                                              dbK_.faceCell.data(),
+                                              dk_.data(),
+                                              ctl_.nu,
+                                              compressible_ ? nuWallBnd_.data() : nullptr,
+                                              dbK_.refValue.data(),
+                                              st ? stored->data() : nullptr);
+        cudaCheck(cudaGetLastError(), "kLowReWall");
+    }
+
+    // nutkRoughWallFunction::calcNut on its faces (nutkRoughWallFunctionFvPatchScalarField.C:58-127), over the k-based wall
+    // nut the branch made there: limited to [0.5, 2] times max(the patch's previous nut, nu_w), the previous nut being the
+    // last evaluation's (dnutBndWall_), or the file's value before the first (nutBndFile_), as validate()'s correctNut meets
+    // it. This runs once per correctNut, where boundaryNuEff is evaluated at OpenFOAM's points (refreshNutBoundary).
+    // CONTROL BRAE_CONTROL_NUTK_ROUGH_NO_HISTORY=1: each evaluation limited against the file's value -- deliberately wrong
+    void DeviceSimpleSolver::applyNutkRoughWall(DeviceBuffer<scalar>& nutBnd)
+    {
+        const int n = static_cast<int>(nutkRoughFace_.size());
+        if (n == 0)
+        {
+            return;
+        }
+        static const bool noHistory = std::getenv("BRAE_CONTROL_NUTK_ROUGH_NO_HISTORY") != nullptr;
+        if (noHistory)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: nutkRoughWallFunction limited against the file's nut at every "
+                            "evaluation. This run is deliberately wrong. ***\n");
+                said = true;
+            }
+        }
+        const bool first = dnutBndWall_.size() != nutBnd.size();
+        const DeviceBuffer<scalar>& prev = (first || noHistory) ? nutBndFile_ : dnutBndWall_;
+        if (prev.size() != nutBnd.size())
+        {
+            throw std::runtime_error("brae: nutkRoughWallFunction's previous wall nut holds " + std::to_string(prev.size())
+                                     + " values for " + std::to_string(nutBnd.size()) + " boundary faces.");
+        }
+        if (compressible_ && nuWallBnd_.size() != nutBnd.size())
+        {
+            throw std::runtime_error("brae: nutkRoughWallFunction needs nu at every boundary face on a compressible case.");
+        }
+        nutkRoughWallKernel<<<nBlocks(n), TPB>>>(n,
+                                                 nutkRoughFace_.data(),
+                                                 nutkRoughCo_.data(),
+                                                 bndY_.data(),
+                                                 dbK_.faceCell.data(),
+                                                 dk_.data(),
+                                                 ctl_.nu,
+                                                 compressible_ ? nuWallBnd_.data() : nullptr,
+                                                 prev.data(),
+                                                 nutBnd.data());
+        cudaCheck(cudaGetLastError(), "nutkRoughWall");
     }
 
     void DeviceSimpleSolver::oldFluxesFromFaceVelocity()

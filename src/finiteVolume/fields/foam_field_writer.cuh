@@ -435,6 +435,13 @@ inline void writeWallFunctionEntries(
             os << "        n               " << (d.hasWfBlendN ? d.wfBlendN : scalar(2)) << ";\n";
         }
     };
+    // nutTabulatedWallFunction's writeLocalEntries replaces nutWallFunction's: uPlusTable alone, no wall coefficients
+    // (nutUTabulatedWallFunctionFvPatchScalarField.C:89-95; OpenFOAM's written nut carries the one line)
+    if (d.type == "nutTabulatedWallFunction")
+    {
+        os << "        uPlusTable      " << d.uPlusTable << ";\n";
+        return;
+    }
     if (nut)
     {
         coefficients();
@@ -482,6 +489,41 @@ inline void writeWallFunctionEntries(
             }
         }
         return;
+    }
+    // atmEpsilonWallFunction / atmOmegaWallFunction write their own writeLocalEntries in place of the base's: epsilon's
+    // lowReCorrection where true, z0 (a PatchFunction1, `constant <v>` as OpenFOAM writes the uniform one), then the wall
+    // coefficients (atmEpsilonWallFunctionFvPatchScalarField.C:119-133, atmOmegaWallFunctionFvPatchScalarField.C:104-115);
+    // no blending and no beta1
+    if (d.type == "atmEpsilonWallFunction" || d.type == "atmOmegaWallFunction")
+    {
+        if (d.type == "atmEpsilonWallFunction" && d.epsLowRe)
+        {
+            os << "        lowReCorrection 1;\n";
+        }
+        os << "        z0              constant " << d.ablZ0 << ";\n";
+        coefficients();
+        return;
+    }
+    // kLowReWallFunction's own entries where they differ from its defaults, before the wall coefficients
+    // (kLowReWallFunctionFvPatchScalarField.C:36-46)
+    if (d.type == "kLowReWallFunction")
+    {
+        if (d.kLowReCeps2 != scalar(1.9))
+        {
+            os << "        Ceps2           " << d.kLowReCeps2 << ";\n";
+        }
+        if (d.kLowReCk != scalar(-0.416))
+        {
+            os << "        Ck              " << d.kLowReCk << ";\n";
+        }
+        if (d.kLowReBk != scalar(8.366))
+        {
+            os << "        Bk              " << d.kLowReBk << ";\n";
+        }
+        if (d.kLowReC != scalar(11.0))
+        {
+            os << "        C               " << d.kLowReC << ";\n";
+        }
     }
     if (blended)
     {

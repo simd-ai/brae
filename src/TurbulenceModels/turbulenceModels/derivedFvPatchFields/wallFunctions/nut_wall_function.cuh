@@ -33,13 +33,109 @@ enum class NutWall
     AtmNutk = 6,
     NutURough = 7,
     AtmNut = 8,
-    AtmNutU = 9
+    AtmNutU = 9,
+    Tabulated = 10
 };
 // fv_patch_field.cuh's factory writes these three codes into NutWallLawSpec::kind, which cannot see this enum
 static_assert(static_cast<int>(NutWall::NutURough) == 7 && static_cast<int>(NutWall::AtmNut) == 8
               && static_cast<int>(NutWall::AtmNutU) == 9 && static_cast<int>(NutWall::NutU) == 3
               && static_cast<int>(NutWall::LowRe) == 4 && static_cast<int>(NutWall::Spalding) == 1
               && static_cast<int>(NutWall::Blended) == 2, "NutWallLawSpec::kind codes");
+
+// nutTabulatedWallFunction's u+ table, a uniformInterpolationTable read from constant/<uPlusTable>
+// (uniformInterpolationTable.C:66-76): data (at least two values, checkTable :33-43), x0, dx, log10 and bound (both false
+// unless given). The values themselves sit in a device buffer beside it; n is their count.
+struct UPlusTableCase
+{
+    scalar x0 = 0;
+    scalar dx = 1;
+    int    log10 = 0;
+    int    bound = 0;
+    int    n = 0;
+};
+
+// Where interpolateLog10 stops OpenFOAM with a FatalError (uniformInterpolationTable.C:147-216): returned by uPlusTableValue
+// so a kernel can raise the same stop on the host
+enum UPlusTableFault : int
+{
+    uPlusTableInRange = 0,
+    uPlusTableBelow = 1,
+    uPlusTableAbove = 2,
+    uPlusTableNotPositive = 3,
+    uPlusTablePastEnd = 4
+};
+
+// uniformInterpolationTable::interpolateLog10 then interpolate (uniformInterpolationTable.C:147-216): log10(x) in log10 mode
+// (x0 for x <= 0 when bound), clamped to [x0, xMax - SMALL*dx] when bound, else a fault outside [x0, xMax]; then the linear
+// interpolation in the interval x falls in, label((x - x0)/dx). xMax = x0 + dx*(n - 1) (uniformInterpolationTableI.H:92).
+BRAE_HD inline scalar uPlusTableValue(
+    const UPlusTableCase& t,
+    const scalar* data,
+    scalar x,
+    int& fault)
+{
+    fault = uPlusTableInRange;
+    if (t.log10)
+    {
+        if (x > 0)
+        {
+            x = log10(x);
+        }
+        else if (t.bound)
+        {
+            x = t.x0;
+        }
+        else
+        {
+            fault = uPlusTableNotPositive;
+            return scalar(0);
+        }
+    }
+    const scalar xMax = t.x0 + t.dx * scalar(t.n - 1);
+    if (t.bound)
+    {
+        const scalar hi = xMax - scalar(1.0e-15) * t.dx;
+        x = (x < t.x0) ? t.x0 : (hi < x) ? hi : x;
+    }
+    else if (x < t.x0)
+    {
+        fault = uPlusTableBelow;
+        return scalar(0);
+    }
+    else if (x > xMax)
+    {
+        fault = uPlusTableAbove;
+        return scalar(0);
+    }
+    const int i = static_cast<int>((x - t.x0) / t.dx);
+    // x at xMax gives i = n - 1, whose upper neighbour OpenFOAM reads past the list's end (:173-175, List::operator[]
+    // unchecked). bound's clamp to xMax - SMALL*dx does not prevent it: SMALL*dx is below xMax's last bit for any table
+    // whose xMax exceeds about 1 (x0 0, dx 0.05, 141 values: (7 - 5e-17)/0.05 is 140.0, i = 140). Stopped here
+    if (i + 1 >= t.n)
+    {
+        fault = uPlusTablePastEnd;
+        return scalar(0);
+    }
+    const scalar xLo = t.x0 + scalar(i) * t.dx;
+    return (x - xLo) / t.dx * (data[i + 1] - data[i]) + data[i];
+}
+
+// nutUTabulatedWallFunction::calcNut on one face (nutUTabulatedWallFunctionFvPatchScalarField.C:52-66):
+// max(0, sqr(magUp/(u+(magUp*y/nuw) + ROOTVSMALL))/(magGradU + ROOTVSMALL) - nuw)
+BRAE_HD inline scalar nutTabulatedValue(
+    const UPlusTableCase& t,
+    const scalar* data,
+    scalar magUp,
+    scalar magGradU,
+    scalar y,
+    scalar nuw,
+    int& fault)
+{
+    const scalar uPlus = uPlusTableValue(t, data, magUp * y / nuw, fault);
+    const scalar r = magUp / (uPlus + scalar(1.0e-150));
+    const scalar nut = r * r / (magGradU + scalar(1.0e-150)) - nuw;
+    return nut > scalar(0) ? nut : scalar(0);
+}
 
 // Single source of truth for the OF nutkWallFunction value (the log-law wall viscosity, 0 in the viscous sublayer).
 // Shared by the host nutkWallFunction below AND the device wall kernels (kEpsilon wallFnKernel/boundaryNutKernel,
@@ -102,6 +198,17 @@ BRAE_HD inline scalar nutkRoughWallValue(
     return (lo > scalar(0.5)*limiting) ? lo : scalar(0.5)*limiting;
 }
 
+// One nutkRoughWallFunction face's entries for nutkRoughWallValue: its patch's wall coefficients (Cmu25 = pow025(Cmu), kappa,
+// E; nutkRoughWallFunctionFvPatchScalarField.C:81-83) and its own Ks and Cs
+struct NutkRoughFaceCase
+{
+    scalar Cmu25 = scalar(0.5477225575051661);
+    scalar kappa = scalar(0.41);
+    scalar E = scalar(9.8);
+    scalar Ks = 0;
+    scalar Cs = 0;
+};
+
 // atmNutkWallFunction's calcNut for ONE face, line by line (atmNutkWallFunctionFvPatchScalarField.C:89-103): uStar,
 // then yPlus = uStar*y/nu, Edash = (y + z0)/z0, nut = nu*(yPlus*kappa/log(max(Edash, 1 + 1e-4)) - 1), and with
 // boundNut max(nut, 0). No yPlusLam switch and no blending: calcNut consults neither. Cmu25 is pow025(Cmu)
@@ -133,6 +240,98 @@ BRAE_HD inline scalar wfMax(
     scalar b)
 {
     return (a > b) ? a : b;
+}
+
+// kLowReWallFunction's coefficients for one face: the patch's wall coefficients (Cmu25 = pow025(Cmu), kappa, yPlusLam,
+// wallFunctionCoefficients.C:73-79) and its own Ceps2, Ck, Bk and C (kLowReWallFunctionFvPatchScalarField.C:91-102,
+// defaults 1.9, -0.416, 8.366 and 11). Plain data, one entry per boundary face where a driver carries the condition.
+struct KLowReWallCase
+{
+    scalar Cmu25 = scalar(0.5477225575051661);
+    scalar kappa = scalar(0.41);
+    scalar yPlusLam = scalar(11.53);
+    scalar Ceps2 = scalar(1.9);
+    scalar Ck = scalar(-0.416);
+    scalar Bk = scalar(8.366);
+    scalar C = scalar(11.0);
+};
+
+// kLowReWallFunction::updateCoeffs for ONE face (kLowReWallFunctionFvPatchScalarField.C:171-192), line by line: uTau from
+// the cell's k, yPlus = uTau*y/nuw, the log fit above yPlusLam and the viscous fit below, times uTau^2, then max(kw, SMALL)
+// (:192, SMALL doubleScalar.H's 1e-15). The condition is a fixedValue whose value this sets where kEqn's fvMatrix is
+// constructed (fvMatrix.C:396), from k's cells as they stand there.
+BRAE_HD inline scalar kLowReWallValue(
+    const KLowReWallCase& co,
+    scalar kCell,
+    scalar y,
+    scalar nuw)
+{
+    const scalar uTau = co.Cmu25*sqrt(kCell);
+    const scalar yPlus = uTau*y/nuw;
+    scalar kw;
+    if (yPlus > co.yPlusLam)
+    {
+        kw = co.Ck/co.kappa*log(yPlus) + co.Bk;
+    }
+    else
+    {
+        const scalar Cf = scalar(1.0)/((yPlus + co.C)*(yPlus + co.C)) + scalar(2.0)*yPlus/(co.C*co.C*co.C)
+                        - scalar(1.0)/(co.C*co.C);
+        kw = scalar(2400.0)/(co.Ceps2*co.Ceps2)*Cf;
+    }
+    kw *= uTau*uTau;
+    return wfMax(kw, scalar(1e-15));
+}
+
+// atmEpsilonWallFunction::calculate for ONE face, its corner weight w included, expression for expression (atmEpsilon
+// WallFunctionFvPatchScalarField.C:91-110): epsilon from the roughness length, w Cmu75 k^1.5/(kappa (y + z0)), and G from the
+// STORED wall nut over the same length; under lowReCorrection a face below yPlusLam (yPlus from y alone, :91) takes
+// w 2 k nuw/(y + z0)^2 and no G. Cmu25 = pow025(Cmu), Cmu75 = pow(Cmu, 0.75) (:63-64).
+BRAE_HD inline void atmEpsilonWallFace(
+    scalar w,
+    scalar kCell,
+    scalar y,
+    scalar z0,
+    scalar nuw,
+    scalar nutw,
+    scalar magGradUw,
+    scalar Cmu25,
+    scalar Cmu75,
+    scalar kappa,
+    scalar yPlusLam,
+    bool   lowReCorrection,
+    scalar& epsilonc,
+    scalar& Gc)
+{
+    const scalar yPlus = Cmu25*y*sqrt(kCell)/nuw;
+    epsilonc = w*Cmu75*pow(kCell, scalar(1.5))/(kappa*(y + z0));
+    Gc = w*(nutw + nuw)*magGradUw*Cmu25*sqrt(kCell)/(kappa*(y + z0));
+    if (lowReCorrection && yPlus < yPlusLam)
+    {
+        epsilonc = w*scalar(2.0)*kCell*nuw/((y + z0)*(y + z0));
+        Gc = scalar(0);
+    }
+}
+
+// atmOmegaWallFunction::calculate for ONE face, its corner weight w included, expression for expression (atmOmegaWallFunction
+// FvPatchScalarField.C:85-100): omega = w sqrt(k)/(Cmu25 kappa (y + z0)) and G = w (nutw + nuw) |snGrad U| Cmu25 sqrt(k)/
+// (kappa (y + z0)), nutw the STORED wall nut; no viscous branch, no blending and no yPlus switch, which omegaWallFunction's
+// own calculate has
+BRAE_HD inline void atmOmegaWallFace(
+    scalar w,
+    scalar kCell,
+    scalar y,
+    scalar z0,
+    scalar nuw,
+    scalar nutw,
+    scalar magGradUw,
+    scalar Cmu25,
+    scalar kappa,
+    scalar& omegac,
+    scalar& Gc)
+{
+    omegac = w*sqrt(kCell)/(Cmu25*kappa*(y + z0));
+    Gc = w*(nutw + nuw)*magGradUw*Cmu25*sqrt(kCell)/(kappa*(y + z0));
 }
 
 // nutURoughWallFunction's calcNut for ONE face (nutURoughWallFunctionFvPatchScalarField.C:38-80 with calcYPlus :83-216),

@@ -695,8 +695,15 @@ int main(int argc, char** argv)
             }
             refuseDeviceDriverLeastSquares(caseDir, deviceDriverLeastSquares(ctl, false, coupled), "simpleFoam");
         }
-        TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
-                                                   "gpuSimpleFoam", true, /*copiedKMaintained=*/true);
+        // kLowReWallFunction, the atmospheric epsilon/omega wall functions and nutTabulatedWallFunction: DeviceSimpleSolver
+        // sets them (updateKLowReWall, DeviceWallData::wfAtmZ0, deviceBoundaryNutTabulated), so the factory builds them here;
+        // it carries nutkRoughWallFunction's history too (applyNutkRoughWall), so selectNutWall takes that one
+        TurbulenceFields tf;
+        {
+            WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough);
+            tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
+                                      "gpuSimpleFoam", true, /*copiedKMaintained=*/true);
+        }
         startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
         startMappedFromValue<scalar>(tf.eps.boundary);
 

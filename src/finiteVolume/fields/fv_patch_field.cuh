@@ -185,6 +185,16 @@ struct JumpCyclicSpec
 // declared with NutWallLawPatchField below; the base class hands out a pointer to it
 struct NutWallLawSpec;
 
+// kLowReWallFunction's own entries (kLowReWallFunctionFvPatchScalarField.C:91-102): Ceps2 (getCheckOrDefault >= SMALL, 1.9),
+// Ck (-0.416), Bk (8.366) and C (11); its Cmu, kappa and E are the patch's wallCoeffs()
+struct KLowReSpec
+{
+    scalar Ceps2 = scalar(1.9);
+    scalar Ck = scalar(-0.416);
+    scalar Bk = scalar(8.366);
+    scalar C = scalar(11.0);
+};
+
 template <typename T>
 class fvPatchField
 {
@@ -464,6 +474,13 @@ public:
     // Is this nut patch a nutURoughWallFunction, atmNutWallFunction or atmNutUWallFunction? What its dictionary
     // constructor read when it is (NutWallLawSpec), null otherwise: the closures' correctNut reads it to form the wall nut.
     virtual const NutWallLawSpec* nutWallLaw() const { return nullptr; }
+    // Is this k patch a kLowReWallFunction? Its own entries when it is, null otherwise: the closure sets the patch value
+    // from them where kEqn is constructed (kLowReWallFunctionFvPatchScalarField.C:138-197).
+    virtual const KLowReSpec* kLowReWall() const { return nullptr; }
+    // Is this epsilon or omega patch an atmEpsilonWallFunction or atmOmegaWallFunction? Its per-face z0 when it is, null
+    // otherwise: the wall treatment forms epsilon (omega) and G over y + z0 there (atmEpsilonWallFunctionFvPatchScalarField.C
+    // :86-115, atmOmegaWallFunctionFvPatchScalarField.C:84-100).
+    virtual const std::vector<scalar>* atmWallZ0() const { return nullptr; }
     // The wall-function coefficients THIS patch carries (see WallFunctionCoeffs): set from the patch's
     // own dictionary by makePatchField, read by the model's wall treatment for the field it belongs to.
     const WallFunctionCoeffs& wallCoeffs() const { return wallCoeffs_; }
@@ -1737,6 +1754,50 @@ public:
     explicit EpsilonWallFunctionPatchField(const FvPatch& p) : ZeroGradientPatchField<T>(p) {}
     bool isTurbulenceWallFunction() const override { return true; }
     bool assignable() const override { return false; }   // OF: both derive from fixedValue (fixedValueFvPatchField.H:169)
+};
+
+// atmEpsilonWallFunction / atmOmegaWallFunction: epsilonWallFunction's and omegaWallFunction's shape (the wall cells
+// constrained by the closure, the master/weights of the base class) with the roughness length z0, a PatchFunction1 OpenFOAM
+// requires (atmEpsilonWallFunctionFvPatchScalarField.C:172, atmOmegaWallFunctionFvPatchScalarField.C:155), per face
+template <typename T>
+class AtmTurbulenceWallFunctionPatchField : public EpsilonWallFunctionPatchField<T>
+{
+public:
+    AtmTurbulenceWallFunctionPatchField(
+        const FvPatch& p,
+        scalar z0)
+        : EpsilonWallFunctionPatchField<T>(p),
+          z0_(static_cast<std::size_t>(p.size), z0)
+    {
+    }
+    // a mapped z0 would have to follow the faces; brae's z0 is the uniform constant the reader accepts
+    bool autoMapComplete() const override { return false; }
+    const std::vector<scalar>* atmWallZ0() const override { return &z0_; }
+
+private:
+    std::vector<scalar> z0_;
+};
+
+// kLowReWallFunction: a fixedValue whose value the closure sets where kEqn is constructed, from k's cells, y and nu_w
+// (kLowReWallFunctionFvPatchScalarField.C:138-197); between those it holds what it was given, the file's value at first
+template <typename T>
+class KLowReWallFunctionPatchField : public FixedValuePatchField<T>
+{
+public:
+    KLowReWallFunctionPatchField(
+        const FvPatch& p,
+        bool uniform,
+        T uval,
+        std::vector<T> vals,
+        KLowReSpec spec)
+        : FixedValuePatchField<T>(p, uniform, uval, std::move(vals)),
+          spec_(spec)
+    {
+    }
+    const KLowReSpec* kLowReWall() const override { return &spec_; }
+
+private:
+    KLowReSpec spec_;
 };
 
 // fixedGradient: the normal gradient is prescribed, the value follows.
@@ -8141,6 +8202,54 @@ private:
     unsigned previous_;
 };
 
+// The wall functions whose update lives in a turbulence closure: kLowReWallFunction sets k's wall value where kEqn is
+// constructed, atmEpsilonWallFunction and atmOmegaWallFunction set the wall cells' epsilon (omega) and G over y + z0, and
+// nutTabulatedWallFunction's nut comes from a table in constant/ that the driver reads. carriesNutkRough is read by the
+// legacy drivers' wall-nut selector (selectNutWall) rather than the factory: the factory builds nutkRoughWallFunction for
+// every driver, and those whose closures do not carry its history refuse it there.
+// The factory builds them only while a driver whose closure makes that update holds a WallFunctionScope naming them; every
+// other driver is refused by name at the read, rather than handed a fixedValue held at its file value or the smooth wall's
+// epsilon (omega) under the atmospheric name.
+enum WallFunctionCarried : unsigned
+{
+    carriesKLowRe = 1u,
+    carriesAtmEpsilonOmega = 2u,
+    carriesNutTabulated = 4u,
+    carriesNutkRough = 8u
+};
+
+// The types above, by name, for `brae capabilities` and `brae check`: built only where a WallFunctionScope names them, which
+// the three drivers DeviceSimpleSolver runs (simpleFoam, pimpleFoam, rhoSimpleFoam) open
+inline bool isDeviceSimpleWallFunction(const std::string& t)
+{
+    return t == "kLowReWallFunction" || t == "atmEpsilonWallFunction" || t == "atmOmegaWallFunction"
+        || t == "nutTabulatedWallFunction";
+}
+
+inline unsigned& wallFunctionCarried()
+{
+    static unsigned carried = 0;
+    return carried;
+}
+
+struct WallFunctionScope
+{
+    explicit WallFunctionScope(unsigned carried)
+        : previous_(wallFunctionCarried())
+    {
+        wallFunctionCarried() = carried;
+    }
+    ~WallFunctionScope()
+    {
+        wallFunctionCarried() = previous_;
+    }
+    WallFunctionScope(const WallFunctionScope&) = delete;
+    WallFunctionScope& operator=(const WallFunctionScope&) = delete;
+
+private:
+    unsigned previous_;
+};
+
 template <typename T>
 std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const PatchFieldData<T>& d);
 
@@ -8188,6 +8297,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the generic family (U14): the first four reach the factory under their own name only in a form brae does not
         // evaluate (their constant forms arrive as their base classes, foam_field_reader.cuh finishGenericEntry)
         "uniformFixedGradient", "uniformInletOutlet", "uniformMixed", "scaledFixedValue", "fixedProfile",
+        // the low-Re k wall value and the atmospheric epsilon and omega wall functions (unit WF2)
+        "kLowReWallFunction", "atmEpsilonWallFunction", "atmOmegaWallFunction",
         // the pressure-driven velocity inlets (PressureFluxVelocityPatchField)
         "pressureInletVelocity", "pressureInletUniformVelocity", "pressureDirectedInletVelocity",
         "pressureDirectedInletOutletVelocity", "pressureNormalInletOutletVelocity",
@@ -8243,7 +8354,6 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
                                                    "freeSurfacePressure", "freeSurfaceVelocity",
-                                                   "nutTabulatedWallFunction",
                                                    "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity",
                                                    "activeBaffleVelocity", "activePressureForceBaffleVelocity",
                                                    "compressible::thermalBaffle1D<hConstSolidThermoPhysics>",
@@ -10994,6 +11104,66 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "pressureInletOutletVelocity")
         return std::make_unique<PressureInletOutletVelocityPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     if (d.type == "kqRWallFunction")      return std::make_unique<ZeroGradientPatchField<T>>(p); // zeroGradient wrapper
+    // kLowReWallFunction: a fixedValue (its dictionary constructor reads `value`, fixedValueFvPatchField(p, iF, dict),
+    // kLowReWallFunctionFvPatchScalarField.C:90) with Ceps2 >= SMALL (getCheckOrDefault, :91-99), Ck, Bk and C (:100-102).
+    // The closure that carries it sets the value at kEqn; one that does not refuses the type by name.
+    if (d.type == "kLowReWallFunction")
+    {
+        if constexpr (std::is_same<T, scalar>::value)
+        {
+            const std::string who = "brae: kLowReWallFunction on patch " + p.name + ": ";
+            if (!(wallFunctionCarried() & carriesKLowRe))
+            {
+                throw std::runtime_error(who + "this solver's turbulence closure does not set it (OpenFOAM sets the wall k "
+                                         "from the low-Re fit at every kEqn, kLowReWallFunctionFvPatchScalarField.C:138-197); "
+                                         "refusing rather than hold the file's value.");
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' : missing (a fixedValue's dictionary constructor "
+                                         "reads it).");
+            }
+            if (!(d.kLowReCeps2 >= scalar(1e-15)))
+            {
+                throw std::runtime_error(who + "Ceps2 " + std::to_string(d.kLowReCeps2) + " is below SMALL, which "
+                                         "OpenFOAM's getCheckOrDefault refuses (kLowReWallFunctionFvPatchScalarField.C:91-99).");
+            }
+            KLowReSpec spec;
+            spec.Ceps2 = d.kLowReCeps2;
+            spec.Ck = d.kLowReCk;
+            spec.Bk = d.kLowReBk;
+            spec.C = d.kLowReC;
+            return std::make_unique<KLowReWallFunctionPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, spec);
+        }
+        else
+        {
+            throw std::runtime_error("brae: kLowReWallFunction on patch " + p.name + " of a non-scalar field.");
+        }
+    }
+    // atmEpsilonWallFunction / atmOmegaWallFunction: the base wall function's shape with a roughness length z0, a
+    // PatchFunction1 OpenFOAM requires (atmEpsilonWallFunctionFvPatchScalarField.C:172, atmOmegaWallFunction
+    // FvPatchScalarField.C:155); a form brae does not read is named in unsupportedFunction1 and refused here
+    if (d.type == "atmEpsilonWallFunction" || d.type == "atmOmegaWallFunction")
+    {
+        const std::string who = "brae: " + d.type + " on patch " + p.name + ": ";
+        if (!(wallFunctionCarried() & carriesAtmEpsilonOmega))
+        {
+            throw std::runtime_error(who + "this solver's turbulence closure does not carry the roughness length's wall "
+                                     "epsilon/omega and G (atmEpsilonWallFunctionFvPatchScalarField.C:37-116, "
+                                     "atmOmegaWallFunctionFvPatchScalarField.C:37-101); refusing rather than run the smooth "
+                                     "wall function under its name.");
+        }
+        if (!d.hasAblZ0)
+        {
+            throw std::runtime_error(who + "Required entry 'z0' : missing (a PatchFunction1 OpenFOAM requires).");
+        }
+        if (d.unsupportedFunction1.rfind("z0", 0) == 0)
+        {
+            throw std::runtime_error(who + "`" + d.unsupportedFunction1 + "` -- brae reads z0 as `uniform <v>`, "
+                                     "`constant <v>` or a bare value; refused rather than run another roughness.");
+        }
+        return std::make_unique<AtmTurbulenceWallFunctionPatchField<T>>(p, d.ablZ0);
+    }
     // boundary face = cell value; the near-wall constraint is applied by the turbulence model
     if (d.type == "epsilonWallFunction")  return std::make_unique<EpsilonWallFunctionPatchField<T>>(p);
     // omegaWallFunction: the same shape as epsilonWallFunction -- a zeroGradient boundary VALUE with the
@@ -11133,15 +11303,29 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             std::move(spec));
     }
     // nutTabulatedWallFunction reads u+ from a uniformInterpolationTable in constant/ (uPlusTable, a MUST_READ word,
-    // nutUTabulatedWallFunctionFvPatchScalarField.C:149, the table read at :109-121 and interpolated in log10 at :82). That
-    // reader is a port of its own (uniformInterpolationTable.C), so the type is refused by name rather than run as another
-    // velocity law.
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:149, the table read at :150-162 and interpolated in log10 at :82), and
+    // `value` through nutWallFunction's fixedValue base. A driver whose closure evaluates it reads the table (readUPlusTable)
+    // and holds a WallFunctionScope naming it; every other driver is refused by name rather than run another velocity law.
     if (d.type == "nutTabulatedWallFunction")
     {
-        throw std::runtime_error(
-            "brae: nutTabulatedWallFunction is not implemented (patch " + p.name + "). It reads u+ from a "
-            "uniformInterpolationTable in constant/, which brae has no reader for; refusing rather than run another "
-            "wall law.");
+        if (!(wallFunctionCarried() & carriesNutTabulated))
+        {
+            throw std::runtime_error(
+                "brae: nutTabulatedWallFunction on patch " + p.name + ": this solver's turbulence closure does not "
+                "evaluate it (u+ from a uniformInterpolationTable in constant/). Refusing rather than run another wall "
+                "law.");
+        }
+        if (d.uPlusTable.empty())
+        {
+            throw std::runtime_error("brae: nutTabulatedWallFunction on patch " + p.name + ": Entry 'uPlusTable' not "
+                                     "found (a MUST_READ word, nutUTabulatedWallFunctionFvPatchScalarField.C:149).");
+        }
+        if (!d.hasValue)
+        {
+            throw std::runtime_error("brae: nutTabulatedWallFunction on patch " + p.name + ": Required entry 'value' : "
+                                     "missing (nutWallFunctionFvPatchScalarField's fixedValue base reads it).");
+        }
+        return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     }
     // SA wall nut. Device: deviceBoundaryNutSpalding. Host: the model's correctNut recomputes it -- see
     // isNutUSpalding, and SpalartAllmaras_cpp.cu for what taking the field assignment there costs.

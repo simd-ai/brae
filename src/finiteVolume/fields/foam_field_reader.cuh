@@ -111,6 +111,14 @@ struct PatchFieldData
     std::string    name;
     std::string    type;
     bool           hasValue     = false;
+    // kLowReWallFunction's own entries, OpenFOAM's defaults when absent (kLowReWallFunctionFvPatchScalarField.C:91-102)
+    scalar         kLowReCeps2 = scalar(1.9);
+    scalar         kLowReCk = scalar(-0.416);
+    scalar         kLowReBk = scalar(8.366);
+    scalar         kLowReC = scalar(11.0);
+    // nutTabulatedWallFunction's uPlusTable, the name of a uniformInterpolationTable in constant/ (MUST_READ word,
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:149)
+    std::string    uPlusTable;
     // uniformFixedValue whose uniformValue is a Function1 (table / polynomial / coded / expression)
     // rather than a constant. brae cannot evaluate those, and the danger is that the entry ALSO carries a
     // stale `value` from an overridden fixedValue entry, so the field silently takes that constant
@@ -2891,6 +2899,36 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "patchType")
                     {
                         p.patchType = ts.next();
+                        ts.expect(";");
+                    }
+                    // kLowReWallFunction's coefficients (dict.getOrDefault, kLowReWallFunctionFvPatchScalarField.C:91-102).
+                    // `C` is a common name, so it is taken only on that type; a non-number falls to the unhandled skip
+                    else if ((key == "Ceps2" || key == "Ck" || key == "Bk"
+                              || (key == "C" && p.type == "kLowReWallFunction"))
+                             && isFoamNumber(ts.peek()))
+                    {
+                        const scalar v = ts.nextScalar();
+                        ts.expect(";");
+                        if (key == "Ceps2")
+                        {
+                            p.kLowReCeps2 = v;
+                        }
+                        else if (key == "Ck")
+                        {
+                            p.kLowReCk = v;
+                        }
+                        else if (key == "Bk")
+                        {
+                            p.kLowReBk = v;
+                        }
+                        else
+                        {
+                            p.kLowReC = v;
+                        }
+                    }
+                    else if (key == "uPlusTable")
+                    {
+                        p.uPlusTable = ts.next();
                         ts.expect(";");
                     }
                     else if (key == "useImplicit")

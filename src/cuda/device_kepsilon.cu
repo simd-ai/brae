@@ -241,7 +241,10 @@ void wallFnKernel(
     const scalar* __restrict__ wfYplLam,
     // the PATCH's own lowReCorrection per wall face; null -> the scalar `lowReCorrection` above,
     // which is one flag for every wall
-    const scalar* __restrict__ wfLowRe)
+    const scalar* __restrict__ wfLowRe,
+    // atmEpsilonWallFunction per wall face and its z0 (DeviceWallData::wfAtm, wfAtmZ0); null -> none
+    const label*  __restrict__ wfAtm,
+    const scalar* __restrict__ wfAtmZ0)
 {
     // One thread per wall CELL, summing that cell's wall faces in ascending face index and writing once.
     // The per-face form needed atomicAdd here, and a cell with more than one wall face then depended on
@@ -269,6 +272,33 @@ void wallFnKernel(
         // y+ is below yPlusLam to the VISCOUS epsilon and drops its wall production ENTIRELY --
         // epsilonWallFunctionFvPatchScalarField.C:242 and :338, where the G guard is
         // `if (!lowReCorrection_ || (yPlus > yPlusLam))`. Mirrors kEpsilon_cpp's reference branch.
+        if (wfAtm && wfAtm[wf])
+        {
+            // atmEpsilonWallFunction's calculate (atmEpsilonWallFunctionFvPatchScalarField.C:86-115): the roughness length
+            // in both terms, G from the stored wall nut (the host refuses a call without it)
+            const scalar gx = (wux[wf] - Ux[c]) * dc;
+            const scalar gy = (wuy[wf] - Uy[c]) * dc;
+            const scalar gz = (wuz[wf] - Uz[c]) * dc;
+            scalar ec = scalar(0);
+            scalar gc = scalar(0);
+            atmEpsilonWallFace(iN,
+                               kc,
+                               y,
+                               wfAtmZ0[wf],
+                               nuw,
+                               nutwStored[wf],
+                               sqrt(gx*gx + gy*gy + gz*gz),
+                               Cmu25,
+                               Cmu75,
+                               kappa,
+                               yplLam,
+                               lowRe,
+                               ec,
+                               gc);
+            e0 += ec;
+            g0 += gc;
+            continue;
+        }
         const scalar yPlus = Cmu25 * y * sqrt(kc) / nuw;
         const bool   resolved = lowRe && (yPlus < yplLam);
         if (!resolved)
@@ -1144,6 +1174,11 @@ void deviceWallEpsG0(
     cudaCheck(cudaMemsetAsync(G0.data(),   0, nC*sizeof(scalar), cudaStreamPerThread), "G0 zero");
     // The WALL FUNCTIONS' Cmu, not the model's (wallCoeffs_.Cmu() in OpenFOAM, default 0.09).
     const scalar Cmu25 = std::pow(co.CmuWall, 0.25), Cmu75 = std::pow(co.CmuWall, 0.75), yplLam = yPlusLamHost(co.kappa, co.E);
+    if (w.wfAtm.size() && !(nutwStored && nutwStored->size()))
+    {
+        throw std::runtime_error("brae: atmEpsilonWallFunction forms G from the stored wall nut "
+                                 "(atmEpsilonWallFunctionFvPatchScalarField.C:48-49), and the closure was handed none");
+    }
     if (w.nWC > 0)
         wallFnKernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                               w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
@@ -1156,7 +1191,9 @@ void deviceWallEpsG0(
                                               w.wfKappa.size()  ? w.wfKappa.data()  : nullptr,
                                               w.wfE.size()      ? w.wfE.data()      : nullptr,
                                               w.wfYplLam.size() ? w.wfYplLam.data() : nullptr,
-                                              w.wfLowRe.size()  ? w.wfLowRe.data()  : nullptr);
+                                              w.wfLowRe.size()  ? w.wfLowRe.data()  : nullptr,
+                                              w.wfAtm.size()    ? w.wfAtm.data()    : nullptr,
+                                              w.wfAtmZ0.size()  ? w.wfAtmZ0.data()  : nullptr);
     cudaCheck(cudaGetLastError(), "wallFn");
 }
 
@@ -1980,6 +2017,120 @@ void deviceBoundaryNutLaw(
                                           nuFace ? nuFace->data() : nullptr,
                                           nutFile ? nutFile->data() : nullptr);
     cudaCheck(cudaGetLastError(), "nutWallLaw");
+}
+
+namespace {
+// deviceBoundaryNutTabulated's faces; the largest fault code any face raised in *fault (0: none)
+__global__
+void nutTabulatedKernel(
+    int n,
+    const label* __restrict__ fc,
+    const label* __restrict__ isWall,
+    const scalar* __restrict__ y,
+    const scalar* __restrict__ dc,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
+    const scalar* __restrict__ nutCell,
+    scalar nu,
+    UPlusTableCase table,
+    const scalar* __restrict__ data,
+    scalar* __restrict__ nutBnd,
+    const scalar* __restrict__ nuFace,
+    const scalar* __restrict__ nutFile,
+    int* __restrict__ fault)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = fc[i];
+    if (!isWall[i])
+    {
+        nutBnd[i] = nutFile ? nutFile[i] : nutCell[c];
+        return;
+    }
+    const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
+    const scalar nuw = nuFace ? nuFace[i] : nu;
+    int f = 0;
+    nutBnd[i] = nutTabulatedValue(table, data, magUp, magUp * dc[i], y[i], nuw, f);
+    if (f)
+    {
+        atomicMax(fault, f);
+    }
+}
+}   // namespace
+
+void deviceBoundaryNutTabulated(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const UPlusTableCase&       table,
+    const DeviceBuffer<scalar>& data,
+    const std::string&          tableName,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile)
+{
+    const int n = dbU.comp[0].n;
+    if (!n) return;
+    if (static_cast<int>(nutBnd.size()) != n) nutBnd.resize(n);
+    if (static_cast<int>(data.size()) != table.n || table.n < 2)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction's table " + tableName + " holds "
+                                 + std::to_string(data.size()) + " values on the device for " + std::to_string(table.n));
+    }
+    DeviceBuffer<scalar> ub[3];
+    const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
+    DeviceBuffer<int> fault(1);
+    cudaCheck(cudaMemsetAsync(fault.data(), 0, sizeof(int), cudaStreamPerThread), "nutTabulated fault");
+    nutTabulatedKernel<<<nBlocks(n), TPB>>>(n,
+                                            dbU.comp[0].faceCell.data(),
+                                            isWall.data(),
+                                            y.data(),
+                                            dbU.comp[0].deltaCoeffs.data(),
+                                            Ux.data(),
+                                            Uy.data(),
+                                            Uz.data(),
+                                            moving ? ub[0].data() : nullptr,
+                                            moving ? ub[1].data() : nullptr,
+                                            moving ? ub[2].data() : nullptr,
+                                            nutCell.data(),
+                                            nu,
+                                            table,
+                                            data.data(),
+                                            nutBnd.data(),
+                                            nuFace ? nuFace->data() : nullptr,
+                                            nutFile ? nutFile->data() : nullptr,
+                                            fault.data());
+    cudaCheck(cudaGetLastError(), "nutTabulated");
+    const int f = fault.host()[0];
+    if (f == uPlusTableNotPositive)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction, table " + tableName + ": Supplied value must be greater "
+                                 "than 0 when in log10 mode (uniformInterpolationTable.C:205-210, where OpenFOAM stops)");
+    }
+    if (f == uPlusTablePastEnd)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction, table " + tableName + ": the Reynolds number reaches the "
+                                 "table's last value, where OpenFOAM's interpolate reads the entry past the table's end "
+                                 "(uniformInterpolationTable.C:173-175, interval n - 1; `bound true` clamps to xMax - "
+                                 "SMALL*dx, which rounds back to xMax). Refusing rather than invent that value; extend "
+                                 "the table.");
+    }
+    if (f == uPlusTableBelow || f == uPlusTableAbove)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction, table " + tableName + ": Supplied value is "
+                                 + std::string(f == uPlusTableBelow ? "less than minimum" : "greater than maximum")
+                                 + " table value (uniformInterpolationTable.C:155-170, where OpenFOAM stops; the table "
+                                 "has no `bound true`)");
+    }
 }
 
 namespace {

@@ -206,6 +206,11 @@ struct DeviceWallData
     // filling this struct still carries one flag for every wall, and the kernel falls back to the
     // scalar it is passed -- the same nullable convention as the five above.
     DeviceBuffer<scalar> wfLowRe;
+    // atmEpsilonWallFunction / atmOmegaWallFunction per wall face: 1 where the face's epsilon (omega) patch is one, and its
+    // z0. EMPTY when no wall face carries one, and the kernels then run the smooth wall functions on every face
+    // (fillAtmWallZ0)
+    DeviceBuffer<label>  wfAtm;
+    DeviceBuffer<scalar> wfAtmZ0;
     // Per boundary face, in the boundary descriptors' order (coupled interfaces left out, as bndIsWall_): 1 on a wall-type patch,
     // where wallDist's y is 0 -- what kOmegaSSTBase::F1 evaluates on a wall face (deviceF1OnPatch)
     DeviceBuffer<label>  isWallFace;
@@ -452,6 +457,61 @@ inline void fillEpsilonWallCoeffs(
     w.wfKappa.copyFrom(ka);
     w.wfE.copyFrom(e);
     w.wfYplLam.copyFrom(ypl);
+}
+
+// atmEpsilonWallFunction / atmOmegaWallFunction on the wall faces, in buildDeviceWallData's walk (the same isTurbWallPatch
+// over fvp and wfPatch): z0PerPatch[pi] is the patch's per-face z0 where its epsilon (omega) condition is one of the two,
+// empty otherwise. No such patch leaves the arrays empty.
+inline void fillAtmWallZ0(
+    DeviceWallData& w,
+    const std::vector<FvPatch>& fvp,
+    const std::vector<char>& wfPatch,
+    const std::vector<std::vector<scalar>>& z0PerPatch)
+{
+    w.wfAtm.resize(0);
+    w.wfAtmZ0.resize(0);
+    if (z0PerPatch.empty())
+    {
+        return;
+    }
+    if (z0PerPatch.size() != fvp.size())
+    {
+        throw std::runtime_error("brae: fillAtmWallZ0: the per-patch z0 lists do not match the patches");
+    }
+    bool any = false;
+    std::vector<label> on;
+    std::vector<scalar> z0;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (!isTurbWallPatch(fvp, pi, wfPatch))
+        {
+            continue;
+        }
+        const std::vector<scalar>& zp = z0PerPatch[pi];
+        if (!zp.empty() && static_cast<label>(zp.size()) != fvp[pi].size)
+        {
+            throw std::runtime_error("brae: fillAtmWallZ0: patch " + fvp[pi].name + " carries "
+                                     + std::to_string(zp.size()) + " z0 values for " + std::to_string(fvp[pi].size)
+                                     + " faces");
+        }
+        for (label i = 0; i < fvp[pi].size; ++i)
+        {
+            on.push_back(zp.empty() ? 0 : 1);
+            z0.push_back(zp.empty() ? scalar(0) : zp[static_cast<std::size_t>(i)]);
+            any = any || !zp.empty();
+        }
+    }
+    if (static_cast<int>(on.size()) != w.nWF)
+    {
+        throw std::runtime_error("brae: fillAtmWallZ0: " + std::to_string(on.size()) + " wall faces against the wall data's "
+                                 + std::to_string(w.nWF) + "; the two walks disagree on what a wall is");
+    }
+    if (!any)
+    {
+        return;
+    }
+    w.wfAtm.copyFrom(on);
+    w.wfAtmZ0.copyFrom(z0);
 }
 
 // epsilonWallFunction near-wall values: eps0 = (1/nWall) Cmu^.75 k^1.5/(kappa y); G0 = (1/nWall)(nutw+nu)*
@@ -929,6 +989,25 @@ void deviceBoundaryNutLaw(
     const DeviceBuffer<scalar>& nutCell,
     scalar                      nu,
     const NutWallLawCase&       law,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile);
+
+// nutTabulatedWallFunction: the wall faces' nut from nutTabulatedValue, u+ read from the table (data, `table` its shape) at
+// Re = |U_cell - U_wall| y/nu_w, |snGrad U| = |U_cell - U_wall| deltaCoeffs; every other face as deviceBoundaryNutLaw
+// leaves it. A Re the table refuses stops the run as OpenFOAM's interpolateLog10 does (tableName names it).
+void deviceBoundaryNutTabulated(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const UPlusTableCase&       table,
+    const DeviceBuffer<scalar>& data,
+    const std::string&          tableName,
     DeviceBuffer<scalar>&       nutBnd,
     const DeviceBuffer<scalar>* nuFace,
     const DeviceBuffer<scalar>* nutFile);

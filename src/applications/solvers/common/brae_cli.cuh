@@ -333,10 +333,14 @@ inline std::vector<Capability> capabilities()
         // ...and the heat-addition inlet, on T under rhoSimpleFoam's default path
         const bool heatAddition = t == "outletMappedUniformInletHeatAddition";
         if (heatAddition) note = "on T only; refused by the other solvers";
+        // the wall functions DeviceSimpleSolver's closures set (WallFunctionScope in the three drivers it runs)
+        const bool wallFnScoped = isDeviceSimpleWallFunction(t);
+        if (wallFnScoped) note = "set by the closure of simpleFoam, pimpleFoam and rhoSimpleFoam; refused by the other "
+                                 "solvers";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
                         refused ? "" : (advFamily ? "pimpleFoam interFoam rhoCentralFoam"
                                         : (synthetic ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
-                                                     : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam"
+                                                     : ((mappedFamily || wallFnScoped) ? "simpleFoam pimpleFoam rhoSimpleFoam"
                                                                      : (heatAddition ? "rhoSimpleFoam"
                                                                                      : ((thermal || maxwell)
                                                                                             ? "rhoSimpleFoam rhoCentralFoam"
@@ -913,13 +917,16 @@ inline int checkCommand(int argc, char** argv)
                                             || field != "U"))
                                     || (t.second == "outletMappedUniformInletHeatAddition"
                                         && (app != "rhoSimpleFoam" || field != "T"));
+                // the wall functions DeviceSimpleSolver's closures set: built only under its three drivers (WallFunctionScope)
+                const bool wallFnScoped = isDeviceSimpleWallFunction(t.second)
+                                       && app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam";
                 // the thermal conditions: built only where the driver recomputes them (thermalPatchesCarried)
                 const bool thermal = isThermalPatchType(t.second)
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T");
                 // ...and maxwellSlipU, on U where rhoSimpleFoam's driver recomputes it or rhoCentralFoam builds its own
                 const bool maxwell = t.second == "maxwellSlipU"
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "U");
-                if (!known || always || frozen || advective || thermal || maxwell)
+                if (!known || always || frozen || advective || thermal || maxwell || wallFnScoped)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
@@ -931,6 +938,7 @@ inline int checkCommand(int argc, char** argv)
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
+                                              : wallFnScoped ? " is ported under simpleFoam, pimpleFoam and rhoSimpleFoam only"
                                                        : " is built once and never updated by simpleFoam"));
             }
         }

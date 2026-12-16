@@ -1817,6 +1817,23 @@ private:
     // relative flux is not touched. CONTROL BRAE_CONTROL_DIVU_RELATIVE_FLUX=1: false, the relative flux's, as before.
     bool absoluteDivU(DeviceBuffer<scalar>& divU);
     std::vector<label> patchStart_;   // DeviceBoundary face offset per patch
+    // kLowReWallFunction on k (updateKLowReWall): each such face's index among the boundary faces, its coefficients and its
+    // wall distance, and the patches they come from; empty when no k patch carries one
+    // nutTabulatedWallFunction's u+ values (ctl_.nutTableData), uploaded at the first wall-nut evaluation
+    DeviceBuffer<scalar>         nutTableData_;
+    // nutkRoughWallFunction (applyNutkRoughWall): each such face's index among the boundary faces and its entries
+    DeviceBuffer<label>             nutkRoughFace_;
+    DeviceBuffer<NutkRoughFaceCase> nutkRoughCo_;
+    void applyNutkRoughWall(DeviceBuffer<scalar>& nutBnd);
+    DeviceBuffer<label>          kLowReFace_;
+    DeviceBuffer<KLowReWallCase> kLowReCo_;
+    DeviceBuffer<scalar>         kLowReY_;
+    std::vector<std::pair<std::size_t, KLowReWallCase>> kLowRePatches_;
+    void setKLowReWallY(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
+    void updateKLowReWall(DeviceBuffer<scalar>* stored);
     DeviceBuffer<scalar> nutBndFile_;   // nut's own boundaryField (OF reads nut_b from here, not cells)
     SpaldingFaceControls spaldingControls_;   // each nutUSpaldingWallFunction patch's own tolerance and maxIter, per boundary face
     bool hasNutCalc_ = false;
