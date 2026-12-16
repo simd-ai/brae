@@ -550,13 +550,3 @@ JumpCyclicSpec s fileJump  # fixedJump's input: read on Kind::Fixed only; the po
 JumpCyclicSpec s hasJump  # same: read on Kind::Fixed only
 JumpCyclicSpec s table  # uniformJump's table: read on Kind::Uniform only; the porous site never reads it
 JumpCyclicSpec s hasTable  # same: read on Kind::Uniform only
-
-# the coupled thermal conditions' neighbour inputs (unit TBAF): only rhoSimpleFoam's energy assembly reads them
-# (device_simple_foam.cu, updateThermalPatches); rhoCentralFoam's thermal update (rhoCentralStep.cu) leaves them null
-# because the five coupled types never reach it: its T is refused by name for each of them (thermalRefusal,
-# fv_patch_field.cuh) and a mappedWall or mappedPatch mesh patch before that (rhoCentralControls.cu)
-ThermalPatchInputs in nbr  # rhoCentralFoam refuses the coupled thermal conditions by name (thermalRefusal)
-ThermalPatchInputs in TcNbr  # same: read only by the coupled kinds
-ThermalPatchInputs in alphaEffNbr  # same: read only by the coupled kinds
-ThermalPatchInputs in deltaCoeffsNbr  # same: read only by the coupled kinds
-ThermalPatchInputs in TbNbr  # same: read only by thermalBaffle1D

@@ -1078,6 +1078,36 @@ public:
                 throw std::runtime_error("brae rhoCentralFoam: T's mixed faces carry no valueFraction or refGrad on the "
                                          "device boundary.");
             thermal_ = cs.thermal;
+            // ...and, after every patch's own, each coupled condition's neighbour's face cells in the neighbour patch's
+            // face order, which its face map (nbrMap, nearestPatchFace) reads them by (resolveThermalPairs)
+            for (ThermalPatch& tp : thermal_)
+            {
+                if (!isCoupledThermalKind(tp.kind))
+                {
+                    continue;
+                }
+                if (tp.nbrThermal < 0
+                    || static_cast<std::size_t>(tp.nbrThermal) >= thermal_.size()
+                    || tp.nbrOffset + tp.nbrFaces > nB
+                    || tp.nbrMap.size() != static_cast<std::size_t>(tp.nFaces))
+                {
+                    throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' (" + tp.type + "): the "
+                                             "pair it samples was not resolved before the thermal conditions were bound.");
+                }
+                for (const label j : tp.nbrMap)
+                {
+                    if (j < 0 || j >= tp.nbrFaces)
+                    {
+                        throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' (" + tp.type + "): its "
+                                                 "face map points outside the neighbour patch.");
+                    }
+                }
+                tp.nbrCellOff = static_cast<label>(cells.size());
+                for (label j = 0; j < tp.nbrFaces; ++j)
+                {
+                    cells.push_back(cs.bCell[static_cast<std::size_t>(tp.nbrOffset + j)]);
+                }
+            }
             thermalCells_.copyFrom(cells);
             // externalWallHeatFluxTemperature's faces: T does not fix its value there (TfixesValue_ 0, from the
             // factory's patch), and e_b is mixedEnergy's blend (patchKernel, mixedEnergyFace)
@@ -1525,11 +1555,15 @@ public:
         const scalar CpByCpv = gasGamma(g);
         bool ioMoved = false;
         std::size_t cellOff = 0;
-        for (ThermalPatch& tp : thermal_)
+        // each coupled patch's T as its evaluate in this pass leaves it, for a later patch of its pair to read
+        std::vector<std::vector<scalar>> evaluated(thermal_.size());
+        for (std::size_t k = 0; k < thermal_.size(); ++k)
         {
+            ThermalPatch& tp = thermal_[k];
             const std::size_t off = static_cast<std::size_t>(tp.bndOffset);
             const std::size_t n = static_cast<std::size_t>(tp.nFaces);
             const std::vector<scalar> aEff(n, CpByCpv*(alpha + scalar(0)));
+            const std::size_t ownCellOff = cellOff;
             ThermalPatchInputs in;
             in.Tb = Tb.data() + off;
             in.Tc = TcAll.data() + cellOff;
@@ -1546,8 +1580,56 @@ public:
             in.deltaT = deltaT;
             in.timeIndex = pfIndex_;
             cellOff += n;
+            // the coupled conditions read the other patch of their pair, mapped face by face (mappedPatchBase::
+            // distribute): its face cells' T (patchInternalField, here the cells this update runs on), its alphaEff and
+            // deltaCoeffs (its kappa(), KDelta; alphaEff the laminar constant above on every face), and its T on the
+            // patch (thermalBaffle1D's nbrTp, thermalBaffle1DFvPatchScalarField.C:378-380). That last is the neighbour's
+            // evaluate in THIS pass where the neighbour comes first in patch order: e's patches update one after the
+            // other, at :265 (GeometricBoundaryField::evaluate) and at the matrix's construction (fvMatrix.C:396,
+            // GeometricBoundaryField::updateCoeffs), and mixedEnergy's update evaluates T's patch before the next patch
+            // runs (mixedEnergyFvPatchScalarField.C:118); otherwise it is the T_b the neighbour's last evaluate left
+            // (F.TB: the previous pass's, the file's value before the first). CONTROLS:
+            // BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE=1 reads this side's own values in place of the neighbour's (the
+            // sampling's fail-proof); BRAE_CONTROL_THERMAL_BAFFLE_NEIGHBOUR_LAST_ITERATION=1 reads the neighbour's T_b
+            // as its last evaluate left it whatever the order
+            std::vector<scalar> TcNbr;
+            std::vector<scalar> aNbr;
+            std::vector<scalar> dcNbr;
+            std::vector<scalar> TbNbr;
+            if (isCoupledThermalKind(tp.kind))
+            {
+                static const bool ownSide = std::getenv("BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE") != nullptr;
+                static const bool lastIteration =
+                    std::getenv("BRAE_CONTROL_THERMAL_BAFFLE_NEIGHBOUR_LAST_ITERATION") != nullptr;
+                const std::size_t nk = static_cast<std::size_t>(tp.nbrThermal);
+                const std::size_t noff = static_cast<std::size_t>(tp.nbrOffset);
+                const std::size_t nn = static_cast<std::size_t>(tp.nbrFaces);
+                const bool fresh = nk < k && !lastIteration && evaluated[nk].size() == nn;
+                TcNbr.resize(n);
+                aNbr.resize(n);
+                dcNbr.resize(n);
+                TbNbr.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const std::size_t j = static_cast<std::size_t>(tp.nbrMap[i]);
+                    const scalar TbN = fresh ? evaluated[nk][j] : Tb[noff + j];
+                    TcNbr[i] = ownSide ? TcAll[ownCellOff + i] : TcAll[static_cast<std::size_t>(tp.nbrCellOff) + j];
+                    aNbr[i] = CpByCpv*(alpha + scalar(0));
+                    dcNbr[i] = ownSide ? dc[off + i] : dc[noff + j];
+                    TbNbr[i] = ownSide ? Tb[off + i] : TbN;
+                }
+                in.nbr = &thermal_[nk];
+                in.TcNbr = TcNbr.data();
+                in.alphaEffNbr = aNbr.data();
+                in.deltaCoeffsNbr = dcNbr.data();
+                in.TbNbr = TbNbr.data();
+            }
             ThermalPatchCoeffs c;
             thermalPatchCoeffs(tp, in, c);
+            if (isCoupledThermalKind(tp.kind))
+            {
+                evaluated[k] = thermalEvaluate(c, in, n);
+            }
             const bool ioKind = tp.kind == ThermalPatchKind::inletOutletTotalTemperature;
             for (std::size_t i = 0; i < n; ++i)
             {

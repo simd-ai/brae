@@ -267,7 +267,8 @@ struct Case
     bool Tgradient = false, Tmixed = false;
     // the thermal conditions on T (thermal_patch_fields.cuh): wallHeatTransfer, externalWallHeatFluxTemperature,
     // lumpedMassWallTemperature and totalFlowRateAdvectiveDiffusive (mixed, in Tmixed), inletOutletTotalTemperature (an
-    // inletOutlet, in ioT), each with its first face in the flat boundary arrays. The CUDA arm recomputes them where
+    // inletOutlet, in ioT), each with its first face in the flat boundary arrays; and the coupled ones of unit TBAF
+    // (mixed, in Tmixed), each with its pair resolved (thermal_coupling.cuh). The CUDA arm recomputes them where
     // OpenFOAM's updateCoeffs runs; the host reference refuses them
     std::vector<ThermalPatch> thermal;
     // flowRateInletVelocity on U, the volumetric form: the CUDA arm sets its value at the first U.correctBC (:232)

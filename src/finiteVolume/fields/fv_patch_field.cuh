@@ -7347,8 +7347,9 @@ inline std::string thermalRefusal(const std::string& t)
 {
     const std::string coupled = "it couples T to the other side of a baffle through mappedPatchBase, the neighbour's T "
                                 "and kappa sampled across the pair at every update; only rhoSimpleFoam's default path "
-                                "samples that neighbour in its energy (on T, the pair in one mesh), and a sampleRegion "
-                                "of another mesh is a multi-region solver's (chtMultiRegionFoam)";
+                                "and rhoCentralFoam's CUDA arm sample that neighbour in their energy (on T, the pair in "
+                                "one mesh), and a sampleRegion of another mesh is a multi-region solver's "
+                                "(chtMultiRegionFoam)";
     if (t == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
         || t == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
     {
@@ -7398,8 +7399,8 @@ inline bool isThermalPatchType(const std::string& t)
 }
 
 // THE COUPLED THERMAL CONDITIONS OF UNIT TBAF on T: each samples the other side of a baffle pair at every update of T's
-// patches (thermal_patch_fields.cuh). Kept apart from isThermalPatchType, whose members rhoCentralFoam takes from the
-// factory (rhoCentralControls.cu sharedThermalT): only rhoSimpleFoam's default path carries these, inside a
+// patches (thermal_patch_fields.cuh). Kept apart from isThermalPatchType: only rhoSimpleFoam's default path and
+// rhoCentralFoam's CUDA arm (rhoCentralControls.cu sharedThermalT, thermal_coupling.cuh) carry these, inside a
 // ThermalCouplingScope, and everywhere else the factory refuses them with thermalRefusal's reason, as before.
 inline bool isThermalCouplingType(const std::string& t)
 {
@@ -9022,8 +9023,9 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "smoluchowskiJumpT",
         // ...and its velocity slip on U, here for rhoSimpleFoam (MaxwellSlipScope); rhoCentralFoam builds its own
         "maxwellSlipU",
-        // ...and the coupled ones (unit TBAF), built only under rhoSimpleFoam's default path on T (thermalCouplingCarried),
-        // and fixedRho on its rho (fixedRhoCarried); refused elsewhere with thermalRefusal's reason
+        // ...and the coupled ones (unit TBAF), built only under rhoSimpleFoam's default path and rhoCentralFoam's CUDA arm
+        // on T (thermalCouplingCarried), and fixedRho on rhoSimpleFoam's rho (fixedRhoCarried); refused elsewhere with
+        // thermalRefusal's reason
         "compressible::thermalBaffle1D<hConstSolidThermoPhysics>", "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
         "compressible::turbulentTemperatureCoupledBaffleMixed", "compressible::turbulentTemperatureRadCoupledMixed",
         "humidityTemperatureCoupledMixed", "fixedRho",
@@ -12529,7 +12531,9 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // TemperatureCoupledBaffleMixedFvPatchScalarField.C:146-158, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C
     // :300-310, humidityTemperatureCoupledMixedFvPatchScalarField.C:319-328), 0 for thermalBaffle1D (thermalBaffle1D
     // FvPatchScalarField.C:130-140). A written restart's refValue, refGradient and valueFraction (readMixedEntries) are not
-    // read: rhoSimpleFoam reads none of them before the first update replaces all three, and the value is the file's.
+    // read: neither rhoSimpleFoam nor rhoCentralFoam reads them before the first update replaces all three (rhoCentral
+    // Foam.C:265 is T's first update in a step, and nothing before it reads e's or T's coefficients), and the value is
+    // the file's.
     if (isThermalCouplingType(d.type) && thermalCouplingCarried())
     {
         if constexpr (std::is_same_v<T, scalar>)

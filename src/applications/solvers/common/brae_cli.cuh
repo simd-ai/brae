@@ -328,10 +328,11 @@ inline std::vector<Capability> capabilities()
         const bool thermal = isThermalPatchType(t);
         if (thermal) note = "on T only, recomputed where the energy equation updates T's patches; refused by the other "
                             "solvers";
-        // the coupled thermal conditions and fixedRho: rhoSimpleFoam's default path only (thermalCouplingCarried,
-        // fixedRhoCarried)
-        if (isThermalCouplingType(t)) note = "on T under rhoSimpleFoam only, the baffle pair in one mesh; refused by the "
-                                             "other solvers";
+        // the coupled thermal conditions: rhoSimpleFoam's default path and rhoCentralFoam's CUDA arm
+        // (thermalCouplingCarried); fixedRho: rhoSimpleFoam's default path only (fixedRhoCarried)
+        const bool coupledThermal = isThermalCouplingType(t);
+        if (coupledThermal) note = "on T only, the baffle pair in one mesh; rhoCentralFoam on a laminar case; refused by "
+                                   "the other solvers";
         if (t == "fixedRho") note = "on rho under rhoSimpleFoam only, its value held; refused by the other solvers";
         // maxwellSlipU: recomputed at U's updates by rhoSimpleFoam's driver; rhoCentralFoam builds its own
         const bool maxwell = t == "maxwellSlipU";
@@ -387,6 +388,7 @@ inline std::vector<Capability> capabilities()
                         refused ? "" : (swirl ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : openingBaffle ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : alphatThermal ? "rhoSimpleFoam rhoCentralFoam"
+                                     : coupledThermal ? "rhoSimpleFoam rhoCentralFoam"
                                      : simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : pid ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : (wallFnInter && wallFnCentral)
@@ -990,8 +992,10 @@ inline int checkCommand(int argc, char** argv)
                 // the thermal conditions: built only where the driver recomputes them (thermalPatchesCarried)
                 const bool thermal = isThermalPatchType(t.second)
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T");
-                // ...and the coupled thermal conditions on T and fixedRho on rho, under rhoSimpleFoam only
-                const bool coupledThermal = (isThermalCouplingType(t.second) && (app != "rhoSimpleFoam" || field != "T"))
+                // ...and the coupled thermal conditions on T, under rhoSimpleFoam and rhoCentralFoam, and fixedRho on rho,
+                // under rhoSimpleFoam only
+                const bool coupledThermal = (isThermalCouplingType(t.second)
+                                             && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T"))
                                          || (t.second == "fixedRho" && (app != "rhoSimpleFoam" || field != "rho"));
                 // ...and maxwellSlipU, on U where rhoSimpleFoam's driver recomputes it or rhoCentralFoam builds its own
                 const bool maxwell = t.second == "maxwellSlipU"
@@ -1026,8 +1030,10 @@ inline int checkCommand(int argc, char** argv)
                                                             "the synthetic-turbulence inlets: "
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
-                                              : coupledThermal ? " is ported under rhoSimpleFoam only (the coupled "
-                                                                 "thermal conditions on T, fixedRho on rho)"
+                                              : coupledThermal ? (t.second == "fixedRho"
+                                                                      ? " is ported for rho under rhoSimpleFoam only"
+                                                                      : " is ported for T under rhoSimpleFoam and "
+                                                                        "rhoCentralFoam only")
                                               : alphatThermal ? " is ported for alphat under rhoSimpleFoam and "
                                                                 "rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
