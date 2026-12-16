@@ -1989,7 +1989,9 @@ InterFields buildInterFields(const std::string&          caseDir,
                                     }));
         // ...and fixedShearStress, fluxCorrectedVelocity and pressurePIDControlInletVelocity, whose updates the device
         // loop's U hook makes (inter_velocity_updates_cpp.cuh); the host loop refuses them at its start
-        GenericUpdateScope updated(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesPressurePIDControl);
+        // ...and swirlFanVelocity, whose jump the device loop's U hook forms from p_rgh (InterSwirlFan)
+        GenericUpdateScope updated(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesPressurePIDControl
+                                   | carriesSwirlFanVelocity);
         f.U = buildField<vector>(UData, patches, nC);
     }
     seedFreestreamValueFraction(f.U.boundary);
@@ -2064,6 +2066,28 @@ InterFields buildInterFields(const std::string&          caseDir,
             throw;
         }
         patchExpressionsEvaluated() = exprBefore;
+    }
+    for (const PatchFieldData<scalar>& pd : prghData.boundary)
+    {
+        const bool jumpType = pd.type == "fan" || pd.type == "fixedJump" || pd.type == "uniformJump"
+                           || pd.type == "porousBafflePressure";
+        if (!jumpType || !pd.hasValue)
+        {
+            continue;
+        }
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            if (patches[pi].name != pd.name)
+            {
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(patches[pi].size);
+            std::vector<scalar> v = pd.valueUniform ? std::vector<scalar>(n, pd.uniformValue) : pd.values;
+            if (v.size() == n)
+            {
+                f.prghJumpStartValues.push_back({static_cast<label>(pi), std::move(v)});
+            }
+        }
     }
     // the coded patches of U and p_rgh and the expression patches of p_rgh: what each one's updates run, from the field
     // files' text. A patch whose type comes from an entry not keyed by its own name (a pattern, a group) is refused: the
@@ -2624,6 +2648,11 @@ InterFields buildInterFields(const std::string&          caseDir,
             if (const std::vector<scalar>* j = f.p_rgh.boundary[pi]->coupledJump())
             {
                 f.p_rgh.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(*j);
+            }
+            // ...and a swirlFanVelocity's on U (the owner's `jump`, SwirlFanCoupledPatchField)
+            if (const std::vector<vector>* j = f.U.boundary[pi]->coupledJump())
+            {
+                f.U.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(*j);
             }
         }
         f.p_rgh.evaluateBoundary();

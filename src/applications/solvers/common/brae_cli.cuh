@@ -351,8 +351,13 @@ inline std::vector<Capability> capabilities()
                         "rhoCentralFoam";
         const bool rotatingPiov = t == "rotatingPressureInletOutletVelocity";
         if (rotatingPiov) note = "on U only, a constant omega; refused by rhoCentralFoam";
+        // swirlFanVelocity: its jump formed by DeviceSimpleSolver (simpleFoam, pimpleFoam) and interFoam (GenericUpdateScope)
+        const bool swirl = t == "swirlFanVelocity";
+        if (swirl) note = "on U only: a 2-D case whose swirl lies along the empty direction, over a translational cyclic; "
+                          "refused by rhoSimpleFoam and rhoCentralFoam";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
-                        refused ? "" : (simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
+                        refused ? "" : (swirl ? "simpleFoam pimpleFoam interFoam"
+                                     : simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : pid ? "simpleFoam pimpleFoam interFoam"
                                      : wallFnInter ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : rotatingPiov ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
@@ -945,7 +950,10 @@ inline int checkCommand(int argc, char** argv)
                 // ...and maxwellSlipU, on U where rhoSimpleFoam's driver recomputes it or rhoCentralFoam builds its own
                 const bool maxwell = t.second == "maxwellSlipU"
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "U");
-                if (!known || always || frozen || advective || thermal || maxwell || wallFnScoped)
+                // ...and swirlFanVelocity, on U where its jump is formed (carriesSwirlFanVelocity)
+                const bool swirl = t.second == "swirlFanVelocity"
+                                && ((app != "simpleFoam" && app != "pimpleFoam" && app != "interFoam") || field != "U");
+                if (!known || always || frozen || advective || thermal || maxwell || wallFnScoped || swirl)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
@@ -957,6 +965,7 @@ inline int checkCommand(int argc, char** argv)
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
+                                              : swirl ? " is ported for U under simpleFoam, pimpleFoam and interFoam only"
                                               : wallFnScoped ? (t.second == "nutTabulatedWallFunction"
                                                                     ? " is ported under simpleFoam, pimpleFoam and "
                                                                       "rhoSimpleFoam only"

@@ -796,8 +796,10 @@ void deviceGradU(
             deviceCopy(cz, memo.gz[i]);
             if (ami && ami->n) { if (ami->rotational) deviceAmiAddGradRot(*ami, *Uc[i], amiURot[i], dm.V, cx, cy, cz);
                                  else interfaceAddGrad(*ami, *Uc[i], dm.V, cx, cy, cz); }
+            // a jump on U (swirlFanVelocity) is subtracted from the neighbour half of the face value, as
+            // jumpCyclicFvPatchField::patchNeighbourField does (jumpCyclicFvPatchField.C:95-128)
             if (cyc && cyc->n) { if (cyc->rotational) deviceCyclicAddGradRot(*cyc, Ux, Uy, Uz, i, dm.V, cx, cy, cz);
-                                 else interfaceAddGrad(*cyc, *Uc[i], dm.V, cx, cy, cz); }
+                                 else deviceCyclicAddGrad(*cyc, *Uc[i], dm.V, cx, cy, cz, cyc->uJumpCmpt(i)); }
             gx = &cx; gy = &cy; gz = &cz;
         }
         // async D2D on the per-thread stream (ordered before the consumer kernel): a plain cudaMemcpy here would

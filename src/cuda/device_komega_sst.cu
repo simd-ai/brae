@@ -1172,6 +1172,12 @@ void deviceCellLimitGradU(
         if (cyc && cyc->n > 0)
         {
             deviceCyclicNbrValue(*cyc, *U[j], Ux, Uy, Uz, j, cycNbr);
+            // ...less a jump on U (swirlFanVelocity): the range reads patchNeighbourField (cellLimitedGrad.C:132-134,
+            // jumpCyclicFvPatchField.C:95-128)
+            if (cyc->uJumpCmpt(j))
+            {
+                deviceAxpy(scalar(-1), *cyc->uJumpCmpt(j), cycNbr);
+            }
             ifs[nIfs++] = { cyc->n, cyc->ownCell.data(), cycNbr.data(),
                             cyc->dOwnX.data(), cyc->dOwnY.data(), cyc->dOwnZ.data() };
         }

@@ -590,10 +590,14 @@ try
     // rotatingPressureInletOutletVelocity's directionMixed value from its refValue (deviceUpdatePressureInletOutletVelocity),
     // and pressurePIDControlInletVelocity's controller (updatePIDControlU),
     // so the factory is told this driver builds them
+    // ...and swirlFanVelocity's jump (updateSwirlJump), on a static mesh: on a moving one Uf's face values cross the pair
+    // without it (device_simple_foam.cu, the Uf face values), which is not carried
+    const bool swirlCarried = !(meshMotion.active || vclMotion.active);
     GeometricField<vector> U = [&]()
     {
         GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
-                                   | carriesRotatingPiov | carriesPressurePIDControl);
+                                   | carriesRotatingPiov | carriesPressurePIDControl
+                                   | (swirlCarried ? carriesSwirlFanVelocity : 0u));
         return buildField<vector>(UFd, fvp, nC);
     }();
     U.evaluateBoundary();
@@ -802,6 +806,8 @@ try
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                               (ctl.turbulent && !ctl.les) ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa && !ctl.les) ? &tf.eps : nullptr,
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
+    // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
+    solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
     solver.setDdtCorr(ddtCorrOn);
 
     // Maxwell viscoelastic stress: sigma is a TRANSPORTED symmTensor field with its own initial
@@ -1152,7 +1158,8 @@ try
                 GeometricField<vector> U0f = [&]()
                 {
                     GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress
-                                               | carriesFluxCorrectedVelocity | carriesRotatingPiov | carriesPressurePIDControl);
+                                               | carriesFluxCorrectedVelocity | carriesRotatingPiov | carriesPressurePIDControl
+                                               | (swirlCarried ? carriesSwirlFanVelocity : 0u));
                     return buildField<vector>(U0d, fvp, nC);
                 }();
                 r.U0 = U0f.internal;
@@ -1634,8 +1641,15 @@ try
         }
         const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
         const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
+        // ...and a swirlFanVelocity pair its evaluated value, the owner's jump and entries (writeSwirlFanPatchEntry)
+        const auto swirlU = solver.swirlPatchValues(fvp);
+        for (const auto& se : solver.swirlWriteEntries(precision))
+        {
+            codedU[se.first] += se.second;
+        }
         writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,
-                      codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
+                      codedU.empty() ? nullptr : &codedU, nullptr, swirlU.empty() ? nullptr : &swirlU,
+                      amiU.empty() ? nullptr : &amiU);
         // a fan pair's patches carry their own jump and evaluated value (writeFanPatchEntry)
         const auto fanP = solver.fanPatchValues(fvp);
         // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as

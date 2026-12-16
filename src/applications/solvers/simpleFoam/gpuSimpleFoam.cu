@@ -576,7 +576,7 @@ int main(int argc, char** argv)
         GeometricField<vector> U = [&]()
         {
             GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
-                                       | carriesRotatingPiov | carriesPressurePIDControl);
+                                       | carriesRotatingPiov | carriesPressurePIDControl | carriesSwirlFanVelocity);
             return buildField<vector>(UFd, fvp, nC);
         }();
         std::vector<DeviceSimpleSolver::NormalRamp> normalRamps;
@@ -757,6 +757,8 @@ int main(int argc, char** argv)
                                   ctl.turbulent ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa) ? &tf.eps : nullptr, ctl.turbulent ? &tf.nut : nullptr,
                                   ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr,
                                   phiWasRead);
+        // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
+        solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
         // ...and a restart's cyclic interface flux, as gpuPimpleFoam puts it back: the constructor rebuilds the pair's flux
         // from U (right for a fresh start), where OpenFOAM's createPhi reads the written one (READ_IF_PRESENT), the
         // conservative flux the previous run ended with. MEASURED on the bc rows' cyclic baffle, simpleFoam restarted at
@@ -1049,8 +1051,15 @@ int main(int argc, char** argv)
             }
             const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
             const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
+            // ...and a swirlFanVelocity pair its evaluated value, the owner's jump and entries (writeSwirlFanPatchEntry)
+            const auto swirlU = solver.swirlPatchValues(fvp);
+            for (const auto& se : solver.swirlWriteEntries(precision))
+            {
+                codedU[se.first] += se.second;
+            }
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,
-                          codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
+                          codedU.empty() ? nullptr : &codedU, nullptr, swirlU.empty() ? nullptr : &swirlU,
+                          amiU.empty() ? nullptr : &amiU);
             // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
             // fixedGradientFvPatchField::write orders them and as the transient driver writes it (#126). Without it a
             // restart, OpenFOAM's or brae's, begins from the face cells' value and a zero gradient: the dictionary

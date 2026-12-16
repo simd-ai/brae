@@ -393,6 +393,29 @@ struct PatchFieldData
     std::string    fanMode;
     bool           fanNonDimensional = false;
     std::string    fanUnsupported;
+    // swirlFanVelocity (swirlFanVelocityFvPatchField.C:144-176): the names of phi, p and rho (getOrDefault), origin (a
+    // vector, defaulting to the patch's area-weighted centre), rpm (a Function1 of time, read on the owner side), fanEff
+    // (1), rEff, rInner, rOuter (0) and useRealRadius (false); and fixedJump's vector `jump` (MUST_READ on the owner side,
+    // fixedJumpFvPatchField.C:83-88), `uniform` or a `nonuniform` list. rpm is read as `constant <v>`, a bare value, an
+    // inline `table` or `polynomial`; anything else, and fixedJump's relax/jump0/minJump, is named in swirlUnsupported and
+    // refused where the patch is built.
+    std::string    swirlPName = "p";
+    std::string    swirlPhiName = "phi";
+    std::string    swirlRhoName = "rho";
+    vector         swirlOrigin{0, 0, 0};
+    bool           hasSwirlOrigin = false;
+    Function1      swirlRpm;
+    bool           hasSwirlRpm = false;
+    scalar         swirlFanEff = 1;
+    scalar         swirlREff = 0;
+    scalar         swirlRInner = 0;
+    scalar         swirlROuter = 0;
+    bool           swirlUseRealRadius = false;
+    bool           hasSwirlJump = false;
+    bool           swirlJumpUniform = true;
+    vector         swirlJumpUniformValue{0, 0, 0};
+    std::vector<vector> swirlJumpValues;
+    std::string    swirlUnsupported;
     bool           hasPrghP     = false;
     scalar         prghP        = 0.0;
     std::string    prghPUnsupported;
@@ -674,6 +697,136 @@ inline symmTensor readBareFoamValue<symmTensor>(TokenStream& ts, const std::stri
     t.zz = ts.nextScalar();
     ts.expect(")");
     return t;
+}
+
+// One of swirlFanVelocity's entries (PatchFieldData::swirl*), `key` already taken: the names getOrDefault reads, origin,
+// the scalars, useRealRadius, rpm as Function1<scalar>::New's inline forms (Function1New.C: `constant <v>`, a bare value,
+// `table ((t v) ...)`, `polynomial ((c e) ...)`), and fixedJump's vector `jump`. fixedJump's relax, jump0 and minJump
+// (fixedJumpFvPatchField.C:79-91), and any other rpm form, are named in swirlUnsupported.
+template <typename T>
+inline void readSwirlFanEntry(
+    TokenStream& ts,
+    const std::string& key,
+    PatchFieldData<T>& p)
+{
+    if (key == "p" || key == "phi" || key == "rho")
+    {
+        const std::string w = ts.next();
+        ts.expect(";");
+        if (key == "p")
+        {
+            p.swirlPName = w;
+        }
+        else if (key == "phi")
+        {
+            p.swirlPhiName = w;
+        }
+        else
+        {
+            p.swirlRhoName = w;
+        }
+    }
+    else if (key == "origin")
+    {
+        ts.expect("(");
+        p.swirlOrigin = readBareFoamValue<vector>(ts, "(");
+        ts.expect(";");
+        p.hasSwirlOrigin = true;
+    }
+    else if (key == "fanEff" || key == "rEff" || key == "rInner" || key == "rOuter")
+    {
+        const scalar v = ts.nextScalar();
+        ts.expect(";");
+        if (key == "fanEff")
+        {
+            p.swirlFanEff = v;
+        }
+        else if (key == "rEff")
+        {
+            p.swirlREff = v;
+        }
+        else if (key == "rInner")
+        {
+            p.swirlRInner = v;
+        }
+        else
+        {
+            p.swirlROuter = v;
+        }
+    }
+    else if (key == "useRealRadius")
+    {
+        p.swirlUseRealRadius = ofSwitchToken(ts.next(), "useRealRadius");
+        ts.expect(";");
+    }
+    else if (key == "rpm")
+    {
+        std::string w = ts.next();
+        if (w == "constant")
+        {
+            w = ts.next();
+        }
+        if (isFoamNumber(w))
+        {
+            p.swirlRpm = Function1::constant(foamReadScalar(w));
+            p.hasSwirlRpm = true;
+            ts.expect(";");
+        }
+        else if ((w == "table" || w == "polynomial") && ts.peek() != ";")
+        {
+            if (ts.peek() != "(")
+            {
+                ts.next();   // a leading count
+            }
+            ts.expect("(");
+            std::vector<std::pair<scalar, scalar>> pts;
+            while (ts.peek() != ")")
+            {
+                ts.expect("(");
+                const scalar a = ts.nextScalar();
+                const scalar b = ts.nextScalar();
+                ts.expect(")");
+                pts.emplace_back(a, b);
+            }
+            ts.expect(")");
+            ts.expect(";");
+            p.swirlRpm = (w == "table") ? Function1::table(std::move(pts)) : Function1::polynomial(std::move(pts));
+            p.hasSwirlRpm = true;
+        }
+        else
+        {
+            p.swirlUnsupported = "`rpm " + w + " ...`, a Function1 other than a constant, an inline table or a polynomial";
+            if (!skipToSemicolon(ts))
+            {
+                ts.expect(";");
+            }
+        }
+    }
+    else if (key == "jump")
+    {
+        if (ts.peek() != "uniform" && ts.peek() != "nonuniform")
+        {
+            p.swirlUnsupported = "a `jump` that is neither `uniform <vector>` nor a `nonuniform` list";
+            if (!skipToSemicolon(ts))
+            {
+                ts.expect(";");
+            }
+            return;
+        }
+        readUniformOrList(ts, p.swirlJumpUniform, p.swirlJumpUniformValue, p.swirlJumpValues);
+        ts.expect(";");
+        p.hasSwirlJump = true;
+    }
+    else
+    {
+        // relax, jump0, minJump
+        p.swirlUnsupported = "`" + key + "`, fixedJump's relaxation or floor of the jump (fixedJumpFvPatchField.C:79-91, "
+                             ":136-213), which is not ported";
+        if (!skipToSemicolon(ts))
+        {
+            ts.expect(";");
+        }
+    }
 }
 
 // A generic-family (U14) Function1 or PatchFunction1 entry in a form constant in time and along the patch:
@@ -1459,6 +1612,16 @@ inline FieldData<T> readField(const std::string& path)
                         p.type = ts.next();
                         ts.expect(";");
                         if (p.type.rfind("atmBoundaryLayer", 0) == 0) p.hasABL = true;
+                    }
+                    // swirlFanVelocity's own entries and fixedJump's vector `jump` (readSwirlFanEntry), taken before the
+                    // generic branches below read `p`, `rho` or `jump` as another condition's
+                    else if (p.type == "swirlFanVelocity"
+                             && (key == "p" || key == "phi" || key == "rho" || key == "origin" || key == "rpm"
+                                 || key == "fanEff" || key == "rEff" || key == "rInner" || key == "rOuter"
+                                 || key == "useRealRadius" || key == "jump" || key == "relax" || key == "jump0"
+                                 || key == "minJump"))
+                    {
+                        readSwirlFanEntry(ts, key, p);
                     }
                     // atmBoundaryLayerInlet* params (from the case's include/ABLConditions, #include-expanded). z0-specific
                     // keys parse always; the generic-named ones (d/kappa/Cmu) only when this is an ABL entry.

@@ -109,6 +109,10 @@ struct InterFields
     GeometricField<vector> U;
     GeometricField<scalar> p_rgh;
     SurfaceScalarField     phi;            // read if present, else linearInterpolate(U) & Sf
+    // p_rgh's `value` from the file on each fan, fixedJump, uniformJump and porousBafflePressure patch that has one, per
+    // patch index: what their constructors read (fixedJumpFvPatchField.C:93-99) and the pair holds until p_rgh's first
+    // evaluate, which a swirlFanVelocity on U reads at the first momentum assembly (swirlFanVelocityFvPatchField.C:43-52)
+    std::vector<std::pair<label, std::vector<scalar>>> prghJumpStartValues;
 
     // --- derived
     std::vector<scalar> alpha2, rho, mu, nu, gh, p;

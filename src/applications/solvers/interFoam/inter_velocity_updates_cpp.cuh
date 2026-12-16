@@ -55,6 +55,11 @@ inline std::pair<std::string, std::string> firstCarriedVelocityPatch(
         {
             return {fvp[pi].name, "pressurePIDControlInletVelocity"};
         }
+        // ...and swirlFanVelocity, whose jump the device loop's U hook forms (inter_driver_device.cu, InterSwirlFan)
+        if (b && b->swirlFanSpec())
+        {
+            return {fvp[pi].name, "swirlFanVelocity"};
+        }
     }
     return {std::string(), std::string()};
 }

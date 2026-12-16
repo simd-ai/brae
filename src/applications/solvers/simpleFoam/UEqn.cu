@@ -167,6 +167,12 @@ void assembleUEqn(
     {
         if (!(in.cyc && in.cyc->n > 0)) return 0;
         deviceCyclicNbrValue(*in.cyc, *(k == 0 ? &Ux : k == 1 ? &Uy : &Uz), Ux, Uy, Uz, k, nbrOut);
+        // ...less a jump on U (swirlFanVelocity): cellLimitedGrad reads patchNeighbourField, the cell across less the
+        // jump (cellLimitedGrad.C:132-134, jumpCyclicFvPatchField.C:95-128)
+        if (in.cyc->uJumpCmpt(k))
+        {
+            deviceAxpy(scalar(-1), *in.cyc->uJumpCmpt(k), nbrOut);
+        }
         ifs[0] = { in.cyc->n, in.cyc->ownCell.data(), nbrOut.data(),
                    in.cyc->dOwnX.data(), in.cyc->dOwnY.data(), in.cyc->dOwnZ.data() };
         return 1;
@@ -177,7 +183,7 @@ void assembleUEqn(
                              DeviceBuffer<scalar>& gz)
     {
         if (!in.cyc || in.cyc->n == 0) return;
-        deviceCyclicAddGrad(*in.cyc, *UForGrad[k], dm.V, gx, gy, gz);
+        deviceCyclicAddGrad(*in.cyc, *UForGrad[k], dm.V, gx, gy, gz, in.cyc->uJumpCmpt(k));
     };
 
     // The terms that sit in a different place in the two assembly orders (MomentumInput::interOrder), as

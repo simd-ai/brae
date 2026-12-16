@@ -1873,6 +1873,55 @@ inline void writeFanPatchEntry(
     os << "    }\n";
 }
 
+// A swirlFanVelocity pair's U entry, in swirlFanVelocityFvPatchField::write's order (swirlFanVelocityFvPatchField.C:253-282
+// over fixedJumpFvPatchField.C:243-271): type and patchType; on the OWNER side its `jump`; `value`, the jump cyclic's
+// evaluate; then the owner's own entries, which the solver formats (swirlFanWriteTail) and hands in as `tail`.
+inline void writeSwirlFanPatchEntry(
+    std::ostream& os,
+    const std::string& name,
+    bool owner,
+    const std::vector<vector>& value,
+    const std::vector<vector>& jump,
+    const std::string* tail)
+{
+    // Field::writeEntry's choice (Field.C:737): `uniform` when every element is equal
+    auto list = [&](const std::vector<vector>& v)
+    {
+        bool same = !v.empty();
+        for (const vector& x : v)
+        {
+            same = same && x.x == v.front().x && x.y == v.front().y && x.z == v.front().z;
+        }
+        if (same)
+        {
+            os << "uniform ";
+            formatFoamValue(os, v.front());
+            os << ";\n";
+        }
+        else
+        {
+            os << "nonuniform " << foamListType(vector{}) << " \n" << v.size() << "\n(\n";
+            writeFoamValues(os, v.data(), v.size(), '\n');
+            os << ")\n;\n";
+        }
+    };
+    os << "    " << name << "\n    {\n";
+    os << "        type            swirlFanVelocity;\n";
+    os << "        patchType       cyclic;\n";
+    if (owner)
+    {
+        os << "        jump            ";
+        list(jump);
+    }
+    os << "        value           ";
+    list(value);
+    if (owner && tail)
+    {
+        os << *tail;
+    }
+    os << "    }\n";
+}
+
 // fixedJump, uniformJump and porousBafflePressure pairs carried by DeviceSimpleSolver (JumpCyclicSpec), in their write()s'
 // order: fixedJumpFvPatchField.C:243-271 (type and patchType; on the OWNER side its `jump`; `value`), then uniformJump's
 // jumpTable on the owner side (uniformJumpFvPatchField.C:128-137), porousBafflePressure's D, I, length and uniformJump on
@@ -2284,6 +2333,20 @@ inline void writeVolField(
                 {
                     writeJumpCyclicPatchEntry(out, p.name, *d, !it->second.second.empty(), it->second.first,
                                               it->second.second);
+                    wroteFan = true;
+                }
+            }
+        }
+        // swirlFanVelocity on U (DeviceSimpleSolver::swirlPatchValues hands its value and the owner's jump in the same slot)
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            if (fanEntries && coupled && d->type == "swirlFanVelocity")
+            {
+                const auto it = fanEntries->find(p.name);
+                if (it != fanEntries->end())
+                {
+                    writeSwirlFanPatchEntry(out, p.name, !it->second.second.empty(), it->second.first, it->second.second,
+                                            extra);
                     wroteFan = true;
                 }
             }

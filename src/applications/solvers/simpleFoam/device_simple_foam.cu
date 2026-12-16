@@ -963,6 +963,144 @@ SimplecSnGrad simplecSnGrad(
             heldStartValuePending_[0] = heldStartUpdatePending_[0];
             heldStartValuePending_[1] = heldStartUpdatePending_[1];
         }
+        // swirlFanVelocity on U (SwirlFanSpec): the pair, its two runs in cyc_'s face order, the geometry calcFanJump reads,
+        // and p's patch values on the pair as p was constructed. CONTROL BRAE_CONTROL_SWIRL_JUMP_IGNORED=1: the jump never
+        // formed, the file's held throughout (the swirl rows' fail-proof).
+        {
+            std::vector<label> start(fvp.size(), -1);
+            std::vector<const CyclicInterface*> byPatch(fvp.size(), nullptr);
+            label off = 0;
+            for (const auto& c : cyclics)
+            {
+                start[static_cast<std::size_t>(c.patch)] = off;
+                byPatch[static_cast<std::size_t>(c.patch)] = &c;
+                off += static_cast<label>(c.faceCells.size());
+            }
+            for (const auto& c : cyclics)
+            {
+                const std::size_t pi = static_cast<std::size_t>(c.patch);
+                const std::size_t ni = static_cast<std::size_t>(c.nbrPatch);
+                const SwirlFanSpec* here = U.boundary[pi]->swirlFanSpec();
+                const SwirlFanSpec* there = U.boundary[ni]->swirlFanSpec();
+                if ((here == nullptr) != (there == nullptr))
+                {
+                    throw std::runtime_error(
+                        "brae: patch '" + fvp[here ? pi : ni].name + "' of U is a swirlFanVelocity and its cyclic neighbour '"
+                        + fvp[here ? ni : pi].name + "' is not. The other side reads the owner's jump through its own "
+                        "class (fixedJumpFvPatchField.C:156-170 refCasts the neighbour); refused rather than apply it to "
+                        "one side.");
+                }
+                // the OWNER side, cyclicPolyPatch::owner(): index() < neighbPatchID()
+                if (!here || c.patch > c.nbrPatch)
+                {
+                    continue;
+                }
+                const std::string who = "brae: swirlFanVelocity on patch '" + fvp[pi].name + "'";
+                const CyclicInterface* nc = byPatch[ni];
+                if (!nc || nc->faceCells.size() != c.faceCells.size() || c.ami || !c.amiOffsets.empty())
+                {
+                    throw std::runtime_error(who + ": its neighbour is not a one-to-one cyclic of the same size, and the "
+                                             "device carries a jump on U across a one-to-one pair only.");
+                }
+                if (!c.translational || cyc_.rotational)
+                {
+                    throw std::runtime_error(who + " sits on a rotational cyclic, whose neighbour velocity turns "
+                                             "(transform(forwardT, ...) in jumpCyclicFvPatchField.C:110-118); the jump "
+                                             "on U is carried across a translational pair only. Refused.");
+                }
+                // the field calcFanJump reads by name (patch().lookupPatchField, swirlFanVelocityFvPatchField.C:43-53):
+                // this solver's pressure is `p` and its flux `phi`, a volumetric one (no division by rho, :55-58)
+                if (here->pName != "p")
+                {
+                    throw std::runtime_error(who + " names `p " + here->pName + "`; this solver's pressure is `p`, the "
+                                             "only one ported here.");
+                }
+                if (here->phiName != "phi")
+                {
+                    throw std::runtime_error(who + " names `phi " + here->phiName + "`; this solver's flux is `phi`, the "
+                                             "only one ported here.");
+                }
+                // GeometricField::relax (operator== of the blend) leaves p's pair the evaluate of the relaxed cells by
+                // a route not verified for the jump cyclics: refused rather than read
+                if (ctl_.pRelax() < 1)
+                {
+                    throw std::runtime_error(who + " reads p's patch values on the pair, and p carries a field "
+                                             "relaxation factor (" + std::to_string(ctl_.pRelax()) + "), whose relaxed "
+                                             "patch values there are not verified. Refused.");
+                }
+                SwirlPair s;
+                s.spec = *here;
+                s.ownPatch = static_cast<label>(pi);
+                s.nbrPatch = static_cast<label>(ni);
+                s.ownStart = start[pi];
+                s.nbrStart = start[ni];
+                s.n = static_cast<label>(c.faceCells.size());
+                s.ownCells = c.faceCells;
+                s.nbrCells = c.nbrFaceCells;
+                s.ownW = c.weights;
+                s.nbrW = nc->weights;
+                swirlFanGeometry(s.spec, fvp[pi], s.tanDir, s.rMag);
+                // THE JUMP REACHES grad(U) AND U's PATCH VALUE HERE, NOT THE MOMENTUM SOURCES. OpenFOAM's H and the
+                // predictor's source take the neighbour less the jump (fvMatrix::addBoundarySource reads
+                // patchNeighbourField, fvMatrix.C:176-220); brae's do not. That is exact for a component U is not solved
+                // in (fvMatrix::H zeroes it, fvMatrix.C:1363-1378; solveSegregated skips it), so the swirl's direction
+                // has to be the mesh's empty one: a 2-D case with the fan's axis and origin in its plane. The bound is
+                // round-off on a unit vector (1e-16 in-plane on the bc_rows fixture).
+                for (label i = 0; i < s.n; ++i)
+                {
+                    const vector& t = s.tanDir[static_cast<std::size_t>(i)];
+                    const scalar cmpt[3] = {t.x, t.y, t.z};
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        if (sd_.valid(k) && std::abs(cmpt[k]) > scalar(1e-12))
+                        {
+                            throw std::runtime_error(
+                                who + ": its swirl has a component along a direction U is solved in (face " + std::to_string(i)
+                                + ", component " + std::to_string(k) + ", " + std::to_string(cmpt[k]) + " of the unit "
+                                "direction). That component reaches the momentum predictor's and H's boundary sources "
+                                "(fvMatrix::addBoundarySource, fvMatrix.C:176-220), which brae does not carry; only a swirl "
+                                "along a 2-D mesh's empty direction is ported. Refused.");
+                        }
+                    }
+                }
+                // p as constructed on the two sides: a plain cyclic evaluates from p's cells (cyclicFvPatchField.C:71-74,
+                // coupledFvPatchField::evaluate); a jump cyclic that reads a `value` keeps it (setSwirlStartPressure)
+                s.pOwn.resize(static_cast<std::size_t>(s.n));
+                s.pNbr.resize(static_cast<std::size_t>(s.n));
+                for (label i = 0; i < s.n; ++i)
+                {
+                    const std::size_t k = static_cast<std::size_t>(i);
+                    const scalar po = p.internal[static_cast<std::size_t>(s.ownCells[k])];
+                    const scalar pn = p.internal[static_cast<std::size_t>(s.nbrCells[k])];
+                    s.pOwn[k] = s.ownW[k]*po + (scalar(1) - s.ownW[k])*pn;
+                    s.pNbr[k] = s.nbrW[k]*pn + (scalar(1) - s.nbrW[k])*po;
+                }
+                // fixedJump's jump from the field's construction (fixedJumpFvPatchField.C:83-88): what fvc::grad(U) reads
+                // until U's first updateCoeffs, at the first momentum assembly (validate()'s nut included)
+                s.jump = s.spec.fileJump;
+                swirlPairs_.push_back(std::move(s));
+            }
+            if (!swirlPairs_.empty())
+            {
+                if (!amis.empty())
+                {
+                    throw std::runtime_error(
+                        "brae: a swirlFanVelocity on a mesh that also carries a cyclicAMI pair. The jump on U is carried "
+                        "on the cyclic interface only; refused rather than leave the AMI's gradient without it.");
+                }
+                for (int k = 0; k < 3; ++k)
+                {
+                    cyc_.uJump[k] = DeviceBuffer<scalar>(static_cast<std::size_t>(cyc_.n));
+                }
+                cyc_.uJumpOn = true;
+                uploadSwirlJump();
+                if (std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr)
+                {
+                    std::printf("  *** CONTROL MODE (BRAE_CONTROL_SWIRL_JUMP_IGNORED): swirlFanVelocity's jump is never "
+                                "formed, the file's held. This run is deliberately wrong. ***\n");
+                }
+            }
+        }
         // fixedFluxPressure: the pressure corrector runs constrainPressure on every assembly (constrainPressure.C:60-77),
         // rho-weighted under rhoSimpleFoam (constrainPressureGradients).
         // nSnGradFaces counts exactly the updateable-snGrad faces, so a plain fixedGradient (legitimately
@@ -5378,6 +5516,9 @@ SimplecSnGrad simplecSnGrad(
         // a mapped U patch's first update: UEqn's first fvm term constructs an fvMatrix, whose constructor runs U's
         // updateCoeffs before anything here reads U's patch values (timeVaryingMappedFixedValue: the file's value until here)
         applyMappedStart(0);
+        // ...and swirlFanVelocity's: calcFanJump from p's patch values as they stand -- the last corrector's evaluate, or
+        // the start's -- at this time (swirlFanVelocityFvPatchField.C:242-250)
+        updateSwirlJump(time_);
         // The flux this outer iteration INHERITS. OF's dumpPEqn writes the same quantity at the top of
         // pEqn.H, and the momentum predictor does not touch phi, so the two are directly comparable.
         if (stageDumpActive() && stageDumpFirstOnly("phiIn")) stageDump("stage_phiIn", phiInt_);
@@ -6092,8 +6233,9 @@ SimplecSnGrad simplecSnGrad(
                     deviceGaussGrad(dm, Uk_[l], ubv, gUx[l], gUy[l], gUz[l]);
                     if (hasCyclic_)
                     {
+                        // less a jump on U (swirlFanVelocity), jumpCyclicFvPatchField.C:95-128
                         if (cyc_.rotational) deviceCyclicAddGradRot(cyc_, Uk_[0], Uk_[1], Uk_[2], l, dm.V, gUx[l], gUy[l], gUz[l]);
-                        else interfaceAddGrad(cyc_, Uk_[l], dm.V, gUx[l], gUy[l], gUz[l]);
+                        else deviceCyclicAddGrad(cyc_, Uk_[l], dm.V, gUx[l], gUy[l], gUz[l], cyc_.uJumpCmpt(l));
                     }
                     if (hasAMI_)
                     {
@@ -6132,6 +6274,11 @@ SimplecSnGrad simplecSnGrad(
                     if (hasCyclic_ && cyc_.n > 0)
                     {
                         deviceCyclicNbrValue(cyc_, Uk_[l], Usnap[0], Usnap[1], Usnap[2], l, cycNbr[l]);
+                        // ...less a jump on U (swirlFanVelocity): cellLimitedGrad.C:132-134 reads patchNeighbourField
+                        if (cyc_.uJumpCmpt(l))
+                        {
+                            deviceAxpy(scalar(-1), *cyc_.uJumpCmpt(l), cycNbr[l]);
+                        }
                         ifs[nIfs++] = { cyc_.n, cyc_.ownCell.data(), cycNbr[l].data(),
                                         cyc_.dOwnX.data(), cyc_.dOwnY.data(), cyc_.dOwnZ.data() };
                     }
@@ -8835,6 +8982,10 @@ SimplecSnGrad simplecSnGrad(
                 deviceCorrector(HbyA[kk], rAtU, *gn[kk], Uk_[kk]);
             }
         }
+        // pEqn.H's U.correctBoundaryConditions(): swirlFanVelocity's updateCoeffs runs at every evaluate (it never sets
+        // updated(), swirlFanVelocityFvPatchField.C:242-250) on p's pair as the solve's evaluate left it
+        evaluateSwirlPressure();
+        updateSwirlJump(time_);
         // the assignment's boundary value on a patch a mapped U patch samples, before the evaluate below (unit MAP2)
         captureMapped2Assigned(rAtU, gn, pbv2);
         // pEqn.H's U.correctBoundaryConditions() evaluates a held face (the first, with no momentum predictor)
@@ -15760,6 +15911,178 @@ SimplecSnGrad simplecSnGrad(
             }
             out[fvp[static_cast<std::size_t>(f.ownPatch)].name] = {vo, jo};
             out[fvp[static_cast<std::size_t>(f.nbrPatch)].name] = {vn, {}};   // the neighbour writes no jump
+        }
+        return out;
+    }
+
+    void DeviceSimpleSolver::uploadSwirlJump()
+    {
+        if (swirlPairs_.empty())
+        {
+            return;
+        }
+        std::vector<scalar> h[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            h[k].assign(static_cast<std::size_t>(cyc_.n), scalar(0));
+        }
+        for (const SwirlPair& s : swirlPairs_)
+        {
+            for (label i = 0; i < s.n; ++i)
+            {
+                const vector& J = s.jump[static_cast<std::size_t>(i)];
+                const scalar c[3] = {J.x, J.y, J.z};
+                for (int k = 0; k < 3; ++k)
+                {
+                    h[k][static_cast<std::size_t>(s.ownStart + i)] = c[k];
+                    h[k][static_cast<std::size_t>(s.nbrStart + i)] = -c[k];
+                }
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            cyc_.uJump[k].copyFrom(h[k]);
+        }
+    }
+
+    void DeviceSimpleSolver::setSwirlStartPressure(const std::vector<std::pair<label, std::vector<scalar>>>& byPatch)
+    {
+        for (SwirlPair& s : swirlPairs_)
+        {
+            for (const auto& e : byPatch)
+            {
+                if (e.first != s.ownPatch && e.first != s.nbrPatch)
+                {
+                    continue;
+                }
+                if (static_cast<label>(e.second.size()) != s.n)
+                {
+                    throw std::runtime_error("brae: p's `value` on the swirlFanVelocity pair's patch '"
+                                             + fvp_[static_cast<std::size_t>(e.first)].name + "' has "
+                                             + std::to_string(e.second.size()) + " values on a patch of "
+                                             + std::to_string(s.n) + " faces.");
+                }
+                (e.first == s.ownPatch ? s.pOwn : s.pNbr) = e.second;
+            }
+        }
+    }
+
+    std::vector<std::pair<label, std::vector<scalar>>> DeviceSimpleSolver::jumpPatchStartValues(
+        const FieldData<scalar>& pFd,
+        const std::vector<FvPatch>& fvp)
+    {
+        std::vector<std::pair<label, std::vector<scalar>>> out;
+        for (const PatchFieldData<scalar>& pd : pFd.boundary)
+        {
+            const bool jumpType = pd.type == "fan" || pd.type == "fixedJump" || pd.type == "uniformJump"
+                               || pd.type == "porousBafflePressure";
+            if (!jumpType || !pd.hasValue)
+            {
+                continue;
+            }
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (fvp[pi].name != pd.name)
+                {
+                    continue;
+                }
+                const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+                std::vector<scalar> v = pd.valueUniform ? std::vector<scalar>(n, pd.uniformValue) : pd.values;
+                if (v.size() == n)
+                {
+                    out.push_back({static_cast<label>(pi), std::move(v)});
+                }
+            }
+        }
+        return out;
+    }
+
+    void DeviceSimpleSolver::evaluateSwirlPressure()
+    {
+        if (swirlPairs_.empty())
+        {
+            return;
+        }
+        const std::vector<scalar> pc = dp_.host();
+        const bool applied = pJump_.size() > 0 && !pJumpHost_.empty();
+        for (SwirlPair& s : swirlPairs_)
+        {
+            for (label i = 0; i < s.n; ++i)
+            {
+                const std::size_t k = static_cast<std::size_t>(i);
+                const scalar J = applied ? pJumpHost_[static_cast<std::size_t>(s.ownStart + i)] : scalar(0);
+                const scalar po = pc[static_cast<std::size_t>(s.ownCells[k])];
+                const scalar pn = pc[static_cast<std::size_t>(s.nbrCells[k])];
+                s.pOwn[k] = s.ownW[k]*po + (scalar(1) - s.ownW[k])*(pn - J);
+                s.pNbr[k] = s.nbrW[k]*pn + (scalar(1) - s.nbrW[k])*(po + J);
+            }
+        }
+    }
+
+    void DeviceSimpleSolver::updateSwirlJump(scalar t)
+    {
+        if (swirlPairs_.empty())
+        {
+            return;
+        }
+        static const bool ignored = std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr;
+        if (ignored)
+        {
+            return;
+        }
+        // deltaP /= rho under a mass flux (swirlFanVelocityFvPatchField.C:55-58): rhoSimpleFoam's swirl is not built here
+        if (compressible_)
+        {
+            throw std::runtime_error("brae: swirlFanVelocity under a mass flux divides the pressure difference by rho on "
+                                     "the patch (swirlFanVelocityFvPatchField.C:55-58), which this solver does not carry. "
+                                     "Refused.");
+        }
+        for (SwirlPair& s : swirlPairs_)
+        {
+            s.jump = swirlFanJump(s.spec, t, s.pOwn, s.pNbr, s.tanDir, s.rMag);
+        }
+        uploadSwirlJump();
+    }
+
+    std::map<std::string, std::pair<std::vector<vector>, std::vector<vector>>> DeviceSimpleSolver::swirlPatchValues(
+        const std::vector<FvPatch>& fvp) const
+    {
+        std::map<std::string, std::pair<std::vector<vector>, std::vector<vector>>> out;
+        if (swirlPairs_.empty())
+        {
+            return out;
+        }
+        const std::vector<scalar> u[3] = {Uk_[0].host(), Uk_[1].host(), Uk_[2].host()};
+        const auto cellU = [&](label c)
+        {
+            const std::size_t j = static_cast<std::size_t>(c);
+            return vector{u[0][j], u[1][j], u[2][j]};
+        };
+        for (const SwirlPair& s : swirlPairs_)
+        {
+            const std::size_t n = static_cast<std::size_t>(s.n);
+            std::vector<vector> vo(n);
+            std::vector<vector> vn(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const vector& J = s.jump[i];
+                const vector Uo = cellU(s.ownCells[i]);
+                const vector Un = cellU(s.nbrCells[i]);
+                vo[i] = s.ownW[i]*Uo + (scalar(1) - s.ownW[i])*(Un - J);
+                vn[i] = s.nbrW[i]*Un + (scalar(1) - s.nbrW[i])*(Uo + J);
+            }
+            out[fvp[static_cast<std::size_t>(s.ownPatch)].name] = {vo, s.jump};
+            out[fvp[static_cast<std::size_t>(s.nbrPatch)].name] = {vn, {}};   // the neighbour writes no jump
+        }
+        return out;
+    }
+
+    std::map<std::string, std::string> DeviceSimpleSolver::swirlWriteEntries(int precision) const
+    {
+        std::map<std::string, std::string> out;
+        for (const SwirlPair& s : swirlPairs_)
+        {
+            out[fvp_[static_cast<std::size_t>(s.ownPatch)].name] = swirlFanWriteTail(s.spec, precision);
         }
         return out;
     }

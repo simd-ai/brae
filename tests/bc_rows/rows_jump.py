@@ -134,6 +134,16 @@ def ami_arm(fx, base, right):
         e += [('U', 'outlet', 'type zeroGradient;')]
     w = [(pf, side, 'type cyclicAMI; value %s;' % level) for side in ('ami_a', 'ami_b')]
     a = rows.arm(pf + '_ami', pf, 'ami_a', e, w)
+    if fx['fluid'] == 'twoPhase':
+        # ...and the fluid at rest at the start, as interFoam/cyclicAMI's arm (rows_coupled.py). Moving at the inlet's
+        # (0.2 0 0) with that outlet, the start's flux is already divergence-free, so CorrectPhi leaves the top's flux a
+        # round-off zero, and the top's inletOutlet alpha and pressureInletOutletVelocity switch on its sign: OpenFOAM
+        # against itself with the inlet velocity moved by 1e-12 read 7.617e-01 (U internal) after the FIRST step, the
+        # plain cyclicAMI form as well, and brae against OpenFOAM the same 7.6e-01 on both forms. At rest the excess
+        # inflow leaves through the top at the start: OpenFOAM against itself 6.9e-13 with the inlet velocity moved by
+        # 1e-12, 8.1e-13 with the jump moved by 1e-12 (fixedJumpAMI, step 20), the right and wrong forms 7.958e-01
+        # apart (8.210e-01 uniformJumpAMI)
+        a['internal'] = {'U': 'uniform (0 0 0)'}
     a['system'] = {'blockMeshDict': rows_coupled.ami_cut_mesh(True)}
     a['wrong_system'] = {'blockMeshDict': rows_coupled.ami_cut_mesh(True)}
     return a
