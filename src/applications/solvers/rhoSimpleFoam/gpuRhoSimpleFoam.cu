@@ -49,6 +49,7 @@
 #include "linear_solver_setup.cuh" // readLinearSolverControls + readEnergySolverControls (shared with gpuSimpleFoam)
 #include "coded_bc_setup.cuh"       // setupCodedBCs, codedMixedWriteEntries (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam and gpuPimpleFoam)
+#include "fan_pressure.cuh"           // collectFanPressure: fanPressure's curve and direction (shared with gpuSimpleFoam)
 #include <cstdio>
 #include <chrono>
 #include <filesystem>   // READ_IF_PRESENT probe for rho
@@ -388,18 +389,8 @@ int main(int argc, char** argv)
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
             // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it.
             // A fan on p: its jump at every pressure assembly and at pEqn.H:100-103's evaluate, from the mass flux over rho's
-            // patch value (DeviceSimpleSolver::computeFanJump, jumpPairRho). fanPressure is not: its p0 is never handed to
-            // this driver's solver (setFanPressure is gpuSimpleFoam's and gpuPimpleFoam's), so it is refused here by name
-            for (const auto& b : pFd.boundary)
-            {
-                if (b.type == "fanPressure")
-                {
-                    throw std::runtime_error(std::string("brae: ") + frozenWho + " builds p patch '" + b.name
-                                             + "' of type 'fanPressure' and never updates its p0 from the fan curve, "
-                                             "where OpenFOAM does at every updateCoeffs (fanPressureFvPatchScalarField.C:"
-                                             "148-221). Refusing rather than freezing the boundary.");
-                }
-            }
+            // patch value (DeviceSimpleSolver::computeFanJump, jumpPairRho). fanPressure: its p0 shifted by the curve at
+            // gSum(phi/rho) wherever updateTotalPressure runs (setFanPressure below)
             refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/false,
                                   /*fanMaintained=*/true, /*fixedMeanMaintained=*/true);
             // ...and outletMappedUniformInletHeatAddition on T, updated at the EEqn (DeviceSimpleSolver::updateTHeatAddition);
@@ -448,11 +439,14 @@ int main(int argc, char** argv)
         // maxwellSlipU's valueFraction is recomputed at U's updates by DeviceSimpleSolver::updateMaxwellSlipU (bound below),
         // and fixedShearStress's value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU)
         // and rotatingPressureInletOutletVelocity's directionMixed value from its refValue
-        // (deviceUpdatePressureInletOutletVelocity) are made there too, so the factory is told this driver builds them
+        // (deviceUpdatePressureInletOutletVelocity) are made there too, so the factory is told this driver builds them;
+        // supersonicFreestream's refValue and valueFraction too (updateSupersonicFreestreamU), and
+        // pressurePIDControlInletVelocity's controller on the mass flux (updatePIDControlU)
         GeometricField<vector> U = [&]()
         {
             MaxwellSlipScope carried;
-            GenericUpdateScope genericCarried(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesRotatingPiov);
+            GenericUpdateScope genericCarried(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesRotatingPiov
+                                              | carriesSupersonicFreestream | carriesPressurePIDControl);
             return buildField<vector>(UFd, fvp, nC);
         }();
         // totalPressure's high-speed branch (psi named), rotatingTotalPressure's rotation, syringePressure's and
@@ -461,9 +455,10 @@ int main(int argc, char** argv)
         GeometricField<scalar> p = [&]()
         {
             // ...and fan, fixedJump, uniformJump and porousBafflePressure on a cyclic pair (computeFanJump; what the mass
-            // flux needs of the last and the first is refused by name at setCompressible where it is not formed)
+            // flux needs of the last and the first is refused by name at setCompressible where it is not formed), and
+            // outletMachNumberPressure's value (updateOutletMachP)
             PressureFamilyScope carried(carriesTotalPressurePsi | carriesRotatingTotalPressure | carriesSyringePressure
-                                        | carriesPlenumPressure | carriesJumpCyclic, tStart);
+                                        | carriesPlenumPressure | carriesJumpCyclic | carriesOutletMachNumber, tStart);
             // ...and fixedMeanOutletInlet's refValue on p, updated with fixedMean's (setGenericUpdates)
             GenericUpdateScope genericCarried(carriesFixedMeanOutletInlet);
             return buildField<scalar>(pFd, fvp, nC);
@@ -1205,6 +1200,19 @@ int main(int argc, char** argv)
             solver.setJumpPairStartPressure(pStart);
         }
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+        // fanPressure: the curve and direction, read where the case directory is known, as gpuSimpleFoam reads them;
+        // updateTotalPressure shifts p0 by the curve at the patch's volumetric rate, the mass flux over rho's patch values
+        // (fanPressureFvPatchScalarField.C:148-221)
+        {
+            std::vector<DeviceSimpleSolver::FanPressure> fans = collectFanPressure(caseDir, t0, fvp);
+            if (!fans.empty())
+            {
+                std::printf("  fanPressure: %zu patch(es), fan curve with %zu points\n",
+                            fans.size(),
+                            fans.front().curve.size());
+            }
+            solver.setFanPressure(std::move(fans));
+        }
         solver.setTime(tStart);   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
         // codedFixedValue / codedMixed on U, p, k and epsilon|omega: an NVRTC device kernel per coded patch, run at
@@ -1701,7 +1709,7 @@ int main(int argc, char** argv)
             const auto amiRho = solver.amiPatchValues(th.rho, fvp);
             // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
             auto codedU = codedMixedWriteEntries<vector>(solver, 0, volPrecision);
-            // ...and fixedShearStress's tau (UPatchStateEntries)
+            // ...and fixedShearStress's tau, pressurePIDControlInletVelocity's entries and state (UPatchStateEntries)
             for (const auto& se : solver.UPatchStateEntries(volPrecision))
             {
                 codedU[se.first] += se.second;

@@ -413,6 +413,9 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         if (!cs.pfState.empty())
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "advance syringePressure's or plenumPressure's state; the CUDA arm does.");
+        if (!cs.ompP.empty() || !cs.ssfU.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update outletMachNumberPressure or supersonicFreestream; the CUDA arm does.");
         if (!cs.thermal.empty())
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "update T's thermal conditions (" + cs.thermal.front().type + " on patch "

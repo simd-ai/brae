@@ -694,6 +694,17 @@ inline void writePressureFamilyInputs(
     {
         keys = {"U", "phi", "psi", "gamma", "T0"};
     }
+    // ...and the Mach-number pair (mach_number_patch_fields.cuh), whose write()s emit their inputs before the value
+    // (outletMachNumberPressureFvPatchScalarField.C:245-260, supersonicFreestreamFvPatchVectorField.C:288-299); neither
+    // carries state beyond its value (a supersonicFreestream restarts with refValue = value and valueFraction 1, .C:80-84)
+    if (d.type == "outletMachNumberPressure")
+    {
+        keys = {"pBack", "c1", "A1", "choked", "relax", "phi", "rho", "U", "M"};
+    }
+    if (d.type == "supersonicFreestream")
+    {
+        keys = {"T", "p", "psi", "UInf", "pInf", "TInf", "gamma"};
+    }
     // smoluchowskiJumpTFvPatchScalarField.C:198-212; rhoCentralFoam writes its own (slipWallEntries, as `extra`)
     if (d.type == "smoluchowskiJumpT")
     {

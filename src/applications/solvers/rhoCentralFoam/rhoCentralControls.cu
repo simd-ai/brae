@@ -209,6 +209,14 @@ static bool sharedThermalT(const std::string& t)
 //   U's cells (isFluxDrivenU): each keeps the file's `value` until :232's U.correctBoundaryConditions(), which updates and
 //   evaluates it; the U matrix's construction updates it again on the same phi, rho_b and cells (the same values); the
 //   solve's U.correctBoundaryConditions() evaluates it on the new cells (rhoCentralStep.cu, updateFluxDrivenU)
+//   outletMachNumberPressure  p: a fixedValue whose updateCoeffs sets it from the patch's mean Mach number, p.oldTime()'s,
+//                   U's (relaxed with U.oldTime()'s), thermo.gamma()'s and rho's patch values
+//                   (outletMachNumberPressureFvPatchScalarField.C:142-242), at :287's p.correctBoundaryConditions(), set by
+//                   the CUDA arm (Case::ompP); a file `value` stands until then
+//   supersonicFreestream  U: a mixed whose updateCoeffs sets refValue and valueFraction from p's, thermo:psi's and T's
+//                   patch values and the cells (supersonicFreestreamFvPatchVectorField.C:155-285), at :232's
+//                   U.correctBoundaryConditions(); the U matrix's construction repeats it on the same cells and patch
+//                   values. Set by the CUDA arm (Case::ssfU)
 //   partialSlip, fixedNormalSlip  U: transform conditions evaluated from the cells at every evaluate
 //                   (partialSlipFvPatchField.C:160-184, fixedNormalSlipFvPatchField.C:148-168), carried by the shared
 //                   boundary's slip descriptor (symMask 2, transformSlipComponents) refreshed from the cells before each
@@ -295,11 +303,12 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
             // boundary does per component (deviceVectorBoundaryArrays, a 0/1 diagonal valueFraction)
             || t == "directionMixed"
             || t == "turbulentDFSEMInlet" || t == "turbulentDigitalFilterInlet" || t == "turbulentInlet"
-            || t == "atmBoundaryLayerInletVelocity" || isFluxDrivenU(t) || t == "partialSlip" || t == "fixedNormalSlip";
+            || t == "atmBoundaryLayerInletVelocity" || isFluxDrivenU(t) || t == "partialSlip" || t == "fixedNormalSlip"
+            || t == "supersonicFreestream";
     if (field == "p")
         return t == "totalPressure" || t == "freestreamPressure" || t == "uniformDensityHydrostaticPressure"
             || t == "uniformTotalPressure" || t == "rotatingTotalPressure" || t == "syringePressure"
-            || t == "plenumPressure" || t == "outletInlet" || t == "fanPressure";
+            || t == "plenumPressure" || t == "outletInlet" || t == "fanPressure" || t == "outletMachNumberPressure";
     return false;
 }
 
@@ -1617,6 +1626,48 @@ Case readRhoCentralCase(const std::string& caseDir)
         }
         cs.fsU = cs.fsU || Ut == "freestreamVelocity";
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
+        // outletMachNumberPressure on p and supersonicFreestream on U: their entries through the shared classes
+        // (mach_number_patch_fields.cuh), the faces' areas and unit normals of the static mesh
+        if ((ptypes[pi] == "outletMachNumberPressure" || Ut == "supersonicFreestream") && cs.motion)
+            refuse("patch '" + p.name + "' is `" + (Ut == "supersonicFreestream" ? Ut : ptypes[pi]) + "` on a moving mesh; "
+                   "this solver takes its areas and normals from the mesh it starts with.");
+        if (ptypes[pi] == "outletMachNumberPressure")
+        {
+            std::unique_ptr<fvPatchField<scalar>> f;
+            try
+            {
+                PressureFamilyScope carried(carriesOutletMachNumber, cs.startTime);
+                f = makePatchField<scalar>(p, *findPatchEntry(pfd, p));
+            }
+            catch (const std::exception& e)
+            {
+                refuse(e.what());
+            }
+            const auto* om = dynamic_cast<const OutletMachNumberPressurePatchField*>(f.get());
+            if (!om)
+                refuse("p patch '" + p.name + "': the factory did not build the outletMachNumberPressure.");
+            cs.ompP.push_back(Case::OmpPatch{p.name, k0, p.size, om->coeffs(),
+                                             std::vector<scalar>(p.magSf.begin(), p.magSf.begin() + p.size)});
+        }
+        if (Ut == "supersonicFreestream")
+        {
+            std::unique_ptr<fvPatchField<vector>> f;
+            try
+            {
+                GenericUpdateScope carried(carriesSupersonicFreestream);
+                f = makePatchField<vector>(p, *findPatchEntry(Ufd, p));
+            }
+            catch (const std::exception& e)
+            {
+                refuse(e.what());
+            }
+            const auto* ss = dynamic_cast<const SupersonicFreestreamPatchField*>(f.get());
+            if (!ss)
+                refuse("U patch '" + p.name + "': the factory did not build the supersonicFreestream.");
+            cs.ssfU.push_back(Case::SsfPatch{p.name, k0, p.size, ss->coeffs(),
+                                             std::vector<vector>(p.nf.begin(), p.nf.begin() + p.size),
+                                             std::vector<label>(p.faceCells.begin(), p.faceCells.begin() + p.size)});
+        }
         const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream" || Ut == "atmBoundaryLayerInletVelocity",
                             ptypes[pi] == "inletOutlet" || ptypes[pi] == "outletInlet",
                             Ttypes[pi] == "inletOutlet" || thermalIo || Ttypes[pi] == "fixedMeanOutletInlet"};

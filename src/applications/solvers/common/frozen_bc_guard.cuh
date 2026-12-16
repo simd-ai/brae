@@ -29,8 +29,8 @@ inline void refuseFrozenPerStepBC(
     // rhoSimpleFoam's default paths, pushFluxToPatches on interFoam's
     bool                 fluxVelocityMaintained = false,
     // fan and fanPressure on p: kept where the driver runs DeviceSimpleSolver's pressure corrector with their updates wired
-    // (computeFanJump/applyFanJump for the fan's jump, setFanPressure for fanPressure's p0) -- gpuSimpleFoam's, and
-    // rhoSimpleFoam's for the fan, whose driver refuses fanPressure by name before this guard
+    // (computeFanJump/applyFanJump for the fan's jump, setFanPressure for fanPressure's p0) -- gpuSimpleFoam's and
+    // rhoSimpleFoam's
     bool                 fanMaintained = false,
     // fixedMean: kept where the driver updates the patch from its cells at the field's updateCoeffs -- DeviceSimpleSolver on
     // U (updateFixedMeanU) and on p (updateFixedMean) on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths

@@ -1535,6 +1535,57 @@ SimplecSnGrad simplecSnGrad(
                 off += fvp[pi].size;
             }
         }
+        // p's outletMachNumberPressure patches (updateOutletMachP): a fixedValue whose value pEqn.H's matrix construction
+        // sets, which p.relax() then blends with prevIter as it does the hydrostatic and plenum faces (relaxFacesP_)
+        {
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                if (const auto* om = dynamic_cast<const OutletMachNumberPressurePatchField*>(p.boundary[pi].get()))
+                {
+                    OutletMachP e;
+                    e.name = fvp[pi].name;
+                    e.start = off;
+                    e.count = fvp[pi].size;
+                    e.c = om->coeffs();
+                    e.magSf.assign(fvp[pi].magSf.begin(), fvp[pi].magSf.begin() + fvp[pi].size);
+                    outletMachP_.push_back(std::move(e));
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        relaxFacesP_.push_back(off + i);
+                    }
+                }
+                off += fvp[pi].size;
+            }
+        }
+        // U's supersonicFreestream patches (updateSupersonicFreestreamU): mixed faces (mixedMask), whose stored values the
+        // assembly's fvc::grad(U) reads (UbStored_, as every mixed U face's)
+        {
+            label off = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                if (const auto* ss = dynamic_cast<const SupersonicFreestreamPatchField*>(U.boundary[pi].get()))
+                {
+                    SupersonicU e;
+                    e.name = fvp[pi].name;
+                    e.start = off;
+                    e.count = fvp[pi].size;
+                    e.c = ss->coeffs();
+                    e.nf.assign(fvp[pi].nf.begin(), fvp[pi].nf.begin() + fvp[pi].size);
+                    e.faceCells.assign(fvp[pi].faceCells.begin(), fvp[pi].faceCells.begin() + fvp[pi].size);
+                    supersonicU_.push_back(std::move(e));
+                }
+                off += fvp[pi].size;
+            }
+        }
         // p's rotatingTotalPressure patches (updateTotalPressure)
         {
             label off = 0;
@@ -5388,9 +5439,20 @@ SimplecSnGrad simplecSnGrad(
         // totalPressure with the shifted p0.
         // CONTROL BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED=1: p0 never shifted, totalPressure at the file's p0
         static const bool fanUnshifted = std::getenv("BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED") != nullptr;
+        // On a mass flux the volumetric rate is gSum(phip/rhop) (fanPressureFvPatchScalarField.C:170-174), rhop the patch's
+        // `rho` -- totalPressure's rhoName_, the rho its dynamic head below reads (tpRho). CONTROL
+        // BRAE_CONTROL_FAN_PRESSURE_MASS_FLUX=1: the mass flux summed as if it were the volumetric rate
+        static const bool fanMassFlux = std::getenv("BRAE_CONTROL_FAN_PRESSURE_MASS_FLUX") != nullptr;
         if (!fanP0_.empty() && !fanUnshifted)
         {
             const std::vector<scalar> phih = phiBnd_.host();
+            std::vector<scalar> rhoh;
+            if (compressible_ && !fanMassFlux)
+            {
+                static const bool rhoThermoBnd = std::getenv("BRAE_CONTROL_RHO_THERMO_BOUNDARY") != nullptr;
+                const bool registered = ofUpdatePoints_ && !rhoThermoBnd && rhoBndP_.size() == rhoBnd_.size();
+                rhoh = registered ? rhoBndP_.host() : rhoBnd_.host();
+            }
             std::vector<scalar> p0h = dbP_.p0.host();
             for (const auto& e : fanP0_)
             {
@@ -5398,7 +5460,10 @@ SimplecSnGrad simplecSnGrad(
                 for (label i = 0; i < e.count; ++i)
                 {
                     const label f = e.start + i;
-                    if (f >= 0 && f < (label)phih.size()) sum += phih[f];
+                    if (f >= 0 && f < (label)phih.size())
+                    {
+                        sum += rhoh.empty() ? phih[f] : phih[f]/rhoh[f];
+                    }
                 }
                 const scalar v = e.p0 - e.dir * e.dp(std::max(e.dir * sum, scalar(0)));
                 for (label i = 0; i < e.count; ++i)
@@ -5500,6 +5565,9 @@ SimplecSnGrad simplecSnGrad(
         // fail-proof has to be able to see. It also matches OpenFOAM when the momentum predictor is off
         // -- solve() is never called, so there are no `Solving for U` lines at all.
         for (int kk = 0; kk < 3; ++kk) res.solvedU[kk] = 0;
+        // outletMachNumberPressure's old levels from the second iteration of the process on: p and U as the last iteration
+        // left them, which UEqn's matrix (U) and constrainPressure (p) store before anything changes either (updateOutletMachP)
+        updateOutletMachP(0);
         // a mapped U patch's first update: UEqn's first fvm term constructs an fvMatrix, whose constructor runs U's
         // updateCoeffs before anything here reads U's patch values (timeVaryingMappedFixedValue: the file's value until here)
         applyMappedStart(0);
@@ -5630,6 +5698,17 @@ SimplecSnGrad simplecSnGrad(
         updateFixedMeanU();   // ...and fixedMean / fixedMeanOutletInlet on U, the same
         updatePIDControlU();   // ...and pressurePIDControlInletVelocity, on the p this assembly reads
         updateMaxwellSlipU();   // ...and maxwellSlipU's valueFraction, before the symmetry update blends it
+        // ...and supersonicFreestream's refValue and valueFraction, on p's patch values as the last iteration left them
+        if (!supersonicU_.empty())
+        {
+            DeviceBuffer<scalar> pbNow;
+            deviceBCValue(dbP_, dp_, pbNow);
+            if (freestreamStored())
+            {
+                deviceStoredFreestreamValues(dbP_, pbStored_, pbNow);
+            }
+            updateSupersonicFreestreamU(pbNow);
+        }
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // axisymmetric: the rotated cell velocity
         // totalPressure p, on rhoSimpleStep: here, from U's patch values as the start of the iteration left them.
@@ -8324,6 +8403,9 @@ SimplecSnGrad simplecSnGrad(
         // ...and syringePressure's and plenumPressure's: their state advanced on phi as it stands and the values the faces
         // hold
         updatePressureFamilyState();
+        // ...and outletMachNumberPressure's, on p's old level, U's patch values as the momentum solve's evaluate left them
+        // and the registered rho's (updateOutletMachP); each pass's constructor runs it again (below)
+        updateOutletMachP(1);
         // ...and fixedMean's (fixedMeanFvPatchField.C:99-126): the face values from p's cells as they stand, which this
         // corrector has not yet solved. Done once at the momentum assembly instead, every corrector after the first read
         // the cells of the step before. Unlike totalPressure's, the cells it reads move between non-orthogonal passes, and
@@ -8361,7 +8443,7 @@ SimplecSnGrad simplecSnGrad(
         // a fan's new jump moves the gradient on the pair's cells the same way, and so does a p table's new value or a
         // coded p's update
         if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure
-             || pTablesAtPressure || codedPMoved)
+             || pTablesAtPressure || codedPMoved || !outletMachP_.empty())
             && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;
@@ -8419,6 +8501,12 @@ SimplecSnGrad simplecSnGrad(
             if (nonOrthPass > 0 && codedPAtPressure())
             {
                 updateCodedAndExprP();
+            }
+            // ...and outletMachNumberPressure's: the last pass's evaluate cleared its flag, and in the process's first
+            // iteration p's old level now holds the first pass's value (updateOutletMachP)
+            if (nonOrthPass > 0)
+            {
+                updateOutletMachP(1);
             }
             // OpenFOAM assembles fvm::laplacian(rAtU, p) of every corrector with its corrected snGrad's explicit part from
             // fvc::grad of the CURRENT p. Pass 0 took the entry gradient in gx/gy/gz, the momentum predictor's, which is the
@@ -8991,6 +9079,8 @@ SimplecSnGrad simplecSnGrad(
         // next assembly's fvc::grad(U) reads (UbMaxwell_). setMaxwellSlip refuses the pass with no momentum predictor,
         // where the patch would still be updated() here
         updateMaxwellSlipU();
+        // supersonicFreestream by the same rule, on the corrected cells and p's patch values after p.relax() (pbv2)
+        updateSupersonicFreestreamU(pbv2);
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]); // ...for the symmetry patches too (item 13)
         if (!maxwell_.empty())
         {
@@ -12166,12 +12256,8 @@ SimplecSnGrad simplecSnGrad(
             if (pid && n > 0)
             {
                 const std::string who = "brae: U patch '" + fvp[pi].name + "' (pressurePIDControlInletVelocity): ";
-                if (compressible_)
-                {
-                    // rho = gSum(rho_b*magSf)/gSum(magSf) under a mass flux (.C:240-247): not formed on this solver
-                    throw std::runtime_error(who + "under a mass flux its density weighting (.C:240-247) is not formed by "
-                                             "this solver. Refusing rather than run it as a volumetric controller.");
-                }
+                // under a mass flux the controller's rho is the patch's `rho` averaged by area (.C:240-247), formed in
+                // updatePIDControlU; the name is checked by setCompressible, where the flux is known to be one
                 PidControlU e;
                 e.name = fvp[pi].name;
                 e.start = offset;
@@ -12241,12 +12327,21 @@ SimplecSnGrad simplecSnGrad(
     //   QTarget and QMeasured, transient or steady (.C:299-313), the errors (.C:316-318), and U_b = -nf*(QTarget + P*error
     //   + I*errorIntegral + D*errorDifferential)/A (.C:321-329).
     // CONTROL BRAE_CONTROL_PID_CONTROL_FROZEN=1: the patch held at its file value (the rows' wrong form).
+    // CONTROL BRAE_CONTROL_PID_CONTROL_RHO_ONE=1: rho 1 under a mass flux, the volumetric controller's
     void DeviceSimpleSolver::updatePIDControlU()
     {
         static const bool frozen = std::getenv("BRAE_CONTROL_PID_CONTROL_FROZEN") != nullptr;
+        static const bool pidRhoOne = std::getenv("BRAE_CONTROL_PID_CONTROL_RHO_ONE") != nullptr;
         if (pidU_.empty() || frozen)
         {
             return;
+        }
+        std::vector<scalar> rhoPid;
+        if (compressible_ && !pidRhoOne)
+        {
+            static const bool rhoThermoBnd = std::getenv("BRAE_CONTROL_RHO_THERMO_BOUNDARY") != nullptr;
+            const bool registered = ofUpdatePoints_ && !rhoThermoBnd && rhoBndP_.size() == rhoBnd_.size();
+            rhoPid = registered ? rhoBndP_.host() : rhoBnd_.host();
         }
         const std::vector<scalar> pc = dp_.host();
         std::vector<scalar> rv[3];
@@ -12265,7 +12360,23 @@ SimplecSnGrad simplecSnGrad(
                 e.oldError = e.error;
                 e.oldErrorIntegral = e.errorIntegral;
             }
-            const scalar rho = 1;
+            // the density: 1 on a volumetric flux; on a mass flux gSum(rhop*magSf)/gSum(magSf) of the registered rho's
+            // patch values (.C:236-247) -- pEqn.H:105-109's of the iteration before at both of U's update points (UEqn's
+            // matrix and pEqn.H:87), the rho totalPressure's head reads (updateTotalPressure)
+            scalar rho = 1;
+            if (compressible_ && !pidRhoOne)
+            {
+                scalar rhoA = 0;
+                scalar sumA = 0;
+                for (label i = 0; i < e.count; ++i)
+                {
+                    const std::size_t j = static_cast<std::size_t>(i);
+                    const std::size_t f = static_cast<std::size_t>(e.start + i);
+                    rhoA += rhoPid[f]*e.magSf[j];
+                    sumA += e.magSf[j];
+                }
+                rho = rhoA/sumA;
+            }
             scalar patchA = 0;
             scalar q = 0;
             for (label i = 0; i < e.count; ++i)
@@ -13217,6 +13328,22 @@ SimplecSnGrad simplecSnGrad(
         // of the previous iteration's written rho to 5.8e-16 (local v2412 runs). Without such an entry `rho = thermo.rho()`
         // copies thermo's rho(p_b, T_b) on the pair, a state this path does not keep; a liquid's rho_b and a Sutherland mu_b
         // on the pair are not formed here either. Each is refused by name.
+        // pressurePIDControlInletVelocity under the mass flux: its density is the patch's `rho` (.C:240-247), the
+        // registered rho here (updatePIDControlU). Its default `none` is a failed lookup in OpenFOAM (.C:140, :244), any
+        // other name a field this path does not keep on the patch
+        for (const PidControlU& e : pidU_)
+        {
+            if (e.c.rhoName != "rho")
+            {
+                throw std::runtime_error("brae: rhoSimpleFoam: U patch '" + e.name + "' (pressurePIDControlInletVelocity) "
+                                         "names rho `" + e.c.rhoName + "`; under the mass flux the controller reads that "
+                                         "field's patch values (pressurePIDControlInletVelocityFvPatchVectorField.C:240-247), "
+                                         "and this solver forms the registered `rho` only"
+                                         + std::string(e.c.rhoName == "none" ? " (OpenFOAM fails the lookup of `none`)"
+                                                                               : "")
+                                         + ".");
+            }
+        }
         for (const FanPair& f : fanPairs_)
         {
             if (!f.isFan && f.spec.kind != JumpCyclicSpec::Kind::Porous)
@@ -14429,6 +14556,217 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    std::vector<vector> DeviceSimpleSolver::UPatchValuesNow() const
+    {
+        DeviceBuffer<scalar> b[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceBCValue(dbU_.comp[k], Uk_[k], b[k]);
+        }
+        if (freestreamStored())
+        {
+            const DeviceBuffer<scalar>* stored[3] = {&UbStored_[0], &UbStored_[1], &UbStored_[2]};
+            deviceStoredFreestreamValues(dbU_, stored, b);
+        }
+        const std::vector<scalar> x = b[0].host();
+        const std::vector<scalar> y = b[1].host();
+        const std::vector<scalar> z = b[2].host();
+        std::vector<vector> v(x.size());
+        for (std::size_t i = 0; i < v.size(); ++i)
+        {
+            v[i] = vector{x[i], y[i], z[i]};
+        }
+        return v;
+    }
+
+    // outletMachNumberPressureFvPatchScalarField::updateCoeffs (.C:142-242, mach_number_patch_fields.cuh) where rhoSimpleFoam
+    // runs it: pEqn.H's matrix construction (stage 1, every non-orthogonal pass) and, under a pressure limit, the
+    // p.correctBoundaryConditions() after the U correction (stage 2). It reads p.oldTime()'s and U.oldTime()'s patch values,
+    // and an old level is created by its first oldTime() call as a copy of the field as it stands, then stored again only
+    // at the next time index's first change of the field (GeometricField.C:904-980). So in the process's first iteration p's
+    // old level is the start value at the first update and that update's own value after it (the next fvMatrix
+    // constructor's boundaryFieldRef() stores it, fvMatrix.C:396), and U's is U as the momentum solve left it; from the
+    // second iteration on both are the previous iteration's end (constrainPressure's p.boundaryFieldRef() and UEqn's matrix
+    // store them), captured at stage 0. U_b is U's patch values as they stand, rho_b the registered rho's (lookupPatchField
+    // "rho", rhoBndP_: pEqn.H assigns it after both updates), gamma thermo.gamma()'s, Cp/(Cp - R) on a perfect gas with
+    // hConst (species::thermo::gamma, thermoI.H). CONTROLS BRAE_CONTROL_OUTLET_MACH_FROZEN=1: the file's value held;
+    // BRAE_CONTROL_OUTLET_MACH_PB_CURRENT=1: pb the patch's value as it stands at each update, not the old level's
+    void DeviceSimpleSolver::updateOutletMachP(int stage)
+    {
+        if (outletMachP_.empty())
+        {
+            return;
+        }
+        static const bool frozen = std::getenv("BRAE_CONTROL_OUTLET_MACH_FROZEN") != nullptr;
+        static const bool pbCurrent = std::getenv("BRAE_CONTROL_OUTLET_MACH_PB_CURRENT") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        const std::string who = "brae: p patch '" + outletMachP_.front().name + "' (outletMachNumberPressure): ";
+        // thermo.gamma() is carried for a perfect gas with hConst (ThermoCoeffs); phi must be a mass flux (.C:162-166)
+        if (!compressible_ || tc_.model != ThermoModel::perfectGas)
+        {
+            throw std::runtime_error(who + "this driver carries it on a compressible perfect gas only.");
+        }
+        if (stage == 0 && outletMachFirst_)
+        {
+            return;
+        }
+        const std::size_t nB = static_cast<std::size_t>(dbP_.n);
+        if (rhoBndP_.size() != nB)
+        {
+            throw std::runtime_error(who + "it needs the registered rho's patch values on every boundary face.");
+        }
+        std::vector<scalar> rv = dbP_.refValue.host();
+        const std::vector<vector> Ub = UPatchValuesNow();
+        if (rv.size() != nB || Ub.size() != nB)
+        {
+            throw std::runtime_error(who + "p's and U's boundary arrays do not span the same faces.");
+        }
+        if (stage == 0)
+        {
+            for (OutletMachP& e : outletMachP_)
+            {
+                e.pOld.assign(rv.begin() + e.start, rv.begin() + e.start + e.count);
+                e.UOld.assign(Ub.begin() + e.start, Ub.begin() + e.start + e.count);
+            }
+            return;
+        }
+        const std::vector<scalar> rho = rhoBndP_.host();
+        // species::thermo::gamma: Cp/(Cp - CpMCv), hConst's Cp_ + perfectGas::Cp (0), perfectGas::CpMCv = R
+        const scalar Cp = tc_.Cp + scalar(0);
+        const scalar gammaFace = Cp/(Cp - tc_.R);
+        for (OutletMachP& e : outletMachP_)
+        {
+            const std::size_t s = static_cast<std::size_t>(e.start);
+            const std::size_t n = static_cast<std::size_t>(e.count);
+            if (outletMachFirst_)
+            {
+                e.pOld.assign(rv.begin() + s, rv.begin() + s + n);
+                e.UOld.assign(Ub.begin() + s, Ub.begin() + s + n);
+            }
+            const std::vector<scalar> pbNow(rv.begin() + s, rv.begin() + s + n);
+            const std::vector<vector> UbNow(Ub.begin() + s, Ub.begin() + s + n);
+            const std::vector<scalar> rhoNow(rho.begin() + s, rho.begin() + s + n);
+            const std::vector<scalar> gamma(n, gammaFace);
+            const std::vector<scalar> pbNew = outletMachNumberPressure(e.c, "brae: p patch '" + e.name + "': ",
+                                                                       pbCurrent ? pbNow : e.pOld, UbNow, e.UOld, gamma,
+                                                                       rhoNow, e.magSf);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                rv[s + i] = pbNew[i];
+            }
+            // the process's first update creates p's old level before its operator==; the next constructor stores the
+            // updated field in it
+            if (outletMachFirst_)
+            {
+                e.pOld = pbNew;
+            }
+        }
+        outletMachFirst_ = false;
+        dbP_.refValue.copyFrom(rv);
+    }
+
+    // supersonicFreestreamFvPatchVectorField::updateCoeffs (.C:155-285, mach_number_patch_fields.cuh) where rhoSimpleFoam
+    // runs it: UEqn's matrix construction, on the cells the iteration starts from, and pEqn.H's U.correctBoundaryConditions()
+    // after the U correction (the momentum solve's evaluate cleared updated()), on the corrected cells. p_b is p's patch
+    // values as they stand (pb), psi_b thermo:psi's, 1/(R T_b) on a perfect gas (perfectGasI.H), and T_b T's, both as the
+    // last thermo.correct() left them (TBnd_). It sets refValue and valueFraction; the value is the next evaluate's blend,
+    // and the assembly's fvc::grad(U) reads the stored one (UbStored_). CONTROL BRAE_CONTROL_SUPERSONIC_FREESTREAM_FROZEN=1:
+    // the constructor's refValue (the file's value) and valueFraction 1 held
+    void DeviceSimpleSolver::updateSupersonicFreestreamU(const DeviceBuffer<scalar>& pb)
+    {
+        if (supersonicU_.empty())
+        {
+            return;
+        }
+        static const bool frozen = std::getenv("BRAE_CONTROL_SUPERSONIC_FREESTREAM_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        const std::string who = "brae: U patch '" + supersonicU_.front().name + "' (supersonicFreestream): ";
+        if (!compressible_ || tc_.model != ThermoModel::perfectGas)
+        {
+            throw std::runtime_error(who + "this driver carries it on a compressible perfect gas only.");
+        }
+        // Without a momentum predictor OpenFOAM does not evaluate U between the assembly's update and the corrector's
+        // U.correctBoundaryConditions(), which then keeps the assembly's coefficients (fvPatchField::evaluate)
+        if (!ctl_.momentumPredictor)
+        {
+            throw std::runtime_error(who + "momentumPredictor is off, under which the patch keeps the assembly's "
+                                     "coefficients through the corrector; not carried by this driver.");
+        }
+        const std::size_t nB = static_cast<std::size_t>(dbU_.n);
+        if (TBnd_.size() != nB || pb.size() != nB)
+        {
+            throw std::runtime_error(who + "it needs p's and T's patch values on every boundary face.");
+        }
+        if (supersonicCells_.size() == 0)
+        {
+            std::vector<label> cells;
+            for (const SupersonicU& e : supersonicU_)
+            {
+                cells.insert(cells.end(), e.faceCells.begin(), e.faceCells.end());
+            }
+            supersonicCells_.copyFrom(cells);
+        }
+        std::vector<scalar> Uc[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            DeviceBuffer<scalar> gathered;
+            deviceGatherIndexed(Uk_[k], supersonicCells_, gathered);
+            Uc[k] = gathered.host();
+        }
+        const std::vector<scalar> ph = pb.host();
+        const std::vector<scalar> Tb = TBnd_.host();
+        std::vector<scalar> ref[3];
+        std::vector<scalar> vfk[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            ref[k] = dbU_.comp[k].refValue.host();
+            vfk[k] = dbU_.comp[k].valueFraction.host();
+        }
+        std::size_t cellOff = 0;
+        for (const SupersonicU& e : supersonicU_)
+        {
+            const std::size_t s = static_cast<std::size_t>(e.start);
+            const std::size_t n = static_cast<std::size_t>(e.count);
+            std::vector<vector> U(n);
+            std::vector<scalar> pp(n);
+            std::vector<scalar> psi(n);
+            std::vector<scalar> T(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                U[i] = vector{Uc[0][cellOff + i], Uc[1][cellOff + i], Uc[2][cellOff + i]};
+                pp[i] = ph[s + i];
+                T[i] = Tb[s + i];
+                // perfectGas::psi(p, T) = 1.0/(R()*T)
+                psi[i] = 1.0/(tc_.R*T[i]);
+            }
+            cellOff += n;
+            std::vector<vector> Up;
+            std::vector<scalar> vf;
+            supersonicFreestream(e.c, "brae: U patch '" + e.name + "': ", U, e.nf, pp, psi, T, Up, vf);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                ref[0][s + i] = Up[i].x;
+                ref[1][s + i] = Up[i].y;
+                ref[2][s + i] = Up[i].z;
+                for (int k = 0; k < 3; ++k)
+                {
+                    vfk[k][s + i] = vf[i];
+                }
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            dbU_.comp[k].refValue.copyFrom(ref[k]);
+            dbU_.comp[k].valueFraction.copyFrom(vfk[k]);
+        }
+    }
+
     void DeviceSimpleSolver::setTHeatAddition(const std::vector<THeatAdditionPatch>& patches)
     {
         tHeat_.clear();
@@ -14942,6 +15280,8 @@ SimplecSnGrad simplecSnGrad(
         {
             updateHydrostaticP();
             updatePressureFamilyState();
+            // outletMachNumberPressure's on the corrected U_b, replacing p.relax()'s blend of the face (updateOutletMachP)
+            updateOutletMachP(2);
         }
         // ...and a fan's or porousBafflePressure's jump: that evaluate finds the pair not updated() (the solve's evaluate
         // cleared the flag), so calcFanJump runs again on the corrected flux and rho's patch value from before `rho =

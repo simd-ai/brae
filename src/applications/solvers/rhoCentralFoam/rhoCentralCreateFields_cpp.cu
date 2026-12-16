@@ -77,7 +77,7 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         // syringePressure and plenumPressure are built as themselves: their value at the start is their own (the
         // syringe's from its state at the start time, syringePressureFvPatchScalarField.C:70-71), and the CUDA arm
         // advances their state (cs.pfState)
-        PressureFamilyScope carried(carriesSyringePressure | carriesPlenumPressure, cs.startTime);
+        PressureFamilyScope carried(carriesSyringePressure | carriesPlenumPressure | carriesOutletMachNumber, cs.startTime);
         pf.p = buildField(asBuilt(readField<scalar>(dir + "/p"), cs.startTime), cs.patches, cs.nC);
     }
     {
@@ -109,9 +109,11 @@ State createFields(const Case& cs, PatchFields& pf, int control)
     }
     {
         // the U conditions the CUDA arm updates where OpenFOAM's updateCoeffs or evaluate runs (rhoCentralControls.cu,
-        // isGenericUpdateU; rhoCentralStep.cu, updateGenericU and evaluateFluxCorrectedU); the host reference refuses them
+        // isGenericUpdateU; rhoCentralStep.cu, updateGenericU and evaluateFluxCorrectedU); the host reference refuses them.
+        // supersonicFreestream is built as the mixed it is between updates, its refValue the file's value and its
+        // valueFraction 1 (supersonicFreestreamFvPatchVectorField.C:76-84); the CUDA arm sets both at :232 (Case::ssfU)
         GenericUpdateScope carried(carriesRotatingPiov | carriesFluxCorrectedVelocity | carriesFixedShearStress
-                                   | carriesPressurePIDControl);
+                                   | carriesPressurePIDControl | carriesSupersonicFreestream);
         pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
     }
     s.p = pf.p.internal;

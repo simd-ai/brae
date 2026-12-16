@@ -1251,6 +1251,44 @@ void correctNutField(
             nutField.boundary[pi]->setStoredValues(nutw);
             continue;
         }
+        // nutTabulatedWallFunction, once its driver has attached the table (interFoam's): u+ at Re = magUp*y/nu_w from it,
+        // magGradU = mag(Uw.snGrad()), U's own patch snGrad (nutUTabulatedWallFunctionFvPatchScalarField.C:37-66). Every
+        // face is overwritten; the stored value is not read. Where interpolateLog10 stops OpenFOAM, this stops by name
+        if (const NutTabulatedTable* tab = nutField.boundary[pi]->nutTabulated())
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const std::vector<vector>& Uw = U.boundary[pi]->value();
+            const std::vector<vector> snU = U.boundary[pi]->snGrad(U.internal);
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            int fault = 0;
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                const vector& Uc = U.internal[static_cast<std::size_t>(patches[pi].faceCells[i])];
+                const scalar ux = Uc.x - Uw[f].x;
+                const scalar uy = Uc.y - Uw[f].y;
+                const scalar uz = Uc.z - Uw[f].z;
+                const scalar magUp = std::sqrt(ux*ux + uy*uy + uz*uz);
+                const scalar magGradU = std::sqrt(snU[f].x*snU[f].x + snU[f].y*snU[f].y + snU[f].z*snU[f].z);
+                int faceFault = 0;
+                nutw[f] = nutTabulatedValue(tab->table,
+                                            tab->data.data(),
+                                            magUp,
+                                            magGradU,
+                                            yWall[pi][f],
+                                            nuw[f],
+                                            faceFault);
+                fault = std::max(fault, faceFault);
+            }
+            if (fault)
+            {
+                throw std::runtime_error("brae: nutTabulatedWallFunction on patch " + patches[pi].name + ", table "
+                                         + tab->name + ": " + uPlusTableFaultText(fault));
+            }
+            nutField.boundary[pi]->setValue(nutw);
+            continue;
+        }
         if (nutField.boundary[pi]->nutWallLaw())
         {
             const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]

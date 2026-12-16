@@ -2085,6 +2085,42 @@ private:
     DeviceBuffer<label>              maxwellMask_;        // 1 on a maxwellSlipU face
     DeviceBuffer<label>              maxwellCells_;       // ...their faces' cells, patch after patch
     DeviceBuffer<scalar>             UbMaxwell_[3];       // U's values on those faces as the last evaluate left them
+    // outletMachNumberPressure on p (OutletMachNumberPressurePatchField, mach_number_patch_fields.cuh), set up with the
+    // other p conditions (setPressureFamily...): each patch's run of faces in the flat boundary arrays, its entries and
+    // areas, and the old-time patch values its updates read (pOld, UOld). Updated where pEqn.H's matrix construction and
+    // the pressure limit's p.correctBoundaryConditions() run it (updateOutletMachP)
+    struct OutletMachP
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        OutletMachNumberPressureCoeffs c;
+        std::vector<scalar> magSf;
+        std::vector<scalar> pOld;
+        std::vector<vector> UOld;
+    };
+    std::vector<OutletMachP> outletMachP_;
+    bool outletMachFirst_ = true;   // no update yet in this process: p's and U's old levels are not created yet
+    // stage 0: the start of an iteration (the old levels stored); 1: the pressure matrix's construction; 2: the limit's
+    // evaluate
+    void updateOutletMachP(int stage);
+    // U's patch values as they stand (deviceBCValue, the stored values on the mixed faces), on the host
+    std::vector<vector> UPatchValuesNow() const;
+    // supersonicFreestream on U (SupersonicFreestreamPatchField): each patch's run of faces, its entries and its normals;
+    // updated where UEqn's matrix construction and pEqn.H's U.correctBoundaryConditions() run it, from p's patch values pb
+    // (updateSupersonicFreestreamU)
+    struct SupersonicU
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        SupersonicFreestreamCoeffs c;
+        std::vector<vector> nf;
+        std::vector<label> faceCells;
+    };
+    std::vector<SupersonicU> supersonicU_;
+    DeviceBuffer<label>      supersonicCells_;   // their faces' cells, patch after patch
+    void updateSupersonicFreestreamU(const DeviceBuffer<scalar>& pb);
     void evaluateTExpressions();
     // updateCoeffs of the thermal conditions where the EEqn's construction runs it, on alphaEff's patch values as this
     // EEqn assembles them

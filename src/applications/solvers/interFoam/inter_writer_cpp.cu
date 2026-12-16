@@ -2096,6 +2096,26 @@ void volPatch(
     //   nutUSpalding: maxIter and tolerance where they differ from 10 and 0.01
     //   (nutUSpaldingWallFunctionFvPatchScalarField.C:199-206, :346-354);
     //   nutUBlended: n where it differs from 4 (nutUBlendedWallFunctionFvPatchScalarField.C:127-133, :228-236).
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:221-228: nutWallFunction's write -- type, [U], the coefficients that
+    // differ (nutWallFunctionFvPatchScalarField.C:73-80, :188-195; writeLocalEntries is not virtual) -- then its own
+    // uPlusTable (:89-95), then the value
+    else if (type == "nutTabulatedWallFunction")
+    {
+        const std::string* table = bc.uPlusTableName();
+        if (!table)
+        {
+            refuseWrite(field, p, "the patch object carries no uPlusTable");
+        }
+        wordEntry(os, 8, "type", type);
+        const std::string UName = leafWord(*pd, "U", "");
+        if (!UName.empty())
+        {
+            wordEntry(os, 8, "U", UName);
+        }
+        wallCoefficientEntries(os, *pd, precision);
+        wordEntry(os, 8, "uPlusTable", *table);
+        listEntry(os, 8, "value", value, precision);
+    }
     else if (type == "nutUWallFunction" || type == "nutLowReWallFunction" || type == "nutURoughWallFunction"
              || type == "atmNutWallFunction" || type == "atmNutUWallFunction" || type == "nutUSpaldingWallFunction"
              || type == "nutUBlendedWallFunction")

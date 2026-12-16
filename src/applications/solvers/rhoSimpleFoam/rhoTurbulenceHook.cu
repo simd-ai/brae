@@ -200,6 +200,12 @@ void correctTurbulence(
         sstIn.nutWfCmu25Bnd = kin.nutWfCmu25Bnd;  sstIn.nutWfKappaBnd = kin.nutWfKappaBnd;
         sstIn.nutWfEBnd     = kin.nutWfEBnd;      sstIn.nutWfYplLamBnd = kin.nutWfYplLamBnd;
         sstIn.nutWfKindBnd  = kin.nutWfKindBnd;   sstIn.nutCalcMask    = &dev.nutCalcMask;
+        // EXPLICITLY null: this path's wall-nut kinds are nutk, nutU and nutLowRe alone (rhoCreateFields_cpp.cu refuses
+        // every other nut wall function by name, nutTabulatedWallFunction among them), so no face is Tabulated and the
+        // closure reads no u+ table
+        sstIn.nutTable = nullptr;
+        sstIn.nutTableData = nullptr;
+        sstIn.nutTableName = std::string();
         sstIn.Ux = kin.Ux;  sstIn.Uy = kin.Uy;  sstIn.Uz = kin.Uz;
         sstIn.yCell = &dev.yCell;
         sstIn.alphatWallMask = kin.alphatWallMask;  sstIn.alphatPrtFace = kin.alphatPrtFace;

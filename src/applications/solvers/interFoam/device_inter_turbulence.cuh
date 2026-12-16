@@ -86,6 +86,11 @@ struct DeviceInterTurbulence
     // filled when a wall carries one
     bool hasLawWall = false;
     DeviceBuffer<NutWallLawCase> nutWfLawBnd;
+    // nutTabulatedWallFunction: the one u+ table its walls read (KOmegaSSTInput::nutTable), filled when a wall carries it
+    bool hasTabulatedWall = false;
+    UPlusTableCase nutTable;
+    DeviceBuffer<scalar> nutTableData;
+    std::string nutTableName;
     // copiedFixedValue on k (KOmegaSSTInput::copiedKMask): 1 on its faces in boundary-face order, filled when a k patch
     // is one; its source is nut's patch values, nutBnd
     bool hasCopiedK = false;

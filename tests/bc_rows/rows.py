@@ -700,6 +700,18 @@ def b_fan_pressure(fx, base):
                            'value uniform 100000;')]
         return [arm('p_top', 'p', 'top', e,
                     [('p', 'top', 'type totalPressure; p0 uniform 100000; value uniform 100000;')], {'top': 'patch'})]
+    if fx['fluid'] == 'compressible':
+        # rhoSimpleFoam: on the outlet, blowing out, the curve read at dir*gSum(phi/rho) on the mass flux
+        # (fanPressureFvPatchScalarField.C:170-174), the outlet's volumetric outflow Q = u H D; the curve reaches the
+        # dynamic head rho u^2/2 at 2Q, so the operating point lies inside the table and its slope acts
+        # (premise 1.165e-03 against totalPressure; OpenFOAM against itself with the curve or p0 moved by 1e-12:
+        # 3.3e-13 and 1.1e-12; brae 2.066e-13, job 6808106)
+        q = u_speed(fx) * fixtures.H * fixtures.D
+        e = [('p', 'outlet', 'type fanPressure; direction out; fanCurve table ((0 0) (%r %r)); p0 uniform 100000; '
+                             'value uniform 100000;' % (2 * q, 0.5 * 1.16 * u_speed(fx) ** 2)),
+             ('U', 'outlet', 'type pressureInletOutletVelocity; value uniform (0 0 0);')]
+        return [arm('p_outlet', 'p', 'outlet', e,
+                    [('p', 'outlet', 'type totalPressure; p0 uniform 100000; value uniform 100000;')])]
     if fx['fluid'] == 'incompressible':
         # on the outlet, blowing out: fanPressureFvPatchScalarField.C reads the curve at dir*gSum(phi), the outlet's
         # own outflow Q = u H D for `direction out`, and sets totalPressure's p0 - pdFan. The curve reaches the dynamic
@@ -800,7 +812,7 @@ TYPES = {
     'prghPermeableAlphaTotalPressure': ('any', b_prgh_permeable_total, 'interFoam', False),
     'permeableAlphaPressureInletOutletVelocity': ('any', b_permeable_alpha_piov,
                                                   'simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam', False),
-    'fanPressure': ('any', b_fan_pressure, 'simpleFoam pimpleFoam interFoam rhoCentralFoam', False),
+    'fanPressure': ('any', b_fan_pressure, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
 }
 
 

@@ -151,6 +151,12 @@ struct KOmegaSSTInput
     // nutWallLawValue on a face whose kind is NutURough, AtmNut or AtmNutU, with U's face normals for atmNutU's
     // tangential velocity.
     const DeviceBuffer<NutWallLawCase>* nutWfLawBnd = nullptr;
+    // nutTabulatedWallFunction: the one u+ table every face of kind Tabulated reads (its shape and its values on the
+    // device); null when no face is one. wallNutDispatchKernel runs nutTabulatedValue there, magGradU from U's
+    // deltaCoeffs and the wall's fixed value, and stops by name where interpolateLog10 stops OpenFOAM.
+    const UPlusTableCase*       nutTable     = nullptr;
+    const DeviceBuffer<scalar>* nutTableData = nullptr;
+    std::string                 nutTableName;
     // Which boundary faces nut's own patch FILLS (a `calculated` nut), so correctNut writes those and
     // leaves a pinned fixedValue alone.
     const DeviceBuffer<label>*  nutCalcMask    = nullptr;

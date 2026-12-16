@@ -976,6 +976,18 @@ public:
             permFaces_.copyFrom(cs.permFaces);
         }
         pfState_ = cs.pfState;   // syringePressure and plenumPressure on p, their state advanced here
+        // supersonicFreestream on U: its faces' cells, patch after patch (updateSupersonicFreestreamU)
+        {
+            std::vector<label> cells;
+            for (const Case::SsfPatch& e : cs.ssfU)
+            {
+                cells.insert(cells.end(), e.faceCells.begin(), e.faceCells.end());
+            }
+            if (!cells.empty())
+            {
+                ssfCells_.copyFrom(cells);
+            }
+        }
         // the thermal conditions on T (updateThermalPatches): the mixed four on mixed faces, inletOutletTotalTemperature on
         // inletOutlet ones, and every face's cell for the gather of the cells' T
         if (!cs.thermal.empty())
@@ -1387,6 +1399,7 @@ public:
     // waveTransmissive reads p.oldTime().boundaryField(): the patch values as the step starts
     void keepOldPressureBoundary()
     {
+        keepOutletMachOld();
         if (cs_.wtFaces.empty()) return;
         cudaCheck(cudaMemcpyAsync(pBold_.data(), F_.pB.data(), cs_.nB*sizeof(scalar), cudaMemcpyDeviceToDevice,
                                   cudaStreamPerThread), "p_b old");
@@ -1882,6 +1895,161 @@ public:
         }
         dbP_.refValue.copyFrom(rv);
     }
+    // outletMachNumberPressure's old levels as the step starts (mach_number_patch_fields.cuh). p.oldTime() is created by
+    // the first update, :287's, as a copy of p as it stands -- its patch values the step before's, or the start's -- and
+    // from the next step on stored by :286's p.ref() before anything changes them (GeometricField.C:904-980): the patch
+    // values as the step starts, in every step. U.oldTime() is stored by :229's U.ref() from the process's second step on,
+    // U as the step before left it; in the first it is created where it is first asked for, the viscous U solve's ddt
+    // after :232's evaluate (keepOutletMachUOld), or :287's update itself on an inviscid case
+    void keepOutletMachOld()
+    {
+        if (cs_.ompP.empty())
+        {
+            return;
+        }
+        ompPOld_ = F_.pB.host();
+        ompUOld_.clear();
+        if (ompStepped_)
+        {
+            ompUOld_ = hostUb();
+        }
+    }
+    void keepOutletMachUOld()
+    {
+        if (cs_.ompP.empty() || !ompUOld_.empty())
+        {
+            return;
+        }
+        ompUOld_ = hostUb();
+    }
+    std::vector<vector> hostUb() const
+    {
+        const std::vector<scalar> x = F_.UxB.host();
+        const std::vector<scalar> y = F_.UyB.host();
+        const std::vector<scalar> z = F_.UzB.host();
+        std::vector<vector> v(x.size());
+        for (std::size_t i = 0; i < v.size(); ++i)
+        {
+            v[i] = vector{x[i], y[i], z[i]};
+        }
+        return v;
+    }
+    // outletMachNumberPressure's updateCoeffs at :287's p.correctBoundaryConditions() (outletMachNumberPressureFvPatch
+    // ScalarField.C:142-242): p.oldTime()'s and U.oldTime()'s patch values (keepOutletMachOld), U's as the U solve's evaluate
+    // left them, the registered rho's (psi_b*p_b of the step before, :288), and thermo.gamma()'s, Cp/(Cp - R) at T_b as the
+    // last thermo.correct() left it (gasGamma). CONTROLS BRAE_CONTROL_OUTLET_MACH_FROZEN=1: the file's value held;
+    // BRAE_CONTROL_OUTLET_MACH_UOLD_CURRENT=1: U's old level taken as its patch values now
+    void updateOutletMach()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_OUTLET_MACH_FROZEN") != nullptr;
+        static const bool uOldCurrent = std::getenv("BRAE_CONTROL_OUTLET_MACH_UOLD_CURRENT") != nullptr;
+        if (cs_.ompP.empty() || frozen)
+        {
+            return;
+        }
+        const std::vector<vector> Ub = hostUb();
+        if (ompUOld_.empty() || uOldCurrent)
+        {
+            ompUOld_ = Ub;
+        }
+        const std::vector<scalar> rho = F_.rhoB.host();
+        const std::vector<scalar> Tb = F_.TB.host();
+        std::vector<scalar> rv = dbP_.refValue.host();
+        for (const Case::OmpPatch& e : cs_.ompP)
+        {
+            const std::size_t s = static_cast<std::size_t>(e.first);
+            const std::size_t n = static_cast<std::size_t>(e.count);
+            std::vector<scalar> gamma(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                gamma[i] = gasGamma(ompPOld_[s + i], Tb[s + i], cs_.gas);
+            }
+            const std::vector<scalar> pbNew = outletMachNumberPressure(
+                e.c,
+                "brae rhoCentralFoam: p patch '" + e.name + "': ",
+                std::vector<scalar>(ompPOld_.begin() + s, ompPOld_.begin() + s + n),
+                std::vector<vector>(Ub.begin() + s, Ub.begin() + s + n),
+                std::vector<vector>(ompUOld_.begin() + s, ompUOld_.begin() + s + n),
+                gamma,
+                std::vector<scalar>(rho.begin() + s, rho.begin() + s + n),
+                e.magSf);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                rv[s + i] = pbNew[i];
+            }
+        }
+        dbP_.refValue.copyFrom(rv);
+        ompStepped_ = true;
+    }
+    // supersonicFreestream's updateCoeffs at :232's U.correctBoundaryConditions() (supersonicFreestreamFvPatchVectorField.C:
+    // 155-285): the cells' U as :229-231 left them, p's, thermo:psi's and T's patch values as the step before left them.
+    // The viscous U matrix's construction runs it again on the same cells and patch values, the same refValue and
+    // valueFraction. CONTROL BRAE_CONTROL_SUPERSONIC_FREESTREAM_FROZEN=1: the constructor's refValue (the file's value) and
+    // valueFraction 1 held
+    void updateSupersonicFreestreamU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_SUPERSONIC_FREESTREAM_FROZEN") != nullptr;
+        if (cs_.ssfU.empty() || frozen)
+        {
+            return;
+        }
+        std::vector<scalar> Uc[3];
+        const DeviceBuffer<scalar>* cellsU[3] = {&F_.Ux, &F_.Uy, &F_.Uz};
+        for (int k = 0; k < 3; ++k)
+        {
+            DeviceBuffer<scalar> gathered;
+            deviceGatherIndexed(*cellsU[k], ssfCells_, gathered);
+            Uc[k] = gathered.host();
+        }
+        const std::vector<scalar> pB = F_.pB.host();
+        const std::vector<scalar> psiB = F_.psiB.host();
+        const std::vector<scalar> TB = F_.TB.host();
+        std::vector<scalar> ref[3];
+        std::vector<scalar> vfk[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            ref[k] = dbU_.comp[k].refValue.host();
+            vfk[k] = dbU_.comp[k].valueFraction.host();
+        }
+        std::size_t cellOff = 0;
+        for (const Case::SsfPatch& e : cs_.ssfU)
+        {
+            const std::size_t s = static_cast<std::size_t>(e.first);
+            const std::size_t n = static_cast<std::size_t>(e.count);
+            std::vector<vector> U(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                U[i] = vector{Uc[0][cellOff + i], Uc[1][cellOff + i], Uc[2][cellOff + i]};
+            }
+            cellOff += n;
+            std::vector<vector> Up;
+            std::vector<scalar> vf;
+            supersonicFreestream(e.c,
+                                 "brae rhoCentralFoam: U patch '" + e.name + "': ",
+                                 U,
+                                 e.nf,
+                                 std::vector<scalar>(pB.begin() + s, pB.begin() + s + n),
+                                 std::vector<scalar>(psiB.begin() + s, psiB.begin() + s + n),
+                                 std::vector<scalar>(TB.begin() + s, TB.begin() + s + n),
+                                 Up,
+                                 vf);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                ref[0][s + i] = Up[i].x;
+                ref[1][s + i] = Up[i].y;
+                ref[2][s + i] = Up[i].z;
+                for (int k = 0; k < 3; ++k)
+                {
+                    vfk[k][s + i] = vf[i];
+                }
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            dbU_.comp[k].refValue.copyFrom(ref[k]);
+            dbU_.comp[k].valueFraction.copyFrom(vfk[k]);
+        }
+    }
     // fanPressure's updateCoeffs at :287's p.correctBoundaryConditions() (fanPressureFvPatchScalarField.C:148-220): the
     // patch's volumetric flow rate dir*gSum(phi_b/rho_b) on rhoCentralFoam's mass flux phi (:195) and the registered rho's
     // patch values (psi_b*p_b of the step before, :288), then totalPressure on p0 - dir*fanCurve(max(Q, 0)); the curve a
@@ -2041,6 +2209,7 @@ public:
                                          X_.phiB, F_.rhoB, F_.psiB, deltaT, control_ != controlWaveVolumeFlux,
                                          advZeroGradient);
         updatePressureFamilyState(deltaT);
+        updateOutletMach();
         // uniformDensityHydrostaticPressure: its formula from the first update on, the file's value standing until then
         if (!cs_.uhFaces.empty())
         {
@@ -2894,6 +3063,7 @@ public:
         // freestreamVelocity's updateCoeffs inside U.correctBoundaryConditions() at :232: Up is the patch's own value as
         // its last evaluate left it (freestreamVelocityFvPatchVectorField.C:104-106), held in the boundary buffers
         if (cs.fsU) updateFreestream(1);
+        updateSupersonicFreestreamU();
         // pressureInletOutletVelocity (milestone K): U.correctBoundaryConditions() at :232 updates it on this step's phi
         // (directionMixed, valueFraction neg(phi)*(I - nn)), on the cells' U as the explicit update left it
         if (cs.piovU && control_ != controlMotionPiovStatic)
@@ -3117,6 +3287,7 @@ public:
         if (nB) switchInletOutlet();
         codedEvaluate(true);                                                  // :232, the coded U patches' evaluate
         evaluateU(true);                                                      // :232
+        keepOutletMachUOld();                                                 // the U solve's ddt creates U's old level
         if (turb_ && control_ == controlRasCorrectFirst) correctTurbulence(rDeltaT, rep);   // the control
         ph.reset();
         ph.emplace("step: solve U (assembly, smoothSolver)");
@@ -3616,6 +3787,10 @@ private:
     DeviceBuffer<label> permFaces_;                     // permeableAlphaPressureInletOutletVelocity's faces on U
     DeviceBuffer<scalar> uhValue_;                      // ...and its formula's values
     std::vector<Case::PfState> pfState_;                // syringePressure's and plenumPressure's state on p
+    std::vector<scalar> ompPOld_;                       // outletMachNumberPressure: p's old level on every face
+    std::vector<vector> ompUOld_;                       // ...and U's (empty until its first step creates it)
+    bool ompStepped_ = false;                           // ...and whether a step of this process has updated it
+    DeviceBuffer<label> ssfCells_;                      // supersonicFreestream's faces' cells, patch after patch
     std::vector<ThermalPatch> thermal_;                 // T's thermal conditions, lumpedMassWallTemperature's state
     DeviceBuffer<label> thermalCells_;                  // ...and their faces' cells, patch after patch
     DeviceBuffer<char> thermalFree_;                    // 1 on the faces whose T does not fix its value (nB, or empty)

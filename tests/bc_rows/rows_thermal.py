@@ -202,8 +202,13 @@ def b_supersonic_freestream(fx, base):
     condition is the slip's projection)"""
     p = 'top'
     u = 600.0
-    e = rows.open_patch(base, fx, p, 'type supersonicFreestream; UInf (%r 0 0); pInf 100000; TInf 300; gamma 1.4; '
-                                     'value uniform (%r 0 0);' % (u, rows.u_speed(fx)))
+    # rhoSimpleFoam's fixture starts p at 100000: pInf there puts pp == pInf on the first update, the edge of the
+    # `pp >= pInf_` branch (supersonicFreestreamFvPatchVectorField.C:222), where OpenFOAM against itself with pInf moved
+    # by 1e-12 gave 3.086e-06 (k). 100100 leaves the edge: premise 3.904e-04, OpenFOAM against itself 1.0e-12 (pInf)
+    # and 3.5e-13 (UInf), brae 1.989e-13 (job 6808106). rhoCentralFoam's supersonic fixture keeps 100000 (1.2e-12)
+    p_inf = 100100 if fx['fluid'] == 'compressible' else 100000
+    e = rows.open_patch(base, fx, p, 'type supersonicFreestream; UInf (%r 0 0); pInf %r; TInf 300; gamma 1.4; '
+                                     'value uniform (%r 0 0);' % (u, p_inf, rows.u_speed(fx)))
     return [rows.arm('U_top', 'U', p, e, [('U', p, 'type slip;')], {p: 'patch'})]
 
 

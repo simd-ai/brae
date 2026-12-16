@@ -187,6 +187,27 @@ struct Case
         PlenumState pl;
     };
     std::vector<PfState> pfState;
+    // outletMachNumberPressure on p and supersonicFreestream on U (mach_number_patch_fields.cuh): each patch's run of
+    // boundary faces and its entries, with the areas and the unit normals the updates read. The CUDA arm sets the first at
+    // :287's p.correctBoundaryConditions() and the second at :232's U.correctBoundaryConditions(); the host reference
+    // refuses them
+    struct OmpPatch
+    {
+        std::string name;
+        label first = 0, count = 0;
+        OutletMachNumberPressureCoeffs c;
+        std::vector<scalar> magSf;
+    };
+    std::vector<OmpPatch> ompP;
+    struct SsfPatch
+    {
+        std::string name;
+        label first = 0, count = 0;
+        SupersonicFreestreamCoeffs c;
+        std::vector<vector> nf;
+        std::vector<label> faceCells;
+    };
+    std::vector<SsfPatch> ssfU;
 
     // the rarefied-gas walls of rhoCentralFoam/BCs (milestone I, biconic25-55Run35), flat boundary-face lists:
     // maxwellSlipU on U (a partialSlip whose refValue and valueFraction it sets from mu, rho, psi, T, grad(T) and

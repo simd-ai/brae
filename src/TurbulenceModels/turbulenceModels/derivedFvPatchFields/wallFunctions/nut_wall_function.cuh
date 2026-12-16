@@ -6,6 +6,7 @@
 #include "cf_types.cuh"
 #include "fv_patch.cuh"
 #include <cmath>
+#include <string>
 #include <vector>
 
 namespace brae {
@@ -64,6 +65,24 @@ enum UPlusTableFault : int
     uPlusTableNotPositive = 3,
     uPlusTablePastEnd = 4
 };
+
+// what OpenFOAM says where it stops on a fault (deviceBoundaryNutTabulated's messages, for a host loop)
+inline std::string uPlusTableFaultText(int fault)
+{
+    if (fault == uPlusTableNotPositive)
+    {
+        return "Supplied value must be greater than 0 when in log10 mode (uniformInterpolationTable.C:205-210, where "
+               "OpenFOAM stops)";
+    }
+    if (fault == uPlusTablePastEnd)
+    {
+        return "the Reynolds number reaches the table's last value, where OpenFOAM's interpolate reads the entry past the "
+               "table's end (uniformInterpolationTable.C:173-175). Refusing rather than invent that value; extend the "
+               "table.";
+    }
+    return std::string("Supplied value is ") + (fault == uPlusTableBelow ? "less than minimum" : "greater than maximum")
+         + " table value (uniformInterpolationTable.C:155-170, where OpenFOAM stops; the table has no `bound true`)";
+}
 
 // uniformInterpolationTable::interpolateLog10 then interpolate (uniformInterpolationTable.C:147-216): log10(x) in log10 mode
 // (x0 for x <= 0 when bound), clamped to [x0, xMax - SMALL*dx] when bound, else a fault outside [x0, xMax]; then the linear
