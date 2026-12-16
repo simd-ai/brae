@@ -196,7 +196,8 @@ void slipWallEntries(const Case& cs, int prec, const std::vector<vector>* msRef,
 // neighbour the AMI's weighted sum of the other side's cells (cyclicAMIFvPatchField.C:297-322, cyclicNbrValue's order);
 // T by thermo.correct()'s patch half on the evaluated e, T_b = THE(e_b, p_b, T_b) (hePsiThermo.C:94-138: a coupled patch
 // does not fix its value), seeded with T's own evaluate; rho by rhoCentralFoam.C:291, psi_b*p_b. Each from the cells as
-// they are written
+// they are written. On a fixedJumpAMI or uniformJumpAMI T side, e's and T's neighbour values less their jumps
+// (jumpCyclicAMIFvPatchField.C:96-133; T's own entry is tJumpEntries', rho's psi_b is the jumped T_b's)
 struct AmiValues
 {
     std::map<std::string, std::vector<vector>> U;
@@ -214,11 +215,15 @@ AmiValues amiPatchValues(const Case& cs, const State& s)
         uy[c] = s.U[c].y;
         uz[c] = s.U[c].z;
     }
+    const bool jumps = !s.eJumpPair.empty() && !s.tJumpPair.empty();
+    std::size_t place = 0;
     for (const CyclicInterface& c : cs.pairs)
     {
+        const std::size_t n = c.faceCells.size();
+        const std::size_t at = place;
+        place += n;
         if (!c.ami) continue;
         const std::string& name = cs.patches[static_cast<std::size_t>(c.patch)].name;
-        const std::size_t n = c.faceCells.size();
         std::vector<vector>& U = v.U[name];
         std::vector<scalar>& p = v.p[name];
         std::vector<scalar>& T = v.T[name];
@@ -236,7 +241,11 @@ AmiValues amiPatchValues(const Case& cs, const State& s)
             auto lerp = [&](const std::vector<scalar>& x) { return (1 - t)*cyclicNbrValue(nbr, x.data(), j) + t*x[o]; };
             U[i] = vector{lerp(ux), lerp(uy), lerp(uz)};
             p[i] = lerp(s.p);
-            const ThermoNew th = thermoStage(lerp(s.e), p[i], lerp(s.T), cs.gas);
+            const scalar eJ = jumps ? s.eJumpPair[at + i] : scalar(0);
+            const scalar tJ = jumps ? s.tJumpPair[at + i] : scalar(0);
+            const scalar eb = jumps ? (1 - t)*(cyclicNbrValue(nbr, s.e.data(), j) - eJ) + t*s.e[o] : lerp(s.e);
+            const scalar seed = jumps ? (1 - t)*(cyclicNbrValue(nbr, s.T.data(), j) - tJ) + t*s.T[o] : lerp(s.T);
+            const ThermoNew th = thermoStage(eb, p[i], seed, cs.gas);
             T[i] = th.T;
             rho[i] = th.psi*p[i];
         }
@@ -248,7 +257,9 @@ AmiValues amiPatchValues(const Case& cs, const State& s)
 // owner's jump, and each side's value, T_b = THE(e_b, p_b, T_b) of the step's last thermo.correct() (heThermo's
 // calculate on a patch that does not fix its value), e_b the last e.correctBoundaryConditions()'s lerp(e_nbr - jump,
 // e_own, w) (jumpCyclicFvPatchField.C:93-129) and p_b p's cyclic value. THE's seed, the patch's T_b before it, moves
-// only its last rounding: T's own lerp, with T's jump. Per patch name, (value, jump), the jump empty on the other side
+// only its last rounding: T's own lerp, with T's jump. Per patch name, (value, jump), the jump empty on the other side.
+// A fixedJumpAMI's or uniformJumpAMI's the same (fixedJumpAMIFvPatchField.C:163-175), the neighbour values the AMI's
+// weighted sums (jumpCyclicAMIFvPatchField.C:96-133, cyclicNbrValue's order)
 using JumpEntries = std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>>;
 JumpEntries tJumpEntries(const Case& cs, const State& s)
 {
@@ -273,14 +284,16 @@ JumpEntries tJumpEntries(const Case& cs, const State& s)
         if (jump[pi])
         {
             std::vector<scalar> v(n);
+            const CyclicNbr nbr = c.ami ? CyclicNbr{c.amiNbrCells.data(), c.amiOffsets.data(), c.amiWeights.data()}
+                                        : CyclicNbr{c.nbrFaceCells.data(), nullptr, nullptr};
             for (std::size_t i = 0; i < n; ++i)
             {
                 const std::size_t a = static_cast<std::size_t>(c.faceCells[i]);
-                const std::size_t b = static_cast<std::size_t>(c.nbrFaceCells[i]);
+                const int j = static_cast<int>(i);
                 const scalar t = c.weights[i];
-                const scalar eb = (1 - t)*(s.e[b] - s.eJumpPair[o + i]) + t*s.e[a];
-                const scalar seed = (1 - t)*(s.T[b] - s.tJumpPair[o + i]) + t*s.T[a];
-                const scalar pb = (1 - t)*s.p[b] + t*s.p[a];
+                const scalar eb = (1 - t)*(cyclicNbrValue(nbr, s.e.data(), j) - s.eJumpPair[o + i]) + t*s.e[a];
+                const scalar seed = (1 - t)*(cyclicNbrValue(nbr, s.T.data(), j) - s.tJumpPair[o + i]) + t*s.T[a];
+                const scalar pb = (1 - t)*cyclicNbrValue(nbr, s.p.data(), j) + t*s.p[a];
                 v[i] = thermoStage(eb, pb, seed, cs.gas).T;
             }
             std::vector<scalar> j;

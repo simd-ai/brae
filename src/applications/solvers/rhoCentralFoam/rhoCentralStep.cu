@@ -543,14 +543,17 @@ void scatterValuesKernel(
 // at place face[i] of the pair, its partner on the other side at twin[i]: T's patch evaluated first (Tbp.evaluate(),
 // coupledFvPatchField.C:134-150 on jumpCyclicFvPatchField.C:93-129's neighbour value, lerp(T_nbr - jump, T_own, w)),
 // then e's jump he(p_b, T_b + jump) - he(p_b, T_b), p_b p's cyclic patch value lerp(p_nbr, p_own, w), which its last
-// evaluate left on the same cells. The other side's jump is the owner's negated (jumpCyclicFvPatchField.C:104-108)
+// evaluate left on the same cells. The other side's jump is the owner's negated (jumpCyclicFvPatchField.C:104-108).
+// energyJumpAMI's is the same on the owner (energyJumpAMIFvPatchScalarField.C:95-128), the neighbour value the AMI's
+// weighted sum (jumpCyclicAMIFvPatchField.C:96-133, cyclicNbrValue: a cyclic's face one slot of weight 1, its cell to
+// the bit); its other side has no twin (twin -1) and takes the owner's interpolated (amiJumpSpreadKernel)
 __global__
 void energyJumpKernel(
     int n,
     const label* __restrict__ face,
     const label* __restrict__ twin,
     const label* __restrict__ own,
-    const label* __restrict__ nbr,
+    CyclicNbr nbr,
     const scalar* __restrict__ w,
     const scalar* __restrict__ tJump,
     const scalar* __restrict__ T,
@@ -563,11 +566,37 @@ void energyJumpKernel(
     const label j = face[i];
     const scalar t = w[j];
     const scalar jT = tJump[i];
-    const scalar Tb = (1 - t)*(T[nbr[j]] - jT) + t*T[own[j]];
-    const scalar pb = (1 - t)*p[nbr[j]] + t*p[own[j]];
+    const scalar Tb = (1 - t)*(cyclicNbrValue(nbr, T, j) - jT) + t*T[own[j]];
+    const scalar pb = (1 - t)*cyclicNbrValue(nbr, p, j) + t*p[own[j]];
     const scalar je = gasEs(pb, Tb + jT, gas) - gasEs(pb, Tb, gas);
     eJump[j] = je;
-    eJump[twin[i]] = -je;
+    if (twin[i] >= 0)
+    {
+        eJump[twin[i]] = -je;
+    }
+}
+
+// a jump cyclicAMI's other side: its jump() the owner's AMI-interpolated onto each of its faces, the weighted sum from
+// zero in slot order (fixedJumpAMIFvPatchField.C:115-131, AMIInterpolation's weightedSum), negated in its
+// patchNeighbourField (jumpCyclicAMIFvPatchField.C:126-132). Face q of that side at place to[q] of the pair, its slots
+// off[q] .. off[q + 1] of (the owner face's place, weight). After energyJumpKernel, which set the owner's
+__global__
+void amiJumpSpreadKernel(
+    int n,
+    const label* __restrict__ to,
+    const label* __restrict__ off,
+    const label* __restrict__ from,
+    const scalar* __restrict__ w,
+    scalar* __restrict__ eJump)
+{
+    const int q = blockIdx.x*blockDim.x + threadIdx.x;
+    if (q >= n) return;
+    scalar v = 0;
+    for (label k = off[q]; k < off[q + 1]; ++k)
+    {
+        v += w[k]*eJump[from[k]];
+    }
+    eJump[to[q]] = -v;
 }
 
 // rotatingTotalPressure's Up = U_b + rotation on its faces (rotatingTotalPressureFvPatchScalarField.C:115-119), into
@@ -1725,17 +1754,17 @@ public:
         cudaCheck(cudaGetLastError(), "uniformFixedValue (T table)");
     }
 
-    // fixedJump and uniformJump on T across a cyclic (Case::tJumps): each owner face's place in the pair (DeviceCyclic
-    // lays the sides out in Case::pairs' order, each in face order) and its partner's, face i of a cyclic meeting face i
-    // of its neighbour. e's jump starts at zero, as energyJump's construction leaves it (the fixedJump (p, iF)
-    // constructor's jump_(p.size(), Zero); heThermo's init sets values only, heThermo.C:58-95), and T's jump at its
-    // file's on a fixedJump, at zero on a uniformJump until its first update (uniformJumpFvPatchField.C:59-83)
+    // fixedJump and uniformJump on T across a cyclic, fixedJumpAMI and uniformJumpAMI across a cyclicAMI
+    // (Case::tJumps): each owner face's place in the pair (DeviceCyclic lays the sides out in Case::pairs' order, each in
+    // face order) and its partner's, face i of a cyclic meeting face i of its neighbour; a cyclicAMI's other side has no
+    // partner face but a stencil over the owner's (jNbr*_). e's jump starts at zero, as energyJump's and energyJumpAMI's
+    // construction leaves it (the (p, iF) constructors' jump_(p.size(), Zero), fixedJumpFvPatchField.C and
+    // fixedJumpAMIFvPatchField.C:32-41; heThermo's init sets values only, heThermo.C:58-95), and T's jump at its file's on
+    // a fixedJump(AMI), at zero on a uniformJump(AMI) until its first update (uniformJumpFvPatchField.C:59-83,
+    // uniformJumpAMIFvPatchField.C:59-79)
     void setupEnergyJumps()
     {
         const Case& cs = cs_;
-        if (cyc_.stencil)
-            throw std::runtime_error("brae rhoCentralFoam: a jump on T across a cyclic on a mesh that also holds a "
-                                     "cyclicAMI pair; the pair's jump is carried on a one-to-one pair only.");
         std::vector<label> offset(cs.patches.size(), -1);
         label o = 0;
         for (const CyclicInterface& c : cs.pairs)
@@ -1745,37 +1774,107 @@ public:
         }
         jFaceHost_.clear();
         jTwinHost_.clear();
+        std::vector<label> nbrTo, nbrOff{0}, nbrFrom;
+        std::vector<scalar> nbrW;
         for (const Case::TJump& J : cs.tJumps)
         {
             const label n = cs.patches[J.patch].size;
             for (label i = 0; i < n; ++i)
             {
                 jFaceHost_.push_back(offset[J.patch] + i);
-                jTwinHost_.push_back(offset[J.nbrPatch] + i);
+                jTwinHost_.push_back(J.ami ? label(-1) : offset[J.nbrPatch] + i);
+            }
+            if (!J.ami)
+            {
+                continue;
+            }
+            const label m = cs.patches[J.nbrPatch].size;
+            for (label q = 0; q < m; ++q)
+            {
+                nbrTo.push_back(offset[J.nbrPatch] + q);
+                const std::size_t r = static_cast<std::size_t>(q);
+                for (label k = J.nbrOff[r]; k < J.nbrOff[r + 1]; ++k)
+                {
+                    nbrFrom.push_back(offset[J.patch] + J.nbrFace[static_cast<std::size_t>(k)]);
+                    nbrW.push_back(J.nbrW[static_cast<std::size_t>(k)]);
+                }
+                nbrOff.push_back(static_cast<label>(nbrFrom.size()));
             }
         }
         jFace_.copyFrom(jFaceHost_);
         jTwin_.copyFrom(jTwinHost_);
+        jNbrN_ = static_cast<int>(nbrTo.size());
+        if (jNbrN_)
+        {
+            jNbrTo_.copyFrom(nbrTo);
+            jNbrOff_.copyFrom(nbrOff);
+            jNbrFrom_.copyFrom(nbrFrom);
+            jNbrW_.copyFrom(nbrW);
+        }
         tJumpPair_.assign(static_cast<std::size_t>(cyc_.n), 0);
-        std::size_t k = 0;
+        std::vector<scalar> jT;
         for (const Case::TJump& J : cs.tJumps)
         {
             const std::size_t n = static_cast<std::size_t>(cs.patches[J.patch].size);
-            for (std::size_t i = 0; i < n; ++i, ++k)
+            for (std::size_t i = 0; i < n; ++i)
             {
-                const scalar v = J.uniform ? scalar(0) : J.jump[i];
-                tJumpPair_[static_cast<std::size_t>(jFaceHost_[k])] = v;
-                tJumpPair_[static_cast<std::size_t>(jTwinHost_[k])] = -v;
+                jT.push_back(J.uniform ? scalar(0) : J.jump[i]);
             }
         }
+        setTJumpPair(jT);
         eJump_.copyFrom(std::vector<scalar>(static_cast<std::size_t>(cyc_.n), 0));
     }
 
-    // energyJump::updateCoeffs on every T jump, on the cells' T given: at e.correctBoundaryConditions() (:265, the
-    // cells' T before thermo.correct()) and at the e matrix's construction (:273, after it). T's own jump first: held on
-    // a fixedJump, jumpTable at runTime's value on a uniformJump (uniformJumpFvPatchField.C:111-125, run by Tbp.evaluate()
-    // inside energyJump's update). Its fail-proof, BRAE_CONTROL_RCF_JUMP_IGNORED=1, leaves e's jump at zero: the pair
-    // run as the plain cyclic, the form the row's wrong arm writes
+    // T's signed jump on every face of the pair from the owners' jT (jFaceHost_'s order): the owner's +jT, a cyclic
+    // partner's -jT (jumpCyclicFvPatchField.C:104-108), a cyclicAMI's other side the owner's interpolated and negated
+    // (fixedJumpAMIFvPatchField.C:115-131, jumpCyclicAMIFvPatchField.C:126-132), summed as amiJumpSpreadKernel sums e's
+    void setTJumpPair(const std::vector<scalar>& jT)
+    {
+        const Case& cs = cs_;
+        std::vector<label> offset(cs.patches.size(), -1);
+        label o = 0;
+        for (const CyclicInterface& c : cs.pairs)
+        {
+            offset[static_cast<std::size_t>(c.patch)] = o;
+            o += static_cast<label>(c.faceCells.size());
+        }
+        std::size_t k0 = 0;
+        for (const Case::TJump& J : cs.tJumps)
+        {
+            const std::size_t n = static_cast<std::size_t>(cs.patches[J.patch].size);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                tJumpPair_[static_cast<std::size_t>(jFaceHost_[k0 + i])] = jT[k0 + i];
+                if (!J.ami)
+                {
+                    tJumpPair_[static_cast<std::size_t>(jTwinHost_[k0 + i])] = -jT[k0 + i];
+                }
+            }
+            if (J.ami)
+            {
+                const std::size_t m = static_cast<std::size_t>(cs.patches[J.nbrPatch].size);
+                for (std::size_t q = 0; q < m; ++q)
+                {
+                    scalar v = 0;
+                    for (label k = J.nbrOff[q]; k < J.nbrOff[q + 1]; ++k)
+                    {
+                        const std::size_t s = static_cast<std::size_t>(k);
+                        const std::size_t from = k0 + static_cast<std::size_t>(J.nbrFace[s]);
+                        v += J.nbrW[s]*jT[from];
+                    }
+                    tJumpPair_[static_cast<std::size_t>(offset[J.nbrPatch]) + q] = -v;
+                }
+            }
+            k0 += n;
+        }
+    }
+
+    // energyJump::updateCoeffs (and energyJumpAMI's) on every T jump, on the cells' T given: at
+    // e.correctBoundaryConditions() (:265, the cells' T before thermo.correct()) and at the e matrix's construction (:273,
+    // after it). T's own jump first: held on a fixedJump(AMI), jumpTable at runTime's value on a uniformJump(AMI)
+    // (uniformJumpFvPatchField.C:111-125, uniformJumpAMIFvPatchField.C:107-121, run by Tbp.evaluate() inside the energy
+    // jump's update). Its fail-proof, BRAE_CONTROL_RCF_JUMP_IGNORED=1, leaves e's jump at zero: the pair run as the plain
+    // cyclic (cyclicAMI), the form the row's wrong arm writes
     void updateEnergyJump(const DeviceBuffer<scalar>& T)
     {
         const Case& cs = cs_;
@@ -1794,11 +1893,7 @@ public:
                 jT.push_back(J.uniform ? u : J.jump[static_cast<std::size_t>(i)]);
             }
         }
-        for (std::size_t k = 0; k < jT.size(); ++k)
-        {
-            tJumpPair_[static_cast<std::size_t>(jFaceHost_[k])] = jT[k];
-            tJumpPair_[static_cast<std::size_t>(jTwinHost_[k])] = -jT[k];
-        }
+        setTJumpPair(jT);
         static const bool ignored = std::getenv("BRAE_CONTROL_RCF_JUMP_IGNORED") != nullptr;
         if (ignored)
         {
@@ -1811,7 +1906,7 @@ public:
             jFace_.data(),
             jTwin_.data(),
             cyc_.ownCell.data(),
-            cyc_.nbrCell.data(),
+            cyc_.nbr(),
             cyc_.weights.data(),
             jT_.data(),
             T.data(),
@@ -1819,6 +1914,17 @@ public:
             cs.gas,
             eJump_.data());
         cudaCheck(cudaGetLastError(), "energyJump");
+        if (jNbrN_)
+        {
+            amiJumpSpreadKernel<<<blocksFor(jNbrN_), kTPB>>>(
+                jNbrN_,
+                jNbrTo_.data(),
+                jNbrOff_.data(),
+                jNbrFrom_.data(),
+                jNbrW_.data(),
+                eJump_.data());
+            cudaCheck(cudaGetLastError(), "energyJumpAMI (the other side)");
+        }
     }
     const DeviceBuffer<scalar>* eJump() const { return eJump_.size() ? &eJump_ : nullptr; }
 
@@ -3956,6 +4062,10 @@ private:
     // T's jumps across the pair (setupEnergyJumps): the owner faces' places and their partners', T's jump on the owner
     // faces at the last update, and e's and T's signed jumps on every face of the pair (zero off a jump)
     std::vector<label> jFaceHost_, jTwinHost_;
+    // ...and a cyclicAMI jump's other side: its faces' places, and their stencils over the owner faces' places
+    int jNbrN_ = 0;
+    DeviceBuffer<label> jNbrTo_, jNbrOff_, jNbrFrom_;
+    DeviceBuffer<scalar> jNbrW_;
     DeviceBuffer<label> jFace_, jTwin_;
     DeviceBuffer<scalar> jT_, eJump_;
     std::vector<scalar> tJumpPair_;
