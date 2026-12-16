@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -3122,6 +3123,154 @@ void volPatch(
         scalarEntry(os, 8, "inletAreaRatio", st.inletAreaRatio, precision);
         scalarEntry(os, 8, "inletDischargeCoefficient", st.inletDischargeCoefficient, precision);
         listEntry(os, 8, "value", value, precision);
+    }
+    // the mapped family on U (inter_mapped_cpp.cuh), in the entries the shared writer gives the other solvers
+    // (foam_field_writer.cuh), from OpenFOAM's write()s: mappedFixedValueFvPatchField.C:139-144, which the internal-value
+    // pair's call (mappedFixedInternalValueFvPatchField.C:188-194, mappedFixedPushedInternalValueFvPatchField.C:115-121) --
+    // fvPatchField's write, mappedPatchFieldBase::write (mappedPatchFieldBase.C:995-1015: `field` where it is not the
+    // field's own, which brae refuses; setAverage and average when set; interpolationScheme on a nearestCell patch), value;
+    // mappedFieldFvPatchField::write (.C:191-197) with mappedPatchBase::write's sampling (mappedPatchBase.C:2024-2090:
+    // sampleMode, sampleRegion -- region0 where the entry gave none --, samplePatch, offsetMode and offset) before it;
+    // mappedMixedFvPatchField::write (.C:234-239) mappedPatchFieldBase::write, weightField, then mixed's refValue,
+    // refGradient, valueFraction, source and value (mixedFvPatchField.C:315-323), and mappedMixedField's the sampling
+    // before it; mappedFlowRateFvPatchVectorField::write (.C:185-195) nbrPhi and value;
+    // mappedVelocityFluxFixedValueFvPatchField::write (.C:232-240) `phi` where it is not phi, and the value;
+    // outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset and fraction
+    // and the two history lists, empty without a timeDelay (.C:388-396), then the value. The inputs are echoed from the
+    // start's entry; the state is the patch object's
+    else if (type == "mapped" || type == "mappedField" || type == "mappedFixedInternalValue"
+             || type == "mappedFixedPushedInternalValue" || type == "mappedMixed" || type == "mappedMixedField"
+             || type == "mappedFlowRate" || type == "mappedVelocityFlux" || type == "outletMappedUniformInlet")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            // the entry's own keys, literally, the last occurrence, its tokens joined by a space (FoamDict::find falls
+            // back to a regex key; see the factory's mapped branch)
+            auto literalIn = [](const FoamDict& d, const char* key) -> std::string
+            {
+                std::string out;
+                for (const auto& l : d.leaves)
+                {
+                    if (l.first == key)
+                    {
+                        out.clear();
+                        for (const std::string& t : l.second)
+                        {
+                            out += (out.empty() ? "" : " ") + t;
+                        }
+                    }
+                }
+                return out;
+            };
+            auto echo = [&](const char* key, const std::string& v)
+            {
+                if (!v.empty())
+                {
+                    wordEntry(os, 8, key, v);
+                }
+            };
+            wordEntry(os, 8, "type", type);
+            // CONTROL BRAE_CONTROL_MAPPED_WRITE_BARE=1: `type` and `value` alone, as a writer without these branches would
+            // leave them -- the fail-proof of tests/bc_rows/rows_map.py's restart arms on interFoam, which re-read brae's
+            // own write
+            static const bool bare = std::getenv("BRAE_CONTROL_MAPPED_WRITE_BARE") != nullptr;
+            if (!bare)
+            {
+                if (type == "mappedField" || type == "mappedMixedField")
+                {
+                    const std::string offset = literalIn(*pd, "offset");
+                    echo("sampleMode", literalIn(*pd, "sampleMode"));
+                    const std::string region = literalIn(*pd, "sampleRegion");
+                    echo("sampleRegion", region.empty() ? std::string("region0") : region);
+                    echo("samplePatch", literalIn(*pd, "samplePatch"));
+                    if (!offset.empty())
+                    {
+                        const std::string offsetMode = literalIn(*pd, "offsetMode");
+                        echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
+                        echo("offset", offset);
+                    }
+                }
+                if (type == "mapped" || type == "mappedField" || type == "mappedFixedInternalValue"
+                    || type == "mappedFixedPushedInternalValue" || type == "mappedMixed" || type == "mappedMixedField")
+                {
+                    const std::string on = literalIn(*pd, "setAverage");
+                    if (on == "true" || on == "yes" || on == "on")
+                    {
+                        echo("setAverage", "true");
+                        echo("average", literalIn(*pd, "average"));
+                    }
+                    // written on a nearestCell sampler only: mapped's is always one (the only mode brae reads for it), the
+                    // condition's own dictionary says it for mappedField; the others' as read, as the shared writer does
+                    if (type == "mapped" || (type == "mappedField" && literalIn(*pd, "sampleMode") == "nearestCell"))
+                    {
+                        echo("interpolationScheme", "cell");
+                    }
+                    else if (type != "mappedField")
+                    {
+                        echo("interpolationScheme", literalIn(*pd, "interpolationScheme"));
+                    }
+                }
+                if (type == "mappedMixed" || type == "mappedMixedField")
+                {
+                    echo("weightField", literalIn(*pd, "weightField"));
+                    const std::vector<scalar>* fraction = bc.valueFractionPtr();
+                    if (!fraction)
+                    {
+                        refuseWrite(field, p, "the patch object carries no valueFraction");
+                    }
+                    const std::vector<T> zeros(static_cast<std::size_t>(p.size), T{});
+                    const std::vector<T>* grad = bc.refGradPtr();
+                    listEntry(os, 8, "refValue", bc.refValues(), precision);
+                    listEntry(os, 8, "refGradient", grad ? *grad : zeros, precision);
+                    listEntry(os, 8, "valueFraction", *fraction, precision);
+                    listEntry(os, 8, "source", zeros, precision);
+                }
+                if (type == "mappedVelocityFlux" && !literalIn(*pd, "phi").empty() && literalIn(*pd, "phi") != "phi")
+                {
+                    echo("phi", literalIn(*pd, "phi"));
+                }
+                if (type == "mappedFlowRate")
+                {
+                    const std::string nbr = literalIn(*pd, "nbrPhi");
+                    echo("nbrPhi", nbr.empty() ? std::string("phi") : nbr);
+                }
+                if (type == "outletMappedUniformInlet")
+                {
+                    const FoamDict* outlets = pd->subDict("outlets");
+                    if (!outlets)
+                    {
+                        refuseWrite(field, p, "its `outlets` dictionary is missing");
+                    }
+                    os << "        outlets\n        {\n";
+                    for (const auto& sub : outlets->subs)
+                    {
+                        os << "            " << sub.first << "\n            {\n";
+                        for (const char* k : {"offset", "fraction"})
+                        {
+                            std::string v = literalIn(sub.second, k);
+                            if (v.rfind("constant ", 0) == 0)
+                            {
+                                v = v.substr(9);
+                            }
+                            if (!v.empty())
+                            {
+                                os << "                " << k << std::string(16 - std::strlen(k), ' ') << "constant " << v
+                                   << ";\n";
+                            }
+                        }
+                        os << "                mapField        List<vector> 0();\n";
+                        os << "                mapTime         List<scalar> 0();\n";
+                        os << "            }\n";
+                    }
+                    os << "        }\n";
+                }
+            }
+            listEntry(os, 8, "value", value, precision);
+        }
+        else
+        {
+            refuseWrite(field, p, type + " is written on U only");
+        }
     }
     // timeVaryingMappedFixedValue (timeVaryingMappedFixedValueFvPatchField.C:194-202): fvPatchField's write, the
     // MappedFile's entries (MappedFile.C:774-819: fieldTable, points, mapMethod, setAverage, perturb, the filter pair,

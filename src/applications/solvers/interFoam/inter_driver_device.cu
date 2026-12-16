@@ -14,6 +14,7 @@
 #include "device_patch_wave.cuh"
 #include "device_swept_volumes.cuh"
 #include <limits>
+#include <filesystem>
 #include <map>
 #include <cstring>
 #include <optional>
@@ -27,6 +28,7 @@
 #include "inter_peqn_cpp.cuh"
 #include "inter_freestream_cpp.cuh"
 #include "inter_velocity_updates_cpp.cuh"
+#include "inter_mapped_cpp.cuh"
 #include "inter_fixed_mean_cpp.cuh"
 #include "inter_ueqn_cpp.cuh"
 #include "interface_properties_cpp.cuh"
@@ -129,6 +131,25 @@ void interleaveVectorKernel(
     xyz[3*i] = x[i];
     xyz[3*i + 1] = y[i];
     xyz[3*i + 2] = z[i];
+}
+
+// a mapped internal-value patch's write into U's cells (InterMappedU::Writes): the cells are distinct within one write,
+// so no two threads meet
+__global__
+void scatterCellVectorKernel(
+    int n,
+    const label* __restrict__ cells,
+    const scalar* __restrict__ xyz,
+    scalar* __restrict__ x,
+    scalar* __restrict__ y,
+    scalar* __restrict__ z)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label c = cells[i];
+    x[c] = xyz[3*i];
+    y[c] = xyz[3*i + 1];
+    z[c] = xyz[3*i + 2];
 }
 
 // AN `empty` PATCH'S ENTRIES ARE ITS CELLS' VALUES (EmptyPatchField::evaluate): written here for every such
@@ -1018,6 +1039,33 @@ RunReport runInterFoamDevice(
         throw std::runtime_error("brae interFoam: U patch(es) " + turbulentInlets.names(fvp) + " draw a synthetic-"
                                  "turbulence inlet, built once on the patch as it is; on a moving or adapting mesh that "
                                  "is not ported. Refusing rather than drawing on the start's geometry.");
+    }
+    // the mapped family on U (inter_mapped_cpp.cuh), its sampling resolved once on the mesh as read; a moving or refining
+    // mesh is refused where U is read (inter_case_cpp.cu). The internal-value pair writes U's cells from the U hook, which
+    // is handed them as const: mappedUCells holds the step's own buffers, set where they are made, and the hook checks
+    // it was handed those
+    InterMappedU mappedU(m, g, fvp, f.U);
+    DeviceBuffer<scalar>* mappedUCells[3] = {nullptr, nullptr, nullptr};
+    // ...and its write at the FIRST assembly of a run reaches U's old-time level too: U.oldTime() does not exist yet
+    // there (Euler writes no U_0), the fvMatrix constructor's updateCoeffs writes the cells (fvMatrix.C:396 through
+    // boundaryFieldRef, whose storeOldTimes stores nothing without an old level, GeometricField.C:904-918), and fvm::ddt
+    // then creates the old level as a copy of U as it stands (EulerDdtScheme.C:437-470, GeometricField.C:945-976). With a
+    // U_0 in the start directory (readOldTimeIfPresent, GeometricField.C:130) storeOldTimes takes the old level before the
+    // write. MEASURED on tests/bc_rows' interFoam fixture, mappedFixedPushedInternalValue sampling the outlet's values
+    // (value (0 0 0) at the start, the cells (0.2 0 0)): U 2.9e-03 from OpenFOAM at step 20 with the old level taken
+    // before the write (Arrhenius 6805685). The schemes with an old-old level (CrankNicolson, backward) create and rotate
+    // it on other terms, which is not ported: refused. CONTROL BRAE_CONTROL_MAPPED_OLD_BEFORE_WRITE=1: the old level taken
+    // before the write, as before
+    DeviceBuffer<scalar>* mappedUOld[3] = {nullptr, nullptr, nullptr};
+    bool mappedFirstAssemblyDone = false;
+    const bool mappedUOldRead = std::filesystem::exists(startDir + "/U_0")
+                             || std::filesystem::exists(startDir + "/U_0.gz");
+    if (mappedU.writesCells() && f.ddtU != DdtScheme::Euler && f.ddtU != DdtScheme::localEuler)
+    {
+        throw std::runtime_error("brae interFoam: U patch(es) " + mappedU.names(fvp) + ": a mapped internal-value U "
+                                 "patch writes U's cells at the first assembly, before OpenFOAM creates U's old-time "
+                                 "levels; under a ddt scheme with an old-old level (CrankNicolson, backward) how those "
+                                 "levels take the write is not ported. Refused.");
     }
     // THE MOTION SOLVER'S WALL DISTANCE ON THE GPU: displacementLaplacian's inverseDistance diffusivity asks for a
     // patch distance at every step, and its FaceCellWave runs on the device in the host's order
@@ -3151,6 +3199,9 @@ RunReport runInterFoamDevice(
     {
         interPhase::Nested timed("hook updateUBoundary");
         std::optional<interPhase::Nested> part;
+        // the valueFraction a sampled inletOutlet patch holds before this call's flux reaches it, which pEqn.H's
+        // assignment blended with (InterMappedU::noteFractions)
+        mappedU.noteFractions(f.U);
         part.emplace("U hook: the flux to the patches");
         // p_rgh's and alpha's patches take the new flux at every call; U's do not at the one call
         // where OpenFOAM's are still updated() -- see DeviceUBoundaryCall
@@ -3259,6 +3310,87 @@ RunReport runInterFoamDevice(
         if (velocityPid && pForHooks && pForHooks->size() == static_cast<std::size_t>(m.nCells()))
         {
             pForHooks->copyTo(pidP);
+        }
+        // the mapped family's updateCoeffs (inter_mapped_cpp.cuh) at the same instants, in the boundary's order, on U's
+        // cells since uDown and the flux pushFlux has just brought down; the internal-value pair's cells and
+        // mappedVelocityFlux's flux go to the device here, before anything of the step reads them
+        if (!mappedU.empty() && (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate))
+        {
+            const InterMappedU::Writes w = mappedU.update(
+                call == DeviceUBoundaryCall::assembly,
+                static_cast<long>(f.startTimeIndex) + static_cast<long>(stepIndex),
+                f.U,
+                f.phi.boundary);
+            if (!w.cells.empty())
+            {
+                if (mappedUCells[0] != &ux || mappedUCells[1] != &uy || mappedUCells[2] != &uz)
+                {
+                    throw std::runtime_error("brae interFoam: a mapped internal-value U patch writes U's cells, and the "
+                                             "U hook was handed buffers that are not the step's own.");
+                }
+                // each cell once, with the host's value after every write (the last face, then the last patch, wins
+                // as OpenFOAM's assignments in order leave it)
+                std::vector<label> cells(w.cells);
+                std::sort(cells.begin(), cells.end());
+                cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+                std::vector<scalar> xyz;
+                for (const label c : cells)
+                {
+                    const vector& v = f.U.internal[static_cast<std::size_t>(c)];
+                    xyz.push_back(v.x);
+                    xyz.push_back(v.y);
+                    xyz.push_back(v.z);
+                }
+                DeviceBuffer<label> dc(cells);
+                DeviceBuffer<scalar> dv(xyz);
+                const int nw = static_cast<int>(cells.size());
+                // the cells, and at the run's first assembly the old level OpenFOAM creates after the write (see
+                // mappedUOld where it is declared)
+                static const bool oldBefore = std::getenv("BRAE_CONTROL_MAPPED_OLD_BEFORE_WRITE") != nullptr;
+                const bool toOld = call == DeviceUBoundaryCall::assembly && !mappedFirstAssemblyDone && !mappedUOldRead
+                                && !oldBefore;
+                if (toOld && (!mappedUOld[0] || mappedUOld[0]->size() != mappedUCells[0]->size()))
+                {
+                    throw std::runtime_error("brae interFoam: a mapped internal-value U patch's first write has no old-time "
+                                             "level of U's size to reach.");
+                }
+                for (int level = 0; level < (toOld ? 2 : 1); ++level)
+                {
+                    DeviceBuffer<scalar>* const* to = level == 0 ? mappedUCells : mappedUOld;
+                    scatterCellVectorKernel<<<(nw + 255)/256, 256, 0, cudaStreamPerThread>>>(
+                        nw,
+                        dc.data(),
+                        dv.data(),
+                        to[0]->data(),
+                        to[1]->data(),
+                        to[2]->data());
+                    cudaCheck(cudaGetLastError(), "scatterCellVectorKernel");
+                }
+                cudaCheck(cudaStreamSynchronize(cudaStreamPerThread), "mapped internal-value write");
+            }
+            if (call == DeviceUBoundaryCall::assembly)
+            {
+                mappedFirstAssemblyDone = true;
+            }
+            for (const auto& q : w.phi)
+            {
+                // dPhiB holds the non-coupled patches in order (flattenPatches)
+                std::size_t off = 0;
+                for (std::size_t pi = 0; pi < q.first; ++pi)
+                {
+                    if (!isCoupledInterfaceType(fvp[pi].type))
+                    {
+                        off += static_cast<std::size_t>(fvp[pi].size);
+                    }
+                }
+                if (off + q.second.size() > dPhiB.size())
+                {
+                    throw std::runtime_error("brae interFoam: mappedVelocityFlux's flux runs past phi's boundary array.");
+                }
+                cudaCheck(cudaMemcpy(dPhiB.data() + off, q.second.data(), q.second.size()*sizeof(scalar),
+                                     cudaMemcpyHostToDevice),
+                          "mappedVelocityFlux's flux");
+            }
         }
         // the coded U patches (inter_coded_bc_cpp.cuh): their updateCoeffs at the momentum assembly (fvMatrix.C:396),
         // their evaluate at every U.correctBoundaryConditions() -- the one where OpenFOAM's are still updated() included,
@@ -5475,6 +5607,12 @@ RunReport runInterFoamDevice(
 
     DeviceBuffer<scalar> dA(f.alpha1.internal), dAOld(f.alpha1.internal);
     DeviceBuffer<scalar> dUx(ux), dUy(uy), dUz(uz), dUox(ux), dUoy(uy), dUoz(uz);
+    mappedUCells[0] = &dUx;
+    mappedUCells[1] = &dUy;
+    mappedUCells[2] = &dUz;
+    mappedUOld[0] = &dUox;
+    mappedUOld[1] = &dUoy;
+    mappedUOld[2] = &dUoz;
     // U.oldTime()'s PATCH values, snapshotted with the cells below: ddtCorr's boundary half
     // interpolates the STORED patch value on an uncoupled patch, not the face cell
     DeviceBuffer<scalar> dUobx, dUoby, dUobz;

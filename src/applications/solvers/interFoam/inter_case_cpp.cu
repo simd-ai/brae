@@ -1896,9 +1896,27 @@ InterFields buildInterFields(const std::string&          caseDir,
     // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
     // advective and acousticWaveTransmissive ARE maintained on U: the device loop's U hook rebuilds them where OpenFOAM's
     // updateCoeffs runs (updateAdvectivePatches); the host loop refuses them at its start (inter_driver_cpp.cu)
+    // ...and the mapped family on U: the device loop's U hook updates it at the momentum assembly and at each corrector's
+    // U.correctBoundaryConditions() that finds it no longer updated() (InterMappedU, inter_mapped_cpp.cuh); the host loop
+    // refuses it at its start. The heat-addition inlet is a T condition, which interFoam has no field for
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/true,
-                          /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/false,
+                          /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/true,
                           /*advectiveMaintained=*/true, /*turbulentInletMaintained=*/true);
+    // the samplers are resolved once, on the mesh as read (InterMappedU's constructor); mappedPatchBase re-resolves its map
+    // when the mesh moves or changes (mappedPatchBase::map()), which is not ported
+    for (const auto& b : UData.boundary)
+    {
+        const bool mappedType = b.type == "mapped" || b.type == "mappedField" || b.type == "mappedFlowRate"
+                             || b.type == "outletMappedUniformInlet" || b.type == "mappedMixed"
+                             || b.type == "mappedMixedField" || b.type == "mappedFixedInternalValue"
+                             || b.type == "mappedFixedPushedInternalValue" || b.type == "mappedVelocityFlux";
+        if (mappedType && f.meshIsDynamic)
+        {
+            throw std::runtime_error("brae interFoam: U patch `" + b.name + "` is " + b.type + " on a moving or refining "
+                                     "mesh: its sampling is resolved once on the mesh as read, where OpenFOAM's "
+                                     "mappedPatchBase re-resolves it as the mesh changes; not ported.");
+        }
+    }
     for (const auto& b : UData.boundary)
     {
         if (b.type != "advective" && b.type != "acousticWaveTransmissive") continue;
