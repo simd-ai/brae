@@ -26,6 +26,15 @@ def p_level(fx, base):
     return base[rows.pressure(fx)]['internal']
 
 
+def t_jump(base):
+    """rhoCentralFoam's jump, on T: 5 % of the fixture's temperature. rhoCentralFoam builds p from rho/psi
+    (rhoCentralFoam.C:116-117) and never interpolates it, so a jump on p cannot reach its fluxes (OpenFOAM's right and wrong
+    forms were identical, premise 0). A jump on T does: heBoundaryTypes gives e an energyJump on a fixedJump T patch
+    (basicThermo.C:222-224, uniformJump included, being a fixedJump), and e is interpolated across the pair
+    (rhoCentralFoam.C:111-112)"""
+    return 0.05 * float(base['T']['internal'].split()[-1])
+
+
 def head(fx):
     """the inlet's dynamic head in the units of the fixture's pressure field: kinematic in the incompressible solvers,
     Pa in the others (water's density in interFoam's p_rgh)"""
@@ -78,6 +87,9 @@ def b_fixed_jump(fx, base):
     """a fixed pressure jump across the baffle, read once on the owner side (fixedJumpFvPatchField.C:67-100: `jump`
     MUST_READ) and held: 20 % of the inlet's dynamic head, a drop in the flow's direction. Wrong: the baffle with no
     jump"""
+    if fx['app'] == 'rhoCentralFoam':
+        jump = 'type fixedJump; patchType cyclic; jump uniform %r; value %s;' % (-t_jump(base), base['T']['internal'])
+        return [baffle_arm(fx, 'T', jump, 'type cyclic;')], dict(BAFFLES)
     pf = rows.pressure(fx)
     jump = 'type fixedJump; patchType cyclic; jump uniform %r; value %s;' % (-0.2 * head(fx), p_level(fx, base))
     return [baffle_arm(fx, pf, jump, 'type cyclic;')], dict(BAFFLES)
