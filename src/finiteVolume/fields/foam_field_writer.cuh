@@ -747,8 +747,10 @@ inline void writePressureFamilyInputs(
     if (d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
         || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
     {
-        keys = {"sampleMode", "sampleRegion", "samplePatch", "coupleGroup", "baffleActivated", "thickness", "qs", "specie",
-                "transport", "thermodynamics", "equationOfState", "qr", "qrRelaxation"};
+        // not baffleActivated: write() leaves it out (thermalBaffle1DFvPatchScalarField.C:422-440), so OpenFOAM's restart
+        // from its own write runs the baffle active (getOrDefault true, :101) whatever the start file said
+        keys = {"sampleMode", "sampleRegion", "samplePatch", "coupleGroup", "thickness", "qs", "specie", "transport",
+                "thermodynamics", "equationOfState", "qr", "qrRelaxation"};
     }
     if (keys.empty() || d.sourcePath.empty())
     {

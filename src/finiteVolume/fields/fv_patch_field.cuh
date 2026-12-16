@@ -117,7 +117,9 @@ struct FanCurve
             q[i] = std::max(phip[i], scalar(0));
         }
         std::vector<scalar> out(n);
-        if (mode == Mode::Velocity)
+        // CONTROL BRAE_CONTROL_FAN_MODE_VELOCITY=1: every mode read as velocity, face by face (unit VTP)
+        static const bool asVelocity = std::getenv("BRAE_CONTROL_FAN_MODE_VELOCITY") != nullptr;
+        if (mode == Mode::Velocity || asVelocity)
         {
             for (std::size_t i = 0; i < n; ++i)
             {
@@ -6840,7 +6842,9 @@ public:
         {
             Un[i] = phip[i]/p.magSf[i];
         }
-        if (uniformJump_ && n > 0)
+        // CONTROL BRAE_CONTROL_POROUS_JUMP_PER_FACE=1: uniformJump left out, each face's jump from its own Un (unit VTP)
+        static const bool perFace = std::getenv("BRAE_CONTROL_POROUS_JUMP_PER_FACE") != nullptr;
+        if (uniformJump_ && n > 0 && !perFace)
         {
             scalar sum = 0;
             for (std::size_t i = 0; i < n; ++i)
@@ -8122,10 +8126,13 @@ public:
             return;
         }
         std::vector<scalar> pb = this->value();
+        // CONTROL BRAE_CONTROL_PLENUM_RHO_ONE=1: the volumetric flux weighted by 1, not by `rho` (unit VTP)
+        static const bool rhoOne = std::getenv("BRAE_CONTROL_PLENUM_RHO_ONE") != nullptr;
+        const scalar rho = rhoOne ? scalar(1) : state_.rho;
         scalar sum = 0;
         for (std::size_t i = 0; i < pb.size() && i < phi.size(); ++i)
         {
-            sum += massFlux ? phi[i] : state_.rho*phi[i];
+            sum += massFlux ? phi[i] : rho*phi[i];
         }
         const scalar plenumPressure = state_.advance(clockIndex_, deltaT_, -sum);
         for (std::size_t i = 0; i < pb.size() && i < phi.size() && i < U.size(); ++i)
@@ -9719,6 +9726,13 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "it names psi '" + d.psiName + "' (the high-speed branch, "
                                          "totalPressureFvPatchScalarField.C:175-197), which this solver does not carry.");
             }
+            // with psi named, gamma is required (totalPressureFvPatchScalarField.C:66, dict.get): the reader's default 1
+            // would run the linearised form in place of the case's gas
+            if (d.psiName != "none" && !d.gammaGiven)
+            {
+                throw std::runtime_error(who + "it names psi '" + d.psiName + "' without `gamma`, which OpenFOAM then "
+                                         "requires (totalPressureFvPatchScalarField.C:66).");
+            }
             if (!d.hasP0 || !d.hasInletValue)
             {
                 throw std::runtime_error(who + "Required entry 'p0' missing (totalPressureFvPatchScalarField.C:67).");
@@ -9835,6 +9849,15 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         // update); anywhere else it is refused rather than approximated -- it would converge and be wrong at
         // the inlet. On a kinematic p OpenFOAM ignores psi (totalPressureFvPatchScalarField.C:203-207) and
         // in interFoam it stops on the lookup of thermo:psi (:181), so neither has a form to run.
+        // with psi named, gamma is required (totalPressureFvPatchScalarField.C:66, uniformTotalPressureFvPatchScalar
+        // Field.C:67, dict.get; fanPressure's is totalPressure's): the reader's default 1 would run the linearised form
+        // in place of the case's gas
+        if (d.psiName != "none" && totalPressurePsiCarried() && !d.gammaGiven)
+        {
+            throw std::runtime_error("brae: " + d.type + " with psi '" + d.psiName + "' on patch " + p.name
+                                     + " has no `gamma`, which OpenFOAM then requires (totalPressureFvPatchScalarField"
+                                     ".C:66).");
+        }
         if (d.psiName != "none" && !totalPressurePsiCarried())
         {
             throw std::runtime_error(

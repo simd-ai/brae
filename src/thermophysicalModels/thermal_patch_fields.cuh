@@ -128,6 +128,10 @@ struct ThermalPatch
     // are the owner's, mapped (:201-291, set by the driver)
     bool                owner = false;
     bool                solidGiven = false;   // the entry carries the solid's sub-dictionaries
+    // baffleActivated (getOrDefault true, :101). Off, the patch keeps its constructed coefficients for the whole run:
+    // refValue the `value` entry, refGrad 0, valueFraction 0 (:126-135), as updateCoeffs skips :345-416
+    bool                baffleActivated = true;
+    std::vector<scalar> constructedRefValue;
     std::vector<scalar> thickness;
     std::vector<scalar> qs;
     bool                solidPower = false;   // hPower: exponentialSolidTransport, else constIsoSolidTransport
@@ -568,11 +572,14 @@ inline void readThermalCoupledPatch(
     // no offset, mappedPatchBase.C:1424-1494), the solid from the owner's entry
     tp.kind = ThermalPatchKind::baffle1D;
     tp.solidPower = d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>";
-    const std::string activated = thermalWordOr(e, "baffleActivated", "true");
-    if (activated != "true" && activated != "on" && activated != "yes" && activated != "y")
+    // a bool through Switch (:101): every spelling OpenFOAM takes, anything else its own "Unknown switch" stop
+    try
     {
-        throw std::runtime_error(who + "baffleActivated `" + activated + "` leaves the patch at its constructed "
-                                 "coefficients (:345-416 skipped); brae carries an active baffle.");
+        tp.baffleActivated = ofSwitchToken(thermalWordOr(e, "baffleActivated", "true"), "baffleActivated");
+    }
+    catch (const std::exception& x)
+    {
+        throw std::runtime_error(who + x.what() + " (thermalBaffle1DFvPatchScalarField.C:101).");
     }
     noRadiation("qr");
     tp.sampleRegion = thermalWordOr(e, "sampleRegion", "");
@@ -651,6 +658,12 @@ inline ThermalPatch readThermalPatch(
     if (isThermalCouplingType(d.type))
     {
         readThermalCoupledPatch(tp, d, e, who);
+        // thermalBaffle1D's constructor: refValue = *this, the value entry (MUST_READ), whenever the baffle is off (:121,
+        // :126-135; with it on, readMixedEntries may restart from the written coefficients instead)
+        if (tp.kind == ThermalPatchKind::baffle1D && !tp.baffleActivated)
+        {
+            tp.constructedRefValue = value;
+        }
         return tp;
     }
     // radiation: these solvers carry no radiation model, so no qr field exists, and OpenFOAM's lookupPatchField of it stops
@@ -1109,6 +1122,19 @@ inline void thermalPatchCoeffs(
             // its patch as it stands (its evaluate this assembly where it comes first, :378-380), the solid's kappa at
             // the walls' mean, KDeltaSolid = kappas/thickness; valueFraction alpha/(alpha + myKDelta), refValue
             // (KDeltaSolid nbrTp + qs/2)/alpha, alpha = KDeltaSolid - qr/Tp. refGrad stays the constructor's 0
+            //
+            // baffleActivated off: updateCoeffs skips all of that (:345, `if (baffleActivated_)`), and the patch stays
+            // at the constructor's refValue (the value entry), refGrad 0, valueFraction 0 (:126-135): T on the plate is
+            // its face cells', the plate adiabatic. CONTROL BRAE_CONTROL_THERMAL_BAFFLE_ALWAYS_ACTIVE=1: the switch
+            // ignored, the baffle run active
+            static const bool alwaysActive = std::getenv("BRAE_CONTROL_THERMAL_BAFFLE_ALWAYS_ACTIVE") != nullptr;
+            if (!tp.baffleActivated && !alwaysActive)
+            {
+                out.refValue = tp.constructedRefValue;
+                break;
+            }
+            // CONTROL BRAE_CONTROL_THERMAL_BAFFLE_NO_QS=1: the solid's heat source qs left out of refValue (unit VTP)
+            static const bool noQs = std::getenv("BRAE_CONTROL_THERMAL_BAFFLE_NO_QS") != nullptr;
             for (std::size_t i = 0; i < n; ++i)
             {
                 const scalar kappaw = thermalKappa(tp, in, i);
@@ -1120,7 +1146,7 @@ inline void thermalPatchCoeffs(
                 const scalar KDeltaSolid = kappas/tp.thickness[i];
                 const scalar alpha = KDeltaSolid - scalar(0)/Tp;
                 out.valueFraction[i] = alpha/(alpha + myKDelta);
-                out.refValue[i] = (KDeltaSolid*nbrTp + tp.qs[i]/2.0)/alpha;
+                out.refValue[i] = (KDeltaSolid*nbrTp + (noQs ? scalar(0) : tp.qs[i])/2.0)/alpha;
                 out.refGrad[i] = 0;
             }
             break;

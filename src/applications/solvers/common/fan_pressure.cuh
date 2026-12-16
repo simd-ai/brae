@@ -118,10 +118,23 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has direction '" + dirw
                                          + "'; OpenFOAM allows only `in` or `out`.");
             e.dir = (dirw == "out") ? scalar(1) : scalar(-1);   // OF: 2*ffd - 1, ffdIn = 0
-            if (b->wordOr("nonDimensional", "false") == "true")
+            // nonDimensional is a bool read through Switch (getOrDefault, fanPressureFvPatchScalarField.C:92): `on`,
+            // `yes`, `y`, `t`, `1` and `any` switch it on as `true` does. Only the literal `true` was refused here, so
+            // the other spellings ran the dimensional curve with rpm and dm unread (WP0 audit, 2026-12-14)
+            bool nonDimensional = false;
+            try
+            {
+                nonDimensional = ofSwitchToken(b->wordOr("nonDimensional", "false"), "nonDimensional");
+            }
+            catch (const std::exception& x)
+            {
+                throw std::runtime_error("brae: fanPressure on patch " + fp.name + ": " + x.what()
+                                         + " (fanPressureFvPatchScalarField.C:92).");
+            }
+            if (nonDimensional)
                 throw std::runtime_error(
                     "brae: fanPressure on patch " + fp.name + " is nonDimensional, which rescales the curve "
-                    "by rpm and mean diameter (fanPressureFvPatchScalarField.C). Not implemented; the "
+                    "by rpm and mean diameter (fanPressureFvPatchScalarField.C:109-113, :187-212). Not implemented; the "
                     "dimensional form is.");
             // The curve as cases write it, `fanCurve { type table; file ...; }`, or as OpenFOAM writes it
             // (Function1::writeData): `fanCurve table;` + `fanCurveCoeffs { file ...; }` -- what a restart from

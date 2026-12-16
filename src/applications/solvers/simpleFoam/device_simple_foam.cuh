@@ -1341,8 +1341,13 @@ public:
             }
             for (const auto& b : pFd.boundary)
             {
+                // fanPressure hands totalPressure::updateCoeffs its shifted p0 (fanPressureFvPatchScalarField.C:214-218),
+                // so a named psi takes the same high-speed branch (totalPressureFvPatchScalarField.C:175-197) on the p0
+                // the fan update leaves in dbP_.p0. It was left out of this list: the factory accepted the psi and the
+                // patch ran the low-speed form, the psi silently dropped. CONTROL
+                // BRAE_CONTROL_TOTAL_PRESSURE_PSI_LOW_SPEED=1 drops it again
                 const bool total = b.type == "totalPressure" || b.type == "uniformTotalPressure"
-                                || b.type == "rotatingTotalPressure";
+                                || b.type == "rotatingTotalPressure" || b.type == "fanPressure";
                 if (b.name != fp.name || !total || b.psiName == "none")
                 {
                     continue;

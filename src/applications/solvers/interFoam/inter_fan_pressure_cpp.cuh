@@ -22,6 +22,7 @@
 #include "patch_entry_lookup.cuh"
 
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -78,10 +79,13 @@ public:
         }
         const scalar volFlowRate = dir*flux;
         const scalar pdFan = curveValue(volFlowRate > scalar(0) ? volFlowRate : scalar(0));
+        // CONTROL BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED=1: p0 never shifted, totalPressure at the file's p0, as the
+        // other drivers' control of that name (unit VTP)
+        static const bool unshifted = std::getenv("BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED") != nullptr;
         std::vector<scalar> p0(p0File_.size());
         for (std::size_t i = 0; i < p0.size(); ++i)
         {
-            p0[i] = p0File_[i] - dir*pdFan;
+            p0[i] = unshifted ? p0File_[i] : p0File_[i] - dir*pdFan;
         }
         this->setMappedP0(p0);
         TotalPressurePatchField<scalar>::updateFromPatchVelocity(Ub, Ucell, rhob);

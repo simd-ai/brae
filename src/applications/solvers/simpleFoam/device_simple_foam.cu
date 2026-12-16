@@ -5365,11 +5365,14 @@ SimplecSnGrad simplecSnGrad(
                     : std::string("The density must be specified when using a volumetric flux."))
                     + " (plenumPressureFvPatchScalarField.C:213-243)");
             }
+            // CONTROL BRAE_CONTROL_PLENUM_RHO_ONE=1: the volumetric flux weighted by 1, not by `rho` (unit VTP)
+            static const bool rhoOne = std::getenv("BRAE_CONTROL_PLENUM_RHO_ONE") != nullptr;
+            const scalar rho = rhoOne ? scalar(1) : e.st.rho;
             scalar sum = 0;
             for (label i = 0; i < e.count; ++i)
             {
                 const std::size_t f = static_cast<std::size_t>(e.start + i);
-                sum += compressible_ ? phi[f] : e.st.rho*phi[f];
+                sum += compressible_ ? phi[f] : rho*phi[f];
             }
             const scalar plenumPressure = e.st.advance(pfTimeIndex_, pfDeltaT_, -sum);
             for (label i = 0; i < e.count; ++i)
@@ -16391,7 +16394,9 @@ SimplecSnGrad simplecSnGrad(
                 Un[i] /= rhoB[i];
             }
         }
-        if (f.spec.uniformJump && n > 0)
+        // CONTROL BRAE_CONTROL_POROUS_JUMP_PER_FACE=1: uniformJump left out, each face's jump from its own Un (unit VTP)
+        static const bool perFace = std::getenv("BRAE_CONTROL_POROUS_JUMP_PER_FACE") != nullptr;
+        if (f.spec.uniformJump && n > 0 && !perFace)
         {
             scalar sum = 0;
             for (std::size_t i = 0; i < n; ++i)

@@ -572,6 +572,11 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
                        "requires it).");
             // uniformTotalPressure's p0 is a Function1 (uniformTotalPressureFvPatchScalarField.C:68): the reader's
             // constant or table, else its named refusal
+            // with psi named, gamma is required (totalPressureFvPatchScalarField.C:66, uniformTotalPressureFvPatchScalar
+            // Field.C:67, dict.get): the reader's default 1 would run the linearised form in place of the case's gas
+            if (totalFamily && d->psiName != "none" && !d->gammaGiven)
+                refuse(w + " with psi `" + d->psiName + "` and no `gamma`, which OpenFOAM then requires "
+                       "(totalPressureFvPatchScalarField.C:66).");
             if (type == "uniformTotalPressure" && (!d->hasP0 || !d->unsupportedFunction1.empty()))
                 refuse(w + " whose p0 is " + (d->hasP0 ? "a `" + d->unsupportedFunction1 + "` Function1, which brae "
                        "does not evaluate" : std::string("missing (OpenFOAM requires it)")) + ".");

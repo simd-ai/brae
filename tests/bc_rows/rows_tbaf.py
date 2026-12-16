@@ -129,30 +129,49 @@ def solid_power(fx, n0):
             'Hf 0; } equationOfState { rho 10; }' % (k, n0))
 
 
-def tb1d(typ, solid, qs=0.0):
+def tb1d(typ, solid, qs=0.0, active=True):
     """the entry, with the couple group createBaffles writes into it (createBaffles.C:919-929), from which its own
-    mappedPatchBase finds the other side"""
-    return 'type %s; coupleGroup %s; thickness uniform 0.02; qs uniform %r; %s value uniform 300;' % (typ, GROUP, qs, solid)
+    mappedPatchBase finds the other side; `baffleActivated false` where active is False"""
+    on = '' if active else 'baffleActivated false; '
+    return 'type %s; coupleGroup %s; %sthickness uniform 0.02; qs uniform %r; %s value uniform 300;' % (typ, GROUP, on, qs,
+                                                                                                       solid)
+
+
+def inactive_arm(fx, base, typ, solid):
+    """baffleActivated false (thermalBaffle1DFvPatchScalarField.C:101): the constructor sets refValue the value entry,
+    refGrad 0, valueFraction 0 (:126-135) and updateCoeffs skips the solid (:345), so the plate stays adiabatic, its T
+    the face cells'. Wrong: the same baffle active (the default). OpenFOAM's write leaves baffleActivated out (:422-440),
+    so its restart from its own write runs the baffle active, as brae's does. MEASURED (Arrhenius job 6831238): premise /
+    gate rhoSimpleFoam hConst 5.625e-02 / 3.166e-13 (restart 2.398e-13), hPower 6.026e-02 / 3.166e-13; rhoCentralFoam
+    hConst 1.590e-01 / 1.288e-13 (restart 1.366e-13), hPower 1.762e-01 / 1.288e-13"""
+    return plate_arm(fx, base, 'T_plate_inactive', 'wall', tb1d(typ, solid, active=False), tb1d(typ, solid))
 
 
 def b_tb1d_const(fx, base):
     """compressible::thermalBaffle1D<hConstSolidThermoPhysics>: a solid of constant kappa (constIsoSolidTransport) between
     the gap and the core. Arm T_plate: wrong, the plate adiabatic. Arm T_plate_qs: the solid's own heat source qs, half to
-    each side (:398); wrong, the same solid without it"""
+    each side (:398); wrong, the same solid without it. Arm T_plate_inactive: baffleActivated false (inactive_arm);
+    wrong, the baffle active"""
     typ = 'compressible::thermalBaffle1D<hConstSolidThermoPhysics>'
     qs = 1.0e6 if sup(fx) else 1.0e3
     return [plate_arm(fx, base, 'T_plate', 'wall', tb1d(typ, solid_const(fx)), ADIABATIC),
-            plate_arm(fx, base, 'T_plate_qs', 'wall', tb1d(typ, solid_const(fx), qs), tb1d(typ, solid_const(fx)))], PLATE
+            plate_arm(fx, base, 'T_plate_qs', 'wall', tb1d(typ, solid_const(fx), qs), tb1d(typ, solid_const(fx))),
+            inactive_arm(fx, base, typ, solid_const(fx))], PLATE
 
 
 def b_tb1d_power(fx, base):
     """compressible::thermalBaffle1D<hPowerSolidThermoPhysics>: the solid's kappa kappa0 (T/Tref)^n0 at the mean of the two
     sides' patch temperatures (exponentialSolidTransportI.H:73-79, :389). Arm T_plate: wrong, the plate adiabatic. Arm
-    T_plate_n0: n0 3; wrong, n0 0, kappa held at kappa0, the temperature dependence left out"""
+    T_plate_n0: n0 3; wrong, n0 0, kappa held at kappa0, the temperature dependence left out. Arm T_plate_qs: the solid's
+    heat source, as the hConst row's (the same template code, :398); wrong, without it. Arm T_plate_inactive:
+    baffleActivated false (inactive_arm); wrong, the baffle active. T_plate_qs MEASURED (Arrhenius job 6831238): premise
+    / gate rhoSimpleFoam 3.825e-02 / 3.696e-13, rhoCentralFoam 5.683e-02 / 1.066e-12"""
     typ = 'compressible::thermalBaffle1D<hPowerSolidThermoPhysics>'
+    qs = 1.0e6 if sup(fx) else 1.0e3
     return [plate_arm(fx, base, 'T_plate', 'wall', tb1d(typ, solid_power(fx, 3.0)), ADIABATIC),
-            plate_arm(fx, base, 'T_plate_n0', 'wall', tb1d(typ, solid_power(fx, 3.0)), tb1d(typ, solid_power(fx, 0.0)))], \
-        PLATE
+            plate_arm(fx, base, 'T_plate_n0', 'wall', tb1d(typ, solid_power(fx, 3.0)), tb1d(typ, solid_power(fx, 0.0))),
+            plate_arm(fx, base, 'T_plate_qs', 'wall', tb1d(typ, solid_power(fx, 3.0), qs), tb1d(typ, solid_power(fx, 3.0))),
+            inactive_arm(fx, base, typ, solid_power(fx, 3.0))], PLATE
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -178,6 +197,13 @@ def b_coupled(fx, base):
     # closure the wall function's alphat differs between the gap and the core
     if not sup(fx):
         arms.append(plate_arm(fx, base, 'T_plate_layers', 'mappedWall', typ + layers(fx) + ' ' + v, typ + v))
+    else:
+        # ...so there the layer goes on one side only (unit VTP): the master's KDelta takes it (:273-299), the slave's
+        # nbrKDelta reads the master's own layered kappa (:350), and the two sides' valueFractions part. MEASURED (Arrhenius
+        # job 6831238): premise 3.947e-02, gate 5.729e-14
+        a = plate_arm(fx, base, 'T_plate_layers_master', 'mappedWall', typ + v, typ + v)
+        a['edits'] = [x if x[1] != MASTER else ('T', MASTER, typ + layers(fx) + ' ' + v) for x in a['edits']]
+        arms.append(a)
     return arms, PLATE
 
 
