@@ -64,9 +64,13 @@ def b_wave_velocity(fx, base):
     return [wave_arm('U_inlet', 'U', [('U', 'inlet', 'type fixedValue; value uniform (0 0 0);')])], extra()
 
 
+# restart: the wave model is a function of time, its ramp included (waveModel.C:349-404, timeCoeff), and carries the
+# reference depth it measured from alpha at the start: it adds waterDepthRef to its own dictionary, which it writes
+# under <time>/uniform and reads back on a restart (waveModel.C:253-262, :322-343), so a restart that measured the
+# depth again from the restarted alpha would move the paddle's level
 TYPES = {
-    'waveAlpha': ('any', b_wave_alpha, 'interFoam', False),
-    'waveVelocity': ('any', b_wave_velocity, 'interFoam', False),
+    'waveAlpha': ('any', b_wave_alpha, 'interFoam', True),
+    'waveVelocity': ('any', b_wave_velocity, 'interFoam', True),
 }
 
 # The wave rows run brae with the case's own p_rgh solver (BRAE_PRESSURE_CASE_SOLVER), which selects the linear solver

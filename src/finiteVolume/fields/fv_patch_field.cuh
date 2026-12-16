@@ -9245,9 +9245,60 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "pressureInletOutletVelocity" && d.hasTangentialVelocity)
     {
         // OF: refValue = tangentialVelocity - n*(n & tangentialVelocity), i.e. the tangential component
-        // is DRIVEN, not free. Every solver's piov path but interFoam's host fixes it to zero, so this
-        // refusal stays for all of them; interFoam claims the entry before the factory runs
-        // (inter_case_cpp.cu, claimTangentialVelocity) and hands it to the built patch field.
+        // is DRIVEN, not free (pressureInletOutletVelocityFvPatchVectorField.C:86-92, :130-136, formed once at
+        // construction). interFoam claims the entry before the factory runs (inter_case_cpp.cu,
+        // claimTangentialVelocity) and hands it to the built patch field. A driver whose update forms the
+        // directionMixed value from the refValue (carriesRotatingPiov: simpleFoam's, pimpleFoam's and rhoSimpleFoam's
+        // DeviceSimpleSolver, rhoCentralFoam's createFields) is handed it here, as rotatingPressureInletOutletVelocity's
+        // refValue is below; every other caller keeps the refusal.
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            if (genericUpdateCarried() & carriesRotatingPiov)
+            {
+                const std::string who = "brae: patch " + p.name + " is pressureInletOutletVelocity with a "
+                                        "`tangentialVelocity` ";
+                auto piov = std::make_unique<PressureInletOutletVelocityPatchField<T>>(
+                    p,
+                    d.valueUniform,
+                    d.uniformValue,
+                    d.values);
+                // Field::assign reads nothing for a patch with no faces (Field.C:216, `if (len)`), so neither the
+                // entry's form nor its length can stop OpenFOAM there; the refValue it makes is empty
+                if (p.size == 0)
+                {
+                    return piov;
+                }
+                if (d.tvUnparsed)
+                {
+                    throw std::runtime_error(who + "written before its `type`; brae's reader parses the entry only once "
+                                             "it knows the patch is pressureInletOutletVelocity. Write `type` first.");
+                }
+                if (d.tvBare)
+                {
+                    throw std::runtime_error(who + "without `uniform` or `nonuniform`; OpenFOAM reads it as a "
+                                             "vectorField and stops there (Field.C:254-259).");
+                }
+                std::vector<vector> tv;
+                if (d.tvUniform)
+                {
+                    tv.assign(static_cast<std::size_t>(p.size), d.tvUniformValue);
+                }
+                else
+                {
+                    tv = d.tvValues;
+                }
+                // CONTROL BRAE_CONTROL_PIOV_TANGENTIAL_DROPPED=1: the entry read and dropped, a plain
+                // pressureInletOutletVelocity with refValue zero -- the bc_rows tangential arm's wrong form
+                static const bool dropped = std::getenv("BRAE_CONTROL_PIOV_TANGENTIAL_DROPPED") != nullptr;
+                if (!dropped)
+                {
+                    // vectorField(name, dict, p.size()): a list of another length is a FatalIOError (Field.C), and
+                    // setTangentialVelocity refuses it by name
+                    piov->setTangentialVelocity(std::move(tv));
+                }
+                return piov;
+            }
+        }
         throw std::runtime_error(
             "brae: patch " + p.name + " is pressureInletOutletVelocity with a `tangentialVelocity` entry, "
             "which this solver does not apply -- it would silently run with zero tangential velocity. Only "
@@ -12013,6 +12064,22 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // value when present, else the refValue (no extrapolation, unlike its inletOutlet base).
     if (d.type == "freestream" || d.type == "freestreamVelocity" || d.type == "freestreamPressure")
         requireInletKey("freestreamValue");
+    // freestream without freestreamValue: OpenFOAM builds the `freestreamBC` sub-dictionary's condition and copies its
+    // evaluated value into freestreamValue at every updateCoeffs (freestreamFvPatchField.C:59-82, :174-181); with
+    // neither entry dict.subDict("freestreamBC") stops it (:76-77). With freestreamValue present the sub-dictionary is
+    // never read (:59-71). brae does not build a condition inside another, and before this refusal it ran the switch
+    // to a zero free stream.
+    if (d.type == "freestream" && d.inletKey.empty())
+    {
+        if (d.hasFreestreamBC)
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' is `freestream` with its free-stream value from a `freestreamBC` "
+                "sub-dictionary, a condition OpenFOAM evaluates in place at every update (freestreamFvPatchField.C:"
+                "174-181). brae does not run a condition inside another; give `freestreamValue` instead.");
+        throw std::runtime_error(
+            "brae: patch '" + p.name + "' is `freestream` with neither `freestreamValue` nor a `freestreamBC` "
+            "sub-dictionary; OpenFOAM stops on it (freestreamFvPatchField.C:76-77, dict.subDict(\"freestreamBC\")).");
+    }
     if (d.type == "freestream")
         return std::make_unique<InletOutletPatchField<T>>(p, d.inletUniform, d.inletUniformValue, d.inletValues,
                                                           readValueOf(), /*extrapolateIfAbsent=*/false);
@@ -12984,8 +13051,11 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     {
         // pressureInletOutletVelocity whose refValue is the tangential part of -omega ^ (Cf - axis (axis & Cf)), set at
         // construction (rotatingPressureInletOutletVelocityFvPatchVectorField.C:35-50, :92-94): the tangentialVelocity
-        // the piov branch above refuses for every solver but interFoam, which claims this entry before the factory
-        // runs (inter_case_cpp.cu, claimTangentialVelocity) and builds it as that pressureInletOutletVelocity.
+        // the piov branch above builds for the drivers that carry it, and interFoam claims before the factory runs
+        // (inter_case_cpp.cu, claimTangentialVelocity) and builds as that pressureInletOutletVelocity. A
+        // `tangentialVelocity` entry of the rotating type's own is read by the base constructor (pressureInletOutlet
+        // VelocityFvPatchVectorField.C:86-92) and overwritten by this refValue (:97), its write leaving it out
+        // (:127-136): read and never used, so it is not parsed here either (foam_field_reader.cuh, tvUnparsed).
         // A driver whose update forms the directionMixed value from the refValue (carriesRotatingPiov: simpleFoam's,
         // pimpleFoam's and rhoSimpleFoam's DeviceSimpleSolver) is handed the same pressureInletOutletVelocity here,
         // the tangential velocity formed as interFoam's claim forms it.

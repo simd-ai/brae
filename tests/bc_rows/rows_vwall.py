@@ -108,6 +108,11 @@ def b_fixed_normal_inlet_outlet(fx, base):
     lean = '(%r %r 0)' % (u, 0.2 * u)
     arms = [rows.arm('U_inlet_fixTangentialInflow', 'U', 'inlet', [('U', 'inlet', fniov('false', lean))],
                      [('U', 'inlet', fniov('true', lean))])]
+    # ...and `true` on the inlet, the key's other value as an arm (valueFraction n n + neg(phi)(I - n n), .C:155-177: on
+    # the inflow every component fixed); the outlet's arm runs `true` where no face takes flow in, which leaves it the
+    # form `false` gives. Wrong: false
+    arms.append(rows.arm('U_inlet_fixTangentialInflow_true', 'U', 'inlet', [('U', 'inlet', fniov('true', lean))],
+                         [('U', 'inlet', fniov('false', lean))]))
     if fx['fluid'] != 'twoPhase':
         out = '(%r 0 0)' % u
         arms.append(rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', fniov('true', out))],

@@ -622,7 +622,13 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
             // inletOutletFvPatchField.C:59-83: refValue from the mandatory `inletValue` (freestream's `freestreamValue`,
             // freestreamFvPatchField.C:58-70); the switch reads the surfaceScalarField its `phi` entry names (default
             // phi), the mass flux of rhoCentralFoam.C:195. Any other name would look up another registered field (phiEp
-            // is one during the energy solve): not ported.
+            // is one during the energy solve): not ported. A freestreamBC stands in for freestreamValue (freestreamFvPatch
+            // Field.C:59-82), so it is named here, where the missing value would otherwise be blamed
+            if (type == "freestream" && d->hasFreestreamBC)
+            {
+                refuse(field + " patch '" + p.name + "' is `freestream` with a `freestreamBC`, which OpenFOAM evaluates "
+                       "in place of the free-stream value (freestreamFvPatchField.C:59-82, 174-181); not ported.");
+            }
             if (!d->hasInletValue)
                 refuse(field + " patch '" + p.name + "' is `" + type + "` without `"
                        + (type == "freestream" ? "freestreamValue" : "inletValue") + "`; OpenFOAM requires it "
@@ -1718,7 +1724,8 @@ Case readRhoCentralCase(const std::string& caseDir)
             }
         }
         // milestone K: movingWallVelocity's faces (a fixedValue the motion sets) and pressureInletOutletVelocity
-        // (directionMixed on rhoCentralFoam's phi; a tangentialVelocity refused by the shared factory)
+        // (directionMixed on rhoCentralFoam's phi; a tangentialVelocity is its refValue, the shared factory's, as the
+        // rotating form's is)
         if (Ut == "movingWallVelocity")
             for (label i = 0; i < p.size; ++i) cs.mwFaces.push_back(k0 + i);
         // ...and fixedNormalInletOutletVelocity, the same shared update (deviceUpdatePressureInletOutletVelocity, its

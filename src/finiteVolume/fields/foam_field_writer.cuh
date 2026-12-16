@@ -1796,6 +1796,27 @@ inline void writePatchEntry(
         os << "        phi             " << d.phiName << ";\n";
         os << "        omega           constant (" << d.rpOmega.x << " " << d.rpOmega.y << " " << d.rpOmega.z << ");\n";
     }
+    // pressureInletOutletVelocity's tangentialVelocity, before the value (pressureInletOutletVelocityFvPatchVectorField.C:
+    // 187-199): Field::writeEntry, `uniform` when every face holds one value. Without it a restart, OpenFOAM's or brae's,
+    // runs the inflow's tangential velocity at zero
+    if constexpr (std::is_same_v<T, vector>)
+    {
+        if (d.type == "pressureInletOutletVelocity" && d.hasTangentialVelocity && !d.tvBare && !d.tvUnparsed)
+        {
+            bool one = d.tvUniform;
+            if (!one && !d.tvValues.empty())
+            {
+                one = true;
+                for (const vector& v : d.tvValues)
+                {
+                    one = one && v.x == d.tvValues[0].x && v.y == d.tvValues[0].y && v.z == d.tvValues[0].z;
+                }
+            }
+            os << "        tangentialVelocity ";
+            writeFieldValue(os, one, d.tvUniform ? d.tvUniformValue : (d.tvValues.empty() ? T{} : d.tvValues[0]),
+                            d.tvValues);
+        }
+    }
     if (extra) os << *extra;
     if (computed && nComputed)
     {

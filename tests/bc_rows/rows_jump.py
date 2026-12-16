@@ -415,7 +415,33 @@ def b_active_pressure_force_baffle(fx, base):
              'openingTime %r; maxOpenFractionDelta %r; minThresholdValue %r; forceBased false; opening true; '
              'value uniform (0 0 0);')
     threshold = 0.1 * head(fx)
-    return [opening_arm(fx, base, entry % (20 * dt, 0.02, threshold), entry % (20 * dt, 0.0, threshold))], dict(OPENING)
+    arms = [opening_arm(fx, base, entry % (20 * dt, 0.02, threshold), entry % (20 * dt, 0.0, threshold))]
+    # the variants (phase2_bc_variants.csv), each key set in the arm and its other value in the wrong form.
+    # forceBased (.C:109): the threshold compared (:299) with the pair's summed p*|Sf| instead of its area average
+    # (:278-281). The arm's threshold is the base arm's times the pair's area (the 16 faces at x = 1, H*D), so the
+    # force crosses it at the step the base arm's average does; the wrong form, the same number against the average,
+    # crosses at the first step (the start's 0.025 head against 0.0025 head). MEASURED on simpleFoam (local OpenFOAM
+    # v2412): the force 0.031 then 0.268 against 0.125, the wrong form's average 1.25 against 0.125 at step 1; premise
+    # 1.329e-01 (p internal); OpenFOAM against itself with the inlet's U moved by 1e-12 (relative) 1.9e-12, with the
+    # threshold moved by 1e-12 or 10 % 0 (no step's force lies between)
+    force = ('type activePressureForceBaffleVelocity; cyclicPatch baffle_master; openFraction 0.5; '
+             'openingTime %r; maxOpenFractionDelta 0.02; minThresholdValue %r; forceBased %s; opening true; '
+             'value uniform (0 0 0);')
+    area = fixtures.H * fixtures.D
+    a = opening_arm(fx, base, force % (20 * dt, threshold * area, 'true'), force % (20 * dt, threshold * area, 'false'))
+    a['name'] = 'U_' + BAFFLE_WALL + '_forceBased'
+    arms.append(a)
+    # opening false (.C:111): the pair's areas take 1 - openFraction and the wall's openFraction (:320-342), the
+    # baffle closing as the fraction grows; the wrong form opens. MEASURED on simpleFoam: premise 9.854e-01 (p
+    # internal); OpenFOAM against itself with the inlet's U moved by 1e-12 2.0e-12, with the threshold moved by 1e-12
+    # or 10 % 0
+    close = ('type activePressureForceBaffleVelocity; cyclicPatch baffle_master; openFraction 0.5; '
+             'openingTime %r; maxOpenFractionDelta 0.02; minThresholdValue %r; forceBased false; opening %s; '
+             'value uniform (0 0 0);')
+    a = opening_arm(fx, base, close % (20 * dt, threshold, 'false'), close % (20 * dt, threshold, 'true'))
+    a['name'] = 'U_' + BAFFLE_WALL + '_closing'
+    arms.append(a)
+    return arms, dict(OPENING)
 
 
 ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'

@@ -230,7 +230,35 @@ def b_solid_body_motion_displacement(fx, base):
              'tilt { solidBodyMotionFunction rotatingMotion; rotatingMotionCoeffs { origin (0 0 0); axis (0 0 1); '
              'omega -0.1; } }')):
         arms.append(paddle_arm(name, sbm(function, right), sbm(function, wrong)))
-    return arms, tank()
+    # SDA (SDA.C:79-118): sway, heave and roll about x, of which the channel's x-y plane takes the sway alone (heave and
+    # roll move points along the empty z). lamda 2 runs the coefficients' rescaling (:131-139); dTp is not zero, as
+    # the roll phase divides by dTp/dTi (:88). Wrong: the sway's amplitude negated. MEASURED (local OpenFOAM v2412):
+    # premise 2.000e+00 (meshPhi bottom); OpenFOAM against itself with swayA moved by 1e-12 (relative) 1.1e-12, and
+    # swayA 0.0044 (nearby) 1.0e-01 from this arm
+    sda = ('CofG (0 0 0); lamda 2; rollAmax 0; rollAmin 0; heaveA 0; swayA %r; Q 1; Tp 0.5; Tpn 0.5; dTi 1; dTp 0.1;')
+    arms.append(paddle_arm('SDA', sbm('SDA', sda % 0.004), sbm('SDA', sda % -0.004)))
+    # tabulated6DoFMotion (tabulated6DoFMotion.C:76-129): a table of translation and rotation (degrees, XYZ order)
+    # against time, spline-interpolated (the default, :155-160), its times spanning the run; the paddle slides along x
+    # and turns about z at its foot. Wrong: the table's values negated. MEASURED: premise 5.576e+00 (Uf internal);
+    # OpenFOAM against itself with the 0.1 s translation moved by 1e-12 (relative) 1.8e-12, and 10 % larger (nearby)
+    # 4.5e-02 from this arm. drivenLinearMotion, the one function left out, is refused by name
+    # (solid_body_motion_function_cpp.cu): its displacement is a registry field something else drives
+    tab = ('CofG (0 0 0); timeDataFileName "$FOAM_CASE/constant/%s";')
+    arms.append(paddle_arm('tabulated6DoF', sbm('tabulated6DoFMotion', tab % 'motion6DoF.dat'),
+                           sbm('tabulated6DoFMotion', tab % 'motion6DoF_wrong.dat')))
+    return arms, tank({'motion6DoF.dat': six_dof_table(1), 'motion6DoF_wrong.dat': six_dof_table(-1)})
+
+
+def six_dof_table(sign):
+    """tabulated6DoFMotion's file: a List<Tuple2<scalar, Vector2D<vector>>> (tabulated6DoFMotion.C:120-128) headed
+    by its count, as the tutorials' (interFoam/laminar/sloshingTank3D6DoF/constant/6DoF.dat), x translation and z
+    rotation in degrees at each time, the last time past the run's end (0.2 s) as the table must hold the time
+    (:76-95). OpenFOAM reads the list without its count too (ListIO.C); brae refuses that form by name
+    (solid_body_motion_function_cpp.cu, MEASURED on this row, Arrhenius 6831725)"""
+    rows_ = ((0.0, 0.0, 0.0), (0.05, 0.002, 0.3), (0.1, 0.006, 0.8), (0.15, 0.008, 1.0), (0.2, 0.007, 0.9),
+             (0.25, 0.004, 0.5))
+    return ('%d\n(\n' % len(rows_) + ''.join('    (%r ((%r 0 0) (0 0 %r)))\n' % (t, sign * x, sign * r)
+                                             for t, x, r in rows_) + ')\n')
 
 
 def wave_maker(motion, extra=''):
@@ -597,7 +625,10 @@ TYPES = {
     'surfaceDisplacement': ('lam', b_surface_displacement, 'interFoam', True),
     'surfaceSlipDisplacement': ('lam', b_surface_slip_displacement, 'interFoam', True),
     'lumpedPointDisplacement': ('lam', b_lumped_point_displacement, 'interFoam', False),
-    'uniformInterpolatedDisplacement': ('lam', b_uniform_interpolated_displacement, 'interFoam', False),
+    # restart: the samples' times are listed and their interpolation weights taken at the time of the first update
+    # (uniformInterpolatedDisplacementPointPatchVectorField.C:122-160), from the case's time directories as they then
+    # stand, so a restart lists them again from its own write
+    'uniformInterpolatedDisplacement': ('lam', b_uniform_interpolated_displacement, 'interFoam', True),
     'timeVaryingUniformFixedValue': ('lam', b_time_varying_uniform_fixed_value, 'interFoam pimpleFoam rhoCentralFoam',
                                      True),
     'zeroFixedValue': ('lam', b_zero_fixed_value, 'interFoam pimpleFoam rhoCentralFoam', False),

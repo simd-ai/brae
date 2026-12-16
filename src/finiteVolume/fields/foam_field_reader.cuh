@@ -140,9 +140,14 @@ struct PatchFieldData
     // pressureInletOutletVelocity's optional `tangentialVelocity`, read as OpenFOAM reads it:
     // vectorField("tangentialVelocity", dict, p.size()) (pressureInletOutletVelocityFvPatchVectorField.C:90),
     // `uniform`, `nonuniform` or `$internalField`. OpenFOAM turns it into refValue = tv - n*(n & tv) once,
-    // at construction (:130-136). The shared factory still REFUSES the entry: only a solver that claims it
-    // and hands it to the patch field (interFoam, claimTangentialVelocity) runs it.
+    // at construction (:130-136). The shared factory builds it for a driver that carries the directionMixed
+    // refValue (carriesRotatingPiov) and refuses it on every other; interFoam claims it before the factory
+    // (claimTangentialVelocity).
     bool           hasTangentialVelocity = false;
+    // freestream's `freestreamBC` sub-dictionary: the condition OpenFOAM builds in place of freestreamValue when that is
+    // absent (freestreamFvPatchField.C:59-82) and evaluates at every updateCoeffs (:174-181). Only its presence is kept,
+    // for the factory to refuse it by name: skipped, it left freestream's refValue zero
+    bool           hasFreestreamBC = false;
     bool           tvUniform = false;
     T              tvUniformValue{};
     std::vector<T> tvValues;
@@ -3281,6 +3286,11 @@ inline FieldData<T> readField(const std::string& path)
                             // not a vector field: no class of this type reads it
                             skipToSemicolon(ts);
                         }
+                    }
+                    else if (key == "freestreamBC")
+                    {
+                        p.hasFreestreamBC = true;
+                        if (!skipToSemicolon(ts)) ts.expect(";");
                     }
                     else
                     {

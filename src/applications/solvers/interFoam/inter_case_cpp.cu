@@ -928,7 +928,8 @@ InterFields::PressureReference readPressureReference(
 // and a refusal for each control whose branch is not ported -- by name, because every one of them
 // changes where the solve stops and none of them changes a converged field.
 // pressureInletOutletVelocity's `tangentialVelocity`, CLAIMED on this reader's own copy of U's file
-// data, as the wave conditions are: the shared factory refuses the entry for every solver, and interFoam
+// data, as the wave conditions are: the shared factory builds the entry only for a driver that carries the
+// refValue (carriesRotatingPiov) and refuses it on every other, interFoam's included, so interFoam
 // takes it off the entry here, lets the factory build the patch, and hands the vectors to the built patch
 // field (setTangentialVelocity), which projects them onto the start-time normals once, as OpenFOAM's
 // dictionary constructor does (pressureInletOutletVelocityFvPatchVectorField.C:86-92, :130-136).
