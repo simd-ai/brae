@@ -329,6 +329,8 @@ int main(int argc, char** argv)
         }
         PrimitiveMesh m;
         m.read(mi.pointsDir(caseDir), mi.facesDir(caseDir), mi.boundaryDir(caseDir));
+        // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
+        m.runMappedWallsAsWalls();
         FvGeometry g;
         g.build(m);
         // mirrorACMI: this loop couples a coincident cyclicACMI pair itself; the device loop, handed the

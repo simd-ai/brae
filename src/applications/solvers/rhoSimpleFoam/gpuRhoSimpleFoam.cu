@@ -229,6 +229,21 @@ void coupleThermalPatches(
     }
 }
 
+// A patch of the rho file whose value the registered rho holds for the whole run. createFields.H:12-23 reads rho with its
+// file's conditions; pEqn.H:105 `rho = thermo.rho()` is GeometricField::operator= (GeometricField.C:1361-1394), whose
+// boundary assignment a fixedValue ignores (fixedValueFvPatchField.H:202-217, every operator= empty), and pEqn.H:109
+// rho.relax() is operator==(prevIter + alpha*(rho - prevIter)) (GeometricField.C:1089-1096), the held value blended
+// with itself. Nothing in rhoSimpleFoam calls rho.correctBoundaryConditions(), so fixedRho's updateCoeffs never runs
+// either. A plain fixedValue was assigned thermo's rho_b like a calculated patch. MEASURED with local OpenFOAM v2412 on
+// the bc_rows rho fixture (tests/bc_rows/rows_defx.py, fixedValue-rho): the inlet written at iteration 20 is `fixedValue;
+// uniform 1.5`, and 1.1589 (thermo's rho_b) where the same file says calculated.
+// CONTROL BRAE_CONTROL_FIXED_VALUE_RHO_ASSIGNED=1: fixedValue assigned thermo's rho_b, as before
+bool heldRhoPatch(const std::string& type)
+{
+    static const bool fixedValueAssigned = std::getenv("BRAE_CONTROL_FIXED_VALUE_RHO_ASSIGNED") != nullptr;
+    return type == "fixedRho" || (type == "fixedValue" && !fixedValueAssigned);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -312,21 +327,9 @@ int main(int argc, char** argv)
 
         PrimitiveMesh m;
         m.read(caseDir + "/constant/polyMesh");
-        // A mappedWall is a wall (mappedWallPolyPatch derives from wallPolyPatch): OpenFOAM's wall distance, its wall
-        // functions (isA<wallFvPatch>) and its turbulence model take it as one, where brae keys them on type `wall` and ran
-        // the patch as a plain one. Run as a wall; the boundary file's type stays in meshType for the coupled thermal
-        // conditions that sample through it (coupleThermalPatches). CONTROL BRAE_CONTROL_MAPPED_WALL_AS_PATCH=1: a plain
-        // patch, as before
-        if (std::getenv("BRAE_CONTROL_MAPPED_WALL_AS_PATCH") == nullptr)
-        {
-            for (std::size_t i = 0; i < m.patches().size(); ++i)
-            {
-                if (m.patches()[i].type == "mappedWall")
-                {
-                    m.runPatchAs(i, "wall");
-                }
-            }
-        }
+        // A mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls); the boundary file's type stays in meshType for the
+        // coupled thermal conditions that sample through it (coupleThermalPatches)
+        m.runMappedWallsAsWalls();
         mark__("mesh read");
         FvGeometry g;
         // cyclicACMI splits the coincident interface faces' areas before cell volumes are computed;
@@ -527,6 +530,30 @@ int main(int argc, char** argv)
             FixedRhoScope fixedRho;
             rhoFd = readField<scalar>(rhoPath);
             rhoIO = buildField<scalar>(rhoFd, fvp, nC);
+            // every other condition whose operator= is empty (the fixedValue and mixed families, mixedFvPatchField.H:
+            // 303-317) is held by `rho = thermo.rho()` too (heldRhoPatch), at whatever its own construction set, which
+            // brae does not reproduce for it: refused by name rather than assigned thermo's rho_b
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const PatchFieldData<scalar>* e = findPatchEntry(rhoFd.boundary, fvp[pi]);
+                if (e && rhoIO.boundary[pi] && !rhoIO.boundary[pi]->ofAssignmentWritesValue() && e->type != "fixedRho"
+                    && e->type != "fixedValue")
+                {
+                    throw std::runtime_error("brae: rho patch '" + fvp[pi].name + "' is `" + e->type + "`, whose "
+                                             "assignment is empty: OpenFOAM's `rho = thermo.rho()` leaves it as its "
+                                             "construction set it for the whole run (pEqn.H:105, fixedValueFvPatchField.H:"
+                                             "202-217, mixedFvPatchField.H:303-317). brae holds fixedValue and fixedRho; "
+                                             "this one is not ported.");
+                }
+                // a held fixedValue as OpenFOAM constructs it, its value the file's (fvPatchField's dictionary
+                // constructor reads `value`): brae's FixedValuePatchField fills its value at evaluate() only, and the seeds
+                // below and setFixedRho read it before any. MEASURED on Arrhenius (job 6818533, the bc_rows fixedValue-rho
+                // row): unevaluated, the held inlet rho was 0 and T diverged to NaN by iteration 20
+                if (e && e->type == "fixedValue" && heldRhoPatch(e->type))
+                {
+                    rhoIO.boundary[pi]->evaluate(rhoIO.internal);
+                }
+            }
         }
 
         // OF createFields.H: `volScalarField rho(IOobject(..., READ_IF_PRESENT, ...), thermo.rho())`.
@@ -1571,7 +1598,8 @@ int main(int argc, char** argv)
         // before, so correctNut ran against a placeholder inlet density. Redo it now that rho is real.
         mark__("pre-revalidate");
         solver.revalidateAfterThermo(haveRhoFile && !restartRhoBoundaryThermo ? &rhoBnd0 : nullptr);
-        // fixedRho on the rho file's patches: the registered rho holds their values for the whole run (setFixedRho)
+        // fixedRho and fixedValue on the rho file's patches: the registered rho holds their values for the whole run
+        // (heldRhoPatch, setFixedRho)
         if (haveRhoFile)
         {
             std::vector<label> faces;
@@ -1584,7 +1612,7 @@ int main(int argc, char** argv)
                     continue;
                 }
                 const PatchFieldData<scalar>* e = findPatchEntry(rhoFd.boundary, fvp[pi]);
-                if (e && e->type == "fixedRho")
+                if (e && heldRhoPatch(e->type))
                 {
                     const std::vector<scalar>& v = rhoIO.boundary[pi]->value();
                     for (label i = 0; i < fvp[pi].size; ++i)
@@ -1819,12 +1847,12 @@ int main(int argc, char** argv)
                 // boundary entry are declared, not inherited. Written from T alone, rho came out as `object T`,
                 // dimensions of temperature, an inlet density of 300 and (once B5 landed) a fixedGradient
                 // density of 20000 kg/m^4, all of which OF reads back without complaint.
-                // a fixedRho patch of the rho file keeps its type, as OpenFOAM writes the field it read
+                // a held patch of the rho file (fixedRho, fixedValue) keeps its type, as OpenFOAM writes the field it read
                 std::map<std::string, std::string> rhoTypes;
                 for (const FvPatch& fp : fvp)
                 {
                     const PatchFieldData<scalar>* e = findPatchEntry(rhoFd.boundary, fp);
-                    if (e && e->type == "fixedRho")
+                    if (e && heldRhoPatch(e->type))
                     {
                         rhoTypes[fp.name] = e->type;
                     }

@@ -320,6 +320,13 @@ target_include_directories(test_acmi_patch_read PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_acmi_patch_read PRIVATE brae_core)
 add_test(NAME acmi_patch_read COMMAND test_acmi_patch_read)
 
+# the binary mesh cache hands back every boundary key the cold parse read (mapped sampling, coupleGroup, separationVector),
+# is re-read when the boundary file is newer, and is not written for a cyclicACMI with a scale
+add_executable(test_mesh_cache_patch_info ${PROJECT_SOURCE_DIR}/tests/test_mesh_cache_patch_info.cu)
+target_include_directories(test_mesh_cache_patch_info PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_mesh_cache_patch_info PRIVATE brae_core)
+add_test(NAME mesh_cache_patch_info COMMAND test_mesh_cache_patch_info)
+
 add_executable(test_ami_curved ${PROJECT_SOURCE_DIR}/tests/test_ami_curved.cu)
 target_include_directories(test_ami_curved PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_ami_curved PRIVATE brae_core)

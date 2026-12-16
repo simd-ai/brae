@@ -15,7 +15,9 @@
 
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include "solution_relaxation.cuh"   // equationRelaxation: solution.C's lookup
 #include "thermo_types.cuh"
+#include <cstdlib>
 
 namespace brae {
 
@@ -51,8 +53,9 @@ struct RhoSimpleControls
 
     // Energy equation relaxation. OF looks the factor up by the FIELD NAME, which is "h" for
     // sensibleEnthalpy and "e" for sensibleInternalEnergy -- so an "e" case that only lists "e" would be
-    // read as unrelaxed if we always asked for "h".
-    scalar relaxHe = 0.7;
+    // read as unrelaxed if we always asked for "h". 0 where the case names none (nor a default): EEqn.relax()
+    // relaxes nothing then (fvMatrix.C:1250-1263), and deviceSolveScalarTransport relaxes a factor > 0 only.
+    scalar relaxHe = 0;
 };
 
 inline RhoSimpleControls readRhoSimpleControls(
@@ -75,16 +78,26 @@ inline RhoSimpleControls readRhoSimpleControls(
         else if (simple->found("pMinFactor")) rc.pMinFactor = simple->scalarOr("pMinFactor", 0.0);
     }
 
-    const FoamDict* relax = fvSolution.subDict("relaxationFactors");
-    if (relax)
+    // EEqn.relax() asks for he.name(), `h` or `e` (fvMatrix::relax, fvMatrix.C:1250-1263): that name or the equations'
+    // `default`, in the sub-dictionary or the flat form (equationRelaxation, solution.C:379-418), else no relaxation.
+    // This read the case's name, then the OTHER energy name, then relaxed by 0.7 where the case named neither, and never
+    // read `default`. CONTROL BRAE_CONTROL_RELAX_DEFAULT_PARTIAL=1: that, as before
+    static const bool relaxPartial = std::getenv("BRAE_CONTROL_RELAX_DEFAULT_PARTIAL") != nullptr;
+    if (relaxPartial)
     {
-        const FoamDict* eqns = relax->subDict("equations");
-        // Try the case's own energy-field name first, then the other, so a case listing only one is
-        // honoured either way rather than silently left at the default.
+        rc.relaxHe = 0.7;
+        const FoamDict* relax = fvSolution.subDict("relaxationFactors");
+        const FoamDict* eqns = relax ? relax->subDict("equations") : nullptr;
         const char* primary = internalEnergy ? "e" : "h";
         const char* fallback = internalEnergy ? "h" : "e";
-        if (eqns) rc.relaxHe = eqns->scalarOr(primary, eqns->scalarOr(fallback, rc.relaxHe));
+        if (eqns)
+        {
+            rc.relaxHe = eqns->scalarOr(primary, eqns->scalarOr(fallback, rc.relaxHe));
+        }
+        return rc;
     }
+    const RelaxFactor he = equationRelaxation(fvSolution, internalEnergy ? "e" : "h");
+    rc.relaxHe = he.on ? he.factor : scalar(0);
 
     return rc;
 }

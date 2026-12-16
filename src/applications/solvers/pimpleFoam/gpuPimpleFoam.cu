@@ -298,7 +298,10 @@ try
     readRelaxationFactors(fvSolution, ctl);
 
     // ---- mesh + start fields ----
-    PrimitiveMesh m; m.read(caseDir + "/constant/polyMesh");
+    PrimitiveMesh m;
+    m.read(caseDir + "/constant/polyMesh");
+    // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
+    m.runMappedWallsAsWalls();
     // constant/polyMesh's points: a solid body's points0 (points0MotionSolver), whatever time the run starts from
     const std::vector<vector> constantPoints = m.points();
     // a gradient this driver takes that resolves to leastSquares: fitted where DeviceSimpleSolver fits it, on a mesh with

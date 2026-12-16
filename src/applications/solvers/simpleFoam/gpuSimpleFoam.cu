@@ -518,6 +518,8 @@ int main(int argc, char** argv)
         };
         PrimitiveMesh m;
         m.read(caseDir + "/constant/polyMesh");
+        // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
+        m.runMappedWallsAsWalls();
         _tsLap("mesh read");
         FvGeometry g;
         // cyclicACMI splits the coincident interface faces' areas before cell volumes are computed;

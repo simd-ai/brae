@@ -41,6 +41,20 @@ inline PatchInfo ownSampling(
     return info;
 }
 
+// What a refusal says of a mesh patch that is not a mappedPatch, by the boundary file's type (meshType): a mappedWall runs as
+// a wall (PrimitiveMesh::runMappedWallsAsWalls) and IS a mappedPatchBase in OpenFOAM (mappedWallPolyPatch.H:60-63), which
+// brae samples through on a mappedPatch only
+inline std::string notMappedPatch(const PatchInfo& info)
+{
+    const std::string named = info.meshType.empty() ? info.type : info.meshType;
+    if (named == "mappedWall")
+    {
+        return "the mesh patch is a mappedWall, which samples as a mappedPatch does (mappedWallPolyPatch.H:60-63); this "
+               "condition is ported on a mappedPatch only. ";
+    }
+    return "the mesh patch is `" + named + "`, not a mappedPatch; ";
+}
+
 // mappedPatchBase's NEARESTCELL (mappedPatchBase.C:309-349): the cell holding each face centre plus the uniform offset.
 // Refused by name: another mode, region or offset form, a sample in no cell, on the boundary of two (where the cell
 // tree's traversal order decides in OpenFOAM), or in a cell with a face off its plane (where the face-plane test ported
@@ -54,8 +68,8 @@ inline std::vector<label> nearestCells(
     const std::string who = "brae: mapped patch '" + p.name + "': ";
     if (info.type != "mappedPatch")
     {
-        throw std::runtime_error(who + "the mesh patch is `" + info.type + "`, not a mappedPatch; OpenFOAM's mapped "
-                                 "condition needs one (mappedPatchFieldBase's mapper).");
+        throw std::runtime_error(who + notMappedPatch(info) + "OpenFOAM's mapped condition needs a mappedPatchBase "
+                                 "(mappedPatchFieldBase's mapper).");
     }
     if (info.mappedSampleMode != "nearestCell")
     {
@@ -177,8 +191,8 @@ inline std::vector<label> nearestPatchFaces(
     const std::string who = "brae: mapped patch '" + p.name + "': ";
     if (info.type != "mappedPatch")
     {
-        throw std::runtime_error(who + "the mesh patch is `" + info.type + "`, not a mappedPatch, which its condition "
-                                 "needs (refCast<const mappedPatchBase>).");
+        throw std::runtime_error(who + notMappedPatch(info) + "its condition needs a mappedPatchBase (refCast<const "
+                                 "mappedPatchBase>).");
     }
     if (info.mappedSampleMode != "nearestPatchFace")
     {
