@@ -73,6 +73,20 @@ public:
     // (null: none). e's neighbour value across the pair is e_nbr - jump in its gradient and in its matrix's interface,
     // where the operand is e itself (jumpCyclicFvPatchField.C:93-129, jumpCyclicFvPatchFields.C:63-81)
     void setPairEnergyJump(const DeviceBuffer<scalar>* j) { eJump_ = j; }
+    // U's swirlFanVelocity jump across the pair (Case::swirls), signed per face of the pair and component as the device
+    // arm last formed it (null: none). U's neighbour value across the pair is U_nbr - jump in grad(U) (:221, and the
+    // corrected schemes' gradients) and in snGrad(U) (:251), the coupled patch's patchNeighbourField
+    // (jumpCyclicFvPatchField.C:93-129); in the U solve through its boundary source, not its interface (fvMatrixSolve.C:
+    // 155-213, jumpCyclicFvPatchFields.C:100-159)
+    void setPairVelocityJump(
+        const DeviceBuffer<scalar>* jx,
+        const DeviceBuffer<scalar>* jy,
+        const DeviceBuffer<scalar>* jz)
+    {
+        uJump_[0] = jx;
+        uJump_[1] = jy;
+        uJump_[2] = jz;
+    }
     // a moving mesh (milestone K): fvm::ddt's old-time terms on V0 (null on a static mesh), and the geometry the
     // correctors hold (the non-orthogonal switch, a constant mu's laplacian coefficients) rebuilt after a move
     void setMovingV0(const DeviceBuffer<scalar>* V0) { V0_ = V0; }
@@ -107,6 +121,9 @@ private:
     DeviceBuffer<scalar> tauPair_[3], cycU_, cycE_, sigmaPair_, pairFfc_;
     bool pairNonOrth_ = false;   // some pair face's nonOrthCorrectionVector is not exactly zero
     const DeviceBuffer<scalar>* eJump_ = nullptr;
+    const DeviceBuffer<scalar>* uJump_[3] = {nullptr, nullptr, nullptr};
+    // grad(U)'s pair terms, each component with its own jump (uJump_)
+    void addPairGradU(const DeviceBuffer<scalar>* const* vol);
     // jump: a jump cyclic's signed jump on the pair's faces, applied to every field named (null: none)
     void addPairGrad(int nFields, const DeviceBuffer<scalar>* const* vol, DeviceBuffer<scalar>* gx,
                      DeviceBuffer<scalar>* gy, DeviceBuffer<scalar>* gz, const DeviceBuffer<scalar>* jump = nullptr);

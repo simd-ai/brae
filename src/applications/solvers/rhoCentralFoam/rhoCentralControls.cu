@@ -462,12 +462,19 @@ std::string refusedSharedType(const std::string& t)
     for (const char* n : coupled)
         if (t == n) return "a coupled patch's own field type, which OpenFOAM constructs only on a mesh patch of that "
                            "type (cyclicFvPatchField.C:60-68, cyclicAMIFvPatchField.C:64-73)";
-    if (t == "fan" || t == "porousBafflePressure")
+    if (t == "fan")
+        return "a jump across a cyclic pair formed from the flux at every update, which this solver carries on T (e's "
+               "energyJump, basicThermo.C:222-225) and on p's patch values across a cyclic (the pair's p_b at "
+               "rhoCentralFoam.C:287, which swirlFanVelocity reads); rhoCentralFoam builds p from rho/psi "
+               "(rhoCentralFoam.C:284-288) and interpolates rho, rhoU, rPsi and e (:101-112), so a jump on U never "
+               "reaches its fluxes";
+    if (t == "porousBafflePressure")
         return "a jump across a cyclic pair formed from the flux at every update, which this solver carries on T only "
                "(e's energyJump, basicThermo.C:222-225); rhoCentralFoam builds p from rho/psi (rhoCentralFoam.C:284-288) "
                "and interpolates rho, rhoU, rPsi and e (:101-112), so a jump on p or U never reaches its fluxes";
     if (t == "swirlFanVelocity")
-        return "a velocity jump across a cyclic pair from the pressure jump of a fan; not ported in this solver";
+        return "a velocity jump across a cyclic pair from the pressure difference across it, which this solver carries "
+               "on U across a cyclic only (swirlFanVelocityFvPatchField.H: a fixedJump of a velocity, on a cyclic)";
     if (t == "fixedJump" || t == "uniformJump")
         return "a jump across a cyclic pair, which this solver carries on T only (e's energyJump, basicThermo.C:222-224); "
                "rhoCentralFoam builds p from rho/psi (rhoCentralFoam.C:285-288) and interpolates rho, rhoU, rPsi and e "
@@ -514,7 +521,11 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
                                  && (type == "fixedJump" || type == "uniformJump" || type == "fan"
                                      || type == "porousBafflePressure"))
                                 || (own == "cyclicAMI" && (type == "fixedJumpAMI" || type == "uniformJumpAMI")));
-            if (type == own || amiField || tJump)
+            // ...and fan on p and swirlFanVelocity on U across a cyclic (Case::pairFans, Case::swirls): the fan's p_b
+            // on the pair, which the swirl's deltaP reads (swirlFanVelocityFvPatchField.C:45-53)
+            const bool pFan = field == "p" && own == "cyclic" && type == "fan";
+            const bool uSwirl = field == "U" && own == "cyclic" && type == "swirlFanVelocity";
+            if (type == own || amiField || tJump || pFan || uSwirl)
             {
                 types.push_back(type);
                 continue;
@@ -2185,6 +2196,106 @@ Case readRhoCentralCase(const std::string& caseDir)
                 j.table = d->fanJumpTable;
             }
             cs.tJumps.push_back(std::move(j));
+        }
+        // fan on p and swirlFanVelocity on U across a cyclic (Case::pairFans, Case::swirls): the owner's entries, and
+        // for the fan each side's `value`, p's patch values until the first p.correctBoundaryConditions() (:287)
+        for (const CyclicInterface& c : cs.pairs)
+        {
+            const std::size_t pi = static_cast<std::size_t>(c.patch);
+            const bool fan = ptypes[pi] == "fan";
+            const bool swirl = Utypes[pi] == "swirlFanVelocity";
+            if (!fan && !swirl)
+                continue;
+            const FvPatch& p = cs.patches[pi];
+            const std::size_t ni = static_cast<std::size_t>(c.nbrPatch);
+            if (fan && (c.nbrPatch < 0 || ptypes[ni] != "fan"))
+                refuse("p patch '" + p.name + "' (fan): its neighbour patch's p is not a fan; a pair whose two sides "
+                       "differ is not ported.");
+            if (swirl && (c.nbrPatch < 0 || Utypes[ni] != "swirlFanVelocity"))
+                refuse("U patch '" + p.name + "' (swirlFanVelocity): its neighbour patch's U is not a swirlFanVelocity; "
+                       "a pair whose two sides differ is not ported.");
+            // the owner, index() < neighbPatchID(), reads the entries (fixedJumpFvPatchField.C:83-91)
+            if (pi > ni)
+                continue;
+            if (fan)
+            {
+                const std::string w = "p patch '" + p.name + "' (fan)";
+                const PatchFieldData<scalar>* d = findPatchEntry(pfd, p);
+                const PatchFieldData<scalar>* dn = findPatchEntry(pfd, cs.patches[ni]);
+                // p.correctBoundaryConditions() (:287) runs the fan's update on this step's phi (:195) and rho's patch
+                // value after the density solve (:224); the inviscid arm's fused cell update forms rho, T and p together
+                // and does not hold that rho apart (as for the fan on T)
+                if (!cs.viscous)
+                    refuse(w + " in an inviscid case (mu 0): its update at rhoCentralFoam.C:287 reads rho's patch value "
+                           "after the density solve (:224), which the inviscid arm's fused cell update does not hold "
+                           "apart; it is ported on a viscous case.");
+                if (d->hasJumpRelax || d->hasMinJump)
+                    refuse(w + " sets `relax` or `minJump`: fixedJump's relaxation of the jump and its floor "
+                           "(fixedJumpFvPatchField.C:136-213) are not ported.");
+                if (!d->fanUnsupported.empty())
+                    refuse(w + " has " + d->fanUnsupported + ", which is not ported.");
+                if (!d->hasFanJumpTable)
+                    refuse(w + " has no `jumpTable`, which OpenFOAM reads on the owner side (fanFvPatchField.C:118-121).");
+                if (d->fanNonDimensional || d->fanMode == "nonDimensional")
+                    refuse(w + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not "
+                           "ported.");
+                if (d->phiName != "phi")
+                    refuse(w + " names `phi " + d->phiName + "`; rhoCentralFoam's flux is `phi`, the mass flux of "
+                           "rhoCentralFoam.C:195.");
+                if (!d->flowRateRhoName.empty() && d->flowRateRhoName != "rho")
+                    refuse(w + " names `rho " + d->flowRateRhoName + "`; under the mass flux it divides by the patch "
+                           "value of the field it names (fanFvPatchFields.C:60-64), and rhoCentralFoam's density is "
+                           "`rho` (createFields.H:27-38).");
+                // each side's `value` (readValueEntry); without one the constructor evaluates the patch, whose update
+                // looks up `phi` before rhoCentralFoam creates it (createFields.H:90), and OpenFOAM stops
+                const auto values = [&](const PatchFieldData<scalar>* e, const FvPatch& q, std::vector<scalar>& out)
+                {
+                    const std::size_t nf = static_cast<std::size_t>(q.size);
+                    if (!e || !e->hasValue)
+                        refuse("p patch '" + q.name + "' (fan) has no `value`; OpenFOAM's constructor then evaluates "
+                               "the patch before `phi` exists (fanFvPatchField.C:123-126) and stops.");
+                    if (!e->valueUniform && e->values.size() != nf)
+                        refuse("p patch '" + q.name + "' (fan) has a `value` of " + std::to_string(e->values.size())
+                               + " values on a patch of " + std::to_string(nf) + " faces.");
+                    out = e->valueUniform ? std::vector<scalar>(nf, e->uniformValue) : e->values;
+                };
+                Case::PairFan f;
+                f.patch = static_cast<label>(pi);
+                f.nbrPatch = static_cast<label>(ni);
+                values(d, p, f.valueOwn);
+                values(dn, cs.patches[ni], f.valueNbr);
+                cs.pairFans.push_back(std::move(f));
+            }
+            if (swirl)
+            {
+                const std::string w = "U patch '" + p.name + "' (swirlFanVelocity)";
+                const PatchFieldData<vector>* d = findPatchEntry(Ufd, p);
+                // the swirl's update runs at U.correctBoundaryConditions() (:232), at the U matrix's construction and in
+                // its solve (:237-242); its jump reaches the flow through grad(U) (:221) and snGrad(U) (:251), the
+                // viscous terms only, and the arm forms it on the viscous path
+                if (!cs.viscous)
+                    refuse(w + " in an inviscid case (mu 0): its jump reaches rhoCentralFoam's flow through grad(U) and "
+                           "snGrad(U) in the viscous terms (rhoCentralFoam.C:221, :251) only; it is ported on a viscous "
+                           "case.");
+                if (d->swirlPName != "p")
+                    refuse(w + " names `p " + d->swirlPName + "`; it is ported on rhoCentralFoam's p.");
+                if (d->swirlPhiName != "phi")
+                    refuse(w + " names `phi " + d->swirlPhiName + "`; rhoCentralFoam's flux is `phi`, the mass flux of "
+                           "rhoCentralFoam.C:195, whose dimensions select deltaP/rho_b (swirlFanVelocityFvPatchField.C:"
+                           "55-58).");
+                if (d->swirlRhoName != "rho")
+                    refuse(w + " names `rho " + d->swirlRhoName + "`; rhoCentralFoam's density is `rho` "
+                           "(createFields.H:27-38).");
+                // deltaP reads p's patch values on both sides (:45-53): a fan's carry its jump; on a plain cyclic they
+                // are the two lerps of the same cells, which differ by the weights' rounding only
+                if (ptypes[pi] != "fan")
+                    refuse(w + ": p on the pair is `" + ptypes[pi] + "`; the swirl's deltaP (swirlFanVelocityFvPatchField."
+                           "C:45-53) is ported on p a fan on the same pair.");
+                Case::SwirlFan sw;
+                sw.patch = static_cast<label>(pi);
+                sw.nbrPatch = static_cast<label>(ni);
+                cs.swirls.push_back(sw);
+            }
         }
     }
     return cs;

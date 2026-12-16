@@ -89,7 +89,15 @@ def b_porous_baffle(fx, base):
         # continuous run 2.539e-04 (e's energyJump starts at zero again at construction)
         jump = ('type porousBafflePressure; patchType cyclic; D 0.2; I 0.0005; length 0.1; jump uniform 0; value %s;'
                 % base['T']['internal'])
-        return [jump_arm(fx, jump, 'T')], {'mesh_utils': ['createBaffles -overwrite']}
+        # uniformJump (porousBafflePressureFvPatchField.C:146-149): Un the patch's gAverage on every face, so one jump
+        # across the channel. Wrong: the default, face by face. Measured on local OpenFOAM v2412 at step 200: against
+        # the default 1.055e-02 (T at baffle_slave); against itself with the inlet U moved by 1e-12 1.287e-12; nearby,
+        # D moved by 1 % 9.275e-05
+        uni = rows.arm('T_baffle_uniformJump', 'T', 'baffle_master', [], [])
+        uni['system'] = {'createBafflesDict': baffles_dict('T { %s }' % jump.replace('length 0.1;',
+                                                                                    'length 0.1; uniformJump true;'))}
+        uni['wrong_system'] = {'createBafflesDict': baffles_dict('T { %s }' % jump)}
+        return [jump_arm(fx, jump, 'T'), uni], {'mesh_utils': ['createBaffles -overwrite']}
     jump = ('type porousBafflePressure; patchType cyclic; D 1e5; I 2; length 0.1; jump uniform 0; value %s;'
             % base[rows.pressure(fx)]['internal'])
     return [jump_arm(fx, jump)], {'mesh_utils': ['createBaffles -overwrite']}

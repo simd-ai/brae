@@ -367,6 +367,32 @@ __global__ void pairLaplacianKernel(
     atomicAdd(&diag[own[j]], c);
 }
 
+// a vector jump cyclic's jump in U's implicit solve: fvMatrix::solveSegregated adds the coupled patches' boundary source
+// bouCoeffs*patchNeighbourField(), U_nbr - jump (fvMatrixSolve.C:155, fvMatrix.C:205-216), then takes the interface's
+// bouCoeffs*U_nbr off it again (fvMatrixSolve.C:186-213), whose vector specialisation never applies the jump
+// (jumpCyclicFvPatchFields.C:100-159): the source keeps -bouCoeffs*jump. negCoeff the pair's -bouCoeffs
+// (pairLaplacianKernel), jump signed per face of the pair
+__global__ void pairJumpSourceKernel(
+    int n,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ negCoeff,
+    const scalar* __restrict__ jump,
+    const scalar* __restrict__ x,
+    scalar* __restrict__ b,
+    const label* __restrict__ ownerRank,
+    int ownerPass)
+{
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    if (ownerRank && ownerRank[j] != ownerPass) return;   // a cell's faces in face order (DeviceCyclic::ifRank)
+    const scalar c = -negCoeff[j];
+    const scalar xn = cyclicNbrValue(nbr, x, j);
+    const label o = own[j];
+    b[o] = b[o] + c*(xn - jump[j]);
+    b[o] = b[o] - c*xn;
+}
+
 // Sf & lerp(T_nbr, T_own, w) on the pair's faces, T packed [q*nC + c] (dotInterpSfKernel's layout and products)
 __global__ void pairSfDotTensorKernel(
     int n,
@@ -499,6 +525,9 @@ __global__ void pairSigmaKernel(
     const scalar* __restrict__ a0,
     const scalar* __restrict__ a1,
     const scalar* __restrict__ a2,
+    const scalar* __restrict__ jx,
+    const scalar* __restrict__ jy,
+    const scalar* __restrict__ jz,
     scalar* __restrict__ out)
 {
     const int j = blockIdx.x*blockDim.x + threadIdx.x;
@@ -507,10 +536,13 @@ __global__ void pairSigmaKernel(
     const scalar t = w[j];
     const scalar muf = __dmul_rn(1.0 - t, cyclicNbrValue(nbr, muC, j)) + __dmul_rn(t, muC[o]);
     const scalar* U[3] = {Ux, Uy, Uz};
+    const scalar* J[3] = {jx, jy, jz};
     scalar sn[3];
     for (int k = 0; k < 3; ++k)
     {
-        sn[k] = dc[j]*(cyclicNbrValue(nbr, U[k], j) - U[k][o]);
+        // a swirlFanVelocity pair's neighbour value is U_nbr - jump (jumpCyclicFvPatchField::patchNeighbourField)
+        const scalar pnf = J[k] ? cyclicNbrValue(nbr, U[k], j) - J[k][j] : cyclicNbrValue(nbr, U[k], j);
+        sn[k] = dc[j]*(pnf - U[k][o]);
         if (corrected) sn[k] = sn[k] + pairGradCorrection(nbr, j, o, t, cvx[j], cvy[j], cvz[j], G.x[k], G.y[k], G.z[k]);
     }
     scalar d[3];
@@ -556,6 +588,14 @@ void ViscousCorrectors::addPairGrad(int nFields, const DeviceBuffer<scalar>* con
 {
     if (!pair_) return;
     for (int i = 0; i < nFields; ++i) deviceCyclicAddGrad(*pair_, *vol[i], dm_.V, gx[i], gy[i], gz[i], jump);
+}
+
+void ViscousCorrectors::addPairGradU(const DeviceBuffer<scalar>* const* vol)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        addPairGrad(1, &vol[i], &gx_[i], &gy_[i], &gz_[i], uJump_[i]);
+    }
 }
 
 // THE FAIL-PROOF BRAE_CONTROL_RCF_PAIR_NO_DIFFUSION=1: the laplacians' pair coefficients dropped, the pair's faces an
@@ -826,7 +866,7 @@ void ViscousCorrectors::beginStep(const DeviceFields& F, const DeviceVectorBound
     const DeviceBuffer<scalar>* vol[3] = {&F.Ux, &F.Uy, &F.Uz};
     const DeviceBuffer<scalar>* bv[3] = {&F.UxB, &F.UyB, &F.UzB};
     deviceGaussGradFused(dm_, 3, vol, bv, gx_, gy_, gz_);
-    addPairGrad(3, vol, gx_, gy_, gz_);
+    addPairGradU(vol);
     for (int i = 0; i < 3; ++i)
     {
         copySlice(gradU_, 0*3 + i, nC_, gx_[i]);
@@ -892,7 +932,7 @@ void ViscousCorrectors::solveU(DeviceFields& F, DeviceVectorBoundary& dbU, scala
         const DeviceBuffer<scalar>* vol[3] = {&F.Ux, &F.Uy, &F.Uz};
         const DeviceBuffer<scalar>* bv[3] = {&F.UxB, &F.UyB, &F.UzB};
         deviceGaussGradFused(dm_, 3, vol, bv, gx_, gy_, gz_);
-        addPairGrad(3, vol, gx_, gy_, gz_);
+        addPairGradU(vol);
     }
     const bool tau = (control_ != controlNoTauMC);
     GSFusedComponent comps[3];
@@ -937,6 +977,15 @@ void ViscousCorrectors::solveU(DeviceFields& F, DeviceVectorBoundary& dbU, scala
         if (pair_)   // the pair's coefficients, one gamma (muEff) for the three components: cycU_ the same each time
         {
             addPairLaplacian(&muC_, mu_, diagC_[k], cycU_);
+            if (uJump_[k])   // a swirlFanVelocity pair: its jump in the source, not in the interface
+            {
+                for (int pass = 0; pass < pair_->ownerPasses(); ++pass)
+                    pairJumpSourceKernel<<<blocksFor(pair_->n), kTPB>>>(pair_->n, pair_->ownCell.data(), pair_->nbr(),
+                                                                        cycU_.data(), uJump_[k]->data(),
+                                                                        U[k]->data(), b_[k].data(),
+                                                                        pair_->ownerRank(), pair_->ownerPass(pass));
+                cudaCheck(cudaGetLastError(), "U's jump in the pair's source");
+            }
             A_[k] = deviceLduViewPair(dm_, diagC_[k], negUpperU_, negUpperU_, *pair_, nullptr, &cycU_);
         }
         else
@@ -990,7 +1039,7 @@ const DeviceBuffer<scalar>& ViscousCorrectors::divSigmaDotU(const DeviceFields& 
     {
         const DeviceBuffer<scalar>* bv[3] = {&F.UxB, &F.UyB, &F.UzB};
         deviceGaussGradFused(dm_, 3, U, bv, gx_, gy_, gz_);
-        addPairGrad(3, U, gx_, gy_, gz_);
+        addPairGradU(U);
     }
     for (int k = 0; k < 3; ++k)
         deviceSnGradInternal(dm_, *U[k], snG_[k], /*nonOrth=*/true, nonOrth_ ? &gx_[k] : nullptr,
@@ -1045,7 +1094,10 @@ const DeviceBuffer<scalar>& ViscousCorrectors::divSigmaDotU(const DeviceFields& 
                                                        tau ? tauPair_[0].data() : nullptr,
                                                        tau ? tauPair_[1].data() : nullptr,
                                                        tau ? tauPair_[2].data() : nullptr, X.aUxC.data(),
-                                                       X.aUyC.data(), X.aUzC.data(), sigmaPair_.data());
+                                                       X.aUyC.data(), X.aUzC.data(),
+                                                       uJump_[0] ? uJump_[0]->data() : nullptr,
+                                                       uJump_[1] ? uJump_[1]->data() : nullptr,
+                                                       uJump_[2] ? uJump_[2]->data() : nullptr, sigmaPair_.data());
         cudaCheck(cudaGetLastError(), "sigmaDotU on the pair");
         addPairDiv(sigmaPair_, divSigma_);
     }

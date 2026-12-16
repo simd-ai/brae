@@ -625,6 +625,31 @@ void jumpFluxInputsKernel(
     out[2*i + 1] = (1 - t)*rho[nbr[j]] + t*rho[own[j]];
 }
 
+// fan on p across a cyclic (Case::pairFans): on the owner faces at places face[i] of the pair, phi_b and rho_b as
+// jumpFluxInputsKernel gathers them, and the face's two cells' p (p's patch values at :287 are formed from them,
+// coupledFvPatchField.C:134-150). out holds (phi_b, rho_b, p_own, p_nbr) a face
+__global__
+void pairFanInputsKernel(
+    int n,
+    const label* __restrict__ face,
+    const label* __restrict__ own,
+    const label* __restrict__ nbr,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ phiC,
+    const scalar* __restrict__ rho,
+    const scalar* __restrict__ p,
+    scalar* __restrict__ out)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label j = face[i];
+    const scalar t = w[j];
+    out[4*i] = phiC[j];
+    out[4*i + 1] = (1 - t)*rho[nbr[j]] + t*rho[own[j]];
+    out[4*i + 2] = p[own[j]];
+    out[4*i + 3] = p[nbr[j]];
+}
+
 // rotatingTotalPressure's Up = U_b + rotation on its faces (rotatingTotalPressureFvPatchScalarField.C:115-119), into
 // copies of U's patch values the total-pressure kernels read
 __global__
@@ -929,6 +954,8 @@ public:
                                          + " faces and the case's coupled patches " + std::to_string(nPair) + ".");
             if (!cs.tJumps.empty())
                 setupEnergyJumps(pf);
+            if (!cs.pairFans.empty() || !cs.swirls.empty())
+                setupSwirlFans(pf);
         }
 
         DeviceFields& F = F_;
@@ -1283,6 +1310,8 @@ public:
             vis_ = std::make_unique<ViscousCorrectors>(cs, dm_, control_, pair());
             if (eJump_.size())
                 vis_->setPairEnergyJump(&eJump_);
+            if (!swirls_.empty())
+                vis_->setPairVelocityJump(&uJump_[0], &uJump_[1], &uJump_[2]);
             divPhiEp_.resize(nC);
             visIn_.copyFrom(std::vector<double>(4, 0.0));
         }
@@ -2077,6 +2106,222 @@ public:
             for (std::size_t i = 0; i < n; ++i)
             {
                 jT[f.first + i] = f.held[i];
+            }
+        }
+    }
+
+    // fan on p and swirlFanVelocity on U across a cyclic (Case::pairFans, Case::swirls): each fan's curve (p's patch
+    // field's), its owner faces' places in the pair and their twins', both sides' weights, and p's patch values on the
+    // pair as the file gave them, which stand until the first :287 (fanFvPatchField.C:123-126, readValueEntry). Each
+    // swirl's spec (U's patch field's), the geometry calcFanJump reads (swirlFanVelocityFvPatchField.C:60-69), its fan,
+    // and its jump as the owner's file gave it (fixedJumpFvPatchField.C:83-91): grad(U) at the first :221 reads it.
+    // CONTROL BRAE_CONTROL_SWIRL_JUMP_IGNORED=1: the jump never formed, the file's held throughout (the swirl row's
+    // fail-proof)
+    void setupSwirlFans(const PatchFields& pf)
+    {
+        const Case& cs = cs_;
+        std::vector<label> offset(cs.patches.size(), -1);
+        std::vector<const CyclicInterface*> byPatch(cs.patches.size(), nullptr);
+        label o = 0;
+        for (const CyclicInterface& c : cs.pairs)
+        {
+            offset[static_cast<std::size_t>(c.patch)] = o;
+            byPatch[static_cast<std::size_t>(c.patch)] = &c;
+            o += static_cast<label>(c.faceCells.size());
+        }
+        std::vector<label> fanFaces;
+        for (const Case::PairFan& f : cs.pairFans)
+        {
+            const fvPatchField<scalar>& b = *pf.p.boundary[f.patch];
+            if (!b.fanCurve())
+                throw std::runtime_error("brae rhoCentralFoam: p patch '" + cs.patches[f.patch].name + "' is a fan "
+                                         "whose patch field carries no fan curve.");
+            PairFanState st;
+            st.patch = f.patch;
+            st.curve = *b.fanCurve();
+            st.input = fanFaces.size();
+            const std::size_t n = static_cast<std::size_t>(cs.patches[f.patch].size);
+            const CyclicInterface& co = *byPatch[static_cast<std::size_t>(f.patch)];
+            const CyclicInterface& cn = *byPatch[static_cast<std::size_t>(f.nbrPatch)];
+            st.ownW = co.weights;
+            st.nbrW = cn.weights;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                fanFaces.push_back(offset[f.patch] + static_cast<label>(i));
+            }
+            st.pOwn = f.valueOwn;
+            st.pNbr = f.valueNbr;
+            st.jump.assign(n, scalar(0));
+            pairFans_.push_back(std::move(st));
+        }
+        if (!fanFaces.empty())
+        {
+            pfFace_.copyFrom(fanFaces);
+            pfIn_.resize(4*fanFaces.size());
+        }
+        std::vector<label> swirlFaces;
+        for (const Case::SwirlFan& w : cs.swirls)
+        {
+            const fvPatchField<vector>& b = *pf.U.boundary[w.patch];
+            if (!b.swirlFanSpec())
+                throw std::runtime_error("brae rhoCentralFoam: U patch '" + cs.patches[w.patch].name + "' is a "
+                                         "swirlFanVelocity whose patch field carries no spec.");
+            SwirlState st;
+            st.patch = w.patch;
+            st.spec = *b.swirlFanSpec();
+            swirlFanGeometry(st.spec, cs.patches[w.patch], st.tanDir, st.rMag);
+            for (std::size_t k = 0; k < pairFans_.size(); ++k)
+            {
+                if (pairFans_[k].patch == w.patch)
+                {
+                    st.fan = k;
+                }
+            }
+            if (st.fan == std::size_t(-1))
+                throw std::runtime_error("brae rhoCentralFoam: U patch '" + cs.patches[w.patch].name + "' is a "
+                                         "swirlFanVelocity with no fan on p across its pair.");
+            const std::size_t n = static_cast<std::size_t>(cs.patches[w.patch].size);
+            st.input = swirlFaces.size();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                st.place.push_back(offset[w.patch] + static_cast<label>(i));
+                st.twin.push_back(offset[w.nbrPatch] + static_cast<label>(i));
+                swirlFaces.push_back(offset[w.patch] + static_cast<label>(i));
+            }
+            st.jump = st.spec.fileJump;
+            swirls_.push_back(std::move(st));
+        }
+        if (!swirlFaces.empty())
+        {
+            swFace_.copyFrom(swirlFaces);
+            swIn_.resize(2*swirlFaces.size());
+            uploadSwirlJump();
+            if (std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr)
+            {
+                std::printf("  *** CONTROL MODE (BRAE_CONTROL_SWIRL_JUMP_IGNORED): swirlFanVelocity's jump is never "
+                            "formed, the file's held. This run is deliberately wrong. ***\n");
+            }
+        }
+    }
+
+    // U's signed jump on every face of the pair, component by component: the owner's +jump, its twin's -jump
+    // (jumpCyclicFvPatchField.C:104-108), zero off a swirl
+    void uploadSwirlJump()
+    {
+        std::vector<scalar> j[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            j[k].assign(static_cast<std::size_t>(cyc_.n), scalar(0));
+        }
+        for (const SwirlState& st : swirls_)
+        {
+            for (std::size_t i = 0; i < st.place.size(); ++i)
+            {
+                const std::size_t a = static_cast<std::size_t>(st.place[i]);
+                const std::size_t b = static_cast<std::size_t>(st.twin[i]);
+                const vector& J = st.jump[i];
+                j[0][a] = J.x;
+                j[1][a] = J.y;
+                j[2][a] = J.z;
+                j[0][b] = -J.x;
+                j[1][b] = -J.y;
+                j[2][b] = -J.z;
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            uJump_[k].copyFrom(j[k]);
+        }
+    }
+
+    // :232, U.correctBoundaryConditions(): swirlFanVelocity's calcFanJump on the owner (swirlFanVelocityFvPatchField.C:
+    // 37-119, the shared swirlFanJump) on p's patch values on the pair as the last :287 left them (the file's before
+    // it) and, phi being a mass flux, rho's owner patch value after the density solve (:224), the lerp of the cells'
+    // new rho (jumpFluxInputsKernel). The U matrix's construction and its solve's correctBoundaryConditions() (:237-240)
+    // run it again on the same p_b and rho_b, so the same jump: grad(U), the U solve and snGrad(U) read it from here to
+    // the next :232 (the next step's :221 included). The U solve reads it through its boundary source, bouCoeffs*
+    // (U_nbr - jump), less the interface's bouCoeffs*U_nbr (fvMatrixSolve.C:155-213): the vector jump cyclic's
+    // interface applies no jump (jumpCyclicFvPatchFields.C:100-159), its operand being the solver's copy
+    void updateSwirlJump()
+    {
+        if (swirls_.empty())
+        {
+            return;
+        }
+        static const bool ignored = std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr;
+        if (ignored)
+        {
+            return;
+        }
+        const int nIn = static_cast<int>(swIn_.size()/2);
+        jumpFluxInputsKernel<<<blocksFor(nIn), kTPB>>>(
+            nIn,
+            swFace_.data(),
+            cyc_.ownCell.data(),
+            cyc_.nbrCell.data(),
+            cyc_.weights.data(),
+            X_.phiC.data(),
+            F_.rho.data(),
+            swIn_.data());
+        cudaCheck(cudaGetLastError(), "swirlFanVelocity inputs");
+        const std::vector<scalar> in = swIn_.host();
+        for (SwirlState& st : swirls_)
+        {
+            const std::size_t n = st.place.size();
+            std::vector<scalar> rhoB(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                rhoB[i] = in[2*(st.input + i) + 1];
+            }
+            const PairFanState& f = pairFans_[st.fan];
+            st.jump = swirlFanJump(st.spec, time_, f.pOwn, f.pNbr, st.tanDir, st.rMag, &rhoB);
+        }
+        uploadSwirlJump();
+    }
+
+    // :287, p.correctBoundaryConditions() on a fan pair: the fan's calcFanJump on the owner (fanFvPatchFields.C:45-161)
+    // on this step's phi (:195) and rho's patch value after the density solve (:224), the law FanCurve::jump as on T
+    // (updateFluxJumps), then each side's coupledFvPatchField::evaluate, w*p_own + (1 - w)*patchNeighbourField
+    // (coupledFvPatchField.C:134-150) with the neighbour less the side's jump, +jump on the owner and -jump on its
+    // partner (jumpCyclicFvPatchField.C:93-129). The values swirlFanVelocity's deltaP reads at the next :232 and p's
+    // written patch; nothing else reads them (p enters the fluxes through its cells, :101-112)
+    void updatePairFanPressure()
+    {
+        if (pairFans_.empty())
+        {
+            return;
+        }
+        const Case& cs = cs_;
+        const int nIn = static_cast<int>(pfIn_.size()/4);
+        pairFanInputsKernel<<<blocksFor(nIn), kTPB>>>(
+            nIn,
+            pfFace_.data(),
+            cyc_.ownCell.data(),
+            cyc_.nbrCell.data(),
+            cyc_.weights.data(),
+            X_.phiC.data(),
+            F_.rho.data(),
+            F_.p.data(),
+            pfIn_.data());
+        cudaCheck(cudaGetLastError(), "fan on p inputs");
+        const std::vector<scalar> in = pfIn_.host();
+        for (PairFanState& f : pairFans_)
+        {
+            const FvPatch& p = cs.patches[f.patch];
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            std::vector<scalar> phip(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                phip[i] = in[4*(f.input + i)]/in[4*(f.input + i) + 1];
+            }
+            f.jump = f.curve.jump(p, phip);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar po = in[4*(f.input + i) + 2];
+                const scalar pn = in[4*(f.input + i) + 3];
+                const scalar J = f.jump[i];
+                f.pOwn[i] = f.ownW[i]*po + (1 - f.ownW[i])*(pn - J);
+                f.pNbr[i] = f.nbrW[i]*pn + (1 - f.nbrW[i])*(po + J);
             }
         }
     }
@@ -3974,6 +4219,7 @@ public:
         updateActiveBaffles(deltaT);
         codedEvaluate(true);                                                  // :232, the coded U patches' evaluate
         evaluateU(true);                                                      // :232
+        updateSwirlJump();                                                    // :232, swirlFanVelocity's jump
         keepOutletMachUOld();                                                 // the U solve's ddt creates U's old level
         if (turb_ && control_ == controlRasCorrectFirst) correctTurbulence(rDeltaT, rep);   // the control
         ph.reset();
@@ -4101,6 +4347,7 @@ public:
             rhoBKernel<<<blocksFor(nB), kTPB>>>(nB, F.psiB.data(), F.pB.data(), F.rhoB.data());   // :288
             cudaCheck(cudaGetLastError(), "rhoCentral rho_b");
         }
+        updatePairFanPressure();                                              // :287, a fan pair's p_b
         // turbulence->correct() (:290): after p, p_b and rho_b, on this step's rho, U, the central mass flux phi
         // (:195) and the thermo's mu of the last thermo.correct()
         if (turb_ && control_ != controlRasCorrectFirst) correctTurbulence(rDeltaT, rep);
@@ -4173,6 +4420,22 @@ public:
         downCmpt(F.UzB, s.UB, 2);
         s.eJumpPair = eJump_.size() ? eJump_.host() : std::vector<scalar>{};
         s.tJumpPair = tJumpPair_;
+        s.swirlJump.clear();
+        s.swirlSpec.clear();
+        for (const SwirlState& st : swirls_)
+        {
+            s.swirlJump.push_back(st.jump);
+            s.swirlSpec.push_back(st.spec);
+        }
+        s.fanJumpP.clear();
+        s.fanPOwn.clear();
+        s.fanPNbr.clear();
+        for (const PairFanState& f : pairFans_)
+        {
+            s.fanJumpP.push_back(f.jump);
+            s.fanPOwn.push_back(f.pOwn);
+            s.fanPNbr.push_back(f.pNbr);
+        }
     }
 
     void boundaryOutflow(scalar& mass, vector& mom, scalar& energy) const override
@@ -4414,6 +4677,42 @@ private:
     std::vector<FluxJump> fluxJumps_;
     DeviceBuffer<label> fluxFace_;
     DeviceBuffer<scalar> fluxIn_;
+    // fan on p across a cyclic (Case::pairFans, setupSwirlFans): its owner patch, curve, the place of its first face
+    // among the gathered inputs, both sides' weights, p's patch values on both sides and the owner's jump of the last
+    // :287; the inputs' faces in the pair and the gathered (phi_b, rho_b, p_own, p_nbr)
+    struct PairFanState
+    {
+        label patch = -1;
+        FanCurve curve;
+        std::size_t input = 0;
+        std::vector<scalar> ownW;
+        std::vector<scalar> nbrW;
+        std::vector<scalar> pOwn;
+        std::vector<scalar> pNbr;
+        std::vector<scalar> jump;
+    };
+    std::vector<PairFanState> pairFans_;
+    DeviceBuffer<label> pfFace_;
+    DeviceBuffer<scalar> pfIn_;
+    // swirlFanVelocity on U across a cyclic (Case::swirls): its owner patch, spec, geometry, fan (pairFans_), the
+    // places of its owner faces and of their twins in the pair, the place of its first face among the gathered inputs,
+    // and the owner's jump of the last :232 (the file's before it); U's signed jump on the pair, a component each
+    struct SwirlState
+    {
+        label patch = -1;
+        SwirlFanSpec spec;
+        std::vector<vector> tanDir;
+        std::vector<scalar> rMag;
+        std::size_t fan = std::size_t(-1);
+        std::vector<label> place;
+        std::vector<label> twin;
+        std::size_t input = 0;
+        std::vector<vector> jump;
+    };
+    std::vector<SwirlState> swirls_;
+    DeviceBuffer<label> swFace_;
+    DeviceBuffer<scalar> swIn_;
+    DeviceBuffer<scalar> uJump_[3];
     DeviceFields F_;
     DeviceFluxes X_;
     const DeviceCyclic* pair() const { return cyc_.n ? &cyc_ : nullptr; }

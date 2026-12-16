@@ -132,6 +132,28 @@ struct Case
         bool porous = false;
     };
     std::vector<TJump> tJumps;
+    // fan on p across a cyclic (fanFvPatchField<scalar>, a fixedJump): its jump on p's patch values only, which the pair's
+    // p.correctBoundaryConditions() forms at rhoCentralFoam.C:287 from the flux (fanFvPatchFields.C:45-161) and
+    // swirlFanVelocity reads. p never enters the fluxes (:284-288), so it acts through the swirl and p's written patch.
+    // The owner's patch and its neighbour; each side's file `value`, p_b until the first :287 (the fan's dictionary
+    // constructor reads it, fanFvPatchField.C:123-126). Its curve is p's placeholder's (FanCurve), taken by the arm
+    struct PairFan
+    {
+        label patch = -1;
+        label nbrPatch = -1;
+        std::vector<scalar> valueOwn;
+        std::vector<scalar> valueNbr;
+    };
+    std::vector<PairFan> pairFans;
+    // swirlFanVelocity on U across a cyclic (swirlFanVelocityFvPatchField.C:37-119): the owner's patch and its neighbour.
+    // Its spec is U's placeholder's (SwirlFanSpec), taken by the arm; deltaP reads p's patch values on the same pair, a
+    // fan's (PairFan)
+    struct SwirlFan
+    {
+        label patch = -1;
+        label nbrPatch = -1;
+    };
+    std::vector<SwirlFan> swirls;
 
     // the transform patches (milestone C), face by face; see rhoCentralPatchUpdate.cuh for what each one changes
     std::vector<char>   bRhoConstraint;   // 1: the mesh patch is symmetryPlane, symmetry or wedge
