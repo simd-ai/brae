@@ -18,6 +18,8 @@
 #include "frozen_bc_guard.cuh"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>   // std::strtod: readUPlusTable's data
+#include <fstream>   // readUPlusTable: a missing table stops the run
 #include <string>
 #include <utility>
 #include <vector>
@@ -93,7 +95,8 @@ inline void selectNutWall(
     const std::string&          modelName,
     NutWall&                    nutWall,
     AtmNutkWall&                atmNutk,
-    NutWallLawCase*             nutLaw = nullptr)
+    NutWallLawCase*             nutLaw = nullptr,
+    std::string*                uPlusTableName = nullptr)
 {
 
             std::string wallFnSeen;   // the first wall function seen; a second, different one refuses
@@ -108,29 +111,48 @@ inline void selectNutWall(
                 for (const FvPatch* q : resolved)
                     if (q->type == "wall") { onWall = true; break; }
                 if (!onWall) continue;
-                // nutkRoughWallFunction: the interFoam HOST kOmegaSST closure carries it (its calcNut limits
-                // against the PREVIOUS wall nut, nutkRoughWallFunctionFvPatchScalarField.C:101-114); these
-                // drivers' closures recompute the wall nut from k with no history, so it is refused by name
-                // rather than run as nutk -- which it silently was, once the factory stopped refusing the type
+                // nutkRoughWallFunction: its calcNut limits against the PREVIOUS wall nut
+                // (nutkRoughWallFunctionFvPatchScalarField.C:101-114). DeviceSimpleSolver carries that history
+                // (applyNutkRoughWall) and its drivers say so with a WallFunctionScope; any other driver here would
+                // recompute the wall nut from k alone, so it is refused by name rather than run as nutk -- which it
+                // silently was, once the factory stopped refusing the type. SpalartAllmaras runs Spalding's law.
                 if (pb.type == "nutkRoughWallFunction")
                 {
-                    throw std::runtime_error(
-                        "brae: nut patch '" + pb.name + "' is nutkRoughWallFunction, which the " + modelName
-                        + " closure of this driver does not carry (the interFoam host kOmegaSST closure does). "
-                        "Refusing rather than run it as nutkWallFunction.");
+                    if (!(wallFunctionCarried() & carriesNutkRough) || sa)
+                    {
+                        throw std::runtime_error(
+                            "brae: nut patch '" + pb.name + "' is nutkRoughWallFunction, which the " + modelName
+                            + " closure of this driver does not carry. Refusing rather than run it as "
+                            "nutkWallFunction.");
+                    }
+                    nutWall = NutWall::NutkRough;
                 }
                 // nutURoughWallFunction, atmNutWallFunction, atmNutUWallFunction: velocity laws of the patch's own entries
                 // (nutWallLawValue), carried by a driver that hands nutLaw in. One law serves every wall here, so a second
                 // patch of the same type with other entries is refused below, as a second type is. SpalartAllmaras would
                 // run Spalding's law over every wall in its branch of the driver, so it is refused here by name.
                 // nutTabulatedWallFunction reads u+ from a uniformInterpolationTable in constant/
-                // (nutUTabulatedWallFunctionFvPatchScalarField.C:109-121), a reader brae does not have
+                // (nutUTabulatedWallFunctionFvPatchScalarField.C:140-162): carried by a driver that hands uPlusTableName
+                // in and reads the table (readUPlusTable). One table serves every wall here, so a second patch naming
+                // another is refused, as a second type is. SpalartAllmaras would run Spalding's law over every wall.
                 if (pb.type == "nutTabulatedWallFunction")
                 {
-                    throw std::runtime_error(
-                        "brae: nut patch '" + pb.name + "' is nutTabulatedWallFunction, which is not implemented: it "
-                        "reads u+ from a uniformInterpolationTable in constant/, which brae has no reader for. Refusing "
-                        "rather than run another wall law.");
+                    if (!uPlusTableName || sa)
+                    {
+                        throw std::runtime_error(
+                            "brae: nut patch '" + pb.name + "' is nutTabulatedWallFunction, which the " + modelName
+                            + " closure of this driver does not carry. Refusing rather than run another wall law.");
+                    }
+                    if (wallFnSeen == pb.type && *uPlusTableName != pb.uPlusTable)
+                    {
+                        throw std::runtime_error(
+                            "brae: 0/nut carries nutTabulatedWallFunction on more than one wall patch with different "
+                            "tables ('" + *uPlusTableName + "' and '" + pb.uPlusTable + "' on '" + pb.name + "'). This "
+                            "driver applies ONE table to every wall; OpenFOAM honours each patch's own. Refusing rather "
+                            "than run one patch's table on another.");
+                    }
+                    *uPlusTableName = pb.uPlusTable;
+                    nutWall = NutWall::Tabulated;
                 }
                 const bool lawType = pb.type == "nutURoughWallFunction" || pb.type == "atmNutWallFunction"
                                   || pb.type == "atmNutUWallFunction";
@@ -262,7 +284,19 @@ inline void selectNutWall(
             }
             const bool lawSelected = nutWall == NutWall::NutURough || nutWall == NutWall::AtmNut
                                   || nutWall == NutWall::AtmNutU;
-            if (!sa && nutWall != NutWall::Nutk && !lawSelected)
+            if (nutWall == NutWall::NutkRough)
+            {
+                printf("  nut wall function: nutkRoughWallFunction (k-based, Ks and Cs per face, limited against the "
+                       "previous wall nut, honoured on %s per the BC)\n",
+                       modelName.c_str());
+            }
+            else if (nutWall == NutWall::Tabulated)
+            {
+                printf("  nut wall function: nutTabulatedWallFunction (u+ from constant/%s, honoured on %s per the BC)\n",
+                       uPlusTableName->c_str(),
+                       modelName.c_str());
+            }
+            else if (!sa && nutWall != NutWall::Nutk && !lawSelected)
             {
                 // LowRe is NOT velocity-based, so it cannot ride the ternary below -- labelling it
                 // `nutUBlendedWallFunction (velocity-based)` would misreport the one case this branch
@@ -974,6 +1008,85 @@ inline void readTurbulenceModel(
         }
 }
 
+// nutTabulatedWallFunction's uniformInterpolationTable, read as its IOobject constructor reads it
+// (uniformInterpolationTable.C:52-79): an IOdictionary (MUST_READ: a missing file stops OpenFOAM), data a List<scalar>
+// (`(a b ...)` or `n (a b ...)`), x0 and dx required, log10 and bound Switches false unless given; checkTable wants at least
+// two values (:33-43). dx must be nonzero for interpolate's interval index (:173), which OpenFOAM divides by unchecked.
+inline void readUPlusTable(
+    const std::string& path,
+    const std::string& name,
+    UPlusTableCase&    table,
+    std::vector<scalar>& data)
+{
+    const std::string who = "brae: nutTabulatedWallFunction's uPlusTable " + name + " (" + path + "): ";
+    if (!std::ifstream(path).good())
+    {
+        throw std::runtime_error(who + "cannot open the file, which OpenFOAM requires (MUST_READ).");
+    }
+    const FoamDict d = readDict(path);
+    const std::vector<std::string>* v = d.find("data");
+    if (!v)
+    {
+        throw std::runtime_error(who + "Entry 'data' not found.");
+    }
+    data.clear();
+    long declared = -1;
+    bool open = false;
+    bool closed = false;
+    for (const std::string& t : *v)
+    {
+        if (t == "(" && !open)
+        {
+            open = true;
+            continue;
+        }
+        if (t == ")" && open && !closed)
+        {
+            closed = true;
+            continue;
+        }
+        char* end = nullptr;
+        const double x = std::strtod(t.c_str(), &end);
+        if (end == t.c_str() || *end != '\0' || closed || (!open && declared >= 0))
+        {
+            throw std::runtime_error(who + "entry 'data' is not a list of numbers (token `" + t + "`).");
+        }
+        if (open)
+        {
+            data.push_back(static_cast<scalar>(x));
+        }
+        else
+        {
+            declared = static_cast<long>(x);
+        }
+    }
+    if (!open || !closed || (declared >= 0 && static_cast<std::size_t>(declared) != data.size()))
+    {
+        throw std::runtime_error(who + "entry 'data' is not a list of numbers.");
+    }
+    if (!d.find("x0"))
+    {
+        throw std::runtime_error(who + "Entry 'x0' not found.");
+    }
+    if (!d.find("dx"))
+    {
+        throw std::runtime_error(who + "Entry 'dx' not found.");
+    }
+    table.x0 = d.scalarOr("x0", 0);
+    table.dx = d.scalarOr("dx", 1);
+    table.log10 = d.switchOr("log10", false) ? 1 : 0;
+    table.bound = d.switchOr("bound", false) ? 1 : 0;
+    table.n = static_cast<int>(data.size());
+    if (table.n < 2)
+    {
+        throw std::runtime_error(who + "must have at least 2 values (uniformInterpolationTable.C:36-42).");
+    }
+    if (table.dx == scalar(0))
+    {
+        throw std::runtime_error(who + "dx is 0, an interval OpenFOAM divides by.");
+    }
+}
+
 // The turbulence start fields, read from fieldDir with the nut wall function + turbulent-inlet BCs applied.
 struct TurbulenceFields { GeometricField<scalar> k, eps, nut, ReThetat, gammaInt;     TurbulentInletMasks turbInletMasks;
 };
@@ -1019,7 +1132,8 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             auto isWF = [](const std::string& t) {
                 return t == "nutkWallFunction" || t == "nutUSpaldingWallFunction" || t == "nutLowReWallFunction"
                     || t == "nutUBlendedWallFunction" || t == "atmNutkWallFunction" || t == "epsilonWallFunction" || t == "omegaWallFunction"
-                    || t == "nutkRoughWallFunction";
+                    || t == "nutkRoughWallFunction" || t == "atmEpsilonWallFunction" || t == "atmOmegaWallFunction"
+                    || t == "kLowReWallFunction";
             };
             for (const auto& pb : fd.boundary)
             {
@@ -1073,7 +1187,13 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
         // The nut wall-function family, in one place so the refusal below and guardWallFn cannot drift.
         auto isNutWallFn = [](const std::string& t) { return isNutWallFnType(t); };
         auto setNutWall = [&](const FieldData<scalar>& fd) {
-            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmNutk, &ctl.nutLaw);
+            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmNutk, &ctl.nutLaw, &ctl.nutTableName);
+            if (ctl.nutWall == NutWall::Tabulated)
+            {
+                // constant/ beside the start time's directory: fieldDir is <case>/<startTime>
+                const std::string caseDir = fieldDir.substr(0, fieldDir.find_last_of('/'));
+                readUPlusTable(caseDir + "/constant/" + ctl.nutTableName, ctl.nutTableName, ctl.nutTable, ctl.nutTableData);
+            }
         };
         GeometricField<scalar> k, eps, nut, ReThetat, gammaInt;   // ReThetat/gammaInt: kOmegaSSTLM transition
         if (ctl.les)   // pure LES Smagorinsky: ONLY nut (algebraic sub-grid viscosity); no k/epsilon/omega/nuTilda transport.
@@ -1187,6 +1307,7 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             guardWallFn(nutFD, "nut");
             guardNonWallNut(nutFD);
             guardWallFn(sFD, secondName);
+            guardWallFn(kFD, "k");   // kLowReWallFunction, whose y is the wall distance of a wall patch
             setNutWall(nutFD);   // honour the BC-specified velocity-based nut wall function (nutUSpalding/nutUBlended)
             // WHICH PATCHES THE TURBULENCE WALL FUNCTION ACTUALLY APPLIES TO. OpenFOAM's
             // epsilonWallFunction/omegaWallFunction are BC objects on this field: only a patch whose BC
@@ -1208,8 +1329,27 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
                 const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
-                if (pb && (pb->type == "epsilonWallFunction" || pb->type == "omegaWallFunction"))
+                if (pb && (pb->type == "epsilonWallFunction" || pb->type == "omegaWallFunction"
+                           || pb->type == "atmEpsilonWallFunction" || pb->type == "atmOmegaWallFunction"))
                     ctl.turbWallPatch[pi] = 1;
+            }
+            // atmEpsilonWallFunction / atmOmegaWallFunction: each patch's z0, for the wall treatment's roughness length
+            // (DeviceWallData::wfAtmZ0). They derive from epsilonWallFunction / omegaWallFunction, so the patch is one of
+            // the wall-function patches above, and OpenFOAM applies them to wall-type patches only as it does the base
+            // classes (a non-wall patch is refused by guardWallFn)
+            ctl.atmWallZ0.clear();
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const std::vector<scalar>* z0 = eps.boundary[pi]->atmWallZ0();
+                if (!z0)
+                {
+                    continue;
+                }
+                if (ctl.atmWallZ0.empty())
+                {
+                    ctl.atmWallZ0.assign(fvp.size(), std::vector<scalar>{});
+                }
+                ctl.atmWallZ0[pi] = *z0;
             }
             // each epsilonWallFunction patch's own coefficients (the built patch field carries what its dictionary
             // wrote, defaults 0.09, 0.41, 9.8): turbineSiting's terrain writes `kappa 0.4`, which the model-wide 0.41
@@ -1225,7 +1365,9 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                 for (std::size_t pi = 0; pi < fvp.size(); ++pi)
                 {
                     const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
-                    if (!pb || pb->type != "epsilonWallFunction")
+                    // atmEpsilonWallFunction reads epsilonWallFunction's coefficients (its base class's wallCoeffs_,
+                    // atmEpsilonWallFunctionFvPatchScalarField.C:63-66)
+                    if (!pb || (pb->type != "epsilonWallFunction" && pb->type != "atmEpsilonWallFunction"))
                     {
                         continue;
                     }
@@ -1253,7 +1395,9 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             // warning. turbulentFlatPlate:kEpsilon at y+ ~ 1 diverged at iteration 10 on that.
             for (const auto& pb : sFD.boundary)
             {
-                if (pb.type == "epsilonWallFunction" && pb.epsLowRe)
+                // atmEpsilonWallFunction reads the same switch (its base's lowReCorrection_, atmEpsilonWallFunction
+                // FvPatchScalarField.C:106)
+                if ((pb.type == "epsilonWallFunction" || pb.type == "atmEpsilonWallFunction") && pb.epsLowRe)
                 {
                     ctl.keCoeffs.epsLowRe = true;
                     std::printf("  epsilonWallFunction: lowReCorrection ON (resolved faces take "

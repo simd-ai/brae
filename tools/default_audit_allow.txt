@@ -537,3 +537,11 @@ TurbScalarGradLimits v2GradLim uLeastSq  # refused by the envelope's grad(U) che
 # and writeTime only (timeControl.C:169-268); the two names are a writeFile's (newFileAtStartTime)
 FoStep step timeName   # never read by timeControl::execute (timeControl.C:169-268)
 FoStep step startName  # no writeFile behind dynamicFvMesh's timeControl (dynamicFvMesh.C:82)
+JumpCyclicSpec s D  # porousBafflePressure's input: the jump is built from `kind`, and Fixed and Uniform return before D, I, length or uniformJump is read (device_simple_foam.cu, the coupled jump's assembly)
+JumpCyclicSpec s I  # same: read on Kind::Porous only
+JumpCyclicSpec s length  # same: read on Kind::Porous only
+JumpCyclicSpec s uniformJump  # same: read on Kind::Porous only
+JumpCyclicSpec s fileJump  # fixedJump's input: read on Kind::Fixed only; the porous site never reads it
+JumpCyclicSpec s hasJump  # same: read on Kind::Fixed only
+JumpCyclicSpec s table  # uniformJump's table: read on Kind::Uniform only; the porous site never reads it
+JumpCyclicSpec s hasTable  # same: read on Kind::Uniform only

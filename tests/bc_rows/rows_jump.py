@@ -157,8 +157,10 @@ def b_swirl_fan(fx, base):
     rpm = 0.2 * head(fx) / (0.2 * rows.u_speed(fx) * 0.1) * 60 / (2 * 3.141592653589793)
     if fx['fluid'] in ('compressible', 'supersonic'):
         rpm /= 1.16
-    swirl = ('type swirlFanVelocity; patchType cyclic; jump uniform (0 0 0); rpm constant %r; rEff 0.1; '
-             'value uniform %s;' % (rpm, fixtures.vec(rows.u_speed(fx))))
+    # the swirl reads the pressure named by `p` (swirlFanVelocityFvPatchField.C:45, :51), "p" by default; interFoam's
+    # fan is on p_rgh, and its p crosses the baffle as a plain cyclic, so a default `p` reads a deltaP of zero there
+    swirl = ('type swirlFanVelocity; patchType cyclic; jump uniform (0 0 0); rpm constant %r; rEff 0.1; p %s; '
+             'value uniform %s;' % (rpm, pf, fixtures.vec(rows.u_speed(fx))))
     a = rows.arm('U_baffle', 'U', 'baffle_master', [], [])
     a['system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': swirl})}
     a['wrong_system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': 'type cyclic;'})}

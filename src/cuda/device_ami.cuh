@@ -163,7 +163,10 @@ void deviceAmiAddH(const DeviceAMI& ami, const DeviceBuffer<scalar>& UkNbr, cons
 void deviceAmiFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& Hx, const DeviceBuffer<scalar>& Hy, const DeviceBuffer<scalar>& Hz);
 // fvc::interpolate of a CELL field onto the interface faces: w*psi[own] + (1-w)*interp(psi[nbr]).
 // Needed wherever a face diffusivity is wanted on the interface -- fvc::ddtCorr's interpolate(rAU).
-void deviceAmiFaceValue(const DeviceAMI& ami, const DeviceBuffer<scalar>& cell, DeviceBuffer<scalar>& out);
+// `jump`, one per source face and already signed (DeviceLduView::amiJump), or null: a jump cyclicAMI's neighbour value is
+// interp(psi[nbr]) - jump (jumpCyclicAMIFvPatchField.C:96-133), in this and the two below
+void deviceAmiFaceValue(const DeviceAMI& ami, const DeviceBuffer<scalar>& cell, DeviceBuffer<scalar>& out,
+                        const DeviceBuffer<scalar>* jump = nullptr);
 // continuity: div[own] += phi[i]/V.
 void deviceAmiAddDiv(const DeviceAMI& ami, const DeviceBuffer<scalar>& V, DeviceBuffer<scalar>& div);
 // ...and the divergence of the VOLUMETRIC flux where the interface carries a MASS flux: phi/fvc::interpolate(rho) on its
@@ -177,9 +180,10 @@ void deviceAmiAddDivVolumetric(
 void deviceAmiZeroWallIfCoeff(DeviceAMI& ami, const DeviceBuffer<label>& isWallCell);
 // gaussGrad (scalar psi): grad[own] += Sf*(w*psi[own]+(1-w)*interp(psi))/V.
 void deviceAmiAddGrad(const DeviceAMI& ami, const DeviceBuffer<scalar>& psi, const DeviceBuffer<scalar>& V,
-                      DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz);
+                      DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz,
+                      const DeviceBuffer<scalar>* jump = nullptr);
 // pressure-correction flux: phi[i] -= ifCoeff*(interp(p) - p[own]).
-void deviceAmiCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p);
+void deviceAmiCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p, const DeviceBuffer<scalar>* jump = nullptr);
 // divDevReff stress flux at the AMI interface (raw V*fvc::div, like the cyclic): srcX/Y/Z[own] += (Sf & sigma_face),
 // sigma_face = w*sigma[own] + (1-w)*interp(sigma[nbr]); a rank-2 tensor rotates as sigma'=R*sigma*R^T (rotational).
 void deviceAmiAddTensorDiv(const DeviceAMI& ami, const DeviceBuffer<scalar>& sigmaC, int nC,

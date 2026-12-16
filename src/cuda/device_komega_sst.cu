@@ -426,7 +426,10 @@ void wallOmegaG0Kernel(
     scalar* __restrict__ omega0,
     scalar* __restrict__ G0,
     const scalar* __restrict__ nuFace,   // compressible: per-wall-face nu, null -> the scalar nu
-    const scalar* __restrict__ nutwStored)   // the STORED wall nut, wall-face order; null -> recompute
+    const scalar* __restrict__ nutwStored,   // the STORED wall nut, wall-face order; null -> recompute
+    // atmOmegaWallFunction per wall face and its z0 (DeviceWallData::wfAtm, wfAtmZ0); null -> none
+    const label*  __restrict__ wfAtm,
+    const scalar* __restrict__ wfAtmZ0)
 {
     // One thread per wall CELL, fixed face order, single write -- the kEpsilon twin. See buildDeviceWallData.
     const int wc = blockIdx.x * blockDim.x + threadIdx.x;
@@ -443,6 +446,30 @@ void wallOmegaG0Kernel(
         // with a hot wall that is several times the freestream value, so the scalar fallback is only for the
         // constant-property incompressible case.
         const scalar nuw = nuFace ? nuFace[wf] : nu;
+        if (wfAtm && wfAtm[wf])
+        {
+            // atmOmegaWallFunction's calculate (atmOmegaWallFunctionFvPatchScalarField.C:84-100): the roughness length in
+            // both terms, G from the stored wall nut (the host refuses a call without it)
+            const scalar gx = (wux[wf] - Ux[c]) * dc;
+            const scalar gy = (wuy[wf] - Uy[c]) * dc;
+            const scalar gz = (wuz[wf] - Uz[c]) * dc;
+            scalar oc = scalar(0);
+            scalar gc = scalar(0);
+            atmOmegaWallFace(iN,
+                             kc,
+                             y,
+                             wfAtmZ0[wf],
+                             nuw,
+                             nutwStored[wf],
+                             sqrt(gx*gx + gy*gy + gz*gz),
+                             Cmu25,
+                             kappa,
+                             oc,
+                             gc);
+            w0 += oc;
+            g0 += gc;
+            continue;
+        }
         if (nutwStored)
         {
             // G0 = w*(nutw + nuw)*|snGrad U|*Cmu25*sqrt(k)/(kappa*y) with nutw the STORED patch value,
@@ -1011,6 +1038,11 @@ void deviceWallOmegaG0(
     static const bool wallCmuBetaStar = std::getenv("BRAE_CONTROL_SST_WALL_CMU_BETASTAR") != nullptr;
     const scalar Cmu25 = std::pow(wallCmuBetaStar ? co.betaStar : co.CmuWall, 0.25);
     const scalar yplLam = yPlusLamHost(co.kappa, co.E);
+    if (w.wfAtm.size() && !(nutwStored && nutwStored->size()))
+    {
+        throw std::runtime_error("brae: atmOmegaWallFunction forms G from the stored wall nut "
+                                 "(atmOmegaWallFunctionFvPatchScalarField.C:48-49), and the closure was handed none");
+    }
     if (w.nWC > 0)
         wallOmegaG0Kernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                                    w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
@@ -1018,7 +1050,9 @@ void deviceWallOmegaG0(
                                                    Uy.data(), Uz.data(), nu, yplLam, Cmu25, co.kappa, co.E, atm, co.beta1,
                                                    nutWall, omega0.data(), G0.data(),
                                                    (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
-                                                   (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr);
+                                                   (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr,
+                                                   w.wfAtm.size() ? w.wfAtm.data() : nullptr,
+                                                   w.wfAtmZ0.size() ? w.wfAtmZ0.data() : nullptr);
     cudaCheck(cudaGetLastError(), "wallOmegaG0");
 }
 

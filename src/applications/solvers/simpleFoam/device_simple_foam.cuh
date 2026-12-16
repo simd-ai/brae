@@ -898,10 +898,11 @@ public:
     std::map<std::string, std::vector<scalar>> amiPatchValues(
         AmiValueField field,
         const std::vector<FvPatch>& fvp) const;
-    // the same for any cell field of this mesh (a tracer's)
+    // the same for any cell field of this mesh (a tracer's); `jump` p's on a jump cyclicAMI pair (pAmiJumpPtr), or none
     std::map<std::string, std::vector<scalar>> amiPatchValues(
         const DeviceBuffer<scalar>& cell,
-        const std::vector<FvPatch>& fvp) const;
+        const std::vector<FvPatch>& fvp,
+        const DeviceBuffer<scalar>* jump = nullptr) const;
     std::map<std::string, std::vector<vector>> amiPatchValuesU(
         const std::vector<FvPatch>& fvp) const;
     // The inverse, for a restart: seed cyc_.phi / ami_.phi from the values just read out of phi's file.
@@ -1589,6 +1590,82 @@ private:
         const GeometricField<scalar>* k);
     void updateFixedMeanU();
     void updateCopiedK();
+    // fixedShearStress on U (FixedShearStressPatchField), one entry a patch on the uncoupled boundary layout: its run of
+    // faces, its tau, and the faces' deltaCoeffs; refValue rebuilt at U's updateCoeffs from the cells and nuEff on the patch
+    // (updateFixedShearStressU). fssFaceU_ marks its faces, whose operator== moves the stored value (UbStored_).
+    struct FixedShearStressU
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        vector tau0{0, 0, 0};
+    };
+    std::vector<FixedShearStressU> fixedShearU_;
+    std::vector<scalar>            fssDeltaCoeffs_;
+    DeviceBuffer<label>            fssFaceU_;
+    // nuEff(patchi) of the momentum transport model on U's boundary faces as it stands: nut's patch values from the last
+    // correctNut plus nu(patchi), mu(patchi)/rho(patchi) of the registered rho on a compressible driver
+    std::vector<scalar> patchNuEffNow();
+    void updateFixedShearStressU();
+    // fluxCorrectedVelocity on U (FluxCorrectedVelocityPatchField): 1 on its faces on the uncoupled boundary layout. Those
+    // faces take zeroGradient's coefficients (bcType 0) and their value is held in ioStored with ioFresh set, so every
+    // evaluation of U's boundary returns what OpenFOAM's evaluate stored; updateFluxCorrectedU forms it at every evaluate of
+    // U from the cells and the boundary flux, and constrainHbyA leaves HbyA's cell value there (the patch is assignable)
+    DeviceBuffer<label> fcMaskU_;
+    bool                hasFluxCorrectedU_ = false;
+    void updateFluxCorrectedU();
+    // U's patch values with every fluxCorrectedVelocity face at its cell's value, for the kernels that form a patch's snGrad
+    // as (U_b - U_c)*deltaCoeffs: the class does not override zeroGradientFvPatchField::snGrad(), which is zero whatever the
+    // stored value holds (zeroGradientFvPatchField.H:136-139)
+    void fluxCorrectedSnGradValuesU(DeviceBuffer<scalar>* ub);
+    // pressurePIDControlInletVelocity on U (PressurePIDControlInletVelocityPatchField), one entry a patch on the uncoupled
+    // boundary layout: its run of faces, their nf and Sf, the controller's entries, its two faceZones' internal faces
+    // (owner, neighbour, interpolation weight, area, centre), and the controller's state, which OpenFOAM keeps in the
+    // patch: Q, error and errorIntegral as the last update left them, their values at the time index's first update
+    // (oldQ, oldError, oldErrorIntegral), and that time index. Rebuilt at U's updateCoeffs (updatePIDControlU).
+    struct PidZoneFace
+    {
+        label own = 0;
+        label nei = 0;
+        scalar w = 0;
+        scalar da = 0;
+        vector cf{0, 0, 0};
+    };
+    struct PidControlU
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        PressurePIDControlInletVelocityPatchField::Controls c;
+        std::vector<vector> nf;
+        std::vector<vector> Sf;
+        std::vector<scalar> magSf;
+        std::vector<PidZoneFace> up;
+        std::vector<PidZoneFace> down;
+        scalar Q = 0;
+        scalar error = 0;
+        scalar errorIntegral = 0;
+        scalar oldQ = 0;
+        scalar oldError = 0;
+        scalar oldErrorIntegral = 0;
+        long timeIndex = 0;
+    };
+    std::vector<PidControlU> pidU_;
+    DeviceBuffer<label>      pidFaceU_;
+    void setPidControlU(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U);
+    void updatePIDControlU();
+
+public:
+    // the entries a U patch's write() emits before `value` that only this solver holds, by patch name: fixedShearStress's
+    // tau (fixedShearStressFvPatchVectorField.C:129-134), pressurePIDControlInletVelocity's controller entries and state
+    // (pressurePIDControlInletVelocityFvPatchVectorField.C:351-371)
+    std::map<std::string, std::string> UPatchStateEntries(int precision) const;
+
+private:
     // DIGITAL-FILTER INLETS: each patch's generator (shared with its host patch field), its run of faces on the uncoupled
     // boundary layout, its geometry for initialise(), and the time index it last drew for. See updateDfmInlets.
     struct DfmInlet
@@ -1817,6 +1894,23 @@ private:
     // relative flux is not touched. CONTROL BRAE_CONTROL_DIVU_RELATIVE_FLUX=1: false, the relative flux's, as before.
     bool absoluteDivU(DeviceBuffer<scalar>& divU);
     std::vector<label> patchStart_;   // DeviceBoundary face offset per patch
+    // kLowReWallFunction on k (updateKLowReWall): each such face's index among the boundary faces, its coefficients and its
+    // wall distance, and the patches they come from; empty when no k patch carries one
+    // nutTabulatedWallFunction's u+ values (ctl_.nutTableData), uploaded at the first wall-nut evaluation
+    DeviceBuffer<scalar>         nutTableData_;
+    // nutkRoughWallFunction (applyNutkRoughWall): each such face's index among the boundary faces and its entries
+    DeviceBuffer<label>             nutkRoughFace_;
+    DeviceBuffer<NutkRoughFaceCase> nutkRoughCo_;
+    void applyNutkRoughWall(DeviceBuffer<scalar>& nutBnd);
+    DeviceBuffer<label>          kLowReFace_;
+    DeviceBuffer<KLowReWallCase> kLowReCo_;
+    DeviceBuffer<scalar>         kLowReY_;
+    std::vector<std::pair<std::size_t, KLowReWallCase>> kLowRePatches_;
+    void setKLowReWallY(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp);
+    void updateKLowReWall(DeviceBuffer<scalar>* stored);
     DeviceBuffer<scalar> nutBndFile_;   // nut's own boundaryField (OF reads nut_b from here, not cells)
     SpaldingFaceControls spaldingControls_;   // each nutUSpaldingWallFunction patch's own tolerance and maxIter, per boundary face
     bool hasNutCalc_ = false;
@@ -2200,6 +2294,35 @@ private:
     // ... and applied where OpenFOAM's fvm::laplacian(rAtU, p) runs p's updateCoeffs (fvMatrix.C:396): the momentum
     // predictor's grad(p) and the SIMPLEC snGrad(p) before it read the previous jump. True when a value moved.
     bool applyFanJump();
+    // fixedJumpAMI and uniformJumpAMI on p (a JumpCyclicSpec with `ami`), the jump cyclics over a cyclicAMI pair. Per pair,
+    // the owner's spec, both sides' runs in ami_'s source-face order, and the NEIGHBOUR side's stencil onto the owner's
+    // faces: the non-owner's jump is the owner's AMI-interpolated onto it (fixedJumpAMIFvPatchField.C:106-134) and its
+    // neighbour value interp(p) less that, negated (jumpCyclicAMIFvPatchField.C:126-132). The owner is cyclicAMIPolyPatch::
+    // owner(), index() < neighbPatchID(). pAmiJump_ is the SIGNED jump on every ami_ face, as pJump_ is on cyc_'s; empty
+    // without such a pair, so every kernel then takes the plain neighbour.
+    struct AmiJumpPair
+    {
+        JumpCyclicSpec      spec;
+        label               ownPatch = -1;
+        label               nbrPatch = -1;
+        label               ownStart = 0;
+        label               nbrStart = 0;
+        label               nOwn = 0;
+        label               nNbr = 0;
+        std::vector<label>  nbrOff;    // the neighbour side's stencil (AMIInterface::srcOffset of the neighbour patch)
+        std::vector<label>  nbrFace;   // ...its owner-patch faces
+        std::vector<scalar> nbrW;      // ...and weights
+    };
+    std::vector<AmiJumpPair> amiJumpPairs_;
+    std::vector<scalar>      pAmiJumpHost_;
+    std::vector<scalar>      pAmiJumpPending_;
+    DeviceBuffer<scalar>     pAmiJump_;
+    const DeviceBuffer<scalar>* pAmiJumpPtr() const { return pAmiJump_.size() ? &pAmiJump_ : nullptr; }
+    // the owner's per-face jump Jown into `into` (ami_ order): the owner's faces +Jown, the neighbour's -interp(Jown)
+    void setAmiJumpPair(
+        const AmiJumpPair& f,
+        const std::vector<scalar>& Jown,
+        std::vector<scalar>& into) const;
     DeviceCyclic cyc_;                                          // periodic interface coupling (OF updateInterfaceMatrix)
     // (fvPatch index, face count) of each side stacked into cyc_.phi / ami_.phi, in the order
     // buildDeviceCyclic / buildDeviceAMI concatenated them -- the map interfacePatchFlux() needs.

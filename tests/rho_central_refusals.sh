@@ -120,7 +120,13 @@ row sod_viscousSmoother shockTube no "smoother \`DIC\` for U" \
     system/fvSolution 's/^(\s*smoother\s+)GaussSeidel;/\1DIC;/'
 row sod_RAS shockTube no "simulationType RAS with a laminar mu of 0" \
     constant/turbulenceProperties 's/^(simulationType\s+)\S+;/\1RAS;/'
-row sod_partialSlip shockTube yes "is \`partialSlip\`" 0/U '/sides/,/\}/ s/zeroGradient/partialSlip/'
+# partialSlip runs on U (the slip descriptor of the shared boundary, row rhoCentralFoam/partialSlip); on T it is a
+# transform of the energy boundary, which this solver does not form, and on U without `valueFraction` OpenFOAM stops on
+# the missing keyword (partialSlipFvPatchField.C:74) where brae names it
+row sod_partialSlipOnT shockTube yes "T patch 'sides' is \`partialSlip\`" \
+    0/T '/sides/,/\}/ s/zeroGradient;/partialSlip; valueFraction uniform 0.5;/'
+row sod_partialSlipNoValueFraction shockTube yes "partialSlip on patch sides has no \`valueFraction\`" \
+    0/U '/sides/,/\}/ s/zeroGradient/partialSlip/'
 row sod_symmetryPlaneOnPatch shockTube yes "is \`symmetryPlane\` on a mesh patch of type \`patch\`" \
     0/U '/sides/,/\}/ s/zeroGradient/symmetryPlane/'
 row wedge15Ma5_zeroGradientOnSymmetryPlane wedge15Ma5 yes \

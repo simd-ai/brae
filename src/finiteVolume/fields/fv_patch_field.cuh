@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 
 namespace brae {
@@ -175,15 +176,31 @@ struct JumpCyclicSpec
     scalar              I = 0;
     scalar              length = 0;
     bool                uniformJump = false;
+    // fixedJumpAMI or uniformJumpAMI (Fixed or Uniform): the same jump over a cyclicAMI pair (jumpCyclicAMIFvPatchField)
+    bool                ami = false;
 
     const char* typeName() const
     {
+        if (ami)
+        {
+            return kind == Kind::Fixed ? "fixedJumpAMI" : "uniformJumpAMI";
+        }
         return kind == Kind::Fixed ? "fixedJump" : kind == Kind::Uniform ? "uniformJump" : "porousBafflePressure";
     }
 };
 
 // declared with NutWallLawPatchField below; the base class hands out a pointer to it
 struct NutWallLawSpec;
+
+// kLowReWallFunction's own entries (kLowReWallFunctionFvPatchScalarField.C:91-102): Ceps2 (getCheckOrDefault >= SMALL, 1.9),
+// Ck (-0.416), Bk (8.366) and C (11); its Cmu, kappa and E are the patch's wallCoeffs()
+struct KLowReSpec
+{
+    scalar Ceps2 = scalar(1.9);
+    scalar Ck = scalar(-0.416);
+    scalar Bk = scalar(8.366);
+    scalar C = scalar(11.0);
+};
 
 template <typename T>
 class fvPatchField
@@ -464,6 +481,13 @@ public:
     // Is this nut patch a nutURoughWallFunction, atmNutWallFunction or atmNutUWallFunction? What its dictionary
     // constructor read when it is (NutWallLawSpec), null otherwise: the closures' correctNut reads it to form the wall nut.
     virtual const NutWallLawSpec* nutWallLaw() const { return nullptr; }
+    // Is this k patch a kLowReWallFunction? Its own entries when it is, null otherwise: the closure sets the patch value
+    // from them where kEqn is constructed (kLowReWallFunctionFvPatchScalarField.C:138-197).
+    virtual const KLowReSpec* kLowReWall() const { return nullptr; }
+    // Is this epsilon or omega patch an atmEpsilonWallFunction or atmOmegaWallFunction? Its per-face z0 when it is, null
+    // otherwise: the wall treatment forms epsilon (omega) and G over y + z0 there (atmEpsilonWallFunctionFvPatchScalarField.C
+    // :86-115, atmOmegaWallFunctionFvPatchScalarField.C:84-100).
+    virtual const std::vector<scalar>* atmWallZ0() const { return nullptr; }
     // The wall-function coefficients THIS patch carries (see WallFunctionCoeffs): set from the patch's
     // own dictionary by makePatchField, read by the model's wall treatment for the field it belongs to.
     const WallFunctionCoeffs& wallCoeffs() const { return wallCoeffs_; }
@@ -1737,6 +1761,50 @@ public:
     explicit EpsilonWallFunctionPatchField(const FvPatch& p) : ZeroGradientPatchField<T>(p) {}
     bool isTurbulenceWallFunction() const override { return true; }
     bool assignable() const override { return false; }   // OF: both derive from fixedValue (fixedValueFvPatchField.H:169)
+};
+
+// atmEpsilonWallFunction / atmOmegaWallFunction: epsilonWallFunction's and omegaWallFunction's shape (the wall cells
+// constrained by the closure, the master/weights of the base class) with the roughness length z0, a PatchFunction1 OpenFOAM
+// requires (atmEpsilonWallFunctionFvPatchScalarField.C:172, atmOmegaWallFunctionFvPatchScalarField.C:155), per face
+template <typename T>
+class AtmTurbulenceWallFunctionPatchField : public EpsilonWallFunctionPatchField<T>
+{
+public:
+    AtmTurbulenceWallFunctionPatchField(
+        const FvPatch& p,
+        scalar z0)
+        : EpsilonWallFunctionPatchField<T>(p),
+          z0_(static_cast<std::size_t>(p.size), z0)
+    {
+    }
+    // a mapped z0 would have to follow the faces; brae's z0 is the uniform constant the reader accepts
+    bool autoMapComplete() const override { return false; }
+    const std::vector<scalar>* atmWallZ0() const override { return &z0_; }
+
+private:
+    std::vector<scalar> z0_;
+};
+
+// kLowReWallFunction: a fixedValue whose value the closure sets where kEqn is constructed, from k's cells, y and nu_w
+// (kLowReWallFunctionFvPatchScalarField.C:138-197); between those it holds what it was given, the file's value at first
+template <typename T>
+class KLowReWallFunctionPatchField : public FixedValuePatchField<T>
+{
+public:
+    KLowReWallFunctionPatchField(
+        const FvPatch& p,
+        bool uniform,
+        T uval,
+        std::vector<T> vals,
+        KLowReSpec spec)
+        : FixedValuePatchField<T>(p, uniform, uval, std::move(vals)),
+          spec_(spec)
+    {
+    }
+    const KLowReSpec* kLowReWall() const override { return &spec_; }
+
+private:
+    KLowReSpec spec_;
 };
 
 // fixedGradient: the normal gradient is prescribed, the value follows.
@@ -8107,14 +8175,173 @@ private:
     std::string sourceFieldName_;
 };
 
-// The conditions above whose updates a driver makes (fixedMeanOutletInlet, copiedFixedValue): the factory builds them
-// only while a driver that makes the update holds a GenericUpdateScope naming them, so a driver that does not is never
-// handed one to hold at its file value. fixedMean keeps its older rule: built as a fixedValue, refused by the drivers
-// that do not maintain it (frozen_bc_guard.cuh).
+// fixedShearStress (fixedShearStressFvPatchVectorField, libturbulenceModels): a fixedValue whose dictionary constructor
+// does not read `value` (NO_READ, .C:56) and starts it at the cells' values (extrapolateInternal, .C:59); its updateCoeffs
+// sets U_b = tauHat*(tauHat & (tau0*(1/(deltaCoeffs*nuEff_b)) + U_c)), tauHat = tau0/(mag(tau0) + ROOTVSMALL), nuEff_b
+// the momentum transport model's nuEff(patchi) (.C:99-126). The update is the driver's, at U's updateCoeffs
+// (DeviceSimpleSolver::updateFixedShearStressU); the factory builds the patch only under a GenericUpdateScope naming it.
+class FixedShearStressPatchField : public FixedValuePatchField<vector>
+{
+public:
+    FixedShearStressPatchField(
+        const FvPatch& p,
+        vector tau0)
+        : FixedValuePatchField<vector>(p, true, vector{0, 0, 0}, std::vector<vector>()),
+          tau0_(tau0)
+    {
+    }
+    // the first evaluate with the cells is the constructor's extrapolateInternal (.C:59); from then on the stored value
+    void evaluate(const std::vector<vector>& internal) override
+    {
+        if (!extrapolated_ && !internal.empty())
+        {
+            extrapolated_ = true;
+            setStoredValues(this->patchInternalField(internal));
+            return;
+        }
+        FixedValuePatchField<vector>::evaluate(internal);
+    }
+    bool evaluateRepeats() const override { return extrapolated_; }
+    const vector& tau0() const { return tau0_; }
+
+private:
+    vector tau0_;
+    bool extrapolated_ = false;
+};
+
+// fluxCorrectedVelocity (fluxCorrectedVelocityFvPatchVectorField): a zeroGradient whose evaluate then replaces the
+// normal component with the flux's, U_b = U_c - n*(n & U_c) + n*phi_b/magSf, n*phi_b/(rho_b*magSf) under a mass flux
+// (.C:90-121). Its coefficients and snGrad are zeroGradient's, and so is its dictionary constructor: `value` is not
+// read, the patch starts at its cells' values (.C:68-78). The flux part of the evaluate is the driver's, at every
+// evaluate of U (DeviceSimpleSolver::updateFluxCorrectedU); the factory builds the patch only under a GenericUpdateScope
+// naming it.
+class FluxCorrectedVelocityPatchField : public ZeroGradientPatchField<vector>
+{
+public:
+    explicit FluxCorrectedVelocityPatchField(const FvPatch& p) : ZeroGradientPatchField<vector>(p) {}
+    // the host's evaluate is zeroGradient's alone; the value OpenFOAM's evaluate leaves is the driver's
+    bool evaluateRepeats() const override { return false; }
+};
+
+// constant/polyMesh/faceZones of the case a field file was read from: zone name -> its face labels, in the file's order
+// (faceZone's faceLabels). The flip map is not kept: faceZoneAverage (pressurePIDControlInletVelocityFvPatchVectorField-
+// Templates.C:34-75) does not read it. A binary file is refused by name rather than mis-tokenised.
+inline std::map<std::string, std::vector<label>> readCaseFaceZones(
+    const std::string& sourcePath,
+    const std::string& who)
+{
+    const std::string timeDir = sourcePath.substr(0, sourcePath.rfind('/'));
+    const std::string caseDir = timeDir.substr(0, timeDir.rfind('/'));
+    const std::string path = caseDir + "/constant/polyMesh/faceZones";
+    {
+        std::ifstream f(path);
+        if (!f.good())
+        {
+            throw std::runtime_error(who + "the case has no " + path + " (gzip and time-directory meshes are not read).");
+        }
+    }
+    if (foamFormat(path) == "binary")
+    {
+        throw std::runtime_error(who + path + " is binary; brae reads an ascii faceZones file only.");
+    }
+    std::map<std::string, std::vector<label>> zones;
+    TokenStream ts(path);
+    const label nz = ts.nextLabel();
+    ts.expect("(");
+    for (label z = 0; z < nz; ++z)
+    {
+        const std::string name = ts.next();
+        ts.expect("{");
+        std::vector<label> faces;
+        while (ts.peek() != "}")
+        {
+            const std::string key = ts.next();
+            if (key == "faceLabels")
+            {
+                ts.next();   // List<label>
+                const label n = ts.nextLabel();
+                ts.expect("(");
+                faces.resize(static_cast<std::size_t>(n));
+                for (label i = 0; i < n; ++i)
+                {
+                    faces[static_cast<std::size_t>(i)] = ts.nextLabel();
+                }
+                ts.expect(")");
+                ts.expect(";");
+            }
+            else
+            {
+                while (ts.peek() != ";")
+                {
+                    ts.next();
+                }
+                ts.expect(";");
+            }
+        }
+        ts.expect("}");
+        zones[name] = std::move(faces);
+    }
+    return zones;
+}
+
+// pressurePIDControlInletVelocity (pressurePIDControlInletVelocityFvPatchVectorField): a fixedValue whose updateCoeffs
+// sets the uniform inflow -nf*(QTarget + P*error + I*errorIntegral + D*errorDifferential)/A, QTarget the flow rate a
+// venturi between the faceZones `upstream` and `downstream` passes at `deltaP`, QMeasured the one at the drop measured
+// between them (.C:211-332). Its dictionary constructor reads `value` and the controller's entries (.C:125-150): upstream,
+// downstream, deltaP, P, I, D required; shapeFactor 0, p "p", phi "phi", rho "none", error 0 and errorIntegral 0 by
+// default. Q is the flux of the value read. The update is the driver's (DeviceSimpleSolver::updatePIDControlU), which
+// keeps the old-time state; the factory builds the patch only under a GenericUpdateScope naming it.
+class PressurePIDControlInletVelocityPatchField : public FixedValuePatchField<vector>
+{
+public:
+    struct Controls
+    {
+        std::string upstream;
+        std::string downstream;
+        scalar deltaP = 0;
+        scalar shapeFactor = 0;
+        std::string pName = "p";
+        std::string rhoName = "none";
+        scalar P = 0;
+        scalar I = 0;
+        scalar D = 0;
+        scalar error = 0;
+        scalar errorIntegral = 0;
+        std::vector<label> upstreamFaces;
+        std::vector<label> downstreamFaces;
+    };
+    PressurePIDControlInletVelocityPatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals,
+        Controls c)
+        : FixedValuePatchField<vector>(p, uniform, uval, std::move(vals)),
+          c_(std::move(c))
+    {
+    }
+    const Controls& controls() const { return c_; }
+
+private:
+    Controls c_;
+};
+
+// The conditions above whose updates a driver makes (fixedMeanOutletInlet, copiedFixedValue, fixedShearStress,
+// fluxCorrectedVelocity, and rotatingPressureInletOutletVelocity's refValue): the factory builds them only while a driver
+// that makes the update holds a GenericUpdateScope naming them, so a driver that does not is never handed one to hold at
+// its file value. fixedMean keeps its older rule: built as a fixedValue, refused by the drivers that do not maintain it
+// (frozen_bc_guard.cuh).
 enum GenericUpdateCarried : unsigned
 {
     carriesFixedMeanOutletInlet = 1u,
-    carriesCopiedFixedValue = 2u
+    carriesCopiedFixedValue = 2u,
+    carriesFixedShearStress = 4u,
+    carriesFluxCorrectedVelocity = 8u,
+    // rotatingPressureInletOutletVelocity built as the pressureInletOutletVelocity it derives from, its refValue the
+    // rotation's tangential velocity: a driver whose pressureInletOutletVelocity update forms the directionMixed value
+    // from that refValue (deviceUpdatePressureInletOutletVelocity's directionMixed form)
+    carriesRotatingPiov = 16u,
+    carriesPressurePIDControl = 32u
 };
 
 inline unsigned& genericUpdateCarried()
@@ -8136,6 +8363,54 @@ struct GenericUpdateScope
     }
     GenericUpdateScope(const GenericUpdateScope&) = delete;
     GenericUpdateScope& operator=(const GenericUpdateScope&) = delete;
+
+private:
+    unsigned previous_;
+};
+
+// The wall functions whose update lives in a turbulence closure: kLowReWallFunction sets k's wall value where kEqn is
+// constructed, atmEpsilonWallFunction and atmOmegaWallFunction set the wall cells' epsilon (omega) and G over y + z0, and
+// nutTabulatedWallFunction's nut comes from a table in constant/ that the driver reads. carriesNutkRough is read by the
+// legacy drivers' wall-nut selector (selectNutWall) rather than the factory: the factory builds nutkRoughWallFunction for
+// every driver, and those whose closures do not carry its history refuse it there.
+// The factory builds them only while a driver whose closure makes that update holds a WallFunctionScope naming them; every
+// other driver is refused by name at the read, rather than handed a fixedValue held at its file value or the smooth wall's
+// epsilon (omega) under the atmospheric name.
+enum WallFunctionCarried : unsigned
+{
+    carriesKLowRe = 1u,
+    carriesAtmEpsilonOmega = 2u,
+    carriesNutTabulated = 4u,
+    carriesNutkRough = 8u
+};
+
+// The types above, by name, for `brae capabilities` and `brae check`: built only where a WallFunctionScope names them, which
+// the three drivers DeviceSimpleSolver runs (simpleFoam, pimpleFoam, rhoSimpleFoam) open
+inline bool isDeviceSimpleWallFunction(const std::string& t)
+{
+    return t == "kLowReWallFunction" || t == "atmEpsilonWallFunction" || t == "atmOmegaWallFunction"
+        || t == "nutTabulatedWallFunction";
+}
+
+inline unsigned& wallFunctionCarried()
+{
+    static unsigned carried = 0;
+    return carried;
+}
+
+struct WallFunctionScope
+{
+    explicit WallFunctionScope(unsigned carried)
+        : previous_(wallFunctionCarried())
+    {
+        wallFunctionCarried() = carried;
+    }
+    ~WallFunctionScope()
+    {
+        wallFunctionCarried() = previous_;
+    }
+    WallFunctionScope(const WallFunctionScope&) = delete;
+    WallFunctionScope& operator=(const WallFunctionScope&) = delete;
 
 private:
     unsigned previous_;
@@ -8188,6 +8463,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the generic family (U14): the first four reach the factory under their own name only in a form brae does not
         // evaluate (their constant forms arrive as their base classes, foam_field_reader.cuh finishGenericEntry)
         "uniformFixedGradient", "uniformInletOutlet", "uniformMixed", "scaledFixedValue", "fixedProfile",
+        // the low-Re k wall value and the atmospheric epsilon and omega wall functions (unit WF2)
+        "kLowReWallFunction", "atmEpsilonWallFunction", "atmOmegaWallFunction",
         // the pressure-driven velocity inlets (PressureFluxVelocityPatchField)
         "pressureInletVelocity", "pressureInletUniformVelocity", "pressureDirectedInletVelocity",
         "pressureDirectedInletOutletVelocity", "pressureNormalInletOutletVelocity",
@@ -8199,6 +8476,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "translatingWallVelocity", "partialSlip", "fixedNormalSlip", "rotatingPressureInletOutletVelocity",
         "fixedNormalInletOutletVelocity",
         "pressureInletOutletParSlipVelocity",
+        // the velocity conditions whose update a driver makes, built only under a GenericUpdateScope naming them
+        "fixedShearStress", "fluxCorrectedVelocity", "pressurePIDControlInletVelocity",
         // the generic family of unit gen3: the factory builds the second and third only under a GenericUpdateScope
         "fixedMeanOutletInlet", "copiedFixedValue", "directionMixed",
         // the pressure family (U11)
@@ -8208,10 +8487,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "fixedInternalValue",
         // the velocity-based rough and atmospheric wall nuts (NutWallLawPatchField), and the tabulated one, refused by name
         "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutTabulatedWallFunction",
-        // the jump cyclics of unit U03 beside fan and porousBafflePressure (JumpCyclicSpec)
-        "fixedJump", "uniformJump",
+        // the jump cyclics of unit U03 beside fan and porousBafflePressure (JumpCyclicSpec), and the two over a cyclicAMI pair
+        "fixedJump", "uniformJump", "fixedJumpAMI", "uniformJumpAMI",
         // ...and the ones refused by name (patchFieldTypesAlwaysRefused)
-        "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
+        "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
         // the mapped family beside `mapped` (unit U04), on U
         "mappedField", "mappedFlowRate", "outletMappedUniformInlet",
         // the thermal conditions on T (unit U09), built only where a driver recomputes them (thermalPatchesCarried);
@@ -8243,8 +8522,7 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
                                                    "freeSurfacePressure", "freeSurfaceVelocity",
-                                                   "nutTabulatedWallFunction",
-                                                   "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity",
+                                                   "swirlFanVelocity",
                                                    "activeBaffleVelocity", "activePressureForceBaffleVelocity",
                                                    "compressible::thermalBaffle1D<hConstSolidThermoPhysics>",
                                                    "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
@@ -9241,13 +9519,88 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             throw std::runtime_error("brae: fan on patch " + p.name + " is ported for a SCALAR field (p) only.");
         }
     }
-    // The jump cyclics no driver carries, refused by name with the reason
+    // fixedJumpAMI and uniformJumpAMI (jumpCyclicAMIFvPatchField): a jump cyclic over a cyclicAMI pair, carried on p by
+    // DeviceSimpleSolver's drivers (carriesJumpCyclic) on the AMI pair they do not couple on the host, through a
+    // placeholder with the spec, as fixedJump's is. Its jump is subtracted from the AMI-interpolated neighbour values
+    // (jumpCyclicAMIFvPatchField.C:96-133) and from the matrix update's when the operand is the field
+    // (jumpCyclicAMIFvPatchFields.C:44-95). interFoam's host-coupled AMI pair does not carry it: refused there.
     if (d.type == "fixedJumpAMI" || d.type == "uniformJumpAMI")
     {
-        throw std::runtime_error(
-            "brae: " + d.type + " on patch " + p.name + " is not implemented. Its jump is subtracted from the AMI-"
-            "interpolated neighbour values (jumpCyclicAMIFvPatchField.C:96-133) and added to the AMI's matrix update "
-            "(jumpCyclicAMIFvPatchFields.C:44-95); no brae pressure operator over a cyclicAMI pair carries a jump.");
+        const std::string who = "brae: " + d.type + " on patch " + p.name;
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            if (!(pressureFamilyCarried() & carriesJumpCyclic))
+            {
+                throw std::runtime_error(
+                    who + " is a jump cyclicAMI whose jump this driver does not carry: simpleFoam's, pimpleFoam's and "
+                    "rhoSimpleFoam's default paths carry it on p (DeviceSimpleSolver), and no other driver does. Its "
+                    "jump is subtracted from the AMI-interpolated neighbour values "
+                    "(jumpCyclicAMIFvPatchField.C:96-133) and from the AMI's matrix update "
+                    "(jumpCyclicAMIFvPatchFields.C:44-95). Refused rather than run as the plain cyclicAMI.");
+            }
+            // a cyclicAMI patch field stops at construction on any patch but a cyclicAMIFvPatch
+            // (cyclicAMIFvPatchField.C:64-70)
+            if (p.coupled && p.type != "cyclicAMI")
+            {
+                throw std::runtime_error(who + " sits on a `" + p.type + "` patch; OpenFOAM's jump cyclicAMI refuses "
+                                         "any patch but a cyclicAMI at construction. Refused.");
+            }
+            if (!d.baffleUnsupported.empty())
+                throw std::runtime_error(who + " has " + d.baffleUnsupported + ", which is not ported.");
+            JumpCyclicSpec s;
+            s.ami = true;
+            if (d.type == "fixedJumpAMI")
+            {
+                // the owner's `jump`, read MUST_READ (fixedJumpAMIFvPatchField.C:69-72) and held: the jump from the
+                // field's construction
+                s.kind = JumpCyclicSpec::Kind::Fixed;
+                const std::size_t nf = static_cast<std::size_t>(p.size);
+                if (d.hasJump && !d.jumpIsUniform && d.jumpValues.size() != nf)
+                    throw std::runtime_error(who + " has a `jump` of " + std::to_string(d.jumpValues.size())
+                                             + " values on a patch of " + std::to_string(nf) + " faces.");
+                s.hasJump = d.hasJump;
+                if (d.hasJump)
+                {
+                    s.fileJump = d.jumpIsUniform ? std::vector<scalar>(nf, d.jumpUniform) : d.jumpValues;
+                }
+            }
+            else
+            {
+                // zero from construction (the base constructor fixedJumpAMIFvPatchField(p, iF), :32-41), then the
+                // owner's jumpTable(t) at every updateCoeffs (uniformJumpAMIFvPatchField.C:107-121)
+                s.kind = JumpCyclicSpec::Kind::Uniform;
+                if (!d.fanUnsupported.empty())
+                    throw std::runtime_error(who + " has " + d.fanUnsupported + ", which is not ported.");
+                s.table = d.fanJumpTable;
+                s.hasTable = d.hasFanJumpTable;
+                // without a `value` the constructor evaluates the patch (:75-78), and coupledFvPatchField::evaluate runs
+                // updateCoeffs first: the jump is the table at the start time from the field's construction
+                if (!d.hasValue && d.hasFanJumpTable)
+                {
+                    s.hasJump = true;
+                    s.fileJump.assign(static_cast<std::size_t>(p.size), d.fanJumpTable.value(pressureFamilyStartTime()));
+                }
+            }
+            // a pair the driver couples on the host (interFoam's): not carried. MEASURED with the jump carried on the
+            // host pair (the other side the owner's AMI-interpolated) and in the device step's stencil, on the bc rows'
+            // cyclicAMI cut: U 1.6e-02 (fixedJumpAMI) and 1.3e-02 (uniformJumpAMI) from OpenFOAM at 0.2 s, the latter
+            // 1.5e-10 at 0.1 s; refused until that is found
+            if (p.coupled)
+            {
+                throw std::runtime_error(
+                    who + " is a jump cyclicAMI on a pair this driver couples on the host (interFoam's), which does not "
+                    "carry it: simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths do (DeviceSimpleSolver). "
+                    "Its jump is subtracted from the AMI-interpolated neighbour values (jumpCyclicAMIFvPatchField.C:96-133) "
+                    "and from the AMI's matrix update (jumpCyclicAMIFvPatchFields.C:44-95). Refused rather than run as "
+                    "the plain cyclicAMI.");
+            }
+            return std::make_unique<JumpPlaceholderPatchField>(p, std::move(s));
+        }
+        else
+        {
+            throw std::runtime_error(who + " is a jump of a non-scalar field. A jump cyclicAMI is carried on p "
+                                     "only; refused rather than run as the plain cyclicAMI.");
+        }
     }
     if (d.type == "swirlFanVelocity")
     {
@@ -9285,6 +9638,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     who + " sets `relax` or `minJump`. fixedJump's relaxation of the jump, and its floor "
                     "(fixedJumpFvPatchField.C:136-213), are not ported.");
             JumpCyclicSpec s;
+            s.ami = false;          // a cyclic's jump (jumpCyclicFvPatchField); the AMI's are built above
             if (d.type == "fixedJump")
             {
                 s.kind = JumpCyclicSpec::Kind::Fixed;
@@ -9318,6 +9672,11 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             // pair loop checks them for the placeholder
             if (p.coupled)
             {
+                // fixedJump and uniformJump are cyclic patch fields, which stop at construction on any patch but a
+                // cyclicFvPatch (cyclicFvPatchField.C:60-66), and a cyclicAMI is not one
+                if (p.type == "cyclicAMI")
+                    throw std::runtime_error(who + " sits on a cyclicAMI patch; OpenFOAM's jump cyclic refuses it at "
+                                             "construction (fixedJumpAMI and uniformJumpAMI are the AMI's). Refused.");
                 if (p.owner && s.kind == JumpCyclicSpec::Kind::Fixed && !s.hasJump)
                     throw std::runtime_error(who + " has no `jump`, which OpenFOAM reads MUST_READ on the owner side "
                                              "(fixedJumpFvPatchField.C:87).");
@@ -9365,6 +9724,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                              "ported.");
                 JumpCyclicSpec s;
                 s.kind = JumpCyclicSpec::Kind::Porous;
+                s.ami = false;      // porousBafflePressure is a fixedJump, over a cyclic only
                 s.D = d.baffleD;
                 s.I = d.baffleI;
                 s.length = d.baffleLength;
@@ -10994,6 +11354,66 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "pressureInletOutletVelocity")
         return std::make_unique<PressureInletOutletVelocityPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     if (d.type == "kqRWallFunction")      return std::make_unique<ZeroGradientPatchField<T>>(p); // zeroGradient wrapper
+    // kLowReWallFunction: a fixedValue (its dictionary constructor reads `value`, fixedValueFvPatchField(p, iF, dict),
+    // kLowReWallFunctionFvPatchScalarField.C:90) with Ceps2 >= SMALL (getCheckOrDefault, :91-99), Ck, Bk and C (:100-102).
+    // The closure that carries it sets the value at kEqn; one that does not refuses the type by name.
+    if (d.type == "kLowReWallFunction")
+    {
+        if constexpr (std::is_same<T, scalar>::value)
+        {
+            const std::string who = "brae: kLowReWallFunction on patch " + p.name + ": ";
+            if (!(wallFunctionCarried() & carriesKLowRe))
+            {
+                throw std::runtime_error(who + "this solver's turbulence closure does not set it (OpenFOAM sets the wall k "
+                                         "from the low-Re fit at every kEqn, kLowReWallFunctionFvPatchScalarField.C:138-197); "
+                                         "refusing rather than hold the file's value.");
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' : missing (a fixedValue's dictionary constructor "
+                                         "reads it).");
+            }
+            if (!(d.kLowReCeps2 >= scalar(1e-15)))
+            {
+                throw std::runtime_error(who + "Ceps2 " + std::to_string(d.kLowReCeps2) + " is below SMALL, which "
+                                         "OpenFOAM's getCheckOrDefault refuses (kLowReWallFunctionFvPatchScalarField.C:91-99).");
+            }
+            KLowReSpec spec;
+            spec.Ceps2 = d.kLowReCeps2;
+            spec.Ck = d.kLowReCk;
+            spec.Bk = d.kLowReBk;
+            spec.C = d.kLowReC;
+            return std::make_unique<KLowReWallFunctionPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, spec);
+        }
+        else
+        {
+            throw std::runtime_error("brae: kLowReWallFunction on patch " + p.name + " of a non-scalar field.");
+        }
+    }
+    // atmEpsilonWallFunction / atmOmegaWallFunction: the base wall function's shape with a roughness length z0, a
+    // PatchFunction1 OpenFOAM requires (atmEpsilonWallFunctionFvPatchScalarField.C:172, atmOmegaWallFunction
+    // FvPatchScalarField.C:155); a form brae does not read is named in unsupportedFunction1 and refused here
+    if (d.type == "atmEpsilonWallFunction" || d.type == "atmOmegaWallFunction")
+    {
+        const std::string who = "brae: " + d.type + " on patch " + p.name + ": ";
+        if (!(wallFunctionCarried() & carriesAtmEpsilonOmega))
+        {
+            throw std::runtime_error(who + "this solver's turbulence closure does not carry the roughness length's wall "
+                                     "epsilon/omega and G (atmEpsilonWallFunctionFvPatchScalarField.C:37-116, "
+                                     "atmOmegaWallFunctionFvPatchScalarField.C:37-101); refusing rather than run the smooth "
+                                     "wall function under its name.");
+        }
+        if (!d.hasAblZ0)
+        {
+            throw std::runtime_error(who + "Required entry 'z0' : missing (a PatchFunction1 OpenFOAM requires).");
+        }
+        if (d.unsupportedFunction1.rfind("z0", 0) == 0)
+        {
+            throw std::runtime_error(who + "`" + d.unsupportedFunction1 + "` -- brae reads z0 as `uniform <v>`, "
+                                     "`constant <v>` or a bare value; refused rather than run another roughness.");
+        }
+        return std::make_unique<AtmTurbulenceWallFunctionPatchField<T>>(p, d.ablZ0);
+    }
     // boundary face = cell value; the near-wall constraint is applied by the turbulence model
     if (d.type == "epsilonWallFunction")  return std::make_unique<EpsilonWallFunctionPatchField<T>>(p);
     // omegaWallFunction: the same shape as epsilonWallFunction -- a zeroGradient boundary VALUE with the
@@ -11133,15 +11553,29 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             std::move(spec));
     }
     // nutTabulatedWallFunction reads u+ from a uniformInterpolationTable in constant/ (uPlusTable, a MUST_READ word,
-    // nutUTabulatedWallFunctionFvPatchScalarField.C:149, the table read at :109-121 and interpolated in log10 at :82). That
-    // reader is a port of its own (uniformInterpolationTable.C), so the type is refused by name rather than run as another
-    // velocity law.
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:149, the table read at :150-162 and interpolated in log10 at :82), and
+    // `value` through nutWallFunction's fixedValue base. A driver whose closure evaluates it reads the table (readUPlusTable)
+    // and holds a WallFunctionScope naming it; every other driver is refused by name rather than run another velocity law.
     if (d.type == "nutTabulatedWallFunction")
     {
-        throw std::runtime_error(
-            "brae: nutTabulatedWallFunction is not implemented (patch " + p.name + "). It reads u+ from a "
-            "uniformInterpolationTable in constant/, which brae has no reader for; refusing rather than run another "
-            "wall law.");
+        if (!(wallFunctionCarried() & carriesNutTabulated))
+        {
+            throw std::runtime_error(
+                "brae: nutTabulatedWallFunction on patch " + p.name + ": this solver's turbulence closure does not "
+                "evaluate it (u+ from a uniformInterpolationTable in constant/). Refusing rather than run another wall "
+                "law.");
+        }
+        if (d.uPlusTable.empty())
+        {
+            throw std::runtime_error("brae: nutTabulatedWallFunction on patch " + p.name + ": Entry 'uPlusTable' not "
+                                     "found (a MUST_READ word, nutUTabulatedWallFunctionFvPatchScalarField.C:149).");
+        }
+        if (!d.hasValue)
+        {
+            throw std::runtime_error("brae: nutTabulatedWallFunction on patch " + p.name + ": Required entry 'value' : "
+                                     "missing (nutWallFunctionFvPatchScalarField's fixedValue base reads it).");
+        }
+        return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     }
     // SA wall nut. Device: deviceBoundaryNutSpalding. Host: the model's correctNut recomputes it -- see
     // isNutUSpalding, and SpalartAllmaras_cpp.cu for what taking the field assignment there costs.
@@ -11606,11 +12040,205 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         // pressureInletOutletVelocity whose refValue is the tangential part of -omega ^ (Cf - axis (axis & Cf)), set at
         // construction (rotatingPressureInletOutletVelocityFvPatchVectorField.C:35-50, :92-94): the tangentialVelocity
         // the piov branch above refuses for every solver but interFoam, which claims this entry before the factory
-        // runs (inter_case_cpp.cu, claimTangentialVelocity) and builds it as that pressureInletOutletVelocity
+        // runs (inter_case_cpp.cu, claimTangentialVelocity) and builds it as that pressureInletOutletVelocity.
+        // A driver whose update forms the directionMixed value from the refValue (carriesRotatingPiov: simpleFoam's,
+        // pimpleFoam's and rhoSimpleFoam's DeviceSimpleSolver) is handed the same pressureInletOutletVelocity here,
+        // the tangential velocity formed as interFoam's claim forms it.
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            if (genericUpdateCarried() & carriesRotatingPiov)
+            {
+                const std::string who = "brae: patch " + p.name + " is rotatingPressureInletOutletVelocity ";
+                if (!d.rpOmegaForm.empty() || !d.hasRpOmega)
+                {
+                    throw std::runtime_error(
+                        who + (d.hasRpOmega ? std::string("with `omega` as `") + d.rpOmegaForm + " ...`"
+                                            : std::string("with no `omega`"))
+                        + "; OpenFOAM requires it (Function1<vector>::New, .C:92) and brae reads its `constant (x y z)` "
+                          "form only.");
+                }
+                if (!(mag(d.rpOmega) > scalar(0)))
+                {
+                    // OpenFOAM divides by mag(omega) unguarded (.C:41): the axis of a zero rate is undefined
+                    throw std::runtime_error(who + "with a zero `omega`, whose axis OpenFOAM forms as omega/mag(omega) "
+                                             "(.C:41).");
+                }
+                auto piov = std::make_unique<PressureInletOutletVelocityPatchField<T>>(
+                    p,
+                    d.valueUniform,
+                    d.uniformValue,
+                    d.values);
+                // BRAE_CONTROL_ROTATING_PIOV_NO_ROTATION=1: the rotation left out, a plain pressureInletOutletVelocity --
+                // the rows' wrong form (as interFoam's claim)
+                static const bool noRotation = std::getenv("BRAE_CONTROL_ROTATING_PIOV_NO_ROTATION") != nullptr;
+                if (!noRotation && p.size > 0)
+                {
+                    const vector om = d.rpOmega;
+                    const vector axisHat = om/mag(om);
+                    std::vector<vector> tv(static_cast<std::size_t>(p.size));
+                    for (std::size_t i = 0; i < tv.size(); ++i)
+                    {
+                        const vector& cf = p.Cf[i];
+                        tv[i] = cross(om*scalar(-1), cf - axisHat*dot(axisHat, cf));
+                    }
+                    piov->setTangentialVelocity(std::move(tv));
+                }
+                return piov;
+            }
+        }
         throw std::runtime_error(
             "brae: patch " + p.name + " is rotatingPressureInletOutletVelocity, a pressureInletOutletVelocity with a "
             "tangential inflow velocity from `omega`, which this solver does not apply -- it would silently run with zero "
-            "tangential velocity. Only interFoam carries it.");
+            "tangential velocity. Only interFoam and the drivers on DeviceSimpleSolver carry it.");
+    }
+    // fixedShearStress (fixedShearStressFvPatchVectorField.C:49-60): `tau` getOrDefault Zero, `value` not read
+    if (d.type == "fixedShearStress")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const std::string who = "brae: U patch '" + p.name + "' (fixedShearStress): ";
+            if (!(genericUpdateCarried() & carriesFixedShearStress))
+            {
+                throw std::runtime_error(who + "its value is recomputed from the momentum transport's nuEff on the patch "
+                                         "and the cells at every updateCoeffs (fixedShearStressFvPatchVectorField.C:99-126), "
+                                         "which this solver does not do. Refusing rather than hold the patch at its cells' "
+                                         "values.");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            vector tau0{0, 0, 0};
+            if (literalEntry(e, "tau"))
+            {
+                tau0 = requiredVectorEntry(e, "tau", who, "fixedShearStressFvPatchVectorField.C:57");
+            }
+            return std::make_unique<FixedShearStressPatchField>(
+                p,
+                tau0);
+        }
+        else
+        {
+            throw std::runtime_error("brae: fixedShearStress is a vector condition (patch " + p.name + ").");
+        }
+    }
+    // pressurePIDControlInletVelocity (pressurePIDControlInletVelocityFvPatchVectorField.C:125-150)
+    if (d.type == "pressurePIDControlInletVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const std::string who = "brae: U patch '" + p.name + "' (pressurePIDControlInletVelocity): ";
+            if (!(genericUpdateCarried() & carriesPressurePIDControl))
+            {
+                throw std::runtime_error(who + "its inflow is recomputed by a PID controller on the pressure drop between "
+                                         "two face zones at every updateCoeffs, with its error carried from one time step "
+                                         "to the next (pressurePIDControlInletVelocityFvPatchVectorField.C:211-332), which "
+                                         "this solver does not do. Refusing rather than hold the patch at its file value.");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const auto word = [&](
+                const std::string& key,
+                const std::string& dflt,
+                bool required) -> std::string
+            {
+                const std::vector<std::string>* v = literalEntry(e, key);
+                if (!v || v->empty())
+                {
+                    if (required)
+                    {
+                        throw std::runtime_error(who + "Required entry '" + key + "' missing (.C:" +
+                                                 std::string(key == "upstream" ? "134" : "135") + ").");
+                    }
+                    return dflt;
+                }
+                return v->back();
+            };
+            const auto optionalScalar = [&](
+                const std::string& key,
+                scalar dflt) -> scalar
+            {
+                return literalEntry(e, key) ? requiredScalarEntry(e, key, who, "pressurePIDControlInletVelocity") : dflt;
+            };
+            PressurePIDControlInletVelocityPatchField::Controls c;
+            c.upstream = word("upstream", "", true);
+            c.downstream = word("downstream", "", true);
+            c.deltaP = requiredScalarEntry(e, "deltaP", who, ".C:138");
+            c.shapeFactor = optionalScalar("shapeFactor", 0);
+            c.pName = word("p", "p", false);
+            c.rhoName = word("rho", "none", false);
+            c.P = requiredScalarEntry(e, "P", who, ".C:141");
+            c.I = requiredScalarEntry(e, "I", who, ".C:142");
+            c.D = requiredScalarEntry(e, "D", who, ".C:143");
+            c.error = optionalScalar("error", 0);
+            c.errorIntegral = optionalScalar("errorIntegral", 0);
+            // CONTROL BRAE_CONTROL_PID_RESTART_STATE_UNREAD=1: a restart's error and errorIntegral left at zero (the restart
+            // arm's control; a start from a file without them is unchanged)
+            static const bool stateUnread = std::getenv("BRAE_CONTROL_PID_RESTART_STATE_UNREAD") != nullptr;
+            if (stateUnread)
+            {
+                c.error = 0;
+                c.errorIntegral = 0;
+            }
+            // the drivers that carry it hand it their own p and flux; another name would be another field
+            if (c.pName != "p")
+            {
+                throw std::runtime_error(who + "names `p " + c.pName + "`; brae hands it the solver's own p.");
+            }
+            if (d.phiName != "phi")
+            {
+                throw std::runtime_error(who + "names `phi " + d.phiName + "`; brae hands it the solver's own flux, phi.");
+            }
+            const std::map<std::string, std::vector<label>> zones = readCaseFaceZones(d.sourcePath, who);
+            const auto zoneFaces = [&](const std::string& name) -> std::vector<label>
+            {
+                const auto it = zones.find(name);
+                if (it == zones.end())
+                {
+                    // mesh.faceZones()[name] stops on a zone that is not there (.C:40 of the Templates)
+                    throw std::runtime_error(who + "faceZone '" + name + "' is not in constant/polyMesh/faceZones.");
+                }
+                return it->second;
+            };
+            c.upstreamFaces = zoneFaces(c.upstream);
+            c.downstreamFaces = zoneFaces(c.downstream);
+            return std::make_unique<PressurePIDControlInletVelocityPatchField>(
+                p,
+                d.valueUniform,
+                d.uniformValue,
+                d.values,
+                std::move(c));
+        }
+        else
+        {
+            throw std::runtime_error("brae: pressurePIDControlInletVelocity is a vector condition (patch " + p.name + ").");
+        }
+    }
+    // fluxCorrectedVelocity (fluxCorrectedVelocityFvPatchVectorField.C:68-78): zeroGradient's dictionary constructor,
+    // `phi` and `rho` getOrDefault "phi" and "rho"
+    if (d.type == "fluxCorrectedVelocity")
+    {
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            const std::string who = "brae: U patch '" + p.name + "' (fluxCorrectedVelocity): ";
+            if (!(genericUpdateCarried() & carriesFluxCorrectedVelocity))
+            {
+                throw std::runtime_error(who + "its evaluate replaces the normal component with the flux's at every "
+                                         "evaluate (fluxCorrectedVelocityFvPatchVectorField.C:90-121), which this solver does "
+                                         "not do. Refusing rather than run it as the zeroGradient it derives from.");
+            }
+            // phi and rho name the fields its evaluate looks up (.C:76-77, :104, :114); the drivers that carry it hand it
+            // their own flux and registered rho
+            if (d.phiName != "phi")
+            {
+                throw std::runtime_error(who + "names `phi " + d.phiName + "`; brae hands it the solver's own flux, phi.");
+            }
+            if (d.flowRateRhoName != "rho")
+            {
+                throw std::runtime_error(who + "names `rho " + d.flowRateRhoName + "`; brae hands it the registered rho.");
+            }
+            return std::make_unique<FluxCorrectedVelocityPatchField>(p);
+        }
+        else
+        {
+            throw std::runtime_error("brae: fluxCorrectedVelocity is a vector condition (patch " + p.name + ").");
+        }
     }
     // maxwellSlipU (rhoCentralFoam's BCs), on a solver that does not build its own: built where the driver recomputes it
     // (MaxwellSlipScope, rhoSimpleFoam), from its dictionary constructor (maxwellSlipUFvPatchVectorField.C:76-123)

@@ -435,6 +435,13 @@ inline void writeWallFunctionEntries(
             os << "        n               " << (d.hasWfBlendN ? d.wfBlendN : scalar(2)) << ";\n";
         }
     };
+    // nutTabulatedWallFunction's writeLocalEntries replaces nutWallFunction's: uPlusTable alone, no wall coefficients
+    // (nutUTabulatedWallFunctionFvPatchScalarField.C:89-95; OpenFOAM's written nut carries the one line)
+    if (d.type == "nutTabulatedWallFunction")
+    {
+        os << "        uPlusTable      " << d.uPlusTable << ";\n";
+        return;
+    }
     if (nut)
     {
         coefficients();
@@ -482,6 +489,41 @@ inline void writeWallFunctionEntries(
             }
         }
         return;
+    }
+    // atmEpsilonWallFunction / atmOmegaWallFunction write their own writeLocalEntries in place of the base's: epsilon's
+    // lowReCorrection where true, z0 (a PatchFunction1, `constant <v>` as OpenFOAM writes the uniform one), then the wall
+    // coefficients (atmEpsilonWallFunctionFvPatchScalarField.C:119-133, atmOmegaWallFunctionFvPatchScalarField.C:104-115);
+    // no blending and no beta1
+    if (d.type == "atmEpsilonWallFunction" || d.type == "atmOmegaWallFunction")
+    {
+        if (d.type == "atmEpsilonWallFunction" && d.epsLowRe)
+        {
+            os << "        lowReCorrection 1;\n";
+        }
+        os << "        z0              constant " << d.ablZ0 << ";\n";
+        coefficients();
+        return;
+    }
+    // kLowReWallFunction's own entries where they differ from its defaults, before the wall coefficients
+    // (kLowReWallFunctionFvPatchScalarField.C:36-46)
+    if (d.type == "kLowReWallFunction")
+    {
+        if (d.kLowReCeps2 != scalar(1.9))
+        {
+            os << "        Ceps2           " << d.kLowReCeps2 << ";\n";
+        }
+        if (d.kLowReCk != scalar(-0.416))
+        {
+            os << "        Ck              " << d.kLowReCk << ";\n";
+        }
+        if (d.kLowReBk != scalar(8.366))
+        {
+            os << "        Bk              " << d.kLowReBk << ";\n";
+        }
+        if (d.kLowReC != scalar(11.0))
+        {
+            os << "        C               " << d.kLowReC << ";\n";
+        }
     }
     if (blended)
     {
@@ -1670,6 +1712,14 @@ inline void writePatchEntry(
         throw std::runtime_error("brae: exprMixed patch '" + d.name + "' is written without the refValue, refGradient "
                                  "and valueFraction its expressions last set; this driver does not hand them to the writer.");
     }
+    // rotatingPressureInletOutletVelocity: phi always, and omega's writeData, before the value
+    // (rotatingPressureInletOutletVelocityFvPatchVectorField.C:127-136); without omega a restart, OpenFOAM's or brae's,
+    // stops on the missing Function1. The factory builds the constant form only.
+    if (d.type == "rotatingPressureInletOutletVelocity" && d.hasRpOmega && d.rpOmegaForm.empty())
+    {
+        os << "        phi             " << d.phiName << ";\n";
+        os << "        omega           constant (" << d.rpOmega.x << " " << d.rpOmega.y << " " << d.rpOmega.z << ");\n";
+    }
     if (extra) os << *extra;
     if (computed && nComputed)
     {
@@ -1828,6 +1878,8 @@ inline void writeFanPatchEntry(
 // jumpTable on the owner side (uniformJumpFvPatchField.C:128-137), porousBafflePressure's D, I, length and uniformJump on
 // both (porousBafflePressureFvPatchField.C:200-209). A restart reads the fixedJump's `jump` back (MUST_READ on the owner);
 // uniformJump and porousBafflePressure read none (their constructors start the jump at zero).
+// fixedJumpAMI and uniformJumpAMI the same way over a cyclicAMI pair (fixedJumpAMIFvPatchField.C:163-175: patchType
+// cyclicAMI, the owner's `jump`, `value`; uniformJumpAMIFvPatchField.C:124-132: then the owner's jumpTable).
 inline void writeJumpCyclicPatchEntry(
     std::ostream& os,
     const std::string& name,
@@ -1856,9 +1908,10 @@ inline void writeJumpCyclicPatchEntry(
             os << ")\n;\n";
         }
     };
+    const bool overAmi = d.type == "fixedJumpAMI" || d.type == "uniformJumpAMI";
     os << "    " << name << "\n    {\n";
     os << "        type            " << d.type << ";\n";
-    os << "        patchType       cyclic;\n";
+    os << "        patchType       " << (overAmi ? "cyclicAMI" : "cyclic") << ";\n";
     if (owner)
     {
         os << "        jump            ";
@@ -1866,7 +1919,7 @@ inline void writeJumpCyclicPatchEntry(
     }
     os << "        value           ";
     list(value);
-    if (owner && d.type == "uniformJump" && d.hasFanJumpTable)
+    if (owner && (d.type == "uniformJump" || d.type == "uniformJumpAMI") && d.hasFanJumpTable)
     {
         const Function1& f = d.fanJumpTable;
         if (f.isPolynomial() || f.entries().size() > 1)
@@ -2222,7 +2275,8 @@ inline void writeVolField(
                 }
             }
             // ...and the other jump cyclics DeviceSimpleSolver carries the same way (fanPatchValues hands them in too)
-            const bool otherJump = d->type == "fixedJump" || d->type == "uniformJump" || d->type == "porousBafflePressure";
+            const bool otherJump = d->type == "fixedJump" || d->type == "uniformJump" || d->type == "porousBafflePressure"
+                                || d->type == "fixedJumpAMI" || d->type == "uniformJumpAMI";
             if (fanEntries && coupled && otherJump)
             {
                 const auto it = fanEntries->find(p.name);

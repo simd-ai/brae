@@ -94,6 +94,11 @@ add_test(NAME header_odr_audit_selftest
 add_test(NAME default_audit_selftest
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/default_audit_selftest.sh)
 
+# tests/check_fields.py, the comparison every row and several gates read: a NaN in either code's field must fail
+# every bound (it compared false with all of them, so an all-NaN run read as agreeing)
+add_test(NAME check_fields_selftest
+         COMMAND python3 ${PROJECT_SOURCE_DIR}/tests/check_fields_selftest.py)
+
 add_test(NAME resize_audit_selftest
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/resize_audit_selftest.sh)
 

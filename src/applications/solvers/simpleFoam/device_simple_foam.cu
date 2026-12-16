@@ -24,6 +24,57 @@
 namespace brae {
 
 namespace {
+// kLowReWallFunction's updateCoeffs on each of its faces (kLowReWallFunctionFvPatchScalarField.C:156-192, kLowReWallValue):
+// k's patch value from the face cell's k, y and nu_w, written where the fixedValue's value lives (refValue) and, when the
+// closure reads stored patch values for its gradients, there too (kEqn's gradients read the new value)
+__global__
+void kLowReWallKernel(
+    int n,
+    const label* __restrict__ face,
+    const KLowReWallCase* __restrict__ co,
+    const scalar* __restrict__ y,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ k,
+    scalar nu,
+    const scalar* __restrict__ nuBnd,
+    scalar* __restrict__ refValue,
+    scalar* __restrict__ stored)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label f = face[i];
+    const scalar nuw = nuBnd ? nuBnd[f] : nu;
+    const scalar kw = kLowReWallValue(co[i], k[faceCell[f]], y[i], nuw);
+    refValue[f] = kw;
+    if (stored)
+    {
+        stored[f] = kw;
+    }
+}
+
+// nutkRoughWallValue on each nutkRoughWallFunction face (applyNutkRoughWall): k in the face's cell, the face's y and nu_w,
+// and the patch's previous nut
+__global__
+void nutkRoughWallKernel(
+    int n,
+    const label* __restrict__ face,
+    const NutkRoughFaceCase* __restrict__ co,
+    const scalar* __restrict__ y,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ k,
+    scalar nu,
+    const scalar* __restrict__ nuBnd,
+    const scalar* __restrict__ prev,
+    scalar* __restrict__ nutBnd)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label f = face[i];
+    const NutkRoughFaceCase c = co[i];
+    const scalar nuw = nuBnd ? nuBnd[f] : nu;
+    nutBnd[f] = nutkRoughWallValue(c.Cmu25, k[faceCell[f]], y[f], nuw, prev[f], c.Ks, c.Cs, c.kappa, c.E);
+}
+
 // out[i] = f[cells[i]]: a mapped inlet's sampled cell values
 __global__
 void gatherCellsK(
@@ -605,6 +656,18 @@ SimplecSnGrad simplecSnGrad(
                 const JumpCyclicSpec* specThere = p.boundary[ni]->jumpSpec();
                 const bool fanHere = p.boundary[pi]->fanCurve() != nullptr || specHere != nullptr;
                 const bool fanThere = p.boundary[ni]->fanCurve() != nullptr || specThere != nullptr;
+                // fixedJumpAMI and uniformJumpAMI refCast the patch to a cyclicAMIFvPatch (jumpCyclicAMIFvPatchField.H,
+                // cyclicAMIPatch()), which a cyclic is not: OpenFOAM stops at construction
+                for (const JumpCyclicSpec* sp : {specHere, specThere})
+                {
+                    if (sp && sp->ami)
+                    {
+                        throw std::runtime_error(
+                            "brae: " + std::string(sp->typeName()) + " on the cyclic pair '" + fvp[pi].name + "' / '"
+                            + fvp[ni].name + "' of p. It is a jump over a cyclicAMI pair, and OpenFOAM's patch field "
+                            "refuses any other patch type at construction. Refused.");
+                    }
+                }
                 if (fanHere != fanThere)
                 {
                     throw std::runtime_error(
@@ -751,6 +814,131 @@ SimplecSnGrad simplecSnGrad(
                 }
             }
         }
+        // fixedJumpAMI and uniformJumpAMI on p (the placeholder's JumpCyclicSpec with `ami`): the pair, its two runs in ami_'s
+        // source-face order, and the neighbour side's stencil onto the owner's faces (AmiJumpPair). CONTROL
+        // BRAE_CONTROL_JUMP_IGNORED=1, the cyclic jumps' fail-proof: no jump on any cyclicAMI pair either, the plain
+        // cyclicAMI.
+        {
+            std::vector<label> amiStart(fvp.size(), -1);
+            std::vector<const AMIInterface*> amiBy(fvp.size(), nullptr);
+            label aoff = 0;
+            for (const auto& a : amis)
+            {
+                amiStart[static_cast<std::size_t>(a.patch)] = aoff;
+                amiBy[static_cast<std::size_t>(a.patch)] = &a;
+                aoff += static_cast<label>(a.ownCell.size());
+            }
+            for (const auto& a : amis)
+            {
+                const std::size_t pi = static_cast<std::size_t>(a.patch);
+                const std::size_t ni = static_cast<std::size_t>(a.nbrPatch);
+                const JumpCyclicSpec* specHere = p.boundary[pi]->jumpSpec();
+                const JumpCyclicSpec* specThere = p.boundary[ni]->jumpSpec();
+                if (p.boundary[pi]->fanCurve() || p.boundary[ni]->fanCurve())
+                {
+                    throw std::runtime_error(
+                        "brae: a fan on the cyclicAMI pair '" + fvp[pi].name + "' / '" + fvp[ni].name + "' of p. fan is a "
+                        "jump CYCLIC (fanFvPatchField derives from uniformJumpFvPatchField), which OpenFOAM refuses on a "
+                        "cyclicAMI patch at construction. Refused.");
+                }
+                if ((specHere == nullptr) != (specThere == nullptr))
+                {
+                    throw std::runtime_error(
+                        "brae: patch '" + fvp[specHere ? pi : ni].name + "' of p is a jump cyclicAMI and its neighbour '"
+                        + fvp[specHere ? ni : pi].name + "' is not. A jump cyclicAMI's neighbour reads the owner's jump "
+                        "through its own class (fixedJumpAMIFvPatchField.C:115-119 refCasts it); refused rather than "
+                        "apply it to one side.");
+                }
+                if (!specHere)
+                {
+                    continue;
+                }
+                // fixedJump, uniformJump and porousBafflePressure refCast the patch to a cyclicFvPatch, which a cyclicAMI
+                // is not: OpenFOAM stops at construction
+                if (!specHere->ami || !specThere->ami)
+                {
+                    throw std::runtime_error(
+                        "brae: " + std::string((!specHere->ami ? specHere : specThere)->typeName()) + " on the cyclicAMI "
+                        "pair '" + fvp[pi].name + "' / '" + fvp[ni].name + "' of p. It is a jump over a cyclic pair, and "
+                        "OpenFOAM's patch field refuses a cyclicAMI patch at construction. Refused.");
+                }
+                if (specHere->kind != specThere->kind)
+                {
+                    throw std::runtime_error(
+                        "brae: the cyclicAMI pair '" + fvp[pi].name + "' / '" + fvp[ni].name + "' of p carries "
+                        + specHere->typeName() + " on one side and " + specThere->typeName() + " on the other; the "
+                        "neighbour reads the owner's jump through its own class (fixedJumpAMIFvPatchField.C:115-119). "
+                        "Refused.");
+                }
+                // the OWNER side, cyclicAMIPolyPatch::owner(): index() < neighbPatchID()
+                if (a.patch > a.nbrPatch)
+                {
+                    continue;
+                }
+                if (specHere->kind == JumpCyclicSpec::Kind::Fixed && !specHere->hasJump)
+                {
+                    throw std::runtime_error("brae: fixedJumpAMI on patch '" + fvp[pi].name + "' has no `jump`, which "
+                                             "OpenFOAM reads MUST_READ on the owner side (fixedJumpAMIFvPatchField.C:71).");
+                }
+                if (specHere->kind == JumpCyclicSpec::Kind::Uniform && !specHere->hasTable)
+                {
+                    throw std::runtime_error("brae: uniformJumpAMI on patch '" + fvp[pi].name + "' has no `jumpTable`, "
+                                             "which OpenFOAM reads on the owner side (uniformJumpAMIFvPatchField.C:70-73).");
+                }
+                // a cyclicACMI patch is a coupledFvPatch, not a cyclicAMIFvPatch (cyclicACMIFvPatch.H), so the jump
+                // cyclicAMI's refCast fails on it
+                if (a.acmi)
+                {
+                    throw std::runtime_error("brae: " + std::string(specHere->typeName()) + " on the cyclicACMI patch '"
+                                             + fvp[pi].name + "', which OpenFOAM's jump cyclicAMI refuses. Refused.");
+                }
+                // OpenFOAM's interpolate with low-weight correction blends in the patch's own values where the AMI
+                // weight sum is below lowWeightCorrection (jumpCyclicAMIFvPatchField.C:107-119); brae's AMI applies none
+                const AMIInterface* nb = amiBy[ni];
+                if (!nb || nb->nbrFace.size() != nb->nbrCell.size() || nb->srcOffset.size() != nb->ownCell.size() + 1)
+                {
+                    throw std::runtime_error("brae: " + std::string(specHere->typeName()) + " on patch '" + fvp[pi].name
+                                             + "': the neighbour side's AMI stencil carries no face addressing, which "
+                                             "its interpolation of the owner's jump reads. Refused.");
+                }
+                AmiJumpPair f;
+                f.spec = *specHere;
+                f.ownPatch = static_cast<label>(pi);
+                f.nbrPatch = static_cast<label>(ni);
+                f.ownStart = amiStart[pi];
+                f.nbrStart = amiStart[ni];
+                f.nOwn = static_cast<label>(a.ownCell.size());
+                f.nNbr = static_cast<label>(nb->ownCell.size());
+                f.nbrOff = nb->srcOffset;
+                f.nbrFace = nb->nbrFace;
+                f.nbrW = nb->weight;
+                amiJumpPairs_.push_back(std::move(f));
+            }
+            if (!amiJumpPairs_.empty())
+            {
+                // fixedJumpAMI: the owner's `jump` from construction; uniformJumpAMI: zero, or the table at the start time
+                // without a `value` (the factory's fileJump)
+                pAmiJumpHost_.assign(static_cast<std::size_t>(aoff), scalar(0));
+                for (const AmiJumpPair& f : amiJumpPairs_)
+                {
+                    if (f.spec.hasJump)
+                    {
+                        setAmiJumpPair(f, f.spec.fileJump, pAmiJumpHost_);
+                    }
+                }
+                pAmiJumpPending_ = pAmiJumpHost_;
+                static const bool amiJumpIgnored = std::getenv("BRAE_CONTROL_JUMP_IGNORED") != nullptr;
+                if (amiJumpIgnored)
+                {
+                    std::printf("  *** CONTROL MODE (BRAE_CONTROL_JUMP_IGNORED): the jump cyclicAMIs' jump is never "
+                                "applied. This run is deliberately wrong. ***\n");
+                }
+                else
+                {
+                    pAmiJump_.copyFrom(pAmiJumpHost_);
+                }
+            }
+        }
         dbU_  = buildDeviceVectorBoundary(U, fvp, g);
         dbP_  = buildDeviceBoundary(p, fvp, g);
         mappedStartPending_[0] = collectMappedStart(U, fvp, mappedStartIdx_[0], mappedStartVal_[0]);
@@ -856,6 +1044,42 @@ SimplecSnGrad simplecSnGrad(
             if (hasNutCalc_) { nutCalcMask_.copyFrom(cm); nutCalcSel_.copyFrom(cs); }
             if (hasNutFixed_) nutFixedMask_.copyFrom(fx);
             nutBndFile_.copyFrom(nb);
+            // nutkRoughWallFunction's faces (selectNutWall chose it for the walls): each face's index among the boundary
+            // faces, its patch's wall coefficients and its own Ks and Cs (applyNutkRoughWall)
+            if (ctl_.nutWall == NutWall::NutkRough)
+            {
+                std::vector<label> face;
+                std::vector<NutkRoughFaceCase> co;
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (isCoupledInterfaceType(fvp[pi].type) || !nutWallPatch(pi))
+                    {
+                        continue;
+                    }
+                    const fvPatchField<scalar>& pf = *nut->boundary[pi];
+                    const std::vector<scalar>* Ks = pf.nutkRoughKs();
+                    const std::vector<scalar>* Cs = pf.nutkRoughCs();
+                    if (!Ks || !Cs)
+                    {
+                        throw std::runtime_error("brae: nutkRoughWallFunction on the walls, and wall patch " + fvp[pi].name
+                                                 + " carries another nut condition.");
+                    }
+                    const WallFunctionCoeffs& wc = pf.wallCoeffs();
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        NutkRoughFaceCase c;
+                        c.Cmu25 = std::sqrt(std::sqrt(wc.Cmu));
+                        c.kappa = wc.kappa;
+                        c.E = wc.E;
+                        c.Ks = (*Ks)[i];
+                        c.Cs = (*Cs)[i];
+                        face.push_back(patchStart_[pi] + i);
+                        co.push_back(c);
+                    }
+                }
+                nutkRoughFace_.copyFrom(face);
+                nutkRoughCo_.copyFrom(co);
+            }
             // nut's own condition on each face of a patch that is not a wall, for nonWallNutPatches. The reader has refused
             // every other type there by name (turbulence_setup.cuh, guardNonWallNut) and a nut wall function there
             // (guardWallFn), as OpenFOAM's nutWallFunctionFvPatchScalarField::checkType does. A wall's faces stay with its
@@ -1333,6 +1557,8 @@ SimplecSnGrad simplecSnGrad(
         }
         // fixedMean, fixedMeanOutletInlet, copiedFixedValue and directionMixed (setGenericUpdates)
         setGenericUpdates(fvp, U, p, k);
+        // ...and pressurePIDControlInletVelocity (setPidControlU)
+        setPidControlU(m, g, fvp, U);
         // any freestreamVelocity/Pressure (mixed) far-field patch present -> run the per-step valueFraction update.
         // A wedge also reports category 5 and must NOT count: its valueFraction is geometry, not a flux sign
         // (see the mixedMask comment in buildDeviceVectorBoundary), so a purely axisymmetric case has no
@@ -2035,6 +2261,60 @@ SimplecSnGrad simplecSnGrad(
             }
             bndIsWall_.copyFrom(isW);
             bndY_.copyFrom(yv);
+        }
+        // kLowReWallFunction on k: which faces, with what coefficients (the patch's wall coefficients and its own entries,
+        // kLowReWallFunctionFvPatchScalarField.C:91-102, :164-166), and their wall distance (setKLowReWallY)
+        if (k && ctl.turbulent && !ctl.sa && !ctl.les)
+        {
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const KLowReSpec* spec = k->boundary[pi]->kLowReWall();
+                if (!spec || fvp[pi].size == 0)
+                {
+                    continue;
+                }
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    throw std::runtime_error("brae: kLowReWallFunction on the coupled patch " + fvp[pi].name + ".");
+                }
+                // kOmegaSSTLM updates k's patches before F1, not at kEqn (correctTurbulence's kUpdateAtKEqn), which the
+                // low-Re value would then miss by one omega solve
+                if (ctl.lm)
+                {
+                    throw std::runtime_error("brae: kLowReWallFunction on patch " + fvp[pi].name + " under kOmegaSSTLM, "
+                                             "whose closure here updates k's patches before F1 rather than at kEqn "
+                                             "(kOmegaSSTBase.C:600). Refusing rather than set the wall k one omega solve "
+                                             "early.");
+                }
+                const WallFunctionCoeffs& wc = k->boundary[pi]->wallCoeffs();
+                KLowReWallCase co;
+                co.Cmu25 = std::sqrt(std::sqrt(wc.Cmu));
+                co.kappa = wc.kappa;
+                co.yPlusLam = wc.yPlusLam();
+                co.Ceps2 = spec->Ceps2;
+                co.Ck = spec->Ck;
+                co.Bk = spec->Bk;
+                co.C = spec->C;
+                kLowRePatches_.emplace_back(pi, co);
+            }
+            if (!kLowRePatches_.empty())
+            {
+                std::vector<label> face;
+                std::vector<KLowReWallCase> co;
+                for (const auto& e : kLowRePatches_)
+                {
+                    for (label i = 0; i < fvp[e.first].size; ++i)
+                    {
+                        face.push_back(patchStart_[e.first] + i);
+                        co.push_back(e.second);
+                    }
+                }
+                kLowReFace_.copyFrom(face);
+                kLowReCo_.copyFrom(co);
+                setKLowReWallY(m, g, fvp);
+                std::printf("  kLowReWallFunction on %zu patch(es): k's wall value set at every kEqn\n",
+                            kLowRePatches_.size());
+            }
         }
         // flat boundary face centres (patch order, cyclic/cyclicAMI excluded) -- the absolute-position Cf indexing used
         // by the NVRTC coded-BC kernels (aligned to the DeviceBoundary refValue/faceCell order). Built once at setup.
@@ -3498,6 +3778,8 @@ SimplecSnGrad simplecSnGrad(
         const std::function<void()> kUpdate = [&]()
         {
             updateCopiedK();
+            // kLowReWallFunction's updateCoeffs, from k's cells as they stand at kEqn
+            updateKLowReWall(storedGrad ? &kStored : nullptr);
             if (switchHere)
             {
                 deviceUpdateInletOutlet(dbK_, phiBnd_);
@@ -3917,6 +4199,47 @@ SimplecSnGrad simplecSnGrad(
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
+            else if (ctl_.nutWall == NutWall::Tabulated)
+            {
+                // nutTabulatedWallFunction: u+ from the walls' table at Re = |U_p - U_w| y/nu_w
+                // (nutUTabulatedWallFunctionFvPatchScalarField.C:37-86), computed where the other velocity laws are
+                if (nutTableData_.size() != ctl_.nutTableData.size())
+                {
+                    nutTableData_.copyFrom(ctl_.nutTableData);
+                }
+                // CONTROL BRAE_CONTROL_NUT_TABULATED_SHIFTED=1: the table's abscissa one interval late (x0 + dx), so u+ is
+                // read one interval early -- deliberately wrong. (Reading it without its log10 switch, the row's own wrong
+                // form, sends Re past the table's top, which brae refuses: see uPlusTableValue.)
+                static const bool tableShifted = std::getenv("BRAE_CONTROL_NUT_TABULATED_SHIFTED") != nullptr;
+                UPlusTableCase table = ctl_.nutTable;
+                if (tableShifted)
+                {
+                    static bool said = false;
+                    if (!said)
+                    {
+                        std::printf("  *** CONTROL MODE: nutTabulatedWallFunction reads its table one interval early. This "
+                                    "run is deliberately wrong. ***\n");
+                        said = true;
+                    }
+                    table.x0 = table.x0 + table.dx;
+                }
+                deviceBoundaryNutTabulated(dbU_,
+                                           bndIsWall_,
+                                           bndY_,
+                                           Uk_[0],
+                                           Uk_[1],
+                                           Uk_[2],
+                                           dnut_,
+                                           ctl_.nu,
+                                           table,
+                                           nutTableData_,
+                                           ctl_.nutTableName,
+                                           dnutBndWall_,
+                                           compressible_ ? &nuWallBnd_ : nullptr,
+                                           nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                nonWallNutPatches(dnutBndWall_, false);
+                addWallNutToMuEff(dnutBndWall_, nuEffBnd);
+            }
             else if (ctl_.nutWall == NutWall::NutURough || ctl_.nutWall == NutWall::AtmNut
                      || ctl_.nutWall == NutWall::AtmNutU)
             {
@@ -3976,8 +4299,15 @@ SimplecSnGrad simplecSnGrad(
                         deviceCellLimitGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr, ctl_.gradULimitK,
                                              hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
                     }
+                    // a fluxCorrectedVelocity face's snGrad is zero, as in sstCalculatedNut
+                    DeviceBuffer<scalar> fcUb[3];
+                    const DeviceBuffer<scalar>* fcRead[3] = {&fcUb[0], &fcUb[1], &fcUb[2]};
+                    if (hasFluxCorrectedU_)
+                    {
+                        fluxCorrectedSnGradValuesU(fcUb);
+                    }
                     deviceRealizableNutBoundary(dbU_, kBr, eBr, gradUr, nC_, Uk_[0], Uk_[1], Uk_[2], nutCalcMask_,
-                                                ctl_.keCoeffs.A0, nutBnd);
+                                                ctl_.keCoeffs.A0, nutBnd, hasFluxCorrectedU_ ? fcRead : nullptr);
                 }
                 // nutLowReWallFunction: calcNut() is Zero UNCONDITIONALLY
                 // (nutLowReWallFunctionFvPatchScalarField.C:38-42 is the whole function). It differs from
@@ -3996,6 +4326,10 @@ SimplecSnGrad simplecSnGrad(
                     // writes `keep` where the mask is 0, i.e. every NON-wall face keeps what the branch
                     // above computed; wall faces stay at the zero OpenFOAM gives them.
                     deviceSelectFixedFlux(bndIsWall_, keep, nutBnd);
+                }
+                if (ctl_.nutWall == NutWall::NutkRough)
+                {
+                    applyNutkRoughWall(nutBnd);
                 }
                 // ...then pin the faces whose nut BC fixes a value to that value. Last, so it overrides
                 // whatever the wall/calculated evaluation left there.
@@ -4051,6 +4385,18 @@ SimplecSnGrad simplecSnGrad(
         // the patch snGrad from the constructor's coefficients while U's values are as read (UbReadSn_, set beside UbRead_)
         const DeviceBuffer<scalar>* readSn[3] = {&UbReadSn_[0], &UbReadSn_[1], &UbReadSn_[2]};
         const DeviceBuffer<scalar>* const* asReadSn = (asRead && UbReadSn_[0].size()) ? readSn : asRead;
+        // ...and a fluxCorrectedVelocity face's snGrad is zeroGradient's zero (zeroGradientFvPatchField.H:136-139, which
+        // fluxCorrectedVelocityFvPatchVectorField.H does not override), where (U_b - U_c)*deltaCoeffs would read the flux's
+        // normal component (gaussGrad::correctBoundaryConditions takes the patch's snGrad()). MEASURED with it
+        // read: U 1.7e-05 (simpleFoam), 2.2e-08 (pimpleFoam), 3.5e-05 (rhoSimpleFoam) from OpenFOAM at step 20 in the inlet
+        // cells, through nut on the inlet (bc rows, Arrhenius 6794041)
+        DeviceBuffer<scalar> fcUb[3];
+        const DeviceBuffer<scalar>* fcRead[3] = {&fcUb[0], &fcUb[1], &fcUb[2]};
+        if (hasFluxCorrectedU_ && !asReadSn)
+        {
+            fluxCorrectedSnGradValuesU(fcUb);
+            asReadSn = fcRead;
+        }
         deviceSSTNutBoundary(dbU_, kBs, omBs, y_,   // CELL wall distance (bndY_ is 0 off-wall)
                              compressible_ ? &nuWallBnd_ : nullptr, ctl_.nu,
                              gradUs, nC_, Uk_[0], Uk_[1], Uk_[2],
@@ -4127,6 +4473,20 @@ SimplecSnGrad simplecSnGrad(
     // writes its own.
     void DeviceSimpleSolver::applyEpsilonWallCoeffs()
     {
+        // atmEpsilonWallFunction / atmOmegaWallFunction on the wall faces (their z0), whichever closure the case runs.
+        // CONTROL BRAE_CONTROL_ATM_WALL_SMOOTH=1: none, so the smooth wall functions run there -- deliberately wrong
+        static const bool atmSmooth = std::getenv("BRAE_CONTROL_ATM_WALL_SMOOTH") != nullptr;
+        if (atmSmooth && !ctl_.atmWallZ0.empty())
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: atmEpsilonWallFunction / atmOmegaWallFunction run as the smooth wall "
+                            "functions, z0 left out. This run is deliberately wrong. ***\n");
+                said = true;
+            }
+        }
+        fillAtmWallZ0(wall_, fvp_, ctl_.turbWallPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : ctl_.atmWallZ0);
         static const bool modelWide = std::getenv("BRAE_CONTROL_EPS_WALL_COEFFS_MODEL") != nullptr;
         if (modelWide)
         {
@@ -5081,6 +5441,7 @@ SimplecSnGrad simplecSnGrad(
         updateSwirlFlowRateMassU();   // ...and a swirlFlowRateInletVelocity under a mass flux
         updateScaledProfileU();   // ...and for the flow-rate outlets, from the cells as the iteration starts
         updateFixedMeanU();   // ...and fixedMean / fixedMeanOutletInlet on U, the same
+        updatePIDControlU();   // ...and pressurePIDControlInletVelocity, on the p this assembly reads
         updateMaxwellSlipU();   // ...and maxwellSlipU's valueFraction, before the symmetry update blends it
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // axisymmetric: the rotated cell velocity
@@ -5211,6 +5572,9 @@ SimplecSnGrad simplecSnGrad(
         {
             nuEffBndHeldValid_ = false;
         }
+        // fixedShearStress's updateCoeffs in U's fvMatrix constructor, before divDevReff's fvc::grad(U) reads the value it
+        // sets: nuEff(patchi) from nut's patch values as they now stand (fixedShearStressFvPatchVectorField.C:99-126)
+        updateFixedShearStressU();
         // BRAE_POOL_STATS: the momentum phase in four parts, for the census's per-part peaks
         detail::devicePool().phase("mom:stress");
         // explicit divDevReff stress (uses the incoming U; coupled across the 3 components)
@@ -5310,7 +5674,7 @@ SimplecSnGrad simplecSnGrad(
         // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
         deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
-        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);       // AMI-face contribution to grad(p)
+        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());       // AMI-face contribution to grad(p)
         // DEShybrid's blend as OpenFOAM assembles it (DEShybrid.H): weights() = (1 - bf)*linear + bf*upwind, IMPLICIT, on
         // the internal faces and on a coupled interface's; correction() = bf*linearUpwind's correction, explicit. brae
         // assembled an upwind matrix and carried the whole blend explicitly -- LUST's old defect (see its branch below): the
@@ -6120,6 +6484,13 @@ SimplecSnGrad simplecSnGrad(
                 res.solvedU[k] = 1;
             }
         }
+        // fluxCorrectedVelocity's evaluate, the solved cells' value with the flux's normal component
+        // (fluxCorrectedVelocityFvPatchVectorField.C:90-121), first: it is part of the same U.correctBoundaryConditions()
+        // whose stored copies follow. fixedShearStress is still updated() and keeps the assembly's value
+        if (ctl_.momentumPredictor)
+        {
+            updateFluxCorrectedU();
+        }
         // the momentum solve's U.correctBoundaryConditions(): the freestream faces' stored value is now the
         // blend of the solved cells under the valueFraction this assembly built
         if (freestreamStored() && ctl_.momentumPredictor)
@@ -6622,6 +6993,24 @@ SimplecSnGrad simplecSnGrad(
                     c.data(),
                     hb[k]->data());
                 cudaCheck(cudaGetLastError(), "pressure-flux HbyA");
+            }
+        }
+        // ...and at fluxCorrectedVelocity, a zeroGradient and assignable (fvPatchField.H's default), so constrainHbyA.C:56-69
+        // leaves rAU*UEqn.H()'s extrapolated cell value there; the descriptor would hand U's stored value (ioFresh).
+        if (hasFluxCorrectedU_)
+        {
+            DeviceBuffer<scalar>* hb[3] = {&hxb, &hyb, &hzb};
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBuffer<scalar> c;
+                deviceGatherPatchInternal(dbU_.comp[k], HbyA[k], c);
+                const int n = static_cast<int>(hb[k]->size());
+                takeMaskedK<<<nBlocks(n), TPB>>>(
+                    n,
+                    fcMaskU_.data(),
+                    c.data(),
+                    hb[k]->data());
+                cudaCheck(cudaGetLastError(), "fluxCorrectedVelocity HbyA");
             }
         }
         // ...and at fixedFluxExtrapolatedPressure on p where U fixes its value: constrainHbyA asks for that type and leaves
@@ -7439,7 +7828,7 @@ SimplecSnGrad simplecSnGrad(
                 deviceBCValue(dbP_, dp_, pbvS);
                 deviceGradOf(dm, dp_, pbvS, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
-                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
+                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
             }
             // phiHbyA += interpolate(rAtU-rAU)*snGrad(p)*magSf = laplacian(interp(drAtU), p).flux()  (NOT via HbyA flux)
             DeviceBuffer<scalar> drAtUf;
@@ -7538,7 +7927,7 @@ SimplecSnGrad simplecSnGrad(
                     DeviceBuffer<scalar> keep;
                     deviceCopy(keep, ami_.ifCoeff);
                     interfaceAssembleLaplacian(ami_, negDrAtU, scratch, false);
-                    interfaceCorrectFlux(ami_, dp_);
+                    interfaceCorrectFlux(ami_, dp_, pAmiJumpPtr());
                     if (sg.corrected)
                     {
                         DeviceBuffer<scalar> ffcS;
@@ -7787,7 +8176,7 @@ SimplecSnGrad simplecSnGrad(
             }
             if (hasAMI_)
             {
-                interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
+                interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
             }
         }
         // ...and p's inletOutlet, in the same constructor (inletOutletFvPatchField.C updateCoeffs: valueFraction =
@@ -7858,7 +8247,7 @@ SimplecSnGrad simplecSnGrad(
                 }
                 deviceGradOf(dm, dp_, pbvN, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
-                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
+                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
             }
             if (pSymmetric)
             {
@@ -8088,7 +8477,7 @@ SimplecSnGrad simplecSnGrad(
                 // coarse operator cannot represent the interface edges).
                 // BOTH, when the mesh has both -- see deviceLduViewCyclicAmi. A ternary here dropped one
                 // interface's off-diagonal out of the matrix while its diagonal and flux stayed in.
-                const DeviceLduView pvc =
+                DeviceLduView pvc =
                     (hasCyclic_ && hasAMI_)
                     ? deviceLduViewCyclicAmi(dm,diagCp_,pU_,pLower,
                                              cyc_.n, cyc_.ownCell.data(), cyc_.nbrCell.data(), cyc_.ifCoeff.data(),
@@ -8098,6 +8487,11 @@ SimplecSnGrad simplecSnGrad(
                     ? deviceLduViewCyclic(dm,diagCp_,pU_,pLower, cyc_.n, cyc_.ownCell.data(), cyc_.nbrCell.data(), cyc_.ifCoeff.data(),
                                           pJump_.size() ? pJump_.data() : nullptr)
                     : deviceLduViewAmi(dm,diagCp_,pU_,pLower, ami_.n, ami_.ownCell.data(), ami_.off.data(), ami_.nbrCell.data(), ami_.weight.data(), ami_.ifCoeff.data());
+                // a jump cyclicAMI's jump, which the field's own product subtracts (DeviceLduView::amiJump)
+                if (hasAMI_ && pAmiJump_.size())
+                {
+                    pvc.amiJump = pAmiJump_.data();
+                }
                 const scalar nfp = deviceNormFactor(pvc, dp_, bp_, ones_);
                 // A NON-CONFORMING AMI makes this operator non-self-adjoint (see the constructor), and CG
                 // requires symmetry. Conforming interfaces -- every plain cyclic, and an AMI whose two
@@ -8207,7 +8601,7 @@ SimplecSnGrad simplecSnGrad(
         deviceCopy(phiBnd_, phiHb);
         deviceAxpy(-1.0, pfb, phiBnd_);
         if (hasCyclic_) deviceCyclicCorrectFlux(cyc_, dp_, pJumpPtr());   // cyc_.phi -= ifCoeff*(p_nbr - p_own) : conservative periodic flux (pre-relax dp_)
-        if (hasAMI_)    interfaceCorrectFlux(ami_, dp_);       // ami_.phi -= ifCoeff*(interp(p_nbr) - p_own)
+        if (hasAMI_)    interfaceCorrectFlux(ami_, dp_, pAmiJumpPtr());       // ami_.phi -= ifCoeff*(interp(p_nbr) - p_own)
         if (hasCyclic_ && ctl_.nonOrth && ffcPcyc.size()) deviceAxpy(-1.0, ffcPcyc, cyc_.phi);   // cyclic-face non-orth flux correction (matches phiInt_ -= ffcP)
         if (hasAMI_ && ctl_.nonOrth && ffcPami.size()) deviceAxpy(-1.0, ffcPami, ami_.phi);       // AMI-face non-orth flux correction
         if (stageDumpActive() && stageDumpFirstOnly("pSolved"))
@@ -8359,7 +8753,7 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> gnx,gny,gnz;
         deviceGradOf(dm, dp_, pbv2, ctl_.gradPLeastSq, scalar(0), gnx, gny, gnz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gnx, gny, gnz, pJumpPtr());   // + cyclic-face contribution to grad(p)
-        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gnx,gny,gnz);       // + AMI-face contribution to grad(p)
+        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gnx, gny, gnz, pAmiJumpPtr());       // + AMI-face contribution to grad(p)
         DeviceBuffer<scalar>* gn[3]={&gnx,&gny,&gnz};
         // SIMPLEC: rAtU. Into U's own block: the corrector reads HbyA, rAtU and grad(p), never U, and a solver
         // graph keyed on the field it solves finds the field where it was. A new block moved in each iteration put
@@ -8494,6 +8888,25 @@ SimplecSnGrad simplecSnGrad(
         {
             updateFixedMeanU();
         }
+        // ...and fixedShearStress by the same rule, from the corrected cells and nuEff on the patch
+        // (fixedShearStressFvPatchVectorField.C:99-126); where the patch is still updated() it keeps the assembly's value,
+        // fixedValue's operator= being disabled (fixedValueFvPatchField.H). CONTROL
+        // BRAE_CONTROL_FIXED_SHEAR_STRESS_ASSEMBLY_ONLY=1: the assembly's value for the whole pass
+        static const bool fssAssemblyOnly = std::getenv("BRAE_CONTROL_FIXED_SHEAR_STRESS_ASSEMBLY_ONLY") != nullptr;
+        if (!fssAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updateFixedShearStressU();
+        }
+        // ...and pressurePIDControlInletVelocity by the same rule, on the corrected p (.C:211-348). CONTROL
+        // BRAE_CONTROL_PID_CONTROL_ASSEMBLY_ONLY=1: the assembly's value for the whole pass
+        static const bool pidAssemblyOnly = std::getenv("BRAE_CONTROL_PID_CONTROL_ASSEMBLY_ONLY") != nullptr;
+        if (!pidAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updatePIDControlU();
+        }
+        // ...and fluxCorrectedVelocity's evaluate at every corrector: it re-forms the value from the cells and the corrected
+        // flux whether or not the patch is updated() (.C:96-121)
+        updateFluxCorrectedU();
         // ...and the freestream faces: that evaluate finds them not updated() (the momentum solve's evaluate
         // cleared the flag), so it runs updateCoeffs first -- the valueFraction from the stored Up the momentum
         // solve left -- and then blends the corrected cells. The closures read U's boundary after this.
@@ -9742,10 +10155,11 @@ SimplecSnGrad simplecSnGrad(
         if (!ufActive_ || dm.nCells <= 0) return 0;
         // pcorr takes p's patch types (CorrectPhi.C:56-70), so a fan pair's pcorr is a jump cyclic too; this path builds it
         // as a plain cyclic. No fan case reaches here on a static mesh; refused rather than correct the flux without it.
-        if (!fanPairs_.empty())
+        if (!fanPairs_.empty() || !amiJumpPairs_.empty())
         {
             throw std::runtime_error(
-                "brae: correctPhi on a mesh with a fan: the pcorr equation here carries no jump across the fan's pair.");
+                "brae: correctPhi on a mesh with a jump cyclic (a fan, or a jump cyclicAMI): the pcorr equation here "
+                "carries no jump across the pair.");
         }
 
         // ---- phi = Sf & Uf, on every face family the mesh has ---------------------------------------
@@ -9968,12 +10382,13 @@ SimplecSnGrad simplecSnGrad(
                                          : field == AmiValueField::k ? dk_
                                          : field == AmiValueField::eps ? de_
                                          : dnut_;
-        return amiPatchValues(cell, fvp);
+        return amiPatchValues(cell, fvp, field == AmiValueField::p ? pAmiJumpPtr() : nullptr);
     }
 
     std::map<std::string, std::vector<scalar>> DeviceSimpleSolver::amiPatchValues(
         const DeviceBuffer<scalar>& cell,
-        const std::vector<FvPatch>& fvp) const
+        const std::vector<FvPatch>& fvp,
+        const DeviceBuffer<scalar>* jump) const
     {
         std::map<std::string, std::vector<scalar>> out;
         static const bool templateValues = std::getenv("BRAE_CONTROL_AMI_TEMPLATE_VALUES") != nullptr;
@@ -9986,7 +10401,7 @@ SimplecSnGrad simplecSnGrad(
             return out;
         }
         DeviceBuffer<scalar> fv;
-        deviceAmiFaceValue(ami_, cell, fv);
+        deviceAmiFaceValue(ami_, cell, fv, jump);
         const std::vector<scalar> h = fv.host();
         std::size_t off = 0;
         for (const auto& r : amiRuns_)
@@ -11385,6 +11800,118 @@ SimplecSnGrad simplecSnGrad(
         {
             dmixFaceU_.copyFrom(dmixFaces);
         }
+        // fixedShearStress and fluxCorrectedVelocity on U
+        std::vector<label> fssFaces;
+        std::vector<label> fcFaces;
+        std::vector<scalar> fcStart[3];
+        bool anyFss = false;
+        offset = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const label n = fvp[pi].size;
+            const auto* fss = dynamic_cast<const FixedShearStressPatchField*>(U.boundary[pi].get());
+            if (fss && n > 0)
+            {
+                FixedShearStressU e;
+                e.name = fvp[pi].name;
+                e.start = offset;
+                e.count = n;
+                e.tau0 = fss->tau0();
+                fixedShearU_.push_back(e);
+                anyFss = true;
+            }
+            const auto* fc = dynamic_cast<const FluxCorrectedVelocityPatchField*>(U.boundary[pi].get());
+            hasFluxCorrectedU_ = hasFluxCorrectedU_ || (fc && n > 0);
+            const std::vector<vector>& v = U.boundary[pi]->value();
+            for (label i = 0; i < n; ++i)
+            {
+                fssDeltaCoeffs_.push_back(fvp[pi].deltaCoeffs[i]);
+                fssFaces.push_back(fss ? 1 : 0);
+                fcFaces.push_back(fc ? 1 : 0);
+                // the zeroGradient constructor's value, the cells' (fluxCorrectedVelocityFvPatchVectorField.C:68-78)
+                const vector u = (fc && static_cast<std::size_t>(i) < v.size()) ? v[static_cast<std::size_t>(i)]
+                                                                                 : vector{0, 0, 0};
+                fcStart[0].push_back(u.x);
+                fcStart[1].push_back(u.y);
+                fcStart[2].push_back(u.z);
+            }
+            offset += n;
+        }
+        if (!anyFss)
+        {
+            fssDeltaCoeffs_.clear();
+        }
+        if (anyFss)
+        {
+            fssFaceU_.copyFrom(fssFaces);
+            // nuEff(patchi) is the model's: Maxwell's nu0 = nu + nuM is not what the patch reads, and no gate holds it
+            if (ctl_.maxwell)
+            {
+                throw std::runtime_error("brae: a fixedShearStress U patch under the Maxwell model: its nuEff on the patch "
+                                         "is not formed here. Refusing rather than use another viscosity.");
+            }
+        }
+        if (hasFluxCorrectedU_)
+        {
+            // ZDES's shielding forms grad(|curl U|) on the boundary from (U_b - U_c)*deltaCoeffs (device_spalart.cu), which
+            // on this class's faces is not its zero snGrad; the calculated-nut kernels are handed the values that give it
+            // (fluxCorrectedSnGradValuesU), this one is not
+            if (ctl_.sa && ctl_.saCoeffs.zdes)
+            {
+                throw std::runtime_error("brae: a fluxCorrectedVelocity U patch under SpalartAllmaras ZDES: the shielding's "
+                                         "boundary curl would read the stored value's normal component as a gradient. "
+                                         "Refusing rather than use another snGrad.");
+            }
+            fcMaskU_.copyFrom(fcFaces);
+            // the stored value is returned by every evaluation of U's boundary while ioFresh is set
+            // (device_boundary_assembly.cu, bcValueKernel); no other update clears ioFresh on these faces
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBoundary& db = dbU_.comp[k];
+                const std::size_t nb = static_cast<std::size_t>(db.n);
+                if (fcFaces.size() != nb || db.ioStored.size() != nb || db.ioFresh.size() != nb)
+                {
+                    throw std::runtime_error("brae: a fluxCorrectedVelocity U patch does not span U's device boundary");
+                }
+                std::vector<scalar> st = db.ioStored.host();
+                std::vector<label> fr = db.ioFresh.host();
+                for (std::size_t i = 0; i < nb; ++i)
+                {
+                    if (fcFaces[i])
+                    {
+                        if (fr[i])
+                        {
+                            throw std::runtime_error("brae: a fluxCorrectedVelocity U face already holds a stored value");
+                        }
+                        st[i] = fcStart[k][i];
+                        fr[i] = 1;
+                    }
+                }
+                db.ioStored.copyFrom(st);
+                db.ioFresh.copyFrom(fr);
+            }
+        }
+    }
+
+    void DeviceSimpleSolver::fluxCorrectedSnGradValuesU(DeviceBuffer<scalar>* ub)
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceBCValue(dbU_.comp[k], Uk_[k], ub[k]);
+            DeviceBuffer<scalar> c;
+            deviceGatherPatchInternal(dbU_.comp[k], Uk_[k], c);
+            const int n = static_cast<int>(ub[k].size());
+            takeMaskedK<<<nBlocks(n), TPB>>>(
+                n,
+                fcMaskU_.data(),
+                c.data(),
+                ub[k].data());
+            cudaCheck(cudaGetLastError(), "fluxCorrectedVelocity snGrad values");
+        }
     }
 
     // fixedMean's and fixedMeanOutletInlet's updateCoeffs on U (fixedMeanFvPatchField.C:98-127,
@@ -11464,6 +11991,466 @@ SimplecSnGrad simplecSnGrad(
             nutBndAll_.data(),
             dbK_.refValue.data());
         cudaCheck(cudaGetLastError(), "copiedFixedValue k");
+    }
+
+    // nuEff(patchi) of the momentum transport model, on every face of U's boundary: nut(patchi) + nu(patchi)
+    // (RASModel.H:250, LESModel.H, laminarModel.C:228 with nut 0), nu(patchi) = transport_.mu(patchi)/rho_.boundaryField()
+    // under a compressible model (CompressibleTurbulenceModel.H:127-131), rho_ the solver's registered rho. nut's patch values
+    // are the last correctNut's (nutBndAll_), mu's the last thermo correct's (muBnd_).
+    std::vector<scalar> DeviceSimpleSolver::patchNuEffNow()
+    {
+        const std::size_t nb = static_cast<std::size_t>(dbU_.comp[0].n);
+        std::vector<scalar> nut(nb, scalar(0));
+        if (nutBndAll_.size() == nb)
+        {
+            nut = nutBndAll_.host();
+        }
+        else if (ctl_.turbulent)
+        {
+            throw std::runtime_error("brae: nuEff on U's patches was asked for before nut's patch values were made");
+        }
+        std::vector<scalar> nuEff(nb);
+        if (compressible_)
+        {
+            const DeviceBuffer<scalar>& rhoB = turbulenceRhoBnd();
+            if (muBnd_.size() != nb || rhoB.size() != nb)
+            {
+                throw std::runtime_error("brae: nuEff on U's patches was asked for before mu's and rho's patch values were made");
+            }
+            const std::vector<scalar> mu = muBnd_.host();
+            const std::vector<scalar> rho = rhoB.host();
+            for (std::size_t i = 0; i < nb; ++i)
+            {
+                nuEff[i] = nut[i] + mu[i]/rho[i];
+            }
+        }
+        else
+        {
+            if (nuBndConst_.size() != nb)
+            {
+                throw std::runtime_error("brae: nuEff on U's patches was asked for before nu's patch values were made");
+            }
+            const std::vector<scalar> nu = nuBndConst_.host();
+            for (std::size_t i = 0; i < nb; ++i)
+            {
+                nuEff[i] = nut[i] + nu[i];
+            }
+        }
+        return nuEff;
+    }
+
+    // fixedShearStress's updateCoeffs on U (fixedShearStressFvPatchVectorField.C:99-126): nuEff on the patch, the cells as
+    // they stand, ry the patch's deltaCoeffs, and
+    //     U_b = tauHat*(tauHat & (tau0*(1/(ry*nuEff)) + U_c)),   tauHat = tau0/(mag(tau0) + ROOTVSMALL)
+    // set with operator== (fixedValue): refValue, and the stored value the assembly's fvc::grad(U) reads. Called where U's
+    // updateCoeffs runs: in the momentum fvMatrix's constructor, and in every U.correctBoundaryConditions() after an
+    // evaluate (each corrector's). CONTROL BRAE_CONTROL_FIXED_SHEAR_STRESS_FROZEN=1: the patch held at its first value.
+    void DeviceSimpleSolver::updateFixedShearStressU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_FIXED_SHEAR_STRESS_FROZEN") != nullptr;
+        if (fixedShearU_.empty() || frozen)
+        {
+            return;
+        }
+        std::vector<scalar> c[3];
+        std::vector<scalar> rv[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            DeviceBuffer<scalar> pin;
+            deviceGatherPatchInternal(dbU_.comp[k], Uk_[k], pin);
+            c[k] = pin.host();
+            rv[k] = dbU_.comp[k].refValue.host();
+        }
+        const std::vector<scalar> nuEff = patchNuEffNow();
+        const scalar rootVSmall = 1.0e-150;   // ROOTVSMALL, double precision
+        for (const FixedShearStressU& e : fixedShearU_)
+        {
+            if (e.start < 0 || e.start + e.count > static_cast<label>(nuEff.size()))
+            {
+                throw std::runtime_error("brae: a fixedShearStress U patch lies outside U's boundary faces");
+            }
+            const vector tau0 = e.tau0;
+            const scalar magTau0 = std::sqrt(tau0.x*tau0.x + tau0.y*tau0.y + tau0.z*tau0.z);
+            const scalar d = magTau0 + rootVSmall;
+            const vector tauHat{tau0.x/d, tau0.y/d, tau0.z/d};
+            for (label j = 0; j < e.count; ++j)
+            {
+                const std::size_t q = static_cast<std::size_t>(e.start + j);
+                const scalar s = 1.0/(fssDeltaCoeffs_[q]*nuEff[q]);
+                const vector t{tau0.x*s + c[0][q], tau0.y*s + c[1][q], tau0.z*s + c[2][q]};
+                const scalar th = tauHat.x*t.x + tauHat.y*t.y + tauHat.z*t.z;
+                rv[0][q] = tauHat.x*th;
+                rv[1][q] = tauHat.y*th;
+                rv[2][q] = tauHat.z*th;
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            dbU_.comp[k].refValue.copyFrom(rv[k]);
+        }
+        if (freestreamStored())
+        {
+            deviceStoreRefValues(dbU_, fssFaceU_, UbStored_);
+        }
+    }
+
+    namespace
+    {
+    // fluxCorrectedVelocity's evaluate on the faces of mask (fluxCorrectedVelocityFvPatchVectorField.C:90-121):
+    // zeroGradient's value, the cells', then U_b - n*(n & U_b) + n*phi/magSf, n*phi/(rho_b*magSf) under a mass flux
+    // (rhoB non-null). Written to the faces' stored values, which deviceBCValue returns while ioFresh is set.
+    __global__ void fluxCorrectedUK(
+        int n,
+        const label* __restrict__ mask,
+        const scalar* __restrict__ nx,
+        const scalar* __restrict__ ny,
+        const scalar* __restrict__ nz,
+        const scalar* __restrict__ magSf,
+        const scalar* __restrict__ phiB,
+        const scalar* __restrict__ rhoB,
+        const scalar* __restrict__ cx,
+        const scalar* __restrict__ cy,
+        const scalar* __restrict__ cz,
+        bool zeroGradientOnly,
+        scalar* __restrict__ sx,
+        scalar* __restrict__ sy,
+        scalar* __restrict__ sz)
+    {
+        const int i = blockIdx.x*blockDim.x + threadIdx.x;
+        if (i >= n || !mask[i])
+        {
+            return;
+        }
+        if (zeroGradientOnly)
+        {
+            sx[i] = cx[i];
+            sy[i] = cy[i];
+            sz[i] = cz[i];
+            return;
+        }
+        const scalar n0 = nx[i];
+        const scalar n1 = ny[i];
+        const scalar n2 = nz[i];
+        const scalar un = __dadd_rn(__dadd_rn(__dmul_rn(n0, cx[i]), __dmul_rn(n1, cy[i])), __dmul_rn(n2, cz[i]));
+        const scalar den = rhoB ? __dmul_rn(rhoB[i], magSf[i]) : magSf[i];
+        const scalar p = phiB[i];
+        sx[i] = __dadd_rn(__dsub_rn(cx[i], __dmul_rn(n0, un)), __dmul_rn(n0, p)/den);
+        sy[i] = __dadd_rn(__dsub_rn(cy[i], __dmul_rn(n1, un)), __dmul_rn(n1, p)/den);
+        sz[i] = __dadd_rn(__dsub_rn(cz[i], __dmul_rn(n2, un)), __dmul_rn(n2, p)/den);
+    }
+    }
+
+    // fluxCorrectedVelocity's evaluate on U, from the cells and the boundary flux as they stand: called where OpenFOAM
+    // evaluates U's boundary (after the momentum solve, after every corrector's velocity correction). rho_b the registered
+    // rho (lookupPatchField(rhoName_), .C:113-115: rhoBndP_) under a mass flux. CONTROL
+    // BRAE_CONTROL_FLUX_CORRECTED_U_ZERO_GRADIENT=1: zeroGradient's value alone, the normal component left the cells'.
+    void DeviceSimpleSolver::updateFluxCorrectedU()
+    {
+        if (!hasFluxCorrectedU_)
+        {
+            return;
+        }
+        static const bool zeroGradientOnly = std::getenv("BRAE_CONTROL_FLUX_CORRECTED_U_ZERO_GRADIENT") != nullptr;
+        const int n = dbU_.comp[0].n;
+        const std::size_t un = static_cast<std::size_t>(n);
+        if (phiBnd_.size() != un || dbU_.nx.size() != un)
+        {
+            throw std::runtime_error("brae: a fluxCorrectedVelocity U patch reached its evaluate before the boundary flux "
+                                     "was made");
+        }
+        const scalar* rhoB = nullptr;
+        if (compressible_)
+        {
+            if (rhoBndP_.size() != un)
+            {
+                throw std::runtime_error("brae: a fluxCorrectedVelocity U patch under a mass flux reached its evaluate "
+                                         "before the registered rho's patch values were set");
+            }
+            rhoB = rhoBndP_.data();
+        }
+        DeviceBuffer<scalar> pin[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            deviceGatherPatchInternal(dbU_.comp[k], Uk_[k], pin[k]);
+        }
+        fluxCorrectedUK<<<nBlocks(n), TPB>>>(
+            n,
+            fcMaskU_.data(),
+            dbU_.nx.data(),
+            dbU_.ny.data(),
+            dbU_.nz.data(),
+            dbU_.comp[0].magSf.data(),
+            phiBnd_.data(),
+            rhoB,
+            pin[0].data(),
+            pin[1].data(),
+            pin[2].data(),
+            zeroGradientOnly,
+            dbU_.comp[0].ioStored.data(),
+            dbU_.comp[1].ioStored.data(),
+            dbU_.comp[2].ioStored.data());
+        cudaCheck(cudaGetLastError(), "fluxCorrectedVelocity U");
+    }
+
+    // pressurePIDControlInletVelocity on U: each patch's faces, geometry and zones, and the controller's state as the
+    // dictionary constructor leaves it (.C:125-150): Q the flux of the value read, error and errorIntegral read, the old
+    // ones zero, the time index the construction's. A zone face on a boundary is refused by name: faceZoneAverage takes it
+    // from the patch values of a master face (...Templates.C:58-66), which brae does not form here.
+    void DeviceSimpleSolver::setPidControlU(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U)
+    {
+        std::vector<label> faces;
+        label offset = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const label n = fvp[pi].size;
+            const auto* pid = dynamic_cast<const PressurePIDControlInletVelocityPatchField*>(U.boundary[pi].get());
+            for (label i = 0; i < n; ++i)
+            {
+                faces.push_back(pid ? 1 : 0);
+            }
+            if (pid && n > 0)
+            {
+                const std::string who = "brae: U patch '" + fvp[pi].name + "' (pressurePIDControlInletVelocity): ";
+                if (compressible_)
+                {
+                    // rho = gSum(rho_b*magSf)/gSum(magSf) under a mass flux (.C:240-247): not formed on this solver
+                    throw std::runtime_error(who + "under a mass flux its density weighting (.C:240-247) is not formed by "
+                                             "this solver. Refusing rather than run it as a volumetric controller.");
+                }
+                PidControlU e;
+                e.name = fvp[pi].name;
+                e.start = offset;
+                e.count = n;
+                e.c = pid->controls();
+                const std::vector<vector>& v = pid->value();
+                scalar q = 0;
+                for (label i = 0; i < n; ++i)
+                {
+                    const std::size_t f = static_cast<std::size_t>(fvp[pi].start + i);
+                    const vector sf = g.Sf()[f];
+                    e.nf.push_back(fvp[pi].nf[static_cast<std::size_t>(i)]);
+                    e.Sf.push_back(sf);
+                    e.magSf.push_back(g.magSf()[f]);
+                    const vector& u = v[static_cast<std::size_t>(i)];
+                    q += u.x*sf.x + u.y*sf.y + u.z*sf.z;
+                }
+                e.Q = -q;
+                e.error = e.c.error;
+                e.errorIntegral = e.c.errorIntegral;
+                e.timeIndex = pfTimeIndex_;
+                const auto zone = [&](
+                    const std::vector<label>& labels,
+                    const std::string& zoneName) -> std::vector<PidZoneFace>
+                {
+                    std::vector<PidZoneFace> out;
+                    for (const label f : labels)
+                    {
+                        if (f < 0 || f >= m.nFaces())
+                        {
+                            throw std::runtime_error(who + "faceZone '" + zoneName + "' names face " + std::to_string(f) +
+                                                     ", which the mesh does not have.");
+                        }
+                        if (f >= m.nInternalFaces())
+                        {
+                            throw std::runtime_error(who + "faceZone '" + zoneName + "' holds boundary face " +
+                                                     std::to_string(f) + "; brae averages a zone's internal faces only.");
+                        }
+                        PidZoneFace z;
+                        z.own = m.owner()[static_cast<std::size_t>(f)];
+                        z.nei = m.neighbour()[static_cast<std::size_t>(f)];
+                        z.w = g.weights()[static_cast<std::size_t>(f)];
+                        z.da = g.magSf()[static_cast<std::size_t>(f)];
+                        z.cf = g.Cf()[static_cast<std::size_t>(f)];
+                        out.push_back(z);
+                    }
+                    return out;
+                };
+                e.up = zone(e.c.upstreamFaces, e.c.upstream);
+                e.down = zone(e.c.downstreamFaces, e.c.downstream);
+                pidU_.push_back(std::move(e));
+            }
+            offset += n;
+        }
+        if (!pidU_.empty())
+        {
+            pidFaceU_.copyFrom(faces);
+        }
+    }
+
+    // pressurePIDControlInletVelocity's updateCoeffs on U (pressurePIDControlInletVelocityFvPatchVectorField.C:211-348), at
+    // every update point of U, with the p cells as they stand there:
+    //   a new time index first rolls Q, error and errorIntegral into their old values (.C:228-234);
+    //   Q = -gSum(U_b & Sf) of the value before this update (.C:258);
+    //   the zones' area and area-weighted centre and linearInterpolate(p) (...Templates.C:34-75, .C:42-63), whence L,
+    //   L/A and the measured drop (.C:262-296);
+    //   QTarget and QMeasured, transient or steady (.C:299-313), the errors (.C:316-318), and U_b = -nf*(QTarget + P*error
+    //   + I*errorIntegral + D*errorDifferential)/A (.C:321-329).
+    // CONTROL BRAE_CONTROL_PID_CONTROL_FROZEN=1: the patch held at its file value (the rows' wrong form).
+    void DeviceSimpleSolver::updatePIDControlU()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_PID_CONTROL_FROZEN") != nullptr;
+        if (pidU_.empty() || frozen)
+        {
+            return;
+        }
+        const std::vector<scalar> pc = dp_.host();
+        std::vector<scalar> rv[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            rv[k] = dbU_.comp[k].refValue.host();
+        }
+        const bool steady = ddtScheme_ == DdtScheme::steadyState;
+        const scalar vSmall = 1.0e-300;   // VSMALL, double precision
+        for (PidControlU& e : pidU_)
+        {
+            if (e.timeIndex != pfTimeIndex_)
+            {
+                e.timeIndex = pfTimeIndex_;
+                e.oldQ = e.Q;
+                e.oldError = e.error;
+                e.oldErrorIntegral = e.errorIntegral;
+            }
+            const scalar rho = 1;
+            scalar patchA = 0;
+            scalar q = 0;
+            for (label i = 0; i < e.count; ++i)
+            {
+                const std::size_t j = static_cast<std::size_t>(i);
+                const std::size_t f = static_cast<std::size_t>(e.start + i);
+                patchA += e.magSf[j];
+                q += rv[0][f]*e.Sf[j].x + rv[1][f]*e.Sf[j].y + rv[2][f]*e.Sf[j].z;
+            }
+            e.Q = -q;
+            // faceZoneAverage of the face centres and of linearInterpolate(p), lambda*(p_P - p_N) + p_N
+            // (surfaceInterpolationScheme.C:270)
+            const auto average = [&](
+                const std::vector<PidZoneFace>& zf,
+                scalar& area,
+                vector& xAvg,
+                scalar& pAvg)
+            {
+                area = 0;
+                xAvg = vector{0, 0, 0};
+                pAvg = 0;
+                for (const PidZoneFace& z : zf)
+                {
+                    const scalar pf = z.w*(pc[static_cast<std::size_t>(z.own)] - pc[static_cast<std::size_t>(z.nei)])
+                                    + pc[static_cast<std::size_t>(z.nei)];
+                    area += z.da;
+                    xAvg = vector{xAvg.x + z.da*z.cf.x, xAvg.y + z.da*z.cf.y, xAvg.z + z.da*z.cf.z};
+                    pAvg += z.da*pf;
+                }
+                const scalar div = area + vSmall;
+                xAvg = vector{xAvg.x/div, xAvg.y/div, xAvg.z/div};
+                pAvg /= div;
+            };
+            scalar Aa = 0;
+            scalar Ab = 0;
+            vector xa{0, 0, 0};
+            vector xb{0, 0, 0};
+            scalar pa = 0;
+            scalar pb = 0;
+            average(e.up, Aa, xa, pa);
+            average(e.down, Ab, xb, pb);
+            const vector dx{xa.x - xb.x, xa.y - xb.y, xa.z - xb.z};
+            const scalar L = std::sqrt(dx.x*dx.x + dx.y*dx.y + dx.z*dx.z);
+            const scalar LbyALinear = L/(Aa - Ab)*std::log(Aa/Ab);
+            const scalar LbyAStep = L/2*(1/Aa + 1/Ab);
+            const scalar LbyA = (1 - e.c.shapeFactor)*LbyALinear + e.c.shapeFactor*LbyAStep;
+            const scalar deltaP = pa - pb;
+            const scalar a = (1/(Ab*Ab) - 1/(Aa*Aa))/(2*rho);
+            scalar QTarget = 0;
+            scalar QMeasured = 0;
+            if (!steady)
+            {
+                const scalar b = LbyA/pfDeltaT_;
+                const scalar c = -LbyA/pfDeltaT_*e.oldQ;
+                QTarget = (-b + std::sqrt(b*b - 4*a*(c - e.c.deltaP)))/(2*a);
+                QMeasured = (-b + std::sqrt(b*b - 4*a*(c - deltaP)))/(2*a);
+            }
+            else
+            {
+                QTarget = std::sqrt(e.c.deltaP/a);
+                QMeasured = std::sqrt(deltaP/a);
+            }
+            e.error = QTarget - QMeasured;
+            e.errorIntegral = e.oldErrorIntegral + 0.5*(e.error + e.oldError);
+            const scalar errorDifferential = e.oldError - e.error;
+            const scalar s = QTarget + e.c.P*e.error + e.c.I*e.errorIntegral + e.c.D*errorDifferential;
+            for (label i = 0; i < e.count; ++i)
+            {
+                const std::size_t j = static_cast<std::size_t>(i);
+                const std::size_t f = static_cast<std::size_t>(e.start + i);
+                rv[0][f] = (-e.nf[j].x*s)/patchA;
+                rv[1][f] = (-e.nf[j].y*s)/patchA;
+                rv[2][f] = (-e.nf[j].z*s)/patchA;
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            dbU_.comp[k].refValue.copyFrom(rv[k]);
+        }
+        if (freestreamStored())
+        {
+            deviceStoreRefValues(dbU_, pidFaceU_, UbStored_);
+        }
+    }
+
+    std::map<std::string, std::string> DeviceSimpleSolver::UPatchStateEntries(int precision) const
+    {
+        std::map<std::string, std::string> out;
+        const auto key = [](const std::string& k) -> std::string
+        {
+            std::string s = "        " + k;
+            if (s.size() < 24)
+            {
+                s.resize(24, ' ');
+            }
+            else
+            {
+                s += ' ';
+            }
+            return s;
+        };
+        for (const FixedShearStressU& e : fixedShearU_)
+        {
+            std::ostringstream os;
+            os << std::setprecision(precision);
+            os << key("tau") << "(" << e.tau0.x << " " << e.tau0.y << " " << e.tau0.z << ");\n";
+            out[e.name] += os.str();
+        }
+        for (const PidControlU& e : pidU_)
+        {
+            std::ostringstream os;
+            os << std::setprecision(precision);
+            os << key("deltaP") << e.c.deltaP << ";\n";
+            os << key("upstream") << e.c.upstream << ";\n";
+            os << key("downstream") << e.c.downstream << ";\n";
+            os << key("shapeFactor") << e.c.shapeFactor << ";\n";
+            if (e.c.pName != "p")
+            {
+                os << key("p") << e.c.pName << ";\n";
+            }
+            if (e.c.rhoName != "none")
+            {
+                os << key("rho") << e.c.rhoName << ";\n";
+            }
+            os << key("P") << e.c.P << ";\n";
+            os << key("I") << e.c.I << ";\n";
+            os << key("D") << e.c.D << ";\n";
+            os << key("error") << e.error << ";\n";
+            os << key("errorIntegral") << e.errorIntegral << ";\n";
+            out[e.name] += os.str();
+        }
+        return out;
     }
 
     void DeviceSimpleSolver::updateAdvective()
@@ -11824,6 +12811,119 @@ SimplecSnGrad simplecSnGrad(
             }
             bndY_.copyFrom(yv);
         }
+        if (!yStale && !kLowRePatches_.empty())
+        {
+            setKLowReWallY(m, g, fvp);
+        }
+    }
+
+    // kLowReWallFunction's y, turbulenceModel::y()[patchi] (nearWallDist, kLowReWallFunctionFvPatchScalarField.C:156), per
+    // face of kLowReFace_
+    void DeviceSimpleSolver::setKLowReWallY(
+        const PrimitiveMesh& m,
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp)
+    {
+        const std::vector<std::vector<scalar>> yW = nearWallDist(m, g, fvp);
+        std::vector<scalar> y;
+        for (const auto& e : kLowRePatches_)
+        {
+            for (label i = 0; i < fvp[e.first].size; ++i)
+            {
+                y.push_back(yW[e.first][i]);
+            }
+        }
+        kLowReY_.copyFrom(y);
+    }
+
+    // kLowReWallFunction::updateCoeffs on every face that carries it, from k's cells as they stand (the caller runs this where
+    // kEqn's fvMatrix is constructed, fvMatrix.C:396), and into `stored` too when the closure's gradients read stored patch
+    // values. nu_w is turbulenceModel::nu(patchi): mu_b/rho_b when compressible (nuWallBnd_), the constant nu otherwise.
+    // CONTROL BRAE_CONTROL_KLOWRE_FILE_VALUE=1: the wall k held at the file's value -- deliberately wrong
+    void DeviceSimpleSolver::updateKLowReWall(DeviceBuffer<scalar>* stored)
+    {
+        const int n = static_cast<int>(kLowReFace_.size());
+        if (n == 0)
+        {
+            return;
+        }
+        static const bool fileValue = std::getenv("BRAE_CONTROL_KLOWRE_FILE_VALUE") != nullptr;
+        if (fileValue)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: kLowReWallFunction holds the file's value. This run is deliberately "
+                            "wrong. ***\n");
+                said = true;
+            }
+            return;
+        }
+        if (compressible_ && nuWallBnd_.size() != dbK_.refValue.size())
+        {
+            throw std::runtime_error("brae: kLowReWallFunction needs nu at every boundary face on a compressible case; "
+                                     "the solver holds " + std::to_string(nuWallBnd_.size()) + " for "
+                                     + std::to_string(dbK_.refValue.size()));
+        }
+        const bool st = stored && stored->size() == dbK_.refValue.size();
+        kLowReWallKernel<<<nBlocks(n), TPB>>>(n,
+                                              kLowReFace_.data(),
+                                              kLowReCo_.data(),
+                                              kLowReY_.data(),
+                                              dbK_.faceCell.data(),
+                                              dk_.data(),
+                                              ctl_.nu,
+                                              compressible_ ? nuWallBnd_.data() : nullptr,
+                                              dbK_.refValue.data(),
+                                              st ? stored->data() : nullptr);
+        cudaCheck(cudaGetLastError(), "kLowReWall");
+    }
+
+    // nutkRoughWallFunction::calcNut on its faces (nutkRoughWallFunctionFvPatchScalarField.C:58-127), over the k-based wall
+    // nut the branch made there: limited to [0.5, 2] times max(the patch's previous nut, nu_w), the previous nut being the
+    // last evaluation's (dnutBndWall_), or the file's value before the first (nutBndFile_), as validate()'s correctNut meets
+    // it. This runs once per correctNut, where boundaryNuEff is evaluated at OpenFOAM's points (refreshNutBoundary).
+    // CONTROL BRAE_CONTROL_NUTK_ROUGH_NO_HISTORY=1: each evaluation limited against the file's value -- deliberately wrong
+    void DeviceSimpleSolver::applyNutkRoughWall(DeviceBuffer<scalar>& nutBnd)
+    {
+        const int n = static_cast<int>(nutkRoughFace_.size());
+        if (n == 0)
+        {
+            return;
+        }
+        static const bool noHistory = std::getenv("BRAE_CONTROL_NUTK_ROUGH_NO_HISTORY") != nullptr;
+        if (noHistory)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: nutkRoughWallFunction limited against the file's nut at every "
+                            "evaluation. This run is deliberately wrong. ***\n");
+                said = true;
+            }
+        }
+        const bool first = dnutBndWall_.size() != nutBnd.size();
+        const DeviceBuffer<scalar>& prev = (first || noHistory) ? nutBndFile_ : dnutBndWall_;
+        if (prev.size() != nutBnd.size())
+        {
+            throw std::runtime_error("brae: nutkRoughWallFunction's previous wall nut holds " + std::to_string(prev.size())
+                                     + " values for " + std::to_string(nutBnd.size()) + " boundary faces.");
+        }
+        if (compressible_ && nuWallBnd_.size() != nutBnd.size())
+        {
+            throw std::runtime_error("brae: nutkRoughWallFunction needs nu at every boundary face on a compressible case.");
+        }
+        nutkRoughWallKernel<<<nBlocks(n), TPB>>>(n,
+                                                 nutkRoughFace_.data(),
+                                                 nutkRoughCo_.data(),
+                                                 bndY_.data(),
+                                                 dbK_.faceCell.data(),
+                                                 dk_.data(),
+                                                 ctl_.nu,
+                                                 compressible_ ? nuWallBnd_.data() : nullptr,
+                                                 prev.data(),
+                                                 nutBnd.data());
+        cudaCheck(cudaGetLastError(), "nutkRoughWall");
     }
 
     void DeviceSimpleSolver::oldFluxesFromFaceVelocity()
@@ -14263,8 +15363,50 @@ SimplecSnGrad simplecSnGrad(
         cudaCheck(cudaGetLastError(), "vanDriestDelta");
     }
 
+    void DeviceSimpleSolver::setAmiJumpPair(
+        const AmiJumpPair& f,
+        const std::vector<scalar>& Jown,
+        std::vector<scalar>& into) const
+    {
+        for (label i = 0; i < f.nOwn; ++i)
+        {
+            into[static_cast<std::size_t>(f.ownStart + i)] = Jown[static_cast<std::size_t>(i)];
+        }
+        // the non-owner's jump(): cyclicAMIPatch().interpolate(nbrPatch.jump()), the owner's jump AMI-interpolated onto
+        // this side (fixedJumpAMIFvPatchField.C:113-133), and patchNeighbourField negates it there (jumpCyclicAMI
+        // FvPatchField.C:126-130)
+        for (label i = 0; i < f.nNbr; ++i)
+        {
+            scalar v = 0;
+            const label b = f.nbrOff[static_cast<std::size_t>(i)];
+            const label e = f.nbrOff[static_cast<std::size_t>(i) + 1];
+            for (label k = b; k < e; ++k)
+            {
+                v += f.nbrW[static_cast<std::size_t>(k)]*Jown[static_cast<std::size_t>(f.nbrFace[static_cast<std::size_t>(k)])];
+            }
+            into[static_cast<std::size_t>(f.nbrStart + i)] = -v;
+        }
+    }
+
     void DeviceSimpleSolver::computeFanJump()
     {
+        // uniformJumpAMI: the owner's jumpTable(t) at this assembly's time (uniformJumpAMIFvPatchField.C:107-121);
+        // fixedJumpAMI is held from construction. CONTROL BRAE_CONTROL_UNIFORM_JUMP_FROZEN=1, as the cyclic's: the table
+        // read at the first assembly's time and held
+        if (!amiJumpPairs_.empty() && pAmiJump_.size())
+        {
+            static const bool frozen = std::getenv("BRAE_CONTROL_UNIFORM_JUMP_FROZEN") != nullptr;
+            static const scalar firstTime = time_;
+            for (const AmiJumpPair& f : amiJumpPairs_)
+            {
+                if (f.spec.kind != JumpCyclicSpec::Kind::Uniform)
+                {
+                    continue;
+                }
+                const std::vector<scalar> J(static_cast<std::size_t>(f.nOwn), f.spec.table.value(frozen ? firstTime : time_));
+                setAmiJumpPair(f, J, pAmiJumpPending_);
+            }
+        }
         if (fanPairs_.empty() || !pJump_.size())
         {
             return;
@@ -14340,9 +15482,16 @@ SimplecSnGrad simplecSnGrad(
         {
             computeFanJump();
         }
+        bool moved = false;
+        if (!amiJumpPairs_.empty() && pAmiJump_.size() && pAmiJumpPending_ != pAmiJumpHost_)
+        {
+            pAmiJumpHost_ = pAmiJumpPending_;
+            pAmiJump_.copyFrom(pAmiJumpHost_);
+            moved = true;
+        }
         if (fanPairs_.empty() || !pJump_.size() || pJumpPending_ == pJumpHost_)
         {
-            return false;
+            return moved;
         }
         pJumpHost_ = pJumpPending_;
         // same size, so the same device block: a captured graph that reads pJump_ reads the new values
@@ -14393,6 +15542,28 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<FvPatch>& fvp) const
     {
         std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> out;
+        // a jump cyclicAMI pair: each side's evaluate, w*p_own + (1 - w)*(interp(p) - jump) (coupledFvPatchField::
+        // evaluate over jumpCyclicAMIFvPatchField::patchNeighbourField, :96-133), and the owner's jump, which
+        // fixedJumpAMIFvPatchField::write writes on the owner side only (:163-175)
+        if (!amiJumpPairs_.empty() && hasAMI_)
+        {
+            DeviceBuffer<scalar> fv;
+            deviceAmiFaceValue(ami_, dp_, fv, pAmiJumpPtr());
+            const std::vector<scalar> h = fv.host();
+            const bool appliedAmi = pAmiJump_.size() > 0;
+            for (const AmiJumpPair& f : amiJumpPairs_)
+            {
+                const auto o = h.begin() + f.ownStart;
+                const auto nb = h.begin() + f.nbrStart;
+                std::vector<scalar> jo(static_cast<std::size_t>(f.nOwn), scalar(0));
+                if (appliedAmi)
+                {
+                    jo.assign(pAmiJumpHost_.begin() + f.ownStart, pAmiJumpHost_.begin() + f.ownStart + f.nOwn);
+                }
+                out[fvp[static_cast<std::size_t>(f.ownPatch)].name] = {std::vector<scalar>(o, o + f.nOwn), jo};
+                out[fvp[static_cast<std::size_t>(f.nbrPatch)].name] = {std::vector<scalar>(nb, nb + f.nNbr), {}};
+            }
+        }
         if (fanPairs_.empty())
         {
             return out;

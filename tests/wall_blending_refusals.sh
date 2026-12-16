@@ -106,8 +106,7 @@ ran "$out" && ! refused "$out" \
 # ---- arm 9 (control): a wall function with NO blender is untouched -------------------------------
 # nutUSpaldingWallFunction derives from nutWallFunction, not nutUWallFunction, and is one of the four
 # classes that do NOT reference blender_ -- `blending` there is a dead key in OpenFOAM too, so brae
-# must let it through. (nutkRoughWallFunction would be the same argument, but brae refuses that type
-# outright, which would make the arm pass without ever reaching the blending check.)
+# must let it through. (nutkRoughWallFunction is the same argument: arm 11.)
 stage kEpsilon
 python3 - "$W/c/0/nut" <<'PYEOF'
 import sys
@@ -131,10 +130,13 @@ ran "$out" && ! refused "$out" \
     && say "a VECTOR \`n (0 0 1)\` still parses and runs (the scalar gate)" ok \
     || { echo "$out" | tail -3; say "a VECTOR \`n (0 0 1)\` still parses and runs (the scalar gate)" FAIL; }
 
-# ---- arm 11: nutkRoughWallFunction on this driver refuses BY NAME ---------------------------------
-# The factory builds the type now (the interFoam host kOmegaSST closure carries it), so the factory throw
-# that used to stop it here is gone. This driver's closures recompute the wall nut from k with no history,
-# and selectNutWall would have left it at nutk in silence; it refuses by name instead.
+# ---- arm 11 (control): nutkRoughWallFunction + `blending max` runs, and runs AS nutkRough ----------
+# nutkRoughWallFunction overrides calcNut and never consults the blender
+# (nutkRoughWallFunctionFvPatchScalarField.C:58-127), so `blending` is a dead key there as on arm 9's
+# Spalding wall. This driver carries the type now (DeviceSimpleSolver::applyNutkRoughWall, its history
+# included; gated by the bc_row nutkRoughWallFunction rows), where it used to refuse it by name: the arm
+# asserts the run reaches the step AND selects the rough law, so a reader that refused it, or a selector that
+# fell back to nutk, both fail here.
 stage kEpsilon
 python3 - "$W/c/0/nut" <<'PYEOF2'
 import sys
@@ -142,12 +144,12 @@ p = sys.argv[1]
 s = open(p).read()
 open(p, 'w').write(s.replace("type            nutkWallFunction;",
                              "type            nutkRoughWallFunction;\n        Ks              uniform 1e-4;\n"
-                             "        Cs              uniform 0.5;"))
+                             "        Cs              uniform 0.5;\n        blending        max;"))
 PYEOF2
 out=$(run)
-refused "$out" && echo "$out" | grep -q "is nutkRoughWallFunction, which the" \
-    && say "nutkRoughWallFunction on the legacy driver refuses by name" ok \
-    || { echo "$out" | tail -3; say "nutkRoughWallFunction on the legacy driver refuses by name" FAIL; }
+ran "$out" && ! refused "$out" && echo "$out" | grep -q "nut wall function: nutkRoughWallFunction" \
+    && say "nutkRoughWallFunction + \`blending max\` runs as nutkRough (no blender in OpenFOAM)" ok \
+    || { echo "$out" | tail -3; say "nutkRoughWallFunction + \`blending max\` runs as nutkRough (no blender in OpenFOAM)" FAIL; }
 
 [ "$fail" = 0 ] && echo "== PASSED ==" || echo "== FAILED =="
 exit "$fail"

@@ -102,8 +102,8 @@ struct PCGGraphCache {
     // THE COUPLED PAIR'S VALUES the same way -- the cyclic coefficient, its jump, the AMI coefficient -- and its
     // ADDRESSING in the key. A caller that builds the jump afresh each solve (interFoam's pressure step) had the
     // graph replay against the first solve's pointer: RAS/damBreakPorousBaffle, phi 5.6e-03 from OpenFOAM.
-    DeviceBuffer<scalar> gCycCoeff, gCycJump, gAmiIfc;
-    int keyNCyc = -1; int keyNAmi = -1; bool keyJump = false;
+    DeviceBuffer<scalar> gCycCoeff, gCycJump, gAmiIfc, gAmiJump;
+    int keyNCyc = -1; int keyNAmi = -1; bool keyJump = false; bool keyAmiJump = false;
     unsigned long long keyPairEpoch = 0;      // AMGPair::epoch at capture: the cycle's pair buffers
     const void* keyCycOwn = nullptr; const void* keyCycNbr = nullptr;
     const void* keyAmiOwn = nullptr; const void* keyAmiOff = nullptr;
