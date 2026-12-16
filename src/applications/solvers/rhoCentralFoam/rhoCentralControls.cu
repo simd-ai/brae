@@ -2013,11 +2013,14 @@ Case readRhoCentralCase(const std::string& caseDir)
     // construction, whose patch values rhoCentralStep's updateThermalPatches hands in as the registry holds them there
     // (unit VFUT). The registry at :265 (MEASURED, local OpenFOAM v2412 on the bc_rows rcf fixture, laminar,
     // objectRegistry debug): T, e, p, rho, rhoE, rho_0, rhoE_0, thermo:psi, thermo:mu, thermo:alpha, rPsi, c, muEff. e,
-    // rhoE and rhoE_0 are refused here with every name the solver does not register: e's patch values at :265 are
-    // :264's assignment on the patches its correctBoundaryConditions() has not reached, and rhoE's those :267 or :281
-    // left, neither of which this port keeps apart
+    // rhoE and rhoE_0 as OpenFOAM holds them at each update, the viscous and the inviscid step alike (unit VFUE): e
+    // what the patch last held where :265's pass has not reached it (mixedEnergy ignores :264's assignment), its
+    // evaluate where it has, :265-266's at the e matrix; rhoE :281's (:267's inviscid) of the step before at :265 and
+    // :267's at the e matrix; rhoE_0 the copy :257 stored, at both. Every other name the solver does not register is
+    // refused here
     checkThermalKappaLookup(cs.thermal,
-                            {"p", "rho", "rho_0", "thermo:psi", "thermo:mu", "thermo:alpha", "muEff", "rPsi", "c"},
+                            {"p", "rho", "rho_0", "thermo:psi", "thermo:mu", "thermo:alpha", "muEff", "rPsi", "c", "e",
+                             "rhoE", "rhoE_0"},
                             "rhoCentralFoam");
     // maxwellSlipU's thermal creep takes fvc::grad(T) (maxwellSlipUFvPatchVectorField.C:170-180), the scheme named
     // grad(T); the device forms it Gauss linear (rhoCentralSlipBCs.cu, updateMaxwell) and it was never checked

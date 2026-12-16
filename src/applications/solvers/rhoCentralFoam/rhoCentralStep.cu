@@ -1653,7 +1653,29 @@ public:
         // - thermo:psi: as the last thermo.correct() left it (F.psiB: the step before's at :265, :266's at the e matrix);
         // - thermo:mu, thermo:alpha and muEff: constTransport's mu and alphah = mu rPr (constTransportI.H:101-108), the
         //   only transport this port runs these conditions with, and the laminar muEff = mu + 0 (:220);
-        // - rPsi and c: :107 and :135's 1/psi and sqrt(Cp/Cv rPsi) at the step's top (X_.rPsiB, X_.cB).
+        // - rPsi and c: :107 and :135's 1/psi and sqrt(Cp/Cv rPsi) at the step's top (X_.rPsiB, X_.cB);
+        // - e (unit VFUE): he's patch values. :264's assignment does not reach a mixedEnergy or fixedEnergy patch
+        //   (GeometricField.C:1390 assigns patch by patch; mixedFvPatchField.H:303-305, fixedValueFvPatchField.H:202-204
+        //   ignore it), and :265's e.correctBoundaryConditions() evaluates the patches one after the other
+        //   (GeometricBoundaryField.C:584-587), each mixedEnergy's Tw.evaluate() -- the update that reads kappa --
+        //   before its own assignment (mixedEnergyFvPatchScalarField.C:118, mixedFvPatchField.C:232-249). So at :265 a
+        //   patch not yet evaluated in the pass, the updating patch itself included, holds what it last held: F.eB as
+        //   the step before left it, HE(p_b, T_b) of the last thermo.correct() where T fixes its value
+        //   (hePsiThermo.C:106-119; every mixed T, mixedFvPatchField.H:197) and the last evaluate where it does not
+        //   (externalWallHeatFluxTemperatureFvPatchScalarField.H:255-258); a neighbour evaluated earlier in the pass
+        //   holds that evaluate (mixedEnergyEvaluated below). At the e matrix's construction e's updateCoeffs moves
+        //   no mixedEnergy value, so every patch holds what :265-266 left (F.eB);
+        // - rhoE (unit VFUE): calculated patches (createFields.H:53-64), which the explicit solve at :257 leaves; :267
+        //   sets them, and :281 on a viscous case. At :265 F.rhoEB as the step before left it (the start's at the first
+        //   step), at the e matrix :267's;
+        // - rhoE_0 (unit VFUE): rhoE.oldTime(), stored at :257's fvm::ddt(rhoE) with rhoE as the step began, patches
+        //   included (GeometricField.C:904-918, :923-940 `*field0Ptr_ == *this`; created as that copy at the first
+        //   step, :945-975), and nothing stores it again within the step: F.rhoEB at :265, kept (rhoE0B_) for the e
+        //   matrix. CONTROL BRAE_CONTROL_RCF_KAPPA_LOOKUP_RHOE0_CURRENT=1: rhoE's values at the e matrix (the copy not
+        //   kept). CONTROL BRAE_CONTROL_RCF_KAPPA_LOOKUP_ENERGY_AT_265=1: e and rhoE at the e matrix as :265 read them
+        //   (the update between them missed).
+        static const bool rhoE0Current = std::getenv("BRAE_CONTROL_RCF_KAPPA_LOOKUP_RHOE0_CURRENT") != nullptr;
+        static const bool energyAt265 = std::getenv("BRAE_CONTROL_RCF_KAPPA_LOOKUP_ENERGY_AT_265") != nullptr;
         bool needP = false;
         bool anyInertia = false;
         for (const ThermalPatch& tp : thermal_)
@@ -1699,6 +1721,27 @@ public:
             {
                 v = X_.cB.host();
             }
+            else if (name == "e" || name == "rhoE")
+            {
+                v = name == "e" ? F.eB.host() : F.rhoEB.host();
+                if (energyAt265)
+                {
+                    std::vector<scalar>& kept = name == "e" ? eB265_ : rhoEB265_;
+                    if (!atMatrix)
+                    {
+                        kept = v;
+                    }
+                    v = kept;
+                }
+            }
+            else if (name == "rhoE_0")
+            {
+                if (!atMatrix)
+                {
+                    rhoE0B_ = F.rhoEB.host();
+                }
+                v = (atMatrix && rhoE0Current) ? F.rhoEB.host() : rhoE0B_;
+            }
             else
             {
                 throw std::logic_error("brae rhoCentralFoam: kappaMethod lookup of `" + name + "` passed the start-up "
@@ -1738,6 +1781,48 @@ public:
                 }
             }
             return t;
+        };
+        // kappaMethod lookup of e on a neighbour evaluated earlier in :265's pass (unit VFUE): its e_b is mixedEnergy's
+        // evaluate there, lerp(e_P + refGrad/deltaCoeffs, refValue, valueFraction) (mixedFvPatchField.C:232-249; lerp =
+        // (1 - t)a + tb, Scalar.H:326-329) on the coefficients its update has just set (mixedEnergyFvPatchScalarField.C:
+        // 118-129): refValue he(p_b, Tw.refValue), refGrad Cpv(p_b, Tw) Tw.refGrad + deltaCoeffs (he(p_b, Tw) - he(p_b, Tw,
+        // faceCells)), the two he one pureMixture's same arithmetic and so exactly 0 apart, with Tw the T_b its
+        // Tw.evaluate() just left (evaluated), p_b the step before's (:287) and e_P :264's cells, which nothing moves
+        // before :266. The face cells' e patch after patch as Tcells' are gathered (thermalCells_), once a pass
+        std::vector<scalar> eCellsAll;
+        std::vector<scalar> pBAll;
+        auto mixedEnergyEvaluated = [&](std::size_t j)
+        {
+            const ThermalPatch& nb = thermal_[j];
+            const std::size_t o = static_cast<std::size_t>(nb.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(nb.nFaces);
+            if (vf.size() != Tb.size() || refGrad.size() != Tb.size() || evaluated[j].size() != n)
+            {
+                throw std::logic_error("brae rhoCentralFoam: kappaMethod lookup of `e` on patch '" + nb.name + "' found "
+                                       "its mixedEnergy coefficients unset in :265's pass.");
+            }
+            if (eCellsAll.empty())
+            {
+                DeviceBuffer<scalar> eGathered;
+                deviceGatherIndexed(F.e, thermalCells_, eGathered);
+                eCellsAll = eGathered.host();
+                pBAll = F.pB.host();
+            }
+            std::size_t cOff = 0;
+            for (std::size_t m = 0; m < j; ++m)
+            {
+                cOff += static_cast<std::size_t>(thermal_[m].nFaces);
+            }
+            std::vector<scalar> eb(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const std::size_t f = o + i;
+                const scalar Tw = evaluated[j][i];
+                const scalar eRef = gasEs(pBAll[f], refValue[f], g);
+                const scalar eGrad = gasCv(pBAll[f], Tw, g)*refGrad[f] + dc[f]*scalar(0);
+                eb[i] = (scalar(1) - vf[f])*(eCellsAll[cOff + i] + eGrad/dc[f]) + vf[f]*eRef;
+            }
+            return eb;
         };
         for (std::size_t k = 0; k < thermal_.size(); ++k)
         {
@@ -1834,6 +1919,19 @@ public:
                 const ThermalPatch& nbr = thermal_[nk];
                 const bool nbrLookup = nbr.kappaMethod == ThermalKappaMethod::lookupField;
                 const std::vector<scalar>* kN = nbrLookup ? &lookupValues(nbr.kappaName) : nullptr;
+                // ...but e on a neighbour evaluated earlier in :265's pass: that evaluate (mixedEnergyEvaluated). At the
+                // e matrix the neighbour's e_b is what :265-266 left, whatever the order. CONTROL
+                // BRAE_CONTROL_RCF_KAPPA_LOOKUP_E_NEIGHBOUR_UNEVALUATED=1: F.eB, as if the neighbour came later (unit
+                // VFUE)
+                static const bool eUnevaluated =
+                    std::getenv("BRAE_CONTROL_RCF_KAPPA_LOOKUP_E_NEIGHBOUR_UNEVALUATED") != nullptr;
+                const bool eFresh = nbrLookup && nbr.kappaName == "e" && !atMatrix && nk < k && !ownSide
+                                 && !eUnevaluated;
+                std::vector<scalar> eNbrEvaluated;
+                if (eFresh)
+                {
+                    eNbrEvaluated = mixedEnergyEvaluated(nk);
+                }
                 TcNbr.resize(n);
                 aNbr.resize(n);
                 dcNbr.resize(n);
@@ -1852,7 +1950,7 @@ public:
                     const std::size_t f = ownSide ? off + i : noff + j;
                     if (nbrLookup)
                     {
-                        kappaBNbr[i] = (*kN)[f];
+                        kappaBNbr[i] = eFresh ? eNbrEvaluated[j] : (*kN)[f];
                     }
                     if (tp.thermalInertia)
                     {
@@ -5003,6 +5101,12 @@ private:
     bool tOldCreated_ = false;
     long tOldIndex_ = 0;
     std::vector<scalar> tOldB_;
+    // rhoE.oldTime()'s patch values, which kappaMethod lookup of rhoE_0 reads (updateThermalPatches): rhoE_b as the step
+    // began, kept from :265 for the e matrix (unit VFUE); and e_b and rhoE_b as :265 read them, for the control
+    // BRAE_CONTROL_RCF_KAPPA_LOOKUP_ENERGY_AT_265 alone
+    std::vector<scalar> rhoE0B_;
+    std::vector<scalar> eB265_;
+    std::vector<scalar> rhoEB265_;
     scalar stepDeltaT_ = 0;                             // runTime's deltaTValue this step (step): the coded and
                                                         // expression patches and the synthetic inlets read it
     // codedFixedValue and codedMixed on U and on p (Case::codedPatches): their snippets and redirects; the boundary
