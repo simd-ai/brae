@@ -10,6 +10,7 @@
 #include "device_deshybrid.cuh"   // DEShybrid: per-face blend of linear and linearUpwind (DES sensor)
 #include "device_maxwell.cuh"   // Maxwell viscoelastic stress (laminar { model Maxwell; })
 #include "fan_pressure.cuh"   // applyFixedMean: OF fixedMeanFvPatchField, shared with its test
+#include "mapped_patch_sampling.cuh"   // the mapped family's samplers and laws, shared with rhoCentralFoam
 #include "brae_notice.cuh"   // never drop an input silently (the ddtCorr scheme gate)
 #include "stage_dump.cuh"   // Phase 0 stage harness (cudafoam/rhosimplefoam-restage-plan.md)
 #include "linear_solver_setup.cuh"   // noticeNuTildaCaseOrder: the colour rule owns nuTilda's line when asked
@@ -1894,15 +1895,7 @@ SimplecSnGrad simplecSnGrad(
                     PatchInfo info = m.patches()[pi];
                     if (const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp))
                     {
-                        const MappedSampling& s = mf->sampling();
-                        info.type = "mappedPatch";
-                        info.mappedSampleMode = s.mode;
-                        info.mappedSampleRegion = s.region;
-                        info.mappedSamplePatch = s.patch;
-                        info.mappedOffsetMode = s.offsetMode;
-                        info.mappedOffset = s.offset;
-                        info.hasMappedOffset = s.hasOffset;
-                        info.mappedOther = s.other;
+                        info = mapped::ownSampling(info, mf->sampling());
                     }
                     mapped_.push_back(mappedInletOf(m, g, fvp[pi], info, *mp, offset));
                 }
@@ -2068,15 +2061,7 @@ SimplecSnGrad simplecSnGrad(
                 PatchInfo info = m.patches()[pi];
                 if (mm && mm->ownSampling())
                 {
-                    const MappedSampling& s = mm->sampling();
-                    info.type = "mappedPatch";
-                    info.mappedSampleMode = s.mode;
-                    info.mappedSampleRegion = s.region;
-                    info.mappedSamplePatch = s.patch;
-                    info.mappedOffsetMode = s.offsetMode;
-                    info.mappedOffset = s.offset;
-                    info.hasMappedOffset = s.hasOffset;
-                    info.mappedOther = s.other;
+                    info = mapped::ownSampling(info, mm->sampling());
                 }
                 if (iv)
                 {
@@ -10998,119 +10983,16 @@ SimplecSnGrad simplecSnGrad(
         const MappedFixedValuePatchField& field,
         label offset)
     {
-        const std::string who = "brae: mapped patch '" + p.name + "': ";
-        if (info.type != "mappedPatch")
-        {
-            throw std::runtime_error(who + "the mesh patch is `" + info.type + "`, not a mappedPatch; OpenFOAM's mapped "
-                                     "condition needs one (mappedPatchFieldBase's mapper).");
-        }
-        if (info.mappedSampleMode != "nearestCell")
-        {
-            throw std::runtime_error(who + "sampleMode `" + info.mappedSampleMode + "` is not ported: only nearestCell.");
-        }
-        if (!info.mappedSampleRegion.empty() && info.mappedSampleRegion != "region0")
-        {
-            throw std::runtime_error(who + "it samples region `" + info.mappedSampleRegion + "`; only the patch's own mesh is "
-                                     "ported.");
-        }
-        if (!info.mappedSamplePatch.empty() && info.mappedSamplePatch != "none")
-        {
-            throw std::runtime_error(who + "samplePatch `" + info.mappedSamplePatch + "` under nearestCell (OpenFOAM stops "
-                                     "on it too, mappedPatchBase.C:311-316).");
-        }
-        if (!info.mappedOther.empty() || (!info.mappedOffsetMode.empty() && info.mappedOffsetMode != "uniform"))
-        {
-            throw std::runtime_error(who + "`" + (info.mappedOther.empty() ? "offsetMode " + info.mappedOffsetMode
-                                                                            : info.mappedOther)
-                                     + "` is not ported: only a uniform `offset`.");
-        }
-        if (!info.hasMappedOffset)
-        {
-            throw std::runtime_error(who + "no `offset` (offsetMode uniform reads it, mappedPatchBase.C).");
-        }
-        // cell -> faces, for the face-plane test
-        std::vector<std::vector<label>> cellFaces(static_cast<std::size_t>(m.nCells()));
-        for (label f = 0; f < m.nFaces(); ++f)
-        {
-            cellFaces[static_cast<std::size_t>(m.owner()[f])].push_back(f);
-            if (f < m.nInternalFaces())
-            {
-                cellFaces[static_cast<std::size_t>(m.neighbour()[f])].push_back(f);
-            }
-        }
-        auto inside = [&](const vector& x, label c)
-        {
-            for (const label f : cellFaces[static_cast<std::size_t>(c)])
-            {
-                const vector proj = x - g.Cf()[f];
-                vector normal = g.Sf()[f];
-                if (m.owner()[f] != c)
-                {
-                    normal = scalar(-1)*normal;
-                }
-                if (dot(normal, proj) > 0)
-                {
-                    return false;
-                }
-            }
-            return true;
-        };
-        auto planarCell = [&](label c)
-        {
-            for (const label f : cellFaces[static_cast<std::size_t>(c)])
-            {
-                const scalar magSf = std::sqrt(dot(g.Sf()[f], g.Sf()[f]));
-                const vector n = scalar(1)/magSf*g.Sf()[f];
-                const scalar size = std::sqrt(magSf);
-                for (label k = 0; k < m.faceSize(f); ++k)
-                {
-                    if (std::fabs(dot(n, m.points()[static_cast<std::size_t>(m.faceVert(f, k))] - g.Cf()[f])) > 1e-8*size)
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        };
+        // the sampling and its refusals are mapped_patch_sampling.cuh's, shared with rhoCentralFoam's CUDA arm
+        const std::vector<label> cells = mapped::nearestCells(m, g, p, info);
         MappedInlet in;
         in.offset = offset;
         in.count = p.size;
         in.setAverage = field.setAverage();
         in.average = field.average();
-        std::vector<label> cells(static_cast<std::size_t>(p.size), -1);
         for (label i = 0; i < p.size; ++i)
         {
-            const label f = p.start + i;
-            const vector x = g.Cf()[f] + info.mappedOffset;
-            label found = -1;
-            int hits = 0;
-            for (label c = 0; c < m.nCells(); ++c)
-            {
-                if (inside(x, c))
-                {
-                    found = found < 0 ? c : found;
-                    ++hits;
-                }
-            }
-            if (hits == 0)
-            {
-                throw std::runtime_error(who + "face " + std::to_string(i) + "'s sample point lies in no cell; OpenFOAM "
-                                         "would leave it unmapped (and warn); refused.");
-            }
-            if (hits > 1)
-            {
-                throw std::runtime_error(who + "face " + std::to_string(i) + "'s sample point lies on the boundary of "
-                                         + std::to_string(hits) + " cells, where the cell tree's traversal order decides "
-                                         "in OpenFOAM; refused rather than pick one.");
-            }
-            if (!planarCell(found))
-            {
-                throw std::runtime_error(who + "face " + std::to_string(i) + " samples cell " + std::to_string(found)
-                                         + ", which has a face off its plane: there the face-plane test brae ports and "
-                                         "OpenFOAM's tet test can disagree; refused.");
-            }
-            cells[static_cast<std::size_t>(i)] = found;
-            in.magSf.push_back(g.magSf()[f]);
+            in.magSf.push_back(g.magSf()[p.start + i]);
         }
         in.cells.copyFrom(cells);
         return in;
@@ -11141,43 +11023,12 @@ SimplecSnGrad simplecSnGrad(
                         = h[static_cast<std::size_t>(i)];
                 }
             }
-            // ...and setAverage (.C:788-802): averagePsi = gSum(magSf*newValues)/gSum(magSf), in face order; the values
-            // scaled to |average| when |averagePsi| is more than half of it, else shifted by the difference
+            // ...and setAverage (.C:788-802, mapped::setAverage). CONTROL BRAE_CONTROL_MAPPED_SHIFT_ONLY=1: always the
+            // shift, never the scaling (for tests/pimple_mapped_inlet_vs_openfoam.sh)
             if (in.setAverage)
             {
-                vector num{0, 0, 0};
-                scalar den = 0;
-                for (std::size_t i = 0; i < v.size(); ++i)
-                {
-                    num = vector{num.x + in.magSf[i]*v[i].x, num.y + in.magSf[i]*v[i].y, num.z + in.magSf[i]*v[i].z};
-                }
-                for (std::size_t i = 0; i < v.size(); ++i)
-                {
-                    den += in.magSf[i];
-                }
-                const vector avg{num.x/den, num.y/den, num.z/den};
-                const scalar magAvg = std::sqrt(avg.x*avg.x + avg.y*avg.y + avg.z*avg.z);
-                const scalar magTarget = std::sqrt(in.average.x*in.average.x + in.average.y*in.average.y
-                                                   + in.average.z*in.average.z);
-                // CONTROL BRAE_CONTROL_MAPPED_SHIFT_ONLY=1: always the shift, never the scaling (for
-                // tests/pimple_mapped_inlet_vs_openfoam.sh)
                 static const bool shiftOnly = std::getenv("BRAE_CONTROL_MAPPED_SHIFT_ONLY") != nullptr;
-                if (magAvg > 0.5*magTarget && !shiftOnly)
-                {
-                    const scalar f = magTarget/magAvg;
-                    for (vector& x : v)
-                    {
-                        x = vector{x.x*f, x.y*f, x.z*f};
-                    }
-                }
-                else
-                {
-                    const vector d{in.average.x - avg.x, in.average.y - avg.y, in.average.z - avg.z};
-                    for (vector& x : v)
-                    {
-                        x = vector{x.x + d.x, x.y + d.y, x.z + d.z};
-                    }
-                }
+                mapped::setAverage(v, in.magSf, in.average, shiftOnly);
             }
             std::vector<scalar> c(static_cast<std::size_t>(in.count));
             for (int k = 0; k < 3; ++k)
@@ -11265,49 +11116,14 @@ SimplecSnGrad simplecSnGrad(
             uh[k] = ub[k].host();
         }
         const std::vector<scalar> phi = phiBnd_.host();
-        // OpenFOAM's SMALL for a double-precision scalar (doubleScalar.H)
-        const scalar small = 1.0e-15;
+        const std::vector<scalar>* const u[3] = {&uh[0], &uh[1], &uh[2]};
         for (const OutletMappedU& e : outletMappedU_)
         {
             vector inletFld{0, 0, 0};
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
-                const label s0 = e.outletStart[o];
-                scalar sumPhi = 0;
-                for (label i = 0; i < e.outletCount[o]; ++i)
-                {
-                    sumPhi += phi[static_cast<std::size_t>(s0 + i)];
-                }
-                vector v{0, 0, 0};
-                if (sumPhi > small)
-                {
-                    vector acc{0, 0, 0};
-                    for (label i = 0; i < e.outletCount[o]; ++i)
-                    {
-                        const std::size_t f = static_cast<std::size_t>(s0 + i);
-                        const vector pu{phi[f]*uh[0][f], phi[f]*uh[1][f], phi[f]*uh[2][f]};
-                        acc = acc + pu;
-                    }
-                    const vector mean{acc.x/sumPhi, acc.y/sumPhi, acc.z/sumPhi};
-                    v = mean*e.fraction[o] + e.shift[o];
-                }
-                else
-                {
-                    scalar sumA = 0;
-                    vector acc{0, 0, 0};
-                    for (label i = 0; i < e.outletCount[o]; ++i)
-                    {
-                        const std::size_t f = static_cast<std::size_t>(s0 + i);
-                        const scalar a = e.outletMagSf[o][static_cast<std::size_t>(i)];
-                        const vector au{a*uh[0][f], a*uh[1][f], a*uh[2][f]};
-                        acc = acc + au;
-                    }
-                    for (label i = 0; i < e.outletCount[o]; ++i)
-                    {
-                        sumA += e.outletMagSf[o][static_cast<std::size_t>(i)];
-                    }
-                    v = vector{acc.x/sumA, acc.y/sumA, acc.z/sumA};
-                }
+                const vector v = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
+                                                           e.fraction[o], e.shift[o]);
                 inletFld = inletFld + v;
             }
             putURefValues(dbU_, e.offset, std::vector<vector>(static_cast<std::size_t>(e.count), inletFld),
@@ -11459,37 +11275,8 @@ SimplecSnGrad simplecSnGrad(
             }
             if (e.setAverage)
             {
-                // mappedPatchFieldBase.C:788-802, in face order as gSum's
-                vector num{0, 0, 0};
-                scalar den = 0;
-                for (std::size_t i = 0; i < n; ++i)
-                {
-                    num = vector{num.x + e.magSf[i]*v[i].x, num.y + e.magSf[i]*v[i].y, num.z + e.magSf[i]*v[i].z};
-                }
-                for (std::size_t i = 0; i < n; ++i)
-                {
-                    den += e.magSf[i];
-                }
-                const vector avg{num.x/den, num.y/den, num.z/den};
-                const scalar magAvg = std::sqrt(avg.x*avg.x + avg.y*avg.y + avg.z*avg.z);
-                const scalar magTarget = std::sqrt(e.average.x*e.average.x + e.average.y*e.average.y
-                                                   + e.average.z*e.average.z);
-                if (magAvg > 0.5*magTarget)
-                {
-                    const scalar f = magTarget/magAvg;
-                    for (vector& x : v)
-                    {
-                        x = vector{x.x*f, x.y*f, x.z*f};
-                    }
-                }
-                else
-                {
-                    const vector d{e.average.x - avg.x, e.average.y - avg.y, e.average.z - avg.z};
-                    for (vector& x : v)
-                    {
-                        x = vector{x.x + d.x, x.y + d.y, x.z + d.z};
-                    }
-                }
+                // mappedPatchFieldBase.C:788-802 (mapped::setAverage)
+                mapped::setAverage(v, e.magSf, e.average, false);
             }
             putURefValues(dbU_, e.offset, v, "mapped U values");
             if ((e.kind == Mapped2U::InternalValue || e.kind == Mapped2U::Pushed) && !unwritten)
@@ -11650,10 +11437,7 @@ SimplecSnGrad simplecSnGrad(
         mapped2Assigned_ = true;
     }
 
-    // mappedPatchBase's NEARESTPATCHFACE (mappedPatchBase.C:380-449): each face centre plus the offset (samplePoints,
-    // :1763-1795), and the face of samplePatch the boundary tree finds nearest to it. Ported where the sample lands on a
-    // face centre of samplePatch, which is then the nearest face at distance zero whatever the tree's order (the recycled
-    // inlet a length of channel away); a sample anywhere else, another sampleMode, region or offset form is refused by name
+    // mappedPatchBase's NEARESTPATCHFACE: mapped_patch_sampling.cuh's, shared with rhoCentralFoam's CUDA arm
     std::vector<label> DeviceSimpleSolver::nearestPatchFaces(
         const PrimitiveMesh& m,
         const FvGeometry& g,
@@ -11661,64 +11445,7 @@ SimplecSnGrad simplecSnGrad(
         const PatchInfo& info,
         const std::vector<FvPatch>& patches)
     {
-        const std::string who = "brae: mapped patch '" + p.name + "': ";
-        if (info.type != "mappedPatch")
-        {
-            throw std::runtime_error(who + "the mesh patch is `" + info.type + "`, not a mappedPatch, which its condition "
-                                     "needs (refCast<const mappedPatchBase>).");
-        }
-        if (info.mappedSampleMode != "nearestPatchFace")
-        {
-            throw std::runtime_error(who + "sampleMode `" + info.mappedSampleMode + "` is not ported for this condition: "
-                                     "only nearestPatchFace.");
-        }
-        if (!info.mappedSampleRegion.empty() && info.mappedSampleRegion != "region0")
-        {
-            throw std::runtime_error(who + "it samples region `" + info.mappedSampleRegion + "`; only the patch's own mesh "
-                                     "is ported.");
-        }
-        if (!info.mappedOther.empty() || (!info.mappedOffsetMode.empty() && info.mappedOffsetMode != "uniform"))
-        {
-            throw std::runtime_error(who + "`" + (info.mappedOther.empty() ? "offsetMode " + info.mappedOffsetMode
-                                                                            : info.mappedOther)
-                                     + "` is not ported: only a uniform `offset` (or none).");
-        }
-        const FvPatch* sp = nullptr;
-        for (const FvPatch& q : patches)
-        {
-            if (q.name == info.mappedSamplePatch)
-            {
-                sp = &q;
-            }
-        }
-        if (!sp)
-        {
-            throw std::runtime_error(who + "unable to find sample patch `" + info.mappedSamplePatch + "` (mappedPatchFieldBase"
-                                     ".C:707-714 stops there).");
-        }
-        const vector off = info.hasMappedOffset ? info.mappedOffset : vector{0, 0, 0};
-        std::vector<label> out(static_cast<std::size_t>(p.size), -1);
-        for (label i = 0; i < p.size; ++i)
-        {
-            const vector x = g.Cf()[p.start + i] + off;
-            for (label j = 0; j < sp->size; ++j)
-            {
-                const label f = sp->start + j;
-                const vector d{x.x - g.Cf()[f].x, x.y - g.Cf()[f].y, x.z - g.Cf()[f].z};
-                if (std::sqrt(dot(d, d)) <= 1e-9*std::sqrt(g.magSf()[f]))
-                {
-                    out[static_cast<std::size_t>(i)] = j;
-                }
-            }
-            if (out[static_cast<std::size_t>(i)] < 0)
-            {
-                throw std::runtime_error(who + "face " + std::to_string(i) + "'s sample point is not the centre of a face of `"
-                                         + sp->name + "`; the boundary tree's nearest-face search (mappedPatchBase.C:419-446) "
-                                         "is ported only there. Refused.");
-            }
-        }
-        (void)m;
-        return out;
+        return mapped::nearestPatchFaces(m, g, p, info, patches);
     }
 
     void DeviceSimpleSolver::setAdvectiveDdtScheme(const std::string& entry)
@@ -14568,49 +14295,12 @@ SimplecSnGrad simplecSnGrad(
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
         const std::vector<scalar> tb = Tb.host();
         const std::vector<scalar> phi = phiBnd_.host();
-        // OpenFOAM's SMALL for a double-precision scalar (doubleScalar.H)
-        const scalar small = 1.0e-15;
         for (const THeatAdditionPatch& e : tHeat_)
         {
-            const std::size_t o = static_cast<std::size_t>(e.outletOffset);
-            const std::size_t m = static_cast<std::size_t>(e.outletFaces);
-            scalar sumPhi = 0;
-            for (std::size_t i = 0; i < m; ++i)
-            {
-                sumPhi += phi[o + i];
-            }
-            scalar T = 0;
-            if (sumPhi > small)
-            {
-                scalar acc = 0;
-                for (std::size_t i = 0; i < m; ++i)
-                {
-                    acc += phi[o + i]*tb[o + i];
-                }
-                const scalar average = acc/sumPhi;
-                // gAverage(Cpf): the sum of the outlet's (constant) Cp over its faces, over their number
-                scalar sumCp = 0;
-                for (std::size_t i = 0; i < m; ++i)
-                {
-                    sumCp += tc_.Cp;
-                }
-                const scalar totalPhiCp = sumPhi*(sumCp/static_cast<scalar>(m));
-                T = std::min(std::max(average + e.Q/totalPhiCp, e.TMin), e.TMax);
-            }
-            else
-            {
-                scalar acc = 0;
-                scalar area = 0;
-                for (std::size_t i = 0; i < m; ++i)
-                {
-                    acc += e.outletMagSf[i]*tb[o + i];
-                }
-                for (std::size_t i = 0; i < m; ++i)
-                {
-                    area += e.outletMagSf[i];
-                }
-                T = acc/area;
-            }
+            // the outlet's (constant) Cp on each of its faces (mapped::heatAdditionT averages it as gAverage does)
+            const std::vector<scalar> cp(static_cast<std::size_t>(e.outletFaces), tc_.Cp);
+            const scalar T = mapped::heatAdditionT(phi, tb, e.outletOffset, e.outletFaces, e.outletMagSf, cp, e.Q, e.TMin,
+                                                   e.TMax);
             setFixedPatchT(static_cast<std::size_t>(e.bndOffset), std::vector<scalar>(static_cast<std::size_t>(e.nFaces), T));
         }
     }

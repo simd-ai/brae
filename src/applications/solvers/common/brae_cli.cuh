@@ -317,7 +317,8 @@ inline std::vector<Capability> capabilities()
         const bool synthetic = t == "turbulentDigitalFilterInlet" || t == "turbulentDFSEMInlet" || t == "turbulentInlet";
         if (synthetic) note = "on U only; refused by the other solvers and on any other field";
         // the mapped family: re-sampled by DeviceSimpleSolver, which runs these three solvers' default paths
-        // (unit MAP2: the mixed pair, the internal-value pair and mappedVelocityFlux too)
+        // (unit MAP2: the mixed pair, the internal-value pair and mappedVelocityFlux too), and by rhoCentralFoam's CUDA arm
+        // (rhoCentralMappedBCs.cuh)
         const bool mappedFamily = t == "mapped" || t == "mappedField" || t == "mappedFlowRate"
                                || t == "outletMappedUniformInlet" || t == "mappedMixed" || t == "mappedMixedField"
                                || t == "mappedFixedInternalValue" || t == "mappedFixedPushedInternalValue"
@@ -368,8 +369,9 @@ inline std::vector<Capability> capabilities()
                                      : rotatingPiov ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
                                      : advFamily ? "pimpleFoam interFoam rhoCentralFoam"
                                         : (synthetic ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
-                                                     : ((mappedFamily || wallFnScoped) ? "simpleFoam pimpleFoam rhoSimpleFoam"
-                                                                     : (heatAddition ? "rhoSimpleFoam"
+                                                     : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam"
+                                                                     : wallFnScoped ? "simpleFoam pimpleFoam rhoSimpleFoam"
+                                                                     : (heatAddition ? "rhoSimpleFoam rhoCentralFoam"
                                                                                      : ((thermal || maxwell)
                                                                                             ? "rhoSimpleFoam rhoCentralFoam"
                                                                                             : "all"))))),
@@ -941,10 +943,11 @@ inline int checkCommand(int argc, char** argv)
                                          || t.second == "mappedMixedField" || t.second == "mappedFixedInternalValue"
                                          || t.second == "mappedFixedPushedInternalValue"
                                          || t.second == "mappedVelocityFlux")
-                                        && ((app != "pimpleFoam" && app != "simpleFoam" && app != "rhoSimpleFoam")
+                                        && ((app != "pimpleFoam" && app != "simpleFoam" && app != "rhoSimpleFoam"
+                                             && app != "rhoCentralFoam")
                                             || field != "U"))
                                     || (t.second == "outletMappedUniformInletHeatAddition"
-                                        && (app != "rhoSimpleFoam" || field != "T"));
+                                        && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T"));
                 // the wall functions DeviceSimpleSolver's closures set: built only under its three drivers (WallFunctionScope)
                 const bool wallFnScoped = isDeviceSimpleWallFunction(t.second)
                                        && app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam"
@@ -968,8 +971,9 @@ inline int checkCommand(int argc, char** argv)
                                               : advPair ? " is ported for U under pimpleFoam and interFoam and for p under "
                                                           "rhoCentralFoam only"
                                               : advective ? " is ported for U under pimpleFoam only (the mapped family: "
-                                                            "simpleFoam, pimpleFoam and rhoSimpleFoam; the heat-addition "
-                                                            "inlet: T under rhoSimpleFoam; the synthetic-turbulence inlets: "
+                                                            "simpleFoam, pimpleFoam, rhoSimpleFoam and rhoCentralFoam; the "
+                                                            "heat-addition inlet: T under rhoSimpleFoam and rhoCentralFoam; "
+                                                            "the synthetic-turbulence inlets: "
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
                                               : coupledThermal ? " is ported under rhoSimpleFoam only (the coupled "

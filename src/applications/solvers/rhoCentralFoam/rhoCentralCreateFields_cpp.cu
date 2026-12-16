@@ -138,6 +138,18 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         }
     }
     evaluatePatches(pf.T, s.T, cs, s.TB);
+    // timeVaryingMappedFixedValue on U keeps the file's `value` until its first updateCoeffs, :232's (the dictionary
+    // constructor maps only without one, timeVaryingMappedFixedValueFvPatchField.C:69-76), and :221's fvc::grad(U) and the
+    // first step's fluxes read it; the CUDA arm sets the mapped values at :232 (rhoCentralMappedBCs.cuh). The class's
+    // control BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1 maps from the start
+    for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+    {
+        fvPatchField<vector>& b = *pf.U.boundary[pi];
+        if (dynamic_cast<TimeVaryingMappedPatchField<vector>*>(&b))
+        {
+            b.startFromValue();
+        }
+    }
     evaluatePatches(pf.U, s.U, cs, s.UB);
     for (label k = 0; k < cs.nB; ++k)   // a transform face's construction-time evaluate, in OpenFOAM's arithmetic
         if (cs.bUTransform[k]) s.UB[k] = transformPatchU(cs.bUTransform[k], cs.bUR[k], s.U[cs.bCell[k]], controlNone);
