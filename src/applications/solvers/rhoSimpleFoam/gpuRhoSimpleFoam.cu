@@ -174,8 +174,8 @@ int main(int argc, char** argv)
         // The ABSOLUTE time this run begins at. endTime is absolute too (OF's Time::run() tests
         // value() < endTime - 0.5*deltaT), so the run length is endTime - startTime -- see the loop.
         const scalar tStart = static_cast<scalar>(start.value);
-        // Neither this path nor its step maintains a per-step boundary (fixedMean, fanPressure: gpuPimpleFoam's collect*
-        // are not wired here) or evaluates an `expression` uniformValue on p; each would hold its file `value` for the
+        // Neither this path nor its step maintains a per-step boundary (fanPressure: gpuPimpleFoam's collect* are not
+        // wired here) or evaluates an `expression` uniformValue on p; each would hold its file `value` for the
         // whole run. Refused by name where the type still exists (frozen_bc_guard.cuh). The coded pair is maintained on
         // U, p, k and epsilon|omega (setupCodedBCs below, in rhoSimpleStep's momentum assembly, as gpuSimpleFoam's), and
         // refused on T, whose energy assembly runs no snippet. CONTROL BRAE_CONTROL_RHO_CODED_UNWIRED=1: refused on every
@@ -206,9 +206,22 @@ int main(int argc, char** argv)
                                   /*turbulentInletMaintained=*/true);
             // swirlFlowRateInletVelocity divides its normal velocity by rho_b at every updateCoeffs under this solver's
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
-            // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it
+            // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it.
+            // A fan on p: its jump at every pressure assembly and at pEqn.H:100-103's evaluate, from the mass flux over rho's
+            // patch value (DeviceSimpleSolver::computeFanJump, jumpPairRho). fanPressure is not: its p0 is never handed to
+            // this driver's solver (setFanPressure is gpuSimpleFoam's and gpuPimpleFoam's), so it is refused here by name
+            for (const auto& b : pFd.boundary)
+            {
+                if (b.type == "fanPressure")
+                {
+                    throw std::runtime_error(std::string("brae: ") + frozenWho + " builds p patch '" + b.name
+                                             + "' of type 'fanPressure' and never updates its p0 from the fan curve, "
+                                             "where OpenFOAM does at every updateCoeffs (fanPressureFvPatchScalarField.C:"
+                                             "148-221). Refusing rather than freezing the boundary.");
+                }
+            }
             refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/false,
-                                  /*fanMaintained=*/false, /*fixedMeanMaintained=*/true);
+                                  /*fanMaintained=*/true, /*fixedMeanMaintained=*/true);
             // ...and outletMappedUniformInletHeatAddition on T, updated at the EEqn (DeviceSimpleSolver::updateTHeatAddition);
             // the factory builds no other member of the family on a scalar
             refuseFrozenPerStepBC(TFd, "T", frozenWho, /*codedMaintained=*/false, /*fluxVelocityMaintained=*/false,
@@ -267,8 +280,8 @@ int main(int argc, char** argv)
         // updatePressureFamilyState), so the factory is told this driver builds them
         GeometricField<scalar> p = [&]()
         {
-            // ...and fixedJump and uniformJump on a cyclic pair (computeFanJump); porousBafflePressure's mass-flux form is
-            // refused by name at setCompressible
+            // ...and fan, fixedJump, uniformJump and porousBafflePressure on a cyclic pair (computeFanJump; what the mass
+            // flux needs of the last and the first is refused by name at setCompressible where it is not formed)
             PressureFamilyScope carried(carriesTotalPressurePsi | carriesRotatingTotalPressure | carriesSyringePressure
                                         | carriesPlenumPressure | carriesJumpCyclic, tStart);
             // ...and fixedMeanOutletInlet's refValue on p, updated with fixedMean's (setGenericUpdates)
@@ -355,10 +368,22 @@ int main(int argc, char** argv)
         // NaN and U 3.4e+10 after five iterations (Arrhenius 6304580). CONTROL BRAE_CONTROL_RHO_SEED_EMPTY_ZERO=1: the zeros,
         // as before.
         static const bool seedEmptyZero = std::getenv("BRAE_CONTROL_RHO_SEED_EMPTY_ZERO") != nullptr;
+        // ...and a coupled pair's faces take none: the flat boundary arrays run over the non-coupled patches only
+        // (buildDeviceBoundary), and a seed carrying the pair's faces too was the wrong size, so revalidateAfterThermo
+        // dropped it for thermo's rho(p_b, T_b) at the read state, which is not the registered rho the file holds (that
+        // is thermo.rho() of the EEqn before the last pressure solve, relaxed). MEASURED on the bc rows' rhoSimpleFoam
+        // fixedJump baffle restarted at step 10: the registered rho on the inlet was 1.15919535676 at step 11 against the
+        // file's and the continuous run's 1.15933350713 (1.2e-04), on the walls 1.5e-04 (Arrhenius 6798411). CONTROL
+        // BRAE_CONTROL_RHO_RESTART_RHO_BOUNDARY_THERMO=1: no seed, thermo's rho on the boundary, as before.
+        static const bool restartRhoBoundaryThermo = std::getenv("BRAE_CONTROL_RHO_RESTART_RHO_BOUNDARY_THERMO") != nullptr;
         if (haveRhoFile)
         {
             for (std::size_t pi = 0; pi < rhoIO.boundary.size(); ++pi)
             {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
                 const std::vector<scalar>& v = rhoIO.boundary[pi]->value();
                 if (fvp[pi].type == "empty" && !seedEmptyZero)
                 {
@@ -892,6 +917,33 @@ int main(int argc, char** argv)
                             ifPhi.size());
             }
         }
+        // a fan's or porousBafflePressure's `value` on its owner patch, which their constructors read (fanFvPatchField.C:
+        // 121-124, porousBafflePressureFvPatchField.C:78-84) and rho's start on the pair is formed from
+        // (DeviceSimpleSolver::revalidateAfterThermo)
+        {
+            std::vector<std::pair<label, std::vector<scalar>>> pStart;
+            for (const PatchFieldData<scalar>& pd : pFd.boundary)
+            {
+                if ((pd.type != "fan" && pd.type != "porousBafflePressure") || !pd.hasValue)
+                {
+                    continue;
+                }
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (fvp[pi].name != pd.name)
+                    {
+                        continue;
+                    }
+                    const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+                    std::vector<scalar> v = pd.valueUniform ? std::vector<scalar>(n, pd.uniformValue) : pd.values;
+                    if (v.size() == n)
+                    {
+                        pStart.push_back({static_cast<label>(pi), std::move(v)});
+                    }
+                }
+            }
+            solver.setJumpPairStartPressure(pStart);
+        }
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
         solver.setTime(tStart);   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
@@ -1236,7 +1288,7 @@ int main(int argc, char** argv)
         // E7: OF validates the turbulence model AFTER the thermo is constructed; brae's solver ctor did it
         // before, so correctNut ran against a placeholder inlet density. Redo it now that rho is real.
         mark__("pre-revalidate");
-        solver.revalidateAfterThermo(haveRhoFile ? &rhoBnd0 : nullptr);
+        solver.revalidateAfterThermo(haveRhoFile && !restartRhoBoundaryThermo ? &rhoBnd0 : nullptr);
 
         // What brae RESOLVED from the case, not what the dict says. A relaxation factor silently left at
         // 1.0 is invisible in the fields and fatal on a stiff case.
@@ -1312,6 +1364,14 @@ int main(int argc, char** argv)
         // can make different from controlDict's startTime.
         wc.setStartTime(tStart);
         const std::string wsrc = t0 + "/";
+        // The vol fields' digits: the case's writePrecision, which Time makes IOstream's default precision (TimeIO.C:
+        // 375-390), where it asks more than the 12 this writer always wrote. A restart reads them back: MEASURED on the bc
+        // rows' rhoSimpleFoam fixedJump baffle (writePrecision 17) restarted at step 10, U, p, T, rho, k, omega and nut were
+        // 1e-12 (relative L2) from the continuous run's at step 11, the 12 digits' rounding (Arrhenius 6798411). Under 12 it
+        // keeps 12, as before, where OpenFOAM writes fewer (etc/controlDict:37 its 6). CONTROL
+        // BRAE_CONTROL_RHO_WRITE_PRECISION_12=1: 12 whatever the case asks, as before.
+        static const bool writePrecision12 = std::getenv("BRAE_CONTROL_RHO_WRITE_PRECISION_12") != nullptr;
+        const int volPrecision = writePrecision12 ? 12 : std::max(12, controlDict.intOr("writePrecision", 12));
         auto writeTimeDir = [&](const std::string& tname, bool finalWrite)
         {
             const std::string outDir = caseDir + "/" + tname;
@@ -1346,9 +1406,9 @@ int main(int argc, char** argv)
             const auto amiT = solver.amiPatchValues(th.T, fvp);
             const auto amiRho = solver.amiPatchValues(th.rho, fvp);
             // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
-            auto codedU = codedMixedWriteEntries<vector>(solver, 0, 12);
+            auto codedU = codedMixedWriteEntries<vector>(solver, 0, volPrecision);
             // ...and fixedShearStress's tau (UPatchStateEntries)
-            for (const auto& se : solver.UPatchStateEntries(12))
+            for (const auto& se : solver.UPatchStateEntries(volPrecision))
             {
                 codedU[se.first] += se.second;
             }
@@ -1381,7 +1441,7 @@ int main(int argc, char** argv)
                     return u;
                 };
                 std::ostringstream os;
-                os << std::setprecision(12);
+                os << std::setprecision(volPrecision);
                 os << "        accommodationCoeff " << mp.accommodationCoeff << ";\n";
                 os << "        Uwall           ";
                 writeFieldValue(os, uniformOf(mp.Uwall), mp.Uwall.empty() ? vector{0, 0, 0} : mp.Uwall.front(), mp.Uwall);
@@ -1393,7 +1453,7 @@ int main(int argc, char** argv)
                 writeFieldValue(os, uniformScalar(vf), vf.empty() ? scalar(0) : vf.front(), vf);
                 codedU[mp.name] += os.str();
             }
-            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, 12, solver.UBoundary(), nullptr,
+            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, volPrecision, solver.UBoundary(), nullptr,
                           codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
             {
                 // a fixedFluxPressure patch writes the `gradient` constrainPressure last set, before its value
@@ -1421,21 +1481,21 @@ int main(int argc, char** argv)
                     pExtra[se.first] += se.second;
                 }
                 // ...and a codedMixed patch its state
-                for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, 12))
+                for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, volPrecision))
                 {
                     pExtra[ce.first] += ce.second;
                 }
-                // ...and a jump cyclic's patches (fixedJump, uniformJump) their own jump and evaluated value
-                // (writeJumpCyclicPatchEntry)
+                // ...and a jump cyclic's patches (fan, fixedJump, uniformJump, porousBafflePressure) their own jump and
+                // evaluated value (writeFanPatchEntry, writeJumpCyclicPatchEntry)
                 const auto fanP = solver.fanPatchValues(fvp);
-                writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, 12, solver.pBoundary(), nullptr,
+                writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, volPrecision, solver.pBoundary(), nullptr,
                               pExtra.empty() ? nullptr : &pExtra, nullptr, fanP.empty() ? nullptr : &fanP,
                               amiP.empty() ? nullptr : &amiP);
             }
             {
                 std::vector<scalar> Tout(nC);
                 th.T.copyTo(Tout);
-                writeVolField(wsrc + "T", outDir + "/T", Tout, fvp, 12, solver.TBoundary(), nullptr, nullptr, nullptr,
+                writeVolField(wsrc + "T", outDir + "/T", Tout, fvp, volPrecision, solver.TBoundary(), nullptr, nullptr, nullptr,
                               nullptr, amiT.empty() ? nullptr : &amiT);
             }
             {
@@ -1450,7 +1510,7 @@ int main(int argc, char** argv)
                 // the registered rho's patch values, which OpenFOAM writes (createFields.H:12-23, pEqn.H:105-110), not
                 // thermo's (registeredRhoBoundary). CONTROL BRAE_CONTROL_RHO_WRITE_THERMO_BOUNDARY=1: thermo's, as before.
                 static const bool rhoWriteThermo = std::getenv("BRAE_CONTROL_RHO_WRITE_THERMO_BOUNDARY") != nullptr;
-                writeVolField(wsrc + "T", outDir + "/rho", rhoOut, fvp, 12,
+                writeVolField(wsrc + "T", outDir + "/rho", rhoOut, fvp, volPrecision,
                               rhoWriteThermo ? solver.rhoBoundary() : solver.registeredRhoBoundary(), &rhoSpec, nullptr,
                               nullptr, nullptr, amiRho.empty() ? nullptr : &amiRho);
             }
@@ -1459,14 +1519,14 @@ int main(int argc, char** argv)
                 const auto amiK = solver.amiPatchValues(AmiF::k, fvp);
                 const auto amiE = solver.amiPatchValues(AmiF::eps, fvp);
                 const auto amiN = solver.amiPatchValues(AmiF::nut, fvp);
-                const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, 12);
-                const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, 12);
-                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, 12, solver.kBoundary(), nullptr,
+                const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, volPrecision);
+                const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, volPrecision);
+                writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, volPrecision, solver.kBoundary(), nullptr,
                               codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiK.empty() ? nullptr : &amiK);
                 // the 2nd turbulence scalar shares one slot: omega on kOmegaSST, epsilon on kEpsilon
-                writeVolField(wsrc + second, outDir + "/" + second, solver.eps(), fvp, 12, solver.epsBoundary(), nullptr,
+                writeVolField(wsrc + second, outDir + "/" + second, solver.eps(), fvp, volPrecision, solver.epsBoundary(), nullptr,
                               codedE.empty() ? nullptr : &codedE, nullptr, nullptr, amiE.empty() ? nullptr : &amiE);
-                writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, 12, solver.nutBoundary(), nullptr, nullptr,
+                writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, volPrecision, solver.nutBoundary(), nullptr, nullptr,
                               nullptr, nullptr, amiN.empty() ? nullptr : &amiN);
                 // alphat: the compressible eddy diffusivity is MUST_READ and AUTO_WRITE (EddyDiffusivity.C:72-86), so
                 // OpenFOAM writes it beside nut at every write, as the last correctNut left it (EddyDiffusivity.C:37-38):
@@ -1491,7 +1551,7 @@ int main(int argc, char** argv)
                     // wrote the template's (uniform 0): measured on the bc rows' cyclicAMI cut under RAS, 9.7e-01 on
                     // the pair against OpenFOAM's. CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: the template, as before
                     const auto amiAlphat = solver.amiPatchValues(th.alphat, fvp);
-                    writeVolField(wsrc + "alphat", outDir + "/alphat", alphatOut, fvp, 12, alphatB, nullptr, nullptr,
+                    writeVolField(wsrc + "alphat", outDir + "/alphat", alphatOut, fvp, volPrecision, alphatB, nullptr, nullptr,
                                   nullptr, nullptr, amiAlphat.empty() ? nullptr : &amiAlphat);
                 }
             }
@@ -1501,7 +1561,7 @@ int main(int argc, char** argv)
             // interpolate(rho*U)&Sf -- a DIFFERENT field from the corrected phi, which is exactly the
             // discrepancy the phi read was added to remove. Dimensions are the compressible MASS flux
             // [1 0 -1 0 0 0 0] (kg/s), not the incompressible volumetric default.
-            // 17 digits, not the 12 the vol fields use: this field is read back to seed a restart, so it
+            // 17 digits, whatever the vol fields use: this field is read back to seed a restart, so it
             // wants an exact double round-trip rather than display precision.
             // ...with the coupled pairs' face fluxes, which phi's coupled patches write as their `value` and the restart
             // above restores (none under BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT, as before)
