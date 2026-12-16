@@ -116,6 +116,16 @@ scalar reconstructLimiter(const std::string& stmt, const std::string& key, bool 
 // rhoE, e -- takes the constraint type there, calculatedFvPatchField or not).
 bool isTransformConstraint(const std::string& t) { return t == "symmetryPlane" || t == "symmetry" || t == "wedge"; }
 
+// the advective family on p (advectiveFvPatchField.C and the two classes derived from it): one update, its speed per
+// condition -- waveTransmissive phi_b/(rho_b |Sf|) + sqrt(gamma/psi_b) (waveTransmissiveFvPatchField.C:108-138), advective
+// phi_b/(rho_b |Sf|) (advectiveFvPatchField.C:151-167), acousticWaveTransmissive its constant advectiveSpeed
+// (acousticWaveTransmissiveFvPatchField.C:103-107) -- at p.correctBoundaryConditions() (rhoCentralFoam.C:287), the only
+// update of p's patches in the step (cs.wtFaces, deviceUpdateWaveTransmissive)
+bool isAdvectiveFamily(const std::string& t)
+{
+    return t == "waveTransmissive" || t == "advective" || t == "acousticWaveTransmissive";
+}
+
 // rhoCentralFoam's own conditions (applications/solvers/compressible/rhoCentralFoam/BCs, built into librhoCentralFoam)
 // and the nozzle boundaries milestone H ports here: not the shared factory's, built by this solver's own code
 bool isRhoCentralOwnType(const std::string& field, const std::string& t)
@@ -124,7 +134,7 @@ bool isRhoCentralOwnType(const std::string& field, const std::string& t)
     // keeps its own, sharedThermalT below)
     return (field == "U" && t == "maxwellSlipU")
         || (field == "T" && (t == "smoluchowskiJumpT" || t == "totalTemperature"))
-        || (field == "p" && t == "waveTransmissive");
+        || (field == "p" && isAdvectiveFamily(t));
 }
 
 // the factory's thermal conditions (isThermalPatchType) this solver takes from it: all but its own two
@@ -169,6 +179,16 @@ static bool sharedThermalT(const std::string& t)
 //   syringePressure, plenumPressure  p: fixedValues whose updateCoeffs advance a state on the patch's mass flux, phi
 //                   at :287 (syringePressureFvPatchScalarField.C:187-228, plenumPressureFvPatchScalarField.C:179-301),
 //                   set by the CUDA arm (cs.pfState); plenumPressure without `rho`, as a mass flux needs (:213-243)
+//   turbulentDFSEMInlet, turbulentDigitalFilterInlet, turbulentInlet  U: a fixedValue the file's `value` holds until
+//                   the first updateCoeffs of a time index, :232's U.correctBoundaryConditions() (nothing updates U's
+//                   patches before it in a step: :218's fvc::grad(U) reads them), which draws the index's value
+//                   (turbulentDFSEMInletFvPatchVectorField.C:873-984, turbulentDigitalFilterInletFvPatchField.C:376-403,
+//                   turbulentInletFvPatchField.C:149-189); every later update of the index keeps it. The CUDA arm draws
+//                   there (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh); the host reference refuses them
+//   atmBoundaryLayerInletVelocity  U: inletOutlet on `phi` whose refValue is the profile U(Cf) and whose valueFraction
+//                   starts at 1 (atmBoundaryLayerInletVelocityFvPatchVectorField.C:55-79), not inletOutlet's 0: switched
+//                   at :232 as inletOutlet is (:111-121), its faces starting ON (cs.bIoStartsOn). The factory refuses a
+//                   profile that varies in time, so the refValue it forms once is every update's
 //   outletInlet     p: inletOutlet's switch inverted, valueFraction = pos0(phi) on rhoCentralFoam's `phi`
 //                   (outletInletFvPatchField.C:114-127), at :287's p.correctBoundaryConditions(); constructed with
 //                   valueFraction 0 and the file's `value` (:64-85), as inletOutlet is, and switched where inletOutlet's
@@ -188,7 +208,9 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
             // directionMixed: refValue, refGradient and valueFraction fixed at construction, no updateCoeffs of its own
             // (directionMixedFvPatchField.C:73-87); every U.correctBoundaryConditions() only evaluates it, which the shared
             // boundary does per component (deviceVectorBoundaryArrays, a 0/1 diagonal valueFraction)
-            || t == "directionMixed";
+            || t == "directionMixed"
+            || t == "turbulentDFSEMInlet" || t == "turbulentDigitalFilterInlet" || t == "turbulentInlet"
+            || t == "atmBoundaryLayerInletVelocity";
     if (field == "p")
         return t == "totalPressure" || t == "freestreamPressure" || t == "uniformDensityHydrostaticPressure"
             || t == "uniformTotalPressure" || t == "rotatingTotalPressure" || t == "syringePressure"
@@ -203,7 +225,11 @@ std::string refusedSharedType(const std::string& t)
 {
     const struct { const char* type; const char* why; } table[] = {
         {"advective", "its refValue and valueFraction from the old-time patch values and the flux at every updateCoeffs "
-                      "(advectiveFvPatchField.C:171-319); this solver ports that update for waveTransmissive on p only"},
+                      "(advectiveFvPatchField.C:171-319); this solver makes that update on p only, at "
+                      "p.correctBoundaryConditions() (rhoCentralFoam.C:287), the one update of p's patches in its step"},
+        {"acousticWaveTransmissive", "advective's update with a constant speed (acousticWaveTransmissiveFvPatchField.C:"
+                                     "103-107), which this solver makes on p only, at p.correctBoundaryConditions() "
+                                     "(rhoCentralFoam.C:287)"},
         {"activeBaffleVelocity", "its updateCoeffs rescales the face areas of its wall and of its cyclic pair by the "
                                  "open fraction (activeBaffleVelocityFvPatchVectorField.C:214-286), a change of the "
                                  "mesh's geometry within the run; the factory refuses it on every solver"},
@@ -211,10 +237,6 @@ std::string refusedSharedType(const std::string& t)
                                               "pair by the open fraction (activePressureForceBaffleVelocityFvPatch"
                                               "VectorField.C:242-354), a change of the mesh's geometry within the "
                                               "run; the factory refuses it on every solver"},
-        {"atmBoundaryLayerInletVelocity", "an inletOutlet on phi in OpenFOAM (atmBoundaryLayerInletVelocityFvPatch"
-                                          "VectorField.C:62-79, 111-121) whose profile, initABL start and flux switch "
-                                          "this solver's inletOutlet switch does not carry; its row needs "
-                                          "atmBoundaryLayerInletK and Omega, which compressible RAS refuses"},
         {"calculated", "a primary field's calculated patch keeps whatever is assigned to it, and nothing in "
                        "rhoCentralFoam.C assigns U, p or T patches; its thermo.correct() branch is not verified"},
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
@@ -233,7 +255,43 @@ std::string refusedSharedType(const std::string& t)
                                           "pressure equation) never calls"},
         {"fixedMean", "the mean is re-imposed on the cells at every updateCoeffs (fixedMeanFvPatchField.C), which this "
                       "solver does not update"},
-        {"mapped", "the sampled values are re-mapped at every updateCoeffs, which this solver does not update"},
+        // The mapped family (unit MAP2). Each samples another patch at every updateCoeffs: on U at rhoCentralFoam.C:232's
+        // U.correctBoundaryConditions() and again in the viscous solve's fvMatrix, before the patches after it are
+        // evaluated, so the inlet reads the outlet's values as the previous evaluation left them. This solver's step
+        // (rhoCentralStep.cu, rhoCentralPatchUpdate.cuh) updates a face from its own patch's data only and carries no
+        // sampler of another patch; the mesh's mappedPatch is refused with these (below, where the mesh is read)
+        {"mapped", "the sampled patch's values re-mapped at every updateCoeffs (mappedFixedValueFvPatchField.C:114-135, "
+                   "mappedPatchFieldBase.C:696-724), at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the "
+                   "viscous solve; this solver's step updates a face from its own patch's data only and samples no "
+                   "other patch"},
+        {"mappedField", "the sampled patch's values re-mapped at every updateCoeffs (mappedFieldFvPatchField.C:167-187), "
+                        "at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the viscous solve; this solver's "
+                        "step samples no other patch"},
+        {"mappedFlowRate", "the sampled patch's flux re-read at every updateCoeffs (mappedFlowRateFvPatchVectorField.C:"
+                           "107-182), at U.correctBoundaryConditions() (rhoCentralFoam.C:232); this solver's step samples "
+                           "no other patch"},
+        {"outletMappedUniformInlet", "the outlet's flux-weighted mean re-read at every updateCoeffs "
+                                     "(outletMappedUniformInletFvPatchField.C:291-419), at the field's "
+                                     "correctBoundaryConditions(); this solver's step samples no other patch"},
+        {"mappedMixed", "refValue the sampled patch's cells and valueFraction its deltaCoeffs' weight at every "
+                        "updateCoeffs (mappedMixedFvPatchField.C:178-230), at U.correctBoundaryConditions() "
+                        "(rhoCentralFoam.C:232) and in the viscous solve; this solver's step samples no other patch"},
+        {"mappedMixedField", "refValue the sampled patch's cells at every updateCoeffs (mappedMixedFieldFvPatchField.C:"
+                             "136-173), at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the viscous "
+                             "solve; this solver's step samples no other patch"},
+        {"mappedFixedInternalValue", "the sampled patch's cells written into this patch's cells at every updateCoeffs "
+                                     "(mappedFixedInternalValueFvPatchField.C:98-184), after :227's rhoU solve has set "
+                                     "them; this solver's step samples no other patch and writes no cell from a patch"},
+        {"mappedFixedPushedInternalValue", "its patch values pushed into its cells at every updateCoeffs "
+                                           "(mappedFixedPushedInternalValueFvPatchField.C:98-111), after :227's rhoU "
+                                           "solve has set them; this solver's step writes no cell from a patch"},
+        {"mappedVelocityFlux", "U and phi both copied from the sampled patch at every updateCoeffs "
+                               "(mappedVelocityFluxFixedValueFvPatchField.C:141-229); rhoCentralFoam's phi is the "
+                               "Kurganov-Tadmor flux it rebuilds at :195, and this solver's step samples no other patch"},
+        {"outletMappedUniformInletHeatAddition", "T the outlet's flux-weighted mean plus Q/(sum(phi) Cp) at every "
+                                                 "updateCoeffs (outletMappedUniformInletHeatAdditionFvPatchField.C:"
+                                                 "123-188), through e's Tw.evaluate() at rhoCentralFoam.C:265; this "
+                                                 "solver's step samples no other patch"},
         {"fixedMeanOutletInlet", "its refValue is the cells' values held to an area-weighted mean at every updateCoeffs "
                                  "(fixedMeanOutletInletFvPatchField.C:107-136), on T through mixedEnergy's Tw.evaluate(), "
                                  "which this solver does not update"},
@@ -243,11 +301,9 @@ std::string refusedSharedType(const std::string& t)
                         ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
         {"permeableAlphaPressureInletOutletVelocity", "its refValue from phi at every updateCoeffs, which this solver "
                                                       "does not update"},
-        {"timeVaryingMappedFixedValue", "the boundary data is interpolated in time at every updateCoeffs, which this "
-                                        "solver does not update"},
-        {"turbulentDFSEMInlet", "a new value at every time index, which this solver does not draw"},
-        {"turbulentDigitalFilterInlet", "a new value at every time index, which this solver does not draw"},
-        {"turbulentInlet", "a new value at every time index, which this solver does not draw"},
+        {"timeVaryingMappedFixedValue", "the boundary data is interpolated in the run's time at every updateCoeffs "
+                                        "(timeVaryingMappedFixedValueFvPatchField.C:171-190, MappedFile.C:655-757), "
+                                        "which this solver's step does not re-evaluate"},
         {"partialSlip", "a transform condition, lerp((I - nn) & U_c, refValue, valueFraction) at every evaluate "
                         "(partialSlipFvPatchField.C:160-184); this solver's slip transform (bUTransform) is the mirror "
                         "of symmetry and slip only, and its partial form is maxwellSlipU's own"},
@@ -381,11 +437,35 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
             {
                 if (!d->advFieldName.empty() && d->advFieldName != "p")
                     refuse(w + " on field `" + d->advFieldName + "`; this stage ports waveTransmissive on p.");
-                if (d->flowRateRhoName != "rho")
-                    refuse(w + " with rho `" + d->flowRateRhoName + "`; this stage divides phi by rhoCentralFoam's rho.");
-                if (d->advLInf > 0 && !d->hasAdvFieldInf)
-                    refuse(w + " with lInf and no fieldInf (advectiveFvPatchField.C requires fieldInf with lInf).");
+                // gamma is required (waveTransmissiveFvPatchField.C:77, dict.get): the reader's default 1 would stand in
+                // for the case's gas
+                if (!d->gammaGiven)
+                    refuse(w + " without `gamma`, which OpenFOAM requires (waveTransmissiveFvPatchField.C:77).");
             }
+        }
+        // the advective family's own entries (advectiveFvPatchField.C:77-115, read by all three): rho where phi is a mass
+        // flux (:156-162; acousticWaveTransmissive reads no flux, acousticWaveTransmissiveFvPatchField.C:103-107), lInf
+        // with its required fieldInf and not negative (:101-114), and the `value` this solver starts the patch from
+        // (rhoCentralCreateFields_cpp.cu, asBuilt), where OpenFOAM without one extrapolates the cells (:91-95)
+        if (isAdvectiveFamily(type) && field == "p")
+        {
+            const std::string w = field + " patch '" + p.name + "' is `" + type + "`";
+            if (type != "acousticWaveTransmissive" && d->phiName != "phi")
+                refuse(w + " on `phi " + d->phiName + "`; this stage reads rhoCentralFoam's mass flux `phi`.");
+            if (type != "acousticWaveTransmissive" && d->flowRateRhoName != "rho")
+                refuse(w + " with rho `" + d->flowRateRhoName + "`; this stage divides phi by rhoCentralFoam's rho.");
+            if (type == "acousticWaveTransmissive" && !d->hasAdvSpeed)
+                refuse(w + " without `advectiveSpeed`, which OpenFOAM requires "
+                       "(acousticWaveTransmissiveFvPatchField.C:73).");
+            const bool hasLInf = d->advLInf > -1e299;
+            if (hasLInf && !d->hasAdvFieldInf)
+                refuse(w + " with lInf and no fieldInf (advectiveFvPatchField.C:101-103 requires fieldInf with lInf).");
+            if (hasLInf && d->advLInf < 0)
+                refuse(w + " with lInf < 0, which OpenFOAM stops on (\"unphysical lInf specified (lInf < 0)\", "
+                       "advectiveFvPatchField.C:105-113).");
+            if (!d->hasValue)
+                refuse(w + " without `value`. OpenFOAM then starts the patch from its cells (extrapolateInternal, "
+                       "advectiveFvPatchField.C:91-95); this solver starts it from the written value only.");
         }
         if (type == "outletInlet")
         {
@@ -832,12 +912,21 @@ Case readRhoCentralCase(const std::string& caseDir)
     cs.g.build(cs.m);
     cs.patches = buildPatches(cs.m, cs.g);
     for (const FvPatch& p : cs.patches)
+    {
+        // a mapped mesh patch only carries the sampling geometry of the mapped family's conditions, which
+        // refusedSharedType refuses on every field here: name it, rather than call it a coupled patch
+        if (p.type == "mappedPatch" || p.type == "mappedWall")
+            refuse("mesh patch '" + p.name + "' is of type `" + p.type + "`, the sampling geometry of the mapped "
+                   "conditions (mappedPatchBase.C). Their updateCoeffs samples another patch at every "
+                   "correctBoundaryConditions() (rhoCentralFoam.C:232, 265) and this solver's step samples no other "
+                   "patch (rhoCentralControls.cu, refusedSharedType).");
         if (p.type != "patch" && p.type != "wall" && p.type != "empty" && !isTransformConstraint(p.type))
             refuse("mesh patch '" + p.name + "' is of type `" + p.type + "`. This stage runs patch, wall, empty, "
                    "symmetryPlane, symmetry and wedge patches; cyclic, cyclicAMI and processor patches are not "
                    "ported: on a coupled face OpenFOAM's directed interpolate(vf, pos|neg) (directionInterpolate.H) "
                    "and the limiters' gradients take the neighbour cell across the pair, and rhoCentralFoam's flux "
                    "assembly (rhoCentralFlux.cu) carries no coupled face (ARCHITECTURE.md sec. 5c).");
+    }
     cs.sd  = solutionDirections(cs.patches);
     cs.nC  = cs.m.nCells();
     cs.nIF = cs.m.nInternalFaces();
@@ -921,6 +1010,7 @@ Case readRhoCentralCase(const std::string& caseDir)
     cs.bUTransform.assign(cs.nB, transformNone);
     cs.bUR.assign(cs.nB, tensor{1, 0, 0, 0, 1, 0, 0, 0, 1});
     cs.bInletOutlet.assign(cs.nB, 0);
+    cs.bIoStartsOn.assign(cs.nB, 0);
     label k0 = 0;
     for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
     {
@@ -1057,15 +1147,19 @@ Case readRhoCentralCase(const std::string& caseDir)
                 }
                 cs.pfState.push_back(st);
             }
-            if (ptypes[pi] == "waveTransmissive")
+            if (isAdvectiveFamily(ptypes[pi]))
             {
                 const PatchFieldData<scalar>* d = findPatchEntry(pfd, p);
+                // the speed's form (deviceUpdateWaveTransmissive): 0 waveTransmissive, 1 advective, 2 acousticWaveTransmissive
+                const label kind = ptypes[pi] == "waveTransmissive" ? 0 : (ptypes[pi] == "advective" ? 1 : 2);
                 for (label i = 0; i < p.size; ++i)
                 {
                     cs.wtFaces.push_back(k0 + i);
                     cs.wtFieldInf.push_back(d->advFieldInf);
                     cs.wtLInf.push_back(d->advLInf);
                     cs.wtGamma.push_back(d->gammaTP);
+                    cs.wtKind.push_back(kind);
+                    cs.wtSpeed.push_back(d->advSpeed);
                 }
             }
             // maxwellSlipU (maxwellSlipUFvPatchVectorField.C:77-117): accommodationCoeff (0 < |a| <= 2, OpenFOAM's
@@ -1193,6 +1287,8 @@ Case readRhoCentralCase(const std::string& caseDir)
                        "this port forms the volumetric rate only.");
             cs.frU = true;
         }
+        cs.turbulentInletU = cs.turbulentInletU || Ut == "turbulentDFSEMInlet" || Ut == "turbulentDigitalFilterInlet"
+                          || Ut == "turbulentInlet";
         cs.Tgradient = cs.Tgradient || Ttypes[pi] == "fixedGradient";
         // the thermal conditions are mixed on T between updates, inletOutletTotalTemperature an inletOutlet
         const bool thermalT = sharedThermalT(Ttypes[pi]);
@@ -1211,7 +1307,7 @@ Case readRhoCentralCase(const std::string& caseDir)
         }
         cs.fsU = cs.fsU || Ut == "freestreamVelocity";
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
-        const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream",
+        const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream" || Ut == "atmBoundaryLayerInletVelocity",
                             ptypes[pi] == "inletOutlet" || ptypes[pi] == "outletInlet",
                             Ttypes[pi] == "inletOutlet" || thermalIo};
         cs.ioU = cs.ioU || io[0];
@@ -1221,6 +1317,7 @@ Case readRhoCentralCase(const std::string& caseDir)
         {
             const label k = k0 + i;
             cs.bInletOutlet[k] = (io[0] || io[1] || io[2]) ? 1 : 0;
+            cs.bIoStartsOn[k] = (Ut == "atmBoundaryLayerInletVelocity") ? 1 : 0;
             cs.bRhoConstraint[k] = isTransformConstraint(p.type) ? 1 : 0;
             cs.bTseedOwn[k] = (isTransformConstraint(Ttypes[pi]) || Ttypes[pi] == "slip") ? 1 : 0;
             if (Ut == "wedge")
@@ -1259,11 +1356,25 @@ Case readRhoCentralCase(const std::string& caseDir)
                 refuse("patch '" + cs.patches[pi].name + "' (U " + Utypes[pi] + ", p " + ptypes[pi] + ") on a moving "
                        "mesh: the value or valueFraction is formed from the patch normals as read; not ported with "
                        "mesh motion.");
-    // waveTransmissive's advective update has its own localEuler branch (advectiveFvPatchField.C: alpha from the
-    // patch's rDeltaT), which milestone H did not port
+    // the advective family's update has its own localEuler branch (advectiveFvPatchField.C:233-256, :289-306: alpha from
+    // the patch's rDeltaT), which milestone H did not port
     if (cs.lts && !cs.wtFaces.empty())
-        refuse("waveTransmissive with ddtSchemes localEuler: the advective boundary's local-time-step branch "
-               "(advectiveFvPatchField.C, rDeltaT on the patch) is not ported.");
+        refuse("waveTransmissive with ddtSchemes localEuler (or advective, or acousticWaveTransmissive): the advective "
+               "boundary's local-time-step branch (advectiveFvPatchField.C:233-256, rDeltaT on the patch) is not ported.");
+    // ...and takes its form from the scheme p's own name looks up, mesh.ddtScheme("p") (advectiveFvPatchField.C:180-183),
+    // which no term of rhoCentralFoam's builds: Euler's and CrankNicolson's form is ported (:209-220, :269-278);
+    // backward's reads p.oldTime().oldTime()'s patch values (:222-232), which this solver does not keep; any other scheme
+    // is OpenFOAM's FatalError (:257-265, :307-315)
+    if (!cs.lts && !cs.wtFaces.empty())
+    {
+        const std::string ddtP = schemeStatement(caseDir, "ddtSchemes", "p");
+        const std::string word = ddtP.substr(0, ddtP.find(' '));
+        if (word != "Euler" && word != "CrankNicolson")
+            refuse("waveTransmissive, advective or acousticWaveTransmissive on p under the ddt scheme `" + ddtP + "` (the "
+                   "entry p's name looks up). OpenFOAM's advective forms Euler, CrankNicolson, backward and localEuler "
+                   "and stops on any other (advectiveFvPatchField.C:257-265); this solver ports the Euler and "
+                   "CrankNicolson form only.");
+    }
     // mesh motion (milestone K) with what its port has not gated, by name
     if (cs.motion)
     {
@@ -1282,7 +1393,7 @@ Case readRhoCentralCase(const std::string& caseDir)
             refuse("a RAS model on a moving mesh is not ported (the wall distance and the closure's geometry are "
                    "built once).");
         if (!cs.wtFaces.empty())
-            refuse("waveTransmissive on a moving mesh is not ported.");
+            refuse("waveTransmissive, advective or acousticWaveTransmissive on a moving mesh is not ported.");
     }
     return cs;
 }

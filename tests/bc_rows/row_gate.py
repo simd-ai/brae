@@ -70,11 +70,28 @@ def say(what, ok, figure=''):
         failures += 1
 
 
+# time() pinned in both codes, for a row whose condition seeds its generator from the clock (the spec's `time_pin`, a
+# reason); set by main(), empty for every other row
+PIN_ENV = {}
+
+
+def pin_clock(W):
+    """build tests/time_pin.c and preload it into OpenFOAM and brae alike, as tests/pimple_dfm_inlet_vs_openfoam.sh does.
+    A container takes APPTAINERENV_<name> (SINGULARITYENV_<name>) as <name>; the host's LD_PRELOAD does not reach it"""
+    so = os.path.join(W, 'time_pin.so')
+    r = subprocess.run(['gcc', '-shared', '-fPIC', '-O2', '-o', so, os.path.join(ROOT, 'tests', 'time_pin.c')],
+                       stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return False
+    PIN_ENV.update(LD_PRELOAD=so, APPTAINERENV_LD_PRELOAD=so, SINGULARITYENV_LD_PRELOAD=so, BRAE_TIME_PIN='1764600000')
+    return True
+
+
 def foam(case, *commands, log):
     """run OpenFOAM commands in the case, in OpenFOAM's environment; True when every one exits 0"""
     script = 'source "%s" > /dev/null 2>&1; cd "%s" || exit 1; %s' % (
         OFBASHRC, case, ' && '.join('%s > %s.log 2>&1' % (c, c.split()[0]) for c in commands))
-    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL)
+    r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=dict(os.environ, **PIN_ENV))
     if r.returncode != 0:
         tail = ''
         for c in commands:
@@ -97,6 +114,7 @@ def brae(case, log):
     env = {k: v for k, v in os.environ.items() if k not in rows.CASE_SOLVER_VARS}
     if CASE_SOLVER_VAR:
         env[CASE_SOLVER_VAR] = '1'
+    env.update(PIN_ENV)
     r = subprocess.run(['bash', '-c', script], stdin=subprocess.DEVNULL, env=env)
     if r.returncode != 0:
         text = open(os.path.join(case, 'brae.log'), errors='replace').read()
@@ -230,6 +248,12 @@ def main():
     if fx['app'] != spec['solver']:
         print('FAIL: the fixture runs %s, the row is %s' % (fx['app'], spec['solver']))
         return 1
+    if spec.get('time_pin'):
+        if not pin_clock(W):
+            print('FAIL: building the time() pin (tests/time_pin.c)')
+            return 1
+        print('   both codes run with time() pinned at %s (tests/time_pin.c): %s'
+              % (PIN_ENV['BRAE_TIME_PIN'], spec['time_pin']))
     write_at = [steps] + ([restart] if restart else [])
     t_end = time_name(fx, steps, dt)
     for arm in spec['arms']:

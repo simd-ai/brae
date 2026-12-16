@@ -4649,6 +4649,11 @@ private:
 // dictionary constructor's state (.C:77-115): the value read, or the face cells without one, refValue = that value, refGrad 0 and
 // valueFraction 0. A velocity on gpuPimpleFoam is the one ported use; the factory refuses it on any other field, and the
 // drivers that do not maintain it refuse it by name (frozen_bc_guard.cuh).
+// acousticWaveTransmissive (acousticWaveTransmissiveFvPatchField.C) is this class with a constant speed: its advectionSpeed()
+// is the `advectiveSpeed` entry on every face (.C:103-107), its updateCoeffs advective's. constantSpeed() says which.
+// interFoam's patches are updated on the host (its U hook): updateFromFlux keeps the flux the patch would look up,
+// keepOldTimeValues the old-time level at the top of a step, and updateAdvectiveCoeffs forms refValue and valueFraction
+// from them as the device kernel does (advectiveUpdateKernel), Euler's form only (the driver refuses the others).
 template <typename T>
 class AdvectivePatchField : public MixedPatchField<T>
 {
@@ -4657,13 +4662,82 @@ public:
         const FvPatch& p,
         std::vector<T> readValue,
         scalar lInf,
-        T fieldInf)
+        T fieldInf,
+        bool constantSpeed = false,
+        scalar speed = 0)
         : MixedPatchField<T>(p, /*uniform=*/false, T{}, readValue, /*velocitySign=*/true, /*freestream=*/false, readValue),
           lInf_(lInf),
           fieldInf_(fieldInf),
+          constantSpeed_(constantSpeed),
+          speed_(speed),
           extrapolatePending_(readValue.size() != static_cast<std::size_t>(p.size))
     {
         this->vf_.assign(p.size, 0.0);
+    }
+    // acousticWaveTransmissive: its advectionSpeed() is advectiveU_ on every face, the flux unread
+    // (acousticWaveTransmissiveFvPatchField.C:103-107)
+    bool constantSpeed() const
+    {
+        return constantSpeed_;
+    }
+    scalar advectiveSpeed() const
+    {
+        return speed_;
+    }
+    // the flux on the patch as OpenFOAM's advectionSpeed() would look it up (advectiveFvPatchField.C:153-154), handed over
+    // by the driver (pushFluxToPatches)
+    void updateFromFlux(const std::vector<scalar>& phip) override
+    {
+        phiB_ = phip;
+    }
+    // field.oldTime().boundaryField()[patchi] (.C:186-191, :275): the patch values as the step starts, which the driver
+    // takes at the top of each time step, before any update of the step
+    void keepOldTimeValues()
+    {
+        old_ = this->value();
+    }
+    // updateCoeffs on the host, Euler's (and CrankNicolson's) form (.C:195-220, :269-278): w = max(advectionSpeed, 0),
+    // alpha = w*deltaT*deltaCoeffs, then refValue and valueFraction, with the relaxation towards fieldInf where lInf > 0.
+    // A volumetric flux only: the driver that calls it (interFoam's) has no mass-flux U patch. lInfIgnored is the lInf
+    // arm's fail-proof (BRAE_CONTROL_ADVECTIVE_LINF_IGNORED)
+    void updateAdvectiveCoeffs(
+        scalar deltaT,
+        bool lInfIgnored)
+    {
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (old_.size() != n)
+        {
+            throw std::runtime_error("brae: advective patch '" + this->patch_.name + "' reached its update before the "
+                                     "step's old-time patch values were kept (keepOldTimeValues)");
+        }
+        if (!constantSpeed_ && phiB_.size() != n)
+        {
+            throw std::runtime_error("brae: advective patch '" + this->patch_.name + "' reached its update with no flux "
+                                     "(updateFromFlux)");
+        }
+        std::vector<T> ref(n);
+        std::vector<scalar> vf(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const scalar speed = constantSpeed_ ? speed_ : phiB_[i]/this->patch_.magSf[i];
+            const scalar w = (speed > scalar(0)) ? speed : scalar(0);
+            const scalar wdt = w*deltaT;
+            const scalar alpha = wdt*this->patch_.deltaCoeffs[i];
+            if (lInf_ > 0 && !lInfIgnored)
+            {
+                const scalar k = wdt/lInf_;
+                const T kf = k*fieldInf_;
+                ref[i] = (old_[i] + kf)/(1.0 + k);
+                vf[i] = (1.0 + k)/((1.0 + alpha) + k);
+            }
+            else
+            {
+                ref[i] = old_[i];
+                vf[i] = 1.0/(1.0 + alpha);
+            }
+        }
+        this->setRefValues(ref);
+        this->setValueFraction(vf);
     }
     // -GREAT (-1e+15, doubleScalar.H:58) when the entry is absent (.C:89), which is no relaxation (`if (lInf_ > 0)`)
     scalar lInf() const
@@ -4708,13 +4782,18 @@ public:
 private:
     scalar lInf_;
     T      fieldInf_;
+    bool   constantSpeed_ = false;
+    scalar speed_ = 0;
     bool   extrapolatePending_ = false;
+    std::vector<scalar> phiB_;
+    std::vector<T>      old_;
 };
 
 // turbulentDigitalFilterInlet on a velocity (turbulentDigitalFilterInletFvPatchField.C): a fixedValue holding the value
 // read until its first updateCoeffs, which initialises the generator (the box, its AMI) and then, at each new time index,
 // replaces the value with the generator's (cpu::dfm::Generator). The driver calls it at the momentum assembly, where
-// OpenFOAM's U boundary updates first in a step. Only gpuPimpleFoam does; the others refuse it (frozen_bc_guard.cuh).
+// OpenFOAM's U boundary updates first in a step: DeviceSimpleSolver (pimpleFoam, simpleFoam, rhoSimpleFoam's default path),
+// interFoam's loops and rhoCentralFoam's CUDA arm (TurbulentInletDraws); any other driver refuses it (frozen_bc_guard.cuh).
 class TurbulentDigitalFilterInletPatchField : public FixedValuePatchField<vector>
 {
 public:
@@ -4745,7 +4824,7 @@ private:
 
 // turbulentDFSEMInlet (turbulentDFSEMInletFvPatchVectorField.C): a fixedValue holding the value read until its first
 // updateCoeffs, which seeds the eddies (cpu::dfsem::Generator); each new time index then convects them and replaces the value.
-// Driven by gpuPimpleFoam at the momentum assembly, as the digital-filter inlet is; refused elsewhere (frozen_bc_guard.cuh).
+// Driven where the digital-filter inlet is, at the same point; refused elsewhere (frozen_bc_guard.cuh).
 class TurbulentDFSEMInletPatchField : public FixedValuePatchField<vector>
 {
 public:
@@ -4774,8 +4853,8 @@ private:
 
 // turbulentInlet on a vector field (turbulentInletFvPatchField.C; named apart from TurbulentInletPatchField, brae's class for
 // the RAS intensity and mixing-length inlets): a fixedValue whose updateCoeffs, once a time index, blends
-// the value it holds towards referenceField plus a random fluctuation (cpu::turbulentInlet::State). Driven by gpuPimpleFoam
-// at the momentum assembly, as the DFSEM inlet is; refused elsewhere (frozen_bc_guard.cuh).
+// the value it holds towards referenceField plus a random fluctuation (cpu::turbulentInlet::State). Driven where the DFSEM
+// inlet is, at the same point; refused elsewhere (frozen_bc_guard.cuh).
 class TurbulentFluctuationInletPatchField : public FixedValuePatchField<vector>
 {
 public:
@@ -4927,6 +5006,166 @@ public:
 
 private:
     std::vector<Outlet> outlets_;
+};
+
+// mappedMixed (mappedMixedFvPatchField, TypeName "mappedMixed") and mappedMixedField (mappedMixedFieldFvPatchField,
+// TypeName "mappedMixedField") on U: a mixed condition whose updateCoeffs sets refValue to the sampled patch's cells
+// (mappedPatchFieldBase::mappedInternalField, mappedPatchFieldBase.C:819-850), refGrad to zero and valueFraction to
+// nbrKDelta/(nbrKDelta + myKDelta), each side's patch deltaCoeffs times the weight field's cells when one is named
+// (mappedPatchFieldBase.C:889-940; mappedMixedFvPatchField.C:178-215, mappedMixedFieldFvPatchField.C:136-173). The two
+// differ in where the sampling comes from (the mesh patch, a mappedPatch; or the condition's own dictionary) and in their
+// construction: mappedMixed reads `value` and keeps it, taking refValue = value, refGrad 0 and valueFraction 1 unless the
+// file carries mixed's three entries (mappedMixedFvPatchField.C:73-89); mappedMixedField is mixed's dictionary
+// constructor, the three entries required and the value their blend with the cells (mixedFvPatchField.C:113-137). The
+// solver resolves the sampled faces and makes the update (DeviceSimpleSolver::updateMapped2U).
+class MappedMixedPatchField : public MixedPatchField<vector>
+{
+public:
+    MappedMixedPatchField(
+        const FvPatch& p,
+        std::vector<vector> refValue,
+        std::vector<vector> readValue,
+        std::vector<scalar> valueFraction,
+        bool ownSampling,
+        MappedSampling sampling,
+        std::string weightField)
+        : MixedPatchField<vector>(p, /*uniform=*/false, vector{0, 0, 0}, std::move(refValue), /*velocitySign=*/true,
+                                  /*freestream=*/false, std::move(readValue)),
+          ownSampling_(ownSampling),
+          sampling_(std::move(sampling)),
+          weightField_(std::move(weightField))
+    {
+        if (ownSampling_)
+        {
+            // mixed's dictionary constructor evaluates at once (mixedFvPatchField.C:129-136): the blend at the first
+            // evaluate with cells
+            this->setValueFraction(std::move(valueFraction));
+        }
+        else
+        {
+            // mappedMixed's keeps the file's value (readValueEntry MUST_READ, no evaluate)
+            this->vf_ = std::move(valueFraction);
+        }
+    }
+    bool ownSampling() const
+    {
+        return ownSampling_;
+    }
+    const MappedSampling& sampling() const
+    {
+        return sampling_;
+    }
+    const std::string& weightField() const
+    {
+        return weightField_;
+    }
+    // the sampled patch's state is the solver's; a topological change would need it re-resolved
+    bool autoMapComplete() const override
+    {
+        return false;
+    }
+
+private:
+    bool           ownSampling_ = false;
+    MappedSampling sampling_;
+    std::string    weightField_;
+};
+
+// mappedFixedInternalValue (mappedFixedInternalValueFvPatchField) and mappedFixedPushedInternalValue
+// (mappedFixedPushedInternalValueFvPatchField) on U: mapped's update (mappedFixedValueFvPatchField.C:114-135), after which
+// the first writes the sampled patch's cells into this patch's own cells (mappedFixedInternalValueFvPatchField.C:98-183,
+// nearestCell a fatal error there) and the second this patch's new values into them
+// (mappedFixedPushedInternalValueFvPatchField.C:98-111). An internal-field write from a boundary update: the solver makes
+// both at U's updateCoeffs (DeviceSimpleSolver::updateMapped2U)
+class MappedInternalValuePatchField : public MappedFixedValuePatchField
+{
+public:
+    MappedInternalValuePatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals,
+        bool setAverage,
+        vector average,
+        bool pushed)
+        : MappedFixedValuePatchField(p, uniform, uval, std::move(vals), setAverage, average),
+          pushed_(pushed)
+    {
+    }
+    // true: mappedFixedPushedInternalValue (the patch's own values pushed); false: mappedFixedInternalValue (the sampled
+    // patch's cells)
+    bool pushed() const
+    {
+        return pushed_;
+    }
+
+private:
+    bool pushed_ = false;
+};
+
+// mappedVelocityFlux (mappedVelocityFluxFixedValueFvPatchField, TypeName "mappedVelocityFlux"): a fixedValue U whose
+// updateCoeffs takes the sampled patch's U values and overwrites this patch's face flux with the sampled patch's
+// (mappedVelocityFluxFixedValueFvPatchField.C:141-229). The mesh patch must be a mappedPatch, not in nearestCell mode
+// (.C:89-120); the solver resolves the sampled faces and makes the update (DeviceSimpleSolver::updateMapped2U)
+class MappedVelocityFluxPatchField : public FixedValuePatchField<vector>
+{
+public:
+    MappedVelocityFluxPatchField(
+        const FvPatch& p,
+        bool uniform,
+        vector uval,
+        std::vector<vector> vals)
+        : FixedValuePatchField<vector>(p, uniform, uval, std::move(vals))
+    {
+    }
+};
+
+// outletMappedUniformInletHeatAddition (outletMappedUniformInletHeatAdditionFvPatchField, src/thermoTools) on T: a
+// fixedValue whose updateCoeffs sets the patch uniform to the outlet's flux-weighted mean T plus Q/(sum(phi)
+// average(Cp)), clamped to [TMin, TMax], or to the outlet's area-weighted mean T when its net flux is not above SMALL
+// (.C:123-188). Carried with Q a constant; the solver makes the update where the energy equation's fvMatrix constructor
+// evaluates T's patch (DeviceSimpleSolver::updateTHeatAddition)
+class OutletHeatAdditionPatchField : public FixedValuePatchField<scalar>
+{
+public:
+    OutletHeatAdditionPatchField(
+        const FvPatch& p,
+        bool uniform,
+        scalar uval,
+        std::vector<scalar> vals,
+        std::string outletPatch,
+        scalar Q,
+        scalar TMin,
+        scalar TMax)
+        : FixedValuePatchField<scalar>(p, uniform, uval, std::move(vals)),
+          outletPatch_(std::move(outletPatch)),
+          Q_(Q),
+          TMin_(TMin),
+          TMax_(TMax)
+    {
+    }
+    const std::string& outletPatch() const
+    {
+        return outletPatch_;
+    }
+    scalar Q() const
+    {
+        return Q_;
+    }
+    scalar TMin() const
+    {
+        return TMin_;
+    }
+    scalar TMax() const
+    {
+        return TMax_;
+    }
+
+private:
+    std::string outletPatch_;
+    scalar      Q_ = 0;
+    scalar      TMin_ = 0;
+    scalar      TMax_ = 5000;
 };
 
 // The two RAS inlets that derive from inletOutlet in OpenFOAM and recompute their refValue every
@@ -7443,7 +7682,7 @@ inline std::vector<std::pair<std::string, std::string>>& builtExprPatches()
 inline const std::vector<std::string>& patchFieldTypeNames()
 {
     static const std::vector<std::string> names = {
-        "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
+        "acousticWaveTransmissive", "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "exprFixedValue", "exprMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
@@ -7500,6 +7739,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "compressible::thermalBaffle1D<hConstSolidThermoPhysics>", "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
         "compressible::turbulentTemperatureCoupledBaffleMixed", "compressible::turbulentTemperatureRadCoupledMixed",
         "humidityTemperatureCoupledMixed", "outletMachNumberPressure", "supersonicFreestream", "fixedRho",
+        // ...and its other members (unit MAP2): the mixed pair, the two internal-value types and mappedVelocityFlux on U,
+        // the heat-addition inlet on T
+        "mappedMixed", "mappedMixedField", "mappedFixedInternalValue", "mappedFixedPushedInternalValue",
+        "mappedVelocityFlux", "outletMappedUniformInletHeatAddition",
     };
     return names;
 }
@@ -7604,39 +7847,12 @@ std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFie
     return f;
 }
 
-// The factory's refusal of a type outside patchFieldTypeNames: the generic message, or, for the mapped family's members no
-// solver of brae ports (unit U04; OpenFOAM v2412, the files named, under src/finiteVolume and src/thermoTools), what each
-// would need
+// The factory's refusal of a type outside patchFieldTypeNames. The mapped family's members U04 refused here are in the list
+// now (unit MAP2): a driver that does not update them refuses them by name at its read site (refuseFrozenPerStepBC)
 inline std::string unsupportedPatchTypeMessage(
     const std::string& patchName,
     const std::string& type)
 {
-    const std::pair<const char*, const char*> mappedRefusals[] = {
-        {"mappedMixed", "a mixed condition whose refValue is the sampled cells' values and whose valueFraction "
-                        "weighs the two sides' weightField*deltaCoeffs at every updateCoeffs "
-                        "(mappedMixedFvPatchField.C:178-215)"},
-        {"mappedMixedField", "mixed's entries with the sampled values as refValue, refGradient and valueFraction "
-                             "set at every updateCoeffs (mappedMixedFieldFvPatchField.C:136-173)"},
-        {"mappedFixedInternalValue", "it writes the sampled value into the patch's own cells at every updateCoeffs "
-                                     "(mappedFixedInternalValueFvPatchField.C:178-183), an internal-field write no "
-                                     "solver of brae makes from a boundary update"},
-        {"mappedFixedPushedInternalValue", "it pushes the patch value into the patch's own cells at every "
-                                           "updateCoeffs (mappedFixedPushedInternalValueFvPatchField.C:98-111), an "
-                                           "internal-field write no solver of brae makes from a boundary update"},
-        {"mappedVelocityFlux", "it overwrites the boundary flux phi beside U from the sampled patch at every "
-                               "updateCoeffs (mappedVelocityFluxFixedValueFvPatchField.C:141-229)"},
-        {"outletMappedUniformInletHeatAddition", "its temperature adds Q/(sum(phi)*Cp) to the outlet's flux-weighted "
-                                                 "mean at every updateCoeffs "
-                                                 "(outletMappedUniformInletHeatAdditionFvPatchField.C:123-188), which "
-                                                 "no energy equation of brae updates"},
-    };
-    for (const auto& r : mappedRefusals)
-    {
-        if (type == r.first)
-        {
-            return "brae: patch '" + patchName + "' is `" + type + "`, which is not ported: " + r.second + ". Refused.";
-        }
-    }
     return "brae: unsupported BC type '" + type + "' on patch " + patchName;
 }
 
@@ -9176,7 +9392,10 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // (required with setAverage) and, on a nearestCell patch, `interpolationScheme`
     // mappedField reads the same entries (mappedFieldFvPatchField.C:47-58, the same mappedPatchFieldBase constructor) and
     // mappedPatchBase's sampling keys beside them (mappedPatchBase.C:1322-1421), read below
-    if (d.type == "mapped" || d.type == "mappedField")
+    // ...and so do mappedFixedInternalValue and mappedFixedPushedInternalValue, whose dictionary constructors are mapped's
+    // (mappedFixedInternalValueFvPatchField.C:67-75, mappedFixedPushedInternalValueFvPatchField.C:67-75)
+    if (d.type == "mapped" || d.type == "mappedField" || d.type == "mappedFixedInternalValue"
+        || d.type == "mappedFixedPushedInternalValue")
     {
         if constexpr (!std::is_same_v<T, vector>)
         {
@@ -9300,8 +9519,330 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 return std::make_unique<MappedFieldPatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
                                                                average, std::move(sm));
             }
+            if (d.type == "mappedFixedInternalValue" || d.type == "mappedFixedPushedInternalValue")
+            {
+                return std::make_unique<MappedInternalValuePatchField>(p, d.valueUniform, d.uniformValue, d.values,
+                                                                       setAverage, average,
+                                                                       d.type == "mappedFixedPushedInternalValue");
+            }
             return std::make_unique<MappedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
                                                                 average);
+        }
+    }
+    // mappedMixed and mappedMixedField (unit MAP2), on U. Both read mappedPatchFieldBase's entries (mappedPatchFieldBase.C:
+    // 340-390: `field`, setAverage with `average`, `interpolationScheme` under nearestCell) and `weightField`
+    // (mappedMixedFvPatchField.C:73, mappedMixedFieldFvPatchField.C:63). mappedMixed reads `value` (required) and, when the
+    // file has them, mixed's three entries; otherwise refValue = value, refGrad 0, valueFraction 1 (.C:79-89).
+    // mappedMixedField is mixed's dictionary constructor, the three entries required and `value` not read
+    // (mixedFvPatchField.C:113-137), and mappedPatchBase's sampling keys (mappedPatchBase.C:1322-1421) as mappedField's.
+    // setAverage is read and has no effect: mappedInternalField, which both updates call, does not apply it
+    // (mappedPatchFieldBase.C:819-850; it is mappedField's, .C:784-802)
+    if (d.type == "mappedMixed" || d.type == "mappedMixedField")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error("brae: patch '" + p.name + "' is `" + d.type + "` on a field that is not a velocity: "
+                                     "OpenFOAM defines it for every field type, brae ports it on U only.");
+        }
+        else
+        {
+            const std::string who = "brae: " + d.type + " patch '" + p.name + "': ";
+            if (d.sourcePath.empty())
+            {
+                throw std::runtime_error(who + "its field file is not known");
+            }
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            if (!e)
+            {
+                throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
+            }
+            // the patch's own keys, literally, as mapped's branch reads them
+            auto literal = [&](const char* key) -> const std::vector<std::string>*
+            {
+                const std::vector<std::string>* hit = nullptr;
+                for (const auto& l : e->leaves)
+                {
+                    if (l.first == key)
+                    {
+                        hit = &l.second;
+                    }
+                }
+                return hit;
+            };
+            std::string fieldName = d.sourcePath.substr(d.sourcePath.rfind('/') + 1);
+            while (fieldName.size() > 2 && fieldName.compare(fieldName.size() - 2, 2, "_0") == 0)
+            {
+                fieldName.resize(fieldName.size() - 2);
+            }
+            const std::vector<std::string>* fieldKey = literal("field");
+            if (fieldKey && !fieldKey->empty() && fieldKey->front() != fieldName)
+            {
+                throw std::runtime_error(who + "it samples another field (`field " + fieldKey->front() + "`), which is "
+                                         "not ported: only the patch's own field.");
+            }
+            if (literal("setAverage") && e->switchOr("setAverage", false) && !literal("average"))
+            {
+                throw std::runtime_error(who + "Required entry 'average' missing (getAverage, mappedPatchFieldBase.C:42-45).");
+            }
+            const std::vector<std::string>* wf = literal("weightField");
+            const std::string weightField = (wf && !wf->empty()) ? wf->front() : std::string();
+            MappedSampling sm;
+            if (d.type == "mappedMixedField")
+            {
+                // mappedPatchBase's dictionary constructor, as mappedField's branch reads it
+                const std::vector<std::string>* mode = literal("sampleMode");
+                if (!mode || mode->empty())
+                {
+                    throw std::runtime_error(who + "Required entry 'sampleMode' missing (mappedPatchBase.C:1331).");
+                }
+                sm.mode = mode->front();
+                if (const std::vector<std::string>* r = literal("sampleRegion"))
+                {
+                    sm.region = r->empty() ? std::string() : r->front();
+                }
+                if (const std::vector<std::string>* sp = literal("samplePatch"))
+                {
+                    sm.patch = sp->empty() ? std::string() : sp->front();
+                }
+                if (const std::vector<std::string>* om = literal("offsetMode"))
+                {
+                    sm.offsetMode = om->empty() ? std::string() : om->front();
+                }
+                if (literal("offset"))
+                {
+                    const std::vector<scalar> o = e->scalarListOr("offset", {});
+                    if (o.size() != 3)
+                    {
+                        throw std::runtime_error(who + "`offset` is not a vector of three components.");
+                    }
+                    sm.offset = vector{o[0], o[1], o[2]};
+                    sm.hasOffset = true;
+                }
+                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath", "offsets",
+                                      "distance", "AMIMethod", "reverseTarget", "flipNormals"})
+                {
+                    if (sm.other.empty() && literal(k))
+                    {
+                        sm.other = k;
+                    }
+                }
+                if (sm.other.empty() && e->subDict("surface"))
+                {
+                    sm.other = "surface";
+                }
+            }
+            // interpolationScheme: required under nearestCell (mappedPatchFieldBase.C:384-387), which neither update can
+            // sample from (mappedInternalField takes samplePolyPatch(), and a nearestCell map distributes cells, not the
+            // sampled patch's faces); the solver refuses that mode by name, so only the entry's form is checked here
+            if (const std::vector<std::string>* sk = literal("interpolationScheme"))
+            {
+                if (sk->empty())
+                {
+                    throw std::runtime_error(who + "`interpolationScheme` has no value.");
+                }
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            auto perFace = [&](bool uni, const vector& uval, const std::vector<vector>& vals)
+            {
+                std::vector<vector> out(n, uni ? uval : vector{0, 0, 0});
+                if (!uni)
+                {
+                    if (vals.size() != n)
+                    {
+                        throw std::runtime_error(who + "a list entry holds " + std::to_string(vals.size()) + " values for "
+                                                 + std::to_string(n) + " faces.");
+                    }
+                    out = vals;
+                }
+                return out;
+            };
+            std::vector<scalar> vf(n, scalar(1));
+            if (d.hasValueFraction && !d.vfUniform && d.vfValues.size() != n)
+            {
+                throw std::runtime_error(who + "`valueFraction` holds " + std::to_string(d.vfValues.size()) + " values for "
+                                         + std::to_string(n) + " faces.");
+            }
+            const bool mixedEntries = d.hasRefValue && d.hasGradient && d.hasValueFraction;
+            // mixedFvPatchField::readMixedEntries (mixedFvPatchField.C:33-79): a refValue asks for the other two; under
+            // mappedMixedField all three are required
+            if ((d.hasRefValue || d.type == "mappedMixedField") && !mixedEntries)
+            {
+                throw std::runtime_error(who + "Required entries:" + (d.hasRefValue ? "" : " 'refValue'")
+                                         + (d.hasGradient ? "" : " 'refGradient'")
+                                         + (d.hasValueFraction ? "" : " 'valueFraction'")
+                                         + " : missing (mixedFvPatchField.C:58-75).");
+            }
+            if (mixedEntries)
+            {
+                vf.assign(n, d.vfUniform ? d.vfUniformValue : scalar(0));
+                if (!d.vfUniform)
+                {
+                    vf = d.vfValues;
+                }
+            }
+            std::vector<vector> readValue;
+            std::vector<vector> refValue;
+            if (d.type == "mappedMixed")
+            {
+                if (!d.hasValue)
+                {
+                    throw std::runtime_error(who + "Required entry 'value' : missing (mappedMixedFvPatchField.C:75).");
+                }
+                readValue = perFace(d.valueUniform, d.uniformValue, d.values);
+                refValue = mixedEntries ? perFace(d.refValueUniform, d.refValueUniformValue, d.refValues) : readValue;
+            }
+            else
+            {
+                refValue = perFace(d.refValueUniform, d.refValueUniformValue, d.refValues);
+            }
+            auto mp = std::make_unique<MappedMixedPatchField>(p, std::move(refValue), std::move(readValue), std::move(vf),
+                                                              d.type == "mappedMixedField", std::move(sm), weightField);
+            if (mixedEntries)
+            {
+                mp->setRefGrad(perFace(d.gradientUniform, d.gradientUniformValue, d.gradientValues));
+            }
+            return mp;
+        }
+    }
+    // mappedVelocityFlux (mappedVelocityFluxFixedValueFvPatchField.C:81-121): fixedValue's dictionary constructor (`value`
+    // required) and `phi` (default phi). The flux it overwrites is the one `phi` names, the solver's own flux: another name
+    // is refused by name
+    if (d.type == "mappedVelocityFlux")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error("brae: patch '" + p.name + "' is `mappedVelocityFlux` on a field that is not a velocity, "
+                                     "which OpenFOAM does not define either.");
+        }
+        else
+        {
+            const std::string who = "brae: mappedVelocityFlux patch '" + p.name + "': ";
+            if (d.sourcePath.empty())
+            {
+                throw std::runtime_error(who + "its field file is not known");
+            }
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            if (!e)
+            {
+                throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
+            }
+            for (const auto& l : e->leaves)
+            {
+                if (l.first == "phi" && (l.second.empty() || l.second.front() != "phi"))
+                {
+                    throw std::runtime_error(who + "`phi " + (l.second.empty() ? "" : l.second.front()) + "` names a flux "
+                                             "brae does not keep; only the solver's `phi`.");
+                }
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' : missing (fixedValueFvPatchField reads it).");
+            }
+            return std::make_unique<MappedVelocityFluxPatchField>(p, d.valueUniform, d.uniformValue, d.values);
+        }
+    }
+    // outletMappedUniformInletHeatAddition (outletMappedUniformInletHeatAdditionFvPatchField.C:83-97, src/thermoTools): on
+    // T, fixedValue's dictionary constructor (`value` required), the Function1 Q (a constant ported: `Q <v>;` or `Q constant
+    // <v>;`), outletPatch (required), phi (default phi; another name refused) and TMin, TMax (defaults 0 and 5000)
+    if (d.type == "outletMappedUniformInletHeatAddition")
+    {
+        if constexpr (!std::is_same_v<T, scalar>)
+        {
+            throw std::runtime_error("brae: patch '" + p.name + "' is `outletMappedUniformInletHeatAddition` on a field that "
+                                     "is not a scalar, which OpenFOAM does not define either.");
+        }
+        else
+        {
+            const std::string who = "brae: outletMappedUniformInletHeatAddition patch '" + p.name + "': ";
+            if (d.sourcePath.empty())
+            {
+                throw std::runtime_error(who + "its field file is not known");
+            }
+            if (d.sourcePath.substr(d.sourcePath.rfind('/') + 1) != "T")
+            {
+                throw std::runtime_error(who + "it is ported on the temperature T only.");
+            }
+            const FoamDict file = readDict(d.sourcePath);
+            const FoamDict* bf = file.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+            if (!e)
+            {
+                throw std::runtime_error(who + "no boundaryField entry in " + d.sourcePath);
+            }
+            auto literal = [&](const char* key) -> const std::vector<std::string>*
+            {
+                const std::vector<std::string>* hit = nullptr;
+                for (const auto& l : e->leaves)
+                {
+                    if (l.first == key)
+                    {
+                        hit = &l.second;
+                    }
+                }
+                return hit;
+            };
+            auto number = [&](const std::string& key, const std::string& x) -> scalar
+            {
+                char* end = nullptr;
+                const double v = std::strtod(x.c_str(), &end);
+                if (end == x.c_str() || *end != '\0')
+                {
+                    throw std::runtime_error(who + "`" + key + "` is `" + x + "`, not a number; only a constant is "
+                                             "ported.");
+                }
+                return static_cast<scalar>(v);
+            };
+            const std::vector<std::string>* op = literal("outletPatch");
+            if (!op || op->empty())
+            {
+                throw std::runtime_error(who + "Required entry 'outletPatch' missing (.C:94).");
+            }
+            if (const std::vector<std::string>* ph = literal("phi"))
+            {
+                if (ph->empty() || ph->front() != "phi")
+                {
+                    throw std::runtime_error(who + "`phi` names a flux brae does not keep; only the solver's `phi`.");
+                }
+            }
+            if (e->subDict("Q") || e->subDict("QCoeffs"))
+            {
+                throw std::runtime_error(who + "`Q` is a Function1 dictionary; only a constant is ported.");
+            }
+            const std::vector<std::string>* q = literal("Q");
+            if (!q || q->empty())
+            {
+                throw std::runtime_error(who + "Required entry 'Q' missing (Function1<scalar>::New, .C:93).");
+            }
+            std::vector<std::string> qt = *q;
+            if (qt.front() == "constant")
+            {
+                qt.erase(qt.begin());
+            }
+            if (qt.size() != 1)
+            {
+                throw std::runtime_error(who + "`Q` is not a constant Function1; only a constant is ported.");
+            }
+            const scalar Q = number("Q", qt.front());
+            scalar TMin = 0;
+            scalar TMax = 5000;
+            if (const std::vector<std::string>* t = literal("TMin"))
+            {
+                TMin = number("TMin", t->empty() ? std::string() : t->front());
+            }
+            if (const std::vector<std::string>* t = literal("TMax"))
+            {
+                TMax = number("TMax", t->empty() ? std::string() : t->front());
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' : missing (fixedValueFvPatchField reads it).");
+            }
+            return std::make_unique<OutletHeatAdditionPatchField>(p, d.valueUniform, d.uniformValue, d.values, op->front(),
+                                                                  Q, TMin, TMax);
         }
     }
     // mappedFlowRate (mappedFlowRateFvPatchVectorField.C:65-77): fixedValue's dictionary constructor (`value` required) and
@@ -9605,6 +10146,43 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             return std::make_unique<AdvectivePatchField<T>>(p, readValueOf(), hasLInf ? d.advLInf : scalar(-1.0e+15),
                                                             d.advFieldInfT);
+        }
+    }
+    // acousticWaveTransmissive: advective's dictionary constructor (acousticWaveTransmissiveFvPatchField.C:66-74 calls it,
+    // so lInf, fieldInf and the value are read as advective reads them), then its REQUIRED advectiveSpeed (:73). Built where
+    // advective is, on a velocity, and maintained by the same per-step update with the constant speed
+    if (d.type == "acousticWaveTransmissive")
+    {
+        if constexpr (!std::is_same_v<T, vector>)
+        {
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' is `acousticWaveTransmissive` on a field that is not a velocity. brae ports "
+                "acousticWaveTransmissiveFvPatchField for U (gpuPimpleFoam, interFoam) and for p under rhoCentralFoam only; "
+                "refusing rather than running it as a mixed condition whose valueFraction nothing updates.");
+        }
+        else
+        {
+            const bool hasLInf = d.advLInf > -1e299;
+            if (!d.hasAdvSpeed)
+            {
+                throw std::runtime_error(
+                    "brae: acousticWaveTransmissive patch '" + p.name + "' has no `advectiveSpeed`, which OpenFOAM "
+                    "requires (acousticWaveTransmissiveFvPatchField.C:73, dict.get).");
+            }
+            if (hasLInf && !d.hasAdvFieldInf)
+            {
+                throw std::runtime_error(
+                    "brae: acousticWaveTransmissive patch '" + p.name + "' has `lInf` and no `fieldInf`. OpenFOAM requires "
+                    "fieldInf whenever lInf is given (advectiveFvPatchField.C:101-103, readEntry).");
+            }
+            if (hasLInf && d.advLInf < 0)
+            {
+                throw std::runtime_error(
+                    "brae: acousticWaveTransmissive patch '" + p.name + "' has lInf < 0, which OpenFOAM stops on "
+                    "(\"unphysical lInf specified (lInf < 0)\", advectiveFvPatchField.C:105-113).");
+            }
+            return std::make_unique<AdvectivePatchField<T>>(p, readValueOf(), hasLInf ? d.advLInf : scalar(-1.0e+15),
+                                                            d.advFieldInfT, /*constantSpeed=*/true, d.advSpeed);
         }
     }
     if (d.type == "inletOutlet")   // refValue = inletValue (fall back to value if inletValue omitted)

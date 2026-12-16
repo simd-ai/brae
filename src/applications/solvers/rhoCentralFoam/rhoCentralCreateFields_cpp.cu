@@ -46,8 +46,10 @@ static FieldData<scalar> asBuilt(FieldData<scalar> fd, scalar startTime)
             e.uniformValue = e.inletUniformValue;
             e.values = e.inletValues;
         }
+        // ...and advective and acousticWaveTransmissive on p, waveTransmissive's family (isAdvectiveFamily): their mixed
+        // starts with valueFraction 0 and refValue = value (advectiveFvPatchField.C:91-99), the written value
         if (e.type == "totalTemperature" || e.type == "waveTransmissive" || e.type == "smoluchowskiJumpT"
-            || e.type == "totalPressure")
+            || e.type == "totalPressure" || e.type == "advective" || e.type == "acousticWaveTransmissive")
             e.type = "fixedValue";
     }
     return fd;

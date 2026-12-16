@@ -71,6 +71,44 @@ void pushFluxToPatches(
     pushAlphaToPatches(f, patches);
 }
 
+bool keepAdvectiveOldTime(GeometricField<vector>& U)
+{
+    bool any = false;
+    for (auto& b : U.boundary)
+    {
+        if (auto* adv = dynamic_cast<AdvectivePatchField<vector>*>(b.get()))
+        {
+            adv->keepOldTimeValues();
+            any = true;
+        }
+    }
+    return any;
+}
+
+void updateAdvectivePatches(
+    GeometricField<vector>& U,
+    scalar deltaT)
+{
+    // CONTROL BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT=1: valueFraction 0, the patch a zeroGradient one (the base arm's wrong
+    // form). CONTROL BRAE_CONTROL_ADVECTIVE_LINF_IGNORED=1: no relaxation towards fieldInf (the lInf arm's). The same
+    // variables as DeviceSimpleSolver::updateAdvective's
+    static const bool zeroGradient = std::getenv("BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT") != nullptr;
+    static const bool lInfIgnored = std::getenv("BRAE_CONTROL_ADVECTIVE_LINF_IGNORED") != nullptr;
+    for (auto& b : U.boundary)
+    {
+        auto* adv = dynamic_cast<AdvectivePatchField<vector>*>(b.get());
+        if (!adv) continue;
+        if (zeroGradient)
+        {
+            adv->setValueFraction(std::vector<scalar>(static_cast<std::size_t>(adv->patch().size), scalar(0)));
+            continue;
+        }
+        adv->updateAdvectiveCoeffs(
+            deltaT,
+            lInfIgnored);
+    }
+}
+
 // The two permeable-wall conditions look the PHASE FIELD up, by the name in their `alpha` entry, and read
 // its STORED values on their own patch at every updateCoeffs
 // (pressurePermeableAlphaInletOutletVelocity...C:160-163, prghPermeableAlphaTotalPressure...C:190-193).
@@ -1823,7 +1861,49 @@ InterFields buildInterFields(const std::string&          caseDir,
     // `codedMaintained = false`: interFoam has no NVRTC coded path of its own.
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
-    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true);
+    // the synthetic-turbulence inlets on U: both loops draw them once a time index at UEqn's assembly
+    // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
+    // advective and acousticWaveTransmissive ARE maintained on U: the device loop's U hook rebuilds them where OpenFOAM's
+    // updateCoeffs runs (updateAdvectivePatches); the host loop refuses them at its start (inter_driver_cpp.cu)
+    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true,
+                          /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/false,
+                          /*advectiveMaintained=*/true, /*turbulentInletMaintained=*/true);
+    for (const auto& b : UData.boundary)
+    {
+        if (b.type != "advective" && b.type != "acousticWaveTransmissive") continue;
+        const std::string w = "brae interFoam: U patch `" + b.name + "` is " + b.type;
+        // the form updateCoeffs takes is the scheme U's own name looks up, mesh.ddtScheme("U") (advectiveFvPatchField.C:
+        // 180-183): Euler's and CrankNicolson's is ported (:211-220, :269-278); backward's reads U.oldTime().oldTime()'s
+        // patch values (:222-232), which this loop does not keep, localEuler's the patch's rDeltaT (:233-256); any other
+        // scheme is OpenFOAM's FatalError (:257-265)
+        const std::string ddtU = ddtSchemeFor(caseDir, "U");
+        const std::string word = ddtU.substr(0, ddtU.find(' '));
+        if (word != "Euler" && word != "CrankNicolson")
+        {
+            throw std::runtime_error(
+                w + " under the ddt scheme `" + ddtU + "` (the entry U's name looks up). OpenFOAM's advective forms "
+                "Euler, CrankNicolson, backward and localEuler and stops on any other (advectiveFvPatchField.C:257-265, "
+                ":307-315); this loop ports the Euler and CrankNicolson form only.");
+        }
+        if (f.lts)
+        {
+            throw std::runtime_error(w + " with ddtSchemes localEuler: its local-time-step branch (rDeltaT on the patch, "
+                                     "advectiveFvPatchField.C:233-256) is not ported.");
+        }
+        if (f.meshIsDynamic)
+        {
+            throw std::runtime_error(w + " on a moving or refining mesh: the old-time patch values it reads are not "
+                                     "mapped and the flux it reads moves with the mesh; not ported.");
+        }
+        // advectionSpeed() divides a MASS flux by the patch's rho (advectiveFvPatchField.C:156-162); interFoam's U
+        // conditions read `phi`, a volume flux, and the hook hands this one no other (acousticWaveTransmissive reads no
+        // flux at all, .C:103-107)
+        if (b.type == "advective" && b.phiName != "phi")
+        {
+            throw std::runtime_error(w + " on `phi " + b.phiName + "`; this loop hands it interFoam's volume flux `phi` "
+                                     "only.");
+        }
+    }
     // pressureInletOutletParSlipVelocity's updateCoeffs reads U's cells (.C:130-131); interFoam's patch updates run on the
     // host from the flux alone (pushFluxToPatches), which hands it none, so it is refused here by name rather than
     // stopped at its first update

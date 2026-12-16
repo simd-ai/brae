@@ -901,6 +901,13 @@ inline void writePatchEntry(
     // fieldInf and lInf only when the relaxation is on (lInf > 0), then the value. Not its mixed base's refValue,
     // refGradient or valueFraction: it writes through fvPatchField::write, so a restart starts from the dictionary
     // constructor's state, as OpenFOAM's does
+    // acousticWaveTransmissiveFvPatchField::write (acousticWaveTransmissiveFvPatchField.C:110-116): advectiveSpeed and the
+    // value, nothing of advective's -- so a restart from either code's write runs WITHOUT lInf and fieldInf, as
+    // OpenFOAM's own restart does
+    if (d.type == "acousticWaveTransmissive")
+    {
+        os << "        advectiveSpeed  " << d.advSpeed << ";\n";
+    }
     if (d.type == "advective")
     {
         if (d.phiName != "phi") os << "        phi             " << d.phiName << ";\n";
@@ -1160,6 +1167,119 @@ inline void writePatchEntry(
             os << "        }\n";
         }
     }
+    // ...and its other members (unit MAP2) and timeVaryingMappedFixedValue, their inputs echoed from the entry they were
+    // read from: mappedMixedFieldFvPatchField::write (.C:192-198) mappedPatchBase::write as mappedField's above; the mixed
+    // pair, mappedFixedInternalValue and mappedFixedPushedInternalValue mappedPatchFieldBase::write (setAverage, average,
+    // interpolationScheme as read; mappedPatchFieldBase.C:995-1015), the pair `weightField` when set
+    // (mappedMixedFvPatchField.C:234-239), their refValue, refGradient and valueFraction the solver's, in `extra`;
+    // mappedVelocityFlux phi when it is not phi (brae refuses that); outletMappedUniformInletHeatAdditionFvPatchField::write
+    // (.C:191-203) outletPatch, Q as a Constant Function1 writes itself, TMin and TMax; timeVaryingMappedFixedValue the
+    // MappedFile's entries (timeVaryingMappedFixedValueFvPatchField.C:194-202, MappedFile.C:774-819). They were written as
+    // `type` and `value` alone, so a restart from brae's write took offset 0 and planar mapping whatever the case said.
+    // CONTROL BRAE_CONTROL_TVM_WRITE_BARE=1: timeVaryingMappedFixedValue written so again (the fail-proof of
+    // tests/bc_rows/rows_map.py's timeVaryingMappedFixedValue_variants rows)
+    static const bool tvmBare = std::getenv("BRAE_CONTROL_TVM_WRITE_BARE") != nullptr;
+    const bool map2 = d.type == "mappedMixed" || d.type == "mappedMixedField" || d.type == "mappedFixedInternalValue"
+                   || d.type == "mappedFixedPushedInternalValue" || d.type == "mappedVelocityFlux"
+                   || d.type == "outletMappedUniformInletHeatAddition";
+    if ((map2 || (d.type == "timeVaryingMappedFixedValue" && !tvmBare)) && !d.sourcePath.empty())
+    {
+        const FoamDict file = readDict(d.sourcePath);
+        const FoamDict* bf = file.subDict("boundaryField");
+        const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        // literal keys only, the last occurrence, its tokens joined by a space
+        auto literal = [&](const char* key) -> std::string
+        {
+            std::string out;
+            if (e)
+            {
+                for (const auto& l : e->leaves)
+                {
+                    if (l.first == key)
+                    {
+                        out.clear();
+                        for (const std::string& t : l.second)
+                        {
+                            out += (out.empty() ? "" : " ") + t;
+                        }
+                    }
+                }
+            }
+            return out;
+        };
+        auto echo = [&](const char* key, const std::string& v)
+        {
+            if (!v.empty())
+            {
+                const std::size_t w = std::strlen(key);
+                os << "        " << key << std::string(w < 16 ? 16 - w : 1, ' ') << v << ";\n";
+            }
+        };
+        const bool on = literal("setAverage") == "true" || literal("setAverage") == "yes" || literal("setAverage") == "on";
+        if (d.type == "mappedMixedField")
+        {
+            const std::string offset = literal("offset");
+            echo("sampleMode", literal("sampleMode"));
+            echo("sampleRegion", literal("sampleRegion").empty() ? std::string("region0") : literal("sampleRegion"));
+            echo("samplePatch", literal("samplePatch"));
+            if (!offset.empty())
+            {
+                echo("offsetMode", literal("offsetMode").empty() ? std::string("uniform") : literal("offsetMode"));
+                echo("offset", offset);
+            }
+        }
+        if (d.type == "mappedMixed" || d.type == "mappedMixedField" || d.type == "mappedFixedInternalValue"
+            || d.type == "mappedFixedPushedInternalValue")
+        {
+            if (on)
+            {
+                echo("setAverage", "true");
+                echo("average", literal("average"));
+            }
+            echo("interpolationScheme", literal("interpolationScheme"));
+        }
+        if (d.type == "mappedMixed" || d.type == "mappedMixedField")
+        {
+            echo("weightField", literal("weightField"));
+            if (!extra)
+            {
+                throw std::runtime_error("brae: " + d.type + " patch '" + d.name + "' is written without the refValue, "
+                                         "refGradient and valueFraction its last update set; this driver does not hand "
+                                         "them to the writer.");
+            }
+        }
+        if (d.type == "mappedVelocityFlux" && literal("phi") != "phi")
+        {
+            echo("phi", literal("phi"));
+        }
+        if (d.type == "outletMappedUniformInletHeatAddition")
+        {
+            std::string q = literal("Q");
+            if (q.rfind("constant ", 0) == 0)
+            {
+                q = q.substr(9);
+            }
+            const std::string tMin = literal("TMin");
+            const std::string tMax = literal("TMax");
+            echo("outletPatch", literal("outletPatch"));
+            echo("Q", "constant " + q);
+            echo("TMin", tMin.empty() ? std::string("0") : tMin);
+            echo("TMax", tMax.empty() ? std::string("5000") : tMax);
+        }
+        if (d.type == "timeVaryingMappedFixedValue")
+        {
+            for (const char* k : {"fieldTable", "points", "mapMethod", "setAverage", "perturb", "filterRadius",
+                                  "filterSweeps", "offset"})
+            {
+                if (e && e->subDict(k))
+                {
+                    throw std::runtime_error("brae: timeVaryingMappedFixedValue patch '" + d.name + "': its `" + k
+                                             + "` is a dictionary, which this writer does not echo.");
+                }
+                echo(k, literal(k));
+            }
+        }
+    }
     if (d.type == "fanPressure")
     {
         // fanCurve_->writeData (`fanCurve table;` + `fanCurveCoeffs`) and `direction`, which pimpleFoam reads back from
@@ -1360,9 +1480,10 @@ inline void writePatchEntry(
     // entry over in `extra` and the file's is stale.
     const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure");
     // (codedMixed's refGradient is read into the same slot, and written with its state in `extra`, below)
-    // ...and directionMixed's is its refGradient, written above
+    // ...and directionMixed's is its refGradient, written above; the mapped mixed pair's with its state in `extra` (unit
+    // MAP2)
     if (d.hasGradient && !mixed && !solvedGradient && d.type != "codedMixed" && d.type != "exprMixed"
-        && d.type != "directionMixed")
+        && d.type != "directionMixed" && d.type != "mappedMixed" && d.type != "mappedMixedField")
     {
         os << "        gradient        ";
         writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);

@@ -25,6 +25,7 @@
 #include "face_cpp.cuh"                // face::centre (movingWallVelocity)
 #include "primitive_patch_cpp.cuh"    // CellFaces
 #include "inter_phase_time.cuh"        // BRAE_INTER_PHASE_TIME (off by default)
+#include "turbulent_inlet_draws_cpp.cuh"   // the synthetic-turbulence inlets on U, drawn at :232
 
 #include <cuda_runtime.h>
 #include <optional>
@@ -615,13 +616,17 @@ public:
         // correction takes the mixed snGrad, refGrad = 0 there. The shared builder seeds the face fixedValue(inletValue)
         // because its other callers switch before any read; here tauMC is the one read that comes first (milestone H,
         // measured on LadenburgJet60psi's outlet: 3.96e-06 m/s in the 20 outlet cells at step one, 0 with this).
+        // atmBoundaryLayerInletVelocity's faces start ON (valueFraction 1, atmBoundaryLayerInletVelocityFvPatchVectorField
+        // .C:55-79): the builder's seed is its constructor's state. CONTROL BRAE_CONTROL_RCF_ABL_STARTS_OFF=1: off, as
+        // plain inletOutlet's
+        static const bool ablStartsOff = std::getenv("BRAE_CONTROL_RCF_ABL_STARTS_OFF") != nullptr;
         if (cs.ioU)
             for (int c = 0; c < 3; ++c)
             {
                 std::vector<label> ty = dbU_.comp[c].bcType.host();
                 const std::vector<label> io = dbU_.comp[c].ioMask.host();   // U's own inletOutlet faces
                 for (label k = 0; k < nB; ++k)
-                    if (io[k]) ty[k] = 0;
+                    if (io[k] && (ablStartsOff || !cs.bIoStartsOn[static_cast<std::size_t>(k)])) ty[k] = 0;
                 dbU_.comp[c].bcType.copyFrom(ty);
             }
         // ...and a uniformFixedGradient U with a `value` starts with its gradient ZERO: its dictionary constructor takes
@@ -713,9 +718,14 @@ public:
             wtFaces_.copyFrom(cs.wtFaces);
             wtFieldInf_.copyFrom(cs.wtFieldInf);
             std::vector<scalar> li = cs.wtLInf;
-            if (control_ == controlWaveNoRelax) for (scalar& v : li) v = -1;
+            // CONTROL BRAE_CONTROL_ADVECTIVE_LINF_IGNORED=1: no relaxation towards fieldInf, as waveNoRelax, under the
+            // variable pimpleFoam's and interFoam's advective patches read
+            static const bool lInfIgnored = std::getenv("BRAE_CONTROL_ADVECTIVE_LINF_IGNORED") != nullptr;
+            if (control_ == controlWaveNoRelax || lInfIgnored) for (scalar& v : li) v = -1;
             wtLInf_.copyFrom(li);
             wtGamma_.copyFrom(cs.wtGamma);
+            wtKind_.copyFrom(cs.wtKind);
+            wtSpeed_.copyFrom(cs.wtSpeed);
             if (!cs.wtFaces.empty())   // waveTransmissive is advective's MIXED face: bcType 5, refGrad 0
             {
                 std::vector<label> ty = dbP_.bcType.host();
@@ -784,6 +794,16 @@ public:
         }
         bCell_.copyFrom(cs.bCell);
         pf_ = &pf;
+        // the synthetic-turbulence inlets on U, drawn at :232 (applyTurbulentInlets). Their generators are built on the
+        // patch as it is; a moving mesh moves it, which is not ported
+        if (cs.turbulentInletU)
+        {
+            turbInlets_ = TurbulentInletDraws(cs.m, cs.g, cs.patches, pf.U);
+            if (cs.motion)
+                throw std::runtime_error("brae rhoCentralFoam: U patch(es) " + turbInlets_.names(cs.patches) + " draw a "
+                                         "synthetic-turbulence inlet, built once on the patch as it is; on a moving mesh "
+                                         "that is not ported. Refusing rather than drawing on the start's geometry.");
+        }
         if (cs.motion)   // milestone K
         {
             // createFields.H:90, phi = fvc::flux(rhoU): what U.correctBoundaryConditions() switches on at the first
@@ -885,6 +905,7 @@ public:
     {
         if (pending_ >= kReportWindow)
             throw std::logic_error("brae rhoCentralFoam: device step with a full report window; flush() first.");
+        stepDeltaT_ = deltaT;
         if (vis_)
         {
             stepViscous(deltaT);
@@ -1355,9 +1376,13 @@ public:
                 cudaCheck(cudaGetLastError(), "totalPressure, rho form");
             }
         }
+        // CONTROL BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT=1: valueFraction 0 on the family's faces, zeroGradient (the rows'
+        // wrong form), under the variable pimpleFoam's and interFoam's advective patches read
+        static const bool advZeroGradient = std::getenv("BRAE_CONTROL_ADVECTIVE_ZEROGRADIENT") != nullptr;
         if (!cs_.wtFaces.empty())
-            deviceUpdateWaveTransmissive(dbP_, wtFaces_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, X_.phiB, F_.rhoB,
-                                         F_.psiB, deltaT, control_ != controlWaveVolumeFlux);
+            deviceUpdateWaveTransmissive(dbP_, wtFaces_, wtFieldInf_, wtLInf_, wtGamma_, wtKind_, wtSpeed_, pBold_,
+                                         X_.phiB, F_.rhoB, F_.psiB, deltaT, control_ != controlWaveVolumeFlux,
+                                         advZeroGradient);
         updatePressureFamilyState(deltaT);
         // uniformDensityHydrostaticPressure: its formula from the first update on, the file's value standing until then
         if (!cs_.uhFaces.empty())
@@ -1422,6 +1447,43 @@ public:
         frDone_ = true;
     }
 
+    // the synthetic-turbulence inlets' updateCoeffs inside :232's U.correctBoundaryConditions(), the first update of U's
+    // patches in a time index: each draws the index's value (turbulentDFSEMInletFvPatchVectorField.C:873-984,
+    // turbulentDigitalFilterInletFvPatchField.C:376-403, turbulentInletFvPatchField.C:149-189) on the step's deltaT, and
+    // the value becomes the faces' refValue (fixedValue faces, so the evaluate that follows sets U_b to it). The index is
+    // setTime's (a new time is a new index). CONTROL BRAE_CONTROL_RCF_TURBULENT_INLET_ONCE=1: the first index throughout,
+    // so each draws once and holds that value
+    void applyTurbulentInlets()
+    {
+        static const bool once = std::getenv("BRAE_CONTROL_RCF_TURBULENT_INLET_ONCE") != nullptr;
+        if (once && turbInletsDrawn_)
+        {
+            return;
+        }
+        turbInletsDrawn_ = true;
+        const Case& cs = cs_;
+        turbInlets_.update(pf_->U, pfIndex_, stepDeltaT_, cs.timeControls.adjustTimeStep);
+        std::vector<scalar> ref[3];
+        for (int c = 0; c < 3; ++c) ref[c] = dbU_.comp[c].refValue.host();
+        label k0 = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+        {
+            const label n = cs.patches[pi].size;
+            if (turbInlets_.draws(pi))
+            {
+                const std::vector<vector>& v = pf_->U.boundary[pi]->value();
+                for (label i = 0; i < n; ++i)
+                {
+                    ref[0][static_cast<std::size_t>(k0 + i)] = v[static_cast<std::size_t>(i)].x;
+                    ref[1][static_cast<std::size_t>(k0 + i)] = v[static_cast<std::size_t>(i)].y;
+                    ref[2][static_cast<std::size_t>(k0 + i)] = v[static_cast<std::size_t>(i)].z;
+                }
+            }
+            k0 += n;
+        }
+        for (int c = 0; c < 3; ++c) dbU_.comp[c].refValue.copyFrom(ref[c]);
+    }
+
     // :195's phi decides every inletOutlet face of U, T and p before its evaluation (inletOutletFvPatchField::
     // updateCoeffs); the controls feed the switch another flux
     void switchInletOutlet()
@@ -1429,6 +1491,7 @@ public:
         const Case& cs = cs_;
         const int nB = cs.nB;
         if (cs.frU && !frDone_) applyFlowRateInlets();
+        if (cs.turbulentInletU) applyTurbulentInlets();
         // a held uniformFixedGradient's first updateCoeffs (above dbU_'s build)
         if (!heldGradFaces_.empty())
         {
@@ -1998,6 +2061,8 @@ private:
     const scalar* vfT() const { return thermalFree_.size() ? dbT_.valueFraction.data() : nullptr; }
     const scalar* refGradT() const { return thermalFree_.size() ? dbT_.refGrad.data() : nullptr; }
     DeviceBuffer<label> tpFaces_, ttFaces_, wtFaces_;   // the nozzle boundaries (milestone H)
+    DeviceBuffer<label> wtKind_;                         // the advective family's speed form per wtFaces face
+    DeviceBuffer<scalar> wtSpeed_;                       // acousticWaveTransmissive's advectiveSpeed per wtFaces face
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
     scalar time_ = 0;                                   // runTime's value this step (setTime)
     DeviceBuffer<scalar> upB_[3];                       // U_b plus rotatingTotalPressure's rotation (U11)
@@ -2011,6 +2076,9 @@ private:
     DeviceBuffer<char> thermalFree_;                    // 1 on the faces whose T does not fix its value (nB, or empty)
     scalar pfTime_ = -std::numeric_limits<scalar>::max();
     long pfIndex_ = 0;
+    TurbulentInletDraws turbInlets_;                    // the synthetic-turbulence inlets on U (applyTurbulentInlets)
+    bool turbInletsDrawn_ = false;
+    scalar stepDeltaT_ = 0;                             // the step's deltaT, which the inlets draw on
     bool tpRhoAny_ = false;
     DeviceBuffer<scalar> tpP0_, tpGamma_, ttT0_, ttGamma_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, zeroB_, phiInv_;
     DeviceBuffer<scalar> divPhiEp_;

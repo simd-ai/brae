@@ -1067,6 +1067,26 @@ public:
     // deltaT; FSM's C1 and C2 follow deltaT under adjustTimeStep (IntegralScaleBox.C:466-473), which the caller says.
     bool hasDfmInlet() const { return !dfm_.empty() || !dfsem_.empty() || !turbInlet_.empty() || !mapped_.empty(); }
     void setDfmAdjustTimeStep(bool on) { dfmAdjustTimeStep_ = on; }
+    // ...and the clock those three inlets (turbulentDigitalFilterInlet, turbulentDFSEMInlet, turbulentInlet) draw by on a
+    // STEADY driver: runTime.timeIndex() and deltaTValue() of the iteration, which simpleControl::loop advances once an
+    // iteration (runTime++), so each draws once a SIMPLE iteration, at U's first updateCoeffs of it -- the momentum
+    // assembly's fvMatrix constructor. The steady step keeps deltaT_ at 0 (it carries no ddt), so the inlets take this
+    // one; pimpleStep's clock is setTimeIndex and advanceTime's deltaT, as before.
+    // CONTROL BRAE_CONTROL_STEADY_INLET_ONCE=1: the clock stops at the run's first iteration, so each inlet draws there
+    // only and holds that value (the frozen boundary after one draw)
+    void setSteadyInletClock(
+        long timeIndex,
+        scalar deltaT)
+    {
+        static const bool once = std::getenv("BRAE_CONTROL_STEADY_INLET_ONCE") != nullptr;
+        if (once && steadyInletClock_)
+        {
+            return;
+        }
+        steadyInletClock_ = true;
+        steadyInletIndex_ = timeIndex;
+        steadyInletDeltaT_ = deltaT;
+    }
 
     // NVRTC device-coded BC (codedFixedValue on U): compile `code` once into a device kernel over the patch's boundary
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
@@ -1522,7 +1542,8 @@ private:
     // under backward, the patch values U, k and epsilon|omega held at this step's top: the old levels' patch values as
     // OpenFOAM writes them (U_0, k_0, ...), snapshot in advanceTime
     DeviceBuffer<scalar> UbOld_[3], kbOld_, e2bOld_;
-    // ADVECTIVE U PATCHES. advMask_ is 1 on each face of one, on the uncoupled boundary layout; advLInf_ and advFInf_ their
+    // ADVECTIVE U PATCHES. advMask_ is 1 on each face of one (2 on acousticWaveTransmissive's), on the uncoupled boundary
+    // layout; advLInf_ and advFInf_ their
     // patch's lInf (-GREAT without one) and fieldInf. Their old-time patch values are UbOld_, taken at every step's top
     // when an advective patch exists (whatever the scheme), with these faces from the stored values (UbStored_, the last
     // evaluate: what OpenFOAM's U_0 copies), and under backward UbOld2_, the old-old ones (kept on every face whenever the
@@ -1533,6 +1554,7 @@ private:
     bool hasAdvective_ = false;
     DeviceBuffer<label>  advMask_;
     DeviceBuffer<scalar> advLInf_;
+    DeviceBuffer<scalar> advSpeed_;   // acousticWaveTransmissive's advectiveSpeed on its faces (mask 2), 0 elsewhere
     DeviceBuffer<scalar> advFInf_[3];
     DeviceBuffer<scalar> UbOld2_[3];
     bool advOld2CopyPending_ = false;
@@ -1654,6 +1676,63 @@ private:
     };
     std::vector<MappedFlowRateU> mappedFlowRateU_;
     void updateMappedFlowRateU();
+    // ...and the rest of the family on U (unit MAP2): mappedMixed and mappedMixedField (kind Mixed), mappedFixedInternalValue
+    // (InternalValue), mappedFixedPushedInternalValue (Pushed) and mappedVelocityFlux (VelocityFlux), on the uncoupled
+    // boundary layout of dbU_. Each face's sampled face and its cell (nearestPatchFace), or its sampled cell (nearestCell,
+    // Pushed only)
+    struct Mapped2U
+    {
+        enum Kind
+        {
+            Mixed,
+            InternalValue,
+            Pushed,
+            VelocityFlux
+        };
+        Kind kind = Mixed;
+        std::string name;
+        label offset = 0;
+        label count = 0;
+        // nearestPatchFace: the sampled faces on the uncoupled layout, their cells, unit normals and deltaCoeffs. nbrLater:
+        // the sampled patch comes after this one, so a correctBoundaryConditions updates this patch before it evaluates the
+        // sampled one, and an update that reads the sampled patch's values reads what the corrector's assignment
+        // `U = HbyA - rAtU*fvc::grad(p)` left there (GeometricField::operator=, fvPatchField::operator=)
+        std::vector<label> nbrFaces;
+        DeviceBuffer<label> nbrCells;
+        std::vector<vector> nbrNf;
+        std::vector<scalar> nbrDelta;
+        bool nbrLater = false;
+        // nearestCell (Pushed): the cell each face samples
+        DeviceBuffer<label> sampleCells;
+        bool cellSampling = false;
+        // this patch's cells (a weightField reads them) and, for the internal-value kinds, the cells written with the face
+        // whose value each takes: UIndirectList's assignment in face order leaves the last face's value on a repeated cell
+        DeviceBuffer<label> myCells;
+        DeviceBuffer<label> writeCells;
+        DeviceBuffer<label> writeFaces;
+        bool setAverage = false;
+        vector average{0, 0, 0};
+        std::vector<scalar> magSf;
+        // Mixed: this side's patch deltaCoeffs and the weightField (0 none, 2 k)
+        std::vector<scalar> myDelta;
+        int weight = 0;
+        // the sampled faces' values as the corrector's assignment leaves them (captureMapped2Assigned), and the SIMPLEC part
+        // of that assignment (captureMapped2OldTerm), per face along the face normal
+        std::vector<vector> assigned;
+        std::vector<scalar> oldTerm;
+    };
+    std::vector<Mapped2U> mapped2U_;
+    bool mapped2OldSet_ = false;
+    bool mapped2Assigned_ = false;
+    void updateMapped2U(bool atAssembly);
+    bool mapped2ReadsAssigned() const;
+    void captureMapped2OldTerm(
+        const DeviceBuffer<scalar>& drAtU,
+        DeviceBuffer<scalar>* const g[3]);
+    void captureMapped2Assigned(
+        const DeviceBuffer<scalar>& rAtU,
+        DeviceBuffer<scalar>* const g[3],
+        const DeviceBuffer<scalar>& pb);
     // mappedPatchBase's NEARESTPATCHFACE sampling of one patch on another of the same mesh (mappedPatchBase.C:380-449): the
     // index, within the sampled patch, of the face each face's centre plus the offset lands on
     static std::vector<label> nearestPatchFaces(
@@ -1663,6 +1742,10 @@ private:
         const PatchInfo& info,
         const std::vector<FvPatch>& patches);
     bool dfmAdjustTimeStep_ = false;
+    // setSteadyInletClock's: set = a steady driver hands the inlets its iteration's index and deltaT
+    bool   steadyInletClock_ = false;
+    long   steadyInletIndex_ = -1;
+    scalar steadyInletDeltaT_ = 0;
     void updateDfmInlets();
     // setOldLevelsRestart's deltaT0, which the first advanceTime takes where deltaT_ is still 0; 0 = none (a cold start, whose
     // first step bootstraps to Euler as backwardDdtScheme does while timeIndex < 2)
@@ -1794,6 +1877,21 @@ public:
         Function1 fn;
     };
     void setTTables(const std::vector<TTablePatch>& patches);
+    // outletMappedUniformInletHeatAddition on a T patch (unit MAP2): its faces and its outlet's in the flat boundary arrays,
+    // the outlet's face areas, the constant Q and the clamp. rhoSimpleStep updates it where it evaluates the expressions.
+    // The same precondition
+    struct THeatAdditionPatch
+    {
+        label               bndOffset = 0;
+        label               nFaces = 0;
+        label               outletOffset = 0;
+        label               outletFaces = 0;
+        std::vector<scalar> outletMagSf;
+        scalar              Q = 0;
+        scalar              TMin = 0;
+        scalar              TMax = 5000;
+    };
+    void setTHeatAddition(const std::vector<THeatAdditionPatch>& patches);
     // The time uniformFixedValue::updateCoeffs hands the function (timeOutputValue) and deltaT, read by the T
     // expressions' time() and deltaT() only; time_ (uniformTotalPressure, the coded BCs) is not touched.
     void setExpressionTime(
@@ -1847,6 +1945,8 @@ private:
     DeviceBuffer<label>              mixedHoldMask_;      // dbHe_.mixedMask less the faces whose T does not fix its value
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;
+    std::vector<THeatAdditionPatch>  tHeat_;
+    void updateTHeatAddition();
     // he_b = HE(p_b, T_b) and T_b on the fixed-value faces [off, off + Tw.size()) (fixedEnergyFvPatchScalarField.C:105-109)
     void setFixedPatchT(
         std::size_t off,

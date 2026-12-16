@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 #include <memory>
 #include <filesystem>
 // thermo_parse.cuh -- read constant/thermophysicalProperties into a ThermoCoeffs.
@@ -54,6 +55,14 @@ inline void readCommonSolutionControls(
 {
     const FoamDict fvSolutionOwn = fvSolutionIn ? FoamDict{} : readDict(caseDir + "/system/fvSolution");
     const FoamDict& fvSolution = fvSolutionIn ? *fvSolutionIn : fvSolutionOwn;
+    // CONTROL BRAE_CONTROL_RHO_DEFAULT_BOUNDS=1: the bounds brae used to apply where the case names none, which
+    // OpenFOAM's rhoSimpleFoam does not have (thermo_types.cuh, ThermoCoeffs::rhoMin)
+    if (std::getenv("BRAE_CONTROL_RHO_DEFAULT_BOUNDS") != nullptr)
+    {
+        c.rhoMin = 1e-03;
+        c.rhoMax = 1e+03;
+        c.pMin = 1e+03;
+    }
     const FoamDict* simple = fvSolution.subDict("SIMPLE");
     if (simple)
     {

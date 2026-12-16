@@ -1095,11 +1095,14 @@ void deviceStoredInletOutletValues(
 // advectiveFvPatchField::updateCoeffs (advectiveFvPatchField.C:171-319) on U's advective faces, in its own arithmetic
 // order: w = max(phi_b/|Sf|, 0) (:195, advectionSpeed :151-166 for a volumetric phi), alpha = w*deltaT*deltaCoeffs
 // (:198), then refValue and valueFraction by the scheme the field's name looks up (:204-312). `Foam::max` of two scalars
-// is a comparison, so a -0 speed takes the 0. lInf is per face (its patch's, -GREAT without one).
+// is a comparison, so a -0 speed takes the 0. lInf is per face (its patch's, -GREAT without one). A face whose mask is 2
+// is acousticWaveTransmissive's: its speed the constant advectiveSpeed (acousticWaveTransmissiveFvPatchField.C:103-107),
+// the flux unread.
 __global__
 void advectiveUpdateKernel(
     int n,
     const label* __restrict__ mask,
+    const scalar* __restrict__ cSpeed,
     const scalar* __restrict__ phiBnd,
     const scalar* __restrict__ magSf,
     const scalar* __restrict__ deltaCoeffs,
@@ -1127,7 +1130,7 @@ void advectiveUpdateKernel(
     {
         return;
     }
-    const scalar speed = phiBnd[i]/magSf[i];
+    const scalar speed = (mask[i] == 2) ? cSpeed[i] : phiBnd[i]/magSf[i];
     const scalar w = (speed > scalar(0)) ? speed : scalar(0);
     const scalar alpha = w*deltaT*deltaCoeffs[i];
     const scalar o[3] = {o0[i], o1[i], o2[i]};
@@ -1186,6 +1189,7 @@ void advectiveUpdateKernel(
 void deviceUpdateAdvective(
     DeviceVectorBoundary& dbU,
     const DeviceBuffer<label>& mask,
+    const DeviceBuffer<scalar>& cSpeed,
     const DeviceBuffer<scalar>& phiBnd,
     const DeviceBuffer<scalar>* const* Uold,
     const DeviceBuffer<scalar>* const* Uold2,
@@ -1200,7 +1204,7 @@ void deviceUpdateAdvective(
         return;
     }
     const std::size_t un = static_cast<std::size_t>(n);
-    bool sized = mask.size() == un && phiBnd.size() == un && lInf.size() == un;
+    bool sized = mask.size() == un && cSpeed.size() == un && phiBnd.size() == un && lInf.size() == un;
     for (int k = 0; k < 3; ++k)
     {
         sized = sized && Uold[k]->size() == un && fieldInf[k]->size() == un;
@@ -1216,6 +1220,7 @@ void deviceUpdateAdvective(
     }
     advectiveUpdateKernel<<<nBlocks(n), TPB>>>(n,
                                                mask.data(),
+                                               cSpeed.data(),
                                                phiBnd.data(),
                                                dbU.comp[0].magSf.data(),
                                                dbU.comp[0].deltaCoeffs.data(),
@@ -2307,20 +2312,44 @@ __global__ void totalTemperatureKernel(int n, const label* __restrict__ faces, c
     const scalar gM1ByG = (g - scalar(1.0))/g;
     ref[k] = T0[i]/(scalar(1.0) + totalHead(psi[k], gM1ByG, phi[k], ux[k], uy[k], uz[k]));
 }
+// the advective family's updateCoeffs (advectiveFvPatchField.C:171-319, Euler's form) on each face of `faces`, its
+// advectionSpeed() by the face's kind: 0 waveTransmissive, phi_b/rho_b then /|Sf|, plus sqrt(gamma/psi_b)
+// (waveTransmissiveFvPatchField.C:119-137); 1 advective, phi_b/(rho_b*|Sf|) (advectiveFvPatchField.C:161, the product
+// formed first), phi_b/|Sf| for a volume flux (:165); 2 acousticWaveTransmissive, its constant advectiveSpeed
+// (acousticWaveTransmissiveFvPatchField.C:106). zeroGradient: the control's valueFraction 0 on every face
 __global__ void waveTransmissiveKernel(int n, const label* __restrict__ faces, const scalar* __restrict__ fieldInf,
                                        const scalar* __restrict__ lInf, const scalar* __restrict__ gamma,
+                                       const label* __restrict__ kind, const scalar* __restrict__ speed,
                                        const scalar* __restrict__ fOld, const scalar* __restrict__ phi,
                                        const scalar* __restrict__ rho, const scalar* __restrict__ psi,
                                        const scalar* __restrict__ magSf, const scalar* __restrict__ dc,
-                                       scalar deltaT, int phiIsMass, scalar* __restrict__ ref,
+                                       scalar deltaT, int phiIsMass, int zeroGradient, scalar* __restrict__ ref,
                                        scalar* __restrict__ vf)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     const label k = faces[i];
-    scalar ph = phi[k];
-    if (phiIsMass) ph = ph/rho[k];
-    const scalar adv = ph/magSf[k] + sqrt(gamma[i]/psi[k]);   // advectionSpeed()
+    if (zeroGradient)
+    {
+        ref[k] = fOld[k];
+        vf[k] = scalar(0);
+        return;
+    }
+    scalar adv;                                                // advectionSpeed()
+    if (kind[i] == 2)
+    {
+        adv = speed[i];
+    }
+    else if (kind[i] == 1)
+    {
+        adv = phiIsMass ? phi[k]/__dmul_rn(rho[k], magSf[k]) : phi[k]/magSf[k];
+    }
+    else
+    {
+        scalar ph = phi[k];
+        if (phiIsMass) ph = ph/rho[k];
+        adv = ph/magSf[k] + sqrt(gamma[i]/psi[k]);
+    }
     const scalar w = (adv > 0) ? adv : scalar(0);              // max(advectionSpeed, 0)
     const scalar alpha = __dmul_rn(__dmul_rn(w, deltaT), dc[k]);
     if (lInf[i] > 0)
@@ -2363,16 +2392,20 @@ void deviceUpdateTotalTemperature(DeviceBoundary& db, const DeviceBuffer<label>&
 
 void deviceUpdateWaveTransmissive(DeviceBoundary& db, const DeviceBuffer<label>& faces,
                                   const DeviceBuffer<scalar>& fieldInf, const DeviceBuffer<scalar>& lInf,
-                                  const DeviceBuffer<scalar>& gamma, const DeviceBuffer<scalar>& fOldB,
+                                  const DeviceBuffer<scalar>& gamma, const DeviceBuffer<label>& kind,
+                                  const DeviceBuffer<scalar>& speed, const DeviceBuffer<scalar>& fOldB,
                                   const DeviceBuffer<scalar>& phiB, const DeviceBuffer<scalar>& rhoB,
-                                  const DeviceBuffer<scalar>& psiB, scalar deltaT, bool phiIsMass)
+                                  const DeviceBuffer<scalar>& psiB, scalar deltaT, bool phiIsMass, bool zeroGradient)
 {
     const int n = static_cast<int>(faces.size());
     if (!n) return;
+    if (kind.size() != faces.size() || speed.size() != faces.size())
+        throw std::runtime_error("brae: deviceUpdateWaveTransmissive was handed per-face arrays of the wrong size");
     waveTransmissiveKernel<<<blocksN(n), kTPBn>>>(n, faces.data(), fieldInf.data(), lInf.data(), gamma.data(),
-                                                  fOldB.data(), phiB.data(), rhoB.data(), psiB.data(), db.magSf.data(),
-                                                  db.deltaCoeffs.data(), deltaT, phiIsMass ? 1 : 0,
-                                                  db.refValue.data(), db.valueFraction.data());
+                                                  kind.data(), speed.data(), fOldB.data(), phiB.data(), rhoB.data(),
+                                                  psiB.data(), db.magSf.data(), db.deltaCoeffs.data(), deltaT,
+                                                  phiIsMass ? 1 : 0, zeroGradient ? 1 : 0, db.refValue.data(),
+                                                  db.valueFraction.data());
     cudaCheck(cudaGetLastError(), "waveTransmissive");
 }
 

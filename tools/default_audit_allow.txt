@@ -67,6 +67,11 @@ KOmegaSSTInput sstIn nutWfKsBnd     # rhoTurbulenceHook.cu: rhoSimpleFoam's read
 KOmegaSSTInput sstIn nutWfCsBnd     # same site, same refusal
 KOmegaSSTInput sstIn nutWfRoughCmu25Bnd  # same site, same refusal
 KOmegaSSTInput sstIn nutkRoughNoHistory  # same site: a gate control, meaningful only on a rough face
+KOmegaSSTInput sstIn nutWfAtmZ0Bnd  # rhoTurbulenceHook.cu: rhoSimpleFoam's OF-mirror reader refuses every nut wall function but nutk, nutU and nutLowRe by name, the atm family included (rhoCreateFields_cpp.cu:895)
+KOmegaSSTInput sstIn nutWfAtmBoundNutBnd  # same site, same refusal
+KOmegaSSTInput sstIn nutWfLawBnd  # same site, same refusal: nutURough, atmNut and atmNutU are among the refused
+KOmegaSSTInput sstIn omegaManipMask  # rhoTurbulenceHook.cu: the OF-mirror path refuses fixedInternalValue on omega by name (rhoCreateFields_cpp.cu:916, refuseFixedInternalValue)
+NutWallLawCase law blendN  # turbulence_setup.cuh: this site builds the law for nutURough, atmNut and atmNutU only; blendN is nutUBlendedWallFunction's, set where that law is built (nut_wall_function.cuh:544)
 KOmegaSSTInput sin alphatPrtFace
 KOmegaSSTInput sin alphatWallMask
 KOmegaSSTInput sin Prt

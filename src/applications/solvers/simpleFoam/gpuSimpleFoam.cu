@@ -551,8 +551,11 @@ int main(int argc, char** argv)
         // the mapped family on U: DeviceSimpleSolver re-samples it at every updateCoeffs OpenFOAM runs (updateMappedInlets,
         // updateOutletMappedU), as on pimpleFoam's path. CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before
         const bool mappedMaintained = std::getenv("BRAE_CONTROL_MAPPED_UNMAINTAINED") == nullptr;
-        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/true, /*fanMaintained=*/false,
-                              /*fixedMeanMaintained=*/true, mappedMaintained);
+        // the synthetic-turbulence inlets on U: DeviceSimpleSolver draws them once an iteration at the momentum assembly
+        // (updateDfmInlets), by the iteration's clock the loop below hands it (setSteadyInletClock)
+        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/true,
+                              /*fanMaintained=*/false, /*fixedMeanMaintained=*/true, /*mappedMaintained=*/mappedMaintained,
+                              /*advectiveMaintained=*/false, /*turbulentInletMaintained=*/true);
         // surfaceNormalFixedValue's `ramp` (simpleCar's airIntake): this driver applies it at every update of U
         // (DeviceSimpleSolver::updateNormalRamps, on the time the loop below hands the solver each iteration), so the
         // reader's refusal is lifted here, on that type only, and the patch starts at ramp(startTime) as OpenFOAM's
@@ -1183,6 +1186,8 @@ int main(int argc, char** argv)
             }
             // ...and the iteration's index and deltaT, which syringePressure and plenumPressure advance their state by
             solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
+            // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
+            solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
             const DeviceSimpleResidual r = solver.step();
             detail::devicePool().phase("output");
             if (iter <= 3 || iter == 5 || iter == 10 || iter % 25 == 0)

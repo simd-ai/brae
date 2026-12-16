@@ -3,6 +3,7 @@
 // See inter_driver_cpp.cuh for why the hooks live here rather than in the gate. Everything this calls
 // is separately landed and separately gated; what this file owns is the wiring, and that wiring is
 // what tests/test_device_inter_dambreak_alpha.cu measures against the host driver on damBreak.
+#include "turbulent_inlet_draws_cpp.cuh"
 #include "inter_phase_time.cuh"
 #include "inter_driver_cpp.cuh"
 #include "inter_set_rdeltat_cpp.cuh"
@@ -746,6 +747,16 @@ RunReport runInterFoamDevice(
     // restart directory and a coupled patch.
 
     DynamicMotionSolverFvMesh* dyn = f.dynamicMesh.get();
+    // the synthetic-turbulence inlets on U (turbulentDigitalFilterInlet, turbulentDFSEMInlet, turbulentInlet), drawn once a
+    // time index at U's first updateCoeffs of the step, the momentum assembly (turbulent_inlet_draws_cpp.cuh). On a
+    // moving or adapting mesh the patch the box or the eddies were built on moves: not ported, refused by name
+    TurbulentInletDraws turbulentInlets(m, g, fvp, f.U);
+    if (!turbulentInlets.empty() && (dyn || (f.amr && f.amr->active)))
+    {
+        throw std::runtime_error("brae interFoam: U patch(es) " + turbulentInlets.names(fvp) + " draw a synthetic-"
+                                 "turbulence inlet, built once on the patch as it is; on a moving or adapting mesh that "
+                                 "is not ported. Refusing rather than drawing on the start's geometry.");
+    }
     // THE MOTION SOLVER'S WALL DISTANCE ON THE GPU: displacementLaplacian's inverseDistance diffusivity asks for a
     // patch distance at every step, and its FaceCellWave runs on the device in the host's order
     // (devicePatchWave), bit for bit. MEASURED on waveMakerPiston refined to 896,000 cells: 804 ms a step with
@@ -2842,6 +2853,17 @@ RunReport runInterFoamDevice(
         // left (f.alpha1 is the alpha hooks' last copy) and the U the step started on. Every later
         // call of the step is the same time index and re-assigns the same values.
         updateWaveVelocity(f.waves, f.alpha1, f.U, stepTime, stepIndex, m, g, fvp);
+        // the synthetic-turbulence inlets' updateCoeffs, at the step's clock: the first call of a step is UEqn's, where
+        // each draws for the new index (turbulentDigitalFilterInletFvPatchField.C:376-403,
+        // turbulentDFSEMInletFvPatchVectorField.C:873-984, turbulentInletFvPatchField.C:149-189); every later call of the
+        // step finds the index drawn. CONTROL BRAE_CONTROL_INTER_TURBULENT_INLET_ONCE=1: the first step's index throughout,
+        // so each draws once and holds that value
+        if (!turbulentInlets.empty())
+        {
+            static const bool inletOnce = std::getenv("BRAE_CONTROL_INTER_TURBULENT_INLET_ONCE") != nullptr;
+            turbulentInlets.update(f.U, static_cast<long>(f.startTimeIndex) + (inletOnce ? 1 : static_cast<long>(stepIndex)),
+                                   stepDeltaT, !f.lts && f.timeCtl.base.adjustTimeStep);
+        }
         // THE ASSEMBLY IS NOT AN EVALUATE. At the momentum assembly OpenFOAM's patches update their
         // coefficients and keep their STORED values, which is what the host loop does at the same
         // point (inter_driver_cpp.cu:602-611: the wave model, then the classes whose updateCoeffs
@@ -2882,6 +2904,15 @@ RunReport runInterFoamDevice(
         if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
         {
             updateScaledProfilePatches(f.U, f.rhoBnd, fvp);
+        }
+        // advective's and acousticWaveTransmissive's updateCoeffs (advectiveFvPatchField.C:171-319): refValue and
+        // valueFraction from the step's old-time patch values and the flux pushFlux has just handed them, at the
+        // momentum assembly (the fvMatrix constructor) and at each corrector's U.correctBoundaryConditions() that finds
+        // the patch no longer updated() -- not at the one that still is (evaluateStillUpdated), whose evaluate blends with
+        // the assembly's coefficients
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            updateAdvectivePatches(f.U, stepDeltaT);
         }
         // pEqn.H's `U = HbyA + ...` on a patch still updated() from the assembly, where a fixedValue class that
         // overrides operator= keeps the assigned value through the evaluate (fvPatchField::assignFromCellsWhileUpdated):
@@ -5979,6 +6010,11 @@ RunReport runInterFoamDevice(
         stepTime = rep.time + rep.deltaT;
         acmiRescaledThisStep = false;   // once per TIME STEP, not per outer corrector
         stepIndex = s + 1;
+        // advective and acousticWaveTransmissive U patches read field.oldTime().boundaryField()
+        // (advectiveFvPatchField.C:186-191, :275): the patch values as the step starts, which the last corrector's
+        // evaluate left on the host patches (at the first step, the values as read). Taken once a TIME STEP, before
+        // the hook's first update of it (updateAdvectivePatches)
+        keepAdvectiveOldTime(f.U);
         // Time::operator++ moves writeTimeIndex_ with the step's time and deltaT, BEFORE the step -- what
         // the next adjustDeltaT measures from, and under runTime/adjustableRunTime the write flag
         {

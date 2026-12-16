@@ -270,9 +270,16 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
                        + "` (OpenFOAM's wall functions require a wall patch: nutWallFunction::checkType).");
         }
     };
-    check(kd, "k", {"fixedValue", "zeroGradient", "inletOutlet", "kqRWallFunction"});
+    // turbulentIntensityKineticEnergyInlet and turbulentMixingLengthFrequencyInlet: inletOutlet whose refValue the closure
+    // forms from U's (k's) patch values at the equation's construction (KOmegaSST's turbInlet masks, compressibleRAS.cu);
+    // atmBoundaryLayerInletK and atmBoundaryLayerInletOmega: inletOutlet whose refValue is the profile and whose
+    // valueFraction starts at 1 (atmBoundaryLayerInletKFvPatchScalarField.C:54-79), the factory's InletOutletPatchField
+    // seeded so, switched on the flux as inletOutlet is (the factory refuses a profile that varies in time)
+    check(kd, "k", {"fixedValue", "zeroGradient", "inletOutlet", "kqRWallFunction", "turbulentIntensityKineticEnergyInlet",
+                    "atmBoundaryLayerInletK"});
     // fixedInternalValue: zeroGradient whose cells the omega equation holds (KOmegaSST::omegaFivMask_, kOmegaSSTBase.C:592)
-    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction", "fixedInternalValue"});
+    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction", "fixedInternalValue",
+                        "turbulentMixingLengthFrequencyInlet", "atmBoundaryLayerInletOmega"});
     // nutUWallFunction, nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction and atmNutUWallFunction: the
     // patch's own law (NutWallLawSpec), which the kOmegaSST device kernel's wall-nut dispatch runs (nutWallLawValue)
     check(nd, "nut", {"calculated", "nutkWallFunction", "atmNutkWallFunction", "nutUWallFunction", "nutLowReWallFunction",

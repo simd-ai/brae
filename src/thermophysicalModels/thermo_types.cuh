@@ -85,6 +85,9 @@ struct ThermoCoeffs
     // which brae does apart (deviceLimitPressure). The old defaults 1e-3 / 1e3 / 1e3 Pa held the equation
     // of state at 1000 Pa on a rarefied case at 10 Pa: rho 100x OpenFOAM's in every cell (rho R T =
     // 1000.0003) and U 0.30 from OpenFOAM's at iteration 20 (Arrhenius 6778223, rhoSimpleFoam/maxwellSlipU).
+    // The same defaults held rho at 1e-03 where OpenFOAM's went to 9.36e-04 (bc row rhoSimpleFoam/mappedVelocityFlux,
+    // T 2.5e+05 K by iteration 19). CONTROL BRAE_CONTROL_RHO_DEFAULT_BOUNDS=1 restores them (thermo_parse.cuh,
+    // readCommonSolutionControls).
     scalar rhoMin = -1e300;
     scalar rhoMax = 1e300;
     scalar pMin = -1e300;

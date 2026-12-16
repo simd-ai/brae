@@ -1,5 +1,6 @@
 // brae's interFoam time loop -- see inter_driver_cpp.cuh for why the driver owns no numerics and for
 // the four old-time fields that are its actual content.
+#include "turbulent_inlet_draws_cpp.cuh"
 #include <optional>
 #include <filesystem>
 #include "inter_phase_time.cuh"
@@ -435,6 +436,18 @@ RunReport runInterFoam(
     InterWriter* writer)
 {
     InterFields f = buildInterFields(caseDir, startDir, m, g, patches);
+    // advective and acousticWaveTransmissive on U are carried by the device loop's U hook (updateAdvectivePatches) and
+    // by no update of this loop's: refused by name rather than held at the dictionary constructor's state
+    for (std::size_t pi = 0; pi < f.U.boundary.size(); ++pi)
+    {
+        if (f.U.boundary[pi]->isAdvective())
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + patches[pi].name + "` is advective or acousticWaveTransmissive, whose "
+                "refValue and valueFraction updateCoeffs rebuilds every update (advectiveFvPatchField.C:171-319). The "
+                "device loop (`brae <case>`, -device) carries it; this host reference loop does not.");
+        }
+    }
     if (writer)
     {
         registerUnwritten(*writer, f, patches);
@@ -478,6 +491,16 @@ RunReport runInterFoam(
     }
 
     DynamicMotionSolverFvMesh* dyn = f.dynamicMesh.get();
+    // the synthetic-turbulence inlets on U (turbulentDigitalFilterInlet, turbulentDFSEMInlet, turbulentInlet), drawn once a
+    // time index at UEqn's assembly (turbulent_inlet_draws_cpp.cuh). On a moving or adapting mesh the patch the box or the
+    // eddies were built on moves: not ported, refused by name
+    TurbulentInletDraws turbulentInlets(m, g, patches, f.U);
+    if (!turbulentInlets.empty() && (dyn || (f.amr && f.amr->active)))
+    {
+        throw std::runtime_error("brae interFoam: U patch(es) " + turbulentInlets.names(patches) + " draw a synthetic-"
+                                 "turbulence inlet, built once on the patch as it is; on a moving or adapting mesh that "
+                                 "is not ported. Refusing rather than drawing on the start's geometry.");
+    }
     if (dyn)
     {
         // THE PERMEABLE-WALL PAIR ON A MOVING MESH -- SOLVED, and the refusal that stood here is
@@ -1450,6 +1473,14 @@ RunReport runInterFoam(
                     // step's own time and time index, so a wave model the alpha sub-cycles updated
                     // updates AGAIN, from the alpha they left. Ahead of everything that reads U_b.
                     updateWaveVelocity(f.waves, f.alpha1, f.U, rep.time, rep.steps, m, g, patches);
+                    // ...and the synthetic-turbulence inlets', which draw for the step's new index here and at no other
+                    // update of the step (turbulentDigitalFilterInletFvPatchField.C:376-403,
+                    // turbulentDFSEMInletFvPatchVectorField.C:873-984, turbulentInletFvPatchField.C:149-189)
+                    if (!turbulentInlets.empty())
+                    {
+                        turbulentInlets.update(f.U, static_cast<long>(f.startTimeIndex) + static_cast<long>(rep.steps),
+                                               rep.deltaT, !f.lts && f.timeCtl.base.adjustTimeStep);
+                    }
                     // ...AND pressureInletOutletVelocity's, WHICH RE-EVALUATES THE PATCH VALUE, not
                     // only its coefficients: its updateCoeffs() ends in directionMixed::evaluate()
                     // (pressureInletOutletVelocityFvPatchVectorField.C:118-131), and that evaluate

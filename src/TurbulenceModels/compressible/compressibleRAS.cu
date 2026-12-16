@@ -77,6 +77,53 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
             omegaFivMask_.copyFrom(fiv);
         }
     }
+    // the turbulent inlets, built as rhoSimpleFoam's device arm builds them (rhoCreateFields.cu): the patch says which
+    // kind it is (TurbulentInletPatchField::Kind: 0 intensity k, 2 mixing-length omega) and its coefficient, and the
+    // closure updates them where OpenFOAM's updateCoeffs runs, at each equation's fvMatrix construction
+    // (turbulentIntensityKineticEnergyInletFvPatchScalarField.C:129-146,
+    // turbulentMixingLengthFrequencyInletFvPatchScalarField.C:120-152; kOmegaSST.cu)
+    {
+        std::vector<label>  km(static_cast<std::size_t>(nB_), 0);
+        std::vector<label>  wm(static_cast<std::size_t>(nB_), 0);
+        std::vector<scalar> ki(static_cast<std::size_t>(nB_), scalar(0));
+        std::vector<scalar> wl(static_cast<std::size_t>(nB_), scalar(0));
+        bool any = false;
+        label bi = 0;
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            const int kk = c.k.boundary[pi]->turbulentInletKind();
+            const int wk = c.omega.boundary[pi]->turbulentInletKind();
+            const scalar kc = c.k.boundary[pi]->turbulentInletCoefficient();
+            const scalar wc = c.omega.boundary[pi]->turbulentInletCoefficient();
+            for (label i = 0; i < patches[pi].size && bi < nB_; ++i, ++bi)
+            {
+                if (kk == 0)
+                {
+                    km[static_cast<std::size_t>(bi)] = 1;
+                    ki[static_cast<std::size_t>(bi)] = kc;
+                    any = true;
+                }
+                if (wk == 2)
+                {
+                    wm[static_cast<std::size_t>(bi)] = wk;
+                    wl[static_cast<std::size_t>(bi)] = wc;
+                    any = true;
+                }
+            }
+        }
+        // CONTROL BRAE_CONTROL_RCF_TURB_INLET_FROZEN=1: no masks, so both inlets hold their file `value`
+        if (any && std::getenv("BRAE_CONTROL_RCF_TURB_INLET_FROZEN") == nullptr)
+        {
+            turbInletKMask_.copyFrom(km);
+            turbInletKInt_.copyFrom(ki);
+            turbInletOmegaMask_.copyFrom(wm);
+            turbInletOmegaLen_.copyFrom(wl);
+            in_.turbInletKMask = &turbInletKMask_;
+            in_.turbInletKInt = &turbInletKInt_;
+            in_.turbInletOmegaMask = &turbInletOmegaMask_;
+            in_.turbInletOmegaLen = &turbInletOmegaLen_;
+        }
+    }
     f1One_.copyFrom(c.f1One);
     nutCalc_.copyFrom(c.nutCalc);
     nutKind_.copyFrom(c.nutKind);

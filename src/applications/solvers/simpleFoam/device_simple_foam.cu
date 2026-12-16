@@ -54,6 +54,37 @@ void deviceGatherCells(
     cudaCheck(cudaGetLastError(), "mapped inlet gather");
 }
 
+namespace {
+// f[cells[i]] = v[i]: the internal-value types' write into their patch's cells (cells distinct, so no two threads meet)
+__global__
+void scatterCellsK(
+    int n,
+    const label* __restrict__ cells,
+    const scalar* __restrict__ v,
+    scalar* __restrict__ f)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        f[cells[i]] = v[i];
+    }
+}
+} // namespace
+
+void deviceScatterCells(
+    const DeviceBuffer<scalar>& v,
+    const DeviceBuffer<label>& cells,
+    DeviceBuffer<scalar>& f)
+{
+    const int n = static_cast<int>(cells.size());
+    if (n == 0)
+    {
+        return;
+    }
+    scatterCellsK<<<(n + 255)/256, 256>>>(n, cells.data(), v.data(), f.data());
+    cudaCheck(cudaGetLastError(), "mapped internal-value write");
+}
+
 // The closures whose k and second-field flux switches pimpleStep makes at the turbulence correction, with the stored patch
 // values handed to their gradients: kEpsilon (kEpsilon.C:247, 273), the kOmegaSST family, whose DES, DDES and IDDES
 // variants run kOmegaSSTBase::correct as it is (kOmegaSSTBase.C:541, 600; kOmegaSSTDES overrides correctNut only), and the
@@ -1362,6 +1393,7 @@ SimplecSnGrad simplecSnGrad(
         {
             std::vector<label> am;
             std::vector<scalar> al;
+            std::vector<scalar> as;
             std::vector<scalar> af[3];
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
@@ -1376,8 +1408,10 @@ SimplecSnGrad simplecSnGrad(
                 }
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
-                    am.push_back(adv ? 1 : 0);
+                    // 2: acousticWaveTransmissive, its speed the constant advectiveSpeed (advectiveUpdateKernel)
+                    am.push_back(adv ? (adv->constantSpeed() ? 2 : 1) : 0);
                     al.push_back(adv ? adv->lInf() : scalar(0));
+                    as.push_back(adv ? adv->advectiveSpeed() : scalar(0));
                     af[0].push_back(adv ? adv->fieldInf().x : scalar(0));
                     af[1].push_back(adv ? adv->fieldInf().y : scalar(0));
                     af[2].push_back(adv ? adv->fieldInf().z : scalar(0));
@@ -1398,6 +1432,7 @@ SimplecSnGrad simplecSnGrad(
                 }
                 advMask_.copyFrom(am);
                 advLInf_.copyFrom(al);
+                advSpeed_.copyFrom(as);
                 for (int k = 0; k < 3; ++k)
                 {
                     advFInf_[k].copyFrom(af[k]);
@@ -1479,7 +1514,9 @@ SimplecSnGrad simplecSnGrad(
                     turbInlet_.push_back(std::move(in));
                 }
                 const auto* mp = dynamic_cast<const MappedFixedValuePatchField*>(U.boundary[pi].get());
-                if (mp)
+                // ...but not the two internal-value types, which derive from it and are sampled with their writes below
+                // (unit MAP2)
+                if (mp && !dynamic_cast<const MappedInternalValuePatchField*>(mp))
                 {
                     // mappedField: the sampling its own dictionary gives, in place of the mesh patch's
                     // (mappedFieldFvPatchField.C:47-58)
@@ -1602,6 +1639,206 @@ SimplecSnGrad simplecSnGrad(
                     mappedFlowRateU_.push_back(std::move(e));
                 }
             }
+        }
+        // THE REST OF THE MAPPED FAMILY ON U (unit MAP2): mappedMixed, mappedMixedField, mappedFixedInternalValue,
+        // mappedFixedPushedInternalValue and mappedVelocityFlux, on the uncoupled boundary layout of dbU_ as above. Each
+        // samples by nearestPatchFace (nearestPatchFaces: a collocated face of samplePatch), the pushed type by nearestCell
+        // too (mappedInletOf); every other mode, region and offset form is refused by name there
+        {
+            std::vector<label> start(fvp.size(), -1);
+            label offset = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type))
+                {
+                    continue;
+                }
+                start[pi] = offset;
+                offset += fvp[pi].size;
+            }
+            auto patchIndex = [&](const std::string& name) -> label
+            {
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    if (fvp[pi].name == name)
+                    {
+                        return static_cast<label>(pi);
+                    }
+                }
+                return -1;
+            };
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                const fvPatchField<vector>* b = U.boundary[pi].get();
+                const auto* mm = dynamic_cast<const MappedMixedPatchField*>(b);
+                const auto* iv = dynamic_cast<const MappedInternalValuePatchField*>(b);
+                const auto* fx = dynamic_cast<const MappedVelocityFluxPatchField*>(b);
+                if (!mm && !iv && !fx)
+                {
+                    continue;
+                }
+                const std::string who = "brae: " + std::string(mm ? (mm->ownSampling() ? "mappedMixedField" : "mappedMixed")
+                                                               : (fx ? "mappedVelocityFlux"
+                                                                     : (iv->pushed() ? "mappedFixedPushedInternalValue"
+                                                                                     : "mappedFixedInternalValue")))
+                                        + " patch '" + fvp[pi].name + "': ";
+                if (start[pi] < 0)
+                {
+                    throw std::runtime_error(who + "a coupled patch cannot carry it.");
+                }
+                Mapped2U e;
+                e.name = fvp[pi].name;
+                e.offset = start[pi];
+                e.count = fvp[pi].size;
+                e.kind = mm ? Mapped2U::Mixed
+                            : (fx ? Mapped2U::VelocityFlux : (iv->pushed() ? Mapped2U::Pushed : Mapped2U::InternalValue));
+                // mappedMixedField: the sampling its own dictionary gives, in place of the mesh patch's
+                // (mappedMixedFieldFvPatchField.C:54-64)
+                PatchInfo info = m.patches()[pi];
+                if (mm && mm->ownSampling())
+                {
+                    const MappedSampling& s = mm->sampling();
+                    info.type = "mappedPatch";
+                    info.mappedSampleMode = s.mode;
+                    info.mappedSampleRegion = s.region;
+                    info.mappedSamplePatch = s.patch;
+                    info.mappedOffsetMode = s.offsetMode;
+                    info.mappedOffset = s.offset;
+                    info.hasMappedOffset = s.hasOffset;
+                    info.mappedOther = s.other;
+                }
+                if (iv)
+                {
+                    e.setAverage = iv->setAverage();
+                    e.average = iv->average();
+                }
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    e.magSf.push_back(g.magSf()[fvp[pi].start + i]);
+                }
+                const bool nearestCell = info.type == "mappedPatch" && info.mappedSampleMode == "nearestCell";
+                if (nearestCell && e.kind == Mapped2U::Pushed)
+                {
+                    // mapped's sampling, the pushed type's own (mappedFixedPushedInternalValueFvPatchField.C:104-105)
+                    MappedInlet in = mappedInletOf(m, g, fvp[pi], info, *iv, start[pi]);
+                    e.sampleCells = std::move(in.cells);
+                    e.cellSampling = true;
+                }
+                else
+                {
+                    if (nearestCell && e.kind == Mapped2U::InternalValue)
+                    {
+                        throw std::runtime_error(who + "Cannot apply nearestCell mapping mode (OpenFOAM stops on it, "
+                                                 "mappedFixedInternalValueFvPatchField.C:123-134).");
+                    }
+                    if (nearestCell && e.kind == Mapped2U::VelocityFlux)
+                    {
+                        throw std::runtime_error(who + "it can not be used in 'nearestCell' mode (OpenFOAM stops on it, "
+                                                 "mappedVelocityFluxFixedValueFvPatchField.C:110-120).");
+                    }
+                    if (nearestCell && e.kind == Mapped2U::Mixed)
+                    {
+                        throw std::runtime_error(who + "sampleMode nearestCell: its update takes the sampled patch's cells "
+                                                 "through samplePolyPatch() and a map built over cells "
+                                                 "(mappedPatchFieldBase.C:819-850), which OpenFOAM does not define for "
+                                                 "that mode; only nearestPatchFace is ported. Refused.");
+                    }
+                    const std::vector<label> sampled = nearestPatchFaces(m, g, fvp[pi], info, fvp);
+                    const label si = patchIndex(info.mappedSamplePatch);
+                    if (si < 0 || start[static_cast<std::size_t>(si)] < 0)
+                    {
+                        throw std::runtime_error(who + "its samplePatch '" + info.mappedSamplePatch + "' is not an uncoupled "
+                                                 "patch of this mesh.");
+                    }
+                    const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
+                    e.nbrLater = si > static_cast<label>(pi);
+                    std::vector<label> nc;
+                    for (label i = 0; i < fvp[pi].size; ++i)
+                    {
+                        const label j = sampled[static_cast<std::size_t>(i)];
+                        e.nbrFaces.push_back(start[static_cast<std::size_t>(si)] + j);
+                        nc.push_back(sp.faceCells[static_cast<std::size_t>(j)]);
+                        e.myDelta.push_back(fvp[pi].deltaCoeffs[static_cast<std::size_t>(i)]);
+                        e.nbrDelta.push_back(sp.deltaCoeffs[static_cast<std::size_t>(j)]);
+                        e.nbrNf.push_back(sp.nf[static_cast<std::size_t>(j)]);
+                    }
+                    e.nbrCells.copyFrom(nc);
+                    // the kinds that read the sampled patch's VALUES (mappedField's NEARESTPATCHFACE, mappedPatchFieldBase.C:
+                    // 696-724; mappedVelocityFlux's newUValues, .C:197-206) read what the patch's last evaluate or assignment
+                    // left. A zeroGradient patch holds its cells after an evaluate and `HbyA - rAtU*grad(p)`'s boundary
+                    // value after the corrector's assignment, which this solver forms (captureMapped2Assigned); another type
+                    // is refused by name
+                    if (e.kind != Mapped2U::Mixed
+                        && typeid(*U.boundary[static_cast<std::size_t>(si)]) != typeid(ZeroGradientPatchField<vector>))
+                    {
+                        throw std::runtime_error(who + "its samplePatch '" + sp.name + "' is not zeroGradient on U: the value "
+                                                 "its update reads there is what that patch's last evaluate or the "
+                                                 "corrector's assignment through its operator= left, which this solver "
+                                                 "forms for a zeroGradient patch only. Refused.");
+                    }
+                }
+                std::vector<label> mc(fvp[pi].faceCells.begin(), fvp[pi].faceCells.end());
+                e.myCells.copyFrom(mc);
+                // mappedPatchFieldBase::mappedWeightField (.C:889-940): the weight field's cells on each side, looked up by
+                // name at the update. k, which a k-closure solves once an iteration after the pressure corrector, is the
+                // same at both update points; any other field is refused by name
+                if (mm && !mm->weightField().empty())
+                {
+                    const std::string& w = mm->weightField();
+                    if (w != "k" || !ctl_.turbulent || ctl_.les || ctl_.sa)
+                    {
+                        throw std::runtime_error(who + "`weightField " + w + "` is not ported: only k under a RAS "
+                                                 "k-closure.");
+                    }
+                    e.weight = 2;
+                }
+                // the internal-value kinds write their cells inside U's updateCoeffs (mappedFixedInternalValue
+                // FvPatchField.C:181-183, mappedFixedPushedInternalValueFvPatchField.C:108-110): a patch evaluated before
+                // this one in a correctBoundaryConditions reads its cells before that write, a later one after it, and
+                // this solver evaluates every patch after its updates. Carried where no earlier patch has one of these
+                // cells; refused otherwise
+                if (e.kind == Mapped2U::InternalValue || e.kind == Mapped2U::Pushed)
+                {
+                    std::vector<char> mine(static_cast<std::size_t>(m.nCells()), 0);
+                    std::vector<label> wc;
+                    std::vector<label> wf;
+                    // two faces on one cell: UIndirectList's assignment, in face order, leaves the last face's value
+                    for (label i = fvp[pi].size - 1; i >= 0; --i)
+                    {
+                        const label c = mc[static_cast<std::size_t>(i)];
+                        if (!mine[static_cast<std::size_t>(c)])
+                        {
+                            wc.push_back(c);
+                            wf.push_back(i);
+                        }
+                        mine[static_cast<std::size_t>(c)] = 1;
+                    }
+                    e.writeCells.copyFrom(wc);
+                    e.writeFaces.copyFrom(wf);
+                    for (std::size_t pj = 0; pj < pi; ++pj)
+                    {
+                        if (fvp[pj].type == "empty")
+                        {
+                            continue;
+                        }
+                        for (const label c : fvp[pj].faceCells)
+                        {
+                            if (mine[static_cast<std::size_t>(c)])
+                            {
+                                throw std::runtime_error(who + "patch '" + fvp[pj].name + "', evaluated before it, has one "
+                                                         "of its cells, which OpenFOAM's evaluate reads before this "
+                                                         "patch's write and this solver after it. Refused.");
+                            }
+                        }
+                    }
+                }
+                mapped2U_.push_back(std::move(e));
+            }
+            // The mixed pair's stored values (mappedMixed keeps the file's value, readValueEntry and no evaluate,
+            // mappedMixedFvPatchField.C:75-87; mappedMixedField the evaluate of its file coefficients,
+            // mixedFvPatchField.C:129-136), which the assembly's fvc::grad(U) and constrainHbyA read after updateMapped2U
+            // has rebuilt the coefficients, are those of every mixed U face: UbStored_, seeded from the field as read
+            // and refreshed where U is evaluated. CONTROL BRAE_CONTROL_FREESTREAM_REEVALUATE=1 re-derives them
         }
         // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
         // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
@@ -2707,6 +2944,49 @@ SimplecSnGrad simplecSnGrad(
             st.refGrad = slice(db.refGrad);
             st.valueFraction = slice(db.valueFraction);
             out.push_back(std::move(st));
+        }
+        // ...and the mapped mixed pair's on U (unit MAP2), as the last updateMapped2U set them: mappedMixedFvPatchField.C:
+        // 234-239 and mappedMixedFieldFvPatchField.C:192-198 end in mixedFvPatchField::write
+        if (target == 0)
+        {
+            std::vector<scalar> rv[3];
+            std::vector<scalar> rg[3];
+            std::vector<scalar> vf;
+            for (const Mapped2U& e : mapped2U_)
+            {
+                if (e.kind != Mapped2U::Mixed)
+                {
+                    continue;
+                }
+                if (vf.empty())
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        rv[k] = dbU_.comp[k].refValue.host();
+                        rg[k] = dbU_.comp[k].refGrad.host();
+                    }
+                    vf = dbU_.comp[0].valueFraction.host();
+                }
+                const std::size_t a = static_cast<std::size_t>(e.offset);
+                const std::size_t n = static_cast<std::size_t>(e.count);
+                if (a + n > vf.size() || a + n > rg[0].size())
+                {
+                    throw std::runtime_error("brae: mapped mixed patch '" + e.name + "' lies outside its device boundary");
+                }
+                CodedMixedState st;
+                st.patch = e.name;
+                st.comps = 3;
+                for (std::size_t i = a; i < a + n; ++i)
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        st.refValue.push_back(rv[k][i]);
+                        st.refGrad.push_back(rg[k][i]);
+                    }
+                    st.valueFraction.push_back(vf[i]);
+                }
+                out.push_back(std::move(st));
+            }
         }
         return out;
     }
@@ -4778,6 +5058,10 @@ SimplecSnGrad simplecSnGrad(
         {
             updateMappedInlets();
         }
+        // ...and the rest of the family (unit MAP2), in the same constructor: the mixed pair's coefficients, the internal-value
+        // kinds' values and their cells, which this assembly then reads, mappedVelocityFlux's values and its flux, which the
+        // convection term reads (the constructor runs before any term reads phi's patch: fvOptions(U) builds an fvMatrix too)
+        updateMapped2U(/*atAssembly=*/true);
         // the rest of the mapped family on U, in the same constructor: mappedFlowRate from the flux the last corrector left,
         // outletMappedUniformInlet from it and the outlets' values (the first update of the time index), the
         // timeVaryingMappedFixedValue table at the iteration's time
@@ -7271,6 +7555,8 @@ SimplecSnGrad simplecSnGrad(
                 deviceHadamard(t, drAtU, *gg[kk]);
                 deviceAxpy(1.0, t, HbyA[kk]);
             }
+            // ...and its boundary value on a patch a mapped U patch samples (unit MAP2)
+            captureMapped2OldTerm(drAtU, gg);
         }
         DeviceBuffer<scalar> rAUf;
         // rho*rAtU. Needed BOTH for the internal laplacian coefficient and for the BOUNDARY ones, so it
@@ -8096,6 +8382,8 @@ SimplecSnGrad simplecSnGrad(
                 deviceCorrector(HbyA[kk], rAtU, *gn[kk], Uk_[kk]);
             }
         }
+        // the assignment's boundary value on a patch a mapped U patch samples, before the evaluate below (unit MAP2)
+        captureMapped2Assigned(rAtU, gn, pbv2);
         // pEqn.H's U.correctBoundaryConditions() evaluates a held face (the first, with no momentum predictor)
         releaseHeldStart(0);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // pEqn.H's U.correctBoundaryConditions()
@@ -8125,6 +8413,11 @@ SimplecSnGrad simplecSnGrad(
         if (!mapped_.empty() && !mappedAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
         {
             updateMappedInlets();
+        }
+        // ...and the rest of the family (unit MAP2), by the same rule
+        if (!mapped2U_.empty() && !mappedAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        {
+            updateMapped2U(/*atAssembly=*/false);
         }
         // ...and mappedFlowRate, from the corrected flux (mappedFlowRateFvPatchVectorField.C:107-182). outletMappedUniformInlet
         // keeps its value through the time index (.C:298) and the timeVaryingMappedFixedValue table its time: neither moves
@@ -9980,13 +10273,16 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::updateDfmInlets()
     {
-        if (timeIndex_ < 0)
+        // the clock: a steady driver's iteration (setSteadyInletClock), else pimpleStep's step
+        const long index = steadyInletClock_ ? steadyInletIndex_ : timeIndex_;
+        const scalar dt = steadyInletClock_ ? steadyInletDeltaT_ : deltaT_;
+        if (index < 0)
         {
             throw std::runtime_error("brae: a digital-filter inlet reached its update with no time index set (setTimeIndex)");
         }
         for (DfmInlet& in : dfm_)
         {
-            if (in.lastIndex == timeIndex_)
+            if (in.lastIndex == index)
             {
                 continue;
             }
@@ -9994,9 +10290,9 @@ SimplecSnGrad simplecSnGrad(
             // deltaT of the step that asks
             if (!in.gen->initialised())
             {
-                in.gen->initialise(in.data, deltaT_);
+                in.gen->initialise(in.data, dt);
             }
-            const std::vector<vector> v = in.gen->values(deltaT_, dfmAdjustTimeStep_);
+            const std::vector<vector> v = in.gen->values(dt, dfmAdjustTimeStep_);
             std::vector<scalar> c(static_cast<std::size_t>(in.count));
             for (int k = 0; k < 3; ++k)
             {
@@ -10009,13 +10305,13 @@ SimplecSnGrad simplecSnGrad(
                                      static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
                           "digital-filter inlet values");
             }
-            in.lastIndex = timeIndex_;
+            in.lastIndex = index;
         }
         // the DFSEM inlets: the first draw seeds the eddies (initialisePatch, initialiseEddyBox, initialiseEddies), each
         // new time index convects them by the step's deltaT and sums their fluctuations
         for (DfsemInlet& in : dfsem_)
         {
-            if (in.lastIndex == timeIndex_)
+            if (in.lastIndex == index)
             {
                 continue;
             }
@@ -10023,7 +10319,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 in.gen->initialise(in.data);
             }
-            const std::vector<vector> v = in.gen->values(deltaT_);
+            const std::vector<vector> v = in.gen->values(dt);
             std::vector<scalar> c(static_cast<std::size_t>(in.count));
             for (int k = 0; k < 3; ++k)
             {
@@ -10036,13 +10332,13 @@ SimplecSnGrad simplecSnGrad(
                                      static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
                           "DFSEM inlet values");
             }
-            in.lastIndex = timeIndex_;
+            in.lastIndex = index;
         }
         // the turbulentInlet patches: updateCoeffs once a time index (turbulentInletFvPatchField.C:116-152), from the value
         // each holds -- the last step's, on the first the file's
         for (TurbInlet& in : turbInlet_)
         {
-            if (!in.state->update(timeIndex_, in.value))
+            if (!in.state->update(index, in.value))
             {
                 continue;
             }
@@ -10435,6 +10731,296 @@ SimplecSnGrad simplecSnGrad(
             }
             putURefValues(dbU_, e.offset, v, "mappedFlowRate values");
         }
+    }
+
+    // THE REST OF THE MAPPED FAMILY ON U (unit MAP2), at every updateCoeffs OpenFOAM runs: the momentum assembly's fvMatrix
+    // constructor (atAssembly) and each corrector's U.correctBoundaryConditions(), where the patch is not still updated().
+    // Mixed (mappedMixedFvPatchField.C:178-214, mappedMixedFieldFvPatchField.C:136-170): refValue the sampled patch's cells
+    // (mappedInternalField, mappedPatchFieldBase.C:819-850), refGrad 0, valueFraction nbrKDelta/(nbrKDelta + myKDelta) with
+    // KDelta the patch deltaCoeffs times the weightField's cells (mappedWeightField, .C:889-940). InternalValue
+    // (mappedFixedInternalValueFvPatchField.C:98-183): mappedFixedValue's update, the sampled patch's values and setAverage
+    // (mappedFixedValueFvPatchField.C:114-135, mappedPatchFieldBase.C:696-724, 788-802), then the sampled patch's cells written
+    // into this patch's. Pushed (mappedFixedPushedInternalValueFvPatchField.C:98-111): mappedFixedValue's update, then this
+    // patch's values written into its cells. VelocityFlux (mappedVelocityFluxFixedValueFvPatchField.C:141-229): the sampled
+    // patch's U values, and its phi values into this patch's phi. CONTROLS, the fail-proofs of the rows
+    // (tests/bc_rows/rows_map.py): BRAE_CONTROL_MAPPED_MIXED_FROZEN=1 the mixed pair's coefficients never updated;
+    // BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN=1 the internal-value kinds' cells never written;
+    // BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET=1 mappedVelocityFlux's phi never written;
+    // BRAE_CONTROL_MAPPED_STORED_AS_CELLS=1 at a corrector, the sampled patch's corrected cells where the assignment's
+    // boundary value stands
+    void DeviceSimpleSolver::updateMapped2U(bool atAssembly)
+    {
+        static const bool mixedFrozen = std::getenv("BRAE_CONTROL_MAPPED_MIXED_FROZEN") != nullptr;
+        static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
+        static const bool phiUnset = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET") != nullptr;
+        static const bool storedAsCells = std::getenv("BRAE_CONTROL_MAPPED_STORED_AS_CELLS") != nullptr;
+        if (mapped2U_.empty())
+        {
+            return;
+        }
+        std::vector<scalar> phiHost;
+        bool phiChanged = false;
+        for (Mapped2U& e : mapped2U_)
+        {
+            const std::size_t n = static_cast<std::size_t>(e.count);
+            const DeviceBuffer<label>& from = e.cellSampling ? e.sampleCells : e.nbrCells;
+            // the sampled cells' U (nearestCell's interpolationScheme cell, or the sampled patch's patchInternalField)
+            std::vector<scalar> hc[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                DeviceBuffer<scalar> s;
+                deviceGatherCells(Uk_[k], from, s);
+                hc[k] = s.host();
+            }
+            if (e.kind == Mapped2U::Mixed)
+            {
+                if (mixedFrozen)
+                {
+                    continue;
+                }
+                std::vector<scalar> vf(n);
+                std::vector<scalar> kMy;
+                std::vector<scalar> kNbr;
+                if (e.weight == 2)
+                {
+                    DeviceBuffer<scalar> s;
+                    deviceGatherCells(dk_, e.myCells, s);
+                    kMy = s.host();
+                    deviceGatherCells(dk_, e.nbrCells, s);
+                    kNbr = s.host();
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    scalar my = e.myDelta[i];
+                    scalar nbr = e.nbrDelta[i];
+                    if (e.weight == 2)
+                    {
+                        my *= kMy[i];
+                        nbr *= kNbr[i];
+                    }
+                    vf[i] = nbr/(nbr + my);
+                }
+                const std::vector<scalar> zero(n, scalar(0));
+                for (int k = 0; k < 3; ++k)
+                {
+                    DeviceBoundary& b = dbU_.comp[k];
+                    cudaCheck(cudaMemcpy(b.refValue.data() + e.offset, hc[k].data(), n*sizeof(scalar),
+                                         cudaMemcpyHostToDevice),
+                              "mappedMixed refValue");
+                    cudaCheck(cudaMemcpy(b.refGrad.data() + e.offset, zero.data(), n*sizeof(scalar),
+                                         cudaMemcpyHostToDevice),
+                              "mappedMixed refGrad");
+                    cudaCheck(cudaMemcpy(b.valueFraction.data() + e.offset, vf.data(), n*sizeof(scalar),
+                                         cudaMemcpyHostToDevice),
+                              "mappedMixed valueFraction");
+                }
+                continue;
+            }
+            // the patch's new values: the sampled cells (nearestCell), or the sampled patch's values -- its cells as the last
+            // evaluate left them, or, at a corrector that updates this patch before it evaluates the sampled one, the
+            // assignment's boundary value (captureMapped2Assigned)
+            std::vector<vector> v(n);
+            const bool assigned = !atAssembly && !e.cellSampling && e.nbrLater && !storedAsCells;
+            if (assigned && (!mapped2Assigned_ || e.assigned.size() != n))
+            {
+                throw std::runtime_error("brae: the mapped U patch '" + e.name + "' reached its corrector update before the "
+                                         "corrector's assignment was taken");
+            }
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                v[i] = assigned ? e.assigned[i] : vector{hc[0][i], hc[1][i], hc[2][i]};
+            }
+            if (e.setAverage)
+            {
+                // mappedPatchFieldBase.C:788-802, in face order as gSum's
+                vector num{0, 0, 0};
+                scalar den = 0;
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    num = vector{num.x + e.magSf[i]*v[i].x, num.y + e.magSf[i]*v[i].y, num.z + e.magSf[i]*v[i].z};
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    den += e.magSf[i];
+                }
+                const vector avg{num.x/den, num.y/den, num.z/den};
+                const scalar magAvg = std::sqrt(avg.x*avg.x + avg.y*avg.y + avg.z*avg.z);
+                const scalar magTarget = std::sqrt(e.average.x*e.average.x + e.average.y*e.average.y
+                                                   + e.average.z*e.average.z);
+                if (magAvg > 0.5*magTarget)
+                {
+                    const scalar f = magTarget/magAvg;
+                    for (vector& x : v)
+                    {
+                        x = vector{x.x*f, x.y*f, x.z*f};
+                    }
+                }
+                else
+                {
+                    const vector d{e.average.x - avg.x, e.average.y - avg.y, e.average.z - avg.z};
+                    for (vector& x : v)
+                    {
+                        x = vector{x.x + d.x, x.y + d.y, x.z + d.z};
+                    }
+                }
+            }
+            putURefValues(dbU_, e.offset, v, "mapped U values");
+            if ((e.kind == Mapped2U::InternalValue || e.kind == Mapped2U::Pushed) && !unwritten)
+            {
+                // UIndirectList<Type>(intFld, faceCells) = nbrIntFld (InternalValue) or *this (Pushed)
+                const std::vector<label> wf = e.writeFaces.host();
+                for (int k = 0; k < 3; ++k)
+                {
+                    std::vector<scalar> w(wf.size());
+                    for (std::size_t j = 0; j < wf.size(); ++j)
+                    {
+                        const std::size_t i = static_cast<std::size_t>(wf[j]);
+                        w[j] = e.kind == Mapped2U::InternalValue ? hc[k][i]
+                                                                  : (k == 0 ? v[i].x : (k == 1 ? v[i].y : v[i].z));
+                    }
+                    DeviceBuffer<scalar> wd;
+                    wd.copyFrom(w);
+                    deviceScatterCells(wd, e.writeCells, Uk_[k]);
+                }
+            }
+            if (e.kind == Mapped2U::VelocityFlux && !phiUnset)
+            {
+                // phi.boundaryFieldRef()[patch().index()] == newPhiValues: the solver's own flux, a mass flux where it is
+                // compressible, as phi names it there
+                if (phiHost.empty())
+                {
+                    phiHost = phiBnd_.host();
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    phiHost[static_cast<std::size_t>(e.offset) + i] = phiHost[static_cast<std::size_t>(e.nbrFaces[i])];
+                }
+                phiChanged = true;
+            }
+        }
+        if (phiChanged)
+        {
+            phiBnd_.copyFrom(phiHost);
+        }
+        if (!atAssembly)
+        {
+            mapped2Assigned_ = false;
+            mapped2OldSet_ = false;
+        }
+    }
+
+    // a corrector reads the assignment's boundary value on a sampled patch when a kind that reads the sampled VALUES updates
+    // before it
+    bool DeviceSimpleSolver::mapped2ReadsAssigned() const
+    {
+        for (const Mapped2U& e : mapped2U_)
+        {
+            if (e.kind != Mapped2U::Mixed && !e.cellSampling && e.nbrLater)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // simpleFoam's and pimpleFoam's SIMPLEC line `HbyA -= (rAU - rAtU())*fvc::grad(p)` on the sampled faces: HbyA's boundary
+    // there is the cells' (constrainHbyA leaves an assignable patch alone, and rAU*UEqn.H() extrapolates), but grad(p)'s
+    // is gaussGrad::correctBoundaryConditions's, g_c + n*(snGrad(p) - n & g_c) (gaussGrad.C:157-167), snGrad(p) =
+    // deltaCoeffs*(p_b - p_c) for every non-coupled basic type. Taken where the solver applies the line: the part off the
+    // cells' value, (rAtU - rAU)_c*(snGrad(p) - n & g_c), along n
+    void DeviceSimpleSolver::captureMapped2OldTerm(
+        const DeviceBuffer<scalar>& drAtU,
+        DeviceBuffer<scalar>* const g[3])
+    {
+        if (!mapped2ReadsAssigned())
+        {
+            return;
+        }
+        DeviceBuffer<scalar> pb;
+        deviceBCValue(dbP_, dp_, pb);
+        const std::vector<scalar> pbh = pb.host();
+        for (Mapped2U& e : mapped2U_)
+        {
+            if (e.kind == Mapped2U::Mixed || e.cellSampling || !e.nbrLater)
+            {
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(e.count);
+            DeviceBuffer<scalar> s;
+            deviceGatherCells(drAtU, e.nbrCells, s);
+            const std::vector<scalar> d = s.host();
+            deviceGatherCells(dp_, e.nbrCells, s);
+            const std::vector<scalar> pc = s.host();
+            std::vector<scalar> gc[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceGatherCells(*g[k], e.nbrCells, s);
+                gc[k] = s.host();
+            }
+            e.oldTerm.assign(n, scalar(0));
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const vector& nf = e.nbrNf[i];
+                const scalar sn = e.nbrDelta[i]*(pbh[static_cast<std::size_t>(e.nbrFaces[i])] - pc[i]);
+                const scalar ng = nf.x*gc[0][i] + nf.y*gc[1][i] + nf.z*gc[2][i];
+                e.oldTerm[i] = d[i]*(sn - ng);
+            }
+        }
+        mapped2OldSet_ = true;
+    }
+
+    // `U = HbyA - rAtU*fvc::grad(p)` (simpleFoam pEqn.H, pimpleFoam pEqn.H, rhoSimpleFoam pEqn.H/pcEqn.H) assigns the boundary
+    // too (GeometricField::operator=), and on a zeroGradient patch fvPatchField::operator= takes the value: HbyA_b -
+    // rAtU_c*grad(p)_b, which is the corrected cell's value plus n*((rAtU - rAU)_c*(snGrad(p_old) - n & g_old) -
+    // rAtU_c*(snGrad(p) - n & g)). Taken right after the solver's assignment, from the p it relaxed and its boundary
+    void DeviceSimpleSolver::captureMapped2Assigned(
+        const DeviceBuffer<scalar>& rAtU,
+        DeviceBuffer<scalar>* const g[3],
+        const DeviceBuffer<scalar>& pb)
+    {
+        if (!mapped2ReadsAssigned())
+        {
+            return;
+        }
+        const std::vector<scalar> pbh = pb.host();
+        for (Mapped2U& e : mapped2U_)
+        {
+            if (e.kind == Mapped2U::Mixed || e.cellSampling || !e.nbrLater)
+            {
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(e.count);
+            DeviceBuffer<scalar> s;
+            deviceGatherCells(rAtU, e.nbrCells, s);
+            const std::vector<scalar> r = s.host();
+            deviceGatherCells(dp_, e.nbrCells, s);
+            const std::vector<scalar> pc = s.host();
+            std::vector<scalar> gc[3];
+            std::vector<scalar> uc[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                deviceGatherCells(*g[k], e.nbrCells, s);
+                gc[k] = s.host();
+                deviceGatherCells(Uk_[k], e.nbrCells, s);
+                uc[k] = s.host();
+            }
+            const bool old = ctl_.consistent && mapped2OldSet_ && e.oldTerm.size() == n;
+            if (ctl_.consistent && !old)
+            {
+                throw std::runtime_error("brae: the mapped U patch '" + e.name + "': the SIMPLEC part of the corrector's "
+                                         "assignment was not taken");
+            }
+            e.assigned.assign(n, vector{0, 0, 0});
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const vector& nf = e.nbrNf[i];
+                const scalar sn = e.nbrDelta[i]*(pbh[static_cast<std::size_t>(e.nbrFaces[i])] - pc[i]);
+                const scalar ng = nf.x*gc[0][i] + nf.y*gc[1][i] + nf.z*gc[2][i];
+                const scalar t = (old ? e.oldTerm[i] : scalar(0)) - r[i]*(sn - ng);
+                e.assigned[i] = vector{uc[0][i] + nf.x*t, uc[1][i] + nf.y*t, uc[2][i] + nf.z*t};
+            }
+        }
+        mapped2Assigned_ = true;
     }
 
     // mappedPatchBase's NEARESTPATCHFACE (mappedPatchBase.C:380-449): each face centre plus the offset (samplePoints,
@@ -10915,7 +11501,7 @@ SimplecSnGrad simplecSnGrad(
         {
             noLInf.copyFrom(std::vector<scalar>(advLInf_.size(), scalar(-1.0e+15)));
         }
-        deviceUpdateAdvective(dbU_, advMask_, phiBnd_, o, backward ? oo : nullptr, deltaT_, backward,
+        deviceUpdateAdvective(dbU_, advMask_, advSpeed_, phiBnd_, o, backward ? oo : nullptr, deltaT_, backward,
                               lInfIgnored ? noLInf : advLInf_, f);
     }
 
@@ -12455,6 +13041,118 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    void DeviceSimpleSolver::setTHeatAddition(const std::vector<THeatAdditionPatch>& patches)
+    {
+        tHeat_.clear();
+        if (patches.empty()) return;
+        const std::size_t nB = static_cast<std::size_t>(dbHe_.n);
+        if (!compressible_
+            || TFixMask_.size() != nB
+            || TFixBnd_.size() != nB
+            || dbHe_.refValue.size() != nB
+            || dbHe_.bcType.size() != nB)
+        {
+            throw std::runtime_error("brae: an outletMappedUniformInletHeatAddition T patch needs the fixed-value T faces "
+                                     "(setFixedBoundaryT) and the energy boundary (setCompressible) before it is bound.");
+        }
+        // thermo.Cp(pp, pT, outletPatchID) (.C:171): hConst's constant Cp; the liquid's Cp(T) is not carried here
+        if (tc_.model != ThermoModel::perfectGas)
+        {
+            throw std::runtime_error("brae: an outletMappedUniformInletHeatAddition T patch under a thermo whose Cp is not "
+                                     "hConst's constant: not ported. Refused.");
+        }
+        const std::vector<label> fixed = TFixMask_.host();
+        const std::vector<label> heType = dbHe_.bcType.host();
+        for (const THeatAdditionPatch& e : patches)
+        {
+            const std::size_t first = static_cast<std::size_t>(e.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(e.nFaces);
+            if (first + n > nB
+                || static_cast<std::size_t>(e.outletOffset + e.outletFaces) > nB
+                || e.outletMagSf.size() != static_cast<std::size_t>(e.outletFaces))
+            {
+                throw std::runtime_error("brae: an outletMappedUniformInletHeatAddition T patch: its faces or its outlet's "
+                                         "fall outside the device boundary arrays.");
+            }
+            // The update writes TFixBnd_ and dbHe_.refValue, which only a fixed-value face reads.
+            for (std::size_t i = first; i < first + n; ++i)
+            {
+                if (!fixed[i] || heType[i] != 1)
+                {
+                    throw std::runtime_error("brae: an outletMappedUniformInletHeatAddition T patch on a face this driver "
+                                             "does not hold as a fixed-value T and energy face.");
+                }
+            }
+            tHeat_.push_back(e);
+        }
+    }
+
+    // outletMappedUniformInletHeatAdditionFvPatchField::updateCoeffs (.C:123-188, src/thermoTools), where rhoSimpleFoam
+    // reaches it: the EEqn's fvMatrix constructor, through fixedEnergy's Tw.evaluate() (fixedEnergyFvPatchScalarField.C:
+    // 105-109), once an iteration as the expressions above. With the outlet's net flux above SMALL, the flux-weighted mean
+    // of the outlet's T values plus Q/(gSum(phi)*gAverage(Cp)), clamped to [TMin, TMax]; otherwise the area-weighted mean.
+    // The outlet's T values are the last thermo.correct()'s (heThermo::calculate sets a non-fixed T_b from he_b), the flux
+    // the solver's own, a mass flux; Q a constant, so Q(average) is Q. Sums in face order as gSum's. CONTROL
+    // BRAE_CONTROL_HEAT_ADDITION_FROZEN=1: never updated, the file's `value` held (the fail-proof of its rows,
+    // tests/bc_rows/rows_map.py)
+    void DeviceSimpleSolver::updateTHeatAddition()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_HEAT_ADDITION_FROZEN") != nullptr;
+        if (tHeat_.empty() || frozen)
+        {
+            return;
+        }
+        DeviceBuffer<scalar> Tb;
+        deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, Tb);
+        const std::vector<scalar> tb = Tb.host();
+        const std::vector<scalar> phi = phiBnd_.host();
+        // OpenFOAM's SMALL for a double-precision scalar (doubleScalar.H)
+        const scalar small = 1.0e-15;
+        for (const THeatAdditionPatch& e : tHeat_)
+        {
+            const std::size_t o = static_cast<std::size_t>(e.outletOffset);
+            const std::size_t m = static_cast<std::size_t>(e.outletFaces);
+            scalar sumPhi = 0;
+            for (std::size_t i = 0; i < m; ++i)
+            {
+                sumPhi += phi[o + i];
+            }
+            scalar T = 0;
+            if (sumPhi > small)
+            {
+                scalar acc = 0;
+                for (std::size_t i = 0; i < m; ++i)
+                {
+                    acc += phi[o + i]*tb[o + i];
+                }
+                const scalar average = acc/sumPhi;
+                // gAverage(Cpf): the sum of the outlet's (constant) Cp over its faces, over their number
+                scalar sumCp = 0;
+                for (std::size_t i = 0; i < m; ++i)
+                {
+                    sumCp += tc_.Cp;
+                }
+                const scalar totalPhiCp = sumPhi*(sumCp/static_cast<scalar>(m));
+                T = std::min(std::max(average + e.Q/totalPhiCp, e.TMin), e.TMax);
+            }
+            else
+            {
+                scalar acc = 0;
+                scalar area = 0;
+                for (std::size_t i = 0; i < m; ++i)
+                {
+                    acc += e.outletMagSf[i]*tb[o + i];
+                }
+                for (std::size_t i = 0; i < m; ++i)
+                {
+                    area += e.outletMagSf[i];
+                }
+                T = acc/area;
+            }
+            setFixedPatchT(static_cast<std::size_t>(e.bndOffset), std::vector<scalar>(static_cast<std::size_t>(e.nFaces), T));
+        }
+    }
+
     void DeviceSimpleSolver::setFixedPatchT(
         std::size_t off,
         const std::vector<scalar>& TwNew)
@@ -12544,6 +13242,8 @@ SimplecSnGrad simplecSnGrad(
             const std::vector<scalar> TwNew(static_cast<std::size_t>(e.nFaces), e.fn.value(exprTime_));
             setFixedPatchT(static_cast<std::size_t>(e.bndOffset), TwNew);
         }
+        // ...and the heat-addition inlet, at the same constructor (unit MAP2)
+        updateTHeatAddition();
     }
 
 

@@ -87,6 +87,10 @@ private:
     // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
     // boundaryManipulate); empty when omega has none
     DeviceBuffer<label> omegaFivMask_;
+    // turbulentIntensityKineticEnergyInlet on k and turbulentMixingLengthFrequencyInlet on omega, face by face: the
+    // kind (1 on k's; 2 on omega's, the mixing-length form sqrt(k)/(Cmu^0.25 L)) and the coefficient (intensity, length)
+    DeviceBuffer<label>  turbInletKMask_, turbInletOmegaMask_;
+    DeviceBuffer<scalar> turbInletKInt_, turbInletOmegaLen_;
     void constrainPatches();   // nut's and alphat's constraint patches after correctNut
     DeviceBuffer<scalar> yCell_, yBnd_, nutCmu25_, nutKappa_, nutE_, nutYplLam_, alphatPrt_;
     // atmNutkWallFunction's z0 and boundNut per boundary face (Case::atmZ0, atmBoundNut)

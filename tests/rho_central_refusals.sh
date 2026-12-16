@@ -179,8 +179,11 @@ turbrow()
 turbrow jet_kEpsilon jet_sst "RAS model \`kEpsilon\`; ported: kOmegaSST" constant/turbulenceProperties 's/kOmegaSST/kEpsilon/'
 turbrow jet_LES jet_sst "simulationType is \`LES\`; laminar and RAS (kOmegaSST, milestone J) are ported" constant/turbulenceProperties 's/^simulationType(\s+)RAS;/simulationType\1LES;/'
 turbrow jet_turbulenceOff jet_sst "RAS turbulence off" constant/turbulenceProperties 's/^(\s*turbulence\s+)on;/\1off;/'
-turbrow jet_kIntensityInlet jet_sst "k patch 'inlet' is \`turbulentIntensityKineticEnergyInlet\`" \
-    0/k '0,/fixedValue;/ s/fixedValue;/turbulentIntensityKineticEnergyInlet; intensity 0.01;/'
+# a k condition compressible RAS does not run (compressibleRAS_cpp.cu's check). This arm named
+# turbulentIntensityKineticEnergyInlet until unit U07 ported it (bc row rhoCentralFoam/turbulentIntensityKineticEnergyInlet);
+# the refusal it holds is the same check's, on a type still outside its list
+turbrow jet_kUniformFixedValue jet_sst "k patch 'inlet' is \`uniformFixedValue\`" \
+    0/k '0,/fixedValue;/ s/fixedValue;/uniformFixedValue; uniformValue constant 1;/'
 turbrow jet_wallDistPoisson jet_sst "wallDist method \`Poisson\`; ported: meshWave" system/fvSchemes 's/method meshWave;/method Poisson;/'
 turbrow jet_divMixed jet_sst "name different schemes" system/fvSchemes 's/^(\s*div\(phi,omega\)\s+)Gauss limitedLinear 1;/\1Gauss upwind;/'
 turbrow jet_noK jet_sst "the start time directory has no k" rm 0/k
