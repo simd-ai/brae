@@ -2373,7 +2373,8 @@ private:
     DeviceBuffer<scalar> wtSpeed_;                       // acousticWaveTransmissive's advectiveSpeed per wtFaces face
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
     scalar time_ = 0;                                   // runTime's value this step (setTime)
-    scalar stepDeltaT_ = 0;                             // runTime's deltaTValue this step (step)
+    scalar stepDeltaT_ = 0;                             // runTime's deltaTValue this step (step): the coded and
+                                                        // expression patches and the synthetic inlets read it
     // codedFixedValue and codedMixed on U and on p (Case::codedPatches): their snippets and redirects; the boundary
     // faces' centres the snippets read (patch().Cf())
     std::vector<std::unique_ptr<DeviceCodedPatch>> codedU_, codedP_;
@@ -2392,7 +2393,6 @@ private:
     long pfIndex_ = 0;
     TurbulentInletDraws turbInlets_;                    // the synthetic-turbulence inlets on U (applyTurbulentInlets)
     bool turbInletsDrawn_ = false;
-    scalar stepDeltaT_ = 0;                             // the step's deltaT, which the inlets draw on
     bool tpRhoAny_ = false;
     DeviceBuffer<scalar> tpP0_, tpGamma_, ttT0_, ttGamma_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, zeroB_, phiInv_;
     DeviceBuffer<scalar> divPhiEp_;
