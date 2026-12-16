@@ -323,7 +323,8 @@ inline std::vector<Capability> capabilities()
                                || t == "outletMappedUniformInlet" || t == "mappedMixed" || t == "mappedMixedField"
                                || t == "mappedFixedInternalValue" || t == "mappedFixedPushedInternalValue"
                                || t == "mappedVelocityFlux";
-        if (mappedFamily) note = "on U only; refused by the other solvers and on any other field";
+        if (mappedFamily) note = "on U only; interFoam's device loop on a static mesh, the internal-value pair under "
+                                 "Euler or localEuler only; refused by the other solvers and on any other field";
         const bool thermal = isThermalPatchType(t);
         if (thermal) note = "on T only, recomputed where the energy equation updates T's patches; refused by the other "
                             "solvers";
@@ -382,7 +383,7 @@ inline std::vector<Capability> capabilities()
                                      : rotatingPiov ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : advFamily ? "pimpleFoam interFoam rhoCentralFoam"
                                         : (synthetic ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
-                                                     : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam"
+                                                     : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                                                      : wallFnScoped ? "simpleFoam pimpleFoam rhoSimpleFoam"
                                                                      : (heatAddition ? "rhoSimpleFoam rhoCentralFoam"
                                                                                      : ((thermal || maxwell)
@@ -957,7 +958,7 @@ inline int checkCommand(int argc, char** argv)
                                          || t.second == "mappedFixedPushedInternalValue"
                                          || t.second == "mappedVelocityFlux")
                                         && ((app != "pimpleFoam" && app != "simpleFoam" && app != "rhoSimpleFoam"
-                                             && app != "rhoCentralFoam")
+                                             && app != "interFoam" && app != "rhoCentralFoam")
                                             || field != "U"))
                                     || (t.second == "outletMappedUniformInletHeatAddition"
                                         && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T"));
@@ -993,7 +994,7 @@ inline int checkCommand(int argc, char** argv)
                                               : advPair ? " is ported for U under pimpleFoam and interFoam and for p under "
                                                           "rhoCentralFoam only"
                                               : advective ? " is ported for U under pimpleFoam only (the mapped family: "
-                                                            "simpleFoam, pimpleFoam, rhoSimpleFoam and rhoCentralFoam; the "
+                                                            "simpleFoam, pimpleFoam, rhoSimpleFoam, interFoam and rhoCentralFoam; the "
                                                             "heat-addition inlet: T under rhoSimpleFoam and rhoCentralFoam; "
                                                             "the synthetic-turbulence inlets: "
                                                             "those three, interFoam and rhoCentralFoam)"
