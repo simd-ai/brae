@@ -135,6 +135,10 @@ struct KOmegaSSTInput
     const DeviceBuffer<scalar>* nutWfEBnd      = nullptr;
     const DeviceBuffer<scalar>* nutWfYplLamBnd = nullptr;
     const DeviceBuffer<label>*  nutWfKindBnd   = nullptr;
+    // nutkWallFunction / nutUWallFunction's blender and binomial exponent per boundary face (wallFunctionBlenders, WallBlend
+    // codes; -1 off such a patch); null when every face runs the default, stepwise
+    const DeviceBuffer<label>*  nutWfBlendBnd  = nullptr;
+    const DeviceBuffer<scalar>* nutWfBlendNBnd = nullptr;
     // nutkRoughWallFunction's per-face Ks, Cs and sqrt(sqrt(Cmu)), in boundary-face order; null when no face is
     // rough. Its limiter's history is nutBndFace (the wall nut as correctNut is entered), required with them.
     // `nutkRoughNoHistory` is the gate's control (BRAE_CONTROL_NUTKROUGH_NOHISTORY): the limiter against nu_w.

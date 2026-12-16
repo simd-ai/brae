@@ -96,10 +96,14 @@ inline void selectNutWall(
     NutWall&                    nutWall,
     AtmNutkWall&                atmNutk,
     NutWallLawCase*             nutLaw = nullptr,
-    std::string*                uPlusTableName = nullptr)
+    std::string*                uPlusTableName = nullptr,
+    // nutkWallFunction / nutUWallFunction's blender on the walls, for a driver whose wall nut blends (its kernels take one
+    // for every wall); null for one that does not, whose factory refuses a blender other than the default
+    WallBlender*                nutBlend = nullptr)
 {
 
             std::string wallFnSeen;   // the first wall function seen; a second, different one refuses
+            bool blendSeen = false;   // nutBlend holds a wall's blender; a second wall with another refuses
             for (const auto& pb : nutFD.boundary)
             {
                 // Only wall patches drive the choice -- resolved through the same machinery buildField
@@ -154,6 +158,24 @@ inline void selectNutWall(
                     *uPlusTableName = pb.uPlusTable;
                     nutWall = NutWall::Tabulated;
                 }
+                // nutkWallFunction / nutUWallFunction's blender (wallFunctionBlenders, resolved and checked as the factory
+                // resolves it): the kernels take one for every wall, so walls naming different blenders are refused, as two
+                // wall functions are
+                if (nutBlend && (pb.type == "nutkWallFunction" || pb.type == "nutUWallFunction"))
+                {
+                    const WallBlender b = resolveWallBlender(pb);
+                    const bool binomial = b.kind == static_cast<int>(WallBlend::Binomial);
+                    if (blendSeen && (b.kind != nutBlend->kind || (binomial && b.n != nutBlend->n)))
+                    {
+                        throw std::runtime_error(
+                            "brae: 0/nut carries " + pb.type + " on more than one wall patch with different blenders ('"
+                            + pb.name + "' runs " + wallBlendName(b.kind) + ", another wall "
+                            + wallBlendName(nutBlend->kind) + "). This driver applies ONE blender to every wall; OpenFOAM "
+                            "honours each patch's own. Refusing rather than run one patch's blender on another.");
+                    }
+                    *nutBlend = b;
+                    blendSeen = true;
+                }
                 const bool lawType = pb.type == "nutURoughWallFunction" || pb.type == "atmNutWallFunction"
                                   || pb.type == "atmNutUWallFunction";
                 if (lawType)
@@ -173,6 +195,12 @@ inline void selectNutWall(
                     law.kappa = co.kappa;
                     law.E = co.E;
                     law.yPlusLam = co.yPlusLam();
+                    // none of the three laws built here blends: nutURoughWallFunction has no blender
+                    // (nutURoughWallFunctionFvPatchScalarField.H:99, from nutWallFunction), and atmNut and atmNutU
+                    // read one in their base constructors but override calcNut (atmNutWallFunctionFvPatchScalarField.H:147,
+                    // atmNutUWallFunctionFvPatchScalarField.H:110), so their nut never sees it
+                    law.wallBlend = -1;
+                    law.wallBlendN = 4;
                     if (pb.type == "nutURoughWallFunction")
                     {
                         // MUST_READ entries (nutURoughWallFunctionFvPatchScalarField.C:277-281); the factory refuses a
@@ -193,7 +221,8 @@ inline void selectNutWall(
                         law.kind = atmNut ? static_cast<int>(NutWall::AtmNut) : static_cast<int>(NutWall::AtmNutU);
                         law.z0 = pb.ablZ0;
                         law.z0Min = pb.hasZ0Min ? pb.z0Min : scalar(1.0e-15);
-                        law.boundNut = (pb.hasAtmBoundNut ? pb.atmBoundNut : true) ? 1 : 0;
+                        law.boundNut = atmNut ? ((pb.hasAtmBoundNut ? pb.atmBoundNut : true) ? 1 : 0)
+                                              : (atmNutUBoundNut(pb.hasAtmBoundNut, pb.atmBoundNut, pb.name) ? 1 : 0);
                         nutWall = atmNut ? NutWall::AtmNut : NutWall::AtmNutU;
                     }
                     const bool same = wallFnSeen != pb.type
@@ -1187,7 +1216,8 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
         // The nut wall-function family, in one place so the refusal below and guardWallFn cannot drift.
         auto isNutWallFn = [](const std::string& t) { return isNutWallFnType(t); };
         auto setNutWall = [&](const FieldData<scalar>& fd) {
-            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmNutk, &ctl.nutLaw, &ctl.nutTableName);
+            selectNutWall(fd, fvp, ctl.sa, ctl.modelName, ctl.nutWall, ctl.atmNutk, &ctl.nutLaw, &ctl.nutTableName,
+                          &ctl.nutBlend);
             if (ctl.nutWall == NutWall::Tabulated)
             {
                 // constant/ beside the start time's directory: fieldDir is <case>/<startTime>
@@ -1376,6 +1406,20 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                     ctl.epsWallKappa[pi] = wc.kappa;
                     ctl.epsWallE[pi] = wc.E;
                 }
+            }
+            // each patch's epsilon (omega) condition's blender and lowReCorrection, per patch (fillWallBlend): the factory
+            // resolved the blender (resolveWallBlender)
+            ctl.turbWallOmega = (secondName == "omega");
+            ctl.turbWallBlend.assign(fvp.size(), WallBlender{});
+            ctl.turbWallLowRe.assign(fvp.size(), 0);
+            for (std::size_t pi = 0; pi < fvp.size() && pi < eps.boundary.size(); ++pi)
+            {
+                const WallFunctionCoeffs& wc = eps.boundary[pi]->wallCoeffs();
+                ctl.turbWallBlend[pi] = WallBlender{wc.blend, wc.blendN};
+                // lowReCorrection: epsilonWallFunction's, and atmEpsilonWallFunction's through it
+                // (epsilonWallFunctionFvPatchScalarField.C:414)
+                const bool epsWf = !ctl.turbWallOmega && eps.boundary[pi]->isTurbulenceWallFunction();
+                ctl.turbWallLowRe[pi] = (epsWf && wc.lowRe > 0) ? 1 : 0;
             }
             {
                 std::size_t nWF = 0, nWall = 0;

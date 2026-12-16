@@ -59,7 +59,8 @@ inline ForceResult wallForces(
     scalar kappa = 0.41,
     scalar E = 9.8,
     const std::vector<scalar>* nutWallBnd = nullptr,
-    const fvc::GradSubset* gradAt = nullptr)
+    const fvc::GradSubset* gradAt = nullptr,
+    WallBlender nutBlend = {})   // the walls' nutkWallFunction blender (nutkWallFunctionFvPatchScalarField.C:88-167); kind -1, stepwise
 {
     std::vector<tensor> gradWhole;
     if (gradAt)
@@ -129,7 +130,7 @@ inline ForceResult wallForces(
                 nutw[i] = (*nutWallBnd)[bndOff + i];
         }
         else
-            nutw = nutkWallFunction(wp, yW[pi], kInternal, nu, Cmu, kappa, E);
+            nutw = nutkWallFunction(wp, yW[pi], kInternal, nu, Cmu, kappa, E, nutBlend);
         const std::vector<scalar>& pB = p.boundary[pi]->value();                // p at the wall faces
         for (label i = 0; i < wp.size; ++i)
         {

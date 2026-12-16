@@ -4447,7 +4447,8 @@ SimplecSnGrad simplecSnGrad(
                 deviceBoundaryNutU(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu,
                                    ctl_.keCoeffs.kappa, ctl_.keCoeffs.E, dnutBndWall_,
                                    compressible_ ? &nuWallBnd_ : nullptr,
-                                   nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                                   nutBndFile_.size() ? &nutBndFile_ : nullptr,
+                                   ctl_.nutBlend);
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
@@ -4536,7 +4537,8 @@ SimplecSnGrad simplecSnGrad(
                                   compressible_ ? &nuWallBnd_ : nullptr,
                                   keNut ? &nutCalcMask_ : nullptr,
                                   keNut ? &kB : nullptr,
-                                  keNut ? &eB : nullptr);
+                                  keNut ? &eB : nullptr,
+                                  ctl_.nutBlend);
                 // SST: the 'calculated' patches carry a1*k_b/max(a1*om_b, b1*F2_b*sqrt(S2_b)) -- a different
                 // expression from kEpsilon's, needing boundary F2 and S2. Overwrites those faces only.
                 if (hasNutCalc_ && ctl_.sst)
@@ -4747,6 +4749,10 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         fillAtmWallZ0(wall_, fvp_, ctl_.turbWallPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : ctl_.atmWallZ0);
+        // each wall's epsilon (omega) blender and lowReCorrection, per face (fillWallBlend): the kernels took
+        // omegaWallFunction's binomial and epsilonWallFunction's stepwise on every face, and one lowReCorrection for every
+        // wall, on when any epsilon patch set it
+        fillWallBlend(wall_, fvp_, ctl_.turbWallPatch, ctl_.turbWallOmega, ctl_.turbWallBlend, ctl_.turbWallLowRe);
         static const bool modelWide = std::getenv("BRAE_CONTROL_EPS_WALL_COEFFS_MODEL") != nullptr;
         if (modelWide)
         {

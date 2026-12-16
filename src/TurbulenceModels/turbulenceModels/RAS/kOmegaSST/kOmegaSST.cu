@@ -385,6 +385,9 @@ void wallNutDispatchKernel(
     UPlusTableCase             tab,
     const scalar* __restrict__ tabData,
     int*          __restrict__ tabFault,
+    // nutkWallFunction / nutUWallFunction's blender and exponent per face; null when every face runs stepwise
+    const label*  __restrict__ blendKind,
+    const scalar* __restrict__ blendN,
     scalar*       __restrict__ nutBnd)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -483,15 +486,22 @@ void wallNutDispatchKernel(
                                     nuFace[i]);
         return;
     }
+    // the face's blender (nutUWallFunctionFvPatchScalarField.C:76-157, nutkWallFunctionFvPatchScalarField.C:86-167)
+    WallBlender blend;
+    if (blendKind)
+    {
+        blend.kind = static_cast<int>(blendKind[i]);
+        blend.n = blendN[i];
+    }
     if (kind == static_cast<int>(NutWall::NutU) && Ucx && Ubx)
     {
         const int c = bndCell[i];
         const scalar dx = Ucx[c] - Ubx[i], dy = Ucy[c] - Uby[i], dz = Ucz[c] - Ubz[i];
-        nutBnd[i] = nutUWallValue(sqrt(dx*dx + dy*dy + dz*dz), y[i], nuFace[i], kappa, E, yplLam);
+        nutBnd[i] = nutUWallBlendedValue(blend, sqrt(dx*dx + dy*dy + dz*dz), y[i], nuFace[i], kappa, E, yplLam);
         return;
     }
     const scalar yp = yPlusWall(Cmu25, y[i], kCell[bndCell[i]], nuFace[i]);
-    nutBnd[i] = nutkWallFunctionValue(yp, nuFace[i], yplLam, kappa, E);
+    nutBnd[i] = nutkWallBlendedValue(blend, yp, nuFace[i], yplLam, kappa, E);
 }
 
 // BRAE_DUMP_TERMS=<dir>: every contribution to this field's equation, separately, per cell, per call --
@@ -1301,6 +1311,8 @@ void correctNut(
                     tabulated ? *in.nutTable : UPlusTableCase{},
                     tabulated ? in.nutTableData->data() : nullptr,
                     tabulated ? tabFault.data() : nullptr,
+                    in.nutWfBlendBnd ? in.nutWfBlendBnd->data() : nullptr,
+                    in.nutWfBlendBnd ? in.nutWfBlendNBnd->data() : nullptr,
                     nutBnd.data());
                 cudaCheck(cudaGetLastError(), "kOmegaSST wall nut");
                 if (tabulated)

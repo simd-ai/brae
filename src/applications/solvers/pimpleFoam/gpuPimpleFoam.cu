@@ -679,7 +679,8 @@ try
     // it carries nutkRoughWallFunction's history too (applyNutkRoughWall), so selectNutWall takes that one
     TurbulenceFields tf;
     {
-        WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough);
+        WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough
+                                        | carriesWallBlending);
         tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U, nullptr, false,
                                   /*copiedKMaintained=*/true);
     }

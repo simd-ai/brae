@@ -1257,9 +1257,11 @@ void volPatch(
             }
         }
         wordEntry(os, 8, "type", type);
+        // lowReCorrection where true, as a bool is written (writeEntryIfDifferent<bool>,
+        // atmEpsilonWallFunctionFvPatchScalarField.C:124); it was refused here, so a case setting it could not write
         if (type == "atmEpsilonWallFunction" && leafBool(*pd, "lowReCorrection"))
         {
-            refuseWrite(field, p, "it sets lowReCorrection, which this writer does not write");
+            wordEntry(os, 8, "lowReCorrection", "1");
         }
         keyword(os, 8, "z0");
         os << "constant " << fmt(z0->empty() ? scalar(0) : z0->front(), precision) << ";\n";

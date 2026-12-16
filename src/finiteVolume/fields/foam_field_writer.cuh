@@ -11,6 +11,7 @@
 #include "fv_patch.cuh"            // FvPatch (name / type / inGroups)
 #include "field_write_format.cuh"   // FieldWriteFormat: binary, fast
 #include "coded_patch_entries.cuh"  // readPatchDicts, codedWriteEntries: a coded patch's name and code, echoed
+#include "nut_wall_function.cuh"     // defaultWallBlender, wallBlendName: the wall functions' blender as written
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -457,13 +458,15 @@ inline void writeWallFunctionEntries(
     };
     auto blending = [&]()
     {
-        // the reader refuses any blender but the wall function's own default (binomial with n 2 for omega, stepwise for
-        // the others), so the default is what this run used
-        const std::string b = d.wfBlending.empty() ? (omega ? "binomial" : "stepwise") : d.wfBlending;
+        // wallFunctionBlenders::writeEntries (wallFunctionBlenders.C:88-96): the blender always, n under binomial only, each
+        // with the condition's own default where the case named none (defaultWallBlender: n 2 for omega and epsilon, 4 for
+        // nutk and nutU). n 2 on a nut patch restarted a `blending binomial;` wall on another exponent
+        const WallBlender def = defaultWallBlender(d.type);
+        const std::string b = d.wfBlending.empty() ? std::string(wallBlendName(def.kind)) : d.wfBlending;
         os << "        blending        " << b << ";\n";
         if (b == "binomial")
         {
-            os << "        n               " << (d.hasWfBlendN ? d.wfBlendN : scalar(2)) << ";\n";
+            os << "        n               " << (d.hasWfBlendN ? d.wfBlendN : def.n) << ";\n";
         }
     };
     // nutTabulatedWallFunction's writeLocalEntries replaces nutWallFunction's: uPlusTable alone, no wall coefficients

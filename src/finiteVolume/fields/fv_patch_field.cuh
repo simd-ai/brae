@@ -64,6 +64,11 @@ struct WallFunctionCoeffs
     // exactly the answer they had. One field rather than a value plus a `set` bool, so the two
     // cannot disagree.
     signed char lowRe = -1;
+    // the patch's sublayer blender and its binomial exponent (wallFunctionBlenders.C:58-83), resolved by the factory
+    // (makePatchField) for the four conditions whose calculation reads it, each with its own default: a WallBlend code
+    // (nut_wall_function.cuh). -1 on every other condition, and on a patch built outside the factory
+    int    blend = -1;
+    scalar blendN = -1;
     // wallFunctionCoefficients.C:40-52: ten fixed-point iterations of ypl = log(max(E ypl, 1))/kappa from 11.
     scalar yPlusLam() const
     {
@@ -3734,6 +3739,26 @@ private:
 // `kind` is the NutWall code of nut_wall_function.cuh (7, 8, 9; 3, 4 for nutUWallFunction and nutLowReWallFunction, which
 // read none of the entries here; 1 and 2 for nutUSpaldingWallFunction, maxIter 10 and tolerance 0.01 by default, and
 // nutUBlendedWallFunction, blendN); z0 is the uniform value brae reads, per face.
+// atmNutUWallFunction's boundNut as its dictionary constructor reads it, true by default
+// (atmNutUWallFunctionFvPatchScalarField.C:152), for every driver that builds the law: the factory's NutWallLawSpec and
+// the legacy drivers' NutWallLawCase (turbulence_setup.cuh). CONTROL BRAE_CONTROL_ATMNUTU_BOUNDNUT_DEFAULT=1: `boundNut
+// false` runs as true, the wall nut bounded at zero where the law makes it negative (:93-96). Deliberately wrong
+inline bool atmNutUBoundNut(
+    bool has,
+    bool value,
+    const std::string& patch)
+{
+    const bool b = has ? value : true;
+    static const bool asDefault = std::getenv("BRAE_CONTROL_ATMNUTU_BOUNDNUT_DEFAULT") != nullptr;
+    if (asDefault && !b)
+    {
+        std::printf("  *** CONTROL MODE: atmNutUWallFunction on `%s` runs boundNut true, its default, where the case says "
+                    "false. This run is deliberately wrong. ***\n", patch.c_str());
+        return true;
+    }
+    return b;
+}
+
 struct NutWallLawSpec
 {
     int    kind = 0;
@@ -8906,7 +8931,10 @@ enum WallFunctionCarried : unsigned
     // the thermal conditions on alphat whose updateCoeffs runs at alphat_.correctBoundaryConditions() in correctNut
     // (alphat_wall_function.cuh): built as fixedValue patches whose value the closure sets
     carriesAlphatJayatilleke = 16u,
-    carriesConvectiveHeatTransfer = 32u
+    carriesConvectiveHeatTransfer = 32u,
+    // a sublayer blender other than the condition's own default on nutkWallFunction, nutUWallFunction, epsilonWallFunction
+    // or omegaWallFunction (wallFunctionBlenders): carried by the closures that blend per face (makePatchField)
+    carriesWallBlending = 64u
 };
 
 // The types above, by name, for `brae capabilities` and `brae check`: built only where a WallFunctionScope names them, which
@@ -9113,6 +9141,80 @@ inline std::unique_ptr<fvPatchField<vector>> makeScaledProfileVelocity(
                                                              std::move(readValue));
 }
 
+// THE SUBLAYER BLENDER of one patch dictionary (wallFunctionBlenders.C:58-83). Every class derived from the four that read
+// it reads `blending` and `n` in its base constructor: a word that is none of the five is refused there
+// (Enum::getOrDefault, FatalIOError) and so is an `n` below zero (getCheckOrDefault with scalarMinMax::ge(0)), whether
+// the class then uses them or not. Only nutkWallFunction, nutUWallFunction, epsilonWallFunction and omegaWallFunction use
+// them (their calcNut / calculate); the derived atmospheric and rough classes override that and never do, so there the
+// entries are checked and dropped, as OpenFOAM drops them. On the four, a blender other than the condition's default is
+// run only by a driver whose closures blend per face (WallFunctionScope naming carriesWallBlending) and refused by name
+// everywhere else. CONTROL BRAE_CONTROL_WALL_BLENDING_DEFAULT=1: every condition that names a blender other than its
+// default runs its default; =<blender> (one of the five words): it runs that blender, with the default n, instead. The
+// second form is for nutkWallFunction's and nutUWallFunction's `max`, which IS their stepwise default (yPlusLam is where
+// nutVis and nutLog cross), so only another blender can tell a run that dropped it. Deliberately wrong
+template <typename T>
+WallBlender resolveWallBlender(const PatchFieldData<T>& d)
+{
+    const bool derived = d.type == "nutkRoughWallFunction" || d.type == "atmNutkWallFunction"
+                      || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction"
+                      || d.type == "atmEpsilonWallFunction" || d.type == "atmOmegaWallFunction";
+    const bool reads = readsWallBlender(d.type);
+    if (!reads && !derived)
+    {
+        return WallBlender{};
+    }
+    const std::string who = "brae: boundaryField/" + d.name + " (" + d.type + ")";
+    const int named = d.wfBlending.empty() ? -2 : wallBlendOf(d.wfBlending);
+    if (named == -1)
+    {
+        throw std::runtime_error(who + " sets `blending " + d.wfBlending + "`, which is none of stepwise, max, binomial, "
+                                 "exponential and tanh; OpenFOAM refuses it (wallFunctionBlenders.C:35-46, 68-74).");
+    }
+    if (d.hasWfBlendN && !(d.wfBlendN >= scalar(0)))
+    {
+        throw std::runtime_error(who + " sets `n " + std::to_string(d.wfBlendN) + "`; OpenFOAM requires n >= 0 "
+                                 "(wallFunctionBlenders.C:75-81).");
+    }
+    if (!reads)
+    {
+        return WallBlender{};
+    }
+    const WallBlender def = defaultWallBlender(d.type);
+    WallBlender b;
+    b.kind = (named >= 0) ? named : def.kind;
+    b.n = d.hasWfBlendN ? d.wfBlendN : def.n;
+    static const char* const asDefault = std::getenv("BRAE_CONTROL_WALL_BLENDING_DEFAULT");
+    const bool other = b.kind != def.kind || (b.kind == static_cast<int>(WallBlend::Binomial) && b.n != def.n);
+    if (other && asDefault)
+    {
+        const int instead = wallBlendOf(asDefault);
+        WallBlender c = def;
+        if (instead >= 0)
+        {
+            c.kind = instead;
+        }
+        static bool said = false;
+        if (!said)
+        {
+            std::printf("  *** CONTROL MODE: every wall function that names a blender runs %s instead. This run is "
+                        "deliberately wrong. ***\n",
+                        instead >= 0 ? wallBlendName(instead) : "its own default");
+            said = true;
+        }
+        return c;
+    }
+    if (other && !(wallFunctionCarried() & carriesWallBlending))
+    {
+        throw std::runtime_error(who + " sets `blending " + std::string(wallBlendName(b.kind))
+                                 + (b.kind == static_cast<int>(WallBlend::Binomial) ? "` with n " + std::to_string(b.n)
+                                                                                     : std::string("`"))
+                                 + "; this driver's closures run the condition's default only ("
+                                 + wallBlendName(def.kind) + "), which through the buffer layer is another nut, epsilon "
+                                 "or omega (wallFunctionBlenders.H). Refused rather than run the default.");
+    }
+    return b;
+}
+
 template <typename T>
 std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFieldData<T>& d)
 {
@@ -9122,8 +9224,26 @@ std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFie
         // ...and the patch's own `lowReCorrection`, 0 or 1 rather than -1: the reader HAS the patch
         // dictionary here, so the flag is always known at this point. -1 is for the drivers that
         // never consult it -- see WallFunctionCoeffs::lowRe.
-        f->setWallCoeffs(WallFunctionCoeffs{d.wfCmu, d.wfKappa, d.wfE, d.wfBeta1,
-                                           static_cast<signed char>(d.epsLowRe ? 1 : 0)});
+        WallFunctionCoeffs wc{d.wfCmu, d.wfKappa, d.wfE, d.wfBeta1, static_cast<signed char>(d.epsLowRe ? 1 : 0)};
+        // CONTROL BRAE_CONTROL_WALL_LOWRE_OFF=1: every patch's lowReCorrection off, the log-layer epsilon and the wall
+        // production on every face whatever the case says (epsilonWallFunctionFvPatchScalarField.C:242, :338).
+        // Deliberately wrong
+        static const bool lowReOff = std::getenv("BRAE_CONTROL_WALL_LOWRE_OFF") != nullptr;
+        if (lowReOff && d.epsLowRe)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: every wall function's lowReCorrection is off. This run is deliberately "
+                            "wrong. ***\n");
+                said = true;
+            }
+            wc.lowRe = 0;
+        }
+        const WallBlender b = resolveWallBlender(d);
+        wc.blend = b.kind;
+        wc.blendN = b.n;
+        f->setWallCoeffs(wc);
         // ...AND THE FLUX NAME ONLY FOR A CLASS THAT READS ONE. `fixedFluxPressure` has NO `phiName_`
         // member at all in v2412: its dictionary constructor reads the gradient and value entries and
         // nothing else (fixedFluxPressureFvPatchScalarField.C -- `readGradientEntry` / `readValueEntry`,
@@ -12381,7 +12501,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "getCheckOrDefault refuses (atmNutWallFunctionFvPatchScalarField.C:167-171).");
             }
             spec.z0Min = d.hasZ0Min ? d.z0Min : scalar(1.0e-15);
-            spec.boundNut = d.hasAtmBoundNut ? d.atmBoundNut : true;
+            spec.boundNut = (d.type == "atmNutUWallFunction") ? atmNutUBoundNut(d.hasAtmBoundNut, d.atmBoundNut, p.name)
+                                                               : (d.hasAtmBoundNut ? d.atmBoundNut : true);
         }
         return std::make_unique<NutWallLawPatchField<T>>(
             p,

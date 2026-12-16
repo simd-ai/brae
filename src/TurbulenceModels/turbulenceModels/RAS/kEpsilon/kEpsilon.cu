@@ -404,6 +404,9 @@ __global__ void nutBoundaryKernel(
     const label*  wfKind,
     const scalar* Ucx, const scalar* Ucy, const scalar* Ucz,
     const scalar* Ubx, const scalar* Uby, const scalar* Ubz,
+    // nutkWallFunction / nutUWallFunction's blender and exponent per face; null when every face runs stepwise
+    const label*  blendKind,
+    const scalar* blendN,
     scalar*       nutBnd)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -417,6 +420,13 @@ __global__ void nutBoundaryKernel(
         const scalar E      = wfE      ? wfE[i]      : ED;
         const scalar yplLam = wfYplLam ? wfYplLam[i] : yplLamD;
         const int kind = wfKind ? static_cast<int>(wfKind[i]) : static_cast<int>(NutWall::Nutk);
+        // the face's blender (nutUWallFunctionFvPatchScalarField.C:76-157, nutkWallFunctionFvPatchScalarField.C:86-167)
+        WallBlender blend;
+        if (blendKind)
+        {
+            blend.kind = static_cast<int>(blendKind[i]);
+            blend.n = blendN[i];
+        }
         if (kind == static_cast<int>(NutWall::LowRe))
         {
             // nutLowReWallFunction::calcNut() returns Zero unconditionally
@@ -432,11 +442,11 @@ __global__ void nutBoundaryKernel(
             const int c = bndCell[i];
             const scalar dx = Ucx[c] - Ubx[i], dy = Ucy[c] - Uby[i], dz = Ucz[c] - Ubz[i];
             const scalar magUp = sqrt(dx*dx + dy*dy + dz*dz);
-            nutBnd[i] = nutUWallValue(magUp, y[i], nuFace[i], kappa, E, yplLam);
+            nutBnd[i] = nutUWallBlendedValue(blend, magUp, y[i], nuFace[i], kappa, E, yplLam);
             return;
         }
         const scalar yp = yPlusWall(Cmu25, y[i], kc, nuFace[i]);
-        nutBnd[i] = nutkWallFunctionValue(yp, nuFace[i], yplLam, kappa, E);
+        nutBnd[i] = nutkWallBlendedValue(blend, yp, nuFace[i], yplLam, kappa, E);
         return;
     }
     nutBnd[i] = Cmu * kBnd[i] * kBnd[i] / epsBnd[i];
@@ -1152,6 +1162,8 @@ void correctNut(
                                              uBx.size() ? uBx.data() : nullptr,
                                              uBy.size() ? uBy.data() : nullptr,
                                              uBz.size() ? uBz.data() : nullptr,
+                                             in.nutWfBlendBnd ? in.nutWfBlendBnd->data() : nullptr,
+                                             in.nutWfBlendBnd ? in.nutWfBlendNBnd->data() : nullptr,
                                              nutBnd.data());
         cudaCheck(cudaGetLastError(), "kEpsilon nut boundary");
     }

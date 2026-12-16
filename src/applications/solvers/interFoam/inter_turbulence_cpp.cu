@@ -360,79 +360,11 @@ void requireSstWalls(
                 std::string(WHO) + "omega patch `" + p.name + "` carries " + omegaType + " and its "
                 "patch type is `" + p.type + "`; the closure applies it on `wall` patches only.");
         if (!wall) continue;
-        for (const PatchFieldData<scalar>* b : {nb, ob})
-        {
-            // A PATCH'S OWN Cmu/kappa/E/beta1 ARE HONOURED NOW. OpenFOAM constructs
-            // `wallFunctionCoefficients` from the PATCH dictionary in every wall function
-            // (wallFunctionCoefficients.C:68-80), deriving yPlusLam from that patch's kappa and E, and
-            // omegaWallFunction reads its own beta1 there (omegaWallFunctionFvPatchScalarField.C:408).
-            // None of them is the model's. This refusal was OVER-STRICT: it stopped on a case OpenFOAM
-            // runs, while the reader already parsed the values, the patch fields already carried them
-            // and the kEpsilon closure already used them per patch.
-            // THE TWO WALL FUNCTIONS HAVE DIFFERENT DEFAULTS, and this loop used to hold both to
-            // omega's. nutkWallFunction is STEPWISE with n = 4
-            // (nutkWallFunctionFvPatchScalarField.C:216); omegaWallFunction is BINOMIAL with n = 2
-            // (omegaWallFunctionFvPatchScalarField.C:405). The tutorial files omit `blending`, so the
-            // defaults applied and nothing showed -- but OpenFOAM WRITES the resolved word, so a restart
-            // from its own output carries `blending stepwise` on nut, and checking that against omega's
-            // rule made brae REFUSE A CASE OPENFOAM RUNS (found on a restart of
-            // RAS/electrostaticDeposition at t = 0.001). brae computes the stepwise form for nut
-            // (nut_wall_function.cuh:4, a hard switch at yPlusLam) and the binomial one for omega, so
-            // each default IS what it implements.
-            // `n` is STEPWISE's unused parameter -- OpenFOAM passes 4 and the switch never reads it --
-            // so it is not checked on the nut entry.
-            const bool isNut = (b == nb);
-            // nutkRoughWallFunction's constructor reads and VALIDATES `blending` through nutkWallFunction's
-            // (nutkWallFunctionFvPatchScalarField.C:216) and its calcNut never consults it: any of OpenFOAM's
-            // five words runs, an unknown one is OpenFOAM's FatalIOError (wallFunctionBlenders.C:40-46)
-            // atmNutkWallFunction derives from nutkWallFunction the same way (atmNutkWallFunctionFvPatchScalarField.H:
-            // 129-131, its dictionary constructor through nutkWallFunction's, .C:159) and its calcNut does not
-            // consult the blending either
-            // atmNutWallFunction derives from nutkWallFunction and atmNutUWallFunction from nutUWallFunction, whose
-            // constructors read it (nutUWallFunctionFvPatchScalarField.C:259), and neither calcNut consults it; the base of
-            // nutURoughWallFunction and nutLowReWallFunction (nutWallFunctionFvPatchScalarField) does not read it at all,
-            // nor that of nutUSpaldingWallFunction and nutUBlendedWallFunction (nutUSpaldingWallFunctionFvPatchScalarField.H:112,
-            // nutUBlendedWallFunctionFvPatchScalarField.H:116)
-            if (isNut && (nutType == "nutURoughWallFunction" || nutType == "nutLowReWallFunction"
-                          || nutType == "nutUSpaldingWallFunction" || nutType == "nutUBlendedWallFunction"
-                          || nutType == "nutTabulatedWallFunction"))
-            {
-                continue;
-            }
-            // atmOmegaWallFunction reads `blending` through omegaWallFunction's dictionary constructor
-            // (omegaWallFunctionFvPatchScalarField.C:405, atmOmegaWallFunctionFvPatchScalarField.C:154) and
-            // its calculate (.C:37-101) never consults it: the blender lives in omegaWallFunction::calculate
-            // alone (omegaWallFunctionFvPatchScalarField.C:180-343), which it overrides
-            const bool atmOmega = (!isNut && omegaType == "atmOmegaWallFunction");
-            if (atmOmega
-             || (isNut && (nutType == "nutkRoughWallFunction" || nutType == "atmNutkWallFunction"
-                           || nutType == "atmNutWallFunction" || nutType == "atmNutUWallFunction")))
-            {
-                const std::string& w = b->wfBlending;
-                if (!w.empty() && w != "stepwise" && w != "max" && w != "binomial" && w != "exponential"
-                 && w != "tanh")
-                    throw std::runtime_error(
-                        std::string(WHO) + (isNut ? "nut" : "omega") + " patch `" + p.name + "` names `blending " + w
-                        + "`, which is not "
-                        "one of OpenFOAM's blenders (stepwise, max, binomial, exponential, tanh); OpenFOAM "
-                        "stops on it too.");
-                continue;
-            }
-            const bool blendOther = !b->wfBlending.empty()
-                                 && (isNut
-                                     ? (b->wfBlending != "stepwise")
-                                     : (b->wfBlending != "binomial"
-                                        || (b->hasWfBlendN && b->wfBlendN != 2)));
-            if (blendOther)
-                throw std::runtime_error(
-                    std::string(WHO) + (isNut ? "nut" : "omega") + " patch `" + p.name
-                    + "` names `blending " + b->wfBlending + "`. brae blends "
-                    + (isNut ? "nut's viscous and log values STEPWISE at yPlusLam, OpenFOAM's own "
-                               "nutkWallFunction default (nutkWallFunctionFvPatchScalarField.C:216)"
-                             : "omega's viscous and log values BINOMIALLY with n = 2, OpenFOAM's own "
-                               "omegaWallFunction default (omegaWallFunctionFvPatchScalarField.C:405)")
-                    + ", and nothing else.");
-        }
+        // A PATCH'S OWN Cmu/kappa/E/beta1 are honoured (wallFunctionCoefficients.C:68-80, omegaWallFunctionFvPatchScalar
+        // Field.C:408), and so is its sublayer blender: the factory checks the `blending` word and `n` of every condition
+        // that reads them and resolves the four that use them (resolveWallBlender, fv_patch_field.cuh), and both loops
+        // blend per face -- the host closure's wall functions (kOmegaSST_cpp.cu) and the device's (wallNutDispatchKernel,
+        // wallOmegaG0Kernel)
     }
     if (!anyWall)
         throw std::runtime_error(
@@ -816,13 +748,15 @@ InterTurbulence readInterTurbulence(
             }
         }
         // atmOmegaWallFunction: the device closure's omega wall treatment takes its z0 (DeviceWallData::wfAtmZ0)
-        t.omega = readTurbulenceField(startDir, "omega", patches, nCells, 0u, carriesAtmEpsilonOmega);
+        // ...and the sublayer blenders, which both loops run per face (kOmegaSST_cpp.cu, wallOmegaG0Kernel,
+        // wallNutDispatchKernel)
+        t.omega = readTurbulenceField(startDir, "omega", patches, nCells, 0u, carriesAtmEpsilonOmega | carriesWallBlending);
         // nutTabulatedWallFunction: both loops' correctNut evaluate it from the table attached here, read as its
         // constructor reads it from constant/<uPlusTable> (nutUTabulatedWallFunctionFvPatchScalarField.C:150-162,
         // readUPlusTable). The device closure takes one table for every tabulated wall, so a second name is refused.
         // CONTROL BRAE_CONTROL_NUT_TABULATED_SHIFTED=1: the table's abscissa one interval late (x0 + dx), u+ read one
         // interval early, on both loops
-        t.nut = readTurbulenceField(startDir, "nut", patches, nCells, 0u, carriesNutTabulated);
+        t.nut = readTurbulenceField(startDir, "nut", patches, nCells, 0u, carriesNutTabulated | carriesWallBlending);
         {
             static const bool tableShifted = std::getenv("BRAE_CONTROL_NUT_TABULATED_SHIFTED") != nullptr;
             std::string tableSeen;
@@ -964,11 +898,12 @@ InterTurbulence readInterTurbulence(
 
     t.k = readTurbulenceField(startDir, "k", patches, nCells);
     // atmEpsilonWallFunction: the device closure's epsilon wall treatment takes its z0 (DeviceWallData::wfAtmZ0)
-    t.epsilon = readTurbulenceField(startDir, "epsilon", patches, nCells, 0u, carriesAtmEpsilonOmega);
+    // ...and the sublayer blenders, which both loops run per face (kEpsilon_cpp.cu, wallFnKernel, nutBoundaryKernel)
+    t.epsilon = readTurbulenceField(startDir, "epsilon", patches, nCells, 0u, carriesAtmEpsilonOmega | carriesWallBlending);
     // fixedInternalValue on epsilon: the epsilon equation's boundaryManipulate holds its cells (kEpsilon.C:267), which no
     // interFoam epsilon closure carries; the kOmegaSST device closure carries omega's (deviceInterTurbulence)
     refuseFixedInternalValue<scalar>(t.epsilon.boundary, patches, "epsilon", "brae interFoam's epsilon equation");
-    t.nut = readTurbulenceField(startDir, "nut", patches, nCells);
+    t.nut = readTurbulenceField(startDir, "nut", patches, nCells, 0u, carriesWallBlending);
     // kEpsilon.C:182-183, the constructor's bound: k first, epsilon second. See the SST branch.
     // A REFUSAL RATHER THAN A GUARD: `if (mesh && geometry)` here would silently skip the bound for a
     // caller that passed neither, and frozenFloored is the only arm that could ever notice. The SST

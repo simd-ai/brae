@@ -23,7 +23,8 @@ std::vector<scalar> nutkWallFunction(
     scalar nu,
     scalar Cmu,
     scalar kappa,
-    scalar E)
+    scalar E,
+    WallBlender blend)
 {
     const scalar Cmu25   = std::pow(Cmu, 0.25);
     const scalar yplLam  = yPlusLam(kappa, E);
@@ -31,7 +32,7 @@ std::vector<scalar> nutkWallFunction(
     for (label i = 0; i < wall.size; ++i)
     {
         const scalar kc    = kInternal[wall.faceCells[i]];
-        nutw[i] = nutkWallFunctionValue(yPlusWall(Cmu25, y[i], kc, nu), nu, yplLam, kappa, E);
+        nutw[i] = nutkWallBlendedValue(blend, yPlusWall(Cmu25, y[i], kc, nu), nu, yplLam, kappa, E);
     }
     return nutw;
 }
@@ -43,7 +44,8 @@ std::vector<scalar> nutkWallFunction(
     const std::vector<scalar>& nuFace,
     scalar Cmu,
     scalar kappa,
-    scalar E)
+    scalar E,
+    WallBlender blend)
 {
     const scalar Cmu25  = std::pow(Cmu, 0.25);
     const scalar yplLam = yPlusLam(kappa, E);
@@ -52,7 +54,7 @@ std::vector<scalar> nutkWallFunction(
     {
         const scalar kc  = kInternal[wall.faceCells[i]];
         const scalar nuw = nuFace[i];
-        nutw[i] = nutkWallFunctionValue(yPlusWall(Cmu25, y[i], kc, nuw), nuw, yplLam, kappa, E);
+        nutw[i] = nutkWallBlendedValue(blend, yPlusWall(Cmu25, y[i], kc, nuw), nuw, yplLam, kappa, E);
     }
     return nutw;
 }

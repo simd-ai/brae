@@ -71,6 +71,11 @@ struct DeviceInterTurbulence
     DeviceBuffer<scalar> nutWfKappaBnd;
     DeviceBuffer<scalar> nutWfEBnd;
     DeviceBuffer<scalar> nutWfYplLamBnd;
+    // nutkWallFunction / nutUWallFunction's blender and exponent per boundary face (-1 off such a patch), uploaded only when
+    // a face runs a blender other than their default, stepwise
+    bool hasNutBlend = false;
+    DeviceBuffer<label> nutWfBlendBnd;
+    DeviceBuffer<scalar> nutWfBlendNBnd;
     // nutkRoughWallFunction's per-face Ks, Cs and sqrt(sqrt(Cmu)) (zero off a rough patch), uploaded only when
     // a face is rough, and the gate's no-history control
     bool hasRoughWall = false;
