@@ -246,19 +246,40 @@ def b_solid_body_motion_displacement(fx, base):
     tab = ('CofG (0 0 0); timeDataFileName "$FOAM_CASE/constant/%s";')
     arms.append(paddle_arm('tabulated6DoF', sbm('tabulated6DoFMotion', tab % 'motion6DoF.dat'),
                            sbm('tabulated6DoFMotion', tab % 'motion6DoF_wrong.dat')))
-    return arms, tank({'motion6DoF.dat': six_dof_table(1), 'motion6DoF_wrong.dat': six_dof_table(-1)})
+    # the table as the tutorial interFoam/laminar/oscillatingBox/constant/6DoF.dat writes it: no count
+    # (ListIO.C:290-294 reads the list from its `(`) and an entry commented out. Wrong: that entry read, as a reader
+    # taking the comment for data would. MEASURED (local OpenFOAM v2412): premise 3.219e-01 (Uf internal); OpenFOAM
+    # against itself with the 0.1 s translation moved by 1e-12 (relative) 1.8e-12, and 10 % larger (nearby) 4.5e-02
+    # from this arm
+    arms.append(paddle_arm('tabulated6DoF_countless', sbm('tabulated6DoFMotion', tab % 'motion6DoF_countless.dat'),
+                           sbm('tabulated6DoFMotion', tab % 'motion6DoF_countless_wrong.dat')))
+    return arms, tank({'motion6DoF.dat': six_dof_table(1), 'motion6DoF_wrong.dat': six_dof_table(-1),
+                       'motion6DoF_countless.dat': six_dof_table_countless(True),
+                       'motion6DoF_countless_wrong.dat': six_dof_table_countless(False)})
 
 
 def six_dof_table(sign):
-    """tabulated6DoFMotion's file: a List<Tuple2<scalar, Vector2D<vector>>> (tabulated6DoFMotion.C:120-128) headed
+    """tabulated6DoFMotion's file: a List<Tuple2<scalar, Vector2D<vector>>> (tabulated6DoFMotion.C:158-174) headed
     by its count, as the tutorials' (interFoam/laminar/sloshingTank3D6DoF/constant/6DoF.dat), x translation and z
     rotation in degrees at each time, the last time past the run's end (0.2 s) as the table must hold the time
-    (:76-95). OpenFOAM reads the list without its count too (ListIO.C); brae refuses that form by name
-    (solid_body_motion_function_cpp.cu, MEASURED on this row, Arrhenius 6831725)"""
+    (:76-95). OpenFOAM reads the list without its count too (ListIO.C:290-294), which brae refused before Arrhenius
+    6831725 showed it and reads now (six_dof_table_countless, the arm tabulated6DoF_countless)"""
     rows_ = ((0.0, 0.0, 0.0), (0.05, 0.002, 0.3), (0.1, 0.006, 0.8), (0.15, 0.008, 1.0), (0.2, 0.007, 0.9),
              (0.25, 0.004, 0.5))
     return ('%d\n(\n' % len(rows_) + ''.join('    (%r ((%r 0 0) (0 0 %r)))\n' % (t, sign * x, sign * r)
                                              for t, x, r in rows_) + ')\n')
+
+
+def six_dof_table_countless(commented):
+    """six_dof_table(1)'s entries without the count, with one more entry between 0.1 and 0.15 s commented out by `//`
+    (commented True) or read (False), as oscillatingBox/constant/6DoF.dat comments entries out"""
+    rows_ = ((0.0, 0.0, 0.0), (0.05, 0.002, 0.3), (0.1, 0.006, 0.8), (0.12, 0.012, 2.0), (0.15, 0.008, 1.0),
+             (0.2, 0.007, 0.9), (0.25, 0.004, 0.5))
+    lines = []
+    for t, x, r in rows_:
+        mark = '//' if (commented and t == 0.12) else ''
+        lines.append('    %s(%r ((%r 0 0) (0 0 %r)))\n' % (mark, t, x, r))
+    return '(\n' + ''.join(lines) + ')\n'
 
 
 def wave_maker(motion, extra=''):
