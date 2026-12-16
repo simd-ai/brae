@@ -3,6 +3,8 @@
 #include "rhoCentralCreateFields_cpp.cuh"
 #include "rhoCentralStep.cuh"
 #include "rhoCentralStep_cpp.cuh"
+#include "rhoCentralCellUpdate.cuh"   // thermoStage: an AMI side's T_b (amiPatchValues)
+#include "device_cyclic.cuh"          // cyclicNbrValue: an AMI side's neighbour value
 
 #include "brae_time.cuh"
 #include "device_mesh.cuh"   // the limiter selectors
@@ -146,8 +148,10 @@ void slipWallEntries(const Case& cs, int prec, const std::vector<vector>* msRef,
                      std::map<std::string, std::string>& uOut, std::map<std::string, std::string>& tOut)
 {
     label k0 = 0;
-    for (const FvPatch& p : cs.patches)
+    for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
     {
+        const FvPatch& p = cs.patches[pi];
+        if (cs.coupledPatch(pi)) continue;   // no flat face (Case::pCoupled)
         const auto ms = std::find(cs.msFaces.begin(), cs.msFaces.end(), k0);
         if (p.size > 0 && ms != cs.msFaces.end())
         {
@@ -186,6 +190,112 @@ void slipWallEntries(const Case& cs, int prec, const std::vector<vector>* msRef,
     }
 }
 
+// A cyclicAMI side's written `value` (cyclicAMIFvPatchField::write, cyclicAMIFvPatchField.C:1010-1019; a cyclic writes
+// none). The step leaves each of these fields evaluated on it: U and p by correctBoundaryConditions, coupledFvPatchField::
+// evaluate's lerp(patchNeighbourField, patchInternalField, w) (coupledFvPatchField.C:134-150, Scalar.H:326-329), the
+// neighbour the AMI's weighted sum of the other side's cells (cyclicAMIFvPatchField.C:297-322, cyclicNbrValue's order);
+// T by thermo.correct()'s patch half on the evaluated e, T_b = THE(e_b, p_b, T_b) (hePsiThermo.C:94-138: a coupled patch
+// does not fix its value), seeded with T's own evaluate; rho by rhoCentralFoam.C:291, psi_b*p_b. Each from the cells as
+// they are written
+struct AmiValues
+{
+    std::map<std::string, std::vector<vector>> U;
+    std::map<std::string, std::vector<scalar>> p, T, rho;
+};
+AmiValues amiPatchValues(const Case& cs, const State& s)
+{
+    AmiValues v;
+    static const bool templateValues = std::getenv("BRAE_CONTROL_RCF_AMI_TEMPLATE_VALUES") != nullptr;
+    if (templateValues) return v;   // a CONTROL: the template's values echoed, as before this port
+    std::vector<scalar> ux(s.U.size()), uy(s.U.size()), uz(s.U.size());
+    for (std::size_t c = 0; c < s.U.size(); ++c)
+    {
+        ux[c] = s.U[c].x;
+        uy[c] = s.U[c].y;
+        uz[c] = s.U[c].z;
+    }
+    for (const CyclicInterface& c : cs.pairs)
+    {
+        if (!c.ami) continue;
+        const std::string& name = cs.patches[static_cast<std::size_t>(c.patch)].name;
+        const std::size_t n = c.faceCells.size();
+        std::vector<vector>& U = v.U[name];
+        std::vector<scalar>& p = v.p[name];
+        std::vector<scalar>& T = v.T[name];
+        std::vector<scalar>& rho = v.rho[name];
+        U.resize(n);
+        p.resize(n);
+        T.resize(n);
+        rho.resize(n);
+        const CyclicNbr nbr{c.amiNbrCells.data(), c.amiOffsets.data(), c.amiWeights.data()};
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const label o = c.faceCells[i];
+            const int j = static_cast<int>(i);
+            const scalar t = c.weights[i];
+            auto lerp = [&](const std::vector<scalar>& x) { return (1 - t)*cyclicNbrValue(nbr, x.data(), j) + t*x[o]; };
+            U[i] = vector{lerp(ux), lerp(uy), lerp(uz)};
+            p[i] = lerp(s.p);
+            const ThermoNew th = thermoStage(lerp(s.e), p[i], lerp(s.T), cs.gas);
+            T[i] = th.T;
+            rho[i] = th.psi*p[i];
+        }
+    }
+    return v;
+}
+
+// a T jump's entries (Case::tJumps), as fixedJumpFvPatchField::write writes them (fixedJumpFvPatchField.C:243-270): the
+// owner's jump, and each side's value, T_b = THE(e_b, p_b, T_b) of the step's last thermo.correct() (heThermo's
+// calculate on a patch that does not fix its value), e_b the last e.correctBoundaryConditions()'s lerp(e_nbr - jump,
+// e_own, w) (jumpCyclicFvPatchField.C:93-129) and p_b p's cyclic value. THE's seed, the patch's T_b before it, moves
+// only its last rounding: T's own lerp, with T's jump. Per patch name, (value, jump), the jump empty on the other side
+using JumpEntries = std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>>;
+JumpEntries tJumpEntries(const Case& cs, const State& s)
+{
+    JumpEntries out;
+    if (cs.tJumps.empty() || s.eJumpPair.empty() || s.tJumpPair.empty())
+    {
+        return out;
+    }
+    std::vector<char> owner(cs.patches.size(), 0);
+    std::vector<char> jump(cs.patches.size(), 0);
+    for (const Case::TJump& J : cs.tJumps)
+    {
+        owner[J.patch] = 1;
+        jump[J.patch] = 1;
+        jump[J.nbrPatch] = 1;
+    }
+    std::size_t o = 0;
+    for (const CyclicInterface& c : cs.pairs)
+    {
+        const std::size_t pi = static_cast<std::size_t>(c.patch);
+        const std::size_t n = c.faceCells.size();
+        if (jump[pi])
+        {
+            std::vector<scalar> v(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const std::size_t a = static_cast<std::size_t>(c.faceCells[i]);
+                const std::size_t b = static_cast<std::size_t>(c.nbrFaceCells[i]);
+                const scalar t = c.weights[i];
+                const scalar eb = (1 - t)*(s.e[b] - s.eJumpPair[o + i]) + t*s.e[a];
+                const scalar seed = (1 - t)*(s.T[b] - s.tJumpPair[o + i]) + t*s.T[a];
+                const scalar pb = (1 - t)*s.p[b] + t*s.p[a];
+                v[i] = thermoStage(eb, pb, seed, cs.gas).T;
+            }
+            std::vector<scalar> j;
+            if (owner[pi])
+            {
+                j.assign(s.tJumpPair.begin() + static_cast<std::ptrdiff_t>(o),
+                         s.tJumpPair.begin() + static_cast<std::ptrdiff_t>(o + n));
+            }
+            out[cs.patches[pi].name] = {std::move(v), std::move(j)};
+        }
+        o += n;
+    }
+    return out;
+}
+
 void writeTime(const Case& cs, const State& s, const RunClock& clock, bool uniformTime,
                const std::vector<scalar>* rDeltaT = nullptr, const Arm::TurbulenceOut* turb = nullptr,
                const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr,
@@ -201,7 +311,8 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
         writeUniformTime(cs.caseDir, timeName, static_cast<double>(clock.value()), clock.timeIndex(),
                          static_cast<double>(clock.deltaT()), static_cast<double>(clock.deltaT0()), cs.writePrecision);
     const int prec = cs.writePrecision;
-    // every patch value, in patch order (writeVolField's flat layout; no coupled patch is accepted here)
+    // every patch value, in patch order (writeVolField's flat layout, which skips a coupled patch: OpenFOAM's cyclic
+    // writes no value, cyclicFvPatchField.C:243-247)
     std::map<std::string, std::string> uExtra, tExtra;
     slipWallEntries(cs, prec, msRef, msVf, uExtra, tExtra);
     // ...and a codedMixed U patch's state (Arm::mixedStateEntries)
@@ -212,14 +323,20 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
             uExtra[e.first] += e.second;
         }
     }
-    writeVolField(src + "U", out + "/U", s.U, cs.patches, prec, s.UB, nullptr, uExtra.empty() ? nullptr : &uExtra);
+    const AmiValues ami = amiPatchValues(cs, s);
+    const bool hasAmi = !ami.p.empty();
+    writeVolField(src + "U", out + "/U", s.U, cs.patches, prec, s.UB, nullptr, uExtra.empty() ? nullptr : &uExtra,
+                  nullptr, nullptr, hasAmi ? &ami.U : nullptr);
     // ...p with the state syringePressure and plenumPressure carry (Arm::pressureFamilyEntries)
     writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB, nullptr,
-                  pExtra && !pExtra->empty() ? pExtra : nullptr);
-    writeVolField(src + "T", out + "/T", s.T, cs.patches, prec, s.TB, nullptr, tExtra.empty() ? nullptr : &tExtra);
+                  pExtra && !pExtra->empty() ? pExtra : nullptr, nullptr, nullptr, hasAmi ? &ami.p : nullptr);
+    const JumpEntries tJumps = tJumpEntries(cs, s);
+    writeVolField(src + "T", out + "/T", s.T, cs.patches, prec, s.TB, nullptr, tExtra.empty() ? nullptr : &tExtra,
+                  nullptr, tJumps.empty() ? nullptr : &tJumps, hasAmi ? &ami.T : nullptr);
     // rho is NO_READ, AUTO_WRITE with calculated patches (createFields.H:27-38)
     static const DerivedFieldSpec rhoSpec{"rho", "dimensions      [1 -3 0 0 0 0 0];"};
-    writeVolField(src + "T", out + "/rho", s.rho, cs.patches, prec, s.rhoB, &rhoSpec);
+    writeVolField(src + "T", out + "/rho", s.rho, cs.patches, prec, s.rhoB, &rhoSpec, nullptr, nullptr, nullptr,
+                  hasAmi ? &ami.rho : nullptr);
     // LTS (milestone I): rDeltaT is READ_IF_PRESENT, AUTO_WRITE, extrapolatedCalculated (createRDeltaT.H): its patch
     // values are the face cells' after fvc::smooth's correctBoundaryConditions
     if (rDeltaT)
@@ -388,6 +505,10 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     }
     else
     {
+        if (cs.coupled)
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "carry a coupled pair (cyclic, cyclicSlip, nonuniformTransformCyclic): its fluxes, "
+                                     "gradients and correctors see no face across the pair; the CUDA arm does.");
         if (cs.ras)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run a RAS model; milestone J ports it on the CUDA arm.");

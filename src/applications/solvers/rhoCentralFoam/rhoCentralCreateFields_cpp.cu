@@ -87,6 +87,9 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         // ...and fixedMeanOutletInlet, whose refValue the CUDA arm holds to the mean at each Tw.evaluate() (Case::fmT,
         // updateFixedMeanT) and whose switch is T's inletOutlet one (cs.ioT)
         GenericUpdateScope carriedMean(carriesFixedMeanOutletInlet);
+        // fixedJump and uniformJump on T across a cyclic pair (Case::tJumps): built as the factory's placeholder, which
+        // nothing evaluates (a coupled patch holds no flat face); the CUDA arm carries their jump on e
+        PressureFamilyScope jumps(carriesJumpCyclic, cs.startTime);
         // uniformFixedValue with a `table` uniformValue (Case::tTables): claimed here, so the factory builds the patch as
         // the fixed value it is between updates -- the file's `value`, or without one the table at the start time, as
         // the dictionary constructor evaluates it (uniformFixedValueFvPatchField.C:69-76). The CUDA arm sets it from the
@@ -135,6 +138,7 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         std::size_t k = 0;
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
         {
+            if (cs.coupledPatch(pi)) continue;
             fvPatchField<scalar>& b = *pf.p.boundary[pi];
             if (dynamic_cast<UniformDensityHydrostaticPressurePatchField*>(&b))
             {
@@ -176,6 +180,7 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         label k0 = 0;
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
         {
+            if (cs.coupledPatch(pi)) continue;
             const FvPatch& p = cs.patches[pi];
             const PatchFieldData<vector>* d = findPatchEntry(Ufd, p);
             // ...and a uniformFixedGradient or uniformMixed with a `value` (fvPatchField::keepsFileValue): their

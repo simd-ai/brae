@@ -5,10 +5,12 @@
 //   gradients                    Gauss linear grad of rho, rhoU (3), rPsi, e, c           deviceGaussGradFused (shared)
 //   internal faces               directed reconstruction + centralFaceFlux                :102-210
 //   patch faces                  the patch value in both directions + centralFaceFlux
+//   coupled faces (a cyclic)     directed reconstruction across the pair + centralFaceFlux, each side its own face
 // The cell-side gather of these fluxes (fvc::div) is fused into the cell update (rhoCentralStep.cu).
 #include "rhoCentralControls.cuh"
 #include "rhoCentralState.cuh"
 #include "device_buffer.cuh"
+#include "device_cyclic.cuh"
 #include "device_mesh.cuh"
 
 namespace brae {
@@ -33,6 +35,9 @@ struct DeviceFluxes
     DeviceBuffer<scalar> phiB, phiUxB, phiUyB, phiUzB, phiEpB, amaxSfB;   // patch faces (0 on empty ones)
     // viscous runs only (milestone G): a_pos*U_pos + a_neg*U_neg on internal and patch faces, for sigmaDotU
     DeviceBuffer<scalar> aUx, aUy, aUz, aUxB, aUyB, aUzB;
+    // a coupled pair's faces, in DeviceCyclic's order (both sides, each its own face): the same fluxes, and aU on a
+    // viscous run. Empty on a mesh without a pair
+    DeviceBuffer<scalar> phiC, phiUxC, phiUyC, phiUzC, phiEpC, amaxSfC, aUxC, aUyC, aUzC;
 
     void allocate(int nC, int nIF, int nB);
 };
@@ -41,9 +46,15 @@ struct DeviceFluxes
 // deltaT * the patch-face fluxes of phi, phiUp and phiEp, a step at a time as the host arm does (diagnostics only;
 // atomics, so not bit-reproducible, and never fed back).
 // meshPhiI/meshPhiB (milestone K): mesh.phi() on the internal and the boundary faces of a moving mesh, null on a
-// static one
+// static one. pair: the coupled faces (Case::pCoupled), null on a mesh without them: the limiters' gradients take the
+// pair's faces (gaussGrad.C:80-105) and its faces get their fluxes (coupledFaceKernel)
 void centralFluxes(const DeviceMesh& dm, const Case& cs, int control, DeviceFields& F, DeviceFluxes& X,
-                   double* outflow, scalar deltaT, const scalar* meshPhiI = nullptr, const scalar* meshPhiB = nullptr);
+                   double* outflow, scalar deltaT, const scalar* meshPhiI = nullptr, const scalar* meshPhiB = nullptr,
+                   const DeviceCyclic* pair = nullptr,
+                   // e's energyJump on the pair's faces, signed per face (Case::tJumps; null: none): e's neighbour across
+                   // the pair is e_nbr - jump in its limiter, its gradient and its interpolate (jumpCyclicFvPatchField.C:
+                   // 93-129)
+                   const DeviceBuffer<scalar>* eJump = nullptr);
 
 } // namespace rhoCentral
 } // namespace gpu

@@ -39,7 +39,9 @@ namespace rhoCentral {
 class ViscousCorrectors
 {
 public:
-    ViscousCorrectors(const brae::rhoCentral::Case& cs, const DeviceMesh& dm, int control);
+    // pair: the coupled pair's faces (Case::pCoupled), null on a mesh without one
+    ViscousCorrectors(const brae::rhoCentral::Case& cs, const DeviceMesh& dm, int control,
+                      const DeviceCyclic* pair = nullptr);
 
     // :220-221 and the old-time copies. F as the step starts; dbU's stored values are U's patch values.
     void beginStep(const DeviceFields& F, const DeviceVectorBoundary& dbU);
@@ -67,6 +69,10 @@ public:
     void setAlphaheGammaT(const DeviceBuffer<scalar>* Tb) { TbGamma_ = Tb; }
     // RAS (milestone J): muEff and alphaEff from the turbulence model (null: laminar)
     void setTurbulence(gpu::compressibleRAS::KOmegaSST* t) { turb_ = t; }
+    // e's energyJump across the pair (Case::tJumps), signed per face of the pair as the device arm last updated it
+    // (null: none). e's neighbour value across the pair is e_nbr - jump in its gradient and in its matrix's interface,
+    // where the operand is e itself (jumpCyclicFvPatchField.C:93-129, jumpCyclicFvPatchFields.C:63-81)
+    void setPairEnergyJump(const DeviceBuffer<scalar>* j) { eJump_ = j; }
     // a moving mesh (milestone K): fvm::ddt's old-time terms on V0 (null on a static mesh), and the geometry the
     // correctors hold (the non-orthogonal switch, a constant mu's laplacian coefficients) rebuilt after a move
     void setMovingV0(const DeviceBuffer<scalar>* V0) { V0_ = V0; }
@@ -90,6 +96,20 @@ public:
 
 private:
     void geometry();
+    // a coupled pair (Case::pCoupled): its faces' gradient terms, Sf & tauMC_f, the laplacians' interface coefficients
+    // (held negated, DeviceLduView::cycCoeff) and sigmaDotU on them
+    const DeviceCyclic* pair_ = nullptr;
+    DeviceBuffer<scalar> tauPair_[3], cycU_, cycE_, sigmaPair_, pairFfc_;
+    bool pairNonOrth_ = false;   // some pair face's nonOrthCorrectionVector is not exactly zero
+    const DeviceBuffer<scalar>* eJump_ = nullptr;
+    // jump: a jump cyclic's signed jump on the pair's faces, applied to every field named (null: none)
+    void addPairGrad(int nFields, const DeviceBuffer<scalar>* const* vol, DeviceBuffer<scalar>* gx,
+                     DeviceBuffer<scalar>* gy, DeviceBuffer<scalar>* gz, const DeviceBuffer<scalar>* jump = nullptr);
+    void addPairLaplacian(const DeviceBuffer<scalar>* gammaC, scalar gamma, DeviceBuffer<scalar>& diag,
+                          DeviceBuffer<scalar>& negCoeff);
+    void addPairDiv(const DeviceBuffer<scalar>& faceValues, DeviceBuffer<scalar>& div);
+    void addPairCorr(const DeviceBuffer<scalar>* gammaC, scalar gamma, const DeviceBuffer<scalar>& gx,
+                     const DeviceBuffer<scalar>& gy, const DeviceBuffer<scalar>& gz, DeviceBuffer<scalar>& lapCorr);
     const DeviceBuffer<scalar>* V0_ = nullptr;
     const brae::rhoCentral::Case& cs_;
     const DeviceMesh& dm_;

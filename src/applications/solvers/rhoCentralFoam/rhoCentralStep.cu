@@ -63,6 +63,11 @@ struct FluxesIn
 {
     const scalar *phi, *phiUx, *phiUy, *phiUz, *phiEp, *amaxSf;
     const scalar *phiB, *phiUxB, *phiUyB, *phiUzB, *phiEpB, *amaxSfB;
+    // a coupled pair's faces (DeviceFluxes::phiC...), each its owner's alone, and DeviceCyclic's per-cell map of them
+    // (ifCellStart/ifPerm, face order); null on a mesh without a pair
+    const scalar *phiC = nullptr, *phiUxC = nullptr, *phiUyC = nullptr, *phiUzC = nullptr, *phiEpC = nullptr;
+    const scalar *amaxSfC = nullptr;
+    const label *cStart = nullptr, *cPerm = nullptr;
 };
 
 // fvc::div (surfaceIntegrate, fvcSurfaceIntegrate.C:45-78) gathered in OpenFOAM's scatter order -- owner (+) and
@@ -116,6 +121,19 @@ __device__ __forceinline__ DivGather gatherDiv(int c, const label* __restrict__ 
         d4 += Fx.phiEpB[k];
         sa += Fx.amaxSfB[k];
     }
+    // a coupled patch's faces are patch faces to surfaceIntegrate (fvcSurfaceIntegrate.C:63-75 loops every patch):
+    // each side's face adds its own flux to its own cell, and the other side's face is the other cell's
+    if (Fx.cStart)
+        for (int q = Fx.cStart[c]; q < Fx.cStart[c + 1]; ++q)
+        {
+            const int j = Fx.cPerm[q];
+            d0 += Fx.phiC[j];
+            d1 += Fx.phiUxC[j];
+            d2 += Fx.phiUyC[j];
+            d3 += Fx.phiUzC[j];
+            d4 += Fx.phiEpC[j];
+            sa += Fx.amaxSfC[j];
+        }
     return DivGather{d0, d1, d2, d3, d4, sa};
 }
 
@@ -521,6 +539,37 @@ void scatterValuesKernel(
     ref[faces[i]] = values[i];
 }
 
+// energyJump's updateCoeffs on the owner side of a T jump (energyJumpFvPatchScalarField.C:102-126), face i of the owner
+// at place face[i] of the pair, its partner on the other side at twin[i]: T's patch evaluated first (Tbp.evaluate(),
+// coupledFvPatchField.C:134-150 on jumpCyclicFvPatchField.C:93-129's neighbour value, lerp(T_nbr - jump, T_own, w)),
+// then e's jump he(p_b, T_b + jump) - he(p_b, T_b), p_b p's cyclic patch value lerp(p_nbr, p_own, w), which its last
+// evaluate left on the same cells. The other side's jump is the owner's negated (jumpCyclicFvPatchField.C:104-108)
+__global__
+void energyJumpKernel(
+    int n,
+    const label* __restrict__ face,
+    const label* __restrict__ twin,
+    const label* __restrict__ own,
+    const label* __restrict__ nbr,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ tJump,
+    const scalar* __restrict__ T,
+    const scalar* __restrict__ p,
+    GasCoeffs gas,
+    scalar* __restrict__ eJump)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label j = face[i];
+    const scalar t = w[j];
+    const scalar jT = tJump[i];
+    const scalar Tb = (1 - t)*(T[nbr[j]] - jT) + t*T[own[j]];
+    const scalar pb = (1 - t)*p[nbr[j]] + t*p[own[j]];
+    const scalar je = gasEs(pb, Tb + jT, gas) - gasEs(pb, Tb, gas);
+    eJump[j] = je;
+    eJump[twin[i]] = -je;
+}
+
 // rotatingTotalPressure's Up = U_b + rotation on its faces (rotatingTotalPressureFvPatchScalarField.C:115-119), into
 // copies of U's patch values the total-pressure kernels read
 __global__
@@ -811,6 +860,21 @@ public:
         dm_ = buildDeviceMesh(cs.m, cs.g, cs.patches);
         if (dm_.nBndFaces != cs.nB || dm_.nInternalFaces != cs.nIF)
             throw std::runtime_error("brae rhoCentralFoam: the device mesh's face layout is not the case's.");
+        // a coupled pair's faces (Case::pCoupled): both sides, each its own face, its weights, delta and delta
+        // coefficients those of cyclicFvPatch (cyclicFvPatch.C:45-92) or cyclicAMIFvPatch -- Case::pairs, through the
+        // shared pair builder (an AMI side's faces its stencil, DeviceCyclic::stencil)
+        if (cs.coupled)
+        {
+            cyc_ = buildDeviceCyclic(cs.pairs, cs.g, cs.patches);
+            label nPair = 0;
+            for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+                if (cs.coupledPatch(pi)) nPair += cs.patches[pi].size;
+            if (cyc_.n != nPair)
+                throw std::runtime_error("brae rhoCentralFoam: the coupled pair holds " + std::to_string(cyc_.n)
+                                         + " faces and the case's coupled patches " + std::to_string(nPair) + ".");
+            if (!cs.tJumps.empty())
+                setupEnergyJumps();
+        }
 
         DeviceFields& F = F_;
         F.rho.copyFrom(s0.rho);
@@ -873,6 +937,7 @@ public:
             label k0 = 0;
             for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
             {
+                if (cs.coupledPatch(pi)) continue;   // no flat face (Case::pCoupled)
                 const fvPatchField<vector>& b = *pf.U.boundary[pi];
                 const label n = cs.patches[pi].size;
                 if (b.keepsFileValue() && dynamic_cast<const FixedGradientPatchField<vector>*>(&b) != nullptr)
@@ -1129,7 +1194,9 @@ public:
         outflow_.copyFrom(std::vector<double>(10, 0.0));   // the run's totals, then this step's sums
         if (cs.viscous)
         {
-            vis_ = std::make_unique<ViscousCorrectors>(cs, dm_, control_);
+            vis_ = std::make_unique<ViscousCorrectors>(cs, dm_, control_, pair());
+            if (eJump_.size())
+                vis_->setPairEnergyJump(&eJump_);
             divPhiEp_.resize(nC);
             visIn_.copyFrom(std::vector<double>(4, 0.0));
         }
@@ -1224,14 +1291,16 @@ public:
         const int nC = cs.nC, nB = cs.nB;
         keepOldPressureBoundary();
 
-        centralFluxes(dm_, cs, control_, F, X_, outflow_.data(), deltaT, meshPhiI(), meshPhiB());
+        centralFluxes(dm_, cs, control_, F, X_, outflow_.data(), deltaT, meshPhiI(), meshPhiB(), pair(), eJump());
 
-        const FluxesIn Fx{X_.phi.data(), X_.phiUx.data(), X_.phiUy.data(), X_.phiUz.data(), X_.phiEp.data(),
-                          X_.amaxSf.data(), X_.phiB.data(), X_.phiUxB.data(), X_.phiUyB.data(), X_.phiUzB.data(),
-                          X_.phiEpB.data(), X_.amaxSfB.data()};
+        const FluxesIn Fx = fluxesIn();
         const CellState S{F.rho.data(), F.rhoUx.data(), F.rhoUy.data(), F.rhoUz.data(), F.rhoE.data(), F.e.data(),
                           F.T.data(), Told_.data(), F.p.data(), F.psi.data(), F.Ux.data(), F.Uy.data(), F.Uz.data()};
         const scalar* rDT = cs.lts ? setRDeltaT(Fx) : nullptr;   // :186-190, after centralCourantNo.H's amaxSf
+        // :265's e.correctBoundaryConditions(): energyJump's update on the cells' T and p as they stand there, before
+        // thermo.correct() and p = rho/psi, which the fused cell update below makes. The jump the next step's fluxes
+        // read; this step's have been formed
+        updateEnergyJump(F.T);
         if (V0())   // milestone K
             cellKernel<true><<<blocksFor(nC), kTPB>>>(nC, pending_, 1.0/deltaT, cs.sd.valid(0), cs.sd.valid(1),
                                                 cs.sd.valid(2), cs.gas, dm_.ownerStart.data(), dm_.losort.data(),
@@ -1573,6 +1642,103 @@ public:
             dbT_.refValue.data());
         cudaCheck(cudaGetLastError(), "uniformFixedValue (T table)");
     }
+
+    // fixedJump and uniformJump on T across a cyclic (Case::tJumps): each owner face's place in the pair (DeviceCyclic
+    // lays the sides out in Case::pairs' order, each in face order) and its partner's, face i of a cyclic meeting face i
+    // of its neighbour. e's jump starts at zero, as energyJump's construction leaves it (the fixedJump (p, iF)
+    // constructor's jump_(p.size(), Zero); heThermo's init sets values only, heThermo.C:58-95), and T's jump at its
+    // file's on a fixedJump, at zero on a uniformJump until its first update (uniformJumpFvPatchField.C:59-83)
+    void setupEnergyJumps()
+    {
+        const Case& cs = cs_;
+        if (cyc_.stencil)
+            throw std::runtime_error("brae rhoCentralFoam: a jump on T across a cyclic on a mesh that also holds a "
+                                     "cyclicAMI pair; the pair's jump is carried on a one-to-one pair only.");
+        std::vector<label> offset(cs.patches.size(), -1);
+        label o = 0;
+        for (const CyclicInterface& c : cs.pairs)
+        {
+            offset[static_cast<std::size_t>(c.patch)] = o;
+            o += static_cast<label>(c.faceCells.size());
+        }
+        jFaceHost_.clear();
+        jTwinHost_.clear();
+        for (const Case::TJump& J : cs.tJumps)
+        {
+            const label n = cs.patches[J.patch].size;
+            for (label i = 0; i < n; ++i)
+            {
+                jFaceHost_.push_back(offset[J.patch] + i);
+                jTwinHost_.push_back(offset[J.nbrPatch] + i);
+            }
+        }
+        jFace_.copyFrom(jFaceHost_);
+        jTwin_.copyFrom(jTwinHost_);
+        tJumpPair_.assign(static_cast<std::size_t>(cyc_.n), 0);
+        std::size_t k = 0;
+        for (const Case::TJump& J : cs.tJumps)
+        {
+            const std::size_t n = static_cast<std::size_t>(cs.patches[J.patch].size);
+            for (std::size_t i = 0; i < n; ++i, ++k)
+            {
+                const scalar v = J.uniform ? scalar(0) : J.jump[i];
+                tJumpPair_[static_cast<std::size_t>(jFaceHost_[k])] = v;
+                tJumpPair_[static_cast<std::size_t>(jTwinHost_[k])] = -v;
+            }
+        }
+        eJump_.copyFrom(std::vector<scalar>(static_cast<std::size_t>(cyc_.n), 0));
+    }
+
+    // energyJump::updateCoeffs on every T jump, on the cells' T given: at e.correctBoundaryConditions() (:265, the
+    // cells' T before thermo.correct()) and at the e matrix's construction (:273, after it). T's own jump first: held on
+    // a fixedJump, jumpTable at runTime's value on a uniformJump (uniformJumpFvPatchField.C:111-125, run by Tbp.evaluate()
+    // inside energyJump's update). Its fail-proof, BRAE_CONTROL_RCF_JUMP_IGNORED=1, leaves e's jump at zero: the pair
+    // run as the plain cyclic, the form the row's wrong arm writes
+    void updateEnergyJump(const DeviceBuffer<scalar>& T)
+    {
+        const Case& cs = cs_;
+        if (jFaceHost_.empty())
+        {
+            return;
+        }
+        std::vector<scalar> jT;
+        jT.reserve(jFaceHost_.size());
+        for (const Case::TJump& J : cs.tJumps)
+        {
+            const label n = cs.patches[J.patch].size;
+            const scalar u = J.uniform ? J.table.value(time_) : scalar(0);
+            for (label i = 0; i < n; ++i)
+            {
+                jT.push_back(J.uniform ? u : J.jump[static_cast<std::size_t>(i)]);
+            }
+        }
+        for (std::size_t k = 0; k < jT.size(); ++k)
+        {
+            tJumpPair_[static_cast<std::size_t>(jFaceHost_[k])] = jT[k];
+            tJumpPair_[static_cast<std::size_t>(jTwinHost_[k])] = -jT[k];
+        }
+        static const bool ignored = std::getenv("BRAE_CONTROL_RCF_JUMP_IGNORED") != nullptr;
+        if (ignored)
+        {
+            return;
+        }
+        jT_.copyFrom(jT);
+        const int n = static_cast<int>(jT.size());
+        energyJumpKernel<<<blocksFor(n), kTPB>>>(
+            n,
+            jFace_.data(),
+            jTwin_.data(),
+            cyc_.ownCell.data(),
+            cyc_.nbrCell.data(),
+            cyc_.weights.data(),
+            jT_.data(),
+            T.data(),
+            F_.p.data(),
+            cs.gas,
+            eJump_.data());
+        cudaCheck(cudaGetLastError(), "energyJump");
+    }
+    const DeviceBuffer<scalar>* eJump() const { return eJump_.size() ? &eJump_ : nullptr; }
 
     // totalTemperature: Tw.evaluate() inside e.correctBoundaryConditions() -- this step's phi, U_b, the psi_b as it is
     void updateTotalTemperature()
@@ -2258,6 +2424,7 @@ public:
         label k0 = 0;
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
         {
+            if (cs.coupledPatch(pi)) continue;   // no flat face (Case::pCoupled)
             fvPatchField<vector>& b = *pf_->U.boundary[pi];
             const label n = cs.patches[pi].size;
             if (b.isFlowRateInlet() && !b.flowRateIsMass())
@@ -2310,10 +2477,12 @@ public:
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
             offsetOf[pi] = off;
+            if (cs_.coupledPatch(pi)) continue;   // no flat face (Case::pCoupled)
             off += fvp[pi].size;
         }
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
+            if (cs_.coupledPatch(pi)) continue;
             const fvPatchField<vector>* b = pf.U.boundary[pi].get();
             const label n = fvp[pi].size;
             const auto* pfv = dynamic_cast<const PressureFluxVelocityPatchField*>(b);
@@ -3016,6 +3185,7 @@ public:
         label k0 = 0;
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
         {
+            if (cs.coupledPatch(pi)) continue;   // no flat face (Case::pCoupled)
             const label n = cs.patches[pi].size;
             if (turbInlets_.draws(pi))
             {
@@ -3269,11 +3439,10 @@ public:
 
         std::optional<interPhase::Nested> ph;
         ph.emplace("step: fluxes, beginStep");
-        centralFluxes(dm_, cs, control_, F, X_, outflow_.data(), deltaT, meshPhiI(), meshPhiB());   // :102-210
+        centralFluxes(dm_, cs, control_, F, X_, outflow_.data(), deltaT, meshPhiI(), meshPhiB(), pair(),
+                      eJump());                                                                         // :102-210
         vis_->beginStep(F, dbU_);                                            // :220-221, the old fields
-        const FluxesIn Fx{X_.phi.data(), X_.phiUx.data(), X_.phiUy.data(), X_.phiUz.data(), X_.phiEp.data(),
-                          X_.amaxSf.data(), X_.phiB.data(), X_.phiUxB.data(), X_.phiUyB.data(), X_.phiUzB.data(),
-                          X_.phiEpB.data(), X_.amaxSfB.data()};
+        const FluxesIn Fx = fluxesIn();
         const CellState S{F.rho.data(), F.rhoUx.data(), F.rhoUy.data(), F.rhoUz.data(), F.rhoE.data(), F.e.data(),
                           F.T.data(), Told_.data(), F.p.data(), F.psi.data(), F.Ux.data(), F.Uy.data(), F.Uz.data()};
         ph.reset();
@@ -3395,6 +3564,11 @@ public:
         }
         ph.reset();
         ph.emplace("step: solve e (assembly, smoothSolver)");
+        // energyJump at the e matrix's construction, on the cells' T of the first thermo.correct(): the jump e's
+        // interface and gradient read here, its solve's e.correctBoundaryConditions() and the next step's fluxes. Its
+        // update at :265 is not made on this path: nothing reads it before this one replaces it (the stored e_b and
+        // T_b of a coupled patch reach no cell)
+        updateEnergyJump(F.T);
         vis_->solveE(F, dbT_, rDeltaT, rep, cs.lts ? &rDT_ : nullptr);        // :273-277
         ph.reset();
         ph.emplace("step: thermo, p's BCs, turbulence, Courant");
@@ -3479,6 +3653,8 @@ public:
         downCmpt(F.UxB, s.UB, 0);
         downCmpt(F.UyB, s.UB, 1);
         downCmpt(F.UzB, s.UB, 2);
+        s.eJumpPair = eJump_.size() ? eJump_.host() : std::vector<scalar>{};
+        s.tJumpPair = tJumpPair_;
     }
 
     void boundaryOutflow(scalar& mass, vector& mom, scalar& energy) const override
@@ -3694,8 +3870,35 @@ private:
     const Case& cs_;
     int control_;
     DeviceMesh dm_;
+    DeviceCyclic cyc_;   // the coupled pair's faces (empty without one)
+    // T's jumps across the pair (setupEnergyJumps): the owner faces' places and their partners', T's jump on the owner
+    // faces at the last update, and e's and T's signed jumps on every face of the pair (zero off a jump)
+    std::vector<label> jFaceHost_, jTwinHost_;
+    DeviceBuffer<label> jFace_, jTwin_;
+    DeviceBuffer<scalar> jT_, eJump_;
+    std::vector<scalar> tJumpPair_;
     DeviceFields F_;
     DeviceFluxes X_;
+    const DeviceCyclic* pair() const { return cyc_.n ? &cyc_ : nullptr; }
+    // the step's face fluxes as the div gathers read them, the pair's faces with them
+    FluxesIn fluxesIn() const
+    {
+        FluxesIn Fx{X_.phi.data(), X_.phiUx.data(), X_.phiUy.data(), X_.phiUz.data(), X_.phiEp.data(),
+                    X_.amaxSf.data(), X_.phiB.data(), X_.phiUxB.data(), X_.phiUyB.data(), X_.phiUzB.data(),
+                    X_.phiEpB.data(), X_.amaxSfB.data()};
+        if (cyc_.n)
+        {
+            Fx.phiC = X_.phiC.data();
+            Fx.phiUxC = X_.phiUxC.data();
+            Fx.phiUyC = X_.phiUyC.data();
+            Fx.phiUzC = X_.phiUzC.data();
+            Fx.phiEpC = X_.phiEpC.data();
+            Fx.amaxSfC = X_.amaxSfC.data();
+            Fx.cStart = cyc_.ifCellStart.data();
+            Fx.cPerm = cyc_.ifPerm.data();
+        }
+        return Fx;
+    }
     DeviceVectorBoundary dbU_;
     DeviceBoundary dbP_, dbT_;
     DeviceBuffer<int> TfixesValue_;

@@ -13,6 +13,7 @@
 #include "primitive_mesh.cuh"
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
+#include "interface/cyclic_interface.cuh"   // CyclicInterface: Case::pairs
 #include "solution_directions.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
 #include <memory>
@@ -85,12 +86,38 @@ struct Case
     scalar               limRho = -1.0, limT = -1.0, limU = -1.0;   // kVanLeerTwoByk
     std::string          reconRho = "vanLeer", reconT = "vanLeer", reconU = "vanLeerV";
 
-    // flat boundary addressing: every boundary face in patch order (no coupled patch is accepted, so flat index k is
-    // mesh face nInternalFaces + k), empty faces included and flagged
+    // flat boundary addressing: every face of a patch that is not coupled, in patch order, empty faces included and
+    // flagged -- the layout brae's DeviceMesh and DeviceBoundary use (isCoupledInterfaceType), so flat index k is mesh
+    // face nInternalFaces + k only on a mesh without a coupled patch. A coupled pair's faces are carried by the CUDA
+    // arm's DeviceCyclic instead (rhoCentralStep.cu): OpenFOAM's directed interpolate takes the cell across the pair
+    // there (limitedSurfaceInterpolationScheme.C:156-170, LimitedScheme.C:89-120), not a patch value.
     label nC = 0, nIF = 0, nB = 0;
     std::vector<label> bCell;      // owner cell of boundary face k
     std::vector<int>   bPatch;     // patch of boundary face k
     std::vector<char>  bEmpty;     // 1 on an empty patch's face
+    // per mesh patch: 1 on a coupled patch (a translational cyclic, run with its alias's own name in meshType, or a
+    // translational cyclicAMI or cyclicPeriodicAMI), which holds no flat boundary face; and whether the mesh has one
+    std::vector<char>  pCoupled;
+    bool coupled = false;
+    bool coupledPatch(std::size_t pi) const { return pi < pCoupled.size() && pCoupled[pi] != 0; }
+    // every coupled side, in the shared pair's form (cyclic_interface.cuh): a cyclic's one neighbour cell a face, an
+    // AMI side's stencil (buildAMIInterfaces, ami_interface.cuh) with its weights, delta and delta coefficients
+    // (cyclicAMIFvPatch.C). The CUDA arm's DeviceCyclic and the writer's AMI values are both built from it
+    std::vector<CyclicInterface> pairs;
+    // a fixedJump or uniformJump on T across a cyclic pair: heBoundaryTypes gives e an energyJump there
+    // (basicThermo.C:222-224), whose jump is he(p_b, T_b + jump) - he(p_b, T_b) on the owner side at every update
+    // (energyJumpFvPatchScalarField.C:95-130). The owner (cyclicPolyPatch::owner, the lower patch index) holds T's jump:
+    // fixedJump's `jump` (fixedJumpFvPatchField.C:67-100), or uniformJump's jumpTable at the update's time
+    // (uniformJumpFvPatchField.C:111-125); the other side's is its negative (jumpCyclicFvPatchField.C:104-108)
+    struct TJump
+    {
+        std::size_t patch = 0;          // the owner side
+        std::size_t nbrPatch = 0;
+        bool uniform = false;
+        std::vector<scalar> jump;       // fixedJump: one value per face
+        Function1 table;                // uniformJump
+    };
+    std::vector<TJump> tJumps;
 
     // the transform patches (milestone C), face by face; see rhoCentralPatchUpdate.cuh for what each one changes
     std::vector<char>   bRhoConstraint;   // 1: the mesh patch is symmetryPlane, symmetry or wedge
