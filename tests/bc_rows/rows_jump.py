@@ -125,6 +125,13 @@ def ami_arm(fx, base, right):
     level = p_level(fx, base)
     owner, other = right
     e += [(pf, 'ami_a', owner + ' value %s;' % level), (pf, 'ami_b', other + ' value %s;' % level)]
+    if fx['fluid'] == 'twoPhase':
+        # interFoam's outlet U a zeroGradient, not the fixture's inletOutlet: on this cut an outlet face carries a
+        # round-off zero flux at the first step (-5.4e-20 in OpenFOAM, 0 in brae) and inletOutlet switches on its sign,
+        # so OpenFOAM against itself with the jump moved by 1e-12 read 1.067e-02 (phi outlet) at 0.1 and 5.308e-03 at
+        # 0.2; with the outlet a zeroGradient 1.018e-12 and 9.108e-13, its right and wrong forms 1.280e+00 and
+        # 1.227e+00 apart
+        e += [('U', 'outlet', 'type zeroGradient;')]
     w = [(pf, side, 'type cyclicAMI; value %s;' % level) for side in ('ami_a', 'ami_b')]
     a = rows.arm(pf + '_ami', pf, 'ami_a', e, w)
     a['system'] = {'blockMeshDict': rows_coupled.ami_cut_mesh(True)}
