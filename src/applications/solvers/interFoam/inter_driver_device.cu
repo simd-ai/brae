@@ -599,6 +599,45 @@ RunReport runInterFoamDevice(
                 "Run without -device.");
         }
     }
+    // THE NON-CONFORMING AMI RULE. A cyclicAMI or cyclicPeriodicAMI side whose faces meet more than one face of the
+    // other (amiSideNonConforming, the legacy simpleFoam driver's test) makes the pressure operator not self-adjoint.
+    // The default path's pressure solves -- p_rgh's (deviceInterPressureStep) and pcorr's (DevicePcorrSolver) -- then
+    // keep their starting field, and one the AMG-PCG ends at maxIter short of both stopping tests (amgPcgStalled) is
+    // redone from it with Jacobi-BiCGStab, simpleFoam's solver there, and says so. A REDO, NOT SIMPLEFOAM'S SWITCH:
+    // how far the operator is from self-adjoint decides whether a conjugate gradient converges, and the face count does
+    // not measure it. MEASURED on OpenFOAM's own assembled p_rgh operator (lduMatrix::Amul of every unit vector; the
+    // LDU part symmetric in both), tests/bc_rows' fixtures:
+    //   interFoam/cyclicPeriodicAMI (16 faces against 12, shifted along the cut, a dam break crossing it):
+    //     ||A - A^T||/||A|| 1.2e-02 to 1.6e-02 over the first three steps, the worst pair's entries 3.3e-04 apart on
+    //     3.7e-04. OpenFOAM's PCG ran to its 5,000 iterations at every solve (no preconditioner: stalled between
+    //     1e-07 and 1e-03; DIC: a NaN at step 4) where its PBiCGStab takes 14 to 26; the pair made conforming read
+    //     2.9e-17 and PCG converged in 278 to 724. brae's AMG-PCG converged at step 3's first corrector in 27 and
+    //     ran to 5,000 at its second, 1.13e-05 from 1.70e-04 (Arrhenius 6796695); the gate failed at 4.2e-06.
+    //   interFoam/cyclicAMI (16 faces against 12, graded): 2.0e-03 to 3.2e-03 over its 20 steps, the worst pair's
+    //     entries 7.2e-05 apart on 1.4e-04; OpenFOAM's PCG converged at every solve in 30 to 59 iterations, as
+    //     brae's AMG-PCG does (the row at 7.4e-10). Switched to BiCGStab as simpleFoam switches, the row read
+    //     8.9e-05 (Arrhenius 6799278).
+    //   RAS/mixerVesselAMI's pair (baffles, rotating) does not conform either, and its AMG-PCG converges
+    //     (tests/interfoam_write/amg_pcg/coupled_pair_in_hierarchy.sh, pcorr_across_pair.sh).
+    // DECIDED ONCE, ON THE START MESH, as simpleFoam decides it in its constructor. Not under
+    // BRAE_PRESSURE_CASE_SOLVER=1, which runs the case's own entry.
+    // CONTROL BRAE_CONTROL_AMI_NONCONFORMING_PCG=1: no redo; what the AMG-PCG left stands, as before.
+    std::string nonConformingAmi;
+    if (std::getenv("BRAE_PRESSURE_CASE_SOLVER") == nullptr)
+    {
+        const label at = firstNonConformingAmi(cyclics);
+        if (at >= 0)
+        {
+            nonConformingAmi = fvp[static_cast<std::size_t>(cyclics[static_cast<std::size_t>(at)].patch)].name;
+        }
+        if (!nonConformingAmi.empty() && std::getenv("BRAE_CONTROL_AMI_NONCONFORMING_PCG") != nullptr)
+        {
+            std::printf("  *** CONTROL BRAE_CONTROL_AMI_NONCONFORMING_PCG: a pressure solve the AMG-PCG leaves short "
+                        "across the non-conforming AMI patch `%s` is not redone. This run is deliberately wrong. ***\n",
+                        nonConformingAmi.c_str());
+            nonConformingAmi.clear();
+        }
+    }
     // stf and snGrad(rho) on the pair, refilled by the interfaceForces hook every step; ghf is the
     // mesh's and is built once, below.
     DeviceBuffer<scalar> dStfIf, dSnRhoIf, dGhfIf;
@@ -1152,6 +1191,8 @@ RunReport runInterFoamDevice(
     DevicePcorrSolver pcorrSolver;
     pcorrSolver.caseDir = caseDir;
     pcorrSolver.amgMemo = &amgHierarchyMemo;
+    // ...and a solve it leaves short across a non-conforming AMI redone in Jacobi-BiCGStab (the rule above)
+    pcorrSolver.nonConformingAmi = nonConformingAmi;
     // a mesh that moves and does not refine keeps its topology, so pcorr's hierarchy is built once: the case
     // for its smoothed-aggregation hierarchy (DevicePcorrSolver::fixedTopology)
     pcorrSolver.fixedTopology = dyn != nullptr && !(f.amr && f.amr->active);
@@ -5062,6 +5103,7 @@ RunReport runInterFoamDevice(
     amgPcgCache.caseDir = caseDir;
     amgPcgCache.memo = &amgHierarchyMemo;
     C.amgPcg = &amgPcgCache;
+    C.nonConformingAmi = nonConformingAmi;
     C.gamgLog = &gamgLog;
     C.pressure.tol = f.pSolve.tol;
     C.pressure.relTol = f.pSolve.relTol;

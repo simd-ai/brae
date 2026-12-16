@@ -288,7 +288,8 @@ void interMeshUpdate(
     // through an empty stencil by every coupled field
     for (const FvPatch& q : *mutableMesh->patches)
     {
-        if (q.type == "cyclicAMI" && (!q.coupled || q.amiOffsets.size() != static_cast<std::size_t>(q.size) + 1))
+        if (cpu::cyclicAMIFvPatch::isCyclicAMIFvPatchType(q.type)
+            && (!q.coupled || q.amiOffsets.size() != static_cast<std::size_t>(q.size) + 1))
         {
             throw std::runtime_error(
                 "brae interFoam: the cyclicAMI patch `" + q.name + "` was not coupled again after "
@@ -633,7 +634,7 @@ RunReport runInterFoam(
         bool hasAMI = false;
         for (const FvPatch& q : patches)
         {
-            hasAMI = hasAMI || q.type == "cyclicAMI";
+            hasAMI = hasAMI || cpu::cyclicAMIFvPatch::isCyclicAMIFvPatchType(q.type);
         }
         if (hasAMI && (!amiPairs || amiPairs->empty()))
         {

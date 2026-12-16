@@ -23,9 +23,15 @@
 //   tests:    tests/test_face_area_weight_ami.cu (the AMI, the motion), tests/interfoam_ami_vs_openfoam.sh
 //             (RAS/mixerVesselAMI against real OpenFOAM)
 //
-// NOT PORTED, refused by name: a transform (anything but `transform noOrdering`), a periodic AMI,
-// lowWeightCorrection, requireMatch false, an AMIMethod other than faceAreaWeightAMI, createAMIFaces,
-// and every other AMI keyword this does not read.
+// A cyclicPeriodicAMI pair is a cyclicAMI pair here: OpenFOAM gives its mesh patch a cyclicAMIFvPatch
+// (cyclicAMIFvPatch.C:41-48), so only its AMI differs -- cyclicPeriodicAMIPolyPatch::resetAMI
+// (cyclicPeriodicAMIPolyPatch.C:225-515) tiles it with copies moved by the periodic patch's transform,
+// requireMatch false (:321, :588). That tiling is brae's periodicAMIWeights (ami_interface.cuh), the one
+// the pressure-based solvers' device loops take; it is not written again here.
+//
+// NOT PORTED, refused by name: a transform (anything but `transform noOrdering`), lowWeightCorrection,
+// requireMatch false on a plain cyclicAMI, an AMIMethod other than faceAreaWeightAMI, createAMIFaces, a
+// periodic AMI on a moving mesh, and every other AMI keyword this does not read.
 #include "cf_types.cuh"
 #include "face_area_weight_ami_cpp.cuh"
 #include "fv_geometry.cuh"
@@ -47,7 +53,16 @@ struct Pair
     // each side's face neighbours, kept from one update to the next (ami::PatchTopology)
     ami::PatchTopology srcTopology;
     ami::PatchTopology tgtTopology;
+    // a cyclicPeriodicAMI pair: the weights are the periodic tiling's (resetAMI), not one faceAreaWeightAMI
+    bool periodic = false;
 };
+
+// The mesh patch types whose finite-volume patch is a cyclicAMIFvPatch (cyclicAMIFvPatch.C:41-48): an
+// operator that branches on a cyclicAMI takes both.
+inline bool isCyclicAMIFvPatchType(const std::string& t)
+{
+    return t == "cyclicAMI" || t == "cyclicPeriodicAMI";
+}
 
 class Interfaces
 {
@@ -77,8 +92,8 @@ private:
     std::vector<Pair> pairs_;
 };
 
-// Every cyclicAMI pair of the mesh, checked against its polyMesh/boundary entry and coupled. Empty when
-// the mesh has none.
+// Every cyclicAMI and cyclicPeriodicAMI pair of the mesh, checked against its polyMesh/boundary entry and
+// coupled. Empty when the mesh has none.
 Interfaces setup(
     const std::string& polyMeshDir,
     const PrimitiveMesh& m,

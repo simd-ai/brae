@@ -602,8 +602,15 @@ SimplecSnGrad simplecSnGrad(
         // converge: on pimpleFoam/RAS/oscillatingInletPeriodicAMI2D every solve ran to the 50-iteration
         // cap with the residual GROWING (1.00 -> 1.32) where OF's GAMG converged in 12. Same failure and
         // same remedy as the transonic pressure matrix below.
+        // The test is amiSideNonConforming (cyclic_interface.cuh), the one interFoam's device loop reads too.
         for (const AMIInterface& a : amis)
-            if (a.nbrCell.size() > a.ownCell.size()) { amiNonConforming_ = true; break; }
+        {
+            if (amiSideNonConforming(a.ownCell.size(), a.nbrCell.size()))
+            {
+                amiNonConforming_ = true;
+                break;
+            }
+        }
         if (std::getenv("BRAE_AMI_PCG")) amiNonConforming_ = false;   // attribution escape hatch
         if (hasCyclic_ || hasAMI_) ctl_.useGraph = false;   // V-cycle graph replay not interface-safe; minor perf only.
         // A leastSquares gradient of the step beside a coupled interface: no least-squares fit here carries a cyclic,

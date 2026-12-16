@@ -1677,7 +1677,7 @@ InterFields buildInterFields(const std::string&          caseDir,
         bool hasCyclicAMI = false;
         for (const FvPatch& q : patches)
         {
-            hasCyclicAMI = hasCyclicAMI || q.type == "cyclicAMI";
+            hasCyclicAMI = hasCyclicAMI || q.type == "cyclicAMI" || q.type == "cyclicPeriodicAMI";
         }
         auto readSolve = [&](
             const FoamDict& d,
@@ -2657,7 +2657,7 @@ InterFields buildInterFields(const std::string&          caseDir,
             // (tests/interfoam_ami_vs_openfoam.sh); across a cyclic or cyclicACMI no gate holds them
             for (const FvPatch& q : patches)
             {
-                if (!q.coupled || q.type == "cyclicAMI") continue;
+                if (!q.coupled || q.type == "cyclicAMI" || q.type == "cyclicPeriodicAMI") continue;
                 if (f.momentumPredictorOn)
                     throw std::runtime_error(
                         "brae interFoam: the case runs a momentum predictor across the coupled patch `" + q.name
@@ -2684,7 +2684,7 @@ InterFields buildInterFields(const std::string&          caseDir,
                 for (const FvPatch& q : patches)
                 {
                     if (!q.coupled) continue;
-                    const bool ami = q.type == "cyclicAMI";
+                    const bool ami = q.type == "cyclicAMI" || q.type == "cyclicPeriodicAMI";
                     if (f.gradULeastSq)
                         throw std::runtime_error(
                             "brae interFoam: fvSchemes takes grad(U) leastSquares across the coupled patch `" + q.name

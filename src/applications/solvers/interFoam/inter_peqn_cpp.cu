@@ -303,7 +303,7 @@ void ddtCorr(const DdtCorrInput&           in,
     {
         if (U.boundary[pi]->fixesValue()) continue;       // already zero, and stays zero
         const FvPatch& q = patches[pi];
-        if (q.type == "cyclicAMI") continue;
+        if (q.type == "cyclicAMI" || q.type == "cyclicPeriodicAMI") continue;
         for (label i = 0; i < q.size; ++i)
         {
             const bool havePatch = in.UOldBnd && pi < in.UOldBnd->size()

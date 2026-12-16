@@ -307,8 +307,21 @@ void scalarEntry(
 bool isConstraintType(const std::string& t)
 {
     return t == "empty" || t == "wedge" || t == "symmetryPlane" || t == "symmetry" || t == "cyclic"
-        || t == "cyclicAMI" || t == "cyclicACMI" || t == "cyclicSlip" || t == "processor"
-        || t == "processorCyclic" || t == "nonuniformTransformCyclic";
+        || t == "cyclicAMI" || t == "cyclicACMI" || t == "cyclicPeriodicAMI" || t == "cyclicSlip"
+        || t == "processor" || t == "processorCyclic" || t == "nonuniformTransformCyclic";
+}
+
+// the field type that constraint selection gives a mesh patch: its fvPatch's type() (fvPatchFieldNew.C), which for a
+// cyclicPeriodicAMI is cyclicAMIFvPatch's, `cyclicAMI` (cyclicAMIFvPatch.C:41-48 selects that class for it)
+std::string constraintFieldType(const std::string& t)
+{
+    return (t == "cyclicPeriodicAMI") ? std::string("cyclicAMI") : t;
+}
+
+// a cyclicAMIFvPatch: a cyclicAMI or a cyclicPeriodicAMI mesh patch (cyclicAMIFvPatch.C:41-48)
+bool isCyclicAMIFv(const std::string& t)
+{
+    return t == "cyclicAMI" || t == "cyclicPeriodicAMI";
 }
 
 const std::vector<std::string>* leaf(
@@ -1012,7 +1025,8 @@ void volPatch(
     std::string type = pd ? leafWord(*pd, "type", "") : std::string();
     if (derived || type.empty())
     {
-        type = isConstraintType(p.type) ? p.type : (derived ? std::string("calculated") : std::string());
+        type = isConstraintType(p.type) ? constraintFieldType(p.type)
+                                        : (derived ? std::string("calculated") : std::string());
     }
     if (type.empty())
     {
@@ -3672,8 +3686,8 @@ std::string surfaceFieldText(
         else
         {
             const bool constraint = (p.type == "wedge" || p.type == "symmetryPlane" || p.type == "symmetry"
-                                  || p.type == "cyclic" || p.type == "cyclicAMI" || p.type == "cyclicACMI");
-            wordEntry(os, 8, "type", constraint ? p.type : std::string("calculated"));
+                                  || p.type == "cyclic" || isCyclicAMIFv(p.type) || p.type == "cyclicACMI");
+            wordEntry(os, 8, "type", constraint ? constraintFieldType(p.type) : std::string("calculated"));
             const std::vector<typename std::decay<decltype(f.internal[0])>::type> none;
             listEntry(os, 8, "value", pi < f.boundary.size() ? f.boundary[pi] : none, precision);
         }
@@ -4017,7 +4031,7 @@ void InterWriter::write(const InterWriteState& s)
     for (std::size_t pi = 0; pi < patches_.size() && pi < pPatchValues.size(); ++pi)
     {
         const FvPatch& q = patches_[pi];
-        if (q.coupled && (q.type == "cyclicAMI" || q.type == "cyclicACMI")
+        if (q.coupled && (isCyclicAMIFv(q.type) || q.type == "cyclicACMI")
             && std::getenv("BRAE_CONTROL_COUPLED_OPERAND_VALUES") == nullptr)
         {
             pPatchValues[pi] = coupledLocalValue(q, *s.p);
@@ -4628,7 +4642,7 @@ void InterWriter::write(const InterWriteState& s)
             {
                 wordEntry(os, 8, "type", p.type);
             }
-            else if (p.type == "cyclicAMI" && p.coupled)
+            else if (isCyclicAMIFv(p.type) && p.coupled)
             {
                 // rAU.ref() = 1.0/UEqn.A() (pEqn.H:4) assigns the expression's patch values too, and on a
                 // coupled patch those are the result's own cells evaluated (coupledLocalValue)
@@ -4648,7 +4662,7 @@ void InterWriter::write(const InterWriteState& s)
                         x = scalar(1)/x;
                     }
                 }
-                wordEntry(os, 8, "type", p.type);
+                wordEntry(os, 8, "type", constraintFieldType(p.type));
                 listEntry(os, 8, "value", v, precision_);
             }
             else if (isConstraintType(p.type))
@@ -5216,7 +5230,7 @@ void registerUnwritten(
         {
             coupled = coupled || (p.type != "empty" && p.type != "wedge" && p.type != "symmetryPlane"
                                   && p.type != "symmetry" && p.type != "cyclic"
-                                  && !(p.type == "cyclicAMI" && p.coupled) && isConstraintType(p.type));
+                                  && !(isCyclicAMIFv(p.type) && p.coupled) && isConstraintType(p.type));
         }
         if (coupled)
         {

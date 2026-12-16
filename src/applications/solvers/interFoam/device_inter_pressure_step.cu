@@ -566,10 +566,40 @@ scalar deviceInterPressureStep(
                                 "(BRAE_CORR_SCALING=1)\n");
                 }
             }
+            // THE NON-CONFORMING AMI RULE (inter_driver_device.cu): across such a pair the solve's starting field is
+            // kept, since a solve the AMG-PCG leaves short there is redone from it
+            const bool mayRedo = !in.nonConformingAmi.empty() && !oneIteration;
+            DeviceBuffer<scalar> start;
+            if (mayRedo)
+            {
+                deviceCopy(start, p_rgh);
+            }
             timedPart.emplace("pressure: the AMG-PCG iterations");
             perf = deviceAMGPCG(A, amg, b, p_rgh, nf, tolUsed, relTol, maxIter, graph, knobs.checkEvery,
                                 knobs.corrScaling, minIter);
             timedPart.reset();
+            if (mayRedo && amgPcgStalled(perf, tolUsed, relTol, maxIter))
+            {
+                static bool redoAnnounced = false;
+                if (!redoAnnounced)
+                {
+                    redoAnnounced = true;
+                    std::printf("  p_rgh: the AMG-PCG stopped at maxIter %d, residual %g, short of tolerance %g "
+                                "across the AMI patch `%s`, which does not conform (a face meets more than one face "
+                                "of the other side) and so is not self-adjoint; the solve is redone from its "
+                                "starting field with Jacobi-preconditioned BiCGStab, simpleFoam's solver there, as "
+                                "is every p_rgh solve the AMG-PCG leaves short across it -- same operator, "
+                                "different Krylov method\n",
+                                maxIter,
+                                static_cast<double>(perf.finalResidual),
+                                static_cast<double>(tolUsed),
+                                in.nonConformingAmi.c_str());
+                }
+                timedPart.emplace("pressure: the Jacobi-BiCGStab redo (a non-conforming AMI)");
+                deviceCopy(p_rgh, start);
+                perf = deviceJacobiBiCGStab(A, b, p_rgh, nf, tolUsed, relTol, maxIter, knobs.checkEvery, minIter);
+                timedPart.reset();
+            }
         }
         else if (gamg)
         {

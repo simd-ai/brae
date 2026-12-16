@@ -25,7 +25,7 @@ bool DevicePcorrSolver::takes(
 {
     for (const FvPatch& p : patches)
     {
-        if (p.coupled && p.type != "cyclic" && p.type != "cyclicAMI")
+        if (p.coupled && p.type != "cyclic" && p.type != "cyclicAMI" && p.type != "cyclicPeriodicAMI")
         {
             if (!announcedCoupled)
             {
@@ -312,8 +312,30 @@ bool DevicePcorrSolver::solve(
     // whole PCG loop from its captured graph whatever they say (BRAE_PCG_DEVICE); they matter when that is off
     // or coarse-correction scaling is asked for, and then both pressure entries now take the same ones.
     const AmgPcgKnobs& knobs = amgPcgKnobs();
-    const DeviceSolverPerf r = deviceAMGPCG(A, amg, dSource, dPsi, nf, tol, relTol, oneIteration ? 1 : maxIter,
-                                            knobs.graph, knobs.checkEvery, knobs.corrScaling, minIter);
+    DeviceSolverPerf r = deviceAMGPCG(A, amg, dSource, dPsi, nf, tol, relTol, oneIteration ? 1 : maxIter,
+                                      knobs.graph, knobs.checkEvery, knobs.corrScaling, minIter);
+    // THE NON-CONFORMING AMI RULE (inter_driver_device.cu), as the p_rgh solve takes it: a solve the AMG-PCG left
+    // short across such a pair is redone from its starting field -- psi, still on the host -- with Jacobi-BiCGStab
+    if (!nonConformingAmi.empty() && !oneIteration && amgPcgStalled(r, tol, relTol, maxIter))
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("  pcorr: the AMG-PCG stopped at maxIter %d, residual %g, short of tolerance %g across the "
+                        "AMI patch `%s`, which does not conform (a face meets more than one face of the other "
+                        "side) and so is not self-adjoint; the solve is redone from its starting field with "
+                        "Jacobi-preconditioned BiCGStab, simpleFoam's solver there, as is every pcorr solve the "
+                        "AMG-PCG leaves short across it -- same operator, different Krylov method\n",
+                        maxIter,
+                        static_cast<double>(r.finalResidual),
+                        static_cast<double>(tol),
+                        nonConformingAmi.c_str());
+        }
+        timedPart.emplace("pcorr: the Jacobi-BiCGStab redo (a non-conforming AMI)");
+        dPsi.copyFrom(psi);
+        r = deviceJacobiBiCGStab(A, dSource, dPsi, nf, tol, relTol, maxIter, knobs.checkEvery, minIter);
+    }
     timedPart.emplace("pcorr: the download");
     dPsi.copyTo(psi);
     timedPart.reset();

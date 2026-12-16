@@ -42,6 +42,7 @@
 #include "pEqn.cuh"
 #include "grad_u_memo.cuh"   // GradUMemo
 #include <functional>
+#include <string>
 
 namespace brae {
 
@@ -384,6 +385,9 @@ struct DeviceInterStepControls
     DeviceGamgCache* gamgCache = nullptr;
     // the AMG-PCG the case's GAMG entries run (the pressure rule, DeviceAmgPcgCache)
     DeviceAmgPcgCache* amgPcg = nullptr;
+    // ...but across a non-conforming AMI, Jacobi-BiCGStab: the patch the driver found non-conforming on the start
+    // mesh, empty where none is (DeviceInterPressureInput::nonConformingAmi)
+    std::string nonConformingAmi;
     GamgSolveLog* gamgLog = nullptr;
     // every p_rgh solve's own report, appended in order; null = not kept
     std::vector<DeviceSolverPerf>* pressureSolveLog = nullptr;
