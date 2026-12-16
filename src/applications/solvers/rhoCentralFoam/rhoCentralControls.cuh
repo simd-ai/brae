@@ -19,6 +19,7 @@
 #include "rhoCentralThermo.cuh"
 #include "rhoCentralPatchUpdate.cuh"
 #include "run_clock.cuh"
+#include "function1.cuh"
 #include "time_controls.cuh"
 #include "foam_dict.cuh"
 #include "fv_patch_field.cuh"   // VectorFunction1, rotatingTotalPressure's omega
@@ -122,6 +123,24 @@ struct Case
     std::vector<label>  wtKind;
     std::vector<scalar> wtSpeed;
     bool nozzleBoundaries() const { return !tpFaces.empty() || !wtFaces.empty() || !ttFaces.empty(); }
+    // uniformFixedValue on T with a `table` uniformValue: the patch's run of boundary faces and its table, evaluated at
+    // runTime's value where T's patches update (uniformFixedValueFvPatchField.C:171-182); the CUDA arm only
+    struct TTable
+    {
+        label offset = 0;
+        label n = 0;
+        Function1 fn;
+    };
+    std::vector<TTable> tTables;
+    // fixedMean on T: the patch's run of boundary faces and its constant mean (fixedMeanFvPatchField.C:99-127), made by
+    // the CUDA arm at each Tw.evaluate(); the host reference refuses it
+    struct FixedMeanT
+    {
+        label offset = 0;
+        label n = 0;
+        scalar mean = 0;
+    };
+    std::vector<FixedMeanT> fmT;
     // uniformTotalPressure and rotatingTotalPressure on p, among tpFaces (`first` indexes them): p0(t) re-sampled at every
     // update (uniformTotalPressureFvPatchScalarField.C:151), and the rotation velocity om ^ (Cf - axisHat*(axisHat & Cf))
     // added to U_b (rotatingTotalPressureFvPatchScalarField.C:101-122), om = omega(t), on the face centres the mesh starts
@@ -137,8 +156,19 @@ struct Case
         std::vector<vector> Cf;
         VectorFunction1 omega;
     };
+    // fanPressure on p, among tpFaces (`first` indexes them): totalPressure on p0 - dir*fanCurve(max(Q, 0)), Q =
+    // dir*gSum(phi_b/rho_b) on the patch at every update (fanPressureFvPatchScalarField.C:148-220); dir +1 for `out`, -1
+    // for `in`; the curve's points as the shared reader takes them (fan_pressure.cuh, collectFanPressure), a table linear
+    // between them and clamped outside (Function1's default outOfBounds, TableBase.C)
+    struct TpFan
+    {
+        label first = 0, count = 0, bndStart = 0;
+        scalar dir = 1;
+        Function1 curve;
+    };
     std::vector<TpTimed>    tpTimed;
     std::vector<TpRotating> tpRotating;
+    std::vector<TpFan>      tpFans;
     // uniformDensityHydrostaticPressure on p: its faces and the formula's values (rhoCentralControls.cu), set by the CUDA
     // arm at every p.correctBoundaryConditions() from the first on
     std::vector<label>  uhFaces;
@@ -213,6 +243,10 @@ struct Case
         label count = 0;
     };
     std::vector<ExprPatch> exprPatches;
+    // U patches whose updateCoeffs the CUDA arm makes at :232 from phi, rho_b or U's cells, or whose slip descriptor it
+    // refreshes before each evaluate (rhoCentralControls.cu, isFluxDrivenU; rhoCentralStep.cu, updateFluxDrivenU), as
+    // "<patch> (<type>)": the host reference refuses them by name
+    std::vector<std::string> deviceOnlyU;
 
     // the dictionaries every reader of the case asks its questions of, kept for the unread-entry audit (dict_audit.cuh):
     // one object per file, so an entry one reader takes is not reported as unread by another's copy

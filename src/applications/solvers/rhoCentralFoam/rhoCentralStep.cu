@@ -494,6 +494,102 @@ void addRotationKernel(
     uz[k] = uz[k] + rz[i];
 }
 
+// flowRateInletVelocity's mass form, updateValues(rhop) (flowRateInletVelocityFvPatchVectorField.C:194-195, called from
+// :215-220): avgU = -flowRate/gSum(rho_b*magSf), the value avgU*n. One thread a patch, its faces summed in face order
+// (gSum on one process), as FlowRateInletVelocityPatchField::updateFromDensity sums them on the host. asVolumetric (the
+// fail-proof's form): rho_b taken as one, the volumetric divisor gSum(magSf)
+__global__
+void flowRateMassKernel(
+    int nPatches,
+    int asVolumetric,
+    const label* __restrict__ start,
+    const label* __restrict__ count,
+    const scalar* __restrict__ rate,
+    const scalar* __restrict__ rhoB,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    scalar* __restrict__ r0,
+    scalar* __restrict__ r1,
+    scalar* __restrict__ r2)
+{
+    const int p = blockIdx.x*blockDim.x + threadIdx.x;
+    if (p >= nPatches) return;
+    scalar sumRhoA = 0;
+    for (label j = 0; j < count[p]; ++j)
+    {
+        const label i = start[p] + j;
+        sumRhoA += (asVolumetric ? scalar(1) : rhoB[i])*magSf[i];
+    }
+    const scalar avgU = -rate[p]/sumRhoA;
+    for (label j = 0; j < count[p]; ++j)
+    {
+        const label i = start[p] + j;
+        r0[i] = avgU*nx[i];
+        r1[i] = avgU*ny[i];
+        r2[i] = avgU*nz[i];
+    }
+}
+
+// fixedMean's updateCoeffs (fixedMeanFvPatchField.C:99-127): the cells' values psi, their area-weighted mean m =
+// gSum(magSf*psi)/gSum(magSf), then psi*(|mean|/|m|) where |mean| > SMALL and |m| > 0.5*|mean|, else psi + (mean - m),
+// into refValue. One thread a patch, its faces summed in face order (gSum on one process)
+__global__
+void fixedMeanKernel(
+    int nPatches,
+    const label* __restrict__ start,
+    const label* __restrict__ count,
+    const scalar* __restrict__ target,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ cells,
+    scalar* __restrict__ ref)
+{
+    const int p = blockIdx.x*blockDim.x + threadIdx.x;
+    if (p >= nPatches) return;
+    scalar sA = 0;
+    scalar sV = 0;
+    for (label j = 0; j < count[p]; ++j)
+    {
+        const label i = start[p] + j;
+        sV += magSf[i]*cells[faceCell[i]];
+        sA += magSf[i];
+    }
+    const scalar m = sV/sA;
+    const scalar t = target[p];
+    const bool scaleIt = fabs(t) > scalar(1e-15) && fabs(m) > scalar(0.5)*fabs(t);
+    const scalar factor = fabs(t)/fabs(m);
+    for (label j = 0; j < count[p]; ++j)
+    {
+        const label i = start[p] + j;
+        const scalar psi = cells[faceCell[i]];
+        ref[i] = scaleIt ? psi*factor : psi + (t - m);
+    }
+}
+
+// fanPressure's volumetric flow rate, gSum(phi_b/rho_b) on its patch (fanPressureFvPatchScalarField.C:167-171, a mass
+// flux): one thread a patch, its faces summed in face order (gSum on one process)
+__global__
+void fanFlowRateKernel(
+    int nPatches,
+    const label* __restrict__ start,
+    const label* __restrict__ count,
+    const scalar* __restrict__ phiB,
+    const scalar* __restrict__ rhoB,
+    scalar* __restrict__ q)
+{
+    const int p = blockIdx.x*blockDim.x + threadIdx.x;
+    if (p >= nPatches) return;
+    scalar sum = 0;
+    for (label j = 0; j < count[p]; ++j)
+    {
+        const label i = start[p] + j;
+        sum += phiB[i]/rhoB[i];
+    }
+    q[p] = sum;
+}
+
 // :222-232, the explicit rho and rhoU and U = rhoU/rho; keeps div(phiEp) (over V) for the energy stage and T as the
 // step starts (Tw.evaluate()'s and the e -> T inversion's seed)
 __global__ void momentumKernel(int nC, scalar rDeltaT0, int v0, int v1, int v2, const label* __restrict__ ownerStart,
@@ -838,6 +934,40 @@ public:
         }
         bCell_.copyFrom(cs.bCell);
         pf_ = &pf;
+        setupFluxDrivenU(pf);
+        if (!cs.fmT.empty())
+        {
+            std::vector<label> st;
+            std::vector<label> ct;
+            std::vector<scalar> mean;
+            std::vector<label> faces;
+            for (const Case::FixedMeanT& f : cs.fmT)
+            {
+                st.push_back(f.offset);
+                ct.push_back(f.n);
+                mean.push_back(f.mean);
+                for (label i = 0; i < f.n; ++i)
+                {
+                    faces.push_back(f.offset + i);
+                }
+            }
+            fmStart_.copyFrom(st);
+            fmCount_.copyFrom(ct);
+            fmMean_.copyFrom(mean);
+            fmFaces_.copyFrom(faces);
+        }
+        if (!cs.tTables.empty())
+        {
+            std::vector<label> faces;
+            for (const Case::TTable& tt : cs.tTables)
+            {
+                for (label i = 0; i < tt.n; ++i)
+                {
+                    faces.push_back(tt.offset + i);
+                }
+            }
+            tTableFaces_.copyFrom(faces);
+        }
         // the synthetic-turbulence inlets on U, drawn at :232 (applyTurbulentInlets). Their generators are built on the
         // patch as it is; a moving mesh moves it, which is not ported
         if (cs.turbulentInletU)
@@ -986,11 +1116,14 @@ public:
         if (nB)
         {
             switchInletOutlet();
+            refreshSlipDescriptors();
             codedEvaluate(true);                        // :232, the coded U patches' evaluate
             deviceBCValue(dbU_.comp[0], F.Ux, F.UxB);   // :232
             deviceBCValue(dbU_.comp[1], F.Uy, F.UyB);
             deviceBCValue(dbU_.comp[2], F.Uz, F.UzB);
             // :265, Tw.evaluate() on the cells' old T, before thermo.correct() (the control: on the new)
+            updateTTables();
+            updateFixedMeanT(control_ == controlInletOutletNewT ? F.T : Told_);
             updateTotalTemperature();
             updateThermalPatches(control_ == controlInletOutletNewT ? F.T : Told_, deltaT, false);
             deviceBCValue(dbT_, control_ == controlInletOutletNewT ? F.T : Told_, TbEval_);
@@ -1251,6 +1384,60 @@ public:
             F.eB.copyFrom(eB);
         }
     }
+    // fixedMean on T (Case::fmT): fixedEnergy's updateCoeffs runs Tw.evaluate() (fixedEnergyFvPatchScalarField.C:
+    // 95-112), and fixedMean's updateCoeffs takes T's cells as they stand there: at :265 the cells' T the step started from,
+    // at the e matrix's construction those of the first thermo.correct(). Its fail-proof, BRAE_CONTROL_RCF_FIXED_MEAN_FROZEN
+    // =1, holds the patch at its file value (fixedValue's form)
+    void updateFixedMeanT(const DeviceBuffer<scalar>& Tcells)
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_RCF_FIXED_MEAN_FROZEN") != nullptr;
+        if (cs_.fmT.empty() || frozen)
+        {
+            return;
+        }
+        const int np = static_cast<int>(cs_.fmT.size());
+        fixedMeanKernel<<<blocksFor(np), kTPB>>>(
+            np,
+            fmStart_.data(),
+            fmCount_.data(),
+            fmMean_.data(),
+            dbT_.faceCell.data(),
+            dbT_.magSf.data(),
+            Tcells.data(),
+            dbT_.refValue.data());
+        cudaCheck(cudaGetLastError(), "fixedMean (T)");
+    }
+
+    // uniformFixedValue's T tables (Case::tTables): the first updateCoeffs of a step is Tw.evaluate() inside :265's
+    // e.correctBoundaryConditions(), operator==(table(runTime.timeOutputValue())) (uniformFixedValueFvPatchField.C:
+    // 171-182); the e matrix's construction evaluates it again at the same time, the same value. Its fail-proof,
+    // BRAE_CONTROL_RCF_T_TABLE_FROZEN=1, holds the patch at its start value
+    void updateTTables()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_RCF_T_TABLE_FROZEN") != nullptr;
+        if (cs_.tTables.empty() || frozen)
+        {
+            return;
+        }
+        std::vector<scalar> v;
+        for (const Case::TTable& tt : cs_.tTables)
+        {
+            const scalar value = tt.fn.value(time_);
+            for (label i = 0; i < tt.n; ++i)
+            {
+                v.push_back(value);
+            }
+        }
+        tTableValues_.copyFrom(v);
+        const int n = static_cast<int>(v.size());
+        scatterValuesKernel<<<blocksFor(n), kTPB>>>(
+            n,
+            tTableFaces_.data(),
+            tTableValues_.data(),
+            dbT_.refValue.data());
+        cudaCheck(cudaGetLastError(), "uniformFixedValue (T table)");
+    }
+
     // totalTemperature: Tw.evaluate() inside e.correctBoundaryConditions() -- this step's phi, U_b, the psi_b as it is
     void updateTotalTemperature()
     {
@@ -1560,6 +1747,67 @@ public:
         }
         dbP_.refValue.copyFrom(rv);
     }
+    // fanPressure's updateCoeffs at :287's p.correctBoundaryConditions() (fanPressureFvPatchScalarField.C:148-220): the
+    // patch's volumetric flow rate dir*gSum(phi_b/rho_b) on rhoCentralFoam's mass flux phi (:195) and the registered rho's
+    // patch values (psi_b*p_b of the step before, :288), then totalPressure on p0 - dir*fanCurve(max(Q, 0)); the curve a
+    // table, linear between its points and clamped outside them (Function1's default outOfBounds). The shared control
+    // BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED=1, read here: p0 never shifted, totalPressure at the file's p0
+    void updateFanPressure()
+    {
+        static const bool unshifted = std::getenv("BRAE_CONTROL_FAN_PRESSURE_UNSHIFTED") != nullptr;
+        if (cs_.tpFans.empty() || unshifted)
+        {
+            return;
+        }
+        const int np = static_cast<int>(cs_.tpFans.size());
+        if (fanStart_.size() != static_cast<std::size_t>(np))
+        {
+            std::vector<label> st;
+            std::vector<label> ct;
+            std::vector<label> slots;
+            for (const Case::TpFan& f : cs_.tpFans)
+            {
+                st.push_back(f.bndStart);
+                ct.push_back(f.count);
+                for (label i = 0; i < f.count; ++i)
+                {
+                    slots.push_back(f.first + i);
+                }
+            }
+            fanStart_.copyFrom(st);
+            fanCount_.copyFrom(ct);
+            fanSlots_.copyFrom(slots);
+            fanQ_.resize(static_cast<std::size_t>(np));
+        }
+        fanFlowRateKernel<<<blocksFor(np), kTPB>>>(
+            np,
+            fanStart_.data(),
+            fanCount_.data(),
+            X_.phiB.data(),
+            F_.rhoB.data(),
+            fanQ_.data());
+        cudaCheck(cudaGetLastError(), "fanPressure flow rate");
+        const std::vector<scalar> q = fanQ_.host();
+        std::vector<scalar> p0;
+        for (std::size_t k = 0; k < cs_.tpFans.size(); ++k)
+        {
+            const Case::TpFan& f = cs_.tpFans[k];
+            const scalar pdFan = f.curve.value(std::max(f.dir*q[k], scalar(0)));
+            for (label i = 0; i < f.count; ++i)
+            {
+                p0.push_back(cs_.tpP0[static_cast<std::size_t>(f.first + i)] - f.dir*pdFan);
+            }
+        }
+        fanP0_.copyFrom(p0);
+        const int n = static_cast<int>(p0.size());
+        scatterValuesKernel<<<blocksFor(n), kTPB>>>(
+            n,
+            fanSlots_.data(),
+            fanP0_.data(),
+            tpP0_.data());
+        cudaCheck(cudaGetLastError(), "fanPressure p0");
+    }
+
     // U11 on the total pressures: uniformTotalPressure's p0 at this time into tpP0_ (uniformTotalPressureFvPatchScalar
     // Field.C:151), and rotatingTotalPressure's Up = U_b + om ^ (Cf - axisHat*(axisHat & Cf)) into upB_ (rotatingTotal
     // PressureFvPatchScalarField.C:101-122); false when no face rotates, and the kernels read U's patch values as before.
@@ -1582,6 +1830,7 @@ public:
             }
             tpP0_.copyFrom(p0);
         }
+        updateFanPressure();
         if (cs_.tpRotating.empty() || noRotation)
         {
             return false;
@@ -1724,6 +1973,317 @@ public:
         frDone_ = true;
     }
 
+    // U's conditions whose updateCoeffs read rhoCentralFoam's mass flux phi (:195), the registered rho's patch values or
+    // U's cells (rhoCentralControls.cu, isFluxDrivenU), and the flow-rate inlet's mass form, on the flat boundary layout:
+    // the arrays DeviceSimpleSolver builds for the same classes (device_simple_foam.cu), for the same shared updates
+    void setupFluxDrivenU(const PatchFields& pf)
+    {
+        const Case& cs = cs_;
+        const std::vector<FvPatch>& fvp = cs.patches;
+        std::vector<label> pfKind;
+        std::vector<label> psMask;
+        std::vector<label> swMask;
+        std::vector<label> slipFaces;
+        std::vector<scalar> nk[3];
+        std::vector<scalar> dk[3];
+        std::vector<scalar> tk[3];
+        std::vector<scalar> wk[3];
+        std::vector<label> uStart;
+        std::vector<label> uCount;
+        std::vector<label> frmStart;
+        std::vector<label> frmCount;
+        std::vector<scalar> frmRate;
+        std::vector<label> spStart;
+        std::vector<label> spCount;
+        std::vector<scalar> spSign;
+        std::vector<scalar> spRate;
+        std::vector<label> spMass;
+        std::vector<scalar> spRhoFallback;
+        std::vector<label> spInStart;
+        std::vector<label> spInCount;
+        std::vector<label> offsetOf(fvp.size(), 0);
+        label off = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            offsetOf[pi] = off;
+            off += fvp[pi].size;
+        }
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            const fvPatchField<vector>* b = pf.U.boundary[pi].get();
+            const label n = fvp[pi].size;
+            const auto* pfv = dynamic_cast<const PressureFluxVelocityPatchField*>(b);
+            const auto* ps = dynamic_cast<const PressureInletOutletParSlipVelocityPatchField*>(b);
+            const auto* gi = dynamic_cast<const GeometricInletVelocityPatchField*>(b);
+            const auto* sp = dynamic_cast<const ScaledProfileVelocityPatchField*>(b);
+            const bool swirl = gi && gi->kind() == GeometricInletKind::SwirlFlowRate;
+            const bool slip = b->slipFractionPtr() && b->slipReferencePtr() && b->slipNormalSpeedPtr() && b->isSymmetry();
+            std::vector<vector> tang;
+            std::vector<vector> normal;
+            if (swirl)
+            {
+                gi->swirlFlowRateTerms(tang, normal);
+            }
+            for (label i = 0; i < n; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                pfKind.push_back(pfv ? static_cast<label>(pfv->kind()) : 0);
+                psMask.push_back(ps ? 2 : 0);
+                swMask.push_back(swirl ? 1 : 0);
+                const vector nf = fvp[pi].nf[f];
+                const vector d = (pfv && !pfv->direction().empty()) ? pfv->direction()[f] : vector{0, 0, 0};
+                const vector t = swirl ? tang[f] : vector{0, 0, 0};
+                const vector w = swirl ? normal[f] : vector{0, 0, 0};
+                const scalar nv[3] = {nf.x, nf.y, nf.z};
+                const scalar dv[3] = {d.x, d.y, d.z};
+                const scalar tv[3] = {t.x, t.y, t.z};
+                const scalar wv[3] = {w.x, w.y, w.z};
+                for (int c = 0; c < 3; ++c)
+                {
+                    nk[c].push_back(nv[c]);
+                    dk[c].push_back(dv[c]);
+                    tk[c].push_back(tv[c]);
+                    wk[c].push_back(wv[c]);
+                }
+                if (slip)
+                {
+                    slipFaces.push_back(offsetOf[pi] + i);
+                }
+            }
+            if (pfv && pfv->kind() == PressureFluxKind::InletUniform && n > 0)
+            {
+                uStart.push_back(offsetOf[pi]);
+                uCount.push_back(n);
+            }
+            hasPfU_ = hasPfU_ || (pfv && n > 0);
+            hasPsU_ = hasPsU_ || (ps && n > 0);
+            hasSwU_ = hasSwU_ || (swirl && n > 0);
+            // flowRateInletVelocity's mass form: its rate a constant (flowRateValue refuses any other by name)
+            if (b->isFlowRateInlet() && b->flowRateIsMass() && n > 0)
+            {
+                frmStart.push_back(offsetOf[pi]);
+                frmCount.push_back(n);
+                frmRate.push_back(b->flowRateValue());
+            }
+            if (sp && n > 0)
+            {
+                label inStart = -1;
+                label inCount = 0;
+                if (sp->kind() == ScaledProfileKind::MatchedOutlet)
+                {
+                    std::size_t qi = fvp.size();
+                    for (std::size_t q = 0; q < fvp.size(); ++q)
+                    {
+                        if (fvp[q].name == sp->inletPatch())
+                        {
+                            qi = q;
+                        }
+                    }
+                    if (qi == fvp.size() || fvp[qi].type == "empty")
+                    {
+                        throw std::runtime_error("brae rhoCentralFoam: matchedFlowRateOutletVelocity on patch "
+                                                 + fvp[pi].name + " names inletPatch '" + sp->inletPatch() + "', which "
+                                                 "is not a patch of this mesh (OpenFOAM stops on a missing one, "
+                                                 "matchedFlowRateOutletVelocityFvPatchVectorField.C:196-204).");
+                    }
+                    // the rate is read off the inlet's patch values (.C:126-185), which the device boundary holds as
+                    // refValue on a fixedValue face, or a mixed one of valueFraction 1, only
+                    const int cat = pf.U.boundary[qi]->bcCategory();
+                    const bool readable = cat == 1 || cat == 9
+                                       || dynamic_cast<const ScaledProfileVelocityPatchField*>(pf.U.boundary[qi].get());
+                    if (!readable)
+                    {
+                        throw std::runtime_error("brae rhoCentralFoam: matchedFlowRateOutletVelocity on patch "
+                                                 + fvp[pi].name + " matches inletPatch '" + sp->inletPatch() + "', "
+                                                 "whose condition keeps its value where this solver does not read it; "
+                                                 "brae matches a fixedValue-family inlet only.");
+                    }
+                    inStart = offsetOf[qi];
+                    inCount = fvp[qi].size;
+                }
+                spStart.push_back(offsetOf[pi]);
+                spCount.push_back(n);
+                spSign.push_back(sp->sign());
+                spRate.push_back(sp->rate());
+                spMass.push_back(sp->mass() ? 1 : 0);
+                spRhoFallback.push_back(sp->rhoFallback());
+                spInStart.push_back(inStart);
+                spInCount.push_back(inCount);
+            }
+        }
+        hasSpU_ = !spStart.empty();
+        hasFrMassU_ = !frmStart.empty();
+        hasSlipU_ = !slipFaces.empty();
+        if (!(hasPfU_ || hasPsU_ || hasSwU_ || hasSpU_ || hasFrMassU_))
+        {
+            return;
+        }
+        for (int c = 0; c < 3; ++c)
+        {
+            fdN_[c].copyFrom(nk[c]);
+        }
+        if (hasPfU_)
+        {
+            pfKindU_.copyFrom(pfKind);
+            for (int c = 0; c < 3; ++c)
+            {
+                pfDir_[c].copyFrom(dk[c]);
+            }
+            pfUniformStart_.copyFrom(uStart);
+            pfUniformCount_.copyFrom(uCount);
+        }
+        if (hasPsU_)
+        {
+            psMaskU_.copyFrom(psMask);
+        }
+        if (hasSwU_)
+        {
+            swMaskU_.copyFrom(swMask);
+            for (int c = 0; c < 3; ++c)
+            {
+                swTang_[c].copyFrom(tk[c]);
+                swNormal_[c].copyFrom(wk[c]);
+            }
+        }
+        if (hasFrMassU_)
+        {
+            frmStart_.copyFrom(frmStart);
+            frmCount_.copyFrom(frmCount);
+            frmRate_.copyFrom(frmRate);
+        }
+        if (hasSpU_)
+        {
+            spStart_.copyFrom(spStart);
+            spCount_.copyFrom(spCount);
+            spSign_.copyFrom(spSign);
+            spRate_.copyFrom(spRate);
+            spMass_.copyFrom(spMass);
+            spRhoFallback_.copyFrom(spRhoFallback);
+            spInStart_.copyFrom(spInStart);
+            spInCount_.copyFrom(spInCount);
+        }
+    }
+
+    // The updateCoeffs of U's flux-driven conditions inside :232's U.correctBoundaryConditions(), each on rhoCentralFoam's
+    // mass flux phi (:195), the registered rho's patch values -- psi_b*p_b of the step before (:288; nothing between :224
+    // and :232 assigns them) -- and U's cells as :229-231 left them:
+    //   pressureInletVelocity and its family  n*phi/(rho_b magSf), inletDir*phi/(rho_b (n & inletDir) magSf), valueFraction 1
+    //                   or neg(phi), pressureInletUniformVelocity's patch mean (pressureInletVelocityFvPatchVectorField.C:
+    //                   112-127, pressureDirectedInletVelocity...C:144-158, pressureDirectedInletOutletVelocity...C:155-182,
+    //                   pressureNormalInletOutletVelocity...C:124-149, pressureInletUniformVelocity...C:94-104)
+    //   pressureInletOutletParSlipVelocity    (I - n n) & U_c + n*phi/(rho_b magSf), valueFraction neg(phi) (.C:117-156)
+    //   the flow-rate outlets and the extrapolated inlet  the cells' profile scaled or shifted to the rate, a mass rate
+    //                   weighted by rho_b (flowRateOutletVelocityFvPatchVectorField.C:144-222, matchedFlowRateOutlet
+    //                   Velocity...C:126-235, flowRateInletVelocity...C:153-191), the matched outlets after the others
+    //   flowRateInletVelocity's mass form     -flowRate/gSum(rho_b magSf) n (.C:194-195, :215-220)
+    //   swirlFlowRateInletVelocity            (axis ^ omega (Cf - origin)) + n avgU/rho_b, avgU = -flowRate/gSum(magSf)
+    //                   (swirlFlowRateInletVelocityFvPatchVectorField.C:145-198): the mass branch, phi being a mass flux
+    // The U matrix's construction updates them again (fvMatrix's constructor, psi.boundaryFieldRef().updateCoeffs()) on the
+    // same phi, rho_b and cells, which gives the same values: not repeated. On a patch face rhoCentralFoam's phi is
+    // rho_b (U_b & Sf) (both directed states are the patch value), so pressureInletVelocity's update returns U_b's normal
+    // part: with the update frozen its row stays at 2.4e-13 (the file's value is normal), where the directed, uniform and
+    // inlet-outlet forms move (3.4e-01, 2.0e-01, 1.2e-01, 3.1e-01; Arrhenius 6792650). The geometric inlets
+    // (cylindricalInletVelocity, swirlInletVelocity) are the factory's constant formed values from :232 on (rhoCentralCreateFields_cpp.cu holds the
+    // file's value until then). Each control is the shared update's own, read here where this solver runs it:
+    // BRAE_CONTROL_PRESSURE_FLUX_U_FROZEN=1, BRAE_CONTROL_PARSLIP_NO_TANGENTIAL=1, BRAE_CONTROL_SCALED_PROFILE_U_FROZEN=1,
+    // BRAE_CONTROL_SWIRL_FLOW_RATE_VOLUMETRIC=1, and BRAE_CONTROL_RCF_FLOW_RATE_MASS_AS_VOLUMETRIC=1 (the mass inlet's rate
+    // divided by gSum(magSf), the volumetric form's divisor). Its value is formed at every :232: on the row fixture rho_b
+    // at the inlet does not move (p and T fixed there), so a value formed once and held measured the same (Arrhenius
+    // 6792650, 7.1e-14), and the per-step update is OpenFOAM's order, not a witnessed difference there
+    void updateFluxDrivenU()
+    {
+        static const bool pfFrozen = std::getenv("BRAE_CONTROL_PRESSURE_FLUX_U_FROZEN") != nullptr;
+        static const bool noTangential = std::getenv("BRAE_CONTROL_PARSLIP_NO_TANGENTIAL") != nullptr;
+        static const bool spFrozen = std::getenv("BRAE_CONTROL_SCALED_PROFILE_U_FROZEN") != nullptr;
+        static const bool swVolumetric = std::getenv("BRAE_CONTROL_SWIRL_FLOW_RATE_VOLUMETRIC") != nullptr;
+        static const bool frMassVolumetric = std::getenv("BRAE_CONTROL_RCF_FLOW_RATE_MASS_AS_VOLUMETRIC") != nullptr;
+        // the mass flow-rate inlets first: a matched outlet reads its inlet's patch values as they stand
+        // (matchedFlowRateOutletVelocityFvPatchVectorField.C:126-185)
+        if (hasFrMassU_)
+        {
+            const int np = static_cast<int>(frmStart_.size());
+            flowRateMassKernel<<<blocksFor(np), kTPB>>>(
+                np,
+                frMassVolumetric ? 1 : 0,
+                frmStart_.data(),
+                frmCount_.data(),
+                frmRate_.data(),
+                F_.rhoB.data(),
+                dbU_.comp[0].magSf.data(),
+                dbU_.nx.data(),
+                dbU_.ny.data(),
+                dbU_.nz.data(),
+                dbU_.comp[0].refValue.data(),
+                dbU_.comp[1].refValue.data(),
+                dbU_.comp[2].refValue.data());
+            cudaCheck(cudaGetLastError(), "flowRateInletVelocity (mass)");
+        }
+        if (hasPfU_ && !pfFrozen)
+        {
+            deviceUpdatePressureFluxVelocity(
+                dbU_,
+                pfKindU_,
+                fdN_,
+                pfDir_,
+                X_.phiB,
+                &F_.rhoB,
+                pfUniformStart_,
+                pfUniformCount_);
+        }
+        if (hasPsU_)
+        {
+            if (!noTangential)
+            {
+                deviceGatherPatchInternal(dbU_.comp[0], F_.Ux, psCells_[0]);
+                deviceGatherPatchInternal(dbU_.comp[1], F_.Uy, psCells_[1]);
+                deviceGatherPatchInternal(dbU_.comp[2], F_.Uz, psCells_[2]);
+            }
+            deviceUpdateParSlipPiov(
+                dbU_,
+                psMaskU_,
+                fdN_[0],
+                fdN_[1],
+                fdN_[2],
+                X_.phiB,
+                &F_.rhoB,
+                noTangential ? nullptr : psCells_);
+        }
+        if (hasSpU_ && !spFrozen)
+        {
+            deviceUpdateScaledProfileVelocity(
+                dbU_,
+                spStart_,
+                spCount_,
+                spSign_,
+                spRate_,
+                spMass_,
+                spRhoFallback_,
+                spInStart_,
+                spInCount_,
+                fdN_,
+                F_.Ux,
+                F_.Uy,
+                F_.Uz,
+                &F_.rhoB);
+        }
+        if (hasSwU_ && !swVolumetric)
+        {
+            deviceSetRefValuesOverRho(dbU_, swMaskU_, swTang_, swNormal_, F_.rhoB);
+        }
+    }
+
+    // partialSlip's and fixedNormalSlip's descriptor (the shared boundary's symMask-2 faces, transformSlipComponents) from
+    // U's cells as they stand: their evaluate reads patchInternalField() at every call (partialSlipFvPatchField.C:160-184,
+    // fixedNormalSlipFvPatchField.C:148-168), so the per-component blend is rebuilt before each deviceBCValue; the U
+    // matrix's coefficients take the same refresh in solveU (deviceUpdateSymmetry there). The symmetry faces it also
+    // touches take their value from transformPatchU after it. The shared control BRAE_CONTROL_SLIP_TRANSFORM_AS_SYMMETRY=1
+    // (device_boundary.cuh) leaves the slip data off the device, so these faces update as symmetry
+    void refreshSlipDescriptors()
+    {
+        if (!hasSlipU_) return;
+        deviceUpdateSymmetry(dbU_, F_.Ux, F_.Uy, F_.Uz);
+    }
+
     // the synthetic-turbulence inlets' updateCoeffs inside :232's U.correctBoundaryConditions(), the first update of U's
     // patches in a time index: each draws the index's value (turbulentDFSEMInletFvPatchVectorField.C:873-984,
     // turbulentDigitalFilterInletFvPatchField.C:376-403, turbulentInletFvPatchField.C:149-189) on the step's deltaT, and
@@ -1769,6 +2329,7 @@ public:
         const int nB = cs.nB;
         if (cs.frU && !frDone_) applyFlowRateInlets();
         if (cs.turbulentInletU) applyTurbulentInlets();
+        updateFluxDrivenU();
         // a held uniformFixedGradient's first updateCoeffs (above dbU_'s build)
         if (!heldGradFaces_.empty())
         {
@@ -1850,6 +2411,7 @@ public:
             if (update) slip_->updateMaxwell(F.T, F.TB, F.rhoB, F.psiB, vis_->tauB());
             slip_->emulate(dbU_, F.Ux, F.Uy, F.Uz);
         }
+        refreshSlipDescriptors();
         deviceBCValue(dbU_.comp[0], F.Ux, F.UxB);
         deviceBCValue(dbU_.comp[1], F.Uy, F.UyB);
         deviceBCValue(dbU_.comp[2], F.Uz, F.UzB);
@@ -1870,7 +2432,12 @@ public:
         const int nB = cs_.nB;
         if (!nB) return;
         DeviceFields& F = F_;
-        if (totalT) updateTotalTemperature();
+        if (totalT)
+        {
+            updateTTables();
+            updateFixedMeanT(Tcells);
+            updateTotalTemperature();
+        }
         // smoluchowskiJumpT: mixedEnergy's updateCoeffs -> Tw.evaluate() at :265 on mu_b, rho_b, psi_b as they stand;
         // after the e solve T_b stays what the matrix's construction evaluated (milestone I)
         if (slip_ && totalT) slip_->updateSmoluchowski(F.TB, F.rhoB, F.psiB, F.pB, dbT_);
@@ -1984,6 +2551,21 @@ public:
             fixedEnergyFaceKernel<<<blocksFor(n), kTPB>>>(n, ttFaces_.data(), cs.gas, dbT_.refValue.data(), F.pB.data(),
                                                           F.eB.data());
             cudaCheck(cudaGetLastError(), "fixedEnergy (totalTemperature)");
+        }
+        // fixedMean on T at the e matrix's construction: fixedEnergy's Tw.evaluate() on the cells' T of the first
+        // thermo.correct(), and he_b = he(p_b, T_b) on its faces (fixedEnergyFvPatchScalarField.C:95-112)
+        if (!cs.fmT.empty())
+        {
+            updateFixedMeanT(F.T);
+            const int n = static_cast<int>(fmFaces_.size());
+            fixedEnergyFaceKernel<<<blocksFor(n), kTPB>>>(
+                n,
+                fmFaces_.data(),
+                cs.gas,
+                dbT_.refValue.data(),
+                F.pB.data(),
+                F.eB.data());
+            cudaCheck(cudaGetLastError(), "fixedEnergy (fixedMean)");
         }
         // smoluchowskiJumpT at the e matrix's construction (mixedEnergy::updateCoeffs): the valueFraction on the psi_b
         // and mu(T_b) the first thermo.correct() left, T_b evaluated on the cells' new T and kept (milestone I)
@@ -2332,6 +2914,29 @@ private:
     DeviceBuffer<scalar> phiCtrl_;   // the controls' switch flux: -phi, or the step before's phi
     bool lagPrimed_ = false;
     bool frDone_ = false;   // flowRateInletVelocity's value set (the first :232)
+    // U's flux-driven conditions (setupFluxDrivenU, updateFluxDrivenU): the faces' normals, the pressure-driven inlets'
+    // kind and inletDirection, pressureInletUniformVelocity's patches, pressureInletOutletParSlipVelocity's mask and
+    // gathered cells, swirlFlowRateInletVelocity's two terms, the mass flow-rate inlets' patches and rates, the
+    // scaled-profile patches; whether a partialSlip or fixedNormalSlip face is there (refreshSlipDescriptors)
+    bool hasPfU_ = false, hasPsU_ = false, hasSwU_ = false, hasSpU_ = false, hasFrMassU_ = false, hasSlipU_ = false;
+    DeviceBuffer<label> fanStart_, fanCount_, fanSlots_;   // fanPressure's patches and their tpP0_ slots
+    DeviceBuffer<scalar> fanQ_, fanP0_;                     // ...their flow rates and shifted p0, this update
+    DeviceBuffer<label> fmStart_, fmCount_, fmFaces_;   // fixedMean's T patches and faces (updateFixedMeanT)
+    DeviceBuffer<scalar> fmMean_;                       // ...and their means
+    DeviceBuffer<label> tTableFaces_;      // uniformFixedValue's T-table faces (updateTTables)
+    DeviceBuffer<scalar> tTableValues_;    // ...and the table's value on each, this step
+    DeviceBuffer<scalar> fdN_[3];
+    DeviceBuffer<label> pfKindU_;
+    DeviceBuffer<scalar> pfDir_[3];
+    DeviceBuffer<label> pfUniformStart_, pfUniformCount_;
+    DeviceBuffer<label> psMaskU_;
+    DeviceBuffer<scalar> psCells_[3];
+    DeviceBuffer<label> swMaskU_;
+    DeviceBuffer<scalar> swTang_[3], swNormal_[3];
+    DeviceBuffer<label> frmStart_, frmCount_;
+    DeviceBuffer<scalar> frmRate_;
+    DeviceBuffer<label> spStart_, spCount_, spMass_, spInStart_, spInCount_;
+    DeviceBuffer<scalar> spSign_, spRate_, spRhoFallback_;
     // the faces of a held uniformFixedGradient U and the gradient they take at the first :232 (empty once taken)
     std::vector<label> heldGradFaces_;
     std::vector<scalar> heldGrad_[3];

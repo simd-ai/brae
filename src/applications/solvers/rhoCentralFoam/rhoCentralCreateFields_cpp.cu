@@ -38,8 +38,9 @@ static FieldData<scalar> asBuilt(FieldData<scalar> fd, scalar startTime)
             e.type = "fixedValue";
         }
         // totalPressure, both forms rhoCentralFoam runs (the psi form, milestone H; the rho form, milestone K): its
-        // dictionary constructor takes `value` when written, else p0 (totalPressureFvPatchScalarField.C)
-        if (e.type == "totalPressure" && !e.hasValue)
+        // dictionary constructor takes `value` when written, else p0 (totalPressureFvPatchScalarField.C); fanPressure's
+        // is totalPressure's (fanPressureFvPatchScalarField.C:80-90)
+        if ((e.type == "totalPressure" || e.type == "fanPressure") && !e.hasValue)
         {
             e.hasValue = true;
             e.valueUniform = e.inletUniform;
@@ -49,7 +50,8 @@ static FieldData<scalar> asBuilt(FieldData<scalar> fd, scalar startTime)
         // ...and advective and acousticWaveTransmissive on p, waveTransmissive's family (isAdvectiveFamily): their mixed
         // starts with valueFraction 0 and refValue = value (advectiveFvPatchField.C:91-99), the written value
         if (e.type == "totalTemperature" || e.type == "waveTransmissive" || e.type == "smoluchowskiJumpT"
-            || e.type == "totalPressure" || e.type == "advective" || e.type == "acousticWaveTransmissive")
+            || e.type == "totalPressure" || e.type == "advective" || e.type == "acousticWaveTransmissive"
+            || e.type == "fanPressure")
             e.type = "fixedValue";
     }
     return fd;
@@ -82,7 +84,25 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         // T's thermal conditions (Case::thermal) are built as what they are between updates; the CUDA arm recomputes them
         // (rhoCentralStep.cu, updateThermalPatches) and the host reference refuses them (rhoCentralFoam.cu)
         ThermalPatchScope carried;
-        pf.T = buildField(asBuilt(readField<scalar>(dir + "/T"), cs.startTime), cs.patches, cs.nC);
+        // uniformFixedValue with a `table` uniformValue (Case::tTables): claimed here, so the factory builds the patch as
+        // the fixed value it is between updates -- the file's `value`, or without one the table at the start time, as
+        // the dictionary constructor evaluates it (uniformFixedValueFvPatchField.C:69-76). The CUDA arm sets it from the
+        // table at each step's :265 (rhoCentralStep.cu, updateTTables); the host reference refuses it
+        FieldData<scalar> Tfd = readField<scalar>(dir + "/T");
+        for (PatchFieldData<scalar>& e : Tfd.boundary)
+        {
+            if (e.type == "uniformFixedValue" && e.hasUniformValueTable && e.unsupportedFunction1 == "table")
+            {
+                e.unsupportedFunction1.clear();
+                if (!e.hasValue)
+                {
+                    e.valueUniform = true;
+                    e.uniformValue = e.uniformValueTable.value(cs.startTime);
+                    e.hasValue = true;
+                }
+            }
+        }
+        pf.T = buildField(asBuilt(std::move(Tfd), cs.startTime), cs.patches, cs.nC);
     }
     pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
     s.p = pf.p.internal;
@@ -147,10 +167,27 @@ State createFields(const Case& cs, PatchFields& pf, int control)
             // permeableAlphaPressureInletOutletVelocity too: its dictionary constructor reads `value` MUST_READ and
             // seeds refValue 0, valueFraction 1 without evaluating (pressurePermeableAlphaInletOutletVelocity
             // FvPatchVectorField.C:86-90); brae's mixed would evaluate those to 0
+            // ...and every condition the CUDA arm updates at :232 from phi, rho_b or the cells (isFluxDrivenU,
+            // rhoCentralControls.cu): each dictionary constructor reads the value and evaluates nothing
+            // (pressureInletVelocityFvPatchVectorField.C:72, pressureNormalInletOutletVelocity...C:82-86,
+            // pressureDirectedInletOutletVelocity...C:85-88, pressureInletOutletParSlipVelocity...C:83-86,
+            // fixedNormalInletOutletVelocity...C:75-78, cylindricalInletVelocity...C:80, swirlInletVelocity...C:76,
+            // swirlFlowRateInletVelocity...C:63; the flow-rate outlets read it where given, flowRateOutletVelocity...
+            // C:59-91), so the start state and the first step's fluxes take it
+            const bool fluxDriven = d && (d->type == "pressureInletVelocity" || d->type == "pressureInletUniformVelocity"
+                                       || d->type == "pressureDirectedInletVelocity"
+                                       || d->type == "pressureDirectedInletOutletVelocity"
+                                       || d->type == "pressureNormalInletOutletVelocity"
+                                       || d->type == "pressureInletOutletParSlipVelocity"
+                                       || d->type == "flowRateOutletVelocity"
+                                       || d->type == "matchedFlowRateOutletVelocity"
+                                       || d->type == "cylindricalInletVelocity" || d->type == "swirlInletVelocity"
+                                       || d->type == "swirlFlowRateInletVelocity"
+                                       || d->type == "fixedNormalInletOutletVelocity");
             const bool keepsFileValue = d && d->hasValue
                                      && (d->type == "rotatingWallVelocity" || d->type == "uniformNormalFixedValue"
                                       || d->type == "permeableAlphaPressureInletOutletVelocity"
-                                      || heldToEvaluate);
+                                      || heldToEvaluate || (fluxDriven && !heldEvaluated));
             if (keepsFileValue)
                 for (label i = 0; i < p.size; ++i)
                     s.UB[static_cast<std::size_t>(k0 + i)] = d->valueUniform ? d->uniformValue

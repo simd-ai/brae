@@ -422,6 +422,16 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
                                      "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "
                                      "flowRateInletVelocity, freestreamVelocity or freestreamPressure; the CUDA arm "
                                      "does.");
+        if (!cs.fmT.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "hold a fixedMean T patch to its mean at each Tw.evaluate(); the CUDA arm does.");
+        if (!cs.tTables.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "evaluate a uniformFixedValue T table at each step; the CUDA arm does.");
+        if (!cs.deviceOnlyU.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update U patch " + cs.deviceOnlyU.front() + " from phi, rho_b or U's cells at :232, "
+                                     "nor refresh a partialSlip or fixedNormalSlip descriptor; the CUDA arm does.");
         bool ablU = false;
         for (const char f : cs.bIoStartsOn) ablU = ablU || f;
         if (cs.turbulentInletU || ablU)
