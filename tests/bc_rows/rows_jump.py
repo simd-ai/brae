@@ -35,6 +35,24 @@ def t_jump(base):
     return 0.05 * float(base['T']['internal'].split()[-1])
 
 
+def t_fan(fx, base):
+    """rhoCentralFoam's fan, on T (t_jump says why): its curve of the face's normal velocity, max(phi_p, 0) divided by
+    rho's patch value under the mass flux and by magSf (fanFvPatchFields.C:52-90), a drop of twice t_jump at rest and
+    of t_jump at the inlet's speed, so its slope acts on every face the walls slow. The jump is zero until the first
+    update (fanFvPatchField.C:74-127 reads no `jump`) and is formed again at each energyJump update (energyJumpFvPatch
+    ScalarField.C:95-130: Tbp.evaluate())
+
+    Measured on local OpenFOAM v2412 at step 200: the right and wrong forms 2.979e-02 apart (p internal), the jump
+    -24.6 K on the faces at the walls and -14.6 K mid-channel. OpenFOAM against itself: the inlet U moved by 1e-12
+    1.291e-12, by 1e-15 2.005e-13; the internal T moved by 1e-12 5.103e-13; the curve's slope moved by 1e-12 4.684e-14.
+    Nearby settings: the slope moved by 1 % 4.639e-04, the curve flat at its inlet-speed value (-15 K, what a jump
+    frozen at its first update reads) 9.461e-03. OpenFOAM restarted at step 100 against its continuous run 2.768e-04:
+    e's energyJump starts at zero again at construction (the fixedJump (p, iF) constructor)"""
+    tj = t_jump(base)
+    return 'type fan; patchType cyclic; jumpTable polynomial 2((%r 0) (%r 1)); value %s;' % (
+        -2 * tj, tj / rows.u_speed(fx), base['T']['internal'])
+
+
 def head(fx):
     """the inlet's dynamic head in the units of the fixture's pressure field: kinematic in the incompressible solvers,
     Pa in the others (water's density in interFoam's p_rgh)"""
@@ -105,6 +123,8 @@ def b_fan(fx, base):
     faster than the water the head is reckoned in, and the jump is lagged a corrector, so the full slope fed back
     unstably. Measured on OpenFOAM alone, PCG against GAMG at the same 1e-12: U moved 2.6e-04 by step 20 at the full
     slope (brae was 1.4e-04 from OpenFOAM), 5.4e-10 at a tenth"""
+    if fx['app'] == 'rhoCentralFoam':
+        return [baffle_arm(fx, 'T', t_fan(fx, base), 'type cyclic;')], dict(BAFFLES)
     pf = rows.pressure(fx)
     dp = 0.2 * head(fx)
     u = rows.u_speed(fx)

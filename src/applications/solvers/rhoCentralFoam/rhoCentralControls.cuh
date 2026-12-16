@@ -124,6 +124,12 @@ struct Case
         // a jump cyclicAMI's other side, face by face: its stencil over the owner's faces (offsets, owner face, weight)
         std::vector<label> nbrOff, nbrFace;
         std::vector<scalar> nbrW;
+        // fan or porousBafflePressure (fixedJumps both, so e's patch is an energyJump, basicThermo.C:222-225): T's jump
+        // formed again from the pair's mass flux at every update (fanFvPatchFields.C:45-161,
+        // porousBafflePressureFvPatchField.C:130-197), zero from construction; each law the factory's own, taken from
+        // T's placeholder patch field when the arm is built (FanCurve, JumpCyclicSpec)
+        bool fan = false;
+        bool porous = false;
     };
     std::vector<TJump> tJumps;
 

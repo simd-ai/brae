@@ -16386,43 +16386,16 @@ SimplecSnGrad simplecSnGrad(
             std::fill(J.begin(), J.end(), v);
             return J;
         }
-        // porousBafflePressureFvPatchField.C:137-180: Un = phi_p/magSf, divided by rho_p under a mass flux (:141-144), its
-        // patch average under uniformJump (gAverage, the plain mean of the faces' values), and a kinematic p takes the jump
-        // as it is while a p in Pa takes it times rho_p (:174-180). nu_p is the constant laminar nu, mu_b/rho_p under the
-        // mass flux (setCompressible refuses a Sutherland mu). sign() is OpenFOAM's, +1 at zero
+        // porousBafflePressureFvPatchField.C:137-180, the shared law (porousBafflePressureJump): a kinematic p takes the
+        // jump as it is, rhoSimpleFoam's p in Pa under its mass flux times rho_p (:174-180). nu_p is the constant laminar
+        // nu, mu_b/rho_p under the mass flux (setCompressible refuses a Sutherland mu)
         const bool massFlux = !rhoB.empty();
-        std::vector<scalar> Un(n);
+        std::vector<scalar> nu(n);
         for (std::size_t i = 0; i < n; ++i)
         {
-            Un[i] = phip[i]/pp.magSf[i];
-            if (massFlux)
-            {
-                Un[i] /= rhoB[i];
-            }
+            nu[i] = massFlux ? tc_.mu0/rhoB[i] : ctl_.nu;
         }
-        // CONTROL BRAE_CONTROL_POROUS_JUMP_PER_FACE=1: uniformJump left out, each face's jump from its own Un (unit VTP)
-        static const bool perFace = std::getenv("BRAE_CONTROL_POROUS_JUMP_PER_FACE") != nullptr;
-        if (f.spec.uniformJump && n > 0 && !perFace)
-        {
-            scalar sum = 0;
-            for (std::size_t i = 0; i < n; ++i)
-            {
-                sum += Un[i];
-            }
-            std::fill(Un.begin(), Un.end(), sum/static_cast<scalar>(n));
-        }
-        for (std::size_t i = 0; i < n; ++i)
-        {
-            const scalar magUn = std::fabs(Un[i]);
-            const scalar sgn = (Un[i] >= scalar(0)) ? scalar(1) : scalar(-1);
-            const scalar nu = massFlux ? tc_.mu0/rhoB[i] : ctl_.nu;
-            J[i] = -sgn*(f.spec.D*nu + f.spec.I*scalar(0.5)*magUn)*magUn*f.spec.length;
-            if (massFlux)
-            {
-                J[i] *= rhoB[i];
-            }
-        }
-        return J;
+        return porousBafflePressureJump(f.spec, pp, phip, rhoB, nu, massFlux, massFlux);
     }
 
     std::vector<scalar> DeviceSimpleSolver::jumpPairRho(

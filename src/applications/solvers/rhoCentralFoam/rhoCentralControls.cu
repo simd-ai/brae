@@ -463,8 +463,9 @@ std::string refusedSharedType(const std::string& t)
         if (t == n) return "a coupled patch's own field type, which OpenFOAM constructs only on a mesh patch of that "
                            "type (cyclicFvPatchField.C:60-68, cyclicAMIFvPatchField.C:64-73)";
     if (t == "fan" || t == "porousBafflePressure")
-        return "a pressure jump across a cyclic pair, recomputed from the flux at every update; not ported in this "
-               "solver (its jump on T, fixedJump and uniformJump, is)";
+        return "a jump across a cyclic pair formed from the flux at every update, which this solver carries on T only "
+               "(e's energyJump, basicThermo.C:222-225); rhoCentralFoam builds p from rho/psi (rhoCentralFoam.C:284-288) "
+               "and interpolates rho, rhoU, rPsi and e (:101-112), so a jump on p or U never reaches its fluxes";
     if (t == "swirlFanVelocity")
         return "a velocity jump across a cyclic pair from the pressure jump of a fan; not ported in this solver";
     if (t == "fixedJump" || t == "uniformJump")
@@ -506,9 +507,12 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
             // 41-48) and no fvPatchField takes the polyPatch's own name
             const bool amiField = own == "cyclicPeriodicAMI" && type == "cyclicAMI";
             // ...and fixedJumpAMI and uniformJumpAMI on T across a cyclicAMI (their patch field refCasts the patch to a
-            // cyclicAMIFvPatch, jumpCyclicAMIFvPatchField.H: a cyclicPeriodicAMI's is one, but its jump is not ported here)
+            // cyclicAMIFvPatch, jumpCyclicAMIFvPatchField.H: a cyclicPeriodicAMI's is one, but its jump is not ported here),
+            // and fan and porousBafflePressure on T across a cyclic, the jump formed from the pair's mass flux
             const bool tJump = field == "T"
-                            && ((own == "cyclic" && (type == "fixedJump" || type == "uniformJump"))
+                            && ((own == "cyclic"
+                                 && (type == "fixedJump" || type == "uniformJump" || type == "fan"
+                                     || type == "porousBafflePressure"))
                                 || (own == "cyclicAMI" && (type == "fixedJumpAMI" || type == "uniformJumpAMI")));
             if (type == own || amiField || tJump)
             {
@@ -2061,13 +2065,15 @@ Case readRhoCentralCase(const std::string& caseDir)
                    "across the pair in rhoCentralFoam.");
         cs.pairs = coupledPairs(cs, amis);
         // fixedJump and uniformJump on T across a cyclic, and fixedJumpAMI and uniformJumpAMI across a cyclicAMI
-        // (Case::TJump): the owner's entries, as OpenFOAM reads them
+        // (Case::TJump): the owner's entries, as OpenFOAM reads them; and fan and porousBafflePressure across a cyclic,
+        // whose jump the arm forms from the pair's flux
         for (const CyclicInterface& c : cs.pairs)
         {
             const std::size_t pi = static_cast<std::size_t>(c.patch);
             const std::string& t = Ttypes[pi];
             const bool overAmi = t == "fixedJumpAMI" || t == "uniformJumpAMI";
-            if (t != "fixedJump" && t != "uniformJump" && !overAmi)
+            const bool fluxJump = t == "fan" || t == "porousBafflePressure";
+            if (t != "fixedJump" && t != "uniformJump" && !overAmi && !fluxJump)
                 continue;
             const FvPatch& p = cs.patches[pi];
             const std::string w = "T patch '" + p.name + "' (" + t + ")";
@@ -2117,6 +2123,56 @@ Case readRhoCentralCase(const std::string& caseDir)
                     refuse(w + " has a `jump` of " + std::to_string(d->jumpValues.size()) + " values on a patch of "
                            + std::to_string(nf) + " faces.");
                 j.jump = d->jumpIsUniform ? std::vector<scalar>(nf, d->jumpUniform) : d->jumpValues;
+            }
+            else if (fluxJump)
+            {
+                // the update OpenFOAM makes at e.correctBoundaryConditions() (rhoCentralFoam.C:265) and at the e
+                // matrix's construction (:277; fvMatrix.C:396): energyJump's Tbp.evaluate() runs T's updateCoeffs
+                // (energyJumpFvPatchScalarField.C:117-118), on this step's phi (:195) and rho's patch value after the
+                // density solve (:224, its correctBoundaryConditions). The arm forms it at :277, where its cells hold that
+                // rho; an inviscid case has only :265, inside the fused cell update that forms rho, T and p together
+                if (!cs.viscous)
+                    refuse(w + " in an inviscid case (mu 0): its update at rhoCentralFoam.C:265 reads rho's patch value "
+                           "after the density solve (:224), which the inviscid arm's fused cell update does not hold "
+                           "apart from the old T and p that energyJump reads there; it is ported on a viscous case "
+                           "(the e matrix's construction, :277).");
+                if (d->phiName != "phi")
+                    refuse(w + " names `phi " + d->phiName + "`; rhoCentralFoam's flux is `phi`, the mass flux of "
+                           "rhoCentralFoam.C:195.");
+                if (!d->flowRateRhoName.empty() && d->flowRateRhoName != "rho")
+                    refuse(w + " names `rho " + d->flowRateRhoName + "`; under the mass flux it divides by the patch "
+                           "value of the field it names (fanFvPatchFields.C:60-64, porousBafflePressureFvPatchField.C:"
+                           "141-144), and rhoCentralFoam's density is `rho` (createFields.H:27-38).");
+                // without `value` the constructor evaluates the patch, whose update looks up `phi` before
+                // rhoCentralFoam creates it (createFields.H:90): OpenFOAM stops there
+                if (!d->hasValue)
+                    refuse(w + " has no `value`; OpenFOAM's constructor then evaluates the patch before `phi` exists "
+                           "(fanFvPatchField.C:123-126, porousBafflePressureFvPatchField.C:68-74) and stops.");
+                if (t == "fan")
+                {
+                    if (!d->fanUnsupported.empty())
+                        refuse(w + " has " + d->fanUnsupported + ", which is not ported.");
+                    if (!d->hasFanJumpTable)
+                        refuse(w + " has no `jumpTable`, which OpenFOAM reads on the owner side "
+                               "(fanFvPatchField.C:118-121).");
+                    if (d->fanNonDimensional || d->fanMode == "nonDimensional")
+                        refuse(w + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not "
+                               "ported.");
+                    j.fan = true;
+                }
+                else
+                {
+                    if (!d->hasBaffleD || !d->hasBaffleI || !d->hasBaffleLength)
+                        refuse(w + " needs `D`, `I` and `length`; OpenFOAM reads all three without a default "
+                               "(porousBafflePressureFvPatchField.C:63-65).");
+                    // nu(patchi) = mu_b/rho_b (CompressibleTurbulenceModel.H:127-131), mu_b the thermo's mu on the pair
+                    // as its last thermo.correct() left it: constTransport's mu everywhere, sutherland's mu(T_b)
+                    if (cs.gas.sutherland)
+                        refuse(w + " under sutherland transport: its D term reads the thermo's mu on the pair, mu(T_b) of "
+                               "the last thermo.correct() (hePsiThermo.C:97-136), which is not ported; constTransport's "
+                               "is.");
+                    j.porous = true;
+                }
             }
             else
             {

@@ -601,6 +601,30 @@ void amiJumpSpreadKernel(
     eJump[to[q]] = -v;
 }
 
+// a fan's and a porousBafflePressure's inputs on the owner faces of their pairs, face i at place face[i] of the pair:
+// phi_b, the face's own mass flux as the coupled face kernel formed it (rhoCentralFoam.C:195), and rho_b, rho's cyclic
+// patch value as the density solve's correctBoundaryConditions left it (:224, fvScalarMatrix.C:319), coupledFvPatchField::
+// evaluate's lerp(rho_nbr, rho_own, w) (coupledFvPatchField.C:134-150, Scalar.H:326-329) on the cells' new rho. out holds
+// (phi_b, rho_b) a face
+__global__
+void jumpFluxInputsKernel(
+    int n,
+    const label* __restrict__ face,
+    const label* __restrict__ own,
+    const label* __restrict__ nbr,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ phiC,
+    const scalar* __restrict__ rho,
+    scalar* __restrict__ out)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label j = face[i];
+    const scalar t = w[j];
+    out[2*i] = phiC[j];
+    out[2*i + 1] = (1 - t)*rho[nbr[j]] + t*rho[own[j]];
+}
+
 // rotatingTotalPressure's Up = U_b + rotation on its faces (rotatingTotalPressureFvPatchScalarField.C:115-119), into
 // copies of U's patch values the total-pressure kernels read
 __global__
@@ -904,7 +928,7 @@ public:
                 throw std::runtime_error("brae rhoCentralFoam: the coupled pair holds " + std::to_string(cyc_.n)
                                          + " faces and the case's coupled patches " + std::to_string(nPair) + ".");
             if (!cs.tJumps.empty())
-                setupEnergyJumps();
+                setupEnergyJumps(pf);
         }
 
         DeviceFields& F = F_;
@@ -1770,8 +1794,11 @@ public:
     // construction leaves it (the (p, iF) constructors' jump_(p.size(), Zero), fixedJumpFvPatchField.C and
     // fixedJumpAMIFvPatchField.C:32-41; heThermo's init sets values only, heThermo.C:58-95), and T's jump at its file's on
     // a fixedJump(AMI), at zero on a uniformJump(AMI) until its first update (uniformJumpFvPatchField.C:59-83,
-    // uniformJumpAMIFvPatchField.C:59-79)
-    void setupEnergyJumps()
+    // uniformJumpAMIFvPatchField.C:59-79). A fan's and a porousBafflePressure's start at zero too, at a restart as well:
+    // their dictionary constructors hand needValue = false to fixedJump, which then reads no `jump`
+    // (fanFvPatchField.C:82, porousBafflePressureFvPatchField.C:60, fixedJumpFvPatchField.C:83-91); their laws are T's
+    // placeholders' (the factory's FanCurve and JumpCyclicSpec)
+    void setupEnergyJumps(const PatchFields& pf)
     {
         const Case& cs = cs_;
         std::vector<label> offset(cs.patches.size(), -1);
@@ -1820,6 +1847,49 @@ public:
             jNbrFrom_.copyFrom(nbrFrom);
             jNbrW_.copyFrom(nbrW);
         }
+        // the fan and porousBafflePressure jumps: each one's law and the place of its first owner face among the
+        // jumps' faces, and those faces' places in the pair, which jumpFluxInputsKernel gathers phi and rho_b on
+        fluxJumps_.clear();
+        std::vector<label> fluxFaces;
+        std::size_t first = 0;
+        for (std::size_t t = 0; t < cs.tJumps.size(); ++t)
+        {
+            const Case::TJump& J = cs.tJumps[t];
+            const std::size_t n = static_cast<std::size_t>(cs.patches[J.patch].size);
+            if (J.fan || J.porous)
+            {
+                const fvPatchField<scalar>& b = *pf.T.boundary[J.patch];
+                FluxJump f;
+                f.tJump = t;
+                f.first = first;
+                f.input = fluxFaces.size();
+                if (J.fan)
+                {
+                    if (!b.fanCurve())
+                        throw std::runtime_error("brae rhoCentralFoam: T patch '" + cs.patches[J.patch].name + "' is a "
+                                                 "fan whose patch field carries no fan curve.");
+                    f.curve = *b.fanCurve();
+                }
+                else
+                {
+                    if (!b.jumpSpec() || b.jumpSpec()->kind != JumpCyclicSpec::Kind::Porous)
+                        throw std::runtime_error("brae rhoCentralFoam: T patch '" + cs.patches[J.patch].name + "' is a "
+                                                 "porousBafflePressure whose patch field carries no porous spec.");
+                    f.spec = *b.jumpSpec();
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    fluxFaces.push_back(jFaceHost_[first + i]);
+                }
+                fluxJumps_.push_back(std::move(f));
+            }
+            first += n;
+        }
+        if (!fluxFaces.empty())
+        {
+            fluxFace_.copyFrom(fluxFaces);
+            fluxIn_.resize(2*fluxFaces.size());
+        }
         tJumpPair_.assign(static_cast<std::size_t>(cyc_.n), 0);
         std::vector<scalar> jT;
         for (const Case::TJump& J : cs.tJumps)
@@ -1827,7 +1897,7 @@ public:
             const std::size_t n = static_cast<std::size_t>(cs.patches[J.patch].size);
             for (std::size_t i = 0; i < n; ++i)
             {
-                jT.push_back(J.uniform ? scalar(0) : J.jump[i]);
+                jT.push_back((J.uniform || J.fan || J.porous) ? scalar(0) : J.jump[i]);
             }
         }
         setTJumpPair(jT);
@@ -1897,11 +1967,14 @@ public:
         {
             const label n = cs.patches[J.patch].size;
             const scalar u = J.uniform ? J.table.value(time_) : scalar(0);
+            // a fan's and a porousBafflePressure's faces are filled from the flux below (updateFluxJumps)
+            const bool held = !J.uniform && !J.fan && !J.porous;
             for (label i = 0; i < n; ++i)
             {
-                jT.push_back(J.uniform ? u : J.jump[static_cast<std::size_t>(i)]);
+                jT.push_back(held ? J.jump[static_cast<std::size_t>(i)] : u);
             }
         }
+        updateFluxJumps(jT);
         setTJumpPair(jT);
         static const bool ignored = std::getenv("BRAE_CONTROL_RCF_JUMP_IGNORED") != nullptr;
         if (ignored)
@@ -1936,6 +2009,77 @@ public:
         }
     }
     const DeviceBuffer<scalar>* eJump() const { return eJump_.size() ? &eJump_ : nullptr; }
+
+    // fan's and porousBafflePressure's updateCoeffs on the owner side, which energyJump's Tbp.evaluate() runs
+    // (energyJumpFvPatchScalarField.C:117-118): on this step's phi (rhoCentralFoam.C:195) and rho's patch value after
+    // the density solve (:224), gathered by jumpFluxInputsKernel, the jump into jT at its faces' places. The fan's law is
+    // the factory's curve (FanCurve::jump, fanFvPatchFields.C:54-158), handed phi_p/rho_p as rhoSimpleFoam's
+    // computeFanJump hands it, whose max(., 0) is max(phi_p, 0)/rho_p to the bit for rho_p > 0 (:54-64); the porous
+    // baffle's the shared porousBafflePressureJump
+    // with nu_p = mu/rho_p (CompressibleTurbulenceModel.H:127-131, constTransport's mu) and no factor of rho, T not being
+    // a pressure (porousBafflePressureFvPatchField.C:174-180). On the host: a baffle's faces are few, and the curve is a
+    // Function1. Fail-proofs, one per condition: BRAE_CONTROL_RCF_FAN_JUMP_FROZEN=1 and
+    // BRAE_CONTROL_RCF_POROUS_JUMP_FROZEN=1 hold the jump of the first update for the run, the law never formed again
+    void updateFluxJumps(std::vector<scalar>& jT)
+    {
+        if (fluxJumps_.empty())
+        {
+            return;
+        }
+        const Case& cs = cs_;
+        const int nIn = static_cast<int>(fluxIn_.size()/2);
+        jumpFluxInputsKernel<<<blocksFor(nIn), kTPB>>>(
+            nIn,
+            fluxFace_.data(),
+            cyc_.ownCell.data(),
+            cyc_.nbrCell.data(),
+            cyc_.weights.data(),
+            X_.phiC.data(),
+            F_.rho.data(),
+            fluxIn_.data());
+        cudaCheck(cudaGetLastError(), "fan and porousBafflePressure inputs");
+        const std::vector<scalar> in = fluxIn_.host();
+        static const bool fanFrozen = std::getenv("BRAE_CONTROL_RCF_FAN_JUMP_FROZEN") != nullptr;
+        static const bool porousFrozen = std::getenv("BRAE_CONTROL_RCF_POROUS_JUMP_FROZEN") != nullptr;
+        for (FluxJump& f : fluxJumps_)
+        {
+            const Case::TJump& J = cs.tJumps[f.tJump];
+            const FvPatch& p = cs.patches[J.patch];
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            const bool frozen = J.fan ? fanFrozen : porousFrozen;
+            if (!frozen || f.held.empty())
+            {
+                std::vector<scalar> phip(n);
+                std::vector<scalar> rhop(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    phip[i] = in[2*(f.input + i)];
+                    rhop[i] = in[2*(f.input + i) + 1];
+                }
+                if (J.fan)
+                {
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        phip[i] /= rhop[i];
+                    }
+                    f.held = f.curve.jump(p, phip);
+                }
+                else
+                {
+                    std::vector<scalar> nup(n);
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        nup[i] = cs.gas.mu/rhop[i];
+                    }
+                    f.held = porousBafflePressureJump(f.spec, p, phip, rhop, nup, true, false);
+                }
+            }
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                jT[f.first + i] = f.held[i];
+            }
+        }
+    }
 
     // totalTemperature: Tw.evaluate() inside e.correctBoundaryConditions() -- this step's phi, U_b, the psi_b as it is
     void updateTotalTemperature()
@@ -4255,6 +4399,21 @@ private:
     DeviceBuffer<label> jFace_, jTwin_;
     DeviceBuffer<scalar> jT_, eJump_;
     std::vector<scalar> tJumpPair_;
+    // a fan or porousBafflePressure on T (Case::TJump::fan, porous): its TJump, the place of its first owner face among
+    // the jumps' faces (jT's order) and among the gathered inputs, its law, and the jump of its last update; the
+    // inputs' faces in the pair and the gathered phi_b, rho_b (updateFluxJumps)
+    struct FluxJump
+    {
+        std::size_t tJump = 0;
+        std::size_t first = 0;
+        std::size_t input = 0;
+        FanCurve curve;
+        JumpCyclicSpec spec;
+        std::vector<scalar> held;
+    };
+    std::vector<FluxJump> fluxJumps_;
+    DeviceBuffer<label> fluxFace_;
+    DeviceBuffer<scalar> fluxIn_;
     DeviceFields F_;
     DeviceFluxes X_;
     const DeviceCyclic* pair() const { return cyc_.n ? &cyc_ : nullptr; }

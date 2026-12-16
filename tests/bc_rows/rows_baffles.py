@@ -77,6 +77,19 @@ def b_porous_baffle(fx, base):
     times rho on a pressure in Pa: I*length = 0.2 makes the inertial part 20 % of the dynamic head, D = 1e5 adds a viscous
     part of about 2 % (D 2, I 100 made it ten dynamic heads and pimpleFoam diverged, measured). Wrong: the baffle with no
     jump"""
+    if fx['app'] == 'rhoCentralFoam':
+        # on T, as rows_jump.t_jump says why. T is not a pressure, so the jump is not multiplied by rho (:174-180):
+        # -(D*nu + I*0.5*|Un|)*|Un|*length, Un the mass flux over magSf and rho's patch value (:137-144), nu the laminar
+        # mu/rho_b (CompressibleTurbulenceModel.H:127-131). At the inlet's 600 m/s, rho 1.16 and mu 0.5 (nu 0.43):
+        # D 0.2 gives 5.2 K and I 5e-4 9 K, a drop of about t_jump with both parts acting. Measured on local OpenFOAM
+        # v2412 at step 200: the right and wrong forms 2.664e-02 apart (p internal), the jump -3.1 K at the walls and
+        # -14.4 K mid-channel. OpenFOAM against itself: the inlet U moved by 1e-12 1.280e-12, by 1e-15 2.349e-13; the
+        # internal T moved by 1e-12 4.994e-13; D moved by 1e-12 1.674e-14. Nearby settings: D moved by 1 % 1.631e-04, I
+        # by 1 % 2.791e-04, D 0 (the viscous part dropped) 1.620e-02. OpenFOAM restarted at step 100 against its
+        # continuous run 2.539e-04 (e's energyJump starts at zero again at construction)
+        jump = ('type porousBafflePressure; patchType cyclic; D 0.2; I 0.0005; length 0.1; jump uniform 0; value %s;'
+                % base['T']['internal'])
+        return [jump_arm(fx, jump, 'T')], {'mesh_utils': ['createBaffles -overwrite']}
     jump = ('type porousBafflePressure; patchType cyclic; D 1e5; I 2; length 0.1; jump uniform 0; value %s;'
             % base[rows.pressure(fx)]['internal'])
     return [jump_arm(fx, jump)], {'mesh_utils': ['createBaffles -overwrite']}

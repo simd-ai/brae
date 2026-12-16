@@ -200,6 +200,65 @@ struct JumpCyclicSpec
     }
 };
 
+// porousBafflePressure's jump on the OWNER side (porousBafflePressureFvPatchField.C:130-182), the one law of the drivers
+// that carry it on the device (DeviceSimpleSolver's pair on p, rhoCentralFoam's on T):
+//     Un   = phi_p/magSf, divided by rho_p under a mass flux (:137-144); gAverage(Un), the plain mean of the faces'
+//            values, on every face under uniformJump (:146-149)
+//     jump = -sign(Un)*(D*nu_p + I*0.5*|Un|)*|Un|*length (:165-172), sign() OpenFOAM's: +1 at zero
+//     jump *= rho_p on a field with the dimensions of pressure (:174-180); a kinematic p and T are not
+// nup is turbModel.nu(patchi), the LAMINAR nu on the patch: mu_p/rho_p under a compressible closure
+// (CompressibleTurbulenceModel.H:127-131). rhop is rho's patch value, read when massFlux or onPressure is set.
+inline std::vector<scalar> porousBafflePressureJump(
+    const JumpCyclicSpec& spec,
+    const FvPatch& p,
+    const std::vector<scalar>& phip,
+    const std::vector<scalar>& rhop,
+    const std::vector<scalar>& nup,
+    bool massFlux,
+    bool onPressure)
+{
+    const std::size_t n = static_cast<std::size_t>(p.size);
+    if (phip.size() < n || nup.size() < n || ((massFlux || onPressure) && rhop.size() < n))
+    {
+        throw std::runtime_error("brae: porousBafflePressure on patch '" + p.name + "' needs phi, the laminar nu and "
+                                 "(under a mass flux or on a pressure) rho on every face of the patch; it was handed "
+                                 "fewer.");
+    }
+    std::vector<scalar> Un(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        Un[i] = phip[i]/p.magSf[i];
+        if (massFlux)
+        {
+            Un[i] /= rhop[i];
+        }
+    }
+    // CONTROL BRAE_CONTROL_POROUS_JUMP_PER_FACE=1: uniformJump left out, each face's jump from its own Un (unit VTP's
+    // fail-proof, carried here when the drivers' own loops moved into this shared law)
+    static const bool perFace = std::getenv("BRAE_CONTROL_POROUS_JUMP_PER_FACE") != nullptr;
+    if (spec.uniformJump && n > 0 && !perFace)
+    {
+        scalar sum = 0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            sum += Un[i];
+        }
+        std::fill(Un.begin(), Un.end(), sum/static_cast<scalar>(n));
+    }
+    std::vector<scalar> J(n, scalar(0));
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const scalar magUn = std::fabs(Un[i]);
+        const scalar sgn = (Un[i] >= scalar(0)) ? scalar(1) : scalar(-1);
+        J[i] = -sgn*(spec.D*nup[i] + spec.I*scalar(0.5)*magUn)*magUn*spec.length;
+        if (onPressure)
+        {
+            J[i] *= rhop[i];
+        }
+    }
+    return J;
+}
+
 // swirlFanVelocity (swirlFanVelocityFvPatchField, a fixedJump<vector> on U): the entries its constructor reads
 // (swirlFanVelocityFvPatchField.C:144-176) and fixedJump's `jump` (fixedJumpFvPatchField.C:83-88). Its jump is formed
 // on the owner side at every updateCoeffs (:242-250, calcFanJump :37-119):
