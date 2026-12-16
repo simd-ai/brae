@@ -1012,7 +1012,8 @@ SimplecSnGrad simplecSnGrad(
                                              "on U is carried across a translational pair only. Refused.");
                 }
                 // the field calcFanJump reads by name (patch().lookupPatchField, swirlFanVelocityFvPatchField.C:43-53):
-                // this solver's pressure is `p` and its flux `phi`, a volumetric one (no division by rho, :55-58)
+                // this solver's pressure is `p` and its flux `phi`, a volumetric one (no division by rho, :55-58), or
+                // rhoSimpleFoam's mass flux, divided by rho's patch value (setCompressible checks `rho`)
                 if (here->pName != "p")
                 {
                     throw std::runtime_error(who + " names `p " + here->pName + "`; this solver's pressure is `p`, the "
@@ -1023,13 +1024,21 @@ SimplecSnGrad simplecSnGrad(
                     throw std::runtime_error(who + " names `phi " + here->phiName + "`; this solver's flux is `phi`, the "
                                              "only one ported here.");
                 }
-                // GeometricField::relax (operator== of the blend) leaves p's pair the evaluate of the relaxed cells by
-                // a route not verified for the jump cyclics: refused rather than read
-                if (ctl_.pRelax() < 1)
+                // p.relax() runs whenever relaxationFactors/fields names p (a factor of 1 included), and its blend is
+                // field arithmetic, whose result re-evaluates every coupled patch from the cells (GeometricField.C:1094,
+                // GeometricFieldFunctions.C:99, coupledFvPatchField.H:198-204): the operator== then leaves p's two
+                // sides of the pair the plain cyclic's interpolation, without the fan's jump, and pEqn.H's
+                // U.correctBoundaryConditions() reads a deltaP of zero or an ulp there. MEASURED (local OpenFOAM v2412,
+                // the bc_rows swirl baffle): simpleFoam with `fields { p 1; }` writes a jump of exactly 0 (2.0 without
+                // the entry) and its premise against a plain cyclic U is 0; rhoSimpleFoam's under SIMPLEC with `p 1` is
+                // 2.0e-12 (1.281e-01 without). This path carries the unrelaxed pair only. Refused.
+                if (ctl_.pRelax() < 1 || ctl_.relaxFieldPNamed)
                 {
-                    throw std::runtime_error(who + " reads p's patch values on the pair, and p carries a field "
-                                             "relaxation factor (" + std::to_string(ctl_.pRelax()) + "), whose relaxed "
-                                             "patch values there are not verified. Refused.");
+                    throw std::runtime_error(who + " reads p's patch values on the pair after p.relax(), which "
+                                             "relaxationFactors/fields runs on p here (factor "
+                                             + std::to_string(ctl_.pRelax()) + "): the relaxed field's pair is the plain "
+                                             "cyclic's interpolation without the fan's jump (GeometricField.C:1094, "
+                                             "GeometricFieldFunctions.C:99), which this path does not form. Refused.");
                 }
                 SwirlPair s;
                 s.spec = *here;
@@ -3568,6 +3577,20 @@ SimplecSnGrad simplecSnGrad(
                     f.rhoStart[i] = f.pStart[i]/(tc_.R*Tb);
                 }
             }
+            // ...and on a swirlFanVelocity pair, whose first calcFanJump divides by it (swirlPairRho): p_b the owner's p
+            // as constructed (setSwirlStartPressure), T_b the same evaluate
+            for (SwirlPair& s : swirlPairs_)
+            {
+                const std::size_t n = static_cast<std::size_t>(s.n);
+                s.rhoStart.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const std::size_t o = static_cast<std::size_t>(s.ownCells[i]);
+                    const std::size_t nb = static_cast<std::size_t>(s.nbrCells[i]);
+                    const scalar Tb = s.ownW[i]*Tc[o] + (scalar(1) - s.ownW[i])*Tc[nb];
+                    s.rhoStart[i] = s.pOwn[i]/(tc_.R*Tb);
+                }
+            }
         }
         // Same density rule as the per-iteration update in rhoSimpleStep (see the long note there): OF's
         // flowRateInletVelocity looks up the REGISTERED rho, which createFields.H has already built by the
@@ -5578,7 +5601,7 @@ SimplecSnGrad simplecSnGrad(
         applyMappedStart(0);
         // ...and swirlFanVelocity's: calcFanJump from p's patch values as they stand -- the last corrector's evaluate, or
         // the start's -- at this time (swirlFanVelocityFvPatchField.C:242-250)
-        updateSwirlJump(time_);
+        updateSwirlJump(time_, false);
         // The flux this outer iteration INHERITS. OF's dumpPEqn writes the same quantity at the top of
         // pEqn.H, and the momentum predictor does not touch phi, so the two are directly comparable.
         if (stageDumpActive() && stageDumpFirstOnly("phiIn")) stageDump("stage_phiIn", phiInt_);
@@ -9073,7 +9096,7 @@ SimplecSnGrad simplecSnGrad(
         // pEqn.H's U.correctBoundaryConditions(): swirlFanVelocity's updateCoeffs runs at every evaluate (it never sets
         // updated(), swirlFanVelocityFvPatchField.C:242-250) on p's pair as the solve's evaluate left it
         evaluateSwirlPressure();
-        updateSwirlJump(time_);
+        updateSwirlJump(time_, true);
         // the assignment's boundary value on a patch a mapped U patch samples, before the evaluate below (unit MAP2)
         captureMapped2Assigned(rAtU, gn, pbv2);
         // pEqn.H's U.correctBoundaryConditions() evaluates a held face (the first, with no momentum predictor)
@@ -13586,6 +13609,44 @@ SimplecSnGrad simplecSnGrad(
                                          "Refused.");
             }
         }
+        // swirlFanVelocity under the mass flux divides deltaP by rho's patch value on the owner side
+        // (swirlFanVelocityFvPatchField.C:55-58), read at the momentum assembly (the coupled evaluate rho.relax() leaves)
+        // and at pcEqn.H's U.correctBoundaryConditions() (heRhoThermo's rho(p_b, T_b), copied by pcEqn.H:1); swirlPairRho
+        // forms those two and refuses the rest. MEASURED on the bc_rows swirl baffle (local OpenFOAM v2412): under
+        // pEqn.H (`consistent no`) with no p field relaxation OpenFOAM's own run stops before iteration 20, and with one
+        // the pair is refused at construction, so that branch has no gate
+        for (const SwirlPair& s : swirlPairs_)
+        {
+            const std::string what = "brae: rhoSimpleFoam: swirlFanVelocity on patch '"
+                                   + fvp_[static_cast<std::size_t>(s.ownPatch)].name + "' ";
+            if (s.spec.rhoName != "rho")
+            {
+                throw std::runtime_error(what + "names `rho " + s.spec.rhoName + "`; under the mass flux it divides deltaP "
+                                         "by that field's patch values (swirlFanVelocityFvPatchField.C:55-58), and this "
+                                         "solver forms the registered `rho` only. Refused.");
+            }
+            if (!tc.rhoFieldRelaxed)
+            {
+                throw std::runtime_error(what + "divides deltaP by rho's patch value on the pair, which with no "
+                                         "relaxationFactors/fields entry for rho (nor a default) is thermo's rho(p_b, T_b) "
+                                         "at the momentum assembly too (pEqn.H:105, heRhoThermo.C:102-140); this path keeps "
+                                         "the coupled evaluate rho.relax() leaves there. Refused.");
+            }
+            if (tc.model != ThermoModel::perfectGas || !tc.rhoThermoType)
+            {
+                throw std::runtime_error(what + "reads rho's patch value on the pair after pcEqn.H:1's rho = thermo.rho(), "
+                                         "which this path forms for heRhoThermo with a perfectGas only (rho_ = p_b/(R T_b), "
+                                         "heRhoThermo.C:102-140). Refused.");
+            }
+            if (!ctl_.consistent)
+            {
+                throw std::runtime_error(what + "under SIMPLE (`consistent no`): pEqn.H leaves rho's pair as the previous "
+                                         "iteration's relaxed evaluate at U.correctBoundaryConditions(), a branch with no "
+                                         "gate (the swirl needs p unrelaxed, and OpenFOAM's own SIMPLE run of the bc_rows "
+                                         "baffle without a p field relaxation stops). Only SIMPLEC (`consistent yes`) is "
+                                         "ported. Refused.");
+            }
+        }
         tc_ = tc;
         rc_ = rc;
         dbHe_ = std::move(dbHe);
@@ -15511,6 +15572,14 @@ SimplecSnGrad simplecSnGrad(
             computeFanJump();
             applyFanJump();
         }
+        // ...and p's two sides of a swirlFanVelocity pair: the same evaluate leaves them the limited cells' with the jump just
+        // applied (jumpCyclicFvPatchField.C:95-128), what the next momentum assembly's calcFanJump and EEqn's
+        // thermo.correct() read; the corrector's U.correctBoundaryConditions() read them before the limiter. Equal to that
+        // read unless the limiter clipped a cell beside the pair (none on the bc_rows baffle)
+        if ((rc_.limitMaxP || rc_.limitMinP) && ofUpdatePoints_ && !pLimitNoEval && !swirlPairs_.empty())
+        {
+            evaluateSwirlPressure();
+        }
         // ...and p's coded and expression conditions: that evaluate finds them not updated(), so an exprFixedValue face takes
         // its expression again over p.relax()'s blend (exprFixedValueFvPatchField.C:187-223), and a coded one's redirect
         // runs the snippet and is left updated(), the next pEqn constructor copying that state (codedUpdate). MEASURED on
@@ -16603,7 +16672,9 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
-    void DeviceSimpleSolver::updateSwirlJump(scalar t)
+    void DeviceSimpleSolver::updateSwirlJump(
+        scalar t,
+        bool afterPressure)
     {
         if (swirlPairs_.empty())
         {
@@ -16614,18 +16685,65 @@ SimplecSnGrad simplecSnGrad(
         {
             return;
         }
-        // deltaP /= rho under a mass flux (swirlFanVelocityFvPatchField.C:55-58): rhoSimpleFoam's swirl is not built here
-        if (compressible_)
-        {
-            throw std::runtime_error("brae: swirlFanVelocity under a mass flux divides the pressure difference by rho on "
-                                     "the patch (swirlFanVelocityFvPatchField.C:55-58), which this solver does not carry. "
-                                     "Refused.");
-        }
         for (SwirlPair& s : swirlPairs_)
         {
-            s.jump = swirlFanJump(s.spec, t, s.pOwn, s.pNbr, s.tanDir, s.rMag);
+            if (!compressible_)
+            {
+                s.jump = swirlFanJump(s.spec, t, s.pOwn, s.pNbr, s.tanDir, s.rMag);
+                continue;
+            }
+            // rhoSimpleFoam's phi is a mass flux, so deltaP is divided by rho's patch value on the owner side
+            // (swirlFanVelocityFvPatchField.C:55-58), as it stands at this read (swirlPairRho)
+            const std::vector<scalar> rhoB = swirlPairRho(s, afterPressure);
+            s.jump = swirlFanJump(s.spec, t, s.pOwn, s.pNbr, s.tanDir, s.rMag, &rhoB);
+            if (!afterPressure)
+            {
+                s.pOwnThermo = s.pOwn;
+            }
         }
         uploadSwirlJump();
+    }
+
+    std::vector<scalar> DeviceSimpleSolver::swirlPairRho(
+        const SwirlPair& s,
+        bool afterPressure) const
+    {
+        const std::size_t n = static_cast<std::size_t>(s.n);
+        std::vector<scalar> r(n);
+        if (afterPressure)
+        {
+            // pcEqn.H:1's `rho = thermo.rho()` copied heRhoThermo's rho_ onto the registered rho, patch values included
+            // (setCompressible refuses pEqn.H and hePsiThermo): on the pair rho(p_b, T_b) as this iteration's EEqn
+            // thermo.correct() formed it (heRhoThermo.C:102-140), p_b the owner's value the momentum assembly found (p
+            // has not moved between them) and T_b = THE(he_b), he_b the coupled evaluate of the solved he, which for an
+            // hConst perfectGas is the same interpolation of T's cells, rho = p/(R T) (perfectGasI.H)
+            const std::vector<scalar> Tc = th_.T.host();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar To = Tc[static_cast<std::size_t>(s.ownCells[i])];
+                const scalar Tn = Tc[static_cast<std::size_t>(s.nbrCells[i])];
+                const scalar Tb = s.ownW[i]*To + (scalar(1) - s.ownW[i])*Tn;
+                r[i] = s.pOwnThermo[i]/(tc_.R*Tb);
+            }
+            return r;
+        }
+        // the momentum assembly: before the first rho.relax() of a start with no rho file, createFields' copy of thermo's
+        // rho(p_b, T_b) (rhoStart, revalidateAfterThermo); after it, and from a rho file (its cyclic patch evaluates on
+        // construction, cyclicFvPatchField.C:75-78), the coupled evaluate of the registered rho's cells, w rho_own +
+        // (1 - w) rho_nbr (coupledFvPatchField.C:134-152), which rho.relax() leaves (GeometricField.C:1094,
+        // GeometricFieldFunctions.C:99)
+        if (!pairRhoRelaxed_ && !s.rhoStart.empty())
+        {
+            return s.rhoStart;
+        }
+        const std::vector<scalar> rc = th_.rho.host();
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const scalar ro = rc[static_cast<std::size_t>(s.ownCells[i])];
+            const scalar rn = rc[static_cast<std::size_t>(s.nbrCells[i])];
+            r[i] = s.ownW[i]*ro + (scalar(1) - s.ownW[i])*rn;
+        }
+        return r;
     }
 
     std::map<std::string, std::pair<std::vector<vector>, std::vector<vector>>> DeviceSimpleSolver::swirlPatchValues(

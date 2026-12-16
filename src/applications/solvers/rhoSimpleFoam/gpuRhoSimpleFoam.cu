@@ -441,14 +441,15 @@ int main(int argc, char** argv)
         // and rotatingPressureInletOutletVelocity's directionMixed value from its refValue
         // (deviceUpdatePressureInletOutletVelocity) are made there too, so the factory is told this driver builds them;
         // supersonicFreestream's refValue and valueFraction too (updateSupersonicFreestreamU),
-        // pressurePIDControlInletVelocity's controller on the mass flux (updatePIDControlU), and the opening baffles'
-        // open fraction and areas (updateActiveBaffles)
+        // pressurePIDControlInletVelocity's controller on the mass flux (updatePIDControlU), the opening baffles'
+        // open fraction and areas (updateActiveBaffles), and swirlFanVelocity's jump under the mass flux
+        // (updateSwirlJump; setCompressible refuses what it does not form)
         GeometricField<vector> U = [&]()
         {
             MaxwellSlipScope carried;
             GenericUpdateScope genericCarried(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesRotatingPiov
                                               | carriesSupersonicFreestream | carriesPressurePIDControl
-                                              | carriesActiveBaffle);
+                                              | carriesActiveBaffle | carriesSwirlFanVelocity);
             return buildField<vector>(UFd, fvp, nC);
         }();
         // totalPressure's high-speed branch (psi named), rotatingTotalPressure's rotation, syringePressure's and
@@ -1201,6 +1202,9 @@ int main(int argc, char** argv)
             }
             solver.setJumpPairStartPressure(pStart);
         }
+        // swirlFanVelocity's first calcFanJump reads p's pair as constructed, a jump cyclic's `value` from the file (as
+        // gpuSimpleFoam's), and rho's start on the pair is formed from it (revalidateAfterThermo)
+        solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
         // fanPressure: the curve and direction, read where the case directory is known, as gpuSimpleFoam reads them;
         // updateTotalPressure shifts p0 by the curve at the patch's volumetric rate, the mass flux over rho's patch values
@@ -1757,8 +1761,15 @@ int main(int argc, char** argv)
                 writeFieldValue(os, uniformScalar(vf), vf.empty() ? scalar(0) : vf.front(), vf);
                 codedU[mp.name] += os.str();
             }
+            // ...and a swirlFanVelocity pair its evaluated value, the owner's jump and entries (writeSwirlFanPatchEntry)
+            const auto swirlU = solver.swirlPatchValues(fvp);
+            for (const auto& se : solver.swirlWriteEntries(volPrecision))
+            {
+                codedU[se.first] += se.second;
+            }
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, volPrecision, solver.UBoundary(), nullptr,
-                          codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
+                          codedU.empty() ? nullptr : &codedU, nullptr, swirlU.empty() ? nullptr : &swirlU,
+                          amiU.empty() ? nullptr : &amiU);
             {
                 // a fixedFluxPressure patch writes the `gradient` constrainPressure last set, before its value
                 // (fixedGradientFvPatchField::write), as gpuPimpleFoam's writer does: a restart, OpenFOAM's or brae's, takes the

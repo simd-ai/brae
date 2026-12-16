@@ -164,9 +164,9 @@ def b_par_slip(fx, base):
 
 def b_rotating_piov(fx, base):
     """the top opened to a total pressure above the channel's, so the flow comes in through it (interFoam: its own
-    open top, the atmosphere), turning about the z axis at a rate whose tangential velocity on the top is half the
-    inlet speed (-omega ^ r = (omega y, -omega x, 0), y the top's height). Wrong form pressureInletOutletVelocity, the
-    rotation left out"""
+    open top, the atmosphere; supersonic: held at 1.2 bar over the 1 bar stream), turning about the z axis at a rate
+    whose tangential velocity on the top is half the inlet speed (-omega ^ r = (omega y, -omega x, 0), y the top's
+    height). Wrong form pressureInletOutletVelocity, the rotation left out"""
     t = 'rotatingPressureInletOutletVelocity'
     om = 0.5 * rows.u_speed(fx) / fixtures.H
     rot = 'type %s; omega (0 0 %r); value uniform (0 0 0);' % (t, om)
@@ -175,9 +175,20 @@ def b_rotating_piov(fx, base):
         return [rows.arm('U_top', 'U', 'top', [('U', 'top', rot)], [('U', 'top', plain)])]
     comp = fx['fluid'] in ('compressible', 'supersonic')
     if fx['fluid'] == 'supersonic':
-        p0 = 100000.0
-    else:
-        p0 = (100000 if comp else 0) + 0.5 * rows.u_speed(fx) ** 2 * (1.16 if comp else 1)
+        # The top held at 1.2 bar over the stream's 1 bar, as the parSlip arm's (b_par_slip), pushes flow in through
+        # every top face for the first 126 steps, and where it later lets flow out (10 faces at step 200) the flux is
+        # far from zero: the smallest |U_y| on the top over all 200 steps is 1.9e-02 m/s (step 182), so neg(phi)
+        # (pressureInletOutletVelocityFvPatchVectorField.C:180) picks the same faces in every run. Under a total
+        # pressure of 1 bar the inflow's p0 - 0.5 rho |U|^2 (totalPressureFvPatchScalarField.C:174) sits under the
+        # stream's own level, the top's U_y is round-off from step 4 (|U_y| 8e-16..1e-13, signs mixed), and OpenFOAM
+        # against itself at step 200 drifted by 4.860e-03 with U moved by 1e-12 (relative) and 2.133e-02 with p moved
+        # by 1e-15, the size of the 3.538e-03 brae measured there (Arrhenius 6806947). At 1.2 bar OpenFOAM against
+        # itself at step 200 is 3.5e-12 (U by 1e-12) and 5.1e-13 (p by 1e-15), and 4.5e-12 / 4.9e-14 at 1.1 bar; the
+        # premise (against pressureInletOutletVelocity, the rotation left out) is 4.88e-01 on the top's U (4.26e-01 at
+        # 1.1 bar) (local OpenFOAM v2412, 2026-12-16)
+        e = rows.freestream_top(fx, base, rot, 'type fixedValue; value uniform 120000;')
+        return [rows.arm('U_top', 'U', 'top', e, [('U', 'top', plain)], {'top': 'patch'})]
+    p0 = (100000 if comp else 0) + 0.5 * rows.u_speed(fx) ** 2 * (1.16 if comp else 1)
     e = rows.freestream_top(fx, base, rot, 'type totalPressure; p0 uniform %r; value uniform %r;' % (p0, p0))
     arms = [rows.arm('U_top', 'U', 'top', e, [('U', 'top', plain)], {'top': 'patch'})]
     if fx['fluid'] == 'incompressible' and not fx['transient']:

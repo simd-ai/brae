@@ -169,12 +169,28 @@ def b_mapped_velocity_flux(fx, base):
     """U on the inlet, a nearestPatchFace mappedPatch on the outlet: the outlet's velocity, and the outlet's flux written
     into the inlet's flux (mappedVelocityFluxFixedValueFvPatchField.C:141-229). Wrong: mapped, the velocity alone; on
     rhoCentralFoam fixedValue at the inflow, since that solver rebuilds phi from its reconstructed states at every step
-    and the written flux never reaches a result (the two OpenFOAM runs agree to the last digit, measured)"""
+    and the written flux never reaches a result (the two OpenFOAM runs agree to the last digit, measured). interFoam:
+    air comes in at the inlet"""
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mappedVelocityFlux; phi phi; value uniform (%r 0 0);' % u)]
     w = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
     if fx['fluid'] == 'supersonic':
         w = [('U', 'inlet', fixed(u))]
+    if fx['fluid'] == 'twoPhase':
+        # Air comes in at the inlet (alpha.water fixedValue 0 there, the water layer below it kept). The written flux is
+        # the outlet's, outflow-signed (phi > 0), on a face the pressure solve feeds (phi = U_b . Sf < 0), so the next
+        # step's alpha and rhoPhi take flow out through the inlet. With the fixture's water coming in at the inlet that
+        # is a sink of water there: the Courant number is 5 by step 3 and 167 by step 13, and at step 20 |U| reaches 733
+        # m/s and alpha -0.038; OpenFOAM against itself at step 20 drifted by 2.543e-08 with U moved by 1e-12 (relative)
+        # and 7.797e-10 by 1e-15, as brae's default pressure solver drifted by 5.497e-05 (Arrhenius 6807351). With air
+        # coming in, the water flux there is zero in both forms and the written flux reaches the flow through the air's
+        # momentum flux on the inlet face (rhoPhi = alphaPhi10 (rho1f - rho2f) + phi rho2f, VoF/alphaEqn.H:248, :260):
+        # the Courant number is at most 0.14, and at step 20 |U| is at most 0.46 m/s and alpha -1.1e-09..1. OpenFOAM
+        # against itself at step 20 is 1.9e-12 (U by 1e-12) and 2.1e-13 (U by 1e-15), and GAMG in place of PCG-DIC on
+        # p_rgh and pcorr (both to 1e-12) moves it by 1.6e-09; the premise (against mapped, the velocity alone) is
+        # 1.075e-01 on the top's U. With the water below 0.15 m instead of 0.1 m: 1.7e-12, 2.2e-09 and 1.058e-01 (local
+        # OpenFOAM v2412, 2026-12-16)
+        e = e + [('alpha.water', 'inlet', 'type fixedValue; value uniform 0;')]
     return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': face_patch()})]
 
 

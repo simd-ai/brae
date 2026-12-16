@@ -178,7 +178,7 @@ def b_swirl_fan(fx, base):
     """a fan's swirl on the velocity across the baffle: the tangential velocity |p_owner - p_slave|/(fanEff rEff omega)
     about the baffle's mean normal (swirlFanVelocityFvPatchField.C:37-119), a jump of U, from the pressure jump of a fan
     on p across the same baffle (a constant curve, 20 % of the dynamic head). Wrong: U a plain cyclic, the fan on p
-    kept"""
+    kept. rhoSimpleFoam under SIMPLEC with p unrelaxed"""
     pf = rows.pressure(fx)
     fan = 'type fan; patchType cyclic; jumpTable constant %r; value %s;' % (0.2 * head(fx), p_level(fx, base))
     # the swirl's speed: deltaP/(rEff omega) with deltaP the fan's (in Pa divided by rho under a mass flux), a fifth of
@@ -193,7 +193,29 @@ def b_swirl_fan(fx, base):
     a = rows.arm('U_baffle', 'U', 'baffle_master', [], [])
     a['system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': swirl})}
     a['wrong_system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': 'type cyclic;'})}
-    return [a], dict(BAFFLES)
+    out = dict(BAFFLES)
+    if fx['app'] == 'rhoSimpleFoam':
+        # rhoSimpleFoam under SIMPLEC (consistent yes) with no field relaxation on p, the equations at 0.9. The swirl
+        # reads p's two sides of the pair at pEqn.H's U.correctBoundaryConditions(), after p.relax(), whose blend is
+        # field arithmetic: its result re-evaluates the coupled patches from the cells (GeometricField.C:1094,
+        # GeometricFieldFunctions.C:99, coupledFvPatchField.H:198-204), so the fixture's own SIMPLE (consistent no, p
+        # relaxed 0.3) leaves both sides the plain cyclic's interpolation and the swirl a deltaP of zero or one ulp: a
+        # written jump of 1.3e-12 and a premise of 2.596e-13 (Arrhenius 6800861), as `fields { p 1; }` gives 2.0e-12
+        # under SIMPLEC (relax() runs for any named factor, solution.C:337-376). Without the entry p.relax() is not run
+        # and the swirl reads the fan's jump. The swirl lies along z, the empty direction (the default origin is the
+        # baffle's centre), so it reaches the flow as simpleFoam's arm does, through grad(U) in the turbulence model and
+        # U's patch values. Premise (against U a plain cyclic) 1.281e-01 on alphat at iteration 20; OpenFOAM against
+        # itself 2.1e-12 with U moved by 1e-12 (relative) and 2.6e-12 with p moved by 1e-15; with the equations at 0.8,
+        # 1.281e-01 and 7.6e-13. Under SIMPLE (consistent no) with p unrelaxed OpenFOAM's run stops at iteration 16 on a
+        # negative temperature (local OpenFOAM v2412, 2026-12-16)
+        sol = fixtures.solution(fx, None)
+        relax = 'relaxationFactors { fields { p 0.3; rho 1; } equations { U 0.7; e 0.7; ".*" 0.7; } }'
+        if 'consistent no;' not in sol or relax not in sol:
+            raise SystemExit('row error: the rhoSimpleFoam fixture\'s SIMPLE or relaxationFactors entry changed')
+        sol = sol.replace('consistent no;', 'consistent yes;')
+        sol = sol.replace(relax, 'relaxationFactors { fields { rho 1; } equations { U 0.9; e 0.9; ".*" 0.9; } }')
+        out['system'] = {'fvSolution': sol}
+    return [a], out
 
 
 def plain_baffle():

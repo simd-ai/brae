@@ -340,17 +340,19 @@ inline void swirlFanGeometry(
     }
 }
 
-// calcFanJump's tangential velocity under a volumetric flux (swirlFanVelocityFvPatchField.C:40-117): deltaP =
-// |p_owner - p_slave| face by face, over stabilise(fanEff*rEff*rpmToRads(rpm(t)), VSMALL) -- or, under useRealRadius, over
-// the face's own radius where rInner < r < rOuter, and zero elsewhere -- along tanDir. rpmToRads = rpm*pi/30
-// (unitConversion.H), stabilise(s, tol) = s + tol for s >= 0, else s - tol (Scalar.H), VSMALL = 1e-300 (doubleScalar.H)
+// calcFanJump's tangential velocity (swirlFanVelocityFvPatchField.C:40-117): deltaP = |p_owner - p_slave| face by face --
+// divided by rho's patch value on the owner side under a mass flux (`rhoOwn`, :55-58) -- over stabilise(fanEff*rEff*
+// rpmToRads(rpm(t)), VSMALL), or, under useRealRadius, over the face's own radius where rInner < r < rOuter, and zero
+// elsewhere -- along tanDir. rpmToRads = rpm*pi/30 (unitConversion.H), stabilise(s, tol) = s + tol for s >= 0, else
+// s - tol (Scalar.H), VSMALL = 1e-300 (doubleScalar.H)
 inline std::vector<vector> swirlFanJump(
     const SwirlFanSpec& s,
     scalar t,
     const std::vector<scalar>& pOwn,
     const std::vector<scalar>& pNbr,
     const std::vector<vector>& tanDir,
-    const std::vector<scalar>& rMag)
+    const std::vector<scalar>& rMag,
+    const std::vector<scalar>* rhoOwn = nullptr)
 {
     const scalar pi = scalar(3.14159265358979323846);
     const scalar vSmall = scalar(1e-300);
@@ -362,7 +364,11 @@ inline std::vector<vector> swirlFanJump(
     std::vector<vector> jump(tanDir.size());
     for (std::size_t k = 0; k < tanDir.size(); ++k)
     {
-        const scalar deltaP = std::abs(pOwn[k] - pNbr[k]);
+        scalar deltaP = std::abs(pOwn[k] - pNbr[k]);
+        if (rhoOwn)
+        {
+            deltaP /= (*rhoOwn)[k];
+        }
         scalar magTangU = 0;
         if (s.useRealRadius)
         {
@@ -10127,7 +10133,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(
                     who + " is a vector fixedJump on U whose jump is a swirl formed from the pressure difference across "
                     "the pair at every updateCoeffs (swirlFanVelocityFvPatchField.C:37-119, :242-250). This driver does "
-                    "not carry it: simpleFoam's and pimpleFoam's default paths (DeviceSimpleSolver) and interFoam do.");
+                    "not carry it: simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths (DeviceSimpleSolver) and "
+                    "interFoam do.");
             }
             if (!d.swirlUnsupported.empty())
             {

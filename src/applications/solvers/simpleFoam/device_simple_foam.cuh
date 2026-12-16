@@ -2480,10 +2480,24 @@ private:
         std::vector<scalar> pOwn;
         std::vector<scalar> pNbr;
         std::vector<vector> jump;
+        // rhoSimpleFoam's mass flux (deltaP over rho's patch value on the owner side, :55-58): rho there on a start with no
+        // rho file, createFields' copy of thermo's rho(p_b, T_b) until the first rho.relax() (revalidateAfterThermo); and
+        // the owner's p values the next EEqn's thermo.correct() forms rho_b from (heRhoThermo.C:102-140), as the momentum
+        // assembly found them
+        std::vector<scalar> rhoStart;
+        std::vector<scalar> pOwnThermo;
     };
     std::vector<SwirlPair> swirlPairs_;
-    // calcFanJump (swirlFanVelocityFvPatchField.C:37-119) for every pair at time t from the stored p values, into cyc_.uJump
-    void updateSwirlJump(scalar t);
+    // calcFanJump (swirlFanVelocityFvPatchField.C:37-119) for every pair at time t from the stored p values, into cyc_.uJump:
+    // at the momentum assembly (afterPressure false) or at pEqn.H's U.correctBoundaryConditions() (true), which under a
+    // mass flux read rho's patch value as it stands at each
+    void updateSwirlJump(
+        scalar t,
+        bool afterPressure);
+    // rho's patch value on the owner side of a swirl pair as updateSwirlJump's read point finds it (swirlPairRho)
+    std::vector<scalar> swirlPairRho(
+        const SwirlPair& s,
+        bool afterPressure) const;
     // p's patch values on the swirl pairs' p patches, coupledFvPatchField::evaluate of p's current cells less p's jump on
     // the pair (jumpCyclicFvPatchField.C:95-128): what pEqn's solve leaves there for U.correctBoundaryConditions() to read
     void evaluateSwirlPressure();
