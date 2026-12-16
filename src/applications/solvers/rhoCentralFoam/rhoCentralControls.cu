@@ -172,6 +172,11 @@ static bool sharedThermalT(const std::string& t)
 //   translatingWallVelocity  U: a fixedValue U - n(n & U) from a constant U (the factory refuses a varying Function1)
 //                   and the normals, the same at every update on a static mesh
 //                   (translatingWallVelocityFvPatchVectorField.C:102-117); no `value` is read (:55-59)
+//   permeableAlphaPressureInletOutletVelocity  U, `alpha none` (its default): mixed, refValue (phi/(rho_b*magSf))*n on
+//                   the mass flux, valueFraction neg(phi) (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:
+//                   140-158), at :232's U.correctBoundaryConditions() on rho_b as :288 left it; the matrix's construction
+//                   repeats it on the same phi and rho_b. Set by both arms (cs.permFaces). A named `alpha`, another
+//                   `rho` and a moving mesh are refused below
 //   uniformDensityHydrostaticPressure  p: a fixedValue whose updateCoeffs sets pRefValue + rho*((g & Cf) -
 //                   (g & pRefPoint)) (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142), the same at every
 //                   update on a static mesh; a file `value` stands until :287's p.correctBoundaryConditions(), where the
@@ -193,9 +198,17 @@ static bool sharedThermalT(const std::string& t)
 //                   (outletInletFvPatchField.C:114-127), at :287's p.correctBoundaryConditions(); constructed with
 //                   valueFraction 0 and the file's `value` (:64-85), as inletOutlet is, and switched where inletOutlet's
 //                   p faces are (switchInletOutlet; the device's oioMask, deviceUpdateInletOutlet)
+//   codedFixedValue, codedMixed  U and p: the compiled snippet at every updateCoeffs and evaluate, through OpenFOAM's
+//                   redirected patch (codedFixedValueFvPatchField.C:277-313, codedMixedFvPatchField.C:272-311); the CUDA
+//                   arm runs them at :232's U.correctBoundaryConditions(), the U matrix's construction and its solve's
+//                   evaluate, and :287's p.correctBoundaryConditions() (Case::codedPatches)
+//   exprFixedValue, exprMixed  p: the expressions at every updateCoeffs (exprFixedValueFvPatchField.C:187-223,
+//                   exprMixedFvPatchField.C:285-383), at :287 (Case::exprPatches)
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
 {
     if (field == "U" && t == "translatingWallVelocity") return true;
+    if ((field == "U" || field == "p") && (t == "codedFixedValue" || t == "codedMixed")) return true;
+    if (field == "p" && (t == "exprFixedValue" || t == "exprMixed")) return true;
     if (t == "zeroGradient" || t == "fixedValue" || t == "slip" || t == "inletOutlet") return true;
     if (t == "fixedGradient" || t == "mixed" || t == "uniformFixedValue") return true;
     // the thermal conditions of T (thermal_patch_fields.cuh; totalTemperature is this solver's own, above), recomputed by
@@ -205,6 +218,10 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
         return t == "noSlip" || t == "movingWallVelocity" || t == "pressureInletOutletVelocity"
             || t == "rotatingWallVelocity" || t == "surfaceNormalFixedValue" || t == "uniformNormalFixedValue"
             || t == "flowRateInletVelocity" || t == "freestreamVelocity" || t == "freestream"
+            // permeableAlphaPressureInletOutletVelocity without `alpha`: a mixed on the mass flux, refValue
+            // (phi/(rho_b*magSf))*n, valueFraction neg(phi) at every updateCoeffs (pressurePermeableAlphaInletOutlet
+            // VelocityFvPatchVectorField.C:135-158), set by both arms at :232 (cs.permFaces); a named `alpha` refused
+            || t == "permeableAlphaPressureInletOutletVelocity"
             // directionMixed: refValue, refGradient and valueFraction fixed at construction, no updateCoeffs of its own
             // (directionMixedFvPatchField.C:73-87); every U.correctBoundaryConditions() only evaluates it, which the shared
             // boundary does per component (deviceVectorBoundaryArrays, a 0/1 diagonal valueFraction)
@@ -240,12 +257,22 @@ std::string refusedSharedType(const std::string& t)
         {"calculated", "a primary field's calculated patch keeps whatever is assigned to it, and nothing in "
                        "rhoCentralFoam.C assigns U, p or T patches; its thermo.correct() branch is not verified"},
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},
-        {"codedFixedValue", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
-        {"codedMixed", "the compiled snippet is evaluated at every updateCoeffs, which this solver does not wire"},
-        {"exprFixedValue", "the expressions are evaluated at every updateCoeffs (exprFixedValueFvPatchField.C:187-223), "
-                           "which this solver does not wire"},
-        {"exprMixed", "the expressions are evaluated at every updateCoeffs (exprMixedFvPatchField.C:285-383), which this "
-                      "solver does not wire"},
+        // only T reaches these two: U and p run them (isAcceptedSharedType)
+        {"codedFixedValue", "on T the snippet runs inside the energy's update, Tw.evaluate() in fixedEnergy's updateCoeffs "
+                            "(fixedEnergyFvPatchScalarField.C:95-108) at e.correctBoundaryConditions() and the e "
+                            "matrix's construction, which this port does not wire; it runs the condition on U and p"},
+        {"codedMixed", "on T the snippet runs inside the energy's update, Tw.evaluate() in mixedEnergy's updateCoeffs "
+                       "(mixedEnergyFvPatchScalarField.C:103-118) at e.correctBoundaryConditions() and the e matrix's "
+                       "construction, which this port does not wire; it runs the condition on U and p"},
+        // ...and U or T these two: p runs them
+        {"exprFixedValue", "the expressions are evaluated at every updateCoeffs (exprFixedValueFvPatchField.C:187-223) by "
+                           "brae's patch-expression evaluator, which returns scalars (patchExprFunction1.cuh), so not on "
+                           "U; on T inside the energy's update (fixedEnergyFvPatchScalarField.C:95-108), which this port "
+                           "does not wire. It runs the condition on p"},
+        {"exprMixed", "the expressions are evaluated at every updateCoeffs (exprMixedFvPatchField.C:285-383) by brae's "
+                      "patch-expression evaluator, which returns scalars (patchExprFunction1.cuh), so not on U; on T "
+                      "inside the energy's update (mixedEnergyFvPatchScalarField.C:103-118), which this port does not "
+                      "wire. It runs the condition on p"},
         {"fanPressure", "the fan curve is read at every updateCoeffs on the patch's flow rate "
                         "(fanPressureFvPatchScalarField.C), which this solver does not update"},
         {"fixedFluxPressure", "its gradient is set by constrainPressure, which rhoCentralFoam (no pressure equation) "
@@ -299,8 +326,6 @@ std::string refusedSharedType(const std::string& t)
                              "(copiedFixedValueFvPatchScalarField.C:95-108), which this solver does not make"},
         {"outletInlet", "this solver switches it on p only (isAcceptedSharedType); on U the start of its faces before "
                         ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
-        {"permeableAlphaPressureInletOutletVelocity", "its refValue from phi at every updateCoeffs, which this solver "
-                                                      "does not update"},
         {"timeVaryingMappedFixedValue", "the boundary data is interpolated in the run's time at every updateCoeffs "
                                         "(timeVaryingMappedFixedValueFvPatchField.C:171-190, MappedFile.C:655-757), "
                                         "which this solver's step does not re-evaluate"},
@@ -339,7 +364,9 @@ std::string refusedSharedType(const std::string& t)
                            "(compressibleRAS::readCase), not one of U, p or T";
     const char* multiphase[] = {
         "constantAlphaContactAngle", "outletPhaseMeanVelocity", "prghPermeableAlphaTotalPressure",
-        "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "freeSurfacePressure", "freeSurfaceVelocity"};
+        "variableHeightFlowRate", "variableHeightFlowRateInletVelocity", "freeSurfacePressure", "freeSurfaceVelocity",
+        "prghPressure", "prghTotalPressure", "alphaFixedPressure", "phaseHydrostaticPressure", "interstitialInletVelocity",
+        "dynamicAlphaContactAngle", "timeVaryingAlphaContactAngle"};
     for (const char* n : multiphase)
         if (t == n) return "a condition of a phase fraction or p_rgh solver (interFoam's family), with no meaning in a "
                            "single-phase psi thermo";
@@ -952,6 +979,89 @@ Case readRhoCentralCase(const std::string& caseDir)
     const FieldData<scalar> pfd = readField<scalar>(dir + "/p");
     const FieldData<scalar> Tfd = readField<scalar>(dir + "/T");
     const FieldData<vector> Ufd = readField<vector>(dir + "/U");
+    // the coded conditions on U and p and the expression conditions on p (isAcceptedSharedType): each patch's faces and
+    // what its updates run, read from the field file's text as DeviceSimpleSolver's drivers read them (coded_bc_specs.cuh,
+    // expr_bc_specs.cuh). A patch whose type comes from an entry that is not its own name's (a pattern, a group) is
+    // refused: the snippet and the expressions are read from the patch's own entry
+    {
+        const std::vector<CodedBCSpec> codedU = parseCodedBCs(dir + "/U");
+        const std::vector<CodedBCSpec> codedP = parseCodedBCs(dir + "/p");
+        const std::vector<ExprBCSpec> exprP = parseExprBCs(dir + "/p");
+        label k0 = 0;
+        for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+        {
+            const FvPatch& p = cs.patches[pi];
+            for (const char* field : {"U", "p"})
+            {
+                const bool onU = std::string(field) == "U";
+                const std::string& t = onU ? Utypes[pi] : ptypes[pi];
+                if (t != "codedFixedValue" && t != "codedMixed" && t != "exprFixedValue" && t != "exprMixed")
+                {
+                    continue;
+                }
+                // mesh.update() evaluates U's patches at the motion's instant (dynamicMotionSolverFvMesh's
+                // U.correctBoundaryConditions(), the arm's moveMesh), where this port runs no snippet
+                if (cs.motion)
+                {
+                    refuse(std::string(field) + " patch '" + p.name + "' is `" + t + "` on a moving mesh: mesh.update() "
+                           "evaluates U's patches at the motion's instant, where this port does not run the "
+                           "condition's update.");
+                }
+                if (t == "exprFixedValue" || t == "exprMixed")
+                {
+                    const ExprBCSpec* hit = nullptr;
+                    for (const ExprBCSpec& e : exprP)
+                    {
+                        if (e.patch == p.name)
+                        {
+                            hit = &e;
+                        }
+                    }
+                    if (!hit)
+                    {
+                        refuse("p patch '" + p.name + "' is `" + t + "` from an entry that is not keyed by the patch's "
+                               "own name (a pattern or a group); this port reads the expressions from the patch's own "
+                               "entry only.");
+                    }
+                    Case::ExprPatch e;
+                    e.spec = *hit;
+                    e.plan = exprPatchPlan(*hit, "brae rhoCentralFoam");
+                    e.first = k0;
+                    e.count = p.size;
+                    cs.exprPatches.push_back(std::move(e));
+                    continue;
+                }
+                const std::vector<CodedBCSpec>& specs = onU ? codedU : codedP;
+                const CodedBCSpec* hit = nullptr;
+                for (const CodedBCSpec& c : specs)
+                {
+                    if (c.patch == p.name)
+                    {
+                        hit = &c;
+                    }
+                }
+                if (!hit || hit->mixed != (t == "codedMixed"))
+                {
+                    refuse(std::string(field) + " patch '" + p.name + "' is `" + t + "` from an entry that is not keyed "
+                           "by the patch's own name (a pattern or a group); this port reads the snippet from the patch's "
+                           "own entry only.");
+                }
+                Case::CodedPatch c;
+                c.spec = *hit;
+                c.onU = onU;
+                c.first = k0;
+                c.count = p.size;
+                cs.codedPatches.push_back(std::move(c));
+            }
+            k0 += p.size;
+        }
+        // the shared factory builds an expression patch only where its driver evaluates the expressions at every update
+        // (fv_patch_field.cuh, patchExpressionsEvaluated): the CUDA arm does, on p
+        if (!cs.exprPatches.empty())
+        {
+            patchExpressionsEvaluated() = true;
+        }
+    }
     // the rarefied-gas walls (milestone I; rhoCentralFoam/BCs, built into librhoCentralFoam): their own keywords, from
     // the field files' dictionaries
     const bool anySlipWall = std::find(Utypes.begin(), Utypes.end(), "maxwellSlipU") != Utypes.end()
@@ -1276,6 +1386,34 @@ Case readRhoCentralCase(const std::string& caseDir)
                 refuse("U patch '" + p.name + "' is `pressureInletOutletVelocity` on `phi " + fd->phiName + "`; this "
                        "stage switches it on rhoCentralFoam's mass flux `phi`.");
             cs.piovU = true;
+        }
+        if (Ut == "permeableAlphaPressureInletOutletVelocity")
+        {
+            const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
+            const std::string alphaName = (fd && !fd->vhAlphaName.empty()) ? fd->vhAlphaName : std::string("none");
+            if (alphaName != "none")
+            {
+                refuse("U patch '" + p.name + "' is `permeableAlphaPressureInletOutletVelocity` with `alpha " + alphaName
+                       + "`, a phase fraction this single-phase solver does not have: OpenFOAM's updateCoeffs looks it "
+                       "up (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:160-163) and fails the same "
+                       "way. `alpha none` (the default) is the form this solver runs.");
+            }
+            if (fd && fd->flowRateRhoName != "rho")
+            {
+                refuse("U patch '" + p.name + "' is `permeableAlphaPressureInletOutletVelocity` on `rho "
+                       + fd->flowRateRhoName + "`; under this solver's mass flux its refValue divides by rho's patch "
+                       "field (.C:142-147), and this port takes the solver's own `rho`.");
+            }
+            if (cs.motion)
+            {
+                refuse("U patch '" + p.name + "' is `permeableAlphaPressureInletOutletVelocity` on a moving mesh: the "
+                       "motion's U.correctBoundaryConditions() updates it on the step before's phi, which this port "
+                       "has not gated.");
+            }
+            for (label i = 0; i < p.size; ++i)
+            {
+                cs.permFaces.push_back(k0 + i);
+            }
         }
         // flowRateInletVelocity: the volumetric form only (the factory's isMass rule: massFlowRate with rho not none)
         if (Ut == "flowRateInletVelocity")

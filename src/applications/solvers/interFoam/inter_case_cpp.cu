@@ -144,6 +144,28 @@ void pushAlphaToPatches(
     }
 }
 
+void tellContactAngles(
+    InterFields& f,
+    const std::vector<FvPatch>& patches,
+    scalar time)
+{
+    for (std::size_t pi = 0; pi < patches.size() && pi < f.alpha1.boundary.size(); ++pi)
+    {
+        fvPatchField<scalar>& ap = *f.alpha1.boundary[pi];
+        if (!ap.contactAngleNeedsTelling())
+        {
+            continue;
+        }
+        const FvPatch& q = patches[pi];
+        std::vector<vector> Uc(static_cast<std::size_t>(q.size));
+        for (label i = 0; i < q.size; ++i)
+        {
+            Uc[static_cast<std::size_t>(i)] = f.U.internal[static_cast<std::size_t>(q.faceCells[i])];
+        }
+        ap.tellContactAngle(f.U.boundary[pi]->value(), Uc, time);
+    }
+}
+
 GeometricField<scalar> rhoWithPatchValues(
     const std::vector<scalar>& rhoCells,
     const std::vector<std::vector<scalar>>& rhoBnd,
@@ -1858,14 +1880,15 @@ InterFields buildInterFields(const std::string&          caseDir,
     // updateCoeffs to hold the prescribed mean (fixedMeanFvPatchField.C), and brae held the file's
     // value for the whole run with nothing said. simpleFoam and rhoSimpleFoam have called this guard
     // at their read sites for exactly this reason; interFoam was the driver that did not.
-    // `codedMaintained = false`: interFoam has no NVRTC coded path of its own.
+    // `codedMaintained`: the device loop runs codedFixedValue and codedMixed on U and p_rgh, and exprFixedValue and
+    // exprMixed on p_rgh (inter_coded_bc_cpp.cuh); not on alpha, whose patches the MULES sub-cycles update
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
     // the synthetic-turbulence inlets on U: both loops draw them once a time index at UEqn's assembly
     // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
     // advective and acousticWaveTransmissive ARE maintained on U: the device loop's U hook rebuilds them where OpenFOAM's
     // updateCoeffs runs (updateAdvectivePatches); the host loop refuses them at its start (inter_driver_cpp.cu)
-    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/true,
+    refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/true,
                           /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/false,
                           /*advectiveMaintained=*/true, /*turbulentInletMaintained=*/true);
     for (const auto& b : UData.boundary)
@@ -1904,6 +1927,19 @@ InterFields buildInterFields(const std::string&          caseDir,
                                      "only.");
         }
     }
+    // ...but the expression pair on U is not run: brae's patch-expression evaluator returns scalars
+    // (patchExprFunction1.cuh), and U's expressions are vectors
+    for (const auto& b : UData.boundary)
+    {
+        if (b.type == "exprFixedValue" || b.type == "exprMixed")
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + b.name + "` is " + b.type + ", whose expressions OpenFOAM evaluates at every "
+                "updateCoeffs (exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383); brae's "
+                "patch-expression evaluator returns scalars, and U's are vectors. interFoam runs the expression conditions "
+                "on p_rgh. Refusing rather than hold the patch at its file value.");
+        }
+    }
     // pressureInletOutletParSlipVelocity's updateCoeffs reads U's cells (.C:130-131); interFoam's patch updates run on the
     // host from the flux alone (pushFluxToPatches), which hands it none, so it is refused here by name rather than
     // stopped at its first update
@@ -1929,7 +1965,16 @@ InterFields buildInterFields(const std::string&          caseDir,
                                     });
     f.alpha1 = buildField<scalar>(alphaData, patches, nC);
     installInterfaceCompression(f.alpha1, icClaims, patches);
-    f.U = buildField<vector>(UData, patches, nC);
+    {
+        // interstitialInletVelocity's division by the phase fraction, which both loops make at the momentum assembly
+        // (updateFromAlphaPatch)
+        PressureFamilyScope carried(carriesPhaseConditions,
+                                    std::function<scalar()>([&startDir]()
+                                    {
+                                        return startTimeOf(startDir);
+                                    }));
+        f.U = buildField<vector>(UData, patches, nC);
+    }
     seedFreestreamValueFraction(f.U.boundary);
     installUniformFixedValueTable(f.U, ufvClaims, patches);
     for (const ClaimedTangentialVelocity& c : tvClaims)
@@ -1972,7 +2017,7 @@ InterFields buildInterFields(const std::string&          caseDir,
     const std::vector<ClaimedFanPressure> fanClaims = claimFanPressure(prghData, startDir + "/p_rgh", patches);
     // a fan's jump IS maintained here too: both loops' pressure assemblies set it from the curve (inter_peqn_cpp.cu,
     // inter_driver_device.cu), so the guard is told this driver keeps fan and fanPressure
-    refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/false, /*fluxVelocityMaintained=*/false,
+    refuseFrozenPerStepBC(prghData, "p_rgh", "interFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/false,
                           /*fanMaintained=*/true);
     refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
@@ -1980,13 +2025,93 @@ InterFields buildInterFields(const std::string&          caseDir,
         // rotatingTotalPressure's rotation on p_rgh is carried by both loops' totalPressure update (the patch object's
         // updateFromPatchVelocity, at the time setPressureFamilyTime gives it), so the factory is told this driver builds it
         // ...and fixedJump's and uniformJump's jump on a cyclic pair (JumpCyclicPatchField, updateUniformJumps)
+        // ...and U10's p_rgh conditions that read the mixture's rho, the phase fraction or g, which both loops update
+        // at every p_rgh assembly (updatePrghFamily)
         PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
-                                    | carriesJumpCyclic,
+                                    | carriesJumpCyclic | carriesPhaseConditions,
                                     std::function<scalar()>([&startDir]()
                                     {
                                         return startTimeOf(startDir);
                                     }));
-        f.p_rgh = buildField<scalar>(prghData, patches, nC);
+        // the shared factory builds an expression patch only where its driver evaluates the expressions at every
+        // update (fv_patch_field.cuh, patchExpressionsEvaluated): this one does on p_rgh, and on no other field it builds
+        const bool exprBefore = patchExpressionsEvaluated();
+        patchExpressionsEvaluated() = true;
+        try
+        {
+            f.p_rgh = buildField<scalar>(prghData, patches, nC);
+        }
+        catch (...)
+        {
+            patchExpressionsEvaluated() = exprBefore;
+            throw;
+        }
+        patchExpressionsEvaluated() = exprBefore;
+    }
+    // the coded patches of U and p_rgh and the expression patches of p_rgh: what each one's updates run, from the field
+    // files' text. A patch whose type comes from an entry not keyed by its own name (a pattern, a group) is refused: the
+    // snippet and the expressions are read from the patch's own entry
+    {
+        auto readCoded = [&](const std::string& field,
+                             const auto& data,
+                             std::vector<std::pair<std::size_t, CodedBCSpec>>& out)
+        {
+            const std::vector<CodedBCSpec> specs = parseCodedBCs(startDir + "/" + field);
+            for (std::size_t pi = 0; pi < patches.size(); ++pi)
+            {
+                const auto* entry = findPatchEntry(data, patches[pi]);
+                if (!entry || (entry->type != "codedFixedValue" && entry->type != "codedMixed"))
+                {
+                    continue;
+                }
+                const CodedBCSpec* hit = nullptr;
+                for (const CodedBCSpec& c : specs)
+                {
+                    if (c.patch == patches[pi].name)
+                    {
+                        hit = &c;
+                    }
+                }
+                if (!hit || hit->mixed != (entry->type == "codedMixed"))
+                {
+                    throw std::runtime_error(
+                        "brae interFoam: " + field + " patch `" + patches[pi].name + "` is " + entry->type + " from an "
+                        "entry that is not keyed by the patch's own name (a pattern or a group); the snippet is read from "
+                        "the patch's own entry only.");
+                }
+                out.emplace_back(pi, *hit);
+            }
+        };
+        readCoded("U", UData, f.codedU);
+        readCoded("p_rgh", prghData, f.codedPrgh);
+        const std::vector<ExprBCSpec> exprSpecs = parseExprBCs(startDir + "/p_rgh");
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            const auto* entry = findPatchEntry(prghData, patches[pi]);
+            if (!entry || (entry->type != "exprFixedValue" && entry->type != "exprMixed"))
+            {
+                continue;
+            }
+            const ExprBCSpec* hit = nullptr;
+            for (const ExprBCSpec& e : exprSpecs)
+            {
+                if (e.patch == patches[pi].name)
+                {
+                    hit = &e;
+                }
+            }
+            if (!hit)
+            {
+                throw std::runtime_error(
+                    "brae interFoam: p_rgh patch `" + patches[pi].name + "` is " + entry->type + " from an entry that is "
+                    "not keyed by the patch's own name (a pattern or a group); the expressions are read from the patch's "
+                    "own entry only.");
+            }
+            InterFields::ExprPatch e;
+            e.spec = *hit;
+            e.plan = exprPatchPlan(*hit, "brae interFoam");
+            f.exprPrgh.emplace_back(pi, std::move(e));
+        }
     }
     // the dictionary constructors' valueFraction, read by the coefficients until the first updateCoeffs
     seedFreestreamValueFraction(f.p_rgh.boundary);
@@ -2064,6 +2189,26 @@ InterFields buildInterFields(const std::string&          caseDir,
                 throw std::runtime_error("brae interFoam: a syringePressure or plenumPressure p_rgh patch on a moving or "
                                          "adaptive mesh is not ported (its state is integrated from phi, whose relative "
                                          "form there is not verified).");
+            }
+            // ...and U10's prghPressure, prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure, whose
+            // g & Cf is formed on the patch's face centres as the factory built it, where OpenFOAM's updateCoeffs
+            // reads patch().Cf() as it moves: not verified
+            if (b->isPrghPressureFamily())
+            {
+                throw std::runtime_error("brae interFoam: a prghPressure, prghTotalPressure, alphaFixedPressure or "
+                                         "phaseHydrostaticPressure p_rgh patch on a moving or adaptive mesh is not ported "
+                                         "(g & Cf on the moving face centres is not verified).");
+            }
+        }
+        // ...and a moving contact angle, whose angle is told before each curvature pass of a step: the pass a mesh
+        // motion or a refinement makes (inter_driver_cpp.cu, inter_amr_cpp.cu) would read the last step's
+        for (const auto& b : f.alpha1.boundary)
+        {
+            if (b->contactAngleNeedsTelling())
+            {
+                throw std::runtime_error("brae interFoam: a dynamicAlphaContactAngle or timeVaryingAlphaContactAngle "
+                                         "alpha patch on a moving or adaptive mesh is not ported (the curvature pass of "
+                                         "the mesh change would read the angle told for the previous step).");
             }
         }
     }
@@ -2629,7 +2774,19 @@ InterFields buildInterFields(const std::string&          caseDir,
     }
 
     // interfaceProperties' CONSTRUCTOR calls calculateK (interfaceProperties.C:196-210). That first
-    // pass is what leaves alpha's wall gradient non-zero for the second one to build on.
+    // pass is what leaves alpha's wall gradient non-zero for the second one to build on. A moving contact angle reads
+    // U as read and the start time there. Only then is the start directory's name read as a time: a case that carries
+    // no such angle may start from a directory that is not one (interfoam_createfields_vs_openfoam's fixture,
+    // brae_test_restart_index, where startTimeOf throws).
+    bool anyMovingAngle = false;
+    for (const auto& ap : f.alpha1.boundary)
+    {
+        anyMovingAngle = anyMovingAngle || ap->contactAngleNeedsTelling();
+    }
+    if (anyMovingAngle)
+    {
+        tellContactAngles(f, patches, startTimeOf(startDir));
+    }
     interfaceProps::calculateK(f.alpha1, f.interface, m, g, patches, false, f.nHatf, f.K);
 
     // rhoPhi AS createFields.H:59-71 BUILDS IT: fvc::interpolate(rho)*phi, from the phi as it was read --

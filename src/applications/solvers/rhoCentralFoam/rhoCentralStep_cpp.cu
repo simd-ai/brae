@@ -55,6 +55,31 @@ void updatePressureInletOutletVelocity(GeometricField<vector>& U, const std::vec
     }
 }
 
+// permeableAlphaPressureInletOutletVelocity (`alpha none`), the same update: refValue (phi/(rho_b*magSf))*n and
+// valueFraction neg(phi) on this step's MASS flux (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:140-158).
+// rho_b is rho's patch field as :288 left it the step before (the start's psi_b*p_b first): rho is `calculated`
+// (createFields.H:27-37, thermo.rho()), so :224's solve does not move it before :232. The device arm runs
+// permeableVelocityKernel (rhoCentralStep.cu).
+void updatePermeableAlphaVelocity(
+    GeometricField<vector>& U,
+    const std::vector<scalar>& phiB,
+    const std::vector<scalar>& rhoB,
+    const Case& cs)
+{
+    std::size_t k0 = 0;
+    for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
+    {
+        const std::size_t n = static_cast<std::size_t>(cs.patches[pi].size);
+        auto* b = dynamic_cast<PermeableAlphaPressureInletOutletVelocityPatchField*>(U.boundary[pi].get());
+        if (b)
+        {
+            b->updateFromMassFlux(std::vector<scalar>(phiB.begin() + k0, phiB.begin() + k0 + n),
+                                  std::vector<scalar>(rhoB.begin() + k0, rhoB.begin() + k0 + n));
+        }
+        k0 += n;
+    }
+}
+
 class HostArm final : public Arm
 {
 public:
@@ -135,6 +160,10 @@ public:
         if (cs.ioT) switchInletOutlet(pf_.T, *phiSwitch, cs);
         if (cs.ioP) switchInletOutlet(pf_.p, *phiSwitch, cs);
         if (cs.piovU) updatePressureInletOutletVelocity(pf_.U, f.phiB, s.U, cs);
+        if (!cs.permFaces.empty())
+        {
+            updatePermeableAlphaVelocity(pf_.U, f.phiB, s.rhoB, cs);
+        }
         evaluatePatches(pf_.U, s.U, cs, s.UB);       // :232
         for (label k = 0; k < cs.nB; ++k)            // ...a transform face in OpenFOAM's arithmetic, as the device's
             if (cs.bUTransform[k])

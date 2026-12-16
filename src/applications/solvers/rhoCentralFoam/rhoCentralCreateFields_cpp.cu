@@ -144,8 +144,12 @@ State createFields(const Case& cs, PatchFields& pf, int control)
             // value from the start, as before.
             static const bool heldEvaluated = std::getenv("BRAE_CONTROL_START_VALUE_EVALUATED") != nullptr;
             const bool heldToEvaluate = !heldEvaluated && pf.U.boundary[pi]->keepsFileValue();
+            // permeableAlphaPressureInletOutletVelocity too: its dictionary constructor reads `value` MUST_READ and
+            // seeds refValue 0, valueFraction 1 without evaluating (pressurePermeableAlphaInletOutletVelocity
+            // FvPatchVectorField.C:86-90); brae's mixed would evaluate those to 0
             const bool keepsFileValue = d && d->hasValue
                                      && (d->type == "rotatingWallVelocity" || d->type == "uniformNormalFixedValue"
+                                      || d->type == "permeableAlphaPressureInletOutletVelocity"
                                       || heldToEvaluate);
             if (keepsFileValue)
                 for (label i = 0; i < p.size; ++i)

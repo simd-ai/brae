@@ -6,7 +6,7 @@
 
 #include "fv_patch.cuh"                // FvPatch
 #include "device_simple_foam.cuh"      // DeviceSimpleSolver + DeviceSimpleControls
-#include "coded_patch_entries.cuh"     // readPatchDicts: a coded patch's entries as text
+#include "coded_bc_specs.cuh"         // CodedBCSpec, parseCodedBCs, mixedStateWriteEntry (shared with interFoam and rhoCentralFoam)
 #include "foam_field_writer.cuh"       // writeFieldValue, formatFoamValue: the codedMixed state entries
 
 #include <cctype>
@@ -24,55 +24,6 @@
 
 namespace brae {
 
-// A coded (codedFixedValue / codedMixed) patch parsed from a field file: the patch name, the `code #{ ... #}` body, the
-// kernel `name`, and whether it is a mixed (Robin) BC (the snippet also sets valueFraction `vf`).
-struct CodedBCSpec { std::string patch, code, name; bool mixed = false; };
-
-// Scan a field file's boundaryField for codedFixedValue / codedMixed patches, extracting each patch's code snippet +
-// name, from the patch's own top-level entries (coded_patch_entries.cuh). This took the FIRST `#{` in the patch for
-// its code and the first "name" anywhere in it for its name: a `codeInclude #{ ... #}` written before `code` became
-// the snippet, and a snippet mentioning a name gave the kernel a piece of it. Refused by name: a condition without an
-// inline `code`, whose code OpenFOAM reads from system/codeDict (codedFixedValueFvPatchField.C:72-83,
-// codedMixedFvPatchField.C:72-83), which brae does not read -- it compiled an empty body before; and `localCode`, which
-// OpenFOAM compiles into the library beside the snippet (fixedValueFvPatchFieldTemplate.C and
-// mixedFvPatchFieldTemplate.C, `${localCode}`) and NVRTC never sees. Empty if none.
-inline std::vector<CodedBCSpec> parseCodedBCs(const std::string& fieldPath)
-{
-    std::vector<CodedBCSpec> out;
-    for (const CodedPatchDict& d : readPatchDicts(fieldPath))
-    {
-        const std::string* type = d.find("type");
-        if (!type || (*type != "codedFixedValue" && *type != "codedMixed"))
-        {
-            continue;
-        }
-        CodedBCSpec s;
-        s.patch = d.key;
-        s.mixed = (*type == "codedMixed");
-        s.name = codedName(d);
-        const std::string* code = d.find("code");
-        if (!code || !verbatimBody(*code, s.code))
-        {
-            throw std::runtime_error("brae: " + *type + " patch '" + d.key + "' in " + fieldPath + " has no inline `code`; "
-                                     "OpenFOAM then reads it from system/codeDict (" + *type + "FvPatchField.C:72-83, "
-                                     "codeDict()), which brae does not read. Refusing rather than compiling an empty "
-                                     "snippet.");
-        }
-        if (d.find("localCode"))
-        {
-            throw std::runtime_error("brae: " + *type + " patch '" + d.key + "' in " + fieldPath + " has `localCode`, which "
-                                     "OpenFOAM compiles into the condition's library beside the snippet; brae compiles the "
-                                     "snippet alone on the device (NVRTC). Refusing rather than dropping it.");
-        }
-        if (s.name.empty())
-        {
-            s.name = "coded_" + s.patch;
-        }
-        out.push_back(std::move(s));
-    }
-    return out;
-}
-
 // The codedMixed patches' state on one field, as the writer's `extra` entries: refValue, refGradient, valueFraction and
 // source, which mixedFvPatchField::write emits before the value (mixedFvPatchField.C:314-323; codedMixedFvPatchField.C:
 // 315-321 writes the parent's entries). A restart's mixed constructor builds the patch from the first three and
@@ -88,54 +39,7 @@ inline std::map<std::string, std::string> codedMixedWriteEntries(
     std::map<std::string, std::string> out;
     for (const DeviceSimpleSolver::CodedMixedState& st : solver.codedMixedState(target))
     {
-        auto field = [&](const std::vector<scalar>& flat, int comps)
-        {
-            std::vector<T> v(flat.size() / static_cast<std::size_t>(comps));
-            for (std::size_t i = 0; i < v.size(); ++i)
-            {
-                if constexpr (std::is_same_v<T, vector>)
-                {
-                    v[i] = vector{flat[3 * i], flat[3 * i + 1], flat[3 * i + 2]};
-                }
-                else
-                {
-                    v[i] = flat[i];
-                }
-            }
-            return v;
-        };
-        // Field::writeEntry's choice: `uniform` when every element is equal
-        auto equal = [](const auto& a, const auto& b)
-        {
-            if constexpr (std::is_same_v<std::decay_t<decltype(a)>, vector>)
-            {
-                return a.x == b.x && a.y == b.y && a.z == b.z;
-            }
-            else
-            {
-                return a == b;
-            }
-        };
-        auto entry = [&](std::ostream& os, const char* key, const auto& v)
-        {
-            bool uniform = !v.empty();
-            for (const auto& x : v)
-            {
-                uniform = uniform && equal(x, v.front());
-            }
-            os << "        " << key << std::string(16 - std::string(key).size(), ' ');
-            using E = typename std::decay_t<decltype(v)>::value_type;
-            writeFieldValue(os, uniform, uniform ? v.front() : E{}, v);
-        };
-        std::ostringstream os;
-        os << std::setprecision(precision);
-        entry(os, "refValue", field(st.refValue, st.comps));
-        entry(os, "refGradient", field(st.refGrad, st.comps));
-        entry(os, "valueFraction", st.valueFraction);
-        os << "        source          uniform ";
-        formatFoamValue(os, T{});
-        os << ";\n";
-        out[st.patch] = os.str();
+        out[st.patch] = mixedStateWriteEntry<T>(st.refValue, st.refGrad, st.valueFraction, st.comps, precision);
     }
     return out;
 }

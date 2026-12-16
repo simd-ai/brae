@@ -399,6 +399,10 @@ struct PressureStepInput
     // rho's PATCH values, which totalPressure reads -- see updatePressurePatchesFromVelocity. Required
     // when p_rgh carries a totalPressure patch, and refused by name when it is missing there.
     const std::vector<std::vector<scalar>>* rhoBnd = nullptr;
+    // g and ghRef (readGravitationalAcceleration.H, gh.H), which prghPressure, prghTotalPressure, alphaFixedPressure and
+    // phaseHydrostaticPressure read at every assembly -- see updatePrghFamily. Null refuses such a patch.
+    const vector* gravity = nullptr;
+    scalar ghRef = 0;
     // the mixture's LAMINAR nu on every patch -- turbulence->nu(patchi), which a porousBafflePressure
     // reads at the pressure assembly. Null where no patch is one.
     const std::vector<std::vector<scalar>>* nuBnd = nullptr;
@@ -501,6 +505,20 @@ void updatePressureFamilyState(
     GeometricField<scalar>& p_rgh,
     const GeometricField<vector>& U,
     const SurfaceScalarField& phi,
+    const std::vector<FvPatch>& patches);
+
+// U10's p_rgh conditions in the same constructor: prghPressure's, prghTotalPressure's and alphaFixedPressure's p_rgh
+// from rho's patch values, phi's and U's as they stand, g and ghRef (prghPressureFvPatchScalarField.C:136-162,
+// prghTotalPressureFvPatchScalarField.C:142-179, alphaFixedPressureFvPatchScalarField.C:133-148), and
+// phaseHydrostaticPressure's blend from the phase fraction it was told (phaseHydrostaticPressureFvPatchScalarField.C:
+// 130-153)
+void updatePrghFamily(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<std::vector<scalar>>* rhoBnd,
+    const vector* gravity,
+    scalar ghRef,
     const std::vector<FvPatch>& patches);
 
 // One pass of pEqn.H. p_rgh, U and phi are all updated in place; `p` is (re)built at the end.

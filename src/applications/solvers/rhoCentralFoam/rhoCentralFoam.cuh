@@ -29,6 +29,14 @@ public:
     // the state syringePressure and plenumPressure carry, as their write() emits it, per p patch (ams; plenumDensity and
     // plenumTemperature); an arm that carries none returns none
     virtual std::map<std::string, std::string> pressureFamilyEntries(int /*precision*/) const { return {}; }
+    // the codedMixed (U, p) and exprMixed (p) patches' state, as mixedFvPatchField::write emits it before the value
+    // (refValue, refGradient, valueFraction, source), per patch of `field`; an arm that carries none returns none
+    virtual std::map<std::string, std::string> mixedStateEntries(
+        const std::string& /*field*/,
+        int /*precision*/) const
+    {
+        return {};
+    }
     // the reports of the steps since the last flush, in step order
     virtual std::vector<StepReport> flush() = 0;
     virtual int pending() const = 0;

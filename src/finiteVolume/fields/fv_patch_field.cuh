@@ -236,6 +236,19 @@ public:
     // second contact-angle model (dynamic, temperature-dependent) is a new return value here and not
     // a new branch at every call site.
     virtual scalar contactAngleTheta0() const { return scalar(-1); }
+    // ...and its angle in degrees on every face, which correctContactAngle asks for at every curvature pass
+    // (alphaContactAngleTwoPhaseFvPatchScalarField::theta, interfaceProperties.C:72-75): theta0 on every face of a
+    // constant angle. A moving one reads what the driver told it before the pass: U on the patch and in its face
+    // cells, and the time.
+    virtual std::vector<scalar> contactAngleThetaDeg(const std::vector<vector>& nHatp) const
+    {
+        return std::vector<scalar>(nHatp.size(), contactAngleTheta0());
+    }
+    virtual bool contactAngleNeedsTelling() const { return false; }
+    virtual void tellContactAngle(
+        const std::vector<vector>&,
+        const std::vector<vector>&,
+        scalar) {}
     // DOES evaluate() REPEAT: called again on the same cells, with the same flux told and nothing else told in
     // between, does it leave the value and the state the first call left? True for a class whose evaluate is a
     // function of the cells and of what the patch was told. FALSE BY DEFAULT -- a class nobody has answered for
@@ -554,6 +567,22 @@ public:
         const std::vector<scalar>&,
         const std::vector<vector>&,
         const std::vector<scalar>&) {}
+    // prghPressure, prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure: the updateCoeffs the
+    // fvMatrix constructor runs at every p_rgh assembly (fvMatrix.C:396), from rho's, phi's and U's patch values as
+    // they stand there, g and ghRef. The driver calls it there.
+    virtual bool isPrghPressureFamily() const { return false; }
+    virtual void updatePrghPressure(
+        const std::vector<scalar>&,
+        const std::vector<scalar>&,
+        const std::vector<vector>&,
+        const vector&,
+        scalar)
+    {
+        throw std::runtime_error("brae: updatePrghPressure on a patch that is not a p_rgh pressure condition.");
+    }
+    // interstitialInletVelocity: a fixedValue the driver refreshes where OpenFOAM's updateCoeffs runs, from the
+    // named phase field's stored patch values (updateFromAlphaPatch, as variableHeightFlowRateInletVelocity's)
+    virtual bool isInterstitialInletVelocity() const { return false; }
 
     // turbulentIntensityKineticEnergyInlet / turbulentMixingLengthDissipationRateInlet: which one, and
     // its coefficient (the intensity, or the mixing length). Exposed for the same reason
@@ -1879,14 +1908,15 @@ public:
         bool hasGradient,
         bool gradientUniform,
         scalar gradientValue,
-        const std::vector<scalar>& gradientValues)
+        const std::vector<scalar>& gradientValues,
+        const std::string& typeName = "constantAlphaContactAngle")
         : FixedGradientPatchField<scalar>(
               p,
               hasGradient ? gradientUniform : true,
               hasGradient ? gradientValue : scalar(0),
               hasGradient ? gradientValues : std::vector<scalar>{}),
           theta0_(theta0Deg),
-          limit_(parseLimit(limitWord, p.name))
+          limit_(parseLimit(limitWord, p.name, typeName))
     {
         this->value_.assign(static_cast<std::size_t>(p.size), scalar(0));
     }
@@ -1929,14 +1959,17 @@ public:
     }
 
 private:
-    static Limit parseLimit(const std::string& w, const std::string& patchName)
+    static Limit parseLimit(
+        const std::string& w,
+        const std::string& patchName,
+        const std::string& typeName)
     {
         // `limit` has no default: limitControlNames_.get("limit", dict)
         // (alphaContactAngleTwoPhaseFvPatchScalarField.C:71). A missing one ran as `none`.
         if (w.empty())
         {
             throw std::runtime_error(
-                "brae: patch '" + patchName + "' is constantAlphaContactAngle and has no `limit`. OpenFOAM reads "
+                "brae: patch '" + patchName + "' is " + typeName + " and has no `limit`. OpenFOAM reads "
                 "it with no default (alphaContactAngleTwoPhaseFvPatchScalarField.C:71) and stops; it is one of "
                 "none, gradient, zeroGradient, alpha.");
         }
@@ -1957,7 +1990,7 @@ private:
             return Limit::alpha;
         }
         throw std::runtime_error(
-            "brae: patch '" + patchName + "' is constantAlphaContactAngle with `limit " + w +
+            "brae: patch '" + patchName + "' is " + typeName + " with `limit " + w +
             "`, which is not one of none/gradient/zeroGradient/alpha.");
     }
 
@@ -1965,6 +1998,186 @@ private:
     Limit  limit_;
     // the dictionary constructor's evaluate has run -- see evaluate()
     bool   constructed_ = false;
+};
+
+// THE MOVING CONTACT ANGLES: alphaContactAngleTwoPhase's limit and gradient, as constantAlphaContactAngle's, with an
+// angle of their own that interfaceProperties' correctContactAngle asks for at every curvature pass,
+// acap.theta(U_.boundaryField()[patchi], nHatp) with nHatp the interface normal on the patch before the correction
+// (interfaceProperties.C:72-75). What they read is told by the driver before every pass (tellContactAngle): U on the
+// patch and in its face cells, and the time. contactAngleTheta0() stays the static angle, which is what the drivers
+// ask it for: whether the patch IS a contact angle.
+// CONTROL BRAE_CONTROL_CONTACT_ANGLE_STATIC=1: the static angle on every face (theta0, thetaT0), the rows' wrong form
+
+// dynamicAlphaContactAngle (OF dynamicAlphaContactAngleFvPatchScalarField): theta0 + (thetaA - thetaR)*tanh(uwall/
+// uTheta) on each face, uwall the face cells' velocity relative to the wall, in the wall's plane, along the interface
+// normal's projection on it; theta0 alone where uTheta < SMALL (.C:117-146). theta0, uTheta, thetaA and thetaR are
+// read with no default (.C:75-78).
+class DynamicAlphaContactAnglePatchField : public ConstantAlphaContactAnglePatchField
+{
+public:
+    DynamicAlphaContactAnglePatchField(
+        const FvPatch& p,
+        scalar theta0Deg,
+        scalar uTheta,
+        scalar thetaADeg,
+        scalar thetaRDeg,
+        const std::string& limitWord,
+        bool hasGradient,
+        bool gradientUniform,
+        scalar gradientValue,
+        const std::vector<scalar>& gradientValues)
+        : ConstantAlphaContactAnglePatchField(
+              p,
+              theta0Deg,
+              limitWord,
+              hasGradient,
+              gradientUniform,
+              gradientValue,
+              gradientValues,
+              "dynamicAlphaContactAngle"),
+          uTheta_(uTheta),
+          thetaA_(thetaADeg),
+          thetaR_(thetaRDeg)
+    {
+    }
+    bool contactAngleNeedsTelling() const override { return true; }
+    void tellContactAngle(
+        const std::vector<vector>& Up,
+        const std::vector<vector>& Uc,
+        scalar) override
+    {
+        Up_ = Up;
+        Uc_ = Uc;
+    }
+    std::vector<scalar> contactAngleThetaDeg(const std::vector<vector>& nHatp) const override
+    {
+        static const bool held = std::getenv("BRAE_CONTROL_CONTACT_ANGLE_STATIC") != nullptr;
+        const std::size_t n = nHatp.size();
+        const scalar theta0 = this->contactAngleTheta0();
+        // OpenFOAM's SMALL in double precision (doubleScalar.H)
+        const scalar small = scalar(1e-15);
+        if (held || uTheta_ < small)
+        {
+            return std::vector<scalar>(n, theta0);
+        }
+        if (Up_.size() < n || Uc_.size() < n || this->patch_.nf.size() < n)
+        {
+            throw std::runtime_error("brae: dynamicAlphaContactAngle on patch '" + this->patch_.name + "' was not told "
+                                     "U on the patch and in its face cells before the curvature pass.");
+        }
+        std::vector<scalar> theta(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const vector& nf = this->patch_.nf[i];
+            // Uwall = Up.patchInternalField() - Up; Uwall -= (nf & Uwall)*nf
+            vector Uw{Uc_[i].x - Up_[i].x, Uc_[i].y - Up_[i].y, Uc_[i].z - Up_[i].z};
+            const scalar nU = nf.x*Uw.x + nf.y*Uw.y + nf.z*Uw.z;
+            Uw = vector{Uw.x - nU*nf.x, Uw.y - nU*nf.y, Uw.z - nU*nf.z};
+            // nWall = nHat - (nf & nHat)*nf; nWall /= (mag(nWall) + SMALL)
+            const vector& nh = nHatp[i];
+            const scalar nN = nf.x*nh.x + nf.y*nh.y + nf.z*nh.z;
+            vector nW{nh.x - nN*nf.x, nh.y - nN*nf.y, nh.z - nN*nf.z};
+            const scalar d = std::sqrt(nW.x*nW.x + nW.y*nW.y + nW.z*nW.z) + small;
+            nW = vector{nW.x/d, nW.y/d, nW.z/d};
+            const scalar uwall = nW.x*Uw.x + nW.y*Uw.y + nW.z*Uw.z;
+            theta[i] = theta0 + (thetaA_ - thetaR_)*std::tanh(uwall/uTheta_);
+        }
+        return theta;
+    }
+    scalar uTheta() const { return uTheta_; }
+    scalar thetaA() const { return thetaA_; }
+    scalar thetaR() const { return thetaR_; }
+
+private:
+    scalar uTheta_;
+    scalar thetaA_;
+    scalar thetaR_;
+    std::vector<vector> Up_;
+    std::vector<vector> Uc_;
+};
+
+// timeVaryingAlphaContactAngle (OF timeVaryingAlphaContactAngleFvPatchScalarField): thetaT0 before t0, thetaTe after
+// te, and thetaT0 + (t - t0)*(thetaTe - thetaT0)/(te - t0) between, t the time's value (.C:104-128). t0, thetaT0, te
+// and thetaTe are read with no default (.C:79-82). OpenFOAM's mapping constructor sets thetaTe_ from te_ (.C:65): a
+// mapped patch (fvMeshSubset, decomposePar, reconstructPar, mapFields) ramps to te in degrees there. No serial
+// interFoam run reaches that constructor (old-time levels take the copy constructor, .C:87-99, and a refinement maps
+// the patch in place, MapGeometricFields.H:128), so brae carries no mapped form of it.
+class TimeVaryingAlphaContactAnglePatchField : public ConstantAlphaContactAnglePatchField
+{
+public:
+    TimeVaryingAlphaContactAnglePatchField(
+        const FvPatch& p,
+        scalar t0,
+        scalar thetaT0Deg,
+        scalar te,
+        scalar thetaTeDeg,
+        const std::string& limitWord,
+        bool hasGradient,
+        bool gradientUniform,
+        scalar gradientValue,
+        const std::vector<scalar>& gradientValues)
+        : ConstantAlphaContactAnglePatchField(
+              p,
+              thetaT0Deg,
+              limitWord,
+              hasGradient,
+              gradientUniform,
+              gradientValue,
+              gradientValues,
+              "timeVaryingAlphaContactAngle"),
+          t0_(t0),
+          te_(te),
+          thetaTe_(thetaTeDeg)
+    {
+    }
+    bool contactAngleNeedsTelling() const override { return true; }
+    void tellContactAngle(
+        const std::vector<vector>&,
+        const std::vector<vector>&,
+        scalar time) override
+    {
+        time_ = time;
+        told_ = true;
+    }
+    std::vector<scalar> contactAngleThetaDeg(const std::vector<vector>& nHatp) const override
+    {
+        static const bool held = std::getenv("BRAE_CONTROL_CONTACT_ANGLE_STATIC") != nullptr;
+        const scalar thetaT0 = this->contactAngleTheta0();
+        if (held)
+        {
+            return std::vector<scalar>(nHatp.size(), thetaT0);
+        }
+        if (!told_)
+        {
+            throw std::runtime_error("brae: timeVaryingAlphaContactAngle on patch '" + this->patch_.name + "' was not "
+                                     "told the time before the curvature pass.");
+        }
+        const scalar t = time_;
+        scalar theta0 = thetaT0;
+        if (t < t0_)
+        {
+            theta0 = thetaT0;
+        }
+        else if (t > te_)
+        {
+            theta0 = thetaTe_;
+        }
+        else
+        {
+            theta0 = thetaT0 + (t - t0_)*(thetaTe_ - thetaT0)/(te_ - t0_);
+        }
+        return std::vector<scalar>(nHatp.size(), theta0);
+    }
+    scalar t0() const { return t0_; }
+    scalar te() const { return te_; }
+    scalar thetaTe() const { return thetaTe_; }
+
+private:
+    scalar t0_;
+    scalar te_;
+    scalar thetaTe_;
+    scalar time_ = 0;
+    bool told_ = false;
 };
 
 class FixedFluxPressurePatchField : public FixedGradientPatchField<scalar>
@@ -3807,6 +4020,10 @@ public:
         MixedPatchField<vector>::autoMap(pm, internal);
         mapFieldThrough(phi_, pm, scalar(0));
         if (!alpha_.empty()) mapFieldThrough(alpha_, pm, scalar(0));
+        if (!rho_.empty())
+        {
+            mapFieldThrough(rho_, pm, scalar(0));
+        }
         // NO rebuild() HERE, for the reason given on variableHeightFlowRate: OpenFOAM's post-map
         // coefficients are the mapped ones, and its updateCoeffs runs at the next assembly.
     }
@@ -3842,6 +4059,23 @@ public:
         alpha_ = alphap;
         rebuild();
     }
+    // The MASS-flux form, for a solver whose phi is one (rhoCentralFoam): refValue (phi/(rho*magSf))*n with rho's
+    // PATCH field as the solver holds it at this update (the .C's dimMass/dimTime branch, :142-147). Not reached
+    // through updateFromFlux, which interFoam calls with its volumetric flux, nor through updateFromDensity, which
+    // interFoam calls on every U patch for flowRateInletVelocity; the caller names this class.
+    void updateFromMassFlux(
+        const std::vector<scalar>& phip,
+        const std::vector<scalar>& rhop)
+    {
+        if (rhop.size() != phip.size())
+        {
+            throw std::runtime_error("brae: permeableAlphaPressureInletOutletVelocity on patch " + this->patch_.name
+                                     + ": the mass flux and rho's patch values are not one per face each.");
+        }
+        rho_ = rhop;
+        phi_ = phip;
+        rebuild();
+    }
 
 private:
     void rebuild()
@@ -3849,12 +4083,17 @@ private:
         const std::size_t n = static_cast<std::size_t>(this->patch_.size);
         const bool withAlpha = alphaName_ != "none";
         if (phi_.size() < n || (withAlpha && alpha_.size() < n)) return;
+        // CONTROL BRAE_CONTROL_PERMEABLE_RHO_DROPPED=1: a mass flux taken as the volumetric one, phi/magSf (the
+        // .C's dimVolume/dimTime branch on the wrong flux) -- the one difference of the mass form
+        static const bool rhoDropped = std::getenv("BRAE_CONTROL_PERMEABLE_RHO_DROPPED") != nullptr;
+        const bool massFlux = !rho_.empty() && !rhoDropped;
         std::vector<vector> ref(n, vector{0, 0, 0});
         std::vector<scalar> vf(n, scalar(0));
         for (std::size_t i = 0; i < n; ++i)
         {
             const label f = static_cast<label>(i);
-            ref[i] = this->patch_.nf[f] * (phi_[i] / this->patch_.magSf[f]);
+            const scalar un = massFlux ? phi_[i] / (rho_[i] * this->patch_.magSf[f]) : phi_[i] / this->patch_.magSf[f];
+            ref[i] = this->patch_.nf[f] * un;
             vf[i] = (phi_[i] < scalar(0)) ? scalar(1) : scalar(0);
             if (withAlpha)
             {
@@ -3874,6 +4113,8 @@ private:
     scalar alphaMin_;
     std::vector<scalar> phi_;
     std::vector<scalar> alpha_;
+    // rho's patch values of the mass-flux form (updateFromMassFlux); empty under a volumetric flux
+    std::vector<scalar> rho_;
 };
 
 // THE PRESSURE-DRIVEN VELOCITY INLETS: the velocity a face takes from the flux the pressure solve leaves there.
@@ -4525,7 +4766,10 @@ public:
     }
     void updateSnGrad(const std::vector<scalar>& g) override
     {
-        this->setRefGrad(g);
+        // CONTROL BRAE_CONTROL_PRGH_PERMEABLE_GRADIENT_ZERO=1: refGrad left at the constructor's 0, the gradient
+        // constrainPressure hands it dropped -- without `alpha` (valueFraction 0, .C:74-76) the whole of the condition
+        static const bool gradientZero = std::getenv("BRAE_CONTROL_PRGH_PERMEABLE_GRADIENT_ZERO") != nullptr;
+        this->setRefGrad(gradientZero ? std::vector<scalar>(g.size(), scalar(0)) : g);
         everUpdated_ = true;
     }
 
@@ -4535,6 +4779,246 @@ private:
     scalar alphaMin_;
     std::vector<scalar> alpha_;
     bool everUpdated_ = false;
+};
+
+// prghPressure, prghTotalPressure and alphaFixedPressure: a fixedValue whose updateCoeffs turns a pressure into p_rgh
+// at the patch, from rho's patch values as they stand there:
+//   prghPressure        p  - rho_p*((g & Cf) - ghRef)                                (prghPressureFvPatchScalarField.C:136-162)
+//   prghTotalPressure   p0 - 0.5*rho_p*neg(phi_p)*magSqr(U_p) - rho_p*((g & Cf) - ghRef)
+//                                                                                    (prghTotalPressureFvPatchScalarField.C:142-179)
+//   alphaFixedPressure  p  - rho_p*(g & Cf), no ghRef                    (alphaFixedPressureFvPatchScalarField.C:133-148)
+// ghRef is g & (cmptMag(g)/mag(g))*hRef (prghPressureFvPatchScalarField.C:152-157), the case's. The dictionary
+// constructors read p (p0) as a scalarField and the `value`, or take p (p0) without one (prghPressure...C:59-65,
+// prghTotalPressure...C:62-68, alphaFixedPressure...C:73-79), so the file's value stands until the first update, which
+// the fvMatrix constructor runs at every p_rgh assembly (fvMatrix.C:396). The driver calls updatePrghPressure there.
+// CONTROL BRAE_CONTROL_PRGH_GH_DROPPED=1: the rho*gh term left out (the rows' wrong forms fixedValue and totalPressure)
+class PrghFixedPressurePatchField : public FixedValuePatchField<scalar>
+{
+public:
+    enum class Form
+    {
+        Prgh,
+        PrghTotal,
+        AlphaFixed
+    };
+
+    PrghFixedPressurePatchField(
+        const FvPatch& p,
+        Form form,
+        std::vector<scalar> pRef,
+        std::vector<scalar> fileValue)
+        : FixedValuePatchField<scalar>(
+              p,
+              false,
+              scalar(0),
+              fileValue.size() == static_cast<std::size_t>(p.size) ? fileValue : pRef),
+          form_(form),
+          p_(std::move(pRef))
+    {
+    }
+    bool isPrghPressureFamily() const override { return true; }
+    Form form() const { return form_; }
+
+    void updatePrghPressure(
+        const std::vector<scalar>& rhop,
+        const std::vector<scalar>& phip,
+        const std::vector<vector>& Up,
+        const vector& g,
+        scalar ghRef) override
+    {
+        static const bool ghDropped = std::getenv("BRAE_CONTROL_PRGH_GH_DROPPED") != nullptr;
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        const bool total = form_ == Form::PrghTotal;
+        if (rhop.size() < n || p_.size() < n || (total && (phip.size() < n || Up.size() < n)))
+        {
+            throw std::runtime_error("brae: p_rgh patch '" + this->patch_.name + "' needs rho's patch values"
+                                     + std::string(total ? ", phi and U" : "") + " on every face; it was handed fewer.");
+        }
+        std::vector<scalar> v(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const vector& c = this->patch_.Cf[i];
+            const scalar gCf = g.x*c.x + g.y*c.y + g.z*c.z;
+            const scalar gh = ghDropped ? scalar(0) : (form_ == Form::AlphaFixed ? gCf : gCf - ghRef);
+            if (total)
+            {
+                const scalar inflow = (phip[i] < scalar(0)) ? scalar(1) : scalar(0);
+                const scalar magSqrU = Up[i].x*Up[i].x + Up[i].y*Up[i].y + Up[i].z*Up[i].z;
+                v[i] = p_[i] - scalar(0.5)*rhop[i]*inflow*magSqrU - rhop[i]*gh;
+            }
+            else
+            {
+                v[i] = p_[i] - rhop[i]*gh;
+            }
+        }
+        this->setStoredValues(std::move(v));
+    }
+
+    // p (p0) is mapped with the field (prghPressureFvPatchScalarField.C:118-131 autoMap/rmap), and written (:165-171)
+    std::vector<scalar> mappedP0() const override { return p_; }
+    void setMappedP0(const std::vector<scalar>& v) override { p_ = v; }
+    bool autoMapComplete() const override { return true; }
+    void autoMap(const FvPatchFieldMapping& pm, const std::vector<scalar>& internal) override
+    {
+        FixedValuePatchField<scalar>::autoMap(pm, internal);
+        mapFieldThrough(p_, pm, scalar(0));
+    }
+
+private:
+    Form form_;
+    std::vector<scalar> p_;
+};
+
+// phaseHydrostaticPressure (OF phaseHydrostaticPressureFvPatchScalarField): a mixed condition whose updateCoeffs sets
+//     valueFraction = clamp(alpha_p, 0, 1)
+//     refValue      = pRefValue + rho*((g & Cf) - (g & pRefPoint))
+// (.C:130-153), alpha the field its `phaseFraction` names (default `alpha`, .C:66), its stored patch values, and rho
+// the condition's own constant. The dictionary constructor sets refValue to pRefValue, refGrad 0 and valueFraction 0,
+// and the value is the file's or, without one, refValue (.C:71-81). The driver tells it the phase fraction
+// (pushAlphaToPatches) and calls updatePrghPressure at every p_rgh assembly, where the fvMatrix constructor runs
+// updateCoeffs (fvMatrix.C:396).
+// CONTROL BRAE_CONTROL_PHASE_HYDROSTATIC_FRACTION_ZERO=1: valueFraction left at 0, zeroGradient everywhere (the
+// row's wrong form)
+class PhaseHydrostaticPressurePatchField : public MixedPatchField<scalar>
+{
+public:
+    PhaseHydrostaticPressurePatchField(
+        const FvPatch& p,
+        std::string phaseFraction,
+        scalar rho,
+        scalar pRefValue,
+        const vector& pRefPoint,
+        std::vector<scalar> fileValue)
+        : MixedPatchField<scalar>(
+              p,
+              true,
+              pRefValue,
+              {},
+              false,
+              false,
+              fileValue.size() == static_cast<std::size_t>(p.size)
+                  ? fileValue
+                  : std::vector<scalar>(static_cast<std::size_t>(p.size), pRefValue)),
+          phaseFraction_(std::move(phaseFraction)),
+          rho_(rho),
+          pRefValue_(pRefValue),
+          pRefPoint_(pRefPoint)
+    {
+        // refGrad 0 is MixedPatchField's empty refGrad_
+        this->seedValueFraction(scalar(0));
+    }
+    bool isPrghPressureFamily() const override { return true; }
+    bool needsAlphaPatchValues() const override { return true; }
+    const std::string& alphaFieldName() const override { return phaseFraction_; }
+    void updateFromAlphaValues(const std::vector<scalar>& alphap) override { alpha_ = alphap; }
+
+    void updatePrghPressure(
+        const std::vector<scalar>&,
+        const std::vector<scalar>&,
+        const std::vector<vector>&,
+        const vector& g,
+        scalar) override
+    {
+        static const bool fractionZero = std::getenv("BRAE_CONTROL_PHASE_HYDROSTATIC_FRACTION_ZERO") != nullptr;
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (alpha_.size() < n)
+        {
+            throw std::runtime_error("brae: phaseHydrostaticPressure on patch '" + this->patch_.name + "' needs the "
+                                     "phase fraction `" + phaseFraction_ + "` on every face; it was told fewer.");
+        }
+        const scalar gRef = g.x*pRefPoint_.x + g.y*pRefPoint_.y + g.z*pRefPoint_.z;
+        std::vector<scalar> vf(n);
+        std::vector<scalar> ref(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const vector& c = this->patch_.Cf[i];
+            const scalar gCf = g.x*c.x + g.y*c.y + g.z*c.z;
+            vf[i] = fractionZero ? scalar(0) : std::fmin(std::fmax(alpha_[i], scalar(0)), scalar(1));
+            ref[i] = pRefValue_ + rho_*(gCf - gRef);
+        }
+        this->setValueFraction(std::move(vf));
+        this->setRefValues(std::move(ref));
+    }
+    const std::string& phaseFraction() const { return phaseFraction_; }
+    scalar rho() const { return rho_; }
+    scalar pRefValue() const { return pRefValue_; }
+    const vector& pRefPoint() const { return pRefPoint_; }
+
+    // OpenFOAM maps the mixed coefficients only (phaseHydrostaticPressureFvPatchScalarField.C has no autoMap); alpha_
+    // stands in for the lookup its updateCoeffs makes, so it is mapped with the faces
+    void autoMap(const FvPatchFieldMapping& pm, const std::vector<scalar>& internal) override
+    {
+        MixedPatchField<scalar>::autoMap(pm, internal);
+        if (!alpha_.empty())
+        {
+            mapFieldThrough(alpha_, pm, scalar(0));
+        }
+    }
+
+private:
+    std::string phaseFraction_;
+    scalar rho_;
+    scalar pRefValue_;
+    vector pRefPoint_;
+    std::vector<scalar> alpha_;
+};
+
+// interstitialInletVelocity (OF interstitialInletVelocityFvPatchVectorField): a fixedValue whose updateCoeffs sets
+// inletVelocity/alpha_p, alpha the field its `alpha` names (default `alpha`, .C:75), its stored patch values
+// (.C:131-142). The dictionary constructor reads the `value` (fixedValueFvPatchVectorField(p, iF, dict), .C:72), so
+// the file's value stands until U's first updateCoeffs, the momentum assembly (fvMatrix.C:396), and createPhi's flux
+// reads it. The driver calls updateFromAlphaPatch at every momentum assembly; U.correctBoundaryConditions() in between
+// finds the phase fraction unchanged, so the stored value is OpenFOAM's there too.
+// CONTROL BRAE_CONTROL_INTERSTITIAL_UNDIVIDED=1: inletVelocity, the division left out (the row's wrong form)
+class InterstitialInletVelocityPatchField : public FixedValuePatchField<vector>
+{
+public:
+    InterstitialInletVelocityPatchField(
+        const FvPatch& p,
+        std::vector<vector> inletVelocity,
+        std::string alphaName,
+        std::vector<vector> fileValue)
+        : FixedValuePatchField<vector>(p, false, vector{}, std::move(fileValue)),
+          inletVelocity_(std::move(inletVelocity)),
+          alphaName_(std::move(alphaName))
+    {
+    }
+    bool isInterstitialInletVelocity() const override { return true; }
+    const std::string& alphaFieldName() const override { return alphaName_; }
+    const std::vector<vector>& inletVelocity() const { return inletVelocity_; }
+
+    void updateFromAlphaPatch(
+        const std::vector<scalar>& alphap,
+        scalar) override
+    {
+        static const bool undivided = std::getenv("BRAE_CONTROL_INTERSTITIAL_UNDIVIDED") != nullptr;
+        const std::size_t n = static_cast<std::size_t>(this->patch_.size);
+        if (alphap.size() < n || inletVelocity_.size() < n)
+        {
+            throw std::runtime_error("brae: interstitialInletVelocity on patch '" + this->patch_.name + "' needs the "
+                                     "phase fraction `" + alphaName_ + "` on every face; it was given fewer.");
+        }
+        std::vector<vector> v(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const vector& u = inletVelocity_[i];
+            const scalar a = undivided ? scalar(1) : alphap[i];
+            v[i] = vector{u.x/a, u.y/a, u.z/a};
+        }
+        this->setStoredValues(std::move(v));
+    }
+
+    // inletVelocity is mapped with the field (.C:105-125 autoMap/rmap)
+    bool autoMapComplete() const override { return true; }
+    void autoMap(const FvPatchFieldMapping& pm, const std::vector<vector>& internal) override
+    {
+        FixedValuePatchField<vector>::autoMap(pm, internal);
+        mapFieldThrough(inletVelocity_, pm, vector{});
+    }
+
+private:
+    std::vector<vector> inletVelocity_;
+    std::string alphaName_;
 };
 
 // inletOutlet: flux-conditional mix (OF mixed, valueFraction = neg(phi), refValue = inletValue, refGrad = 0).
@@ -6338,7 +6822,11 @@ enum PressureFamilyCarried : unsigned
     carriesSyringePressure = 8u,
     // fixedJump, uniformJump and porousBafflePressure on a pair the driver does not couple on the host
     // (JumpPlaceholderPatchField): DeviceSimpleSolver carries their jump
-    carriesJumpCyclic = 16u
+    carriesJumpCyclic = 16u,
+    // U10's conditions that read the mixture's rho, the phase fraction or g at every update -- prghPressure,
+    // prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure on p_rgh, interstitialInletVelocity on U:
+    // interFoam's loops update them (updatePrghPressure, updateFromAlphaPatch); no other driver does
+    carriesPhaseConditions = 32u
 };
 
 inline unsigned& pressureFamilyCarried()
@@ -7743,6 +8231,9 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the heat-addition inlet on T
         "mappedMixed", "mappedMixedField", "mappedFixedInternalValue", "mappedFixedPushedInternalValue",
         "mappedVelocityFlux", "outletMappedUniformInletHeatAddition",
+        // interFoam's multiphase conditions of unit U10
+        "prghPressure", "prghTotalPressure", "alphaFixedPressure", "phaseHydrostaticPressure", "interstitialInletVelocity",
+        "dynamicAlphaContactAngle", "timeVaryingAlphaContactAngle",
     };
     return names;
 }
@@ -7896,6 +8387,40 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 d.contactTheta0,
                 d.contactLimit,
                 d.hasGradient && !gradientIgnored,
+                d.gradientUniform,
+                d.gradientUniformValue,
+                d.gradientValues);
+        }
+        // the moving contact angles (DynamicAlphaContactAnglePatchField, TimeVaryingAlphaContactAnglePatchField): their
+        // scalars read with dict.get<scalar>, no default (dynamicAlphaContactAngleFvPatchScalarField.C:75-78,
+        // timeVaryingAlphaContactAngleFvPatchScalarField.C:79-82), the limit and the gradient as the constant angle's
+        if (d.type == "dynamicAlphaContactAngle" || d.type == "timeVaryingAlphaContactAngle")
+        {
+            const std::string who = "brae: " + d.type + " on patch " + p.name + ": ";
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const std::string where = d.type + "FvPatchScalarField.C, no default";
+            if (d.type == "dynamicAlphaContactAngle")
+            {
+                return std::make_unique<DynamicAlphaContactAnglePatchField>(
+                    p,
+                    requiredScalarEntry(e, "theta0", who, where),
+                    requiredScalarEntry(e, "uTheta", who, where),
+                    requiredScalarEntry(e, "thetaA", who, where),
+                    requiredScalarEntry(e, "thetaR", who, where),
+                    d.contactLimit,
+                    d.hasGradient,
+                    d.gradientUniform,
+                    d.gradientUniformValue,
+                    d.gradientValues);
+            }
+            return std::make_unique<TimeVaryingAlphaContactAnglePatchField>(
+                p,
+                requiredScalarEntry(e, "t0", who, where),
+                requiredScalarEntry(e, "thetaT0", who, where),
+                requiredScalarEntry(e, "te", who, where),
+                requiredScalarEntry(e, "thetaTe", who, where),
+                d.contactLimit,
+                d.hasGradient,
                 d.gradientUniform,
                 d.gradientUniformValue,
                 d.gradientValues);
@@ -8887,6 +9412,182 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         else
         {
             throw std::runtime_error("brae: porousBafflePressure on patch " + p.name + " is a SCALAR condition.");
+        }
+    }
+    // U10: the p_rgh conditions that turn a pressure into p_rgh at the patch (PrghFixedPressurePatchField). p and p0 are
+    // scalarFields, `uniform` or `nonuniform` (Field.C:214-267); prghPressure and prghTotalPressure name rho (and U,
+    // phi) with defaults (prghPressureFvPatchScalarField.C:58, prghTotalPressureFvPatchScalarField.C:59-61);
+    // alphaFixedPressure looks up `rho` (alphaFixedPressureFvPatchScalarField.C:141). brae hands them interFoam's own.
+    if (d.type == "prghPressure" || d.type == "prghTotalPressure" || d.type == "alphaFixedPressure")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: " + d.type + " on patch " + p.name + ": ";
+            if (!(pressureFamilyCarried() & carriesPhaseConditions))
+            {
+                throw std::runtime_error(who + "it reads the mixture's rho and g at every update, which interFoam's "
+                                         "p_rgh carries and this solver does not.");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const std::vector<std::string> names = d.type == "prghTotalPressure"
+                                                 ? std::vector<std::string>{"rho", "U", "phi"}
+                                                 : (d.type == "prghPressure" ? std::vector<std::string>{"rho"}
+                                                                             : std::vector<std::string>{});
+            for (const std::string& k : names)
+            {
+                const std::vector<std::string>* w = literalEntry(e, k);
+                if (w && !(w->size() == 1 && (*w)[0] == k))
+                {
+                    throw std::runtime_error(who + "it names `" + k + "` other than `" + k + "`; brae hands it "
+                                             "interFoam's own " + k + " only.");
+                }
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            std::vector<scalar> pRef;
+            if (d.type == "prghTotalPressure")
+            {
+                if (!d.hasP0)
+                {
+                    throw std::runtime_error(who + "Required entry 'p0' missing (prghTotalPressureFvPatchScalarField.C:59).");
+                }
+                if (d.totalRefKey != "p0")
+                {
+                    throw std::runtime_error(who + "`p0` is not `uniform` or `nonuniform`: it is a scalarField, and "
+                                             "OpenFOAM stops on any other form (Field.C:214-267).");
+                }
+                pRef = d.inletUniform ? std::vector<scalar>(n, d.inletUniformValue) : d.inletValues;
+            }
+            else
+            {
+                if (d.prghPForm.empty())
+                {
+                    throw std::runtime_error(who + "Required entry 'p' missing (" + d.type + "FvPatchScalarField.C).");
+                }
+                if (d.prghPForm != "uniform" && d.prghPForm != "nonuniform")
+                {
+                    throw std::runtime_error(who + "`p` begins `" + d.prghPForm + "`: it is a scalarField, `uniform` or "
+                                             "`nonuniform`, and OpenFOAM stops on any other form (Field.C:214-267).");
+                }
+                pRef = d.prghPForm == "uniform" ? std::vector<scalar>(n, d.prghP)
+                                                : (d.prghPListUniform ? std::vector<scalar>(n, d.prghPListUniformValue)
+                                                                      : d.prghPList);
+            }
+            if (pRef.size() != n)
+            {
+                throw std::runtime_error(who + "its pressure has " + std::to_string(pRef.size()) + " values for "
+                                         + std::to_string(n) + " faces.");
+            }
+            std::vector<scalar> fileValue;
+            if (d.hasValue)
+            {
+                fileValue = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            }
+            const PrghFixedPressurePatchField::Form form =
+                d.type == "prghPressure" ? PrghFixedPressurePatchField::Form::Prgh
+                                         : (d.type == "prghTotalPressure" ? PrghFixedPressurePatchField::Form::PrghTotal
+                                                                          : PrghFixedPressurePatchField::Form::AlphaFixed);
+            return std::make_unique<PrghFixedPressurePatchField>(p, form, std::move(pRef), std::move(fileValue));
+        }
+        else
+        {
+            throw std::runtime_error("brae: " + d.type + " on patch " + p.name
+                                     + " is a PRESSURE condition and the field is not a scalar.");
+        }
+    }
+    // phaseHydrostaticPressure: phaseFraction (default `alpha`), rho, pRefValue and pRefPoint read with no default
+    // (phaseHydrostaticPressureFvPatchScalarField.C:66-69)
+    if (d.type == "phaseHydrostaticPressure")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: phaseHydrostaticPressure on patch " + p.name + ": ";
+            if (!(pressureFamilyCarried() & carriesPhaseConditions))
+            {
+                throw std::runtime_error(who + "it reads the phase fraction and g at every update, which interFoam's "
+                                         "p_rgh carries and this solver does not.");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const std::string where = "phaseHydrostaticPressureFvPatchScalarField.C:66-69";
+            const std::vector<std::string>* pf = literalEntry(e, "phaseFraction");
+            if (pf && pf->size() != 1)
+            {
+                throw std::runtime_error(who + "`phaseFraction` is not one word.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            std::vector<scalar> fileValue;
+            if (d.hasValue)
+            {
+                fileValue = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            }
+            return std::make_unique<PhaseHydrostaticPressurePatchField>(
+                p,
+                pf ? (*pf)[0] : std::string("alpha"),
+                requiredScalarEntry(e, "rho", who, where),
+                requiredScalarEntry(e, "pRefValue", who, where),
+                requiredVectorEntry(e, "pRefPoint", who, where),
+                std::move(fileValue));
+        }
+        else
+        {
+            throw std::runtime_error("brae: phaseHydrostaticPressure on patch " + p.name
+                                     + " is a PRESSURE condition and the field is not a scalar.");
+        }
+    }
+    // interstitialInletVelocity: `value` read (a fixedValue's dictionary constructor), inletVelocity a vectorField
+    // and alpha (default `alpha`) (interstitialInletVelocityFvPatchVectorField.C:72-75)
+    if (d.type == "interstitialInletVelocity")
+    {
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            const std::string who = "brae: interstitialInletVelocity on patch " + p.name + ": ";
+            if (!(pressureFamilyCarried() & carriesPhaseConditions))
+            {
+                throw std::runtime_error(who + "it divides by the phase fraction at every update, which interFoam's "
+                                         "U carries and this solver does not.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue && n > 0)
+            {
+                throw std::runtime_error(who + "Required entry 'value' missing: it is constructed as a fixedValue, "
+                                         "whose `value` is mandatory (interstitialInletVelocityFvPatchVectorField.C:72).");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const std::vector<std::string>* iv = literalEntry(e, "inletVelocity");
+            if (!iv && n > 0)
+            {
+                throw std::runtime_error(who + "Required entry 'inletVelocity' missing "
+                                         "(interstitialInletVelocityFvPatchVectorField.C:73).");
+            }
+            std::vector<vector> inletVelocity;
+            if (iv)
+            {
+                if (iv->empty() || (*iv)[0] != "uniform")
+                {
+                    throw std::runtime_error(who + "`inletVelocity` is not `uniform (x y z)`; brae reads that form of "
+                                             "the vectorField only.");
+                }
+                inletVelocity.assign(n, requiredVectorEntry(e, "inletVelocity", who, "a uniform vectorField"));
+            }
+            const std::vector<std::string>* an = literalEntry(e, "alpha");
+            if (an && an->size() != 1)
+            {
+                throw std::runtime_error(who + "`alpha` is not one word.");
+            }
+            std::vector<vector> fileValue;
+            if (d.hasValue)
+            {
+                fileValue = d.valueUniform ? std::vector<vector>(n, d.uniformValue) : d.values;
+            }
+            return std::make_unique<InterstitialInletVelocityPatchField>(
+                p,
+                std::move(inletVelocity),
+                an ? (*an)[0] : std::string("alpha"),
+                std::move(fileValue));
+        }
+        else
+        {
+            throw std::runtime_error("brae: interstitialInletVelocity on patch " + p.name
+                                     + " is a VELOCITY condition and the field is not a vector.");
         }
     }
     if (d.type == "prghPermeableAlphaTotalPressure")

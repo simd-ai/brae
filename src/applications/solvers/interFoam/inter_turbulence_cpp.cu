@@ -62,6 +62,20 @@ GeometricField<scalar> readTurbulenceField(
     const FieldData<scalar> fd = readField<scalar>(path);
     // interFoam evaluates no `expression` uniformValue on its turbulence fields (frozen_bc_guard.cuh)
     refuseFrozenExpressionBC(fd, name, "interFoam");
+    // ...nor a coded or expression condition: interFoam runs them on U and p_rgh (inter_coded_bc_cpp.cuh), and the
+    // factory would build one here from its file state and hold it there for the run, where OpenFOAM runs the snippet or
+    // the expressions at every updateCoeffs of the field (codedFixedValueFvPatchField.C:277-296, codedMixedFvPatchField.C:
+    // 272-291, exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383)
+    for (const auto& b : fd.boundary)
+    {
+        if (b.type == "codedFixedValue" || b.type == "codedMixed" || b.type == "exprFixedValue" || b.type == "exprMixed")
+        {
+            throw std::runtime_error(
+                std::string(WHO) + name + " patch `" + b.name + "` is " + b.type + ", which OpenFOAM updates at every "
+                "updateCoeffs of the field; interFoam runs it on U and p_rgh only, and would hold it here at its file "
+                "value. Refusing rather than freeze the patch.");
+        }
+    }
     GeometricField<scalar> f = buildField<scalar>(fd, patches, nCells);
     f.evaluateBoundary();
     return f;

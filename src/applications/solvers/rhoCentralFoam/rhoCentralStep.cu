@@ -26,6 +26,7 @@
 #include "primitive_patch_cpp.cuh"    // CellFaces
 #include "inter_phase_time.cuh"        // BRAE_INTER_PHASE_TIME (off by default)
 #include "turbulent_inlet_draws_cpp.cuh"   // the synthetic-turbulence inlets on U, drawn at :232
+#include "coded_bc_device.cuh"         // DeviceCodedPatch: codedFixedValue and codedMixed on U and p
 
 #include <cuda_runtime.h>
 #include <optional>
@@ -332,6 +333,45 @@ __global__ void negateKernel(int n, const scalar* __restrict__ a, scalar* __rest
 {
     const int k = blockIdx.x*blockDim.x + threadIdx.x;
     if (k < n) b[k] = -a[k];
+}
+
+// permeableAlphaPressureInletOutletVelocity (`alpha none`) at :232's U.correctBoundaryConditions(): refValue
+// (phi/(rho_b*magSf))*n on this step's mass flux and valueFraction neg(phi), the same on every component
+// (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:140-158). rho_b is :288's of the step before (rho is
+// `calculated`, so :224's solve leaves its patches). The host arm's updatePermeableAlphaVelocity is the same arithmetic.
+// rhoDropped: the control BRAE_CONTROL_PERMEABLE_RHO_DROPPED, the mass flux taken as a volumetric one (phi/magSf).
+__global__
+void permeableVelocityKernel(
+    int n,
+    const label* __restrict__ faces,
+    const scalar* __restrict__ phiB,
+    const scalar* __restrict__ rhoB,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    int rhoDropped,
+    scalar* __restrict__ vf0,
+    scalar* __restrict__ vf1,
+    scalar* __restrict__ vf2,
+    scalar* __restrict__ r0,
+    scalar* __restrict__ r1,
+    scalar* __restrict__ r2)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n)
+    {
+        return;
+    }
+    const label k = faces[i];
+    const scalar un = rhoDropped ? phiB[k]/magSf[k] : phiB[k]/(rhoB[k]*magSf[k]);
+    const scalar f = (phiB[k] < scalar(0)) ? scalar(1) : scalar(0);
+    vf0[k] = f;
+    vf1[k] = f;
+    vf2[k] = f;
+    r0[k] = nx[k]*un;
+    r1[k] = ny[k]*un;
+    r2[k] = nz[k]*un;
 }
 
 // rho.boundaryFieldRef() == psi.boundaryField()*p.boundaryField(), rhoCentralFoam.C:288
@@ -741,6 +781,10 @@ public:
             uhFaces_.copyFrom(cs.uhFaces);
             uhValue_.copyFrom(cs.uhValue);
         }
+        if (!cs.permFaces.empty())   // permeableAlphaPressureInletOutletVelocity on U
+        {
+            permFaces_.copyFrom(cs.permFaces);
+        }
         pfState_ = cs.pfState;   // syringePressure and plenumPressure on p, their state advanced here
         // the thermal conditions on T (updateThermalPatches): the mixed four on mixed faces, inletOutletTotalTemperature on
         // inletOutlet ones, and every face's cell for the gather of the cells' T
@@ -804,6 +848,7 @@ public:
                                          "synthetic-turbulence inlet, built once on the patch as it is; on a moving mesh "
                                          "that is not ported. Refusing rather than drawing on the start's geometry.");
         }
+        setupCodedPatches();
         if (cs.motion)   // milestone K
         {
             // createFields.H:90, phi = fvc::flux(rhoU): what U.correctBoundaryConditions() switches on at the first
@@ -941,6 +986,7 @@ public:
         if (nB)
         {
             switchInletOutlet();
+            codedEvaluate(true);                        // :232, the coded U patches' evaluate
             deviceBCValue(dbU_.comp[0], F.Ux, F.UxB);   // :232
             deviceBCValue(dbU_.comp[1], F.Uy, F.UyB);
             deviceBCValue(dbU_.comp[2], F.Uz, F.UzB);
@@ -1215,6 +1261,233 @@ public:
     }
     // :287 p.correctBoundaryConditions(): totalPressure on this step's phi, U_b and the corrected psi_b;
     // waveTransmissive on p_b.oldTime, phi/rho_b (rho_b not yet updated, :288) and psi_b
+    // The coded patches (Case::codedPatches): one DeviceCodedPatch each, on the device boundary's own coefficients,
+    // the redirect starting from them as the field file built them
+    CodedCoeffs codedCoeffs(bool onU)
+    {
+        CodedCoeffs c;
+        for (int k = 0; k < (onU ? 3 : 1); ++k)
+        {
+            DeviceBoundary& b = onU ? dbU_.comp[k] : dbP_;
+            c.ref[k] = &b.refValue;
+            c.grad[k] = &b.refGrad;
+            c.frac[k] = &b.valueFraction;
+        }
+        return c;
+    }
+    void setupCodedPatches()
+    {
+        const Case& cs = cs_;
+        if (cs.codedPatches.empty())
+        {
+            return;
+        }
+        const std::size_t nB = static_cast<std::size_t>(cs.nB);
+        std::vector<scalar> cf[3];
+        for (int j = 0; j < 3; ++j)
+        {
+            cf[j].resize(nB);
+        }
+        for (std::size_t k = 0; k < nB; ++k)
+        {
+            const vector& x = cs.g.Cf()[static_cast<std::size_t>(cs.nIF) + k];
+            cf[0][k] = x.x;
+            cf[1][k] = x.y;
+            cf[2][k] = x.z;
+        }
+        for (int j = 0; j < 3; ++j)
+        {
+            bCf_[j].copyFrom(cf[j]);
+        }
+        for (const Case::CodedPatch& cp : cs.codedPatches)
+        {
+            const CodedCoeffs own = codedCoeffs(cp.onU);
+            for (int k = 0; k < (cp.onU ? 3 : 1); ++k)
+            {
+                const bool fits = own.ref[k]->size() == nB
+                               && (!cp.spec.mixed || (own.grad[k]->size() == nB && own.frac[k]->size() == nB));
+                if (!fits)
+                {
+                    throw std::runtime_error("brae rhoCentralFoam: the coded patch '" + cp.spec.patch + "' has no "
+                                             "refValue, refGradient or valueFraction on the device boundary to set.");
+                }
+            }
+            auto& list = cp.onU ? codedU_ : codedP_;
+            list.push_back(std::make_unique<DeviceCodedPatch>(cp.spec,
+                                                              cp.onU,
+                                                              static_cast<int>(cp.first),
+                                                              static_cast<int>(cp.count),
+                                                              own));
+        }
+        std::printf("coded conditions: %zu on U, %zu on p, compiled for the device\n", codedU_.size(), codedP_.size());
+    }
+    CodedLaunchInputs codedInputs(bool onU) const
+    {
+        CodedLaunchInputs in;
+        in.time = time_;
+        in.deltaT = stepDeltaT_;
+        for (int j = 0; j < 3; ++j)
+        {
+            in.Cf[j] = &bCf_[j];
+        }
+        if (onU)
+        {
+            in.cells[0] = &F_.Ux;
+            in.cells[1] = &F_.Uy;
+            in.cells[2] = &F_.Uz;
+        }
+        else
+        {
+            in.cells[0] = &F_.p;
+        }
+        in.faceCell = &bCell_;
+        return in;
+    }
+    // CONTROL BRAE_CONTROL_RCF_CODED_FROZEN=1: the coded patches never updated, held at the state the field file built
+    // them with -- what the shared factory ran before this port, and why rhoCentralFoam refused the types
+    static bool codedFrozen()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_RCF_CODED_FROZEN") != nullptr;
+        return frozen;
+    }
+    // a coded patch's updateCoeffs, and its evaluate (coded_bc_device.cuh): on U where `onU`, else on p
+    void codedUpdate(bool onU)
+    {
+        if (codedFrozen())
+        {
+            return;
+        }
+        for (const std::unique_ptr<DeviceCodedPatch>& c : (onU ? codedU_ : codedP_))
+        {
+            c->update(codedInputs(onU), codedCoeffs(onU), false);
+        }
+    }
+    void codedEvaluate(bool onU)
+    {
+        if (codedFrozen())
+        {
+            return;
+        }
+        for (const std::unique_ptr<DeviceCodedPatch>& c : (onU ? codedU_ : codedP_))
+        {
+            c->evaluate(codedInputs(onU), codedCoeffs(onU), false);
+        }
+    }
+    // exprFixedValue's and exprMixed's updateCoeffs on p (Case::exprPatches), at :287's p.correctBoundaryConditions(),
+    // the one update of p in a step: the expressions at this step's time, on the host (a patch's faces are few), into
+    // the device boundary's refValue and, for exprMixed, refGrad and valueFraction (exprFixedValueFvPatchField.C:
+    // 187-223, exprMixedFvPatchField.C:285-383). CONTROL BRAE_CONTROL_RCF_EXPR_FROZEN=1: never evaluated, the patches
+    // held at the field file's state
+    void evaluateExpressions()
+    {
+        static const bool frozen = std::getenv("BRAE_CONTROL_RCF_EXPR_FROZEN") != nullptr;
+        if (frozen)
+        {
+            return;
+        }
+        for (const Case::ExprPatch& e : cs_.exprPatches)
+        {
+            const ExprPatchState st = evaluateExprPatch(e.plan, time_, stepDeltaT_, e.count);
+            auto put = [&](DeviceBuffer<scalar>& to,
+                           const std::vector<scalar>& v)
+            {
+                const std::size_t off = static_cast<std::size_t>(e.first);
+                if (v.empty())
+                {
+                    return;
+                }
+                if (off + v.size() > to.size())
+                {
+                    throw std::runtime_error("brae rhoCentralFoam: the expression patch '" + e.spec.patch + "' does not "
+                                             "fit p's device boundary.");
+                }
+                cudaCheck(cudaMemcpy(to.data() + off,
+                                     v.data(),
+                                     v.size() * sizeof(scalar),
+                                     cudaMemcpyHostToDevice),
+                          "expression patch H2D");
+            };
+            put(dbP_.refValue, st.refValue);
+            if (e.spec.mixed)
+            {
+                put(dbP_.refGrad, st.refGrad);
+                put(dbP_.valueFraction, st.valueFraction);
+            }
+        }
+    }
+    // codedMixed's and exprMixed's state for the writer: refValue, refGradient, valueFraction and source per patch
+    // (mixedStateWriteEntry), as the last update left them on the device boundary
+    std::map<std::string, std::string> mixedStateEntries(
+        const std::string& field,
+        int precision) const override
+    {
+        std::map<std::string, std::string> out;
+        const bool onU = field == "U";
+        if (!onU && field != "p")
+        {
+            return out;
+        }
+        auto slice = [&](const DeviceBuffer<scalar>& b,
+                         label first,
+                         label count)
+        {
+            std::vector<scalar> all;
+            b.copyTo(all);
+            return std::vector<scalar>(all.begin() + first, all.begin() + first + count);
+        };
+        auto entry = [&](const std::string& patch,
+                         label first,
+                         label count)
+        {
+            if (onU)
+            {
+                std::vector<scalar> ref;
+                std::vector<scalar> grad;
+                std::vector<scalar> sl[2][3];
+                for (int k = 0; k < 3; ++k)
+                {
+                    sl[0][k] = slice(dbU_.comp[k].refValue, first, count);
+                    sl[1][k] = slice(dbU_.comp[k].refGrad, first, count);
+                }
+                for (label i = 0; i < count; ++i)
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        ref.push_back(sl[0][k][static_cast<std::size_t>(i)]);
+                        grad.push_back(sl[1][k][static_cast<std::size_t>(i)]);
+                    }
+                }
+                out[patch] = mixedStateWriteEntry<vector>(ref,
+                                                          grad,
+                                                          slice(dbU_.comp[0].valueFraction, first, count),
+                                                          3,
+                                                          precision);
+            }
+            else
+            {
+                out[patch] = mixedStateWriteEntry<scalar>(slice(dbP_.refValue, first, count),
+                                                          slice(dbP_.refGrad, first, count),
+                                                          slice(dbP_.valueFraction, first, count),
+                                                          1,
+                                                          precision);
+            }
+        };
+        for (const Case::CodedPatch& c : cs_.codedPatches)
+        {
+            if (c.spec.mixed && c.onU == onU)
+            {
+                entry(c.spec.patch, c.first, c.count);
+            }
+        }
+        for (const Case::ExprPatch& e : cs_.exprPatches)
+        {
+            if (e.spec.mixed && !onU)
+            {
+                entry(e.spec.patch, e.first, e.count);
+            }
+        }
+        return out;
+    }
     void setTime(scalar time) override
     {
         // a new time is a new time index, which syringePressure's and plenumPressure's updates roll their old state on
@@ -1395,6 +1668,10 @@ public:
                 dbP_.refValue.data());
             cudaCheck(cudaGetLastError(), "uniformDensityHydrostaticPressure");
         }
+        // the coded and expression p patches' evaluate in :287's p.correctBoundaryConditions(): their updateCoeffs
+        // where not updated(), then the value (fvPatchField.C:336-345)
+        codedEvaluate(false);
+        evaluateExpressions();
     }
 
     // the freestream family's valueFraction (deviceUpdateMixedFreestream, the shared update): which 1 freestreamVelocity
@@ -1508,6 +1785,10 @@ public:
         // (directionMixed, valueFraction neg(phi)*(I - nn)), on the cells' U as the explicit update left it
         if (cs.piovU && control_ != controlMotionPiovStatic)
             deviceUpdatePressureInletOutletVelocity(dbU_, X_.phiB, F_.Ux, F_.Uy, F_.Uz, true);
+        if (!cs.permFaces.empty())
+        {
+            updatePermeableAlphaVelocity();
+        }
         if (!(cs.ioU || cs.ioP || cs.ioT)) return;
         const DeviceBuffer<scalar>* phiSwitch = &X_.phiB;
         const cudaStream_t q = cudaStreamPerThread;
@@ -1531,6 +1812,29 @@ public:
         if (control_ == controlLaggedPhi)   // what the next step will switch on
             cudaCheck(cudaMemcpyAsync(phiCtrl_.data(), X_.phiB.data(), nB*sizeof(scalar),
                                       cudaMemcpyDeviceToDevice, q), "lagged phi");
+    }
+
+    // permeableAlphaPressureInletOutletVelocity's updateCoeffs at :232 (permeableVelocityKernel)
+    void updatePermeableAlphaVelocity()
+    {
+        static const bool rhoDropped = std::getenv("BRAE_CONTROL_PERMEABLE_RHO_DROPPED") != nullptr;
+        const int n = static_cast<int>(cs_.permFaces.size());
+        permeableVelocityKernel<<<blocksFor(n), kTPB>>>(n,
+                                                        permFaces_.data(),
+                                                        X_.phiB.data(),
+                                                        F_.rhoB.data(),
+                                                        dbU_.comp[0].magSf.data(),
+                                                        dbU_.nx.data(),
+                                                        dbU_.ny.data(),
+                                                        dbU_.nz.data(),
+                                                        rhoDropped ? 1 : 0,
+                                                        dbU_.comp[0].valueFraction.data(),
+                                                        dbU_.comp[1].valueFraction.data(),
+                                                        dbU_.comp[2].valueFraction.data(),
+                                                        dbU_.comp[0].refValue.data(),
+                                                        dbU_.comp[1].refValue.data(),
+                                                        dbU_.comp[2].refValue.data());
+        cudaCheck(cudaGetLastError(), "rhoCentral permeableAlphaPressureInletOutletVelocity");
     }
 
     // U.correctBoundaryConditions(): the shared boundary's faces, then the transform faces from the cells
@@ -1649,6 +1953,7 @@ public:
                                                 dm_.V.data(), Fx, S, coCell_.data(), divPhiEp_.data(), rDT, V0());
         cudaCheck(cudaGetLastError(), "rhoCentral momentum");
         if (nB) switchInletOutlet();
+        codedEvaluate(true);                                                  // :232, the coded U patches' evaluate
         evaluateU(true);                                                      // :232
         if (turb_ && control_ == controlRasCorrectFirst) correctTurbulence(rDeltaT, rep);   // the control
         ph.reset();
@@ -1656,9 +1961,12 @@ public:
         // the U matrix's construction updates U's patches again (fvMatrix's constructor, psi.boundaryFieldRef().
         // updateCoeffs()): freestreamVelocity's valueFraction from the patch values :232 left
         if (cs.fsU) updateFreestream(1);
+        // ...and a coded U patch's updateCoeffs (codedFixedValueFvPatchField.C:277-296, codedMixedFvPatchField.C:272-291)
+        codedUpdate(true);
         vis_->solveU(F, dbU_, rDeltaT, rep, cs.lts ? &rDT_ : nullptr);        // :234-244
         ph.reset();
         ph.emplace("step: energy explicit, T's BCs");
+        codedEvaluate(true);                                                  // the solve's U.correctBC, coded patches
         evaluateU();                                                          // fvMatrix::solve's U.correctBC
         const DeviceBuffer<scalar>& dS = vis_->divSigmaDotU(F, dbU_, X_);     // :246-253
         energyKernel<<<blocksFor(nC), kTPB>>>(nC, pending_, rDeltaT, cs.gas, dm_.V.data(), divPhiEp_.data(),
@@ -2065,10 +2373,17 @@ private:
     DeviceBuffer<scalar> wtSpeed_;                       // acousticWaveTransmissive's advectiveSpeed per wtFaces face
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
     scalar time_ = 0;                                   // runTime's value this step (setTime)
+    scalar stepDeltaT_ = 0;                             // runTime's deltaTValue this step (step): the coded and
+                                                        // expression patches and the synthetic inlets read it
+    // codedFixedValue and codedMixed on U and on p (Case::codedPatches): their snippets and redirects; the boundary
+    // faces' centres the snippets read (patch().Cf())
+    std::vector<std::unique_ptr<DeviceCodedPatch>> codedU_, codedP_;
+    DeviceBuffer<scalar> bCf_[3];
     DeviceBuffer<scalar> upB_[3];                       // U_b plus rotatingTotalPressure's rotation (U11)
     DeviceBuffer<label> rotFaces_;
     DeviceBuffer<scalar> rotX_, rotY_, rotZ_;
     DeviceBuffer<label> uhFaces_;                       // uniformDensityHydrostaticPressure's faces on p
+    DeviceBuffer<label> permFaces_;                     // permeableAlphaPressureInletOutletVelocity's faces on U
     DeviceBuffer<scalar> uhValue_;                      // ...and its formula's values
     std::vector<Case::PfState> pfState_;                // syringePressure's and plenumPressure's state on p
     std::vector<ThermalPatch> thermal_;                 // T's thermal conditions, lumpedMassWallTemperature's state
@@ -2078,7 +2393,6 @@ private:
     long pfIndex_ = 0;
     TurbulentInletDraws turbInlets_;                    // the synthetic-turbulence inlets on U (applyTurbulentInlets)
     bool turbInletsDrawn_ = false;
-    scalar stepDeltaT_ = 0;                             // the step's deltaT, which the inlets draw on
     bool tpRhoAny_ = false;
     DeviceBuffer<scalar> tpP0_, tpGamma_, ttT0_, ttGamma_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, zeroB_, phiInv_;
     DeviceBuffer<scalar> divPhiEp_;

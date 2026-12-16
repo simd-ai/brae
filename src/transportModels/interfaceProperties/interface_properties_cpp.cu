@@ -384,8 +384,19 @@ void nHatBoundary(
                             ? scalar(-1) : alpha1.boundary[pi]->contactAngleTheta0();
         if (theta0 >= scalar(0))
         {
-            const std::vector<scalar> th(static_cast<std::size_t>(q.size),
-                                         theta0 * scalar(M_PI) / scalar(180));
+            // acap.theta(U_.boundaryField()[patchi], nHatp): theta0 on every face of a constant angle, a moving
+            // angle's own from what the driver told it (dynamicAlphaContactAngle, timeVaryingAlphaContactAngle)
+            std::vector<scalar> th = alpha1.boundary[pi]->contactAngleThetaDeg(nb);
+            if (th.size() != static_cast<std::size_t>(q.size))
+            {
+                throw std::runtime_error(
+                    "brae interfaceProperties: patch '" + q.name + "' gave a contact angle on "
+                    + std::to_string(th.size()) + " faces of " + std::to_string(q.size) + ".");
+            }
+            for (scalar& t : th)
+            {
+                t = t * scalar(M_PI) / scalar(180);
+            }
             correctContactAngle(nb, q.nf, th, dN);
 
             // ...AND THE PATCH'S OWN GRADIENT IS WRITTEN BACK (interfaceProperties.C:97):

@@ -448,6 +448,13 @@ RunReport runInterFoam(
                 "device loop (`brae <case>`, -device) carries it; this host reference loop does not.");
         }
     }
+    // the coded and expression conditions run on the device loop only (inter_coded_bc_cpp.cuh)
+    if (!f.codedU.empty() || !f.codedPrgh.empty() || !f.exprPrgh.empty())
+    {
+        throw std::runtime_error(
+            "brae interFoam: the host loop does not run codedFixedValue, codedMixed, exprFixedValue or exprMixed (their "
+            "snippet and expressions at every update); the device loop (-device, what `brae -case` runs) does.");
+    }
     if (writer)
     {
         registerUnwritten(*writer, f, patches);
@@ -1183,6 +1190,9 @@ RunReport runInterFoam(
                     {
                         writer->noteAlphaOldCreation(f.alpha1);
                     }
+                    // a moving contact angle's U and time for this stage's curvature passes and mixtureCorrect's:
+                    // U does not move until UEqn, and the clock has moved (advanceTime)
+                    tellContactAngles(f, patches, rep.time);
                     AlphaStepInput ai;
                     // alphaEqn.H:18-56: the off-centring coefficient the scheme constructed for
                     // ddt(alpha) gives -- 0 for Euler, and 0 on the first step of a cold start under
@@ -1692,6 +1702,20 @@ RunReport runInterFoam(
                                     "without it.");
                             f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), rep.time);
                         }
+                        // ...and an interstitialInletVelocity, inletVelocity over the phase field it names, its stored
+                        // values on this patch (interstitialInletVelocityFvPatchVectorField.C:131-142)
+                        if (f.U.boundary[pi]->isInterstitialInletVelocity())
+                        {
+                            if (f.U.boundary[pi]->alphaFieldName() != f.alphaName)
+                            {
+                                throw std::runtime_error(
+                                    "brae interFoam: U patch `" + patches[pi].name + "` is an "
+                                    "interstitialInletVelocity naming `alpha " + f.U.boundary[pi]->alphaFieldName()
+                                    + "`, and this case's phase field is `" + f.alphaName + "`. OpenFOAM looks the "
+                                    "named field up and stops without it.");
+                            }
+                            f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), rep.time);
+                        }
                         // ...and an outletPhaseMeanVelocity, from the phase field's stored patch values and
                         // U's face cells as they stand at the assembly (the step's starting U)
                         if (f.U.boundary[pi]->isOutletPhaseMeanVelocity() && !opmvFrozen)
@@ -1838,6 +1862,8 @@ RunReport runInterFoam(
                     };
                     pin.UEqn = &UEqn; pin.rho = &f.rho; pin.gh = &f.gh; pin.ghf = &f.ghfInternal;
                     pin.ghfBnd = &f.ghfBoundary;
+                    pin.gravity = &f.g;
+                    pin.ghRef = f.ghRefValue;
                     pin.stf = &stf; pin.snGradRho = &snRho; pin.ddt = &dc;
                     pin.rhoBnd = &f.rhoBnd;
                     pin.nuBnd = &f.nuBnd;

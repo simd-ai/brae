@@ -672,11 +672,16 @@ def b_permeable_alpha_piov(fx, base):
     """with no alpha named (single phase: alpha `none`, OpenFOAM's default) a mixed condition: where the flux enters,
     U is the flux's normal velocity (phi/magSf)*n; where it leaves, zeroGradient
     (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C, updateCoeffs). The inlet driven by a total
-    pressure (supersonic: the top opened to the ambient pressure). Wrong: zeroGradient"""
+    pressure (supersonic: the top opened and held at 1.2 bar over the 1 bar stream, so the push sets every face's sign
+    from the second step on; on rhoCentralFoam's MASS flux the refValue is (phi/(rho_b*magSf))*n, .C:142-147). Not the
+    top at the stream's own 1 bar: the stream then runs along the top, phi there is rounding noise (|phi| <= 3.3e-16 at
+    steps 3-5 of OpenFOAM's own run) whose sign takes a face between the cell's 600 m/s and 0, and OpenFOAM against
+    itself with the start velocity moved by 1.7e-13 (relative) was 0.30 apart in U at step 200 (Arrhenius 6788172);
+    pushed in, the same OpenFOAM control moves U by 5.7e-12. Wrong: zeroGradient"""
     entry = 'type permeableAlphaPressureInletOutletVelocity; value uniform (0 0 0);'
     if fx['fluid'] == 'supersonic':
         e = open_patch(base, fx, 'top', entry)
-        e = [x for x in e if x[0] != 'p'] + [('p', 'top', 'type fixedValue; value uniform 100000;')]
+        e = [x for x in e if x[0] != 'p'] + [('p', 'top', 'type fixedValue; value uniform 120000;')]
         return [arm('U_top', 'U', 'top', e, [('U', 'top', 'type zeroGradient;')], {'top': 'patch'})]
     lv = 100000 if fx['fluid'] == 'compressible' else 0
     p0 = lv + 0.6 * u_speed(fx) ** 2 * (1.16 if fx['fluid'] == 'compressible' else 1)

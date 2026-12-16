@@ -13,7 +13,7 @@ snippet at the start's time (the factor 1): a port that hands the snippet no tim
 way (rows.py `restart`), which only a port that writes the condition's `name` and `code` and, for codedMixed, the state
 its snippet set, and carries the time, can match.
 
-codedFixedValue has an arm on the outlet's p too, the level rising with time: p.relax() blends the face
+codedFixedValue has an arm on the outlet's p too (p_rgh in interFoam), the level rising with time: p.relax() blends the face
 (GeometricField::relax), and rhoSimpleFoam's pressure limit evaluates p again after it (pEqn.H:90-103), which leaves the
 snippet's redirect updated() for the next pEqn constructor (codedFixedValueFvPatchField.C:277-313). Its wrong form is
 the level at the start's time.
@@ -26,10 +26,15 @@ def shear(fx):
     return 2.0 * rows.u_speed(fx) / fixtures.H
 
 
+def run_steps(fx):
+    """the fixture's run length in steps, as rows.spec sets it: 200 on the supersonic channel, 20 elsewhere"""
+    return 200 if fx['fluid'] == 'supersonic' else 20
+
+
 def time_rate(fx):
     """1/T, T the fixture's run length: the time arms' factor (1 + t/T) goes from 1 to 2 over the run"""
     dt = fixtures.time_step(fx) if fx['transient'] else 1.0
-    return 1.0 / (20 * dt)
+    return 1.0 / (run_steps(fx) * dt)
 
 
 def timed(fx, frozen):
@@ -66,8 +71,8 @@ def coded_mixed_time(fx, frozen):
 
 
 def p_level(fx):
-    """the outlet's p and a rise over the run of the order of the dynamic pressure"""
-    if fx['fluid'] == 'compressible':
+    """the outlet's p (p_rgh in interFoam) and a rise over the run of the order of the dynamic pressure"""
+    if fx['fluid'] in ('compressible', 'supersonic'):
         return 100000.0, 200.0
     return 0.0, 5.0
 
@@ -97,8 +102,8 @@ def b_coded_fixed_value(fx, base):
                      [('U', 'inlet', 'type fixedValue; value uniform (%r 0 0);' % u)]),
             rows.arm('U_inlet_time', 'U', 'inlet', [('U', 'inlet', coded_fixed_time(fx, False))],
                      [('U', 'inlet', coded_fixed_time(fx, True))]),
-            rows.arm('p_outlet_time', 'p', 'outlet', [('p', 'outlet', coded_p_time(fx, False))],
-                     [('p', 'outlet', coded_p_time(fx, True))])]
+            rows.arm('p_outlet_time', rows.pressure(fx), 'outlet', [(rows.pressure(fx), 'outlet', coded_p_time(fx, False))],
+                     [(rows.pressure(fx), 'outlet', coded_p_time(fx, True))])]
 
 
 def b_coded_mixed(fx, base):
@@ -148,8 +153,10 @@ def coded_mixed(fx, name, grad=None, fraction=None):
             '        #};' % (u, 0.5 if fraction is None else fraction, u, name, '\n'.join(lines)))
 
 
-# restart: the time arms carry the run's time, and codedMixed the state its snippet set (codedMixedFvPatchField.C:221-290)
+# restart: the time arms carry the run's time, and codedMixed the state its snippet set (codedMixedFvPatchField.C:221-290).
+# interFoam and rhoCentralFoam run the same arms on their laminar channels: the inlet's U, and the outlet's p_rgh and p
+SOLVERS = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
 TYPES = {
-    'codedFixedValue': ('any', b_coded_fixed_value, 'simpleFoam pimpleFoam rhoSimpleFoam', True),
-    'codedMixed': ('any', b_coded_mixed, 'simpleFoam pimpleFoam rhoSimpleFoam', True),
+    'codedFixedValue': ('any', b_coded_fixed_value, SOLVERS, True),
+    'codedMixed': ('any', b_coded_mixed, SOLVERS, True),
 }

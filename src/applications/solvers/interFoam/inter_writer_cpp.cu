@@ -1005,7 +1005,8 @@ void volPatch(
     const std::vector<T>* derived,
     const std::vector<T>* stored,
     const std::vector<T>* storedGradient,
-    int precision)
+    int precision,
+    const std::string& sourcePath)
 {
     os << "    " << p.name << "\n    {\n";
     std::string type = pd ? leafWord(*pd, "type", "") : std::string();
@@ -1028,7 +1029,8 @@ void volPatch(
                               || type == "fixedJump" || type == "uniformJump" || type == "fan"
                               || type == "permeableAlphaPressureInletOutletVelocity"
                               || type == "fixedGradient" || type == "mixed" || type == "freestream"
-                              || type == "outletInlet";
+                              || type == "outletInlet" || type == "codedFixedValue" || type == "codedMixed"
+                              || type == "exprFixedValue" || type == "exprMixed";
     if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || setsUseImplicit(*pd)))
     {
         refuseWrite(field, p, "it sets `patchType` or `useImplicit`, which this condition's branch does not write");
@@ -1315,6 +1317,45 @@ void volPatch(
         listEntry(os, 8, "gradient", *grad, precision);
         wordEntry(os, 8, "limit", limit);
         scalarEntry(os, 8, "theta0", theta0, precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // dynamicAlphaContactAngleFvPatchScalarField.C:149-157 and timeVaryingAlphaContactAngleFvPatchScalarField.C:131-142
+    // over alphaContactAngleTwoPhaseFvPatchScalarField.C:154-161: type, gradient, limit, the class's scalars, value. The
+    // gradient as the constant angle's
+    else if (type == "dynamicAlphaContactAngle" || type == "timeVaryingAlphaContactAngle")
+    {
+        const std::vector<T>* grad = stored ? storedGradient : bc.refGradPtr();
+        if (!grad || grad->size() != value.size())
+        {
+            refuseWrite(field, p, stored ? "the old-time level's contact-angle gradient was not captured"
+                                         : "the contact-angle patch object carries no gradient");
+        }
+        const std::string limit = leafWord(*pd, "limit", "");
+        if (limit != "none" && limit != "gradient" && limit != "zeroGradient" && limit != "alpha")
+        {
+            refuseWrite(field, p, "`limit` is missing or not one of none/gradient/zeroGradient/alpha");
+        }
+        wordEntry(os, 8, "type", type);
+        listEntry(os, 8, "gradient", *grad, precision);
+        wordEntry(os, 8, "limit", limit);
+        if (const auto* da = dynamic_cast<const DynamicAlphaContactAnglePatchField*>(&bc))
+        {
+            scalarEntry(os, 8, "theta0", da->contactAngleTheta0(), precision);
+            scalarEntry(os, 8, "uTheta", da->uTheta(), precision);
+            scalarEntry(os, 8, "thetaA", da->thetaA(), precision);
+            scalarEntry(os, 8, "thetaR", da->thetaR(), precision);
+        }
+        else if (const auto* ta = dynamic_cast<const TimeVaryingAlphaContactAnglePatchField*>(&bc))
+        {
+            scalarEntry(os, 8, "t0", ta->t0(), precision);
+            scalarEntry(os, 8, "thetaT0", ta->contactAngleTheta0(), precision);
+            scalarEntry(os, 8, "te", ta->te(), precision);
+            scalarEntry(os, 8, "thetaTe", ta->thetaTe(), precision);
+        }
+        else
+        {
+            refuseWrite(field, p, "the patch object is not the moving contact angle");
+        }
         listEntry(os, 8, "value", value, precision);
     }
     // variableHeightFlowRateFvPatchField.C:169-176: fvPatchField's write (the type), [phi], lowerBound,
@@ -2082,6 +2123,55 @@ void volPatch(
             type);
         listEntry(os, 8, "gradient", *grad, precision);
     }
+    // The coded and expression conditions: their parent's write, then their own entries as the start directory's file
+    // holds them. codedFixedValueFvPatchField.C:315-321: fixedValue's (fvPatchField's type and [patchType], then the
+    // value), `name` and codedBase::writeCodeDict's entries (codedBase.C:88-96); codedMixedFvPatchField.C:315-321:
+    // mixed's (refValue, refGradient, valueFraction, source, value) and the same; exprFixedValueFvPatchField.C:227-233
+    // and exprMixedFvPatchField.C:387-393: the parent's, then the expressions and the driver's `variables`
+    // (patchExprFieldBase.C:144-154, fvExprDriverIO.C:223-224). The mixed state is the patch object's, as the last
+    // update set it (inter_coded_bc_cpp.cuh): a restart's mixed constructor builds the patch from it
+    // (mixedFvPatchField.C:113-137)
+    else if (type == "codedFixedValue" || type == "codedMixed" || type == "exprFixedValue" || type == "exprMixed")
+    {
+        const bool mixed = type == "codedMixed" || type == "exprMixed";
+        const bool codedType = type == "codedFixedValue" || type == "codedMixed";
+        const CodedPatchDict* cd = nullptr;
+        const std::vector<CodedPatchDict> dicts = readPatchDicts(sourcePath);
+        for (const CodedPatchDict& c : dicts)
+        {
+            if (c.key == p.name)
+            {
+                cd = &c;
+            }
+        }
+        if (!cd || (codedType && codedName(*cd).empty()) || (!codedType && !cd->find("valueExpr")))
+        {
+            refuseWrite(field, p, "its " + std::string(codedType ? "`name` and `code`" : "expressions") + " are not "
+                        "found in " + sourcePath + ", which the writer echoes them from");
+        }
+        baseEntries(
+            os,
+            field,
+            p,
+            *pd,
+            type);
+        if (mixed)
+        {
+            const std::vector<scalar>* fraction = bc.valueFractionPtr();
+            const std::vector<T>* grad = bc.refGradPtr();
+            if (!fraction || !grad)
+            {
+                refuseWrite(field, p, "the patch object carries no valueFraction or no refGradient");
+            }
+            const std::vector<T> zeros(static_cast<std::size_t>(p.size), T{});
+            listEntry(os, 8, "refValue", bc.refValues(), precision);
+            listEntry(os, 8, "refGradient", *grad, precision);
+            listEntry(os, 8, "valueFraction", *fraction, precision);
+            listEntry(os, 8, "source", zeros, precision);
+        }
+        listEntry(os, 8, "value", value, precision);
+        os << (codedType ? codedWriteEntries(*cd) : exprWriteEntries(*cd));
+    }
     // mixedFvPatchField.C:315-323: fvPatchField's write (type, [patchType]), refValue, refGradient,
     // valueFraction, source, value. source_ is Zero at construction and never read from the dictionary
     // (mixedFvPatchField.C:127, readMixedEntries :34-77), so it is written as zeros.
@@ -2673,6 +2763,56 @@ void volPatch(
         scalarEntry(os, 8, "pRefValue", h->pRefValue(), precision);
         keyword(os, 8, "pRefPoint");
         os << fmt(h->pRefPoint(), precision) << ";\n";
+        listEntry(os, 8, "value", value, precision);
+    }
+    // prghPressureFvPatchScalarField.C:165-171 (type, [rho], p, value), prghTotalPressureFvPatchScalarField.C:182-190
+    // (type, [U], [phi], [rho], p0, value), alphaFixedPressureFvPatchScalarField.C:151-159 (type, p, value). The factory
+    // refuses a rho, U or phi other than the default, so none is written
+    else if (type == "prghPressure" || type == "prghTotalPressure" || type == "alphaFixedPressure")
+    {
+        const auto* pp = dynamic_cast<const PrghFixedPressurePatchField*>(&bc);
+        if (!pp)
+        {
+            refuseWrite(field, p, "the patch object is not the p_rgh pressure condition");
+        }
+        wordEntry(os, 8, "type", type);
+        listEntry(os, 8, type == "prghTotalPressure" ? "p0" : "p", pp->mappedP0(), precision);
+        listEntry(os, 8, "value", value, precision);
+    }
+    // phaseHydrostaticPressureFvPatchScalarField.C:156-164: type, [phaseFraction], rho, pRefValue, pRefPoint, value --
+    // fvPatchField's write, not mixed's, so no coefficients
+    else if (type == "phaseHydrostaticPressure")
+    {
+        const auto* h = dynamic_cast<const PhaseHydrostaticPressurePatchField*>(&bc);
+        if (!h)
+        {
+            refuseWrite(field, p, "the patch object is not the phase hydrostatic pressure");
+        }
+        wordEntry(os, 8, "type", type);
+        if (h->phaseFraction() != "alpha")
+        {
+            wordEntry(os, 8, "phaseFraction", h->phaseFraction());
+        }
+        scalarEntry(os, 8, "rho", h->rho(), precision);
+        scalarEntry(os, 8, "pRefValue", h->pRefValue(), precision);
+        keyword(os, 8, "pRefPoint");
+        os << fmt(h->pRefPoint(), precision) << ";\n";
+        listEntry(os, 8, "value", value, precision);
+    }
+    // interstitialInletVelocityFvPatchVectorField.C:145-151: type, [alpha], inletVelocity, value
+    else if (type == "interstitialInletVelocity")
+    {
+        const auto* iv = dynamic_cast<const InterstitialInletVelocityPatchField*>(&bc);
+        if (!iv)
+        {
+            refuseWrite(field, p, "the patch object is not the interstitial inlet");
+        }
+        wordEntry(os, 8, "type", type);
+        if (iv->alphaFieldName() != "alpha")
+        {
+            wordEntry(os, 8, "alpha", iv->alphaFieldName());
+        }
+        listEntry(os, 8, "inletVelocity", iv->inletVelocity(), precision);
         listEntry(os, 8, "value", value, precision);
     }
     // syringePressureFvPatchScalarField.C:231-248: type, Ap, Sp, VsI, tas, tae, tds, tde, psI, psi, ams, [phi], value
@@ -3462,7 +3602,8 @@ std::string volFieldText(
     const std::vector<std::vector<T>>* derived,
     const std::vector<std::vector<T>>* stored,
     const std::vector<std::vector<T>>* storedGradient,
-    int precision)
+    int precision,
+    const std::string& sourcePath)
 {
     std::ostringstream os;
     os << head;
@@ -3489,7 +3630,8 @@ std::string volFieldText(
             (storedGradient && pi < storedGradient->size() && !(*storedGradient)[pi].empty())
                 ? &(*storedGradient)[pi]
                 : nullptr,
-            precision);
+            precision,
+            sourcePath);
     }
     os << "}\n\n\n// ************************************************************************* //\n";
     return os.str();
@@ -3615,7 +3757,8 @@ std::string InterWriter::fieldText(
         derived,
         stored,
         storedGradient,
-        precision_);
+        precision_,
+        startDir_ + "/" + templateName);
 }
 
 template <typename T>
