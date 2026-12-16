@@ -49,6 +49,7 @@
 #include "linear_solver_setup.cuh" // readLinearSolverControls + readEnergySolverControls (shared with gpuSimpleFoam)
 #include "coded_bc_setup.cuh"       // setupCodedBCs, codedMixedWriteEntries (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam and gpuPimpleFoam)
+#include "fan_pressure.cuh"           // collectFanPressure: fanPressure's curve and direction (shared with gpuSimpleFoam)
 #include <cstdio>
 #include <chrono>
 #include <filesystem>   // READ_IF_PRESENT probe for rho
@@ -388,18 +389,8 @@ int main(int argc, char** argv)
             // mass flux (swirlFlowRateInletVelocityFvPatchVectorField.C:178-184): DeviceSimpleSolver::updateSwirlFlowRateMassU
             // fixedMean on p: DeviceSimpleSolver::updateFixedMean at the pressure assembly, p.relax()'s blend after it.
             // A fan on p: its jump at every pressure assembly and at pEqn.H:100-103's evaluate, from the mass flux over rho's
-            // patch value (DeviceSimpleSolver::computeFanJump, jumpPairRho). fanPressure is not: its p0 is never handed to
-            // this driver's solver (setFanPressure is gpuSimpleFoam's and gpuPimpleFoam's), so it is refused here by name
-            for (const auto& b : pFd.boundary)
-            {
-                if (b.type == "fanPressure")
-                {
-                    throw std::runtime_error(std::string("brae: ") + frozenWho + " builds p patch '" + b.name
-                                             + "' of type 'fanPressure' and never updates its p0 from the fan curve, "
-                                             "where OpenFOAM does at every updateCoeffs (fanPressureFvPatchScalarField.C:"
-                                             "148-221). Refusing rather than freezing the boundary.");
-                }
-            }
+            // patch value (DeviceSimpleSolver::computeFanJump, jumpPairRho). fanPressure: its p0 shifted by the curve at
+            // gSum(phi/rho) wherever updateTotalPressure runs (setFanPressure below)
             refuseFrozenPerStepBC(pFd, "p", frozenWho, !codedUnwired, /*fluxVelocityMaintained=*/false,
                                   /*fanMaintained=*/true, /*fixedMeanMaintained=*/true);
             // ...and outletMappedUniformInletHeatAddition on T, updated at the EEqn (DeviceSimpleSolver::updateTHeatAddition);
@@ -448,11 +439,17 @@ int main(int argc, char** argv)
         // maxwellSlipU's valueFraction is recomputed at U's updates by DeviceSimpleSolver::updateMaxwellSlipU (bound below),
         // and fixedShearStress's value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU)
         // and rotatingPressureInletOutletVelocity's directionMixed value from its refValue
-        // (deviceUpdatePressureInletOutletVelocity) are made there too, so the factory is told this driver builds them
+        // (deviceUpdatePressureInletOutletVelocity) are made there too, so the factory is told this driver builds them;
+        // supersonicFreestream's refValue and valueFraction too (updateSupersonicFreestreamU),
+        // pressurePIDControlInletVelocity's controller on the mass flux (updatePIDControlU), the opening baffles'
+        // open fraction and areas (updateActiveBaffles), and swirlFanVelocity's jump under the mass flux
+        // (updateSwirlJump; setCompressible refuses what it does not form)
         GeometricField<vector> U = [&]()
         {
             MaxwellSlipScope carried;
-            GenericUpdateScope genericCarried(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesRotatingPiov);
+            GenericUpdateScope genericCarried(carriesFixedShearStress | carriesFluxCorrectedVelocity | carriesRotatingPiov
+                                              | carriesSupersonicFreestream | carriesPressurePIDControl
+                                              | carriesActiveBaffle | carriesSwirlFanVelocity);
             return buildField<vector>(UFd, fvp, nC);
         }();
         // totalPressure's high-speed branch (psi named), rotatingTotalPressure's rotation, syringePressure's and
@@ -461,9 +458,10 @@ int main(int argc, char** argv)
         GeometricField<scalar> p = [&]()
         {
             // ...and fan, fixedJump, uniformJump and porousBafflePressure on a cyclic pair (computeFanJump; what the mass
-            // flux needs of the last and the first is refused by name at setCompressible where it is not formed)
+            // flux needs of the last and the first is refused by name at setCompressible where it is not formed), and
+            // outletMachNumberPressure's value (updateOutletMachP)
             PressureFamilyScope carried(carriesTotalPressurePsi | carriesRotatingTotalPressure | carriesSyringePressure
-                                        | carriesPlenumPressure | carriesJumpCyclic, tStart);
+                                        | carriesPlenumPressure | carriesJumpCyclic | carriesOutletMachNumber, tStart);
             // ...and fixedMeanOutletInlet's refValue on p, updated with fixedMean's (setGenericUpdates)
             GenericUpdateScope genericCarried(carriesFixedMeanOutletInlet);
             return buildField<scalar>(pFd, fvp, nC);
@@ -1028,16 +1026,30 @@ int main(int argc, char** argv)
         // case: alphatWallFunction reads its own from the patch (default 0.85) while the turbulence model
         // uses the one from its coeffs dict (default 1.0). Using either one everywhere is wrong somewhere.
         std::vector<scalar> prtFace;
+        // alphat's thermal conditions, per boundary face in prtFace's order (DeviceSimpleSolver::setAlphatThermal):
+        // compressible::alphatJayatillekeWallFunction and convectiveHeatTransfer, their coefficients, and alphat's patch
+        // values as read, the value both laws lag at validate()
+        std::vector<label> alphatKind;
+        std::vector<AlphatJayatillekeCase> alphatJay;
+        std::vector<scalar> alphatConvL;
+        std::vector<scalar> alphatRead;
+        bool anyAlphatThermal = false;
         if (ctl.turbulent)
         {
             FieldData<scalar> alphatFd;
             bool haveAlphat = true;
             try { alphatFd = readField<scalar>(t0 + "/alphat"); }
             catch (const std::exception&) { haveAlphat = false; }
+            FieldData<scalar> nutFd;
+            bool haveNut = false;
 
             for (const FvPatch& q : fvp)
             {
                 if (isCoupledInterfaceType(q.type)) continue;   // DeviceBoundary skips these
+                const std::size_t pi = static_cast<std::size_t>(&q - fvp.data());
+                label kind = alphatThermalNone;
+                AlphatJayatillekeCase jayCase;
+                scalar convL = 0;
                 scalar prt = tc.Prt;   // the MODEL's Prt away from an alphat wall function
                 // OF-style resolution (exact name, then group, then regex) -- NOT `pb.name == q.name`.
                 // squareBend* key this entry as "(?i).*walls" against a patch literally called `walls`,
@@ -1048,27 +1060,83 @@ int main(int argc, char** argv)
                     const PatchFieldData<scalar>* pb = findPatchEntry(alphatFd.boundary, q);
                     if (pb && (pb->type == "compressible::alphatWallFunction" || pb->type == "alphatWallFunction"))
                         prt = pb->Prt;
-                    // Any other alphat wall function is another law of the wall heat flux, which this driver does not
-                    // carry: it wrote rho*nut/Prt on the patch under the case's type name. MEASURED on the bc_rows
-                    // compressible::alphatJayatillekeWallFunction row, alphat 6.2e-03 off OpenFOAM on the wall (Arrhenius
-                    // 6727374). Refused by name.
+                    // compressible::alphatJayatillekeWallFunction: Jayatilleke's law of the wall heat flux
+                    // (alphatJayatillekeWallFunctionFvPatchScalarField.C:220-324) with its own Prt, kappa and E (:179-181)
+                    // and the yPlus nut's patch gives (:63-92). Before it was carried this driver wrote rho*nut/Prt under
+                    // its name: alphat 6.2e-03 off OpenFOAM on the bc_rows row's wall (Arrhenius 6727374). The yPlus is
+                    // nutkWallFunction's only; mag(snGrad U) is formed as deltaCoeffs*|U_wall - U_cell|, so U must fix
+                    // its value there
+                    else if (pb && pb->type == "compressible::alphatJayatillekeWallFunction")
+                    {
+                        if (!haveNut)
+                        {
+                            nutFd = readField<scalar>(t0 + "/nut");
+                            haveNut = true;
+                        }
+                        const PatchFieldData<scalar>* nb = findPatchEntry(nutFd.boundary, q);
+                        if (!nb || nb->type != "nutkWallFunction")
+                            throw std::runtime_error(
+                                "brae: alphat patch '" + q.name + "' is compressible::alphatJayatillekeWallFunction over a nut "
+                                "patch of type `" + (nb ? nb->type : std::string("(none)")) + "`; this driver carries its "
+                                "yPlus from nutkWallFunction only (nutkWallFunctionFvPatchScalarField.C:243-292). Refused.");
+                        if (!U.boundary[pi]->fixesValue())
+                            throw std::runtime_error(
+                                "brae: alphat patch '" + q.name + "' is compressible::alphatJayatillekeWallFunction and its U "
+                                "condition does not fix the value; this driver forms mag(snGrad U) as "
+                                "deltaCoeffs*|U_wall - U_cell|. Refused.");
+                        kind = alphatThermalJayatilleke;
+                        prt = pb->Prt;
+                        jayCase.Prt = pb->Prt;
+                        jayCase.kappa = pb->hasWfKappa ? pb->wfKappa : scalar(0.41);
+                        jayCase.E = pb->hasWfE ? pb->wfE : scalar(9.8);
+                        // pow025 (Scalar.H:368-371) and yPlusLam of nut's own patch coefficients (nutkWallFunction::yPlus,
+                        // nutkWallFunctionFvPatchScalarField.C:273-274; wallFunctionCoefficients.C:73-79)
+                        WallFunctionCoeffs nc;
+                        nc.Cmu = nb->hasWfCmu ? nb->wfCmu : scalar(0.09);
+                        nc.kappa = nb->hasWfKappa ? nb->wfKappa : scalar(0.41);
+                        nc.E = nb->hasWfE ? nb->wfE : scalar(9.8);
+                        jayCase.nutCmu25 = std::sqrt(std::sqrt(nc.Cmu));
+                        jayCase.nutYPlusLam = nc.yPlusLam();
+                    }
                     // convectiveHeatTransfer sets the patch to a flat-plate heat-transfer coefficient from the turbulence
                     // model's alphaEff(patchi), alphat_b included (convectiveHeatTransferFvPatchScalarField.C:106-158):
-                    // on alphat it feeds on itself, and this driver would write rho*nut/Prt there under its name.
-                    // MEASURED on the bc_rows rho fixture's alphat row: OpenFOAM's alphat on the patch 3.8e+14 at
-                    // iteration 20, brae's 4.8e-04 (Arrhenius 6748490). Refused by name.
+                    // on alphat it feeds on itself. Before it was carried this driver wrote rho*nut/Prt there under its
+                    // name: OpenFOAM's alphat on the bc_rows rho fixture's patch 3.8e+14 at iteration 20, brae's 4.8e-04
+                    // (Arrhenius 6748490). L is a required entry (:77)
                     else if (pb && pb->type == "convectiveHeatTransfer")
-                        throw std::runtime_error(
-                            "brae: alphat patch '" + q.name + "' is convectiveHeatTransfer, a heat-transfer coefficient "
-                            "OpenFOAM computes into the field it is put on (thermoTools); this driver carries "
-                            "calculated and compressible::alphatWallFunction on alphat. Refused.");
+                    {
+                        if (!pb->hasConvectiveL)
+                            throw std::runtime_error(
+                                "brae: alphat patch '" + q.name + "' is convectiveHeatTransfer with no scalar `L` (a required "
+                                "entry, convectiveHeatTransferFvPatchScalarField.C:77). Refused.");
+                        kind = alphatThermalConvective;
+                        convL = pb->convectiveL;
+                    }
                     else if (pb && pb->type.find("WallFunction") != std::string::npos)
                         throw std::runtime_error(
                             "brae: alphat patch '" + q.name + "' is " + pb->type + ", which this driver does not carry "
-                            "(it has compressible::alphatWallFunction). Refusing rather than run alphat = rho*nut/Prt "
-                            "under its name.");
+                            "(it has compressible::alphatWallFunction, compressible::alphatJayatillekeWallFunction and "
+                            "convectiveHeatTransfer). Refusing rather than run alphat = rho*nut/Prt under its name.");
+                    if (kind != alphatThermalNone && !pb->hasValue)
+                        throw std::runtime_error(
+                            "brae: alphat patch '" + q.name + "' is " + pb->type + " with no `value`; both thermal laws lag "
+                            "alphat's own patch value from the first update on. Refused.");
+                    anyAlphatThermal = anyAlphatThermal || (kind != alphatThermalNone && q.size > 0);
+                    for (label i = 0; i < q.size; ++i)
+                    {
+                        const bool perFace = pb && pb->values.size() == static_cast<std::size_t>(q.size);
+                        alphatRead.push_back(!pb ? scalar(0)
+                                                 : (perFace ? pb->values[static_cast<std::size_t>(i)] : pb->uniformValue));
+                    }
+                }
+                else
+                {
+                    alphatRead.insert(alphatRead.end(), static_cast<std::size_t>(q.size), scalar(0));
                 }
                 prtFace.insert(prtFace.end(), static_cast<std::size_t>(q.size), prt);
+                alphatKind.insert(alphatKind.end(), static_cast<std::size_t>(q.size), kind);
+                alphatJay.insert(alphatJay.end(), static_cast<std::size_t>(q.size), jayCase);
+                alphatConvL.insert(alphatConvL.end(), static_cast<std::size_t>(q.size), convL);
             }
         }
 
@@ -1134,7 +1202,23 @@ int main(int argc, char** argv)
             }
             solver.setJumpPairStartPressure(pStart);
         }
+        // swirlFanVelocity's first calcFanJump reads p's pair as constructed, a jump cyclic's `value` from the file (as
+        // gpuSimpleFoam's), and rho's start on the pair is formed from it (revalidateAfterThermo)
+        solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+        // fanPressure: the curve and direction, read where the case directory is known, as gpuSimpleFoam reads them;
+        // updateTotalPressure shifts p0 by the curve at the patch's volumetric rate, the mass flux over rho's patch values
+        // (fanPressureFvPatchScalarField.C:148-221)
+        {
+            std::vector<DeviceSimpleSolver::FanPressure> fans = collectFanPressure(caseDir, t0, fvp);
+            if (!fans.empty())
+            {
+                std::printf("  fanPressure: %zu patch(es), fan curve with %zu points\n",
+                            fans.size(),
+                            fans.front().curve.size());
+            }
+            solver.setFanPressure(std::move(fans));
+        }
         solver.setTime(tStart);   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
         // codedFixedValue / codedMixed on U, p, k and epsilon|omega: an NVRTC device kernel per coded patch, run at
@@ -1388,6 +1472,10 @@ int main(int argc, char** argv)
             solver.setTHeatAddition(heat);
         }
         solver.setAlphatPrt(prtFace);
+        if (anyAlphatThermal)
+        {
+            solver.setAlphatThermal(alphatKind, alphatJay, alphatConvL, alphatRead);
+        }
         // Hand the parsed options to the solver. Reading them and NOT doing this is precisely the silent
         // drop the old refusal existed to prevent -- and it is what happened on the first attempt here:
         // the file parsed, the case ran, and limitTemperature with min=280/max=300 let T reach 314.5.
@@ -1627,7 +1715,7 @@ int main(int argc, char** argv)
             const auto amiRho = solver.amiPatchValues(th.rho, fvp);
             // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
             auto codedU = codedMixedWriteEntries<vector>(solver, 0, volPrecision);
-            // ...and fixedShearStress's tau (UPatchStateEntries)
+            // ...and fixedShearStress's tau, pressurePIDControlInletVelocity's entries and state (UPatchStateEntries)
             for (const auto& se : solver.UPatchStateEntries(volPrecision))
             {
                 codedU[se.first] += se.second;
@@ -1673,8 +1761,15 @@ int main(int argc, char** argv)
                 writeFieldValue(os, uniformScalar(vf), vf.empty() ? scalar(0) : vf.front(), vf);
                 codedU[mp.name] += os.str();
             }
+            // ...and a swirlFanVelocity pair its evaluated value, the owner's jump and entries (writeSwirlFanPatchEntry)
+            const auto swirlU = solver.swirlPatchValues(fvp);
+            for (const auto& se : solver.swirlWriteEntries(volPrecision))
+            {
+                codedU[se.first] += se.second;
+            }
             writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, volPrecision, solver.UBoundary(), nullptr,
-                          codedU.empty() ? nullptr : &codedU, nullptr, nullptr, amiU.empty() ? nullptr : &amiU);
+                          codedU.empty() ? nullptr : &codedU, nullptr, swirlU.empty() ? nullptr : &swirlU,
+                          amiU.empty() ? nullptr : &amiU);
             {
                 // a fixedFluxPressure patch writes the `gradient` constrainPressure last set, before its value
                 // (fixedGradientFvPatchField::write), as gpuPimpleFoam's writer does: a restart, OpenFOAM's or brae's, takes the

@@ -441,12 +441,34 @@ def b_atm_nutk(fx, base):
     0 (|x| <= VSMALL rounds to zero: ISstream.C:782, Scalar.C:104-109, doubleScalar.H:64), so Edash is infinite and
     OpenFOAM's wall nut is exactly -nu (its output writes z0 constant 0). The arm thereby also witnesses brae's reading
     of that underflow. Its wrong form is the same wall with boundNut true, which a reader whose default is
-    true runs (brae's was, foam_field_reader.cuh, until 2026-12-14)"""
+    true runs (brae's was, foam_field_reader.cuh, until 2026-12-14). rhoCentralFoam's unbounded arm runs a stream
+    sheared across the channel, which the uniform one ties to an ulp at the walls (the comment below)"""
     walls_ = walls(fx)
     unb = [('nut', p, 'type atmNutkWallFunction; z0 uniform 1e-300; value uniform 0;') for p in walls_]
     bnd = [('nut', p, 'type atmNutkWallFunction; z0 uniform 1e-300; boundNut true; value uniform 0;') for p in walls_]
-    return (b_nut_wf('atmNutkWallFunction', 'nutkWallFunction', 'z0 uniform 0.01; ')(fx, base)
-            + [arm('nut_walls_unbounded', 'nut', walls_[0], unb, bnd)])
+    a = arm('nut_walls_unbounded', 'nut', walls_[0], unb, bnd)
+    if fx['app'] == 'rhoCentralFoam':
+        # rhoCentralFoam: the stream sheared across the channel, U = U0 (0.9 + 0.2 y/H) at the inlet and in the starting
+        # cells. With the wall's nu + nut exactly 0 the uniform stream has no wall layer, so the wall cell's Ux and the
+        # cell above it differ by an ulp (600 and 600.00000000000011 at step 2) while Uy differs by 4e-6, and the wall
+        # cell's Gauss gradient of Ux runs from the noSlip face's 0 to 600 m/s across the cell. reconstruct(U)'s vector
+        # limiter, on rhoU (rhoCentralFoam.C:104-105), takes its ratio from gradfV & (d & grad) over |gradfV|^2
+        # (NVDVTVDV.H), whose sign that ulp then sets, and the face's Uy moves by a real 4e-6: OpenFOAM against itself
+        # drifted by 2.8e-11 at step 3 with p moved by one ulp, and by 1.892e-08 at step 200 with p moved by 1e-15
+        # (relative) and 1.602e-08 with U moved by 1e-12 (brae 1.912e-08, Arrhenius 6808693). reconstruct(U) linear
+        # removes it (5.7e-16 at step 3), and vanAlbadaV and vanLeer show it too (8.8e-12, 4.4e-11), so it is the
+        # limiter at the tie, not the wall's sign; z0 1e-299, read as itself, leaves the wall nut positive (8.9e-05 to
+        # 1.6e-04) and still drifts (1.835e-07 at step 100). Sheared, the rows differ by 7.5 m/s: OpenFOAM against
+        # itself at step 200 is 4.344e-13 with p moved by 1e-15 and 1.278e-12 with U moved by 1e-12; the premise
+        # (against boundNut true, the wall nut 0) is 1.010e-03 on k top; with a 10 % shear, 7.041e-13 (p by 1e-15) and a
+        # premise of 1.007e-03. The wall nut stays exactly -nu (-1.81e-05) (local OpenFOAM v2412, 2026-12-16)
+        rows_u = [u_speed(fx) * (1 - 0.2 / 2 + 0.2 * (j + 0.5) / fixtures.NY) for j in range(fixtures.NY)]
+        cells = fixtures.NX * fixtures.NY
+        inflow = 'nonuniform List<vector> %d(%s)' % (fixtures.NY, ' '.join('(%r 0 0)' % u for u in rows_u))
+        a['edits'] = unb + [('U', 'inlet', 'type fixedValue; value %s;' % inflow)]
+        a['internal'] = {'U': 'nonuniform List<vector> %d(%s)' % (cells, ' '.join('(%r 0 0)' % rows_u[c // fixtures.NX]
+                                                                                   for c in range(cells)))}
+    return b_nut_wf('atmNutkWallFunction', 'nutkWallFunction', 'z0 uniform 0.01; ')(fx, base) + [a]
 
 def b_eps_omega_wf(field, typ):
     def b(fx, base):
@@ -700,6 +722,18 @@ def b_fan_pressure(fx, base):
                            'value uniform 100000;')]
         return [arm('p_top', 'p', 'top', e,
                     [('p', 'top', 'type totalPressure; p0 uniform 100000; value uniform 100000;')], {'top': 'patch'})]
+    if fx['fluid'] == 'compressible':
+        # rhoSimpleFoam: on the outlet, blowing out, the curve read at dir*gSum(phi/rho) on the mass flux
+        # (fanPressureFvPatchScalarField.C:170-174), the outlet's volumetric outflow Q = u H D; the curve reaches the
+        # dynamic head rho u^2/2 at 2Q, so the operating point lies inside the table and its slope acts
+        # (premise 1.165e-03 against totalPressure; OpenFOAM against itself with the curve or p0 moved by 1e-12:
+        # 3.3e-13 and 1.1e-12; brae 2.066e-13, job 6808106)
+        q = u_speed(fx) * fixtures.H * fixtures.D
+        e = [('p', 'outlet', 'type fanPressure; direction out; fanCurve table ((0 0) (%r %r)); p0 uniform 100000; '
+                             'value uniform 100000;' % (2 * q, 0.5 * 1.16 * u_speed(fx) ** 2)),
+             ('U', 'outlet', 'type pressureInletOutletVelocity; value uniform (0 0 0);')]
+        return [arm('p_outlet', 'p', 'outlet', e,
+                    [('p', 'outlet', 'type totalPressure; p0 uniform 100000; value uniform 100000;')])]
     if fx['fluid'] == 'incompressible':
         # on the outlet, blowing out: fanPressureFvPatchScalarField.C reads the curve at dir*gSum(phi), the outlet's
         # own outflow Q = u H D for `direction out`, and sets totalPressure's p0 - pdFan. The curve reaches the dynamic
@@ -800,7 +834,7 @@ TYPES = {
     'prghPermeableAlphaTotalPressure': ('any', b_prgh_permeable_total, 'interFoam', False),
     'permeableAlphaPressureInletOutletVelocity': ('any', b_permeable_alpha_piov,
                                                   'simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam', False),
-    'fanPressure': ('any', b_fan_pressure, 'simpleFoam pimpleFoam interFoam rhoCentralFoam', False),
+    'fanPressure': ('any', b_fan_pressure, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
 }
 
 

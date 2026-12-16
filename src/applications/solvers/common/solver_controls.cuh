@@ -434,6 +434,11 @@ struct DeviceSimpleControls
     // the factor AND whether it was given.
     bool   hasRelaxPEqn = false;
     scalar relaxPEqn = 1.0;
+    // ...and whether relaxationFactors/fields names p or pFinal (or a `default`) at all: then p.relax() runs, a factor
+    // of 1 included (solution.C:337-376, GeometricField.C:1089-1114), and its result re-evaluates a coupled patch from
+    // the cells (GeometricFieldFunctions.C:99, coupledFvPatchField.H:198-204), a jump cyclic's pair without its jump.
+    // relaxP alone cannot tell `p 1` from no entry.
+    bool   relaxFieldPNamed = false;
     // grad(<turbulence scalar>) / grad(energy) cellLimited coefficients. Separate from gradULimitK: OF takes
     // one gradScheme entry per field, and aerofoilNACA0012 limits grad(U), grad(k) and grad(omega) alike.
     // The cellLimited coeff of the gradient the linearUpwind DIV STATEMENT names -- distinct from

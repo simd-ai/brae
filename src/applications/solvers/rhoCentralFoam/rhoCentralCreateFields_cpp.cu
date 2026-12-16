@@ -77,13 +77,19 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         // syringePressure and plenumPressure are built as themselves: their value at the start is their own (the
         // syringe's from its state at the start time, syringePressureFvPatchScalarField.C:70-71), and the CUDA arm
         // advances their state (cs.pfState)
-        PressureFamilyScope carried(carriesSyringePressure | carriesPlenumPressure, cs.startTime);
+        PressureFamilyScope carried(carriesSyringePressure | carriesPlenumPressure | carriesOutletMachNumber, cs.startTime);
         pf.p = buildField(asBuilt(readField<scalar>(dir + "/p"), cs.startTime), cs.patches, cs.nC);
     }
     {
         // T's thermal conditions (Case::thermal) are built as what they are between updates; the CUDA arm recomputes them
         // (rhoCentralStep.cu, updateThermalPatches) and the host reference refuses them (rhoCentralFoam.cu)
         ThermalPatchScope carried;
+        // ...and fixedMeanOutletInlet, whose refValue the CUDA arm holds to the mean at each Tw.evaluate() (Case::fmT,
+        // updateFixedMeanT) and whose switch is T's inletOutlet one (cs.ioT)
+        GenericUpdateScope carriedMean(carriesFixedMeanOutletInlet);
+        // fixedJump and uniformJump on T across a cyclic pair (Case::tJumps): built as the factory's placeholder, which
+        // nothing evaluates (a coupled patch holds no flat face); the CUDA arm carries their jump on e
+        PressureFamilyScope jumps(carriesJumpCyclic, cs.startTime);
         // uniformFixedValue with a `table` uniformValue (Case::tTables): claimed here, so the factory builds the patch as
         // the fixed value it is between updates -- the file's `value`, or without one the table at the start time, as
         // the dictionary constructor evaluates it (uniformFixedValueFvPatchField.C:69-76). The CUDA arm sets it from the
@@ -104,7 +110,15 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         }
         pf.T = buildField(asBuilt(std::move(Tfd), cs.startTime), cs.patches, cs.nC);
     }
-    pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
+    {
+        // the U conditions the CUDA arm updates where OpenFOAM's updateCoeffs or evaluate runs (rhoCentralControls.cu,
+        // isGenericUpdateU; rhoCentralStep.cu, updateGenericU and evaluateFluxCorrectedU); the host reference refuses them.
+        // supersonicFreestream is built as the mixed it is between updates, its refValue the file's value and its
+        // valueFraction 1 (supersonicFreestreamFvPatchVectorField.C:76-84); the CUDA arm sets both at :232 (Case::ssfU)
+        GenericUpdateScope carried(carriesRotatingPiov | carriesFluxCorrectedVelocity | carriesFixedShearStress
+                                   | carriesPressurePIDControl | carriesSupersonicFreestream);
+        pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
+    }
     s.p = pf.p.internal;
     s.T = pf.T.internal;
     s.U = pf.U.internal;
@@ -124,6 +138,7 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         std::size_t k = 0;
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
         {
+            if (cs.coupledPatch(pi)) continue;
             fvPatchField<scalar>& b = *pf.p.boundary[pi];
             if (dynamic_cast<UniformDensityHydrostaticPressurePatchField*>(&b))
             {
@@ -165,6 +180,7 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         label k0 = 0;
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
         {
+            if (cs.coupledPatch(pi)) continue;
             const FvPatch& p = cs.patches[pi];
             const PatchFieldData<vector>* d = findPatchEntry(Ufd, p);
             // ...and a uniformFixedGradient or uniformMixed with a `value` (fvPatchField::keepsFileValue): their
@@ -196,10 +212,16 @@ State createFields(const Case& cs, PatchFields& pf, int control)
                                        || d->type == "cylindricalInletVelocity" || d->type == "swirlInletVelocity"
                                        || d->type == "swirlFlowRateInletVelocity"
                                        || d->type == "fixedNormalInletOutletVelocity");
+            // ...and pressurePIDControlInletVelocity, a fixedValue whose dictionary constructor reads the value
+            // (pressurePIDControlInletVelocityFvPatchVectorField.C:146), and rotatingPressureInletOutletVelocity, whose
+            // pressureInletOutletVelocity constructor reads it and evaluates nothing (pressureInletOutletVelocity
+            // FvPatchVectorField.C:72-99; the rotation sets refValue only, rotatingPressureInletOutletVelocity...C:37-50)
+            const bool genericHeld = d && (d->type == "pressurePIDControlInletVelocity"
+                                        || d->type == "rotatingPressureInletOutletVelocity");
             const bool keepsFileValue = d && d->hasValue
                                      && (d->type == "rotatingWallVelocity" || d->type == "uniformNormalFixedValue"
                                       || d->type == "permeableAlphaPressureInletOutletVelocity"
-                                      || heldToEvaluate || (fluxDriven && !heldEvaluated));
+                                      || heldToEvaluate || (fluxDriven && !heldEvaluated) || genericHeld);
             if (keepsFileValue)
                 for (label i = 0; i < p.size; ++i)
                     s.UB[static_cast<std::size_t>(k0 + i)] = d->valueUniform ? d->uniformValue

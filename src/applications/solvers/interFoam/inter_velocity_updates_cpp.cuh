@@ -60,6 +60,12 @@ inline std::pair<std::string, std::string> firstCarriedVelocityPatch(
         {
             return {fvp[pi].name, "swirlFanVelocity"};
         }
+        // ...and the opening baffles, whose open fraction and areas the device loop moves (inter_driver_device.cu,
+        // interBaffleUpdate)
+        if (const auto* ab = dynamic_cast<const ActiveBaffleVelocityPatchField*>(b))
+        {
+            return {fvp[pi].name, ab->controls().pressureForce ? "activePressureForceBaffleVelocity" : "activeBaffleVelocity"};
+        }
     }
     return {std::string(), std::string()};
 }

@@ -142,9 +142,26 @@ def b_mapped_fixed_pushed(fx, base):
 def b_mapped_flow_rate(fx, base):
     """U on the inlet, a nearestPatchFace mappedPatch on the outlet: -nf times the outlet's flux over the face area,
     divided by the inlet's rho under a mass flux (mappedFlowRateFvPatchVectorField.C:107-182). Wrong: fixedValue at the
-    inflow"""
+    inflow. Supersonic: the top slips, so the outlet's flux profile carries one wall layer (the floor's)"""
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mappedFlowRate; nbrPhi phi; value uniform (%r 0 0);' % u)]
+    if fx['fluid'] == 'supersonic':
+        # Between two no-slip walls the mapped inflow, the outlet's mass flux over the inlet's rho, peaks on the
+        # centreline (676 m/s there at step 100, 217 m/s beside the walls), and OpenFOAM's own run of it is unstable to
+        # round-off: with p moved by 1e-15 (relative) it drifts from itself by 3e-14 at step 50, 5.6e-10 at 75, 5.0e-07
+        # at 100 and 2.3e-04 at 200, the difference rising first along the centreline cells and largest beside the
+        # inlet, and the p field it leaves no longer symmetric; U moved by 1e-12 gives 1.2e-07 at 200, while the inlet's
+        # own values stay within 3e-13. It is the profile, not the feedback: the inlet frozen at the mapped profile of
+        # step 50, 100 or 200 (a nonuniform fixedValue, nothing sampled) drifts by 8e-10 to 4e-07 at step 50 and 2e-09
+        # to 1.5e-07 at 200 under the same two perturbations, and at mu 0.05, 0.2, 1 or 2 the mapped row still drifts by
+        # 5e-07 to 2.3e-05 at 200; the other mapped rows, whose inflows have flat cores, hold (mapped 6.8e-14,
+        # mappedVelocityFlux 3.5e-14 at step 200 under the same p perturbation). With the top slipping the outlet
+        # carries one wall layer, the floor's, and the profile's peak leaves the centreline: OpenFOAM against itself at
+        # step 200 is 1.1e-14 (p moved by 1e-15), 1.03e-12 (U by 1e-12), 8.5e-15 (U by 1e-15) and 1.09e-12 (T by 1e-12),
+        # each the size of its own input, and 8.3e-15 / 1.03e-12 with the floor slipping instead, 2.4e-14 / 1.02e-12 at
+        # mu 0.2; the premise (the condition against fixedValue) is 2.25e-01 on the inlet's U (local OpenFOAM v2412,
+        # 2026-12-16)
+        e.append(('U', 'top', 'type slip;'))
     return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))], {'inlet': face_patch()})]
 
 
@@ -152,12 +169,28 @@ def b_mapped_velocity_flux(fx, base):
     """U on the inlet, a nearestPatchFace mappedPatch on the outlet: the outlet's velocity, and the outlet's flux written
     into the inlet's flux (mappedVelocityFluxFixedValueFvPatchField.C:141-229). Wrong: mapped, the velocity alone; on
     rhoCentralFoam fixedValue at the inflow, since that solver rebuilds phi from its reconstructed states at every step
-    and the written flux never reaches a result (the two OpenFOAM runs agree to the last digit, measured)"""
+    and the written flux never reaches a result (the two OpenFOAM runs agree to the last digit, measured). interFoam:
+    air comes in at the inlet"""
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mappedVelocityFlux; phi phi; value uniform (%r 0 0);' % u)]
     w = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
     if fx['fluid'] == 'supersonic':
         w = [('U', 'inlet', fixed(u))]
+    if fx['fluid'] == 'twoPhase':
+        # Air comes in at the inlet (alpha.water fixedValue 0 there, the water layer below it kept). The written flux is
+        # the outlet's, outflow-signed (phi > 0), on a face the pressure solve feeds (phi = U_b . Sf < 0), so the next
+        # step's alpha and rhoPhi take flow out through the inlet. With the fixture's water coming in at the inlet that
+        # is a sink of water there: the Courant number is 5 by step 3 and 167 by step 13, and at step 20 |U| reaches 733
+        # m/s and alpha -0.038; OpenFOAM against itself at step 20 drifted by 2.543e-08 with U moved by 1e-12 (relative)
+        # and 7.797e-10 by 1e-15, as brae's default pressure solver drifted by 5.497e-05 (Arrhenius 6807351). With air
+        # coming in, the water flux there is zero in both forms and the written flux reaches the flow through the air's
+        # momentum flux on the inlet face (rhoPhi = alphaPhi10 (rho1f - rho2f) + phi rho2f, VoF/alphaEqn.H:248, :260):
+        # the Courant number is at most 0.14, and at step 20 |U| is at most 0.46 m/s and alpha -1.1e-09..1. OpenFOAM
+        # against itself at step 20 is 1.9e-12 (U by 1e-12) and 2.1e-13 (U by 1e-15), and GAMG in place of PCG-DIC on
+        # p_rgh and pcorr (both to 1e-12) moves it by 1.6e-09; the premise (against mapped, the velocity alone) is
+        # 1.075e-01 on the top's U. With the water below 0.15 m instead of 0.1 m: 1.7e-12, 2.2e-09 and 1.058e-01 (local
+        # OpenFOAM v2412, 2026-12-16)
+        e = e + [('alpha.water', 'inlet', 'type fixedValue; value uniform 0;')]
     return [rows.arm('U_inlet', 'U', 'inlet', e, w, {'inlet': face_patch()})]
 
 

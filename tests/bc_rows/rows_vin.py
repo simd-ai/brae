@@ -318,10 +318,29 @@ def b_pid(fx, base):
     # under a mass flux the controller divides by the patch's rho, and its `rho` defaults to `none`, which OpenFOAM
     # then fails to look up (C:140, :244: "failed lookup of none", local rhoSimpleFoam premise 2026-12-14)
     named = 'rho rho; ' if fx['fluid'] in ('compressible', 'supersonic') else ''
-    e = ('type pressurePIDControlInletVelocity; upstream upstream; downstream downstream; deltaP %r; P 0.1; I 0.01; '
-         'D 0; %svalue uniform (%r 0 0);' % (dp, named, u))
+    gains = 'P 0.1; I 0.01; '
+    internal = None
+    if fx['fluid'] == 'compressible':
+        # rhoSimpleFoam's steady QMeasured = sqrt(deltaP/a) (C:307-311) needs a positive drop at every call. From the
+        # uniform 1e5 start the first call measures -4.4e-11 (rounding) and every field is NaN; p starts instead at the
+        # drop the fixed-inflow fixture settles to between the zones (3.6 to 3.8 Pa over 1 m at iterations 10 to 20,
+        # local OpenFOAM). At P 0.1 and I 0.01 the controller's first step (+0.8% inflow) moves that drop to 437 Pa, then
+        # -93 Pa, NaN at iteration 3; at P 0.01 and I 0.001, NaN at iteration 5; at P 0.001 and I 0.0001 it stays between
+        # 3.7 and 4.8 Pa over the 20 iterations, the inflow rising 20.008 to 20.043 (local OpenFOAM, 2026-12-16)
+        gains = 'P 0.001; I 0.0001; '
+        g = 3.7
+        cells = []
+        for j in range(fixtures.NY):
+            for i in range(fixtures.NX):
+                x = (i + 0.5) * fixtures.L / fixtures.NX
+                cells.append('%r' % (100000.0 + g * (fixtures.L - x)))
+        internal = {'p': 'nonuniform List<scalar> %d (%s)' % (len(cells), ' '.join(cells))}
+    e = ('type pressurePIDControlInletVelocity; upstream upstream; downstream downstream; deltaP %r; %s'
+         'D 0; %svalue uniform (%r 0 0);' % (dp, gains, named, u))
     arm = rows.arm('U_inlet', 'U', 'inlet', [('U', 'inlet', e)],
                    [('U', 'inlet', 'type fixedValue; value uniform (%r 0 0);' % u)])
+    if internal:
+        arm['internal'] = internal
     arm['system'] = {'topoSetDict': pid_topo_set()}
     extra = {'mesh_utils': ['topoSet']}
     # A steady solve takes QMeasured = sqrt(deltaP/a) (C:307-311), NaN once the measured drop goes negative. Under the
@@ -352,9 +371,7 @@ TYPES = {
     # edit
     'flowRateInletVelocity_variants': ('any', b_flow_rate_variants, ALL, False),
     'flowRateInletVelocity_extrapolateProfile': ('any', b_flow_rate_extrapolate, ALL, False),
-    # not rhoSimpleFoam: its steady QMeasured = sqrt(deltaP/a) (C:307-311) is NaN from the first call on the
-    # compressible fixture, whose uniform 1e5 start measures a drop of -4.4e-11 (rounding); started from a linear p at
-    # the target drop instead, the drop went 517, 48, 46, then -4.2 at iteration 3 (local OpenFOAM, 2026-12-14). No
-    # oracle there to gate against.
-    'pressurePIDControlInletVelocity': ('any', b_pid, 'simpleFoam pimpleFoam interFoam rhoCentralFoam', True),
+    # rhoSimpleFoam on its own start and gains (b_pid): its steady QMeasured = sqrt(deltaP/a) (C:307-311) is NaN from
+    # the first call on the compressible fixture's uniform 1e5 start, which measures a drop of -4.4e-11 (rounding)
+    'pressurePIDControlInletVelocity': ('any', b_pid, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', True),
 }

@@ -325,18 +325,20 @@ void requireSstWalls(
         // ...and nutUWallFunction, nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction and
         // atmNutUWallFunction: the patch's own law (NutWallLawSpec, nutWallLawValue) on both loops
         // ...and nutUSpaldingWallFunction and nutUBlendedWallFunction, from the face's own nut (nutWallLawSeededValue)
+        // ...and nutTabulatedWallFunction, from the table its reader attaches (nutTabulatedValue) on both loops
         const bool nutCarried = (nutType == "nutkWallFunction" || nutType == "nutkRoughWallFunction"
                               || nutType == "atmNutkWallFunction" || nutType == "nutUWallFunction"
                               || nutType == "nutLowReWallFunction" || nutType == "nutURoughWallFunction"
                               || nutType == "atmNutWallFunction" || nutType == "atmNutUWallFunction"
-                              || nutType == "nutUSpaldingWallFunction" || nutType == "nutUBlendedWallFunction");
+                              || nutType == "nutUSpaldingWallFunction" || nutType == "nutUBlendedWallFunction"
+                              || nutType == "nutTabulatedWallFunction");
         if (nutIsWallFn && !nutCarried)
             throw std::runtime_error(
                 std::string(WHO) + "nut patch `" + p.name + "` carries `" + nutType + "`. The "
                 "kOmegaSST closure has nutkWallFunction, nutkRoughWallFunction, atmNutkWallFunction, nutUWallFunction, "
                 "nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction, atmNutUWallFunction, "
-                "nutUSpaldingWallFunction and nutUBlendedWallFunction; the rest of the family are different functions of "
-                "different inputs and are not substituted.");
+                "nutUSpaldingWallFunction, nutUBlendedWallFunction and nutTabulatedWallFunction; the rest of the family "
+                "are different functions of different inputs and are not substituted.");
         if (nutIsWallFn && !wall)
             throw std::runtime_error(
                 std::string(WHO) + "nut patch `" + p.name + "` carries `" + nutType + "` and its patch "
@@ -392,7 +394,8 @@ void requireSstWalls(
             // nor that of nutUSpaldingWallFunction and nutUBlendedWallFunction (nutUSpaldingWallFunctionFvPatchScalarField.H:112,
             // nutUBlendedWallFunctionFvPatchScalarField.H:116)
             if (isNut && (nutType == "nutURoughWallFunction" || nutType == "nutLowReWallFunction"
-                          || nutType == "nutUSpaldingWallFunction" || nutType == "nutUBlendedWallFunction"))
+                          || nutType == "nutUSpaldingWallFunction" || nutType == "nutUBlendedWallFunction"
+                          || nutType == "nutTabulatedWallFunction"))
             {
                 continue;
             }
@@ -814,7 +817,44 @@ InterTurbulence readInterTurbulence(
         }
         // atmOmegaWallFunction: the device closure's omega wall treatment takes its z0 (DeviceWallData::wfAtmZ0)
         t.omega = readTurbulenceField(startDir, "omega", patches, nCells, 0u, carriesAtmEpsilonOmega);
-        t.nut = readTurbulenceField(startDir, "nut", patches, nCells);
+        // nutTabulatedWallFunction: both loops' correctNut evaluate it from the table attached here, read as its
+        // constructor reads it from constant/<uPlusTable> (nutUTabulatedWallFunctionFvPatchScalarField.C:150-162,
+        // readUPlusTable). The device closure takes one table for every tabulated wall, so a second name is refused.
+        // CONTROL BRAE_CONTROL_NUT_TABULATED_SHIFTED=1: the table's abscissa one interval late (x0 + dx), u+ read one
+        // interval early, on both loops
+        t.nut = readTurbulenceField(startDir, "nut", patches, nCells, 0u, carriesNutTabulated);
+        {
+            static const bool tableShifted = std::getenv("BRAE_CONTROL_NUT_TABULATED_SHIFTED") != nullptr;
+            std::string tableSeen;
+            for (std::size_t pi = 0; pi < patches.size(); ++pi)
+            {
+                auto* tab = dynamic_cast<NutTabulatedPatchField<scalar>*>(t.nut.boundary[pi].get());
+                if (!tab)
+                {
+                    continue;
+                }
+                const std::string& name = *tab->uPlusTableName();
+                if (!tableSeen.empty() && name != tableSeen)
+                {
+                    throw std::runtime_error(
+                        std::string(WHO) + "nut patch `" + patches[pi].name + "` is nutTabulatedWallFunction with table `"
+                        + name + "` beside another wall's `" + tableSeen + "`. The device closure applies one table to "
+                        "every tabulated wall; OpenFOAM honours each patch's own. Refused rather than run one patch's "
+                        "table on another.");
+                }
+                tableSeen = name;
+                UPlusTableCase table;
+                std::vector<scalar> data;
+                readUPlusTable(caseDir + "/constant/" + name, name, table, data);
+                if (tableShifted)
+                {
+                    std::printf("  *** CONTROL MODE: nutTabulatedWallFunction reads its table one interval early. This "
+                                "run is deliberately wrong. ***\n");
+                    table.x0 = table.x0 + table.dx;
+                }
+                tab->attachUPlusTable(table, data);
+            }
+        }
         // kOmegaSSTBase.C:438-439, THE CONSTRUCTOR's bound -- k first, omega second. It runs whether or
         // not `turbulence` is on, and validate() then builds the first momentum equation's nut from the
         // BOUNDED fields. interFoam's reader had it in the LES branch alone; the same hole in the
@@ -833,6 +873,7 @@ InterTurbulence readInterTurbulence(
                 t.nutWallKind[pi] = t.nut.boundary[pi]->nutkRoughKs() ? static_cast<int>(NutWall::NutkRough)
                                   : t.nut.boundary[pi]->atmNutkZ0()   ? static_cast<int>(NutWall::AtmNutk)
                                   : t.nut.boundary[pi]->nutWallLaw()  ? t.nut.boundary[pi]->nutWallLaw()->kind
+                                  : t.nut.boundary[pi]->nutTabulated() ? static_cast<int>(NutWall::Tabulated)
                                                                       : static_cast<int>(NutWall::Nutk);
             }
             for (const std::string* name : {&t.k.boundary[pi]->fluxName(), &t.omega.boundary[pi]->fluxName()})

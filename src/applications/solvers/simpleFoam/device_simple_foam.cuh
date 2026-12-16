@@ -31,6 +31,7 @@
 #include "device_boundary.cuh"
 #include "thermo_types.cuh"
 #include "device_thermo.cuh"
+#include "alphat_wall_function.cuh"   // alphat's thermal conditions, the laws rhoCentralFoam's closure runs too
 #include "device_energy.cuh"
 #include "rho_simple_controls.cuh"
 #include "device_cyclic.cuh"
@@ -50,6 +51,7 @@
 #include "device_amg.cuh"
 #include "device_colour_gauss_seidel.cuh"   // the colour rule's sweep (DeviceCellColouring)
 #include "fv_options.cuh"
+#include "active_baffle_velocity_cpp.cuh"   // the opening baffles' update (activeBaffles_)
 #include "thermal_patch_fields.cuh"   // the thermal conditions on T whose coefficients the energy assembly recomputes
 #include "device_fvoptions.cuh"
 #include "solver_controls.cuh"
@@ -573,6 +575,15 @@ public:
     // a cyclicAMI interface: the tracer's own grad(<field>) has no gradient across one (deviceGradOf carries a cyclic)
     bool hasAMI() const { return hasAMI_; }
     void setAlphatPrt(const std::vector<scalar>& prtFace);
+    // alphat's thermal conditions per boundary face, in prtFace's order: the kind (alphatThermalJayatilleke for
+    // compressible::alphatJayatillekeWallFunction, alphatThermalConvective for convectiveHeatTransfer, alphatThermalNone
+    // elsewhere), Jayatilleke's coefficients, convectiveHeatTransfer's L, and alphat's patch values as read, which both
+    // laws lag at validate(). See updateAlphatThermal
+    void setAlphatThermal(
+        const std::vector<label>& kind,
+        const std::vector<AlphatJayatillekeCase>& jay,
+        const std::vector<scalar>& convL,
+        const std::vector<scalar>& alphatRead);
     // Energy linear solver from fvSolution solvers.(h|e). Was hardcoded tol=1e-10, relTol=0, BiCGStab.
     void setEnergySolver(scalar tol, scalar relTol, bool useGS)
     { eTol_ = tol; eRelTol_ = relTol; eUseGS_ = useGS; }
@@ -974,6 +985,20 @@ public:
         for (std::size_t i = 0; i < out.size(); ++i)
         {
             out[i] = rho[i] * nut[i] / prt[i];
+        }
+        // the thermal conditions' faces hold what their own law left (updateAlphatThermal): correctNut's alphat_ = rho*nut/Prt
+        // leaves a fixedValue patch alone (fixedValueFvPatchField.H:202-216)
+        if (anyAlphatThermal_ && alphatThermalB_.size() == out.size())
+        {
+            const std::vector<label> kind = alphatThermal_.host();
+            const std::vector<scalar> held = alphatThermalB_.host();
+            for (std::size_t i = 0; i < out.size(); ++i)
+            {
+                if (kind[i] != alphatThermalNone)
+                {
+                    out[i] = held[i];
+                }
+            }
         }
         return out;
     }
@@ -1680,11 +1705,33 @@ private:
         const std::vector<FvPatch>& fvp,
         const GeometricField<vector>& U);
     void updatePIDControlU();
+    // activeBaffleVelocity and activePressureForceBaffleVelocity on U (active_baffle_velocity_cpp.cuh): each baffle's
+    // state and starting areas, the cells whose p an update reads (both sides of each pair, in order, abSideStart_ the
+    // first of each baffle's), this solver's copy of the face areas the updates move (abG_, the constructor's g), the
+    // cyclic interfaces abG_'s pair areas go to (refreshDeviceCyclicAreas), and each wall's first face on the uncoupled
+    // boundary layout (abWallBnd_). Updated at U's first assembly of a time index (updateActiveBaffles).
+    std::vector<activeBaffle::Baffle> activeBaffles_;
+    std::vector<std::size_t>          abSideStart_;
+    DeviceBuffer<label>               abSideCells_;
+    DeviceBuffer<scalar>              abSideP_;
+    FvGeometry                        abG_;
+    std::vector<CyclicInterface>      abCyclics_;
+    std::vector<label>                abWallBnd_;
+    void setActiveBaffles(
+        const FvGeometry& g,
+        const std::vector<FvPatch>& fvp,
+        const GeometricField<vector>& U,
+        const std::vector<CyclicInterface>& cyclics);
+    void updateActiveBaffles();
+    // flux(U.oldTime()) and flux(U.oldTime().oldTime()) across the cyclic pairs on the areas as they stand
+    // (cycFluxUold_, cycFluxUold2_): advanceTime's, and again after updateActiveBaffles moves the pair's areas
+    void formPairOldFluxes();
 
 public:
     // the entries a U patch's write() emits before `value` that only this solver holds, by patch name: fixedShearStress's
     // tau (fixedShearStressFvPatchVectorField.C:129-134), pressurePIDControlInletVelocity's controller entries and state
-    // (pressurePIDControlInletVelocityFvPatchVectorField.C:351-371)
+    // (pressurePIDControlInletVelocityFvPatchVectorField.C:351-371), the opening baffles' entries and open fraction
+    // (activeBaffleVelocityFvPatchVectorField.C:292-302, activePressureForceBaffleVelocityFvPatchVectorField.C:370-383)
     std::map<std::string, std::string> UPatchStateEntries(int precision) const;
 
 private:
@@ -2061,6 +2108,42 @@ private:
     DeviceBuffer<label>              maxwellMask_;        // 1 on a maxwellSlipU face
     DeviceBuffer<label>              maxwellCells_;       // ...their faces' cells, patch after patch
     DeviceBuffer<scalar>             UbMaxwell_[3];       // U's values on those faces as the last evaluate left them
+    // outletMachNumberPressure on p (OutletMachNumberPressurePatchField, mach_number_patch_fields.cuh), set up with the
+    // other p conditions (setPressureFamily...): each patch's run of faces in the flat boundary arrays, its entries and
+    // areas, and the old-time patch values its updates read (pOld, UOld). Updated where pEqn.H's matrix construction and
+    // the pressure limit's p.correctBoundaryConditions() run it (updateOutletMachP)
+    struct OutletMachP
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        OutletMachNumberPressureCoeffs c;
+        std::vector<scalar> magSf;
+        std::vector<scalar> pOld;
+        std::vector<vector> UOld;
+    };
+    std::vector<OutletMachP> outletMachP_;
+    bool outletMachFirst_ = true;   // no update yet in this process: p's and U's old levels are not created yet
+    // stage 0: the start of an iteration (the old levels stored); 1: the pressure matrix's construction; 2: the limit's
+    // evaluate
+    void updateOutletMachP(int stage);
+    // U's patch values as they stand (deviceBCValue, the stored values on the mixed faces), on the host
+    std::vector<vector> UPatchValuesNow() const;
+    // supersonicFreestream on U (SupersonicFreestreamPatchField): each patch's run of faces, its entries and its normals;
+    // updated where UEqn's matrix construction and pEqn.H's U.correctBoundaryConditions() run it, from p's patch values pb
+    // (updateSupersonicFreestreamU)
+    struct SupersonicU
+    {
+        std::string name;
+        label start = 0;
+        label count = 0;
+        SupersonicFreestreamCoeffs c;
+        std::vector<vector> nf;
+        std::vector<label> faceCells;
+    };
+    std::vector<SupersonicU> supersonicU_;
+    DeviceBuffer<label>      supersonicCells_;   // their faces' cells, patch after patch
+    void updateSupersonicFreestreamU(const DeviceBuffer<scalar>& pb);
     void evaluateTExpressions();
     // updateCoeffs of the thermal conditions where the EEqn's construction runs it, on alphaEff's patch values as this
     // EEqn assembles them
@@ -2134,6 +2217,19 @@ private:
     DeviceBuffer<scalar> wfNu_;       // nu = mu_b/rho_b gathered onto wall faces, for omegaWallFunction/G0
     DeviceBuffer<scalar> nutBndAll_;  // nut at boundary faces (wall-function value on walls), for alphat_b
     DeviceBuffer<scalar> prtBnd_;     // per-face Prt: the alphatWallFunction's on its patches, the model's elsewhere
+    // alphat's thermal conditions (setAlphatThermal): per boundary face the kind, Jayatilleke's coefficients,
+    // convectiveHeatTransfer's L, and alphat's patch value as the last update left it (the file's until validate())
+    DeviceBuffer<label> alphatThermal_;
+    DeviceBuffer<AlphatJayatillekeCase> alphatJay_;
+    DeviceBuffer<scalar> alphatConvL_;
+    DeviceBuffer<scalar> alphatThermalB_;
+    bool anyAlphatThermal_ = false;
+    bool alphatThermalValidated_ = false;
+    // EddyDiffusivity::correctNut's alphat_.correctBoundaryConditions() on the thermal conditions' faces, from the fields as
+    // they stand: validate()'s, then every turbulence correction's
+    void updateAlphatThermal();
+    // alphaEff(patchi) on the thermal conditions' faces: CpByCpv*(alpha_w + alphat_w) with alphat_w their own value
+    void alphaEffThermalPatches(DeviceBuffer<scalar>& alphaEffBnd) const;
     // any inletOutlet U patch present -> HbyA must keep its extrapolated boundary there (constrainHbyA
     // skips assignable patches, and inletOutlet is one). Costs three zero-gradient evaluations per
     // corrector, so it is gated on the case actually having such a patch.
@@ -2384,10 +2480,24 @@ private:
         std::vector<scalar> pOwn;
         std::vector<scalar> pNbr;
         std::vector<vector> jump;
+        // rhoSimpleFoam's mass flux (deltaP over rho's patch value on the owner side, :55-58): rho there on a start with no
+        // rho file, createFields' copy of thermo's rho(p_b, T_b) until the first rho.relax() (revalidateAfterThermo); and
+        // the owner's p values the next EEqn's thermo.correct() forms rho_b from (heRhoThermo.C:102-140), as the momentum
+        // assembly found them
+        std::vector<scalar> rhoStart;
+        std::vector<scalar> pOwnThermo;
     };
     std::vector<SwirlPair> swirlPairs_;
-    // calcFanJump (swirlFanVelocityFvPatchField.C:37-119) for every pair at time t from the stored p values, into cyc_.uJump
-    void updateSwirlJump(scalar t);
+    // calcFanJump (swirlFanVelocityFvPatchField.C:37-119) for every pair at time t from the stored p values, into cyc_.uJump:
+    // at the momentum assembly (afterPressure false) or at pEqn.H's U.correctBoundaryConditions() (true), which under a
+    // mass flux read rho's patch value as it stands at each
+    void updateSwirlJump(
+        scalar t,
+        bool afterPressure);
+    // rho's patch value on the owner side of a swirl pair as updateSwirlJump's read point finds it (swirlPairRho)
+    std::vector<scalar> swirlPairRho(
+        const SwirlPair& s,
+        bool afterPressure) const;
     // p's patch values on the swirl pairs' p patches, coupledFvPatchField::evaluate of p's current cells less p's jump on
     // the pair (jumpCyclicFvPatchField.C:95-128): what pEqn's solve leaves there for U.correctBoundaryConditions() to read
     void evaluateSwirlPressure();

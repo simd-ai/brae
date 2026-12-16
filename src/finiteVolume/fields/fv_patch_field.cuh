@@ -15,6 +15,8 @@
 #include "turbulent_digital_filter_inlet_cpp.cuh"
 #include "turbulent_dfsem_inlet_cpp.cuh"
 #include "turbulent_inlet_cpp.cuh"
+#include "mach_number_patch_fields.cuh"   // outletMachNumberPressure's and supersonicFreestream's entries
+#include "nut_wall_function.cuh"          // UPlusTableCase: nutTabulatedWallFunction's table on its patch
 #include <ctime>
 #include <optional>
 #include <limits>
@@ -338,17 +340,19 @@ inline void swirlFanGeometry(
     }
 }
 
-// calcFanJump's tangential velocity under a volumetric flux (swirlFanVelocityFvPatchField.C:40-117): deltaP =
-// |p_owner - p_slave| face by face, over stabilise(fanEff*rEff*rpmToRads(rpm(t)), VSMALL) -- or, under useRealRadius, over
-// the face's own radius where rInner < r < rOuter, and zero elsewhere -- along tanDir. rpmToRads = rpm*pi/30
-// (unitConversion.H), stabilise(s, tol) = s + tol for s >= 0, else s - tol (Scalar.H), VSMALL = 1e-300 (doubleScalar.H)
+// calcFanJump's tangential velocity (swirlFanVelocityFvPatchField.C:40-117): deltaP = |p_owner - p_slave| face by face --
+// divided by rho's patch value on the owner side under a mass flux (`rhoOwn`, :55-58) -- over stabilise(fanEff*rEff*
+// rpmToRads(rpm(t)), VSMALL), or, under useRealRadius, over the face's own radius where rInner < r < rOuter, and zero
+// elsewhere -- along tanDir. rpmToRads = rpm*pi/30 (unitConversion.H), stabilise(s, tol) = s + tol for s >= 0, else
+// s - tol (Scalar.H), VSMALL = 1e-300 (doubleScalar.H)
 inline std::vector<vector> swirlFanJump(
     const SwirlFanSpec& s,
     scalar t,
     const std::vector<scalar>& pOwn,
     const std::vector<scalar>& pNbr,
     const std::vector<vector>& tanDir,
-    const std::vector<scalar>& rMag)
+    const std::vector<scalar>& rMag,
+    const std::vector<scalar>* rhoOwn = nullptr)
 {
     const scalar pi = scalar(3.14159265358979323846);
     const scalar vSmall = scalar(1e-300);
@@ -360,7 +364,11 @@ inline std::vector<vector> swirlFanJump(
     std::vector<vector> jump(tanDir.size());
     for (std::size_t k = 0; k < tanDir.size(); ++k)
     {
-        const scalar deltaP = std::abs(pOwn[k] - pNbr[k]);
+        scalar deltaP = std::abs(pOwn[k] - pNbr[k]);
+        if (rhoOwn)
+        {
+            deltaP /= (*rhoOwn)[k];
+        }
         scalar magTangU = 0;
         if (s.useRealRadius)
         {
@@ -380,6 +388,16 @@ inline std::vector<vector> swirlFanJump(
 
 // declared with NutWallLawPatchField below; the base class hands out a pointer to it
 struct NutWallLawSpec;
+
+// nutTabulatedWallFunction's uniformInterpolationTable as a driver read it from constant/<uPlusTable> (readUPlusTable)
+// and attached it to the patch (NutTabulatedPatchField::attachUPlusTable): OpenFOAM's patch holds its table the same way
+// (nutUTabulatedWallFunctionFvPatchScalarField.C:150-162)
+struct NutTabulatedTable
+{
+    std::string name;
+    UPlusTableCase table;
+    std::vector<scalar> data;
+};
 
 // kLowReWallFunction's own entries (kLowReWallFunctionFvPatchScalarField.C:91-102): Ceps2 (getCheckOrDefault >= SMALL, 1.9),
 // Ck (-0.416), Bk (8.366) and C (11); its Cmu, kappa and E are the patch's wallCoeffs()
@@ -670,6 +688,10 @@ public:
     // Is this nut patch a nutURoughWallFunction, atmNutWallFunction or atmNutUWallFunction? What its dictionary
     // constructor read when it is (NutWallLawSpec), null otherwise: the closures' correctNut reads it to form the wall nut.
     virtual const NutWallLawSpec* nutWallLaw() const { return nullptr; }
+    // Is this nut patch a nutTabulatedWallFunction? Its uPlusTable's name when it is, null otherwise; and the table once a
+    // driver whose closure evaluates it has attached one (null until then), which the closures' correctNut reads
+    virtual const std::string* uPlusTableName() const { return nullptr; }
+    virtual const NutTabulatedTable* nutTabulated() const { return nullptr; }
     // Is this k patch a kLowReWallFunction? Its own entries when it is, null otherwise: the closure sets the patch value
     // from them where kEqn is constructed (kLowReWallFunctionFvPatchScalarField.C:138-197).
     virtual const KLowReSpec* kLowReWall() const { return nullptr; }
@@ -3566,6 +3588,41 @@ public:
     // brae-written derived field comes back as, so it is the restart path's map, not the refine loop's.
     using ExtrapolatedValuePatchField<T>::ExtrapolatedValuePatchField;   // read-and-hold value(); OF calculatedFvPatchField
     int bcCategory() const override { return 2; }
+};
+
+// nutTabulatedWallFunction: a `calculated` value as far as the matrix is concerned (nutWallFunction's fixedValue base,
+// whose operator= the field assignment does not reach), recomputed by the closure's correctNut from the table its driver
+// attaches. Until one is attached nutTabulated() is null, and a closure that does not read it is refused by the factory
+// (carriesNutTabulated)
+template <typename T>
+class NutTabulatedPatchField : public CalculatedPatchField<T>
+{
+public:
+    NutTabulatedPatchField(
+        const FvPatch& p,
+        bool valueUniform,
+        const T& uniformValue,
+        const std::vector<T>& values,
+        const std::string& tableName)
+        : CalculatedPatchField<T>(p, valueUniform, uniformValue, values),
+          tableName_(tableName)
+    {
+    }
+    const std::string* uPlusTableName() const override { return &tableName_; }
+    const NutTabulatedTable* nutTabulated() const override { return attached_ ? &table_ : nullptr; }
+    void attachUPlusTable(
+        const UPlusTableCase& table,
+        const std::vector<scalar>& data)
+    {
+        table_.name = tableName_;
+        table_.table = table;
+        table_.data = data;
+        attached_ = true;
+    }
+private:
+    std::string tableName_;
+    bool attached_ = false;
+    NutTabulatedTable table_;
 };
 
 // nutUSpaldingWallFunction: a `calculated` value as far as the matrix is concerned, but one the turbulence
@@ -7164,7 +7221,11 @@ enum PressureFamilyCarried : unsigned
     // U10's conditions that read the mixture's rho, the phase fraction or g at every update -- prghPressure,
     // prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure on p_rgh, interstitialInletVelocity on U:
     // interFoam's loops update them (updatePrghPressure, updateFromAlphaPatch); no other driver does
-    carriesPhaseConditions = 32u
+    carriesPhaseConditions = 32u,
+    // outletMachNumberPressure on p: its value from the patch's mean Mach number, p's old time and U's patch values at
+    // every update (outletMachNumberPressureFvPatchScalarField.C:142-242), set by rhoSimpleFoam's DeviceSimpleSolver and
+    // rhoCentralFoam's CUDA arm (mach_number_patch_fields.cuh)
+    carriesOutletMachNumber = 64u
 };
 
 inline unsigned& pressureFamilyCarried()
@@ -7311,13 +7372,15 @@ inline std::string thermalRefusal(const std::string& t)
     }
     if (t == "outletMachNumberPressure")
     {
-        return "not ported: p from the patch's mean Mach number, p's old time and the choked branch "
-               "(outletMachNumberPressureFvPatchScalarField.C:142-242)";
+        return "its value is set at every update of p from the patch's mean Mach number, p's old time and the choked "
+               "branch (outletMachNumberPressureFvPatchScalarField.C:142-242), which only rhoSimpleFoam's and "
+               "rhoCentralFoam's drivers make";
     }
     if (t == "supersonicFreestream")
     {
-        return "not ported: the far field turned by a Prandtl-Meyer expansion or an oblique shock from pInf, TInf and "
-               "UInf (supersonicFreestreamFvPatchVectorField.C:155-285)";
+        return "its refValue and valueFraction are set at every update of U, the far field turned by a Prandtl-Meyer "
+               "expansion or an oblique wave from pInf, TInf and UInf (supersonicFreestreamFvPatchVectorField.C:155-285), "
+               "which only rhoSimpleFoam's and rhoCentralFoam's drivers make";
     }
     if (t == "fixedRho")
     {
@@ -8078,6 +8141,54 @@ private:
     long clockIndex_ = 0;
 };
 
+// outletMachNumberPressure on p: a fixedValue (outletMachNumberPressureFvPatchScalarField.H:118) holding the file's `value`
+// until the first update, whose value every update sets from the patch's mean Mach number (.C:142-242). Built only for a
+// driver that makes that update (carriesOutletMachNumber), with the dictionary constructor's entries (.C:58-76)
+class OutletMachNumberPressurePatchField : public FixedValuePatchField<scalar>
+{
+public:
+    OutletMachNumberPressurePatchField(
+        const FvPatch& p,
+        bool valueUniform,
+        scalar valueUval,
+        std::vector<scalar> valueVals,
+        const OutletMachNumberPressureCoeffs& coeffs)
+        : FixedValuePatchField<scalar>(p, valueUniform, valueUval, std::move(valueVals)),
+          coeffs_(coeffs)
+    {
+        FixedValuePatchField<scalar>::evaluate({});
+    }
+    const OutletMachNumberPressureCoeffs& coeffs() const { return coeffs_; }
+
+private:
+    OutletMachNumberPressureCoeffs coeffs_;
+};
+
+// supersonicFreestream on U: a mixed (supersonicFreestreamFvPatchVectorField.H:96) constructed with refValue = the file's
+// `value`, refGrad 0 and valueFraction 1 (.C:76-84), not evaluated; every update sets refValue and valueFraction from p's,
+// psi's and T's patch values (.C:155-285). Built only for a driver that makes that update (carriesSupersonicFreestream)
+class SupersonicFreestreamPatchField : public MixedPatchField<vector>
+{
+public:
+    SupersonicFreestreamPatchField(
+        const FvPatch& p,
+        bool valueUniform,
+        vector valueUval,
+        std::vector<vector> valueVals,
+        std::vector<vector> readValue,
+        const SupersonicFreestreamCoeffs& coeffs)
+        : MixedPatchField<vector>(p, valueUniform, valueUval, std::move(valueVals), /*velocitySign*/ true,
+                                  /*freestream*/ false, std::move(readValue)),
+          coeffs_(coeffs)
+    {
+        this->seedValueFraction(1);
+    }
+    const SupersonicFreestreamCoeffs& coeffs() const { return coeffs_; }
+
+private:
+    SupersonicFreestreamCoeffs coeffs_;
+};
+
 // the time the U11 conditions sample their Function1s at (db().time().timeOutputValue()), on a pressure's patches, for a
 // driver that evaluates the patch objects
 template <typename PatchList>
@@ -8669,6 +8780,54 @@ private:
     State s_;
 };
 
+// activeBaffleVelocity and activePressureForceBaffleVelocity (activeBaffleVelocityFvPatchVectorField,
+// activePressureForceBaffleVelocityFvPatchVectorField): U zero on a wall whose faces a cyclic pair shares, and an open
+// fraction that updateCoeffs moves once a time index -- by the sign of the pressure force across the pair, or once the
+// pair's pressure difference has passed a threshold -- splitting the faces' starting areas between the wall
+// (1 - fraction) and the pair (fraction). The dictionary constructors (activeBaffleVelocity...C:86-113,
+// activePressureForceBaffleVelocity...C:88-126) read p ("p"), cyclicPatch, openFraction, openingTime and
+// maxOpenFractionDelta, and orientation, or minThresholdValue, forceBased and opening; never the value (NO_READ, then
+// operator=(Zero)). The update and the areas are the driver's (active_baffle_velocity_cpp.cuh); the factory builds the
+// patch only under a GenericUpdateScope naming it.
+class ActiveBaffleVelocityPatchField : public FixedValuePatchField<vector>
+{
+public:
+    struct Controls
+    {
+        bool pressureForce = false;
+        std::string pName = "p";
+        std::string cyclicPatch;
+        label orientation = 0;
+        scalar openFraction = 0;
+        scalar openingTime = 0;
+        scalar maxOpenFractionDelta = 0;
+        scalar minThresholdValue = 0;
+        bool forceBased = false;
+        bool opening = false;
+    };
+    ActiveBaffleVelocityPatchField(
+        const FvPatch& p,
+        Controls c)
+        : FixedValuePatchField<vector>(p, true, vector{0, 0, 0}, {}),
+          c_(std::move(c))
+    {
+    }
+    const Controls& controls() const { return c_; }
+    // the open fraction as the driver's last update left it, for a driver that writes U's patches from the patch objects
+    // (interFoam's writer): unset until the first update, when the dictionary's stands
+    struct State
+    {
+        bool set = false;
+        scalar openFraction = 0;
+    };
+    State& state() { return s_; }
+    const State& state() const { return s_; }
+
+private:
+    Controls c_;
+    State s_;
+};
+
 // The conditions above whose updates a driver makes (fixedMeanOutletInlet, copiedFixedValue, fixedShearStress,
 // fluxCorrectedVelocity, and rotatingPressureInletOutletVelocity's refValue): the factory builds them only while a driver
 // that makes the update holds a GenericUpdateScope naming them, so a driver that does not is never handed one to hold at
@@ -8687,7 +8846,15 @@ enum GenericUpdateCarried : unsigned
     carriesPressurePIDControl = 32u,
     // swirlFanVelocity on U: a driver that forms its jump from the named pressure's two sides and carries it in U's
     // gradients and written patch (DeviceSimpleSolver's simpleFoam and pimpleFoam; interFoam's p_rgh)
-    carriesSwirlFanVelocity = 64u
+    carriesSwirlFanVelocity = 64u,
+    // supersonicFreestream on U: a mixed whose refValue and valueFraction its updateCoeffs sets from p's, psi's and T's
+    // patch values (supersonicFreestreamFvPatchVectorField.C:155-285), set by rhoSimpleFoam's DeviceSimpleSolver and
+    // rhoCentralFoam's CUDA arm (mach_number_patch_fields.cuh)
+    carriesSupersonicFreestream = 128u,
+    // activeBaffleVelocity and activePressureForceBaffleVelocity on U: a driver that moves the open fraction at U's
+    // first update of a time index and the areas of the wall and the pair with it (DeviceSimpleSolver's three drivers,
+    // interFoam's device loop)
+    carriesActiveBaffle = 256u
 };
 
 inline unsigned& genericUpdateCarried()
@@ -8727,7 +8894,11 @@ enum WallFunctionCarried : unsigned
     carriesKLowRe = 1u,
     carriesAtmEpsilonOmega = 2u,
     carriesNutTabulated = 4u,
-    carriesNutkRough = 8u
+    carriesNutkRough = 8u,
+    // the thermal conditions on alphat whose updateCoeffs runs at alphat_.correctBoundaryConditions() in correctNut
+    // (alphat_wall_function.cuh): built as fixedValue patches whose value the closure sets
+    carriesAlphatJayatilleke = 16u,
+    carriesConvectiveHeatTransfer = 32u
 };
 
 // The types above, by name, for `brae capabilities` and `brae check`: built only where a WallFunctionScope names them, which
@@ -8794,6 +8965,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "acousticWaveTransmissive", "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "exprFixedValue", "exprMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
+        "convectiveHeatTransfer",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
         "cyclicPeriodicAMI", "cyclicSlip", "empty", "extrapolatedCalculated", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy", "freeSurfacePressure", "freeSurfaceVelocity",
         "fixedFluxPressure", "fixedGradient", "fixedMean", "fixedValue", "flowRateInletVelocity", "freestream",
@@ -8837,7 +9009,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "fixedJump", "uniformJump", "fixedJumpAMI", "uniformJumpAMI",
         // swirlFanVelocity, a vector fixedJump on U whose jump DeviceSimpleSolver and interFoam form (SwirlFanSpec)
         "swirlFanVelocity",
-        // ...and the ones refused by name (patchFieldTypesAlwaysRefused)
+        // the opening baffles' wall velocity, built only under a GenericUpdateScope naming them (ActiveBaffleVelocityPatchField)
         "activeBaffleVelocity", "activePressureForceBaffleVelocity",
         // the mapped family beside `mapped` (unit U04), on U
         "mappedField", "mappedFlowRate", "outletMappedUniformInlet",
@@ -8855,7 +9027,8 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "compressible::thermalBaffle1D<hConstSolidThermoPhysics>", "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
         "compressible::turbulentTemperatureCoupledBaffleMixed", "compressible::turbulentTemperatureRadCoupledMixed",
         "humidityTemperatureCoupledMixed", "fixedRho",
-        // ...and the rest of that family, refused by name with the reason (thermalRefusal)
+        // ...and the Mach-number pair, built only for rhoSimpleFoam's and rhoCentralFoam's drivers (carriesOutletMachNumber,
+        // carriesSupersonicFreestream; mach_number_patch_fields.cuh), refused elsewhere with thermalRefusal's reason
         "outletMachNumberPressure", "supersonicFreestream",
         // ...and its other members (unit MAP2): the mixed pair, the two internal-value types and mappedVelocityFlux on U,
         // the heat-addition inlet on T
@@ -8872,9 +9045,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
 inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
-                                                   "freeSurfacePressure", "freeSurfaceVelocity",
-                                                   "activeBaffleVelocity", "activePressureForceBaffleVelocity",
-                                                   "outletMachNumberPressure", "supersonicFreestream"};
+                                                   "freeSurfacePressure", "freeSurfaceVelocity"};
     return names;
 }
 
@@ -9962,7 +10133,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(
                     who + " is a vector fixedJump on U whose jump is a swirl formed from the pressure difference across "
                     "the pair at every updateCoeffs (swirlFanVelocityFvPatchField.C:37-119, :242-250). This driver does "
-                    "not carry it: simpleFoam's and pimpleFoam's default paths (DeviceSimpleSolver) and interFoam do.");
+                    "not carry it: simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths (DeviceSimpleSolver) and "
+                    "interFoam do.");
             }
             if (!d.swirlUnsupported.empty())
             {
@@ -10066,13 +10238,99 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                      "(swirlFanVelocityFvPatchField.H). Refused.");
         }
     }
+    // activeBaffleVelocity (activeBaffleVelocityFvPatchVectorField.C:86-113) and activePressureForceBaffleVelocity
+    // (activePressureForceBaffleVelocityFvPatchVectorField.C:88-126): their dictionary constructors' entries, the value
+    // zero whatever the file says
     if (d.type == "activeBaffleVelocity" || d.type == "activePressureForceBaffleVelocity")
     {
-        throw std::runtime_error(
-            "brae: " + d.type + " on patch " + p.name + " is not implemented. Its updateCoeffs rescales the face areas "
-            "of its own wall and of its cyclic pair by the open fraction "
-            "(activeBaffleVelocityFvPatchVectorField.C:214-286, activePressureForceBaffleVelocityFvPatchVectorField.C:"
-            "242-354): a change of the mesh's geometry within the run, which brae's static mesh does not carry.");
+        const std::string who = "brae: U patch '" + p.name + "' (" + d.type + "): ";
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            if (!(genericUpdateCarried() & carriesActiveBaffle))
+            {
+                throw std::runtime_error(
+                    who + "its updateCoeffs rescales the face areas of its own wall and of its cyclic pair by the open "
+                    "fraction once a time step (activeBaffleVelocityFvPatchVectorField.C:214-286, "
+                    "activePressureForceBaffleVelocityFvPatchVectorField.C:242-354), which this solver does not do. "
+                    "Refusing rather than hold the baffle at its starting areas.");
+            }
+            const bool pressureForce = d.type == "activePressureForceBaffleVelocity";
+            const std::string where = pressureForce ? "activePressureForceBaffleVelocityFvPatchVectorField.C:88-126"
+                                                    : "activeBaffleVelocityFvPatchVectorField.C:86-113";
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const auto word = [&](
+                const std::string& key,
+                bool required,
+                const std::string& dflt) -> std::string
+            {
+                const std::vector<std::string>* v = literalEntry(e, key);
+                if (!v || v->empty())
+                {
+                    if (required)
+                    {
+                        throw std::runtime_error(who + "Required entry '" + key + "' missing (" + where + ").");
+                    }
+                    return dflt;
+                }
+                return v->back();
+            };
+            // dict.get<bool>: a Switch word or 0/1 (OpenFOAM writes the two as 0 and 1)
+            const auto requiredBool = [&](const std::string& key) -> bool
+            {
+                const std::string v = word(key, true, "");
+                try
+                {
+                    return ofSwitchToken(v, key.c_str());
+                }
+                catch (const std::exception& ex)
+                {
+                    throw std::runtime_error(who + ex.what() + " (" + where + ").");
+                }
+            };
+            ActiveBaffleVelocityPatchField::Controls c;
+            c.pressureForce = pressureForce;
+            c.pName = word("p", false, "p");
+            c.cyclicPatch = word("cyclicPatch", true, "");
+            c.openFraction = requiredScalarEntry(e, "openFraction", who, where);
+            c.openingTime = requiredScalarEntry(e, "openingTime", who, where);
+            c.maxOpenFractionDelta = requiredScalarEntry(e, "maxOpenFractionDelta", who, where);
+            if (pressureForce)
+            {
+                c.minThresholdValue = requiredScalarEntry(e, "minThresholdValue", who, where);
+                c.forceBased = requiredBool("forceBased");
+                c.opening = requiredBool("opening");
+            }
+            else
+            {
+                // dict.get<label>: a whole number
+                const std::string o = word("orientation", true, "");
+                std::size_t used = 0;
+                long v = 0;
+                try
+                {
+                    v = std::stol(o, &used);
+                }
+                catch (const std::exception&)
+                {
+                    used = 0;
+                }
+                if (used != o.size() || o.empty())
+                {
+                    throw std::runtime_error(who + "entry 'orientation' is not a label (" + where + ").");
+                }
+                c.orientation = static_cast<label>(v);
+            }
+            // the drivers that carry it hand it their own p; another name would be another field
+            if (c.pName != "p")
+            {
+                throw std::runtime_error(who + "names `p " + c.pName + "`; brae hands it the solver's own p.");
+            }
+            return std::make_unique<ActiveBaffleVelocityPatchField>(p, std::move(c));
+        }
+        else
+        {
+            throw std::runtime_error(who + "it is a vector condition, on a velocity field.");
+        }
     }
     if (d.type == "fixedJump" || d.type == "uniformJump")
     {
@@ -11930,7 +12188,18 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
      || d.type == "alphatWallFunction")   return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     // alphatJayatillekeWallFunction is NOT the same condition: it adds a thermal-sublayer resistance
     // (the P-function) and gives a different wall heat flux. Accepting it as the simple form would run
-    // and converge with the wrong wall heat transfer, so it is refused by name instead.
+    // and converge with the wrong wall heat transfer, so it is refused by name instead -- unless the driver's closure
+    // sets it (WallFunctionScope naming carriesAlphatJayatilleke: compressible::alphatJayatillekeWallFunction, a fixedValue
+    // whose dictionary constructor reads `value`, alphatJayatillekeWallFunctionFvPatchScalarField.C:170-184)
+    if (d.type == "compressible::alphatJayatillekeWallFunction" && (wallFunctionCarried() & carriesAlphatJayatilleke))
+    {
+        if (!d.hasValue)
+        {
+            throw std::runtime_error("brae: compressible::alphatJayatillekeWallFunction on patch " + p.name + ": Required "
+                                     "entry 'value' : missing (a fixedValue's dictionary constructor reads it).");
+        }
+        return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    }
     if (d.type == "compressible::alphatJayatillekeWallFunction"
      || d.type == "alphatJayatillekeWallFunction")
     {
@@ -11944,6 +12213,26 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // closures' from the patch's own z0 and boundNut. z0 is a PatchFunction1 OpenFOAM requires (.C:160); a form brae
     // does not read (a table, a nonuniform list) is named in unsupportedFunction1 and refused here rather than run at
     // the reader's placeholder
+    // convectiveHeatTransfer (thermoTools): a fixedValue whose dictionary constructor reads `value` and L
+    // (convectiveHeatTransferFvPatchScalarField.C:67-78) and whose updateCoeffs sets a flat-plate heat-transfer
+    // coefficient (:106-158). The closure that carries it on alphat (WallFunctionScope naming carriesConvectiveHeatTransfer)
+    // reads L and sets the value; every other driver is refused by name rather than hold the file's value.
+    if (d.type == "convectiveHeatTransfer")
+    {
+        if (!(wallFunctionCarried() & carriesConvectiveHeatTransfer))
+        {
+            throw std::runtime_error("brae: convectiveHeatTransfer on patch " + p.name + ": this solver does not evaluate "
+                                     "it on this field (OpenFOAM recomputes the coefficient at every updateCoeffs, "
+                                     "convectiveHeatTransferFvPatchScalarField.C:106-158); refusing rather than hold the "
+                                     "file's value.");
+        }
+        if (!d.hasValue)
+        {
+            throw std::runtime_error("brae: convectiveHeatTransfer on patch " + p.name + ": Required entry 'value' : "
+                                     "missing (a fixedValue's dictionary constructor reads it).");
+        }
+        return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    }
     if (d.type == "atmNutkWallFunction")
     {
         if (d.unsupportedFunction1.rfind("z0", 0) == 0)
@@ -12032,7 +12321,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             throw std::runtime_error("brae: nutTabulatedWallFunction on patch " + p.name + ": Required entry 'value' : "
                                      "missing (nutWallFunctionFvPatchScalarField's fixedValue base reads it).");
         }
-        return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+        return std::make_unique<NutTabulatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values, d.uPlusTable);
     }
     // SA wall nut. Device: deviceBoundaryNutSpalding. Host: the model's correctNut recomputes it -- see
     // isNutUSpalding, and SpalartAllmaras_cpp.cu for what taking the field assignment there costs.
@@ -12321,11 +12610,118 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
      || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>"
      || d.type == "compressible::turbulentTemperatureCoupledBaffleMixed"
      || d.type == "compressible::turbulentTemperatureRadCoupledMixed"
-     || d.type == "humidityTemperatureCoupledMixed" || d.type == "outletMachNumberPressure"
-     || d.type == "supersonicFreestream" || d.type == "fixedRho")
+     || d.type == "humidityTemperatureCoupledMixed" || d.type == "fixedRho")
     {
         throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`: " + thermalRefusal(d.type)
                                  + ". Refused.");
+    }
+    // outletMachNumberPressure (outletMachNumberPressureFvPatchScalarField.C:58-76): its entries, and the file's `value`,
+    // which fixedValueFvPatchField's dictionary constructor requires; built for a driver that makes its update
+    if (d.type == "outletMachNumberPressure")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: outletMachNumberPressure patch '" + p.name + "': ";
+            const std::string where = "outletMachNumberPressureFvPatchScalarField.C:58-76";
+            if (!(pressureFamilyCarried() & carriesOutletMachNumber))
+            {
+                throw std::runtime_error(who + thermalRefusal(d.type) + ". Refused.");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            OutletMachNumberPressureCoeffs c;
+            c.pBack = requiredScalarEntry(e, "pBack", who, where);
+            const auto optional = [&](const char* k)
+            {
+                return literalEntry(e, k) ? requiredScalarEntry(e, k, who, where) : scalar(0);
+            };
+            c.M = optional("M");
+            c.c1 = optional("c1");
+            c.A1 = optional("A1");
+            c.relax = optional("relax");
+            if (!literalEntry(e, "choked"))
+            {
+                throw std::runtime_error(who + "Required entry 'choked' missing (" + where + ").");
+            }
+            c.choked = e.switchOr("choked", false);
+            // the fields it looks up by name (.C:70-72): this port hands it the solver's own
+            const std::pair<const char*, const char*> names[] = {{"phi", "phi"}, {"rho", "rho"}, {"U", "U"}};
+            for (const auto& nm : names)
+            {
+                const std::vector<std::string>* w = literalEntry(e, nm.first);
+                if (w && !w->empty() && w->front() != nm.second)
+                {
+                    throw std::runtime_error(who + "it names `" + nm.first + " " + w->front() + "`; brae hands it the "
+                                             "solver's own `" + nm.second + "`.");
+                }
+            }
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' missing (fixedValueFvPatchField's dictionary "
+                                         "constructor, which outletMachNumberPressure's calls).");
+            }
+            return std::make_unique<OutletMachNumberPressurePatchField>(p, d.valueUniform, d.uniformValue, d.values, c);
+        }
+        else
+        {
+            throw std::runtime_error("brae: outletMachNumberPressure on patch " + p.name + " is a scalar (pressure) BC.");
+        }
+    }
+    // supersonicFreestream (supersonicFreestreamFvPatchVectorField.C:58-95): UInf, pInf, TInf and gamma, pInf >= SMALL, the
+    // file's `value` as refValue; built for a driver that makes its update
+    if (d.type == "supersonicFreestream")
+    {
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            const std::string who = "brae: supersonicFreestream patch '" + p.name + "': ";
+            const std::string where = "supersonicFreestreamFvPatchVectorField.C:58-95";
+            if (!(genericUpdateCarried() & carriesSupersonicFreestream))
+            {
+                throw std::runtime_error(who + thermalRefusal(d.type) + ". Refused.");
+            }
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            SupersonicFreestreamCoeffs c;
+            c.UInf = requiredVectorEntry(e, "UInf", who, where);
+            c.pInf = requiredScalarEntry(e, "pInf", who, where);
+            c.TInf = requiredScalarEntry(e, "TInf", who, where);
+            c.gamma = requiredScalarEntry(e, "gamma", who, where);
+            // the fields it looks up by name (.C:66-68): this port hands it the solver's own
+            const std::pair<const char*, const char*> names[] = {{"T", "T"}, {"p", "p"}, {"psi", "thermo:psi"}};
+            for (const auto& nm : names)
+            {
+                const std::vector<std::string>* w = literalEntry(e, nm.first);
+                if (w && !w->empty() && w->front() != nm.second)
+                {
+                    throw std::runtime_error(who + "it names `" + nm.first + " " + w->front() + "`; brae hands it the "
+                                             "solver's own `" + nm.second + "`.");
+                }
+            }
+            // doubleScalar SMALL (.C:86-94)
+            if (c.pInf < 1.0e-15)
+            {
+                throw std::runtime_error(who + "unphysical pInf specified (pInf <= 0.0) (supersonicFreestreamFvPatchVector"
+                                         "Field.C:86-94).");
+            }
+            // without one OpenFOAM extrapolates the cells (extrapolateInternal, .C:72-75), which this port does not
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "no `value` entry: OpenFOAM starts it from the cells (extrapolateInternal, "
+                                         "supersonicFreestreamFvPatchVectorField.C:72-75), which this port does not carry. "
+                                         "Refused.");
+            }
+            std::vector<vector> v = d.valueUniform ? std::vector<vector>(static_cast<std::size_t>(p.size), d.uniformValue)
+                                                   : d.values;
+            if (v.size() != static_cast<std::size_t>(p.size))
+            {
+                throw std::runtime_error(who + "its `value` has " + std::to_string(v.size()) + " entries for "
+                                         + std::to_string(p.size) + " faces.");
+            }
+            return std::make_unique<SupersonicFreestreamPatchField>(p, d.valueUniform, d.uniformValue, d.values,
+                                                                    std::move(v), c);
+        }
+        else
+        {
+            throw std::runtime_error("brae: supersonicFreestream on patch " + p.name + " is a vector (velocity) BC.");
+        }
     }
     // THE THERMAL CONDITIONS OF U09 (thermalPatchesCarried): built as what they are between updates -- the mixed four as
     // mixed, inletOutletTotalTemperature as inletOutlet, totalTemperature as fixedValue -- each holding its `value`, which

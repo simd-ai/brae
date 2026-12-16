@@ -178,7 +178,7 @@ def b_swirl_fan(fx, base):
     """a fan's swirl on the velocity across the baffle: the tangential velocity |p_owner - p_slave|/(fanEff rEff omega)
     about the baffle's mean normal (swirlFanVelocityFvPatchField.C:37-119), a jump of U, from the pressure jump of a fan
     on p across the same baffle (a constant curve, 20 % of the dynamic head). Wrong: U a plain cyclic, the fan on p
-    kept"""
+    kept. rhoSimpleFoam under SIMPLEC with p unrelaxed"""
     pf = rows.pressure(fx)
     fan = 'type fan; patchType cyclic; jumpTable constant %r; value %s;' % (0.2 * head(fx), p_level(fx, base))
     # the swirl's speed: deltaP/(rEff omega) with deltaP the fan's (in Pa divided by rho under a mass flux), a fifth of
@@ -193,7 +193,29 @@ def b_swirl_fan(fx, base):
     a = rows.arm('U_baffle', 'U', 'baffle_master', [], [])
     a['system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': swirl})}
     a['wrong_system'] = {'createBafflesDict': baffles_dict({pf: fan, 'U': 'type cyclic;'})}
-    return [a], dict(BAFFLES)
+    out = dict(BAFFLES)
+    if fx['app'] == 'rhoSimpleFoam':
+        # rhoSimpleFoam under SIMPLEC (consistent yes) with no field relaxation on p, the equations at 0.9. The swirl
+        # reads p's two sides of the pair at pEqn.H's U.correctBoundaryConditions(), after p.relax(), whose blend is
+        # field arithmetic: its result re-evaluates the coupled patches from the cells (GeometricField.C:1094,
+        # GeometricFieldFunctions.C:99, coupledFvPatchField.H:198-204), so the fixture's own SIMPLE (consistent no, p
+        # relaxed 0.3) leaves both sides the plain cyclic's interpolation and the swirl a deltaP of zero or one ulp: a
+        # written jump of 1.3e-12 and a premise of 2.596e-13 (Arrhenius 6800861), as `fields { p 1; }` gives 2.0e-12
+        # under SIMPLEC (relax() runs for any named factor, solution.C:337-376). Without the entry p.relax() is not run
+        # and the swirl reads the fan's jump. The swirl lies along z, the empty direction (the default origin is the
+        # baffle's centre), so it reaches the flow as simpleFoam's arm does, through grad(U) in the turbulence model and
+        # U's patch values. Premise (against U a plain cyclic) 1.281e-01 on alphat at iteration 20; OpenFOAM against
+        # itself 2.1e-12 with U moved by 1e-12 (relative) and 2.6e-12 with p moved by 1e-15; with the equations at 0.8,
+        # 1.281e-01 and 7.6e-13. Under SIMPLE (consistent no) with p unrelaxed OpenFOAM's run stops at iteration 16 on a
+        # negative temperature (local OpenFOAM v2412, 2026-12-16)
+        sol = fixtures.solution(fx, None)
+        relax = 'relaxationFactors { fields { p 0.3; rho 1; } equations { U 0.7; e 0.7; ".*" 0.7; } }'
+        if 'consistent no;' not in sol or relax not in sol:
+            raise SystemExit('row error: the rhoSimpleFoam fixture\'s SIMPLE or relaxationFactors entry changed')
+        sol = sol.replace('consistent no;', 'consistent yes;')
+        sol = sol.replace(relax, 'relaxationFactors { fields { rho 1; } equations { U 0.9; e 0.9; ".*" 0.9; } }')
+        out['system'] = {'fvSolution': sol}
+    return [a], out
 
 
 def plain_baffle():
@@ -235,15 +257,112 @@ def change_dict(field, patch, entry):
 """ % (field, patch, entry)
 
 
-def opening_arm(fx, base, entry):
-    """the wall's velocity the opening condition, naming the baffle's cyclic pair, which every field crosses plainly;
-    the wrong form the wall's own noSlip, the areas never rescaled. The condition's constructor looks its cyclic patch up
-    (activeBaffleVelocityFvPatchVectorField.C:93-106), which exists only once createBaffles has cut it, and createBaffles
-    constructs every field it finds, so U's entry is put on the wall after it, by changeDictionary"""
-    w = rows.wall(fx)
-    a = rows.arm('U_' + w, 'U', w, [], [])
-    a['system'] = {'createBafflesDict': plain_baffle(), 'changeDictionaryDict': change_dict('U', w, entry)}
-    a['wrong_system'] = {'changeDictionaryDict': change_dict('U', w, 'type noSlip;')}
+BAFFLE_WALL = 'baffleWall'
+
+
+def coincident_baffles(fx, base):
+    """createBaffles' dictionary cutting the 16 faces at x = 1 TWICE, as OpenFOAM's own use of the opening baffles has
+    them: PDRMesh's coupledFaces put each face into a wall patch from both sides and into a cyclic pair
+    (PDRMesh.C:395-535), and flamePropagationWithObstacles' changeDictionaryDict puts the condition on that wall,
+    baffleWall, naming the pair's owner, baffleCyclic_half0. createBaffles does the same with a duplicate baffle set
+    (createBaffles.C:240-260: newMasterPatches/newSlavePatches longer than one): the cyclic pair `baffle_master` /
+    `baffle_slave` and the wall `baffleWall` taking both sides' faces (master2 and slave2 the same patch, which
+    createBaffles adds once, :684-705). Each cell beside the baffle then has a wall face and a cyclic face on the same
+    points, and the condition splits the face's area between them, 1 - openFraction to the wall and openFraction to
+    the pair (activeBaffleVelocityFvPatchVectorField.C:266-283), so the cell stays closed. On the wall every field
+    takes the fixture's wall entry (the floor under interFoam's water); U noSlip until changeDictionary puts the
+    condition on it"""
+    wall = rows.wall(fx)
+    cyc = '\n'.join('                    %s { type cyclic; }' % f for f in sorted(base))
+    wl = '\n'.join('                    %s { %s }' % (f, 'type noSlip;' if f == 'U' else base[f]['patches'][wall])
+                   for f in sorted(base))
+    return fixtures.header('dictionary', 'createBafflesDict') + """
+internalFacesOnly true;
+
+baffles
+{
+    baffle
+    {
+        type        searchableSurface;
+        surface     plate;
+        origin      (1.001 -1 -1);
+        span        (0 3 3);
+
+        patches
+        {
+            master
+            {
+                name            baffle_master;
+                type            cyclic;
+                neighbourPatch  baffle_slave;
+                patchFields
+                {
+%s
+                }
+            }
+            slave
+            {
+                name            baffle_slave;
+                type            cyclic;
+                neighbourPatch  baffle_master;
+                patchFields
+                {
+%s
+                }
+            }
+            master2
+            {
+                name            %s;
+                type            wall;
+                patchFields
+                {
+%s
+                }
+            }
+            slave2
+            {
+                name            %s;
+                type            wall;
+                patchFields
+                {
+%s
+                }
+            }
+        }
+    }
+}
+""" % (cyc, cyc, BAFFLE_WALL, wl, BAFFLE_WALL, wl)
+
+
+def pressure_drop_start(fx, base):
+    """the pressure's cells at the start falling linearly along the channel, by the inlet's dynamic head from the inlet
+    to the outlet's level (interFoam's p_rgh, from which createFields makes p = p_rgh + rho gh): so the force across the
+    baffle has a sign at the first step. Over the fixture's uniform start the two sides' sums cancel to round-off, and
+    sign() of round-off is OpenFOAM's first step: rhoSimpleFoam's 1e5 Pa times the pair's two area sums, which differ in
+    their last bits, read negative and closed the baffle to 0.48 (local premise, OpenFOAM v2412), where a correct port
+    summing the same areas in another order could read it positive. The cells in blockMesh's order, x fastest"""
+    pf = rows.pressure(fx)
+    level = float(base[pf]['internal'].split()[-1])
+    drop = head(fx)
+    dx = fixtures.L / fixtures.NX
+    values = []
+    for j in range(fixtures.NY):
+        for i in range(fixtures.NX):
+            x = (i + 0.5) * dx
+            values.append(level + drop * (1 - x / fixtures.L))
+    return {pf: fixtures.nonuniform(values)}
+
+
+def opening_arm(fx, base, entry, wrong):
+    """the baffle's wall's velocity the opening condition, naming the baffle's cyclic pair, which every field crosses
+    plainly; the wrong form the same condition with its open fraction frozen. The condition's constructor looks its
+    cyclic patch up (activeBaffleVelocityFvPatchVectorField.C:93-106), which exists only once createBaffles has cut it,
+    so U's entry is put on the wall after it, by changeDictionary"""
+    a = rows.arm('U_' + BAFFLE_WALL, 'U', BAFFLE_WALL, [], [])
+    a['internal'] = pressure_drop_start(fx, base)
+    a['system'] = {'createBafflesDict': coincident_baffles(fx, base),
+                   'changeDictionaryDict': change_dict('U', BAFFLE_WALL, entry)}
+    a['wrong_system'] = {'changeDictionaryDict': change_dict('U', BAFFLE_WALL, wrong)}
     return a
 
 
@@ -253,23 +372,36 @@ OPENING = {'mesh_utils': ['createBaffles -overwrite', 'changeDictionary']}
 def b_active_baffle(fx, base):
     """a baffle that opens on the net pressure force across its cyclic pair: the open fraction moves by
     min(deltaT/openingTime, maxOpenFractionDelta) sign(F) once per time step, and the WALL's face areas are rescaled by
-    1 - openFraction and the pair's by openFraction (activeBaffleVelocityFvPatchVectorField.C:214-286). Wrong: the wall
-    a plain noSlip, no area rescaled"""
+    1 - openFraction and the pair's by openFraction (activeBaffleVelocityFvPatchVectorField.C:214-286). Wrong: the open
+    fraction frozen at its start (maxOpenFractionDelta 0), the areas split once and never moved again
+
+    The start's pressure drop gives the force its sign at every step: OpenFOAM's open fraction went 0.52 to 0.90 in
+    steps of 0.02 on all four solvers, and an inlet velocity moved by 1e-12 relative moved OpenFOAM's fields by
+    1.1e-12 to 1.9e-12, both conditions (local premise, OpenFOAM v2412)"""
     dt = fixtures.time_step(fx) if fx['transient'] else 1
     entry = ('type activeBaffleVelocity; cyclicPatch baffle_master; orientation 1; openFraction 0.5; openingTime %r; '
-             'maxOpenFractionDelta 0.02; value uniform (0 0 0);' % (20 * dt))
-    return [opening_arm(fx, base, entry)], dict(OPENING)
+             'maxOpenFractionDelta %r; value uniform (0 0 0);')
+    return [opening_arm(fx, base, entry % (20 * dt, 0.02), entry % (20 * dt, 0.0))], dict(OPENING)
 
 
 def b_active_pressure_force_baffle(fx, base):
     """a baffle that opens once the pressure difference across its cyclic pair passes a threshold
     (activePressureForceBaffleVelocityFvPatchVectorField.C:242-354, forceBased false, opening true), rescaling the
-    WALL's and the pair's face areas as activeBaffleVelocity does. Wrong: the wall a plain noSlip, no area rescaled"""
+    WALL's and the pair's face areas as activeBaffleVelocity does. Wrong: the open fraction frozen at its start
+    (maxOpenFractionDelta 0)
+
+    The threshold is a tenth of the inlet's dynamic head, so the open fraction stays at its start at the first step
+    and moves from the second: the area-averaged difference is the start's 0.025 head at step 1 in all four solvers
+    (1.25, 1.25, 5.8 and 0.5 Pa), then 10.7 (simpleFoam, threshold 5), 147 (pimpleFoam, 5), 186 (rhoSimpleFoam, 23.2)
+    and 21.3 Pa (interFoam, 2) at step 2, and no step after it below 10.7, 12.0, 94.6 and 4.47 Pa (local premise,
+    OpenFOAM v2412). baffleActivated is not written (.C:370-383), so a restart tests the threshold again, and passes
+    it at once"""
     dt = fixtures.time_step(fx) if fx['transient'] else 1
-    entry = ('type activePressureForceBaffleVelocity; cyclicPatch baffle_master; orientation 1; openFraction 0.5; '
-             'openingTime %r; maxOpenFractionDelta 0.02; minThresholdValue 0; forceBased false; opening true; '
-             'value uniform (0 0 0);' % (20 * dt))
-    return [opening_arm(fx, base, entry)], dict(OPENING)
+    entry = ('type activePressureForceBaffleVelocity; cyclicPatch baffle_master; openFraction 0.5; '
+             'openingTime %r; maxOpenFractionDelta %r; minThresholdValue %r; forceBased false; opening true; '
+             'value uniform (0 0 0);')
+    threshold = 0.1 * head(fx)
+    return [opening_arm(fx, base, entry % (20 * dt, 0.02, threshold), entry % (20 * dt, 0.0, threshold))], dict(OPENING)
 
 
 ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'

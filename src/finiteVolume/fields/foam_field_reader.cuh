@@ -251,6 +251,11 @@ struct PatchFieldData
     // (alphatWallFunctionFvPatchScalarField.C: dict.getOrDefault<scalar>("Prt", 0.85)) and is NOT the
     // turbulence model's own Prt, whose default is 1.0. Two different numbers in the same case.
     scalar         Prt          = 0.85;
+    // convectiveHeatTransfer's plate length, a required scalar (convectiveHeatTransferFvPatchScalarField.C:77,
+    // `L_(dict.get<scalar>("L"))`); kept for the drivers that carry the condition and for the writer, which must echo it
+    // (:163-168) or neither OpenFOAM nor brae restarts from the written field
+    scalar         convectiveL  = 0;
+    bool           hasConvectiveL = false;
     // totalPressure: OF picks its formula from these. psi "none" (the default) -> the low-speed form
     // p0 - 0.5*rho*neg(phi)*|U|^2; a NAMED psi -> the isentropic high-speed form with gamma, which brae
     // does not implement. Recorded so it can be refused by name instead of silently running low-speed.
@@ -2865,6 +2870,14 @@ inline FieldData<T> readField(const std::string& path)
                     else if (key == "Prt")   // compressible::alphatWallFunction turbulent Prandtl number
                     {
                         p.Prt = ts.nextScalar();
+                        ts.expect(";");
+                    }
+                    // convectiveHeatTransfer's `L`, a scalar. Only a number is taken here: turbulentDigitalFilterInlet's `L`
+                    // is a tensor list, which the generic skip below consumes as before
+                    else if (key == "L" && isFoamNumber(ts.peek()))
+                    {
+                        p.convectiveL = ts.nextScalar();
+                        p.hasConvectiveL = true;
                         ts.expect(";");
                     }
                     else if (key == "mixingLength")   // turbulentMixingLength*Inlet

@@ -19,6 +19,9 @@ struct State
     std::vector<vector> rhoU, U;
     std::vector<scalar> rhoB, rhoEB, eB, TB, pB, psiB;
     std::vector<vector> rhoUB, UB;
+    // a T jump across a cyclic pair (Case::tJumps): e's and T's jumps signed per face of the pair (DeviceCyclic's order,
+    // zero off a jump), as the device arm last updated them; empty without one
+    std::vector<scalar> eJumpPair, tJumpPair;
 };
 
 // The boundary conditions of the three fields the case supplies, as brae's patch-field objects

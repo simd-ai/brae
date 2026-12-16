@@ -29,8 +29,8 @@ inline void refuseFrozenPerStepBC(
     // rhoSimpleFoam's default paths, pushFluxToPatches on interFoam's
     bool                 fluxVelocityMaintained = false,
     // fan and fanPressure on p: kept where the driver runs DeviceSimpleSolver's pressure corrector with their updates wired
-    // (computeFanJump/applyFanJump for the fan's jump, setFanPressure for fanPressure's p0) -- gpuSimpleFoam's, and
-    // rhoSimpleFoam's for the fan, whose driver refuses fanPressure by name before this guard
+    // (computeFanJump/applyFanJump for the fan's jump, setFanPressure for fanPressure's p0) -- gpuSimpleFoam's and
+    // rhoSimpleFoam's
     bool                 fanMaintained = false,
     // fixedMean: kept where the driver updates the patch from its cells at the field's updateCoeffs -- DeviceSimpleSolver on
     // U (updateFixedMeanU) and on p (updateFixedMean) on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
@@ -38,7 +38,8 @@ inline void refuseFrozenPerStepBC(
     // the mapped family on U (mapped, mappedField, mappedFlowRate, outletMappedUniformInlet; and, unit MAP2, mappedMixed,
     // mappedMixedField, the two internal-value types and mappedVelocityFlux) and the heat-addition inlet on T: kept where
     // the driver re-samples the patch at every updateCoeffs OpenFOAM runs -- DeviceSimpleSolver::updateMappedInlets,
-    // updateOutletMappedU and the MAP2 updates on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths
+    // updateOutletMappedU and the MAP2 updates on simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths, and the
+    // family on U in interFoam's device loop (its U hook, InterMappedU)
     bool                 mappedMaintained = false,
     // advective and acousticWaveTransmissive on U: kept where the driver rebuilds refValue and valueFraction from the
     // old-time patch values at every updateCoeffs -- interFoam's device loop (its U hook, updateAdvectiveCoeffs);
@@ -133,7 +134,7 @@ inline void refuseFrozenPerStepBC(
                 "mappedFixedInternalValueFvPatchField / mappedFixedPushedInternalValueFvPatchField / "
                 "mappedVelocityFluxFixedValueFvPatchField / outletMappedUniformInletHeatAdditionFvPatchField). "
                 "gpuPimpleFoam maintains these per step (the last three and the mapped family on U only), interFoam "
-                "advective, acousticWaveTransmissive and the synthetic-turbulence inlets on U, "
+                "advective, acousticWaveTransmissive, the synthetic-turbulence inlets and the mapped family on U, "
                 "gpuSimpleFoam and rhoSimpleFoam's default path the coded and expression pairs, the mapped family and the "
                 "synthetic-turbulence inlets on U, "
                 "rhoSimpleFoam's default path also the heat-addition inlet on T, "

@@ -629,6 +629,24 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
                     "condition does not fix the value; the device forms mag(snGrad U) as deltaCoeffs*(U_wall - U_cell), "
                     "which is that condition's snGrad only on a fixedValue wall. Refused rather than run another shear.");
             }
+            // nutTabulatedWallFunction: the table its reader attached (one for every tabulated wall), and the same rule on U
+            // as the seeded laws, since the kernel forms mag(snGrad U) the same way
+            const NutTabulatedTable* tab = (nwk == static_cast<int>(NutWall::Tabulated)) ? t.nut.boundary[pi]->nutTabulated()
+                                                                                         : nullptr;
+            if (tab && isWF && !U.boundary[pi]->fixesValue())
+            {
+                throw std::runtime_error(
+                    "brae interFoam (device): nut patch `" + patches[pi].name + "` is nutTabulatedWallFunction and its U "
+                    "condition does not fix the value; the device forms mag(snGrad U) as deltaCoeffs*(U_wall - U_cell), "
+                    "which is that condition's snGrad only on a fixedValue wall. Refused rather than run another shear.");
+            }
+            if (tab && !d.hasTabulatedWall)
+            {
+                d.hasTabulatedWall = true;
+                d.nutTable = tab->table;
+                d.nutTableData.copyFrom(tab->data);
+                d.nutTableName = tab->name;
+            }
             const bool lawFace = nwk == static_cast<int>(NutWall::NutURough) || nwk == static_cast<int>(NutWall::AtmNut)
                               || nwk == static_cast<int>(NutWall::AtmNutU) || seededFace;
             anyLaw = anyLaw || lawFace;
@@ -1169,6 +1187,9 @@ void deviceCorrectInterTurbulence(
         sin.nutWfAtmZ0Bnd       = d.hasAtmWall ? &d.nutWfAtmZ0Bnd : nullptr;
         sin.nutWfAtmBoundNutBnd = d.hasAtmWall ? &d.nutWfAtmBoundNutBnd : nullptr;
         sin.nutWfLawBnd         = d.hasLawWall ? &d.nutWfLawBnd : nullptr;
+        sin.nutTable            = d.hasTabulatedWall ? &d.nutTable : nullptr;
+        sin.nutTableData        = d.hasTabulatedWall ? &d.nutTableData : nullptr;
+        sin.nutTableName        = d.nutTableName;
         sin.nutWfCmu25Bnd = &d.nutWfCmu25Bnd;
         sin.nutWfKappaBnd = &d.nutWfKappaBnd;
         sin.nutWfEBnd = &d.nutWfEBnd;

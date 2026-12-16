@@ -3,7 +3,10 @@
 
 #include "device_blas.cuh"
 #include "device_komega_sst.cuh"
+#include "kEpsilon.cuh"   // kEpsilonRAS::alphatBoundary
 
+#include <cstdio>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <stdexcept>
 
@@ -44,7 +47,182 @@ __global__ void constraintKernel(int nB, const label* __restrict__ mask, const l
     alphatB[k] = alphat[cell[k]];
 }
 
+// extrapolatedCalculated on nut: nut_.correctBoundaryConditions() at correctNut sets the face cell's value
+// (extrapolatedCalculatedFvPatchField.C:100-113, extrapolateInternal)
+__global__ void nutExtrapKernel(int nB, const label* __restrict__ mask, const label* __restrict__ cell,
+                                const scalar* __restrict__ nut, scalar* __restrict__ nutB)
+{
+    const int k = blockIdx.x*blockDim.x + threadIdx.x;
+    if (k >= nB || !mask[k]) return;
+    nutB[k] = nut[cell[k]];
+}
+
+// alphat's thermal conditions on their faces (alphatThermalFaceValue, the law both drivers run), from alphat's patch value
+// as it stands: the update lags its own value (qDot and alphaEff(patchi) read it)
+__global__ void thermalAlphatKernel(
+    int nB,
+    const label* __restrict__ kind,
+    const AlphatJayatillekeCase* __restrict__ jay,
+    const scalar* __restrict__ convL,
+    const label* __restrict__ cell,
+    const scalar* __restrict__ yW,
+    const scalar* __restrict__ dcU,
+    const scalar* __restrict__ k,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
+    const scalar* __restrict__ rhoB,
+    const scalar* __restrict__ muB,
+    const scalar* __restrict__ nuB,
+    const scalar* __restrict__ nutB,
+    const scalar* __restrict__ alphaB,
+    const scalar* __restrict__ CpByCpvB,
+    const scalar* __restrict__ CpB,
+    const scalar* __restrict__ heSnGradB,
+    int control,
+    scalar* __restrict__ alphatB)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= nB || !kind[i]) return;
+    const int c = cell[i];
+    alphatB[i] = alphatThermalFaceValue(
+        kind[i],
+        jay[i],
+        convL[i],
+        Ux[c],
+        Uy[c],
+        Uz[c],
+        Ubx[i],
+        Uby[i],
+        Ubz[i],
+        dcU[i],
+        yW[i],
+        k[c],
+        rhoB[i],
+        muB[i],
+        nuB[i],
+        nutB[i],
+        alphaB[i],
+        CpByCpvB[i],
+        CpB[i],
+        heSnGradB[i],
+        alphatB[i],
+        control);
+}
+
 } // namespace
+
+// alphat_.correctBoundaryConditions() at the end of EddyDiffusivity::correctNut (EddyDiffusivity.C:37-40) on the thermal
+// conditions: compressible::alphatJayatillekeWallFunction (alphatJayatillekeWallFunctionFvPatchScalarField.C:220-324) and
+// convectiveHeatTransfer (convectiveHeatTransferFvPatchScalarField.C:106-158). CONTROLS, deliberately wrong:
+// BRAE_CONTROL_ALPHAT_JAYATILLEKE_AS_WALL_FUNCTION=1 runs alphatWallFunction's rho_w*nut_w/Prt there;
+// BRAE_CONTROL_CONVECTIVE_HTC_FROZEN=1 holds convectiveHeatTransfer at the file's value
+void KOmegaSST::thermalAlphatPatches(const Flow& f, const DeviceVectorBoundary& dbU)
+{
+    if (!nB_ || !c_.anyAlphatThermal) return;
+    if (!f.alphaB || !f.CpByCpvB || !f.CpB || !f.heSnGradB || !f.rhoB || !f.muB
+        || static_cast<int>(f.alphaB->size()) != nB_ || static_cast<int>(f.CpByCpvB->size()) != nB_
+        || static_cast<int>(f.CpB->size()) != nB_ || static_cast<int>(f.heSnGradB->size()) != nB_)
+    {
+        throw std::runtime_error("brae: alphat's thermal conditions read the thermo on the patch faces (alpha, CpByCpv, Cp "
+                                 "and he's snGrad), one per boundary face; the solver supplied fewer.");
+    }
+    static const bool jayCtl = std::getenv("BRAE_CONTROL_ALPHAT_JAYATILLEKE_AS_WALL_FUNCTION") != nullptr;
+    static const bool convCtl = std::getenv("BRAE_CONTROL_CONVECTIVE_HTC_FROZEN") != nullptr;
+    static bool said = false;
+    if ((jayCtl || convCtl) && !said)
+    {
+        std::printf("  *** CONTROL MODE: alphat's %s. This run is deliberately wrong. ***\n",
+                    jayCtl ? "Jayatilleke wall function runs as alphatWallFunction"
+                           : "convectiveHeatTransfer holds its file value");
+        said = true;
+    }
+    DeviceBuffer<scalar> uBx, uBy, uBz;
+    deviceBCValue(dbU.comp[0], *in_.Ux, uBx);
+    deviceBCValue(dbU.comp[1], *in_.Uy, uBy);
+    deviceBCValue(dbU.comp[2], *in_.Uz, uBz);
+    thermalAlphatKernel<<<blocksFor(nB_), kTPB>>>(nB_,
+                                                  alphatThermal_.data(),
+                                                  alphatJay_.data(),
+                                                  alphatConvL_.data(),
+                                                  bCell_.data(),
+                                                  yBnd_.data(),
+                                                  dbU.comp[0].deltaCoeffs.data(),
+                                                  k_.data(),
+                                                  in_.Ux->data(),
+                                                  in_.Uy->data(),
+                                                  in_.Uz->data(),
+                                                  uBx.data(),
+                                                  uBy.data(),
+                                                  uBz.data(),
+                                                  f.rhoB->data(),
+                                                  f.muB->data(),
+                                                  nuB_.data(),
+                                                  nutB_.data(),
+                                                  f.alphaB->data(),
+                                                  f.CpByCpvB->data(),
+                                                  f.CpB->data(),
+                                                  f.heSnGradB->data(),
+                                                  jayCtl ? alphatThermalControlJayatillekeAsWallFunction
+                                                         : (convCtl ? alphatThermalControlConvectiveFrozen
+                                                                    : alphatThermalControlNone),
+                                                  alphatB_.data());
+    cudaCheck(cudaGetLastError(), "compressible RAS: alphat thermal conditions");
+}
+
+// kOmegaSSTBase::correctNut's nut_.correctBoundaryConditions() on the two nut conditions the shared closure does not
+// evaluate, then EddyDiffusivity::correctNut's alphat_ = rho*nut/Prt (EddyDiffusivity.C:38) on their faces, which the
+// closure assigned from the nut it held there before: alphat's boundary reads the nut boundary just corrected
+void KOmegaSST::correctNutPatches(const DeviceVectorBoundary& dbU)
+{
+    if (!nB_ || !(c_.anyNutExtrap || c_.anyNutTab)) return;
+    if (c_.anyNutExtrap)
+    {
+        nutExtrapKernel<<<blocksFor(nB_), kTPB>>>(nB_, nutExtrap_.data(), bCell_.data(), nut_.data(), nutB_.data());
+        cudaCheck(cudaGetLastError(), "compressible RAS: nut extrapolatedCalculated");
+    }
+    if (c_.anyNutTab)
+    {
+        // nutUTabulatedWallFunction::calcNut (nutUTabulatedWallFunctionFvPatchScalarField.C:37-68): u+ from the table at
+        // Re = magUp*y/nuw, nuw = nu(patchi) = mu_b/rho_b. CONTROL BRAE_CONTROL_NUT_TABULATED_SHIFTED=1: the table's
+        // abscissa one interval late (x0 + dx) -- deliberately wrong (the variable DeviceSimpleSolver reads)
+        static const bool tableShifted = std::getenv("BRAE_CONTROL_NUT_TABULATED_SHIFTED") != nullptr;
+        UPlusTableCase table = c_.nutTable;
+        if (tableShifted)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: nutTabulatedWallFunction reads its table one interval early. This run is "
+                            "deliberately wrong. ***\n");
+                said = true;
+            }
+            table.x0 = table.x0 + table.dx;
+        }
+        deviceCopy(nutBKeep_, nutB_);
+        deviceBoundaryNutTabulated(dbU,
+                                   nutTab_,
+                                   yBnd_,
+                                   *in_.Ux,
+                                   *in_.Uy,
+                                   *in_.Uz,
+                                   nut_,
+                                   scalar(0),
+                                   table,
+                                   nutTableData_,
+                                   c_.nutTableName,
+                                   nutB_,
+                                   &nuB_,
+                                   &nutBKeep_);
+    }
+    if (nutPostAlphat_.size() && in_.rhoBndFace)
+    {
+        gpu::kEpsilonRAS::alphatBoundary(alphatB_, nB_, nutPostAlphat_, *in_.rhoBndFace, nutB_, alphatPrt_);
+    }
+}
 
 void KOmegaSST::constrainPatches()
 {
@@ -123,6 +301,68 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
             in_.turbInletOmegaMask = &turbInletOmegaMask_;
             in_.turbInletOmegaLen = &turbInletOmegaLen_;
         }
+    }
+    // copiedFixedValue on k, copied from nut's patch values as correct() is entered, the last correctNut's (nut changes
+    // only at correctNut, after the k equation, kOmegaSSTBase.C:598-622)
+    if (c.anyCopiedK)
+    {
+        copiedKMask_.copyFrom(c.copiedK);
+        in_.copiedKMask = &copiedKMask_;
+        in_.copiedKSource = &nutBIn_;
+    }
+    // kLowReWallFunction on k, set in the k equation's construction from k's cells and nu(patchi) = mu_b/rho_b
+    // (kLowReWallFunctionFvPatchScalarField.C:138-197; in_.nuBndFace, fill())
+    if (c.anyKLowRe)
+    {
+        kLowReMask_.copyFrom(c.kLowReMask);
+        kLowReCo_.copyFrom(c.kLowReCo);
+        kLowReY_.copyFrom(c.kLowReY);
+        in_.kLowReMask = &kLowReMask_;
+        in_.kLowReCo = &kLowReCo_;
+        in_.kLowReY = &kLowReY_;
+    }
+    // atmOmegaWallFunction: each wall face's z0 into the wall data the omega wall treatment reads. CONTROL
+    // BRAE_CONTROL_ATM_WALL_SMOOTH=1: no z0, so the smooth wall function runs there -- deliberately wrong (the variable
+    // DeviceSimpleSolver and interFoam read)
+    if (!c.atmOmegaZ0.empty())
+    {
+        static const bool atmSmooth = std::getenv("BRAE_CONTROL_ATM_WALL_SMOOTH") != nullptr;
+        if (atmSmooth)
+        {
+            std::printf("  *** CONTROL MODE: the atmospheric wall functions run without z0. This run is deliberately "
+                        "wrong. ***\n");
+        }
+        fillAtmWallZ0(wall_, patches, c.wfPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : c.atmOmegaZ0);
+    }
+    // extrapolatedCalculated and nutTabulatedWallFunction on nut (correctNutPatches)
+    if (c.anyNutExtrap || c.anyNutTab)
+    {
+        std::vector<label> post(c.nutExtrap.size(), 0);
+        bool anyPost = false;
+        for (std::size_t k = 0; k < post.size(); ++k)
+        {
+            post[k] = ((c.nutExtrap[k] || c.nutTab[k]) && c.alphatMask[k]) ? 1 : 0;
+            anyPost = anyPost || post[k];
+        }
+        if (anyPost)
+        {
+            nutPostAlphat_.copyFrom(post);
+        }
+    }
+    if (c.anyNutExtrap)
+    {
+        nutExtrap_.copyFrom(c.nutExtrap);
+    }
+    if (c.anyAlphatThermal)
+    {
+        alphatThermal_.copyFrom(c.alphatThermal);
+        alphatJay_.copyFrom(c.alphatJay);
+        alphatConvL_.copyFrom(c.alphatConvL);
+    }
+    if (c.anyNutTab)
+    {
+        nutTab_.copyFrom(c.nutTab);
+        nutTableData_.copyFrom(c.nutTableData);
     }
     f1One_.copyFrom(c.f1One);
     nutCalc_.copyFrom(c.nutCalc);
@@ -277,6 +517,8 @@ void KOmegaSST::validate(const Flow& f, const DeviceVectorBoundary& dbU)
     deviceGradU(dm_, dbU, *f.Ux, *f.Uy, *f.Uz, gradU);
     deviceS2(gradU, nC_, S2);
     gpu::kOmegaSSTRAS::correctNut(k_, omega_, nut_, nutB_, &alphat_, &alphatB_, S2, gradU, dm_, dbU, dbK_, dbOmega_, in_);
+    correctNutPatches(dbU);
+    thermalAlphatPatches(f, dbU);
     constrainPatches();
 }
 
@@ -297,6 +539,8 @@ void KOmegaSST::correct(const Flow& f, const DeviceVectorBoundary& dbU)
 {
     fill(f);
     gpu::kOmegaSSTRAS::correct(k_, omega_, nut_, nutB_, &alphat_, &alphatB_, res_, dm_, dbU, dbK_, dbOmega_, wall_, in_);
+    correctNutPatches(dbU);
+    thermalAlphatPatches(f, dbU);
     constrainPatches();
 }
 

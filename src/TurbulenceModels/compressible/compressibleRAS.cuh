@@ -46,6 +46,12 @@ struct Flow
     scalar rDeltaT = 0;                             // Euler's 1/deltaT...
     const DeviceBuffer<scalar>* rDeltaTCells = nullptr;   // ...or localEuler's per-cell rDeltaT
     bool controlPhiUndivided = false;   // a NEGATIVE CONTROL, deliberately wrong: phi() = the mass flux itself
+    // the thermo on the patch faces, which alphat's thermal conditions read (alphat_wall_function.cuh): alpha_ (the
+    // laminar alphah), CpByCpv(p_b, T_b), Cp(p_b, T_b) and he's snGrad. Needed only where alphat carries one of them
+    const DeviceBuffer<scalar>* alphaB = nullptr;
+    const DeviceBuffer<scalar>* CpByCpvB = nullptr;
+    const DeviceBuffer<scalar>* CpB = nullptr;
+    const DeviceBuffer<scalar>* heSnGradB = nullptr;
 };
 
 class KOmegaSST
@@ -64,6 +70,8 @@ public:
     const DeviceBuffer<scalar>& alphatB() const { return alphatB_; }
     // kOmegaSST::correct()
     void correct(const Flow& f, const DeviceVectorBoundary& dbU);
+    // some alphat patch is one of the thermal conditions, whose update reads Flow's thermo on the patch faces
+    bool needsPatchThermo() const { return c_.anyAlphatThermal; }
 
     // the fields, for writing (patch values evaluated as the fields' boundaries hold them)
     const DeviceBuffer<scalar>& k() const { return k_; }
@@ -87,11 +95,27 @@ private:
     // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
     // boundaryManipulate); empty when omega has none
     DeviceBuffer<label> omegaFivMask_;
+    DeviceBuffer<label> copiedKMask_;   // copiedFixedValue on k (KOmegaSSTInput::copiedKMask)
     // turbulentIntensityKineticEnergyInlet on k and turbulentMixingLengthFrequencyInlet on omega, face by face: the
     // kind (1 on k's; 2 on omega's, the mixing-length form sqrt(k)/(Cmu^0.25 L)) and the coefficient (intensity, length)
     DeviceBuffer<label>  turbInletKMask_, turbInletOmegaMask_;
     DeviceBuffer<scalar> turbInletKInt_, turbInletOmegaLen_;
     void constrainPatches();   // nut's and alphat's constraint patches after correctNut
+    // nut's extrapolatedCalculated and nutTabulatedWallFunction faces after correctNut, and alphat's assignment on them
+    void correctNutPatches(const DeviceVectorBoundary& dbU);
+    // alphat's thermal conditions at alphat_.correctBoundaryConditions() (EddyDiffusivity.C:39), after the assignment
+    void thermalAlphatPatches(const Flow& f, const DeviceVectorBoundary& dbU);
+    DeviceBuffer<label>                 alphatThermal_;
+    DeviceBuffer<AlphatJayatillekeCase> alphatJay_;
+    DeviceBuffer<scalar>                alphatConvL_;
+    // kLowReWallFunction on k (KOmegaSSTInput::kLowReMask, kLowReCo, kLowReY)
+    DeviceBuffer<label>          kLowReMask_;
+    DeviceBuffer<KLowReWallCase> kLowReCo_;
+    DeviceBuffer<scalar>         kLowReY_;
+    // extrapolatedCalculated and nutTabulatedWallFunction on nut (Case::nutExtrap, nutTab), alphat's assignable faces
+    // among them, the u+ table on the device and a snapshot of nutB that the table's kernel leaves on every other face
+    DeviceBuffer<label>  nutExtrap_, nutTab_, nutPostAlphat_;
+    DeviceBuffer<scalar> nutTableData_, nutBKeep_;
     DeviceBuffer<scalar> yCell_, yBnd_, nutCmu25_, nutKappa_, nutE_, nutYplLam_, alphatPrt_;
     // atmNutkWallFunction's z0 and boundNut per boundary face (Case::atmZ0, atmBoundNut)
     DeviceBuffer<scalar> atmZ0_;

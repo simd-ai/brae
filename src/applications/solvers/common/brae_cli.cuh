@@ -323,7 +323,8 @@ inline std::vector<Capability> capabilities()
                                || t == "outletMappedUniformInlet" || t == "mappedMixed" || t == "mappedMixedField"
                                || t == "mappedFixedInternalValue" || t == "mappedFixedPushedInternalValue"
                                || t == "mappedVelocityFlux";
-        if (mappedFamily) note = "on U only; refused by the other solvers and on any other field";
+        if (mappedFamily) note = "on U only; interFoam's device loop on a static mesh, the internal-value pair under "
+                                 "Euler or localEuler only; refused by the other solvers and on any other field";
         const bool thermal = isThermalPatchType(t);
         if (thermal) note = "on T only, recomputed where the energy equation updates T's patches; refused by the other "
                             "solvers";
@@ -336,43 +337,69 @@ inline std::vector<Capability> capabilities()
         const bool maxwell = t == "maxwellSlipU";
         if (maxwell) note = "on U only; rhoSimpleFoam with curvature off, rhoCentralFoam its own; refused by the other "
                             "solvers";
+        // the Mach-number pair: set at p's and U's updates by rhoSimpleFoam's and rhoCentralFoam's drivers
+        // (carriesOutletMachNumber, carriesSupersonicFreestream)
+        const bool machPair = t == "outletMachNumberPressure" || t == "supersonicFreestream";
+        if (machPair) note = t == "outletMachNumberPressure" ? "on p only, a perfect gas; refused by the other solvers"
+                                                             : "on U only, a perfect gas; refused by the other solvers";
         // ...and the heat-addition inlet, on T under rhoSimpleFoam's default path
         const bool heatAddition = t == "outletMappedUniformInletHeatAddition";
         if (heatAddition) note = "on T only; refused by the other solvers";
-        // the wall functions DeviceSimpleSolver's closures set (WallFunctionScope in the three drivers it runs), and all
-        // but nutTabulatedWallFunction interFoam's device closure (kLowReWallFunction under kOmegaSST)
+        // the wall functions DeviceSimpleSolver's closures set (WallFunctionScope in the three drivers it runs),
+        // interFoam's device closure (kLowReWallFunction and nutTabulatedWallFunction under kOmegaSST), and all but
+        // atmEpsilonWallFunction rhoCentralFoam's compressible kOmegaSST closure
         const bool wallFnScoped = isDeviceSimpleWallFunction(t);
-        const bool wallFnInter = wallFnScoped && t != "nutTabulatedWallFunction";
-        if (wallFnScoped) note = wallFnInter ? "set by the closure of simpleFoam, pimpleFoam, rhoSimpleFoam and interFoam's "
+        const bool wallFnInter = wallFnScoped;
+        const bool wallFnCentral = wallFnScoped && t != "atmEpsilonWallFunction";
+        if (wallFnScoped) note = (wallFnInter && wallFnCentral)
+                                     ? "set by the closure of simpleFoam, pimpleFoam, rhoSimpleFoam, interFoam's device "
+                                       "loop and rhoCentralFoam's CUDA arm; refused by the other solvers"
+                               : wallFnInter ? "set by the closure of simpleFoam, pimpleFoam, rhoSimpleFoam and interFoam's "
                                                "device loop; refused by the other solvers"
-                                             : "set by the closure of simpleFoam, pimpleFoam and rhoSimpleFoam; refused by "
-                                               "the other solvers";
+                                             : "set by the closure of simpleFoam, pimpleFoam, rhoSimpleFoam and "
+                                               "rhoCentralFoam's CUDA arm; refused by the other solvers";
         // ...and the velocity conditions DeviceSimpleSolver updates (simpleFoam, pimpleFoam, rhoSimpleFoam's default path),
         // which the factory refuses on the solvers whose loops do not carry them (GenericUpdateCarried)
         const bool simpleDriversU = t == "fixedShearStress" || t == "fluxCorrectedVelocity";
-        if (simpleDriversU) note = "on U only; interFoam's device loop, fluxCorrectedVelocity laminar only; refused by "
-                                   "rhoCentralFoam";
+        if (simpleDriversU) note = "on U only; interFoam's device loop, fluxCorrectedVelocity laminar only; "
+                                   "rhoCentralFoam's CUDA arm, fixedShearStress on a viscous case";
         const bool pid = t == "pressurePIDControlInletVelocity";
-        if (pid) note = "on U only, under a volumetric flux; interFoam's device loop; refused by rhoSimpleFoam and "
-                        "rhoCentralFoam";
+        if (pid) note = "on U only; interFoam's device loop; rhoSimpleFoam's driver and rhoCentralFoam's CUDA arm under "
+                        "their mass flux, with `rho rho`";
         const bool rotatingPiov = t == "rotatingPressureInletOutletVelocity";
-        if (rotatingPiov) note = "on U only, a constant omega; refused by rhoCentralFoam";
-        // swirlFanVelocity: its jump formed by DeviceSimpleSolver (simpleFoam, pimpleFoam) and interFoam (GenericUpdateScope)
+        if (rotatingPiov) note = "on U only, a constant omega; rhoCentralFoam's CUDA arm on a static mesh";
+        // swirlFanVelocity: its jump formed by DeviceSimpleSolver (simpleFoam, pimpleFoam, rhoSimpleFoam) and interFoam
+        // (GenericUpdateScope)
         const bool swirl = t == "swirlFanVelocity";
-        if (swirl) note = "on U only: a 2-D case whose swirl lies along the empty direction, over a translational cyclic; "
-                          "refused by rhoSimpleFoam and rhoCentralFoam";
+        if (swirl) note = "on U only: a 2-D case whose swirl lies along the empty direction, over a translational cyclic, "
+                          "p carrying no field relaxation factor; rhoSimpleFoam under SIMPLEC (`consistent yes`) and "
+                          "heRhoThermo; refused by rhoCentralFoam";
+        // the thermal conditions on alphat that the compressible RAS closure sets at correctNut (alphat_wall_function.cuh)
+        const bool alphatThermal = t == "compressible::alphatJayatillekeWallFunction" || t == "convectiveHeatTransfer";
+        if (alphatThermal) note = "on alphat only, set at correctNut by rhoSimpleFoam's driver and rhoCentralFoam's "
+                                  "compressible RAS closure; refused by the other solvers";
+        // the opening baffles: their open fraction and areas moved by DeviceSimpleSolver and interFoam's device loop
+        // (GenericUpdateScope)
+        const bool openingBaffle = t == "activeBaffleVelocity" || t == "activePressureForceBaffleVelocity";
+        if (openingBaffle) note = "on U only, on a wall over a cyclic pair, on a static mesh; interFoam laminar only; "
+                                 "refused by rhoCentralFoam";
         v.push_back(cap("boundary condition", t, refused ? "refused" : "implemented",
-                        refused ? "" : (swirl ? "simpleFoam pimpleFoam interFoam"
-                                     : simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
-                                     : pid ? "simpleFoam pimpleFoam interFoam"
+                        refused ? "" : (swirl ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
+                                     : openingBaffle ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
+                                     : alphatThermal ? "rhoSimpleFoam rhoCentralFoam"
+                                     : simpleDriversU ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
+                                     : pid ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
+                                     : (wallFnInter && wallFnCentral)
+                                         ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : wallFnInter ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
-                                     : rotatingPiov ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam"
+                                     : wallFnCentral ? "simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam"
+                                     : rotatingPiov ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                      : advFamily ? "pimpleFoam interFoam rhoCentralFoam"
                                         : (synthetic ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
-                                                     : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam rhoCentralFoam"
+                                                     : (mappedFamily ? "simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam"
                                                                      : wallFnScoped ? "simpleFoam pimpleFoam rhoSimpleFoam"
                                                                      : (heatAddition ? "rhoSimpleFoam rhoCentralFoam"
-                                                                                     : ((thermal || maxwell)
+                                                                                     : ((thermal || maxwell || machPair)
                                                                                             ? "rhoSimpleFoam rhoCentralFoam"
                                                                                             : "all"))))),
                         "1 GPU", note));
@@ -944,14 +971,22 @@ inline int checkCommand(int argc, char** argv)
                                          || t.second == "mappedFixedPushedInternalValue"
                                          || t.second == "mappedVelocityFlux")
                                         && ((app != "pimpleFoam" && app != "simpleFoam" && app != "rhoSimpleFoam"
-                                             && app != "rhoCentralFoam")
+                                             && app != "interFoam" && app != "rhoCentralFoam")
                                             || field != "U"))
                                     || (t.second == "outletMappedUniformInletHeatAddition"
                                         && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T"));
-                // the wall functions DeviceSimpleSolver's closures set: built only under its three drivers (WallFunctionScope)
+                // the wall functions DeviceSimpleSolver's closures set: built only under its three drivers (WallFunctionScope),
+                // interFoam's device closure (all but nutTabulatedWallFunction) and rhoCentralFoam's compressible RAS
+                // closure (all but atmEpsilonWallFunction: it runs kOmegaSST only, compressibleRAS_cpp.cu)
                 const bool wallFnScoped = isDeviceSimpleWallFunction(t.second)
                                        && app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam"
-                                       && !(app == "interFoam" && t.second != "nutTabulatedWallFunction");
+                                       && app != "interFoam"
+                                       && !(app == "rhoCentralFoam" && t.second != "atmEpsilonWallFunction");
+                // the thermal conditions on alphat: set at correctNut by rhoSimpleFoam's driver (DeviceSimpleSolver::
+                // updateAlphatThermal) and rhoCentralFoam's compressible RAS closure (WallFunctionScope, compressibleRAS_cpp.cu)
+                const bool alphatThermal = (t.second == "compressible::alphatJayatillekeWallFunction"
+                                            || t.second == "convectiveHeatTransfer")
+                                        && ((app != "rhoCentralFoam" && app != "rhoSimpleFoam") || field != "alphat");
                 // the thermal conditions: built only where the driver recomputes them (thermalPatchesCarried)
                 const bool thermal = isThermalPatchType(t.second)
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "T");
@@ -961,30 +996,55 @@ inline int checkCommand(int argc, char** argv)
                 // ...and maxwellSlipU, on U where rhoSimpleFoam's driver recomputes it or rhoCentralFoam builds its own
                 const bool maxwell = t.second == "maxwellSlipU"
                                   && ((app != "rhoSimpleFoam" && app != "rhoCentralFoam") || field != "U");
+                // ...and the Mach-number pair, outletMachNumberPressure on p and supersonicFreestream on U, under the same two
+                const bool machPair = ((t.second == "outletMachNumberPressure" && field != "p")
+                                       || (t.second == "supersonicFreestream" && field != "U")
+                                       || ((t.second == "outletMachNumberPressure" || t.second == "supersonicFreestream")
+                                           && app != "rhoSimpleFoam" && app != "rhoCentralFoam"));
                 // ...and swirlFanVelocity, on U where its jump is formed (carriesSwirlFanVelocity)
                 const bool swirl = t.second == "swirlFanVelocity"
-                                && ((app != "simpleFoam" && app != "pimpleFoam" && app != "interFoam") || field != "U");
-                if (!known || always || frozen || advective || thermal || coupledThermal || maxwell || wallFnScoped || swirl)
+                                && ((app != "simpleFoam" && app != "pimpleFoam" && app != "interFoam"
+                                     && app != "rhoSimpleFoam")
+                                    || field != "U");
+                // ...and the opening baffles, on U where DeviceSimpleSolver or interFoam's device loop moves their
+                // areas (carriesActiveBaffle)
+                const bool openingBaffle = (t.second == "activeBaffleVelocity"
+                                           || t.second == "activePressureForceBaffleVelocity")
+                                       && ((app != "simpleFoam" && app != "pimpleFoam" && app != "rhoSimpleFoam"
+                                            && app != "interFoam")
+                                           || field != "U");
+                if (!known || always || frozen || advective || thermal || coupledThermal || maxwell || machPair
+                    || wallFnScoped || swirl || alphatThermal || openingBaffle)
                     refused.push_back(field + " " + t.first + ": '" + t.second + "'" +
                                       (!known ? " is not a boundary condition brae implements"
                                               : always ? " is named but not implemented"
                                               : advPair ? " is ported for U under pimpleFoam and interFoam and for p under "
                                                           "rhoCentralFoam only"
                                               : advective ? " is ported for U under pimpleFoam only (the mapped family: "
-                                                            "simpleFoam, pimpleFoam, rhoSimpleFoam and rhoCentralFoam; the "
+                                                            "simpleFoam, pimpleFoam, rhoSimpleFoam, interFoam and rhoCentralFoam; the "
                                                             "heat-addition inlet: T under rhoSimpleFoam and rhoCentralFoam; "
                                                             "the synthetic-turbulence inlets: "
                                                             "those three, interFoam and rhoCentralFoam)"
                                               : thermal ? " is ported for T under rhoSimpleFoam and rhoCentralFoam only"
                                               : coupledThermal ? " is ported under rhoSimpleFoam only (the coupled "
                                                                  "thermal conditions on T, fixedRho on rho)"
+                                              : alphatThermal ? " is ported for alphat under rhoSimpleFoam and "
+                                                                "rhoCentralFoam only"
                                               : maxwell ? " is ported for U under rhoSimpleFoam and rhoCentralFoam only"
-                                              : swirl ? " is ported for U under simpleFoam, pimpleFoam and interFoam only"
-                                              : wallFnScoped ? (t.second == "nutTabulatedWallFunction"
-                                                                    ? " is ported under simpleFoam, pimpleFoam and "
-                                                                      "rhoSimpleFoam only"
+                                              : machPair ? (t.second == "outletMachNumberPressure"
+                                                                ? " is ported for p under rhoSimpleFoam and rhoCentralFoam "
+                                                                  "only"
+                                                                : " is ported for U under rhoSimpleFoam and rhoCentralFoam "
+                                                                  "only")
+                                              : swirl ? " is ported for U under simpleFoam, pimpleFoam, rhoSimpleFoam and "
+                                                        "interFoam only"
+                                              : openingBaffle ? " is ported for U under simpleFoam, pimpleFoam, "
+                                                               "rhoSimpleFoam and interFoam only"
+                                              : wallFnScoped ? (t.second == "atmEpsilonWallFunction"
+                                                                    ? " is ported under simpleFoam, pimpleFoam, "
+                                                                      "rhoSimpleFoam and interFoam only"
                                                                     : " is ported under simpleFoam, pimpleFoam, "
-                                                                      "rhoSimpleFoam and interFoam only")
+                                                                      "rhoSimpleFoam, interFoam and rhoCentralFoam only")
                                                        : " is built once and never updated by simpleFoam"));
             }
         }

@@ -423,7 +423,7 @@ void DynamicMotionSolverFvMesh::update(
                 std::string(WHO) + "the displacementLaplacian solve needs the run's GAMG agglomeration "
                 "cache: the hierarchy is a MeshObject of the mesh, and every GAMG solve shares it.");
         }
-        newPoints = displacement_->newPoints(time, finalIteration, m, g, *patches_, *agglomeration);
+        newPoints = displacement_->newPoints(time, deltaT, finalIteration, m, g, *patches_, *agglomeration);
     }
     else if (velocity_)
     {

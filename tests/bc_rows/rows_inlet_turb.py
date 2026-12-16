@@ -135,7 +135,10 @@ def b_turbulent_inlet(fx, base):
     return [rows.arm('U_inlet', 'U', 'inlet', e, frozen(fx))]
 
 
-SOLVERS = 'simpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
+# pimpleFoam joined in unit IMAP: U07 listed the solvers whose inlets had no gate of their own, and pimpleFoam's three were
+# gated by tests/pimple_dfsem_inlet_vs_openfoam.sh, pimple_dfm_inlet_vs_openfoam.sh and pimple_turbulent_inlet_vs_openfoam.sh
+# on their own fixtures; its rows here pass with a fail-proof each (Arrhenius 6804998; 6805511, 6805512, 6805513)
+SOLVERS = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
 
 # type -> (closure, builder, the solvers it is gated in, restart): rows.py's TYPES form. Each restarts: the generator is not
 # written, and what a restart draws is part of the condition (see THE RESTART above)

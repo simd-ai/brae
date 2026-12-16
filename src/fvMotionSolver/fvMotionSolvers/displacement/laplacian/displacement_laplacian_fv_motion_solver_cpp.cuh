@@ -40,10 +40,11 @@
 //   6. points0 + pointDisplacement, then the 2-D correction.
 //
 // NOT PORTED, refused by name where the dictionaries are read: every diffusivity but inverseDistance;
-// `interpolation`, `frozenPointsZone`, a cellZone or cellSet, a pointLocation field, a cellDisplacement
-// field to start from; point conditions other than fixedValue, zeroGradient, empty and waveMaker; a
-// solver for cellDisplacement other than GAMG; and any scheme on the equation's path other than Gauss
-// linear corrected, Gauss linear and linear.
+// `interpolation`, `frozenPointsZone`, a cellZone or cellSet, a pointLocation field; point conditions other
+// than fixedValue, zeroGradient, empty, waveMaker, the prescribed ones (displacement_point_patch_fields_cpp.cuh),
+// uniformInterpolatedDisplacement and surfaceDisplacement (surface_displacement_cpp.cuh); a solver for
+// cellDisplacement other than GAMG; and any scheme on the equation's path other than Gauss linear corrected,
+// Gauss linear and linear.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
 #include "fv_geometry.cuh"
@@ -55,6 +56,7 @@
 #include "two_d_point_corrector_cpp.cuh"
 #include "vol_point_interpolation_cpp.cuh"
 #include "displacement_point_patch_fields_cpp.cuh"
+#include "surface_displacement_cpp.cuh"
 #include "wave_maker_point_patch_vector_field_cpp.cuh"
 #include <functional>
 #include <memory>
@@ -114,10 +116,12 @@ public:
         const FvGeometry& g,
         const std::vector<FvPatch>& patches);
 
-    // motionSolver::newPoints(): solve() at `time`, then curPoints(). finalIteration selects the
-    // cellDisplacementFinal entry, as fvMatrix::solverDict() does under PIMPLE's last iteration.
+    // motionSolver::newPoints(): solve() at `time`, then curPoints(). deltaT is the step's (Time::deltaTValue,
+    // which surfaceDisplacement's velocity limit reads). finalIteration selects the cellDisplacementFinal entry,
+    // as fvMatrix::solverDict() does under PIMPLE's last iteration.
     std::vector<vector> newPoints(
         scalar time,
+        scalar deltaT,
         bool finalIteration,
         const PrimitiveMesh& m,
         const FvGeometry& g,
@@ -163,7 +167,8 @@ public:
         waveMaker,
         // a fixedValue-derived condition computed from the time and the patch's points
         // (displacement_point_patch_fields_cpp.cuh): oscillatingDisplacement, angularOscillatingDisplacement,
-        // waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, solidBodyMotionDisplacement
+        // waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, solidBodyMotionDisplacement; and
+        // uniformInterpolatedDisplacement and surfaceDisplacement, which read more of the motion's state
         prescribed
     };
 
@@ -211,6 +216,7 @@ private:
         const FvMatrix<vector>& host) const;
     void solve(
         scalar time,
+        scalar deltaT,
         bool finalIteration,
         const PrimitiveMesh& m,
         const FvGeometry& g,

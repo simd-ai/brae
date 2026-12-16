@@ -789,7 +789,11 @@ void hostSymGaussSeidelFused(
         cudaMemcpyAsync(c.psi[k],  comps[k].psi->data(),  (std::size_t)nC*sizeof(scalar), cudaMemcpyDeviceToHost, cudaStreamPerThread);
         c.Ax[k].resize(nC);
         c.r[k].resize(nC);
-        deviceAmul(Ak, *comps[k].psi, c.Ax[k]);
+        // onField: the operand IS the solution field, as in every sweep below (hostSweep subtracts a jump cyclic's
+        // jump), so the residual takes the jump too: smoothSolver's Amul and residual run on psi itself, the one
+        // operand jumpCyclicFvPatchFields.C:63-81 applies the jump to (smoothSolver.C:131-137, :186-194). Only a view
+        // that carries cycJump sees the difference
+        deviceAmul(Ak, *comps[k].psi, c.Ax[k], /*onField=*/true);
         deviceCopy(c.r[k], *comps[k].b);
         deviceAxpy(-1.0, c.Ax[k], c.r[k]);
         deviceSumMagInto(c.r[k], c.gRes.data() + k);
@@ -879,20 +883,21 @@ void hostSymGaussSeidelFused(
             sweepMs += std::chrono::duration<double, std::milli>(PhaseClock::now() - tSweep).count();
             ++nPasses;
         }
-        // the residual, exactly as the graph evaluates it, on the uploaded field
+        // the residual, exactly as the graph evaluates it, on the uploaded field (onField: the solution field, with a
+        // jump cyclic's jump, as the initial residual above)
         for (int k = 0; k < nComp; ++k)
         {
             if (!active[k]) continue;
             cudaMemcpyAsync(comps[k].psi->data(), c.psi[k], (std::size_t)nC*sizeof(scalar), cudaMemcpyHostToDevice, cudaStreamPerThread);
             if (deviceResidualAsAmul())
             {
-                deviceAmul(*comps[k].A, *comps[k].psi, c.Ax[k]);
+                deviceAmul(*comps[k].A, *comps[k].psi, c.Ax[k], /*onField=*/true);
                 deviceCopy(c.r[k], *comps[k].b);
                 deviceAxpy(-1.0, c.Ax[k], c.r[k]);
             }
             else
             {
-                deviceResidual(*comps[k].A, *comps[k].psi, *comps[k].b, c.r[k]);
+                deviceResidual(*comps[k].A, *comps[k].psi, *comps[k].b, c.r[k], /*onField=*/true);
             }
             deviceSumMagInto(c.r[k], c.gRes.data() + k);
         }

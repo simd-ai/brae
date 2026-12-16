@@ -12,6 +12,7 @@
 #include "inter_peqn_cpp.cuh"
 #include "inter_freestream_cpp.cuh"
 #include "inter_velocity_updates_cpp.cuh"
+#include "inter_mapped_cpp.cuh"
 #include "inter_fixed_mean_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "time_controls.cuh"
@@ -460,6 +461,16 @@ RunReport runInterFoam(
             throw std::runtime_error(
                 "brae interFoam: U patch `" + carried.first + "` is " + carried.second + ", whose update the device loop "
                 "(`brae <case>`, -device) makes at U's updateCoeffs and evaluate; this host reference loop does not.");
+        }
+    }
+    // ...and the mapped family on U, which the device loop's U hook updates (InterMappedU, inter_mapped_cpp.cuh)
+    {
+        const InterMappedU mapped(m, g, patches, f.U);
+        if (!mapped.empty())
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch(es) " + mapped.names(patches) + " are of the mapped family, whose update the "
+                "device loop (`brae <case>`, -device) makes at U's updateCoeffs; this host reference loop does not.");
         }
     }
     // ...and fixedMean and fixedMeanOutletInlet on alpha, which the device loop's alpha hooks update
