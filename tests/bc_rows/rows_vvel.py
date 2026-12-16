@@ -3,7 +3,7 @@ row's builder belongs to another unit, or whose solver is not on that row's list
 reads TYPES here (unit_types).
 
 Each arm sets the variant's key and its wrong form is the condition with the key at its default, so the premise
-asserts the variant matters on the fixture (~/p2work/frozen/phase2_bc_variants.csv).
+asserts the variant matters on the fixture (the frozen list of boundary-condition variants).
 """
 import rows
 import rows_coded2

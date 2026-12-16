@@ -15,7 +15,7 @@ value in its place); for a total pressure the dynamic term's form (the rotation 
 start, the rho-based form in place of the isentropic one); for the plenum and the syringe the state frozen at the start.
 A variant's wrong form is the condition with the key left out (its default), as rows_vin.py's.
 
-THE VARIANTS (~/p2work/frozen/phase2_bc_variants.csv). `psi` and `gamma` act only where p is in Pa and a psi field is
+THE VARIANTS (the frozen list of boundary-condition variants). `psi` and `gamma` act only where p is in Pa and a psi field is
 registered: on a kinematic p the dimPressure/dimDensity branch ignores both (totalPressureFvPatchScalarField.C:217-221),
 and interFoam registers no psi, so its lookup stops the run (:192-195). They are gated on rhoSimpleFoam and
 rhoCentralFoam (the *_psi rows). plenumPressure's `rho` is one form per solver: present with a volumetric flux, absent
