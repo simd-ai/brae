@@ -142,9 +142,26 @@ def b_mapped_fixed_pushed(fx, base):
 def b_mapped_flow_rate(fx, base):
     """U on the inlet, a nearestPatchFace mappedPatch on the outlet: -nf times the outlet's flux over the face area,
     divided by the inlet's rho under a mass flux (mappedFlowRateFvPatchVectorField.C:107-182). Wrong: fixedValue at the
-    inflow"""
+    inflow. Supersonic: the top slips, so the outlet's flux profile carries one wall layer (the floor's)"""
     u = rows.u_speed(fx)
     e = [('U', 'inlet', 'type mappedFlowRate; nbrPhi phi; value uniform (%r 0 0);' % u)]
+    if fx['fluid'] == 'supersonic':
+        # Between two no-slip walls the mapped inflow, the outlet's mass flux over the inlet's rho, peaks on the
+        # centreline (676 m/s there at step 100, 217 m/s beside the walls), and OpenFOAM's own run of it is unstable to
+        # round-off: with p moved by 1e-15 (relative) it drifts from itself by 3e-14 at step 50, 5.6e-10 at 75, 5.0e-07
+        # at 100 and 2.3e-04 at 200, the difference rising first along the centreline cells and largest beside the
+        # inlet, and the p field it leaves no longer symmetric; U moved by 1e-12 gives 1.2e-07 at 200, while the inlet's
+        # own values stay within 3e-13. It is the profile, not the feedback: the inlet frozen at the mapped profile of
+        # step 50, 100 or 200 (a nonuniform fixedValue, nothing sampled) drifts by 8e-10 to 4e-07 at step 50 and 2e-09
+        # to 1.5e-07 at 200 under the same two perturbations, and at mu 0.05, 0.2, 1 or 2 the mapped row still drifts by
+        # 5e-07 to 2.3e-05 at 200; the other mapped rows, whose inflows have flat cores, hold (mapped 6.8e-14,
+        # mappedVelocityFlux 3.5e-14 at step 200 under the same p perturbation). With the top slipping the outlet
+        # carries one wall layer, the floor's, and the profile's peak leaves the centreline: OpenFOAM against itself at
+        # step 200 is 1.1e-14 (p moved by 1e-15), 1.03e-12 (U by 1e-12), 8.5e-15 (U by 1e-15) and 1.09e-12 (T by 1e-12),
+        # each the size of its own input, and 8.3e-15 / 1.03e-12 with the floor slipping instead, 2.4e-14 / 1.02e-12 at
+        # mu 0.2; the premise (the condition against fixedValue) is 2.25e-01 on the inlet's U (local OpenFOAM v2412,
+        # 2026-12-16)
+        e.append(('U', 'top', 'type slip;'))
     return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))], {'inlet': face_patch()})]
 
 
