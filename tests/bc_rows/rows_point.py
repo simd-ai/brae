@@ -361,6 +361,86 @@ def b_surface_displacement(fx, base):
                    surface_displacement(PLANE_TILTED_Z, 'fixedNormal', 'projectDirection (1 0 0);'))], tank()
 
 
+def surface_slip(plane, mode, extra=''):
+    """a surfaceSlipDisplacement entry on the floor: the plane (a searchable surface's dictionary body), the projectMode
+    and what follows it. No `value`: the condition is a pointPatchField, not a fixedValue (its .H:74-76)"""
+    return ('type surfaceSlipDisplacement; geometry { floor { %s } } projectMode %s; %s' % (plane, mode, extra))
+
+
+def floor_file(floor):
+    """the paddle tank's pointDisplacement with the paddle oscillating and `floor` on the bottom"""
+    osc = 'type oscillatingDisplacement; amplitude (%r 0 0); omega %r; value uniform (0 0 0);' % (AMP, OMEGA)
+    return point_field('pointVectorField', 'pointDisplacement', '[0 1 0 0 0 0 0]', ZERO_V, [
+        ('inlet', osc),
+        ('outlet', 'type fixedValue; value uniform (0 0 0);'),
+        ('top', 'type zeroGradient;'),
+        ('bottom', floor),
+        ('frontAndBack', 'type empty;')])
+
+
+def floor_arm(name, floor, wrong):
+    """the condition on the bottom (the floor), its arm's field cellDisplacement: the point patch writes no `value`
+    (pointPatchField::write, :475-501) and the cell field's slip writes one (surfaceSlipDisplacementFvPatchField.H:
+    137-142), so the restart's check of the written patch reads the cell field"""
+    a = rows.arm(name, 'cellDisplacement', 'bottom', TANK, [])
+    a['internal'] = {'U': 'uniform (0 0 0)'}
+    a['system'] = {'../0/pointDisplacement': floor_file(floor)}
+    a['wrong_system'] = {'../0/pointDisplacement': floor_file(wrong)}
+    return a
+
+
+# the plane y + 0.2 z = 0.009 just above and below the floor, tilted across the empty direction: the floor's front
+# corners (z = 0) lie 9 mm under it and its back corners (z = 0.05) 1 mm over it, at every x, so the projection moves
+# them up on one side and down on the other, and the rays one way miss where the other way hits
+PLANE_FLOOR = ('type searchablePlane; planeType pointAndNormal; '
+               'pointAndNormalDict { point (0 0.009 0); normal (0 1 0.2); }')
+PLANE_FLOOR_EQUATION = ('type searchablePlane; planeType planeEquation; '
+                        'planeEquationDict { a 0; b 1; c 0.2; d -0.009; }')
+PLANE_FLOOR_EMBEDDED = ('type searchablePlane; planeType embeddedPoints; '
+                        'embeddedPointsDict { point1 (0 0.009 0); point2 (1 0.009 0); point3 (0 0.004 0.025); }')
+
+
+def b_surface_slip_displacement(fx, base):
+    """surfaceSlipDisplacement: the floor's points, as the point field holds them, projected onto the searchable
+    surfaces of `geometry` by projectMode and written into the point field (surfaceSlipDisplacementPointPatchVectorField
+    .C:53-296, 441-472); the cell field's patch is a slip (cellMotionBoundaryTypes, fvMotionSolverTemplates.C:36-67).
+    The projection is surfaceDisplacement's, but it reaches the mesh only through the cellMotion patches that share the
+    floor's points: displacementLaplacian projects in solve() (:345), the paddle's and the outlet's face averages read
+    the projected corners (:349), and curPoints does not project again (pointPatchField.C:300-310), so the floor's own
+    points take the interpolated slip values. MEASURED with OpenFOAM v2412 on this tank: the floor never leaves y = 0
+    (largest |dy| of its points at step 20: 0), and the paddle's first cellMotion face holds y 1.9e-03 from its corner.
+    Here a plane tilted across the empty direction, read in three planeTypes; the paddle oscillates. One arm per
+    projectMode and one with wedgePlane, each with its own wrong form (OpenFOAM against the wrong form at step 20):
+      nearest      the nearest point on the plane; wrong: a plain slip, no projection: 9.046e-02 (U internal)
+      pointNormal  both ways along the floor's point normals; wrong: nearest, along the plane's normal:
+                   1.447e-02 (cellDisplacement outlet)
+      fixedNormal  both ways along projectDirection (0.3 1 0); wrong: pointNormal: 9.795e-02 (U internal)
+      wedgePlane   fixedNormal along y with z (the empty direction) knocked out and put back; wrong: wedgePlane dropped,
+                   the front and back corners hitting the tilted plane at different heights: 9.407e-02 (cellDisplacement
+                   outlet)
+    OpenFOAM against itself with the plane moved by 1e-12 (relative): 1.0e-12, 1.4e-12, 1.4e-12, 1.1e-12 in the four
+    arms, so no point sits on a knife edge (SMALL's on-the-surface test, the rays' ends). A nearby plane: its tilt
+    0.2 -> 0.22 (nearest, fixedNormal; pointNormal its third point 0.5 mm lower) 9.9e-03, 1.7e-02, 9.7e-03; under
+    wedgePlane the tilt across z moves nothing (6.1e-13: it is knocked out, as it should be), and the plane 0.5 mm
+    higher 9.4e-03 (local premise, OpenFOAM v2412).
+    restart: the condition keeps nothing of its own; the point field and the cell field are written and read back, and
+    the slip's value is evaluated again from the read cells on the start mesh (basicSymmetryFvPatchField.C:58-68): both
+    codes restart half way"""
+    return [
+        floor_arm('nearest',
+                  surface_slip(PLANE_FLOOR, 'nearest'),
+                  'type slip;'),
+        floor_arm('pointNormal',
+                  surface_slip(PLANE_FLOOR_EMBEDDED, 'pointNormal'),
+                  surface_slip(PLANE_FLOOR_EMBEDDED, 'nearest')),
+        floor_arm('fixedNormal',
+                  surface_slip(PLANE_FLOOR_EQUATION, 'fixedNormal', 'projectDirection (0.3 1 0);'),
+                  surface_slip(PLANE_FLOOR_EQUATION, 'pointNormal')),
+        floor_arm('wedgePlane',
+                  surface_slip(PLANE_FLOOR, 'fixedNormal', 'projectDirection (0 1 0); wedgePlane 2;'),
+                  surface_slip(PLANE_FLOOR, 'fixedNormal', 'projectDirection (0 1 0);'))], tank()
+
+
 def b_lumped_point_displacement(fx, base):
     """lumpedPointDisplacement: the paddle moved by a lumpedPointMovement model coupled to an external structural code
     (lumpedPointDisplacementPointPatchVectorField.C, constant/lumpedPointMovement). Wrong: fixedValue at rest"""
@@ -515,6 +595,7 @@ TYPES = {
     'edgeSlipDisplacement': ('lam', b_edge_slip_displacement, 'interFoam', False),
     'pointAttraction': ('lam', b_point_attraction, 'interFoam', False),
     'surfaceDisplacement': ('lam', b_surface_displacement, 'interFoam', True),
+    'surfaceSlipDisplacement': ('lam', b_surface_slip_displacement, 'interFoam', True),
     'lumpedPointDisplacement': ('lam', b_lumped_point_displacement, 'interFoam', False),
     'uniformInterpolatedDisplacement': ('lam', b_uniform_interpolated_displacement, 'interFoam', False),
     'timeVaryingUniformFixedValue': ('lam', b_time_varying_uniform_fixed_value, 'interFoam pimpleFoam rhoCentralFoam',
@@ -571,4 +652,11 @@ CASE_SOLVER = {
     'interFoam/uniformInterpolatedDisplacement': (
         'BRAE_PRESSURE_CASE_SOLVER',
         _why('4.05e-9 (6778495)', '2.4e-10 (6778496)')),
+    # the paddle of oscillatingDisplacement's row, whose default-path figure (2.67e-8, Uf top) this row's repeats
+    'interFoam/surfaceSlipDisplacement': (
+        'BRAE_PRESSURE_CASE_SOLVER',
+        'default path 2.65e-8 to 2.88e-8 (Uf top; the floor within 3.3e-10), restarts the same (Arrhenius 6825619): '
+        'brae\'s AMG-PCG and the case\'s PCG/DIC stop at different iterates of the same p_rgh and pcorr systems and the '
+        'free surface over the moving wall carries the difference into Uf; with the case\'s solver 7.2e-13 to '
+        '1.03e-12, restarts 7.9e-13 to 9.0e-13 (Arrhenius 6826243)'),
 }

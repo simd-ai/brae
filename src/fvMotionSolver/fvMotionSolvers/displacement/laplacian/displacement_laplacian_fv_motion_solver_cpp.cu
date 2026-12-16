@@ -97,14 +97,6 @@ vector uniformVector(
     const std::string& patch)
 {
     const std::string at = std::string(WHO) + "pointDisplacement's patch `" + patch + "` is `" + type + "`. ";
-    if (type == "surfaceSlipDisplacement")
-    {
-        throw std::runtime_error(
-            at + "It projects the patch's points onto the surfaces its `geometry` dictionary names, searched as "
-            "searchableSurfaces read from constant/triSurface (nearest, along the point normals, or along a fixed "
-            "normal: surfaceSlipDisplacementPointPatchVectorField.C:53-296, 413-451). brae ports no surface "
-            "search, so the points would not slide on the surface; refused.");
-    }
     if (type == "value" || type == "exprValue")
     {
         throw std::runtime_error(
@@ -137,8 +129,8 @@ vector uniformVector(
     throw std::runtime_error(
         at + "Ported: fixedValue, zeroGradient, empty, waveMaker, oscillatingDisplacement, "
         "angularOscillatingDisplacement, waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, "
-        "solidBodyMotionDisplacement, uniformInterpolatedDisplacement, surfaceDisplacement. A constraint type (slip, "
-        "symmetry, ...) also constrains the corner points (pointConstraints), which is not.");
+        "solidBodyMotionDisplacement, uniformInterpolatedDisplacement, surfaceDisplacement, surfaceSlipDisplacement. "
+        "A constraint type (slip, symmetry, ...) also constrains the corner points (pointConstraints), which is not.");
 }
 
 GamgControls readSolverEntry(
@@ -165,6 +157,18 @@ GamgControls readSolverEntry(
         d->scalarOr("relTol", scalar(0)),
         static_cast<int>(d->scalarOr("maxIter", scalar(1000))),
         std::string(WHO) + "system/fvSolution's GAMG entry for " + name + " ");
+}
+
+// surfaceSlipDisplacementFvPatchField's value: a slip's evaluate on `cells` with the patch's normals as they stand,
+// the tangential part of each face cell's value (basicSymmetryFvPatchField.C:99-116), from the class the equation's
+// own slip patch is, so the two cannot differ
+std::vector<vector> slipValues(
+    const FvPatch& p,
+    const std::vector<vector>& cells)
+{
+    SymmetryPlanePatchField<vector> slip(p, true);
+    slip.evaluate(cells);
+    return slip.value();
 }
 
 } // namespace
@@ -399,6 +403,21 @@ void DisplacementLaplacianFvMotionSolver::attach(
         }
         return out;
     };
+    // the patch's faces in mesh point labels, which surfaceDisplacement's and surfaceSlipDisplacement's point normals
+    // are made from on the mesh as it stands
+    auto patchFaces = [&](const PrimitivePatchAddressing& addressing)
+    {
+        std::vector<std::vector<label>> faces(addressing.faces.size());
+        for (std::size_t fi = 0; fi < addressing.faces.size(); ++fi)
+        {
+            const label f = addressing.faces[fi];
+            for (label fp = 0; fp < m.faceSize(f); ++fp)
+            {
+                faces[fi].push_back(m.faceVert(f, fp));
+            }
+        }
+        return faces;
+    };
     pointPatches_.clear();
     pointPatches_.resize(patches.size());
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -496,28 +515,31 @@ void DisplacementLaplacianFvMotionSolver::attach(
         }
         else if (type == "surfaceDisplacement")
         {
-            // the patch's faces in mesh point labels, which its point normals are made from on the mesh as it stands
-            std::vector<std::vector<label>> faces(addressing.faces.size());
-            for (std::size_t fi = 0; fi < addressing.faces.size(); ++fi)
-            {
-                const label f = addressing.faces[fi];
-                for (label fp = 0; fp < m.faceSize(f); ++fp)
-                {
-                    faces[fi].push_back(m.faceVert(f, fp));
-                }
-            }
             std::unique_ptr<SurfaceDisplacementPointPatchVectorField> c =
                 std::make_unique<SurfaceDisplacementPointPatchVectorField>(
                     *d,
                     std::string(WHO) + "pointDisplacement patch " + p.name + " (" + type + ")",
                     p.name,
                     pp.meshPoints,
-                    faces,
+                    patchFaces(addressing),
                     addressing.pointFaces);
             pp.type = PointPatchType::prescribed;
             // the `value` the dictionary constructor reads (MUST_READ): nothing projects before the first solve
             pp.value = c->startValue();
             pp.prescribed = std::move(c);
+        }
+        else if (type == "surfaceSlipDisplacement")
+        {
+            // no value: the condition is a pointPatchVectorField and writes its projection straight into the point
+            // field at each solve (surfaceSlipDisplacementPointPatchVectorField.C:441-472)
+            pp.type = PointPatchType::surfaceSlip;
+            pp.surfaceSlip = std::make_unique<SurfaceSlipDisplacementPointPatchVectorField>(
+                *d,
+                std::string(WHO) + "pointDisplacement patch " + p.name + " (" + type + ")",
+                p.name,
+                pp.meshPoints,
+                patchFaces(addressing),
+                addressing.pointFaces);
         }
         else if (std::unique_ptr<DisplacementPointPatchCondition> c = DisplacementPointPatchCondition::New(
                      type,
@@ -568,8 +590,10 @@ void DisplacementLaplacianFvMotionSolver::attach(
         cellDisplacementBoundary_[pi].assign(static_cast<std::size_t>(patches[pi].size), vector{0, 0, 0});
     }
     // ...or a restart's, read: its cells start the first solve, and a zeroGradient patch's values are its cells' (the
-    // dictionary constructor evaluates it), which the first non-orthogonal correction's gradient reads. cellMotion's
-    // values are made again from the point field before they are read
+    // dictionary constructor evaluates it), which the first non-orthogonal correction's gradient reads; so is a
+    // surfaceSlipDisplacement patch's, a slip whose dictionary constructor evaluates it on the start mesh
+    // (basicSymmetryFvPatchField.C:58-68) and ignores the written value. cellMotion's values are made again from the
+    // point field before they are read
     if (!cellDisplacementPath_.empty())
     {
         const FieldData<vector> cd = readField<vector>(cellDisplacementPath_);
@@ -589,6 +613,11 @@ void DisplacementLaplacianFvMotionSolver::attach(
         }
         for (std::size_t pi = 0; pi < patches.size(); ++pi)
         {
+            if (pointPatches_[pi].type == PointPatchType::surfaceSlip)
+            {
+                cellDisplacementBoundary_[pi] = slipValues(patches[pi], cellDisplacement_);
+                continue;
+            }
             if (pointPatches_[pi].type != PointPatchType::zeroGradient) continue;
             const FvPatch& p = patches[pi];
             for (label i = 0; i < p.size; ++i)
@@ -819,6 +848,22 @@ void DisplacementLaplacianFvMotionSolver::solve(
             }
             pp.value = pp.prescribed->updateCoeffs(time, localPoints);
         }
+        if (pp.type == PointPatchType::surfaceSlip && !frozen)
+        {
+            // patchInternalField(), projected, and setInInternalField: the projection written into the point field,
+            // over the values of every patch updated before this one at the points it shares with them
+            // (surfaceSlipDisplacementPointPatchVectorField.C:450-467)
+            std::vector<vector> current(pp.meshPoints.size());
+            for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
+            {
+                current[i] = pointDisplacement_[static_cast<std::size_t>(pp.meshPoints[i])];
+            }
+            const std::vector<vector> projected = pp.surfaceSlip->updateCoeffs(current, points0_, m.points());
+            for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
+            {
+                pointDisplacement_[static_cast<std::size_t>(pp.meshPoints[i])] = projected[i];
+            }
+        }
         if (pp.fixesValue())
         {
             for (std::size_t i = 0; i < pp.meshPoints.size(); ++i)
@@ -840,6 +885,11 @@ void DisplacementLaplacianFvMotionSolver::solve(
                 faceAverage(m, p.start + i, m.points(), pointDisplacement_);
         }
     }
+
+    // BRAE_CONTROL_SURFACE_SLIP_NO_SLIP=1: surfaceSlipDisplacement's cell patch taken as zeroGradient, the face cells'
+    // whole value, normal part included, as a port that gave the cell field the point patch's zeroGradient would;
+    // every arm of the row interFoam/surfaceSlipDisplacement goes red
+    static const bool noSlip = std::getenv("BRAE_CONTROL_SURFACE_SLIP_NO_SLIP") != nullptr;
 
     // the field the matrix is assembled on: cellMotion is fixedValue, the rest what the point
     // condition was
@@ -866,6 +916,24 @@ void DisplacementLaplacianFvMotionSolver::solve(
             case PointPatchType::zeroGradient:
             {
                 D.boundary[pi].reset(new ZeroGradientPatchField<vector>(p));
+                D.boundary[pi]->setStoredValues(cellDisplacementBoundary_[pi]);
+                break;
+            }
+            case PointPatchType::surfaceSlip:
+            {
+                // surfaceSlipDisplacementFvPatchField, a slip: its coefficients from the cells and the normals as they
+                // stand (transformFvPatchField.C:121-136, basicSymmetryFvPatchField.C:84-126), its stored value the
+                // last evaluate's -- the previous solve's, on the mesh before the last move, or zero at the start --
+                // which the gradient of the non-orthogonal correction reads (updateCoeffs at :349 evaluates nothing)
+                if (noSlip)
+                {
+                    D.boundary[pi].reset(new ZeroGradientPatchField<vector>(p));
+                }
+                else
+                {
+                    D.boundary[pi].reset(new SymmetryPlanePatchField<vector>(p, true));
+                    D.boundary[pi]->evaluate(D.internal);
+                }
                 D.boundary[pi]->setStoredValues(cellDisplacementBoundary_[pi]);
                 break;
             }
@@ -1000,10 +1068,17 @@ void DisplacementLaplacianFvMotionSolver::solve(
         }
     }
 
-    // psi.correctBoundaryConditions(): zeroGradient takes the new cell values, cellMotion keeps its own
+    // psi.correctBoundaryConditions(): zeroGradient takes the new cell values, cellMotion keeps its own, and
+    // surfaceSlipDisplacement's slip the tangential part of the new cells on the mesh as it stands
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
-        if (pointPatches_[pi].type != PointPatchType::zeroGradient) continue;
+        if (pointPatches_[pi].type == PointPatchType::surfaceSlip && !noSlip)
+        {
+            cellDisplacementBoundary_[pi] = slipValues(patches[pi], cellDisplacement_);
+            continue;
+        }
+        if (pointPatches_[pi].type != PointPatchType::zeroGradient
+         && pointPatches_[pi].type != PointPatchType::surfaceSlip) continue;
         const FvPatch& p = patches[pi];
         for (label i = 0; i < p.size; ++i)
         {
