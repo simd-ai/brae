@@ -8727,7 +8727,11 @@ enum WallFunctionCarried : unsigned
     carriesKLowRe = 1u,
     carriesAtmEpsilonOmega = 2u,
     carriesNutTabulated = 4u,
-    carriesNutkRough = 8u
+    carriesNutkRough = 8u,
+    // the thermal conditions on alphat whose updateCoeffs runs at alphat_.correctBoundaryConditions() in correctNut
+    // (alphat_wall_function.cuh): built as fixedValue patches whose value the closure sets
+    carriesAlphatJayatilleke = 16u,
+    carriesConvectiveHeatTransfer = 32u
 };
 
 // The types above, by name, for `brae capabilities` and `brae check`: built only where a WallFunctionScope names them, which
@@ -8794,6 +8798,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "acousticWaveTransmissive", "advective", "alphatJayatillekeWallFunction", "alphatWallFunction", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK",
         "atmBoundaryLayerInletOmega", "atmBoundaryLayerInletVelocity", "atmNutkWallFunction", "calculated", "cellMotion",
         "codedFixedValue", "codedMixed", "exprFixedValue", "exprMixed", "compressible::alphatJayatillekeWallFunction", "compressible::alphatWallFunction",
+        "convectiveHeatTransfer",
         "compressible::externalWallHeatFluxTemperature", "constantAlphaContactAngle", "cyclic", "cyclicACMI", "cyclicAMI",
         "cyclicPeriodicAMI", "cyclicSlip", "empty", "extrapolatedCalculated", "epsilonWallFunction", "externalWallHeatFluxTemperature", "fan", "fanPressure", "fixedEnergy", "freeSurfacePressure", "freeSurfaceVelocity",
         "fixedFluxPressure", "fixedGradient", "fixedMean", "fixedValue", "flowRateInletVelocity", "freestream",
@@ -11930,7 +11935,18 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
      || d.type == "alphatWallFunction")   return std::make_unique<CalculatedPatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
     // alphatJayatillekeWallFunction is NOT the same condition: it adds a thermal-sublayer resistance
     // (the P-function) and gives a different wall heat flux. Accepting it as the simple form would run
-    // and converge with the wrong wall heat transfer, so it is refused by name instead.
+    // and converge with the wrong wall heat transfer, so it is refused by name instead -- unless the driver's closure
+    // sets it (WallFunctionScope naming carriesAlphatJayatilleke: compressible::alphatJayatillekeWallFunction, a fixedValue
+    // whose dictionary constructor reads `value`, alphatJayatillekeWallFunctionFvPatchScalarField.C:170-184)
+    if (d.type == "compressible::alphatJayatillekeWallFunction" && (wallFunctionCarried() & carriesAlphatJayatilleke))
+    {
+        if (!d.hasValue)
+        {
+            throw std::runtime_error("brae: compressible::alphatJayatillekeWallFunction on patch " + p.name + ": Required "
+                                     "entry 'value' : missing (a fixedValue's dictionary constructor reads it).");
+        }
+        return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    }
     if (d.type == "compressible::alphatJayatillekeWallFunction"
      || d.type == "alphatJayatillekeWallFunction")
     {
@@ -11944,6 +11960,26 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // closures' from the patch's own z0 and boundNut. z0 is a PatchFunction1 OpenFOAM requires (.C:160); a form brae
     // does not read (a table, a nonuniform list) is named in unsupportedFunction1 and refused here rather than run at
     // the reader's placeholder
+    // convectiveHeatTransfer (thermoTools): a fixedValue whose dictionary constructor reads `value` and L
+    // (convectiveHeatTransferFvPatchScalarField.C:67-78) and whose updateCoeffs sets a flat-plate heat-transfer
+    // coefficient (:106-158). The closure that carries it on alphat (WallFunctionScope naming carriesConvectiveHeatTransfer)
+    // reads L and sets the value; every other driver is refused by name rather than hold the file's value.
+    if (d.type == "convectiveHeatTransfer")
+    {
+        if (!(wallFunctionCarried() & carriesConvectiveHeatTransfer))
+        {
+            throw std::runtime_error("brae: convectiveHeatTransfer on patch " + p.name + ": this solver does not evaluate "
+                                     "it on this field (OpenFOAM recomputes the coefficient at every updateCoeffs, "
+                                     "convectiveHeatTransferFvPatchScalarField.C:106-158); refusing rather than hold the "
+                                     "file's value.");
+        }
+        if (!d.hasValue)
+        {
+            throw std::runtime_error("brae: convectiveHeatTransfer on patch " + p.name + ": Required entry 'value' : "
+                                     "missing (a fixedValue's dictionary constructor reads it).");
+        }
+        return std::make_unique<FixedValuePatchField<T>>(p, d.valueUniform, d.uniformValue, d.values);
+    }
     if (d.type == "atmNutkWallFunction")
     {
         if (d.unsupportedFunction1.rfind("z0", 0) == 0)

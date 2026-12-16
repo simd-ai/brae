@@ -22,6 +22,7 @@
 #include "geometric_field.cuh"
 #include "foam_dict.cuh"
 #include "komega_sst_coeffs.cuh"
+#include "alphat_wall_function.cuh"   // AlphatJayatillekeCase
 #include "nut_wall_function.cuh"   // NutWallLawCase, the nutURough/atmNut/atmNutU law per boundary face
 #include "primitive_mesh.cuh"
 #include <string>
@@ -63,6 +64,9 @@ struct Case
     std::vector<scalar> yCell;
     // per boundary face (flat, patch order, no coupled patch)
     std::vector<label>  wfMask, f1One, nutCalc, nutKind, alphatMask;
+    // copiedFixedValue on k: 1 on its faces; any = some k patch is one (KOmegaSSTInput::copiedKMask)
+    std::vector<label>  copiedK;
+    bool                anyCopiedK = false;
     // nut's and alphat's constraint patches (symmetryPlane, symmetry, wedge, slip, empty): their correctBoundary-
     // Conditions() after correctNut sets the patch to the face cell's value (a scalar's transform is the identity)
     std::vector<label>  constraintFace, bCell;
@@ -83,6 +87,31 @@ struct Case
     std::vector<scalar> roughCmu25;
     bool                anyRough = false;
     std::vector<char>   wfPatch;       // per patch: omega's patch is a turbulence wall function
+    // kLowReWallFunction on k: 1 on its faces, the patch's coefficients and the near-wall y per boundary face
+    // (KOmegaSSTInput::kLowReMask); any = some k patch is one
+    std::vector<label>          kLowReMask;
+    std::vector<KLowReWallCase> kLowReCo;
+    std::vector<scalar>         kLowReY;
+    bool                        anyKLowRe = false;
+    // atmOmegaWallFunction on omega: each patch's z0 (empty off such a patch, and no entry at all when no patch is one),
+    // for fillAtmWallZ0
+    std::vector<std::vector<scalar>> atmOmegaZ0;
+    // extrapolatedCalculated on nut: 1 on its faces, whose nut_.correctBoundaryConditions() at correctNut sets the face
+    // cell's value (extrapolatedCalculatedFvPatchField.C:100-113); any = some nut patch is one
+    std::vector<label>  nutExtrap;
+    bool                anyNutExtrap = false;
+    // the thermal conditions on alphat that the wrapper sets after correctNut (alphat_wall_function.cuh): per boundary face
+    // 1 compressible::alphatJayatillekeWallFunction, 2 convectiveHeatTransfer, 0 neither; their coefficients; any = some
+    std::vector<label>                 alphatThermal;
+    std::vector<AlphatJayatillekeCase> alphatJay;
+    std::vector<scalar>                alphatConvL;
+    bool                               anyAlphatThermal = false;
+    // nutTabulatedWallFunction on nut: 1 on its faces, and the one u+ table they read (constant/<uPlusTable>)
+    std::vector<label>   nutTab;
+    bool                 anyNutTab = false;
+    std::string          nutTableName;
+    UPlusTableCase       nutTable;
+    std::vector<scalar>  nutTableData;
     // fvSchemes, fvSolution
     DivScheme kDiv, omegaDiv;
     bool correctedLaplacian = true;

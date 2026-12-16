@@ -134,11 +134,13 @@ struct Case
     std::vector<TTable> tTables;
     // fixedMean on T: the patch's run of boundary faces and its constant mean (fixedMeanFvPatchField.C:99-127), made by
     // the CUDA arm at each Tw.evaluate(); the host reference refuses it
+    // outletInlet: fixedMeanOutletInlet, the same update into refValue, its faces switched by pos0(phi) (cs.ioT)
     struct FixedMeanT
     {
         label offset = 0;
         label n = 0;
         scalar mean = 0;
+        bool outletInlet = false;
     };
     std::vector<FixedMeanT> fmT;
     // uniformTotalPressure and rotatingTotalPressure on p, among tpFaces (`first` indexes them): p0(t) re-sampled at every

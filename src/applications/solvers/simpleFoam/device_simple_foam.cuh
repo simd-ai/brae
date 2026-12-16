@@ -31,6 +31,7 @@
 #include "device_boundary.cuh"
 #include "thermo_types.cuh"
 #include "device_thermo.cuh"
+#include "alphat_wall_function.cuh"   // alphat's thermal conditions, the laws rhoCentralFoam's closure runs too
 #include "device_energy.cuh"
 #include "rho_simple_controls.cuh"
 #include "device_cyclic.cuh"
@@ -573,6 +574,15 @@ public:
     // a cyclicAMI interface: the tracer's own grad(<field>) has no gradient across one (deviceGradOf carries a cyclic)
     bool hasAMI() const { return hasAMI_; }
     void setAlphatPrt(const std::vector<scalar>& prtFace);
+    // alphat's thermal conditions per boundary face, in prtFace's order: the kind (alphatThermalJayatilleke for
+    // compressible::alphatJayatillekeWallFunction, alphatThermalConvective for convectiveHeatTransfer, alphatThermalNone
+    // elsewhere), Jayatilleke's coefficients, convectiveHeatTransfer's L, and alphat's patch values as read, which both
+    // laws lag at validate(). See updateAlphatThermal
+    void setAlphatThermal(
+        const std::vector<label>& kind,
+        const std::vector<AlphatJayatillekeCase>& jay,
+        const std::vector<scalar>& convL,
+        const std::vector<scalar>& alphatRead);
     // Energy linear solver from fvSolution solvers.(h|e). Was hardcoded tol=1e-10, relTol=0, BiCGStab.
     void setEnergySolver(scalar tol, scalar relTol, bool useGS)
     { eTol_ = tol; eRelTol_ = relTol; eUseGS_ = useGS; }
@@ -974,6 +984,20 @@ public:
         for (std::size_t i = 0; i < out.size(); ++i)
         {
             out[i] = rho[i] * nut[i] / prt[i];
+        }
+        // the thermal conditions' faces hold what their own law left (updateAlphatThermal): correctNut's alphat_ = rho*nut/Prt
+        // leaves a fixedValue patch alone (fixedValueFvPatchField.H:202-216)
+        if (anyAlphatThermal_ && alphatThermalB_.size() == out.size())
+        {
+            const std::vector<label> kind = alphatThermal_.host();
+            const std::vector<scalar> held = alphatThermalB_.host();
+            for (std::size_t i = 0; i < out.size(); ++i)
+            {
+                if (kind[i] != alphatThermalNone)
+                {
+                    out[i] = held[i];
+                }
+            }
         }
         return out;
     }
@@ -2134,6 +2158,19 @@ private:
     DeviceBuffer<scalar> wfNu_;       // nu = mu_b/rho_b gathered onto wall faces, for omegaWallFunction/G0
     DeviceBuffer<scalar> nutBndAll_;  // nut at boundary faces (wall-function value on walls), for alphat_b
     DeviceBuffer<scalar> prtBnd_;     // per-face Prt: the alphatWallFunction's on its patches, the model's elsewhere
+    // alphat's thermal conditions (setAlphatThermal): per boundary face the kind, Jayatilleke's coefficients,
+    // convectiveHeatTransfer's L, and alphat's patch value as the last update left it (the file's until validate())
+    DeviceBuffer<label> alphatThermal_;
+    DeviceBuffer<AlphatJayatillekeCase> alphatJay_;
+    DeviceBuffer<scalar> alphatConvL_;
+    DeviceBuffer<scalar> alphatThermalB_;
+    bool anyAlphatThermal_ = false;
+    bool alphatThermalValidated_ = false;
+    // EddyDiffusivity::correctNut's alphat_.correctBoundaryConditions() on the thermal conditions' faces, from the fields as
+    // they stand: validate()'s, then every turbulence correction's
+    void updateAlphatThermal();
+    // alphaEff(patchi) on the thermal conditions' faces: CpByCpv*(alpha_w + alphat_w) with alphat_w their own value
+    void alphaEffThermalPatches(DeviceBuffer<scalar>& alphaEffBnd) const;
     // any inletOutlet U patch present -> HbyA must keep its extrapolated boundary there (constrainHbyA
     // skips assignable patches, and inletOutlet is one). Costs three zero-gradient evaluations per
     // corrector, so it is gated on the case actually having such a patch.

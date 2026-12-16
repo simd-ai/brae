@@ -403,6 +403,24 @@ inline void writeWallFunctionEntries(
     {
         return;
     }
+    // compressible::alphatJayatillekeWallFunction writes its Prt, kappa and E where they differ from 0.85, 0.41 and 9.8
+    // (alphatJayatillekeWallFunctionFvPatchScalarField.C:327-334): dropped, a restart would run the defaults
+    if (d.type == "compressible::alphatJayatillekeWallFunction")
+    {
+        if (d.Prt != scalar(0.85))
+        {
+            os << "        Prt             " << d.Prt << ";\n";
+        }
+        if (d.wfKappa != scalar(0.41))
+        {
+            os << "        kappa           " << d.wfKappa << ";\n";
+        }
+        if (d.wfE != scalar(9.8))
+        {
+            os << "        E               " << d.wfE << ";\n";
+        }
+        return;
+    }
     const bool omega = d.type == "omegaWallFunction";
     const bool epsilon = d.type == "epsilonWallFunction";
     // atmNutWallFunction and atmNutUWallFunction write nutWallFunction's entries too (their write() calls it first,
@@ -1558,6 +1576,13 @@ inline void writePatchEntry(
         writeFieldValue(os, d.gradientUniform, d.gradientUniformValue, d.gradientValues);
     }
     writeWallFunctionEntries(os, d);
+    // convectiveHeatTransfer's L, before the value (convectiveHeatTransferFvPatchScalarField.C:163-168): a required entry
+    // (:77). Written without it, brae refused its own alphat at a restart and OpenFOAM would stop on it (fxRCFV restart
+    // arm, Arrhenius 6806240)
+    if (d.type == "convectiveHeatTransfer" && d.hasConvectiveL)
+    {
+        os << "        L               " << d.convectiveL << ";\n";
+    }
     // flowRateInletVelocity: OF REQUIRES one of volumetricFlowRate/massFlowRate and aborts without it,
     // and so does brae ("has neither 'volumetricFlowRate' nor 'massFlowRate'"). Dropping it made brae's
     // own output unrestartable -- by brae OR by OpenFOAM -- which only surfaced once brae started

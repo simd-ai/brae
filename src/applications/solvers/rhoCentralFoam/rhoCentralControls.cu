@@ -213,6 +213,27 @@ static bool sharedThermalT(const std::string& t)
 //                   (partialSlipFvPatchField.C:160-184, fixedNormalSlipFvPatchField.C:148-168), carried by the shared
 //                   boundary's slip descriptor (symMask 2, transformSlipComponents) refreshed from the cells before each
 //                   evaluate and at the U matrix's construction (rhoCentralStep.cu, refreshSlipDescriptors)
+//   rotatingPressureInletOutletVelocity  U: pressureInletOutletVelocity (directionMixed, valueFraction neg(phi)(I - n n),
+//                   pressureInletOutletVelocityFvPatchVectorField.C:170-184) whose refValue is the tangential part of
+//                   -omega ^ (Cf - axisHat (axisHat & Cf)), formed at construction from a constant omega
+//                   (rotatingPressureInletOutletVelocityFvPatchVectorField.C:37-50, :92-94): the shared piov update's
+//                   directionMixed form with its piovRef, switched on rhoCentralFoam's mass flux as piov is (cs.piovU)
+//   fluxCorrectedVelocity  U: zeroGradient whose evaluate replaces the normal component with n*phi/(rho_b magSf) under
+//                   rhoCentralFoam's mass flux (fluxCorrectedVelocityFvPatchVectorField.C:90-121): at :232's
+//                   U.correctBoundaryConditions() and at the viscous solve's, on the cells as they stand (the CUDA arm's
+//                   evaluateFluxCorrectedU); its snGrad and matrix coefficients are zeroGradient's
+//   fixedShearStress  U: a fixedValue tauHat*(tauHat & (tau0/(deltaCoeffs nuEff_b) + U_c)) at every updateCoeffs
+//                   (fixedShearStressFvPatchVectorField.C:99-126), nuEff_b = nut_b + mu_b/rho_b of the compressible model
+//                   (CompressibleTurbulenceModel.H:127-131, RASModel.H:250, laminarModel.C:228-234): at :232 and at the
+//                   viscous U matrix's construction (the CUDA arm's updateFixedShearStressU)
+//   pressurePIDControlInletVelocity  U: a fixedValue the PID controller sets at every updateCoeffs on the drop between
+//                   two face zones, its rho gSum(rho_b magSf)/gSum(magSf) under rhoCentralFoam's mass flux
+//                   (pressurePIDControlInletVelocityFvPatchVectorField.C:211-332): at :232 and at the viscous U matrix's
+//                   construction, the controller's state rolled once a time index (the CUDA arm's updatePIDControlU)
+//   fixedMeanOutletInlet  T: outletInlet (valueFraction pos0(phi), outletInletFvPatchField.C:113-127) switched where T's
+//                   inletOutlet faces are, its refValue the cells' T held to the area-weighted mean at each Tw.evaluate()
+//                   (fixedMeanOutletInletFvPatchField.C:107-136), as fixedMean's (Case::fmT, the CUDA arm's
+//                   updateFixedMeanT); mixedEnergy on e (fixesValue(), basicThermo.C:218-220)
 bool isFluxDrivenU(const std::string& t)
 {
     return t == "pressureInletVelocity" || t == "pressureInletUniformVelocity" || t == "pressureDirectedInletVelocity"
@@ -228,6 +249,14 @@ bool isMappedFamilyU(const std::string& t)
     return t == "mapped" || t == "mappedField" || t == "mappedFlowRate" || t == "outletMappedUniformInlet"
         || t == "mappedMixed" || t == "mappedMixedField" || t == "mappedFixedInternalValue"
         || t == "mappedFixedPushedInternalValue" || t == "mappedVelocityFlux" || t == "timeVaryingMappedFixedValue";
+}
+
+// the U conditions the factory builds under rhoCentralFoam's GenericUpdateScope (rhoCentralCreateFields_cpp.cu), each
+// updated by the CUDA arm (above)
+bool isGenericUpdateU(const std::string& t)
+{
+    return t == "rotatingPressureInletOutletVelocity" || t == "fluxCorrectedVelocity" || t == "fixedShearStress"
+        || t == "pressurePIDControlInletVelocity";
 }
 
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
@@ -249,6 +278,10 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
     // fixedEnergy's Tw.evaluate() at :265 and at the e matrix's construction; the host reference refuses them
     if (field == "U" && isMappedFamilyU(t)) return true;
     if (field == "T" && t == "outletMappedUniformInletHeatAddition") return true;
+    if (field == "T" && t == "fixedMeanOutletInlet") return true;
+    // the velocity conditions the CUDA arm updates at rhoCentralFoam's update points (above); the host reference refuses
+    // them (deviceOnlyU)
+    if (field == "U" && isGenericUpdateU(t)) return true;
     if (field == "U")
         return t == "noSlip" || t == "movingWallVelocity" || t == "pressureInletOutletVelocity"
             || t == "rotatingWallVelocity" || t == "surfaceNormalFixedValue" || t == "uniformNormalFixedValue"
@@ -348,11 +381,13 @@ std::string refusedSharedType(const std::string& t)
                                "on U (rhoCentralMappedBCs.cuh)"},
         {"outletMappedUniformInletHeatAddition", "a temperature condition (thermoTools), which this solver runs on T "
                                                  "(rhoCentralMappedBCs.cuh)"},
-        {"fixedMeanOutletInlet", "its refValue is the cells' values held to an area-weighted mean at every updateCoeffs "
-                                 "(fixedMeanOutletInletFvPatchField.C:107-136), on T through mixedEnergy's Tw.evaluate(), "
-                                 "which this solver does not update"},
+        {"fixedMeanOutletInlet", "this solver runs it on T, at mixedEnergy's Tw.evaluate() (the CUDA arm's "
+                                 "updateFixedMeanT); on U or p its refValue, the cells' values held to an area-weighted "
+                                 "mean at every updateCoeffs (fixedMeanOutletInletFvPatchField.C:107-136), would be an "
+                                 "update this solver does not make there"},
         {"copiedFixedValue", "a copy of another field's patch values at every updateCoeffs "
-                             "(copiedFixedValueFvPatchScalarField.C:95-108), which this solver does not make"},
+                             "(copiedFixedValueFvPatchScalarField.C:95-108), which this solver makes on k only, in the RAS "
+                             "closure's k equation (compressibleRAS_cpp.cu)"},
         {"outletInlet", "this solver switches it on p only (isAcceptedSharedType); on U the start of its faces before "
                         ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
         {"timeVaryingMappedFixedValue", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T the "
@@ -367,12 +402,6 @@ std::string refusedSharedType(const std::string& t)
         {"fixedNormalSlip", "this solver runs it on U, the slip descriptor of the shared boundary; on p or T it would be "
                             "a transform of that field (fixedNormalSlipFvPatchField.C:148-168), which neither the energy "
                             "boundary nor :287's p update carries here"},
-        {"rotatingPressureInletOutletVelocity", "pressureInletOutletVelocity whose refValue is the tangential part of "
-                                                "-omega ^ r (rotatingPressureInletOutletVelocityFvPatchVectorField.C:"
-                                                "37-50); the shared factory builds that refValue for interFoam's host "
-                                                "only (claimTangentialVelocity) and refuses the entry for every other "
-                                                "solver (fv_patch_field.cuh), and this solver's U update does not form "
-                                                "it"},
     };
     for (const auto& e : table)
         if (t == e.type) return e.why;
@@ -1392,15 +1421,30 @@ Case readRhoCentralCase(const std::string& caseDir)
                     cs.sjGamma.push_back(g);
                 }
             }
-            // fixedMean on T (Case::fmT): a constant meanValue, the form the shared reader holds; any other refused by name
-            if (Ttypes[pi] == "fixedMean")
+            // fixedMean on T (Case::fmT): a constant meanValue, the form the shared reader holds; any other refused by name.
+            // fixedMeanOutletInlet the same, its faces switched by outletInlet's pos0(phi) on rhoCentralFoam's mass flux
+            // (outletInletFvPatchField.C:113-127, phiName "phi" by default) where T's inletOutlet faces switch (cs.ioT)
+            if (Ttypes[pi] == "fixedMean" || Ttypes[pi] == "fixedMeanOutletInlet")
             {
                 const PatchFieldData<scalar>* d = findPatchEntry(Tfd, p);
                 if (!d || !d->hasMeanValue || !d->meanValueForm.empty())
-                    refuse("T patch '" + p.name + "' is `fixedMean` whose meanValue is " + (d && !d->meanValueForm.empty()
-                           ? "a `" + d->meanValueForm + "` Function1" : std::string("missing")) + "; this solver holds a "
-                           "constant mean only.");
-                cs.fmT.push_back(Case::FixedMeanT{k0, p.size, d->meanValue});
+                    refuse("T patch '" + p.name + "' is `" + Ttypes[pi] + "` whose meanValue is "
+                           + (d && !d->meanValueForm.empty() ? "a `" + d->meanValueForm + "` Function1"
+                                                             : std::string("missing"))
+                           + "; this solver holds a constant mean only.");
+                const bool outletInlet = Ttypes[pi] == "fixedMeanOutletInlet";
+                if (outletInlet && d->phiName != "phi")
+                    refuse("T patch '" + p.name + "' is `fixedMeanOutletInlet` on `phi " + d->phiName + "`; this "
+                           "solver switches it on its mass flux `phi`.");
+                if (outletInlet && cs.motion)
+                    refuse("T patch '" + p.name + "' is `fixedMeanOutletInlet` on a moving mesh: its switch on the "
+                           "flux of the mesh's motion is not ported.");
+                Case::FixedMeanT fm;
+                fm.offset = k0;
+                fm.n = p.size;
+                fm.mean = d->meanValue;
+                fm.outletInlet = outletInlet;
+                cs.fmT.push_back(fm);
             }
             // uniformFixedValue on T with a `table`: its value is the table at runTime's value at every updateCoeffs
             // (uniformFixedValueFvPatchField.C:171-182), the first in a step Tw.evaluate() inside :265's
@@ -1458,7 +1502,9 @@ Case readRhoCentralCase(const std::string& caseDir)
         // ...and fixedNormalInletOutletVelocity, the same shared update (deviceUpdatePressureInletOutletVelocity, its
         // piovMask 2 and 3): a directionMixed whose valueFraction is n n, plus neg(phi) (I - n n) with fixTangentialInflow
         // (fixedNormalInletOutletVelocityFvPatchVectorField.C:155-177), switched on rhoCentralFoam's `phi`
-        if (Ut == "pressureInletOutletVelocity" || Ut == "fixedNormalInletOutletVelocity")
+        // ...and rotatingPressureInletOutletVelocity, pressureInletOutletVelocity with the rotation's refValue (piovRef)
+        if (Ut == "pressureInletOutletVelocity" || Ut == "fixedNormalInletOutletVelocity"
+            || Ut == "rotatingPressureInletOutletVelocity")
         {
             const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
             if (fd && fd->phiName != "phi")
@@ -1507,7 +1553,8 @@ Case readRhoCentralCase(const std::string& caseDir)
                        "registers `rho` only.");
             cs.frU = true;
         }
-        if (isFluxDrivenU(Ut) || Ut == "partialSlip" || Ut == "fixedNormalSlip" || isMappedFamilyU(Ut))
+        if (isFluxDrivenU(Ut) || Ut == "partialSlip" || Ut == "fixedNormalSlip" || isMappedFamilyU(Ut)
+            || isGenericUpdateU(Ut))
         {
             cs.deviceOnlyU.push_back(p.name + " (" + Ut + ")");
         }
@@ -1522,6 +1569,33 @@ Case readRhoCentralCase(const std::string& caseDir)
             refuse("U patch '" + p.name + "' is `" + Ut + "` on an inviscid run: its write into the patch's cells at "
                    "U.correctBoundaryConditions() (rhoCentralFoam.C:232) reaches the energy at :264, which this solver's "
                    "fused cell update forms before :232. Ported on a viscous run, where the U solve reads the write.");
+        }
+        // fixedShearStress divides by nuEff_b (fixedShearStressFvPatchVectorField.C:118-123), mu_b/rho_b on an inviscid
+        // case's mu of 0: OpenFOAM's value is then not finite
+        if (Ut == "fixedShearStress" && !cs.viscous)
+            refuse("U patch '" + p.name + "' is `fixedShearStress` on an inviscid case (transport mu 0): its value "
+                   "tau0/(deltaCoeffs*nuEff_b) divides by nuEff_b = 0 (fixedShearStressFvPatchVectorField.C:118-123).");
+        // pressurePIDControlInletVelocity under this solver's mass flux weights its target by rho =
+        // gSum(rho_b*magSf)/gSum(magSf) of the field `rho` names (pressurePIDControlInletVelocityFvPatchVectorField.C:
+        // 240-247); `none`, the default, is OpenFOAM's failed lookup, and another name another field
+        if (Ut == "pressurePIDControlInletVelocity")
+        {
+            const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
+            const FoamDict ud = readDict(dir + "/U");
+            const FoamDict* bf = ud.subDict("boundaryField");
+            const FoamDict* pd = bf ? bf->subDict(p.name) : nullptr;
+            const std::string rhoName = pd ? pd->wordOr("rho", "none") : std::string("none");
+            if (rhoName != "rho")
+                refuse("U patch '" + p.name + "' is `pressurePIDControlInletVelocity` with `rho " + rhoName + "`; under "
+                       "rhoCentralFoam's mass flux its updateCoeffs looks the density up by that name (.C:244-246), and "
+                       "this solver registers `rho` only.");
+            if (fd && fd->phiName != "phi")
+                refuse("U patch '" + p.name + "' is `pressurePIDControlInletVelocity` on `phi " + fd->phiName + "`; "
+                       "this solver hands it its mass flux `phi`.");
+            if (cs.lts)
+                refuse("U patch '" + p.name + "' is `pressurePIDControlInletVelocity` under ddtSchemes localEuler: its "
+                       "transient branch takes the time's deltaT (.C:220, :299-306), which a local time step does not "
+                       "have; not ported.");
         }
         cs.turbulentInletU = cs.turbulentInletU || Ut == "turbulentDFSEMInlet" || Ut == "turbulentDigitalFilterInlet"
                           || Ut == "turbulentInlet";
@@ -1545,7 +1619,7 @@ Case readRhoCentralCase(const std::string& caseDir)
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
         const bool io[3] = {Ut == "inletOutlet" || Ut == "freestream" || Ut == "atmBoundaryLayerInletVelocity",
                             ptypes[pi] == "inletOutlet" || ptypes[pi] == "outletInlet",
-                            Ttypes[pi] == "inletOutlet" || thermalIo};
+                            Ttypes[pi] == "inletOutlet" || thermalIo || Ttypes[pi] == "fixedMeanOutletInlet"};
         cs.ioU = cs.ioU || io[0];
         cs.ioP = cs.ioP || io[1];
         cs.ioT = cs.ioT || io[2];
@@ -1587,6 +1661,7 @@ Case readRhoCentralCase(const std::string& caseDir)
         for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
             if (Utypes[pi] == "rotatingWallVelocity" || Utypes[pi] == "translatingWallVelocity"
                 || Utypes[pi] == "surfaceNormalFixedValue" || isFluxDrivenU(Utypes[pi]) || Utypes[pi] == "partialSlip"
+                || isGenericUpdateU(Utypes[pi])
                 || Utypes[pi] == "fixedNormalSlip"
                 || Utypes[pi] == "uniformNormalFixedValue" || Utypes[pi] == "flowRateInletVelocity" || Utypes[pi] == "freestreamVelocity"
                 || ptypes[pi] == "freestreamPressure" || isMappedFamilyU(Utypes[pi])

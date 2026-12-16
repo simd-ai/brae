@@ -1028,16 +1028,30 @@ int main(int argc, char** argv)
         // case: alphatWallFunction reads its own from the patch (default 0.85) while the turbulence model
         // uses the one from its coeffs dict (default 1.0). Using either one everywhere is wrong somewhere.
         std::vector<scalar> prtFace;
+        // alphat's thermal conditions, per boundary face in prtFace's order (DeviceSimpleSolver::setAlphatThermal):
+        // compressible::alphatJayatillekeWallFunction and convectiveHeatTransfer, their coefficients, and alphat's patch
+        // values as read, the value both laws lag at validate()
+        std::vector<label> alphatKind;
+        std::vector<AlphatJayatillekeCase> alphatJay;
+        std::vector<scalar> alphatConvL;
+        std::vector<scalar> alphatRead;
+        bool anyAlphatThermal = false;
         if (ctl.turbulent)
         {
             FieldData<scalar> alphatFd;
             bool haveAlphat = true;
             try { alphatFd = readField<scalar>(t0 + "/alphat"); }
             catch (const std::exception&) { haveAlphat = false; }
+            FieldData<scalar> nutFd;
+            bool haveNut = false;
 
             for (const FvPatch& q : fvp)
             {
                 if (isCoupledInterfaceType(q.type)) continue;   // DeviceBoundary skips these
+                const std::size_t pi = static_cast<std::size_t>(&q - fvp.data());
+                label kind = alphatThermalNone;
+                AlphatJayatillekeCase jayCase;
+                scalar convL = 0;
                 scalar prt = tc.Prt;   // the MODEL's Prt away from an alphat wall function
                 // OF-style resolution (exact name, then group, then regex) -- NOT `pb.name == q.name`.
                 // squareBend* key this entry as "(?i).*walls" against a patch literally called `walls`,
@@ -1048,27 +1062,83 @@ int main(int argc, char** argv)
                     const PatchFieldData<scalar>* pb = findPatchEntry(alphatFd.boundary, q);
                     if (pb && (pb->type == "compressible::alphatWallFunction" || pb->type == "alphatWallFunction"))
                         prt = pb->Prt;
-                    // Any other alphat wall function is another law of the wall heat flux, which this driver does not
-                    // carry: it wrote rho*nut/Prt on the patch under the case's type name. MEASURED on the bc_rows
-                    // compressible::alphatJayatillekeWallFunction row, alphat 6.2e-03 off OpenFOAM on the wall (Arrhenius
-                    // 6727374). Refused by name.
+                    // compressible::alphatJayatillekeWallFunction: Jayatilleke's law of the wall heat flux
+                    // (alphatJayatillekeWallFunctionFvPatchScalarField.C:220-324) with its own Prt, kappa and E (:179-181)
+                    // and the yPlus nut's patch gives (:63-92). Before it was carried this driver wrote rho*nut/Prt under
+                    // its name: alphat 6.2e-03 off OpenFOAM on the bc_rows row's wall (Arrhenius 6727374). The yPlus is
+                    // nutkWallFunction's only; mag(snGrad U) is formed as deltaCoeffs*|U_wall - U_cell|, so U must fix
+                    // its value there
+                    else if (pb && pb->type == "compressible::alphatJayatillekeWallFunction")
+                    {
+                        if (!haveNut)
+                        {
+                            nutFd = readField<scalar>(t0 + "/nut");
+                            haveNut = true;
+                        }
+                        const PatchFieldData<scalar>* nb = findPatchEntry(nutFd.boundary, q);
+                        if (!nb || nb->type != "nutkWallFunction")
+                            throw std::runtime_error(
+                                "brae: alphat patch '" + q.name + "' is compressible::alphatJayatillekeWallFunction over a nut "
+                                "patch of type `" + (nb ? nb->type : std::string("(none)")) + "`; this driver carries its "
+                                "yPlus from nutkWallFunction only (nutkWallFunctionFvPatchScalarField.C:243-292). Refused.");
+                        if (!U.boundary[pi]->fixesValue())
+                            throw std::runtime_error(
+                                "brae: alphat patch '" + q.name + "' is compressible::alphatJayatillekeWallFunction and its U "
+                                "condition does not fix the value; this driver forms mag(snGrad U) as "
+                                "deltaCoeffs*|U_wall - U_cell|. Refused.");
+                        kind = alphatThermalJayatilleke;
+                        prt = pb->Prt;
+                        jayCase.Prt = pb->Prt;
+                        jayCase.kappa = pb->hasWfKappa ? pb->wfKappa : scalar(0.41);
+                        jayCase.E = pb->hasWfE ? pb->wfE : scalar(9.8);
+                        // pow025 (Scalar.H:368-371) and yPlusLam of nut's own patch coefficients (nutkWallFunction::yPlus,
+                        // nutkWallFunctionFvPatchScalarField.C:273-274; wallFunctionCoefficients.C:73-79)
+                        WallFunctionCoeffs nc;
+                        nc.Cmu = nb->hasWfCmu ? nb->wfCmu : scalar(0.09);
+                        nc.kappa = nb->hasWfKappa ? nb->wfKappa : scalar(0.41);
+                        nc.E = nb->hasWfE ? nb->wfE : scalar(9.8);
+                        jayCase.nutCmu25 = std::sqrt(std::sqrt(nc.Cmu));
+                        jayCase.nutYPlusLam = nc.yPlusLam();
+                    }
                     // convectiveHeatTransfer sets the patch to a flat-plate heat-transfer coefficient from the turbulence
                     // model's alphaEff(patchi), alphat_b included (convectiveHeatTransferFvPatchScalarField.C:106-158):
-                    // on alphat it feeds on itself, and this driver would write rho*nut/Prt there under its name.
-                    // MEASURED on the bc_rows rho fixture's alphat row: OpenFOAM's alphat on the patch 3.8e+14 at
-                    // iteration 20, brae's 4.8e-04 (Arrhenius 6748490). Refused by name.
+                    // on alphat it feeds on itself. Before it was carried this driver wrote rho*nut/Prt there under its
+                    // name: OpenFOAM's alphat on the bc_rows rho fixture's patch 3.8e+14 at iteration 20, brae's 4.8e-04
+                    // (Arrhenius 6748490). L is a required entry (:77)
                     else if (pb && pb->type == "convectiveHeatTransfer")
-                        throw std::runtime_error(
-                            "brae: alphat patch '" + q.name + "' is convectiveHeatTransfer, a heat-transfer coefficient "
-                            "OpenFOAM computes into the field it is put on (thermoTools); this driver carries "
-                            "calculated and compressible::alphatWallFunction on alphat. Refused.");
+                    {
+                        if (!pb->hasConvectiveL)
+                            throw std::runtime_error(
+                                "brae: alphat patch '" + q.name + "' is convectiveHeatTransfer with no scalar `L` (a required "
+                                "entry, convectiveHeatTransferFvPatchScalarField.C:77). Refused.");
+                        kind = alphatThermalConvective;
+                        convL = pb->convectiveL;
+                    }
                     else if (pb && pb->type.find("WallFunction") != std::string::npos)
                         throw std::runtime_error(
                             "brae: alphat patch '" + q.name + "' is " + pb->type + ", which this driver does not carry "
-                            "(it has compressible::alphatWallFunction). Refusing rather than run alphat = rho*nut/Prt "
-                            "under its name.");
+                            "(it has compressible::alphatWallFunction, compressible::alphatJayatillekeWallFunction and "
+                            "convectiveHeatTransfer). Refusing rather than run alphat = rho*nut/Prt under its name.");
+                    if (kind != alphatThermalNone && !pb->hasValue)
+                        throw std::runtime_error(
+                            "brae: alphat patch '" + q.name + "' is " + pb->type + " with no `value`; both thermal laws lag "
+                            "alphat's own patch value from the first update on. Refused.");
+                    anyAlphatThermal = anyAlphatThermal || (kind != alphatThermalNone && q.size > 0);
+                    for (label i = 0; i < q.size; ++i)
+                    {
+                        const bool perFace = pb && pb->values.size() == static_cast<std::size_t>(q.size);
+                        alphatRead.push_back(!pb ? scalar(0)
+                                                 : (perFace ? pb->values[static_cast<std::size_t>(i)] : pb->uniformValue));
+                    }
+                }
+                else
+                {
+                    alphatRead.insert(alphatRead.end(), static_cast<std::size_t>(q.size), scalar(0));
                 }
                 prtFace.insert(prtFace.end(), static_cast<std::size_t>(q.size), prt);
+                alphatKind.insert(alphatKind.end(), static_cast<std::size_t>(q.size), kind);
+                alphatJay.insert(alphatJay.end(), static_cast<std::size_t>(q.size), jayCase);
+                alphatConvL.insert(alphatConvL.end(), static_cast<std::size_t>(q.size), convL);
             }
         }
 
@@ -1388,6 +1458,10 @@ int main(int argc, char** argv)
             solver.setTHeatAddition(heat);
         }
         solver.setAlphatPrt(prtFace);
+        if (anyAlphatThermal)
+        {
+            solver.setAlphatThermal(alphatKind, alphatJay, alphatConvL, alphatRead);
+        }
         // Hand the parsed options to the solver. Reading them and NOT doing this is precisely the silent
         // drop the old refusal existed to prevent -- and it is what happened on the first attempt here:
         // the file parsed, the case ran, and limitTemperature with min=280/max=300 let T reach 314.5.
