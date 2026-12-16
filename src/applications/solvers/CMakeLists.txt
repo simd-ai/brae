@@ -86,6 +86,7 @@ add_executable(brae_rhoCentralFoam
                rhoCentralFoam/rhoCentralFlux.cu
                rhoCentralFoam/rhoCentralStep.cu
                rhoCentralFoam/rhoCentralViscous.cu
-               rhoCentralFoam/rhoCentralSlipBCs.cu)
+               rhoCentralFoam/rhoCentralSlipBCs.cu
+               rhoCentralFoam/rhoCentralMappedBCs.cu)
 target_include_directories(brae_rhoCentralFoam PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(brae_rhoCentralFoam PRIVATE brae_core)

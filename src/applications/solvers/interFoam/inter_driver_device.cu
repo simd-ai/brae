@@ -448,6 +448,208 @@ void updateVelocityPatches(GeometricField<vector>& U, const std::vector<FvPatch>
     updateVelocityPatchesFromCells(U, fvp);
 }
 
+// swirlFanVelocity on U (SwirlFanCoupledPatchField), on this loop: each pair's owner and neighbour patches, their runs in
+// the DeviceCyclic's face order (coupledFace's), the geometry calcFanJump reads (swirlFanGeometry), and p_rgh's file
+// `value` on the two sides, which the pair holds until p_rgh's first evaluate (InterFields::prghJumpStartValues).
+struct InterSwirlPair
+{
+    std::size_t ownPatch = 0;
+    std::size_t nbrPatch = 0;
+    label ownOff = 0;
+    label nbrOff = 0;
+    label n = 0;
+    const SwirlFanSpec* spec = nullptr;
+    std::vector<vector> tanDir;
+    std::vector<scalar> rMag;
+    std::vector<scalar> pOwnStart;
+    std::vector<scalar> pNbrStart;
+};
+
+std::vector<InterSwirlPair> buildInterSwirlPairs(
+    const InterFields& f,
+    const std::vector<CyclicInterface>& cyclics,
+    const DeviceCyclic& cyc,
+    const std::vector<FvPatch>& fvp)
+{
+    std::vector<InterSwirlPair> out;
+    std::vector<label> start(fvp.size(), -1);
+    std::vector<const CyclicInterface*> byPatch(fvp.size(), nullptr);
+    label off = 0;
+    for (const CyclicInterface& c : cyclics)
+    {
+        start[static_cast<std::size_t>(c.patch)] = off;
+        byPatch[static_cast<std::size_t>(c.patch)] = &c;
+        off += static_cast<label>(c.faceCells.size());
+    }
+    // a swirlFanVelocity patch the coupling never reached is SwirlFanPlaceholderPatchField: refused, not run as a wall
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (f.U.boundary[pi]->swirlFanSpec() && !byPatch[pi])
+        {
+            throw std::runtime_error("brae interFoam: U patch `" + fvp[pi].name + "` is a swirlFanVelocity and is not one "
+                                     "side of a coupled cyclic pair on this loop's device interface. Refused.");
+        }
+    }
+    const SolutionDirections sd = solutionDirections(fvp);
+    for (const CyclicInterface& c : cyclics)
+    {
+        const std::size_t pi = static_cast<std::size_t>(c.patch);
+        const std::size_t ni = static_cast<std::size_t>(c.nbrPatch);
+        const SwirlFanSpec* here = f.U.boundary[pi]->swirlFanSpec();
+        const SwirlFanSpec* there = f.U.boundary[ni]->swirlFanSpec();
+        if ((here == nullptr) != (there == nullptr))
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + fvp[here ? pi : ni].name + "` is a swirlFanVelocity and its cyclic neighbour `"
+                + fvp[here ? ni : pi].name + "` is not. The other side reads the owner's jump through its own class "
+                "(fixedJumpFvPatchField.C:156-170 refCasts the neighbour); refused rather than apply it to one side.");
+        }
+        // the OWNER side, cyclicPolyPatch::owner(): index() < neighbPatchID()
+        if (!here || c.patch > c.nbrPatch)
+        {
+            continue;
+        }
+        const std::string who = "brae interFoam: swirlFanVelocity on U patch `" + fvp[pi].name + "`";
+        const CyclicInterface* nc = byPatch[ni];
+        if (!nc || nc->faceCells.size() != c.faceCells.size() || c.ami || !c.amiOffsets.empty() || cyc.stencil)
+        {
+            throw std::runtime_error(who + ": the pair is not a one-to-one cyclic on a mesh without a cyclicAMI, and this "
+                                     "loop carries a jump on U across such a pair only. Refused.");
+        }
+        if (!c.translational || cyc.rotational)
+        {
+            throw std::runtime_error(who + " sits on a rotational cyclic, whose neighbour velocity turns "
+                                     "(transform(forwardT, ...) in jumpCyclicFvPatchField.C:110-118); the jump on U is "
+                                     "carried across a translational pair only. Refused.");
+        }
+        // the field calcFanJump reads by name (patch().lookupPatchField, swirlFanVelocityFvPatchField.C:43-53). interFoam
+        // registers both: p_rgh, the solved one, whose pair carries the fan's jump; and p, assigned p_rgh + rho*gh on
+        // every patch after the correctors (pEqn.H), which this loop does not hold on the pair
+        if (here->pName != "p_rgh")
+        {
+            throw std::runtime_error(who + " names `p " + here->pName + "`; this loop reads p_rgh's pair values for it, "
+                                     "and interFoam's `p` on the pair (p_rgh + rho*gh, assigned after the correctors) is "
+                                     "not carried. Refused.");
+        }
+        // interFoam's phi is volumetric: no division by rho (swirlFanVelocityFvPatchField.C:55-58)
+        if (here->phiName != "phi")
+        {
+            throw std::runtime_error(who + " names `phi " + here->phiName + "`; this solver's volumetric flux is `phi`, "
+                                     "the only one ported here.");
+        }
+        if (f.meshIsDynamic)
+        {
+            throw std::runtime_error(who + " on a dynamic mesh: calcFanJump reads the patch's face centres and normals as "
+                                     "they move (swirlFanVelocityFvPatchField.C:60-69), and this loop forms its direction "
+                                     "once. Refused.");
+        }
+        InterSwirlPair s;
+        s.ownPatch = pi;
+        s.nbrPatch = ni;
+        s.ownOff = start[pi];
+        s.nbrOff = start[ni];
+        s.n = static_cast<label>(c.faceCells.size());
+        s.spec = here;
+        swirlFanGeometry(*here, fvp[pi], s.tanDir, s.rMag);
+        // THE JUMP REACHES grad(U) AND U's PATCH VALUE HERE, NOT THE MOMENTUM SOURCES: OpenFOAM's H takes the
+        // neighbour less the jump (fvMatrix::addBoundarySource, fvMatrix.C:176-220) and zeroes a component U is not
+        // solved in (fvMatrix.C:1363-1378). This loop's H does not carry it, so the swirl has to lie along a 2-D mesh's
+        // empty direction; the bound is round-off on a unit vector
+        for (label i = 0; i < s.n; ++i)
+        {
+            const vector& t = s.tanDir[static_cast<std::size_t>(i)];
+            const scalar cmpt[3] = {t.x, t.y, t.z};
+            for (int k = 0; k < 3; ++k)
+            {
+                if (sd.valid(k) && std::abs(cmpt[k]) > scalar(1e-12))
+                {
+                    throw std::runtime_error(
+                        who + ": its swirl has a component along a direction U is solved in (face " + std::to_string(i)
+                        + ", component " + std::to_string(k) + ", " + std::to_string(cmpt[k]) + " of the unit direction). "
+                        "That component reaches H's boundary source (fvMatrix::addBoundarySource, fvMatrix.C:176-220), "
+                        "which this loop does not carry; only a swirl along a 2-D mesh's empty direction is ported. "
+                        "Refused.");
+                }
+            }
+        }
+        for (const auto& e : f.prghJumpStartValues)
+        {
+            if (static_cast<std::size_t>(e.first) == pi)
+            {
+                s.pOwnStart = e.second;
+            }
+            if (static_cast<std::size_t>(e.first) == ni)
+            {
+                s.pNbrStart = e.second;
+            }
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// the pairs' jumps into the device pair's per-face U jump, the owner's run +J and the neighbour's -J (the sign
+// jumpCyclicFvPatchField::patchNeighbourField gives the non-owner, jumpCyclicFvPatchField.C:95-128)
+void uploadInterSwirlJump(
+    const std::vector<InterSwirlPair>& pairs,
+    const std::vector<std::vector<vector>>& jumps,
+    DeviceCyclic& cyc)
+{
+    std::vector<scalar> h[3];
+    for (int k = 0; k < 3; ++k)
+    {
+        h[k].assign(static_cast<std::size_t>(cyc.n), scalar(0));
+    }
+    for (std::size_t p = 0; p < pairs.size(); ++p)
+    {
+        const InterSwirlPair& s = pairs[p];
+        for (label i = 0; i < s.n; ++i)
+        {
+            const vector& J = jumps[p][static_cast<std::size_t>(i)];
+            const scalar c[3] = {J.x, J.y, J.z};
+            for (int k = 0; k < 3; ++k)
+            {
+                h[k][static_cast<std::size_t>(s.ownOff + i)] = c[k];
+                h[k][static_cast<std::size_t>(s.nbrOff + i)] = -c[k];
+            }
+        }
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        cyc.uJump[k].copyFrom(h[k]);
+    }
+}
+
+// calcFanJump at one of U's updateCoeffs: every U hook call, the momentum assembly's and every
+// U.correctBoundaryConditions()'s, updated() or not -- the class's updateCoeffs never sets the flag
+// (swirlFanVelocityFvPatchField.C:242-250), so its evaluate always runs it -- from p_rgh's pair values as they stand
+// (the file's until p_rgh's first evaluate), at the step's time. Handed to both host patches (setOwnerJump; the other
+// side negates) and to the device pair. CONTROL BRAE_CONTROL_SWIRL_JUMP_IGNORED=1: never formed, the file's held.
+void formInterSwirlJump(
+    const std::vector<InterSwirlPair>& pairs,
+    bool pStartPending,
+    scalar t,
+    InterFields& f,
+    DeviceCyclic& cyc)
+{
+    static const bool ignored = std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr;
+    if (pairs.empty() || ignored)
+    {
+        return;
+    }
+    std::vector<std::vector<vector>> jumps;
+    for (const InterSwirlPair& s : pairs)
+    {
+        const bool fromFile = pStartPending && !s.pOwnStart.empty() && !s.pNbrStart.empty();
+        const std::vector<scalar>& po = fromFile ? s.pOwnStart : f.p_rgh.boundary[s.ownPatch]->value();
+        const std::vector<scalar>& pn = fromFile ? s.pNbrStart : f.p_rgh.boundary[s.nbrPatch]->value();
+        jumps.push_back(swirlFanJump(*s.spec, t, po, pn, s.tanDir, s.rMag));
+        f.U.boundary[s.ownPatch]->setOwnerJump(jumps.back());
+        f.U.boundary[s.nbrPatch]->setOwnerJump(jumps.back());
+    }
+    uploadInterSwirlJump(pairs, jumps, cyc);
+}
+
 }   // namespace
 
 
@@ -647,6 +849,11 @@ RunReport runInterFoamDevice(
     DeviceBuffer<scalar> dSnPrghIf;
     // the device's pair, for the hooks: they are defined before it is built, and read it through this
     const DeviceCyclic* cycForHooks = nullptr;
+    // ...and swirlFanVelocity's pairs on U, whose jump the U hook forms into that pair (formInterSwirlJump); the pair
+    // reads p_rgh's file `value` until the pressure hook's first evaluate clears swirlPStartPending
+    DeviceCyclic* swirlCyc = nullptr;
+    std::vector<InterSwirlPair> swirlPairs;
+    bool swirlPStartPending = true;
     // ...and the device's p_rgh, likewise
     const DeviceBuffer<scalar>* prghForHooks = nullptr;
     // ...and its p, which pressurePIDControlInletVelocity's updateCoeffs reads (inter_velocity_updates_cpp.cuh)
@@ -2957,6 +3164,11 @@ RunReport runInterFoamDevice(
         }
         part.emplace("U hook: U down to the host field");
         uDown(ux, uy, uz);
+        // swirlFanVelocity's updateCoeffs, at every call (formInterSwirlJump), before the evaluate below reads the jump
+        if (swirlCyc && !swirlPairs.empty())
+        {
+            formInterSwirlJump(swirlPairs, swirlPStartPending, stepTime, f, *swirlCyc);
+        }
         part.emplace("U hook: the patches' updates and evaluate");
         // where the patches that are not empty sit in the boundary's numbering; the empty faces stay on the
         // device when there are any and the boundary is in the device mesh's numbering
@@ -4548,6 +4760,8 @@ RunReport runInterFoamDevice(
         std::optional<interPhase::Nested> hookPart;
         hookPart.emplace("p hook: p_rgh down to the host field");
         pr.copyTo(f.p_rgh.internal);
+        // p_rgh's pair holds its file `value` no longer: a swirlFanVelocity reads the evaluate from here on
+        swirlPStartPending = false;
         hookPart.emplace("p hook: p_rgh's patches evaluated (host)");
         // the coded p_rgh patches' evaluate in the solve's p_rgh.correctBoundaryConditions() (inter_coded_bc_cpp.cuh)
         coded.prghEvaluate(stepTime, stepDeltaT);
@@ -4573,6 +4787,30 @@ RunReport runInterFoamDevice(
     // phi: seeded from the field the case started with, rewritten by every pressure corrector.
     DeviceCyclic dCyc = buildDeviceCyclic(cyclics, g, fvp);
     cycForHooks = &dCyc;
+    // swirlFanVelocity on U: the pairs, and the device pair's U jump from the owner's file `jump` (fixedJumpFvPatchField.C:
+    // 83-88), which fvc::grad(U) reads until U's first updateCoeffs at the first momentum assembly
+    swirlPairs = buildInterSwirlPairs(f, cyclics, dCyc, fvp);
+    if (!swirlPairs.empty())
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            dCyc.uJump[k] = DeviceBuffer<scalar>(static_cast<std::size_t>(dCyc.n));
+        }
+        dCyc.uJumpOn = true;
+        std::vector<std::vector<vector>> fileJumps;
+        for (const InterSwirlPair& s : swirlPairs)
+        {
+            const std::vector<vector>* j = f.U.boundary[s.ownPatch]->coupledJump();
+            fileJumps.push_back(j ? *j : std::vector<vector>(static_cast<std::size_t>(s.n), vector{0, 0, 0}));
+        }
+        uploadInterSwirlJump(swirlPairs, fileJumps, dCyc);
+        swirlCyc = &dCyc;
+        if (std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr)
+        {
+            std::printf("  *** CONTROL MODE (BRAE_CONTROL_SWIRL_JUMP_IGNORED): swirlFanVelocity's jump is never formed, "
+                        "the file's held. This run is deliberately wrong. ***\n");
+        }
+    }
     DeviceBuffer<scalar> dAlphaPhiIf, dRhoPhiIf;
     if (dCyc.n > 0)
     {

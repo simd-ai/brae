@@ -516,7 +516,7 @@ void deviceDivDevReff(
             if (cyc)   // + cyclic faces in gradU (periodic consistency)
             {
                 if (cyc->rotational) deviceCyclicAddGradRot(*cyc, Ux, Uy, Uz, i, dm.V, gx, gy, gz);   // neighbour rotated
-                else interfaceAddGrad(*cyc, *Uc[i], dm.V, gx, gy, gz);
+                else deviceCyclicAddGrad(*cyc, *Uc[i], dm.V, gx, gy, gz, cyc->uJumpCmpt(i));   // less a jump on U
             }
             if (ami)
             {

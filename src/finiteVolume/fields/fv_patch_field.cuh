@@ -27,7 +27,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <map>
+#include <sstream>
 
 namespace brae {
 
@@ -188,6 +190,193 @@ struct JumpCyclicSpec
         return kind == Kind::Fixed ? "fixedJump" : kind == Kind::Uniform ? "uniformJump" : "porousBafflePressure";
     }
 };
+
+// swirlFanVelocity (swirlFanVelocityFvPatchField, a fixedJump<vector> on U): the entries its constructor reads
+// (swirlFanVelocityFvPatchField.C:144-176) and fixedJump's `jump` (fixedJumpFvPatchField.C:83-88). Its jump is formed
+// on the owner side at every updateCoeffs (:242-250, calcFanJump :37-119):
+//     deltaP    = |p_own - p_nbr|, the two sides' stored patch values of the field named `p` (divided by rho's under a
+//                 mass flux)
+//     axisHat   = gSum(nf*magSf)/gSum(magSf)
+//     tanDir    = axisHat ^ (Cf - origin), divided by (|.| + SMALL)
+//     magTangU  = deltaP/stabilise(fanEff*rEff*rpmToRads(rpm(t)), VSMALL), or per face with rEff the face's own radius
+//                 between rInner and rOuter under useRealRadius (0 outside)
+//     jump      = magTangU*tanDir
+// Each side carries what its own entry gave; the driver checks the owner's (rpm and jump are read on the owner only).
+struct SwirlFanSpec
+{
+    std::string         pName = "p";
+    std::string         phiName = "phi";
+    std::string         rhoName = "rho";
+    vector              origin{0, 0, 0};
+    bool                hasOrigin = false;
+    Function1           rpm;
+    bool                hasRpm = false;
+    scalar              fanEff = 1;
+    scalar              rEff = 0;
+    scalar              rInner = 0;
+    scalar              rOuter = 0;
+    bool                useRealRadius = false;
+    // the file's `jump`, one value per face (empty when the entry has none)
+    std::vector<vector> fileJump;
+    bool                hasJump = false;
+};
+
+// The owner side's entries swirlFanVelocityFvPatchField::write writes after fixedJump's (swirlFanVelocityFvPatchField.C:
+// 253-282): phi, p and rho where they differ from their defaults, origin, rpm (Function1::writeData: `rpm constant <v>;`, or
+// the inline table or polynomial), fanEff where it is not 1, and rInner and rOuter under useRealRadius (where not 0), else
+// rEff (where not 0). Keywords padded to OpenFOAM's 16-column entry; numbers at `precision` digits.
+inline std::string swirlFanWriteTail(
+    const SwirlFanSpec& s,
+    int precision)
+{
+    std::ostringstream os;
+    os << std::setprecision(precision);
+    const auto key = [&](const std::string& k)
+    {
+        std::string w = "        " + k;
+        if (w.size() < 24)
+        {
+            w.resize(24, ' ');
+        }
+        else
+        {
+            w += ' ';
+        }
+        os << w;
+    };
+    if (s.phiName != "phi")
+    {
+        key("phi");
+        os << s.phiName << ";\n";
+    }
+    if (s.pName != "p")
+    {
+        key("p");
+        os << s.pName << ";\n";
+    }
+    if (s.rhoName != "rho")
+    {
+        key("rho");
+        os << s.rhoName << ";\n";
+    }
+    key("origin");
+    os << "(" << s.origin.x << " " << s.origin.y << " " << s.origin.z << ");\n";
+    if (s.hasRpm)
+    {
+        const Function1& f = s.rpm;
+        if (f.isPolynomial() || f.entries().size() > 1)
+        {
+            const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+            key("rpm");
+            os << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size() << "(";
+            for (std::size_t i = 0; i < pts.size(); ++i)
+            {
+                os << (i ? " (" : "(") << pts[i].first << " " << pts[i].second << ")";
+            }
+            os << ");\n";
+        }
+        else
+        {
+            key("rpm");
+            os << "constant " << f.value(0) << ";\n";
+        }
+    }
+    if (s.fanEff != 1)
+    {
+        key("fanEff");
+        os << s.fanEff << ";\n";
+    }
+    if (s.useRealRadius)
+    {
+        key("useRealRadius");
+        os << "true;\n";
+        if (s.rInner != 0)
+        {
+            key("rInner");
+            os << s.rInner << ";\n";
+        }
+        if (s.rOuter != 0)
+        {
+            key("rOuter");
+            os << s.rOuter << ";\n";
+        }
+    }
+    else if (s.rEff != 0)
+    {
+        key("rEff");
+        os << s.rEff << ";\n";
+    }
+    return os.str();
+}
+
+// calcFanJump's geometry on the OWNER patch (swirlFanVelocityFvPatchField.C:60-69): axisHat = gSum(nf*magSf)/gSum(magSf),
+// tanDir = axisHat ^ (Cf - origin) over (|.| + SMALL), SMALL = 1e-15 (doubleScalar.H), in face order; and the radius
+// |Cf - origin| that useRealRadius reads (:76-78)
+inline void swirlFanGeometry(
+    const SwirlFanSpec& s,
+    const FvPatch& q,
+    std::vector<vector>& tanDir,
+    std::vector<scalar>& rMag)
+{
+    vector sumN{0, 0, 0};
+    scalar sumA = 0;
+    for (label i = 0; i < q.size; ++i)
+    {
+        sumN += q.nf[static_cast<std::size_t>(i)]*q.magSf[static_cast<std::size_t>(i)];
+        sumA += q.magSf[static_cast<std::size_t>(i)];
+    }
+    const vector axisHat = sumN/sumA;
+    tanDir.resize(static_cast<std::size_t>(q.size));
+    rMag.resize(static_cast<std::size_t>(q.size));
+    for (label i = 0; i < q.size; ++i)
+    {
+        const std::size_t k = static_cast<std::size_t>(i);
+        const vector d = q.Cf[k] - s.origin;
+        const vector t = cross(axisHat, d);
+        tanDir[k] = t/(mag(t) + scalar(1e-15));
+        rMag[k] = mag(d);
+    }
+}
+
+// calcFanJump's tangential velocity under a volumetric flux (swirlFanVelocityFvPatchField.C:40-117): deltaP =
+// |p_owner - p_slave| face by face, over stabilise(fanEff*rEff*rpmToRads(rpm(t)), VSMALL) -- or, under useRealRadius, over
+// the face's own radius where rInner < r < rOuter, and zero elsewhere -- along tanDir. rpmToRads = rpm*pi/30
+// (unitConversion.H), stabilise(s, tol) = s + tol for s >= 0, else s - tol (Scalar.H), VSMALL = 1e-300 (doubleScalar.H)
+inline std::vector<vector> swirlFanJump(
+    const SwirlFanSpec& s,
+    scalar t,
+    const std::vector<scalar>& pOwn,
+    const std::vector<scalar>& pNbr,
+    const std::vector<vector>& tanDir,
+    const std::vector<scalar>& rMag)
+{
+    const scalar pi = scalar(3.14159265358979323846);
+    const scalar vSmall = scalar(1e-300);
+    const auto stabilise = [](scalar x, scalar tol)
+    {
+        return x >= 0 ? x + tol : x - tol;
+    };
+    const scalar rads = s.rpm.value(t)*pi/scalar(30);
+    std::vector<vector> jump(tanDir.size());
+    for (std::size_t k = 0; k < tanDir.size(); ++k)
+    {
+        const scalar deltaP = std::abs(pOwn[k] - pNbr[k]);
+        scalar magTangU = 0;
+        if (s.useRealRadius)
+        {
+            if (rMag[k] > s.rInner && rMag[k] < s.rOuter)
+            {
+                magTangU = deltaP/stabilise(s.fanEff*rMag[k]*rads, vSmall);
+            }
+        }
+        else
+        {
+            magTangU = deltaP/stabilise(s.fanEff*s.rEff*rads, vSmall);
+        }
+        jump[k] = magTangU*tanDir[k];
+    }
+    return jump;
+}
 
 // declared with NutWallLawPatchField below; the base class hands out a pointer to it
 struct NutWallLawSpec;
@@ -727,6 +916,8 @@ public:
     // fixedJump, uniformJump and porousBafflePressure on a patch the driver does not couple on the host (JumpCyclicSpec);
     // null on every other patch field
     virtual const JumpCyclicSpec* jumpSpec() const { return nullptr; }
+    // swirlFanVelocity on U (SwirlFanSpec); null on every other patch field
+    virtual const SwirlFanSpec* swirlFanSpec() const { return nullptr; }
     const FvPatch&        patch() const { return patch_; }
 
     std::vector<T> patchInternalField(const std::vector<T>& internal) const
@@ -6501,8 +6692,30 @@ public:
     const std::vector<T>* coupledJump() const override { return jump_.empty() ? nullptr : &jump_; }
     void setOwnerJump(const std::vector<T>& ownerJump) override
     {
+        const FvPatch& p = this->patch_;
+        // the other side of a cyclicAMI: its jump() is the owner's AMI-interpolated onto it
+        // (fixedJumpAMIFvPatchField.C:113-133, interpolate over the owner's faces), negated in patchNeighbourField
+        // (jumpCyclicAMIFvPatchField.C:126-130)
+        if (!p.owner && !p.amiOffsets.empty())
+        {
+            for (const label f : p.amiNbrFaces)
+            {
+                if (f < 0 || static_cast<std::size_t>(f) >= ownerJump.size())
+                {
+                    throw std::runtime_error("brae: the jump handed to the cyclicAMI patch '" + p.name + "' has "
+                                             + std::to_string(ownerJump.size()) + " values, and its AMI reads the "
+                                             "owner's face " + std::to_string(f) + ".");
+                }
+            }
+            jump_.assign(static_cast<std::size_t>(p.size), T{});
+            for (label i = 0; i < p.size; ++i)
+            {
+                jump_[static_cast<std::size_t>(i)] = scalar(-1)*patchNeighbourFaceValue(p, i, ownerJump);
+            }
+            return;
+        }
         jump_ = ownerJump;
-        if (!this->patch_.owner)
+        if (!p.owner)
         {
             for (T& j : jump_)
             {
@@ -6637,6 +6850,13 @@ public:
           spec_(std::move(spec))
     {
         const std::size_t n = static_cast<std::size_t>(p.size);
+        // a cyclicAMI's other side reads no entry and holds zero of its own size until the owner's jump is handed across
+        // (the driver's setOwnerJump); interpolating its own zeros through the AMI would read the owner's face count
+        if (!p.owner && !p.amiOffsets.empty())
+        {
+            this->jump_.assign(n, scalar(0));
+            return;
+        }
         this->setOwnerJump(spec_.hasJump && !jumpIgnored() ? spec_.fileJump : std::vector<scalar>(n, scalar(0)));
     }
 
@@ -6743,6 +6963,56 @@ public:
 
 private:
     JumpCyclicSpec spec_;
+};
+
+// swirlFanVelocity on a pair the driver does NOT couple on the host: the host placeholder a plain cyclic's U gets there
+// (zeroGradient), carrying the spec for DeviceSimpleSolver, which forms the jump and carries it in U's gradients and
+// writes the patch. Built only for a driver that says it carries it (carriesSwirlFanVelocity).
+class SwirlFanPlaceholderPatchField : public ZeroGradientPatchField<vector>
+{
+public:
+    SwirlFanPlaceholderPatchField(
+        const FvPatch& p,
+        SwirlFanSpec spec)
+        : ZeroGradientPatchField<vector>(p),
+          spec_(std::move(spec))
+    {
+    }
+
+    const SwirlFanSpec* swirlFanSpec() const override { return &spec_; }
+
+private:
+    SwirlFanSpec spec_;
+};
+
+// swirlFanVelocity on a pair the driver couples on the host (interFoam's): the coupled cyclic with its jump_ the
+// owner's file `jump` from construction (fixedJumpFvPatchField.C:83-88; the other side takes the owner's negated
+// through setOwnerJump), which the driver replaces at every updateCoeffs with the swirl it forms from the spec
+class SwirlFanCoupledPatchField : public CoupledCyclicPatchField<vector>
+{
+public:
+    SwirlFanCoupledPatchField(
+        const FvPatch& p,
+        SwirlFanSpec spec,
+        const std::vector<vector>& startValue)
+        : CoupledCyclicPatchField<vector>(p),
+          spec_(std::move(spec))
+    {
+        if (p.owner && spec_.hasJump)
+        {
+            this->setOwnerJump(spec_.fileJump);
+        }
+        // the file's `value`, which stands until the first evaluate (fixedJumpFvPatchField.C:93-99, readValueEntry)
+        if (!startValue.empty())
+        {
+            this->value_ = startValue;
+        }
+    }
+
+    const SwirlFanSpec* swirlFanSpec() const override { return &spec_; }
+
+private:
+    SwirlFanSpec spec_;
 };
 
 // inletOutlet / totalPressure take their operating value from the inletValue slot, falling back to the plain `value`
@@ -7015,9 +7285,9 @@ public:
 inline std::string thermalRefusal(const std::string& t)
 {
     const std::string coupled = "it couples T to the other side of a baffle through mappedPatchBase, the neighbour's T "
-                                "and kappa sampled across the pair at every update; brae samples no mapped neighbour "
-                                "in these solvers' energy, and a sampleRegion of another mesh is a multi-region "
-                                "solver's (chtMultiRegionFoam)";
+                                "and kappa sampled across the pair at every update; only rhoSimpleFoam's default path "
+                                "samples that neighbour in its energy (on T, the pair in one mesh), and a sampleRegion "
+                                "of another mesh is a multi-region solver's (chtMultiRegionFoam)";
     if (t == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
         || t == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
     {
@@ -7051,8 +7321,8 @@ inline std::string thermalRefusal(const std::string& t)
     }
     if (t == "fixedRho")
     {
-        return "not ported: rho_b = psi_b p_b on the solver's rho (rhoCentralFoam's BCs, fixedRhoFvPatchScalarField.C:"
-               "100-113)";
+        return "rho_b = psi_b p_b on the solver's rho (rhoCentralFoam's BCs, fixedRhoFvPatchScalarField.C:100-113): "
+               "only rhoSimpleFoam's default path carries it, on rho, where OpenFOAM holds the patch's value";
     }
     return "";
 }
@@ -7063,6 +7333,61 @@ inline bool isThermalPatchType(const std::string& t)
         || t == "totalFlowRateAdvectiveDiffusive" || t == "inletOutletTotalTemperature" || t == "totalTemperature"
         || t == "smoluchowskiJumpT";
 }
+
+// THE COUPLED THERMAL CONDITIONS OF UNIT TBAF on T: each samples the other side of a baffle pair at every update of T's
+// patches (thermal_patch_fields.cuh). Kept apart from isThermalPatchType, whose members rhoCentralFoam takes from the
+// factory (rhoCentralControls.cu sharedThermalT): only rhoSimpleFoam's default path carries these, inside a
+// ThermalCouplingScope, and everywhere else the factory refuses them with thermalRefusal's reason, as before.
+inline bool isThermalCouplingType(const std::string& t)
+{
+    return t == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+        || t == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>"
+        || t == "compressible::turbulentTemperatureCoupledBaffleMixed"
+        || t == "compressible::turbulentTemperatureRadCoupledMixed"
+        || t == "humidityTemperatureCoupledMixed";
+}
+
+inline bool& thermalCouplingCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct ThermalCouplingScope
+{
+    ThermalCouplingScope()
+    {
+        thermalCouplingCarried() = true;
+    }
+    ~ThermalCouplingScope()
+    {
+        thermalCouplingCarried() = false;
+    }
+    ThermalCouplingScope(const ThermalCouplingScope&) = delete;
+    ThermalCouplingScope& operator=(const ThermalCouplingScope&) = delete;
+};
+
+// fixedRho on the solver's rho, by the same rule: rhoSimpleFoam's default path reads its rho file inside a FixedRhoScope
+// and holds the patch's value (DeviceSimpleSolver::setFixedRho); rhoCentralFoam refuses it (thermalRefusal)
+inline bool& fixedRhoCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct FixedRhoScope
+{
+    FixedRhoScope()
+    {
+        fixedRhoCarried() = true;
+    }
+    ~FixedRhoScope()
+    {
+        fixedRhoCarried() = false;
+    }
+    FixedRhoScope(const FixedRhoScope&) = delete;
+    FixedRhoScope& operator=(const FixedRhoScope&) = delete;
+};
 
 // THE PRESSURE FAMILY OF U11: the patch's own dictionary in the field file it was read from (PatchFieldData::sourcePath),
 // for a condition whose entries the shared reader does not keep, and a key of it taken literally (FoamDict::find falls
@@ -8359,7 +8684,10 @@ enum GenericUpdateCarried : unsigned
     // rotation's tangential velocity: a driver whose pressureInletOutletVelocity update forms the directionMixed value
     // from that refValue (deviceUpdatePressureInletOutletVelocity's directionMixed form)
     carriesRotatingPiov = 16u,
-    carriesPressurePIDControl = 32u
+    carriesPressurePIDControl = 32u,
+    // swirlFanVelocity on U: a driver that forms its jump from the named pressure's two sides and carries it in U's
+    // gradients and written patch (DeviceSimpleSolver's simpleFoam and pimpleFoam; interFoam's p_rgh)
+    carriesSwirlFanVelocity = 64u
 };
 
 inline unsigned& genericUpdateCarried()
@@ -8507,8 +8835,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutTabulatedWallFunction",
         // the jump cyclics of unit U03 beside fan and porousBafflePressure (JumpCyclicSpec), and the two over a cyclicAMI pair
         "fixedJump", "uniformJump", "fixedJumpAMI", "uniformJumpAMI",
+        // swirlFanVelocity, a vector fixedJump on U whose jump DeviceSimpleSolver and interFoam form (SwirlFanSpec)
+        "swirlFanVelocity",
         // ...and the ones refused by name (patchFieldTypesAlwaysRefused)
-        "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
+        "activeBaffleVelocity", "activePressureForceBaffleVelocity",
         // the mapped family beside `mapped` (unit U04), on U
         "mappedField", "mappedFlowRate", "outletMappedUniformInlet",
         // the thermal conditions on T (unit U09), built only where a driver recomputes them (thermalPatchesCarried);
@@ -8520,10 +8850,13 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "smoluchowskiJumpT",
         // ...and its velocity slip on U, here for rhoSimpleFoam (MaxwellSlipScope); rhoCentralFoam builds its own
         "maxwellSlipU",
-        // ...and the rest of that family, refused by name with the reason (thermalRefusal)
+        // ...and the coupled ones (unit TBAF), built only under rhoSimpleFoam's default path on T (thermalCouplingCarried),
+        // and fixedRho on its rho (fixedRhoCarried); refused elsewhere with thermalRefusal's reason
         "compressible::thermalBaffle1D<hConstSolidThermoPhysics>", "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
         "compressible::turbulentTemperatureCoupledBaffleMixed", "compressible::turbulentTemperatureRadCoupledMixed",
-        "humidityTemperatureCoupledMixed", "outletMachNumberPressure", "supersonicFreestream", "fixedRho",
+        "humidityTemperatureCoupledMixed", "fixedRho",
+        // ...and the rest of that family, refused by name with the reason (thermalRefusal)
+        "outletMachNumberPressure", "supersonicFreestream",
         // ...and its other members (unit MAP2): the mixed pair, the two internal-value types and mappedVelocityFlux on U,
         // the heat-addition inlet on T
         "mappedMixed", "mappedMixedField", "mappedFixedInternalValue", "mappedFixedPushedInternalValue",
@@ -8540,14 +8873,8 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
                                                    "freeSurfacePressure", "freeSurfaceVelocity",
-                                                   "swirlFanVelocity",
                                                    "activeBaffleVelocity", "activePressureForceBaffleVelocity",
-                                                   "compressible::thermalBaffle1D<hConstSolidThermoPhysics>",
-                                                   "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
-                                                   "compressible::turbulentTemperatureCoupledBaffleMixed",
-                                                   "compressible::turbulentTemperatureRadCoupledMixed",
-                                                   "humidityTemperatureCoupledMixed", "outletMachNumberPressure",
-                                                   "supersonicFreestream", "fixedRho"};
+                                                   "outletMachNumberPressure", "supersonicFreestream"};
     return names;
 }
 
@@ -9541,7 +9868,9 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // DeviceSimpleSolver's drivers (carriesJumpCyclic) on the AMI pair they do not couple on the host, through a
     // placeholder with the spec, as fixedJump's is. Its jump is subtracted from the AMI-interpolated neighbour values
     // (jumpCyclicAMIFvPatchField.C:96-133) and from the matrix update's when the operand is the field
-    // (jumpCyclicAMIFvPatchFields.C:44-95). interFoam's host-coupled AMI pair does not carry it: refused there.
+    // (jumpCyclicAMIFvPatchFields.C:44-95). interFoam couples the AMI pair on the host: there the jump is
+    // JumpCyclicPatchField's, the other side the owner's AMI-interpolated (setOwnerJump), and its device step takes the
+    // signed per-face jump into the pair's stencil (deviceLduViewPair).
     if (d.type == "fixedJumpAMI" || d.type == "uniformJumpAMI")
     {
         const std::string who = "brae: " + d.type + " on patch " + p.name;
@@ -9551,13 +9880,13 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             {
                 throw std::runtime_error(
                     who + " is a jump cyclicAMI whose jump this driver does not carry: simpleFoam's, pimpleFoam's and "
-                    "rhoSimpleFoam's default paths carry it on p (DeviceSimpleSolver), and no other driver does. Its "
-                    "jump is subtracted from the AMI-interpolated neighbour values "
+                    "rhoSimpleFoam's default paths carry it on p (DeviceSimpleSolver), interFoam on p_rgh, and no other "
+                    "driver does. Its jump is subtracted from the AMI-interpolated neighbour values "
                     "(jumpCyclicAMIFvPatchField.C:96-133) and from the AMI's matrix update "
                     "(jumpCyclicAMIFvPatchFields.C:44-95). Refused rather than run as the plain cyclicAMI.");
             }
-            // a cyclicAMI patch field stops at construction on any patch but a cyclicAMIFvPatch
-            // (cyclicAMIFvPatchField.C:64-70)
+            // the patch field refCasts its patch to a cyclicAMIFvPatch (jumpCyclicAMIFvPatchField.H cyclicAMIPatch()):
+            // OpenFOAM stops at construction on any other
             if (p.coupled && p.type != "cyclicAMI")
             {
                 throw std::runtime_error(who + " sits on a `" + p.type + "` patch; OpenFOAM's jump cyclicAMI refuses "
@@ -9599,33 +9928,143 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     s.fileJump.assign(static_cast<std::size_t>(p.size), d.fanJumpTable.value(pressureFamilyStartTime()));
                 }
             }
-            // a pair the driver couples on the host (interFoam's): not carried. MEASURED with the jump carried on the
-            // host pair (the other side the owner's AMI-interpolated) and in the device step's stencil, on the bc rows'
-            // cyclicAMI cut: U 1.6e-02 (fixedJumpAMI) and 1.3e-02 (uniformJumpAMI) from OpenFOAM at 0.2 s, the latter
-            // 1.5e-10 at 0.1 s; refused until that is found
+            // a pair the driver couples on the host (interFoam's): the owner's entries checked here, the jump carried by
+            // JumpCyclicPatchField, whose other side takes the owner's AMI-interpolated (setOwnerJump)
             if (p.coupled)
             {
-                throw std::runtime_error(
-                    who + " is a jump cyclicAMI on a pair this driver couples on the host (interFoam's), which does not "
-                    "carry it: simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths do (DeviceSimpleSolver). "
-                    "Its jump is subtracted from the AMI-interpolated neighbour values (jumpCyclicAMIFvPatchField.C:96-133) "
-                    "and from the AMI's matrix update (jumpCyclicAMIFvPatchFields.C:44-95). Refused rather than run as "
-                    "the plain cyclicAMI.");
+                if (p.owner && s.kind == JumpCyclicSpec::Kind::Fixed && !s.hasJump)
+                {
+                    throw std::runtime_error(who + " has no `jump`, which OpenFOAM reads MUST_READ on the owner side "
+                                             "(fixedJumpAMIFvPatchField.C:71).");
+                }
+                if (p.owner && s.kind == JumpCyclicSpec::Kind::Uniform && !s.hasTable)
+                {
+                    throw std::runtime_error(who + " has no `jumpTable`, which OpenFOAM reads on the owner side "
+                                             "(uniformJumpAMIFvPatchField.C:70-73).");
+                }
+                return std::make_unique<JumpCyclicPatchField>(p, std::move(s));
             }
             return std::make_unique<JumpPlaceholderPatchField>(p, std::move(s));
         }
         else
         {
-            throw std::runtime_error(who + " is a jump of a non-scalar field. A jump cyclicAMI is carried on p "
+            throw std::runtime_error(who + " is a jump of a non-scalar field. A jump cyclicAMI is carried on p and p_rgh "
                                      "only; refused rather than run as the plain cyclicAMI.");
         }
     }
     if (d.type == "swirlFanVelocity")
     {
-        throw std::runtime_error(
-            "brae: swirlFanVelocity on patch " + p.name + " is not implemented. It is a vector fixedJump on U whose jump "
-            "is a swirl formed from the pressure difference across the pair at every updateCoeffs "
-            "(swirlFanVelocityFvPatchField.C:37-119, :242-250); no brae driver carries a jump on U.");
+        const std::string who = "brae: swirlFanVelocity on patch " + p.name;
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            if (!(genericUpdateCarried() & carriesSwirlFanVelocity))
+            {
+                throw std::runtime_error(
+                    who + " is a vector fixedJump on U whose jump is a swirl formed from the pressure difference across "
+                    "the pair at every updateCoeffs (swirlFanVelocityFvPatchField.C:37-119, :242-250). This driver does "
+                    "not carry it: simpleFoam's and pimpleFoam's default paths (DeviceSimpleSolver) and interFoam do.");
+            }
+            if (!d.swirlUnsupported.empty())
+            {
+                throw std::runtime_error(who + " has " + d.swirlUnsupported + ", which is not ported.");
+            }
+            // jumpCyclicFvPatchField refCasts its patch to a cyclicFvPatch (cyclicFvPatchField's constructor), which a
+            // cyclicAMI is not: OpenFOAM stops at construction
+            if (p.type != "cyclic")
+            {
+                throw std::runtime_error(who + " sits on a `" + p.type + "` patch; it is a jump cyclic, which OpenFOAM "
+                                         "constructs on a cyclic only. Refused.");
+            }
+            const std::size_t nf = static_cast<std::size_t>(p.size);
+            if (d.hasSwirlJump && !d.swirlJumpUniform && d.swirlJumpValues.size() != nf)
+            {
+                throw std::runtime_error(who + " has a `jump` of " + std::to_string(d.swirlJumpValues.size())
+                                         + " values on a patch of " + std::to_string(nf) + " faces.");
+            }
+            if (!d.valueUniform && d.hasValue && d.values.size() != nf)
+            {
+                throw std::runtime_error(who + " has a `value` of " + std::to_string(d.values.size())
+                                         + " values on a patch of " + std::to_string(nf) + " faces.");
+            }
+            SwirlFanSpec s;
+            s.pName = d.swirlPName;
+            s.phiName = d.swirlPhiName;
+            s.rhoName = d.swirlRhoName;
+            s.rpm = d.swirlRpm;
+            s.hasRpm = d.hasSwirlRpm;
+            s.fanEff = d.swirlFanEff;
+            s.rEff = d.swirlREff;
+            s.rInner = d.swirlRInner;
+            s.rOuter = d.swirlROuter;
+            s.useRealRadius = d.swirlUseRealRadius;
+            s.hasJump = d.hasSwirlJump;
+            if (d.hasSwirlJump)
+            {
+                s.fileJump = d.swirlJumpUniform ? std::vector<vector>(nf, d.swirlJumpUniformValue) : d.swirlJumpValues;
+            }
+            // origin: the entry, else the patch's area-weighted centre, gSum(Cf*magSf)/gSum(magSf) in face order
+            // (swirlFanVelocityFvPatchField.C:155-164)
+            s.hasOrigin = d.hasSwirlOrigin;
+            if (d.hasSwirlOrigin)
+            {
+                s.origin = d.swirlOrigin;
+            }
+            else if (nf > 0)
+            {
+                vector sumCf{0, 0, 0};
+                scalar sumA = 0;
+                for (std::size_t i = 0; i < nf; ++i)
+                {
+                    sumCf += p.Cf[i]*p.magSf[i];
+                    sumA += p.magSf[i];
+                }
+                s.origin = sumCf/sumA;
+            }
+            // the owner's entries: `jump` MUST_READ (fixedJumpFvPatchField.C:83-88) and `rpm` (Function1::New without a
+            // default, swirlFanVelocityFvPatchField.C:165-170); without a `value` the constructor evaluates the patch
+            // (fixedJumpFvPatchField.C:93-99), whose updateCoeffs looks up `phi` before the solver has created it, and
+            // OpenFOAM stops; a non-positive rEff stops OpenFOAM at the first updateCoeffs (:96-103)
+            if (p.owner)
+            {
+                if (!s.hasJump)
+                {
+                    throw std::runtime_error(who + " has no `jump`, which OpenFOAM reads MUST_READ on the owner side "
+                                             "(fixedJumpFvPatchField.C:87).");
+                }
+                if (!s.hasRpm)
+                {
+                    throw std::runtime_error(who + " has no `rpm`, which OpenFOAM reads on the owner side "
+                                             "(swirlFanVelocityFvPatchField.C:165-170).");
+                }
+                if (!d.hasValue)
+                {
+                    throw std::runtime_error(who + " has no `value`. OpenFOAM's constructor then evaluates the patch, "
+                                             "whose updateCoeffs looks up `" + s.phiName + "` before the solver has "
+                                             "created it, and stops (fixedJumpFvPatchField.C:93-99).");
+                }
+                if (!s.useRealRadius && s.rEff <= 0)
+                {
+                    throw std::runtime_error(who + " has rEff " + std::to_string(s.rEff) + "; OpenFOAM stops at the "
+                                             "first updateCoeffs on a non-positive effective radius without "
+                                             "useRealRadius (swirlFanVelocityFvPatchField.C:96-103).");
+                }
+            }
+            if (p.coupled)
+            {
+                std::vector<vector> start;
+                if (d.hasValue)
+                {
+                    start = d.valueUniform ? std::vector<vector>(nf, d.uniformValue) : d.values;
+                }
+                return std::make_unique<SwirlFanCoupledPatchField>(p, std::move(s), start);
+            }
+            return std::make_unique<SwirlFanPlaceholderPatchField>(p, std::move(s));
+        }
+        else
+        {
+            throw std::runtime_error(who + " is on a non-vector field; it is a fixedJump of a velocity "
+                                     "(swirlFanVelocityFvPatchField.H). Refused.");
+        }
     }
     if (d.type == "activeBaffleVelocity" || d.type == "activePressureForceBaffleVelocity")
     {
@@ -9690,8 +10129,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             // pair loop checks them for the placeholder
             if (p.coupled)
             {
-                // fixedJump and uniformJump are cyclic patch fields, which stop at construction on any patch but a
-                // cyclicFvPatch (cyclicFvPatchField.C:60-66), and a cyclicAMI is not one
+                // fixedJump and uniformJump refCast the patch to a cyclicFvPatch (jumpCyclicFvPatchField), which a
+                // cyclicAMI is not: OpenFOAM stops at construction
                 if (p.type == "cyclicAMI")
                     throw std::runtime_error(who + " sits on a cyclicAMI patch; OpenFOAM's jump cyclic refuses it at "
                                              "construction (fixedJumpAMI and uniformJumpAMI are the AMI's). Refused.");
@@ -11794,6 +12233,88 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             "brae does not implement. On another mesh OpenFOAM runs it as a plain "
             + std::string(d.type == "freeSurfacePressure" ? "fixedValue" : "zero gradient")
             + " without saying so; brae refuses it instead.");
+    }
+    // THE COUPLED THERMAL CONDITIONS (thermalCouplingCarried): built as the mixed patch they are between updates, holding
+    // the `value` every one of their dictionary constructors requires (readValueEntry MUST_READ), with the constructors'
+    // coefficients where the entry carries no mixed ones: refValue the value, refGrad 0, valueFraction 1 (turbulent
+    // TemperatureCoupledBaffleMixedFvPatchScalarField.C:146-158, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C
+    // :300-310, humidityTemperatureCoupledMixedFvPatchScalarField.C:319-328), 0 for thermalBaffle1D (thermalBaffle1D
+    // FvPatchScalarField.C:130-140). A written restart's refValue, refGradient and valueFraction (readMixedEntries) are not
+    // read: rhoSimpleFoam reads none of them before the first update replaces all three, and the value is the file's.
+    if (isThermalCouplingType(d.type) && thermalCouplingCarried())
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' missing (readValueEntry MUST_READ).");
+            }
+            std::vector<scalar> value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            if (value.size() != n)
+            {
+                throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
+                                         + std::to_string(n) + " faces.");
+            }
+            auto mp = std::make_unique<MixedPatchField<scalar>>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                /*freestream*/ false, value);
+            const bool baffle1D = d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+                               || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>";
+            mp->seedValueFraction(baffle1D ? scalar(0) : scalar(1));
+            mp->setRefGrad(std::vector<scalar>(n, scalar(0)));
+            mp->setStartValue(value);
+            return mp;
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`, a condition of a scalar T.");
+        }
+    }
+    // fixedRho on the solver's rho (fixedRhoCarried): a fixedValue whose updateCoeffs sets psi_b p_b
+    // (fixedRhoFvPatchScalarField.C:100-113). rhoSimpleFoam never updates rho's patches: `rho = thermo.rho()` is
+    // GeometricField::operator=, which leaves a fixedValue patch as it is (fixedValueFvPatchField.H:202-216), and
+    // rho.relax()'s operator== blends it with its own prevIter. So the patch holds the file's value for the whole run
+    // (MEASURED, local OpenFOAM v2412 on the bc_rows rho fixture: the inlet's 1.5 written at iteration 20, where
+    // `calculated` wrote thermo's 1.1589). Its value is required (fixedValueFvPatchField's MUST_READ)
+    if (d.type == "fixedRho" && fixedRhoCarried())
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `fixedRho`: ";
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue)
+            {
+                throw std::runtime_error(who + "Required entry 'value' missing (fixedValueFvPatchField MUST_READ).");
+            }
+            std::vector<scalar> value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            if (value.size() != n)
+            {
+                throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
+                                         + std::to_string(n) + " faces.");
+            }
+            // the names its updateCoeffs would look up: none is read on this path, but a case naming other fields
+            // states a condition this driver does not run (fixedRhoFvPatchScalarField.C:73-75)
+            const FoamDict e = patchEntryDict(d.sourcePath, p.name, who);
+            const std::vector<std::string>* pn = literalEntry(e, "p");
+            const std::vector<std::string>* psin = literalEntry(e, "psi");
+            if ((pn && !(pn->size() == 1 && pn->front() == "p"))
+                || (psin && !(psin->size() == 1 && psin->front() == "thermo:psi")))
+            {
+                throw std::runtime_error(who + "it names p or psi other than `p` and `thermo:psi`; this solver's are "
+                                         "those. Refused.");
+            }
+            // ...evaluated here: the base's value is only set by evaluate(), and the driver seeds the registered rho's
+            // boundary from value() before any evaluation (MEASURED: unevaluated, the inlet's rho_b was 0 and T NaN after the
+            // first energy solve, Ekp's p_b/rho_b; Arrhenius 6801182)
+            auto f = std::make_unique<FixedValuePatchField<scalar>>(p, false, scalar(0), value);
+            f->evaluate({});
+            return f;
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is `fixedRho`, a condition of a scalar rho.");
+        }
     }
     // the rest of U09's family, refused by name with the reason (thermalRefusal)
     if (d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"

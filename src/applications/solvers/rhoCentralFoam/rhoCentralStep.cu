@@ -16,6 +16,7 @@
 #include "rhoCentralPatchUpdate.cuh"
 #include "rhoCentralViscous.cuh"
 #include "rhoCentralSlipBCs.cuh"
+#include "rhoCentralMappedBCs.cuh"   // the mapped family on U and the heat-addition inlet on T
 
 #include "device_boundary.cuh"
 #include "device_blas.cuh"            // deviceGatherIndexed: the thermal conditions' cells
@@ -935,6 +936,15 @@ public:
         bCell_.copyFrom(cs.bCell);
         pf_ = &pf;
         setupFluxDrivenU(pf);
+        // the mapped family on U and outletMappedUniformInletHeatAddition on T (rhoCentralMappedBCs.cuh): their sampling
+        // resolved once on the mesh as read (a moving mesh is refused, rhoCentralControls.cu)
+        {
+            auto mp = std::make_unique<MappedPatches>(cs, pf, dbU_, dbT_);
+            if (mp->onU() || mp->onT())
+            {
+                mapped_ = std::move(mp);
+            }
+        }
         if (!cs.fmT.empty())
         {
             std::vector<label> st;
@@ -1125,6 +1135,7 @@ public:
             updateTTables();
             updateFixedMeanT(control_ == controlInletOutletNewT ? F.T : Told_);
             updateTotalTemperature();
+            updateHeatAddition();
             updateThermalPatches(control_ == controlInletOutletNewT ? F.T : Told_, deltaT, false);
             deviceBCValue(dbT_, control_ == controlInletOutletNewT ? F.T : Told_, TbEval_);
             const PatchState B{F.rhoB.data(), F.rhoUxB.data(), F.rhoUyB.data(), F.rhoUzB.data(), F.rhoEB.data(),
@@ -1671,6 +1682,14 @@ public:
             if (e.spec.mixed && !onU)
             {
                 entry(e.spec.patch, e.first, e.count);
+            }
+        }
+        // ...and the mapped mixed pair's, as the last update left them (mappedMixedFvPatchField.C:234-239 writes them)
+        if (onU && mapped_)
+        {
+            for (const MappedPatches::Span& m : mapped_->mixedSpans())
+            {
+                entry(m.name, m.first, m.count);
             }
         }
         return out;
@@ -2327,6 +2346,13 @@ public:
     {
         const Case& cs = cs_;
         const int nB = cs.nB;
+        // the mapped family's updateCoeffs inside :232's U.correctBoundaryConditions() (rhoCentralMappedBCs.cuh), first:
+        // the internal-value pair writes U's cells there, which the updates of the patches after it read, and
+        // mappedVelocityFlux writes phi on its faces, which T's and p's inletOutlet switch on below
+        if (mapped_ && mapped_->onU())
+        {
+            mapped_->updateU(false, F_, X_.phiB, dbU_, time_);
+        }
         if (cs.frU && !frDone_) applyFlowRateInlets();
         if (cs.turbulentInletU) applyTurbulentInlets();
         updateFluxDrivenU();
@@ -2373,6 +2399,15 @@ public:
         if (control_ == controlLaggedPhi)   // what the next step will switch on
             cudaCheck(cudaMemcpyAsync(phiCtrl_.data(), X_.phiB.data(), nB*sizeof(scalar),
                                       cudaMemcpyDeviceToDevice, q), "lagged phi");
+    }
+
+    // outletMappedUniformInletHeatAddition's updateCoeffs inside fixedEnergy's Tw.evaluate(): at :265 on the outlet's T_b
+    // as the step before's last thermo.correct() left it, at the e matrix's construction as the first one (:266) did
+    // (rhoCentralMappedBCs.cuh); its refValue on T's descriptor
+    void updateHeatAddition()
+    {
+        if (!mapped_ || !mapped_->onT()) return;
+        mapped_->updateT(F_, X_.phiB, dbT_, cs_.gas);
     }
 
     // permeableAlphaPressureInletOutletVelocity's updateCoeffs at :232 (permeableVelocityKernel)
@@ -2437,6 +2472,7 @@ public:
             updateTTables();
             updateFixedMeanT(Tcells);
             updateTotalTemperature();
+            updateHeatAddition();
         }
         // smoluchowskiJumpT: mixedEnergy's updateCoeffs -> Tw.evaluate() at :265 on mu_b, rho_b, psi_b as they stand;
         // after the e solve T_b stays what the matrix's construction evaluated (milestone I)
@@ -2526,7 +2562,12 @@ public:
         ph.reset();
         ph.emplace("step: solve U (assembly, smoothSolver)");
         // the U matrix's construction updates U's patches again (fvMatrix's constructor, psi.boundaryFieldRef().
-        // updateCoeffs()): freestreamVelocity's valueFraction from the patch values :232 left
+        // updateCoeffs()): the mapped family first, in patch order before the others' as at :232 (the internal-value
+        // pair's write is the solve's U*); freestreamVelocity's valueFraction from the patch values :232 left
+        if (mapped_ && mapped_->onU())
+        {
+            mapped_->updateU(true, F, X_.phiB, dbU_, time_);
+        }
         if (cs.fsU) updateFreestream(1);
         // ...and a coded U patch's updateCoeffs (codedFixedValueFvPatchField.C:277-296, codedMixedFvPatchField.C:272-291)
         codedUpdate(true);
@@ -2566,6 +2607,21 @@ public:
                 F.pB.data(),
                 F.eB.data());
             cudaCheck(cudaGetLastError(), "fixedEnergy (fixedMean)");
+        }
+        // outletMappedUniformInletHeatAddition at the e matrix's construction: fixedEnergy's Tw.evaluate() on the outlet's
+        // T_b the first thermo.correct() left, and he_b = he(p_b, T_b) on its faces (fixedEnergyFvPatchScalarField.C:95-112)
+        if (mapped_ && mapped_->onT())
+        {
+            updateHeatAddition();
+            const int n = static_cast<int>(mapped_->heatFaces().size());
+            fixedEnergyFaceKernel<<<blocksFor(n), kTPB>>>(
+                n,
+                mapped_->heatFaces().data(),
+                cs.gas,
+                dbT_.refValue.data(),
+                F.pB.data(),
+                F.eB.data());
+            cudaCheck(cudaGetLastError(), "fixedEnergy (outletMappedUniformInletHeatAddition)");
         }
         // smoluchowskiJumpT at the e matrix's construction (mixedEnergy::updateCoeffs): the valueFraction on the psi_b
         // and mu(T_b) the first thermo.correct() left, T_b evaluated on the cells' new T and kept (milestone I)
@@ -2943,6 +2999,7 @@ private:
     DeviceBuffer<scalar> Told_, TbEval_, coCell_;
     std::unique_ptr<ViscousCorrectors> vis_;   // mu > 0 (milestone G)
     std::unique_ptr<SlipWalls> slip_;          // maxwellSlipU and smoluchowskiJumpT (milestone I)
+    std::unique_ptr<MappedPatches> mapped_;    // the mapped family on U, the heat-addition inlet on T
     std::unique_ptr<gpu::compressibleRAS::KOmegaSST> turb_;   // RAS (milestone J)
     // the moving mesh (milestone K): the host fields the boundaries are rebuilt from, V0 and meshPhi as the kernels
     // read them (null until the mesh has moved: polyMesh::moving()), the movingWallVelocity faces' host values, and the

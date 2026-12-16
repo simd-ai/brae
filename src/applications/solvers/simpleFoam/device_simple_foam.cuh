@@ -912,6 +912,23 @@ public:
     // starts as thermo.rho() there (createFields.H:12-23), rho(p_b, T_b) (heRhoThermo.C:102-140); revalidateAfterThermo
     // forms it; a pair not named is refused there on a start with no rho file.
     void setJumpPairStartPressure(const std::vector<std::pair<label, std::vector<scalar>>>& byOwnerPatch);
+    // p's patch values on a swirlFanVelocity pair's two p patches as constructed, per p patch index: the file's `value` of a
+    // jump cyclic that reads one (fanFvPatchField.C:121-124, fixedJumpFvPatchField.C:93-99), which the first momentum
+    // assembly's calcFanJump reads. A patch not named keeps the construction's evaluate from p's cells (a plain cyclic,
+    // cyclicFvPatchField.C:71-74)
+    void setSwirlStartPressure(const std::vector<std::pair<label, std::vector<scalar>>>& byPatch);
+    // ...those values from p's file: the `value` of every fan, fixedJump, uniformJump and porousBafflePressure patch that has
+    // one, per patch index
+    static std::vector<std::pair<label, std::vector<scalar>>> jumpPatchStartValues(
+        const FieldData<scalar>& pFd,
+        const std::vector<FvPatch>& fvp);
+    // A swirlFanVelocity pair's written entries (swirlFanVelocityFvPatchField::write): per patch name its `value` -- the jump
+    // cyclic's evaluate of U's cells (jumpCyclicFvPatchField.C:95-128) -- and the owner's jump (empty on the other side).
+    // Empty without such a pair.
+    std::map<std::string, std::pair<std::vector<vector>, std::vector<vector>>> swirlPatchValues(
+        const std::vector<FvPatch>& fvp) const;
+    // ...and the owner side's entries written after its `value` (swirlFanWriteTail), per owner patch name
+    std::map<std::string, std::string> swirlWriteEntries(int precision) const;
     // rho on the boundary -- the EOS result the solve actually used, already maintained per face by the
     // pressure equation (phiHbyA is rho-weighted with it). Not derivable from the T/p descriptors here,
     // which is why it needs its own accessor rather than boundaryOf().
@@ -1815,14 +1832,17 @@ private:
         const DeviceBuffer<scalar>& rAtU,
         DeviceBuffer<scalar>* const g[3],
         const DeviceBuffer<scalar>& pb);
+public:
     // mappedPatchBase's NEARESTPATCHFACE sampling of one patch on another of the same mesh (mappedPatchBase.C:380-449): the
-    // index, within the sampled patch, of the face each face's centre plus the offset lands on
+    // index, within the sampled patch, of the face each face's centre plus the offset lands on. Public for rhoSimpleFoam's
+    // driver, which resolves the coupled thermal conditions' pairs with it (coupleThermalPatches)
     static std::vector<label> nearestPatchFaces(
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const FvPatch& p,
         const PatchInfo& info,
         const std::vector<FvPatch>& patches);
+private:
     bool dfmAdjustTimeStep_ = false;
     // setSteadyInletClock's: set = a steady driver hands the inlets its iteration's index and deltaT
     bool   steadyInletClock_ = false;
@@ -2004,6 +2024,12 @@ public:
     // After setFixedBoundaryT and setCompressible: the mixed four must be mixed faces of dbHe_, totalTemperature fixed-value
     // T and energy faces, inletOutletTotalTemperature inletOutlet ones.
     void setThermalPatches(std::vector<ThermalPatch> patches);
+    // fixedRho on the solver's registered rho: its faces in the flat boundary arrays and the values they hold for the whole
+    // run (rhoSimpleFoam never updates rho's patches, and assignment leaves a fixedValue patch as it is). After
+    // revalidateAfterThermo has seeded the registered rho from the rho file
+    void setFixedRho(
+        std::vector<label> faces,
+        std::vector<scalar> values);
     // maxwellSlipU on U (MaxwellSlipUPatchField, fv_patch_field.cuh): its first face in the flat boundary arrays, its
     // accommodation coefficient, wall velocity, and the value it was read with
     struct MaxwellSlipPatch
@@ -2040,7 +2066,12 @@ private:
     // EEqn assembles them
     void updateThermalPatches(const DeviceBuffer<scalar>& alphaEffBnd, const DeviceBuffer<scalar>& rhoBnd);
     std::vector<ThermalPatch>        thermal_;
-    DeviceBuffer<label>              thermalFaceCells_;   // every thermal face's cell, patch after patch
+    DeviceBuffer<label>              thermalFaceCells_;   // every thermal face's cell, patch after patch, then the coupled
+                                                          // conditions' neighbours' face cells
+    DeviceBuffer<label>              fixedRhoFaces_;      // setFixedRho
+    DeviceBuffer<scalar>             fixedRhoValues_;
+    // rho_b on the fixedRho faces back to their values, where the registered rho is assigned from thermo's
+    void holdFixedRho();
     DeviceBuffer<label>              mixedHoldMask_;      // dbHe_.mixedMask less the faces whose T does not fix its value
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;
@@ -2330,6 +2361,38 @@ private:
         std::vector<label>  nbrFace;   // ...its owner-patch faces
         std::vector<scalar> nbrW;      // ...and weights
     };
+    // swirlFanVelocity on U (SwirlFanSpec), a vector fixedJump over a one-to-one cyclic pair: the owner's spec, both sides'
+    // runs in cyc_'s face order, the two sides' cells and weights, the geometry calcFanJump reads (tanDir, the faces' radius
+    // from the origin) and p's stored patch values on the two sides, as p's last evaluate left them. The owner's jump is
+    // formed from those at U's updateCoeffs -- the momentum assembly's fvMatrix constructor and every
+    // U.correctBoundaryConditions() (swirlFanVelocityFvPatchField.C:242-250 never sets updated()) -- and carried signed
+    // in cyc_.uJump.
+    struct SwirlPair
+    {
+        SwirlFanSpec        spec;
+        label               ownPatch = -1;
+        label               nbrPatch = -1;
+        label               ownStart = 0;
+        label               nbrStart = 0;
+        label               n = 0;
+        std::vector<label>  ownCells;
+        std::vector<label>  nbrCells;
+        std::vector<scalar> ownW;
+        std::vector<scalar> nbrW;
+        std::vector<vector> tanDir;
+        std::vector<scalar> rMag;
+        std::vector<scalar> pOwn;
+        std::vector<scalar> pNbr;
+        std::vector<vector> jump;
+    };
+    std::vector<SwirlPair> swirlPairs_;
+    // calcFanJump (swirlFanVelocityFvPatchField.C:37-119) for every pair at time t from the stored p values, into cyc_.uJump
+    void updateSwirlJump(scalar t);
+    // p's patch values on the swirl pairs' p patches, coupledFvPatchField::evaluate of p's current cells less p's jump on
+    // the pair (jumpCyclicFvPatchField.C:95-128): what pEqn's solve leaves there for U.correctBoundaryConditions() to read
+    void evaluateSwirlPressure();
+    // the signed per-face jumps of every pair into cyc_.uJump (owner +J, the other side -J)
+    void uploadSwirlJump();
     std::vector<AmiJumpPair> amiJumpPairs_;
     std::vector<scalar>      pAmiJumpHost_;
     std::vector<scalar>      pAmiJumpPending_;

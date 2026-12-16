@@ -244,9 +244,12 @@ struct Case
     };
     std::vector<ExprPatch> exprPatches;
     // U patches whose updateCoeffs the CUDA arm makes at :232 from phi, rho_b or U's cells, or whose slip descriptor it
-    // refreshes before each evaluate (rhoCentralControls.cu, isFluxDrivenU; rhoCentralStep.cu, updateFluxDrivenU), as
-    // "<patch> (<type>)": the host reference refuses them by name
+    // refreshes before each evaluate (rhoCentralControls.cu, isFluxDrivenU; rhoCentralStep.cu, updateFluxDrivenU), or
+    // which sample another patch or a time table (the mapped family, rhoCentralMappedBCs.cuh), as "<patch> (<type>)":
+    // the host reference refuses them by name
     std::vector<std::string> deviceOnlyU;
+    // ...and the T patches it updates from another patch (outletMappedUniformInletHeatAddition)
+    std::vector<std::string> deviceOnlyT;
 
     // the dictionaries every reader of the case asks its questions of, kept for the unread-entry audit (dict_audit.cuh):
     // one object per file, so an entry one reader takes is not reported as unread by another's copy

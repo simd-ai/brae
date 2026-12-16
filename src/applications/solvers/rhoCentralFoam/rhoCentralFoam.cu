@@ -256,6 +256,10 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
 #else
     setDeviceResidualFused(false);
 #endif
+    // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: the CUDA arm interpolates it at the
+    // run's time at each of U's updates (rhoCentralMappedBCs.cuh), so the reader reads the table on U; the host reference
+    // refuses the condition (Case::deviceOnlyU)
+    timeVaryingMappedTableFields() = {"U"};
     Case csRead = readRhoCentralCase(caseDir);
     if (control == controlJanafLowOnly) csRead.gas.janafLowOnly = 1;   // the negative control (milestone I)
     // not const: a moving mesh (milestone K) moves cs.m, cs.g and cs.patches in place (fvMesh::movePoints)
@@ -430,8 +434,13 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
                                      "evaluate a uniformFixedValue T table at each step; the CUDA arm does.");
         if (!cs.deviceOnlyU.empty())
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
-                                     "update U patch " + cs.deviceOnlyU.front() + " from phi, rho_b or U's cells at :232, "
-                                     "nor refresh a partialSlip or fixedNormalSlip descriptor; the CUDA arm does.");
+                                     "update U patch " + cs.deviceOnlyU.front() + " from phi, rho_b, U's cells, another "
+                                     "patch or a time table at :232, nor refresh a partialSlip or fixedNormalSlip "
+                                     "descriptor; the CUDA arm does.");
+        if (!cs.deviceOnlyT.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update T patch " + cs.deviceOnlyT.front() + " from its outlet at :265; the CUDA "
+                                     "arm does.");
         bool ablU = false;
         for (const char f : cs.bIoStartsOn) ablU = ablU || f;
         if (cs.turbulentInletU || ablU)

@@ -681,6 +681,33 @@ inline void writePressureFamilyInputs(
     {
         keys = {"U", "rho", "psi", "mu", "accommodationCoeff", "Twall", "gamma"};
     }
+    // ...and the coupled ones of unit TBAF: temperatureCoupledBase::write's and each write()'s own (turbulentTemperature
+    // CoupledBaffleMixedFvPatchScalarField.C:441-470, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:957-990,
+    // humidityTemperatureCoupledMixedFvPatchScalarField.C:762-800, thermalBaffle1DFvPatchScalarField.C:423-440 with
+    // mappedPatchBase::write). None carries state (thermalBaffle1D's qrPrevious is 0 under qr none)
+    const std::vector<std::string> kappaKeys = {"kappaMethod", "kappa", "alpha", "alphaAni", "kappaValue", "alphaValue"};
+    if (d.type == "compressible::turbulentTemperatureCoupledBaffleMixed")
+    {
+        keys = {"Tnbr", "thicknessLayers", "kappaLayers"};
+        keys.insert(keys.end(), kappaKeys.begin(), kappaKeys.end());
+    }
+    if (d.type == "compressible::turbulentTemperatureRadCoupledMixed")
+    {
+        keys = {"Tnbr", "qrNbr", "qr", "thermalInertia", "useImplicit", "verbose", "logInterval", "thicknessLayers",
+                "kappaLayers"};
+        keys.insert(keys.end(), kappaKeys.begin(), kappaKeys.end());
+    }
+    if (d.type == "humidityTemperatureCoupledMixed")
+    {
+        keys = {"p", "U", "rho", "mu", "Tnbr", "qrNbr", "qr", "specie", "thicknessLayers", "kappaLayers"};
+        keys.insert(keys.end(), kappaKeys.begin(), kappaKeys.end());
+    }
+    if (d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
+        || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
+    {
+        keys = {"sampleMode", "sampleRegion", "samplePatch", "coupleGroup", "baffleActivated", "thickness", "qs", "specie",
+                "transport", "thermodynamics", "equationOfState", "qr", "qrRelaxation"};
+    }
     if (keys.empty() || d.sourcePath.empty())
     {
         return;
@@ -1873,6 +1900,55 @@ inline void writeFanPatchEntry(
     os << "    }\n";
 }
 
+// A swirlFanVelocity pair's U entry, in swirlFanVelocityFvPatchField::write's order (swirlFanVelocityFvPatchField.C:253-282
+// over fixedJumpFvPatchField.C:243-271): type and patchType; on the OWNER side its `jump`; `value`, the jump cyclic's
+// evaluate; then the owner's own entries, which the solver formats (swirlFanWriteTail) and hands in as `tail`.
+inline void writeSwirlFanPatchEntry(
+    std::ostream& os,
+    const std::string& name,
+    bool owner,
+    const std::vector<vector>& value,
+    const std::vector<vector>& jump,
+    const std::string* tail)
+{
+    // Field::writeEntry's choice (Field.C:737): `uniform` when every element is equal
+    auto list = [&](const std::vector<vector>& v)
+    {
+        bool same = !v.empty();
+        for (const vector& x : v)
+        {
+            same = same && x.x == v.front().x && x.y == v.front().y && x.z == v.front().z;
+        }
+        if (same)
+        {
+            os << "uniform ";
+            formatFoamValue(os, v.front());
+            os << ";\n";
+        }
+        else
+        {
+            os << "nonuniform " << foamListType(vector{}) << " \n" << v.size() << "\n(\n";
+            writeFoamValues(os, v.data(), v.size(), '\n');
+            os << ")\n;\n";
+        }
+    };
+    os << "    " << name << "\n    {\n";
+    os << "        type            swirlFanVelocity;\n";
+    os << "        patchType       cyclic;\n";
+    if (owner)
+    {
+        os << "        jump            ";
+        list(jump);
+    }
+    os << "        value           ";
+    list(value);
+    if (owner && tail)
+    {
+        os << *tail;
+    }
+    os << "    }\n";
+}
+
 // fixedJump, uniformJump and porousBafflePressure pairs carried by DeviceSimpleSolver (JumpCyclicSpec), in their write()s'
 // order: fixedJumpFvPatchField.C:243-271 (type and patchType; on the OWNER side its `jump`; `value`), then uniformJump's
 // jumpTable on the owner side (uniformJumpFvPatchField.C:128-137), porousBafflePressure's D, I, length and uniformJump on
@@ -1974,6 +2050,9 @@ struct DerivedFieldSpec
     const char* dimensions = nullptr;   // full entry text, e.g. "dimensions      [1 -3 0 0 0 0 0];"
     const char* patchType = nullptr;    // the non-constraint patches' type; null: `calculated` (rDeltaT's is
                                         // extrapolatedCalculated, createRDeltaT.H)
+    // ...and a named patch's own, where the solver keeps the type the field was read with (rhoSimpleFoam's rho from a rho
+    // file: a fixedRho patch is written as fixedRho, fixedRhoFvPatchScalarField.C:118-123); null: none
+    const std::map<std::string, std::string>* patchTypes = nullptr;
 };
 
 // A vol field's template as the writer takes it: the FoamFile header as written in the file, the dimensions line (empty: none) and
@@ -2249,6 +2328,14 @@ inline void writeVolField(
             synth.type = isConstraintPatchType(p.type)
                        ? patchMeshType(p)
                        : (derived ? (derived->patchType ? derived->patchType : "calculated") : "zeroGradient");
+            if (derived && derived->patchTypes && !isConstraintPatchType(p.type))
+            {
+                const auto it = derived->patchTypes->find(p.name);
+                if (it != derived->patchTypes->end())
+                {
+                    synth.type = it->second;
+                }
+            }
             d = &synth;
         }
         const bool coupled = (isCoupledInterfaceType(p.type));
@@ -2284,6 +2371,20 @@ inline void writeVolField(
                 {
                     writeJumpCyclicPatchEntry(out, p.name, *d, !it->second.second.empty(), it->second.first,
                                               it->second.second);
+                    wroteFan = true;
+                }
+            }
+        }
+        // swirlFanVelocity on U (DeviceSimpleSolver::swirlPatchValues hands its value and the owner's jump in the same slot)
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            if (fanEntries && coupled && d->type == "swirlFanVelocity")
+            {
+                const auto it = fanEntries->find(p.name);
+                if (it != fanEntries->end())
+                {
+                    writeSwirlFanPatchEntry(out, p.name, !it->second.second.empty(), it->second.first, it->second.second,
+                                            extra);
                     wroteFan = true;
                 }
             }

@@ -222,6 +222,14 @@ bool isFluxDrivenU(const std::string& t)
         || t == "swirlFlowRateInletVelocity" || t == "fixedNormalInletOutletVelocity";
 }
 
+// the mapped family as this solver runs it on U (rhoCentralMappedBCs.cuh)
+bool isMappedFamilyU(const std::string& t)
+{
+    return t == "mapped" || t == "mappedField" || t == "mappedFlowRate" || t == "outletMappedUniformInlet"
+        || t == "mappedMixed" || t == "mappedMixedField" || t == "mappedFixedInternalValue"
+        || t == "mappedFixedPushedInternalValue" || t == "mappedVelocityFlux" || t == "timeVaryingMappedFixedValue";
+}
+
 bool isAcceptedSharedType(const std::string& field, const std::string& t)
 {
     if (field == "U" && t == "translatingWallVelocity") return true;
@@ -236,6 +244,11 @@ bool isAcceptedSharedType(const std::string& field, const std::string& t)
     // Tw.evaluate() (fixedMeanFvPatchField.C:99-127), made by the CUDA arm at :265 and at the e matrix's construction
     // (rhoCentralStep.cu, updateFixedMeanT); the host reference refuses it
     if (field == "T" && t == "fixedMean") return true;
+    // the mapped family on U and the heat-addition inlet on T, updated by the CUDA arm where rhoCentralFoam updates
+    // their patches (rhoCentralMappedBCs.cuh): U's at :232 and at the viscous U matrix's construction, T's inside
+    // fixedEnergy's Tw.evaluate() at :265 and at the e matrix's construction; the host reference refuses them
+    if (field == "U" && isMappedFamilyU(t)) return true;
+    if (field == "T" && t == "outletMappedUniformInletHeatAddition") return true;
     if (field == "U")
         return t == "noSlip" || t == "movingWallVelocity" || t == "pressureInletOutletVelocity"
             || t == "rotatingWallVelocity" || t == "surfaceNormalFixedValue" || t == "uniformNormalFixedValue"
@@ -303,43 +316,38 @@ std::string refusedSharedType(const std::string& t)
         {"fixedMean", "this solver runs it on T, at fixedEnergy's Tw.evaluate() (the CUDA arm's updateFixedMeanT); on "
                       "p or U the mean re-imposed on the cells at every updateCoeffs (fixedMeanFvPatchField.C:99-127) "
                       "would be an update this solver does not make there"},
-        // The mapped family (unit MAP2). Each samples another patch at every updateCoeffs: on U at rhoCentralFoam.C:232's
-        // U.correctBoundaryConditions() and again in the viscous solve's fvMatrix, before the patches after it are
-        // evaluated, so the inlet reads the outlet's values as the previous evaluation left them. This solver's step
-        // (rhoCentralStep.cu, rhoCentralPatchUpdate.cuh) updates a face from its own patch's data only and carries no
-        // sampler of another patch; the mesh's mappedPatch is refused with these (below, where the mesh is read)
-        {"mapped", "the sampled patch's values re-mapped at every updateCoeffs (mappedFixedValueFvPatchField.C:114-135, "
-                   "mappedPatchFieldBase.C:696-724), at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the "
-                   "viscous solve; this solver's step updates a face from its own patch's data only and samples no "
-                   "other patch"},
-        {"mappedField", "the sampled patch's values re-mapped at every updateCoeffs (mappedFieldFvPatchField.C:167-187), "
-                        "at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the viscous solve; this solver's "
-                        "step samples no other patch"},
-        {"mappedFlowRate", "the sampled patch's flux re-read at every updateCoeffs (mappedFlowRateFvPatchVectorField.C:"
-                           "107-182), at U.correctBoundaryConditions() (rhoCentralFoam.C:232); this solver's step samples "
-                           "no other patch"},
-        {"outletMappedUniformInlet", "the outlet's flux-weighted mean re-read at every updateCoeffs "
-                                     "(outletMappedUniformInletFvPatchField.C:291-419), at the field's "
-                                     "correctBoundaryConditions(); this solver's step samples no other patch"},
-        {"mappedMixed", "refValue the sampled patch's cells and valueFraction its deltaCoeffs' weight at every "
-                        "updateCoeffs (mappedMixedFvPatchField.C:178-230), at U.correctBoundaryConditions() "
-                        "(rhoCentralFoam.C:232) and in the viscous solve; this solver's step samples no other patch"},
-        {"mappedMixedField", "refValue the sampled patch's cells at every updateCoeffs (mappedMixedFieldFvPatchField.C:"
-                             "136-173), at U.correctBoundaryConditions() (rhoCentralFoam.C:232) and in the viscous "
-                             "solve; this solver's step samples no other patch"},
-        {"mappedFixedInternalValue", "the sampled patch's cells written into this patch's cells at every updateCoeffs "
-                                     "(mappedFixedInternalValueFvPatchField.C:98-184), after :227's rhoU solve has set "
-                                     "them; this solver's step samples no other patch and writes no cell from a patch"},
-        {"mappedFixedPushedInternalValue", "its patch values pushed into its cells at every updateCoeffs "
-                                           "(mappedFixedPushedInternalValueFvPatchField.C:98-111), after :227's rhoU "
-                                           "solve has set them; this solver's step writes no cell from a patch"},
-        {"mappedVelocityFlux", "U and phi both copied from the sampled patch at every updateCoeffs "
-                               "(mappedVelocityFluxFixedValueFvPatchField.C:141-229); rhoCentralFoam's phi is the "
-                               "Kurganov-Tadmor flux it rebuilds at :195, and this solver's step samples no other patch"},
-        {"outletMappedUniformInletHeatAddition", "T the outlet's flux-weighted mean plus Q/(sum(phi) Cp) at every "
-                                                 "updateCoeffs (outletMappedUniformInletHeatAdditionFvPatchField.C:"
-                                                 "123-188), through e's Tw.evaluate() at rhoCentralFoam.C:265; this "
-                                                 "solver's step samples no other patch"},
+        // The mapped family (unit MAP2) runs on U and the heat-addition inlet on T (isAcceptedSharedType,
+        // rhoCentralMappedBCs.cuh). On another field each would be updated where that field's patches are, p's at :287 or
+        // T's inside fixedEnergy's Tw.evaluate() at :265, which this port does not wire; the shared factory builds them on
+        // U (and the heat-addition inlet on T) only
+        {"mapped", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T its update "
+                   "(mappedFixedValueFvPatchField.C:114-135) would be made at p.correctBoundaryConditions() (:287) or "
+                   "inside fixedEnergy's Tw.evaluate() (:265), which this port does not wire"},
+        {"mappedField", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T its update "
+                        "(mappedFieldFvPatchField.C:167-187) would be made where that field's patches update, which this "
+                        "port does not wire"},
+        {"mappedFlowRate", "a velocity condition (mappedFlowRateFvPatchVectorField), which this solver runs on U "
+                           "(rhoCentralMappedBCs.cuh)"},
+        {"outletMappedUniformInlet", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T its update "
+                                     "(outletMappedUniformInletFvPatchField.C:291-419) would be made where that field's "
+                                     "patches update, which this port does not wire"},
+        {"mappedMixed", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T its update "
+                        "(mappedMixedFvPatchField.C:178-215) would be made where that field's patches update, which this "
+                        "port does not wire"},
+        {"mappedMixedField", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T its update "
+                             "(mappedMixedFieldFvPatchField.C:136-173) would be made where that field's patches update, "
+                             "which this port does not wire"},
+        {"mappedFixedInternalValue", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T its update and "
+                                     "its write into the patch's cells (mappedFixedInternalValueFvPatchField.C:98-184) "
+                                     "would be made where that field's patches update, which this port does not wire"},
+        {"mappedFixedPushedInternalValue", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T its update "
+                                           "and its write into the patch's cells (mappedFixedPushedInternalValue"
+                                           "FvPatchField.C:98-111) would be made where that field's patches update, which "
+                                           "this port does not wire"},
+        {"mappedVelocityFlux", "a velocity condition (mappedVelocityFluxFixedValueFvPatchField), which this solver runs "
+                               "on U (rhoCentralMappedBCs.cuh)"},
+        {"outletMappedUniformInletHeatAddition", "a temperature condition (thermoTools), which this solver runs on T "
+                                                 "(rhoCentralMappedBCs.cuh)"},
         {"fixedMeanOutletInlet", "its refValue is the cells' values held to an area-weighted mean at every updateCoeffs "
                                  "(fixedMeanOutletInletFvPatchField.C:107-136), on T through mixedEnergy's Tw.evaluate(), "
                                  "which this solver does not update"},
@@ -347,9 +355,10 @@ std::string refusedSharedType(const std::string& t)
                              "(copiedFixedValueFvPatchScalarField.C:95-108), which this solver does not make"},
         {"outletInlet", "this solver switches it on p only (isAcceptedSharedType); on U the start of its faces before "
                         ":218's fvc::grad(U), and on T the mixedEnergy blend on e, are inletOutlet's alone"},
-        {"timeVaryingMappedFixedValue", "the boundary data is interpolated in the run's time at every updateCoeffs "
-                                        "(timeVaryingMappedFixedValueFvPatchField.C:171-190, MappedFile.C:655-757), "
-                                        "which this solver's step does not re-evaluate"},
+        {"timeVaryingMappedFixedValue", "this solver runs it on U only (rhoCentralMappedBCs.cuh); on p or T the "
+                                        "boundary data interpolated in the run's time at every updateCoeffs "
+                                        "(timeVaryingMappedFixedValueFvPatchField.C:171-190) would be made where that "
+                                        "field's patches update, which this port does not wire"},
         // partialSlip and fixedNormalSlip run on U (isAcceptedSharedType); on a scalar they are transforms of p or T whose
         // energy and pressure boundaries this solver does not form
         {"partialSlip", "this solver runs it on U, the slip descriptor of the shared boundary; on p or T it would be a "
@@ -956,16 +965,16 @@ Case readRhoCentralCase(const std::string& caseDir)
     cs.patches = buildPatches(cs.m, cs.g);
     for (const FvPatch& p : cs.patches)
     {
-        // a mapped mesh patch only carries the sampling geometry of the mapped family's conditions, which
-        // refusedSharedType refuses on every field here: name it, rather than call it a coupled patch
-        if (p.type == "mappedPatch" || p.type == "mappedWall")
-            refuse("mesh patch '" + p.name + "' is of type `" + p.type + "`, the sampling geometry of the mapped "
-                   "conditions (mappedPatchBase.C). Their updateCoeffs samples another patch at every "
-                   "correctBoundaryConditions() (rhoCentralFoam.C:232, 265) and this solver's step samples no other "
-                   "patch (rhoCentralControls.cu, refusedSharedType).");
-        if (p.type != "patch" && p.type != "wall" && p.type != "empty" && !isTransformConstraint(p.type))
+        // a mappedPatch is a plain patch carrying the sampling geometry of the mapped family's conditions
+        // (mappedPatchBase.C), which the CUDA arm resolves (rhoCentralMappedBCs.cuh); mappedWall, a wall that does, is
+        // not ported: name it, rather than call it a coupled patch
+        if (p.type == "mappedWall")
+            refuse("mesh patch '" + p.name + "' is of type `mappedWall`, a wall carrying the mapped conditions' sampling "
+                   "geometry (mappedWallPolyPatch.C); this solver runs the mapped family on mappedPatch only.");
+        if (p.type != "patch" && p.type != "wall" && p.type != "empty" && p.type != "mappedPatch"
+            && !isTransformConstraint(p.type))
             refuse("mesh patch '" + p.name + "' is of type `" + p.type + "`. This stage runs patch, wall, empty, "
-                   "symmetryPlane, symmetry and wedge patches; cyclic, cyclicAMI and processor patches are not "
+                   "mappedPatch, symmetryPlane, symmetry and wedge patches; cyclic, cyclicAMI and processor patches are not "
                    "ported: on a coupled face OpenFOAM's directed interpolate(vf, pos|neg) (directionInterpolate.H) "
                    "and the limiters' gradients take the neighbour cell across the pair, and rhoCentralFoam's flux "
                    "assembly (rhoCentralFlux.cu) carries no coupled face (ARCHITECTURE.md sec. 5c).");
@@ -1498,9 +1507,21 @@ Case readRhoCentralCase(const std::string& caseDir)
                        "registers `rho` only.");
             cs.frU = true;
         }
-        if (isFluxDrivenU(Ut) || Ut == "partialSlip" || Ut == "fixedNormalSlip")
+        if (isFluxDrivenU(Ut) || Ut == "partialSlip" || Ut == "fixedNormalSlip" || isMappedFamilyU(Ut))
         {
             cs.deviceOnlyU.push_back(p.name + " (" + Ut + ")");
+        }
+        if (Ttypes[pi] == "outletMappedUniformInletHeatAddition")
+        {
+            cs.deviceOnlyT.push_back(p.name + " (" + Ttypes[pi] + ")");
+        }
+        // the internal-value pair writes U's cells at :232, which an inviscid run's energy reads at :264 (e = rhoE/rho -
+        // 0.5 magSqr(U)); this solver's fused cell update (rhoCentralCellUpdate.cuh) has formed e before :232
+        if (!cs.viscous && (Ut == "mappedFixedInternalValue" || Ut == "mappedFixedPushedInternalValue"))
+        {
+            refuse("U patch '" + p.name + "' is `" + Ut + "` on an inviscid run: its write into the patch's cells at "
+                   "U.correctBoundaryConditions() (rhoCentralFoam.C:232) reaches the energy at :264, which this solver's "
+                   "fused cell update forms before :232. Ported on a viscous run, where the U solve reads the write.");
         }
         cs.turbulentInletU = cs.turbulentInletU || Ut == "turbulentDFSEMInlet" || Ut == "turbulentDigitalFilterInlet"
                           || Ut == "turbulentInlet";
@@ -1568,7 +1589,8 @@ Case readRhoCentralCase(const std::string& caseDir)
                 || Utypes[pi] == "surfaceNormalFixedValue" || isFluxDrivenU(Utypes[pi]) || Utypes[pi] == "partialSlip"
                 || Utypes[pi] == "fixedNormalSlip"
                 || Utypes[pi] == "uniformNormalFixedValue" || Utypes[pi] == "flowRateInletVelocity" || Utypes[pi] == "freestreamVelocity"
-                || ptypes[pi] == "freestreamPressure")
+                || ptypes[pi] == "freestreamPressure" || isMappedFamilyU(Utypes[pi])
+                || Ttypes[pi] == "outletMappedUniformInletHeatAddition")
                 refuse("patch '" + cs.patches[pi].name + "' (U " + Utypes[pi] + ", p " + ptypes[pi] + ") on a moving "
                        "mesh: the value or valueFraction is formed from the patch normals as read; not ported with "
                        "mesh motion.");

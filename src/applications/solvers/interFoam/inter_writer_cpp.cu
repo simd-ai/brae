@@ -1041,6 +1041,7 @@ void volPatch(
     const bool writesPatchType = type == "slip" || type == "turbulentIntensityKineticEnergyInlet"
                               || type == "cyclicACMI" || type == "porousBafflePressure"
                               || type == "fixedJump" || type == "uniformJump" || type == "fan"
+                              || type == "fixedJumpAMI" || type == "uniformJumpAMI" || type == "swirlFanVelocity"
                               || type == "permeableAlphaPressureInletOutletVelocity"
                               || type == "fixedGradient" || type == "mixed" || type == "freestream"
                               || type == "outletInlet" || type == "codedFixedValue" || type == "codedMixed"
@@ -1556,6 +1557,41 @@ void volPatch(
     // porousBafflePressureFvPatchField.C:200-209 over fixedJumpFvPatchField.C:243-271: type, patchType
     // (the file's, else interfaceFieldType() -- cyclic), the OWNER's jump, value, [phi], [rho], D, I,
     // length, uniformJump. relax/jump0/minJump are fixedJump state brae refuses at construction.
+    // swirlFanVelocityFvPatchField::write (swirlFanVelocityFvPatchField.C:253-282): fixedJump's entries (type, patchType,
+    // the OWNER's jump, value; fixedJumpFvPatchField.C:243-271), then on the owner side p, phi and rho where not their
+    // defaults, origin, rpm, fanEff where not 1, and the radii (swirlFanWriteTail). The jump is the one the U hook last
+    // formed (formInterSwirlJump), the value the evaluate that read it.
+    else if (type == "swirlFanVelocity")
+    {
+        if constexpr (std::is_same_v<T, vector>)
+        {
+            const SwirlFanSpec* spec = bc.swirlFanSpec();
+            if (!spec || !bc.coupled())
+            {
+                refuseWrite(field, p, "the template names swirlFanVelocity but the patch object is not a coupled one");
+            }
+            wordEntry(os, 8, "type", type);
+            wordEntry(os, 8, "patchType", leafWord(*pd, "patchType", "cyclic"));
+            if (p.owner)
+            {
+                const std::vector<T>* jump = bc.coupledJump();
+                if (!jump)
+                {
+                    refuseWrite(field, p, "the owner side's patch object carries no jump");
+                }
+                listEntry(os, 8, "jump", *jump, precision);
+            }
+            listEntry(os, 8, "value", value, precision);
+            if (p.owner)
+            {
+                os << swirlFanWriteTail(*spec, precision);
+            }
+        }
+        else
+        {
+            refuseWrite(field, p, "swirlFanVelocity is a vector condition");
+        }
+    }
     else if (type == "porousBafflePressure")
     {
         if (!bc.isPorousBafflePressure())
@@ -1615,9 +1651,13 @@ void volPatch(
     }
     // fixedJumpFvPatchField.C:243-271: type, patchType (the file's, else cyclic), the OWNER's jump, value; uniformJump's
     // write adds the owner's jumpTable (uniformJumpFvPatchField.C:128-137), echoed token for token from the start file's
-    // entry (it does not change in a run). relax/jump0/minJump are refused at construction.
-    else if (type == "fixedJump" || type == "uniformJump" || type == "fan")
+    // entry (it does not change in a run). relax/jump0/minJump are refused at construction. fixedJumpAMI and
+    // uniformJumpAMI write the same entries over a cyclicAMI (fixedJumpAMIFvPatchField.C:163-175,
+    // uniformJumpAMIFvPatchField.C:124-132), patchType cyclicAMI.
+    else if (type == "fixedJump" || type == "uniformJump" || type == "fan" || type == "fixedJumpAMI"
+             || type == "uniformJumpAMI")
     {
+        const bool overAmi = type == "fixedJumpAMI" || type == "uniformJumpAMI";
         if (!(type == "fan" ? bc.fanCurve() != nullptr : bc.jumpSpec() != nullptr) || !bc.coupled())
         {
             refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
@@ -1631,7 +1671,7 @@ void volPatch(
             refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
         }
         wordEntry(os, 8, "type", type);
-        wordEntry(os, 8, "patchType", leafWord(*pd, "patchType", "cyclic"));
+        wordEntry(os, 8, "patchType", leafWord(*pd, "patchType", overAmi ? "cyclicAMI" : "cyclic"));
         if (p.owner)
         {
             const std::vector<T>* jump = bc.coupledJump();
@@ -1644,7 +1684,7 @@ void volPatch(
         listEntry(os, 8, "value", value, precision);
         // fanFvPatchField::write (fanFvPatchField.C:196-210): uniformJump's, then [phi], [rho], mode. The jumpTable token
         // for token, with the jumpTableCoeffs sub-dictionary OpenFOAM writes a table into (`jumpTable table;`)
-        if ((type == "uniformJump" || type == "fan") && p.owner)
+        if ((type == "uniformJump" || type == "fan" || type == "uniformJumpAMI") && p.owner)
         {
             const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
             if (!toks)

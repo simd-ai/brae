@@ -51,6 +51,9 @@ struct PatchInfo
     std::string mappedSampleRegion;
     std::string mappedSamplePatch;
     std::string mappedOffsetMode;
+    // ...and the patch group whose other patch it samples where it names no samplePatch (coupleGroupIdentifier,
+    // mappedPatchBaseI.H:42-90): createBaffles writes it on a mappedWall pair
+    std::string mappedCoupleGroup;
     vector      mappedOffset{0, 0, 0};
     bool        hasMappedOffset = false;
     std::string mappedOther;
@@ -174,6 +177,14 @@ public:
     const std::vector<label>&     owner()       const { return owner_; }
     const std::vector<label>&     neighbour()   const { return neighbour_; }
     const std::vector<PatchInfo>& patches()     const { return patches_; }
+    // Run patch i as `type`, keeping the boundary file's name in meshType (as readCyclicAlias does for a cyclic's
+    // aliases): a driver that runs a mappedWall as the wall it derives from (mappedWallPolyPatch is a wallPolyPatch)
+    void runPatchAs(
+        std::size_t i,
+        const std::string& type)
+    {
+        patches_.at(i).type = type;
+    }
 
     label faceSize(label f)  const { return faceOffsets_[f + 1] - faceOffsets_[f]; }
     label faceVert(label f, label k) const { return faceVerts_[faceOffsets_[f] + k]; }

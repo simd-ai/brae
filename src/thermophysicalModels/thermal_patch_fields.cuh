@@ -19,6 +19,20 @@
 //   inletOutletTotalTemperature       inletOutlet, the same refValue, valueFraction neg(phi)
 //                                     (inletOutletTotalTemperatureFvPatchScalarField.C:159-182)
 //
+// and the coupled ones (unit TBAF), each sampling the other patch of a baffle pair in the same mesh through
+// mappedPatchBase (nearestPatchFace; the driver resolves the pair and the face map):
+//
+//   compressible::turbulentTemperatureCoupledBaffleMixed   mixed, refValue the neighbour's cells, valueFraction
+//                                     nbrKDelta/(nbrKDelta + myKDelta), solid layers in kappa (turbulentTemperatureCoupled
+//                                     BaffleMixedFvPatchScalarField.C:263-403)
+//   compressible::turbulentTemperatureRadCoupledMixed      the same with the layers in KDeltaC and no radiation (turbulent
+//                                     TemperatureRadCoupledMixedFvPatchScalarField.C:447-666)
+//   humidityTemperatureCoupledMixed   without a mode: a conjugate wall, layers on this side's KDelta (humidityTemperature
+//                                     CoupledMixedFvPatchScalarField.C:420-732)
+//   compressible::thermalBaffle1D<hConstSolidThermoPhysics>, <hPowerSolidThermoPhysics>   a 1-D solid between the pair,
+//                                     its kappa at the mean of the two walls' T (thermalBaffle1DFvPatchScalarField.C:
+//                                     190-420)
+//
 // The driver hands in what OpenFOAM's updateCoeffs reads at the point it runs (ThermalPatchInputs) and applies the
 // coefficients in its own energy boundary. readThermalPatch reads each condition's own entry again from the field file
 // (the shared reader keeps no slot for them) and refuses by name what is not carried.
@@ -44,8 +58,18 @@ enum class ThermalPatchKind : int
     lumpedMass,
     totalFlowRate,
     totalTemperature,
-    inletOutletTotalTemperature
+    inletOutletTotalTemperature,
+    coupledBaffle,
+    radCoupled,
+    humidityCoupled,
+    baffle1D
 };
+
+inline bool isCoupledThermalKind(ThermalPatchKind k)
+{
+    return k == ThermalPatchKind::coupledBaffle || k == ThermalPatchKind::radCoupled
+        || k == ThermalPatchKind::humidityCoupled || k == ThermalPatchKind::baffle1D;
+}
 
 // what temperatureCoupledBase::kappa(Tp) returns (temperatureCoupledBase.C:258-416): the turbulence model's kappaEff for
 // fluidThermo (:268-282), the kappaValue PatchFunction1 for function (:397-402)
@@ -83,6 +107,33 @@ struct ThermalPatch
     // time index it was last moved at (curTimeIndex_, :155-158, :209)
     std::vector<scalar> Tp;
     long                timeIndex = -1;
+    // the coupled conditions: this patch's index in the mesh, how it names its neighbour (thermalBaffle1D: from its own
+    // entry; the others from the mesh patch's mappedPatchBase), and, once the driver has resolved the pair, the
+    // neighbour's entry in the driver's list, its first face in the flat boundary arrays and its face count, the
+    // neighbour face each face samples (nearestPatchFace), and where the neighbour's face cells start in the solver's
+    // gathered cells (DeviceSimpleSolver::setThermalPatches)
+    label               patchIndex = -1;
+    std::string         samplePatch;
+    std::string         sampleRegion;
+    std::string         coupleGroup;
+    label               nbrThermal = -1;
+    label               nbrPatchIndex = -1;
+    label               nbrOffset = 0;
+    label               nbrFaces = 0;
+    std::vector<label>  nbrMap;
+    label               nbrCellOff = 0;
+    std::vector<scalar> thicknessLayers;   // the solid layers (scalarLists)
+    std::vector<scalar> kappaLayers;
+    // thermalBaffle1D: the owner (the lower patch index, :190-198) holds the solid, its thickness and qs; the other side's
+    // are the owner's, mapped (:201-291, set by the driver)
+    bool                owner = false;
+    bool                solidGiven = false;   // the entry carries the solid's sub-dictionaries
+    std::vector<scalar> thickness;
+    std::vector<scalar> qs;
+    bool                solidPower = false;   // hPower: exponentialSolidTransport, else constIsoSolidTransport
+    scalar              solidKappa = 0;       // kappa, or kappa0
+    scalar              solidN0 = 0;
+    scalar              solidTref = 0;
 };
 
 // The inputs updateCoeffs reads, per face of the patch, as they stand where the driver's energy assembly runs it
@@ -105,6 +156,13 @@ struct ThermalPatchInputs
     const scalar* magSf = nullptr;
     scalar        deltaT = 0;
     long          timeIndex = 0;
+    // the coupled conditions: the neighbour (its entry), and its face cells' T, alphaEff, deltaCoeffs and T patch values
+    // as they stand at this update, each already mapped onto this patch's faces (value i = the neighbour's at nbrMap[i])
+    const ThermalPatch* nbr = nullptr;
+    const scalar* TcNbr = nullptr;
+    const scalar* alphaEffNbr = nullptr;
+    const scalar* deltaCoeffsNbr = nullptr;
+    const scalar* TbNbr = nullptr;
 };
 
 // The coefficients in T (mixedEnergy turns them into he's, mixedEnergyFvPatchScalarField.C:118-129), or, for
@@ -301,6 +359,12 @@ inline std::vector<scalar> thermalScalarList(
     bool inList = false;
     for (const std::string& t : *v)
     {
+        // OpenFOAM writes a scalarList entry with its type ahead of the count, `List<scalar> 1(0.02)` (ListIO.C:210-290
+        // reads either); a restart reads the written form
+        if (!inList && declared < 0 && t == "List<scalar>")
+        {
+            continue;
+        }
         if (t == "(")
         {
             inList = true;
@@ -366,6 +430,204 @@ inline void readThermalKappa(
                              "directionalSolidThermo, lookup, function (temperatureCoupledBase.C:42-49).");
 }
 
+// The solid layers of a coupled condition: thicknessLayers and, with it, kappaLayers (readIfPresent then readEntry,
+// turbulentTemperatureCoupledBaffleMixedFvPatchScalarField.C:126-130 and its two siblings); the single PatchFunction1 layer
+// (thicknessLayer, kappaLayer) is not carried
+inline void readThermalLayers(
+    ThermalPatch& tp,
+    const FoamDict& e,
+    const std::string& who)
+{
+    if (thermalEntry(e, "thicknessLayer") || thermalEntry(e, "kappaLayer"))
+    {
+        throw std::runtime_error(who + "a single layer as a PatchFunction1 (thicknessLayer, kappaLayer) is not carried; "
+                                 "brae takes the scalarLists thicknessLayers and kappaLayers.");
+    }
+    if (!thermalEntry(e, "thicknessLayers"))
+    {
+        return;
+    }
+    tp.thicknessLayers = thermalScalarList(e, "thicknessLayers", who);
+    tp.kappaLayers = thermalScalarList(e, "kappaLayers", who);
+    // OpenFOAM indexes kappaLayers by thicknessLayers' index without checking
+    if (tp.thicknessLayers.size() != tp.kappaLayers.size())
+    {
+        throw std::runtime_error(who + "thicknessLayers has " + std::to_string(tp.thicknessLayers.size())
+                                 + " entries and kappaLayers " + std::to_string(tp.kappaLayers.size())
+                                 + "; OpenFOAM reads kappaLayers at every thicknessLayers index.");
+    }
+}
+
+// A word entry this solver has one value for
+inline void thermalRequireWord(
+    const FoamDict& e,
+    const std::string& key,
+    const std::string& def,
+    const std::string& who)
+{
+    const std::string v = thermalWordOr(e, key, def);
+    if (v != def)
+    {
+        throw std::runtime_error(who + "it names " + key + " `" + v + "`; brae carries `" + def + "` here.");
+    }
+}
+
+// The coupled conditions' own entries (unit TBAF). The pair itself is resolved by the driver, which has the mesh.
+inline void readThermalCoupledPatch(
+    ThermalPatch& tp,
+    const PatchFieldData<scalar>& d,
+    const FoamDict& e,
+    const std::string& who)
+{
+    // a radiative flux needs a radiation model, which these solvers do not carry (OpenFOAM stops looking the field up)
+    const auto noRadiation = [&](const char* key)
+    {
+        const std::string q = thermalWordOr(e, key, "none");
+        if (q != "none")
+        {
+            throw std::runtime_error(who + "it adds the radiative flux `" + q + "` (" + key + "), which no radiation model "
+                                     "of this solver provides; brae carries " + key + " none.");
+        }
+    };
+    if (d.type == "compressible::turbulentTemperatureCoupledBaffleMixed")
+    {
+        tp.kind = ThermalPatchKind::coupledBaffle;
+        readThermalKappa(tp, e, who);
+        // Tnbr is required (dict.get<word>, :107)
+        const std::vector<std::string>* tn = thermalEntry(e, "Tnbr");
+        if (!tn || tn->size() != 1)
+        {
+            throw std::runtime_error(who + "Required entry 'Tnbr' missing (turbulentTemperatureCoupledBaffleMixedFvPatch"
+                                     "ScalarField.C:107).");
+        }
+        thermalRequireWord(e, "Tnbr", "T", who);
+        readThermalLayers(tp, e, who);
+        return;
+    }
+    if (d.type == "compressible::turbulentTemperatureRadCoupledMixed")
+    {
+        tp.kind = ThermalPatchKind::radCoupled;
+        readThermalKappa(tp, e, who);
+        thermalRequireWord(e, "Tnbr", "T", who);
+        noRadiation("qr");
+        noRadiation("qrNbr");
+        // thermalInertia takes T's old time and the thermo's Cp and rho on both sides (:569-644); useImplicit couples the
+        // pair in one matrix (:653-662); verbose and logInterval write their own log (:668-776)
+        const std::string inertia = thermalWordOr(e, "thermalInertia", "false");
+        if (inertia != "false" && inertia != "off" && inertia != "no" && inertia != "n" && inertia != "none")
+        {
+            throw std::runtime_error(who + "thermalInertia `" + inertia + "` (turbulentTemperatureRadCoupledMixedFvPatch"
+                                     "ScalarField.C:569-644) is not carried; brae carries thermalInertia false.");
+        }
+        const std::string implicit = thermalWordOr(e, "useImplicit", "false");
+        if (implicit != "false" && implicit != "off" && implicit != "no" && implicit != "n" && implicit != "none")
+        {
+            throw std::runtime_error(who + "useImplicit `" + implicit + "` assembles the pair in one coupled energy matrix "
+                                     "(:653-662), which brae does not; it carries useImplicit false.");
+        }
+        const std::string verbose = thermalWordOr(e, "verbose", "false");
+        if (verbose != "false" && verbose != "off" && verbose != "no" && verbose != "n" && verbose != "none")
+        {
+            throw std::runtime_error(who + "verbose `" + verbose + "` writes the patch's heat balance to a log "
+                                     "(:668-776), which brae does not write.");
+        }
+        if (thermalScalarOr(e, "logInterval", -1, who) > 0)
+        {
+            throw std::runtime_error(who + "logInterval > 0 writes the patch's heat balance to a log (:668-776), which "
+                                     "brae does not write.");
+        }
+        readThermalLayers(tp, e, who);
+        return;
+    }
+    if (d.type == "humidityTemperatureCoupledMixed")
+    {
+        tp.kind = ThermalPatchKind::humidityCoupled;
+        readThermalKappa(tp, e, who);
+        thermalRequireWord(e, "Tnbr", "T", who);
+        noRadiation("qr");
+        noRadiation("qrNbr");
+        // a mode makes the side a fluid with a liquid film (:254-305). constantMass reads its film density from the
+        // entry `rho`, a scalarField (:272), which the constructor has already read as the density field's NAME
+        // (getOrDefault<word>("rho", "rho"), :219): OpenFOAM v2412 stops there, "Entry 'rho' has 1 excess tokens in
+        // stream" (MEASURED, local OpenFOAM on the bc_rows rho fixture). The condensing modes look up the specie's mass
+        // fraction field and a liquidProperties (:279-305, :505-515), which a pureMixture thermo has not
+        const std::string mode = thermalWordOr(e, "mode", "");
+        if (!mode.empty())
+        {
+            throw std::runtime_error(who + "mode `" + mode + "` makes this side a fluid with a liquid film (humidity"
+                                     "TemperatureCoupledMixedFvPatchScalarField.C:254-305): constantMass stops OpenFOAM "
+                                     "v2412 at construction (its film density `rho` is read as a word first, :219, then "
+                                     "as a scalarField, :272), and the condensing modes need the specie's mass fraction "
+                                     "and a liquid this solver's thermo does not carry. brae carries the condition "
+                                     "without a mode.");
+        }
+        readThermalLayers(tp, e, who);
+        return;
+    }
+    // thermalBaffle1D: its own mappedPatchBase (NEARESTPATCHFACE, the entry's sampleRegion, samplePatch and coupleGroup,
+    // no offset, mappedPatchBase.C:1424-1494), the solid from the owner's entry
+    tp.kind = ThermalPatchKind::baffle1D;
+    tp.solidPower = d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>";
+    const std::string activated = thermalWordOr(e, "baffleActivated", "true");
+    if (activated != "true" && activated != "on" && activated != "yes" && activated != "y")
+    {
+        throw std::runtime_error(who + "baffleActivated `" + activated + "` leaves the patch at its constructed "
+                                 "coefficients (:345-416 skipped); brae carries an active baffle.");
+    }
+    noRadiation("qr");
+    tp.sampleRegion = thermalWordOr(e, "sampleRegion", "");
+    tp.samplePatch = thermalWordOr(e, "samplePatch", "");
+    tp.coupleGroup = thermalWordOr(e, "coupleGroup", "");
+    if (thermalEntry(e, "thickness"))
+    {
+        tp.thickness = thermalFieldEntry(e, "thickness", tp.nFaces, who, false);
+    }
+    tp.qs = thermalEntry(e, "qs") ? thermalFieldEntry(e, "qs", tp.nFaces, who, false)
+                                  : std::vector<scalar>(static_cast<std::size_t>(tp.nFaces), scalar(0));
+    // the solid (solidType(solidDict_), :205): specie, the thermodynamics, rhoConst and the transport, each required
+    // where OpenFOAM constructs it; only the transport's kappa enters updateCoeffs (:381-384). On the non-owner side
+    // OpenFOAM never constructs it (it asks the owner, :210-222), so the entries are read on whichever side gives them
+    const FoamDict* tr = e.subDict("transport");
+    if (!tr)
+    {
+        return;
+    }
+    const std::string where = tp.solidPower ? "exponentialSolidTransport.C:40-42" : "constIsoSolidTransport.C";
+    if (tp.solidPower)
+    {
+        tp.solidKappa = requiredScalarEntry(*tr, "kappa0", who + "transport: ", where);
+        tp.solidN0 = requiredScalarEntry(*tr, "n0", who + "transport: ", where);
+        tp.solidTref = requiredScalarEntry(*tr, "Tref", who + "transport: ", where);
+    }
+    else
+    {
+        tp.solidKappa = requiredScalarEntry(*tr, "kappa", who + "transport: ", where);
+    }
+    const FoamDict* sp = e.subDict("specie");
+    const FoamDict* th = e.subDict("thermodynamics");
+    const FoamDict* eos = e.subDict("equationOfState");
+    if (!sp || !th || !eos)
+    {
+        throw std::runtime_error(who + "the solid needs its specie, thermodynamics and equationOfState sub-dictionaries "
+                                 "beside transport, which OpenFOAM constructs it from (solidType(solidDict_), "
+                                 "thermalBaffle1DFvPatchScalarField.C:205).");
+    }
+    (void)requiredScalarEntry(*sp, "molWeight", who + "specie: ", "specie.C");
+    (void)requiredScalarEntry(*eos, "rho", who + "equationOfState: ", "rhoConst.C");
+    (void)requiredScalarEntry(*th, "Hf", who + "thermodynamics: ", tp.solidPower ? "hPowerThermo.C" : "hConstThermo.C");
+    if (tp.solidPower)
+    {
+        (void)requiredScalarEntry(*th, "C0", who + "thermodynamics: ", "hPowerThermo.C");
+        (void)requiredScalarEntry(*th, "n0", who + "thermodynamics: ", "hPowerThermo.C");
+        (void)requiredScalarEntry(*th, "Tref", who + "thermodynamics: ", "hPowerThermo.C");
+    }
+    else
+    {
+        (void)requiredScalarEntry(*th, "Cp", who + "thermodynamics: ", "hConstThermo.C");
+    }
+    tp.solidGiven = true;
+}
+
 // The condition's own entry, read again from the field file it came from. `value` is the patch's value as built (the
 // file's, held until the first update), which lumpedMassWallTemperature starts its wall temperature from.
 inline ThermalPatch readThermalPatch(
@@ -385,6 +647,11 @@ inline ThermalPatch readThermalPatch(
     {
         throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
                                  + std::to_string(p.size) + " faces.");
+    }
+    if (isThermalCouplingType(d.type))
+    {
+        readThermalCoupledPatch(tp, d, e, who);
+        return tp;
     }
     // radiation: these solvers carry no radiation model, so no qr field exists, and OpenFOAM's lookupPatchField of it stops
     // the run (externalWallHeatFluxTemperatureFvPatchScalarField.C:313-322)
@@ -540,6 +807,41 @@ inline scalar thermalKappa(
         return tp.kappaValue[i];
     }
     return in.Cp*(in.alphaEff[i]/in.CpByCpv);
+}
+
+// The neighbour's kappa (nbrField.kappa(...), temperatureCoupledBase.C:258-416) at this patch's face i: its own method,
+// at the neighbour face nbrMap[i]
+inline scalar thermalKappaNbr(
+    const ThermalPatch& tp,
+    const ThermalPatchInputs& in,
+    std::size_t i)
+{
+    if (in.nbr->kappaMethod == ThermalKappaMethod::function)
+    {
+        return in.nbr->kappaValue[static_cast<std::size_t>(tp.nbrMap[i])];
+    }
+    return in.Cp*(in.alphaEffNbr[i]/in.CpByCpv);
+}
+
+// turbulentTemperatureCoupledBaffleMixed::kappa (:263-302): kappa, its KDelta made harmonic with the side's layers
+inline scalar thermalKappaLayered(
+    scalar k,
+    scalar dc,
+    const std::vector<scalar>& thicknessLayers,
+    const std::vector<scalar>& kappaLayers)
+{
+    if (thicknessLayers.empty())
+    {
+        return k;
+    }
+    scalar KDelta = k*dc;
+    KDelta = 1.0/KDelta;
+    for (std::size_t l = 0; l < thicknessLayers.size(); ++l)
+    {
+        KDelta += thicknessLayers[l]/kappaLayers[l];
+    }
+    KDelta = 1.0/KDelta;
+    return KDelta/dc;
 }
 
 // updateCoeffs, the arithmetic of each condition in OpenFOAM's operation order. CONTROL controlSkipLayers drops the
@@ -717,7 +1019,130 @@ inline void thermalPatchCoeffs(
             }
             break;
         }
+        case ThermalPatchKind::coupledBaffle:
+        {
+            // turbulentTemperatureCoupledBaffleMixedFvPatchScalarField.C:322-374: myKDelta = kappa(Tp) deltaCoeffs, the
+            // neighbour's KDelta its own layered kappa times its deltaCoeffs, both mapped; refValue the neighbour's cells,
+            // refGrad 0. CONTROL BRAE_CONTROL_THERMAL_NO_LAYERS=1: the layers dropped on both sides
+            static const bool skipLayers = std::getenv("BRAE_CONTROL_THERMAL_NO_LAYERS") != nullptr;
+            const std::vector<scalar> none;
+            const std::vector<scalar>& tl = skipLayers ? none : tp.thicknessLayers;
+            const std::vector<scalar>& tlN = skipLayers ? none : in.nbr->thicknessLayers;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar kappaTp = thermalKappaLayered(thermalKappa(tp, in, i), in.deltaCoeffs[i], tl,
+                                                           tp.kappaLayers);
+                const scalar myKDelta = kappaTp*in.deltaCoeffs[i];
+                const scalar kNbr = thermalKappaLayered(thermalKappaNbr(tp, in, i), in.deltaCoeffsNbr[i], tlN,
+                                                        in.nbr->kappaLayers);
+                const scalar nbrKDelta = kNbr*in.deltaCoeffsNbr[i];
+                out.refValue[i] = in.TcNbr[i];
+                out.refGrad[i] = 0;
+                out.valueFraction[i] = nbrKDelta/(nbrKDelta + myKDelta);
+            }
+            break;
+        }
+        case ThermalPatchKind::radCoupled:
+        {
+            // turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:467-651, thermalInertia off, qr and qrNbr none:
+            // KDeltaC GREAT without layers, else 1/(sum thickness/kappa + SMALL); alpha = kappaTp (1 + KDeltaNbr/KDeltaC)
+            // deltaCoeffs; valueFraction KDeltaNbr/(KDeltaNbr + alpha), refValue the neighbour's cells, refGrad
+            // (qr + qrNbr)/kappaTp. CONTROL BRAE_CONTROL_THERMAL_NO_LAYERS=1: KDeltaC GREAT
+            static const bool skipLayers = std::getenv("BRAE_CONTROL_THERMAL_NO_LAYERS") != nullptr;
+            const scalar GREAT = 1.0e+15;
+            scalar KDeltaC = GREAT;
+            if (!tp.thicknessLayers.empty() && !skipLayers)
+            {
+                KDeltaC = 0.0;
+                for (std::size_t l = 0; l < tp.thicknessLayers.size(); ++l)
+                {
+                    KDeltaC += tp.thicknessLayers[l]/tp.kappaLayers[l];
+                }
+                KDeltaC = 1.0/(KDeltaC + SMALL);
+            }
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar kappaTp = thermalKappa(tp, in, i);
+                const scalar KDeltaNbr = thermalKappaNbr(tp, in, i)*in.deltaCoeffsNbr[i];
+                const scalar alpha = kappaTp*(1 + KDeltaNbr/KDeltaC)*in.deltaCoeffs[i];
+                out.valueFraction[i] = KDeltaNbr/(KDeltaNbr + alpha);
+                out.refValue[i] = in.TcNbr[i];
+                out.refGrad[i] = (scalar(0) + scalar(0))/kappaTp;
+            }
+            break;
+        }
+        case ThermalPatchKind::humidityCoupled:
+        {
+            // humidityTemperatureCoupledMixedFvPatchScalarField.C:446-730, neither side a fluid (no mode): mpCpdt and dmHfg
+            // are the neighbour's and this side's zeros (:695-705), qr and qrNbr none. myKDelta = K deltaCoeffs, harmonic
+            // with this side's layers only; alpha = KDeltaNbr + mpCpdt - (qr + qrNbr)/Tp; refGrad stays the constructor's
+            // 0. TpOld enters only times mpCpdt. CONTROL BRAE_CONTROL_THERMAL_NO_LAYERS=1: the layers dropped
+            static const bool skipLayers = std::getenv("BRAE_CONTROL_THERMAL_NO_LAYERS") != nullptr;
+            const scalar mpCpdt = scalar(0) + scalar(0);
+            const scalar dmHfg = scalar(0) + scalar(0);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar K = thermalKappa(tp, in, i);
+                const scalar KDeltaNbr = thermalKappaNbr(tp, in, i)*in.deltaCoeffsNbr[i];
+                scalar myKDelta = K*in.deltaCoeffs[i];
+                if (!tp.thicknessLayers.empty() && !skipLayers)
+                {
+                    myKDelta = 1.0/myKDelta;
+                    for (std::size_t l = 0; l < tp.thicknessLayers.size(); ++l)
+                    {
+                        myKDelta += tp.thicknessLayers[l]/tp.kappaLayers[l];
+                    }
+                    myKDelta = 1.0/myKDelta;
+                }
+                const scalar Tp = in.Tb[i];
+                const scalar TpOld = in.Tb[i];
+                const scalar alpha = KDeltaNbr + mpCpdt - (scalar(0) + scalar(0))/Tp;
+                out.valueFraction[i] = alpha/(alpha + myKDelta);
+                out.refValue[i] = (KDeltaNbr*in.TcNbr[i] + mpCpdt*TpOld + dmHfg)/alpha;
+                out.refGrad[i] = 0;
+            }
+            break;
+        }
+        case ThermalPatchKind::baffle1D:
+        {
+            // thermalBaffle1DFvPatchScalarField.C:356-396, qr none: myKDelta = deltaCoeffs kappaEff, the neighbour's T on
+            // its patch as it stands (its evaluate this assembly where it comes first, :378-380), the solid's kappa at
+            // the walls' mean, KDeltaSolid = kappas/thickness; valueFraction alpha/(alpha + myKDelta), refValue
+            // (KDeltaSolid nbrTp + qs/2)/alpha, alpha = KDeltaSolid - qr/Tp. refGrad stays the constructor's 0
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar kappaw = thermalKappa(tp, in, i);
+                const scalar Tp = in.Tb[i];
+                const scalar myKDelta = in.deltaCoeffs[i]*kappaw;
+                const scalar nbrTp = in.TbNbr[i];
+                const scalar Tm = (Tp + nbrTp)/2.0;
+                const scalar kappas = tp.solidPower ? tp.solidKappa*std::pow(Tm/tp.solidTref, tp.solidN0) : tp.solidKappa;
+                const scalar KDeltaSolid = kappas/tp.thickness[i];
+                const scalar alpha = KDeltaSolid - scalar(0)/Tp;
+                out.valueFraction[i] = alpha/(alpha + myKDelta);
+                out.refValue[i] = (KDeltaSolid*nbrTp + tp.qs[i]/2.0)/alpha;
+                out.refGrad[i] = 0;
+            }
+            break;
+        }
     }
+}
+
+// mixedFvPatchField::evaluate (mixedFvPatchField.C:231-247): lerp(patchInternalField + refGrad/deltaCoeffs, refValue,
+// valueFraction), lerp(a, b, t) = (1 - t) a + t b (Scalar.H:326-329). The T a later patch of the same assembly reads
+// from this one (thermalBaffle1D's nbrTp)
+inline std::vector<scalar> thermalEvaluate(
+    const ThermalPatchCoeffs& c,
+    const ThermalPatchInputs& in,
+    std::size_t n)
+{
+    std::vector<scalar> v(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const scalar a = in.Tc[i] + c.refGrad[i]/in.deltaCoeffs[i];
+        v[i] = (scalar(1) - c.valueFraction[i])*a + c.valueFraction[i]*c.refValue[i];
+    }
+    return v;
 }
 
 } // namespace brae

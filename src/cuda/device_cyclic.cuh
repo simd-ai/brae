@@ -149,6 +149,18 @@ struct DeviceCyclic
     bool rotational = false;
     DeviceBuffer<scalar> fT;                    // 9*n packed: fT[(3*i+j)*n + face]
     DeviceBuffer<scalar> ifCoeffC[3];
+    // A JUMP ON U (swirlFanVelocity, a vector fixedJump): per face and component, the jump each side subtracts from
+    // its neighbour value, jumpCyclicFvPatchField::patchNeighbourField's jf -- the owner's jump on the owner's faces,
+    // negated on the other side's (jumpCyclicFvPatchField.C:95-128). Empty (uJumpOn false) on every mesh without one.
+    // The gradients of U read it (deviceGradU, deviceCellLimitGradU, the linearUpwind gradient); the momentum
+    // predictor's and H's boundary sources do not, which DeviceSimpleSolver and interFoam's device loop refuse wherever
+    // the jump has a solved component (their swirlFanVelocity set-ups).
+    bool uJumpOn = false;
+    DeviceBuffer<scalar> uJump[3];
+    const DeviceBuffer<scalar>* uJumpCmpt(int c) const
+    {
+        return uJumpOn ? &uJump[c] : nullptr;
+    }
     bool empty() const { return n == 0; }
 };
 
@@ -450,7 +462,9 @@ inline void refreshDeviceCyclicAreas(
 
 // THE MATRIX VIEW WITH THE PAIR'S OFF-DIAGONAL, in whichever form the pair has: one neighbour cell per
 // face (deviceAmul's cyclic term) or the AMI's weighted stencil (its AMI term, cyclicAMIFvPatchField::
-// updateInterfaceMatrix). A jump across an AMI is not ported: refused by name.
+// updateInterfaceMatrix). A jump rides with either: per face, already signed, subtracted from the stencil's
+// interpolated value when the operand is the field (jumpCyclicAMIFvPatchFields.C:63-86, DeviceLduView::amiJump);
+// a cyclic's face holds one slot of weight 1 in the stencil, so it takes its own jump the same way.
 inline DeviceLduView deviceLduViewPair(
     const DeviceMesh& dm,
     const DeviceBuffer<scalar>& diag,
@@ -472,14 +486,9 @@ inline DeviceLduView deviceLduViewPair(
         one.nPairRanks = cyc.ownerPasses();
         return one;
     }
-    if (cycJump)
-    {
-        throw std::runtime_error(
-            "brae device: a jump condition (fixedJump, porousBafflePressure) on a mesh that carries a "
-            "cyclicAMI pair. The device applies a jump across a one-to-one pair only.");
-    }
     DeviceLduView v = deviceLduViewAmi(dm, diag, upper, lower, cyc.n, cyc.ownCell.data(), cyc.stOff.data(),
                                        cyc.stCell.data(), cyc.stW.data(), ifc);
+    v.amiJump = cycJump;
     v.pairRank = cyc.ownerRank();
     v.nPairRanks = cyc.ownerPasses();
     return v;
