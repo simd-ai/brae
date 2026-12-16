@@ -176,9 +176,15 @@ struct JumpCyclicSpec
     scalar              I = 0;
     scalar              length = 0;
     bool                uniformJump = false;
+    // fixedJumpAMI or uniformJumpAMI (Fixed or Uniform): the same jump over a cyclicAMI pair (jumpCyclicAMIFvPatchField)
+    bool                ami = false;
 
     const char* typeName() const
     {
+        if (ami)
+        {
+            return kind == Kind::Fixed ? "fixedJumpAMI" : "uniformJumpAMI";
+        }
         return kind == Kind::Fixed ? "fixedJump" : kind == Kind::Uniform ? "uniformJump" : "porousBafflePressure";
     }
 };
@@ -8481,10 +8487,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         "fixedInternalValue",
         // the velocity-based rough and atmospheric wall nuts (NutWallLawPatchField), and the tabulated one, refused by name
         "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutTabulatedWallFunction",
-        // the jump cyclics of unit U03 beside fan and porousBafflePressure (JumpCyclicSpec)
-        "fixedJump", "uniformJump",
+        // the jump cyclics of unit U03 beside fan and porousBafflePressure (JumpCyclicSpec), and the two over a cyclicAMI pair
+        "fixedJump", "uniformJump", "fixedJumpAMI", "uniformJumpAMI",
         // ...and the ones refused by name (patchFieldTypesAlwaysRefused)
-        "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
+        "swirlFanVelocity", "activeBaffleVelocity", "activePressureForceBaffleVelocity",
         // the mapped family beside `mapped` (unit U04), on U
         "mappedField", "mappedFlowRate", "outletMappedUniformInlet",
         // the thermal conditions on T (unit U09), built only where a driver recomputes them (thermalPatchesCarried);
@@ -8516,7 +8522,7 @@ inline const std::vector<std::string>& patchFieldTypesAlwaysRefused()
 {
     static const std::vector<std::string> names = {"compressible::externalWallHeatFluxTemperature",
                                                    "freeSurfacePressure", "freeSurfaceVelocity",
-                                                   "fixedJumpAMI", "uniformJumpAMI", "swirlFanVelocity",
+                                                   "swirlFanVelocity",
                                                    "activeBaffleVelocity", "activePressureForceBaffleVelocity",
                                                    "compressible::thermalBaffle1D<hConstSolidThermoPhysics>",
                                                    "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>",
@@ -9513,13 +9519,88 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             throw std::runtime_error("brae: fan on patch " + p.name + " is ported for a SCALAR field (p) only.");
         }
     }
-    // The jump cyclics no driver carries, refused by name with the reason
+    // fixedJumpAMI and uniformJumpAMI (jumpCyclicAMIFvPatchField): a jump cyclic over a cyclicAMI pair, carried on p by
+    // DeviceSimpleSolver's drivers (carriesJumpCyclic) on the AMI pair they do not couple on the host, through a
+    // placeholder with the spec, as fixedJump's is. Its jump is subtracted from the AMI-interpolated neighbour values
+    // (jumpCyclicAMIFvPatchField.C:96-133) and from the matrix update's when the operand is the field
+    // (jumpCyclicAMIFvPatchFields.C:44-95). interFoam's host-coupled AMI pair does not carry it: refused there.
     if (d.type == "fixedJumpAMI" || d.type == "uniformJumpAMI")
     {
-        throw std::runtime_error(
-            "brae: " + d.type + " on patch " + p.name + " is not implemented. Its jump is subtracted from the AMI-"
-            "interpolated neighbour values (jumpCyclicAMIFvPatchField.C:96-133) and added to the AMI's matrix update "
-            "(jumpCyclicAMIFvPatchFields.C:44-95); no brae pressure operator over a cyclicAMI pair carries a jump.");
+        const std::string who = "brae: " + d.type + " on patch " + p.name;
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            if (!(pressureFamilyCarried() & carriesJumpCyclic))
+            {
+                throw std::runtime_error(
+                    who + " is a jump cyclicAMI whose jump this driver does not carry: simpleFoam's, pimpleFoam's and "
+                    "rhoSimpleFoam's default paths carry it on p (DeviceSimpleSolver), and no other driver does. Its "
+                    "jump is subtracted from the AMI-interpolated neighbour values "
+                    "(jumpCyclicAMIFvPatchField.C:96-133) and from the AMI's matrix update "
+                    "(jumpCyclicAMIFvPatchFields.C:44-95). Refused rather than run as the plain cyclicAMI.");
+            }
+            // a cyclicAMI patch field stops at construction on any patch but a cyclicAMIFvPatch
+            // (cyclicAMIFvPatchField.C:64-70)
+            if (p.coupled && p.type != "cyclicAMI")
+            {
+                throw std::runtime_error(who + " sits on a `" + p.type + "` patch; OpenFOAM's jump cyclicAMI refuses "
+                                         "any patch but a cyclicAMI at construction. Refused.");
+            }
+            if (!d.baffleUnsupported.empty())
+                throw std::runtime_error(who + " has " + d.baffleUnsupported + ", which is not ported.");
+            JumpCyclicSpec s;
+            s.ami = true;
+            if (d.type == "fixedJumpAMI")
+            {
+                // the owner's `jump`, read MUST_READ (fixedJumpAMIFvPatchField.C:69-72) and held: the jump from the
+                // field's construction
+                s.kind = JumpCyclicSpec::Kind::Fixed;
+                const std::size_t nf = static_cast<std::size_t>(p.size);
+                if (d.hasJump && !d.jumpIsUniform && d.jumpValues.size() != nf)
+                    throw std::runtime_error(who + " has a `jump` of " + std::to_string(d.jumpValues.size())
+                                             + " values on a patch of " + std::to_string(nf) + " faces.");
+                s.hasJump = d.hasJump;
+                if (d.hasJump)
+                {
+                    s.fileJump = d.jumpIsUniform ? std::vector<scalar>(nf, d.jumpUniform) : d.jumpValues;
+                }
+            }
+            else
+            {
+                // zero from construction (the base constructor fixedJumpAMIFvPatchField(p, iF), :32-41), then the
+                // owner's jumpTable(t) at every updateCoeffs (uniformJumpAMIFvPatchField.C:107-121)
+                s.kind = JumpCyclicSpec::Kind::Uniform;
+                if (!d.fanUnsupported.empty())
+                    throw std::runtime_error(who + " has " + d.fanUnsupported + ", which is not ported.");
+                s.table = d.fanJumpTable;
+                s.hasTable = d.hasFanJumpTable;
+                // without a `value` the constructor evaluates the patch (:75-78), and coupledFvPatchField::evaluate runs
+                // updateCoeffs first: the jump is the table at the start time from the field's construction
+                if (!d.hasValue && d.hasFanJumpTable)
+                {
+                    s.hasJump = true;
+                    s.fileJump.assign(static_cast<std::size_t>(p.size), d.fanJumpTable.value(pressureFamilyStartTime()));
+                }
+            }
+            // a pair the driver couples on the host (interFoam's): not carried. MEASURED with the jump carried on the
+            // host pair (the other side the owner's AMI-interpolated) and in the device step's stencil, on the bc rows'
+            // cyclicAMI cut: U 1.6e-02 (fixedJumpAMI) and 1.3e-02 (uniformJumpAMI) from OpenFOAM at 0.2 s, the latter
+            // 1.5e-10 at 0.1 s; refused until that is found
+            if (p.coupled)
+            {
+                throw std::runtime_error(
+                    who + " is a jump cyclicAMI on a pair this driver couples on the host (interFoam's), which does not "
+                    "carry it: simpleFoam's, pimpleFoam's and rhoSimpleFoam's default paths do (DeviceSimpleSolver). "
+                    "Its jump is subtracted from the AMI-interpolated neighbour values (jumpCyclicAMIFvPatchField.C:96-133) "
+                    "and from the AMI's matrix update (jumpCyclicAMIFvPatchFields.C:44-95). Refused rather than run as "
+                    "the plain cyclicAMI.");
+            }
+            return std::make_unique<JumpPlaceholderPatchField>(p, std::move(s));
+        }
+        else
+        {
+            throw std::runtime_error(who + " is a jump of a non-scalar field. A jump cyclicAMI is carried on p "
+                                     "only; refused rather than run as the plain cyclicAMI.");
+        }
     }
     if (d.type == "swirlFanVelocity")
     {
@@ -9557,6 +9638,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     who + " sets `relax` or `minJump`. fixedJump's relaxation of the jump, and its floor "
                     "(fixedJumpFvPatchField.C:136-213), are not ported.");
             JumpCyclicSpec s;
+            s.ami = false;          // a cyclic's jump (jumpCyclicFvPatchField); the AMI's are built above
             if (d.type == "fixedJump")
             {
                 s.kind = JumpCyclicSpec::Kind::Fixed;
@@ -9590,6 +9672,11 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             // pair loop checks them for the placeholder
             if (p.coupled)
             {
+                // fixedJump and uniformJump are cyclic patch fields, which stop at construction on any patch but a
+                // cyclicFvPatch (cyclicFvPatchField.C:60-66), and a cyclicAMI is not one
+                if (p.type == "cyclicAMI")
+                    throw std::runtime_error(who + " sits on a cyclicAMI patch; OpenFOAM's jump cyclic refuses it at "
+                                             "construction (fixedJumpAMI and uniformJumpAMI are the AMI's). Refused.");
                 if (p.owner && s.kind == JumpCyclicSpec::Kind::Fixed && !s.hasJump)
                     throw std::runtime_error(who + " has no `jump`, which OpenFOAM reads MUST_READ on the owner side "
                                              "(fixedJumpFvPatchField.C:87).");
@@ -9637,6 +9724,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                              "ported.");
                 JumpCyclicSpec s;
                 s.kind = JumpCyclicSpec::Kind::Porous;
+                s.ami = false;      // porousBafflePressure is a fixedJump, over a cyclic only
                 s.D = d.baffleD;
                 s.I = d.baffleI;
                 s.length = d.baffleLength;

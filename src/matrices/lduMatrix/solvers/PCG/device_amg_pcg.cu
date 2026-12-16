@@ -258,6 +258,14 @@ static DeviceSolverPerf deviceAMGPCGGraph(
         cudaMemcpyAsync(c.gAmiIfc.data(), A.amiIfc, (std::size_t)A.nAmi*sizeof(scalar), cudaMemcpyDeviceToDevice,
                         cudaStreamPerThread);
         sA.amiIfc = c.gAmiIfc.data();
+        // a fixedJumpAMI's or uniformJumpAMI's jump, which the field's own product reads (DeviceLduView::amiJump)
+        if (A.amiJump)
+        {
+            c.gAmiJump.resize(static_cast<std::size_t>(A.nAmi));
+            cudaMemcpyAsync(c.gAmiJump.data(), A.amiJump, (std::size_t)A.nAmi*sizeof(scalar),
+                            cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+            sA.amiJump = c.gAmiJump.data();
+        }
     }
     c.sCtl.resize(4);
     pcgSetCtlK<<<1,1,0,cudaStreamPerThread>>>(c.sCtl.data(), tol, relTol, maxIter, minIter);
@@ -285,6 +293,7 @@ static DeviceSolverPerf deviceAMGPCGGraph(
     DeviceSolverPerf perf;
     const int epoch = deviceReductionScratchEpoch();
     const bool samePair = c.keyNCyc == A.nCyc && c.keyNAmi == A.nAmi && c.keyJump == (A.cycJump != nullptr)
+                       && c.keyAmiJump == (A.amiJump != nullptr)
                        && c.keyCycOwn == (const void*)A.cycOwn && c.keyCycNbr == (const void*)A.cycNbr
                        && c.keyAmiOwn == (const void*)A.amiOwn && c.keyAmiOff == (const void*)A.amiOff
                        && c.keyAmiNbr == (const void*)A.amiNbr && c.keyAmiW == (const void*)A.amiW;
@@ -373,6 +382,7 @@ static DeviceSolverPerf deviceAMGPCGGraph(
         c.keyNCyc = A.nCyc;
         c.keyNAmi = A.nAmi;
         c.keyJump = A.cycJump != nullptr;
+        c.keyAmiJump = A.amiJump != nullptr;
         c.keyCycOwn = A.cycOwn;
         c.keyCycNbr = A.cycNbr;
         c.keyAmiOwn = A.amiOwn;

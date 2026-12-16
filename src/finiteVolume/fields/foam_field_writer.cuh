@@ -1878,6 +1878,8 @@ inline void writeFanPatchEntry(
 // jumpTable on the owner side (uniformJumpFvPatchField.C:128-137), porousBafflePressure's D, I, length and uniformJump on
 // both (porousBafflePressureFvPatchField.C:200-209). A restart reads the fixedJump's `jump` back (MUST_READ on the owner);
 // uniformJump and porousBafflePressure read none (their constructors start the jump at zero).
+// fixedJumpAMI and uniformJumpAMI the same way over a cyclicAMI pair (fixedJumpAMIFvPatchField.C:163-175: patchType
+// cyclicAMI, the owner's `jump`, `value`; uniformJumpAMIFvPatchField.C:124-132: then the owner's jumpTable).
 inline void writeJumpCyclicPatchEntry(
     std::ostream& os,
     const std::string& name,
@@ -1906,9 +1908,10 @@ inline void writeJumpCyclicPatchEntry(
             os << ")\n;\n";
         }
     };
+    const bool overAmi = d.type == "fixedJumpAMI" || d.type == "uniformJumpAMI";
     os << "    " << name << "\n    {\n";
     os << "        type            " << d.type << ";\n";
-    os << "        patchType       cyclic;\n";
+    os << "        patchType       " << (overAmi ? "cyclicAMI" : "cyclic") << ";\n";
     if (owner)
     {
         os << "        jump            ";
@@ -1916,7 +1919,7 @@ inline void writeJumpCyclicPatchEntry(
     }
     os << "        value           ";
     list(value);
-    if (owner && d.type == "uniformJump" && d.hasFanJumpTable)
+    if (owner && (d.type == "uniformJump" || d.type == "uniformJumpAMI") && d.hasFanJumpTable)
     {
         const Function1& f = d.fanJumpTable;
         if (f.isPolynomial() || f.entries().size() > 1)
@@ -2272,7 +2275,8 @@ inline void writeVolField(
                 }
             }
             // ...and the other jump cyclics DeviceSimpleSolver carries the same way (fanPatchValues hands them in too)
-            const bool otherJump = d->type == "fixedJump" || d->type == "uniformJump" || d->type == "porousBafflePressure";
+            const bool otherJump = d->type == "fixedJump" || d->type == "uniformJump" || d->type == "porousBafflePressure"
+                                || d->type == "fixedJumpAMI" || d->type == "uniformJumpAMI";
             if (fanEntries && coupled && otherJump)
             {
                 const auto it = fanEntries->find(p.name);

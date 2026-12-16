@@ -1486,7 +1486,13 @@ int main(int argc, char** argv)
                     }
                     std::vector<scalar> alphatOut(nC);
                     th.alphat.copyTo(alphatOut);
-                    writeVolField(wsrc + "alphat", outDir + "/alphat", alphatOut, fvp, 12, alphatB);
+                    // ...and a cyclicAMI's `value`, the patch evaluated on alphat's cells as correctNut leaves it
+                    // (alphat_.correctBoundaryConditions(), EddyDiffusivity.C:37-38), as k's and nut's above. This
+                    // wrote the template's (uniform 0): measured on the bc rows' cyclicAMI cut under RAS, 9.7e-01 on
+                    // the pair against OpenFOAM's. CONTROL BRAE_CONTROL_AMI_TEMPLATE_VALUES=1: the template, as before
+                    const auto amiAlphat = solver.amiPatchValues(th.alphat, fvp);
+                    writeVolField(wsrc + "alphat", outDir + "/alphat", alphatOut, fvp, 12, alphatB, nullptr, nullptr,
+                                  nullptr, nullptr, amiAlphat.empty() ? nullptr : &amiAlphat);
                 }
             }
             // phi, so a restart RESUMES the conservative mass flux instead of rebuilding it. OF's

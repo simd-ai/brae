@@ -46,6 +46,9 @@ struct AMIInterface
     std::vector<label>  ownCell;                // owner cell of each SOURCE face (size = nSrc)
     std::vector<label>  srcOffset;              // CSR offsets into (nbrCell, weight), size nSrc+1
     std::vector<label>  nbrCell;                // target-face owner cell per stencil entry
+    // the target FACE per stencil entry, its index within the target patch: what interpolates a per-face quantity of
+    // the other side, as the non-owner side of a fixedJumpAMI reads the owner's jump (fixedJumpAMIFvPatchField.C:115-131)
+    std::vector<label>  nbrFace;
     std::vector<scalar> weight;                 // normalised AMI weight per stencil entry
     // per src face: the sum of the weights the interface APPLIES. 1 on a row normalised by its sum (a covered
     // cyclicAMI face, a blended cyclicACMI face), the coverage where the rows stay area-normalised.
@@ -1206,6 +1209,7 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             {
                 const label j = e.first;
                 ai.nbrCell.push_back(T.faceCells[j]);
+                ai.nbrFace.push_back(j);
                 ai.weight.push_back(e.second);
                 ai.dNbr.push_back(g.Cf()[T.start+j] - g.C()[T.faceCells[j]]);   // nbr-side delta (Cf_tgt - C_nbr), un-rotated
             }

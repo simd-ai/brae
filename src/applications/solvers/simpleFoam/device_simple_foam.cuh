@@ -898,10 +898,11 @@ public:
     std::map<std::string, std::vector<scalar>> amiPatchValues(
         AmiValueField field,
         const std::vector<FvPatch>& fvp) const;
-    // the same for any cell field of this mesh (a tracer's)
+    // the same for any cell field of this mesh (a tracer's); `jump` p's on a jump cyclicAMI pair (pAmiJumpPtr), or none
     std::map<std::string, std::vector<scalar>> amiPatchValues(
         const DeviceBuffer<scalar>& cell,
-        const std::vector<FvPatch>& fvp) const;
+        const std::vector<FvPatch>& fvp,
+        const DeviceBuffer<scalar>* jump = nullptr) const;
     std::map<std::string, std::vector<vector>> amiPatchValuesU(
         const std::vector<FvPatch>& fvp) const;
     // The inverse, for a restart: seed cyc_.phi / ami_.phi from the values just read out of phi's file.
@@ -2293,6 +2294,35 @@ private:
     // ... and applied where OpenFOAM's fvm::laplacian(rAtU, p) runs p's updateCoeffs (fvMatrix.C:396): the momentum
     // predictor's grad(p) and the SIMPLEC snGrad(p) before it read the previous jump. True when a value moved.
     bool applyFanJump();
+    // fixedJumpAMI and uniformJumpAMI on p (a JumpCyclicSpec with `ami`), the jump cyclics over a cyclicAMI pair. Per pair,
+    // the owner's spec, both sides' runs in ami_'s source-face order, and the NEIGHBOUR side's stencil onto the owner's
+    // faces: the non-owner's jump is the owner's AMI-interpolated onto it (fixedJumpAMIFvPatchField.C:106-134) and its
+    // neighbour value interp(p) less that, negated (jumpCyclicAMIFvPatchField.C:126-132). The owner is cyclicAMIPolyPatch::
+    // owner(), index() < neighbPatchID(). pAmiJump_ is the SIGNED jump on every ami_ face, as pJump_ is on cyc_'s; empty
+    // without such a pair, so every kernel then takes the plain neighbour.
+    struct AmiJumpPair
+    {
+        JumpCyclicSpec      spec;
+        label               ownPatch = -1;
+        label               nbrPatch = -1;
+        label               ownStart = 0;
+        label               nbrStart = 0;
+        label               nOwn = 0;
+        label               nNbr = 0;
+        std::vector<label>  nbrOff;    // the neighbour side's stencil (AMIInterface::srcOffset of the neighbour patch)
+        std::vector<label>  nbrFace;   // ...its owner-patch faces
+        std::vector<scalar> nbrW;      // ...and weights
+    };
+    std::vector<AmiJumpPair> amiJumpPairs_;
+    std::vector<scalar>      pAmiJumpHost_;
+    std::vector<scalar>      pAmiJumpPending_;
+    DeviceBuffer<scalar>     pAmiJump_;
+    const DeviceBuffer<scalar>* pAmiJumpPtr() const { return pAmiJump_.size() ? &pAmiJump_ : nullptr; }
+    // the owner's per-face jump Jown into `into` (ami_ order): the owner's faces +Jown, the neighbour's -interp(Jown)
+    void setAmiJumpPair(
+        const AmiJumpPair& f,
+        const std::vector<scalar>& Jown,
+        std::vector<scalar>& into) const;
     DeviceCyclic cyc_;                                          // periodic interface coupling (OF updateInterfaceMatrix)
     // (fvPatch index, face count) of each side stacked into cyc_.phi / ami_.phi, in the order
     // buildDeviceCyclic / buildDeviceAMI concatenated them -- the map interfacePatchFlux() needs.

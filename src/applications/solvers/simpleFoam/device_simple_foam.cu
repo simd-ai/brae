@@ -656,6 +656,18 @@ SimplecSnGrad simplecSnGrad(
                 const JumpCyclicSpec* specThere = p.boundary[ni]->jumpSpec();
                 const bool fanHere = p.boundary[pi]->fanCurve() != nullptr || specHere != nullptr;
                 const bool fanThere = p.boundary[ni]->fanCurve() != nullptr || specThere != nullptr;
+                // fixedJumpAMI and uniformJumpAMI refCast the patch to a cyclicAMIFvPatch (jumpCyclicAMIFvPatchField.H,
+                // cyclicAMIPatch()), which a cyclic is not: OpenFOAM stops at construction
+                for (const JumpCyclicSpec* sp : {specHere, specThere})
+                {
+                    if (sp && sp->ami)
+                    {
+                        throw std::runtime_error(
+                            "brae: " + std::string(sp->typeName()) + " on the cyclic pair '" + fvp[pi].name + "' / '"
+                            + fvp[ni].name + "' of p. It is a jump over a cyclicAMI pair, and OpenFOAM's patch field "
+                            "refuses any other patch type at construction. Refused.");
+                    }
+                }
                 if (fanHere != fanThere)
                 {
                     throw std::runtime_error(
@@ -799,6 +811,131 @@ SimplecSnGrad simplecSnGrad(
                 {
                     std::printf("  *** CONTROL MODE (BRAE_CONTROL_FAN_JUMP_IGNORED): the fan's jump is never applied. "
                                 "This run is deliberately wrong. ***\n");
+                }
+            }
+        }
+        // fixedJumpAMI and uniformJumpAMI on p (the placeholder's JumpCyclicSpec with `ami`): the pair, its two runs in ami_'s
+        // source-face order, and the neighbour side's stencil onto the owner's faces (AmiJumpPair). CONTROL
+        // BRAE_CONTROL_JUMP_IGNORED=1, the cyclic jumps' fail-proof: no jump on any cyclicAMI pair either, the plain
+        // cyclicAMI.
+        {
+            std::vector<label> amiStart(fvp.size(), -1);
+            std::vector<const AMIInterface*> amiBy(fvp.size(), nullptr);
+            label aoff = 0;
+            for (const auto& a : amis)
+            {
+                amiStart[static_cast<std::size_t>(a.patch)] = aoff;
+                amiBy[static_cast<std::size_t>(a.patch)] = &a;
+                aoff += static_cast<label>(a.ownCell.size());
+            }
+            for (const auto& a : amis)
+            {
+                const std::size_t pi = static_cast<std::size_t>(a.patch);
+                const std::size_t ni = static_cast<std::size_t>(a.nbrPatch);
+                const JumpCyclicSpec* specHere = p.boundary[pi]->jumpSpec();
+                const JumpCyclicSpec* specThere = p.boundary[ni]->jumpSpec();
+                if (p.boundary[pi]->fanCurve() || p.boundary[ni]->fanCurve())
+                {
+                    throw std::runtime_error(
+                        "brae: a fan on the cyclicAMI pair '" + fvp[pi].name + "' / '" + fvp[ni].name + "' of p. fan is a "
+                        "jump CYCLIC (fanFvPatchField derives from uniformJumpFvPatchField), which OpenFOAM refuses on a "
+                        "cyclicAMI patch at construction. Refused.");
+                }
+                if ((specHere == nullptr) != (specThere == nullptr))
+                {
+                    throw std::runtime_error(
+                        "brae: patch '" + fvp[specHere ? pi : ni].name + "' of p is a jump cyclicAMI and its neighbour '"
+                        + fvp[specHere ? ni : pi].name + "' is not. A jump cyclicAMI's neighbour reads the owner's jump "
+                        "through its own class (fixedJumpAMIFvPatchField.C:115-119 refCasts it); refused rather than "
+                        "apply it to one side.");
+                }
+                if (!specHere)
+                {
+                    continue;
+                }
+                // fixedJump, uniformJump and porousBafflePressure refCast the patch to a cyclicFvPatch, which a cyclicAMI
+                // is not: OpenFOAM stops at construction
+                if (!specHere->ami || !specThere->ami)
+                {
+                    throw std::runtime_error(
+                        "brae: " + std::string((!specHere->ami ? specHere : specThere)->typeName()) + " on the cyclicAMI "
+                        "pair '" + fvp[pi].name + "' / '" + fvp[ni].name + "' of p. It is a jump over a cyclic pair, and "
+                        "OpenFOAM's patch field refuses a cyclicAMI patch at construction. Refused.");
+                }
+                if (specHere->kind != specThere->kind)
+                {
+                    throw std::runtime_error(
+                        "brae: the cyclicAMI pair '" + fvp[pi].name + "' / '" + fvp[ni].name + "' of p carries "
+                        + specHere->typeName() + " on one side and " + specThere->typeName() + " on the other; the "
+                        "neighbour reads the owner's jump through its own class (fixedJumpAMIFvPatchField.C:115-119). "
+                        "Refused.");
+                }
+                // the OWNER side, cyclicAMIPolyPatch::owner(): index() < neighbPatchID()
+                if (a.patch > a.nbrPatch)
+                {
+                    continue;
+                }
+                if (specHere->kind == JumpCyclicSpec::Kind::Fixed && !specHere->hasJump)
+                {
+                    throw std::runtime_error("brae: fixedJumpAMI on patch '" + fvp[pi].name + "' has no `jump`, which "
+                                             "OpenFOAM reads MUST_READ on the owner side (fixedJumpAMIFvPatchField.C:71).");
+                }
+                if (specHere->kind == JumpCyclicSpec::Kind::Uniform && !specHere->hasTable)
+                {
+                    throw std::runtime_error("brae: uniformJumpAMI on patch '" + fvp[pi].name + "' has no `jumpTable`, "
+                                             "which OpenFOAM reads on the owner side (uniformJumpAMIFvPatchField.C:70-73).");
+                }
+                // a cyclicACMI patch is a coupledFvPatch, not a cyclicAMIFvPatch (cyclicACMIFvPatch.H), so the jump
+                // cyclicAMI's refCast fails on it
+                if (a.acmi)
+                {
+                    throw std::runtime_error("brae: " + std::string(specHere->typeName()) + " on the cyclicACMI patch '"
+                                             + fvp[pi].name + "', which OpenFOAM's jump cyclicAMI refuses. Refused.");
+                }
+                // OpenFOAM's interpolate with low-weight correction blends in the patch's own values where the AMI
+                // weight sum is below lowWeightCorrection (jumpCyclicAMIFvPatchField.C:107-119); brae's AMI applies none
+                const AMIInterface* nb = amiBy[ni];
+                if (!nb || nb->nbrFace.size() != nb->nbrCell.size() || nb->srcOffset.size() != nb->ownCell.size() + 1)
+                {
+                    throw std::runtime_error("brae: " + std::string(specHere->typeName()) + " on patch '" + fvp[pi].name
+                                             + "': the neighbour side's AMI stencil carries no face addressing, which "
+                                             "its interpolation of the owner's jump reads. Refused.");
+                }
+                AmiJumpPair f;
+                f.spec = *specHere;
+                f.ownPatch = static_cast<label>(pi);
+                f.nbrPatch = static_cast<label>(ni);
+                f.ownStart = amiStart[pi];
+                f.nbrStart = amiStart[ni];
+                f.nOwn = static_cast<label>(a.ownCell.size());
+                f.nNbr = static_cast<label>(nb->ownCell.size());
+                f.nbrOff = nb->srcOffset;
+                f.nbrFace = nb->nbrFace;
+                f.nbrW = nb->weight;
+                amiJumpPairs_.push_back(std::move(f));
+            }
+            if (!amiJumpPairs_.empty())
+            {
+                // fixedJumpAMI: the owner's `jump` from construction; uniformJumpAMI: zero, or the table at the start time
+                // without a `value` (the factory's fileJump)
+                pAmiJumpHost_.assign(static_cast<std::size_t>(aoff), scalar(0));
+                for (const AmiJumpPair& f : amiJumpPairs_)
+                {
+                    if (f.spec.hasJump)
+                    {
+                        setAmiJumpPair(f, f.spec.fileJump, pAmiJumpHost_);
+                    }
+                }
+                pAmiJumpPending_ = pAmiJumpHost_;
+                static const bool amiJumpIgnored = std::getenv("BRAE_CONTROL_JUMP_IGNORED") != nullptr;
+                if (amiJumpIgnored)
+                {
+                    std::printf("  *** CONTROL MODE (BRAE_CONTROL_JUMP_IGNORED): the jump cyclicAMIs' jump is never "
+                                "applied. This run is deliberately wrong. ***\n");
+                }
+                else
+                {
+                    pAmiJump_.copyFrom(pAmiJumpHost_);
                 }
             }
         }
@@ -5537,7 +5674,7 @@ SimplecSnGrad simplecSnGrad(
         // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
         deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());   // cyclic-face contribution to grad(p) in the momentum source
-        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);       // AMI-face contribution to grad(p)
+        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());       // AMI-face contribution to grad(p)
         // DEShybrid's blend as OpenFOAM assembles it (DEShybrid.H): weights() = (1 - bf)*linear + bf*upwind, IMPLICIT, on
         // the internal faces and on a coupled interface's; correction() = bf*linearUpwind's correction, explicit. brae
         // assembled an upwind matrix and carried the whole blend explicitly -- LUST's old defect (see its branch below): the
@@ -7691,7 +7828,7 @@ SimplecSnGrad simplecSnGrad(
                 deviceBCValue(dbP_, dp_, pbvS);
                 deviceGradOf(dm, dp_, pbvS, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
-                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
+                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
             }
             // phiHbyA += interpolate(rAtU-rAU)*snGrad(p)*magSf = laplacian(interp(drAtU), p).flux()  (NOT via HbyA flux)
             DeviceBuffer<scalar> drAtUf;
@@ -7790,7 +7927,7 @@ SimplecSnGrad simplecSnGrad(
                     DeviceBuffer<scalar> keep;
                     deviceCopy(keep, ami_.ifCoeff);
                     interfaceAssembleLaplacian(ami_, negDrAtU, scratch, false);
-                    interfaceCorrectFlux(ami_, dp_);
+                    interfaceCorrectFlux(ami_, dp_, pAmiJumpPtr());
                     if (sg.corrected)
                     {
                         DeviceBuffer<scalar> ffcS;
@@ -8039,7 +8176,7 @@ SimplecSnGrad simplecSnGrad(
             }
             if (hasAMI_)
             {
-                interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
+                interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
             }
         }
         // ...and p's inletOutlet, in the same constructor (inletOutletFvPatchField.C updateCoeffs: valueFraction =
@@ -8110,7 +8247,7 @@ SimplecSnGrad simplecSnGrad(
                 }
                 deviceGradOf(dm, dp_, pbvN, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
-                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz);
+                if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
             }
             if (pSymmetric)
             {
@@ -8340,7 +8477,7 @@ SimplecSnGrad simplecSnGrad(
                 // coarse operator cannot represent the interface edges).
                 // BOTH, when the mesh has both -- see deviceLduViewCyclicAmi. A ternary here dropped one
                 // interface's off-diagonal out of the matrix while its diagonal and flux stayed in.
-                const DeviceLduView pvc =
+                DeviceLduView pvc =
                     (hasCyclic_ && hasAMI_)
                     ? deviceLduViewCyclicAmi(dm,diagCp_,pU_,pLower,
                                              cyc_.n, cyc_.ownCell.data(), cyc_.nbrCell.data(), cyc_.ifCoeff.data(),
@@ -8350,6 +8487,11 @@ SimplecSnGrad simplecSnGrad(
                     ? deviceLduViewCyclic(dm,diagCp_,pU_,pLower, cyc_.n, cyc_.ownCell.data(), cyc_.nbrCell.data(), cyc_.ifCoeff.data(),
                                           pJump_.size() ? pJump_.data() : nullptr)
                     : deviceLduViewAmi(dm,diagCp_,pU_,pLower, ami_.n, ami_.ownCell.data(), ami_.off.data(), ami_.nbrCell.data(), ami_.weight.data(), ami_.ifCoeff.data());
+                // a jump cyclicAMI's jump, which the field's own product subtracts (DeviceLduView::amiJump)
+                if (hasAMI_ && pAmiJump_.size())
+                {
+                    pvc.amiJump = pAmiJump_.data();
+                }
                 const scalar nfp = deviceNormFactor(pvc, dp_, bp_, ones_);
                 // A NON-CONFORMING AMI makes this operator non-self-adjoint (see the constructor), and CG
                 // requires symmetry. Conforming interfaces -- every plain cyclic, and an AMI whose two
@@ -8459,7 +8601,7 @@ SimplecSnGrad simplecSnGrad(
         deviceCopy(phiBnd_, phiHb);
         deviceAxpy(-1.0, pfb, phiBnd_);
         if (hasCyclic_) deviceCyclicCorrectFlux(cyc_, dp_, pJumpPtr());   // cyc_.phi -= ifCoeff*(p_nbr - p_own) : conservative periodic flux (pre-relax dp_)
-        if (hasAMI_)    interfaceCorrectFlux(ami_, dp_);       // ami_.phi -= ifCoeff*(interp(p_nbr) - p_own)
+        if (hasAMI_)    interfaceCorrectFlux(ami_, dp_, pAmiJumpPtr());       // ami_.phi -= ifCoeff*(interp(p_nbr) - p_own)
         if (hasCyclic_ && ctl_.nonOrth && ffcPcyc.size()) deviceAxpy(-1.0, ffcPcyc, cyc_.phi);   // cyclic-face non-orth flux correction (matches phiInt_ -= ffcP)
         if (hasAMI_ && ctl_.nonOrth && ffcPami.size()) deviceAxpy(-1.0, ffcPami, ami_.phi);       // AMI-face non-orth flux correction
         if (stageDumpActive() && stageDumpFirstOnly("pSolved"))
@@ -8611,7 +8753,7 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> gnx,gny,gnz;
         deviceGradOf(dm, dp_, pbv2, ctl_.gradPLeastSq, scalar(0), gnx, gny, gnz);
         if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gnx, gny, gnz, pJumpPtr());   // + cyclic-face contribution to grad(p)
-        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gnx,gny,gnz);       // + AMI-face contribution to grad(p)
+        if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gnx, gny, gnz, pAmiJumpPtr());       // + AMI-face contribution to grad(p)
         DeviceBuffer<scalar>* gn[3]={&gnx,&gny,&gnz};
         // SIMPLEC: rAtU. Into U's own block: the corrector reads HbyA, rAtU and grad(p), never U, and a solver
         // graph keyed on the field it solves finds the field where it was. A new block moved in each iteration put
@@ -10013,10 +10155,11 @@ SimplecSnGrad simplecSnGrad(
         if (!ufActive_ || dm.nCells <= 0) return 0;
         // pcorr takes p's patch types (CorrectPhi.C:56-70), so a fan pair's pcorr is a jump cyclic too; this path builds it
         // as a plain cyclic. No fan case reaches here on a static mesh; refused rather than correct the flux without it.
-        if (!fanPairs_.empty())
+        if (!fanPairs_.empty() || !amiJumpPairs_.empty())
         {
             throw std::runtime_error(
-                "brae: correctPhi on a mesh with a fan: the pcorr equation here carries no jump across the fan's pair.");
+                "brae: correctPhi on a mesh with a jump cyclic (a fan, or a jump cyclicAMI): the pcorr equation here "
+                "carries no jump across the pair.");
         }
 
         // ---- phi = Sf & Uf, on every face family the mesh has ---------------------------------------
@@ -10239,12 +10382,13 @@ SimplecSnGrad simplecSnGrad(
                                          : field == AmiValueField::k ? dk_
                                          : field == AmiValueField::eps ? de_
                                          : dnut_;
-        return amiPatchValues(cell, fvp);
+        return amiPatchValues(cell, fvp, field == AmiValueField::p ? pAmiJumpPtr() : nullptr);
     }
 
     std::map<std::string, std::vector<scalar>> DeviceSimpleSolver::amiPatchValues(
         const DeviceBuffer<scalar>& cell,
-        const std::vector<FvPatch>& fvp) const
+        const std::vector<FvPatch>& fvp,
+        const DeviceBuffer<scalar>* jump) const
     {
         std::map<std::string, std::vector<scalar>> out;
         static const bool templateValues = std::getenv("BRAE_CONTROL_AMI_TEMPLATE_VALUES") != nullptr;
@@ -10257,7 +10401,7 @@ SimplecSnGrad simplecSnGrad(
             return out;
         }
         DeviceBuffer<scalar> fv;
-        deviceAmiFaceValue(ami_, cell, fv);
+        deviceAmiFaceValue(ami_, cell, fv, jump);
         const std::vector<scalar> h = fv.host();
         std::size_t off = 0;
         for (const auto& r : amiRuns_)
@@ -15219,8 +15363,50 @@ SimplecSnGrad simplecSnGrad(
         cudaCheck(cudaGetLastError(), "vanDriestDelta");
     }
 
+    void DeviceSimpleSolver::setAmiJumpPair(
+        const AmiJumpPair& f,
+        const std::vector<scalar>& Jown,
+        std::vector<scalar>& into) const
+    {
+        for (label i = 0; i < f.nOwn; ++i)
+        {
+            into[static_cast<std::size_t>(f.ownStart + i)] = Jown[static_cast<std::size_t>(i)];
+        }
+        // the non-owner's jump(): cyclicAMIPatch().interpolate(nbrPatch.jump()), the owner's jump AMI-interpolated onto
+        // this side (fixedJumpAMIFvPatchField.C:113-133), and patchNeighbourField negates it there (jumpCyclicAMI
+        // FvPatchField.C:126-130)
+        for (label i = 0; i < f.nNbr; ++i)
+        {
+            scalar v = 0;
+            const label b = f.nbrOff[static_cast<std::size_t>(i)];
+            const label e = f.nbrOff[static_cast<std::size_t>(i) + 1];
+            for (label k = b; k < e; ++k)
+            {
+                v += f.nbrW[static_cast<std::size_t>(k)]*Jown[static_cast<std::size_t>(f.nbrFace[static_cast<std::size_t>(k)])];
+            }
+            into[static_cast<std::size_t>(f.nbrStart + i)] = -v;
+        }
+    }
+
     void DeviceSimpleSolver::computeFanJump()
     {
+        // uniformJumpAMI: the owner's jumpTable(t) at this assembly's time (uniformJumpAMIFvPatchField.C:107-121);
+        // fixedJumpAMI is held from construction. CONTROL BRAE_CONTROL_UNIFORM_JUMP_FROZEN=1, as the cyclic's: the table
+        // read at the first assembly's time and held
+        if (!amiJumpPairs_.empty() && pAmiJump_.size())
+        {
+            static const bool frozen = std::getenv("BRAE_CONTROL_UNIFORM_JUMP_FROZEN") != nullptr;
+            static const scalar firstTime = time_;
+            for (const AmiJumpPair& f : amiJumpPairs_)
+            {
+                if (f.spec.kind != JumpCyclicSpec::Kind::Uniform)
+                {
+                    continue;
+                }
+                const std::vector<scalar> J(static_cast<std::size_t>(f.nOwn), f.spec.table.value(frozen ? firstTime : time_));
+                setAmiJumpPair(f, J, pAmiJumpPending_);
+            }
+        }
         if (fanPairs_.empty() || !pJump_.size())
         {
             return;
@@ -15296,9 +15482,16 @@ SimplecSnGrad simplecSnGrad(
         {
             computeFanJump();
         }
+        bool moved = false;
+        if (!amiJumpPairs_.empty() && pAmiJump_.size() && pAmiJumpPending_ != pAmiJumpHost_)
+        {
+            pAmiJumpHost_ = pAmiJumpPending_;
+            pAmiJump_.copyFrom(pAmiJumpHost_);
+            moved = true;
+        }
         if (fanPairs_.empty() || !pJump_.size() || pJumpPending_ == pJumpHost_)
         {
-            return false;
+            return moved;
         }
         pJumpHost_ = pJumpPending_;
         // same size, so the same device block: a captured graph that reads pJump_ reads the new values
@@ -15349,6 +15542,28 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<FvPatch>& fvp) const
     {
         std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> out;
+        // a jump cyclicAMI pair: each side's evaluate, w*p_own + (1 - w)*(interp(p) - jump) (coupledFvPatchField::
+        // evaluate over jumpCyclicAMIFvPatchField::patchNeighbourField, :96-133), and the owner's jump, which
+        // fixedJumpAMIFvPatchField::write writes on the owner side only (:163-175)
+        if (!amiJumpPairs_.empty() && hasAMI_)
+        {
+            DeviceBuffer<scalar> fv;
+            deviceAmiFaceValue(ami_, dp_, fv, pAmiJumpPtr());
+            const std::vector<scalar> h = fv.host();
+            const bool appliedAmi = pAmiJump_.size() > 0;
+            for (const AmiJumpPair& f : amiJumpPairs_)
+            {
+                const auto o = h.begin() + f.ownStart;
+                const auto nb = h.begin() + f.nbrStart;
+                std::vector<scalar> jo(static_cast<std::size_t>(f.nOwn), scalar(0));
+                if (appliedAmi)
+                {
+                    jo.assign(pAmiJumpHost_.begin() + f.ownStart, pAmiJumpHost_.begin() + f.ownStart + f.nOwn);
+                }
+                out[fvp[static_cast<std::size_t>(f.ownPatch)].name] = {std::vector<scalar>(o, o + f.nOwn), jo};
+                out[fvp[static_cast<std::size_t>(f.nbrPatch)].name] = {std::vector<scalar>(nb, nb + f.nNbr), {}};
+            }
+        }
         if (fanPairs_.empty())
         {
             return out;

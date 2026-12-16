@@ -117,16 +117,18 @@ inline void interfaceAddDivVolumetric(const DeviceAMI& ami, const DeviceBuffer<s
 // pressure-correction flux: phi -= ifCoeff*(p[nbr]-p[own]) across the interface.
 inline void interfaceCorrectFlux(DeviceCyclic& cyc, const DeviceBuffer<scalar>& p)
 { deviceCyclicCorrectFlux(cyc, p); }
-inline void interfaceCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p)
-{ deviceAmiCorrectFlux(ami, p); }
+// ...less a jump cyclicAMI's already-signed jump on p (DeviceLduView::amiJump), or none
+inline void interfaceCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p, const DeviceBuffer<scalar>* jump = nullptr)
+{ deviceAmiCorrectFlux(ami, p, jump); }
 
 // --- gradients (gaussGrad interface contribution) -------------------------------------------------------------
 inline void interfaceAddGrad(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& psi, const DeviceBuffer<scalar>& V,
                              DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz)
 { deviceCyclicAddGrad(cyc, psi, V, gx, gy, gz); }
 inline void interfaceAddGrad(const DeviceAMI& ami, const DeviceBuffer<scalar>& psi, const DeviceBuffer<scalar>& V,
-                             DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz)
-{ deviceAmiAddGrad(ami, psi, V, gx, gy, gz); }
+                             DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz,
+                             const DeviceBuffer<scalar>* jump = nullptr)
+{ deviceAmiAddGrad(ami, psi, V, gx, gy, gz, jump); }
 
 // divDevReff stress-tensor divergence contribution (raw V*fvc::div, no /V).
 inline void interfaceAddTensorDiv(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& sigmaC, int nC,

@@ -311,13 +311,13 @@ struct BiCGGraphCache
     // captured graph points at memory that changed owner. Bumped on solver teardown only.
     int generation = -1;
     // ...and A COUPLED PAIR'S BUFFERS, which the captured products read where the caller left them:
-    // cycOwn/cycNbr/cycCoeff/cycJump, amiOwn/amiOff/amiNbr/amiW/amiIfc and pairRank, with the three counts
+    // cycOwn/cycNbr/cycCoeff/cycJump, amiOwn/amiOff/amiNbr/amiW/amiIfc/amiJump and pairRank, with the three counts
     // that size their launches. A moving cyclicAMI's stencil is rebuilt into fresh buffers at every move
     // (refreshDeviceCyclicAfterMove), so a replay read the previous step's, freed. MEASURED 2026-10-07 on
     // RAS/mixerVesselAMI with `PBiCGStab` on U: the fourth step stopped on an illegal memory access where
     // the plain loop (BRAE_BICG_HOST_LOOP=1) ran. No shipped tutorial pairs the two.
     //   BRAE_CONTROL_BICG_GRAPH_PAIR_UNKEYED=1: a gate's CONTROL, deliberately wrong -- the key without them.
-    const void* pair[10] = {};
+    const void* pair[11] = {};
     int nCyc = -1, nAmi = -1, nPairRanks = -1;
     // ...and the Neumann series' degree, because the captured body unrolls it: a replay under a
     // different degree would run the degree it was captured with, silently.
@@ -474,12 +474,12 @@ bool deviceJacobiBiCGStabGraph(const DeviceLduView& A, const DeviceBuffer<scalar
     const int   epoch    = deviceReductionScratchEpoch();
     const void* amgCD    = (amg && !amg->level.empty()) ? (const void*)amg->level.front().cDiag.data() : nullptr;
     static const bool pairUnkeyed = std::getenv("BRAE_CONTROL_BICG_GRAPH_PAIR_UNKEYED") != nullptr;
-    const void* pairNow[10] =
+    const void* pairNow[11] =
     {
-        A.cycOwn, A.cycNbr, A.cycCoeff, A.cycJump, A.amiOwn, A.amiOff, A.amiNbr, A.amiW, A.amiIfc, A.pairRank
+        A.cycOwn, A.cycNbr, A.cycCoeff, A.cycJump, A.amiOwn, A.amiOff, A.amiNbr, A.amiW, A.amiIfc, A.pairRank, A.amiJump
     };
     bool pairMoved = c.nCyc != A.nCyc || c.nAmi != A.nAmi || c.nPairRanks != A.nPairRanks;
-    for (int i = 0; i < 10; ++i)
+    for (int i = 0; i < 11; ++i)
     {
         pairMoved = pairMoved || c.pair[i] != pairNow[i];
     }
@@ -569,7 +569,7 @@ bool deviceJacobiBiCGStabGraph(const DeviceLduView& A, const DeviceBuffer<scalar
         c.polyDeg = polyDeg;
         c.owner = A.owner; c.nC = nC; c.addressingId = A.addressingId; c.diluRD = diluRD; c.diluLevels = diluLv; c.scratchEpoch = epoch; c.generation = deviceGraphGeneration();
         c.amg = amg; c.amgCoarseDiag = amgCD;
-        for (int i = 0; i < 10; ++i)
+        for (int i = 0; i < 11; ++i)
         {
             c.pair[i] = pairNow[i];
         }
