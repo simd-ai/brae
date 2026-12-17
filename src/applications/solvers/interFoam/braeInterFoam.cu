@@ -60,8 +60,9 @@
 // wall on a moving mesh (device_permeable_moving). Still refused by name: a cellZone or cellSet, every other motionSolver, a
 // turbulent case on a moving mesh, points0, and a restart of a moved mesh. testTubeMixer, the five
 // sloshing tanks and the five waveMakers run -- waveMakerPiston and waveMakerFlap gated with their
-// pressure solves converged, and the two multi-paddle ones approximating p_rgh under a notice, since
-// their `p_rgh { $pcorr; }` names a pattern-keyed entry brae's dictionary expansion does not resolve.
+// pressure solves converged, and the two multi-paddle ones as shipped, their `p_rgh { $pcorr; }` resolved
+// through the pattern-keyed entry as OpenFOAM resolves it (dictionary.C:415-443;
+// tests/interfoam_moving_vs_openfoam.sh).
 //
 // AND AN ADAPTIVE MESH, on the host: dynamicRefineFvMesh refining and unrefining on the case's own
 // driving field, through hexRef8 and removeFaces, with every field the change invalidates mapped --
