@@ -1816,6 +1816,10 @@ private:
         std::vector<std::vector<scalar>> outletMagSf;
         std::vector<scalar> fraction;
         std::vector<vector> shift;
+        // each outlet's timeDelay and its history's key in outletMapHistories
+        std::vector<scalar> timeDelay;
+        std::vector<std::string> historyKey;
+        std::string name;
     };
     std::vector<OutletMappedU> outletMappedU_;
     scalar outletMappedTime_ = 0;
@@ -1882,6 +1886,19 @@ private:
     std::vector<Mapped2U> mapped2U_;
     bool mapped2OldSet_ = false;
     bool mapped2Assigned_ = false;
+    // U.oldTime() not yet created in this time step: the run's first step with no U_0 read (advanceTime). OpenFOAM creates
+    // it inside the first fvm::ddt(U), after the fvMatrix constructor's updateCoeffs, so it holds the internal-value kinds'
+    // cells as that update wrote them (updateMapped2U)
+    bool UOldCreationPending_ = false;
+    // the cells the first assembly's internal-value kinds rewrote, with their values as read: rhoSimpleStep makes
+    // validate()'s boundary nut at that assembly, which OpenFOAM made before the time loop on the cells as read
+    // (rhoSimpleFoam.C:64; kOmegaSSTBase.C:123)
+    struct CellsAsRead
+    {
+        DeviceBuffer<label> cells;
+        DeviceBuffer<scalar> values[3];
+    };
+    std::vector<CellsAsRead> cellsAsRead_;
     void updateMapped2U(bool atAssembly);
     bool mapped2ReadsAssigned() const;
     void captureMapped2OldTerm(

@@ -106,6 +106,28 @@ inline bool skipToSemicolon(TokenStream& ts, int initialDepth = 0)
     return false;
 }
 
+// outletMappedUniformInlet's history on one outlet (outletMappedUniformInletFvPatchField.H: mapTimes_[i], mapFields_[i]):
+// the (time, value) pairs updateCoeffs appends and consumes (.C:326-334, 378-401) and write() writes (.C:447-454). The
+// state outlives the field object brae builds from a file, so it lives here, one per process under its patch and outlet
+// name: the factory seeds it from the file's mapField and mapTime, the solver's update advances it
+// (mapped::outletMappedDelayed) and the writer writes it
+struct OutletMapHistory
+{
+    std::vector<scalar> time;
+    std::vector<vector> field;
+};
+inline std::map<std::string, OutletMapHistory>& outletMapHistories()
+{
+    static std::map<std::string, OutletMapHistory> histories;
+    return histories;
+}
+inline std::string outletMapKey(
+    const std::string& patch,
+    const std::string& outlet)
+{
+    return patch + "/" + outlet;
+}
+
 template <typename T>
 struct PatchFieldData
 {
@@ -473,6 +495,12 @@ struct PatchFieldData
     std::vector<scalar>         mapTimes;
     std::vector<std::vector<T>> mapTimeValues;
     scalar                      mapStartTime = 0;
+    // ...and `setAverage` (MappedFile.C:47): each boundaryData values file then carries its average after the list
+    // (rawIOField read MUST_READ, MappedFile.C:370-374, rawIOField.C:37-48), the earliest time's in mapAverage and every
+    // table time's in mapTimeAverages
+    bool                        mapSetAverage = false;
+    T                           mapAverage{};
+    std::vector<T>              mapTimeAverages;
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: log-law ABL profile params (the BC evaluates the profile per
     // face from Cf). u* = kappa*|Uref|/ln((Zref+z0)/z0); U(z)=(u*/kappa)ln((z-d+z0)/z0)*flowDir; k=u*^2/sqrt(Cmu);
     // eps=u*^3/(kappa(z-d+z0)); omega=u*/(sqrt(Cmu)kappa(z-d+z0)); z = Cf.zDir.
@@ -1173,6 +1201,31 @@ inline std::vector<V> readBoundaryDataList(const std::string& file)
         vals[i] = readFoamValue<V>(ts);
     return vals;   // closing ')' not required by the mapper
 }
+// ...and the same file read as rawIOField reads it under setAverage (rawIOField.C:37-48, readAverage MUST_READ from
+// MappedFile.C:370): the list, then its average, which OpenFOAM requires (a file without it stops OpenFOAM there)
+template <typename V>
+inline std::vector<V> readBoundaryDataList(
+    const std::string& file,
+    V& average)
+{
+    TokenStream ts(file);
+    const label n = ts.nextLabel();
+    ts.expect("(");
+    std::vector<V> vals(n);
+    for (label i = 0; i < n; ++i)
+    {
+        vals[i] = readFoamValue<V>(ts);
+    }
+    ts.expect(")");
+    if (ts.eof())
+    {
+        throw std::runtime_error("brae: timeVaryingMappedFixedValue with setAverage: " + file + " has no average after "
+                                 "its values, which OpenFOAM reads MUST_READ there (rawIOField.C:43-47, "
+                                 "MappedFile.C:370).");
+    }
+    average = readFoamValue<V>(ts);
+    return vals;
+}
 // The fields whose timeVaryingMappedFixedValue patches the running driver interpolates in time at every update of the
 // field (TimeVaryingMappedPatchField::valueAt): a driver that does names them before it reads the field; on any other
 // field, and under any other driver, a boundaryData directory with more than one time is refused (readTimeVaryingMapped)
@@ -1257,7 +1310,16 @@ inline void readTimeVaryingMapped(
         for (const auto& t : times)
         {
             p.mapTimes.push_back(static_cast<scalar>(t.first));
-            p.mapTimeValues.push_back(readBoundaryDataList<T>(bd + "/" + t.second + "/" + field));
+            if (p.mapSetAverage)
+            {
+                T average{};
+                p.mapTimeValues.push_back(readBoundaryDataList<T>(bd + "/" + t.second + "/" + field, average));
+                p.mapTimeAverages.push_back(average);
+            }
+            else
+            {
+                p.mapTimeValues.push_back(readBoundaryDataList<T>(bd + "/" + t.second + "/" + field));
+            }
         }
     }
     else if (nDirs > 1)
@@ -1280,7 +1342,8 @@ inline void readTimeVaryingMapped(
                 "the table starts.");
     }
     p.mapPoints = readBoundaryDataList<vector>(bd + "/points");
-    p.mapValues = readBoundaryDataList<T>(bd + "/" + best + "/" + field);
+    p.mapValues = p.mapSetAverage ? readBoundaryDataList<T>(bd + "/" + best + "/" + field, p.mapAverage)
+                                  : readBoundaryDataList<T>(bd + "/" + best + "/" + field);
     p.hasMapData = (p.mapPoints.size() == p.mapValues.size() && !p.mapPoints.empty());
     if (!p.mapTimes.empty())
     {
@@ -1929,9 +1992,10 @@ inline void readPatchEntry(
         }
         else if (key == "setAverage" && p.type == "timeVaryingMappedFixedValue")
         {
+            // MappedFile.C:47 getOrDefault false; read with the values files' averages (readTimeVaryingMapped) and applied
+            // by TimeVaryingMappedPatchField (MappedFile.C:697-740)
             const std::string v = ts.next();
-            if (ofSwitchToken(v, "setAverage"))
-                p.mapUnsupported = "setAverage";   // rescales to the file average -- fully matters at steady
+            p.mapSetAverage = ofSwitchToken(v, "setAverage");
             ts.expect(";");
         }
         else if (key == "perturb" && p.type == "timeVaryingMappedFixedValue")

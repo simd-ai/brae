@@ -416,6 +416,106 @@ inline vector outletMappedValue(
     return vector{acc.x/sumA, acc.y/sumA, acc.z/sumA};
 }
 
+// interpolateXY (interpolateXY.C:58-117) at x over the pairs (xOld, yOld) in their stored order: lo the largest xOld at
+// or below x, hi the smallest at or above it, each the first of its ties; linear between them, the one value where they
+// meet, the nearer end outside
+inline vector interpolateXY(
+    scalar x,
+    const std::vector<scalar>& xOld,
+    const std::vector<vector>& yOld)
+{
+    const std::size_t n = xOld.size();
+    std::size_t lo = 0;
+    for (lo = 0; lo < n && xOld[lo] > x; ++lo)
+    {
+    }
+    if (lo < n)
+    {
+        for (std::size_t i = lo; i < n; ++i)
+        {
+            if (xOld[i] > xOld[lo] && xOld[i] <= x)
+            {
+                lo = i;
+            }
+        }
+    }
+    std::size_t hi = 0;
+    for (hi = 0; hi < n && xOld[hi] < x; ++hi)
+    {
+    }
+    if (hi < n)
+    {
+        for (std::size_t i = hi; i < n; ++i)
+        {
+            if (xOld[i] < xOld[hi] && xOld[i] >= x)
+            {
+                hi = i;
+            }
+        }
+    }
+    if (lo < n && hi < n && lo != hi)
+    {
+        const scalar s = (x - xOld[lo])/(xOld[hi] - xOld[lo]);
+        const vector d{yOld[hi].x - yOld[lo].x, yOld[hi].y - yOld[lo].y, yOld[hi].z - yOld[lo].z};
+        return vector{yOld[lo].x + s*d.x, yOld[lo].y + s*d.y, yOld[lo].z + s*d.z};
+    }
+    if (lo == hi)
+    {
+        return yOld[lo];
+    }
+    if (lo == n)
+    {
+        return yOld[hi];
+    }
+    return yOld[lo];
+}
+
+// One outlet's history step in outletMappedUniformInletFvPatchField::updateCoeffs, once a time index, v that outlet's
+// value at t (outletMappedValue): append (t + max(timeDelay, 0), v) (.C:326-374); once t reaches the first stored time,
+// the outlet's part of the inlet is the history interpolated at t, and the entries at or before t are dropped by the
+// loop's own walk (.C:378-401), which removes index i and then advances i, so it skips one entry after each removal.
+// Where that walk reads past the list's end (a delay of at most one step), OpenFOAM reads the list's spare capacity
+// (UList::operator[] checks no bound outside FULLDEBUG), a value no input sets: refused by name. Without a timeDelay
+// the pair appended is the one taken, so the part is v as it is (interpolateXY.C:106-109)
+inline vector outletMappedDelayed(
+    OutletMapHistory& h,
+    scalar t,
+    scalar timeDelay,
+    const vector& v,
+    const std::string& who)
+{
+    h.time.push_back(t + std::max(timeDelay, scalar(0)));
+    h.field.push_back(v);
+    if (h.time.size() != h.field.size())
+    {
+        throw std::runtime_error(who + ": its stored mapTime and mapField differ in length, which interpolateXY reads "
+                                 "past the end of.");
+    }
+    vector part{0, 0, 0};
+    if (t >= h.time.front())
+    {
+        part = interpolateXY(t, h.time, h.field);
+        std::size_t i = 0;
+        while (!h.time.empty())
+        {
+            if (i >= h.time.size())
+            {
+                throw std::runtime_error(who + ": the history walk of outletMappedUniformInletFvPatchField.C:392-398 "
+                                         "reads past the list's end here (a timeDelay of at most one time step), a value "
+                                         "OpenFOAM takes from the list's spare capacity; refused.");
+            }
+            if (!(t >= h.time[i]))
+            {
+                break;
+            }
+            h.time.erase(h.time.begin() + static_cast<std::ptrdiff_t>(i));
+            h.field.erase(h.field.begin() + static_cast<std::ptrdiff_t>(i));
+            ++i;
+        }
+    }
+    return part;
+}
+
 // outletMappedUniformInletHeatAdditionFvPatchField::updateCoeffs (.C:123-188), with Q a constant (so Q(average) is Q):
 // with the outlet's net flux above SMALL, the flux-weighted mean of the outlet's T values plus Q/(gSum(phi)*gAverage(Cp)),
 // clamped to [TMin, TMax] (clamp is min(max(x, TMin), TMax)); otherwise the area-weighted mean. phi and Tb on the

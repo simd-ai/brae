@@ -1723,6 +1723,8 @@ public:
     // CONTROL BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1: startFromValue does nothing, the mapping at construction as before.
     // perturb: the entry's `perturb` (MappedFile.C:48; planarInterp::defaultPerturb when absent), which the planar
     // mapping perturbs the boundaryData points by before triangulating them
+    // setAverage/average: the entry's setAverage and the values file's average (MappedFile.C:47, :370-374), the mapped
+    // values scaled (or shifted) to it before the offset is added (MappedFile.C:697-747, enforceAverage)
     TimeVaryingMappedPatchField(
         const FvPatch& p,
         const std::vector<vector>& pts,
@@ -1731,10 +1733,15 @@ public:
         scalar perturb,
         bool hasOffset,
         const T& offset,
-        const std::vector<T>& startValue = {})
+        const std::vector<T>& startValue = {},
+        bool setAverage = false,
+        const T& average = T{})
         : FixedValuePatchField<T>(p, false, T{},
-                                  applyOffset(nearest ? mapNearest(p, pts, vals)
-                                                      : mapPlanar(p, pts, vals, perturb),
+                                  applyOffset(enforceAverage(p,
+                                                             nearest ? mapNearest(p, pts, vals)
+                                                                     : mapPlanar(p, pts, vals, perturb),
+                                                             setAverage,
+                                                             average),
                                               hasOffset, offset)),
           pts_(pts),
           vals_(vals),
@@ -1742,7 +1749,9 @@ public:
           perturb_(perturb),
           hasOffset_(hasOffset),
           offset_(offset),
-          startValue_(startValue.size() == static_cast<std::size_t>(p.size) ? startValue : std::vector<T>())
+          startValue_(startValue.size() == static_cast<std::size_t>(p.size) ? startValue : std::vector<T>()),
+          setAverage_(setAverage),
+          average_(average)
     {
     }
 
@@ -1801,17 +1810,25 @@ public:
     // no `value`, timeVaryingMappedFixedValueFvPatchField.C:69-76; startFromValue still puts the file's `value` back). Only
     // a driver that calls valueAt at every update of the field may build one (the reader refuses the table elsewhere,
     // timeVaryingMappedTableFields).
+    // averages: each time's file average under setAverage (MappedFile.C:370-374, sampleAverage_), empty without it
     void setTimeTable(
         const std::vector<scalar>& times,
         const std::vector<std::vector<T>>& sampleValues,
-        scalar startTime)
+        scalar startTime,
+        const std::vector<T>& averages = {})
     {
         if (times.size() != sampleValues.size() || times.size() < 2)
         {
             throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + this->patch_.name + "': a time table "
                                      "needs two or more times, each with its values.");
         }
+        if (setAverage_ && averages.size() != times.size())
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + this->patch_.name + "': setAverage "
+                                     "with a time table needs every time's average (MappedFile.C:370-374).");
+        }
         times_ = times;
+        averages_ = averages;
         faceValues_.clear();
         for (const std::vector<T>& v : sampleValues)
         {
@@ -1850,9 +1867,15 @@ public:
                                      "(MappedFile.C:593-605 stops there).");
         }
         std::vector<T> fld;
+        // the wanted average, interpolated as the values are (MappedFile.C:671-690)
+        T wanted{};
         if (static_cast<std::size_t>(lo) + 1 >= times_.size())
         {
             fld = faceValues_[static_cast<std::size_t>(lo)];
+            if (setAverage_)
+            {
+                wanted = averages_[static_cast<std::size_t>(lo)];
+            }
         }
         else
         {
@@ -1868,8 +1891,14 @@ public:
                 const T second = s*b[i];
                 fld[i] = first + second;
             }
+            if (setAverage_)
+            {
+                const T first = (scalar(1) - s)*averages_[static_cast<std::size_t>(lo)];
+                const T second = s*averages_[static_cast<std::size_t>(lo) + 1];
+                wanted = first + second;
+            }
         }
-        return applyOffset(std::move(fld), hasOffset_, offset_);
+        return applyOffset(enforceAverage(this->patch_, std::move(fld), setAverage_, wanted), hasOffset_, offset_);
     }
     void evaluate(const std::vector<T>& internal) override
     {
@@ -1879,8 +1908,11 @@ public:
             // both helpers read patch_.Cf, which is already the children's: the refine driver assigns the
             // new patch geometry before it maps the carried fields
             this->setStoredValues(
-                applyOffset(nearest_ ? mapNearest(this->patch_, pts_, vals_)
-                                     : mapPlanar(this->patch_, pts_, vals_, perturb_),
+                applyOffset(enforceAverage(this->patch_,
+                                           nearest_ ? mapNearest(this->patch_, pts_, vals_)
+                                                    : mapPlanar(this->patch_, pts_, vals_, perturb_),
+                                           setAverage_,
+                                           average_),
                             hasOffset_,
                             offset_));
             return;   // setStoredValues evaluated already
@@ -1893,6 +1925,70 @@ private:
     {
         if (has) for (T& x : v) x = x + off;
         return v;
+    }
+    static scalar magOf(const T& v)
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            return std::fabs(v);
+        }
+        else
+        {
+            return mag(v);
+        }
+    }
+    // MappedFile<Type>::value's setAverage (MappedFile.C:697-740), on face values (faceValues true,
+    // timeVaryingMappedFixedValueFvPatchField.C:58-66): averagePsi = gSum(magSf*fld)/gSum(magSf), the sums in face order as
+    // gSum's; then fld scaled by mag(wanted)/mag(averagePsi), or, when mag(averagePsi) < VSMALL, shifted by
+    // wanted - averagePsi. No half-average switch, unlike mappedPatchFieldBase's. CONTROL
+    // BRAE_CONTROL_TVM_SET_AVERAGE_OFF=1: setAverage read and never applied (the fail-proof of
+    // tests/bc_rows/rows_map.py's U_inlet_setAverage arm of timeVaryingMappedFixedValue_variants)
+    static std::vector<T> enforceAverage(
+        const FvPatch& p,
+        std::vector<T> fld,
+        bool setAverage,
+        const T& wanted)
+    {
+        static const bool off = std::getenv("BRAE_CONTROL_TVM_SET_AVERAGE_OFF") != nullptr;
+        if (!setAverage || off)
+        {
+            return fld;
+        }
+        if (p.magSf.size() < fld.size())
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + p.name + "': setAverage needs the "
+                                     "patch's face areas.");
+        }
+        T sum{};
+        scalar sumA = 0;
+        for (std::size_t i = 0; i < fld.size(); ++i)
+        {
+            const T w = p.magSf[i]*fld[i];
+            sum = sum + w;
+        }
+        for (std::size_t i = 0; i < fld.size(); ++i)
+        {
+            sumA += p.magSf[i];
+        }
+        const T averagePsi = sum/sumA;
+        // doubleScalarVSMALL (doubleScalar.H)
+        if (magOf(averagePsi) < 1.0e-300)
+        {
+            const T shift = wanted - averagePsi;
+            for (T& x : fld)
+            {
+                x = x + shift;
+            }
+        }
+        else
+        {
+            const scalar scale = magOf(wanted)/magOf(averagePsi);
+            for (T& x : fld)
+            {
+                x = x*scale;
+            }
+        }
+        return fld;
     }
     // MappedFile.C:537-549 (the boundaryData branch of checkTable, :491-562) builds the interpolator on the
     // patch's face centres; interpolate is pointToPointPlanarInterpolationTemplates.C:51-80, which reads one,
@@ -1944,9 +2040,13 @@ private:
     std::vector<T>      startValue_;           // the dictionary's `value`, empty when it has none
     std::vector<T>      mapped_;               // the mapped values while the file's value stands (startPending_)
     bool                startPending_ = false;
+    // setAverage and the single time's file average (the earliest time's; the table's are in averages_)
+    bool                setAverage_ = false;
+    T                   average_{};
     // the time table (setTimeTable): the boundaryData times, ascending, and each one's values mapped onto the faces
     std::vector<scalar>         times_;
     std::vector<std::vector<T>> faceValues_;
+    std::vector<T>              averages_;
 };
 
 // startFromValue on every patch of a field's patch list (fvPatchField::startFromValue): the file's value back on each
@@ -6049,8 +6149,9 @@ public:
 // outletMappedUniformInlet (outletMappedUniformInletFvPatchField, TypeName "outletMappedUniformInlet"): a fixedValue whose
 // updateCoeffs, once a time index, sets the patch uniform to the sum over its outlets of the outlet's flux-weighted mean
 // value times `fraction` plus `offset` (the face-area mean, without either, when the outlet's net flux is not positive),
-// plus `uniformValue` (.C:291-419). Carried on U, the outlets' fraction and offset constant, no timeDelay, no uniformValue,
-// phi the solver's own; the solver keeps the value (DeviceSimpleSolver::updateOutletMappedU).
+// plus `uniformValue` (.C:291-419). Carried on U, the outlets' fraction, offset and timeDelay constant, no uniformValue,
+// phi the solver's own; the solver keeps the value (DeviceSimpleSolver::updateOutletMappedU). Each outlet's history of
+// (time, value) pairs is process state (outletMapHistories), seeded here from the file's mapField and mapTime.
 class OutletMappedUniformInletPatchField : public FixedValuePatchField<vector>
 {
 public:
@@ -6059,6 +6160,9 @@ public:
         std::string name;
         scalar      fraction = 1;
         vector      offset{0, 0, 0};
+        // timeDelays_[i] (.C:140-150): absent is no delay (.C:328-332), and written back only when given (.C:443-446)
+        bool        hasTimeDelay = false;
+        scalar      timeDelay = 0;
     };
     OutletMappedUniformInletPatchField(
         const FvPatch& p,
@@ -11680,12 +11784,12 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             auto tv = std::make_unique<TimeVaryingMappedPatchField<T>>(
                 p, d.mapPoints, d.mapValues, d.mapMethodNearest, d.mapPerturb, d.hasMapOffset, d.mapOffsetValue,
-                startValue);
+                startValue, d.mapSetAverage, d.mapAverage);
             // more than one boundaryData time, on a field whose driver interpolates it at every update (the reader read
             // the table only there, timeVaryingMappedTableFields)
             if (!d.mapTimes.empty())
             {
-                tv->setTimeTable(d.mapTimes, d.mapTimeValues, d.mapStartTime);
+                tv->setTimeTable(d.mapTimes, d.mapTimeValues, d.mapStartTime, d.mapTimeAverages);
             }
             return tv;
         }
@@ -12579,27 +12683,92 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 o.name = sub.first;
                 if (literalIn(od, "timeDelay") || od.subDict("timeDelay"))
                 {
-                    throw std::runtime_error(who + "outlet '" + o.name + "' has a `timeDelay`: the delayed history "
-                                             "(outletMappedUniformInletFvPatchField.C:326-334, 378-401) is not ported.");
+                    o.hasTimeDelay = true;
+                    o.timeDelay = constantTokens(od, "timeDelay", 1)[0];
                 }
-                // OpenFOAM writes both lists for every outlet, empty ones too (.C:447-454): `List<T> 0()` or `0()`
-                for (const char* k : {"mapField", "mapTime"})
+                // the stored history (.C:152-164, DynamicList's getOrDefault), which OpenFOAM writes for every outlet,
+                // empty or not (.C:447-454): `List<T> N(...)`, `N(...)` or `(...)`, the values scalars or (x y z)
+                auto historyTokens = [&](const char* k, std::size_t width) -> std::vector<scalar>
                 {
                     const std::vector<std::string>* h = literalIn(od, k);
-                    bool entries = false;
-                    if (h)
+                    std::vector<scalar> out;
+                    if (!h)
                     {
-                        for (std::size_t j = 0; j + 1 < h->size(); ++j)
+                        return out;
+                    }
+                    std::vector<std::string> toks = *h;
+                    if (!toks.empty() && toks.front().rfind("List<", 0) == 0)
+                    {
+                        toks.erase(toks.begin());
+                    }
+                    long count = -1;
+                    if (!toks.empty() && toks.front() != "(")
+                    {
+                        char* end = nullptr;
+                        count = std::strtol(toks.front().c_str(), &end, 10);
+                        if (end == toks.front().c_str() || *end != '\0' || count < 0)
                         {
-                            entries = entries || ((*h)[j] == "(" && (*h)[j + 1] != ")");
+                            throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` is not a list brae "
+                                                     "reads.");
                         }
+                        toks.erase(toks.begin());
                     }
-                    if (entries)
+                    // the uniform form N{v}, which OpenFOAM writes for two or more equal entries (UListIO.C), ends this
+                    // reader's entry at its `{`: refused rather than read as an empty or short history
+                    if (toks.empty() && count > 0)
                     {
-                        throw std::runtime_error(who + "outlet '" + o.name + "' carries a stored `" + k + "` history, "
-                                                 "which only a timeDelay leaves (.C:378-401); not ported.");
+                        throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` is in the uniform list form "
+                                                 "N{value}, which brae does not read; write it as N(...).");
                     }
+                    if (toks.empty() || toks.front() != "(" || toks.back() != ")")
+                    {
+                        if (toks.empty() && count == 0)
+                        {
+                            return out;
+                        }
+                        throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` is not a list brae "
+                                                 "reads.");
+                    }
+                    for (std::size_t j = 1; j + 1 < toks.size(); ++j)
+                    {
+                        if (toks[j] == "(" || toks[j] == ")")
+                        {
+                            continue;
+                        }
+                        char* end = nullptr;
+                        const double v = std::strtod(toks[j].c_str(), &end);
+                        if (end == toks[j].c_str() || *end != '\0')
+                        {
+                            throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` holds `" + toks[j]
+                                                     + "`, not a number.");
+                        }
+                        out.push_back(static_cast<scalar>(v));
+                    }
+                    if (out.size() % width != 0 || (count >= 0 && out.size() != static_cast<std::size_t>(count)*width))
+                    {
+                        throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` does not hold "
+                                                 + (count >= 0 ? std::to_string(count) : std::string("whole"))
+                                                 + " value(s) of " + std::to_string(width) + " component(s).");
+                    }
+                    return out;
+                };
+                const std::vector<scalar> mapTime = historyTokens("mapTime", 1);
+                const std::vector<scalar> mapField = historyTokens("mapField", 3);
+                if (mapTime.size()*3 != mapField.size())
+                {
+                    throw std::runtime_error(who + "outlet '" + o.name + "' stores " + std::to_string(mapTime.size())
+                                             + " mapTime and " + std::to_string(mapField.size()/3) + " mapField "
+                                             "entries, which interpolateXY reads past the end of.");
                 }
+                OutletMapHistory seed;
+                seed.time = mapTime;
+                for (std::size_t j = 0; j < mapTime.size(); ++j)
+                {
+                    seed.field.push_back(vector{mapField[3*j], mapField[3*j + 1], mapField[3*j + 2]});
+                }
+                // the first construction of the run's field from its file: a later one (a driver re-reading U) does not
+                // rewind the history the solver has advanced
+                outletMapHistories().emplace(outletMapKey(p.name, o.name), std::move(seed));
                 if (literalIn(od, "fraction") || od.subDict("fraction"))
                 {
                     o.fraction = constantTokens(od, "fraction", 1)[0];

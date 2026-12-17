@@ -160,6 +160,9 @@ private:
         std::vector<std::vector<scalar>> outletMagSf;
         std::vector<scalar> fraction;
         std::vector<vector> shift;
+        // each outlet's timeDelay and its history's key in outletMapHistories
+        std::vector<scalar> timeDelay;
+        std::vector<std::string> historyKey;
         std::vector<char> outletLater;
         std::vector<DeviceBuffer<label>> outletCells;
         // timeVaryingMappedFixedValue: the patch field (PatchFields outlives the arm), its table or its one mapping

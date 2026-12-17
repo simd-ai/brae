@@ -377,6 +377,8 @@ MappedPatches::MappedPatches(
                 e.outletMagSf.push_back(std::move(a));
                 e.fraction.push_back(o.fraction);
                 e.shift.push_back(o.offset);
+                e.timeDelay.push_back(o.timeDelay);
+                e.historyKey.push_back(outletMapKey(p.name, o.name));
                 const bool later = oi >= static_cast<label>(pi);
                 e.outletLater.push_back(later ? 1 : 0);
                 DeviceBuffer<label> oc;
@@ -470,6 +472,7 @@ MappedPatches::MappedPatches(
 //   BRAE_CONTROL_MAPPED_SHIFT_ONLY=1             their setAverage always shifts, never scales
 //   BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN=1       mappedFlowRate never updated
 //   BRAE_CONTROL_OUTLET_MAPPED_FROZEN=1          outletMappedUniformInlet never updated
+//   BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED=1   its outlets' timeDelay and stored history read and never applied
 //   BRAE_CONTROL_TVMAPPED_FROZEN=1               timeVaryingMappedFixedValue never updated: the file's `value` held
 //   BRAE_CONTROL_MAPPED_MIXED_FROZEN=1           the mixed pair's coefficients never updated
 //   BRAE_CONTROL_MAPPED_WEIGHT_DROPPED=1         the mixed pair's weightField read and not applied (deltaCoeffs alone)
@@ -488,6 +491,7 @@ void MappedPatches::updateU(
     static const bool shiftOnly = std::getenv("BRAE_CONTROL_MAPPED_SHIFT_ONLY") != nullptr;
     static const bool flowRateFrozen = std::getenv("BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN") != nullptr;
     static const bool outletFrozen = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_FROZEN") != nullptr;
+    static const bool delayIgnored = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED") != nullptr;
     static const bool tvFrozen = std::getenv("BRAE_CONTROL_TVMAPPED_FROZEN") != nullptr;
     static const bool mixedFrozen = std::getenv("BRAE_CONTROL_MAPPED_MIXED_FROZEN") != nullptr;
     static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
@@ -593,12 +597,21 @@ void MappedPatches::updateU(
                 }
             }
             const std::vector<scalar>* const u[3] = {&ub[0], &ub[1], &ub[2]};
+            // ...each through its outlet's history at the step's time (mapped::outletMappedDelayed)
             vector inletFld{0, 0, 0};
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
                 const vector v = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
                                                            e.fraction[o], e.shift[o]);
-                inletFld = inletFld + v;
+                if (delayIgnored)
+                {
+                    inletFld = inletFld + v;
+                    continue;
+                }
+                inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[e.historyKey[o]], time,
+                                                                  e.timeDelay[o], v,
+                                                                  "brae rhoCentralFoam: outletMappedUniformInlet patch '"
+                                                                  + e.name + "'");
             }
             putRefValue(dbU, e.first, std::vector<vector>(n, inletFld), "outletMappedUniformInlet values");
             continue;

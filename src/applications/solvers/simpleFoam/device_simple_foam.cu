@@ -2056,7 +2056,10 @@ SimplecSnGrad simplecSnGrad(
                         e.outletMagSf.push_back(std::move(a));
                         e.fraction.push_back(o.fraction);
                         e.shift.push_back(o.offset);
+                        e.timeDelay.push_back(o.timeDelay);
+                        e.historyKey.push_back(outletMapKey(fvp[pi].name, o.name));
                     }
+                    e.name = fvp[pi].name;
                     outletMappedU_.push_back(std::move(e));
                 }
                 if (dynamic_cast<const MappedFlowRatePatchField*>(U.boundary[pi].get()))
@@ -5859,6 +5862,8 @@ SimplecSnGrad simplecSnGrad(
         // kinds' values and their cells, which this assembly then reads, mappedVelocityFlux's values and its flux, which the
         // convection term reads (the constructor runs before any term reads phi's patch: fvOptions(U) builds an fvMatrix too)
         updateMapped2U(/*atAssembly=*/true);
+        // U.oldTime() exists from here to the end of the time step (updateMapped2U wrote it where it is created)
+        UOldCreationPending_ = false;
         // the rest of the mapped family on U, in the same constructor: mappedFlowRate from the flux the last corrector left,
         // outletMappedUniformInlet from it and the outlets' values (the first update of the time index), the
         // timeVaryingMappedFixedValue table at the iteration's time
@@ -5998,6 +6003,26 @@ SimplecSnGrad simplecSnGrad(
             deviceCopy(nuEffBnd, nuEffBndHeld_);
         else
         {
+            // validate()'s boundary nut and alphat thermal update, made here for rhoSimpleStep (rhoHoldNut), from the cells
+            // as read: the cells the first assembly's internal-value kinds rewrote are put back around both (cellsAsRead_;
+            // the thermal update reads them through alphatJayatillekeWallFunction's magUp). MEASURED on the bc_rows
+            // rhoSimpleFoam channel, its inlet mappedFixedPushedInternalValue scaled to 0.9 of the inflow: alphat on the
+            // inlet 6.560e-05 from OpenFOAM at iteration 20 (Arrhenius 6832568); the inlet's muEff 0.02722 against
+            // OpenFOAM's 0.00478 at iteration 1 with the first write moving the cells from 22 to 20 (Arrhenius 6844615,
+            // OpenFOAM's tools/dumpPEqn)
+            std::vector<DeviceBuffer<scalar>> written;
+            if (rhoHoldNut)
+            {
+                for (const CellsAsRead& r : cellsAsRead_)
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        written.emplace_back();
+                        deviceGatherCells(Uk_[k], r.cells, written.back());
+                        deviceScatterCells(r.values[k], r.cells, Uk_[k]);
+                    }
+                }
+            }
             boundaryNuEff(nuEff, nuEffBnd);
             if (holdNutBnd)
             {
@@ -6021,6 +6046,19 @@ SimplecSnGrad simplecSnGrad(
                     UbReadSn_[k] = DeviceBuffer<scalar>();
                 }
             }
+            if (!written.empty())
+            {
+                std::size_t w = 0;
+                for (const CellsAsRead& r : cellsAsRead_)
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        deviceScatterCells(written[w], r.cells, Uk_[k]);
+                        ++w;
+                    }
+                }
+            }
+            cellsAsRead_.clear();
         }
         if (!holdNutBnd)
         {
@@ -11386,6 +11424,9 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::updateOutletMappedU()
     {
         static const bool frozen = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_FROZEN") != nullptr;
+        // CONTROL BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED=1: the timeDelay and the stored history read and never applied,
+        // the outlet's value at t taken as it is
+        static const bool delayIgnored = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED") != nullptr;
         if (outletMappedU_.empty() || frozen)
         {
             return;
@@ -11407,12 +11448,24 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<scalar>* const u[3] = {&uh[0], &uh[1], &uh[2]};
         for (const OutletMappedU& e : outletMappedU_)
         {
+            // every outlet's history is appended first, then each contributes its part (.C:313-376, 378-401)
+            std::vector<vector> v(e.outletStart.size());
+            for (std::size_t o = 0; o < e.outletStart.size(); ++o)
+            {
+                v[o] = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
+                                                 e.fraction[o], e.shift[o]);
+            }
             vector inletFld{0, 0, 0};
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
-                const vector v = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
-                                                           e.fraction[o], e.shift[o]);
-                inletFld = inletFld + v;
+                if (delayIgnored)
+                {
+                    inletFld = inletFld + v[o];
+                    continue;
+                }
+                inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[e.historyKey[o]], time_,
+                                                                  e.timeDelay[o], v[o],
+                                                                  "brae: outletMappedUniformInlet patch '" + e.name + "'");
             }
             putURefValues(dbU_, e.offset, std::vector<vector>(static_cast<std::size_t>(e.count), inletFld),
                           "outletMappedUniformInlet values");
@@ -11485,6 +11538,13 @@ SimplecSnGrad simplecSnGrad(
         static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
         static const bool phiUnset = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET") != nullptr;
         static const bool storedAsCells = std::getenv("BRAE_CONTROL_MAPPED_STORED_AS_CELLS") != nullptr;
+        // CONTROL BRAE_CONTROL_MAPPED_PUSH_OLD_BEFORE=1: at the first step the old level as advanceTime took it, before the
+        // internal-value kinds' write, as before (the pimpleFoam fail-proof of tests/bc_rows/rows_map.py's
+        // mappedFixedPushedInternalValue U_inlet_setAverage arm)
+        static const bool oldBeforeWrite = std::getenv("BRAE_CONTROL_MAPPED_PUSH_OLD_BEFORE") != nullptr;
+        // CONTROL BRAE_CONTROL_MAPPED_PUSH_VALIDATE_LIVE=1: rhoSimpleStep's validate() boundary nut from the cells as the
+        // first assembly's write left them, as before (the rhoSimpleFoam fail-proof of the same arm)
+        static const bool validateCellsLive = std::getenv("BRAE_CONTROL_MAPPED_PUSH_VALIDATE_LIVE") != nullptr;
         // BRAE_CONTROL_MAPPED_FROZEN=1 (updateMappedInlets' control): kind Field never sampled either
         static const bool mappedFrozen = std::getenv("BRAE_CONTROL_MAPPED_FROZEN") != nullptr;
         if (mapped2U_.empty())
@@ -11575,6 +11635,18 @@ SimplecSnGrad simplecSnGrad(
             putURefValues(dbU_, e.offset, v, "mapped U values");
             if ((e.kind == Mapped2U::InternalValue || e.kind == Mapped2U::Pushed) && !unwritten)
             {
+                // rhoSimpleStep's first assembly still has validate()'s boundary nut to make, from the cells as read
+                // (cellsAsRead_): keep them before the write
+                if (atAssembly && !validateCellsLive && holdRhoNutBnd() && !rhoNutBndHeldValid_)
+                {
+                    CellsAsRead r;
+                    r.cells.copyFrom(e.writeCells.host());
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        deviceGatherCells(Uk_[k], e.writeCells, r.values[k]);
+                    }
+                    cellsAsRead_.push_back(std::move(r));
+                }
                 // UIndirectList<Type>(intFld, faceCells) = nbrIntFld (InternalValue) or *this (Pushed)
                 const std::vector<label> wf = e.writeFaces.host();
                 for (int k = 0; k < 3; ++k)
@@ -11589,6 +11661,27 @@ SimplecSnGrad simplecSnGrad(
                     DeviceBuffer<scalar> wd;
                     wd.copyFrom(w);
                     deviceScatterCells(wd, e.writeCells, Uk_[k]);
+                    // ...and U.oldTime(), where this step creates it after the write: the copy of U as it now stands,
+                    // its cells and this patch's values (EulerDdtScheme.C:388 reads vf.oldTime() after the fvMatrix
+                    // constructor's updateCoeffs, fvMatrix.C:396; oldTime() with no old level copies the field,
+                    // GeometricField.C:904-919). From the second step on the constructor's boundaryFieldRef() stores
+                    // the old level before the write (GeometricField.C:945-980), as advanceTime takes it.
+                    if (atAssembly && UOldCreationPending_ && !oldBeforeWrite
+                        && Uold_[k].size() == Uk_[k].size())
+                    {
+                        deviceScatterCells(wd, e.writeCells, Uold_[k]);
+                        if (UbOld_[k].size() == static_cast<std::size_t>(dbU_.comp[k].n))
+                        {
+                            std::vector<scalar> pv(n);
+                            for (std::size_t i = 0; i < n; ++i)
+                            {
+                                pv[i] = k == 0 ? v[i].x : (k == 1 ? v[i].y : v[i].z);
+                            }
+                            cudaCheck(cudaMemcpy(UbOld_[k].data() + e.offset, pv.data(), n*sizeof(scalar),
+                                                 cudaMemcpyHostToDevice),
+                                      "mapped internal-value old-time patch values");
+                        }
+                    }
                 }
             }
             if (e.kind == Mapped2U::VelocityFlux && !phiUnset)
@@ -13469,6 +13562,9 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
     {
         ++uAgeCount_;
+        // the run's first step with no U_0 read (setOldLevelsRestart counts that read): U.oldTime() is created at this
+        // step's first fvm::ddt(U), not here (GeometricField.C:904-919)
+        UOldCreationPending_ = uAgeCount_ == 1;
         const bool cn  = (ddtScheme_ == DdtScheme::CrankNicolson);
         const bool two = (ddtScheme_ == DdtScheme::backward) || cn;   // backward (coefft00 term) + CrankNicolson (ddt0 recurrence) both need the 2nd old level
         if (restartSeedPending_)

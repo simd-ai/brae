@@ -3360,7 +3360,7 @@ void volPatch(
                     for (const auto& sub : outlets->subs)
                     {
                         os << "            " << sub.first << "\n            {\n";
-                        for (const char* k : {"offset", "fraction"})
+                        for (const char* k : {"offset", "fraction", "timeDelay"})
                         {
                             std::string v = literalIn(sub.second, k);
                             if (v.rfind("constant ", 0) == 0)
@@ -3373,8 +3373,51 @@ void volPatch(
                                    << ";\n";
                             }
                         }
-                        os << "                mapField        List<vector> 0();\n";
-                        os << "                mapTime         List<scalar> 0();\n";
+                        // the outlet's history as the update left it (outletMapHistories), as UList::writeEntry writes
+                        // it (UListIO.C:37-66): `List<T> 0()` empty, `N(a b)` up to ten entries, one a line past that;
+                        // equal entries as `N(v v)`, not OpenFOAM's uniform `N{v}`, the one form brae reads back
+                        // (foam_field_writer.cuh writes the other solvers' the same way)
+                        const auto hit = outletMapHistories().find(outletMapKey(p.name, sub.first));
+                        const OutletMapHistory none;
+                        const OutletMapHistory& h = hit == outletMapHistories().end() ? none : hit->second;
+                        auto history = [&](const char* key, const char* tag, const auto& v)
+                        {
+                            os << "                " << key << std::string(16 - std::strlen(key), ' ') << tag << " ";
+                            if (binaryLists)
+                            {
+                                if (v.empty())
+                                {
+                                    os << "0;\n";
+                                    return;
+                                }
+                                os << "\n" << v.size() << "\n(";
+                                deferBytes(os, v);
+                                os << ");\n";
+                                return;
+                            }
+                            if (v.size() <= kShortList)
+                            {
+                                os << v.size() << "(";
+                                for (std::size_t j = 0; j < v.size(); ++j)
+                                {
+                                    if (j > 0)
+                                    {
+                                        os << " ";
+                                    }
+                                    os << fmt(v[j], precision);
+                                }
+                                os << ");\n";
+                                return;
+                            }
+                            os << "\n" << v.size() << "\n(\n";
+                            for (std::size_t j = 0; j < v.size(); ++j)
+                            {
+                                os << fmt(v[j], precision) << "\n";
+                            }
+                            os << ")\n;\n";
+                        };
+                        history("mapField", "List<vector>", h.field);
+                        history("mapTime", "List<scalar>", h.time);
                         os << "            }\n";
                     }
                     os << "        }\n";

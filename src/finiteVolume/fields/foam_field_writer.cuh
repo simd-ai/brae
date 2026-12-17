@@ -1241,8 +1241,9 @@ inline void writePatchEntry(
     // sampleRegion -- its own region's name when the entry gave none, region0 --, samplePatch, then offsetMode and offset
     // unless a nearestPatchFace sample is collocated) and mappedPatchFieldBase::write as mapped's above;
     // mappedFlowRateFvPatchVectorField::write (.C:185-195) nbrPhi (phi and rho are refused when they differ from their
-    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset and
-    // fraction and the two history lists, empty without a timeDelay (.C:388-396)
+    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset,
+    // fraction and timeDelay and the two history lists as the solver left them (outletMapHistories), empty without a
+    // timeDelay (.C:388-396)
     if ((d.type == "mappedField" || d.type == "mappedFlowRate" || d.type == "outletMappedUniformInlet")
         && !d.sourcePath.empty())
     {
@@ -1328,7 +1329,7 @@ inline void writePatchEntry(
                 for (const auto& sub : outlets->subs)
                 {
                     os << "            " << sub.first << "\n            {\n";
-                    for (const char* k : {"offset", "fraction"})
+                    for (const char* k : {"offset", "fraction", "timeDelay"})
                     {
                         std::string v = literalIn(&sub.second, k);
                         if (v.rfind("constant ", 0) == 0)
@@ -1341,8 +1342,47 @@ inline void writePatchEntry(
                                << ";\n";
                         }
                     }
-                    os << "                mapField        List<vector> 0();\n";
-                    os << "                mapTime         List<scalar> 0();\n";
+                    // the outlet's history as the solver left it (outletMapHistories), as UList::writeEntry writes it
+                    // (UListIO.C:37-66, writeList :93-160): `List<T> 0()` empty, `N(a b)` up to ten entries, one a line
+                    // past that. Two or more equal entries are written `N(v v)`, not OpenFOAM's uniform `N{v}`: the
+                    // same list to either reader, and the one form brae's dictionary reader takes back
+                    const auto hit = outletMapHistories().find(outletMapKey(d.name, sub.first));
+                    const OutletMapHistory none;
+                    const OutletMapHistory& h = hit == outletMapHistories().end() ? none : hit->second;
+                    auto writeHistory = [&](const char* key, const char* tag, const auto* v, std::size_t n)
+                    {
+                        os << "                " << key << std::string(16 - std::strlen(key), ' ') << tag;
+                        if (fieldWriteFormat().binary)
+                        {
+                            writeFoamBinaryList(os, v, n);
+                            os << ";\n";
+                            return;
+                        }
+                        if (n == 0)
+                        {
+                            os << " 0();\n";
+                            return;
+                        }
+                        if (n <= 10)
+                        {
+                            os << ' ' << n << '(';
+                            for (std::size_t j = 0; j < n; ++j)
+                            {
+                                if (j)
+                                {
+                                    os << ' ';
+                                }
+                                formatFoamValue(os, v[j]);
+                            }
+                            os << ");\n";
+                            return;
+                        }
+                        os << " \n" << n << "\n(\n";
+                        writeFoamValues(os, v, n, '\n');
+                        os << ")\n;\n";
+                    };
+                    writeHistory("mapField", "List<vector>", h.field.data(), h.field.size());
+                    writeHistory("mapTime", "List<scalar>", h.time.data(), h.time.size());
                     os << "            }\n";
                 }
             }

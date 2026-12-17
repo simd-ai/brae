@@ -211,11 +211,15 @@ public:
                                              "(mappedPatchFieldBase.C:819-850), which OpenFOAM does not define for that "
                                              "mode; only nearestPatchFace is ported. Refused.");
                 }
-                if (!mm->weightField().empty())
+                // weightField: each side's deltaCoeffs times the named field's cells there (mappedPatchFieldBase.C:
+                // 889-940). interFoam registers rho, the mixture's density (createFields.H), which the update reads as
+                // the step's alpha left it (setWeightCells); another field is refused by name
+                if (!mm->weightField().empty() && mm->weightField() != "rho")
                 {
-                    throw std::runtime_error(who + "`weightField " + mm->weightField() + "` is not ported on interFoam: "
-                                             "the deltaCoeffs' weights alone (mappedPatchFieldBase.C:889-940).");
+                    throw std::runtime_error(who + "`weightField " + mm->weightField() + "` is not ported on interFoam; "
+                                             "only rho, the mixture density (mappedPatchFieldBase.C:889-940).");
                 }
+                e.weightField = mm->weightField();
                 sampleFaces();
                 // valueFraction = nbrKDelta/(nbrKDelta + myKDelta), each the patch's deltaCoeffs without a weightField
                 // (mappedPatchFieldBase.C:889-940); geometry, fixed for a mesh that does not move
@@ -224,6 +228,8 @@ public:
                     const scalar my = p.deltaCoeffs[i];
                     const scalar nbr = e.nbrDelta[i];
                     e.valueFraction.push_back(nbr/(nbr + my));
+                    e.myDelta.push_back(my);
+                    e.myCells.push_back(p.faceCells[i]);
                 }
             }
             else if (iv)
@@ -317,6 +323,8 @@ public:
                     q.pi = static_cast<std::size_t>(oi);
                     q.fraction = o.fraction;
                     q.offset = o.offset;
+                    q.timeDelay = o.timeDelay;
+                    q.historyKey = outletMapKey(p.name, o.name);
                     const FvPatch& op = fvp[q.pi];
                     for (label i = 0; i < op.size; ++i)
                     {
@@ -393,6 +401,18 @@ public:
     // U.correctBoundaryConditions() that finds it no longer updated(). U's cells are the device's as they stand
     // (the hook's uDown), phiB phi's patch values (its pushFlux); timeIndex tells a new time index from the step's
     // later calls
+    // the step's time, before the step's update calls
+    void setTime(scalar t)
+    {
+        time_ = t;
+    }
+
+    // rho's cells, before each update call: a mixed pair's weightField rho reads them
+    void setWeightCells(const std::vector<scalar>* rho)
+    {
+        rhoCells_ = rho;
+    }
+
     Writes update(
         bool atAssembly,
         long timeIndex,
@@ -403,7 +423,12 @@ public:
         static const bool shiftOnly = std::getenv("BRAE_CONTROL_MAPPED_SHIFT_ONLY") != nullptr;
         static const bool flowRateFrozen = std::getenv("BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN") != nullptr;
         static const bool outletFrozen = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_FROZEN") != nullptr;
+        // CONTROL BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED=1: an outlet's timeDelay and stored history read and never
+        // applied, its value at t taken as it is
+        static const bool delayIgnored = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED") != nullptr;
         static const bool mixedFrozen = std::getenv("BRAE_CONTROL_MAPPED_MIXED_FROZEN") != nullptr;
+        // CONTROL BRAE_CONTROL_MAPPED_WEIGHT_DROPPED=1 (DeviceSimpleSolver's name): the weightField read and not applied
+        static const bool weightDropped = std::getenv("BRAE_CONTROL_MAPPED_WEIGHT_DROPPED") != nullptr;
         static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
         static const bool phiUnset = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET") != nullptr;
         static const bool sampledStored = std::getenv("BRAE_CONTROL_MAPPED_SAMPLED_STORED") != nullptr;
@@ -416,6 +441,7 @@ public:
                               : flowRateFrozen ? "BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN"
                               : outletFrozen ? "BRAE_CONTROL_OUTLET_MAPPED_FROZEN"
                               : mixedFrozen ? "BRAE_CONTROL_MAPPED_MIXED_FROZEN"
+                              : weightDropped ? "BRAE_CONTROL_MAPPED_WEIGHT_DROPPED"
                               : unwritten ? "BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN"
                               : phiUnset ? "BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET"
                               : sampledStored ? "BRAE_CONTROL_MAPPED_SAMPLED_STORED"
@@ -473,7 +499,8 @@ public:
                 {
                     continue;
                 }
-                // each outlet's phi and its U values as they stand at the assembly: the last evaluate's
+                // each outlet's phi and its U values as they stand at the assembly: the last evaluate's; the value
+                // through the outlet's history at the step's time (mapped::outletMappedDelayed)
                 vector inletFld{0, 0, 0};
                 for (const Outlet& o : e.outlets)
                 {
@@ -488,7 +515,15 @@ public:
                     const std::vector<scalar>* const u[3] = {&c[0], &c[1], &c[2]};
                     const vector v = mapped::outletMappedValue(phiB[o.pi], u, 0, static_cast<label>(o.magSf.size()),
                                                                o.magSf, o.fraction, o.offset);
-                    inletFld = inletFld + v;
+                    if (delayIgnored)
+                    {
+                        inletFld = inletFld + v;
+                        continue;
+                    }
+                    inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[o.historyKey], time_,
+                                                                      o.timeDelay, v,
+                                                                      "brae interFoam: outletMappedUniformInlet, outlet "
+                                                                      "history " + o.historyKey);
                 }
                 b.setStoredValues(std::vector<vector>(n, inletFld));
                 e.updated = true;
@@ -507,7 +542,28 @@ public:
                 auto* mix = dynamic_cast<MappedMixedPatchField*>(&b);
                 mix->setRefValues(gatherCells(U, e.nbrCells));
                 mix->setRefGrad(std::vector<vector>(n, vector{0, 0, 0}));
-                mix->setValueFraction(e.valueFraction);
+                if (!e.weightField.empty() && !weightDropped)
+                {
+                    // thisWeights = deltaCoeffs*rho's cells, nbrWeights the sampled patch's the same way
+                    // (mappedPatchFieldBase.C:896-922), at every update, as rho moves with alpha
+                    if (!rhoCells_ || rhoCells_->empty())
+                    {
+                        throw std::runtime_error("brae interFoam: a mappedMixed U patch weighs by rho, and its update "
+                                                 "was handed no rho cells.");
+                    }
+                    std::vector<scalar> vf(n);
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        const scalar my = e.myDelta[i]*(*rhoCells_)[static_cast<std::size_t>(e.myCells[i])];
+                        const scalar nbr = e.nbrDelta[i]*(*rhoCells_)[static_cast<std::size_t>(e.nbrCells[i])];
+                        vf[i] = nbr/(nbr + my);
+                    }
+                    mix->setValueFraction(vf);
+                }
+                else
+                {
+                    mix->setValueFraction(e.valueFraction);
+                }
                 continue;
             }
             // the internal-value pair and mappedVelocityFlux: the sampled cells (nearestCell) or the sampled patch's values
@@ -574,6 +630,9 @@ private:
         scalar fraction = 1;
         vector offset{0, 0, 0};
         std::vector<scalar> magSf;
+        // its timeDelay and its history's key in outletMapHistories
+        scalar timeDelay = 0;
+        std::string historyKey;
     };
     struct Entry
     {
@@ -594,8 +653,11 @@ private:
         SampledType sampledType = SampledType::None;
         bool setAverage = false;
         vector average{0, 0, 0};
-        // the mixed pair's valueFraction
+        // the mixed pair's valueFraction, and with a weightField this side's deltaCoeffs and cells, to weigh at each update
         std::vector<scalar> valueFraction;
+        std::string weightField;
+        std::vector<scalar> myDelta;
+        std::vector<label> myCells;
         // the internal-value pair: the cells written and the face each takes its value from
         std::vector<label> writeCells;
         std::vector<label> writeFaces;
@@ -604,6 +666,10 @@ private:
         bool updated = false;
         long timeIndex = 0;
     };
+    // the step's time value (timeOutputValue, which outletMappedUniformInlet's history is kept in; setTime)
+    scalar time_ = 0;
+    // rho's cells as they stand for this update (setWeightCells), a mixed pair's weightField
+    const std::vector<scalar>* rhoCells_ = nullptr;
 
     static std::vector<vector> gatherCells(
         const GeometricField<vector>& U,
