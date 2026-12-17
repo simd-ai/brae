@@ -8,7 +8,8 @@
 # them on totalPressure too, so brae ran cases OpenFOAM refuses (interFoam built the patch at a table's first value and
 # never ramped it; the steady drivers ramped it). The factory now refuses them by name, as it does on prghTotalPressure
 # and as rhoCentralFoam and rhoSimpleFoam's mirror arms did. `$internalField`, OpenFOAM's macro for the field's own
-# uniform/nonuniform entry, was refused as a Function1 and is now read as the field it is.
+# uniform/nonuniform entry, is a control: brae expands the file's macros before any patch is read
+# (expandDictVariables), so the reader sees the field entry, and both codes run it.
 #
 # ARMS: a tutorial (or validation case) with its totalPressure patch's p0 written in each form, one step:
 #   premise   OpenFOAM stops on the table, `constant` and bare forms, its log saying "Expected keyword 'uniform' or
@@ -20,8 +21,10 @@
 #   P  pimpleFoam      RAS/TJunction                 p      inlet       p0 10 (the tutorial's uniformTotalPressure, plain)
 #   R  rhoSimpleFoam   validation/rhoTP              p      inlet       p0 100200
 #   I  interFoam       laminar/damBreak/damBreak     p_rgh  atmosphere  p0 0
-# FAIL-PROOF: the same script on the build before the refusal (MEASURED below) goes red on every refusal arm and on the
-# `$internalField` control.
+# MEASURED (Arrhenius, one GH200, OpenFOAM v2412 uncached, job 6864215): with the refusal, 40 of 40. FAIL-PROOF, the
+# same script on the build before it: all 12 refusal arms red, brae running each of the three forms to the step's write
+# on all four solvers (interFoam included) where OpenFOAM stops; every premise and control green, `$internalField`
+# included.
 # Labels: default-path, slow. Honours OFBASHRC; exits 77 without OpenFOAM, its tutorials or a binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

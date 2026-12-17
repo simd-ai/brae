@@ -2074,9 +2074,7 @@ inline void readPatchEntry(
             // That is a raw parser error where this codebase's rule is that unsupported
             // input is NAMED. Record it and let the dispatch refuse by name instead.
             const std::string m = ts.peek();
-            // `$internalField` is OpenFOAM's own macro for the field's uniform/nonuniform entry, expanded before the
-            // patch reads it, so totalPressure's field reader takes it; it was named as a Function1 and refused here
-            if (m == "uniform" || m == "nonuniform" || m == "$internalField")
+            if (m == "uniform" || m == "nonuniform")
             {
                 readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
                 p.hasInletValue = true;
