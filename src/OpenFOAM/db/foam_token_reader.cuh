@@ -94,10 +94,16 @@ public:
     // A `#{ ... #}` verbatim block is one token, a placeholder word; this returns the block's raw text
     // (comments, quotes and `$` intact, delimiters excluded) for such a token, false for any other.
     bool               verbatim(const std::string& token, std::string& body) const;
+    // OpenFOAM's uniform list `N{v}` reaches the readers written out as `N ( v ... v )`, N copies, the list
+    // List::readList makes of it (foam_token_reader.cu, expandUniformList). True when the token at the cursor is
+    // the `(` of such a list: for a writer that echoes a dictionary's text, which would otherwise echo the
+    // written-out form where OpenFOAM's file holds `N{v}`.
+    bool               uniformListAt() const;
 
 private:
     std::vector<std::string> toks_;
     std::vector<std::string> verbatim_;   // the raw bodies, indexed by the placeholder's number
+    std::vector<std::size_t> uniformOpen_;   // positions in toks_ of each written-out uniform list's `(`, ascending
     std::size_t              pos_ = 0;
 };
 

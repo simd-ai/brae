@@ -460,8 +460,25 @@ def b_outlet_mapped_uniform_inlet(fx, base):
             % (0.9 * u, 1.1 * u, 0.5 * dt, 1.5 * dt))
     d = [('U', 'inlet', 'type outletMappedUniformInlet; outlets { outlet { fraction 0.98; timeDelay %r; %s} } '
                         'value uniform (%r 0 0);' % (1.5 * dt, hist, u))]
+    # ...and the history in OpenFOAM's uniform list form `List<vector> 2{(v 0 0)}`, which UList::writeEntry writes for two
+    # or more equal entries (UListIO.C:119-123; the history is written so, .C:447-454) and List::readList reads as two
+    # copies (ListIO.C:268-283). fraction 0 and offset (u 0 0) make every appended entry exactly (u 0 0), so from step 2
+    # on both codes' writes hold `mapField List<vector> 2{(u 0 0)}` and each restart reads that form back. Wrong: the
+    # seed read as its value once and a zero after it, `2((1.1u 0 0) (0 0 0))`, the way a reader that takes the value
+    # once and pads the list reads it (primitive_mesh.cu's cellLevel reader did, and the dictionary reader ended the
+    # entry at the `{`). PREMISE/NOISE (local OpenFOAM v2412, 2026-12-17; NOISE the internal U moved by 1e-12 relative):
+    # 1.363e-01/3.0e-13 simpleFoam, 2.942e-02/1.5e-13 pimpleFoam, 4.992e-02/3.0e-13 rhoSimpleFoam, 9.460e-02/6.1e-13
+    # interFoam, 1.097e-02/7.9e-13 rhoCentralFoam; every one's writes hold `mapField List<vector> 2{(u 0 0)}`
+    def uniform_hist(field):
+        return ('fraction 0; offset constant (%r 0 0); timeDelay %r; mapField %s; mapTime List<scalar> 2(%r %r); '
+                % (u, 1.5 * dt, field, 0.5 * dt, 1.5 * dt))
+    h = [('U', 'inlet', 'type outletMappedUniformInlet; outlets { outlet { %s} } value uniform (%r 0 0);'
+                        % (uniform_hist('List<vector> 2{(%r 0 0)}' % (1.1 * u)), u))]
+    hw = [('U', 'inlet', 'type outletMappedUniformInlet; outlets { outlet { %s} } value uniform (%r 0 0);'
+                         % (uniform_hist('List<vector> 2((%r 0 0) (0 0 0))' % (1.1 * u)), u))]
     return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))]),
-            rows.arm('U_inlet_timeDelay', 'U', 'inlet', d, e)]
+            rows.arm('U_inlet_timeDelay', 'U', 'inlet', d, e),
+            rows.arm('U_inlet_timeDelay_uniformList', 'U', 'inlet', h, hw)]
 
 
 def b_outlet_mapped_heat(fx, base):

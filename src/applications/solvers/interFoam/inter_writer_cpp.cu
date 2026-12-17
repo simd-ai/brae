@@ -3379,9 +3379,10 @@ void volPatch(
                             }
                         }
                         // the outlet's history as the update left it (outletMapHistories), as UList::writeEntry writes
-                        // it (UListIO.C:37-66): `List<T> 0()` empty, `N(a b)` up to ten entries, one a line past that;
-                        // equal entries as `N(v v)`, not OpenFOAM's uniform `N{v}`, the one form brae reads back
-                        // (foam_field_writer.cuh writes the other solvers' the same way)
+                        // it (UListIO.C:37-66): `List<T> 0()` empty, two or more entries all equal as OpenFOAM's uniform
+                        // `N{v}` (:119-123, read back as N copies: TokenStream), `N(a b)` up to ten entries, one a line
+                        // past that (foam_field_writer.cuh writes the other solvers' the same way). CONTROL
+                        // BRAE_CONTROL_UNIFORM_LIST_SPLIT=1: equal entries as `N(v v)`, as before
                         const auto hit = outletMapHistories().find(outletMapKey(p.name, sub.first));
                         const OutletMapHistory none;
                         const OutletMapHistory& h = hit == outletMapHistories().end() ? none : hit->second;
@@ -3398,6 +3399,23 @@ void volPatch(
                                 os << "\n" << v.size() << "\n(";
                                 deferBytes(os, v);
                                 os << ");\n";
+                                return;
+                            }
+                            bool uniform = v.size() > 1 && !std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT");
+                            for (std::size_t j = 1; uniform && j < v.size(); ++j)
+                            {
+                                if constexpr (std::is_same_v<std::decay_t<decltype(v[0])>, vector>)
+                                {
+                                    uniform = v[j].x == v[0].x && v[j].y == v[0].y && v[j].z == v[0].z;
+                                }
+                                else
+                                {
+                                    uniform = v[j] == v[0];
+                                }
+                            }
+                            if (uniform)
+                            {
+                                os << v.size() << "{" << fmt(v[0], precision) << "};\n";
                                 return;
                             }
                             if (v.size() <= kShortList)
@@ -5829,8 +5847,8 @@ void registerUnwritten(
     // the wave models' state files: written when every model's entry is one the writer can echo -- words,
     // numbers and lists of them. Not echoed, each named here rather than at the write: a sub-dictionary
     // (OpenFOAM writes a nested block, which no shipped wave tutorial holds and so nothing could gate), a
-    // quoted string (the tokenizer drops the quotes), a leaf the dictionary reader split at a `{` (a
-    // uniform list `N{v}`), and a token OpenFOAM tokenizes differently (echoableToken).
+    // quoted string (the tokenizer drops the quotes), a uniform list `N{v}` (read as the list, which the
+    // echo would write out), and a token OpenFOAM tokenizes differently (echoableToken).
     if (f.waves.any)
     {
         bool echoable = !f.waves.quotedString;
@@ -5852,6 +5870,8 @@ void registerUnwritten(
                     continue;
                 }
                 echoable = echoable && d->subs.empty();
+                // a uniform list `N{v}` reaches the leaf written out, `N ( v ... v )` (FoamDict::uniformLists)
+                echoable = echoable && d->uniformLists.empty();
                 for (const auto& leafEntry : d->leaves)
                 {
                     echoable = echoable && leafEntry.first != "{" && leafEntry.first != "}";

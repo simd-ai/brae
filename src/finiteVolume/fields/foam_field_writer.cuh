@@ -1353,9 +1353,9 @@ inline void writePatchEntry(
                         }
                     }
                     // the outlet's history as the solver left it (outletMapHistories), as UList::writeEntry writes it
-                    // (UListIO.C:37-66, writeList :93-160): `List<T> 0()` empty, `N(a b)` up to ten entries, one a line
-                    // past that. Two or more equal entries are written `N(v v)`, not OpenFOAM's uniform `N{v}`: the
-                    // same list to either reader, and the one form brae's dictionary reader takes back
+                    // (UListIO.C:37-66, writeList :93-160): `List<T> 0()` empty, two or more entries all equal as
+                    // OpenFOAM's uniform `N{v}` (:119-123, which the readers take as N copies: TokenStream), `N(a b)` up
+                    // to ten entries, one a line past that. CONTROL BRAE_CONTROL_UNIFORM_LIST_SPLIT=1: `N(v v)` as before
                     const auto hit = outletMapHistories().find(outletMapKey(d.name, sub.first));
                     const OutletMapHistory none;
                     const OutletMapHistory& h = hit == outletMapHistories().end() ? none : hit->second;
@@ -1371,6 +1371,25 @@ inline void writePatchEntry(
                         if (n == 0)
                         {
                             os << " 0();\n";
+                            return;
+                        }
+                        bool uniform = n > 1 && !std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT");
+                        for (std::size_t j = 1; uniform && j < n; ++j)
+                        {
+                            if constexpr (std::is_same_v<std::decay_t<decltype(v[0])>, vector>)
+                            {
+                                uniform = v[j].x == v[0].x && v[j].y == v[0].y && v[j].z == v[0].z;
+                            }
+                            else
+                            {
+                                uniform = v[j] == v[0];
+                            }
+                        }
+                        if (uniform)
+                        {
+                            os << ' ' << n << '{';
+                            formatFoamValue(os, v[0]);
+                            os << "};\n";
                             return;
                         }
                         if (n <= 10)

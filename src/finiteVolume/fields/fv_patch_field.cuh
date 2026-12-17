@@ -12779,13 +12779,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                         }
                         toks.erase(toks.begin());
                     }
-                    // the uniform form N{v}, which OpenFOAM writes for two or more equal entries (UListIO.C), ends this
-                    // reader's entry at its `{`: refused rather than read as an empty or short history
-                    if (toks.empty() && count > 0)
-                    {
-                        throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` is in the uniform list form "
-                                                 "N{value}, which brae does not read; write it as N(...).");
-                    }
+                    // the uniform form N{v}, which OpenFOAM writes for two or more equal entries (UListIO.C:119-123),
+                    // arrives written out as N ( v ... v ) (TokenStream::uniformListAt) and reads as any other list
                     if (toks.empty() || toks.front() != "(" || toks.back() != ")")
                     {
                         if (toks.empty() && count == 0)
