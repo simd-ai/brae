@@ -3321,6 +3321,10 @@ RunReport runInterFoamDevice(
         // mappedVelocityFlux's flux go to the device here, before anything of the step reads them
         if (!mappedU.empty() && (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate))
         {
+            mappedU.setTime(stepTime);
+            // rho as the interfaceForces hook brought it down this outer corrector (device_inter_step.cu calls it before
+            // the assembly's boundary update)
+            mappedU.setWeightCells(&f.rho);
             const InterMappedU::Writes w = mappedU.update(
                 call == DeviceUBoundaryCall::assembly,
                 static_cast<long>(f.startTimeIndex) + static_cast<long>(stepIndex),

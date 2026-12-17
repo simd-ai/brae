@@ -154,6 +154,9 @@ private:
     DeviceLduView A_[3];
     DeviceBuffer<scalar> snG_[3], snGB_[3], sigma_, sigmaB_, divSigma_;
     DeviceBuffer<scalar> ge_[3], srcE_, diagE_, iCe_, bCe_, diagCE_, bE_, dnfE_;
+    // the faces of T's turbulentTemperatureRadCoupledMixed patches carrying useImplicit (ThermalPatch::useImplicit), 1 on
+    // each over the flat boundary faces: out of e's boundary diagonal and source at its solve (solveE). Empty: none
+    DeviceBuffer<label> implicitOutE_;
     DeviceLduView AE_;
     DeviceBuffer<int> uKind_, Tconstraint_;
     DeviceBuffer<tensor> uR_;

@@ -1056,10 +1056,11 @@ public:
         dbT_ = buildDeviceBoundary(pf.T, cs.patches, cs.g);
         // the freestream family's valueFraction as OpenFOAM's dictionary constructors set it, 1 on freestreamVelocity
         // (freestreamVelocityFvPatchVectorField.C:55) and 0 on freestreamPressure (freestreamPressureFvPatchScalar
-        // Field.C:61), before any update: step one's fvc::grad(U) (:221) takes U's mixed snGrad with it. The shared
-        // builder seeds 0.5 (fv_patch_field.cuh, MixedPatchField), which its other callers update before any read.
-        // Measured on the row fixture (Arrhenius 6708149): with 0.5, p 2.4e-05 off OpenFOAM's after 200 steps.
-        if (cs.fsU || cs.fsP)
+        // Field.C:61), before any update: step one's fvc::grad(U) (:221) takes U's mixed snGrad with it. Measured on the
+        // row fixture (Arrhenius 6708149): with 0.5, p 2.4e-05 off OpenFOAM's after 200 steps. The shared factory seeds
+        // them so too now (fv_patch_field.cuh); its control BRAE_CONTROL_FREESTREAM_SEED_HALF=1 (freestreamSeedHalf) leaves
+        // 0.5 here too
+        if ((cs.fsU || cs.fsP) && !freestreamSeedHalf())
         {
             const std::vector<label> fsU = dbU_.comp[0].freestreamMask.host();
             for (int c = 0; c < 3; ++c)
@@ -1644,10 +1645,186 @@ public:
         }
         const scalar alpha = g.mu*g.rPr;
         const scalar CpByCpv = gasGamma(g);
+        // kappaMethod lookup of a registered field (checkThermalKappaLookup's names), and thermalInertia's thermo, every
+        // boundary face's value as the registry holds it at this update (rhoCentralFoam.C):
+        // - p and rho: as :287 and :288 of the step before left them (the start's at the first step), which neither :265
+        //   nor :266 moves (F.pB, F.rhoB);
+        // - rho_0: rho.oldTime(), stored at :224's fvm::ddt(rho) as rho stood (GeometricField.C:945-975), the same values,
+        //   rho's patches being calculated, which the density solve leaves;
+        // - thermo:psi: as the last thermo.correct() left it (F.psiB: the step before's at :265, :266's at the e matrix);
+        // - thermo:mu, thermo:alpha and muEff: constTransport's mu and alphah = mu rPr (constTransportI.H:101-108), the
+        //   only transport this port runs these conditions with, and the laminar muEff = mu + 0 (:220);
+        // - rPsi and c: :107 and :135's 1/psi and sqrt(Cp/Cv rPsi) at the step's top (X_.rPsiB, X_.cB);
+        // - e (unit VFUE): he's patch values. :264's assignment does not reach a mixedEnergy or fixedEnergy patch
+        //   (GeometricField.C:1390 assigns patch by patch; mixedFvPatchField.H:303-305, fixedValueFvPatchField.H:202-204
+        //   ignore it), and :265's e.correctBoundaryConditions() evaluates the patches one after the other
+        //   (GeometricBoundaryField.C:584-587), each mixedEnergy's Tw.evaluate() -- the update that reads kappa --
+        //   before its own assignment (mixedEnergyFvPatchScalarField.C:118, mixedFvPatchField.C:232-249). So at :265 a
+        //   patch not yet evaluated in the pass, the updating patch itself included, holds what it last held: F.eB as
+        //   the step before left it, HE(p_b, T_b) of the last thermo.correct() where T fixes its value
+        //   (hePsiThermo.C:106-119; every mixed T, mixedFvPatchField.H:197) and the last evaluate where it does not
+        //   (externalWallHeatFluxTemperatureFvPatchScalarField.H:255-258); a neighbour evaluated earlier in the pass
+        //   holds that evaluate (mixedEnergyEvaluated below). At the e matrix's construction e's updateCoeffs moves
+        //   no mixedEnergy value, so every patch holds what :265-266 left (F.eB);
+        // - rhoE (unit VFUE): calculated patches (createFields.H:53-64), which the explicit solve at :257 leaves; :267
+        //   sets them, and :281 on a viscous case. At :265 F.rhoEB as the step before left it (the start's at the first
+        //   step), at the e matrix :267's;
+        // - rhoE_0 (unit VFUE): rhoE.oldTime(), stored at :257's fvm::ddt(rhoE) with rhoE as the step began, patches
+        //   included (GeometricField.C:904-918, :923-940 `*field0Ptr_ == *this`; created as that copy at the first
+        //   step, :945-975), and nothing stores it again within the step: F.rhoEB at :265, kept (rhoE0B_) for the e
+        //   matrix. CONTROL BRAE_CONTROL_RCF_KAPPA_LOOKUP_RHOE0_CURRENT=1: rhoE's values at the e matrix (the copy not
+        //   kept). CONTROL BRAE_CONTROL_RCF_KAPPA_LOOKUP_ENERGY_AT_265=1: e and rhoE at the e matrix as :265 read them
+        //   (the update between them missed).
+        static const bool rhoE0Current = std::getenv("BRAE_CONTROL_RCF_KAPPA_LOOKUP_RHOE0_CURRENT") != nullptr;
+        static const bool energyAt265 = std::getenv("BRAE_CONTROL_RCF_KAPPA_LOOKUP_ENERGY_AT_265") != nullptr;
+        bool needP = false;
+        bool anyInertia = false;
+        for (const ThermalPatch& tp : thermal_)
+        {
+            needP = needP || tp.thermalInertia;
+            anyInertia = anyInertia || tp.thermalInertia;
+        }
+        const std::vector<scalar> pB = needP ? F.pB.host() : std::vector<scalar>();
+        std::map<std::string, std::vector<scalar>> lookedUp;
+        auto lookupValues = [&](const std::string& name) -> const std::vector<scalar>&
+        {
+            auto hit = lookedUp.find(name);
+            if (hit != lookedUp.end())
+            {
+                return hit->second;
+            }
+            std::vector<scalar> v;
+            if (name == "p")
+            {
+                v = F.pB.host();
+            }
+            else if (name == "rho" || name == "rho_0")
+            {
+                v = F.rhoB.host();
+            }
+            else if (name == "thermo:psi")
+            {
+                v = psi;
+            }
+            else if (name == "thermo:mu" || name == "muEff")
+            {
+                v.assign(psi.size(), g.mu);
+            }
+            else if (name == "thermo:alpha")
+            {
+                v.assign(psi.size(), alpha);
+            }
+            else if (name == "rPsi")
+            {
+                v = X_.rPsiB.host();
+            }
+            else if (name == "c")
+            {
+                v = X_.cB.host();
+            }
+            else if (name == "e" || name == "rhoE")
+            {
+                v = name == "e" ? F.eB.host() : F.rhoEB.host();
+                if (energyAt265)
+                {
+                    std::vector<scalar>& kept = name == "e" ? eB265_ : rhoEB265_;
+                    if (!atMatrix)
+                    {
+                        kept = v;
+                    }
+                    v = kept;
+                }
+            }
+            else if (name == "rhoE_0")
+            {
+                if (!atMatrix)
+                {
+                    rhoE0B_ = F.rhoEB.host();
+                }
+                v = (atMatrix && rhoE0Current) ? F.rhoEB.host() : rhoE0B_;
+            }
+            else
+            {
+                throw std::logic_error("brae rhoCentralFoam: kappaMethod lookup of `" + name + "` passed the start-up "
+                                       "check unhandled.");
+            }
+            if (v.size() != psi.size())
+            {
+                throw std::runtime_error("brae rhoCentralFoam: kappaMethod lookup of `" + name + "` found no patch values "
+                                         "on every boundary face.");
+            }
+            return lookedUp.emplace(name, std::move(v)).first->second;
+        };
+        // thermalInertia's Cp(p_b, T_b) and psiThermo::rho(patchi) = p_b psi_b (psiThermo.C:156-159) on every face, at T_b
+        // as the patch stands when the condition reads it
+        auto CpAt = [&](std::size_t f, scalar T)
+        {
+            return gasCp(pB[f], T, g);
+        };
+        auto rhoThermoAt = [&](std::size_t f)
+        {
+            return pB[f]*psi[f];
+        };
         bool ioMoved = false;
         std::size_t cellOff = 0;
         // each coupled patch's T as its evaluate in this pass leaves it, for a later patch of its pair to read
         std::vector<std::vector<scalar>> evaluated(thermal_.size());
+        // T as it stands at patch k of this pass: F.TB with the patches already evaluated in it
+        auto standingT = [&](std::size_t k)
+        {
+            std::vector<scalar> t = Tb;
+            for (std::size_t j = 0; j < k; ++j)
+            {
+                const std::size_t o = static_cast<std::size_t>(thermal_[j].bndOffset);
+                for (std::size_t i = 0; i < evaluated[j].size(); ++i)
+                {
+                    t[o + i] = evaluated[j][i];
+                }
+            }
+            return t;
+        };
+        // kappaMethod lookup of e on a neighbour evaluated earlier in :265's pass (unit VFUE): its e_b is mixedEnergy's
+        // evaluate there, lerp(e_P + refGrad/deltaCoeffs, refValue, valueFraction) (mixedFvPatchField.C:232-249; lerp =
+        // (1 - t)a + tb, Scalar.H:326-329) on the coefficients its update has just set (mixedEnergyFvPatchScalarField.C:
+        // 118-129): refValue he(p_b, Tw.refValue), refGrad Cpv(p_b, Tw) Tw.refGrad + deltaCoeffs (he(p_b, Tw) - he(p_b, Tw,
+        // faceCells)), the two he one pureMixture's same arithmetic and so exactly 0 apart, with Tw the T_b its
+        // Tw.evaluate() just left (evaluated), p_b the step before's (:287) and e_P :264's cells, which nothing moves
+        // before :266. The face cells' e patch after patch as Tcells' are gathered (thermalCells_), once a pass
+        std::vector<scalar> eCellsAll;
+        std::vector<scalar> pBAll;
+        auto mixedEnergyEvaluated = [&](std::size_t j)
+        {
+            const ThermalPatch& nb = thermal_[j];
+            const std::size_t o = static_cast<std::size_t>(nb.bndOffset);
+            const std::size_t n = static_cast<std::size_t>(nb.nFaces);
+            if (vf.size() != Tb.size() || refGrad.size() != Tb.size() || evaluated[j].size() != n)
+            {
+                throw std::logic_error("brae rhoCentralFoam: kappaMethod lookup of `e` on patch '" + nb.name + "' found "
+                                       "its mixedEnergy coefficients unset in :265's pass.");
+            }
+            if (eCellsAll.empty())
+            {
+                DeviceBuffer<scalar> eGathered;
+                deviceGatherIndexed(F.e, thermalCells_, eGathered);
+                eCellsAll = eGathered.host();
+                pBAll = F.pB.host();
+            }
+            std::size_t cOff = 0;
+            for (std::size_t m = 0; m < j; ++m)
+            {
+                cOff += static_cast<std::size_t>(thermal_[m].nFaces);
+            }
+            std::vector<scalar> eb(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const std::size_t f = o + i;
+                const scalar Tw = evaluated[j][i];
+                const scalar eRef = gasEs(pBAll[f], refValue[f], g);
+                const scalar eGrad = gasCv(pBAll[f], Tw, g)*refGrad[f] + dc[f]*scalar(0);
+                eb[i] = (scalar(1) - vf[f])*(eCellsAll[cOff + i] + eGrad/dc[f]) + vf[f]*eRef;
+            }
+            return eb;
+        };
         for (std::size_t k = 0; k < thermal_.size(); ++k)
         {
             ThermalPatch& tp = thermal_[k];
@@ -1671,6 +1848,45 @@ public:
             in.deltaT = deltaT;
             in.timeIndex = pfIndex_;
             cellOff += n;
+            if (tp.kappaMethod == ThermalKappaMethod::lookupField)
+            {
+                in.kappaB = lookupValues(tp.kappaName).data() + off;
+            }
+            // thermalInertia: T.oldTime() (:631) as OpenFOAM keeps it (GeometricField.C:945-975). The first condition to
+            // ask creates T_0 as T stands and leaves T's time index where its constructor put it; a later ask in a new time
+            // index stores T as it stands again and takes that index; one within it reads the copy (:904-919). T is
+            // touched non-const only at thermo.correct() (hePsiThermo.C:198-214, the same store rule), at :266 and :280. So
+            // at :265 each side reads its own Tp, and at the e matrix's construction the copy of :265 (the first step:
+            // created at the master, stored again at the slave with the master evaluated) or of :266, where one side alone
+            // asked at :265 of the first step. A restart has no T_0 to read (readOldTimeIfPresent, :130-166): created
+            // NO_WRITE (:949-958) and given no old level of its own, it is never written (:935-938). CONTROL
+            // BRAE_CONTROL_THERMAL_INERTIA_TPOLD_CURRENT=1: each side's own Tp at every update (unit VFUT)
+            std::vector<scalar> CpB;
+            std::vector<scalar> rhoThermoB;
+            if (tp.thermalInertia)
+            {
+                static const bool current = std::getenv("BRAE_CONTROL_THERMAL_INERTIA_TPOLD_CURRENT") != nullptr;
+                if (!tOldCreated_)
+                {
+                    tOldB_ = standingT(k);
+                    tOldCreated_ = true;
+                }
+                else if (tOldIndex_ != pfIndex_)
+                {
+                    tOldB_ = standingT(k);
+                    tOldIndex_ = pfIndex_;
+                }
+                in.TpOld = current ? Tb.data() + off : tOldB_.data() + off;
+                CpB.resize(n);
+                rhoThermoB.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    CpB[i] = CpAt(off + i, Tb[off + i]);
+                    rhoThermoB[i] = rhoThermoAt(off + i);
+                }
+                in.CpB = CpB.data();
+                in.rhoThermoB = rhoThermoB.data();
+            }
             // the coupled conditions read the other patch of their pair, mapped face by face (mappedPatchBase::
             // distribute): its face cells' T (patchInternalField, here the cells this update runs on), its alphaEff and
             // deltaCoeffs (its kappa(), KDelta; alphaEff the laminar constant above on every face), and its T on the
@@ -1687,6 +1903,9 @@ public:
             std::vector<scalar> aNbr;
             std::vector<scalar> dcNbr;
             std::vector<scalar> TbNbr;
+            std::vector<scalar> kappaBNbr;
+            std::vector<scalar> CpNbr;
+            std::vector<scalar> rhoThermoNbr;
             if (isCoupledThermalKind(tp.kind))
             {
                 static const bool ownSide = std::getenv("BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE") != nullptr;
@@ -1696,10 +1915,31 @@ public:
                 const std::size_t noff = static_cast<std::size_t>(tp.nbrOffset);
                 const std::size_t nn = static_cast<std::size_t>(tp.nbrFaces);
                 const bool fresh = nk < k && !lastIteration && evaluated[nk].size() == nn;
+                // the neighbour's looked-up field on its own patch (nbrField.kappa(nbrField)), and thermalInertia's
+                // neighbour Cp(p_b, T_b) at its T_b as it stands and rho (:583-596)
+                const ThermalPatch& nbr = thermal_[nk];
+                const bool nbrLookup = nbr.kappaMethod == ThermalKappaMethod::lookupField;
+                const std::vector<scalar>* kN = nbrLookup ? &lookupValues(nbr.kappaName) : nullptr;
+                // ...but e on a neighbour evaluated earlier in :265's pass: that evaluate (mixedEnergyEvaluated). At the
+                // e matrix the neighbour's e_b is what :265-266 left, whatever the order. CONTROL
+                // BRAE_CONTROL_RCF_KAPPA_LOOKUP_E_NEIGHBOUR_UNEVALUATED=1: F.eB, as if the neighbour came later (unit
+                // VFUE)
+                static const bool eUnevaluated =
+                    std::getenv("BRAE_CONTROL_RCF_KAPPA_LOOKUP_E_NEIGHBOUR_UNEVALUATED") != nullptr;
+                const bool eFresh = nbrLookup && nbr.kappaName == "e" && !atMatrix && nk < k && !ownSide
+                                 && !eUnevaluated;
+                std::vector<scalar> eNbrEvaluated;
+                if (eFresh)
+                {
+                    eNbrEvaluated = mixedEnergyEvaluated(nk);
+                }
                 TcNbr.resize(n);
                 aNbr.resize(n);
                 dcNbr.resize(n);
                 TbNbr.resize(n);
+                kappaBNbr.resize(nbrLookup ? n : 0);
+                CpNbr.resize(tp.thermalInertia ? n : 0);
+                rhoThermoNbr.resize(tp.thermalInertia ? n : 0);
                 for (std::size_t i = 0; i < n; ++i)
                 {
                     const std::size_t j = static_cast<std::size_t>(tp.nbrMap[i]);
@@ -1708,12 +1948,28 @@ public:
                     aNbr[i] = CpByCpv*(alpha + scalar(0));
                     dcNbr[i] = ownSide ? dc[off + i] : dc[noff + j];
                     TbNbr[i] = ownSide ? Tb[off + i] : TbN;
+                    const std::size_t f = ownSide ? off + i : noff + j;
+                    if (nbrLookup)
+                    {
+                        kappaBNbr[i] = eFresh ? eNbrEvaluated[j] : (*kN)[f];
+                    }
+                    if (tp.thermalInertia)
+                    {
+                        CpNbr[i] = CpAt(f, TbNbr[i]);
+                        rhoThermoNbr[i] = rhoThermoAt(f);
+                    }
                 }
                 in.nbr = &thermal_[nk];
                 in.TcNbr = TcNbr.data();
                 in.alphaEffNbr = aNbr.data();
                 in.deltaCoeffsNbr = dcNbr.data();
                 in.TbNbr = TbNbr.data();
+                in.kappaBNbr = nbrLookup ? kappaBNbr.data() : nullptr;
+                if (tp.thermalInertia)
+                {
+                    in.CpNbr = CpNbr.data();
+                    in.rhoThermoNbr = rhoThermoNbr.data();
+                }
             }
             ThermalPatchCoeffs c;
             thermalPatchCoeffs(tp, in, c);
@@ -1732,6 +1988,13 @@ public:
                 }
             }
             ioMoved = ioMoved || ioKind;
+        }
+        // :266's thermo.correct() touches T non-const before it moves T_b: an old time created at :265 within the
+        // constructor's time index is stored there as T then stands, every patch of the pass evaluated
+        if (anyInertia && !atMatrix && tOldCreated_ && tOldIndex_ != pfIndex_)
+        {
+            tOldB_ = standingT(thermal_.size());
+            tOldIndex_ = pfIndex_;
         }
         dbT_.refValue.copyFrom(refValue);
         if (cs_.Tmixed)
@@ -2091,6 +2354,9 @@ public:
                     {
                         phip[i] /= rhop[i];
                     }
+                    // mode nonDimensional reads rpm and dm at db().time().timeOutputValue() (fanFvPatchFields.C:125-126),
+                    // this step's time at both :265 and :277 (unit VFUT)
+                    f.curve.setTime(time_);
                     f.held = f.curve.jump(p, phip);
                 }
                 else
@@ -2314,6 +2580,8 @@ public:
             {
                 phip[i] = in[4*(f.input + i)]/in[4*(f.input + i) + 1];
             }
+            // mode nonDimensional: rpm and dm at this step's time (fanFvPatchFields.C:125-126), unit VFUT
+            f.curve.setTime(time_);
             f.jump = f.curve.jump(p, phip);
             for (std::size_t i = 0; i < n; ++i)
             {
@@ -4829,6 +5097,17 @@ private:
     DeviceBuffer<scalar> wtSpeed_;                       // acousticWaveTransmissive's advectiveSpeed per wtFaces face
     DeviceBuffer<char> tpRho_;                          // totalPressure's rho-form faces (milestone K)
     scalar time_ = 0;                                   // runTime's value this step (setTime)
+    // T.oldTime()'s patch values, which thermalInertia reads (updateThermalPatches): whether T_0 exists, T's time index
+    // as a store last left it (0 the constructor's, pfIndex_ a step's), and the values on every boundary face
+    bool tOldCreated_ = false;
+    long tOldIndex_ = 0;
+    std::vector<scalar> tOldB_;
+    // rhoE.oldTime()'s patch values, which kappaMethod lookup of rhoE_0 reads (updateThermalPatches): rhoE_b as the step
+    // began, kept from :265 for the e matrix (unit VFUE); and e_b and rhoE_b as :265 read them, for the control
+    // BRAE_CONTROL_RCF_KAPPA_LOOKUP_ENERGY_AT_265 alone
+    std::vector<scalar> rhoE0B_;
+    std::vector<scalar> eB265_;
+    std::vector<scalar> rhoEB265_;
     scalar stepDeltaT_ = 0;                             // runTime's deltaTValue this step (step): the coded and
                                                         // expression patches and the synthetic inlets read it
     // codedFixedValue and codedMixed on U and on p (Case::codedPatches): their snippets and redirects; the boundary

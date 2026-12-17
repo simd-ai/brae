@@ -496,24 +496,241 @@ std::string stripComments(const std::string& s)
     return out;
 }
 
+// A token OpenFOAM's tokenizer reads as an unsigned label: digits only (a sign, a point or an exponent make it another
+// token, and only a label can be a list's size, ListIO.C:196-203)
+bool isUnsignedLabelToken(const std::string& s)
+{
+    if (s.empty())
+    {
+        return false;
+    }
+    for (const char c : s)
+    {
+        if (!std::isdigit(static_cast<unsigned char>(c)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isUnquotedToken(
+    const std::vector<std::string>& in,
+    const std::vector<char>& quoted,
+    std::size_t i,
+    const char* t)
+{
+    return i < in.size() && !quoted[i] && in[i] == t;
+}
+
+std::size_t expandUniformList(
+    const std::vector<std::string>& in,
+    const std::vector<char>& quoted,
+    std::size_t i,
+    std::vector<std::string>& out);
+
+// Copy in[begin, end) to `out`, every uniform list in it written out (expandUniformList). `opened`, when given, collects
+// the position in `out` of the `(` of each list written out at this level.
+void expandUniformLists(
+    const std::vector<std::string>& in,
+    const std::vector<char>& quoted,
+    std::size_t begin,
+    std::size_t end,
+    std::vector<std::string>& out,
+    std::vector<std::size_t>* opened)
+{
+    for (std::size_t i = begin; i < end; )
+    {
+        if (!quoted[i] && isUnsignedLabelToken(in[i]) && i + 1 < end && isUnquotedToken(in, quoted, i + 1, "{"))
+        {
+            const std::size_t at = out.size() + 1;
+            const std::size_t past = expandUniformList(in, quoted, i, out);
+            if (past != std::string::npos && past <= end)
+            {
+                if (opened)
+                {
+                    opened->push_back(at);
+                }
+                i = past;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+        ++i;
+    }
+}
+
+// OpenFOAM's uniform list `N{v}`: UList::writeList writes a list of a contiguous type with two or more entries, all
+// equal, as the size, `{`, the one value and `}` (UListIO.C:119-123), and List::readList reads a label, then `(` or `{`
+// (Istream::readBeginList, Istream.C:178-196), and after `{` ONE value that fills every entry (ListIO.C:268-283), then
+// `)` or `}` (Istream.C:199-218); a size 0 reads no value (ListIO.C:249). brae's readers each take `N ( ... )`, but none
+// took `N{v}`: the dictionary reader ended the entry at the `{`, so the value became an entry named `{` and its `}`
+// closed the enclosing dictionary, whose later entries moved up a level with nothing said. Written out here, once, as
+// the list it stands for, `N ( v ... v )` with N copies, every reader downstream reads what List::readList reads.
+// The value is one token that is not punctuation, a balanced `( ... )` (a vector, a tensor, a pair) or a uniform list
+// itself; the close is `}`. Any other shape (`N{}` with N > 0, `0{v}`, two values, a `)` close OpenFOAM accepts with
+// an imbalance warning) is left as it is, for the reader to refuse by name (parseDictBody). A quoted "N" is a string,
+// not a label, and is left too. Returns the index past the `}` and appends the list to `out`, or npos with `out`
+// untouched. CONTROL BRAE_CONTROL_UNIFORM_LIST_SPLIT=1: nothing written out, the tokens as before.
+std::size_t expandUniformList(
+    const std::vector<std::string>& in,
+    const std::vector<char>& quoted,
+    std::size_t i,
+    std::vector<std::string>& out)
+{
+    const std::string& size = in[i];
+    // a size beyond a 32-bit label is one OpenFOAM's default build cannot read either (label.H, WM_LABEL_SIZE=32)
+    if (size.size() > 10)
+    {
+        return std::string::npos;
+    }
+    const unsigned long long n = std::strtoull(size.c_str(), nullptr, 10);
+    if (n > 2147483647ULL)
+    {
+        return std::string::npos;
+    }
+    std::size_t j = i + 2;
+    std::vector<std::string> value;
+    if (n == 0)
+    {
+        if (!isUnquotedToken(in, quoted, j, "}"))
+        {
+            return std::string::npos;
+        }
+        out.push_back(size);
+        out.push_back("(");
+        out.push_back(")");
+        return j + 1;
+    }
+    if (j >= in.size())
+    {
+        return std::string::npos;
+    }
+    if (isUnquotedToken(in, quoted, j, "("))
+    {
+        std::size_t k = j;
+        int depth = 0;
+        // a `;` or a brace inside the value is not a value OpenFOAM writes in this form; a uniform list nested in a
+        // tuple is the one brace pair it may hold
+        int braces = 0;
+        for (; k < in.size(); ++k)
+        {
+            if (quoted[k])
+            {
+                continue;
+            }
+            if (in[k] == "(")
+            {
+                ++depth;
+            }
+            else if (in[k] == ")")
+            {
+                --depth;
+                if (depth == 0)
+                {
+                    break;
+                }
+            }
+            else if (in[k] == "{")
+            {
+                if (quoted[k - 1] || !isUnsignedLabelToken(in[k - 1]))
+                {
+                    return std::string::npos;
+                }
+                ++braces;
+            }
+            else if (in[k] == "}")
+            {
+                if (braces == 0)
+                {
+                    return std::string::npos;
+                }
+                --braces;
+            }
+            else if (in[k] == ";")
+            {
+                return std::string::npos;
+            }
+        }
+        if (k >= in.size() || braces != 0)
+        {
+            return std::string::npos;
+        }
+        expandUniformLists(in, quoted, j, k + 1, value, nullptr);
+        j = k + 1;
+    }
+    else if (!quoted[j] && isUnsignedLabelToken(in[j]) && isUnquotedToken(in, quoted, j + 1, "{"))
+    {
+        const std::size_t past = expandUniformList(in, quoted, j, value);
+        if (past == std::string::npos)
+        {
+            return std::string::npos;
+        }
+        j = past;
+    }
+    else
+    {
+        const std::string& v = in[j];
+        if (!quoted[j] && (v == "(" || v == ")" || v == "{" || v == "}" || v == ";"))
+        {
+            return std::string::npos;
+        }
+        value.push_back(v);
+        ++j;
+    }
+    if (!isUnquotedToken(in, quoted, j, "}"))
+    {
+        return std::string::npos;
+    }
+    out.push_back(size);
+    out.push_back("(");
+    for (unsigned long long c = 0; c < n; ++c)
+    {
+        out.insert(out.end(), value.begin(), value.end());
+    }
+    out.push_back(")");
+    return j + 1;
+}
+
 // Split on whitespace; treat ( ) { } ; as standalone tokens even when glued to numbers.
 // A "..." string is one atomic token (quotes stripped), OF keyword regexes like "(U|k|epsilon)"
 // must NOT be split on their inner ( ), and quoted values (lib names, regexes) stay intact.
-std::vector<std::string> tokenize(const std::string& s)
+// Then OpenFOAM's uniform lists `N{v}` are written out as `N ( v ... v )` (expandUniformList); `uniformOpen` receives the
+// position of each one's `(`.
+std::vector<std::string> tokenize(
+    const std::string& s,
+    std::vector<std::size_t>& uniformOpen)
 {
     std::vector<std::string> t;
+    std::vector<char> quoted;
     std::string cur;
     bool inQuote = false;
+    bool braceAfterLabel = false;
     auto flush = [&]()
     {
-        if (!cur.empty()) { t.push_back(cur); cur.clear(); }
+        if (!cur.empty())
+        {
+            t.push_back(cur);
+            quoted.push_back(0);
+            cur.clear();
+        }
     };
     for (const char c : s)
     {
         if (inQuote)
         {
-            if (c == '"') { t.push_back(cur); cur.clear(); inQuote = false; }   // emit quoted token (quotes stripped)
-            else cur += c;
+            if (c == '"')
+            {
+                // emit quoted token (quotes stripped)
+                t.push_back(cur);
+                quoted.push_back(1);
+                cur.clear();
+                inQuote = false;
+            }
+            else
+            {
+                cur += c;
+            }
         }
         else if (c == '"')
         {
@@ -523,7 +740,12 @@ std::vector<std::string> tokenize(const std::string& s)
         else if (c == '(' || c == ')' || c == '{' || c == '}' || c == ';')
         {
             flush();
+            if (c == '{' && !t.empty() && !quoted.back() && isUnsignedLabelToken(t.back()))
+            {
+                braceAfterLabel = true;
+            }
             t.emplace_back(1, c);
+            quoted.push_back(0);
         }
         else if (std::isspace(static_cast<unsigned char>(c)))
         {
@@ -535,7 +757,15 @@ std::vector<std::string> tokenize(const std::string& s)
         }
     }
     flush();
-    return t;
+    uniformOpen.clear();
+    if (!braceAfterLabel || std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT"))
+    {
+        return t;
+    }
+    std::vector<std::string> out;
+    out.reserve(t.size());
+    expandUniformLists(t, quoted, 0, t.size(), out, &uniformOpen);
+    return out;
 }
 
 // OpenFOAM reads `#{ ... #}` as ONE token, a verbatim string (ISstream::readVerbatim): its comments,
@@ -697,7 +927,8 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     // a no-op. polyMesh/non-field reads skip this entirely (expandVars=false).
     if (expandVars) txt = expandDictVariables(txt);
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
-    std::vector<std::string> all = tokenize(stripComments(txt));
+    std::vector<std::size_t> uniformOpen;
+    std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen);
 
     // Skip the leading "FoamFile { ... }" header dict, if present.
     std::size_t i = 0;
@@ -717,6 +948,18 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
         i = 0; // no header, payload starts at the top
     }
     toks_.assign(all.begin() + i, all.end());
+    for (const std::size_t at : uniformOpen)
+    {
+        if (at >= i)
+        {
+            uniformOpen_.push_back(at - i);
+        }
+    }
+}
+
+bool TokenStream::uniformListAt() const
+{
+    return std::binary_search(uniformOpen_.begin(), uniformOpen_.end(), pos_);
 }
 
 bool TokenStream::verbatim(const std::string& token, std::string& body) const

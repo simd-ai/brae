@@ -1876,6 +1876,13 @@ InterFields buildInterFields(const std::string&          caseDir,
     // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: both loops interpolate it at the step's
     // time at the momentum assembly (updateTimeVaryingMappedU), so the reader reads the table on U
     timeVaryingMappedTableFields() = {"U"};
+    // ...and the volScalarFields OpenFOAM's interFoam registers, for flowRateInletVelocity's and
+    // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the row
+    // fixture (laminar), at every update of U's patches (a codedFixedValue printing db().sortedNames("volScalarField"))
+    registeredScalarFields() = {
+        "alpha.air", "alpha.water", "alpha.water_0", "gh", "interfaceProperties:K", "nu", "nu1", "nu2", "p", "p_rgh",
+        "rho", "rho_0"
+    };
     FieldData<vector> UData = readField<vector>(startDir + "/U");
     // THE FROZEN-BC GUARD, which interFoam did not have. The shared factory ACCEPTS fixedMean,
     // fanPressure, codedFixedValue and codedMixed on the strength of a per-step update its own comment

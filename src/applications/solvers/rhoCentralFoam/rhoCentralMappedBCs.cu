@@ -69,6 +69,50 @@ std::vector<vector> gatherU(
     return v;
 }
 
+// a stencil's per-entry values summed over each face's entries, weight times value from zero, in entry order
+// (interpolateToSource, AMIInterpolationTemplates.C:34-80); a face with no entries reads zero (nearestFace's internal and
+// empty faces, mappedPatchFieldBase.C:730-778)
+template<class Entry>
+std::vector<vector> stencilSum(
+    const Entry& e,
+    const std::vector<vector>& x)
+{
+    const std::size_t n = e.rowStart.size() - 1;
+    std::vector<vector> v(n, vector{0, 0, 0});
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+        {
+            const std::size_t a = static_cast<std::size_t>(q);
+            const scalar w = e.rowW[a];
+            v[i] = vector{v[i].x + w*x[a].x, v[i].y + w*x[a].y, v[i].z + w*x[a].z};
+        }
+    }
+    return v;
+}
+
+// a nearestCell sampler's values: the sampled cells' (interpolationScheme cell), or the scheme's at each sample point from
+// U's cells and its boundary values as they stand (mappedPatchFieldBase.C:637-683, mapped_interpolation.cuh)
+std::vector<vector> cellSampled(
+    const DeviceFields& F,
+    const DeviceBuffer<label>& sampleCells,
+    const mapped::SampleInterpolation* interp,
+    const DeviceBuffer<label>& stencilCells,
+    const DeviceBuffer<label>& stencilFaces)
+{
+    if (!interp || !interp->active())
+    {
+        return gatherU(F.Ux, F.Uy, F.Uz, sampleCells);
+    }
+    const std::vector<vector> cv = gatherU(F.Ux, F.Uy, F.Uz, stencilCells);
+    std::vector<vector> fv;
+    if (stencilFaces.size() > 0)
+    {
+        fv = gatherU(F.UxB, F.UyB, F.UzB, stencilFaces);
+    }
+    return interp->values(cv, fv);
+}
+
 void putSlice(
     DeviceBuffer<scalar>& b,
     label first,
@@ -196,15 +240,45 @@ MappedPatches::MappedPatches(
         const bool nearestCell = info.type == "mappedPatch" && info.mappedSampleMode == "nearestCell";
         // nearestPatchFace: the sampled faces, their cells, and whether the sampled patch's value at :232 is the step
         // before's (this patch or a later one) or what :232 has just evaluated (an earlier one)
+        // ...or, for mappedField by nearestPatchFaceAMI or nearestFace and mappedMixedField by nearestPatchFaceAMI, a
+        // weighted stencil over one sampled patch (mapped::Stencil), its entries in the nbr* lists. mappedMixedField by
+        // nearestFace is not: its update takes samplePolyPatch() (mappedPatchFieldBase.C:819-850), which stops without a
+        // samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one (mappedPatchBase.C:524-529);
+        // nearestPatchFaces refuses it by name
+        const bool amiMode = info.mappedSampleMode == "nearestPatchFaceAMI";
+        const bool viaStencil = (mf && (amiMode || info.mappedSampleMode == "nearestFace"))
+                             || (mm && mm->ownSampling() && amiMode);
         auto sampleFaces = [&]() -> label
         {
-            const std::vector<label> sampled = mapped::nearestPatchFaces(cs.m, cs.g, p, info, fvp);
-            const label si = patchIndex(info.mappedSamplePatch);
+            std::vector<label> sampled;
+            label si = -1;
+            if (viaStencil)
+            {
+                const MappedSampling& ms = mf ? mf->sampling() : mm->sampling();
+                const mapped::Stencil st = amiMode
+                                         ? mapped::amiStencil(cs.m, p, info, fvp, ms.requireMatch, ms.amiOther)
+                                         : mapped::nearestFaceStencil(cs.m, cs.g, p, info, fvp);
+                if (st.patch < 0)
+                {
+                    throw std::runtime_error(who + "no face's sample reads a boundary patch (every value zero); the "
+                                             "sampling is ported where one does. Refused.");
+                }
+                si = st.patch;
+                sampled = st.face;
+                e.stencil = true;
+                e.rowStart = st.start;
+                e.rowW = st.weight;
+            }
+            else
+            {
+                sampled = mapped::nearestPatchFaces(cs.m, cs.g, p, info, fvp);
+                si = patchIndex(info.mappedSamplePatch);
+            }
             const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
             std::vector<label> nc;
-            for (label i = 0; i < p.size; ++i)
+            // one entry a face (nearestPatchFace), or the stencil's entries
+            for (const label j : sampled)
             {
-                const label j = sampled[static_cast<std::size_t>(i)];
                 e.nbrFacesHost.push_back(first[static_cast<std::size_t>(si)] + j);
                 nc.push_back(sp.faceCells[static_cast<std::size_t>(j)]);
             }
@@ -242,20 +316,52 @@ MappedPatches::MappedPatches(
                                          "which OpenFOAM does not define for that mode; only nearestPatchFace is ported. "
                                          "Refused.");
             }
-            if (!mm->weightField().empty())
+            // weightField (mappedPatchFieldBase::mappedWeightField, .C:889-940): each side's deltaCoeffs times the named
+            // volScalarField's cells there (lookupPatchField(...).patchInternalField()), looked up at the update. The
+            // solver's own fields are ported (rho, T, p, e: rhoCentralFoam's createFields and its thermo's); any other name
+            // is refused by name
+            const std::string& wf = mm->weightField();
+            if (!wf.empty() && wf != "rho" && wf != "T" && wf != "p" && wf != "e")
             {
-                throw std::runtime_error(who + "`weightField " + mm->weightField() + "` is not ported on rhoCentralFoam: "
-                                         "the deltaCoeffs' weights alone (mappedPatchFieldBase.C:889-940).");
+                throw std::runtime_error(who + "`weightField " + wf + "` is not ported on rhoCentralFoam: only the solver's "
+                                         "rho, T, p or e (mappedPatchFieldBase.C:889-940).");
             }
+            e.weightField = wf;
             const label si = sampleFaces();
             const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
-            for (label i = 0; i < p.size; ++i)
+            for (label i = 0; i < p.size && !e.stencil; ++i)
             {
                 const label j = e.nbrFacesHost[static_cast<std::size_t>(i)] - first[static_cast<std::size_t>(si)];
                 const scalar my = p.deltaCoeffs[static_cast<std::size_t>(i)];
                 const scalar nbr = sp.deltaCoeffs[static_cast<std::size_t>(j)];
                 e.valueFraction.push_back(nbr/(nbr + my));
+                e.myDelta.push_back(my);
+                e.nbrDelta.push_back(nbr);
             }
+            if (e.stencil)
+            {
+                // nbrDelta one an entry; valueFraction from their sum over each face's entries from zero
+                // (mappedWeightField's distribute, mappedPatchFieldBase.C:889-940; interpolateToSource)
+                for (const label fl : e.nbrFacesHost)
+                {
+                    const label j = fl - first[static_cast<std::size_t>(si)];
+                    e.nbrDelta.push_back(sp.deltaCoeffs[static_cast<std::size_t>(j)]);
+                }
+                for (label i = 0; i < p.size; ++i)
+                {
+                    const scalar my = p.deltaCoeffs[static_cast<std::size_t>(i)];
+                    scalar nbr = 0;
+                    for (label q = e.rowStart[static_cast<std::size_t>(i)]; q < e.rowStart[static_cast<std::size_t>(i) + 1];
+                         ++q)
+                    {
+                        nbr += e.rowW[static_cast<std::size_t>(q)]*e.nbrDelta[static_cast<std::size_t>(q)];
+                    }
+                    e.valueFraction.push_back(nbr/(nbr + my));
+                    e.myDelta.push_back(my);
+                }
+            }
+            std::vector<label> mc(p.faceCells.begin(), p.faceCells.end());
+            e.myCells.copyFrom(mc);
             for (int k = 0; k < 3; ++k)
             {
                 if (dbU.comp[k].valueFraction.size() != nB || dbU.comp[k].refGrad.size() != nB)
@@ -276,6 +382,44 @@ MappedPatches::MappedPatches(
                 // mapped's sampling, the pushed type's own (mappedFixedPushedInternalValueFvPatchField.C:104-105)
                 e.sampleCells.copyFrom(mapped::nearestCells(cs.m, cs.g, p, info));
                 e.cellSampling = true;
+                // its interpolationScheme (mappedPatchFieldBase.C:384-387, mapped_interpolation.cuh): the stencil's
+                // boundary faces must hold a fixed value, whose stored value is what OpenFOAM's interpolation reads
+                // whichever patch :232 has evaluated first
+                {
+                    const MappedFixedValuePatchField& fld = *iv;
+                    auto in = std::make_shared<mapped::SampleInterpolation>();
+                    in->build(cs.m, cs.g, fvp, p, info, e.sampleCells.host(),
+                              mapped::interpolationSchemeOf(fld.interpolationScheme(), fld.hasInterpolationScheme(), who),
+                              who);
+                    if (in->active())
+                    {
+                        std::vector<label> sf;
+                        for (std::size_t j = 0; j < in->stencilPatches().size(); ++j)
+                        {
+                            const std::size_t q = static_cast<std::size_t>(in->stencilPatches()[j]);
+                            const label at = first[q] + in->stencilPatchFaces()[j];
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                if (uType[k].empty())
+                                {
+                                    uType[k] = dbU.comp[k].bcType.host();
+                                }
+                                if (uType[k][static_cast<std::size_t>(at)] != 1)
+                                {
+                                    throw std::runtime_error(who + "its interpolation reads patch '" + fvp[q].name + "', "
+                                                             "which does not hold a fixed value on U: what OpenFOAM reads "
+                                                             "there depends on the boundary's evaluation order, which is "
+                                                             "not ported for an interpolationScheme other than cell. "
+                                                             "Refused.");
+                                }
+                            }
+                            sf.push_back(at);
+                        }
+                        e.stencilCells.copyFrom(in->stencilCells());
+                        e.stencilFaces.copyFrom(sf);
+                        e.interp = std::move(in);
+                    }
+                }
             }
             else
             {
@@ -321,12 +465,58 @@ MappedPatches::MappedPatches(
         }
         else if (mp)
         {
-            // mapped and mappedField: nearestCell with interpolationScheme cell (the factory refuses another scheme)
+            // mapped and mappedField: nearestCell with its interpolationScheme (mapped_interpolation.cuh), or
+            // nearestPatchFace, the sampled patch's values (mappedPatchFieldBase.C:696-724) as the pushed type reads them
             e.kind = UPatch::Mapped;
             e.setAverage = mp->setAverage();
             e.average = mp->average();
-            e.sampleCells.copyFrom(mapped::nearestCells(cs.m, cs.g, p, info));
-            e.cellSampling = true;
+            if ((info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace") || viaStencil)
+            {
+                requireEarlierZeroGradient(sampleFaces());
+            }
+            else
+            {
+                e.sampleCells.copyFrom(mapped::nearestCells(cs.m, cs.g, p, info));
+                e.cellSampling = true;
+                // its interpolationScheme (mappedPatchFieldBase.C:384-387, mapped_interpolation.cuh): the stencil's
+                // boundary faces must hold a fixed value, whose stored value is what OpenFOAM's interpolation reads
+                // whichever patch :232 has evaluated first
+                {
+                    const MappedFixedValuePatchField& fld = *mp;
+                    auto in = std::make_shared<mapped::SampleInterpolation>();
+                    in->build(cs.m, cs.g, fvp, p, info, e.sampleCells.host(),
+                              mapped::interpolationSchemeOf(fld.interpolationScheme(), fld.hasInterpolationScheme(), who),
+                              who);
+                    if (in->active())
+                    {
+                        std::vector<label> sf;
+                        for (std::size_t j = 0; j < in->stencilPatches().size(); ++j)
+                        {
+                            const std::size_t q = static_cast<std::size_t>(in->stencilPatches()[j]);
+                            const label at = first[q] + in->stencilPatchFaces()[j];
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                if (uType[k].empty())
+                                {
+                                    uType[k] = dbU.comp[k].bcType.host();
+                                }
+                                if (uType[k][static_cast<std::size_t>(at)] != 1)
+                                {
+                                    throw std::runtime_error(who + "its interpolation reads patch '" + fvp[q].name + "', "
+                                                             "which does not hold a fixed value on U: what OpenFOAM reads "
+                                                             "there depends on the boundary's evaluation order, which is "
+                                                             "not ported for an interpolationScheme other than cell. "
+                                                             "Refused.");
+                                }
+                            }
+                            sf.push_back(at);
+                        }
+                        e.stencilCells.copyFrom(in->stencilCells());
+                        e.stencilFaces.copyFrom(sf);
+                        e.interp = std::move(in);
+                    }
+                }
+            }
         }
         else if (fr)
         {
@@ -359,6 +549,8 @@ MappedPatches::MappedPatches(
                 e.outletMagSf.push_back(std::move(a));
                 e.fraction.push_back(o.fraction);
                 e.shift.push_back(o.offset);
+                e.timeDelay.push_back(o.timeDelay);
+                e.historyKey.push_back(outletMapKey(p.name, o.name));
                 const bool later = oi >= static_cast<label>(pi);
                 e.outletLater.push_back(later ? 1 : 0);
                 DeviceBuffer<label> oc;
@@ -452,8 +644,10 @@ MappedPatches::MappedPatches(
 //   BRAE_CONTROL_MAPPED_SHIFT_ONLY=1             their setAverage always shifts, never scales
 //   BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN=1       mappedFlowRate never updated
 //   BRAE_CONTROL_OUTLET_MAPPED_FROZEN=1          outletMappedUniformInlet never updated
+//   BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED=1   its outlets' timeDelay and stored history read and never applied
 //   BRAE_CONTROL_TVMAPPED_FROZEN=1               timeVaryingMappedFixedValue never updated: the file's `value` held
 //   BRAE_CONTROL_MAPPED_MIXED_FROZEN=1           the mixed pair's coefficients never updated
+//   BRAE_CONTROL_MAPPED_WEIGHT_DROPPED=1         the mixed pair's weightField read and not applied (deltaCoeffs alone)
 //   BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN=1     the internal-value pair's cells never written
 //   BRAE_CONTROL_MAPPED_VELOCITY_FLUX_FROZEN=1   mappedVelocityFlux's velocity never sampled, the file's `value` held
 //   BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET=1  mappedVelocityFlux's flux never written
@@ -469,11 +663,13 @@ void MappedPatches::updateU(
     static const bool shiftOnly = std::getenv("BRAE_CONTROL_MAPPED_SHIFT_ONLY") != nullptr;
     static const bool flowRateFrozen = std::getenv("BRAE_CONTROL_MAPPED_FLOW_RATE_FROZEN") != nullptr;
     static const bool outletFrozen = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_FROZEN") != nullptr;
+    static const bool delayIgnored = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED") != nullptr;
     static const bool tvFrozen = std::getenv("BRAE_CONTROL_TVMAPPED_FROZEN") != nullptr;
     static const bool mixedFrozen = std::getenv("BRAE_CONTROL_MAPPED_MIXED_FROZEN") != nullptr;
     static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
     static const bool fluxFrozen = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_FROZEN") != nullptr;
     static const bool phiUnset = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET") != nullptr;
+    static const bool weightDropped = std::getenv("BRAE_CONTROL_MAPPED_WEIGHT_DROPPED") != nullptr;
     // the solver's phi (this step's, :195) and rho_b (the step before's :288), downloaded when an update reads them
     std::vector<scalar> phi;
     std::vector<scalar> rhoB;
@@ -495,8 +691,25 @@ void MappedPatches::updateU(
                 continue;
             }
             // mappedPatchFieldBase::mappedField (.C:630-694, NEARESTCELL with interpolationScheme cell): each face the
-            // sampled cell's value; setAverage (.C:788-802)
-            std::vector<vector> v = gatherU(F.Ux, F.Uy, F.Uz, e.sampleCells);
+            // sampled cell's value, another scheme its value at the sample point (.C:637-683); NEARESTPATCHFACE
+            // (.C:696-724) the sampled patch's values, read as the pushed type reads them below; setAverage (.C:788-802)
+            std::vector<vector> v;
+            if (e.cellSampling)
+            {
+                v = cellSampled(F, e.sampleCells, e.interp.get(), e.stencilCells, e.stencilFaces);
+            }
+            else if (!atConstruction && !e.nbrLater)
+            {
+                v = gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells);
+            }
+            else
+            {
+                v = gatherU(F.UxB, F.UyB, F.UzB, e.nbrFaces);
+            }
+            if (e.stencil)
+            {
+                v = stencilSum(e, v);
+            }
             if (e.setAverage)
             {
                 mapped::setAverage(v, e.magSf, e.average, shiftOnly);
@@ -560,12 +773,21 @@ void MappedPatches::updateU(
                 }
             }
             const std::vector<scalar>* const u[3] = {&ub[0], &ub[1], &ub[2]};
+            // ...each through its outlet's history at the step's time (mapped::outletMappedDelayed)
             vector inletFld{0, 0, 0};
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
                 const vector v = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
                                                            e.fraction[o], e.shift[o]);
-                inletFld = inletFld + v;
+                if (delayIgnored)
+                {
+                    inletFld = inletFld + v;
+                    continue;
+                }
+                inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[e.historyKey[o]], time,
+                                                                  e.timeDelay[o], v,
+                                                                  "brae rhoCentralFoam: outletMappedUniformInlet patch '"
+                                                                  + e.name + "'");
             }
             putRefValue(dbU, e.first, std::vector<vector>(n, inletFld), "outletMappedUniformInlet values");
             continue;
@@ -595,8 +817,37 @@ void MappedPatches::updateU(
             }
             // refValue the sampled patch's cells (mappedInternalField), refGrad 0, valueFraction its deltaCoeffs' weight
             // (mappedMixedFvPatchField.C:178-215, mappedMixedFieldFvPatchField.C:136-173)
-            const std::vector<vector> v = gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells);
+            const std::vector<vector> v = e.stencil ? stencilSum(e, gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells))
+                                                    : gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells);
             putRefValue(dbU, e.first, v, "mappedMixed refValue");
+            // ...and with a weightField, nbrKDelta/(nbrKDelta + myKDelta), KDelta each side's deltaCoeffs times the
+            // field's cells as they stand at this update. CONTROL BRAE_CONTROL_MAPPED_WEIGHT_DROPPED=1: the deltaCoeffs
+            // alone, the weightField read and not applied
+            if (!e.weightField.empty() && !weightDropped)
+            {
+                const DeviceBuffer<scalar>& w = e.weightField == "rho" ? F.rho
+                                              : e.weightField == "T" ? F.T
+                                              : e.weightField == "p" ? F.p
+                                              : F.e;
+                const std::vector<vector> wMy = gatherU(w, w, w, e.myCells);
+                const std::vector<vector> wNbr = gatherU(w, w, w, e.nbrCells);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const scalar my = e.myDelta[i]*wMy[i].x;
+                    scalar nbr = 0;
+                    if (!e.stencil)
+                    {
+                        nbr = e.nbrDelta[i]*wNbr[i].x;
+                    }
+                    // through a stencil: each entry's deltaCoeffs times the field's cell there, summed from zero
+                    for (label q = e.stencil ? e.rowStart[i] : 0; e.stencil && q < e.rowStart[i + 1]; ++q)
+                    {
+                        const std::size_t a = static_cast<std::size_t>(q);
+                        nbr += e.rowW[a]*(e.nbrDelta[a]*wNbr[a].x);
+                    }
+                    e.valueFraction[i] = nbr/(nbr + my);
+                }
+            }
             const std::vector<scalar> zero(n, scalar(0));
             for (int k = 0; k < 3; ++k)
             {
@@ -614,7 +865,7 @@ void MappedPatches::updateU(
             std::vector<vector> v;
             if (e.cellSampling)
             {
-                v = gatherU(F.Ux, F.Uy, F.Uz, e.sampleCells);
+                v = cellSampled(F, e.sampleCells, e.interp.get(), e.stencilCells, e.stencilFaces);
             }
             else if (!atConstruction && !e.nbrLater)
             {

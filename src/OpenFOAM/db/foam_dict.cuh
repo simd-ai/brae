@@ -6,6 +6,7 @@
 // Sufficient for reading controlDict / fvSolution / transportProperties / turbulenceProperties.
 #include "foam_token_reader.cuh"
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <regex>
@@ -78,6 +79,10 @@ struct FoamDict
 {
     std::vector<std::pair<std::string, std::vector<std::string>>> leaves;   // key -> value tokens
     std::vector<std::pair<std::string, FoamDict>>                 subs;     // key -> subdict
+    // The leaves whose value holds a list the file wrote in OpenFOAM's uniform form `N{v}`. Their tokens hold it
+    // written out, `N ( v ... v )` (TokenStream::uniformListAt): the same list to every reader, but not the same
+    // text, so a writer that echoes a leaf's text checks here first.
+    std::set<std::string> uniformLists;
 
     // Every key this dict was ever ASKED for. The point is the complement: a key that is in the file but
     // never in here is an input brae read off disk and then ignored -- the single failure mode that has
@@ -173,6 +178,25 @@ struct FoamDict
         }
         throw std::runtime_error("Unknown switch " + w + " for entry `" + name + "`");
     }
+    // An entry's tokens without the head OpenFOAM's List reader takes before the values: the compound tag
+    // `List<T>` (ListIO.C:186-195) and the size label of `N ( ... )` (ListIO.C:196-203), which is a size and not a
+    // value. A uniform list `N{v}` arrives as `N ( v ... v )` (TokenStream::uniformListAt), so without this the
+    // getters below read its size as a first value: `3{1.5}` as 3 1.5 1.5 1.5. Only at the head: inside a list an
+    // integer before a `(` can be a value (a table's `(0 (1 0 0))`).
+    static std::vector<std::string> listBody(const std::vector<std::string>& t)
+    {
+        std::size_t i = 0;
+        if (i < t.size() && t[i].rfind("List<", 0) == 0)
+        {
+            ++i;
+        }
+        if (i + 1 < t.size() && t[i + 1] == "(" && !t[i].empty()
+            && t[i].find_first_not_of("0123456789") == std::string::npos)
+        {
+            ++i;
+        }
+        return std::vector<std::string>(t.begin() + static_cast<std::ptrdiff_t>(i), t.end());
+    }
     // List entries (e.g. liftDir (0 1 0); patches (upperWall lowerWall);). Parens are stripped; scalars are the
     // numeric tokens, words are the non-empty bare tokens. Returns def when the key is absent/empty.
     std::vector<scalar> scalarListOr(const std::string& name, const std::vector<scalar>& def) const
@@ -180,7 +204,7 @@ struct FoamDict
         const auto* t = find(name);
         if (!t) return def;
         std::string joined;
-        for (const auto& s : *t) joined += " " + s;
+        for (const auto& s : listBody(*t)) joined += " " + s;
         static const std::regex re(R"([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)");
         std::vector<scalar> v;
         for (std::sregex_iterator it(joined.begin(), joined.end(), re), e; it != e; ++it) v.push_back(foamReadScalar(it->str()));
@@ -191,7 +215,7 @@ struct FoamDict
         const auto* t = find(name);
         if (!t) return def;
         std::vector<std::string> out;
-        for (const auto& s : *t)
+        for (const auto& s : listBody(*t))
         {
             std::string w;
             for (char ch : s) if (ch != '(' && ch != ')') w += ch;
@@ -263,6 +287,12 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
                         for (auto& e : existing->leaves)
                             if (e.first == l.first) { e.second = l.second; replaced = true; break; }
                         if (!replaced) existing->leaves.push_back(l);
+                        // the mark follows the value that won
+                        existing->uniformLists.erase(l.first);
+                        if (body.uniformLists.count(l.first))
+                        {
+                            existing->uniformLists.insert(l.first);
+                        }
                     }
                     for (auto& sb : body.subs)
                     {
@@ -284,22 +314,46 @@ inline FoamDict parseDictBody(TokenStream& ts, bool top)
             // `}` closed `functions`, so every function object after it was dropped without a word
             std::vector<std::string> vals;
             int parens = 0;
+            bool uniformList = false;
             while (!ts.eof())
             {
                 const std::string& t = ts.peek();
                 if (parens == 0 && (t == ";" || t == "}" || t == "{"))
                 {
+                    // A `{` after a size is OpenFOAM's uniform list `N{v}`, which reaches here written out as `N ( v ... v )`
+                    // (TokenStream::uniformListAt) when it is one. Any other shape -- `3{}`, `0{1}`, two values -- is one
+                    // List::readList stops on (ListIO.C:246-287); ended here, as a `{` ends every other leaf, its value
+                    // became an entry named `{` and its `}` closed this dictionary, the entries after it read into the
+                    // one above with nothing said. Refused by name. CONTROL BRAE_CONTROL_UNIFORM_LIST_SPLIT=1: ended
+                    // here, as before
+                    if (t == "{" && !vals.empty() && !vals.back().empty()
+                        && vals.back().find_first_not_of("0123456789") == std::string::npos
+                        && !std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT"))
+                    {
+                        throw std::runtime_error("brae: dictionary entry '" + key + "' holds `" + vals.back() + "{` that is "
+                                                 "not OpenFOAM's uniform list `N{value}` (a size, `{`, one value, `}`; "
+                                                 "`0{}` when empty)");
+                    }
                     break;
                 }
                 if (t == "(")
                 {
                     ++parens;
+                    uniformList = uniformList || ts.uniformListAt();
                 }
                 else if (t == ")" && parens > 0)
                 {
                     --parens;
                 }
                 vals.push_back(ts.next());
+            }
+            if (uniformList)
+            {
+                d.uniformLists.insert(key);
+            }
+            else
+            {
+                d.uniformLists.erase(key);
             }
             // an unclosed `(` has taken the rest of the file: OpenFOAM refuses the entry, and so does brae, by name, rather
             // than read the entries after it as this one's value
@@ -491,7 +545,13 @@ inline std::string expandDictVariables(const std::string& rawIn)
                 // because #eval bodies may themselves reference macros) then rejected it with a message
                 // pointing at the USE site, several patches away from the definition. That is how
                 // pimpleFoam/LES/NACA4412's 0/nut failed while its 0/k, written the same way, did not.
-                if (!prev.empty() && prev[0] == '#')
+                // ...and so is a '{' straight after a size: OpenFOAM's uniform list `N{v}` (UListIO.C:119-123) is one
+                // value. Stopping here recorded `h 3{1.5};` as `h 3`, and its `}` then closed the block the definition
+                // was in, so every later definition in the file was recorded under the wrong scope. CONTROL
+                // BRAE_CONTROL_UNIFORM_LIST_SPLIT=1: stopped here, as before
+                const bool afterSize = !prev.empty() && prev.find_first_not_of("0123456789") == std::string::npos
+                                    && !std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT");
+                if ((!prev.empty() && prev[0] == '#') || afterSize)
                 {
                     int d = 1;
                     if (!val.empty()) val += ' ';

@@ -981,7 +981,9 @@ set_tests_properties(simple_realizableke_nut_vs_openfoam PROPERTIES SKIP_RETURN_
 add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
 set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
-# `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p).
+# `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p),
+# and by rhoSimpleFoam's and rhoCentralFoam's but on turbulentTemperatureRadCoupledMixed, which they carry, and on a field
+# no matrix solves (the bc_rows plate fixtures; every arm together ran in 25 s, 2026-12-16)
 add_test(NAME use_implicit_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/use_implicit_refusal.sh)
 set_tests_properties(use_implicit_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>")

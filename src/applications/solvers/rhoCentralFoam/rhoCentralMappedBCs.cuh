@@ -40,6 +40,7 @@
 #include "device_boundary.cuh"
 #include "device_buffer.cuh"
 #include "fv_patch_field.cuh"
+#include "mapped_interpolation.cuh"   // a nearestCell sampler's interpolationScheme
 #include "rhoCentralControls.cuh"
 #include "rhoCentralState.cuh"
 #include "rhoCentralThermo.cuh"
@@ -128,22 +129,38 @@ private:
         std::string name;
         label first = 0;
         label count = 0;
-        // nearestCell: the cell each face samples
+        // nearestCell: the cell each face samples, and its interpolationScheme's stencil (mapped_interpolation.cuh): the
+        // cells and the boundary faces (flat indices) it reads, inactive for cell
         bool cellSampling = false;
         DeviceBuffer<label> sampleCells;
+        std::shared_ptr<mapped::SampleInterpolation> interp;
+        DeviceBuffer<label> stencilCells;
+        DeviceBuffer<label> stencilFaces;
         // nearestPatchFace: the sampled faces (flat boundary indices) and their cells; nbrLater: the sampled patch is
         // this one or comes after it, so at :232 its value is the step before's
         DeviceBuffer<label> nbrFaces;
         DeviceBuffer<label> nbrCells;
         std::vector<label> nbrFacesHost;
         bool nbrLater = false;
+        // a stencil (mappedField by nearestPatchFaceAMI or nearestFace, mappedMixedField by nearestPatchFaceAMI): the
+        // nbr* lists (and the mixed pair's nbrDelta) hold one ENTRY each, face i reading entries [rowStart[i],
+        // rowStart[i + 1]) weighted by rowW (none: zero)
+        bool stencil = false;
+        std::vector<label> rowStart;
+        std::vector<scalar> rowW;
         bool setAverage = false;
         vector average{0, 0, 0};
         std::vector<scalar> magSf;
         // mappedFlowRate: this patch's unit normals
         std::vector<vector> nf;
-        // the mixed pair: valueFraction nbrDelta/(nbrDelta + myDelta), the patches' deltaCoeffs
+        // the mixed pair: valueFraction nbrDelta/(nbrDelta + myDelta), the patches' deltaCoeffs; with a weightField (rho,
+        // T, p or e) each side's deltaCoeffs times that field's cells there, recomputed at every update (myDelta,
+        // nbrDelta, myCells)
         std::vector<scalar> valueFraction;
+        std::string weightField;
+        std::vector<scalar> myDelta;
+        std::vector<scalar> nbrDelta;
+        DeviceBuffer<label> myCells;
         // the internal-value pair: the cells written and the face each takes its value from (the last face on a cell)
         DeviceBuffer<label> writeCells;
         std::vector<label> writeFaces;
@@ -154,6 +171,9 @@ private:
         std::vector<std::vector<scalar>> outletMagSf;
         std::vector<scalar> fraction;
         std::vector<vector> shift;
+        // each outlet's timeDelay and its history's key in outletMapHistories
+        std::vector<scalar> timeDelay;
+        std::vector<std::string> historyKey;
         std::vector<char> outletLater;
         std::vector<DeviceBuffer<label>> outletCells;
         // timeVaryingMappedFixedValue: the patch field (PatchFields outlives the arm), its table or its one mapping

@@ -455,6 +455,14 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     // run's time at each of U's updates (rhoCentralMappedBCs.cuh), so the reader reads the table on U; the host reference
     // refuses the condition (Case::deviceOnlyU)
     timeVaryingMappedTableFields() = {"U"};
+    // ...and the volScalarFields OpenFOAM's rhoCentralFoam registers, for flowRateInletVelocity's and
+    // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the row
+    // fixture (hePsiThermo, laminar), at every update of U's patches (a codedFixedValue printing
+    // db().sortedNames("volScalarField"))
+    registeredScalarFields() = {
+        "T", "c", "e", "e_0", "muEff", "p", "rPsi", "rho", "rhoE", "rhoE_0", "rho_0", "thermo:alpha", "thermo:mu",
+        "thermo:psi"
+    };
     Case csRead = readRhoCentralCase(caseDir);
     if (control == controlJanafLowOnly) csRead.gas.janafLowOnly = 1;   // the negative control (milestone I)
     // not const: a moving mesh (milestone K) moves cs.m, cs.g and cs.patches in place (fvMesh::movePoints)

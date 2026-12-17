@@ -65,6 +65,16 @@ target_include_directories(test_boundary_subdict_skip PRIVATE ${BRAE_HEADER_DIRS
 target_link_libraries(test_boundary_subdict_skip PRIVATE brae_core)
 add_test(NAME boundary_subdict_skip COMMAND test_boundary_subdict_skip)
 
+# OpenFOAM's uniform list `N{v}` (UListIO.C:119-123; ListIO.C:196-289 reads it as N copies) through the tokenizer, the
+# dictionary reader (its list getters, $variables, a malformed one refused by name) and the field reader, with the entries
+# after it intact, and OpenFOAM v2412's own write of the form (tests/data/dict_uniform_list/U). Its control re-runs the
+# binary with BRAE_CONTROL_UNIFORM_LIST_SPLIT=1 and requires every check red.
+add_executable(test_dict_uniform_list ${PROJECT_SOURCE_DIR}/tests/test_dict_uniform_list.cu)
+target_include_directories(test_dict_uniform_list PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_dict_uniform_list PRIVATE brae_core)
+target_compile_definitions(test_dict_uniform_list PRIVATE DICT_UNIFORM_LIST_DATA="${PROJECT_SOURCE_DIR}/tests/data/dict_uniform_list")
+add_test(NAME dict_uniform_list COMMAND test_dict_uniform_list)
+
 add_executable(test_dict_scoped_macro ${PROJECT_SOURCE_DIR}/tests/test_dict_scoped_macro.cu)
 target_include_directories(test_dict_scoped_macro PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(test_dict_scoped_macro PRIVATE brae_core)

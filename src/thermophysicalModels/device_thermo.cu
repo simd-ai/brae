@@ -444,9 +444,28 @@ void deviceThermoRhoBoundary(
     if (dbP.n == 0) return;
     DeviceBuffer<scalar> pBnd;
     deviceBCValue(dbP, p, pBnd);
-    rhoBnd.resize(dbP.n);
-    rhoBoundaryK<<<nBlocks(dbP.n), TPB>>>(
-        dbP.n,
+    deviceThermoRhoBoundaryFromValues(pBnd, TBnd, c, rhoBnd);
+}
+
+void deviceThermoRhoBoundaryFromValues(
+    const DeviceBuffer<scalar>& pBnd,
+    const DeviceBuffer<scalar>& TBnd,
+    const ThermoCoeffs& c,
+    DeviceBuffer<scalar>& rhoBnd)
+{
+    const int n = static_cast<int>(pBnd.size());
+    if (n == 0)
+    {
+        return;
+    }
+    // fewer T values than p's would be read past their end
+    if (TBnd.size() < pBnd.size())
+    {
+        throw std::runtime_error("brae: deviceThermoRhoBoundaryFromValues was handed fewer T patch values than p's");
+    }
+    rhoBnd.resize(n);
+    rhoBoundaryK<<<nBlocks(n), TPB>>>(
+        n,
         c,
         pBnd.data(),
         TBnd.data(),

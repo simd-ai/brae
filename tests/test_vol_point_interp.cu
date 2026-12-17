@@ -120,11 +120,19 @@ int main()
     // A 2D case's front/back are empty. If they counted, every point of a 2D mesh would be a patch point
     // and the motion would be pinned to the boundary data everywhere.
     {
+        // An empty patch is `empty` in its boundary file too, so its meshType says so as well: a patch whose meshType
+        // differs from its type is one run under another's name (a cyclicSlip as a cyclic), which is refused.
         std::vector<FvPatch> fvpE = fvp;
         int nEmpty = 0;
         for (FvPatch& p : fvpE)
+        {
             if (p.name.find("Zmin") != std::string::npos || p.name.find("Zmax") != std::string::npos)
-            { p.type = "empty"; ++nEmpty; }
+            {
+                p.type = "empty";
+                p.meshType = "empty";
+                ++nEmpty;
+            }
+        }
         check(nEmpty == 2, "vacuity guard: two patches were made empty");
         VolPointInterpolation vE;
         vE.build(m, g, fvpE);

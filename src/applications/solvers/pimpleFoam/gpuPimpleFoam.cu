@@ -586,6 +586,14 @@ try
     // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at the
     // step's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
     timeVaryingMappedTableFields() = {"U"};
+    // ...and a freestream U patch whose freestreamBC is one with a time table: DeviceSimpleSolver re-evaluates it into the
+    // refValue at the same updates (updateTimeVaryingMappedU)
+    freestreamBCTableFields() = {"U"};
+    // ...and the volScalarFields OpenFOAM's pimpleFoam registers, for flowRateInletVelocity's and
+    // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the row
+    // fixture (kOmegaSST), at every update of U's patches (a codedFixedValue printing
+    // db().sortedNames("volScalarField"))
+    registeredScalarFields() = {"(1|A(U))", "k", "k_0", "nu", "nut", "omega", "omega_0", "p"};
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
     refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), and so are fixedShearStress's

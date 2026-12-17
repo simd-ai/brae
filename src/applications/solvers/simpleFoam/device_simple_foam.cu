@@ -1736,6 +1736,10 @@ SimplecSnGrad simplecSnGrad(
                 spMass_.push_back(sp->mass() ? 1 : 0);
                 spRhoFallback_.push_back(sp->rhoFallback());
                 spMatched_.push_back(inStart >= 0 ? 1 : 0);
+                if (sp->mass() && sp->densityField() == "thermo:rho")
+                {
+                    spThermoRho_.emplace_back(offsetOf[pi], fvp[pi].size);
+                }
             }
             hasScaledProfileU_ = !pStart.empty();
             if (hasScaledProfileU_)
@@ -1955,13 +1959,22 @@ SimplecSnGrad simplecSnGrad(
                 if (mp && !dynamic_cast<const MappedInternalValuePatchField*>(mp))
                 {
                     // mappedField: the sampling its own dictionary gives, in place of the mesh patch's
-                    // (mappedFieldFvPatchField.C:47-58)
+                    // (mappedFieldFvPatchField.C:47-58). A nearestPatchFace sampler is a Mapped2U (kind Field) below
                     PatchInfo info = m.patches()[pi];
-                    if (const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp))
+                    const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp);
+                    if (mf)
                     {
                         info = mapped::ownSampling(info, mf->sampling());
                     }
-                    mapped_.push_back(mappedInletOf(m, g, fvp[pi], info, *mp, offset));
+                    // ...and mappedField's nearestPatchFaceAMI and nearestFace are a Mapped2U (kind Field) too, through
+                    // a weighted stencil (mapped::amiStencil, mapped::nearestFaceStencil)
+                    const bool viaStencil = mf
+                                         && (info.mappedSampleMode == "nearestPatchFaceAMI"
+                                             || info.mappedSampleMode == "nearestFace");
+                    if (!(info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace") && !viaStencil)
+                    {
+                        mapped_.push_back(mappedInletOf(m, g, fvp, fvp[pi], info, *mp, offset));
+                    }
                 }
                 offset += fvp[pi].size;
             }
@@ -2002,6 +2015,13 @@ SimplecSnGrad simplecSnGrad(
                     continue;
                 }
                 const auto* tv = dynamic_cast<const TimeVaryingMappedPatchField<vector>*>(U.boundary[pi].get());
+                // ...and a freestream whose freestreamBC is one: OpenFOAM evaluates it into the refValue at every update
+                // of U (freestreamFvPatchField.C:178-182), which is the refValue slot this writes
+                const auto* fs = dynamic_cast<const FreestreamBCPatchField<vector>*>(U.boundary[pi].get());
+                if (fs && fs->subEvaluated())
+                {
+                    tv = dynamic_cast<const TimeVaryingMappedPatchField<vector>*>(&fs->freestreamBC());
+                }
                 if (tv && tv->hasTimeTable())
                 {
                     TimeVaryingMappedU e;
@@ -2042,7 +2062,10 @@ SimplecSnGrad simplecSnGrad(
                         e.outletMagSf.push_back(std::move(a));
                         e.fraction.push_back(o.fraction);
                         e.shift.push_back(o.offset);
+                        e.timeDelay.push_back(o.timeDelay);
+                        e.historyKey.push_back(outletMapKey(fvp[pi].name, o.name));
                     }
+                    e.name = fvp[pi].name;
                     outletMappedU_.push_back(std::move(e));
                 }
                 if (dynamic_cast<const MappedFlowRatePatchField*>(U.boundary[pi].get()))
@@ -2101,14 +2124,33 @@ SimplecSnGrad simplecSnGrad(
                 const auto* mm = dynamic_cast<const MappedMixedPatchField*>(b);
                 const auto* iv = dynamic_cast<const MappedInternalValuePatchField*>(b);
                 const auto* fx = dynamic_cast<const MappedVelocityFluxPatchField*>(b);
-                if (!mm && !iv && !fx)
+                // mapped and mappedField sampling by nearestPatchFace: mappedFixedValueFvPatchField::updateCoeffs
+                // (.C:114-135), the sampled patch's values (mappedPatchFieldBase.C:696-724) and setAverage, which is the
+                // pushed type's update without its write (kind Field)
+                const auto* fv = iv ? nullptr : dynamic_cast<const MappedFixedValuePatchField*>(b);
+                const auto* fvField = fv ? dynamic_cast<const MappedFieldPatchField*>(fv) : nullptr;
+                bool fvFace = false;
+                if (fv)
+                {
+                    PatchInfo fi = m.patches()[pi];
+                    if (fvField)
+                    {
+                        fi = mapped::ownSampling(fi, fvField->sampling());
+                    }
+                    fvFace = (fi.type == "mappedPatch" && fi.mappedSampleMode == "nearestPatchFace")
+                          || (fvField
+                              && (fi.mappedSampleMode == "nearestPatchFaceAMI" || fi.mappedSampleMode == "nearestFace"));
+                }
+                if (!mm && !iv && !fx && !fvFace)
                 {
                     continue;
                 }
                 const std::string who = "brae: " + std::string(mm ? (mm->ownSampling() ? "mappedMixedField" : "mappedMixed")
                                                                : (fx ? "mappedVelocityFlux"
-                                                                     : (iv->pushed() ? "mappedFixedPushedInternalValue"
-                                                                                     : "mappedFixedInternalValue")))
+                                                                     : (fvFace ? (fvField ? "mappedField" : "mapped")
+                                                                               : (iv->pushed()
+                                                                                  ? "mappedFixedPushedInternalValue"
+                                                                                  : "mappedFixedInternalValue"))))
                                         + " patch '" + fvp[pi].name + "': ";
                 if (start[pi] < 0)
                 {
@@ -2119,18 +2161,29 @@ SimplecSnGrad simplecSnGrad(
                 e.offset = start[pi];
                 e.count = fvp[pi].size;
                 e.kind = mm ? Mapped2U::Mixed
-                            : (fx ? Mapped2U::VelocityFlux : (iv->pushed() ? Mapped2U::Pushed : Mapped2U::InternalValue));
-                // mappedMixedField: the sampling its own dictionary gives, in place of the mesh patch's
-                // (mappedMixedFieldFvPatchField.C:54-64)
+                            : (fx ? Mapped2U::VelocityFlux
+                                  : (fvFace ? Mapped2U::Field
+                                            : (iv->pushed() ? Mapped2U::Pushed : Mapped2U::InternalValue)));
+                // mappedMixedField and mappedField: the sampling their own dictionary gives, in place of the mesh patch's
+                // (mappedMixedFieldFvPatchField.C:54-64, mappedFieldFvPatchField.C:47-58)
                 PatchInfo info = m.patches()[pi];
                 if (mm && mm->ownSampling())
                 {
                     info = mapped::ownSampling(info, mm->sampling());
                 }
+                if (fvField)
+                {
+                    info = mapped::ownSampling(info, fvField->sampling());
+                }
                 if (iv)
                 {
                     e.setAverage = iv->setAverage();
                     e.average = iv->average();
+                }
+                if (fvFace)
+                {
+                    e.setAverage = fv->setAverage();
+                    e.average = fv->average();
                 }
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
@@ -2140,9 +2193,10 @@ SimplecSnGrad simplecSnGrad(
                 if (nearestCell && e.kind == Mapped2U::Pushed)
                 {
                     // mapped's sampling, the pushed type's own (mappedFixedPushedInternalValueFvPatchField.C:104-105)
-                    MappedInlet in = mappedInletOf(m, g, fvp[pi], info, *iv, start[pi]);
+                    MappedInlet in = mappedInletOf(m, g, fvp, fvp[pi], info, *iv, start[pi]);
                     e.sampleCells = std::move(in.cells);
                     e.cellSampling = true;
+                    e.interp = std::move(in.interp);
                 }
                 else
                 {
@@ -2163,22 +2217,56 @@ SimplecSnGrad simplecSnGrad(
                                                  "(mappedPatchFieldBase.C:819-850), which OpenFOAM does not define for "
                                                  "that mode; only nearestPatchFace is ported. Refused.");
                     }
-                    const std::vector<label> sampled = nearestPatchFaces(m, g, fvp[pi], info, fvp);
-                    const label si = patchIndex(info.mappedSamplePatch);
+                    // mappedField by nearestPatchFaceAMI or nearestFace, mappedMixedField by nearestPatchFaceAMI: a weighted
+                    // stencil over one sampled patch (mapped::Stencil), its entries in the nbr* lists. mappedMixedField by
+                    // nearestFace is not: its update takes samplePolyPatch() (mappedPatchFieldBase.C:819-850), which stops
+                    // without a samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one
+                    // (mappedPatchBase.C:524-529); nearestPatchFaces refuses it by name
+                    const bool amiMode = info.mappedSampleMode == "nearestPatchFaceAMI";
+                    const bool viaStencil = (fvField && (amiMode || info.mappedSampleMode == "nearestFace"))
+                                         || (mm && mm->ownSampling() && amiMode);
+                    std::vector<label> sampled;
+                    label si = -1;
+                    if (viaStencil)
+                    {
+                        const MappedSampling& ms = fvField ? fvField->sampling() : mm->sampling();
+                        const mapped::Stencil st = amiMode
+                                                 ? mapped::amiStencil(m, fvp[pi], info, fvp, ms.requireMatch, ms.amiOther)
+                                                 : mapped::nearestFaceStencil(m, g, fvp[pi], info, fvp);
+                        if (st.patch < 0)
+                        {
+                            throw std::runtime_error(who + "no face's sample reads a boundary patch (every value zero); "
+                                                     "the sampling is ported where one does. Refused.");
+                        }
+                        si = st.patch;
+                        sampled = st.face;
+                        e.stencil = true;
+                        e.rowStart = st.start;
+                        e.rowW = st.weight;
+                    }
+                    else
+                    {
+                        sampled = nearestPatchFaces(m, g, fvp[pi], info, fvp);
+                        si = patchIndex(info.mappedSamplePatch);
+                    }
                     if (si < 0 || start[static_cast<std::size_t>(si)] < 0)
                     {
-                        throw std::runtime_error(who + "its samplePatch '" + info.mappedSamplePatch + "' is not an uncoupled "
-                                                 "patch of this mesh.");
+                        throw std::runtime_error(who + "its samplePatch '" + (si < 0 ? info.mappedSamplePatch
+                                                                                     : fvp[static_cast<std::size_t>(si)].name)
+                                                 + "' is not an uncoupled patch of this mesh.");
                     }
                     const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
                     e.nbrLater = si > static_cast<label>(pi);
                     std::vector<label> nc;
                     for (label i = 0; i < fvp[pi].size; ++i)
                     {
-                        const label j = sampled[static_cast<std::size_t>(i)];
+                        e.myDelta.push_back(fvp[pi].deltaCoeffs[static_cast<std::size_t>(i)]);
+                    }
+                    // one entry a face (nearestPatchFace), or the stencil's entries
+                    for (const label j : sampled)
+                    {
                         e.nbrFaces.push_back(start[static_cast<std::size_t>(si)] + j);
                         nc.push_back(sp.faceCells[static_cast<std::size_t>(j)]);
-                        e.myDelta.push_back(fvp[pi].deltaCoeffs[static_cast<std::size_t>(i)]);
                         e.nbrDelta.push_back(sp.deltaCoeffs[static_cast<std::size_t>(j)]);
                         e.nbrNf.push_back(sp.nf[static_cast<std::size_t>(j)]);
                     }
@@ -2349,6 +2437,19 @@ SimplecSnGrad simplecSnGrad(
                 // update (fvPatchField::startHeldToEvaluate): fixedGradient's snGrad is gradient_ (fixedGradientFvPatchField.H:204-207)
                 const bool zeroCoeffs = (cat == 6) || ((cat == 3 || cat == 4) && !pf.constructedFullyFixed())
                                      || pf.startHeldToEvaluate();
+                // ...and a freestreamVelocity face: mixed, its snGrad vf*(refValue - U_c)*deltaCoeffs (refGrad 0) at the
+                // constructor's valueFraction, 1 (freestreamVelocityFvPatchVectorField.C:55), so the value whose
+                // (v - U_c)*deltaCoeffs that is, vf*refValue + (1 - vf)*U_c: freestreamValue, where the value as read is the
+                // last evaluate's blend on a restart. MEASURED on the VFUV restart rows (Arrhenius 6842232): with the value as
+                // read, simpleFoam/freestreamVelocity-restart 6.932e-04 off OpenFOAM's restart and rhoSimpleFoam's 2.984e-04,
+                // which is OpenFOAM's own restart against its straight run there (a local v2412 run): brae's restart carried
+                // what OpenFOAM's loses; with this, 1.883e-11 and 6.668e-13 (6843172; rhoSimpleFoam's with pBoundaryHeld
+                // too). BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1 takes the value as read here too; CONTROL
+                // BRAE_CONTROL_VALIDATE_FREESTREAM_SNGRAD_AS_READ=1 on these faces only
+                static const bool fsSnAsRead = std::getenv("BRAE_CONTROL_VALIDATE_FREESTREAM_SNGRAD_AS_READ") != nullptr;
+                const std::vector<scalar>* fsVf =
+                    (cat == 5 && pf.freestreamValueFraction() && !fsSnAsRead) ? pf.valueFractionPtr() : nullptr;
+                const std::vector<vector> fsRef = fsVf ? pf.refValues() : std::vector<vector>();
                 for (label i = 0; i < fvp[pi].size; ++i, ++bi)
                 {
                     if (zeroCoeffs && !snAsRead)
@@ -2357,6 +2458,15 @@ SimplecSnGrad simplecSnGrad(
                         sn[0][bi] = uc.x;
                         sn[1][bi] = uc.y;
                         sn[2][bi] = uc.z;
+                    }
+                    else if (fsVf && !snAsRead)
+                    {
+                        const vector& uc = U.internal[fvp[pi].faceCells[i]];
+                        const scalar f = (*fsVf)[static_cast<std::size_t>(i)];
+                        const vector& r = fsRef[static_cast<std::size_t>(i)];
+                        sn[0][bi] = f * r.x + (scalar(1) - f) * uc.x;
+                        sn[1][bi] = f * r.y + (scalar(1) - f) * uc.y;
+                        sn[2][bi] = f * r.z + (scalar(1) - f) * uc.z;
                     }
                 }
             }
@@ -2428,6 +2538,8 @@ SimplecSnGrad simplecSnGrad(
                                                    U.boundary[pi]->flowRateIsMass(),
                                                    U.boundary[pi]->flowRateRhoInlet(),
                                                    U.boundary[pi]->patchName()});
+                const auto* fr = dynamic_cast<const FlowRateInletVelocityPatchField*>(U.boundary[pi].get());
+                frPatches_.back().thermoRho = fr && fr->flowRateIsMass() && fr->densityField() == "thermo:rho";
             }
             if (hasFlowRate_) { frNx_.copyFrom(nx); frNy_.copyFrom(ny); frNz_.copyFrom(nz); }
         }
@@ -3465,6 +3577,27 @@ SimplecSnGrad simplecSnGrad(
         return out;
     }
 
+    // p's patch values as the field holds them: the blend of its coefficients, but on the freestream faces the stored
+    // values (pbStored_: the file's until the first evaluate, then what each evaluate or relaxation left). OpenFOAM's thermo
+    // (heRhoThermo::calculate's rho_b, psiThermo's psi_b*p_b) and EEqn's Ekp (EEqn.H:9, p/rho) read p.boundaryField(),
+    // which before p's first update is the file's value, while the coefficients are the dictionary constructor's
+    // (valueFraction 0, freestreamPressureFvPatchScalarField.C:61), so their blend there is the cell's value. From an
+    // evaluate on the two agree. MEASURED on the VFUV rhoSimpleFoam freestreamBC rows restarted at iteration 10 (top with
+    // inflow, heRhoThermo; Arrhenius 6842232): 5.818e-07 (U_top_fixed) and 4.170e-07 (U_top_table) off OpenFOAM's
+    // restart with the blend; 7.208e-08 on the table with the seed 0.5 (6842762), and OpenFOAM run from brae's
+    // iteration-10 write equals OpenFOAM's own restart (a local v2412 run); with Ekp's p alone held, 6.821e-07 and
+    // 5.150e-07 (6842758); with every read here held, 3.279e-13 and 4.252e-13, freestreamVelocity-restart 4.723e-08 ->
+    // 6.668e-13 (6843172, 6843177). CONTROL BRAE_CONTROL_RHO_FREESTREAM_P_COEFFS=1: the blend, as before
+    void DeviceSimpleSolver::pBoundaryHeld(DeviceBuffer<scalar>& pb)
+    {
+        deviceBCValue(dbP_, dp_, pb);
+        static const bool coeffs = std::getenv("BRAE_CONTROL_RHO_FREESTREAM_P_COEFFS") != nullptr;
+        if (freestreamStored() && !coeffs && pbStored_.size() == pb.size())
+        {
+            deviceStoredFreestreamValues(dbP_, pbStored_, pb);
+        }
+    }
+
     void DeviceSimpleSolver::revalidateAfterThermo(const std::vector<scalar>* rhoBndSeed)
     {
         if (!compressible_) return;
@@ -3518,7 +3651,12 @@ SimplecSnGrad simplecSnGrad(
         // Same three steps the outer iteration runs, in the same order, so this is OF's validate() with
         // the state OF has at that point -- not a special startup path that could drift from the real one.
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
-        deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBnd_);
+        {
+            // the thermo's constructor's rho_b, on p's patch values as read (pBoundaryHeld)
+            DeviceBuffer<scalar> pbHeld;
+            pBoundaryHeld(pbHeld);
+            deviceThermoRhoBoundaryFromValues(pbHeld, TBnd_, tc_, rhoBnd_);
+        }
         // Seed the solver rho field's BOUNDARY half, and its prevIter, so the first rho.relax() blends
         // toward the same state OF's does. Seeding prevIter lazily on first use instead makes the first
         // relaxation a no-op and leaves the unrelaxed density in place for the whole run.
@@ -4279,7 +4417,13 @@ SimplecSnGrad simplecSnGrad(
             }
             else if (rhoRegistered)
             {
-                sumRhoA = deviceDot(frRho, frMagSf_[k]);              // .C:215-220
+                // `rho thermo:rho`: that registered field's patch values (.C:215-221), heRhoThermo's
+                const DeviceBuffer<scalar>& rho = fp.thermoRho ? thermoRhoBoundary(fp.name) : frRho;
+                sumRhoA = deviceDot(rho, frMagSf_[k]);              // .C:215-220
+            }
+            else if (fp.thermoRho)
+            {
+                thermoRhoBoundary(fp.name);
             }
             else if (fp.rhoInlet > 0.0)
             {
@@ -4932,6 +5076,36 @@ SimplecSnGrad simplecSnGrad(
                 TBnd.data());
             cudaCheck(cudaGetLastError(), "holdMixedT");
         }
+    }
+
+    // A flowRateInletVelocity or flowRateOutletVelocity naming `rho thermo:rho` (flowRateDensity) divides by that registered
+    // field's patch values (flowRateInletVelocityFvPatchVectorField.C:215-221, flowRateOutletVelocity...C:199-205).
+    // heRhoThermo's rho_ is thermo:rho (rhoThermo.C:50), set at the thermo's construction and at each thermo.correct()
+    // (heRhoThermo.C calculate) only, so at the momentum assembly it is the last EEqn's and at pEqn.H's
+    // U.correctBoundaryConditions() this iteration's EEqn's, where the registered rho is still the last tail's (pEqn.H:105
+    // comes after). brae keeps both: rhoBndEEqn_ from each EEqn, and before the first the step top's rhoBnd_, the thermo
+    // of the start's p and T (also what a construction's evaluate reads). MEASURED (local OpenFOAM v2412,
+    // tests/bc_rows/rows_vfuv.py): `rho thermo:rho` against `rho rho`, U inlet 3.9e-03 with rho relaxed 0.5 and the outlet
+    // 8.6e-04 with rho relaxed 0.1. psiThermo registers no thermo:rho (OpenFOAM takes the constant there): refused.
+    const DeviceBuffer<scalar>& DeviceSimpleSolver::thermoRhoBoundary(const std::string& patch) const
+    {
+        const std::size_t n = static_cast<std::size_t>(dbP_.n);
+        if (!compressible_ || !tc_.rhoThermoType)
+        {
+            throw std::runtime_error("brae: the flow-rate velocity patch '" + patch + "' names `rho thermo:rho`, which only "
+                                     "a heRhoThermo registers (rhoThermo.C:50), and this run has none (OpenFOAM then takes "
+                                     "the constant rhoInlet|rhoOutlet). Refused.");
+        }
+        if (rhoBndEEqn_.size() == n)
+        {
+            return rhoBndEEqn_;
+        }
+        if (rhoBnd_.size() != n)
+        {
+            throw std::runtime_error("brae: the flow-rate velocity patch '" + patch + "' (rho thermo:rho) reached its update "
+                                     "before thermo's boundary rho was formed");
+        }
+        return rhoBnd_;
     }
 
     // CompressibleTurbulenceModel reads the solver's rho through rho_: nu(patchi) = mu_b/rho_b (CompressibleTurbulenceModel.H),
@@ -5731,6 +5905,8 @@ SimplecSnGrad simplecSnGrad(
         // kinds' values and their cells, which this assembly then reads, mappedVelocityFlux's values and its flux, which the
         // convection term reads (the constructor runs before any term reads phi's patch: fvOptions(U) builds an fvMatrix too)
         updateMapped2U(/*atAssembly=*/true);
+        // U.oldTime() exists from here to the end of the time step (updateMapped2U wrote it where it is created)
+        UOldCreationPending_ = false;
         // the rest of the mapped family on U, in the same constructor: mappedFlowRate from the flux the last corrector left,
         // outletMappedUniformInlet from it and the outlets' values (the first update of the time index), the
         // timeVaryingMappedFixedValue table at the iteration's time
@@ -5870,6 +6046,26 @@ SimplecSnGrad simplecSnGrad(
             deviceCopy(nuEffBnd, nuEffBndHeld_);
         else
         {
+            // validate()'s boundary nut and alphat thermal update, made here for rhoSimpleStep (rhoHoldNut), from the cells
+            // as read: the cells the first assembly's internal-value kinds rewrote are put back around both (cellsAsRead_;
+            // the thermal update reads them through alphatJayatillekeWallFunction's magUp). MEASURED on the bc_rows
+            // rhoSimpleFoam channel, its inlet mappedFixedPushedInternalValue scaled to 0.9 of the inflow: alphat on the
+            // inlet 6.560e-05 from OpenFOAM at iteration 20 (Arrhenius 6832568); the inlet's muEff 0.02722 against
+            // OpenFOAM's 0.00478 at iteration 1 with the first write moving the cells from 22 to 20 (Arrhenius 6844615,
+            // OpenFOAM's tools/dumpPEqn)
+            std::vector<DeviceBuffer<scalar>> written;
+            if (rhoHoldNut)
+            {
+                for (const CellsAsRead& r : cellsAsRead_)
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        written.emplace_back();
+                        deviceGatherCells(Uk_[k], r.cells, written.back());
+                        deviceScatterCells(r.values[k], r.cells, Uk_[k]);
+                    }
+                }
+            }
             boundaryNuEff(nuEff, nuEffBnd);
             if (holdNutBnd)
             {
@@ -5893,6 +6089,19 @@ SimplecSnGrad simplecSnGrad(
                     UbReadSn_[k] = DeviceBuffer<scalar>();
                 }
             }
+            if (!written.empty())
+            {
+                std::size_t w = 0;
+                for (const CellsAsRead& r : cellsAsRead_)
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        deviceScatterCells(written[w], r.cells, Uk_[k]);
+                        ++w;
+                    }
+                }
+            }
+            cellsAsRead_.clear();
         }
         if (!holdNutBnd)
         {
@@ -11138,6 +11347,7 @@ SimplecSnGrad simplecSnGrad(
     DeviceSimpleSolver::MappedInlet DeviceSimpleSolver::mappedInletOf(
         const PrimitiveMesh& m,
         const FvGeometry& g,
+        const std::vector<FvPatch>& patches,
         const FvPatch& p,
         const PatchInfo& info,
         const MappedFixedValuePatchField& field,
@@ -11155,7 +11365,99 @@ SimplecSnGrad simplecSnGrad(
             in.magSf.push_back(g.magSf()[p.start + i]);
         }
         in.cells.copyFrom(cells);
+        // interpolationScheme, read under nearestCell (mappedPatchFieldBase.C:384-387): a scheme other than cell
+        // interpolates at the sample points (mapped_interpolation.cuh); its boundary faces at dbU_'s uncoupled layout
+        const std::string who = "brae: mapped patch '" + p.name + "': ";
+        const mapped::Scheme scheme = mapped::interpolationSchemeOf(field.interpolationScheme(),
+                                                                    field.hasInterpolationScheme(), who);
+        auto interp = std::make_shared<mapped::SampleInterpolation>();
+        interp->build(m, g, patches, p, info, cells, scheme, who);
+        if (interp->active())
+        {
+            std::vector<label> start(patches.size(), -1);
+            label at = 0;
+            for (std::size_t pi = 0; pi < patches.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(patches[pi].type))
+                {
+                    continue;
+                }
+                start[pi] = at;
+                at += patches[pi].size;
+            }
+            std::vector<label> faces;
+            for (std::size_t j = 0; j < interp->stencilPatches().size(); ++j)
+            {
+                const label pi = interp->stencilPatches()[j];
+                if (start[static_cast<std::size_t>(pi)] < 0)
+                {
+                    throw std::runtime_error(who + "its interpolation reads coupled patch '"
+                                             + patches[static_cast<std::size_t>(pi)].name + "'. Refused.");
+                }
+                faces.push_back(start[static_cast<std::size_t>(pi)] + interp->stencilPatchFaces()[j]);
+            }
+            in.interp.cells.copyFrom(interp->stencilCells());
+            in.interp.faces.copyFrom(faces);
+            in.interp.interp = std::move(interp);
+            in.interp.name = p.name;
+        }
         return in;
+    }
+
+    // mappedPatchFieldBase::mappedField's NEARESTCELL branch with an interpolationScheme other than cell
+    // (mappedPatchFieldBase.C:637-683): U on the stencil's cells and on its boundary faces as they stand (deviceBCValue:
+    // a fixedValue face its stored value, any other the value its last evaluate made from the cells as they are now), and
+    // the scheme's value at each face's sample point (mapped::SampleInterpolation)
+    std::vector<vector> DeviceSimpleSolver::interpolatedMappedU(MappedInterp& mi)
+    {
+        const std::size_t nc = mi.cells.size();
+        const std::size_t nf = mi.faces.size();
+        // the stencil's boundary faces hold a fixed value, whose stored value is what OpenFOAM's interpolation reads at
+        // any instant; another face's value there depends on which patches the boundary's evaluation has reached and on
+        // the corrector's assignment, which is not ported for an interpolationScheme other than cell
+        if (!mi.checked && nf > 0)
+        {
+            const std::vector<label> at = mi.faces.host();
+            for (int k = 0; k < 3; ++k)
+            {
+                const std::vector<label> ty = dbU_.comp[k].bcType.host();
+                for (const label f : at)
+                {
+                    if (ty[static_cast<std::size_t>(f)] != 1)
+                    {
+                        throw std::runtime_error("brae: mapped patch '" + mi.name + "': its interpolation reads a boundary "
+                                                 "face that does not hold a fixed value on U; ported for fixed-value faces "
+                                                 "only. Refused.");
+                    }
+                }
+            }
+        }
+        mi.checked = true;
+        std::vector<vector> cv(nc, vector{0, 0, 0});
+        std::vector<vector> fv(nf, vector{0, 0, 0});
+        for (int k = 0; k < 3; ++k)
+        {
+            DeviceBuffer<scalar> s;
+            deviceGatherCells(Uk_[k], mi.cells, s);
+            const std::vector<scalar> hc = s.host();
+            for (std::size_t i = 0; i < nc; ++i)
+            {
+                (k == 0 ? cv[i].x : (k == 1 ? cv[i].y : cv[i].z)) = hc[i];
+            }
+            if (nf == 0)
+            {
+                continue;
+            }
+            DeviceBuffer<scalar> ub;
+            deviceBCValue(dbU_.comp[k], Uk_[k], ub);
+            deviceGatherCells(ub, mi.faces, s);
+            const std::vector<scalar> hf = s.host();
+            for (std::size_t i = 0; i < nf; ++i)
+            {
+                (k == 0 ? fv[i].x : (k == 1 ? fv[i].y : fv[i].z)) = hf[i];
+            }
+        }
+        return mi.interp->values(cv, fv);
     }
 
     void DeviceSimpleSolver::updateMappedInlets()
@@ -11170,10 +11472,10 @@ SimplecSnGrad simplecSnGrad(
         for (MappedInlet& in : mapped_)
         {
             // mappedPatchFieldBase::mappedField (.C:630-690, NEARESTCELL with interpolationScheme cell): each face takes
-            // the sampled cell's value
+            // the sampled cell's value; another scheme its value at the sample point (.C:637-683)
             DeviceBuffer<scalar> s[3];
             std::vector<vector> v(static_cast<std::size_t>(in.count));
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < 3 && !in.interp.active(); ++k)
             {
                 deviceGatherCells(Uk_[k], in.cells, s[k]);
                 const std::vector<scalar> h = s[k].host();
@@ -11182,6 +11484,10 @@ SimplecSnGrad simplecSnGrad(
                     (k == 0 ? v[static_cast<std::size_t>(i)].x : (k == 1 ? v[static_cast<std::size_t>(i)].y : v[static_cast<std::size_t>(i)].z))
                         = h[static_cast<std::size_t>(i)];
                 }
+            }
+            if (in.interp.active())
+            {
+                v = interpolatedMappedU(in.interp);
             }
             // ...and setAverage (.C:788-802, mapped::setAverage). CONTROL BRAE_CONTROL_MAPPED_SHIFT_ONLY=1: always the
             // shift, never the scaling (for tests/pimple_mapped_inlet_vs_openfoam.sh)
@@ -11258,6 +11564,9 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::updateOutletMappedU()
     {
         static const bool frozen = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_FROZEN") != nullptr;
+        // CONTROL BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED=1: the timeDelay and the stored history read and never applied,
+        // the outlet's value at t taken as it is
+        static const bool delayIgnored = std::getenv("BRAE_CONTROL_OUTLET_MAPPED_DELAY_IGNORED") != nullptr;
         if (outletMappedU_.empty() || frozen)
         {
             return;
@@ -11279,12 +11588,24 @@ SimplecSnGrad simplecSnGrad(
         const std::vector<scalar>* const u[3] = {&uh[0], &uh[1], &uh[2]};
         for (const OutletMappedU& e : outletMappedU_)
         {
+            // every outlet's history is appended first, then each contributes its part (.C:313-376, 378-401)
+            std::vector<vector> v(e.outletStart.size());
+            for (std::size_t o = 0; o < e.outletStart.size(); ++o)
+            {
+                v[o] = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
+                                                 e.fraction[o], e.shift[o]);
+            }
             vector inletFld{0, 0, 0};
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
-                const vector v = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
-                                                           e.fraction[o], e.shift[o]);
-                inletFld = inletFld + v;
+                if (delayIgnored)
+                {
+                    inletFld = inletFld + v[o];
+                    continue;
+                }
+                inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[e.historyKey[o]], time_,
+                                                                  e.timeDelay[o], v[o],
+                                                                  "brae: outletMappedUniformInlet patch '" + e.name + "'");
             }
             putURefValues(dbU_, e.offset, std::vector<vector>(static_cast<std::size_t>(e.count), inletFld),
                           "outletMappedUniformInlet values");
@@ -11357,6 +11678,15 @@ SimplecSnGrad simplecSnGrad(
         static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
         static const bool phiUnset = std::getenv("BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET") != nullptr;
         static const bool storedAsCells = std::getenv("BRAE_CONTROL_MAPPED_STORED_AS_CELLS") != nullptr;
+        // CONTROL BRAE_CONTROL_MAPPED_PUSH_OLD_BEFORE=1: at the first step the old level as advanceTime took it, before the
+        // internal-value kinds' write, as before (the pimpleFoam fail-proof of tests/bc_rows/rows_map.py's
+        // mappedFixedPushedInternalValue U_inlet_setAverage arm)
+        static const bool oldBeforeWrite = std::getenv("BRAE_CONTROL_MAPPED_PUSH_OLD_BEFORE") != nullptr;
+        // CONTROL BRAE_CONTROL_MAPPED_PUSH_VALIDATE_LIVE=1: rhoSimpleStep's validate() boundary nut from the cells as the
+        // first assembly's write left them, as before (the rhoSimpleFoam fail-proof of the same arm)
+        static const bool validateCellsLive = std::getenv("BRAE_CONTROL_MAPPED_PUSH_VALIDATE_LIVE") != nullptr;
+        // BRAE_CONTROL_MAPPED_FROZEN=1 (updateMappedInlets' control): kind Field never sampled either
+        static const bool mappedFrozen = std::getenv("BRAE_CONTROL_MAPPED_FROZEN") != nullptr;
         if (mapped2U_.empty())
         {
             return;
@@ -11365,6 +11695,10 @@ SimplecSnGrad simplecSnGrad(
         bool phiChanged = false;
         for (Mapped2U& e : mapped2U_)
         {
+            if (e.kind == Mapped2U::Field && mappedFrozen)
+            {
+                continue;
+            }
             const std::size_t n = static_cast<std::size_t>(e.count);
             const DeviceBuffer<label>& from = e.cellSampling ? e.sampleCells : e.nbrCells;
             // the sampled cells' U (nearestCell's interpolationScheme cell, or the sampled patch's patchInternalField)
@@ -11392,7 +11726,7 @@ SimplecSnGrad simplecSnGrad(
                     deviceGatherCells(dk_, e.nbrCells, s);
                     kNbr = s.host();
                 }
-                for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t i = 0; i < n && !e.stencil; ++i)
                 {
                     scalar my = e.myDelta[i];
                     scalar nbr = e.nbrDelta[i];
@@ -11402,6 +11736,46 @@ SimplecSnGrad simplecSnGrad(
                         nbr *= kNbr[i];
                     }
                     vf[i] = nbr/(nbr + my);
+                }
+                if (e.stencil)
+                {
+                    // mappedInternalField and mappedWeightField through the AMI (mappedPatchFieldBase.C:819-940): the
+                    // sampled cells' values, and each sampled face's deltaCoeffs (times k's cell there) formed before the
+                    // interpolate, summed over the face's entries; this side's weight its own
+                    std::vector<scalar> rv[3];
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        rv[k].assign(n, scalar(0));
+                    }
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        scalar my = e.myDelta[i];
+                        if (e.weight == 2)
+                        {
+                            my *= kMy[i];
+                        }
+                        scalar nbr = 0;
+                        for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                        {
+                            const std::size_t a = static_cast<std::size_t>(q);
+                            const scalar w = e.rowW[a];
+                            scalar nw = e.nbrDelta[a];
+                            if (e.weight == 2)
+                            {
+                                nw *= kNbr[a];
+                            }
+                            nbr += w*nw;
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                rv[k][i] += w*hc[k][a];
+                            }
+                        }
+                        vf[i] = nbr/(nbr + my);
+                    }
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        hc[k] = std::move(rv[k]);
+                    }
                 }
                 const std::vector<scalar> zero(n, scalar(0));
                 for (int k = 0; k < 3; ++k)
@@ -11424,14 +11798,40 @@ SimplecSnGrad simplecSnGrad(
             // assignment's boundary value (captureMapped2Assigned)
             std::vector<vector> v(n);
             const bool assigned = !atAssembly && !e.cellSampling && e.nbrLater && !storedAsCells;
-            if (assigned && (!mapped2Assigned_ || e.assigned.size() != n))
+            // one value an entry: a face's, or a stencil entry's
+            const std::size_t ne = e.stencil ? e.rowW.size() : n;
+            if (assigned && (!mapped2Assigned_ || e.assigned.size() != ne))
             {
                 throw std::runtime_error("brae: the mapped U patch '" + e.name + "' reached its corrector update before the "
                                          "corrector's assignment was taken");
             }
-            for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t i = 0; i < n && !e.stencil; ++i)
             {
                 v[i] = assigned ? e.assigned[i] : vector{hc[0][i], hc[1][i], hc[2][i]};
+            }
+            if (e.stencil)
+            {
+                // the sampled patch's values summed over each face's entries from zero (interpolateToSource,
+                // AMIInterpolationTemplates.C:34-80); a face with none reads zero (nearestFace's internal and empty faces,
+                // mappedPatchFieldBase.C:730-778)
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    vector acc{0, 0, 0};
+                    for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                    {
+                        const std::size_t a = static_cast<std::size_t>(q);
+                        const vector x = assigned ? e.assigned[a] : vector{hc[0][a], hc[1][a], hc[2][a]};
+                        const scalar w = e.rowW[a];
+                        acc = vector{acc.x + w*x.x, acc.y + w*x.y, acc.z + w*x.z};
+                    }
+                    v[i] = acc;
+                }
+            }
+            // nearestCell with an interpolationScheme other than cell: the scheme's value at each sample point
+            // (mappedPatchFieldBase.C:637-683)
+            if (e.cellSampling && e.interp.active())
+            {
+                v = interpolatedMappedU(e.interp);
             }
             if (e.setAverage)
             {
@@ -11441,6 +11841,18 @@ SimplecSnGrad simplecSnGrad(
             putURefValues(dbU_, e.offset, v, "mapped U values");
             if ((e.kind == Mapped2U::InternalValue || e.kind == Mapped2U::Pushed) && !unwritten)
             {
+                // rhoSimpleStep's first assembly still has validate()'s boundary nut to make, from the cells as read
+                // (cellsAsRead_): keep them before the write
+                if (atAssembly && !validateCellsLive && holdRhoNutBnd() && !rhoNutBndHeldValid_)
+                {
+                    CellsAsRead r;
+                    r.cells.copyFrom(e.writeCells.host());
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        deviceGatherCells(Uk_[k], e.writeCells, r.values[k]);
+                    }
+                    cellsAsRead_.push_back(std::move(r));
+                }
                 // UIndirectList<Type>(intFld, faceCells) = nbrIntFld (InternalValue) or *this (Pushed)
                 const std::vector<label> wf = e.writeFaces.host();
                 for (int k = 0; k < 3; ++k)
@@ -11455,6 +11867,27 @@ SimplecSnGrad simplecSnGrad(
                     DeviceBuffer<scalar> wd;
                     wd.copyFrom(w);
                     deviceScatterCells(wd, e.writeCells, Uk_[k]);
+                    // ...and U.oldTime(), where this step creates it after the write: the copy of U as it now stands,
+                    // its cells and this patch's values (EulerDdtScheme.C:388 reads vf.oldTime() after the fvMatrix
+                    // constructor's updateCoeffs, fvMatrix.C:396; oldTime() with no old level copies the field,
+                    // GeometricField.C:904-919). From the second step on the constructor's boundaryFieldRef() stores
+                    // the old level before the write (GeometricField.C:945-980), as advanceTime takes it.
+                    if (atAssembly && UOldCreationPending_ && !oldBeforeWrite
+                        && Uold_[k].size() == Uk_[k].size())
+                    {
+                        deviceScatterCells(wd, e.writeCells, Uold_[k]);
+                        if (UbOld_[k].size() == static_cast<std::size_t>(dbU_.comp[k].n))
+                        {
+                            std::vector<scalar> pv(n);
+                            for (std::size_t i = 0; i < n; ++i)
+                            {
+                                pv[i] = k == 0 ? v[i].x : (k == 1 ? v[i].y : v[i].z);
+                            }
+                            cudaCheck(cudaMemcpy(UbOld_[k].data() + e.offset, pv.data(), n*sizeof(scalar),
+                                                 cudaMemcpyHostToDevice),
+                                      "mapped internal-value old-time patch values");
+                        }
+                    }
                 }
             }
             if (e.kind == Mapped2U::VelocityFlux && !phiUnset)
@@ -11519,7 +11952,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 continue;
             }
-            const std::size_t n = static_cast<std::size_t>(e.count);
+            // one term an entry: a face's, or a stencil entry's (Mapped2U::stencil)
+            const std::size_t n = e.nbrDelta.size();
             DeviceBuffer<scalar> s;
             deviceGatherCells(drAtU, e.nbrCells, s);
             const std::vector<scalar> d = s.host();
@@ -11563,7 +11997,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 continue;
             }
-            const std::size_t n = static_cast<std::size_t>(e.count);
+            // one value an entry: a face's, or a stencil entry's (Mapped2U::stencil)
+            const std::size_t n = e.nbrDelta.size();
             DeviceBuffer<scalar> s;
             deviceGatherCells(rAtU, e.nbrCells, s);
             const std::vector<scalar> r = s.host();
@@ -11775,9 +12210,27 @@ SimplecSnGrad simplecSnGrad(
                                          + "; OpenFOAM stops there.");
             }
         }
+        // a patch naming `rho thermo:rho` weights its sums by that field's patch values (flowRateOutletVelocityFvPatch
+        // VectorField.C:199-205), the others by rho's: one buffer on the boundary layout, rho's with those runs replaced
+        const DeviceBuffer<scalar>* rhoB = registered ? &rhoBndP_ : nullptr;
+        if (!spThermoRho_.empty())
+        {
+            const std::vector<scalar> tr = thermoRhoBoundary(spName_.front()).host();
+            std::vector<scalar> rho = rhoBndP_.host();
+            for (const auto& run : spThermoRho_)
+            {
+                for (label j = 0; j < run.second; ++j)
+                {
+                    const std::size_t f = static_cast<std::size_t>(run.first + j);
+                    rho[f] = tr[f];
+                }
+            }
+            spRho_.copyFrom(rho);
+            rhoB = &spRho_;
+        }
         deviceUpdateScaledProfileVelocity(dbU_, spStart_, spCount_, spSign_, spRate_, spMassD_, spRhoFallbackD_,
                                           spInStart_, spInCount_, spN_, Uk_[0], Uk_[1], Uk_[2],
-                                          registered ? &rhoBndP_ : nullptr);
+                                          rhoB);
         // each is a fixedValue whose updateCoeffs ends in operator== (flowRateOutletVelocityFvPatchVectorField.C:181,
         // matchedFlowRateOutletVelocity...C:184, flowRateInletVelocity...C:191): the stored value the assembly's
         // fvc::grad(U) reads moves with it, as updatePressureFluxU's fixedValue kinds' does.
@@ -13317,6 +13770,9 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::advanceTime(scalar deltaT)
     {
         ++uAgeCount_;
+        // the run's first step with no U_0 read (setOldLevelsRestart counts that read): U.oldTime() is created at this
+        // step's first fvm::ddt(U), not here (GeometricField.C:904-919)
+        UOldCreationPending_ = uAgeCount_ == 1;
         const bool cn  = (ddtScheme_ == DdtScheme::CrankNicolson);
         const bool two = (ddtScheme_ == DdtScheme::backward) || cn;   // backward (coefft00 term) + CrankNicolson (ddt0 recurrence) both need the 2nd old level
         if (restartSeedPending_)
@@ -14258,9 +14714,12 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
-    void DeviceSimpleSolver::setThermalPatches(std::vector<ThermalPatch> patches)
+    void DeviceSimpleSolver::setThermalPatches(
+        std::vector<ThermalPatch> patches,
+        bool pPrevIterRegistered)
     {
         thermal_.clear();
+        heImplicitOut_.resize(0);
         if (patches.empty())
         {
             return;
@@ -14274,6 +14733,40 @@ SimplecSnGrad simplecSnGrad(
         {
             throw std::runtime_error(who + "this driver carries the thermal conditions on a perfect gas (hConst) only.");
         }
+        // kappaMethod lookup of a field other than T: the fields this solver registers by the EEqn's construction, whose
+        // patch values updateThermalPatches hands in as the registry holds them there (unit VFUT). The registry there
+        // (MEASURED, local OpenFOAM v2412 on the bc_rows rho fixture, kOmegaSST and heRhoThermo, objectRegistry debug at the
+        // first update): T, e, p, rho, pPrevIter, rhoPrevIter, thermo:rho, thermo:psi, thermo:mu, thermo:alpha, alphat,
+        // nut, k, omega. thermo:rho is a heRhoThermo's (rhoThermo.C:44-60; psiThermo has none), pPrevIter and rhoPrevIter
+        // exist where the field is relaxed (solutionControlTemplates.C:36-50, solution.C:320-327), nut and alphat under a
+        // turbulence model, k and omega under kOmegaSST. Every other name is refused here: OpenFOAM stops on a name it
+        // does not register (temperatureCoupledBase.C:383-389), and another model's fields (epsilon, nuTilda, ...) are not
+        // carried
+        std::vector<std::string> carried = {"p", "rho", "thermo:psi", "thermo:mu", "thermo:alpha"};
+        carried.push_back(tc_.internalEnergy ? "e" : "h");
+        if (tc_.rhoThermoType)
+        {
+            carried.push_back("thermo:rho");
+        }
+        if (pPrevIterRegistered)
+        {
+            carried.push_back("pPrevIter");
+        }
+        if (tc_.rhoFieldRelaxed)
+        {
+            carried.push_back("rhoPrevIter");
+        }
+        if (ctl_.turbulent)
+        {
+            carried.push_back("nut");
+            carried.push_back("alphat");
+        }
+        if (ctl_.modelName == "kOmegaSST")
+        {
+            carried.push_back("k");
+            carried.push_back("omega");
+        }
+        checkThermalKappaLookup(patches, carried, "rhoSimpleFoam");
         bool needMixed = false;
         for (const ThermalPatch& tp : patches)
         {
@@ -14390,6 +14883,32 @@ SimplecSnGrad simplecSnGrad(
             }
             mixedHoldMask_.copyFrom(hold);
         }
+        // useImplicit on turbulentTemperatureRadCoupledMixed (ThermalPatch::useImplicit, thermal_patch_fields.cuh has
+        // OpenFOAM's chain): on this single-region solver the assembly adds no face, so the patch's faces leave the energy
+        // matrix's boundary diagonal and source at the solve (fvScalarMatrix.C:189-214), after EEqn.relax() has read their
+        // internal coefficients (fvMatrix.C:1102-1246); deviceSolveScalarTransport's implicitOut. MEASURED, local OpenFOAM
+        // v2412 on the bc_rows rho fixture at iteration 20: 2.222e-03 from useImplicit false with both sides implicit,
+        // 2.203e-03 with the master alone (k bottom).
+        // CONTROL BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF=1: the faces kept in the matrix, useImplicit false's form
+        static const bool implicitOff = std::getenv("BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF") != nullptr;
+        std::vector<label> implicitOut(nB, 0);
+        bool anyImplicit = false;
+        for (const ThermalPatch& tp : patches)
+        {
+            if (!tp.useImplicit || implicitOff)
+            {
+                continue;
+            }
+            anyImplicit = true;
+            for (label i = 0; i < tp.nFaces; ++i)
+            {
+                implicitOut[static_cast<std::size_t>(tp.bndOffset + i)] = 1;
+            }
+        }
+        if (anyImplicit)
+        {
+            heImplicitOut_.copyFrom(implicitOut);
+        }
         thermal_ = std::move(patches);
     }
 
@@ -14439,6 +14958,10 @@ SimplecSnGrad simplecSnGrad(
                           "thermal patch slice H2D");
             }
         };
+        auto slice2 = [](const std::vector<scalar>& all, std::size_t off, std::size_t n)
+        {
+            return std::vector<scalar>(all.begin() + off, all.begin() + off + n);
+        };
         DeviceBuffer<scalar> gathered;
         deviceGatherIndexed(th_.T, thermalFaceCells_, gathered);
         const std::vector<scalar> TcAll = gathered.host();
@@ -14457,6 +14980,115 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         const scalar Cpv = tc_.internalEnergy ? thermoCv(tc_) : tc_.Cp;
+        // thermalInertia's thermo->rho(patchi) (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:591, :617), and
+        // thermo:rho looked up: a heRhoThermo's rho_ boundary, which its last calculate() formed at the EEqn's
+        // thermo.correct() of the iteration before from the p_b of that moment (rhoThermo.C:239-242, heRhoThermo.C:
+        // 102-140; rhoBndEEqn_), the constructor's at this run's first iteration, p_b and T_b being the start's then
+        // (rhoBnd_); a hePsiThermo's p_b psi_b at the current p_b (psiThermo.C:156-159; rhoBnd_)
+        bool needRhoThermo = false;
+        for (const ThermalPatch& tp : thermal_)
+        {
+            const bool look = tp.kappaMethod == ThermalKappaMethod::lookupField;
+            needRhoThermo = needRhoThermo || tp.thermalInertia || (look && tp.kappaName == "thermo:rho");
+        }
+        const bool rhoThermoStored = tc_.rhoThermoType && rhoBndEEqn_.size() == nB;
+        const DeviceBuffer<scalar>& rhoThermo = rhoThermoStored ? rhoBndEEqn_ : rhoBnd_;
+        if (needRhoThermo && (!ofUpdatePoints_ || rhoThermo.size() != nB))
+        {
+            throw std::runtime_error("brae: thermalInertia and kappaMethod lookup of thermo:rho need the thermo's rho on every "
+                                     "boundary face at OpenFOAM's update points; this run has neither.");
+        }
+        // kappaMethod lookup of a registered field (checkThermalKappaLookup's names), every boundary face's value as the
+        // registry holds it at the EEqn's construction, formed once per name asked for. None of these moves in the pass
+        // (only T's patches do, which lookup of T reads apart). OpenFOAM's iteration is UEqn, EEqn, pEqn, turbulence
+        // ->correct() (rhoSimpleFoam.C:73-87), so at the EEqn:
+        // - p: p_b as pEqn.H's p.relax() and pressureControl left it (pBoundary, what p is written with); pPrevIter is
+        //   simpleControl::loop's copy of p at the iteration's top (simpleControl.C:157, solutionControlTemplates.C:36-53),
+        //   which nothing has moved since;
+        // - rho: the registered rho as pEqn.H's rho.relax() left it (rhoBnd), and rhoPrevIter its copy at the top;
+        // - thermo:rho: rhoThermo above;
+        // - thermo:psi, thermo:mu, thermo:alpha and e|h: what the last thermo.correct() formed from T_b (heRhoThermo.C:
+        //   102-145, hePsiThermo.C:97-138): psi = 1/(R T_b) (perfectGas.H), mu (muBnd_), alphah(mu) (transportAlpha), and
+        //   he itself, whose patch values the EEqn's solve left and T_b was inverted from (hConstTToHe of the T_b it gave,
+        //   the pass's entry values);
+        // - nut and alphat: the last correctNut's (nutBoundary, alphatBoundary: what each is written with);
+        // - k and omega: the last kOmegaSST::correct()'s (kBoundary, epsBoundary).
+        std::map<std::string, std::vector<scalar>> lookedUp;
+        const std::vector<scalar> TbAll = TBnd_.host();
+        auto lookupValues = [&](const std::string& name) -> const std::vector<scalar>&
+        {
+            auto hit = lookedUp.find(name);
+            if (hit != lookedUp.end())
+            {
+                return hit->second;
+            }
+            std::vector<scalar> v;
+            if (name == "p" || name == "pPrevIter")
+            {
+                v = pBoundary();
+            }
+            else if (name == "rho" || name == "rhoPrevIter")
+            {
+                v = rhoBnd.host();
+            }
+            else if (name == "thermo:rho")
+            {
+                v = rhoThermo.host();
+            }
+            else if (name == "thermo:psi")
+            {
+                v.resize(TbAll.size());
+                for (std::size_t i = 0; i < v.size(); ++i)
+                {
+                    v[i] = 1.0/(tc_.R*TbAll[i]);
+                }
+            }
+            else if (name == "thermo:mu" || name == "thermo:alpha")
+            {
+                v = muBnd_.host();
+                if (name == "thermo:alpha")
+                {
+                    for (scalar& x : v)
+                    {
+                        x = transportAlpha(x, tc_);
+                    }
+                }
+            }
+            else if (name == (tc_.internalEnergy ? "e" : "h"))
+            {
+                v.resize(TbAll.size());
+                for (std::size_t i = 0; i < v.size(); ++i)
+                {
+                    v[i] = hConstTToHe(TbAll[i], tc_);
+                }
+            }
+            else if (name == "nut")
+            {
+                v = nutBoundary();
+            }
+            else if (name == "alphat")
+            {
+                v = alphatBoundary();
+            }
+            else if (name == "k")
+            {
+                v = kBoundary();
+            }
+            else if (name == "omega")
+            {
+                v = epsBoundary();
+            }
+            else
+            {
+                throw std::logic_error("brae: kappaMethod lookup of `" + name + "` passed the start-up check unhandled.");
+            }
+            if (v.size() != nB)
+            {
+                throw std::runtime_error("brae: kappaMethod lookup of `" + name + "` found no patch values on every boundary "
+                                         "face at the energy's update.");
+            }
+            return lookedUp.emplace(name, std::move(v)).first->second;
+        };
         std::size_t cellOff = 0;
         // each coupled patch's T as its evaluate in this assembly leaves it, for a later patch of the pair to read
         std::vector<std::vector<scalar>> evaluated(thermal_.size());
@@ -14527,6 +15159,33 @@ SimplecSnGrad simplecSnGrad(
             std::vector<scalar> aNbr;
             std::vector<scalar> dcNbr;
             std::vector<scalar> TbNbr;
+            std::vector<scalar> kappaB;
+            std::vector<scalar> kappaBNbr;
+            if (tp.kappaMethod == ThermalKappaMethod::lookupField)
+            {
+                const std::vector<scalar>& all = lookupValues(tp.kappaName);
+                kappaB.assign(all.begin() + off, all.begin() + off + n);
+                in.kappaB = kappaB.data();
+            }
+            // thermalInertia's own side: Cp(p_b, Tp) is hConst's Cp (perfectGas adds nothing, hConstThermoI.H), rho the
+            // thermo's (rhoThermo above), and T's old-time patch values the patch's own Tp. rhoSimpleFoam forms one EEqn an
+            // iteration and touches T non-const only at thermo.correct() (heRhoThermo.C:66, :207-222), which stores no old
+            // time within its own time index (GeometricField.C:904-919): so the first condition to ask T.oldTime() in an
+            // iteration creates or stores it as T stands (:945-975), before any patch of the pass has moved, and every later
+            // one reads that copy, in which its own patch is still its Tp. A restart has no T_0 to read: created NO_WRITE
+            // (:949-958) and given no old level of its own, it is never written (:935-938)
+            std::vector<scalar> CpB;
+            std::vector<scalar> rhoThermoB;
+            std::vector<scalar> CpNbr;
+            std::vector<scalar> rhoThermoNbr;
+            if (tp.thermalInertia)
+            {
+                CpB.assign(n, tc_.Cp);
+                rhoThermoB = slice(rhoThermo, off, n);
+                in.TpOld = Tb.data();
+                in.CpB = CpB.data();
+                in.rhoThermoB = rhoThermoB.data();
+            }
             if (isCoupledThermalKind(tp.kind))
             {
                 static const bool ownSide = std::getenv("BRAE_CONTROL_THERMAL_COUPLING_OWN_SIDE") != nullptr;
@@ -14539,10 +15198,22 @@ SimplecSnGrad simplecSnGrad(
                 const std::vector<scalar> dcN = slice(dbHe_.deltaCoeffs, noff, nn);
                 const bool fresh = nk < k && !lastIteration && evaluated[nk].size() == nn;
                 const std::vector<scalar> TbN = fresh ? evaluated[nk] : slice(TBnd_, noff, nn);
+                // the neighbour's looked-up field on its own patch (nbrField.kappa(nbrField)), and thermalInertia's
+                // neighbour thermo rho there (:583-596): neither moves within the pass
+                const ThermalPatch& nbr = thermal_[nk];
+                const bool nbrLookup = nbr.kappaMethod == ThermalKappaMethod::lookupField;
+                const std::vector<scalar> kN = nbrLookup ? slice2(lookupValues(nbr.kappaName), ownSide ? off : noff,
+                                                                  ownSide ? n : nn)
+                                                         : std::vector<scalar>();
+                const std::vector<scalar> rhoN = tp.thermalInertia ? slice(rhoThermo, ownSide ? off : noff,
+                                                                           ownSide ? n : nn)
+                                                                   : std::vector<scalar>();
                 TcNbr.resize(n);
                 aNbr.resize(n);
                 dcNbr.resize(n);
                 TbNbr.resize(n);
+                kappaBNbr.resize(nbrLookup ? n : 0);
+                rhoThermoNbr.resize(tp.thermalInertia ? n : 0);
                 for (std::size_t i = 0; i < n; ++i)
                 {
                     const std::size_t j = static_cast<std::size_t>(tp.nbrMap[i]);
@@ -14550,12 +15221,27 @@ SimplecSnGrad simplecSnGrad(
                     aNbr[i] = ownSide ? aEff[i] : aN[j];
                     dcNbr[i] = ownSide ? dc[i] : dcN[j];
                     TbNbr[i] = ownSide ? Tb[i] : TbN[j];
+                    if (nbrLookup)
+                    {
+                        kappaBNbr[i] = kN[ownSide ? i : j];
+                    }
+                    if (tp.thermalInertia)
+                    {
+                        rhoThermoNbr[i] = rhoN[ownSide ? i : j];
+                    }
                 }
                 in.nbr = &thermal_[nk];
                 in.TcNbr = TcNbr.data();
                 in.alphaEffNbr = aNbr.data();
                 in.deltaCoeffsNbr = dcNbr.data();
                 in.TbNbr = TbNbr.data();
+                in.kappaBNbr = nbrLookup ? kappaBNbr.data() : nullptr;
+                if (tp.thermalInertia)
+                {
+                    CpNbr.assign(n, tc_.Cp);
+                    in.CpNbr = CpNbr.data();
+                    in.rhoThermoNbr = rhoThermoNbr.data();
+                }
             }
             ThermalPatchCoeffs c;
             thermalPatchCoeffs(tp, in, c);
@@ -15302,7 +15988,12 @@ SimplecSnGrad simplecSnGrad(
         {
             holdInletOutletT(TBnd_);
         }
-        deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBnd_);
+        {
+            // rho_b = rho(p_b, T_b) on p's patch values as the field holds them (pBoundaryHeld)
+            DeviceBuffer<scalar> pbHeld;
+            pBoundaryHeld(pbHeld);
+            deviceThermoRhoBoundaryFromValues(pbHeld, TBnd_, tc_, rhoBnd_);
+        }
         deviceThermoMuBoundary(TBnd_, tc_, muBnd_);
         // OF nu(patchi) = mu_b/rho_b, rho the registered field (turbulenceRhoBnd): the last correctNut's, whose wall nut the
         // momentum assembly below makes again
@@ -15380,7 +16071,11 @@ SimplecSnGrad simplecSnGrad(
         if (eAmi) interfaceAddDiv(ami_, dm.V, divPhiHe);
         DeviceBuffer<scalar> kineticSrc;
         DeviceBuffer<scalar> pBndK;
-        if (tc_.internalEnergy) deviceBCValue(dbP_, dp_, pBndK);
+        // Ekp's p/rho (EEqn.H:9) on p's patch values as the field holds them (pBoundaryHeld)
+        if (tc_.internalEnergy)
+        {
+            pBoundaryHeld(pBndK);
+        }
         // Ekp's p/rho on a patch face divides by the REGISTERED rho's patch value (EEqn.H's p/rho, createFields.H's rho), what
         // the last `rho = thermo.rho()` and rho.relax() left (rhoBndP_): a heRhoThermo's rho_ from the p before the last
         // pressure solve, a psiThermo's psi_b p_b from the p after it, relaxed where rho is. brae divided by thermo's rho_b at
@@ -15448,6 +16143,15 @@ SimplecSnGrad simplecSnGrad(
             throw std::runtime_error("brae: the energy equation under laplacianSchemes `limited corrected "
                                      + std::to_string(ctl_.nonOrthLimit) + "`: this driver's energy laplacian takes the whole "
                                        "non-orthogonal correction; refused (BRAE_RHOSIMPLEFOAM_MIRROR=cuda carries the cap)");
+        // useImplicit beside a coupled interface on the energy: OpenFOAM's assembled solve re-creates each coupled patch's
+        // interface as a plain cyclicFvPatchField or cyclicAMIFvPatchField on the assembly's patch (fvMatrix.C:477-552), a
+        // jump cyclic's jump not carried over, which this driver does not port and no gate holds
+        if (heImplicitOut_.size() && (eCyc || eAmi))
+        {
+            throw std::runtime_error("brae: a T patch sets useImplicit on a mesh with a cyclic or cyclicAMI pair in the "
+                                     "energy equation: OpenFOAM's assembled solve re-creates the pair's interface on the "
+                                     "assembly (fvMatrix.C:477-552), which this driver does not port; refused.");
+        }
         // T on its inletOutlet faces as this EEqn's assembly evaluates it, before the solve moves he (holdInletOutletT): the
         // inletValue on inflow, the cell's T on outflow, T's own values (inletOutletTK). deviceThermoTBoundary runs first for
         // the liquid's he refValue, which it re-derives on those faces at the current p_b (mixedEnergyFvPatchScalarField's
@@ -15501,7 +16205,8 @@ SimplecSnGrad simplecSnGrad(
             alphaEffBnd.size() ? &alphaEffBnd : nullptr,
             ctl_.gradHeLimitK,
             fixTActive_ ? &fixTMask_ : nullptr,   // fvOptions fixedTemperatureConstraint (OF eqn.setValues)
-            fixTActive_ ? &fixTHe_   : nullptr);   // grad(he) cellLimited coeff, from the gradient linearUpwind names
+            fixTActive_ ? &fixTHe_   : nullptr,   // grad(he) cellLimited coeff, from the gradient linearUpwind names
+            heImplicitOut_.size() ? &heImplicitOut_ : nullptr);   // useImplicit's faces (setThermalPatches)
 
         // the EEqn solve's he.correctBoundaryConditions() evaluates a held T patch's energy face (holdEnergyStart)
         setHeldEnergyFresh(0);
@@ -15549,7 +16254,10 @@ SimplecSnGrad simplecSnGrad(
             }
             if (heRhoLag)
             {
-                deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBndEEqn_);
+                // ...on p's patch values as the field holds them (pBoundaryHeld)
+                DeviceBuffer<scalar> pbHeld;
+                pBoundaryHeld(pbHeld);
+                deviceThermoRhoBoundaryFromValues(pbHeld, TBnd_, tc_, rhoBndEEqn_);
             }
         }
 

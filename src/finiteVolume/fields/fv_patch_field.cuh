@@ -1616,6 +1616,9 @@ public:
     bool isFlowRateInlet() const override { return true; }
     bool flowRateIsMass()  const override { return isMass_; }
     scalar flowRateRhoInlet() const override { return rhoInlet_; }
+    // the registered field a mass rate divides by, `rho` unless the entry names one the driver carries (flowRateDensity)
+    const std::string& densityField() const { return densityField_; }
+    void setDensityField(const std::string& name) { densityField_ = name; }
     bool flowRateHadValue()   const override { return hadValue_; }
     const char* patchName()   const override { return this->patch_.name.c_str(); }
 
@@ -1664,6 +1667,7 @@ private:
     // no rho field is registered and rhoInlet IS OpenFOAM's divisor (.C:233).
     scalar rhoInlet_ = -1.0;
     bool   hadValue_ = false;
+    std::string densityField_ = "rho";
 
     static std::vector<vector> build(
         const FvPatch& p,
@@ -1719,6 +1723,8 @@ public:
     // CONTROL BRAE_CONTROL_MAPPED_AT_CONSTRUCTION=1: startFromValue does nothing, the mapping at construction as before.
     // perturb: the entry's `perturb` (MappedFile.C:48; planarInterp::defaultPerturb when absent), which the planar
     // mapping perturbs the boundaryData points by before triangulating them
+    // setAverage/average: the entry's setAverage and the values file's average (MappedFile.C:47, :370-374), the mapped
+    // values scaled (or shifted) to it before the offset is added (MappedFile.C:697-747, enforceAverage)
     TimeVaryingMappedPatchField(
         const FvPatch& p,
         const std::vector<vector>& pts,
@@ -1727,10 +1733,15 @@ public:
         scalar perturb,
         bool hasOffset,
         const T& offset,
-        const std::vector<T>& startValue = {})
+        const std::vector<T>& startValue = {},
+        bool setAverage = false,
+        const T& average = T{})
         : FixedValuePatchField<T>(p, false, T{},
-                                  applyOffset(nearest ? mapNearest(p, pts, vals)
-                                                      : mapPlanar(p, pts, vals, perturb),
+                                  applyOffset(enforceAverage(p,
+                                                             nearest ? mapNearest(p, pts, vals)
+                                                                     : mapPlanar(p, pts, vals, perturb),
+                                                             setAverage,
+                                                             average),
                                               hasOffset, offset)),
           pts_(pts),
           vals_(vals),
@@ -1738,7 +1749,9 @@ public:
           perturb_(perturb),
           hasOffset_(hasOffset),
           offset_(offset),
-          startValue_(startValue.size() == static_cast<std::size_t>(p.size) ? startValue : std::vector<T>())
+          startValue_(startValue.size() == static_cast<std::size_t>(p.size) ? startValue : std::vector<T>()),
+          setAverage_(setAverage),
+          average_(average)
     {
     }
 
@@ -1797,17 +1810,25 @@ public:
     // no `value`, timeVaryingMappedFixedValueFvPatchField.C:69-76; startFromValue still puts the file's `value` back). Only
     // a driver that calls valueAt at every update of the field may build one (the reader refuses the table elsewhere,
     // timeVaryingMappedTableFields).
+    // averages: each time's file average under setAverage (MappedFile.C:370-374, sampleAverage_), empty without it
     void setTimeTable(
         const std::vector<scalar>& times,
         const std::vector<std::vector<T>>& sampleValues,
-        scalar startTime)
+        scalar startTime,
+        const std::vector<T>& averages = {})
     {
         if (times.size() != sampleValues.size() || times.size() < 2)
         {
             throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + this->patch_.name + "': a time table "
                                      "needs two or more times, each with its values.");
         }
+        if (setAverage_ && averages.size() != times.size())
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + this->patch_.name + "': setAverage "
+                                     "with a time table needs every time's average (MappedFile.C:370-374).");
+        }
         times_ = times;
+        averages_ = averages;
         faceValues_.clear();
         for (const std::vector<T>& v : sampleValues)
         {
@@ -1846,9 +1867,15 @@ public:
                                      "(MappedFile.C:593-605 stops there).");
         }
         std::vector<T> fld;
+        // the wanted average, interpolated as the values are (MappedFile.C:671-690)
+        T wanted{};
         if (static_cast<std::size_t>(lo) + 1 >= times_.size())
         {
             fld = faceValues_[static_cast<std::size_t>(lo)];
+            if (setAverage_)
+            {
+                wanted = averages_[static_cast<std::size_t>(lo)];
+            }
         }
         else
         {
@@ -1864,8 +1891,14 @@ public:
                 const T second = s*b[i];
                 fld[i] = first + second;
             }
+            if (setAverage_)
+            {
+                const T first = (scalar(1) - s)*averages_[static_cast<std::size_t>(lo)];
+                const T second = s*averages_[static_cast<std::size_t>(lo) + 1];
+                wanted = first + second;
+            }
         }
-        return applyOffset(std::move(fld), hasOffset_, offset_);
+        return applyOffset(enforceAverage(this->patch_, std::move(fld), setAverage_, wanted), hasOffset_, offset_);
     }
     void evaluate(const std::vector<T>& internal) override
     {
@@ -1875,8 +1908,11 @@ public:
             // both helpers read patch_.Cf, which is already the children's: the refine driver assigns the
             // new patch geometry before it maps the carried fields
             this->setStoredValues(
-                applyOffset(nearest_ ? mapNearest(this->patch_, pts_, vals_)
-                                     : mapPlanar(this->patch_, pts_, vals_, perturb_),
+                applyOffset(enforceAverage(this->patch_,
+                                           nearest_ ? mapNearest(this->patch_, pts_, vals_)
+                                                    : mapPlanar(this->patch_, pts_, vals_, perturb_),
+                                           setAverage_,
+                                           average_),
                             hasOffset_,
                             offset_));
             return;   // setStoredValues evaluated already
@@ -1889,6 +1925,70 @@ private:
     {
         if (has) for (T& x : v) x = x + off;
         return v;
+    }
+    static scalar magOf(const T& v)
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            return std::fabs(v);
+        }
+        else
+        {
+            return mag(v);
+        }
+    }
+    // MappedFile<Type>::value's setAverage (MappedFile.C:697-740), on face values (faceValues true,
+    // timeVaryingMappedFixedValueFvPatchField.C:58-66): averagePsi = gSum(magSf*fld)/gSum(magSf), the sums in face order as
+    // gSum's; then fld scaled by mag(wanted)/mag(averagePsi), or, when mag(averagePsi) < VSMALL, shifted by
+    // wanted - averagePsi. No half-average switch, unlike mappedPatchFieldBase's. CONTROL
+    // BRAE_CONTROL_TVM_SET_AVERAGE_OFF=1: setAverage read and never applied (the fail-proof of
+    // tests/bc_rows/rows_map.py's U_inlet_setAverage arm of timeVaryingMappedFixedValue_variants)
+    static std::vector<T> enforceAverage(
+        const FvPatch& p,
+        std::vector<T> fld,
+        bool setAverage,
+        const T& wanted)
+    {
+        static const bool off = std::getenv("BRAE_CONTROL_TVM_SET_AVERAGE_OFF") != nullptr;
+        if (!setAverage || off)
+        {
+            return fld;
+        }
+        if (p.magSf.size() < fld.size())
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + p.name + "': setAverage needs the "
+                                     "patch's face areas.");
+        }
+        T sum{};
+        scalar sumA = 0;
+        for (std::size_t i = 0; i < fld.size(); ++i)
+        {
+            const T w = p.magSf[i]*fld[i];
+            sum = sum + w;
+        }
+        for (std::size_t i = 0; i < fld.size(); ++i)
+        {
+            sumA += p.magSf[i];
+        }
+        const T averagePsi = sum/sumA;
+        // doubleScalarVSMALL (doubleScalar.H)
+        if (magOf(averagePsi) < 1.0e-300)
+        {
+            const T shift = wanted - averagePsi;
+            for (T& x : fld)
+            {
+                x = x + shift;
+            }
+        }
+        else
+        {
+            const scalar scale = magOf(wanted)/magOf(averagePsi);
+            for (T& x : fld)
+            {
+                x = x*scale;
+            }
+        }
+        return fld;
     }
     // MappedFile.C:537-549 (the boundaryData branch of checkTable, :491-562) builds the interpolator on the
     // patch's face centres; interpolate is pointToPointPlanarInterpolationTemplates.C:51-80, which reads one,
@@ -1940,9 +2040,13 @@ private:
     std::vector<T>      startValue_;           // the dictionary's `value`, empty when it has none
     std::vector<T>      mapped_;               // the mapped values while the file's value stands (startPending_)
     bool                startPending_ = false;
+    // setAverage and the single time's file average (the earliest time's; the table's are in averages_)
+    bool                setAverage_ = false;
+    T                   average_{};
     // the time table (setTimeTable): the boundaryData times, ascending, and each one's values mapped onto the faces
     std::vector<scalar>         times_;
     std::vector<std::vector<T>> faceValues_;
+    std::vector<T>              averages_;
 };
 
 // startFromValue on every patch of a field's patch list (fvPatchField::startFromValue): the file's value back on each
@@ -4840,6 +4944,10 @@ public:
     bool mass() const { return mass_; }
     // rhoOutlet|rhoInlet, the density where no rho is registered; negative where the case gave none
     scalar rhoFallback() const { return rhoFallback_; }
+    // the registered field a mass rate is weighted by, `rho` unless the entry names one the driver carries
+    // (flowRateDensity)
+    const std::string& densityField() const { return densityField_; }
+    void setDensityField(const std::string& name) { densityField_ = name; }
     const std::string& inletPatch() const { return inletPatch_; }
     // the clipping direction: +1 an outlet's outflow, -1 the inlet's inflow
     scalar sign() const { return kind_ == ScaledProfileKind::InletExtrapolated ? scalar(-1) : scalar(1); }
@@ -4909,6 +5017,7 @@ private:
     bool mass_;
     scalar rhoFallback_;
     std::string inletPatch_;
+    std::string densityField_ = "rho";
 };
 
 // THE GEOMETRIC VELOCITY INLETS: a fixedValue formed from the faces' positions about an axis.
@@ -5600,6 +5709,41 @@ private:
     bool extrapolatePending_ = false;
 };
 
+// freestream whose free-stream value comes from a condition of its own, the `freestreamBC` sub-dictionary
+// (freestreamFvPatchField.C:73-82): OpenFOAM builds that condition on the same patch (fvPatchField::New), and at every
+// updateCoeffs evaluates it and takes its values as the refValue (:178-182) before inletOutlet's switch (:184). The patch's
+// own value is the entry's `value`, which OpenFOAM requires in this form (:79-81, MUST_READ). The factory builds the
+// sub-condition (makeFreestreamBC) and puts its evaluated values in the refValue; a timeVaryingMappedFixedValue with a
+// boundaryData time table is re-evaluated by the driver at every update of the field (freestreamBCTableFields), as the
+// same condition on the patch itself is.
+template <typename T>
+class FreestreamBCPatchField : public InletOutletPatchField<T>
+{
+public:
+    FreestreamBCPatchField(
+        const FvPatch& p,
+        std::shared_ptr<fvPatchField<T>> sub,
+        std::vector<T> refValue,
+        std::vector<T> readValue,
+        bool subEvaluated)
+        : InletOutletPatchField<T>(p, false, T{}, std::move(refValue), std::move(readValue), false),
+          sub_(std::move(sub)),
+          subEvaluated_(subEvaluated)
+    {
+    }
+    // the sub-condition as built: its entries for the writer, its evaluate for a driver that runs it at every update
+    const fvPatchField<T>& freestreamBC() const { return *sub_; }
+    // false under the factory's control, which holds the patch's value as the free stream: a driver then evaluates nothing
+    bool subEvaluated() const { return subEvaluated_; }
+    // the sub-condition is built on the patch as constructed: a mesh change maps it too in OpenFOAM (autoMap, :142-149),
+    // which this class does not, so a mesh change is refused
+    bool autoMapComplete() const override { return false; }
+
+private:
+    std::shared_ptr<fvPatchField<T>> sub_;
+    bool subEvaluated_ = true;
+};
+
 // advective (advectiveFvPatchField.C): a mixed condition whose refValue and valueFraction updateCoeffs rebuilds at every
 // assembly and at every evaluate that finds it not updated() (mixedFvPatchField.C:234-237), from the field's OLD-TIME
 // patch values, the outflow speed w = max(phi_b/|Sf|, 0) (advectionSpeed, .C:151-166, :195) and the ddt scheme named for
@@ -5872,16 +6016,37 @@ public:
     {
         return average_;
     }
+    // `interpolationScheme` as the entry gives it, and whether it does. OpenFOAM reads it under sampleMode nearestCell
+    // only (mappedPatchFieldBase.C:384-387, mandatory there), which the mesh patch decides for mapped: the solver's
+    // sampler checks it where it knows the mode (mapped::interpolationSchemeOf, mapped_interpolation.cuh)
+    void setInterpolationScheme(
+        std::string scheme,
+        bool given)
+    {
+        interpolationScheme_ = std::move(scheme);
+        hasInterpolationScheme_ = given;
+    }
+    const std::string& interpolationScheme() const
+    {
+        return interpolationScheme_;
+    }
+    bool hasInterpolationScheme() const
+    {
+        return hasInterpolationScheme_;
+    }
 
 private:
     bool setAverage_ = false;
     vector average_{0, 0, 0};
+    std::string interpolationScheme_;
+    bool hasInterpolationScheme_ = false;
 };
 
 // The sampling a mappedPatchBase reads from a dictionary (mappedPatchBase.C:1322-1421), as the mesh reader keeps a
 // mappedPatch's (PatchInfo, primitive_mesh.cuh): empty strings are keys the entry does not give, `other` the first key
-// read that the samplers do not interpret (sampleWorld, coupleGroup, sampleDatabase, offsets, distance, AMIMethod, ...),
-// so a consumer refuses it by name
+// read that the samplers do not interpret (sampleWorld, coupleGroup, sampleDatabase, AMIMethod, ...), so a consumer
+// refuses it by name. The three offset forms (.C:1382-1420): `offset` (uniform), `offsets` (nonuniform, one per face,
+// read as the pointField it is) and `distance` (normal); which one applies is mapped::samplePoints's
 struct MappedSampling
 {
     std::string mode;
@@ -5890,8 +6055,76 @@ struct MappedSampling
     std::string offsetMode;
     vector      offset{0, 0, 0};
     bool        hasOffset = false;
+    std::vector<vector> offsets;
+    bool        hasOffsets = false;
+    scalar      distance = 0;
+    bool        hasDistance = false;
     std::string other;
+    // the AMI's keys, which its constructor reads in every sampleMode and nearestPatchFaceAMI uses
+    // (AMIInterpolation.C:562-564, advancingFrontAMI.C:496-523, faceAreaWeightAMI.C:599): requireMatch, and the first
+    // of the others present, refused by name there (mapped::amiStencil)
+    bool        requireMatch = true;
+    std::string amiOther;
 };
+
+// A pointField entry as Field<vector>::assign reads it (Field.C:214-267): `uniform (x y z)` for every face, or
+// `nonuniform List<vector> N(...)` of exactly the patch's size (a larger list is truncated only under
+// allowConstructFromLargerSize, which mappedPatchBase does not set). Every other form is OpenFOAM's FatalIOError, refused
+// here by name. `who` prefixes the refusal
+inline std::vector<vector> readPointFieldEntry(
+    const std::vector<std::string>& t,
+    std::size_t n,
+    const std::string& who,
+    const std::string& key)
+{
+    if (t.empty() || (t.front() != "uniform" && t.front() != "nonuniform"))
+    {
+        throw std::runtime_error(who + "`" + key + "` must start with `uniform` or `nonuniform` (Field.C:214-267 stops "
+                                 "on any other form).");
+    }
+    std::size_t k = 1;
+    long declared = -1;
+    if (t.front() == "nonuniform")
+    {
+        if (k < t.size() && t[k].rfind("List<", 0) == 0)
+        {
+            ++k;
+        }
+        if (k + 1 < t.size() && t[k] != "(" && t[k + 1] == "(")
+        {
+            declared = static_cast<long>(foamReadScalar(t[k]));
+            ++k;
+        }
+    }
+    std::vector<scalar> nums;
+    for (; k < t.size(); ++k)
+    {
+        if (t[k] == "(" || t[k] == ")")
+        {
+            continue;
+        }
+        nums.push_back(static_cast<scalar>(foamReadScalar(t[k])));
+    }
+    if (nums.size() % 3 != 0 || (t.front() == "uniform" && nums.size() != 3))
+    {
+        throw std::runtime_error(who + "`" + key + "` does not read as vectors.");
+    }
+    std::vector<vector> out;
+    for (std::size_t i = 0; i < nums.size(); i += 3)
+    {
+        out.push_back(vector{nums[i], nums[i + 1], nums[i + 2]});
+    }
+    if (t.front() == "uniform")
+    {
+        return std::vector<vector>(n, out.front());
+    }
+    if ((declared >= 0 && static_cast<std::size_t>(declared) != out.size()) || out.size() != n)
+    {
+        throw std::runtime_error(who + "`" + key + "`: Size " + std::to_string(out.size()) + " is not equal to the "
+                                 "given value of " + std::to_string(n) + " (Field.C:253-262).");
+    }
+    return out;
+}
 
 // mappedField (mappedFieldFvPatchField, TypeName "mappedField"): mapped's update (mappedFieldFvPatchField.C:167-187,
 // mappedPatchFieldBase::mappedField) with the sampling read from the condition's own dictionary
@@ -5941,8 +6174,9 @@ public:
 // outletMappedUniformInlet (outletMappedUniformInletFvPatchField, TypeName "outletMappedUniformInlet"): a fixedValue whose
 // updateCoeffs, once a time index, sets the patch uniform to the sum over its outlets of the outlet's flux-weighted mean
 // value times `fraction` plus `offset` (the face-area mean, without either, when the outlet's net flux is not positive),
-// plus `uniformValue` (.C:291-419). Carried on U, the outlets' fraction and offset constant, no timeDelay, no uniformValue,
-// phi the solver's own; the solver keeps the value (DeviceSimpleSolver::updateOutletMappedU).
+// plus `uniformValue` (.C:291-419). Carried on U, the outlets' fraction, offset and timeDelay constant, no uniformValue,
+// phi the solver's own; the solver keeps the value (DeviceSimpleSolver::updateOutletMappedU). Each outlet's history of
+// (time, value) pairs is process state (outletMapHistories), seeded here from the file's mapField and mapTime.
 class OutletMappedUniformInletPatchField : public FixedValuePatchField<vector>
 {
 public:
@@ -5951,6 +6185,9 @@ public:
         std::string name;
         scalar      fraction = 1;
         vector      offset{0, 0, 0};
+        // timeDelays_[i] (.C:140-150): absent is no delay (.C:328-332), and written back only when given (.C:443-446)
+        bool        hasTimeDelay = false;
+        scalar      timeDelay = 0;
     };
     OutletMappedUniformInletPatchField(
         const FvPatch& p,
@@ -6532,18 +6769,37 @@ public:
             for (label i = 0; i < n; ++i)
             {
                 const bool inflow = i < (label)phi_.size() && phi_[i] < scalar(0);
-                if (!inflow) { v[i] = Ucell[i]; continue; }        // outflow: zeroGradient
-                if (!tangentialRef_.empty() && !controlDropRefFromValue_)
-                {
-                    v[i] = inflowValueWithRef(i, Ucell[i]);
-                    continue;
-                }
-                const vector& nf = this->patch_.nf[i];
-                const scalar nd = nf.x*Ucell[i].x + nf.y*Ucell[i].y + nf.z*Ucell[i].z;
-                v[i] = vector{ nd*nf.x, nd*nf.y, nd*nf.z };        // inflow: normal component only
+                v[i] = valueAt(i, inflow, Ucell[i]);
             }
             this->setStoredValues(std::move(v));
         }
+    }
+    // The value at face i from the velocity x behind it, inflow or not as the flux an updateCoeffs read gave the
+    // valueFraction: the evaluate above (x the face cell's velocity), and also this class's operator=
+    // (pressureInletOutletVelocityFvPatchVectorField.C:205-213), transform(vf, refValue) + transform(I - vf, x), the
+    // same arithmetic with x the assigned value. A mapped interpolation stencil reads the operator='s value at a
+    // pressure corrector, with the flux of this patch's LAST updateCoeffs (interFoam, inter_mapped_cpp.cuh)
+    vector valueAt(
+        label i,
+        bool inflow,
+        const vector& x) const
+    {
+        if (!inflow)
+        {
+            return x;                                            // outflow: zeroGradient
+        }
+        if (!tangentialRef_.empty() && !controlDropRefFromValue_)
+        {
+            return inflowValueWithRef(i, x);
+        }
+        const vector& nf = this->patch_.nf[i];
+        const scalar nd = nf.x*x.x + nf.y*x.y + nf.z*x.z;
+        return vector{ nd*nf.x, nd*nf.y, nd*nf.z };              // inflow: normal component only
+    }
+    // the flux its last updateFromFlux handed it: what its valueFraction is formed from
+    const std::vector<scalar>& flux() const
+    {
+        return phi_;
     }
     // ...and this is the class that reads `Ucell`, on a vector field
     bool readsPatchCellVelocity() const override
@@ -9144,6 +9400,160 @@ inline bool& patchExpressionsEvaluated()
     return evaluated;
 }
 
+// CONTROL BRAE_CONTROL_FREESTREAM_SEED_HALF=1: freestreamVelocity's and freestreamPressure's valueFraction 0.5 until their
+// first update, as MixedPatchField seeds it, in place of the dictionary constructors' 1 and 0 (the factory below); interFoam's
+// seedFreestreamValueFraction and rhoCentralFoam's device seed take it too. The fail-proof of the freestream restart rows
+inline bool freestreamSeedHalf()
+{
+    static const bool half = std::getenv("BRAE_CONTROL_FREESTREAM_SEED_HALF") != nullptr;
+    if (half)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FREESTREAM_SEED_HALF): freestreamVelocity and freestreamPressure "
+                                 "start from valueFraction 0.5\n");
+        }
+    }
+    return half;
+}
+
+// The fields whose freestream patches' `freestreamBC` timeVaryingMappedFixedValue a driver re-evaluates at every update of the
+// field when its boundaryData holds more than one time (OpenFOAM evaluates the sub-condition at every updateCoeffs,
+// freestreamFvPatchField.C:178-182, and MappedFile::value interpolates the table in the run's time, MappedFile.C:655-757).
+// A driver that does names them before it reads the field; anywhere else such a table is refused by name, since the
+// refValue would hold its value at the start for the run.
+inline std::vector<std::string>& freestreamBCTableFields()
+{
+    static std::vector<std::string> fields;
+    return fields;
+}
+
+// The volScalarFields the running solver registers, for the conditions that look a density up by name and take a constant
+// where the database has none (flowRateInletVelocityFvPatchVectorField.C:215-233, flowRateOutletVelocity...C:199-217).
+// Each driver names them before it reads U: what OpenFOAM v2412's own solver held at every update of U's patches on the
+// row fixtures (MEASURED locally, a codedFixedValue printing db().sortedNames("volScalarField"); each driver cites its
+// list). Empty: the driver has not said, and a name other than `rho` or `none` is refused.
+inline std::vector<std::string>& registeredScalarFields()
+{
+    static std::vector<std::string> names;
+    return names;
+}
+
+// ...and the registered ones besides `rho` a driver hands these conditions' update as the density they name, its patch
+// values at each update as OpenFOAM's registry holds them there (rhoSimpleFoam's thermo:rho under heRhoThermo,
+// DeviceSimpleSolver::thermoRhoBoundary). Empty: only `rho`.
+inline std::vector<std::string>& carriedDensityFields()
+{
+    static std::vector<std::string> names;
+    return names;
+}
+
+// What a mass rate divides by: a positive constant, or the registered field whose patch values the driver hands it
+struct FlowRateDensity
+{
+    scalar      constant = 0;
+    std::string field = "rho";
+};
+
+// flowRateInletVelocity's and flowRateOutletVelocity's density under a mass rate: the registered volScalarField `rho` names
+// (.C:215-221 and :199-205), or where the database has none the constant rhoInlet|rhoOutlet (.C:223-233 and :207-217).
+// The constant, positive, where the name is one no solver field carries; else the field: the solver's registered `rho`
+// (the driver's density, as before; also for `none`, the volumetric branch, .C:208 and :192, which reads none), or one the
+// driver carries (carriedDensityFields). A constant c scales every sum the update forms (gSum(rho*magSf) = c gSum(magSf),
+// gSum(rho*magSf*nUp) = c gSum(magSf*nUp), and the clip c E > 0.5 F is E > 0.5 F/c), so the caller builds the
+// volumetric update at the rate F/c.
+// A name brae cannot tell is unregistered is refused, never taken as the constant: the solver's own (the driver's list),
+// a field the case's time directory holds, an old-time or previous-iteration copy (`_0`, `PrevIter`), a model-scoped or
+// temporary field (`:` or `(`), and the transported fields of every turbulence and thermo model (a model the fixture
+// did not run registers its own). MEASURED (local OpenFOAM v2412, tests/bc_rows/rows_vfuv.py): `rho rhoInf` with the
+// constant against the default's registered rho on rhoSimpleFoam, interFoam and rhoCentralFoam. CONTROL
+// BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO=1: such a name (a constant's or a carried field's) read as the default `rho`,
+// which is the constant itself where the solver registers no rho (simpleFoam, pimpleFoam); CONTROL
+// BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_NONE=1: a constant's name read as `none`, the mass rate taken as a volumetric one.
+inline FlowRateDensity flowRateDensity(
+    const FvPatch& p,
+    const PatchFieldData<vector>& d,
+    scalar constant,
+    const char* constantKey)
+{
+    FlowRateDensity out;
+    if (!d.flowRateIsMass || d.flowRateRhoName.empty() || d.flowRateRhoName == "rho" || d.flowRateRhoName == "none")
+    {
+        return out;
+    }
+    const std::string& name = d.flowRateRhoName;
+    const std::string who = "brae: " + d.type + " on patch " + p.name + " names `rho " + name + "`";
+    static const bool asRho = std::getenv("BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO") != nullptr;
+    const std::vector<std::string>& carried = carriedDensityFields();
+    if (std::find(carried.begin(), carried.end(), name) != carried.end())
+    {
+        if (asRho)
+        {
+            std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO): %s on patch %s reads `rho %s` as "
+                         "the default `rho`.\n", d.type.c_str(), p.name.c_str(), name.c_str());
+            return out;
+        }
+        out.field = name;
+        return out;
+    }
+    const std::vector<std::string>& reg = registeredScalarFields();
+    if (reg.empty())
+    {
+        throw std::runtime_error(who + "; this driver does not say which fields it registers, and OpenFOAM divides the "
+                                 "mass rate by that field's patch values where the database holds one.");
+    }
+    static const std::vector<std::string> modelFields = {
+        "p", "p_rgh", "T", "e", "h", "he", "k", "epsilon", "omega", "nut", "nuTilda", "nu", "kl", "kt", "ReThetat",
+        "gammaInt", "v2", "f", "alphat", "mut", "rho", "psi", "mu", "alpha", "kappa", "Cp", "Cv", "gh", "c", "muEff",
+        "rPsi", "rhoE", "nu1", "nu2", "nuSgs", "delta", "y", "yPlus", "G", "R"};
+    bool known = std::find(reg.begin(), reg.end(), name) != reg.end()
+              || std::find(modelFields.begin(), modelFields.end(), name) != modelFields.end()
+              || name.find(':') != std::string::npos
+              || name.find('(') != std::string::npos
+              || (name.size() > 2 && name.compare(name.size() - 2, 2, "_0") == 0)
+              || name.find("PrevIter") != std::string::npos
+              || name.rfind("alpha.", 0) == 0;
+    if (!known && !d.sourcePath.empty())
+    {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(d.sourcePath).parent_path();
+        known = std::filesystem::exists(dir / name, ec) || std::filesystem::exists(dir / (name + ".gz"), ec);
+    }
+    if (known)
+    {
+        throw std::runtime_error(who + ", a field this solver registers or may register; OpenFOAM divides the mass rate "
+                                 "by that field's patch values (flowRateInletVelocityFvPatchVectorField.C:215-221, "
+                                 "flowRateOutletVelocityFvPatchVectorField.C:199-205), and brae hands this condition "
+                                 "the solver's `rho` and the fields the driver carries only (carriedDensityFields).");
+    }
+    if (!(constant > 0))
+    {
+        throw std::runtime_error(who + ", which this solver does not register, and gives no positive " + constantKey
+                                 + ": OpenFOAM stops at the first update (\"Did not find registered density field " + name
+                                 + " and no constant density '" + constantKey + "' specified\", flowRateInletVelocity"
+                                 "FvPatchVectorField.C:225-231, flowRateOutletVelocityFvPatchVectorField.C:209-215), or "
+                                 "divides by zero at 0.");
+    }
+    if (asRho)
+    {
+        std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO): %s on patch %s reads `rho %s` as the "
+                     "default `rho`.\n", d.type.c_str(), p.name.c_str(), name.c_str());
+        return out;
+    }
+    static const bool asNone = std::getenv("BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_NONE") != nullptr;
+    if (asNone)
+    {
+        std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_NONE): %s on patch %s reads `rho %s` as "
+                     "`none`.\n", d.type.c_str(), p.name.c_str(), name.c_str());
+        out.constant = 1;
+        return out;
+    }
+    out.constant = constant;
+    return out;
+}
+
 // ...and every one it built, by the field file it was read from and its patch: setupExprBCs refuses any it does not
 // evaluate (a field it does not carry, or a file it cannot read the expressions from)
 inline std::vector<std::pair<std::string, std::string>>& builtExprPatches()
@@ -9261,7 +9671,9 @@ inline std::unique_ptr<fvPatchField<vector>> makeScaledProfileVelocity(
     const PatchFieldData<vector>& d,
     ScaledProfileKind kind,
     bool mass,
-    scalar rhoFallback)
+    scalar rhoFallback,
+    scalar rateOverDensity = 1,
+    const std::string& densityField = "rho")
 {
     const std::string who = "brae: " + d.type + (kind == ScaledProfileKind::InletExtrapolated
                                                  ? std::string(" with extrapolateProfile") : std::string())
@@ -9288,14 +9700,17 @@ inline std::unique_ptr<fvPatchField<vector>> makeScaledProfileVelocity(
             throw std::runtime_error(who + " gives its rate as a " + std::string(f.typeName()) + "; brae takes a "
                                      "constant rate here, where OpenFOAM evaluates the Function1 at every update.");
         }
-        rate = f.value(0);
+        // a mass rate over a constant density (flowRateDensity): the volumetric update at the rate F/c
+        rate = f.value(0) / rateOverDensity;
     }
     if (p.nf.size() != static_cast<std::size_t>(p.size) || p.magSf.size() != static_cast<std::size_t>(p.size))
     {
         throw std::runtime_error(who + ": the patch carries no face normals or areas.");
     }
-    return std::make_unique<ScaledProfileVelocityPatchField>(p, kind, rate, mass, rhoFallback, d.inletPatchName,
-                                                             std::move(readValue));
+    auto sp = std::make_unique<ScaledProfileVelocityPatchField>(p, kind, rate, mass, rhoFallback, d.inletPatchName,
+                                                                std::move(readValue));
+    sp->setDensityField(densityField);
+    return sp;
 }
 
 // THE SUBLAYER BLENDER of one patch dictionary (wallFunctionBlenders.C:58-83). Every class derived from the four that read
@@ -9370,6 +9785,114 @@ WallBlender resolveWallBlender(const PatchFieldData<T>& d)
                                  "or omega (wallFunctionBlenders.H). Refused rather than run the default.");
     }
     return b;
+}
+
+// freestream with a `freestreamBC` sub-dictionary and no freestreamValue (freestreamFvPatchField.C:73-82). OpenFOAM requires
+// the patch's own `value` here (:81, readValueEntry MUST_READ) and builds the sub-condition with fvPatchField::New, any type
+// its dictionary names. brae builds it with this factory and takes its evaluated values as the refValue, for the
+// sub-conditions whose evaluate it forms here:
+//  * fixedValue: evaluate() leaves its value as read (fixedValueFvPatchField.H: no updateCoeffs of its own);
+//  * timeVaryingMappedFixedValue: MappedFile::value at the update's time (timeVaryingMappedFixedValueFvPatchField.C:
+//    171-190), its boundaryData mapped once and held where it has one time (MappedFile.C:685-690), or a table the driver
+//    interpolates at every update (freestreamBCTableFields).
+// Any other sub-condition is refused by name: evaluating it needs the driver to run its updateCoeffs inside freestream's.
+// CONTROL BRAE_CONTROL_FREESTREAM_BC_OUTER_VALUE=1: the refValue is the patch's own `value`, the sub-condition read and
+// not evaluated (the fail-proof of tests/bc_rows/rows_vfuv.py's freestream-freestreamBC rows)
+template <typename T>
+std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFieldData<T>& d);
+
+template <typename T>
+std::unique_ptr<fvPatchField<T>> makeFreestreamBC(
+    const FvPatch& p,
+    const PatchFieldData<T>& d)
+{
+    const std::string who = "brae: patch '" + p.name + "' is `freestream` with its free-stream value from a `freestreamBC` "
+                            "sub-dictionary";
+    if (!d.freestreamBC)
+    {
+        throw std::runtime_error(who + ", which brae cannot read (" + d.freestreamBCError + "); OpenFOAM builds the "
+                                 "condition from it (freestreamFvPatchField.C:76-77).");
+    }
+    const PatchFieldData<T>& sd = *d.freestreamBC;
+    if (!d.hasValue)
+    {
+        throw std::runtime_error(who + " and no `value`, which OpenFOAM then requires (freestreamFvPatchField.C:79-81, "
+                                 "MUST_READ).");
+    }
+    std::vector<T> readValue;
+    if (d.valueUniform)
+    {
+        readValue.assign(static_cast<std::size_t>(p.size), d.uniformValue);
+    }
+    else
+    {
+        readValue = d.values;
+    }
+    if (readValue.size() != static_cast<std::size_t>(p.size))
+    {
+        throw std::runtime_error(who + ": its `value` holds " + std::to_string(readValue.size()) + " values for "
+                                 + std::to_string(p.size) + " faces.");
+    }
+    if (sd.type != "fixedValue" && sd.type != "timeVaryingMappedFixedValue")
+    {
+        throw std::runtime_error(who + " naming `" + sd.type + "`. brae evaluates a fixedValue or a "
+                                 "timeVaryingMappedFixedValue there; OpenFOAM runs any condition's updateCoeffs inside "
+                                 "freestream's (freestreamFvPatchField.C:178-182), which brae does not for this one.");
+    }
+    std::shared_ptr<fvPatchField<T>> sub(makePatchField<T>(p, sd).release());
+    // freestream's updateCoeffs evaluates the sub-condition before it takes its values (:178-181): a fixedValue's are
+    // its entry's, a timeVaryingMappedFixedValue's the mapping (its dictionary `value` stands only until then). The
+    // factory constructs neither evaluated, so its value() is still zero here: taken unevaluated, the refValue was 0 on
+    // every face (Arrhenius 6838874, the U arms refused for a patch velocity of zero, k and T far from OpenFOAM)
+    sub->evaluate(std::vector<T>());
+    std::vector<T> refValue;
+    if (const auto* tv = dynamic_cast<const TimeVaryingMappedPatchField<T>*>(sub.get()))
+    {
+        if (tv->hasTimeTable())
+        {
+            const std::size_t slash = d.sourcePath.rfind('/');
+            const std::string field = slash == std::string::npos ? d.sourcePath : d.sourcePath.substr(slash + 1);
+            bool claimed = false;
+            for (const std::string& f : freestreamBCTableFields())
+            {
+                claimed = claimed || f == field;
+            }
+            if (!claimed)
+            {
+                throw std::runtime_error(who + " naming a timeVaryingMappedFixedValue with a boundaryData time table, "
+                                         "which OpenFOAM interpolates in the run's time at every update "
+                                         "(freestreamFvPatchField.C:178-182, MappedFile.C:655-757). This driver does "
+                                         "not re-evaluate it on " + field + "; refusing rather than hold its value at "
+                                         "the start.");
+            }
+        }
+        // the start's mapped values (the table's at the start time): what the first update's evaluate gives where the
+        // driver does not re-evaluate it, and its seed where it does
+        refValue = tv->mappedValues();
+    }
+    else
+    {
+        refValue = sub->value();
+    }
+    if (refValue.size() != static_cast<std::size_t>(p.size))
+    {
+        throw std::runtime_error(who + ": its `" + sd.type + "` gives " + std::to_string(refValue.size())
+                                 + " values for " + std::to_string(p.size) + " faces.");
+    }
+    static const bool outerValue = std::getenv("BRAE_CONTROL_FREESTREAM_BC_OUTER_VALUE") != nullptr;
+    if (outerValue)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            std::printf("  *** CONTROL MODE: freestream's freestreamBC is not evaluated, the patch's value stands as the "
+                        "free stream. This run is deliberately wrong. ***\n");
+            said = true;
+        }
+        refValue = readValue;
+    }
+    return std::make_unique<FreestreamBCPatchField<T>>(p, std::move(sub), std::move(refValue), std::move(readValue),
+                                                      !outerValue);
 }
 
 template <typename T>
@@ -11145,13 +11668,15 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     throw std::runtime_error(who + " has neither 'volumetricFlowRate' nor 'massFlowRate' (OpenFOAM "
                                              "stops the same way, flowRateOutletVelocityFvPatchVectorField.C:79-85).");
                 }
-                if (d.flowRateRhoName != "rho" && d.flowRateRhoName != "none")
+                // `rho <name>` this solver does not register: the constant rhoOutlet (.C:207-217); one it carries: that
+                // field's patch values (.C:199-205)
+                const FlowRateDensity rd = flowRateDensity(p, d, d.rhoOutlet, "rhoOutlet");
+                if (rd.constant > 0)
                 {
-                    throw std::runtime_error(who + " asks for density field '" + d.flowRateRhoName + "'; brae looks "
-                                             "up the registered 'rho' only, or takes 'none'.");
+                    return makeScaledProfileVelocity(p, d, ScaledProfileKind::Outlet, false, d.rhoOutlet, rd.constant);
                 }
                 const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none";
-                return makeScaledProfileVelocity(p, d, ScaledProfileKind::Outlet, isMass, d.rhoOutlet);
+                return makeScaledProfileVelocity(p, d, ScaledProfileKind::Outlet, isMass, d.rhoOutlet, 1, rd.field);
             }
             if (d.inletPatchName.empty())
             {
@@ -11175,23 +11700,41 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error("brae: flowRateInletVelocity on patch " + p.name +
                     " has neither 'volumetricFlowRate' nor 'massFlowRate' (OF fails the same way).");
             // `rho none;` takes OpenFOAM's volumetric branch whatever the rate was called
-            // (flowRateInletVelocityFvPatchVectorField.C:205-207: `volumetric_ || rhoName_ == "none"`
-            // -> updateValues(one{})). Any OTHER non-default rho name would have this patch divide by a
-            // field brae does not look up, so it is refused by name rather than run against rho.
-            if (d.flowRateRhoName != "rho" && d.flowRateRhoName != "none")
-                throw std::runtime_error("brae: flowRateInletVelocity on patch " + p.name + " asks for "
-                    "density field '" + d.flowRateRhoName + "'; only the default 'rho' and 'none' are "
-                    "implemented. OpenFOAM would divide the flow rate by that field's patch values.");
-            const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none";
+            // (flowRateInletVelocityFvPatchVectorField.C:208: `volumetric_ || rhoName_ == "none"` -> updateValues(one{})).
+            // `rho <name>` this solver does not register: the constant rhoInlet (.C:223-233), the volumetric update at
+            // the rate F/rhoInlet; one the driver carries: that field's patch values (.C:215-221); any other registered
+            // one is refused (flowRateDensity)
+            const FlowRateDensity rd = flowRateDensity(p, d, d.rhoInlet, "rhoInlet");
+            const scalar rhoConst = rd.constant;
+            const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none" && !(rhoConst > 0);
             // `extrapolateProfile true`: the cells' profile scaled to the rate (ScaledProfileVelocityPatchField), for a
             // constant rate and a read value only
             if (d.extrapolateProfile)
             {
-                return makeScaledProfileVelocity(p, d, ScaledProfileKind::InletExtrapolated, isMass, d.rhoInlet);
+                return makeScaledProfileVelocity(p, d, ScaledProfileKind::InletExtrapolated, isMass, d.rhoInlet,
+                                                 rhoConst > 0 ? rhoConst : scalar(1), rd.field);
+            }
+            if (rhoConst > 0)
+            {
+                const Function1 f = d.flowRateFunction1.empty() ? Function1::constant(d.flowRate) : d.flowRateFunction1;
+                if (!f.isConstant())
+                {
+                    throw std::runtime_error("brae: flowRateInletVelocity on patch " + p.name + " gives its mass rate as "
+                                             "a " + std::string(f.typeName()) + " over the constant rhoInlet of `rho "
+                                             + d.flowRateRhoName + "`; brae takes a constant rate there.");
+                }
+                return std::make_unique<FlowRateInletVelocityPatchField>(
+                    p,
+                    Function1::constant(f.value(0) / rhoConst),
+                    false,
+                    d.rhoInlet,
+                    d.valueUniform,
+                    d.uniformValue,
+                    d.values);
             }
             // The Function1 the reader built -- `constant` or `coded`. A PatchFieldData assembled by hand
             // (the harnesses) carries only the number, which is the constant it always meant.
-            return std::make_unique<FlowRateInletVelocityPatchField>(
+            auto fr = std::make_unique<FlowRateInletVelocityPatchField>(
                 p,
                 d.flowRateFunction1.empty() ? Function1::constant(d.flowRate) : d.flowRateFunction1,
                 isMass,
@@ -11199,6 +11742,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 d.valueUniform,
                 d.uniformValue,
                 d.values);
+            fr->setDensityField(rd.field);
+            return fr;
         }
         else throw std::runtime_error("brae: flowRateInletVelocity is a velocity (vector) BC");
     }
@@ -11283,12 +11828,12 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             }
             auto tv = std::make_unique<TimeVaryingMappedPatchField<T>>(
                 p, d.mapPoints, d.mapValues, d.mapMethodNearest, d.mapPerturb, d.hasMapOffset, d.mapOffsetValue,
-                startValue);
+                startValue, d.mapSetAverage, d.mapAverage);
             // more than one boundaryData time, on a field whose driver interpolates it at every update (the reader read
             // the table only there, timeVaryingMappedTableFields)
             if (!d.mapTimes.empty())
             {
-                tv->setTimeTable(d.mapTimes, d.mapTimeValues, d.mapStartTime);
+                tv->setTimeTable(d.mapTimes, d.mapTimeValues, d.mapStartTime, d.mapTimeAverages);
             }
             return tv;
         }
@@ -11594,13 +12139,14 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "it samples another field (`field " + fieldKey->front() + "`), which is "
                                          "not ported: only the patch's own field.");
             }
+            // interpolationScheme: kept as given, checked by the solver's sampler where the sampleMode is known (OpenFOAM
+            // reads it under nearestCell only, mappedPatchFieldBase.C:384-387; on a nearestPatchFace patch it is never read)
             const std::vector<std::string>* schemeKey = literal("interpolationScheme");
-            const std::string scheme = (schemeKey && !schemeKey->empty()) ? schemeKey->front() : std::string("cell");
-            if (scheme != "cell")
+            if (schemeKey && schemeKey->empty())
             {
-                throw std::runtime_error(who + "`interpolationScheme " + scheme + "` is not ported: only `cell`, the sampled "
-                                         "cell's own value.");
+                throw std::runtime_error(who + "`interpolationScheme` has no value.");
             }
+            const std::string scheme = schemeKey ? schemeKey->front() : std::string();
             const bool setAverage = literal("setAverage") ? e->switchOr("setAverage", false) : false;
             vector average{0, 0, 0};
             if (setAverage)
@@ -11654,8 +12200,24 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     sm.offset = vector{o[0], o[1], o[2]};
                     sm.hasOffset = true;
                 }
-                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath", "offsets",
-                                      "distance", "AMIMethod", "reverseTarget", "flipNormals"})
+                // offsetMode nonuniform's pointField and normal's distance (mappedPatchBase.C:1392-1405), read here
+                // and applied by mapped::samplePoints
+                if (const std::vector<std::string>* os = literal("offsets"))
+                {
+                    sm.offsets = readPointFieldEntry(*os, static_cast<std::size_t>(p.size), who, "offsets");
+                    sm.hasOffsets = true;
+                }
+                if (const std::vector<std::string>* ds = literal("distance"))
+                {
+                    if (ds->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`distance` is not a scalar.");
+                    }
+                    sm.distance = static_cast<scalar>(foamReadScalar(ds->front()));
+                    sm.hasDistance = true;
+                }
+                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath",
+                                      "AMIMethod", "reverseTarget", "flipNormals"})
                 {
                     if (sm.other.empty() && literal(k))
                     {
@@ -11666,17 +12228,40 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 {
                     sm.other = "surface";
                 }
-                return std::make_unique<MappedFieldPatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
-                                                               average, std::move(sm));
+                // the AMI's keys (MappedSampling)
+                if (const std::vector<std::string>* rm = literal("requireMatch"))
+                {
+                    if (rm->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`requireMatch` is not a switch.");
+                    }
+                    sm.requireMatch = ofSwitchToken(rm->front(), "requireMatch");
+                }
+                for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
+                                      "areaNormalisationMode", "restartUncoveredSourceFace"})
+                {
+                    if (sm.amiOther.empty() && literal(k))
+                    {
+                        sm.amiOther = k;
+                    }
+                }
+                auto out = std::make_unique<MappedFieldPatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
+                                                                   average, std::move(sm));
+                out->setInterpolationScheme(scheme, schemeKey != nullptr);
+                return out;
             }
             if (d.type == "mappedFixedInternalValue" || d.type == "mappedFixedPushedInternalValue")
             {
-                return std::make_unique<MappedInternalValuePatchField>(p, d.valueUniform, d.uniformValue, d.values,
-                                                                       setAverage, average,
-                                                                       d.type == "mappedFixedPushedInternalValue");
+                auto out = std::make_unique<MappedInternalValuePatchField>(p, d.valueUniform, d.uniformValue, d.values,
+                                                                           setAverage, average,
+                                                                           d.type == "mappedFixedPushedInternalValue");
+                out->setInterpolationScheme(scheme, schemeKey != nullptr);
+                return out;
             }
-            return std::make_unique<MappedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
-                                                                average);
+            auto out = std::make_unique<MappedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
+                                                                    average);
+            out->setInterpolationScheme(scheme, schemeKey != nullptr);
+            return out;
         }
     }
     // mappedMixed and mappedMixedField (unit MAP2), on U. Both read mappedPatchFieldBase's entries (mappedPatchFieldBase.C:
@@ -11770,8 +12355,24 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     sm.offset = vector{o[0], o[1], o[2]};
                     sm.hasOffset = true;
                 }
-                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath", "offsets",
-                                      "distance", "AMIMethod", "reverseTarget", "flipNormals"})
+                // offsetMode nonuniform's pointField and normal's distance (mappedPatchBase.C:1392-1405), read here
+                // and applied by mapped::samplePoints
+                if (const std::vector<std::string>* os = literal("offsets"))
+                {
+                    sm.offsets = readPointFieldEntry(*os, static_cast<std::size_t>(p.size), who, "offsets");
+                    sm.hasOffsets = true;
+                }
+                if (const std::vector<std::string>* ds = literal("distance"))
+                {
+                    if (ds->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`distance` is not a scalar.");
+                    }
+                    sm.distance = static_cast<scalar>(foamReadScalar(ds->front()));
+                    sm.hasDistance = true;
+                }
+                for (const char* k : {"sampleWorld", "coupleGroup", "sampleDatabase", "sampleDatabasePath",
+                                      "AMIMethod", "reverseTarget", "flipNormals"})
                 {
                     if (sm.other.empty() && literal(k))
                     {
@@ -11781,6 +12382,23 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 if (sm.other.empty() && e->subDict("surface"))
                 {
                     sm.other = "surface";
+                }
+                // the AMI's keys (MappedSampling)
+                if (const std::vector<std::string>* rm = literal("requireMatch"))
+                {
+                    if (rm->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`requireMatch` is not a switch.");
+                    }
+                    sm.requireMatch = ofSwitchToken(rm->front(), "requireMatch");
+                }
+                for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
+                                      "areaNormalisationMode", "restartUncoveredSourceFace"})
+                {
+                    if (sm.amiOther.empty() && literal(k))
+                    {
+                        sm.amiOther = k;
+                    }
                 }
             }
             // interpolationScheme: required under nearestCell (mappedPatchFieldBase.C:384-387), which neither update can
@@ -12150,27 +12768,87 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 o.name = sub.first;
                 if (literalIn(od, "timeDelay") || od.subDict("timeDelay"))
                 {
-                    throw std::runtime_error(who + "outlet '" + o.name + "' has a `timeDelay`: the delayed history "
-                                             "(outletMappedUniformInletFvPatchField.C:326-334, 378-401) is not ported.");
+                    o.hasTimeDelay = true;
+                    o.timeDelay = constantTokens(od, "timeDelay", 1)[0];
                 }
-                // OpenFOAM writes both lists for every outlet, empty ones too (.C:447-454): `List<T> 0()` or `0()`
-                for (const char* k : {"mapField", "mapTime"})
+                // the stored history (.C:152-164, DynamicList's getOrDefault), which OpenFOAM writes for every outlet,
+                // empty or not (.C:447-454): `List<T> N(...)`, `N(...)` or `(...)`, the values scalars or (x y z)
+                auto historyTokens = [&](const char* k, std::size_t width) -> std::vector<scalar>
                 {
                     const std::vector<std::string>* h = literalIn(od, k);
-                    bool entries = false;
-                    if (h)
+                    std::vector<scalar> out;
+                    if (!h)
                     {
-                        for (std::size_t j = 0; j + 1 < h->size(); ++j)
+                        return out;
+                    }
+                    std::vector<std::string> toks = *h;
+                    if (!toks.empty() && toks.front().rfind("List<", 0) == 0)
+                    {
+                        toks.erase(toks.begin());
+                    }
+                    long count = -1;
+                    if (!toks.empty() && toks.front() != "(")
+                    {
+                        char* end = nullptr;
+                        count = std::strtol(toks.front().c_str(), &end, 10);
+                        if (end == toks.front().c_str() || *end != '\0' || count < 0)
                         {
-                            entries = entries || ((*h)[j] == "(" && (*h)[j + 1] != ")");
+                            throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` is not a list brae "
+                                                     "reads.");
                         }
+                        toks.erase(toks.begin());
                     }
-                    if (entries)
+                    // the uniform form N{v}, which OpenFOAM writes for two or more equal entries (UListIO.C:119-123),
+                    // arrives written out as N ( v ... v ) (TokenStream::uniformListAt) and reads as any other list
+                    if (toks.empty() || toks.front() != "(" || toks.back() != ")")
                     {
-                        throw std::runtime_error(who + "outlet '" + o.name + "' carries a stored `" + k + "` history, "
-                                                 "which only a timeDelay leaves (.C:378-401); not ported.");
+                        if (toks.empty() && count == 0)
+                        {
+                            return out;
+                        }
+                        throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` is not a list brae "
+                                                 "reads.");
                     }
+                    for (std::size_t j = 1; j + 1 < toks.size(); ++j)
+                    {
+                        if (toks[j] == "(" || toks[j] == ")")
+                        {
+                            continue;
+                        }
+                        char* end = nullptr;
+                        const double v = std::strtod(toks[j].c_str(), &end);
+                        if (end == toks[j].c_str() || *end != '\0')
+                        {
+                            throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` holds `" + toks[j]
+                                                     + "`, not a number.");
+                        }
+                        out.push_back(static_cast<scalar>(v));
+                    }
+                    if (out.size() % width != 0 || (count >= 0 && out.size() != static_cast<std::size_t>(count)*width))
+                    {
+                        throw std::runtime_error(who + "outlet '" + o.name + "' `" + k + "` does not hold "
+                                                 + (count >= 0 ? std::to_string(count) : std::string("whole"))
+                                                 + " value(s) of " + std::to_string(width) + " component(s).");
+                    }
+                    return out;
+                };
+                const std::vector<scalar> mapTime = historyTokens("mapTime", 1);
+                const std::vector<scalar> mapField = historyTokens("mapField", 3);
+                if (mapTime.size()*3 != mapField.size())
+                {
+                    throw std::runtime_error(who + "outlet '" + o.name + "' stores " + std::to_string(mapTime.size())
+                                             + " mapTime and " + std::to_string(mapField.size()/3) + " mapField "
+                                             "entries, which interpolateXY reads past the end of.");
                 }
+                OutletMapHistory seed;
+                seed.time = mapTime;
+                for (std::size_t j = 0; j < mapTime.size(); ++j)
+                {
+                    seed.field.push_back(vector{mapField[3*j], mapField[3*j + 1], mapField[3*j + 2]});
+                }
+                // the first construction of the run's field from its file: a later one (a driver re-reading U) does not
+                // rewind the history the solver has advanced
+                outletMapHistories().emplace(outletMapKey(p.name, o.name), std::move(seed));
                 if (literalIn(od, "fraction") || od.subDict("fraction"))
                 {
                     o.fraction = constantTokens(od, "fraction", 1)[0];
@@ -12393,10 +13071,9 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "freestream" && d.inletKey.empty())
     {
         if (d.hasFreestreamBC)
-            throw std::runtime_error(
-                "brae: patch '" + p.name + "' is `freestream` with its free-stream value from a `freestreamBC` "
-                "sub-dictionary, a condition OpenFOAM evaluates in place at every update (freestreamFvPatchField.C:"
-                "174-181). brae does not run a condition inside another; give `freestreamValue` instead.");
+        {
+            return makeFreestreamBC(p, d);
+        }
         throw std::runtime_error(
             "brae: patch '" + p.name + "' is `freestream` with neither `freestreamValue` nor a `freestreamBC` "
             "sub-dictionary; OpenFOAM stops on it (freestreamFvPatchField.C:76-77, dict.subDict(\"freestreamBC\")).");
@@ -12407,12 +13084,49 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // freestreamVelocity / freestreamPressure derive from mixedFvPatchField in OF -> CONTINUOUS Robin blend
     // vf = 0.5 -/+ 0.5*(U.n)/|U| (flow-angle, not the binary switch). The device recomputes vf each step.
     // readValueOf: OF's mixed constructor keeps the file's `value` verbatim on read.
+    // Until the first update, the valueFraction is the dictionary constructor's, which snGrad() and the matrix coefficients
+    // read: 1 on freestreamVelocity (freestreamVelocityFvPatchVectorField.C:55), 0 on freestreamPressure
+    // (freestreamPressureFvPatchScalarField.C:61); seedValueFraction keeps the file's value (no blend). The SIMPLE driver
+    // reads p's before the first pressure assembly, in SIMPLEC's fvc::snGrad(p) (simpleFoam pEqn.H:14; device_simple_foam.cu,
+    // deviceBCLaplacianCoeffs on dbP_), so a restart's first iteration took this class's 0.5. MEASURED on the VFUV
+    // simpleFoam/freestream-freestreamBCtable restart (Arrhenius 6838874; local OpenFOAM v2412 on the kept case): the first
+    // restarted iteration's momentum solve OpenFOAM's (Ux 0.209089, Uy 0.553808 initial residuals), the pressure's initial
+    // residual 0.287587 against OpenFOAM's 0.383535, and 3.2e-01 off OpenFOAM's restart at step 20. U's is read by the
+    // turbulence model's validate(), in fvc::grad(U)'s patch snGrad (device_simple_foam.cu, UbReadSn_). interFoam
+    // (seedFreestreamValueFraction) and rhoCentralFoam (rhoCentralStep.cu) seeded these already.
+    // CONTROL BRAE_CONTROL_FREESTREAM_SEED_HALF=1: 0.5 (freestreamSeedHalf).
     if (d.type == "freestreamVelocity")   // mixed, velocity sign (0.5 - 0.5 U.n/|U|)
-        return std::make_unique<MixedPatchField<T>>(p, d.inletUniform, d.inletUniformValue, d.inletValues,
-                                                    true, /*freestream*/true, readValueOf());
+    {
+        auto mp = std::make_unique<MixedPatchField<T>>(
+            p,
+            d.inletUniform,
+            d.inletUniformValue,
+            d.inletValues,
+            true,
+            /*freestream*/ true,
+            readValueOf());
+        if (!freestreamSeedHalf())
+        {
+            mp->seedValueFraction(scalar(1));
+        }
+        return mp;
+    }
     if (d.type == "freestreamPressure")   // mixed, pressure sign (0.5 + 0.5 U.n/|U|)
-        return std::make_unique<MixedPatchField<T>>(p, d.inletUniform, d.inletUniformValue, d.inletValues,
-                                                    false, /*freestream*/true, readValueOf());
+    {
+        auto mp = std::make_unique<MixedPatchField<T>>(
+            p,
+            d.inletUniform,
+            d.inletUniformValue,
+            d.inletValues,
+            false,
+            /*freestream*/ true,
+            readValueOf());
+        if (!freestreamSeedHalf())
+        {
+            mp->seedValueFraction(scalar(0));
+        }
+        return mp;
+    }
     // Plain `mixed` (Robin): refValue + refGradient + valueFraction, all given by the case. Unlike
     // freestream*/inletOutlet the valueFraction is FIXED, not recomputed from the flux, so the device does
     // not need a per-step update -- the seeded vf is the answer. This is the shape basicThermo maps a

@@ -196,6 +196,14 @@ void deviceThermoRhoBoundary(
     const ThermoCoeffs& c,
     DeviceBuffer<scalar>& rhoBnd);
 
+// ...the same from p's patch values as given, one per face of the boundary: for a driver whose p patch holds values its
+// coefficients do not give (the SIMPLE driver's freestream faces before p's first update, pbStored_)
+void deviceThermoRhoBoundaryFromValues(
+    const DeviceBuffer<scalar>& pBnd,
+    const DeviceBuffer<scalar>& TBnd,
+    const ThermoCoeffs& c,
+    DeviceBuffer<scalar>& rhoBnd);
+
 // T AT BOUNDARY FACES, from he_b -- and the argument every one of the four functions above now takes.
 //
 // OF's heRhoThermo::calculate walks each patch ONCE: it establishes T_b (from he_b, or directly where the

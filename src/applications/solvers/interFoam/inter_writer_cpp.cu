@@ -2333,14 +2333,11 @@ void volPatch(
         listEntry(os, 8, "value", value, precision);
     }
     // freestreamFvPatchField.C:189-205: fvPatchField's write (type, [patchType]: its dictionary constructor
-    // runs readDict, .C:56), [phi], freestreamValue -- or the freestreamBC sub-dictionary's own write when
-    // the file names one, which brae does not carry -- then the value
+    // runs readDict, .C:56), [phi], freestreamValue -- or, where the free stream came from the freestreamBC
+    // sub-dictionary (the entry gave no freestreamValue, :73-82), that condition's own write in a `freestreamBC` block
+    // (:194-199) -- then the value
     else if (type == "freestream")
     {
-        if (pd->subDict("freestreamBC"))
-        {
-            refuseWrite(field, p, "it names a `freestreamBC` sub-dictionary, whose condition brae does not write");
-        }
         baseEntries(
             os,
             field,
@@ -2352,7 +2349,35 @@ void volPatch(
         {
             wordEntry(os, 8, "phi", phiName);
         }
-        listEntry(os, 8, "freestreamValue", bc.refValues(), precision);
+        const auto* fs = dynamic_cast<const FreestreamBCPatchField<T>*>(&bc);
+        if (fs)
+        {
+            const FoamDict* sd = pd->subDict("freestreamBC");
+            if (!sd)
+            {
+                refuseWrite(field, p, "its free stream came from a `freestreamBC` the start's file does not hold");
+            }
+            // the sub-condition's write through its own type's branch, its value the one its last evaluate gave, which
+            // is the free stream the patch holds (:180-181); one level deeper than a patch's entry
+            FvPatch sp = p;
+            sp.name = "freestreamBC";
+            const std::vector<T> subValue = bc.refValues();
+            std::ostringstream sub;
+            volPatch<T>(sub, field, sp, sd, fs->freestreamBC(), nullptr, &subValue, nullptr, precision, sourcePath);
+            const std::string text = sub.str();
+            std::size_t from = 0;
+            while (from < text.size())
+            {
+                const std::size_t eol = text.find('\n', from);
+                const std::size_t to = eol == std::string::npos ? text.size() : eol + 1;
+                os << "    " << text.substr(from, to - from);
+                from = to;
+            }
+        }
+        else
+        {
+            listEntry(os, 8, "freestreamValue", bc.refValues(), precision);
+        }
         listEntry(os, 8, "value", value, precision);
     }
     // freestreamPressureFvPatchScalarField.C:125-131: the type (its constructor builds mixed's (p, iF) base,
@@ -3260,9 +3285,22 @@ void volPatch(
                     const std::string region = literalIn(*pd, "sampleRegion");
                     echo("sampleRegion", region.empty() ? std::string("region0") : region);
                     echo("samplePatch", literalIn(*pd, "samplePatch"));
-                    if (!offset.empty())
+                    // mappedPatchBase::write (.C:2045-2075): offsetMode and the one entry it reads, as the shared
+                    // writer does
+                    const std::string offsetMode = literalIn(*pd, "offsetMode");
+                    const std::string offsets = literalIn(*pd, "offsets");
+                    if (offsetMode == "normal")
                     {
-                        const std::string offsetMode = literalIn(*pd, "offsetMode");
+                        echo("offsetMode", offsetMode);
+                        echo("distance", literalIn(*pd, "distance"));
+                    }
+                    else if (offsetMode == "nonuniform" || (offsetMode.empty() && offset.empty() && !offsets.empty()))
+                    {
+                        echo("offsetMode", "nonuniform");
+                        echo("offsets", offsets);
+                    }
+                    else if (!offset.empty())
+                    {
                         echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                         echo("offset", offset);
                     }
@@ -3276,13 +3314,18 @@ void volPatch(
                         echo("setAverage", "true");
                         echo("average", literalIn(*pd, "average"));
                     }
-                    // written on a nearestCell sampler only: mapped's is always one (the only mode brae reads for it), the
-                    // condition's own dictionary says it for mappedField; the others' as read, as the shared writer does
-                    if (type == "mapped" || (type == "mappedField" && literalIn(*pd, "sampleMode") == "nearestCell"))
+                    // as read, as the shared writer does: OpenFOAM writes it on a nearestCell sampler only
+                    // (mappedPatchFieldBase.C:1010-1013), where its read requires it (:384-387, the sampler refuses its
+                    // absence); mapped's mode is the mesh patch's, so its entry is echoed when the case gave it, and
+                    // mappedField's own dictionary says its mode. A restart re-reads the scheme the case named
+                    if (type == "mappedField")
                     {
-                        echo("interpolationScheme", "cell");
+                        if (literalIn(*pd, "sampleMode") == "nearestCell")
+                        {
+                            echo("interpolationScheme", literalIn(*pd, "interpolationScheme"));
+                        }
                     }
-                    else if (type != "mappedField")
+                    else
                     {
                         echo("interpolationScheme", literalIn(*pd, "interpolationScheme"));
                     }
@@ -3322,7 +3365,7 @@ void volPatch(
                     for (const auto& sub : outlets->subs)
                     {
                         os << "            " << sub.first << "\n            {\n";
-                        for (const char* k : {"offset", "fraction"})
+                        for (const char* k : {"offset", "fraction", "timeDelay"})
                         {
                             std::string v = literalIn(sub.second, k);
                             if (v.rfind("constant ", 0) == 0)
@@ -3335,8 +3378,69 @@ void volPatch(
                                    << ";\n";
                             }
                         }
-                        os << "                mapField        List<vector> 0();\n";
-                        os << "                mapTime         List<scalar> 0();\n";
+                        // the outlet's history as the update left it (outletMapHistories), as UList::writeEntry writes
+                        // it (UListIO.C:37-66): `List<T> 0()` empty, two or more entries all equal as OpenFOAM's uniform
+                        // `N{v}` (:119-123, read back as N copies: TokenStream), `N(a b)` up to ten entries, one a line
+                        // past that (foam_field_writer.cuh writes the other solvers' the same way). CONTROL
+                        // BRAE_CONTROL_UNIFORM_LIST_SPLIT=1: equal entries as `N(v v)`, as before
+                        const auto hit = outletMapHistories().find(outletMapKey(p.name, sub.first));
+                        const OutletMapHistory none;
+                        const OutletMapHistory& h = hit == outletMapHistories().end() ? none : hit->second;
+                        auto history = [&](const char* key, const char* tag, const auto& v)
+                        {
+                            os << "                " << key << std::string(16 - std::strlen(key), ' ') << tag << " ";
+                            if (binaryLists)
+                            {
+                                if (v.empty())
+                                {
+                                    os << "0;\n";
+                                    return;
+                                }
+                                os << "\n" << v.size() << "\n(";
+                                deferBytes(os, v);
+                                os << ");\n";
+                                return;
+                            }
+                            bool uniform = v.size() > 1 && !std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT");
+                            for (std::size_t j = 1; uniform && j < v.size(); ++j)
+                            {
+                                if constexpr (std::is_same_v<std::decay_t<decltype(v[0])>, vector>)
+                                {
+                                    uniform = v[j].x == v[0].x && v[j].y == v[0].y && v[j].z == v[0].z;
+                                }
+                                else
+                                {
+                                    uniform = v[j] == v[0];
+                                }
+                            }
+                            if (uniform)
+                            {
+                                os << v.size() << "{" << fmt(v[0], precision) << "};\n";
+                                return;
+                            }
+                            if (v.size() <= kShortList)
+                            {
+                                os << v.size() << "(";
+                                for (std::size_t j = 0; j < v.size(); ++j)
+                                {
+                                    if (j > 0)
+                                    {
+                                        os << " ";
+                                    }
+                                    os << fmt(v[j], precision);
+                                }
+                                os << ");\n";
+                                return;
+                            }
+                            os << "\n" << v.size() << "\n(\n";
+                            for (std::size_t j = 0; j < v.size(); ++j)
+                            {
+                                os << fmt(v[j], precision) << "\n";
+                            }
+                            os << ")\n;\n";
+                        };
+                        history("mapField", "List<vector>", h.field);
+                        history("mapTime", "List<scalar>", h.time);
                         os << "            }\n";
                     }
                     os << "        }\n";
@@ -5743,8 +5847,8 @@ void registerUnwritten(
     // the wave models' state files: written when every model's entry is one the writer can echo -- words,
     // numbers and lists of them. Not echoed, each named here rather than at the write: a sub-dictionary
     // (OpenFOAM writes a nested block, which no shipped wave tutorial holds and so nothing could gate), a
-    // quoted string (the tokenizer drops the quotes), a leaf the dictionary reader split at a `{` (a
-    // uniform list `N{v}`), and a token OpenFOAM tokenizes differently (echoableToken).
+    // quoted string (the tokenizer drops the quotes), a uniform list `N{v}` (read as the list, which the
+    // echo would write out), and a token OpenFOAM tokenizes differently (echoableToken).
     if (f.waves.any)
     {
         bool echoable = !f.waves.quotedString;
@@ -5766,6 +5870,8 @@ void registerUnwritten(
                     continue;
                 }
                 echoable = echoable && d->subs.empty();
+                // a uniform list `N{v}` reaches the leaf written out, `N ( v ... v )` (FoamDict::uniformLists)
+                echoable = echoable && d->uniformLists.empty();
                 for (const auto& leafEntry : d->leaves)
                 {
                     echoable = echoable && leafEntry.first != "{" && leafEntry.first != "}";

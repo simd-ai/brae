@@ -9,6 +9,7 @@
 #include "dict_audit.cuh"   // ofSchemeStatement: one fvSchemes lookup for the solver and its RAS model
 #include "foam_dict.cuh"
 #include "foam_field_reader.cuh"
+#include "frozen_bc_guard.cuh"   // refuseUseImplicit on U, p and T
 #include "geometric_field.cuh"
 #include "scheme_parse.cuh"
 #include "start_time.cuh"
@@ -643,13 +644,9 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
             // freestreamFvPatchField.C:58-70); the switch reads the surfaceScalarField its `phi` entry names (default
             // phi), the mass flux of rhoCentralFoam.C:195. Any other name would look up another registered field (phiEp
             // is one during the energy solve): not ported. A freestreamBC stands in for freestreamValue (freestreamFvPatch
-            // Field.C:59-82), so it is named here, where the missing value would otherwise be blamed
-            if (type == "freestream" && d->hasFreestreamBC)
-            {
-                refuse(field + " patch '" + p.name + "' is `freestream` with a `freestreamBC`, which OpenFOAM evaluates "
-                       "in place of the free-stream value (freestreamFvPatchField.C:59-82, 174-181); not ported.");
-            }
-            if (!d->hasInletValue)
+            // Field.C:59-82): the factory builds it (makeFreestreamBC), and refuses there what it does not evaluate
+            const bool fromSub = type == "freestream" && d->hasFreestreamBC;
+            if (!d->hasInletValue && !fromSub)
                 refuse(field + " patch '" + p.name + "' is `" + type + "` without `"
                        + (type == "freestream" ? "freestreamValue" : "inletValue") + "`; OpenFOAM requires it "
                        "(inletOutletFvPatchField.C, freestreamFvPatchField.C).");
@@ -1277,6 +1274,23 @@ Case readRhoCentralCase(const std::string& caseDir)
     const FieldData<scalar> pfd = readField<scalar>(dir + "/p");
     const FieldData<scalar> Tfd = readField<scalar>(dir + "/T");
     const FieldData<vector> Ufd = readField<vector>(dir + "/U");
+    // `useImplicit true` (refuseUseImplicit has where OpenFOAM reads it). rhoCentralFoam's matrices are rho's, rhoU's
+    // and rhoE's (rhoCentralFoam.C:224, :227, :259; fields made from rho, U and e, createFields.H:27-63, whose
+    // patches carry no flag), and, viscous only, U's and e's (:235-245, :273-282), e taking T's flags (heThermo.C:86).
+    // So U's flag stops OpenFOAM's viscous U solve (fvMatrixSolve.C:116-120), T's assembles e's
+    // (turbulentTemperatureRadCoupledMixed's this port carries: ThermalPatch::useImplicit, ViscousCorrectors), and p,
+    // never a solved field, is inert, as U and T are inviscid. k, omega, nut and alphat: compressibleRAS::readCase.
+    // They were read past before (unit VFUI)
+    {
+        const char* const who = "rhoCentralFoam";
+        const char* const inviscid = cs.viscous ? nullptr
+                                                : "an inviscid rhoCentralFoam solves no matrix of U or e "
+                                                  "(rhoCentralFoam.C:235, :273; createFieldRefs.H:5-8)";
+        refuseUseImplicit(Ufd, "U", who, nullptr, inviscid);
+        refuseUseImplicit(Tfd, "T", who, "compressible::turbulentTemperatureRadCoupledMixed", inviscid);
+        refuseUseImplicit(pfd, "p", who, nullptr,
+                          "rhoCentralFoam solves no matrix of p (it assigns p = rho/psi, rhoCentralFoam.C:284-287)");
+    }
     // the coded conditions on U and p and the expression conditions on p (isAcceptedSharedType): each patch's faces and
     // what its updates run, read from the field file's text as DeviceSimpleSolver's drivers read them (coded_bc_specs.cuh,
     // expr_bc_specs.cuh). A patch whose type comes from an entry that is not its own name's (a pattern, a group) is
@@ -1794,13 +1808,11 @@ Case readRhoCentralCase(const std::string& caseDir)
         // with rho not none) divides by the registered rho's patch values at every updateCoeffs
         // (flowRateInletVelocityFvPatchVectorField.C:194-195, :215-220), which the CUDA arm does at every :232; with
         // extrapolateProfile the factory builds the scaled profile (ScaledProfileVelocityPatchField), updated there too
+        // A `rho <name>` other than rho or none is the factory's (flowRateDensity): a name this solver does not
+        // register takes the constant rhoInlet (.C:223-233), built as the volumetric form at the rate F/rhoInlet, and a
+        // registered one other than rho is refused there
         if (Ut == "flowRateInletVelocity")
         {
-            const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
-            if (fd && fd->flowRateIsMass && fd->flowRateRhoName != "none" && fd->flowRateRhoName != "rho")
-                refuse("U patch '" + p.name + "' is `flowRateInletVelocity` with `rho " + fd->flowRateRhoName + "`; "
-                       "OpenFOAM looks that field up (flowRateInletVelocityFvPatchVectorField.C:215-220) and this solver "
-                       "registers `rho` only.");
             cs.frU = true;
         }
         if (isFluxDrivenU(Ut) || Ut == "partialSlip" || Ut == "fixedNormalSlip" || isMappedFamilyU(Ut)
@@ -1889,17 +1901,9 @@ Case readRhoCentralCase(const std::string& caseDir)
         const bool thermalT = sharedThermalT(Ttypes[pi]);
         const bool thermalIo = Ttypes[pi] == "inletOutletTotalTemperature";
         cs.Tmixed = cs.Tmixed || Ttypes[pi] == "mixed" || (thermalT && !thermalIo);
-        // freestream: an inletOutlet to freestreamValue (freestreamFvPatchField.C), unless a freestreamBC stands in
-        // for it (:76-77), which is not ported
-        if (Ut == "freestream")
-        {
-            const FoamDict ud = readDict(dir + "/U");
-            const FoamDict* bf = ud.subDict("boundaryField");
-            const FoamDict* pd = bf ? bf->subDict(p.name) : nullptr;
-            if (pd && pd->subDict("freestreamBC"))
-                refuse("U patch '" + p.name + "' is `freestream` with a `freestreamBC`, which OpenFOAM evaluates in place "
-                       "of the free-stream value (freestreamFvPatchField.C:76-77, 171-185); not ported.");
-        }
+        // freestream: an inletOutlet to freestreamValue (freestreamFvPatchField.C), or to its freestreamBC's values
+        // (:76-77, 178-182), which the factory evaluates (makeFreestreamBC): a fixedValue, or a timeVaryingMappedFixedValue
+        // of one boundaryData time; a time table is refused there, this solver not claiming it (freestreamBCTableFields)
         cs.fsU = cs.fsU || Ut == "freestreamVelocity";
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
         // outletMachNumberPressure on p and supersonicFreestream on U: their entries through the shared classes
@@ -1991,6 +1995,19 @@ Case readRhoCentralCase(const std::string& caseDir)
         }
         resolveThermalPairs(cs.thermal, cs.m, cs.g, cs.patches, first, "rhoCentralFoam");
     }
+    // kappaMethod lookup of a field other than T: the fields this solver registers at :265 and at the e matrix's
+    // construction, whose patch values rhoCentralStep's updateThermalPatches hands in as the registry holds them there
+    // (unit VFUT). The registry at :265 (MEASURED, local OpenFOAM v2412 on the bc_rows rcf fixture, laminar,
+    // objectRegistry debug): T, e, p, rho, rhoE, rho_0, rhoE_0, thermo:psi, thermo:mu, thermo:alpha, rPsi, c, muEff. e,
+    // rhoE and rhoE_0 as OpenFOAM holds them at each update, the viscous and the inviscid step alike (unit VFUE): e
+    // what the patch last held where :265's pass has not reached it (mixedEnergy ignores :264's assignment), its
+    // evaluate where it has, :265-266's at the e matrix; rhoE :281's (:267's inviscid) of the step before at :265 and
+    // :267's at the e matrix; rhoE_0 the copy :257 stored, at both. Every other name the solver does not register is
+    // refused here
+    checkThermalKappaLookup(cs.thermal,
+                            {"p", "rho", "rho_0", "thermo:psi", "thermo:mu", "thermo:alpha", "muEff", "rPsi", "c", "e",
+                             "rhoE", "rhoE_0"},
+                            "rhoCentralFoam");
     // maxwellSlipU's thermal creep takes fvc::grad(T) (maxwellSlipUFvPatchVectorField.C:170-180), the scheme named
     // grad(T); the device forms it Gauss linear (rhoCentralSlipBCs.cu, updateMaxwell) and it was never checked
     if (std::find(cs.msCreep.begin(), cs.msCreep.end(), 1) != cs.msCreep.end()
@@ -2167,9 +2184,10 @@ Case readRhoCentralCase(const std::string& caseDir)
                     if (!d->hasFanJumpTable)
                         refuse(w + " has no `jumpTable`, which OpenFOAM reads on the owner side "
                                "(fanFvPatchField.C:118-121).");
-                    if (d->fanNonDimensional || d->fanMode == "nonDimensional")
-                        refuse(w + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not "
-                               "ported.");
+                    // every operating mode runs (fanOperatingMode, the factory's FanCurve): nonDimensional reads rpm
+                    // and dm at this step's time, which updateFluxJumps hands the curve (unit VFUT). `nonDimensional
+                    // yes; uniformJump yes` ends in uniformVelocity (fanFvPatchField.C:93-106), which the refusal of
+                    // the older switch alone stopped here before
                     j.fan = true;
                 }
                 else
@@ -2237,9 +2255,7 @@ Case readRhoCentralCase(const std::string& caseDir)
                     refuse(w + " has " + d->fanUnsupported + ", which is not ported.");
                 if (!d->hasFanJumpTable)
                     refuse(w + " has no `jumpTable`, which OpenFOAM reads on the owner side (fanFvPatchField.C:118-121).");
-                if (d->fanNonDimensional || d->fanMode == "nonDimensional")
-                    refuse(w + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not "
-                           "ported.");
+                // every operating mode runs, nonDimensional at this step's time (updatePairFanPressure), unit VFUT
                 if (d->phiName != "phi")
                     refuse(w + " names `phi " + d->phiName + "`; rhoCentralFoam's flux is `phi`, the mass flux of "
                            "rhoCentralFoam.C:195.");

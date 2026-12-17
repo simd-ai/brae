@@ -1171,6 +1171,32 @@ inline void writePatchEntry(
         }
         writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
     }
+    // freestreamFvPatchField::write (:194-199): where the free stream came from the `freestreamBC` sub-dictionary (the entry gave
+    // no freestreamValue, :73-82), that condition's own write in a freestreamBC block, before the value. The sub-condition's
+    // entries are its inputs as read; its `value` too, where OpenFOAM writes the one its last evaluate gave: neither code reads
+    // that back as the free stream, which the restart's first update evaluates afresh (:178-182). Indented one level deeper
+    // than a patch's entry, but for a binary list's bytes, which take no indent
+    if (d.type == "freestream" && !d.hasInletValue && d.freestreamBC)
+    {
+        std::ostringstream sub;
+        writePatchEntry(sub, "freestreamBC", *d.freestreamBC);
+        const std::string text = sub.str();
+        if (fieldWriteFormat().binary)
+        {
+            os << text;
+        }
+        else
+        {
+            std::size_t from = 0;
+            while (from < text.size())
+            {
+                const std::size_t eol = text.find('\n', from);
+                const std::size_t to = eol == std::string::npos ? text.size() : eol + 1;
+                os << "    " << text.substr(from, to - from);
+                from = to;
+            }
+        }
+    }
     // mappedFixedValueFvPatchField::write (.C:139-144): mappedPatchFieldBase::write (.C:995-1015) -- `field` only when it is not
     // the field's own (brae refuses that), setAverage and average when set, interpolationScheme on a nearestCell patch (the
     // only mode brae reads) -- then the value. The inputs are echoed from the entry they were read from
@@ -1208,15 +1234,25 @@ inline void writePatchEntry(
             os << "        setAverage      true;\n";
             os << "        average         " << avg << ";\n";
         }
-        os << "        interpolationScheme cell;\n";
+        // interpolationScheme as read: OpenFOAM writes it on a nearestCell patch (mappedPatchFieldBase.C:1010-1013), where
+        // its read requires it (:384-387, refused by the sampler when absent), and not on another, where brae's entry
+        // does not have it either unless the case gave it
+        if (const std::vector<std::string>* v = literal("interpolationScheme"))
+        {
+            if (!v->empty())
+            {
+                os << "        interpolationScheme " << v->front() << ";\n";
+            }
+        }
     }
     // the rest of the mapped family on U, echoed from the entry it was read from (none of its inputs changes in the run):
     // mappedFieldFvPatchField::write (.C:191-197) = mappedPatchBase::write (mappedPatchBase.C:2024-2090: sampleMode,
     // sampleRegion -- its own region's name when the entry gave none, region0 --, samplePatch, then offsetMode and offset
     // unless a nearestPatchFace sample is collocated) and mappedPatchFieldBase::write as mapped's above;
     // mappedFlowRateFvPatchVectorField::write (.C:185-195) nbrPhi (phi and rho are refused when they differ from their
-    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset and
-    // fraction and the two history lists, empty without a timeDelay (.C:388-396)
+    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset,
+    // fraction and timeDelay and the two history lists as the solver left them (outletMapHistories), empty without a
+    // timeDelay (.C:388-396)
     if ((d.type == "mappedField" || d.type == "mappedFlowRate" || d.type == "outletMappedUniformInlet")
         && !d.sourcePath.empty())
     {
@@ -1260,7 +1296,19 @@ inline void writePatchEntry(
             {
                 os << "        samplePatch     " << patch << ";\n";
             }
-            if (!offset.empty())
+            // ...offsetMode and the one entry it reads (mappedPatchBase.C:2045-2075)
+            const std::string offsets = literalIn(e, "offsets");
+            if (offsetMode == "normal")
+            {
+                os << "        offsetMode      normal;\n";
+                os << "        distance        " << literalIn(e, "distance") << ";\n";
+            }
+            else if (offsetMode == "nonuniform" || (offsetMode.empty() && offset.empty() && !offsets.empty()))
+            {
+                os << "        offsetMode      nonuniform;\n";
+                os << "        offsets         " << offsets << ";\n";
+            }
+            else if (!offset.empty())
             {
                 os << "        offsetMode      " << (offsetMode.empty() ? "uniform" : offsetMode) << ";\n";
                 os << "        offset          " << offset << ";\n";
@@ -1273,7 +1321,8 @@ inline void writePatchEntry(
             }
             if (mode == "nearestCell")
             {
-                os << "        interpolationScheme cell;\n";
+                // as read (mappedPatchFieldBase.C:1010-1013); the sampler refuses its absence there
+                os << "        interpolationScheme " << literalIn(e, "interpolationScheme") << ";\n";
             }
         }
         if (d.type == "mappedFlowRate")
@@ -1290,7 +1339,7 @@ inline void writePatchEntry(
                 for (const auto& sub : outlets->subs)
                 {
                     os << "            " << sub.first << "\n            {\n";
-                    for (const char* k : {"offset", "fraction"})
+                    for (const char* k : {"offset", "fraction", "timeDelay"})
                     {
                         std::string v = literalIn(&sub.second, k);
                         if (v.rfind("constant ", 0) == 0)
@@ -1303,8 +1352,66 @@ inline void writePatchEntry(
                                << ";\n";
                         }
                     }
-                    os << "                mapField        List<vector> 0();\n";
-                    os << "                mapTime         List<scalar> 0();\n";
+                    // the outlet's history as the solver left it (outletMapHistories), as UList::writeEntry writes it
+                    // (UListIO.C:37-66, writeList :93-160): `List<T> 0()` empty, two or more entries all equal as
+                    // OpenFOAM's uniform `N{v}` (:119-123, which the readers take as N copies: TokenStream), `N(a b)` up
+                    // to ten entries, one a line past that. CONTROL BRAE_CONTROL_UNIFORM_LIST_SPLIT=1: `N(v v)` as before
+                    const auto hit = outletMapHistories().find(outletMapKey(d.name, sub.first));
+                    const OutletMapHistory none;
+                    const OutletMapHistory& h = hit == outletMapHistories().end() ? none : hit->second;
+                    auto writeHistory = [&](const char* key, const char* tag, const auto* v, std::size_t n)
+                    {
+                        os << "                " << key << std::string(16 - std::strlen(key), ' ') << tag;
+                        if (fieldWriteFormat().binary)
+                        {
+                            writeFoamBinaryList(os, v, n);
+                            os << ";\n";
+                            return;
+                        }
+                        if (n == 0)
+                        {
+                            os << " 0();\n";
+                            return;
+                        }
+                        bool uniform = n > 1 && !std::getenv("BRAE_CONTROL_UNIFORM_LIST_SPLIT");
+                        for (std::size_t j = 1; uniform && j < n; ++j)
+                        {
+                            if constexpr (std::is_same_v<std::decay_t<decltype(v[0])>, vector>)
+                            {
+                                uniform = v[j].x == v[0].x && v[j].y == v[0].y && v[j].z == v[0].z;
+                            }
+                            else
+                            {
+                                uniform = v[j] == v[0];
+                            }
+                        }
+                        if (uniform)
+                        {
+                            os << ' ' << n << '{';
+                            formatFoamValue(os, v[0]);
+                            os << "};\n";
+                            return;
+                        }
+                        if (n <= 10)
+                        {
+                            os << ' ' << n << '(';
+                            for (std::size_t j = 0; j < n; ++j)
+                            {
+                                if (j)
+                                {
+                                    os << ' ';
+                                }
+                                formatFoamValue(os, v[j]);
+                            }
+                            os << ");\n";
+                            return;
+                        }
+                        os << " \n" << n << "\n(\n";
+                        writeFoamValues(os, v, n, '\n');
+                        os << ")\n;\n";
+                    };
+                    writeHistory("mapField", "List<vector>", h.field.data(), h.field.size());
+                    writeHistory("mapTime", "List<scalar>", h.time.data(), h.time.size());
                     os << "            }\n";
                 }
             }
@@ -1331,6 +1438,11 @@ inline void writePatchEntry(
         const FoamDict file = readDict(d.sourcePath);
         const FoamDict* bf = file.subDict("boundaryField");
         const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        // an entry read from a sub-dictionary of the patch's (freestream's freestreamBC) echoes that sub-dictionary's
+        if (e && !d.subDictKey.empty())
+        {
+            e = e->subDict(d.subDictKey);
+        }
         // literal keys only, the last occurrence, its tokens joined by a space
         auto literal = [&](const char* key) -> std::string
         {
@@ -1366,9 +1478,22 @@ inline void writePatchEntry(
             echo("sampleMode", literal("sampleMode"));
             echo("sampleRegion", literal("sampleRegion").empty() ? std::string("region0") : literal("sampleRegion"));
             echo("samplePatch", literal("samplePatch"));
-            if (!offset.empty())
+            // ...offsetMode and the one entry it reads (mappedPatchBase.C:2045-2075)
+            const std::string offsetMode = literal("offsetMode");
+            const std::string offsets = literal("offsets");
+            if (offsetMode == "normal")
             {
-                echo("offsetMode", literal("offsetMode").empty() ? std::string("uniform") : literal("offsetMode"));
+                echo("offsetMode", offsetMode);
+                echo("distance", literal("distance"));
+            }
+            else if (offsetMode == "nonuniform" || (offsetMode.empty() && offset.empty() && !offsets.empty()))
+            {
+                echo("offsetMode", "nonuniform");
+                echo("offsets", offsets);
+            }
+            else if (!offset.empty())
+            {
+                echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                 echo("offset", offset);
             }
         }

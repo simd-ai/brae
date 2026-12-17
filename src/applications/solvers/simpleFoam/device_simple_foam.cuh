@@ -29,6 +29,7 @@
 #include "device_simple.cuh"
 #include "solution_directions.cuh"   // polyMesh::solutionD(): which U components OpenFOAM solves
 #include "device_boundary.cuh"
+#include "mapped_interpolation.cuh"   // a mapped nearestCell sampler's interpolationScheme
 #include "thermo_types.cuh"
 #include "device_thermo.cuh"
 #include "alphat_wall_function.cuh"   // alphat's thermal conditions, the laws rhoCentralFoam's closure runs too
@@ -1776,6 +1777,21 @@ private:
         std::vector<vector> value;
     };
     std::vector<TurbInlet> turbInlet_;
+    // a nearestCell sampler's interpolationScheme other than cell (mapped_interpolation.cuh): the cells and boundary
+    // faces its stencil reads, the faces at their index in dbU_'s uncoupled layout
+    struct MappedInterp
+    {
+        std::shared_ptr<mapped::SampleInterpolation> interp;
+        DeviceBuffer<label> cells;
+        DeviceBuffer<label> faces;
+        std::string name;
+        // the stencil's faces checked to hold a fixed value (interpolatedMappedU's first call)
+        bool checked = false;
+        bool active() const
+        {
+            return interp && interp->active();
+        }
+    };
     // ...and the mapped (nearestCell) U patches: each face's sampled cell, found once on the start's mesh
     struct MappedInlet
     {
@@ -1785,12 +1801,15 @@ private:
         std::vector<scalar> magSf;
         bool setAverage = false;
         vector average{0, 0, 0};
+        MappedInterp interp;
     };
     std::vector<MappedInlet> mapped_;
     void updateMappedInlets();
+    std::vector<vector> interpolatedMappedU(MappedInterp& mi);
     static MappedInlet mappedInletOf(
         const PrimitiveMesh& m,
         const FvGeometry& g,
+        const std::vector<FvPatch>& patches,
         const FvPatch& p,
         const PatchInfo& info,
         const MappedFixedValuePatchField& field,
@@ -1816,6 +1835,10 @@ private:
         std::vector<std::vector<scalar>> outletMagSf;
         std::vector<scalar> fraction;
         std::vector<vector> shift;
+        // each outlet's timeDelay and its history's key in outletMapHistories
+        std::vector<scalar> timeDelay;
+        std::vector<std::string> historyKey;
+        std::string name;
     };
     std::vector<OutletMappedU> outletMappedU_;
     scalar outletMappedTime_ = 0;
@@ -1834,9 +1857,9 @@ private:
     std::vector<MappedFlowRateU> mappedFlowRateU_;
     void updateMappedFlowRateU();
     // ...and the rest of the family on U (unit MAP2): mappedMixed and mappedMixedField (kind Mixed), mappedFixedInternalValue
-    // (InternalValue), mappedFixedPushedInternalValue (Pushed) and mappedVelocityFlux (VelocityFlux), on the uncoupled
-    // boundary layout of dbU_. Each face's sampled face and its cell (nearestPatchFace), or its sampled cell (nearestCell,
-    // Pushed only)
+    // (InternalValue), mappedFixedPushedInternalValue (Pushed), mappedVelocityFlux (VelocityFlux), and mapped and mappedField
+    // sampling by nearestPatchFace (Field: the pushed type's update without its write), on the uncoupled boundary layout of
+    // dbU_. Each face's sampled face and its cell (nearestPatchFace), or its sampled cell (nearestCell, Pushed only)
     struct Mapped2U
     {
         enum Kind
@@ -1844,7 +1867,8 @@ private:
             Mixed,
             InternalValue,
             Pushed,
-            VelocityFlux
+            VelocityFlux,
+            Field
         };
         Kind kind = Mixed;
         std::string name;
@@ -1859,9 +1883,17 @@ private:
         std::vector<vector> nbrNf;
         std::vector<scalar> nbrDelta;
         bool nbrLater = false;
-        // nearestCell (Pushed): the cell each face samples
+        // mappedField and mappedMixedField sampling by nearestPatchFaceAMI or nearestFace (mapped::Stencil): the nbr* lists
+        // above hold one ENTRY each, face i reading entries [rowStart[i], rowStart[i + 1]) weighted by rowW (none: zero);
+        // the per-entry values (cells, assigned values, deltaCoeffs, weights) are summed with these weights, in entry
+        // order from zero, as interpolateToSource sums (AMIInterpolationTemplates.C:34-80)
+        bool stencil = false;
+        std::vector<label> rowStart;
+        std::vector<scalar> rowW;
+        // nearestCell (Pushed): the cell each face samples, and the interpolation its scheme makes there
         DeviceBuffer<label> sampleCells;
         bool cellSampling = false;
+        MappedInterp interp;
         // this patch's cells (a weightField reads them) and, for the internal-value kinds, the cells written with the face
         // whose value each takes: UIndirectList's assignment in face order leaves the last face's value on a repeated cell
         DeviceBuffer<label> myCells;
@@ -1881,6 +1913,19 @@ private:
     std::vector<Mapped2U> mapped2U_;
     bool mapped2OldSet_ = false;
     bool mapped2Assigned_ = false;
+    // U.oldTime() not yet created in this time step: the run's first step with no U_0 read (advanceTime). OpenFOAM creates
+    // it inside the first fvm::ddt(U), after the fvMatrix constructor's updateCoeffs, so it holds the internal-value kinds'
+    // cells as that update wrote them (updateMapped2U)
+    bool UOldCreationPending_ = false;
+    // the cells the first assembly's internal-value kinds rewrote, with their values as read: rhoSimpleStep makes
+    // validate()'s boundary nut at that assembly, which OpenFOAM made before the time loop on the cells as read
+    // (rhoSimpleFoam.C:64; kOmegaSSTBase.C:123)
+    struct CellsAsRead
+    {
+        DeviceBuffer<label> cells;
+        DeviceBuffer<scalar> values[3];
+    };
+    std::vector<CellsAsRead> cellsAsRead_;
     void updateMapped2U(bool atAssembly);
     bool mapped2ReadsAssigned() const;
     void captureMapped2OldTerm(
@@ -2081,7 +2126,11 @@ public:
     // The thermal conditions on T (thermal_patch_fields.cuh), each parsed with its first face in the flat boundary arrays.
     // After setFixedBoundaryT and setCompressible: the mixed four must be mixed faces of dbHe_, totalTemperature fixed-value
     // T and energy faces, inletOutletTotalTemperature inletOutlet ones.
-    void setThermalPatches(std::vector<ThermalPatch> patches);
+    // pPrevIterRegistered: whether p is a relaxed field (solution::relaxField("p")), so that pPrevIter is registered and
+    // kappaMethod lookup may name it
+    void setThermalPatches(
+        std::vector<ThermalPatch> patches,
+        bool pPrevIterRegistered = false);
     // fixedRho on the solver's registered rho: its faces in the flat boundary arrays and the values they hold for the whole
     // run (rhoSimpleFoam never updates rho's patches, and assignment leaves a fixedValue patch as it is). After
     // revalidateAfterThermo has seeded the registered rho from the rho file
@@ -2167,6 +2216,9 @@ private:
     // rho_b on the fixedRho faces back to their values, where the registered rho is assigned from thermo's
     void holdFixedRho();
     DeviceBuffer<label>              mixedHoldMask_;      // dbHe_.mixedMask less the faces whose T does not fix its value
+    // the faces of the thermal conditions carrying useImplicit (ThermalPatch::useImplicit), 1 on each, over dbHe_'s faces:
+    // left out of the energy matrix's boundary diagonal and source at its solve (setThermalPatches). Empty: none
+    DeviceBuffer<label>              heImplicitOut_;
     std::vector<TExpressionPatch>    tExpr_;
     std::vector<TTablePatch>         tTable_;
     std::vector<THeatAdditionPatch>  tHeat_;
@@ -2194,6 +2246,11 @@ private:
     // The boundary rho the turbulence model reads: its rho_, the solver's registered and relaxed field (rhoBndP_), on
     // rhoSimpleStep's update points; thermo's (rhoBnd_) otherwise
     const DeviceBuffer<scalar>& turbulenceRhoBnd() const;
+    // heRhoThermo's registered thermo:rho on the boundary, as OpenFOAM's registry holds it at an update of U's patches: the
+    // last EEqn's thermo.correct() made it (rhoBndEEqn_), and before the first the thermo's construction (rhoBnd_, the
+    // step top's from the start's p and T). Refuses where the driver does not keep it (not heRhoThermo, or not on
+    // rhoSimpleStep's update points)
+    const DeviceBuffer<scalar>& thermoRhoBoundary(const std::string& patch) const;
     // BRAE_PTRACE: which SIMPLE iteration the pressure stage trace is on. Advanced once per call to
     // correctPressureVelocity, read by the pre-limit dump, so P0..P6 of one iteration share an index.
     int pTraceIt_ = 0;
@@ -2209,7 +2266,8 @@ private:
     //   mass, rho registered           -> gSum(rho_b*magSf)           (.C:215-220) -- the compressible arms
     //   mass, no rho, rhoInlet given   -> rhoInlet*gSum(magSf)        (.C:233)     -- the incompressible arms
     //   mass, no rho, no rhoInlet      -> OpenFOAM FatalErrors        (.C:225-231)
-    struct FlowRatePatch { scalar mdot; bool isMass; scalar rhoInlet; std::string name; };
+    // thermoRho: the entry names `rho thermo:rho` (flowRateDensity), which the update takes from thermoRhoBoundary()
+    struct FlowRatePatch { scalar mdot; bool isMass; scalar rhoInlet; std::string name; bool thermoRho = false; };
     std::vector<FlowRatePatch> frPatches_;
     std::vector<DeviceBuffer<scalar>> frMagSf_;
     DeviceBuffer<scalar> frNx_, frNy_, frNz_;
@@ -2286,6 +2344,10 @@ private:
     std::vector<label>   spMass_;
     std::vector<scalar>  spRhoFallback_;
     std::vector<label>   spMatched_;
+    // the faces (start, count) of those whose entry names `rho thermo:rho`, and the density the update weights by there
+    // (rhoBndP_ elsewhere, thermoRhoBoundary() on them)
+    std::vector<std::pair<label, label>> spThermoRho_;
+    DeviceBuffer<scalar> spRho_;
     DeviceBuffer<label>  spStart_;
     DeviceBuffer<label>  spCount_;
     DeviceBuffer<scalar> spSign_;
@@ -2367,6 +2429,8 @@ private:
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result
     DeviceBuffer<scalar> pPrevIter_;
     bool freestreamStored() const { return UbStored_[0].size() > 0; }
+    // p's patch values as the field holds them, where rhoSimpleFoam's EEqn and thermo read them (pBoundaryHeld)
+    void pBoundaryHeld(DeviceBuffer<scalar>& pb);
     // U's inletOutlet faces as the last evaluate left them -- the file's value until the first momentum solve -- for the
     // momentum assembly's fvc::grad(U), which reads them after the assembly's updateCoeffs has switched the valueFraction
     // (the freestream faces' UbStored_, for the flux-switched family). Empty without an inletOutlet U patch.
