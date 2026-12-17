@@ -3,6 +3,7 @@
 // See inter_driver_cpp.cuh for why the hooks live here rather than in the gate. Everything this calls
 // is separately landed and separately gated; what this file owns is the wiring, and that wiring is
 // what tests/test_device_inter_dambreak_alpha.cu measures against the host driver on damBreak.
+#include "turbulent_inlet_draws_cpp.cuh"
 #include "inter_phase_time.cuh"
 #include "inter_driver_cpp.cuh"
 #include "inter_set_rdeltat_cpp.cuh"
@@ -13,6 +14,7 @@
 #include "device_patch_wave.cuh"
 #include "device_swept_volumes.cuh"
 #include <limits>
+#include <filesystem>
 #include <map>
 #include <cstring>
 #include <optional>
@@ -20,7 +22,16 @@
 #include "inter_amr_cpp.cuh"
 #include "inter_correct_phi_cpp.cuh"
 #include "inter_case_cpp.cuh"
+#include "interface_compression_cpp.cuh"
+#include "inter_uniform_fixed_value_cpp.cuh"
+#include "inter_coded_bc_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_fan_pressure_cpp.cuh"   // setFanPressureTime
+#include "inter_freestream_cpp.cuh"
+#include "inter_velocity_updates_cpp.cuh"
+#include "active_baffle_velocity_cpp.cuh"
+#include "inter_mapped_cpp.cuh"
+#include "inter_fixed_mean_cpp.cuh"
 #include "inter_ueqn_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "two_phase_mixture_cpp.cuh"
@@ -122,6 +133,25 @@ void interleaveVectorKernel(
     xyz[3*i] = x[i];
     xyz[3*i + 1] = y[i];
     xyz[3*i + 2] = z[i];
+}
+
+// a mapped internal-value patch's write into U's cells (InterMappedU::Writes): the cells are distinct within one write,
+// so no two threads meet
+__global__
+void scatterCellVectorKernel(
+    int n,
+    const label* __restrict__ cells,
+    const scalar* __restrict__ xyz,
+    scalar* __restrict__ x,
+    scalar* __restrict__ y,
+    scalar* __restrict__ z)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const label c = cells[i];
+    x[c] = xyz[3*i];
+    y[c] = xyz[3*i + 1];
+    z[c] = xyz[3*i + 2];
 }
 
 // AN `empty` PATCH'S ENTRIES ARE ITS CELLS' VALUES (EmptyPatchField::evaluate): written here for every such
@@ -441,6 +471,208 @@ void updateVelocityPatches(GeometricField<vector>& U, const std::vector<FvPatch>
     updateVelocityPatchesFromCells(U, fvp);
 }
 
+// swirlFanVelocity on U (SwirlFanCoupledPatchField), on this loop: each pair's owner and neighbour patches, their runs in
+// the DeviceCyclic's face order (coupledFace's), the geometry calcFanJump reads (swirlFanGeometry), and p_rgh's file
+// `value` on the two sides, which the pair holds until p_rgh's first evaluate (InterFields::prghJumpStartValues).
+struct InterSwirlPair
+{
+    std::size_t ownPatch = 0;
+    std::size_t nbrPatch = 0;
+    label ownOff = 0;
+    label nbrOff = 0;
+    label n = 0;
+    const SwirlFanSpec* spec = nullptr;
+    std::vector<vector> tanDir;
+    std::vector<scalar> rMag;
+    std::vector<scalar> pOwnStart;
+    std::vector<scalar> pNbrStart;
+};
+
+std::vector<InterSwirlPair> buildInterSwirlPairs(
+    const InterFields& f,
+    const std::vector<CyclicInterface>& cyclics,
+    const DeviceCyclic& cyc,
+    const std::vector<FvPatch>& fvp)
+{
+    std::vector<InterSwirlPair> out;
+    std::vector<label> start(fvp.size(), -1);
+    std::vector<const CyclicInterface*> byPatch(fvp.size(), nullptr);
+    label off = 0;
+    for (const CyclicInterface& c : cyclics)
+    {
+        start[static_cast<std::size_t>(c.patch)] = off;
+        byPatch[static_cast<std::size_t>(c.patch)] = &c;
+        off += static_cast<label>(c.faceCells.size());
+    }
+    // a swirlFanVelocity patch the coupling never reached is SwirlFanPlaceholderPatchField: refused, not run as a wall
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (f.U.boundary[pi]->swirlFanSpec() && !byPatch[pi])
+        {
+            throw std::runtime_error("brae interFoam: U patch `" + fvp[pi].name + "` is a swirlFanVelocity and is not one "
+                                     "side of a coupled cyclic pair on this loop's device interface. Refused.");
+        }
+    }
+    const SolutionDirections sd = solutionDirections(fvp);
+    for (const CyclicInterface& c : cyclics)
+    {
+        const std::size_t pi = static_cast<std::size_t>(c.patch);
+        const std::size_t ni = static_cast<std::size_t>(c.nbrPatch);
+        const SwirlFanSpec* here = f.U.boundary[pi]->swirlFanSpec();
+        const SwirlFanSpec* there = f.U.boundary[ni]->swirlFanSpec();
+        if ((here == nullptr) != (there == nullptr))
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + fvp[here ? pi : ni].name + "` is a swirlFanVelocity and its cyclic neighbour `"
+                + fvp[here ? ni : pi].name + "` is not. The other side reads the owner's jump through its own class "
+                "(fixedJumpFvPatchField.C:156-170 refCasts the neighbour); refused rather than apply it to one side.");
+        }
+        // the OWNER side, cyclicPolyPatch::owner(): index() < neighbPatchID()
+        if (!here || c.patch > c.nbrPatch)
+        {
+            continue;
+        }
+        const std::string who = "brae interFoam: swirlFanVelocity on U patch `" + fvp[pi].name + "`";
+        const CyclicInterface* nc = byPatch[ni];
+        if (!nc || nc->faceCells.size() != c.faceCells.size() || c.ami || !c.amiOffsets.empty() || cyc.stencil)
+        {
+            throw std::runtime_error(who + ": the pair is not a one-to-one cyclic on a mesh without a cyclicAMI, and this "
+                                     "loop carries a jump on U across such a pair only. Refused.");
+        }
+        if (!c.translational || cyc.rotational)
+        {
+            throw std::runtime_error(who + " sits on a rotational cyclic, whose neighbour velocity turns "
+                                     "(transform(forwardT, ...) in jumpCyclicFvPatchField.C:110-118); the jump on U is "
+                                     "carried across a translational pair only. Refused.");
+        }
+        // the field calcFanJump reads by name (patch().lookupPatchField, swirlFanVelocityFvPatchField.C:43-53). interFoam
+        // registers both: p_rgh, the solved one, whose pair carries the fan's jump; and p, assigned p_rgh + rho*gh on
+        // every patch after the correctors (pEqn.H), which this loop does not hold on the pair
+        if (here->pName != "p_rgh")
+        {
+            throw std::runtime_error(who + " names `p " + here->pName + "`; this loop reads p_rgh's pair values for it, "
+                                     "and interFoam's `p` on the pair (p_rgh + rho*gh, assigned after the correctors) is "
+                                     "not carried. Refused.");
+        }
+        // interFoam's phi is volumetric: no division by rho (swirlFanVelocityFvPatchField.C:55-58)
+        if (here->phiName != "phi")
+        {
+            throw std::runtime_error(who + " names `phi " + here->phiName + "`; this solver's volumetric flux is `phi`, "
+                                     "the only one ported here.");
+        }
+        if (f.meshIsDynamic)
+        {
+            throw std::runtime_error(who + " on a dynamic mesh: calcFanJump reads the patch's face centres and normals as "
+                                     "they move (swirlFanVelocityFvPatchField.C:60-69), and this loop forms its direction "
+                                     "once. Refused.");
+        }
+        InterSwirlPair s;
+        s.ownPatch = pi;
+        s.nbrPatch = ni;
+        s.ownOff = start[pi];
+        s.nbrOff = start[ni];
+        s.n = static_cast<label>(c.faceCells.size());
+        s.spec = here;
+        swirlFanGeometry(*here, fvp[pi], s.tanDir, s.rMag);
+        // THE JUMP REACHES grad(U) AND U's PATCH VALUE HERE, NOT THE MOMENTUM SOURCES: OpenFOAM's H takes the
+        // neighbour less the jump (fvMatrix::addBoundarySource, fvMatrix.C:176-220) and zeroes a component U is not
+        // solved in (fvMatrix.C:1363-1378). This loop's H does not carry it, so the swirl has to lie along a 2-D mesh's
+        // empty direction; the bound is round-off on a unit vector
+        for (label i = 0; i < s.n; ++i)
+        {
+            const vector& t = s.tanDir[static_cast<std::size_t>(i)];
+            const scalar cmpt[3] = {t.x, t.y, t.z};
+            for (int k = 0; k < 3; ++k)
+            {
+                if (sd.valid(k) && std::abs(cmpt[k]) > scalar(1e-12))
+                {
+                    throw std::runtime_error(
+                        who + ": its swirl has a component along a direction U is solved in (face " + std::to_string(i)
+                        + ", component " + std::to_string(k) + ", " + std::to_string(cmpt[k]) + " of the unit direction). "
+                        "That component reaches H's boundary source (fvMatrix::addBoundarySource, fvMatrix.C:176-220), "
+                        "which this loop does not carry; only a swirl along a 2-D mesh's empty direction is ported. "
+                        "Refused.");
+                }
+            }
+        }
+        for (const auto& e : f.prghJumpStartValues)
+        {
+            if (static_cast<std::size_t>(e.first) == pi)
+            {
+                s.pOwnStart = e.second;
+            }
+            if (static_cast<std::size_t>(e.first) == ni)
+            {
+                s.pNbrStart = e.second;
+            }
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// the pairs' jumps into the device pair's per-face U jump, the owner's run +J and the neighbour's -J (the sign
+// jumpCyclicFvPatchField::patchNeighbourField gives the non-owner, jumpCyclicFvPatchField.C:95-128)
+void uploadInterSwirlJump(
+    const std::vector<InterSwirlPair>& pairs,
+    const std::vector<std::vector<vector>>& jumps,
+    DeviceCyclic& cyc)
+{
+    std::vector<scalar> h[3];
+    for (int k = 0; k < 3; ++k)
+    {
+        h[k].assign(static_cast<std::size_t>(cyc.n), scalar(0));
+    }
+    for (std::size_t p = 0; p < pairs.size(); ++p)
+    {
+        const InterSwirlPair& s = pairs[p];
+        for (label i = 0; i < s.n; ++i)
+        {
+            const vector& J = jumps[p][static_cast<std::size_t>(i)];
+            const scalar c[3] = {J.x, J.y, J.z};
+            for (int k = 0; k < 3; ++k)
+            {
+                h[k][static_cast<std::size_t>(s.ownOff + i)] = c[k];
+                h[k][static_cast<std::size_t>(s.nbrOff + i)] = -c[k];
+            }
+        }
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        cyc.uJump[k].copyFrom(h[k]);
+    }
+}
+
+// calcFanJump at one of U's updateCoeffs: every U hook call, the momentum assembly's and every
+// U.correctBoundaryConditions()'s, updated() or not -- the class's updateCoeffs never sets the flag
+// (swirlFanVelocityFvPatchField.C:242-250), so its evaluate always runs it -- from p_rgh's pair values as they stand
+// (the file's until p_rgh's first evaluate), at the step's time. Handed to both host patches (setOwnerJump; the other
+// side negates) and to the device pair. CONTROL BRAE_CONTROL_SWIRL_JUMP_IGNORED=1: never formed, the file's held.
+void formInterSwirlJump(
+    const std::vector<InterSwirlPair>& pairs,
+    bool pStartPending,
+    scalar t,
+    InterFields& f,
+    DeviceCyclic& cyc)
+{
+    static const bool ignored = std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr;
+    if (pairs.empty() || ignored)
+    {
+        return;
+    }
+    std::vector<std::vector<vector>> jumps;
+    for (const InterSwirlPair& s : pairs)
+    {
+        const bool fromFile = pStartPending && !s.pOwnStart.empty() && !s.pNbrStart.empty();
+        const std::vector<scalar>& po = fromFile ? s.pOwnStart : f.p_rgh.boundary[s.ownPatch]->value();
+        const std::vector<scalar>& pn = fromFile ? s.pNbrStart : f.p_rgh.boundary[s.nbrPatch]->value();
+        jumps.push_back(swirlFanJump(*s.spec, t, po, pn, s.tanDir, s.rMag));
+        f.U.boundary[s.ownPatch]->setOwnerJump(jumps.back());
+        f.U.boundary[s.nbrPatch]->setOwnerJump(jumps.back());
+    }
+    uploadInterSwirlJump(pairs, jumps, cyc);
+}
+
 }   // namespace
 
 
@@ -462,6 +694,17 @@ RunReport runInterFoamDevice(
     // fine grid of 10,000 cells or fewer
     amgMergeSmallMeshes(10000);
     InterFields f = buildInterFields(caseDir, startDir, m, g, fvp);
+    // the coded and expression conditions on U and p_rgh (inter_coded_bc_cpp.cuh), updated in the hooks below. A moving
+    // mesh is refused: mesh.update() moves the face centres the snippet reads and evaluates U's patches at the motion's
+    // instant, where this port runs no update
+    if (f.dynamicMesh && (!f.codedU.empty() || !f.codedPrgh.empty() || !f.exprPrgh.empty()))
+    {
+        throw std::runtime_error(
+            "brae interFoam (device): codedFixedValue, codedMixed, exprFixedValue or exprMixed on a moving mesh. "
+            "mesh.update() moves the face centres a snippet reads and evaluates U's patches at the motion's instant "
+            "(interFoam.C:112-147, correctUphiBCs.C:40-58), where this port does not run the condition's update.");
+    }
+    InterCodedConditions coded(f, fvp, g);
     if (writer)
     {
         registerUnwritten(*writer, f, fvp);
@@ -583,6 +826,45 @@ RunReport runInterFoamDevice(
                 "Run without -device.");
         }
     }
+    // THE NON-CONFORMING AMI RULE. A cyclicAMI or cyclicPeriodicAMI side whose faces meet more than one face of the
+    // other (amiSideNonConforming, the legacy simpleFoam driver's test) makes the pressure operator not self-adjoint.
+    // The default path's pressure solves -- p_rgh's (deviceInterPressureStep) and pcorr's (DevicePcorrSolver) -- then
+    // keep their starting field, and one the AMG-PCG ends at maxIter short of both stopping tests (amgPcgStalled) is
+    // redone from it with Jacobi-BiCGStab, simpleFoam's solver there, and says so. A REDO, NOT SIMPLEFOAM'S SWITCH:
+    // how far the operator is from self-adjoint decides whether a conjugate gradient converges, and the face count does
+    // not measure it. MEASURED on OpenFOAM's own assembled p_rgh operator (lduMatrix::Amul of every unit vector; the
+    // LDU part symmetric in both), tests/bc_rows' fixtures:
+    //   interFoam/cyclicPeriodicAMI (16 faces against 12, shifted along the cut, a dam break crossing it):
+    //     ||A - A^T||/||A|| 1.2e-02 to 1.6e-02 over the first three steps, the worst pair's entries 3.3e-04 apart on
+    //     3.7e-04. OpenFOAM's PCG ran to its 5,000 iterations at every solve (no preconditioner: stalled between
+    //     1e-07 and 1e-03; DIC: a NaN at step 4) where its PBiCGStab takes 14 to 26; the pair made conforming read
+    //     2.9e-17 and PCG converged in 278 to 724. brae's AMG-PCG converged at step 3's first corrector in 27 and
+    //     ran to 5,000 at its second, 1.13e-05 from 1.70e-04 (Arrhenius 6796695); the gate failed at 4.2e-06.
+    //   interFoam/cyclicAMI (16 faces against 12, graded): 2.0e-03 to 3.2e-03 over its 20 steps, the worst pair's
+    //     entries 7.2e-05 apart on 1.4e-04; OpenFOAM's PCG converged at every solve in 30 to 59 iterations, as
+    //     brae's AMG-PCG does (the row at 7.4e-10). Switched to BiCGStab as simpleFoam switches, the row read
+    //     8.9e-05 (Arrhenius 6799278).
+    //   RAS/mixerVesselAMI's pair (baffles, rotating) does not conform either, and its AMG-PCG converges
+    //     (tests/interfoam_write/amg_pcg/coupled_pair_in_hierarchy.sh, pcorr_across_pair.sh).
+    // DECIDED ONCE, ON THE START MESH, as simpleFoam decides it in its constructor. Not under
+    // BRAE_PRESSURE_CASE_SOLVER=1, which runs the case's own entry.
+    // CONTROL BRAE_CONTROL_AMI_NONCONFORMING_PCG=1: no redo; what the AMG-PCG left stands, as before.
+    std::string nonConformingAmi;
+    if (std::getenv("BRAE_PRESSURE_CASE_SOLVER") == nullptr)
+    {
+        const label at = firstNonConformingAmi(cyclics);
+        if (at >= 0)
+        {
+            nonConformingAmi = fvp[static_cast<std::size_t>(cyclics[static_cast<std::size_t>(at)].patch)].name;
+        }
+        if (!nonConformingAmi.empty() && std::getenv("BRAE_CONTROL_AMI_NONCONFORMING_PCG") != nullptr)
+        {
+            std::printf("  *** CONTROL BRAE_CONTROL_AMI_NONCONFORMING_PCG: a pressure solve the AMG-PCG leaves short "
+                        "across the non-conforming AMI patch `%s` is not redone. This run is deliberately wrong. ***\n",
+                        nonConformingAmi.c_str());
+            nonConformingAmi.clear();
+        }
+    }
     // stf and snGrad(rho) on the pair, refilled by the interfaceForces hook every step; ghf is the
     // mesh's and is built once, below.
     DeviceBuffer<scalar> dStfIf, dSnRhoIf, dGhfIf;
@@ -590,8 +872,18 @@ RunReport runInterFoamDevice(
     DeviceBuffer<scalar> dSnPrghIf;
     // the device's pair, for the hooks: they are defined before it is built, and read it through this
     const DeviceCyclic* cycForHooks = nullptr;
+    // ...and swirlFanVelocity's pairs on U, whose jump the U hook forms into that pair (formInterSwirlJump); the pair
+    // reads p_rgh's file `value` until the pressure hook's first evaluate clears swirlPStartPending
+    DeviceCyclic* swirlCyc = nullptr;
+    std::vector<InterSwirlPair> swirlPairs;
+    bool swirlPStartPending = true;
     // ...and the device's p_rgh, likewise
     const DeviceBuffer<scalar>* prghForHooks = nullptr;
+    // ...and its p, which pressurePIDControlInletVelocity's updateCoeffs reads (inter_velocity_updates_cpp.cuh)
+    const DeviceBuffer<scalar>* pForHooks = nullptr;
+    // the opening baffles' update on U (activeBaffleVelocity, activePressureForceBaffleVelocity), which the forces hook
+    // makes at its top; set once the device's geometry exists (interBaffleUpdate, below)
+    std::function<void()> baffleUpdate;
     // The pair's flux, for the HOST fields the hooks read. cyc.phi is the device's copy and the only
     // current one; a condition that looks phi up on a coupled patch -- porousBafflePressure computes
     // its jump from it -- reads f.phi.boundary there, which the unflatten deliberately does not touch
@@ -743,6 +1035,43 @@ RunReport runInterFoamDevice(
     // restart directory and a coupled patch.
 
     DynamicMotionSolverFvMesh* dyn = f.dynamicMesh.get();
+    // the synthetic-turbulence inlets on U (turbulentDigitalFilterInlet, turbulentDFSEMInlet, turbulentInlet), drawn once a
+    // time index at U's first updateCoeffs of the step, the momentum assembly (turbulent_inlet_draws_cpp.cuh). On a
+    // moving or adapting mesh the patch the box or the eddies were built on moves: not ported, refused by name
+    TurbulentInletDraws turbulentInlets(m, g, fvp, f.U);
+    if (!turbulentInlets.empty() && (dyn || (f.amr && f.amr->active)))
+    {
+        throw std::runtime_error("brae interFoam: U patch(es) " + turbulentInlets.names(fvp) + " draw a synthetic-"
+                                 "turbulence inlet, built once on the patch as it is; on a moving or adapting mesh that "
+                                 "is not ported. Refusing rather than drawing on the start's geometry.");
+    }
+    // the mapped family on U (inter_mapped_cpp.cuh), its sampling resolved once on the mesh as read; a moving or refining
+    // mesh is refused where U is read (inter_case_cpp.cu). The internal-value pair writes U's cells from the U hook, which
+    // is handed them as const: mappedUCells holds the step's own buffers, set where they are made, and the hook checks
+    // it was handed those
+    InterMappedU mappedU(m, g, fvp, f.U);
+    DeviceBuffer<scalar>* mappedUCells[3] = {nullptr, nullptr, nullptr};
+    // ...and its write at the FIRST assembly of a run reaches U's old-time level too: U.oldTime() does not exist yet
+    // there (Euler writes no U_0), the fvMatrix constructor's updateCoeffs writes the cells (fvMatrix.C:396 through
+    // boundaryFieldRef, whose storeOldTimes stores nothing without an old level, GeometricField.C:904-918), and fvm::ddt
+    // then creates the old level as a copy of U as it stands (EulerDdtScheme.C:437-470, GeometricField.C:945-976). With a
+    // U_0 in the start directory (readOldTimeIfPresent, GeometricField.C:130) storeOldTimes takes the old level before the
+    // write. MEASURED on tests/bc_rows' interFoam fixture, mappedFixedPushedInternalValue sampling the outlet's values
+    // (value (0 0 0) at the start, the cells (0.2 0 0)): U 2.9e-03 from OpenFOAM at step 20 with the old level taken
+    // before the write (Arrhenius 6805685). The schemes with an old-old level (CrankNicolson, backward) create and rotate
+    // it on other terms, which is not ported: refused. CONTROL BRAE_CONTROL_MAPPED_OLD_BEFORE_WRITE=1: the old level taken
+    // before the write, as before
+    DeviceBuffer<scalar>* mappedUOld[3] = {nullptr, nullptr, nullptr};
+    bool mappedFirstAssemblyDone = false;
+    const bool mappedUOldRead = std::filesystem::exists(startDir + "/U_0")
+                             || std::filesystem::exists(startDir + "/U_0.gz");
+    if (mappedU.writesCells() && f.ddtU != DdtScheme::Euler && f.ddtU != DdtScheme::localEuler)
+    {
+        throw std::runtime_error("brae interFoam: U patch(es) " + mappedU.names(fvp) + ": a mapped internal-value U "
+                                 "patch writes U's cells at the first assembly, before OpenFOAM creates U's old-time "
+                                 "levels; under a ddt scheme with an old-old level (CrankNicolson, backward) how those "
+                                 "levels take the write is not ported. Refused.");
+    }
     // THE MOTION SOLVER'S WALL DISTANCE ON THE GPU: displacementLaplacian's inverseDistance diffusivity asks for a
     // patch distance at every step, and its FaceCellWave runs on the device in the host's order
     // (devicePatchWave), bit for bit. MEASURED on waveMakerPiston refined to 896,000 cells: 804 ms a step with
@@ -1126,6 +1455,8 @@ RunReport runInterFoamDevice(
     DevicePcorrSolver pcorrSolver;
     pcorrSolver.caseDir = caseDir;
     pcorrSolver.amgMemo = &amgHierarchyMemo;
+    // ...and a solve it leaves short across a non-conforming AMI redone in Jacobi-BiCGStab (the rule above)
+    pcorrSolver.nonConformingAmi = nonConformingAmi;
     // a mesh that moves and does not refine keeps its topology, so pcorr's hierarchy is built once: the case
     // for its smoothed-aggregation hierarchy (DevicePcorrSolver::fixedTopology)
     pcorrSolver.fixedTopology = dyn != nullptr && !(f.amr && f.amr->active);
@@ -1286,7 +1617,9 @@ RunReport runInterFoamDevice(
             {
                 aFixes.push_back(fx);
                 aFlag.push_back(fl);
-                takeU.push_back(f.U.boundary[pi]->assignable() ? 0 : 1);
+                // constrainHbyA.C:56-67: U's value where U is not assignable, but HbyA's own on a
+                // fixedFluxExtrapolatedPressure p_rgh patch
+                takeU.push_back(constrainHbyATakesU(*f.U.boundary[pi], *f.p_rgh.boundary[pi]) ? 1 : 0);
                 uFixes.push_back(f.U.boundary[pi]->fixesValue() ? 1 : 0);
                 uNamesRhoPhi.push_back(f.U.boundary[pi]->fluxName() == "rhoPhi" ? 1 : 0);
             }
@@ -1651,6 +1984,9 @@ RunReport runInterFoamDevice(
     };
     auto boundaryNHat = [&](SurfaceScalarField& nHb, const DeviceBuffer<scalar>& aDev)
     {
+        // a moving contact angle's U and time for this pass: the host's U is the last corrector's (each U hook brings
+        // it down), and the alpha hooks run inside a step, on its clock
+        tellContactAngles(f, fvp, stepTime);
         nHatStencilCurrent();
         if (!nHatFull && interfaceProps::nHatBoundaryOnlyApplies(f.interface, false, nHatStencil))
         {
@@ -2496,6 +2832,12 @@ RunReport runInterFoamDevice(
         {
             f.alpha1.evaluateBoundary();
         }
+        // ...and the fvMatrix constructor's updateCoeffs (fvMatrix.C:396), which an interfaceCompression patch
+        // remembers: the pre-solve's correctBoundaryConditions (the next alpha.updateBoundary) keeps the value
+        // from these cells. Its value here is unchanged -- the evaluate above has just taken the same cells.
+        updateInterfaceCompression(f.alpha1);
+        // ...and fixedMean's and fixedMeanOutletInlet's, which remember it the same way (inter_fixed_mean_cpp.cuh)
+        updateFixedMeanAlpha(f.alpha1);
         // fvm::div's PATCH coefficients alone (fvm.cuh, the uncoupled branch): the patch flux times the field's
         // valueInternal/BoundaryCoeffs, for the uncoupled patches in the device's boundary order -- every one of
         // them, or the ones that are not empty
@@ -2803,6 +3145,58 @@ RunReport runInterFoamDevice(
         throw std::runtime_error(std::string("brae interFoam: U's boundary kept on the GPU is not the host's: ")
                                  + line);
     };
+    // fixedShearStress, fluxCorrectedVelocity, pressureInletOutletParSlipVelocity and pressurePIDControlInletVelocity on
+    // U (inter_velocity_updates_cpp.cuh). fluxCorrectedVelocity's value is the flux's normal velocity where its
+    // coefficients are zeroGradient's, and the device closure takes U's patch values for its grad(U) from those
+    // coefficients (deviceBCValue on dbU) where OpenFOAM's closure reads the stored value: refused under it
+    const bool velocityShear = hasFixedShearStress(f.U);
+    const bool velocityPid = hasPidControl(f.U);
+    if (deviceClosure)
+    {
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (dynamic_cast<const FluxCorrectedVelocityPatchField*>(f.U.boundary[pi].get()))
+            {
+                throw std::runtime_error(
+                    "brae interFoam: U patch `" + fvp[pi].name + "` is fluxCorrectedVelocity under a turbulence model. "
+                    "Its value (fluxCorrectedVelocityFvPatchVectorField.C:94-121) is not what its zeroGradient "
+                    "coefficients give, and the device closure's grad(U) takes U's patch values from those "
+                    "coefficients; not ported.");
+            }
+        }
+    }
+    if (velocityPid)
+    {
+        startPidControl(f.U, m, g, fvp, static_cast<long>(f.startTimeIndex));
+    }
+    // p's cells as OpenFOAM's registered p stands at each U update: pEqn.H runs U.correctBoundaryConditions() BEFORE
+    // `p == p_rgh + rho*gh`, where the device step has formed the corrector's p before this hook, so the controller reads
+    // the p the hook's PREVIOUS call saw -- createFields' p at the first (createFields.H, p_rgh + rho*gh)
+    std::vector<scalar> pidP = velocityPid ? f.p : std::vector<scalar>();
+    // nuEff on U's patches, the momentum transport's nuEff(patchi): nut_b + the mixture's nu_b
+    // (incompressibleTwoPhaseMixture.H:151-154), the device closure's nut where it runs
+    auto velocityNuEff = [&]() -> std::vector<std::vector<scalar>>
+    {
+        std::vector<std::vector<scalar>> nuEffB;
+        if (deviceClosure)
+        {
+            std::vector<std::vector<scalar>> nutB;
+            unflatten(dTurb.nutBnd, nutB);
+            nuEffB = f.nuBnd;
+            for (std::size_t pi = 0; pi < nuEffB.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type) || fvp[pi].type == "empty") continue;
+                for (std::size_t i = 0; i < nuEffB[pi].size(); ++i)
+                {
+                    nuEffB[pi][i] = nutB[pi][i] + f.nuBnd[pi][i];
+                }
+            }
+            return nuEffB;
+        }
+        std::vector<scalar> nuEff;
+        interNuEff(f.turbulence, f.nu, f.nuBnd, nuEff, nuEffB);
+        return nuEffB;
+    };
     H.updateUBoundary =
         [&](const DeviceBuffer<scalar>& ux, const DeviceBuffer<scalar>& uy,
             const DeviceBuffer<scalar>& uz, DeviceVectorBoundary& db, DeviceBuffer<scalar>* ubOut,
@@ -2810,6 +3204,9 @@ RunReport runInterFoamDevice(
     {
         interPhase::Nested timed("hook updateUBoundary");
         std::optional<interPhase::Nested> part;
+        // the valueFraction a sampled inletOutlet patch holds before this call's flux reaches it, which pEqn.H's
+        // assignment blended with (InterMappedU::noteFractions)
+        mappedU.noteFractions(f.U);
         part.emplace("U hook: the flux to the patches");
         // p_rgh's and alpha's patches take the new flux at every call; U's do not at the one call
         // where OpenFOAM's are still updated() -- see DeviceUBoundaryCall
@@ -2823,6 +3220,11 @@ RunReport runInterFoamDevice(
         }
         part.emplace("U hook: U down to the host field");
         uDown(ux, uy, uz);
+        // swirlFanVelocity's updateCoeffs, at every call (formInterSwirlJump), before the evaluate below reads the jump
+        if (swirlCyc && !swirlPairs.empty())
+        {
+            formInterSwirlJump(swirlPairs, swirlPStartPending, stepTime, f, *swirlCyc);
+        }
         part.emplace("U hook: the patches' updates and evaluate");
         // where the patches that are not empty sit in the boundary's numbering; the empty faces stay on the
         // device when there are any and the boundary is in the device mesh's numbering
@@ -2833,6 +3235,17 @@ RunReport runInterFoamDevice(
         // left (f.alpha1 is the alpha hooks' last copy) and the U the step started on. Every later
         // call of the step is the same time index and re-assigns the same values.
         updateWaveVelocity(f.waves, f.alpha1, f.U, stepTime, stepIndex, m, g, fvp);
+        // the synthetic-turbulence inlets' updateCoeffs, at the step's clock: the first call of a step is UEqn's, where
+        // each draws for the new index (turbulentDigitalFilterInletFvPatchField.C:376-403,
+        // turbulentDFSEMInletFvPatchVectorField.C:873-984, turbulentInletFvPatchField.C:149-189); every later call of the
+        // step finds the index drawn. CONTROL BRAE_CONTROL_INTER_TURBULENT_INLET_ONCE=1: the first step's index throughout,
+        // so each draws once and holds that value
+        if (!turbulentInlets.empty())
+        {
+            static const bool inletOnce = std::getenv("BRAE_CONTROL_INTER_TURBULENT_INLET_ONCE") != nullptr;
+            turbulentInlets.update(f.U, static_cast<long>(f.startTimeIndex) + (inletOnce ? 1 : static_cast<long>(stepIndex)),
+                                   stepDeltaT, !f.lts && f.timeCtl.base.adjustTimeStep);
+        }
         // THE ASSEMBLY IS NOT AN EVALUATE. At the momentum assembly OpenFOAM's patches update their
         // coefficients and keep their STORED values, which is what the host loop does at the same
         // point (inter_driver_cpp.cu:602-611: the wave model, then the classes whose updateCoeffs
@@ -2860,6 +3273,151 @@ RunReport runInterFoamDevice(
                         + f.alphaName + "`. OpenFOAM looks the named field up and stops without it.");
                 f.U.boundary[pi]->updatePhaseMean(f.alpha1.boundary[pi]->value(), f.U.internal, g.Sf(), g.magSf());
             }
+        }
+        // a freestreamVelocity's updateCoeffs: at the assembly and wherever the patch is no longer updated(),
+        // from the value the last evaluate left on it, before this call's evaluate (inter_freestream_cpp.cuh)
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            updateFreestreamValueFraction(f.U.boundary, f.U, fvp);
+        }
+        // the flow-rate outlets' and the extrapolated flowRateInletVelocity's updateCoeffs, from U's face cells as they
+        // stand, at the instants outletPhaseMeanVelocity's runs: not where the patch is still updated()
+        // (ScaledProfileVelocityPatchField, updateScaledProfilePatches)
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            updateScaledProfilePatches(f.U, f.rhoBnd, fvp);
+        }
+        // advective's and acousticWaveTransmissive's updateCoeffs (advectiveFvPatchField.C:171-319): refValue and
+        // valueFraction from the step's old-time patch values and the flux pushFlux has just handed them, at the
+        // momentum assembly (the fvMatrix constructor) and at each corrector's U.correctBoundaryConditions() that finds
+        // the patch no longer updated() -- not at the one that still is (evaluateStillUpdated), whose evaluate blends with
+        // the assembly's coefficients
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            updateAdvectivePatches(f.U, stepDeltaT);
+        }
+        // fixedShearStress's, pressureInletOutletParSlipVelocity's and pressurePIDControlInletVelocity's updateCoeffs at
+        // the same instants, on U's cells since uDown and the flux pushFlux has just brought down
+        // (inter_velocity_updates_cpp.cuh)
+        if (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate)
+        {
+            if (velocityShear)
+            {
+                updateFixedShearStress(f.U, velocityNuEff(), fvp);
+            }
+            updateParSlip(f.U, f.phi.boundary, g, fvp);
+            if (velocityPid)
+            {
+                updatePidControl(f.U, m, g, fvp, pidP, static_cast<long>(f.startTimeIndex) + static_cast<long>(stepIndex),
+                                 stepDeltaT);
+            }
+        }
+        if (velocityPid && pForHooks && pForHooks->size() == static_cast<std::size_t>(m.nCells()))
+        {
+            pForHooks->copyTo(pidP);
+        }
+        // the mapped family's updateCoeffs (inter_mapped_cpp.cuh) at the same instants, in the boundary's order, on U's
+        // cells since uDown and the flux pushFlux has just brought down; the internal-value pair's cells and
+        // mappedVelocityFlux's flux go to the device here, before anything of the step reads them
+        if (!mappedU.empty() && (call == DeviceUBoundaryCall::assembly || call == DeviceUBoundaryCall::evaluate))
+        {
+            mappedU.setTime(stepTime);
+            // rho as the interfaceForces hook brought it down this outer corrector (device_inter_step.cu calls it before
+            // the assembly's boundary update)
+            mappedU.setWeightCells(&f.rho);
+            const InterMappedU::Writes w = mappedU.update(
+                call == DeviceUBoundaryCall::assembly,
+                static_cast<long>(f.startTimeIndex) + static_cast<long>(stepIndex),
+                f.U,
+                f.phi.boundary);
+            if (!w.cells.empty())
+            {
+                if (mappedUCells[0] != &ux || mappedUCells[1] != &uy || mappedUCells[2] != &uz)
+                {
+                    throw std::runtime_error("brae interFoam: a mapped internal-value U patch writes U's cells, and the "
+                                             "U hook was handed buffers that are not the step's own.");
+                }
+                // each cell once, with the host's value after every write (the last face, then the last patch, wins
+                // as OpenFOAM's assignments in order leave it)
+                std::vector<label> cells(w.cells);
+                std::sort(cells.begin(), cells.end());
+                cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+                std::vector<scalar> xyz;
+                for (const label c : cells)
+                {
+                    const vector& v = f.U.internal[static_cast<std::size_t>(c)];
+                    xyz.push_back(v.x);
+                    xyz.push_back(v.y);
+                    xyz.push_back(v.z);
+                }
+                DeviceBuffer<label> dc(cells);
+                DeviceBuffer<scalar> dv(xyz);
+                const int nw = static_cast<int>(cells.size());
+                // the cells, and at the run's first assembly the old level OpenFOAM creates after the write (see
+                // mappedUOld where it is declared)
+                static const bool oldBefore = std::getenv("BRAE_CONTROL_MAPPED_OLD_BEFORE_WRITE") != nullptr;
+                const bool toOld = call == DeviceUBoundaryCall::assembly && !mappedFirstAssemblyDone && !mappedUOldRead
+                                && !oldBefore;
+                if (toOld && (!mappedUOld[0] || mappedUOld[0]->size() != mappedUCells[0]->size()))
+                {
+                    throw std::runtime_error("brae interFoam: a mapped internal-value U patch's first write has no old-time "
+                                             "level of U's size to reach.");
+                }
+                for (int level = 0; level < (toOld ? 2 : 1); ++level)
+                {
+                    DeviceBuffer<scalar>* const* to = level == 0 ? mappedUCells : mappedUOld;
+                    scatterCellVectorKernel<<<(nw + 255)/256, 256, 0, cudaStreamPerThread>>>(
+                        nw,
+                        dc.data(),
+                        dv.data(),
+                        to[0]->data(),
+                        to[1]->data(),
+                        to[2]->data());
+                    cudaCheck(cudaGetLastError(), "scatterCellVectorKernel");
+                }
+                cudaCheck(cudaStreamSynchronize(cudaStreamPerThread), "mapped internal-value write");
+            }
+            if (call == DeviceUBoundaryCall::assembly)
+            {
+                mappedFirstAssemblyDone = true;
+            }
+            for (const auto& q : w.phi)
+            {
+                // dPhiB holds the non-coupled patches in order (flattenPatches)
+                std::size_t off = 0;
+                for (std::size_t pi = 0; pi < q.first; ++pi)
+                {
+                    if (!isCoupledInterfaceType(fvp[pi].type))
+                    {
+                        off += static_cast<std::size_t>(fvp[pi].size);
+                    }
+                }
+                if (off + q.second.size() > dPhiB.size())
+                {
+                    throw std::runtime_error("brae interFoam: mappedVelocityFlux's flux runs past phi's boundary array.");
+                }
+                cudaCheck(cudaMemcpy(dPhiB.data() + off, q.second.data(), q.second.size()*sizeof(scalar),
+                                     cudaMemcpyHostToDevice),
+                          "mappedVelocityFlux's flux");
+            }
+        }
+        // the coded U patches (inter_coded_bc_cpp.cuh): their updateCoeffs at the momentum assembly (fvMatrix.C:396),
+        // their evaluate at every U.correctBoundaryConditions() -- the one where OpenFOAM's are still updated() included,
+        // which the redirect's flags carry -- on U's cells as f.U.internal holds them since uDown
+        if (call == DeviceUBoundaryCall::assembly)
+        {
+            coded.uAssembly(stepTime, stepDeltaT);
+        }
+        else
+        {
+            coded.uEvaluate(stepTime, stepDeltaT);
+        }
+        // pEqn.H's `U = HbyA + ...` on a patch still updated() from the assembly, where a fixedValue class that
+        // overrides operator= keeps the assigned value through the evaluate (fvPatchField::assignFromCellsWhileUpdated):
+        // the cells' velocity, which f.U.internal holds since uDown
+        if (call == DeviceUBoundaryCall::evaluateStillUpdated)
+        {
+            assignPatchesFromCellsWhileUpdated(f.U, fvp);
         }
         if (call != DeviceUBoundaryCall::assembly)
         {
@@ -2893,6 +3451,8 @@ RunReport runInterFoamDevice(
                 f.U.evaluateBoundary();
                 uEmptyStale = false;
             }
+            // fluxCorrectedVelocity's evaluate past its zeroGradient one, at every U.correctBoundaryConditions()
+            evaluateFluxCorrected(f.U, f.phi.boundary, g, fvp);
         }
         updateVelocityPatches(f.U, fvp);
         // U.boundaryFieldRef().updateCoeffs() for a flowRateInletVelocity, which the fvMatrix constructor
@@ -2901,6 +3461,25 @@ RunReport runInterFoamDevice(
         // (flowRateInletVelocity...C:201-237). The host driver does exactly this
         // (inter_driver_cpp.cu:715-720) and f.rhoBnd is the same blended boundary rho the device step
         // wrote; without it the inlet keeps the file's `value`, which on RAS/angledDuct is (0 0 0).
+        // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh), as the host
+        // driver does at the same point
+        updateUniformFixedValueTables(f.U, stepTime);
+        // ...and a timeVaryingMappedFixedValue, its first mapped value or its boundaryData table at this time
+        updateTimeVaryingMappedU(f.U, stepTime);
+        // ...and the time uniformTotalPressure's p0 and rotatingTotalPressure's omega read at this step's pressure
+        // assemblies (uniformTotalPressureFvPatchScalarField.C:151, rotatingTotalPressureFvPatchScalarField.C:108), and
+        // the deltaT syringePressure and plenumPressure integrate their state over
+        setPressureFamilyClock(f.p_rgh.boundary, stepTime, stepDeltaT);
+        // ...and fanPressure's, which reads rpm and dm at it when nonDimensional
+        interFoam::setFanPressureTime(f.p_rgh.boundary, stepTime);
+        // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms its own at the
+        // first call, the assembly, as the host loop does there; every later call finds none pending. Not one held to the
+        // first evaluate (startHeldToEvaluate: its updateCoeffs moves only its coefficients; this call's evaluate, or the
+        // first corrector's, replaces its value)
+        f.U.evaluateBoundaryWhere([&](std::size_t pi)
+        {
+            return f.U.boundary[pi]->startPending() && !f.U.boundary[pi]->startHeldToEvaluate();
+        });
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
             if (f.U.boundary[pi]->isFlowRateInlet())
@@ -2921,6 +3500,19 @@ RunReport runInterFoamDevice(
                         "variableHeightFlowRateInletVelocity naming `alpha "
                         + f.U.boundary[pi]->alphaFieldName() + "`, and this case's phase field is `"
                         + f.alphaName + "`. OpenFOAM looks the named field up and stops without it.");
+                }
+                f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), stepTime);
+            }
+            // ...and an interstitialInletVelocity, inletVelocity over the phase field it names, its stored values on
+            // this patch (interstitialInletVelocityFvPatchVectorField.C:131-142), as the host driver does there
+            if (f.U.boundary[pi]->isInterstitialInletVelocity())
+            {
+                if (f.U.boundary[pi]->alphaFieldName() != f.alphaName)
+                {
+                    throw std::runtime_error(
+                        "brae interFoam: U patch `" + fvp[pi].name + "` is an interstitialInletVelocity naming `alpha "
+                        + f.U.boundary[pi]->alphaFieldName() + "`, and this case's phase field is `" + f.alphaName
+                        + "`. OpenFOAM looks the named field up and stops without it.");
                 }
                 f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), stepTime);
             }
@@ -3166,6 +3758,14 @@ RunReport runInterFoamDevice(
         // dropped the same line, inter_driver_cpp.cu's alphaSubCycle stage). MEASURED on
         // RAS/electrostaticDeposition at step two: 240 variableHeightFlowRate faces 5.1256e-10 from the
         // value OpenFOAM wrote, exactly on its owner cell.
+        // THE OPENING BAFFLES' UPDATE, here: UEqn.H's first term, fvm::ddt(rho, U), constructs U's fvMatrix, whose
+        // constructor runs U's updateCoeffs (fvMatrix.C:396) and so moves the areas -- after the alpha step and
+        // mixture.correct() (interFoam.C), which read the last step's, and before surfaceTensionForce(), snGrad(rho) and
+        // snGrad(p_rgh), whose corrected snGrad reads the gradient and so the new ones. This hook forms those three.
+        if (baffleUpdate)
+        {
+            baffleUpdate();
+        }
         std::optional<interPhase::Nested> forcesPart;
         forcesPart.emplace("forces hook: alpha, K and rho down");
         a.copyTo(f.alpha1.internal);
@@ -3990,6 +4590,14 @@ RunReport runInterFoamDevice(
         // f.phi's are current (updateUBoundary ran after the last corrector and pushed the flux); a
         // totalPressure patch is never a contact-angle wall, so f.rhoBnd is exact on it.
         updatePressurePatchesFromVelocity(f.p_rgh, f.U, &f.rhoBnd, fvp);
+        // ...and syringePressure's and plenumPressure's, on the same current flux and U
+        updatePressureFamilyState(f.p_rgh, f.U, f.phi, fvp);
+        // ...and U10's prghPressure, prghTotalPressure, alphaFixedPressure and phaseHydrostaticPressure, from the same
+        // rho, flux and U, as the host pEqn does at the same point
+        updatePrghFamily(f.p_rgh, f.U, f.phi, &f.rhoBnd, &f.g, f.ghRefValue, fvp);
+        // ...and the coded and expression p_rgh patches' (inter_coded_bc_cpp.cuh), on p_rgh's cells as the last
+        // corrector left them in f.p_rgh.internal
+        coded.prghAssembly(stepTime, stepDeltaT);
         // porousBafflePressure::updateCoeffs, which the fvMatrix constructor runs at THIS assembly:
         // the OWNER's jump from phi as it stands -- the last corrector's, not phiHbyA -- and from the
         // stored patch values of the laminar nu and of rho; the other side takes the owner's. The
@@ -4011,6 +4619,20 @@ RunReport runInterFoamDevice(
             const std::vector<scalar> jump = f.p_rgh.boundary[pi]->porousBaffleJump(
                 namedPatchFlux(f.p_rgh.boundary[pi]->fluxName(), pi, fvp[pi].name, f.phi, &f.rhoPhi),
                 f.nuBnd[pi], f.rhoBnd[pi]);
+            f.p_rgh.boundary[pi]->setOwnerJump(jump);
+            f.p_rgh.boundary[static_cast<std::size_t>(fvp[pi].nbrPatch)]->setOwnerJump(jump);
+        }
+        // ...and uniformJump's, its table at the step's time (uniformJumpFvPatchField.C:111-125), as the host pEqn does
+        updateUniformJumps(f.p_rgh.boundary, fvp);
+        // ...and a fan's, its curve at the owner's flux as it stands (fanFvPatchFields.C:44-161), as the host pEqn does.
+        // CONTROL BRAE_CONTROL_FAN_JUMP_IGNORED=1: none
+        static const bool fanIgnored = std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") != nullptr;
+        for (std::size_t pi = 0; pi < fvp.size() && !fanIgnored; ++pi)
+        {
+            const FanCurve* fc = f.p_rgh.boundary[pi]->fanCurve();
+            if (!fvp[pi].owner || !fc || !f.p_rgh.boundary[pi]->coupled()) continue;
+            const std::vector<scalar> jump = fc->jump(
+                fvp[pi], namedPatchFlux("phi", pi, fvp[pi].name, f.phi, &f.rhoPhi));
             f.p_rgh.boundary[pi]->setOwnerJump(jump);
             f.p_rgh.boundary[static_cast<std::size_t>(fvp[pi].nbrPatch)]->setOwnerJump(jump);
         }
@@ -4289,7 +4911,11 @@ RunReport runInterFoamDevice(
         std::optional<interPhase::Nested> hookPart;
         hookPart.emplace("p hook: p_rgh down to the host field");
         pr.copyTo(f.p_rgh.internal);
+        // p_rgh's pair holds its file `value` no longer: a swirlFanVelocity reads the evaluate from here on
+        swirlPStartPending = false;
         hookPart.emplace("p hook: p_rgh's patches evaluated (host)");
+        // the coded p_rgh patches' evaluate in the solve's p_rgh.correctBoundaryConditions() (inter_coded_bc_cpp.cuh)
+        coded.prghEvaluate(stepTime, stepDeltaT);
         if (pEmptyFromHost)
         {
             f.p_rgh.evaluateBoundary();
@@ -4312,6 +4938,30 @@ RunReport runInterFoamDevice(
     // phi: seeded from the field the case started with, rewritten by every pressure corrector.
     DeviceCyclic dCyc = buildDeviceCyclic(cyclics, g, fvp);
     cycForHooks = &dCyc;
+    // swirlFanVelocity on U: the pairs, and the device pair's U jump from the owner's file `jump` (fixedJumpFvPatchField.C:
+    // 83-88), which fvc::grad(U) reads until U's first updateCoeffs at the first momentum assembly
+    swirlPairs = buildInterSwirlPairs(f, cyclics, dCyc, fvp);
+    if (!swirlPairs.empty())
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            dCyc.uJump[k] = DeviceBuffer<scalar>(static_cast<std::size_t>(dCyc.n));
+        }
+        dCyc.uJumpOn = true;
+        std::vector<std::vector<vector>> fileJumps;
+        for (const InterSwirlPair& s : swirlPairs)
+        {
+            const std::vector<vector>* j = f.U.boundary[s.ownPatch]->coupledJump();
+            fileJumps.push_back(j ? *j : std::vector<vector>(static_cast<std::size_t>(s.n), vector{0, 0, 0}));
+        }
+        uploadInterSwirlJump(swirlPairs, fileJumps, dCyc);
+        swirlCyc = &dCyc;
+        if (std::getenv("BRAE_CONTROL_SWIRL_JUMP_IGNORED") != nullptr)
+        {
+            std::printf("  *** CONTROL MODE (BRAE_CONTROL_SWIRL_JUMP_IGNORED): swirlFanVelocity's jump is never formed, "
+                        "the file's held. This run is deliberately wrong. ***\n");
+        }
+    }
     DeviceBuffer<scalar> dAlphaPhiIf, dRhoPhiIf;
     if (dCyc.n > 0)
     {
@@ -4922,6 +5572,7 @@ RunReport runInterFoamDevice(
     amgPcgCache.caseDir = caseDir;
     amgPcgCache.memo = &amgHierarchyMemo;
     C.amgPcg = &amgPcgCache;
+    C.nonConformingAmi = nonConformingAmi;
     C.gamgLog = &gamgLog;
     C.pressure.tol = f.pSolve.tol;
     C.pressure.relTol = f.pSolve.relTol;
@@ -4975,6 +5626,12 @@ RunReport runInterFoamDevice(
 
     DeviceBuffer<scalar> dA(f.alpha1.internal), dAOld(f.alpha1.internal);
     DeviceBuffer<scalar> dUx(ux), dUy(uy), dUz(uz), dUox(ux), dUoy(uy), dUoz(uz);
+    mappedUCells[0] = &dUx;
+    mappedUCells[1] = &dUy;
+    mappedUCells[2] = &dUz;
+    mappedUOld[0] = &dUox;
+    mappedUOld[1] = &dUoy;
+    mappedUOld[2] = &dUoz;
     // U.oldTime()'s PATCH values, snapshotted with the cells below: ddtCorr's boundary half
     // interpolates the STORED patch value on an uncoupled patch, not the face cell
     DeviceBuffer<scalar> dUobx, dUoby, dUobz;
@@ -5007,6 +5664,7 @@ RunReport runInterFoamDevice(
     DeviceBuffer<scalar> dPhiI(f.phi.internal);
     DeviceBuffer<scalar> dPrgh(f.p_rgh.internal), dP;
     prghForHooks = &dPrgh;
+    pForHooks = &dP;
     DeviceBuffer<scalar> dNH(f.nHatf.internal), dNHB(flattenPatches(f.nHatf.boundary, fvp));
     // ...and ON THE PAIR, seeded from the same field buildInterFields built: at the first step of a
     // run that normal is calculateK's own.
@@ -5130,6 +5788,170 @@ RunReport runInterFoamDevice(
             ++meshGeometryEpoch;
             refreshDeviceCyclicAreas(dCyc, cyclics, g, fvp);
             dMagSf.copyFrom(magSfAll());
+        };
+    }
+
+    // THE OPENING BAFFLES (activeBaffleVelocity, activePressureForceBaffleVelocity on U: active_baffle_velocity_cpp.cuh),
+    // updated once a time index at the forces hook (baffleUpdate, its call says why there), with the clock the PID
+    // controller's update takes (the run's start index plus the step) and p as OpenFOAM's registered p stands at UEqn:
+    // the last corrector's `p == p_rgh + rho*gh` (pEqn.H), which the device's p holds once a pressure step has formed
+    // it, and createFields' at the first step (f.p). The areas go to the host geometry (the mesh's own, as the cyclicACMI
+    // rescale writes it) and from it, in place, to the device copies that hold them:
+    //   the device mesh's Sf and magSf on the walls' faces (the internal faces and the other patches do not move);
+    //   |Sf| for phig (dMagSf, rebuilt whole at its own address);
+    //   the cyclic pairs' Sf and magSf (refreshDeviceCyclicAreas);
+    //   U's device boundary, built whole at the momentum hook's next call once the geometry count moves.
+    // Kept as the cyclicACMI rescale keeps them: the volumes, centres, weights and delta coefficients, which a static
+    // mesh never recomputes. ddtCorr's flux of U.oldTime() is formed in the pressure step from the areas as they stand.
+    // CONTROL BRAE_CONTROL_ACTIVE_BAFFLE_FRACTION_FROZEN=1: the fraction kept where it starts; CONTROL
+    // BRAE_CONTROL_ACTIVE_BAFFLE_AREAS_UNSCALED=1: the fraction moves and the areas stay the mesh's own.
+    std::vector<activeBaffle::Baffle> baffles = activeBaffle::collect(fvp, g, f.U, cyclics);
+    std::vector<std::size_t> baffleSideStart;
+    std::vector<label> baffleSideCells;
+    std::vector<label> baffleWallBnd;
+    DeviceBuffer<label> dBaffleSideCells;
+    DeviceBuffer<scalar> dBaffleSideP;
+    if (!baffles.empty())
+    {
+        const std::string who = "brae interFoam -device: U patch `" + baffles.front().name + "` (" +
+                                baffles.front().type + "): ";
+        // a closure's device boundary arrays are built once (the cyclicACMI refusal above): they would keep the areas
+        // the wall had before the baffle moved
+        if (f.turbulence.on)
+        {
+            throw std::runtime_error(who + "under a turbulence model, whose boundary arrays are built once and would keep "
+                                     "the wall's starting areas. Carried laminar only.");
+        }
+        if (dyn || (f.amr && f.amr->active))
+        {
+            throw std::runtime_error(who + "on a moving or refining mesh; the baffle's starting areas are the static "
+                                     "mesh's. Carried on a static mesh only.");
+        }
+        if (acmi && acmi->scaled())
+        {
+            throw std::runtime_error(who + "beside a cyclicACMI whose scale moves the mesh's areas too; the two are not "
+                                     "composed. Refused.");
+        }
+        if (f.pimple.frozenFlow)
+        {
+            throw std::runtime_error(who + "under frozenFlow, which constructs no UEqn and so never updates the baffle "
+                                     "(interFoam.C); the forces hook that carries the update runs before the frozen "
+                                     "flow's return. Refused.");
+        }
+        if (f.ddtU == DdtScheme::CrankNicolson)
+        {
+            throw std::runtime_error(who + "under CrankNicolson, whose ddtCorr keeps the pair's old corrections across "
+                                     "steps on the areas they were formed on; not carried. Refused.");
+        }
+        // the areas are written into the mesh's own geometry, which this loop reads as `g`
+        if (!mutableMesh || mutableMesh->g != &g)
+        {
+            throw std::runtime_error(who + "the loop was not handed the mesh's geometry to rescale. Refused.");
+        }
+        for (const activeBaffle::Baffle& b : baffles)
+        {
+            baffleSideStart.push_back(baffleSideCells.size());
+            const std::vector<label> side = activeBaffle::sideCells(b, fvp);
+            baffleSideCells.insert(baffleSideCells.end(), side.begin(), side.end());
+            // the wall's first face on the uncoupled boundary layout the device mesh's boundary half has
+            // (deviceMeshGeometryHost)
+            label off = 0;
+            for (label pj = 0; pj < b.wall; ++pj)
+            {
+                if (!isCoupledInterfaceType(fvp[static_cast<std::size_t>(pj)].type))
+                {
+                    off += fvp[static_cast<std::size_t>(pj)].size;
+                }
+            }
+            baffleWallBnd.push_back(off);
+            std::printf("  %s on %s: the open fraction moved at U's first fvMatrix of each time step, and the areas of "
+                        "the wall and of the pair %s/%s split by it (the device geometry refreshed in place)\n",
+                        b.type.c_str(),
+                        b.name.c_str(),
+                        fvp[static_cast<std::size_t>(b.cyclic)].name.c_str(),
+                        fvp[static_cast<std::size_t>(b.nbr)].name.c_str());
+        }
+        dBaffleSideCells.copyFrom(baffleSideCells);
+        baffleUpdate = [&]()
+        {
+            static const bool frozen = std::getenv("BRAE_CONTROL_ACTIVE_BAFFLE_FRACTION_FROZEN") != nullptr;
+            static const bool unscaled = std::getenv("BRAE_CONTROL_ACTIVE_BAFFLE_AREAS_UNSCALED") != nullptr;
+            const long timeIndex = static_cast<long>(f.startTimeIndex) + static_cast<long>(stepIndex);
+            std::vector<scalar> ps;
+            if (pForHooks && pForHooks->size() == static_cast<std::size_t>(m.nCells()))
+            {
+                deviceGatherIndexed(*pForHooks, dBaffleSideCells, dBaffleSideP);
+                ps = dBaffleSideP.host();
+            }
+            else
+            {
+                ps.reserve(baffleSideCells.size());
+                for (const label c : baffleSideCells)
+                {
+                    ps.push_back(f.p[static_cast<std::size_t>(c)]);
+                }
+            }
+            bool moved = false;
+            for (std::size_t k = 0; k < baffles.size(); ++k)
+            {
+                const bool now = activeBaffle::update(baffles[k],
+                                                      timeIndex,
+                                                      stepDeltaT,
+                                                      ps.data() + baffleSideStart[k],
+                                                      fvp,
+                                                      frozen);
+                moved = moved || now;
+                // the writer's open fraction (ActiveBaffleVelocityPatchField::State)
+                auto* ab = dynamic_cast<ActiveBaffleVelocityPatchField*>(
+                    f.U.boundary[static_cast<std::size_t>(baffles[k].wall)].get());
+                ab->state().set = true;
+                ab->state().openFraction = baffles[k].openFraction;
+            }
+            if (!moved || unscaled)
+            {
+                return;
+            }
+            for (const activeBaffle::Baffle& b : baffles)
+            {
+                activeBaffle::setAreas(b, fvp, *mutableMesh->g);
+            }
+            const auto put = [](
+                DeviceBuffer<scalar>& d,
+                std::size_t offset,
+                const std::vector<scalar>& v)
+            {
+                if (v.empty()) return;
+                if (offset + v.size() > d.size())
+                {
+                    throw std::runtime_error("brae interFoam -device: an opening baffle's areas fall outside the device "
+                                             "mesh's arrays");
+                }
+                cudaCheck(cudaMemcpy(d.data() + offset, v.data(), v.size()*sizeof(scalar), cudaMemcpyHostToDevice),
+                          "active baffle areas");
+            };
+            for (std::size_t k = 0; k < baffles.size(); ++k)
+            {
+                const FvPatch& W = fvp[static_cast<std::size_t>(baffles[k].wall)];
+                const std::size_t n = static_cast<std::size_t>(W.size);
+                std::vector<scalar> sx(n), sy(n), sz(n), ms(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    const std::size_t fi = static_cast<std::size_t>(W.start) + i;
+                    sx[i] = g.Sf()[fi].x;
+                    sy[i] = g.Sf()[fi].y;
+                    sz[i] = g.Sf()[fi].z;
+                    ms[i] = g.magSf()[fi];
+                }
+                const std::size_t all = static_cast<std::size_t>(dm.nInternalFaces) +
+                                        static_cast<std::size_t>(baffleWallBnd[k]);
+                put(dm.Sfx, all, sx);
+                put(dm.Sfy, all, sy);
+                put(dm.Sfz, all, sz);
+                put(dm.magSf, all, ms);
+            }
+            dMagSf.copyFrom(magSfAll());
+            refreshDeviceCyclicAreas(dCyc, cyclics, g, fvp);
+            ++meshGeometryEpoch;
         };
     }
 
@@ -5917,6 +6739,11 @@ RunReport runInterFoamDevice(
         stepTime = rep.time + rep.deltaT;
         acmiRescaledThisStep = false;   // once per TIME STEP, not per outer corrector
         stepIndex = s + 1;
+        // advective and acousticWaveTransmissive U patches read field.oldTime().boundaryField()
+        // (advectiveFvPatchField.C:186-191, :275): the patch values as the step starts, which the last corrector's
+        // evaluate left on the host patches (at the first step, the values as read). Taken once a TIME STEP, before
+        // the hook's first update of it (updateAdvectivePatches)
+        keepAdvectiveOldTime(f.U);
         // Time::operator++ moves writeTimeIndex_ with the step's time and deltaT, BEFORE the step -- what
         // the next adjustDeltaT measures from, and under runTime/adjustableRunTime the write flag
         {

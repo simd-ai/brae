@@ -399,6 +399,10 @@ struct PressureStepInput
     // rho's PATCH values, which totalPressure reads -- see updatePressurePatchesFromVelocity. Required
     // when p_rgh carries a totalPressure patch, and refused by name when it is missing there.
     const std::vector<std::vector<scalar>>* rhoBnd = nullptr;
+    // g and ghRef (readGravitationalAcceleration.H, gh.H), which prghPressure, prghTotalPressure, alphaFixedPressure and
+    // phaseHydrostaticPressure read at every assembly -- see updatePrghFamily. Null refuses such a patch.
+    const vector* gravity = nullptr;
+    scalar ghRef = 0;
     // the mixture's LAMINAR nu on every patch -- turbulence->nu(patchi), which a porousBafflePressure
     // reads at the pressure assembly. Null where no patch is one.
     const std::vector<std::vector<scalar>>* nuBnd = nullptr;
@@ -445,6 +449,24 @@ void makeAbsoluteFlux(
     SurfaceScalarField& phi,
     const SurfaceScalarField& meshPhi);
 
+// pEqn.H's assignment `U = HbyA + rAU()*fvc::reconstruct(...)` on U's patches, for the corrector where they are still
+// updated() from the momentum assembly: each patch is handed its cells' velocity, and a fixedValue class that
+// overrides operator= keeps the value it forms from them (fvPatchField::assignFromCellsWhileUpdated); every other
+// class ignores it.
+void assignPatchesFromCellsWhileUpdated(
+    GeometricField<vector>& U,
+    const std::vector<FvPatch>& patches);
+
+// The flow-rate outlets' and flowRateInletVelocity's extrapolated profile's updateCoeffs
+// (ScaledProfileVelocityPatchField::updateFromCells): each patch's cells' velocity as U.internal holds it, rho's patch
+// values for a mass rate, and the matched outlets' rate off their inlet patch's stored value. Called where OpenFOAM runs
+// U's updateCoeffs on a patch that reads its cells: the momentum assembly, and each corrector's
+// U.correctBoundaryConditions() except where the patch is still updated().
+void updateScaledProfilePatches(
+    GeometricField<vector>& U,
+    const std::vector<std::vector<scalar>>& rhoBnd,
+    const std::vector<FvPatch>& patches);
+
 // U.correctBoundaryConditions() FOR THE FLUX-CONDITIONAL VELOCITY PATCHES, which evaluateBoundary()
 // alone does not resolve. pressureInletOutletVelocity is a directionMixed: OpenFOAM's evaluate() leaves
 // the patch value at patchInternalField on an outflow face and at its normal component on an inflow
@@ -474,6 +496,29 @@ void updatePressurePatchesFromVelocity(
     GeometricField<scalar>& p_rgh,
     const GeometricField<vector>& U,
     const std::vector<std::vector<scalar>>* rhoBnd,
+    const std::vector<FvPatch>& patches);
+
+// syringePressure's and plenumPressure's updateCoeffs on p_rgh in the same constructor: their state advanced on phi's
+// patch values as they stand (volumetric in interFoam) and, for the plenum, U's (syringePressureFvPatchScalarField.C:
+// 187-228, plenumPressureFvPatchScalarField.C:179-301). The clock is the step's (setPressureFamilyClock).
+void updatePressureFamilyState(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<FvPatch>& patches);
+
+// U10's p_rgh conditions in the same constructor: prghPressure's, prghTotalPressure's and alphaFixedPressure's p_rgh
+// from rho's patch values, phi's and U's as they stand, g and ghRef (prghPressureFvPatchScalarField.C:136-162,
+// prghTotalPressureFvPatchScalarField.C:142-179, alphaFixedPressureFvPatchScalarField.C:133-148), and
+// phaseHydrostaticPressure's blend from the phase fraction it was told (phaseHydrostaticPressureFvPatchScalarField.C:
+// 130-153)
+void updatePrghFamily(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<std::vector<scalar>>* rhoBnd,
+    const vector* gravity,
+    scalar ghRef,
     const std::vector<FvPatch>& patches);
 
 // One pass of pEqn.H. p_rgh, U and phi are all updated in place; `p` is (re)built at the end.

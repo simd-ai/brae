@@ -430,7 +430,8 @@ void solveScalarEqn(
     // this field's own solver: the case's smoothSolver, or BiCGStab
     bool gs,
     DeviceSolverPerf* perfOut,
-    DeviceCyclic* cyc)
+    DeviceCyclic* cyc,
+    const DeviceBuffer<label>* manipMask)
 {
     const int nC  = dm.nCells;
     const int nIf = dm.nInternalFaces;
@@ -458,6 +459,15 @@ void solveScalarEqn(
     };
     applySetValues(fvoMask, fvoVal);
     applySetValues(wallMask, wallVal);
+    // fixedInternalValue: its values are the field's, which on a cell the wall function also claims already hold the wall
+    // function's value (written into the field before the assembly), so the order between the two moves nothing
+    if (manipMask && manipMask->size() == static_cast<std::size_t>(nC))
+    {
+        // a copy: deviceSetValues writes the field from the values
+        DeviceBuffer<scalar> held;
+        deviceCopy(held, field);
+        applySetValues(manipMask, &held);
+    }
 
     // Fold the boundary coefficients in exactly as fvMatrix::solve does, then solve. BiCGStab, not PCG:
     // upwind convection makes upper != lower, so the matrix is asymmetric and a symmetric solver would

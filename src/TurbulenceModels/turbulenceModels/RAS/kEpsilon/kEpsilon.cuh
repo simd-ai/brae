@@ -149,6 +149,10 @@ struct KEpsilonInput
     // 0/nut's boundaryField types. Null -> all nutk, which is what this closure computed for every
     // wall-function face regardless of what the case named.
     const DeviceBuffer<label>*  nutWfKindBnd   = nullptr;
+    // nutkWallFunction / nutUWallFunction's blender and binomial exponent per boundary face (wallFunctionBlenders, WallBlend
+    // codes; -1 off such a patch); null when every face runs the default, stepwise
+    const DeviceBuffer<label>*  nutWfBlendBnd  = nullptr;
+    const DeviceBuffer<scalar>* nutWfBlendNBnd = nullptr;
 
     // --- velocity, for the production term and the wall functions ---
     const DeviceBuffer<scalar>* Ux = nullptr;

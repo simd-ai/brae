@@ -12,6 +12,7 @@
 #include "device_buffer.cuh"
 #include "device_boundary.cuh"   // DeviceVectorBoundary (SST nut boundary)
 #include "komega_sst_coeffs.cuh"
+#include "nut_wall_function.cuh"   // AtmNutkWall, the walls' atmNutkWallFunction entries
 
 namespace brae {
 
@@ -98,7 +99,7 @@ void deviceOmegaReaction(const DeviceBuffer<scalar>& V, const DeviceBuffer<scala
 void deviceWallOmegaG0(const DeviceWallData& w, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& Ux,
                        const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz, scalar nu,
                        DeviceBuffer<scalar>& omega0, DeviceBuffer<scalar>& G0, const KOmegaSSTCoeffs& co, int nutWall = 0,
-                       scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction (rough) for the G0 wall nut
+                       AtmNutkWall atm = {},   // atmNutkWallFunction (rough) on the walls for the G0 wall nut, when on
                        const DeviceBuffer<scalar>* nuFace = nullptr,   // compressible: nu = mu_b/rho_b per WALL face
                        // The STORED wall nut in WALL-face order, as omegaWallFunction reads it
                        // (omegaWallFunctionFvPatchScalarField.C:199-200). Null keeps the

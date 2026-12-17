@@ -16,12 +16,17 @@
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
 #include <filesystem>
+#include <map>
+#include <memory>
+#include <utility>
 
 namespace brae {
 
@@ -101,12 +106,42 @@ inline bool skipToSemicolon(TokenStream& ts, int initialDepth = 0)
     return false;
 }
 
+// outletMappedUniformInlet's history on one outlet (outletMappedUniformInletFvPatchField.H: mapTimes_[i], mapFields_[i]):
+// the (time, value) pairs updateCoeffs appends and consumes (.C:326-334, 378-401) and write() writes (.C:447-454). The
+// state outlives the field object brae builds from a file, so it lives here, one per process under its patch and outlet
+// name: the factory seeds it from the file's mapField and mapTime, the solver's update advances it
+// (mapped::outletMappedDelayed) and the writer writes it
+struct OutletMapHistory
+{
+    std::vector<scalar> time;
+    std::vector<vector> field;
+};
+inline std::map<std::string, OutletMapHistory>& outletMapHistories()
+{
+    static std::map<std::string, OutletMapHistory> histories;
+    return histories;
+}
+inline std::string outletMapKey(
+    const std::string& patch,
+    const std::string& outlet)
+{
+    return patch + "/" + outlet;
+}
+
 template <typename T>
 struct PatchFieldData
 {
     std::string    name;
     std::string    type;
     bool           hasValue     = false;
+    // kLowReWallFunction's own entries, OpenFOAM's defaults when absent (kLowReWallFunctionFvPatchScalarField.C:91-102)
+    scalar         kLowReCeps2 = scalar(1.9);
+    scalar         kLowReCk = scalar(-0.416);
+    scalar         kLowReBk = scalar(8.366);
+    scalar         kLowReC = scalar(11.0);
+    // nutTabulatedWallFunction's uPlusTable, the name of a uniformInterpolationTable in constant/ (MUST_READ word,
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:149)
+    std::string    uPlusTable;
     // uniformFixedValue whose uniformValue is a Function1 (table / polynomial / coded / expression)
     // rather than a constant. brae cannot evaluate those, and the danger is that the entry ALSO carries a
     // stale `value` from an overridden fixedValue entry, so the field silently takes that constant
@@ -120,12 +155,29 @@ struct PatchFieldData
     bool           hasPatchExpr = false;
     Function1      p0Function1;              // uniformTotalPressure p0(t); empty unless hasP0Function1
     bool           hasP0Function1 = false;
+    // uniformFixedValue's scalar `uniformValue table ((t v) ...)`, kept for a driver that evaluates it at every
+    // updateCoeffs (uniformFixedValueFvPatchField.C:171-182) and for the writer to echo. unsupportedFunction1 stays
+    // "table" beside it, so the factory still refuses it on every driver that does not claim it.
+    Function1      uniformValueTable;
+    bool           hasUniformValueTable = false;
     // pressureInletOutletVelocity's optional `tangentialVelocity`, read as OpenFOAM reads it:
     // vectorField("tangentialVelocity", dict, p.size()) (pressureInletOutletVelocityFvPatchVectorField.C:90),
     // `uniform`, `nonuniform` or `$internalField`. OpenFOAM turns it into refValue = tv - n*(n & tv) once,
-    // at construction (:130-136). The shared factory still REFUSES the entry: only a solver that claims it
-    // and hands it to the patch field (interFoam, claimTangentialVelocity) runs it.
+    // at construction (:130-136). The shared factory builds it for a driver that carries the directionMixed
+    // refValue (carriesRotatingPiov) and refuses it on every other; interFoam claims it before the factory
+    // (claimTangentialVelocity).
     bool           hasTangentialVelocity = false;
+    // freestream's `freestreamBC` sub-dictionary: the condition OpenFOAM builds in place of freestreamValue when that is
+    // absent (freestreamFvPatchField.C:59-82, fvPatchField::New on the patch with dict.subDict("freestreamBC")) and
+    // evaluates at every updateCoeffs (:174-181). Read as a patch entry of its own on the same patch (readPatchEntry), so
+    // the factory builds it as it builds any condition. With freestreamValue present OpenFOAM never reads it (:59-71): an
+    // entry that cannot be read is kept as freestreamBCError and refused only where the free stream comes from it
+    bool           hasFreestreamBC = false;
+    std::shared_ptr<PatchFieldData<T>> freestreamBC;
+    std::string    freestreamBCError;
+    // the sub-dictionary of the patch's entry this entry is ("freestreamBC" for the one above), empty for a patch's own
+    // entry: what echoes the entry's inputs from sourcePath reads boundaryField/<name>/<subDictKey>
+    std::string    subDictKey;
     bool           tvUniform = false;
     T              tvUniformValue{};
     std::vector<T> tvValues;
@@ -162,8 +214,8 @@ struct PatchFieldData
     // ...and the VISCOUS/INERTIAL SUBLAYER BLENDING those four wall functions also read from the patch
     // dictionary (wallFunctionBlenders.C:59-82: `blending`, one of stepwise/max/binomial/exponential/
     // tanh, and `n`, the binomial exponent). The default is per wall function, not global -- STEPWISE
-    // for nutk/nutU/epsilon, BINOMIAL with n = 2 for omega -- and brae implements each one's default
-    // and nothing else, so anything else on the patch is REFUSED by name at the end of the entry.
+    // for nutk/nutU/epsilon, BINOMIAL with n = 2 for omega. The factory checks and resolves both
+    // (resolveWallBlender, fv_patch_field.cuh).
     std::string    wfBlending;                 // the `blending` word as written, empty when absent
     scalar         wfBlendN = 0.0;
     bool           hasWfBlendN = false;
@@ -185,6 +237,22 @@ struct PatchFieldData
     scalar         roughCsUniformValue = 0;
     std::vector<scalar> roughCsValues;
     std::string    roughFormError;
+    // nutURoughWallFunction's three roughness entries, each `dict.get<scalar>` (MUST_READ,
+    // nutURoughWallFunctionFvPatchScalarField.C:277-279), and atmNutWallFunction's z0Min (getCheckOrDefault SMALL, >= 0,
+    // atmNutWallFunctionFvPatchScalarField.C:165-172). The has* flags let the factory refuse a missing one by name.
+    bool           hasRoughnessHeight = false;
+    scalar         roughnessHeight = 0;
+    bool           hasRoughnessConstant = false;
+    scalar         roughnessConstant = 0;
+    bool           hasRoughnessFactor = false;
+    scalar         roughnessFactor = 0;
+    bool           hasZ0Min = false;
+    scalar         z0Min = 0;
+    // Whether the entry named `tolerance` and `boundNut` at all: nutURoughWallFunction's tolerance defaults to 1e-4 (.C:281)
+    // where nutUSpalding's is 0.01, and atmNutUWallFunction's boundNut to true (atmNutUWallFunctionFvPatchScalarField.C:152)
+    // where atmNutk's is false, so the reader's one default cannot stand for both
+    bool           hasNutTolerance = false;
+    bool           hasAtmBoundNut = false;
     bool           vfUniform        = false;
     scalar         vfUniformValue   = 0;
     std::vector<scalar> vfValues;
@@ -218,6 +286,11 @@ struct PatchFieldData
     // (alphatWallFunctionFvPatchScalarField.C: dict.getOrDefault<scalar>("Prt", 0.85)) and is NOT the
     // turbulence model's own Prt, whose default is 1.0. Two different numbers in the same case.
     scalar         Prt          = 0.85;
+    // convectiveHeatTransfer's plate length, a required scalar (convectiveHeatTransferFvPatchScalarField.C:77,
+    // `L_(dict.get<scalar>("L"))`); kept for the drivers that carry the condition and for the writer, which must echo it
+    // (:163-168) or neither OpenFOAM nor brae restarts from the written field
+    scalar         convectiveL  = 0;
+    bool           hasConvectiveL = false;
     // totalPressure: OF picks its formula from these. psi "none" (the default) -> the low-speed form
     // p0 - 0.5*rho*neg(phi)*|U|^2; a NAMED psi -> the isentropic high-speed form with gamma, which brae
     // does not implement. Recorded so it can be refused by name instead of silently running low-speed.
@@ -245,6 +318,13 @@ struct PatchFieldData
     std::vector<std::pair<scalar, scalar>> fanCurveValues;
     std::string    fanCurveOutOfBounds, fanCurveInterpolation;
     std::string    advFieldName;
+    // acousticWaveTransmissive's `advectiveSpeed`, the constant speed its advectionSpeed() returns
+    // (acousticWaveTransmissiveFvPatchField.C:73, `dict.get<scalar>("advectiveSpeed")`: required)
+    bool           hasAdvSpeed  = false;
+    scalar         advSpeed     = 0;
+    // `gamma` was in the dictionary: waveTransmissive requires it (waveTransmissiveFvPatchField.C:77,
+    // `dict.get<scalar>("gamma")`), where gammaTP's default 1 would stand in for the case's gas
+    bool           gammaGiven   = false;
     bool           hasAdvFieldInf = false;
     scalar         advFieldInf  = 0;
     scalar         advLInf      = -1.0e300;
@@ -278,10 +358,38 @@ struct PatchFieldData
     // cannot be read as a constant by a consumer that only knows flowRate.
     Function1      flowRateFunction1;
     scalar         rhoInlet     = -1.0;   // OF default -VGREAT ("not given")
+    // flowRateOutletVelocity's `rhoOutlet`, the fallback density where no rho is registered (OF default -VGREAT, "not
+    // given": flowRateOutletVelocityFvPatchVectorField.C:62); its rate keys and `rho` are flowRateInletVelocity's slots
+    scalar         rhoOutlet    = -1.0;
+    // matchedFlowRateOutletVelocity: `inletPatch` (MUST_READ) and `volumetric` (default true)
+    // (matchedFlowRateOutletVelocityFvPatchVectorField.C:59-61)
+    std::string    inletPatchName;
+    bool           matchedVolumetric = true;
     // variableHeightFlowRateInletVelocity: `flowRate` (a Function1) and `alpha`, the phase field's name
     // (variableHeightFlowRateInletVelocityFvPatchVectorField.C:57-58, both mandatory)
     bool           hasVhFlowRate = false;
     Function1      vhFlowRateFunction1;
+    // pressureDirectedInletVelocity / pressureDirectedInletOutletVelocity: `inletDirection`, a vectorField OpenFOAM
+    // reads at the patch's size (pressureDirectedInletVelocityFvPatchVectorField.C:85,
+    // pressureDirectedInletOutletVelocityFvPatchVectorField.C:85). Not normalised: the velocity is
+    // inletDir*phi/((n & inletDir)*magSf), so its length cancels.
+    bool           hasInletDirection = false;
+    bool           inletDirectionUniform = true;
+    vector         inletDirectionUniformValue{0, 0, 0};
+    std::vector<vector> inletDirectionValues;
+    // a form the reader did not parse (a bare `(a b c)`, which Field's constructor refuses on a patch with faces,
+    // Field.C:254-259, or a word): the claim refuses it by name
+    std::string    inletDirectionForm;
+    // the geometric velocity inlets (swirlInletVelocity, cylindricalInletVelocity, swirlFlowRateInletVelocity): `origin`
+    // (cylindrical's old name `centre`) and `axis` as `(x y z)`, and their scalar Function1s by key -- axialVelocity,
+    // radialVelocity, tangentialVelocity, rpm, flowRate -- as `constant <v>`, a bare value, `table (...)` or
+    // `polynomial (...)`; any other form's first word under geomF1Unparsed, which the claim refuses by name
+    bool           hasGeomOrigin = false;
+    vector         geomOrigin{0, 0, 0};
+    bool           hasGeomAxis = false;
+    vector         geomAxis{0, 0, 0};
+    std::map<std::string, Function1>   geomF1;
+    std::map<std::string, std::string> geomF1Unparsed;
     // rotatingWallVelocity: origin, axis and a constant omega
     vector         rwOrigin{0, 0, 0};
     vector         rwAxis{0, 0, 0};
@@ -325,9 +433,38 @@ struct PatchFieldData
     std::string    fanMode;
     bool           fanNonDimensional = false;
     std::string    fanUnsupported;
+    // swirlFanVelocity (swirlFanVelocityFvPatchField.C:144-176): the names of phi, p and rho (getOrDefault), origin (a
+    // vector, defaulting to the patch's area-weighted centre), rpm (a Function1 of time, read on the owner side), fanEff
+    // (1), rEff, rInner, rOuter (0) and useRealRadius (false); and fixedJump's vector `jump` (MUST_READ on the owner side,
+    // fixedJumpFvPatchField.C:83-88), `uniform` or a `nonuniform` list. rpm is read as `constant <v>`, a bare value, an
+    // inline `table` or `polynomial`; anything else, and fixedJump's relax/jump0/minJump, is named in swirlUnsupported and
+    // refused where the patch is built.
+    std::string    swirlPName = "p";
+    std::string    swirlPhiName = "phi";
+    std::string    swirlRhoName = "rho";
+    vector         swirlOrigin{0, 0, 0};
+    bool           hasSwirlOrigin = false;
+    Function1      swirlRpm;
+    bool           hasSwirlRpm = false;
+    scalar         swirlFanEff = 1;
+    scalar         swirlREff = 0;
+    scalar         swirlRInner = 0;
+    scalar         swirlROuter = 0;
+    bool           swirlUseRealRadius = false;
+    bool           hasSwirlJump = false;
+    bool           swirlJumpUniform = true;
+    vector         swirlJumpUniformValue{0, 0, 0};
+    std::vector<vector> swirlJumpValues;
+    std::string    swirlUnsupported;
     bool           hasPrghP     = false;
     scalar         prghP        = 0.0;
     std::string    prghPUnsupported;
+    // the first word of `p` (uniform, nonuniform, constant, a number, ...), and its nonuniform list: prghPressure and
+    // alphaFixedPressure read p as a scalarField, which takes the two keywords only (Field.C:214-267)
+    std::string    prghPForm;
+    bool           prghPListUniform = false;
+    T              prghPListUniformValue{};
+    std::vector<T> prghPList;
     bool           extrapolateProfile = false;
     scalar         mixingLength = 0;
     // turbulentMixingLengthDissipationRateInlet's OWN `Cmu` (turbulentMixingLengthDissipationRateInlet-
@@ -352,6 +489,18 @@ struct PatchFieldData
     bool                hasMapData = false;
     std::vector<vector> mapPoints;
     std::vector<T>      mapValues;
+    // ...and with more than one boundaryData time (MappedFile.C:520, every numeric directory a sample time), on a field a
+    // driver interpolates in time (timeVaryingMappedTableFields): the times ascending, each one's sample values, and the
+    // run's start time, the field file's own directory. Empty with one time, where mapValues is the whole profile.
+    std::vector<scalar>         mapTimes;
+    std::vector<std::vector<T>> mapTimeValues;
+    scalar                      mapStartTime = 0;
+    // ...and `setAverage` (MappedFile.C:47): each boundaryData values file then carries its average after the list
+    // (rawIOField read MUST_READ, MappedFile.C:370-374, rawIOField.C:37-48), the earliest time's in mapAverage and every
+    // table time's in mapTimeAverages
+    bool                        mapSetAverage = false;
+    T                           mapAverage{};
+    std::vector<T>              mapTimeAverages;
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: log-law ABL profile params (the BC evaluates the profile per
     // face from Cf). u* = kappa*|Uref|/ln((Zref+z0)/z0); U(z)=(u*/kappa)ln((z-d+z0)/z0)*flowDir; k=u*^2/sqrt(Cmu);
     // eps=u*^3/(kappa(z-d+z0)); omega=u*/(sqrt(Cmu)kappa(z-d+z0)); z = Cf.zDir.
@@ -377,7 +526,14 @@ struct PatchFieldData
     // make sqrt(C1*log(..)+C2) exactly 1, which is the only profile brae computed before these were
     // parsed -- a case setting either got the default silently.
     scalar ablC1 = 0.0, ablC2 = 1.0;
-    bool   atmBoundNut = true;   // atmNutkWallFunction boundNut option (clamp nut>=0); z0 is stored in ablZ0.
+    // atmNutkWallFunction's boundNut (clamp nut >= 0); z0 is stored in ablZ0. FALSE when the entry is absent: the
+    // dictionary constructor's getOrDefault (atmNutkWallFunctionFvPatchScalarField.C:160). Only the (patch, internal
+    // field) constructor starts at true (.C:133), and no case file reaches that one. This was true, so a case that
+    // left boundNut out had its negative wall nut clipped to 0 where OpenFOAM keeps it.
+    bool   atmBoundNut = false;
+    // whether the entry named z0: atmNutkWallFunction's roughness has no default (PatchFunction1::New(p.patch(), "z0", dict),
+    // atmNutkWallFunctionFvPatchScalarField.C:161), so the entry is refused without it and ablZ0's 0.1 never stands in
+    bool   hasAblZ0 = false;
     // nutUSpaldingWallFunction's Newton controls, OpenFOAM's defaults when the entry is absent
     // (nutUSpaldingWallFunctionFvPatchScalarField.C:256-257, getOrDefault maxIter 10, tolerance 0.01). Recorded on every entry
     // that carries them; only the Spalding patch reads them. brae used to stop every Newton at these defaults whatever the case
@@ -389,6 +545,96 @@ struct PatchFieldData
     // log form to the VISCOUS one AND drops that face's wall production entirely -- see kEpsilon_cpp.
     bool   epsLowRe = false;
     vector ablFlowDir{1, 0, 0}, ablZDir{0, 0, 1};
+    // whether an atmBoundaryLayerInlet* entry named each of the profile's entries. atmBoundaryLayer's dictionary
+    // constructor reads all six with no default (atmBoundaryLayer.C:75-80: Function1::New for flowDir, zDir, Uref and Zref,
+    // PatchFunction1::New for z0 and d), so OpenFOAM stops at the read without one; the defaults above never stand in.
+    bool   hasAblFlowDir = false;
+    bool   hasAblZDir = false;
+    bool   hasAblUref = false;
+    bool   hasAblZref = false;
+    bool   hasAblD = false;
+    // THE GENERIC FAMILY (unit U14). uniformFixedGradient, uniformInletOutlet, uniformMixed and scaledFixedValue with
+    // their Function1s in a constant form ARE fixedGradient, inletOutlet, mixed and fixedValue: each one's updateCoeffs
+    // sets its base class's coefficients from the Function1 at the current time and calls the base's
+    // (uniformFixedGradientFvPatchField.C:145-166, uniformInletOutletFvPatchField.C:154-176,
+    // uniformMixedFvPatchField.C:199-243, scaledFixedValueFvPatchField.C:160-178), so a constant gives the base class
+    // exactly, at every time. The reader reads them into the base class's slots and gives the entry the base's type
+    // (finishGenericEntry); genericType keeps the case's own name for the writers. A form that varies in time or along
+    // the patch (table, polynomial, sine, ...) is named in unsupportedFunction1 and the factory refuses it.
+    std::string    genericType;
+    // scaledFixedValue's `scale` (a constant PatchFunction1<scalar>) and its `refValue` sub-dictionary's own type and
+    // value (scaledFixedValueFvPatchField.C:65-66)
+    bool           hasScale = false;
+    scalar         scale = 1;
+    std::string    scaledRefType;
+    bool           hasScaledRef = false;
+    bool           scaledRefUniform = false;
+    T              scaledRefUniformValue{};
+    std::vector<T> scaledRefValues;
+    // fixedProfile (fixedProfileFvPatchField.C:72-88): `profile`, a Function1<Type> of the face centre's distance
+    // (dir & Cf) - origin, read as `table ((x v) ...)` or `polynomial ((c e) ...)` (a vector's coefficients and
+    // exponents each a vector, PolynomialEntry.C:147-160 per component); `direction` and `origin`. The factory
+    // evaluates it on the patch's face centres; any other form is named in unsupportedFunction1
+    bool           hasProfile = false;
+    bool           profileIsPolynomial = false;
+    std::vector<std::pair<scalar, T>> profileTable;
+    std::vector<std::pair<T, T>>      profilePolynomial;
+    bool           hasProfileDirection = false;
+    vector         profileDirection{0, 0, 0};
+    bool           hasProfileOrigin = false;
+    scalar         profileOrigin = 0;
+    // uniformMixed's three entries, as read (the writer echoes them under their own keys); finishGenericEntry fills the
+    // mixed slots from them
+    bool           hasUmValue = false;
+    bool           hasUmGradient = false;
+    bool           hasUmFraction = false;
+    // THE WALL VELOCITIES OF UNIT U12 (half B). translatingWallVelocity's `U`, a Function1<vector> of time
+    // (translatingWallVelocityFvPatchVectorField.C:56, Function1<vector>::New("U", dict)), read in its constant forms
+    // (`constant (x y z)` or the bare vector); any other form is named in twUForm and refused by the factory
+    bool           hasTwU = false;
+    vector         twU{0, 0, 0};
+    std::string    twUForm;
+    // fixedNormalSlip's `fixedValue`, a MUST_READ Field<Type> (fixedNormalSlipFvPatchField.C:71); partialSlip's
+    // `refValue` is the hasRefValue slots above (partialSlipFvPatchField.C:73, :79-80, LAZY_READ, zero when absent)
+    bool           hasFnsValue = false;
+    bool           fnsUniform = false;
+    T              fnsUniformValue{};
+    std::vector<T> fnsValues;
+    // `writeValue` (partialSlipFvPatchField.C:75, fixedNormalSlipFvPatchField.C:72, getOrDefault false)
+    bool           slipWriteValue = false;
+    // rotatingPressureInletOutletVelocity's `omega`, a Function1<vector> of time evaluated once, at construction
+    // (rotatingPressureInletOutletVelocityFvPatchVectorField.C:39, :92-94), read in its constant forms; any other form is
+    // named in rpOmegaForm and refused where the patch is claimed
+    bool           hasRpOmega = false;
+    vector         rpOmega{0, 0, 0};
+    std::string    rpOmegaForm;
+    // fixedNormalInletOutletVelocity: `fixTangentialInflow` (dict.lookup, a Switch, mandatory:
+    // fixedNormalInletOutletVelocityFvPatchVectorField.C:68) as read and as written back, and the `normalVelocity`
+    // sub-dictionary's condition (fvPatchVectorField::New, :69-72): its type, its value, and the first other key it holds
+    bool           hasFniovTangential = false;
+    bool           fniovTangential = false;
+    std::string    fniovTangentialToken;
+    bool           hasFniovNormal = false;
+    std::string    fniovNormalType;
+    bool           hasFniovNormalValue = false;
+    bool           fniovNormalUniform = false;
+    T              fniovNormalUniformValue{};
+    std::vector<T> fniovNormalValues;
+    std::string    fniovNormalOther;
+    // directionMixed's symmTensor valueFraction (directionMixedFvPatchField.C:84, `valueFraction_("valueFraction", dict,
+    // p.size())`): read into its own slot, not the scalar mixed fraction's
+    bool                    hasDmVf = false;
+    bool                    dmVfUniform = true;
+    symmTensor              dmVfUniformValue{};
+    std::vector<symmTensor> dmVfValues;
+    // fixedMean's and fixedMeanOutletInlet's `meanValue`, a Function1<Type> OpenFOAM requires (fixedMeanFvPatchField.C:54,
+    // fixedMeanOutletInletFvPatchField.C:55). The constant forms, a bare value or `constant <value>`, are held;
+    // meanValueForm names any other (a table, a sine, a sub-dictionary) for the refusal of the driver that would update it.
+    bool           hasMeanValue = false;
+    T              meanValue{};
+    std::string    meanValueForm;
+    // copiedFixedValue's `sourceFieldName` (copiedFixedValueFvPatchScalarField.C:54, mandatory)
+    std::string    sourceFieldName;
 };
 
 template <typename T>
@@ -467,7 +713,7 @@ template <>
 inline scalar readBareFoamValue<scalar>(TokenStream& ts, const std::string& first)
 {
     (void)ts;
-    return static_cast<scalar>(std::strtod(first.c_str(), nullptr));
+    return static_cast<scalar>(foamRoundUnderflow(std::strtod(first.c_str(), nullptr)));
 }
 
 template <>
@@ -497,6 +743,418 @@ inline symmTensor readBareFoamValue<symmTensor>(TokenStream& ts, const std::stri
     t.zz = ts.nextScalar();
     ts.expect(")");
     return t;
+}
+
+// fan's operating mode as its dictionary constructor resolves it (fanFvPatchField.C:82-110): `mode`, velocity by
+// default; when that is velocity (given or by default) the older switches apply in order, `nonDimensional` making it
+// nonDimensional and then `uniformJump` making it uniformVelocity, so both on end in uniformVelocity. Any other mode is
+// returned as written, for the factory to refuse by name
+template <typename T>
+inline std::string fanOperatingMode(const PatchFieldData<T>& p)
+{
+    std::string mode = p.fanMode.empty() ? std::string("velocity") : p.fanMode;
+    if (mode == "velocity")
+    {
+        if (p.fanNonDimensional)
+        {
+            mode = "nonDimensional";
+        }
+        if (p.uniformJump)
+        {
+            mode = "uniformVelocity";
+        }
+    }
+    return mode;
+}
+
+// One of swirlFanVelocity's entries (PatchFieldData::swirl*), `key` already taken: the names getOrDefault reads, origin,
+// the scalars, useRealRadius, rpm as Function1<scalar>::New's inline forms (Function1New.C: `constant <v>`, a bare value,
+// `table ((t v) ...)`, `polynomial ((c e) ...)`), and fixedJump's vector `jump`. fixedJump's relax, jump0 and minJump
+// (fixedJumpFvPatchField.C:79-91), and any other rpm form, are named in swirlUnsupported.
+template <typename T>
+inline void readSwirlFanEntry(
+    TokenStream& ts,
+    const std::string& key,
+    PatchFieldData<T>& p)
+{
+    if (key == "p" || key == "phi" || key == "rho")
+    {
+        const std::string w = ts.next();
+        ts.expect(";");
+        if (key == "p")
+        {
+            p.swirlPName = w;
+        }
+        else if (key == "phi")
+        {
+            p.swirlPhiName = w;
+        }
+        else
+        {
+            p.swirlRhoName = w;
+        }
+    }
+    else if (key == "origin")
+    {
+        ts.expect("(");
+        p.swirlOrigin = readBareFoamValue<vector>(ts, "(");
+        ts.expect(";");
+        p.hasSwirlOrigin = true;
+    }
+    else if (key == "fanEff" || key == "rEff" || key == "rInner" || key == "rOuter")
+    {
+        const scalar v = ts.nextScalar();
+        ts.expect(";");
+        if (key == "fanEff")
+        {
+            p.swirlFanEff = v;
+        }
+        else if (key == "rEff")
+        {
+            p.swirlREff = v;
+        }
+        else if (key == "rInner")
+        {
+            p.swirlRInner = v;
+        }
+        else
+        {
+            p.swirlROuter = v;
+        }
+    }
+    else if (key == "useRealRadius")
+    {
+        p.swirlUseRealRadius = ofSwitchToken(ts.next(), "useRealRadius");
+        ts.expect(";");
+    }
+    else if (key == "rpm")
+    {
+        std::string w = ts.next();
+        if (w == "constant")
+        {
+            w = ts.next();
+        }
+        if (isFoamNumber(w))
+        {
+            p.swirlRpm = Function1::constant(foamReadScalar(w));
+            p.hasSwirlRpm = true;
+            ts.expect(";");
+        }
+        else if ((w == "table" || w == "polynomial") && ts.peek() != ";")
+        {
+            if (ts.peek() != "(")
+            {
+                ts.next();   // a leading count
+            }
+            ts.expect("(");
+            std::vector<std::pair<scalar, scalar>> pts;
+            while (ts.peek() != ")")
+            {
+                ts.expect("(");
+                const scalar a = ts.nextScalar();
+                const scalar b = ts.nextScalar();
+                ts.expect(")");
+                pts.emplace_back(a, b);
+            }
+            ts.expect(")");
+            ts.expect(";");
+            p.swirlRpm = (w == "table") ? Function1::table(std::move(pts)) : Function1::polynomial(std::move(pts));
+            p.hasSwirlRpm = true;
+        }
+        else
+        {
+            p.swirlUnsupported = "`rpm " + w + " ...`, a Function1 other than a constant, an inline table or a polynomial";
+            if (!skipToSemicolon(ts))
+            {
+                ts.expect(";");
+            }
+        }
+    }
+    else if (key == "jump")
+    {
+        if (ts.peek() != "uniform" && ts.peek() != "nonuniform")
+        {
+            p.swirlUnsupported = "a `jump` that is neither `uniform <vector>` nor a `nonuniform` list";
+            if (!skipToSemicolon(ts))
+            {
+                ts.expect(";");
+            }
+            return;
+        }
+        readUniformOrList(ts, p.swirlJumpUniform, p.swirlJumpUniformValue, p.swirlJumpValues);
+        ts.expect(";");
+        p.hasSwirlJump = true;
+    }
+    else
+    {
+        // relax, jump0, minJump
+        p.swirlUnsupported = "`" + key + "`, fixedJump's relaxation or floor of the jump (fixedJumpFvPatchField.C:79-91, "
+                             ":136-213), which is not ported";
+        if (!skipToSemicolon(ts))
+        {
+            ts.expect(";");
+        }
+    }
+}
+
+// A generic-family (U14) Function1 or PatchFunction1 entry in a form constant in time and along the patch:
+// `constant <v>`, `uniform <v>` or a bare <v> (Function1New.C:41-62 and makeFunction1s.C:54, Uniform; PatchFunction1New.C
+// :76-113), and for a PatchFunction1 `nonuniform List<..> N (...)` too (ConstantField, PatchFunction1New.C:100-113).
+// Any other form (table, polynomial, sine, square, csvFile, a dictionary) varies, so it is named in `unsupported` for
+// the factory to refuse and its tokens are skipped. True: the value was read and its ';' is next. False: skipped, and
+// a ';' may follow (the patch loop skips a lone ';').
+template <typename V>
+inline bool readGenericConstant(
+    TokenStream&       ts,
+    const std::string& key,
+    bool               patchFunction1,
+    bool&              uniform,
+    V&                 uniformValue,
+    std::vector<V>&    values,
+    std::string&       unsupported)
+{
+    const std::string m = ts.peek();
+    if (m == "constant" || m == "uniform")
+    {
+        ts.next();
+        uniform = true;
+        uniformValue = readFoamValue<V>(ts);
+        return true;
+    }
+    if (m == "(" || isFoamNumber(m))
+    {
+        ts.next();
+        uniform = true;
+        uniformValue = readBareFoamValue<V>(ts, m);
+        return true;
+    }
+    if (m == "nonuniform" && patchFunction1)
+    {
+        readUniformOrList(ts, uniform, uniformValue, values);
+        return true;
+    }
+    if (unsupported.empty())
+    {
+        unsupported = key + " " + (m == "{" ? std::string("(a dictionary)") : m);
+    }
+    skipToSemicolon(ts, 0);
+    return false;
+}
+
+// One term of a polynomial Function1 of a vector: `((c c c) (e e e))`, the coefficient and the exponent per component
+// (PolynomialEntry.C:76-89 reads a List<Tuple2<Type, Type>>; :147-160 evaluates cmptMultiply(coeff, pow(x, exp)) per
+// component). A scalar's term is `(c e)`.
+template <typename V>
+inline std::pair<V, V> readPolynomialTerm(TokenStream& ts)
+{
+    ts.expect("(");
+    const V c = readFoamValue<V>(ts);
+    const V e = readFoamValue<V>(ts);
+    ts.expect(")");
+    return {c, e};
+}
+
+// fixedProfile's `profile` (Function1<Type>::New, fixedProfileFvPatchField.C:73): `table ((x v) ...)` (TableBase, a
+// list of (x value) pairs, `N (...)` or `(...)`) or `polynomial ((c e) ...)`. Every other form is named in
+// unsupportedFunction1 and skipped. True: read, its ';' next.
+template <typename T>
+inline bool readProfileFunction1(TokenStream& ts, PatchFieldData<T>& p)
+{
+    const std::string m = ts.peek();
+    if (m == "table" || m == "polynomial")
+    {
+        ts.next();
+        if (ts.peek() == ";")
+        {
+            // the `profile table;` + profileCoeffs { values ...; } spelling (Function1New.C:123-132 reads the
+            // coefficients from <key>Coeffs): not read here, so named and refused
+            if (p.unsupportedFunction1.empty()) p.unsupportedFunction1 = "profile " + m + " with profileCoeffs";
+            return false;
+        }
+        if (isFoamNumber(ts.peek())) ts.next();
+        ts.expect("(");
+        while (!ts.eof() && ts.peek() != ")")
+        {
+            if (m == "table")
+            {
+                ts.expect("(");
+                const scalar x = ts.nextScalar();
+                const T v = readFoamValue<T>(ts);
+                ts.expect(")");
+                p.profileTable.emplace_back(x, v);
+            }
+            else
+            {
+                p.profilePolynomial.push_back(readPolynomialTerm<T>(ts));
+            }
+        }
+        ts.expect(")");
+        p.hasProfile = true;
+        p.profileIsPolynomial = (m == "polynomial");
+        return true;
+    }
+    if (p.unsupportedFunction1.empty())
+    {
+        p.unsupportedFunction1 = "profile " + (m == "{" ? std::string("(a dictionary)") : m);
+    }
+    skipToSemicolon(ts, 0);
+    return false;
+}
+
+// The generic family's entries, once the patch dictionary is read (see PatchFieldData::genericType): a constant form
+// takes its base class's slots and type; anything the factory must refuse is left named.
+template <typename T>
+inline void finishGenericEntry(PatchFieldData<T>& p)
+{
+    if (p.type != "uniformFixedGradient" && p.type != "uniformInletOutlet" && p.type != "uniformMixed"
+     && p.type != "scaledFixedValue" && p.type != "fixedProfile")
+    {
+        return;
+    }
+    if (p.type == "scaledFixedValue" && p.hasScaledRef && p.scaledRefType != "fixedValue" && p.unsupportedFunction1.empty())
+    {
+        p.unsupportedFunction1 = "refValue of type " + (p.scaledRefType.empty() ? std::string("<none>") : p.scaledRefType);
+    }
+    // a form brae does not evaluate: the entry keeps its own type, and the factory refuses it by name
+    if (!p.unsupportedFunction1.empty()) return;
+    // BRAE_CONTROL_GENERIC_FUNCTION1_IGNORED=1: a gate's CONTROL, deliberately wrong -- each condition's own Function1
+    // left out, so it runs as its row's wrong form: uniformFixedGradient's gradient zero, uniformInletOutlet's inflow
+    // value the `value` entry, uniformMixed's blend a fixed value (or, gradient only, a zero gradient),
+    // scaledFixedValue's scale 1 (tests/bc_rows/rows_gen.py)
+    static const bool ignored = std::getenv("BRAE_CONTROL_GENERIC_FUNCTION1_IGNORED") != nullptr;
+    if (ignored)
+    {
+        if (p.type == "uniformFixedGradient")
+        {
+            p.gradientUniform = true;
+            p.gradientUniformValue = T{};
+            p.gradientValues.clear();
+        }
+        else if (p.type == "uniformInletOutlet" && p.hasValue)
+        {
+            p.inletUniform = p.valueUniform;
+            p.inletUniformValue = p.uniformValue;
+            p.inletValues = p.values;
+        }
+        else if (p.type == "uniformMixed")
+        {
+            p.hasUmFraction = false;
+            p.hasUmGradient = p.hasUmGradient && !p.hasUmValue;
+            p.gradientUniform = true;
+            p.gradientUniformValue = T{};
+            p.gradientValues.clear();
+        }
+        else if (p.type == "scaledFixedValue")
+        {
+            p.scale = 1;
+        }
+    }
+    if (p.type == "fixedProfile")
+    {
+        // fixedValue with its face values from the profile, computed where the face centres are (the factory,
+        // makeFixedProfile); the file's `value` is not read (NO_READ, fixedProfileFvPatchField.C:71), so it is dropped
+        // here and nothing can take it for the profile. An incomplete entry keeps its type and is refused
+        if (!p.hasProfile || !p.hasProfileDirection || !p.hasProfileOrigin) return;
+        p.hasValue = false;
+        p.valueUniform = false;
+        p.values.clear();
+        p.genericType = p.type;
+        p.type = "fixedValue";
+        return;
+    }
+    if (p.type == "uniformFixedGradient")
+    {
+        // uniformGradient is MUST_READ (PatchFunction1::New, uniformFixedGradientFvPatchField.C:66-69); without a
+        // `value` the constructor extrapolates and evaluates (:73-80), which fixedGradient's evaluate does from the
+        // cells (fixedGradientFvPatchField.C, evaluate) as brae's FixedGradientPatchField does
+        if (!p.hasGradient)
+            throw std::runtime_error("brae: patch " + p.name + " is uniformFixedGradient with no `uniformGradient`, "
+                                     "which OpenFOAM requires (Missing or invalid PatchFunction1 entry)");
+        p.genericType = p.type;
+        p.type = "fixedGradient";
+    }
+    else if (p.type == "uniformInletOutlet")
+    {
+        // uniformInletValue is MUST_READ (Function1::New, uniformInletOutletFvPatchField.C:73-76); refValue is its
+        // value, and without a `value` entry the patch takes refValue, not the cells (:80-84)
+        if (!p.hasInletValue)
+            throw std::runtime_error("brae: patch " + p.name + " is uniformInletOutlet with no `uniformInletValue`, "
+                                     "which OpenFOAM requires");
+        if (p.hasInletValue && !p.hasValue)
+        {
+            p.hasValue = true;
+            p.valueUniform = p.inletUniform;
+            p.uniformValue = p.inletUniformValue;
+            p.values = p.inletValues;
+        }
+        p.inletKey = "inletValue";
+        p.genericType = p.type;
+        p.type = "inletOutlet";
+    }
+    else if (p.type == "uniformMixed")
+    {
+        // uniformMixedFvPatchField.C:73-125: uniformValue and uniformGradient each NewIfPresent, at least one of them,
+        // uniformValueFraction MUST_READ when both are given; updateCoeffs (:199-243) then sets refValue (or zero),
+        // refGrad (or zero) and valueFraction: the given one with both, 1 with the value alone, 0 with the gradient
+        if (!p.hasUmValue && !p.hasUmGradient)
+            throw std::runtime_error("brae: patch " + p.name + " is uniformMixed with neither `uniformValue` nor "
+                                     "`uniformGradient`, which OpenFOAM refuses (uniformMixedFvPatchField.C:105-115)");
+        if (p.hasUmValue && p.hasUmGradient && !p.hasUmFraction)
+            throw std::runtime_error("brae: patch " + p.name + " is uniformMixed with uniformValue and uniformGradient "
+                                     "and no `uniformValueFraction`, which OpenFOAM then requires "
+                                     "(uniformMixedFvPatchField.C:89-101)");
+        if (!p.hasUmValue)
+        {
+            p.refValueUniform = true;
+            p.refValueUniformValue = T{};
+        }
+        if (!p.hasUmGradient)
+        {
+            p.gradientUniform = true;
+            p.gradientUniformValue = T{};
+        }
+        if (!(p.hasUmValue && p.hasUmGradient))
+        {
+            p.vfUniform = true;
+            p.vfUniformValue = p.hasUmValue ? scalar(1) : scalar(0);
+            p.vfValues.clear();
+        }
+        p.hasRefValue = true;
+        p.hasGradient = true;
+        p.hasValueFraction = true;
+        p.genericType = p.type;
+        p.type = "mixed";
+    }
+    else if (p.type == "scaledFixedValue")
+    {
+        // scaledFixedValueFvPatchField.C:57-75: `scale` MUST_READ, `refValue` a sub-dictionary that must build a
+        // fixedValue-derived condition (:67-72 FatalIOError otherwise); the patch is s*refValue at construction (:74,
+        // the `value` entry is not read: NO_READ at :64) and at every updateCoeffs (:160-178). brae carries refValue
+        // as a plain fixedValue
+        if (!p.hasScale)
+            throw std::runtime_error("brae: patch " + p.name + " is scaledFixedValue with no `scale`, which OpenFOAM "
+                                     "requires");
+        if (!p.hasScaledRef)
+            throw std::runtime_error("brae: patch " + p.name + " is scaledFixedValue with no `refValue` dictionary "
+                                     "holding a `value`, which OpenFOAM requires");
+        if constexpr (std::is_same_v<T, scalar> || std::is_same_v<T, vector>)
+        {
+            p.hasValue = true;
+            p.valueUniform = p.scaledRefUniform;
+            p.uniformValue = p.scaledRefUniformValue * p.scale;
+            p.values.clear();
+            for (const T& v : p.scaledRefValues)
+            {
+                p.values.push_back(v * p.scale);
+            }
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is scaledFixedValue on a field brae does not scale");
+        }
+        p.genericType = p.type;
+        p.type = "fixedValue";
+    }
 }
 
 
@@ -543,6 +1201,40 @@ inline std::vector<V> readBoundaryDataList(const std::string& file)
         vals[i] = readFoamValue<V>(ts);
     return vals;   // closing ')' not required by the mapper
 }
+// ...and the same file read as rawIOField reads it under setAverage (rawIOField.C:37-48, readAverage MUST_READ from
+// MappedFile.C:370): the list, then its average, which OpenFOAM requires (a file without it stops OpenFOAM there)
+template <typename V>
+inline std::vector<V> readBoundaryDataList(
+    const std::string& file,
+    V& average)
+{
+    TokenStream ts(file);
+    const label n = ts.nextLabel();
+    ts.expect("(");
+    std::vector<V> vals(n);
+    for (label i = 0; i < n; ++i)
+    {
+        vals[i] = readFoamValue<V>(ts);
+    }
+    ts.expect(")");
+    if (ts.eof())
+    {
+        throw std::runtime_error("brae: timeVaryingMappedFixedValue with setAverage: " + file + " has no average after "
+                                 "its values, which OpenFOAM reads MUST_READ there (rawIOField.C:43-47, "
+                                 "MappedFile.C:370).");
+    }
+    average = readFoamValue<V>(ts);
+    return vals;
+}
+// The fields whose timeVaryingMappedFixedValue patches the running driver interpolates in time at every update of the
+// field (TimeVaryingMappedPatchField::valueAt): a driver that does names them before it reads the field; on any other
+// field, and under any other driver, a boundaryData directory with more than one time is refused (readTimeVaryingMapped)
+inline std::vector<std::string>& timeVaryingMappedTableFields()
+{
+    static std::vector<std::string> fields;
+    return fields;
+}
+
 // Read constant/boundaryData/<patch>/{points, <earliestTime>/<field>}. Steady simpleFoam: the earliest boundaryData
 // time IS the (constant) profile (no time interpolation). The BC then maps these points->faces (nearest).
 template <typename T>
@@ -584,12 +1276,59 @@ inline void readTimeVaryingMapped(
         if (!e.is_directory()) continue;
         try { (void)std::stod(e.path().filename().string()); ++nDirs; } catch (...) {}
     }
-    if (nDirs > 1)
+    // ...unless the driver interpolates this field in time at every update (timeVaryingMappedTableFields): then every time
+    // is read, ascending, and the patch carries the table (TimeVaryingMappedPatchField::setTimeTable).
+    // CONTROL BRAE_CONTROL_TVMAPPED_ONE_TIME=1: the table refused on every field, as before
+    static const bool oneTime = std::getenv("BRAE_CONTROL_TVMAPPED_ONE_TIME") != nullptr;
+    bool tableField = false;
+    for (const std::string& f : timeVaryingMappedTableFields())
+    {
+        tableField = tableField || f == field;
+    }
+    if (nDirs > 1 && tableField && !oneTime)
+    {
+        std::vector<std::pair<double, std::string>> times;
+        for (const auto& e : fs::directory_iterator(bd))
+        {
+            if (!e.is_directory()) continue;
+            try
+            {
+                times.emplace_back(std::stod(e.path().filename().string()), e.path().filename().string());
+            }
+            catch (...) {}
+        }
+        std::sort(times.begin(), times.end());
+        for (std::size_t k = 1; k < times.size(); ++k)
+        {
+            if (!(times[k].first > times[k - 1].first))
+            {
+                throw std::runtime_error(
+                    "brae: timeVaryingMappedFixedValue on patch '" + patchName + "': the boundaryData directories '"
+                    + times[k - 1].second + "' and '" + times[k].second + "' name the same time.");
+            }
+        }
+        for (const auto& t : times)
+        {
+            p.mapTimes.push_back(static_cast<scalar>(t.first));
+            if (p.mapSetAverage)
+            {
+                T average{};
+                p.mapTimeValues.push_back(readBoundaryDataList<T>(bd + "/" + t.second + "/" + field, average));
+                p.mapTimeAverages.push_back(average);
+            }
+            else
+            {
+                p.mapTimeValues.push_back(readBoundaryDataList<T>(bd + "/" + t.second + "/" + field));
+            }
+        }
+    }
+    else if (nDirs > 1)
         throw std::runtime_error(
             "brae: timeVaryingMappedFixedValue on patch '" + patchName + "' has " +
-            std::to_string(nDirs) + " boundaryData time directories. A steady solver would "
-            "interpolate the profile in ITERATION COUNT (MappedFile.C value()); brae holds one "
-            "directory exactly and refuses a table. Keep a single time directory.");
+            std::to_string(nDirs) + " boundaryData time directories, a table OpenFOAM interpolates in the "
+            "run's time at every update (MappedFile.C:655-757; on a steady solver, in ITERATION COUNT). brae "
+            "interpolates it on U under simpleFoam, pimpleFoam, rhoSimpleFoam and interFoam only, and holds "
+            "one directory exactly elsewhere: refused. Keep a single time directory.");
     // OF FATALS when the run time is below the smallest sample time (instant::findRange ->
     // MappedFile.C:593-604); brae used to run silently there. The field's own time dir is t0.
     {
@@ -603,8 +1342,21 @@ inline void readTimeVaryingMapped(
                 "the table starts.");
     }
     p.mapPoints = readBoundaryDataList<vector>(bd + "/points");
-    p.mapValues = readBoundaryDataList<T>(bd + "/" + best + "/" + field);
+    p.mapValues = p.mapSetAverage ? readBoundaryDataList<T>(bd + "/" + best + "/" + field, p.mapAverage)
+                                  : readBoundaryDataList<T>(bd + "/" + best + "/" + field);
     p.hasMapData = (p.mapPoints.size() == p.mapValues.size() && !p.mapPoints.empty());
+    if (!p.mapTimes.empty())
+    {
+        try
+        {
+            p.mapStartTime = static_cast<scalar>(std::stod(timeP.substr(timeP.rfind('/') + 1)));
+        }
+        catch (...)
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + patchName + "': the field's "
+                                     "directory names no time, and the boundaryData table needs the start time.");
+        }
+    }
 }
 
 // One COMPONENT of a symmTensor field, as a scalar FieldData -- so a `sigma` read from 0/sigma can go
@@ -675,6 +1427,24 @@ inline void setP0Table(PatchFieldData<T>& p, std::vector<std::pair<scalar, scala
     }
 }
 
+// A table Function1's list of (x y) pairs, `N ( ... )` or `( ... )` (ListIO.C), up to and including its ')'.
+template <typename T>
+inline void readFanCurveValues(TokenStream& ts, PatchFieldData<T>& p)
+{
+    if (isFoamNumber(ts.peek())) ts.next();   // a list size
+    ts.expect("(");
+    p.fanCurveValues.clear();
+    while (!ts.eof() && ts.peek() != ")")
+    {
+        ts.expect("(");
+        const scalar x = ts.nextScalar();
+        const scalar y = ts.nextScalar();
+        ts.expect(")");
+        p.fanCurveValues.emplace_back(x, y);
+    }
+    ts.expect(")");
+}
+
 // fanPressure's curve dictionary, from after its '{' up to (not including) its '}': `type`, `file`, `values`,
 // `outOfBounds`, `interpolationScheme` kept for the writer; anything else skipped. The driver reads the curve
 // itself (fan_pressure.cuh); this only carries the entries through to the written field.
@@ -697,18 +1467,7 @@ inline void readFanCurveCoeffs(TokenStream& ts, PatchFieldData<T>& p)
         }
         else if (ck == "values")
         {
-            if (isFoamNumber(ts.peek())) ts.next();   // a list size
-            ts.expect("(");
-            p.fanCurveValues.clear();
-            while (!ts.eof() && ts.peek() != ")")
-            {
-                ts.expect("(");
-                const scalar x = ts.nextScalar();
-                const scalar y = ts.nextScalar();
-                ts.expect(")");
-                p.fanCurveValues.emplace_back(x, y);
-            }
-            ts.expect(")");
+            readFanCurveValues(ts, p);
             ts.expect(";");
         }
         else if (ck == "outOfBounds" || ck == "interpolationScheme")
@@ -913,6 +1672,1913 @@ inline std::vector<scalar> readInternalScalarField(const std::string& path, std:
     throw std::runtime_error("readInternalScalarField: " + path + " has no value entry");
 }
 
+// One patch entry of a boundaryField, `{ ... }`, read into p (whose name and sourcePath the caller sets): every key the
+// conditions brae ports read, then the checks that need the whole entry. Its own function so that a sub-dictionary
+// holding a whole condition -- freestream's `freestreamBC` (freestreamFvPatchField.C:75-77, fvPatchField::New on
+// dict.subDict("freestreamBC")) -- is read by the same code as a patch's own entry.
+template <typename T>
+inline void readPatchEntry(
+    TokenStream& ts,
+    const FieldData<T>& fd,
+    const std::string& path,
+    PatchFieldData<T>& p)
+{
+    ts.expect("{");
+    while (ts.peek() != "}")
+    {
+        const std::string key = ts.next();
+        if (key == ";") continue;                // stray ';' left by a subdict-macro ($intakeType1;) expansion
+        if (key == "type")
+        {
+            p.type = ts.next();
+            ts.expect(";");
+            if (p.type.rfind("atmBoundaryLayer", 0) == 0) p.hasABL = true;
+        }
+        // swirlFanVelocity's own entries and fixedJump's vector `jump` (readSwirlFanEntry), taken before the
+        // generic branches below read `p`, `rho` or `jump` as another condition's
+        else if (p.type == "swirlFanVelocity"
+                 && (key == "p" || key == "phi" || key == "rho" || key == "origin" || key == "rpm"
+                     || key == "fanEff" || key == "rEff" || key == "rInner" || key == "rOuter"
+                     || key == "useRealRadius" || key == "jump" || key == "relax" || key == "jump0"
+                     || key == "minJump"))
+        {
+            readSwirlFanEntry(ts, key, p);
+        }
+        // atmBoundaryLayerInlet* params (from the case's include/ABLConditions, #include-expanded). z0-specific
+        // keys parse always; the generic-named ones (d/kappa/Cmu) only when this is an ABL entry.
+        else if (key == "Uref")
+        {
+            p.hasAblUref = true;
+            if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
+            {
+                p.ablUref = ts.nextScalar();
+                ts.expect(";");
+            }
+        }
+        else if (key == "Zref")
+        {
+            p.hasAblZref = true;
+            if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
+            {
+                p.ablZref = ts.nextScalar();
+                ts.expect(";");
+            }
+        }
+        else if (key == "z0")
+        {
+            p.hasAblZ0 = true;
+            if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
+            {
+                p.ablZ0 = ts.nextScalar();
+                ts.expect(";");
+            }
+        }
+        else if (key == "initABL")
+        {
+            const std::string v = ts.next();
+            p.ablInit = ofSwitchToken(v, "initABL");
+            ts.expect(";");
+        }
+        else if (key == "boundNut")   // atmNutkWallFunction: clamp nut>=0 (true/false)
+        {
+            const std::string v = ts.next();
+            p.atmBoundNut = ofSwitchToken(v, "boundNut");
+            p.hasAtmBoundNut = true;
+            ts.expect(";");
+        }
+        else if (key == "lowReCorrection")   // epsilonWallFunction: resolved-sublayer branch
+        {
+            const std::string v = ts.next();
+            p.epsLowRe = ofSwitchToken(v, "lowReCorrection");
+            ts.expect(";");
+        }
+        else if (key == "flowDir" || key == "zDir")
+        {
+            if (key == "flowDir") p.hasAblFlowDir = true;
+            else p.hasAblZDir = true;
+            if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
+            {
+                ts.expect("(");
+                const vector v{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                ts.expect(")");
+                ts.expect(";");
+                if (key == "flowDir") p.ablFlowDir = v;
+                else p.ablZDir = v;
+            }
+        }
+        else if (key == "d" && p.hasABL)
+        {
+            p.hasAblD = true;
+            if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
+            {
+                p.ablD = ts.nextScalar();
+                ts.expect(";");
+            }
+        }
+        else if ((key == "C1" || key == "C2") && p.hasABL)
+        {
+            // GATED on hasABL: bare C1/C2 are also kEpsilon coefficient names, and an
+            // ungated parse would swallow an unrelated entry that today skips harmlessly.
+            const scalar v = ts.nextScalar();
+            if (key == "C1") p.ablC1 = v;
+            else             p.ablC2 = v;
+            ts.expect(";");
+        }
+        else if (key == "theta0")
+        {
+            p.contactTheta0 = ts.nextScalar();
+            ts.expect(";");
+        }
+        else if (key == "limit")
+        {
+            p.contactLimit = ts.next();
+            ts.expect(";");
+        }
+        else if ((key == "kappa" || key == "Cmu") && p.hasABL)
+        {
+            const scalar v = ts.nextScalar();
+            ts.expect(";");
+            if (key == "kappa") p.ablKappa = v;
+            else p.ablCmu = v;
+        }
+        else if ((key == "kappa" || key == "Cmu" || key == "E" || key == "beta1") && !p.hasABL)
+        {
+            // A wall function's own coefficients (see PatchFieldData). Stored on every
+            // non-ABL entry that carries them; whether the entry IS a wall function is
+            // decided at the end of the patch, once its type is known, because the keys
+            // may precede `type` in the file. `Cmu` is ALSO the turbulent mixing-length
+            // inlet's own entry (PatchFieldData::Cmu, the branch further down that this
+            // one shadows): it is recorded in both slots and the consumer picks -- the
+            // first version kept it here only, and `Cmu 0` on a dissipation inlet went
+            // unrefused (rho_turbinlet_cmu_vs_openfoam caught it).
+            const scalar v = ts.nextScalar();
+            ts.expect(";");
+            if      (key == "kappa") { p.wfKappa = v; p.hasWfKappa = true; }
+            else if (key == "Cmu")   { p.wfCmu   = v; p.hasWfCmu   = true; p.Cmu = v; }
+            else if (key == "beta1") { p.wfBeta1 = v; p.hasWfBeta1 = true; }
+            else                     { p.wfE     = v; p.hasWfE     = true; }
+        }
+        else if (key == "blending")
+        {
+            p.wfBlending = ts.next();
+            ts.expect(";");
+        }
+        // nutUSpaldingWallFunction's `tolerance` and `maxIter` (PatchFieldData::nutTolerance). maxIter is a label in
+        // OpenFOAM: a value that is not a whole number is refused, as readLabel refuses it
+        else if ((key == "tolerance" || key == "maxIter") && isFoamNumber(ts.peek()))
+        {
+            const scalar v = ts.nextScalar();
+            ts.expect(";");
+            if (key == "tolerance")
+            {
+                p.nutTolerance = v;
+                p.hasNutTolerance = true;
+            }
+            else
+            {
+                if (v != std::floor(v) || v < 0)
+                    throw std::runtime_error("brae: patch '" + p.name + "': maxIter " + std::to_string(v) + " is not a label");
+                p.nutMaxIter = static_cast<label>(v);
+            }
+        }
+        // The binomial exponent. Gated on the value being a NUMBER because `n` is also a
+        // vector entry elsewhere in a boundary dictionary (fixedNormalSlip's normal, for
+        // one), and those must keep falling through to the unhandled-key skip.
+        else if (key == "n" && isFoamNumber(ts.peek()))
+        {
+            p.wfBlendN = ts.nextScalar();
+            p.hasWfBlendN = true;
+            ts.expect(";");
+        }
+        // `ramp` multiplies the normal-velocity BCs' value by a Function1 of time every
+        // updateCoeffs (surfaceNormalFixedValueFvPatchVectorField.C:63-65). The forms brae
+        // evaluates -- `table ((t v) ...)` (linear, clamped), `constant v`, a bare number, and
+        // OpenFOAM's written `ramp table;` + rampCoeffs -- are parsed into rampFunction1 and
+        // MARKED "ramp": the factory refuses the patch by name unless the driver applies the
+        // ramp per step and clears the mark (gpuSimpleFoam). Any other form is marked by its
+        // name and refused everywhere.
+        else if (key == "ramp" && (p.type == "surfaceNormalFixedValue"
+                                || p.type == "uniformNormalFixedValue"))
+        {
+            const std::string m = ts.peek();
+            if (m == "table")
+            {
+                ts.next();
+                if (ts.peek() == ";")
+                {
+                    ts.expect(";");
+                    if (!p.hasRamp) p.unsupportedFunction1 = "ramp table (no rampCoeffs entry)";
+                }
+                else
+                {
+                    ts.expect("(");
+                    std::vector<std::pair<scalar, scalar>> pts;
+                    while (!ts.eof() && ts.peek() != ")")
+                    {
+                        ts.expect("(");
+                        const scalar tt = ts.nextScalar();
+                        const scalar vv = ts.nextScalar();
+                        ts.expect(")");
+                        pts.emplace_back(tt, vv);
+                    }
+                    ts.expect(")");
+                    ts.expect(";");
+                    p.rampFunction1 = Function1::table(std::move(pts));
+                    p.hasRamp = true;
+                    p.unsupportedFunction1 = "ramp";
+                }
+            }
+            else if (m == "constant" || isFoamNumber(m))
+            {
+                if (m == "constant") ts.next();
+                const scalar v = ts.nextScalar();
+                ts.expect(";");
+                p.rampFunction1 = Function1::constant(v);
+                p.hasRamp = true;
+                p.unsupportedFunction1 = "ramp";
+            }
+            else
+            {
+                // a sine, a square, a dictionary-form Function1, ...: named, and its value skipped whole (a
+                // dictionary carries no ';' after its '}')
+                p.unsupportedFunction1 = (m == "{") ? std::string("ramp (a dictionary Function1)") : "ramp " + m;
+                if (!skipToSemicolon(ts, 0))
+                {
+                    ts.expect(";");
+                }
+            }
+        }
+        else if (key == "rampCoeffs" && (p.type == "surfaceNormalFixedValue"
+                                      || p.type == "uniformNormalFixedValue"))
+        {
+            // the written table (TableBase::writeEntries), read as the p0Coeffs entry is: `values`,
+            // and interpolationScheme/outOfBounds only at their defaults (linear, clamp)
+            ts.expect("{");
+            std::vector<std::pair<scalar, scalar>> pts;
+            bool haveValues = false;
+            std::string bad;
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string ck = ts.next();
+                if (ck == "values")
+                {
+                    if (isFoamNumber(ts.peek())) ts.next();
+                    ts.expect("(");
+                    while (!ts.eof() && ts.peek() != ")")
+                    {
+                        ts.expect("(");
+                        const scalar tt = ts.nextScalar();
+                        const scalar vv = ts.nextScalar();
+                        ts.expect(")");
+                        pts.emplace_back(tt, vv);
+                    }
+                    ts.expect(")");
+                    ts.expect(";");
+                    haveValues = true;
+                }
+                else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                {
+                    const std::string v = ts.next();
+                    ts.expect(";");
+                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                    if (!okv) bad = "ramp table " + ck + " " + v;
+                }
+                else
+                {
+                    if (!skipToSemicolon(ts)) ts.expect(";");
+                }
+            }
+            ts.expect("}");
+            if (!bad.empty())
+            {
+                p.unsupportedFunction1 = bad;
+            }
+            else if (haveValues && (p.unsupportedFunction1.empty()
+                                 || p.unsupportedFunction1 == "ramp table (no rampCoeffs entry)"))
+            {
+                p.rampFunction1 = Function1::table(std::move(pts));
+                p.hasRamp = true;
+                p.unsupportedFunction1 = "ramp";
+            }
+        }
+        // timeVaryingMappedFixedValue keys -- parsed where the STEADY scope can honour
+        // them, marked for refusal where it cannot (the factory throws on mapUnsupported).
+        else if (key == "mapMethod" && p.type == "timeVaryingMappedFixedValue")
+        {
+            const std::string mm = ts.next();
+            if (mm == "nearest") p.mapMethodNearest = true;
+            else if (mm.rfind("planar", 0) != 0)
+                p.mapUnsupported = "mapMethod " + mm;   // OF fatals too (MappedFile.C:117-130)
+            ts.expect(";");
+        }
+        else if (key == "offset" && p.type == "timeVaryingMappedFixedValue")
+        {
+            // A Function1 added AFTER mapping (MappedFile.C:743-747). Constant forms are
+            // exact at steady; any other form (table, csvFile, ...) is refused by name.
+            const std::string m0 = ts.peek();
+            if (m0 == "constant" || m0 == "uniform" || m0 == "(" 
+             || (!m0.empty() && m0.find_first_not_of("+-.0123456789eE") == std::string::npos))
+            {
+                if (m0 == "constant" || m0 == "uniform") ts.next();
+                p.mapOffsetValue = readFoamValue<T>(ts);
+                p.hasMapOffset = true;
+            }
+            else
+            {
+                p.mapUnsupported = "offset " + m0;
+                skipToSemicolon(ts, 0);
+            }
+            ts.expect(";");
+        }
+        else if (key == "setAverage" && p.type == "timeVaryingMappedFixedValue")
+        {
+            // MappedFile.C:47 getOrDefault false; read with the values files' averages (readTimeVaryingMapped) and applied
+            // by TimeVaryingMappedPatchField (MappedFile.C:697-740)
+            const std::string v = ts.next();
+            p.mapSetAverage = ofSwitchToken(v, "setAverage");
+            ts.expect(";");
+        }
+        else if (key == "perturb" && p.type == "timeVaryingMappedFixedValue")
+        {
+            // MappedFile.C:48; the planar mapping perturbs the points by it before triangulating
+            // (pointToPointPlanarInterpolation.C:215-221), so it decides which triangle a face takes
+            p.mapPerturb = ts.nextScalar();
+            ts.expect(";");
+        }
+        else if (key == "filterRadius" && p.type == "timeVaryingMappedFixedValue")
+        { p.mapFilterRadius = ts.nextScalar(); ts.expect(";"); }
+        else if (key == "filterSweeps" && p.type == "timeVaryingMappedFixedValue")
+        { p.mapFilterSweeps = ts.nextLabel(); ts.expect(";"); }
+        else if ((key == "sampleFormat" || key == "sampleFile" || key == "coordinateSystem"
+               || key == "scale1" || key == "scale2" || key == "scale3"
+               || key == "points" || key == "fieldTable")
+              && p.type == "timeVaryingMappedFixedValue")
+        {
+            // fieldTable is DEAD on this BC in v2412 (the 5-arg MappedFile ctor never
+            // reads it) -- accepted and skipped; everything else here changes the mapping
+            // in ways the steady scope does not implement.
+            if (key != "fieldTable") p.mapUnsupported = key;
+            skipToSemicolon(ts, 0);
+            ts.expect(";");
+        }
+        // surfaceNormalFixedValue refValue / uniformNormalFixedValue uniformValue: SCALAR (U_b = refValue * n).
+        else if ((key == "refValue" && p.type == "surfaceNormalFixedValue") ||
+                 (key == "uniformValue" && p.type == "uniformNormalFixedValue"))
+        {
+            const std::string m = ts.next();     // uniform <s> | constant <s> | nonuniform List<scalar> | table(...)
+            if (m == "uniform" || m == "constant")
+            {
+                p.normalRefUniform = true;
+                p.normalRefUniformValue = ts.nextScalar();
+                p.hasNormalRef = true;
+            }
+            else if (m == "nonuniform")
+            {
+                p.normalRefUniform = false;
+                ts.next();
+                const label n = ts.nextLabel();
+                ts.expect("(");
+                p.normalRefValues.resize(n);
+                for (label i = 0; i < n; ++i)
+                    p.normalRefValues[i] = ts.nextScalar();
+                ts.expect(")");
+                p.hasNormalRef = true;
+            }
+            else   // table/expression/... -- a Function1 brae cannot evaluate
+            {
+                // MARK it, so the factory refuses by name. This branch used to skip
+                // silently ("ramp handles it"), which nothing did: the patch built with an
+                // EMPTY value array and every face got U_b = 0*n -- a zero inlet where the
+                // case prescribed a ramp.
+                p.unsupportedFunction1 = (m == "(" ? "inline Function1" : m);
+                skipToSemicolon(ts, m == "(" ? 1 : 0);
+            }
+            ts.expect(";");
+        }
+        else if (key == "inletValue"     // inletOutlet inflow value (may be $internalField)
+              || key == "referenceField" // turbulentInlet's mean (a Field entry of the patch's size)
+              || key == "outletValue")   // outletInlet OUTflow value -- the same slot, the
+        {                                // opposite flux branch (see OutletInletPatchField)
+            readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
+            p.hasInletValue = true;
+            p.inletKey = key;
+            ts.expect(";");
+        }
+        else if (key == "p0")   // totalPressure reference p0 (reuse the inletValue slot)
+        {
+            p.hasP0 = true;
+            // p0 is a Function1 on uniformTotalPressure: it may be `table (...)`,
+            // `polynomial`, `csvFile`, an expression -- not just a field value.
+            // readValueOrInternal only knows uniform/nonuniform, so a table made the
+            // TOKENISER fail mid-parse ("expected '(' got '0'", pimpleFoam/RAS/TJunction).
+            // That is a raw parser error where this codebase's rule is that unsupported
+            // input is NAMED. Record it and let the dispatch refuse by name instead.
+            const std::string m = ts.peek();
+            if (m == "uniform" || m == "nonuniform")
+            {
+                readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
+                p.hasInletValue = true;
+                p.totalRefKey = "p0";
+            }
+            else if (m == "constant")
+            {
+                ts.next();
+                p.inletUniformValue = readFoamValue<T>(ts);
+                p.inletUniform = true;
+                p.hasInletValue = true;
+            }
+            else if (isFoamNumber(m))
+            {
+                p.inletUniformValue = readBareFoamValue<T>(ts, ts.next());
+                p.inletUniform = true;
+                p.hasInletValue = true;
+            }
+            else if (m == "table")
+            {
+                // OF Function1 `table ((t v) (t v) ...)`: linear between entries, CLAMPed
+                // outside (TableBase.C:76). pimpleFoam/RAS/TJunction ramps p0 this way.
+                ts.next();                       // "table"
+                if (ts.peek() == ";")
+                {
+                    // The form OpenFOAM WRITES (Function1::writeData, TableBase::writeEntries):
+                    // `p0 table;` with the points in a `p0Coeffs { values ... }` entry that
+                    // follows -- what every restart from OpenFOAM's own output carries. The
+                    // reader expected `table (` here and fell over the ';' with a raw
+                    // tokeniser error (queue item 20). Provisionally unsupported until the
+                    // p0Coeffs entry below is parsed, so a `table;` with no coefficients is
+                    // still refused by name rather than run at zero.
+                    if (!p.hasP0Function1) p.unsupportedFunction1 = "table (no p0Coeffs entry)";
+                }
+                else
+                {
+                    ts.expect("(");
+                    std::vector<std::pair<scalar, scalar>> pts;
+                    while (!ts.eof() && ts.peek() != ")")
+                    {
+                        ts.expect("(");
+                        const scalar tt = ts.nextScalar();
+                        const scalar vv = ts.nextScalar();
+                        ts.expect(")");
+                        pts.emplace_back(tt, vv);
+                    }
+                    ts.expect(")");
+                    setP0Table(p, std::move(pts));
+                }
+            }
+            else
+            {
+                p.unsupportedFunction1 = m;
+                ts.next();
+                skipToSemicolon(ts, 0);
+            }
+            ts.expect(";");
+        }
+        else if (key == "p0Coeffs")   // the written table: `p0 table;` + this sub-dictionary
+        {
+            // Function1New.C reads a table's coefficients from dict.optionalSubDict(name +
+            // "Coeffs"): `values` (a List of (t v), written with its size), and optionally
+            // `interpolationScheme` (linear is TableBase's default) and `outOfBounds`
+            // (clamp is the default, TableBase.C:76). brae evaluates linear + clamp only, so
+            // anything else is named and refused rather than run as the default.
+            ts.expect("{");
+            std::vector<std::pair<scalar, scalar>> pts;
+            bool haveValues = false;
+            std::string bad;
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string ck = ts.next();
+                if (ck == "values")
+                {
+                    if (isFoamNumber(ts.peek())) ts.next();   // the list size OpenFOAM writes
+                    ts.expect("(");
+                    while (!ts.eof() && ts.peek() != ")")
+                    {
+                        ts.expect("(");
+                        const scalar tt = ts.nextScalar();
+                        const scalar vv = ts.nextScalar();
+                        ts.expect(")");
+                        pts.emplace_back(tt, vv);
+                    }
+                    ts.expect(")");
+                    ts.expect(";");
+                    haveValues = true;
+                }
+                else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                {
+                    const std::string v = ts.next();
+                    ts.expect(";");
+                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                    if (!okv) bad = "table " + ck + " " + v;
+                }
+                else
+                {
+                    if (!skipToSemicolon(ts)) ts.expect(";");
+                }
+            }
+            ts.expect("}");
+            if (!bad.empty())
+            {
+                p.unsupportedFunction1 = bad;
+            }
+            else if (haveValues)
+            {
+                if (p.unsupportedFunction1 == "table (no p0Coeffs entry)") p.unsupportedFunction1.clear();
+                setP0Table(p, std::move(pts));
+            }
+        }
+        // THE GENERIC FAMILY's own keys (U14; PatchFieldData::genericType), read once the entry's type is
+        // known: every case, and OpenFOAM's own write(), puts `type` first. finishGenericEntry refuses a
+        // uniformMixed whose uniformValue came before it
+        else if (key == "uniformGradient" && (p.type == "uniformFixedGradient" || p.type == "uniformMixed"))
+        {
+            if (readGenericConstant(ts, key, true, p.gradientUniform, p.gradientUniformValue,
+                                    p.gradientValues, p.unsupportedFunction1))
+            {
+                p.hasGradient = true;
+                p.hasUmGradient = true;
+                ts.expect(";");
+            }
+        }
+        else if (key == "uniformValue" && p.type == "uniformMixed")
+        {
+            if (readGenericConstant(ts, key, true, p.refValueUniform, p.refValueUniformValue, p.refValues,
+                                    p.unsupportedFunction1))
+            {
+                p.hasUmValue = true;
+                ts.expect(";");
+            }
+        }
+        else if (key == "uniformValueFraction" && p.type == "uniformMixed")
+        {
+            if (readGenericConstant(ts, key, true, p.vfUniform, p.vfUniformValue, p.vfValues,
+                                    p.unsupportedFunction1))
+            {
+                p.hasUmFraction = true;
+                ts.expect(";");
+            }
+        }
+        else if (key == "uniformInletValue" && p.type == "uniformInletOutlet")
+        {
+            // a Function1 (uniformInletOutletFvPatchField.C:73-76): no `nonuniform` form
+            if (readGenericConstant(ts, key, false, p.inletUniform, p.inletUniformValue, p.inletValues,
+                                    p.unsupportedFunction1))
+            {
+                p.hasInletValue = true;
+                ts.expect(";");
+            }
+        }
+        else if (key == "scale" && p.type == "scaledFixedValue")
+        {
+            bool su = false;
+            scalar sv = 0;
+            std::vector<scalar> sl;
+            if (readGenericConstant(ts, key, true, su, sv, sl, p.unsupportedFunction1))
+            {
+                if (su)
+                {
+                    p.scale = sv;
+                    p.hasScale = true;
+                }
+                else if (p.unsupportedFunction1.empty())
+                {
+                    p.unsupportedFunction1 = "scale nonuniform";
+                }
+                ts.expect(";");
+            }
+        }
+        else if (key == "refValue" && p.type == "scaledFixedValue" && ts.peek() == "{")
+        {
+            // the refValue condition's own dictionary (fvPatchField::New, scaledFixedValueFvPatchField.C
+            // :66): its type and value; a plain fixedValue reads nothing else
+            ts.expect("{");
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string rk = ts.next();
+                if (rk == ";") continue;
+                if (rk == "type")
+                {
+                    p.scaledRefType = ts.next();
+                    ts.expect(";");
+                }
+                else if (rk == "value")
+                {
+                    readUniformOrList(ts, p.scaledRefUniform, p.scaledRefUniformValue, p.scaledRefValues);
+                    p.hasScaledRef = true;
+                    ts.expect(";");
+                }
+                else
+                {
+                    if (!skipToSemicolon(ts)) ts.expect(";");
+                }
+            }
+            ts.expect("}");
+        }
+        else if (key == "profile" && p.type == "fixedProfile")
+        {
+            if (readProfileFunction1(ts, p)) ts.expect(";");
+        }
+        else if (key == "direction" && p.type == "fixedProfile")
+        {
+            p.profileDirection = readFoamValue<vector>(ts);
+            p.hasProfileDirection = true;
+            ts.expect(";");
+        }
+        else if (key == "origin" && p.type == "fixedProfile")
+        {
+            p.profileOrigin = ts.nextScalar();
+            p.hasProfileOrigin = true;
+            ts.expect(";");
+        }
+        else if (key == "uniformValue")   // uniformFixedValue: steady PatchFunction1 "constant <v>"
+        {
+            const std::string m = ts.next();     // "constant" | "uniform" | a BARE value
+            if (m == "constant" || m == "uniform")
+            {
+                p.uniformValue = readFoamValue<T>(ts);
+                p.valueUniform = true;
+                p.hasValue = true;
+                p.hasUniformFn1 = true;
+                p.uniformFn1Value = p.uniformValue;
+            }
+            else if (m == "(" || isFoamNumber(m))
+            {
+                // Bare constant (see readBareFoamValue): OF's Function1 shorthand.
+                p.uniformValue = readBareFoamValue<T>(ts, m);
+                p.valueUniform = true;
+                p.hasValue = true;
+                p.hasUniformFn1 = true;
+                p.uniformFn1Value = p.uniformValue;
+            }
+            else if (m == "{")
+            {
+                // A PatchFunction1 DICTIONARY: `{ type expression; ... }` is read for real
+                // (readPatchFunction1Dict); any other type inside is named in
+                // unsupportedFunction1 and refused at construction -- "a dictionary" is a
+                // much worse error message than "table".
+                std::string type;
+                PatchExprSpec spec = readPatchFunction1Dict(ts, key, p.name, path, type);
+                if (type == "expression")
+                {
+                    p.patchExpr    = std::move(spec);
+                    p.hasPatchExpr = true;
+                }
+                else
+                {
+                    p.unsupportedFunction1 = type.empty() ? std::string("a dictionary with no type") : type;
+                }
+                // A dictionary value has no trailing ';' in OpenFOAM's syntax, but the tutorial
+                // form `uniformValue { ... }` may be followed by one in a hand-written file.
+                if (ts.peek() == ";") ts.next();
+                continue;
+            }
+            else if (m == "table" && std::is_same_v<T, scalar> && ts.peek() == "(")
+            {
+                // OF Function1 `table ((t v) ...)` (TableBase.C, linear and clamped, as p0's above): the
+                // points are kept (uniformValueTable) and the entry still named unsupported, so only a
+                // driver that evaluates it per updateCoeffs clears the refusal
+                ts.expect("(");
+                std::vector<std::pair<scalar, scalar>> pts;
+                while (!ts.eof() && ts.peek() != ")")
+                {
+                    ts.expect("(");
+                    const scalar tt = ts.nextScalar();
+                    const scalar vv = ts.nextScalar();
+                    ts.expect(")");
+                    pts.emplace_back(tt, vv);
+                }
+                ts.expect(")");
+                p.uniformValueTable = Function1::table(std::move(pts));
+                p.hasUniformValueTable = true;
+                p.unsupportedFunction1 = m;
+            }
+            else   // table / polynomial / coded / csvFile ...: skip the entry, then REFUSE.
+            {
+                // Relying on "dispatch throws when there is no value" is not enough: a case
+                // that overrides an earlier `type fixedValue; value uniform X;` still has
+                // hasValue == true, so the Function1 silently degrades to the constant X.
+                // squareBendLiq's T walls have exactly that shape (a `value uniform 350`
+                // under an overriding uniformFixedValue); its `expression` is read above.
+                p.unsupportedFunction1 = m;
+                skipToSemicolon(ts, m == "(" ? 1 : 0);
+            }
+            ts.expect(";");
+        }
+        // rotatingWallVelocity (rotatingWallVelocityFvPatchVectorField.C:52-54): origin and axis
+        // are points read with lookup, omega a Function1 of time -- read here as `constant
+        // <value>` or a bare value; any other form is refused rather than frozen
+        else if ((key == "origin" || key == "centre" || key == "axis")
+                 && (p.type == "swirlInletVelocity" || p.type == "cylindricalInletVelocity"
+                     || p.type == "swirlFlowRateInletVelocity"))
+        {
+            ts.expect("(");
+            const vector v{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+            ts.expect(")");
+            ts.expect(";");
+            if (key == "axis")
+            {
+                p.geomAxis = v;
+                p.hasGeomAxis = true;
+            }
+            else
+            {
+                p.geomOrigin = v;
+                p.hasGeomOrigin = true;
+            }
+        }
+        else if (((key == "axialVelocity" || key == "radialVelocity" || key == "rpm"
+                   || (key == "tangentialVelocity" && p.type == "swirlInletVelocity")
+                   || (key == "flowRate" && p.type == "swirlFlowRateInletVelocity"))
+                  && (p.type == "swirlInletVelocity" || p.type == "cylindricalInletVelocity"
+                      || p.type == "swirlFlowRateInletVelocity"))
+                 // ...and a fan's and a fanPressure's nonDimensional rpm and dm (fanFvPatchField.C:111-115,
+                 // fanPressureFvPatchScalarField.C:109-113), unit VTP
+                 || ((key == "rpm" || key == "dm") && (p.type == "fan" || p.type == "fanPressure")))
+        {
+            // Function1<scalar>::New's inline forms (Function1New.C): `constant <v>`, a bare value,
+            // `table ((x y) ...)`, `polynomial ((c e) ...)`
+            std::string w = ts.next();
+            if (w == "constant")
+            {
+                w = ts.next();
+            }
+            if (isFoamNumber(w))
+            {
+                p.geomF1[key] = Function1::constant(foamReadScalar(w));
+                ts.expect(";");
+            }
+            else if (w == "table" && ts.peek() == ";")
+            {
+                // `<key> table;` with its values in the sub-dictionary <key>Coeffs (Function1New.C:121-
+                // 133), the form OpenFOAM writes every table in (Table.C:103-124): createBaffles' fan
+                // patches carry it (unit VFUT). Read at <key>Coeffs below; refused by name if none follows
+                ts.expect(";");
+                p.geomF1Unparsed[key] = "table; (no " + key + "Coeffs entry)";
+            }
+            else if (w == "table" || w == "polynomial")
+            {
+                if (ts.peek() != "(")
+                {
+                    ts.next();   // a leading count
+                }
+                ts.expect("(");
+                std::vector<std::pair<scalar, scalar>> pts;
+                while (ts.peek() != ")")
+                {
+                    ts.expect("(");
+                    const scalar a = ts.nextScalar();
+                    const scalar b = ts.nextScalar();
+                    ts.expect(")");
+                    pts.emplace_back(a, b);
+                }
+                ts.expect(")");
+                ts.expect(";");
+                p.geomF1[key] = (w == "table") ? Function1::table(std::move(pts))
+                                               : Function1::polynomial(std::move(pts));
+            }
+            else
+            {
+                p.geomF1Unparsed[key] = w;
+                if (w == "{")
+                {
+                    // a dictionary form (`{ type coded; ... }`): balanced, no ';' follows
+                    for (int depth = 1; depth > 0; )
+                    {
+                        const std::string t = ts.next();
+                        if (t == "{") ++depth;
+                        else if (t == "}") --depth;
+                    }
+                }
+                else
+                {
+                    skipToSemicolon(ts);
+                    ts.expect(";");
+                }
+            }
+        }
+        else if (key.size() > 6
+                 && key.compare(key.size() - 6, 6, "Coeffs") == 0
+                 && p.geomF1Unparsed.count(key.substr(0, key.size() - 6)) != 0
+                 && p.geomF1Unparsed.at(key.substr(0, key.size() - 6))
+                        == "table; (no " + key + " entry)"
+                 && ts.peek() == "{")
+        {
+            // the coefficients of a `<key> table;` above: Table's dictionary form (Table.C:58-86), `file`
+            // before `values`, and TableBase's interpolationScheme (linear by default) and outOfBounds
+            // (clamp by default, TableBase.C:348-365). brae evaluates a values list, linear and clamped:
+            // anything else is left unparsed, for the claim to refuse by name (unit VFUT)
+            const std::string stem = key.substr(0, key.size() - 6);
+            ts.expect("{");
+            std::vector<std::pair<scalar, scalar>> pts;
+            bool haveValues = false;
+            std::string bad;
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string ck = ts.next();
+                if (ck == "values")
+                {
+                    if (isFoamNumber(ts.peek()))
+                    {
+                        ts.next();   // the list size OpenFOAM writes
+                    }
+                    ts.expect("(");
+                    while (!ts.eof() && ts.peek() != ")")
+                    {
+                        ts.expect("(");
+                        const scalar tt = ts.nextScalar();
+                        const scalar vv = ts.nextScalar();
+                        ts.expect(")");
+                        pts.emplace_back(tt, vv);
+                    }
+                    ts.expect(")");
+                    ts.expect(";");
+                    haveValues = true;
+                }
+                else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                {
+                    const std::string v = ts.next();
+                    ts.expect(";");
+                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                    if (!okv)
+                    {
+                        bad = "table; with " + ck + " " + v;
+                    }
+                }
+                else
+                {
+                    bad = "table; with `" + ck + "` in " + key;
+                    if (!skipToSemicolon(ts))
+                    {
+                        ts.expect(";");
+                    }
+                }
+            }
+            ts.expect("}");
+            if (!bad.empty())
+            {
+                p.geomF1Unparsed[stem] = bad;
+            }
+            else if (haveValues)
+            {
+                p.geomF1Unparsed.erase(stem);
+                p.geomF1[stem] = Function1::table(std::move(pts));
+            }
+        }
+        else if ((key == "origin" || key == "axis") && p.type == "rotatingWallVelocity")
+        {
+            ts.expect("(");
+            const vector v{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+            ts.expect(")");
+            ts.expect(";");
+            if (key == "origin") p.rwOrigin = v;
+            else p.rwAxis = v;
+        }
+        else if (key == "omega" && p.type == "rotatingWallVelocity")
+        {
+            std::string w = ts.next();
+            if (w == "constant") w = ts.next();
+            if (!isFoamNumber(w))
+                throw std::runtime_error(
+                    "brae: rotatingWallVelocity on patch " + p.name + " gives `omega` starting `" + w
+                    + "`. It is a Function1 of time and brae reads `constant <value>` and a bare "
+                    "value; refusing rather than holding a varying rate fixed.");
+            p.rwOmega = foamReadScalar(w);
+            p.hasRwOmega = true;
+            ts.expect(";");
+        }
+        else if (key == "value")
+        {
+            readValueOrInternal(ts, fd, p.valueUniform, p.uniformValue, p.values);   // uniform/nonuniform/$internalField
+            p.hasValue = true;
+            ts.expect(";");
+        }
+        else if (key == "intensity")   // turbulentIntensityKineticEnergyInlet
+        {
+            p.intensity = ts.nextScalar();
+            ts.expect(";");
+        }
+        // OF takes a Function1 here (flowRateInletVelocityFvPatchVectorField.C:71-83). "constant
+        // <v>" and a bare "<v>" are the steady forms; `{ type coded; ... }` is OpenFOAM's
+        // run-time-compiled one. Any other form is refused by name -- an inline `table (...)`
+        // used to reach std::stod and die as "stod" instead.
+        else if (key == "volumetricFlowRate" || key == "massFlowRate")
+        {
+            p.hasFlowRate = true;
+            p.flowRateIsMass = (key == "massFlowRate");
+            std::string w = ts.next();
+            if (w == "{")
+            {
+                p.flowRateFunction1 = readFlowRateFunction1Dict(ts, key, p.name, path);
+                p.flowRate = 0.0;   // no single number exists; flowRateValue() refuses on it
+            }
+            else
+            {
+                if (w == "constant") w = ts.next();
+                if (!isFoamNumber(w))
+                    throw std::runtime_error(
+                        "brae: " + p.type + " '" + key + "' on patch " + p.name + " starts `" + w +
+                        "`. brae evaluates `constant <value>`, a bare value and `{ type coded; }` there; "
+                        "refusing rather than approximating any other Function1.");
+                p.flowRate = foamReadScalar(w);
+                p.flowRateFunction1 = Function1::constant(p.flowRate);
+                ts.expect(";");
+            }
+        }
+        else if (key == "flowRate")   // variableHeightFlowRateInletVelocity
+        {
+            std::string w = ts.next();
+            if (w == "constant") w = ts.next();
+            if (!isFoamNumber(w))
+                throw std::runtime_error(
+                    "brae: `flowRate` on patch " + p.name + " starts `" + w + "`. It is a "
+                    "Function1 (variableHeightFlowRateInletVelocityFvPatchVectorField.C:57) and "
+                    "brae reads `constant <value>` and a bare value there; refusing rather than "
+                    "holding a time-varying rate fixed.");
+            p.hasVhFlowRate = true;
+            p.vhFlowRateFunction1 = Function1::constant(foamReadScalar(w));
+            ts.expect(";");
+        }
+        else if (key == "Umean")      // outletPhaseMeanVelocity's target mean speed
+        {
+            p.hasOpmvUmean = true;
+            p.opmvUmean = foamReadScalar(ts.next());
+            ts.expect(";");
+        }
+        else if (key == "alpha")      // ...and the phase field it weights the inlet by
+        {
+            p.vhAlphaName = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "D" || key == "I")   // porousBafflePressure's two Function1s
+        {
+            std::string w = ts.next();
+            if (w == "constant") w = ts.next();
+            if (isFoamNumber(w))
+            {
+                if (key == "D")
+                {
+                    p.baffleD = foamReadScalar(w);
+                    p.hasBaffleD = true;
+                }
+                else
+                {
+                    p.baffleI = foamReadScalar(w);
+                    p.hasBaffleI = true;
+                }
+                ts.expect(";");
+            }
+            else
+            {
+                p.baffleUnsupported = "`" + key + " " + w + " ...`, a Function1 other than `constant`";
+                if (!skipToSemicolon(ts)) ts.expect(";");
+            }
+        }
+        else if (key == "length")
+        {
+            p.baffleLength = ts.nextScalar();
+            p.hasBaffleLength = true;
+            ts.expect(";");
+        }
+        else if (key == "uniformJump")
+        {
+            const std::string w = ts.next();
+            p.uniformJump = ofSwitchToken(w, "uniformJump");
+            ts.expect(";");
+        }
+        else if (key == "jump")
+        {
+            std::string w = ts.next();
+            if (w == "uniform" && ts.peek() == "(")
+            {
+                // a vector jump (fixedJump or swirlFanVelocity on U): named, refused where the patch is built
+                p.baffleUnsupported = "a vector `jump`";
+                if (!skipToSemicolon(ts)) ts.expect(";");
+            }
+            else if (w == "uniform")
+            {
+                p.jumpUniform = ts.nextScalar();
+                p.hasJump = true;
+                ts.expect(";");
+            }
+            else if (w == "nonuniform" && ts.peek() != "List<scalar>")
+            {
+                // a list of vectors (or of anything but scalars): named, refused where the patch is built
+                p.baffleUnsupported = "a `jump` list of " + ts.peek();
+                if (!skipToSemicolon(ts)) ts.expect(";");
+            }
+            else if (w == "nonuniform")
+            {
+                ts.next();
+                const label n = ts.nextLabel();
+                ts.expect("(");
+                p.jumpValues.resize(static_cast<std::size_t>(n));
+                for (label i = 0; i < n; ++i)
+                {
+                    p.jumpValues[static_cast<std::size_t>(i)] = ts.nextScalar();
+                }
+                ts.expect(")");
+                p.jumpIsUniform = false;
+                p.hasJump = true;
+                ts.expect(";");
+            }
+            else
+            {
+                p.baffleUnsupported = "a `jump` that is neither `uniform <value>` nor a `nonuniform` list";
+                if (!skipToSemicolon(ts)) ts.expect(";");
+            }
+        }
+        else if (key == "jumpTable")   // fan's jump curve
+        {
+            std::string w = ts.next();
+            if (w == "{")
+            {
+                p.fanUnsupported = "`jumpTable` given as a dictionary (a file table, say), which is not read";
+                int depth = 1;
+                while (depth > 0)
+                {
+                    const std::string t = ts.next();
+                    depth += (t == "{") ? 1 : (t == "}") ? -1 : 0;
+                }
+            }
+            // ...or as OpenFOAM writes a table (Function1::writeData, TableBase): `jumpTable table;` and the
+            // points in a jumpTableCoeffs sub-dictionary (read below); until that is read the table is missing
+            else if (w == "table" && ts.peek() == ";")
+            {
+                ts.expect(";");
+                p.fanUnsupported = "`jumpTable table;` with no jumpTableCoeffs entry";
+            }
+            else if (w == "polynomial" || w == "table")
+            {
+                std::string q = ts.next();
+                if (q != "(")
+                {
+                    ts.expect("(");   // a leading count
+                }
+                std::vector<std::pair<scalar, scalar>> pts;
+                while (ts.peek() != ")")
+                {
+                    ts.expect("(");
+                    const scalar a = ts.nextScalar();
+                    const scalar b = ts.nextScalar();
+                    ts.expect(")");
+                    pts.emplace_back(a, b);
+                }
+                ts.expect(")");
+                ts.expect(";");
+                p.fanJumpTable = (w == "polynomial") ? Function1::polynomial(std::move(pts))
+                                                     : Function1::table(std::move(pts));
+                p.hasFanJumpTable = true;
+            }
+            else
+            {
+                if (w == "constant") w = ts.next();
+                if (isFoamNumber(w))
+                {
+                    p.fanJumpTable = Function1::constant(foamReadScalar(w));
+                    p.hasFanJumpTable = true;
+                    ts.expect(";");
+                }
+                else
+                {
+                    p.fanUnsupported = "`jumpTable " + w + " ...`, a Function1 other than polynomial, an inline "
+                                       "table or a constant";
+                    if (!skipToSemicolon(ts)) ts.expect(";");
+                }
+            }
+        }
+        else if (key == "jumpTableCoeffs" && ts.peek() == "{")   // the written table, as p0Coeffs above
+        {
+            // `values` (a List of (t v), written with its size), and optionally interpolationScheme (linear,
+            // TableBase's default) and outOfBounds (clamp, TableBase.C:76); anything else is named
+            ts.expect("{");
+            std::vector<std::pair<scalar, scalar>> pts;
+            bool haveValues = false;
+            std::string bad;
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string ck = ts.next();
+                if (ck == "values")
+                {
+                    if (isFoamNumber(ts.peek()))
+                    {
+                        ts.next();   // the list size OpenFOAM writes
+                    }
+                    ts.expect("(");
+                    while (!ts.eof() && ts.peek() != ")")
+                    {
+                        ts.expect("(");
+                        const scalar tt = ts.nextScalar();
+                        const scalar vv = ts.nextScalar();
+                        ts.expect(")");
+                        pts.emplace_back(tt, vv);
+                    }
+                    ts.expect(")");
+                    ts.expect(";");
+                    haveValues = true;
+                }
+                else if (ck == "interpolationScheme" || ck == "outOfBounds")
+                {
+                    const std::string v = ts.next();
+                    ts.expect(";");
+                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
+                    if (!okv)
+                    {
+                        bad = "`jumpTable` with " + ck + " " + v;
+                    }
+                }
+                else
+                {
+                    bad = "`jumpTableCoeffs` entry " + ck;
+                    if (!skipToSemicolon(ts))
+                    {
+                        ts.expect(";");
+                    }
+                }
+            }
+            ts.expect("}");
+            if (!bad.empty())
+            {
+                p.fanUnsupported = bad;
+            }
+            else if (haveValues)
+            {
+                if (p.fanUnsupported == "`jumpTable table;` with no jumpTableCoeffs entry")
+                {
+                    p.fanUnsupported.clear();
+                }
+                p.fanJumpTable = Function1::table(std::move(pts));
+                p.hasFanJumpTable = true;
+            }
+        }
+        else if (key == "mode")   // fan's operating mode
+        {
+            p.fanMode = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "nonDimensional")   // fan's older spelling of `mode nonDimensional`
+        {
+            const std::string w = ts.next();
+            p.fanNonDimensional = ofSwitchToken(w, "nonDimensional");
+            ts.expect(";");
+        }
+        else if (key == "relax" || key == "minJump")   // fixedJump's own two
+        {
+            (key == "relax" ? p.hasJumpRelax : p.hasMinJump) = true;
+            if (!skipToSemicolon(ts)) ts.expect(";");
+        }
+        else if (key == "alphaMin")    // the two permeable-wall conditions
+        {
+            p.alphaMin = ts.nextScalar();
+            p.hasAlphaMin = true;
+            ts.expect(";");
+        }
+        else if (key == "p")           // prghPermeableAlphaTotalPressure's reference pressure, a
+        {                              // PatchFunction1, and prghPressure's and alphaFixedPressure's, a
+                                       // scalarField (uniform or nonuniform only, Field.C:214-267)
+            p.prghPForm = ts.peek();
+            if (p.prghPForm == "nonuniform" && std::is_same<T, scalar>::value)
+            {
+                readUniformOrList(ts, p.prghPListUniform, p.prghPListUniformValue, p.prghPList);
+                // prghPermeableAlphaTotalPressure's dispatch refuses this form, as before
+                p.prghPUnsupported = "nonuniform";
+                ts.expect(";");
+            }
+            else
+            {
+                std::string w = ts.next();
+                if (w == "uniform" || w == "constant") w = ts.next();
+                if (isFoamNumber(w))
+                {
+                    p.prghP = foamReadScalar(w);
+                    p.hasPrghP = true;
+                    ts.expect(";");
+                }
+                else
+                {
+                    // named by the dispatch, not died on here: skip the entry whole
+                    p.prghPUnsupported = w;
+                    int depth = (w == "{" || w == "(") ? 1 : 0;
+                    while (!ts.eof() && !(depth == 0 && ts.peek() == ";"))
+                    {
+                        const std::string t = ts.next();
+                        if (t == "{" || t == "(") ++depth;
+                        else if (t == "}" || t == ")") --depth;
+                        if (depth == 0 && (t == "}")) break;
+                    }
+                    if (!ts.eof() && ts.peek() == ";") ts.next();
+                }
+            }
+        }
+        else if (key == "lowerBound")  // variableHeightFlowRate
+        {
+            p.lowerBound = ts.nextScalar();
+            p.hasLowerBound = true;
+            ts.expect(";");
+        }
+        else if (key == "upperBound")
+        {
+            p.upperBound = ts.nextScalar();
+            p.hasUpperBound = true;
+            ts.expect(";");
+        }
+        else if (key == "rho")
+        {
+            p.flowRateRhoName = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "rhoInlet")
+        {
+            p.rhoInlet = ts.nextScalar();
+            ts.expect(";");
+        }
+        else if (key == "rhoOutlet" && p.type == "flowRateOutletVelocity")
+        {
+            p.rhoOutlet = ts.nextScalar();
+            ts.expect(";");
+        }
+        else if (key == "inletPatch" && p.type == "matchedFlowRateOutletVelocity")
+        {
+            p.inletPatchName = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "volumetric" && p.type == "matchedFlowRateOutletVelocity")
+        {
+            p.matchedVolumetric = ofSwitchToken(ts.next(), "volumetric");
+            ts.expect(";");
+        }
+        else if (key == "extrapolateProfile")
+        {
+            const std::string w = ts.next();
+            p.extrapolateProfile = ofSwitchToken(w, "extrapolateProfile");
+            ts.expect(";");
+        }
+        else if (key == "phi")    // the flux a flux-conditional condition looks up, by NAME
+        {
+            p.phiName = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "psi")    // totalPressure: selects OF's isentropic branch when != none
+        {
+            p.psiName = ts.next();
+            p.psiGiven = true;
+            ts.expect(";");
+        }
+        else if (key == "gamma")   // totalPressure isentropic exponent
+        {
+            p.gammaTP = ts.nextScalar();
+            p.gammaGiven = true;
+            ts.expect(";");
+        }
+        else if (key == "advectiveSpeed")   // acousticWaveTransmissive's constant speed
+        {
+            p.advSpeed = ts.nextScalar();
+            p.hasAdvSpeed = true;
+            ts.expect(";");
+        }
+        else if (key == "fanCurve")   // fanPressure: `{ type ...; ... }`, or a type word + fanCurveCoeffs
+        {
+            if (ts.peek() == "{")
+            {
+                ts.expect("{");
+                readFanCurveCoeffs(ts, p);
+                ts.expect("}");
+            }
+            else
+            {
+                p.fanCurveType = ts.next();
+                // THE INLINE FORM, `fanCurve table ((0 0) (0.01 20));`: Table.C:44-56 skips the
+                // leading word and reads the list from the same entry. Expecting `;` after the
+                // word stopped every solver's reader on it ("expected ';' got '('").
+                if (p.fanCurveType == "table" && ts.peek() != ";")
+                {
+                    readFanCurveValues(ts, p);
+                }
+                // any other inline Function1 (`constant 20`, ...) is carried by its type alone;
+                // the drivers read the curve themselves and refuse what they do not evaluate
+                else if (ts.peek() != ";")
+                {
+                    skipToSemicolon(ts);   // stops at the entry's `;`, leaving it
+                }
+                ts.expect(";");
+            }
+        }
+        else if (key == "fanCurveCoeffs" && ts.peek() == "{")
+        {
+            ts.expect("{");
+            readFanCurveCoeffs(ts, p);
+            ts.expect("}");
+        }
+        else if (key == "direction" && ts.peek() != "(" && ts.peek() != "{")   // fanPressure: in | out
+        {
+            p.fanDirection = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "T0")   // totalTemperature reference T0 (the inletValue slot, as p0)
+        {
+            readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
+            p.hasInletValue = true;
+            p.totalRefKey = "T0";
+            ts.expect(";");
+        }
+        else if (key == "fieldInf")   // advective/waveTransmissive far-field value
+        {
+            // read as the field's Type: a scalar into both slots, a vector or tensor `( ... )` into
+            // advFieldInfT. A `( ... )` on a scalar field is not a value OpenFOAM reads; it is skipped as
+            // before, and the patch then has no fieldInf (the factory names what is missing)
+            if constexpr (std::is_same_v<T, scalar>)
+            {
+                if (ts.peek() == "(")
+                {
+                    skipToSemicolon(ts);
+                }
+                else
+                {
+                    p.advFieldInf = ts.nextScalar();
+                    p.advFieldInfT = p.advFieldInf;
+                    p.hasAdvFieldInf = true;
+                }
+                ts.expect(";");
+            }
+            else
+            {
+                if (ts.peek() == "(")
+                {
+                    p.advFieldInfT = readFoamValue<T>(ts);
+                    p.hasAdvFieldInf = true;
+                    ts.expect(";");
+                }
+                else
+                {
+                    skipToSemicolon(ts);
+                    ts.expect(";");
+                }
+            }
+        }
+        else if (key == "lInf")       // advective/waveTransmissive relaxation length
+        {
+            p.advLInf = ts.nextScalar();
+            ts.expect(";");
+        }
+        else if (key == "field")      // advective/waveTransmissive: the field it is the boundary of
+        {
+            p.advFieldName = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "Prt")   // compressible::alphatWallFunction turbulent Prandtl number
+        {
+            p.Prt = ts.nextScalar();
+            ts.expect(";");
+        }
+        // convectiveHeatTransfer's `L`, a scalar. Only a number is taken here: turbulentDigitalFilterInlet's `L`
+        // is a tensor list, which the generic skip below consumes as before
+        else if (key == "L" && isFoamNumber(ts.peek()))
+        {
+            p.convectiveL = ts.nextScalar();
+            p.hasConvectiveL = true;
+            ts.expect(";");
+        }
+        else if (key == "mixingLength")   // turbulentMixingLength*Inlet
+        {
+            p.mixingLength = ts.nextScalar();
+            ts.expect(";");
+        }
+        // The non-ABL `Cmu`: the ABL branch above is gated on hasABL, so this is the
+        // turbulent inlet's own entry (dead under kEpsilon, see PatchFieldData::Cmu).
+        else if (key == "Cmu")
+        {
+            p.Cmu = ts.nextScalar();
+            ts.expect(";");
+        }
+        else if (key == "freestreamValue")   // freestream/freestreamPressure farfield value (may be $internalField)
+        {
+            readValueOrInternal(ts, fd, p.valueUniform, p.uniformValue, p.values);
+            p.hasValue = true;
+            p.inletUniform = p.valueUniform;
+            p.inletUniformValue = p.uniformValue;
+            p.inletValues = p.values;
+            p.hasInletValue = true;
+            p.inletKey = key;
+            ts.expect(";");
+        }
+        // `gradient` is fixedGradient's key, `refGradient` is mixed's. They fill the same slot
+        // because they mean the same thing to the discretisation -- the difference is the (1-vf)
+        // weight the kernels apply on a mixed patch (OF mixedFvPatchField.C:279-310).
+        else if (key == "gradient" || key == "refGradient")
+        {
+            readValueOrInternal(ts, fd, p.gradientUniform, p.gradientUniformValue, p.gradientValues);
+            p.hasGradient = true;
+            ts.expect(";");
+        }
+        // mixedEnergy is OpenFOAM's own spelling for a mixed he patch (basicThermo maps
+        // T `mixed` onto it), and it is what OF WRITES into an he output file -- so a
+        // restart that read `type mixedEnergy` through a mixed-only gate lost its refValue
+        // and rebuilt the patch around zero.
+        // ...and codedMixed's, whose dictionary constructor is mixed's (codedMixedFvPatchField.C:167,
+        // mixedFvPatchField.C:113-137): the factory builds it from all three, as a mixed
+        // ...and exprMixed's, which reads it when present (exprMixedFvPatchField.C:172-184)
+        // ...and directionMixed's (directionMixedFvPatchField.C:73-87)
+        // ...and the mapped mixed pair's (mappedMixedFvPatchField.C:79-89, mappedMixedFieldFvPatchField.C:54-64)
+        else if (key == "refValue"
+                 && (p.type == "mixed" || p.type == "mixedEnergy" || p.type == "codedMixed"
+                     || p.type == "exprMixed" || p.type == "directionMixed" || p.type == "mappedMixed"
+                     || p.type == "mappedMixedField"))
+        {
+            readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
+            p.hasRefValue = true;
+            ts.expect(";");
+        }
+        // fixedMean's and fixedMeanOutletInlet's meanValue (Function1<Type>::New): a bare value or `constant
+        // <value>` is a Constant (Function1New.C:82-100), and `uniform <value>` the Uniform that derives from
+        // it (Uniform.H:67), whose leading word Constant's constructor skips (Constant.C:66-69); any other form
+        // is named for the refusal of the driver that would make the update
+        else if (key == "meanValue" && (p.type == "fixedMean" || p.type == "fixedMeanOutletInlet"))
+        {
+            const std::string w = ts.peek();
+            const bool bare = w == "(" || isFoamNumber(w);
+            const bool constantWord = w == "constant" || w == "uniform";
+            if (constantWord)
+            {
+                ts.next();
+            }
+            if (bare || constantWord)
+            {
+                p.meanValue = readFoamValue<T>(ts);
+                p.hasMeanValue = true;
+                ts.expect(";");
+            }
+            else
+            {
+                p.meanValueForm = (w == "{") ? std::string("a sub-dictionary") : w;
+                if (!skipToSemicolon(ts))
+                {
+                    ts.expect(";");
+                }
+            }
+        }
+        else if (key == "sourceFieldName" && p.type == "copiedFixedValue")
+        {
+            p.sourceFieldName = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "valueFraction")
+        {
+            if (p.type == "directionMixed")
+            {
+                // directionMixed's valueFraction is a symmTensor field (directionMixedFvPatchField.H:68,
+                // read at .C:84), which the scalar read below would end in an unnamed std::stod error on
+                readUniformOrList(ts, p.dmVfUniform, p.dmVfUniformValue, p.dmVfValues);
+                p.hasDmVf = true;
+                ts.expect(";");
+                continue;
+            }
+            // Always a SCALAR field, even on a vector patch (OF blends component-wise with one
+            // fraction), so it cannot go through readValueOrInternal<T>.
+            const std::string w = ts.peek();
+            if (w == "uniform")
+            {
+                ts.next();
+                p.vfUniform = true;
+                p.vfUniformValue = foamReadScalar(ts.next());
+            }
+            else
+            {
+                ts.next();                      // nonuniform
+                if (ts.peek() == "List<scalar>") ts.next();
+                const int n = std::stoi(ts.next());
+                ts.expect("(");
+                p.vfValues.resize(static_cast<std::size_t>(n));
+                for (int i = 0; i < n; ++i) p.vfValues[static_cast<std::size_t>(i)] = foamReadScalar(ts.next());
+                ts.expect(")");
+            }
+            p.hasValueFraction = true;
+            ts.expect(";");
+        }
+        // nutURoughWallFunction's roughness entries and atmNutWallFunction's z0Min: plain scalars (dict.get /
+        // getCheckOrDefault). A value that is not a number is left to the unhandled-key skip, and the factory
+        // then refuses the missing entry by name.
+        else if ((key == "roughnessHeight" || key == "roughnessConstant" || key == "roughnessFactor"
+                  || key == "z0Min")
+                 && isFoamNumber(ts.peek()))
+        {
+            const scalar v = ts.nextScalar();
+            ts.expect(";");
+            if (key == "roughnessHeight")
+            {
+                p.roughnessHeight = v;
+                p.hasRoughnessHeight = true;
+            }
+            else if (key == "roughnessConstant")
+            {
+                p.roughnessConstant = v;
+                p.hasRoughnessConstant = true;
+            }
+            else if (key == "roughnessFactor")
+            {
+                p.roughnessFactor = v;
+                p.hasRoughnessFactor = true;
+            }
+            else
+            {
+                p.z0Min = v;
+                p.hasZ0Min = true;
+            }
+        }
+        else if (key == "Ks" || key == "Cs")    // nutkRoughWallFunction's per-face scalarFields
+        {
+            const bool isKs = (key == "Ks");
+            const std::string w = ts.peek();
+            bool uni = false;
+            scalar uval = 0;
+            std::vector<scalar> vals;
+            if (w == "uniform")
+            {
+                ts.next();
+                uni = true;
+                uval = foamReadScalar(ts.next());
+                ts.expect(";");
+            }
+            else if (w == "nonuniform")
+            {
+                ts.next();
+                if (ts.peek() == "List<scalar>") ts.next();
+                const int n = std::stoi(ts.next());
+                ts.expect("(");
+                vals.resize(static_cast<std::size_t>(n));
+                for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = foamReadScalar(ts.next());
+                ts.expect(")");
+                ts.expect(";");
+            }
+            else
+            {
+                // a bare number, or anything else: OpenFOAM's Field::assign stops on it
+                p.roughFormError = key + " " + w;
+                if (!skipToSemicolon(ts)) ts.expect(";");
+            }
+            if (isKs)
+            {
+                p.hasRoughKs = true;
+                p.roughKsUniform = uni;
+                p.roughKsUniformValue = uval;
+                p.roughKsValues = std::move(vals);
+            }
+            else
+            {
+                p.hasRoughCs = true;
+                p.roughCsUniform = uni;
+                p.roughCsUniformValue = uval;
+                p.roughCsValues = std::move(vals);
+            }
+        }
+        else if (key == "patchType")
+        {
+            p.patchType = ts.next();
+            ts.expect(";");
+        }
+        // kLowReWallFunction's coefficients (dict.getOrDefault, kLowReWallFunctionFvPatchScalarField.C:91-102).
+        // `C` is a common name, so it is taken only on that type; a non-number falls to the unhandled skip
+        else if ((key == "Ceps2" || key == "Ck" || key == "Bk"
+                  || (key == "C" && p.type == "kLowReWallFunction"))
+                 && isFoamNumber(ts.peek()))
+        {
+            const scalar v = ts.nextScalar();
+            ts.expect(";");
+            if (key == "Ceps2")
+            {
+                p.kLowReCeps2 = v;
+            }
+            else if (key == "Ck")
+            {
+                p.kLowReCk = v;
+            }
+            else if (key == "Bk")
+            {
+                p.kLowReBk = v;
+            }
+            else
+            {
+                p.kLowReC = v;
+            }
+        }
+        else if (key == "uPlusTable")
+        {
+            p.uPlusTable = ts.next();
+            ts.expect(";");
+        }
+        else if (key == "useImplicit")
+        {
+            // an OpenFOAM Switch (Switch.C): true/false, on/off, yes/no, y/n, t/f, 1/0
+            const std::string v = ts.next();
+            p.useImplicit = (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1");
+            ts.expect(";");
+        }
+        else if (key == "inletDirection")   // the pressure-directed inlets, mandatory there
+        {
+            if constexpr (std::is_same<T, vector>::value)
+            {
+                const std::string w = ts.peek();
+                if (w == "uniform" || w == "nonuniform")
+                {
+                    readUniformOrList(ts, p.inletDirectionUniform, p.inletDirectionUniformValue,
+                                      p.inletDirectionValues);
+                    p.hasInletDirection = true;
+                    ts.expect(";");
+                }
+                else
+                {
+                    p.inletDirectionForm = w;
+                    skipToSemicolon(ts);
+                }
+            }
+            else
+            {
+                // not a vector field: no class of this type reads it
+                skipToSemicolon(ts);
+            }
+        }
+        // translatingWallVelocity's wall velocity: `U constant (x y z);` or `U (x y z);`. Any other Function1
+        // (table, sine, ...) is named and skipped whole, and the factory refuses it
+        else if (key == "U" && p.type == "translatingWallVelocity")
+        {
+            if (ts.peek() == "constant")
+            {
+                ts.next();
+            }
+            if (ts.peek() == "(")
+            {
+                ts.expect("(");
+                p.twU = vector{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                ts.expect(")");
+                ts.expect(";");
+                p.hasTwU = true;
+            }
+            else
+            {
+                p.twUForm = ts.peek();
+                if (!skipToSemicolon(ts))
+                {
+                    ts.expect(";");
+                }
+            }
+        }
+        else if (key == "fixTangentialInflow" && p.type == "fixedNormalInletOutletVelocity")
+        {
+            p.fniovTangentialToken = ts.next();
+            p.fniovTangential = ofSwitchToken(p.fniovTangentialToken, "fixTangentialInflow");
+            p.hasFniovTangential = true;
+            ts.expect(";");
+        }
+        else if (key == "normalVelocity" && p.type == "fixedNormalInletOutletVelocity"
+                 && ts.peek() == "{")
+        {
+            ts.expect("{");
+            p.hasFniovNormal = true;
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string nk = ts.next();
+                if (nk == ";")
+                {
+                    continue;
+                }
+                if (nk == "type")
+                {
+                    p.fniovNormalType = ts.next();
+                    ts.expect(";");
+                }
+                else if (nk == "value")
+                {
+                    readUniformOrList(ts, p.fniovNormalUniform, p.fniovNormalUniformValue, p.fniovNormalValues);
+                    p.hasFniovNormalValue = true;
+                    ts.expect(";");
+                }
+                else
+                {
+                    if (p.fniovNormalOther.empty())
+                    {
+                        p.fniovNormalOther = nk;
+                    }
+                    if (!skipToSemicolon(ts))
+                    {
+                        ts.expect(";");
+                    }
+                }
+            }
+            ts.expect("}");
+        }
+        else if (key == "omega" && p.type == "rotatingPressureInletOutletVelocity")
+        {
+            if (ts.peek() == "constant")
+            {
+                ts.next();
+            }
+            if (ts.peek() == "(")
+            {
+                ts.expect("(");
+                p.rpOmega = vector{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
+                ts.expect(")");
+                ts.expect(";");
+                p.hasRpOmega = true;
+            }
+            else
+            {
+                p.rpOmegaForm = ts.peek();
+                if (!skipToSemicolon(ts))
+                {
+                    ts.expect(";");
+                }
+            }
+        }
+        else if (key == "fixedValue" && p.type == "fixedNormalSlip")
+        {
+            readValueOrInternal(ts, fd, p.fnsUniform, p.fnsUniformValue, p.fnsValues);
+            p.hasFnsValue = true;
+            ts.expect(";");
+        }
+        else if (key == "refValue" && p.type == "partialSlip")
+        {
+            readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
+            p.hasRefValue = true;
+            ts.expect(";");
+        }
+        else if (key == "writeValue" && (p.type == "partialSlip" || p.type == "fixedNormalSlip"))
+        {
+            p.slipWriteValue = ofSwitchToken(ts.next(), "writeValue");
+            ts.expect(";");
+        }
+        else if (key == "tangentialVelocity")   // pressureInletOutletVelocity, optional
+        {
+            p.hasTangentialVelocity = true;
+            // PARSED ONLY FOR pressureInletOutletVelocity: swirlInletVelocity names the same key
+            // as a Function1<scalar> (`tangentialVelocity constant 100;`, .H:56), and reading
+            // that as a vectorField stopped the case on a parse error before the factory's
+            // refusal of the type could name it. A key written before `type` is not parsed
+            // either; the claim refuses it by name (tvUnparsed).
+            if constexpr (std::is_same<T, vector>::value)
+            {
+                if (p.type != "pressureInletOutletVelocity")
+                {
+                    p.tvUnparsed = true;
+                    skipToSemicolon(ts);
+                }
+                else if (ts.peek() == "(" || isFoamNumber(ts.peek()))
+                {
+                    // Field.C:254-259: a bare `(a b c)` is a FatalIOError for a Field entry --
+                    // but only on a patch with faces (Field.C:216, `if (len)`), which this
+                    // reader cannot see; the claim refuses it where OpenFOAM would stop
+                    p.tvBare = true;
+                    skipToSemicolon(ts);
+                }
+                else
+                {
+                    readValueOrInternal(ts, fd, p.tvUniform, p.tvUniformValue, p.tvValues);
+                    ts.expect(";");
+                }
+            }
+            else
+            {
+                // not a vector field: no class of this type reads it
+                skipToSemicolon(ts);
+            }
+        }
+        else if (key == "freestreamBC")
+        {
+            // dict.subDict (freestreamFvPatchField.C:77): an entry that is not a dictionary is OpenFOAM's FatalIOError,
+            // where the free stream comes from it
+            p.hasFreestreamBC = true;
+            if (ts.peek() != "{")
+            {
+                p.freestreamBCError = "its `freestreamBC` is not a dictionary";
+                if (!skipToSemicolon(ts)) ts.expect(";");
+            }
+            else
+            {
+                auto sub = std::make_shared<PatchFieldData<T>>();
+                sub->name = p.name;
+                sub->sourcePath = p.sourcePath;
+                sub->subDictKey = "freestreamBC";
+                try
+                {
+                    readPatchEntry(ts, fd, path, *sub);
+                    p.freestreamBC = std::move(sub);
+                }
+                catch (const std::exception& e)
+                {
+                    p.freestreamBCError = e.what();
+                }
+            }
+        }
+        else
+        {
+            // skip any other (unhandled) entry: a plain value up to its ';', or a whole
+            // sub-dictionary (which carries no ';' of its own)
+            if (!skipToSemicolon(ts)) ts.expect(";");
+        }
+    }
+    ts.expect("}");
+    if (p.type == "timeVaryingMappedFixedValue")
+    {
+        // OF requires constant/boundaryData/<patch>; do NOT swallow a read failure into a silent
+        // zeroGradient/fixedValue fallback -- rethrow with context so the misconfiguration is detected.
+        try
+        {
+            readTimeVaryingMapped(path, p.name, p);
+        }
+        catch (const std::exception& e)
+        {
+            throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + p.name +
+                "' requires constant/boundaryData/" + p.name + " (points + a time dir); read failed: " + e.what());
+        }
+    }
+    // THE SUBLAYER BLENDER (`blending`, `n`) is checked and resolved where the patch is built, by the
+    // factory's resolveWallBlender (fv_patch_field.cuh): it knows whether the driver's closures blend per
+    // face (WallFunctionScope), which this reader does not.
+    // A per-patch wall-function coefficient the LEGACY drivers will NOT apply per patch:
+    // said so, with the value the case wrote and the one they run (item 16h). Silence here
+    // is what let turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at
+    // 0.41. The rhoSimpleFoam mirror honours them (16h-port) and says so before reading.
+    if (p.type.find("WallFunction") != std::string::npos && !brae::perPatchWallCoeffsHonoured()
+        && !(p.type == "epsilonWallFunction" && brae::epsilonWallCoeffsHonoured()))
+    {
+        auto announce = [&](const char* key, bool has, scalar v, scalar def)
+        {
+            if (!has || v == def) return;
+            noticeApproximated("boundaryField/" + p.name + "/" + key,
+                "the " + p.type + " patch writes " + key + " " + std::to_string(v) +
+                "; brae applies its model-wide value (OpenFOAM: wallFunctionCoefficients.C reads it "
+                "per patch, default " + std::to_string(def) + ") -- not honoured per patch");
+        };
+        announce("Cmu",   p.hasWfCmu,   p.wfCmu,   0.09);
+        announce("kappa", p.hasWfKappa, p.wfKappa, 0.41);
+        announce("E",     p.hasWfE,     p.wfE,     9.8);
+    }
+    // psi's default is the patch type's: totalPressure "none" (the member's default), waveTransmissive and
+    // totalTemperature "thermo:psi" (waveTransmissiveFvPatchField.C:76, totalTemperatureFvPatchScalarField.C:79,
+    // getOrDefault). OpenFOAM's write() leaves psi out when it is that default, so a field OpenFOAM wrote
+    // (mapFields, a restart) carried no psi and read here as "none" (2026-11-19).
+    if (!p.psiGiven && (p.type == "waveTransmissive" || p.type == "totalTemperature")) p.psiName = "thermo:psi";
+    // p0 has no default in OpenFOAM: totalPressure reads it as a Field (totalPressureFvPatchScalarField.C:67) and
+    // uniformTotalPressure as a Function1 (uniformTotalPressureFvPatchScalarField.C:68), and either stops without
+    // it. brae's writer spelled p0 `inletValue` until 2026-11-19, and this read that in its place:
+    //  * totalPressure: the written inletValue IS p0 (a field the solve never changes), so a restart from brae's
+    //    own older output keeps running, unchanged, with a notice; the next write spells it `p0`;
+    //  * uniformTotalPressure: the written inletValue was the table at t = 0, so a restart ran on with p0 held
+    //    there (pimpleFoam/RAS/TJunction: U 2.3 % and p 5.6 % off the uninterrupted run ten steps later). The
+    //    table is not in the file, so it is refused, as OpenFOAM refuses it.
+    if (p.type == "totalPressure" && !p.hasP0 && p.hasInletValue && p.totalRefKey.empty())
+    {
+        noticeEquivalent("boundaryField/" + p.name + " in " + path,
+            "a totalPressure with its p0 under `inletValue`, as brae wrote it before 2026-11-19, is read as p0 "
+            "(the same value); OpenFOAM requires the key `p0` and refuses this file, and brae's next write uses it");
+        p.totalRefKey = "p0";
+        p.hasP0 = true;
+    }
+    if ((p.type == "totalPressure" || p.type == "uniformTotalPressure") && !p.hasP0)
+        throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is a " + p.type +
+            " with no `p0` entry, which OpenFOAM requires (" + p.type + "FvPatchScalarField.C, no default)" +
+            (p.type == "uniformTotalPressure"
+                 ? ". brae wrote p0 as `inletValue`, its value at t = 0, before 2026-11-19: copy the p0 table "
+                   "from the case's 0/ file in its place"
+                 : std::string()));
+    // An atmNutkWallFunction with no z0 ran here on a z0 of 0.1 where OpenFOAM stops at the read with
+    // "Missing or invalid PatchFunction1 entry: z0" (ctest bc_row_atmNutkWallFunction_entries, four drivers,
+    // Arrhenius 6715583). CONTROL BRAE_CONTROL_ATM_Z0_DEFAULT=1: the 0.1, as before
+    static const bool atmZ0Default = std::getenv("BRAE_CONTROL_ATM_Z0_DEFAULT") != nullptr;
+    if (p.type == "atmNutkWallFunction" && !p.hasAblZ0 && !atmZ0Default)
+    {
+        throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is an atmNutkWallFunction "
+            "with no `z0` entry, which OpenFOAM requires (atmNutkWallFunctionFvPatchScalarField.C:161, "
+            "PatchFunction1::New with no default)");
+    }
+    // An atmBoundaryLayerInlet* with no z0 ran here on a z0 of 0.1 (and with no d on 0, no Uref or Zref on 0, no
+    // flowDir on (1 0 0), no zDir on (0 0 1)) where OpenFOAM stops at the read: atmBoundaryLayer's dictionary
+    // constructor takes all six with no default (atmBoundaryLayer.C:75-80). Gate tests/bc_rows/abl_inlet_entries.py.
+    // CONTROL BRAE_CONTROL_ABL_ENTRY_DEFAULTS=1: the defaults, as before
+    static const bool ablEntryDefaults = std::getenv("BRAE_CONTROL_ABL_ENTRY_DEFAULTS") != nullptr;
+    if (p.type.rfind("atmBoundaryLayerInlet", 0) == 0 && !ablEntryDefaults)
+    {
+        const std::pair<const char*, bool> required[] = {
+            {"flowDir", p.hasAblFlowDir},
+            {"zDir", p.hasAblZDir},
+            {"Uref", p.hasAblUref},
+            {"Zref", p.hasAblZref},
+            {"z0", p.hasAblZ0},
+            {"d", p.hasAblD},
+        };
+        for (const std::pair<const char*, bool>& r : required)
+        {
+            if (r.second)
+            {
+                continue;
+            }
+            throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is an " + p.type
+                + " with no `" + r.first + "` entry, which OpenFOAM requires (atmBoundaryLayer.C:75-80, "
+                "read with no default)");
+        }
+    }
+    if (p.type == "uniformMixed" && p.hasUniformFn1 && !p.hasUmValue)
+        throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is a uniformMixed whose "
+            "`uniformValue` comes before its `type`; brae reads the generic family's entries after the type");
+    finishGenericEntry(p);
+}
+
 template <typename T>
 inline FieldData<T> readField(const std::string& path)
 {
@@ -946,1192 +3612,7 @@ inline FieldData<T> readField(const std::string& path)
                 PatchFieldData<T> p;
                 p.name = pname;
                 p.sourcePath = path;
-                ts.expect("{");
-                while (ts.peek() != "}")
-                {
-                    const std::string key = ts.next();
-                    if (key == ";") continue;                // stray ';' left by a subdict-macro ($intakeType1;) expansion
-                    if (key == "type")
-                    {
-                        p.type = ts.next();
-                        ts.expect(";");
-                        if (p.type.rfind("atmBoundaryLayer", 0) == 0) p.hasABL = true;
-                    }
-                    // atmBoundaryLayerInlet* params (from the case's include/ABLConditions, #include-expanded). z0-specific
-                    // keys parse always; the generic-named ones (d/kappa/Cmu) only when this is an ABL entry.
-                    else if (key == "Uref")
-                    {
-                        if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
-                        {
-                            p.ablUref = ts.nextScalar();
-                            ts.expect(";");
-                        }
-                    }
-                    else if (key == "Zref")
-                    {
-                        if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
-                        {
-                            p.ablZref = ts.nextScalar();
-                            ts.expect(";");
-                        }
-                    }
-                    else if (key == "z0")
-                    {
-                        if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
-                        {
-                            p.ablZ0 = ts.nextScalar();
-                            ts.expect(";");
-                        }
-                    }
-                    else if (key == "initABL")
-                    {
-                        const std::string v = ts.next();
-                        p.ablInit = ofSwitchToken(v, "initABL");
-                        ts.expect(";");
-                    }
-                    else if (key == "boundNut")   // atmNutkWallFunction: clamp nut>=0 (true/false)
-                    {
-                        const std::string v = ts.next();
-                        p.atmBoundNut = ofSwitchToken(v, "boundNut");
-                        ts.expect(";");
-                    }
-                    else if (key == "lowReCorrection")   // epsilonWallFunction: resolved-sublayer branch
-                    {
-                        const std::string v = ts.next();
-                        p.epsLowRe = ofSwitchToken(v, "lowReCorrection");
-                        ts.expect(";");
-                    }
-                    else if (key == "flowDir" || key == "zDir")
-                    {
-                        if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
-                        {
-                            ts.expect("(");
-                            const vector v{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
-                            ts.expect(")");
-                            ts.expect(";");
-                            if (key == "flowDir") p.ablFlowDir = v;
-                            else p.ablZDir = v;
-                        }
-                    }
-                    else if (key == "d" && p.hasABL)
-                    {
-                        if (takeConstantFunction1(ts, p.unsupportedFunction1, key))
-                        {
-                            p.ablD = ts.nextScalar();
-                            ts.expect(";");
-                        }
-                    }
-                    else if ((key == "C1" || key == "C2") && p.hasABL)
-                    {
-                        // GATED on hasABL: bare C1/C2 are also kEpsilon coefficient names, and an
-                        // ungated parse would swallow an unrelated entry that today skips harmlessly.
-                        const scalar v = ts.nextScalar();
-                        if (key == "C1") p.ablC1 = v;
-                        else             p.ablC2 = v;
-                        ts.expect(";");
-                    }
-                    else if (key == "theta0")
-                    {
-                        p.contactTheta0 = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    else if (key == "limit")
-                    {
-                        p.contactLimit = ts.next();
-                        ts.expect(";");
-                    }
-                    else if ((key == "kappa" || key == "Cmu") && p.hasABL)
-                    {
-                        const scalar v = ts.nextScalar();
-                        ts.expect(";");
-                        if (key == "kappa") p.ablKappa = v;
-                        else p.ablCmu = v;
-                    }
-                    else if ((key == "kappa" || key == "Cmu" || key == "E" || key == "beta1") && !p.hasABL)
-                    {
-                        // A wall function's own coefficients (see PatchFieldData). Stored on every
-                        // non-ABL entry that carries them; whether the entry IS a wall function is
-                        // decided at the end of the patch, once its type is known, because the keys
-                        // may precede `type` in the file. `Cmu` is ALSO the turbulent mixing-length
-                        // inlet's own entry (PatchFieldData::Cmu, the branch further down that this
-                        // one shadows): it is recorded in both slots and the consumer picks -- the
-                        // first version kept it here only, and `Cmu 0` on a dissipation inlet went
-                        // unrefused (rho_turbinlet_cmu_vs_openfoam caught it).
-                        const scalar v = ts.nextScalar();
-                        ts.expect(";");
-                        if      (key == "kappa") { p.wfKappa = v; p.hasWfKappa = true; }
-                        else if (key == "Cmu")   { p.wfCmu   = v; p.hasWfCmu   = true; p.Cmu = v; }
-                        else if (key == "beta1") { p.wfBeta1 = v; p.hasWfBeta1 = true; }
-                        else                     { p.wfE     = v; p.hasWfE     = true; }
-                    }
-                    else if (key == "blending")
-                    {
-                        p.wfBlending = ts.next();
-                        ts.expect(";");
-                    }
-                    // nutUSpaldingWallFunction's `tolerance` and `maxIter` (PatchFieldData::nutTolerance). maxIter is a label in
-                    // OpenFOAM: a value that is not a whole number is refused, as readLabel refuses it
-                    else if ((key == "tolerance" || key == "maxIter") && isFoamNumber(ts.peek()))
-                    {
-                        const scalar v = ts.nextScalar();
-                        ts.expect(";");
-                        if (key == "tolerance")
-                        {
-                            p.nutTolerance = v;
-                        }
-                        else
-                        {
-                            if (v != std::floor(v) || v < 0)
-                                throw std::runtime_error("brae: patch '" + p.name + "': maxIter " + std::to_string(v) + " is not a label");
-                            p.nutMaxIter = static_cast<label>(v);
-                        }
-                    }
-                    // The binomial exponent. Gated on the value being a NUMBER because `n` is also a
-                    // vector entry elsewhere in a boundary dictionary (fixedNormalSlip's normal, for
-                    // one), and those must keep falling through to the unhandled-key skip.
-                    else if (key == "n" && isFoamNumber(ts.peek()))
-                    {
-                        p.wfBlendN = ts.nextScalar();
-                        p.hasWfBlendN = true;
-                        ts.expect(";");
-                    }
-                    // `ramp` multiplies the normal-velocity BCs' value by a Function1 of time every
-                    // updateCoeffs (surfaceNormalFixedValueFvPatchVectorField.C:63-65). The forms brae
-                    // evaluates -- `table ((t v) ...)` (linear, clamped), `constant v`, a bare number, and
-                    // OpenFOAM's written `ramp table;` + rampCoeffs -- are parsed into rampFunction1 and
-                    // MARKED "ramp": the factory refuses the patch by name unless the driver applies the
-                    // ramp per step and clears the mark (gpuSimpleFoam). Any other form is marked by its
-                    // name and refused everywhere.
-                    else if (key == "ramp" && (p.type == "surfaceNormalFixedValue"
-                                            || p.type == "uniformNormalFixedValue"))
-                    {
-                        const std::string m = ts.peek();
-                        if (m == "table")
-                        {
-                            ts.next();
-                            if (ts.peek() == ";")
-                            {
-                                ts.expect(";");
-                                if (!p.hasRamp) p.unsupportedFunction1 = "ramp table (no rampCoeffs entry)";
-                            }
-                            else
-                            {
-                                ts.expect("(");
-                                std::vector<std::pair<scalar, scalar>> pts;
-                                while (!ts.eof() && ts.peek() != ")")
-                                {
-                                    ts.expect("(");
-                                    const scalar tt = ts.nextScalar();
-                                    const scalar vv = ts.nextScalar();
-                                    ts.expect(")");
-                                    pts.emplace_back(tt, vv);
-                                }
-                                ts.expect(")");
-                                ts.expect(";");
-                                p.rampFunction1 = Function1::table(std::move(pts));
-                                p.hasRamp = true;
-                                p.unsupportedFunction1 = "ramp";
-                            }
-                        }
-                        else if (m == "constant" || isFoamNumber(m))
-                        {
-                            if (m == "constant") ts.next();
-                            const scalar v = ts.nextScalar();
-                            ts.expect(";");
-                            p.rampFunction1 = Function1::constant(v);
-                            p.hasRamp = true;
-                            p.unsupportedFunction1 = "ramp";
-                        }
-                        else
-                        {
-                            // a sine, a square, a dictionary-form Function1, ...: named, and its value skipped whole (a
-                            // dictionary carries no ';' after its '}')
-                            p.unsupportedFunction1 = (m == "{") ? std::string("ramp (a dictionary Function1)") : "ramp " + m;
-                            if (!skipToSemicolon(ts, 0))
-                            {
-                                ts.expect(";");
-                            }
-                        }
-                    }
-                    else if (key == "rampCoeffs" && (p.type == "surfaceNormalFixedValue"
-                                                  || p.type == "uniformNormalFixedValue"))
-                    {
-                        // the written table (TableBase::writeEntries), read as the p0Coeffs entry is: `values`,
-                        // and interpolationScheme/outOfBounds only at their defaults (linear, clamp)
-                        ts.expect("{");
-                        std::vector<std::pair<scalar, scalar>> pts;
-                        bool haveValues = false;
-                        std::string bad;
-                        while (!ts.eof() && ts.peek() != "}")
-                        {
-                            const std::string ck = ts.next();
-                            if (ck == "values")
-                            {
-                                if (isFoamNumber(ts.peek())) ts.next();
-                                ts.expect("(");
-                                while (!ts.eof() && ts.peek() != ")")
-                                {
-                                    ts.expect("(");
-                                    const scalar tt = ts.nextScalar();
-                                    const scalar vv = ts.nextScalar();
-                                    ts.expect(")");
-                                    pts.emplace_back(tt, vv);
-                                }
-                                ts.expect(")");
-                                ts.expect(";");
-                                haveValues = true;
-                            }
-                            else if (ck == "interpolationScheme" || ck == "outOfBounds")
-                            {
-                                const std::string v = ts.next();
-                                ts.expect(";");
-                                const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                                if (!okv) bad = "ramp table " + ck + " " + v;
-                            }
-                            else
-                            {
-                                if (!skipToSemicolon(ts)) ts.expect(";");
-                            }
-                        }
-                        ts.expect("}");
-                        if (!bad.empty())
-                        {
-                            p.unsupportedFunction1 = bad;
-                        }
-                        else if (haveValues && (p.unsupportedFunction1.empty()
-                                             || p.unsupportedFunction1 == "ramp table (no rampCoeffs entry)"))
-                        {
-                            p.rampFunction1 = Function1::table(std::move(pts));
-                            p.hasRamp = true;
-                            p.unsupportedFunction1 = "ramp";
-                        }
-                    }
-                    // timeVaryingMappedFixedValue keys -- parsed where the STEADY scope can honour
-                    // them, marked for refusal where it cannot (the factory throws on mapUnsupported).
-                    else if (key == "mapMethod" && p.type == "timeVaryingMappedFixedValue")
-                    {
-                        const std::string mm = ts.next();
-                        if (mm == "nearest") p.mapMethodNearest = true;
-                        else if (mm.rfind("planar", 0) != 0)
-                            p.mapUnsupported = "mapMethod " + mm;   // OF fatals too (MappedFile.C:117-130)
-                        ts.expect(";");
-                    }
-                    else if (key == "offset" && p.type == "timeVaryingMappedFixedValue")
-                    {
-                        // A Function1 added AFTER mapping (MappedFile.C:743-747). Constant forms are
-                        // exact at steady; any other form (table, csvFile, ...) is refused by name.
-                        const std::string m0 = ts.peek();
-                        if (m0 == "constant" || m0 == "uniform" || m0 == "(" 
-                         || (!m0.empty() && m0.find_first_not_of("+-.0123456789eE") == std::string::npos))
-                        {
-                            if (m0 == "constant" || m0 == "uniform") ts.next();
-                            p.mapOffsetValue = readFoamValue<T>(ts);
-                            p.hasMapOffset = true;
-                        }
-                        else
-                        {
-                            p.mapUnsupported = "offset " + m0;
-                            skipToSemicolon(ts, 0);
-                        }
-                        ts.expect(";");
-                    }
-                    else if (key == "setAverage" && p.type == "timeVaryingMappedFixedValue")
-                    {
-                        const std::string v = ts.next();
-                        if (ofSwitchToken(v, "setAverage"))
-                            p.mapUnsupported = "setAverage";   // rescales to the file average -- fully matters at steady
-                        ts.expect(";");
-                    }
-                    else if (key == "perturb" && p.type == "timeVaryingMappedFixedValue")
-                    {
-                        // MappedFile.C:48; the planar mapping perturbs the points by it before triangulating
-                        // (pointToPointPlanarInterpolation.C:215-221), so it decides which triangle a face takes
-                        p.mapPerturb = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    else if (key == "filterRadius" && p.type == "timeVaryingMappedFixedValue")
-                    { p.mapFilterRadius = ts.nextScalar(); ts.expect(";"); }
-                    else if (key == "filterSweeps" && p.type == "timeVaryingMappedFixedValue")
-                    { p.mapFilterSweeps = ts.nextLabel(); ts.expect(";"); }
-                    else if ((key == "sampleFormat" || key == "sampleFile" || key == "coordinateSystem"
-                           || key == "scale1" || key == "scale2" || key == "scale3"
-                           || key == "points" || key == "fieldTable")
-                          && p.type == "timeVaryingMappedFixedValue")
-                    {
-                        // fieldTable is DEAD on this BC in v2412 (the 5-arg MappedFile ctor never
-                        // reads it) -- accepted and skipped; everything else here changes the mapping
-                        // in ways the steady scope does not implement.
-                        if (key != "fieldTable") p.mapUnsupported = key;
-                        skipToSemicolon(ts, 0);
-                        ts.expect(";");
-                    }
-                    // surfaceNormalFixedValue refValue / uniformNormalFixedValue uniformValue: SCALAR (U_b = refValue * n).
-                    else if ((key == "refValue" && p.type == "surfaceNormalFixedValue") ||
-                             (key == "uniformValue" && p.type == "uniformNormalFixedValue"))
-                    {
-                        const std::string m = ts.next();     // uniform <s> | constant <s> | nonuniform List<scalar> | table(...)
-                        if (m == "uniform" || m == "constant")
-                        {
-                            p.normalRefUniform = true;
-                            p.normalRefUniformValue = ts.nextScalar();
-                            p.hasNormalRef = true;
-                        }
-                        else if (m == "nonuniform")
-                        {
-                            p.normalRefUniform = false;
-                            ts.next();
-                            const label n = ts.nextLabel();
-                            ts.expect("(");
-                            p.normalRefValues.resize(n);
-                            for (label i = 0; i < n; ++i)
-                                p.normalRefValues[i] = ts.nextScalar();
-                            ts.expect(")");
-                            p.hasNormalRef = true;
-                        }
-                        else   // table/expression/... -- a Function1 brae cannot evaluate
-                        {
-                            // MARK it, so the factory refuses by name. This branch used to skip
-                            // silently ("ramp handles it"), which nothing did: the patch built with an
-                            // EMPTY value array and every face got U_b = 0*n -- a zero inlet where the
-                            // case prescribed a ramp.
-                            p.unsupportedFunction1 = (m == "(" ? "inline Function1" : m);
-                            skipToSemicolon(ts, m == "(" ? 1 : 0);
-                        }
-                        ts.expect(";");
-                    }
-                    else if (key == "inletValue"     // inletOutlet inflow value (may be $internalField)
-                          || key == "referenceField" // turbulentInlet's mean (a Field entry of the patch's size)
-                          || key == "outletValue")   // outletInlet OUTflow value -- the same slot, the
-                    {                                // opposite flux branch (see OutletInletPatchField)
-                        readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
-                        p.hasInletValue = true;
-                        p.inletKey = key;
-                        ts.expect(";");
-                    }
-                    else if (key == "p0")   // totalPressure reference p0 (reuse the inletValue slot)
-                    {
-                        p.hasP0 = true;
-                        // p0 is a Function1 on uniformTotalPressure: it may be `table (...)`,
-                        // `polynomial`, `csvFile`, an expression -- not just a field value.
-                        // readValueOrInternal only knows uniform/nonuniform, so a table made the
-                        // TOKENISER fail mid-parse ("expected '(' got '0'", pimpleFoam/RAS/TJunction).
-                        // That is a raw parser error where this codebase's rule is that unsupported
-                        // input is NAMED. Record it and let the dispatch refuse by name instead.
-                        const std::string m = ts.peek();
-                        if (m == "uniform" || m == "nonuniform")
-                        {
-                            readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
-                            p.hasInletValue = true;
-                            p.totalRefKey = "p0";
-                        }
-                        else if (m == "constant")
-                        {
-                            ts.next();
-                            p.inletUniformValue = readFoamValue<T>(ts);
-                            p.inletUniform = true;
-                            p.hasInletValue = true;
-                        }
-                        else if (isFoamNumber(m))
-                        {
-                            p.inletUniformValue = readBareFoamValue<T>(ts, ts.next());
-                            p.inletUniform = true;
-                            p.hasInletValue = true;
-                        }
-                        else if (m == "table")
-                        {
-                            // OF Function1 `table ((t v) (t v) ...)`: linear between entries, CLAMPed
-                            // outside (TableBase.C:76). pimpleFoam/RAS/TJunction ramps p0 this way.
-                            ts.next();                       // "table"
-                            if (ts.peek() == ";")
-                            {
-                                // The form OpenFOAM WRITES (Function1::writeData, TableBase::writeEntries):
-                                // `p0 table;` with the points in a `p0Coeffs { values ... }` entry that
-                                // follows -- what every restart from OpenFOAM's own output carries. The
-                                // reader expected `table (` here and fell over the ';' with a raw
-                                // tokeniser error (queue item 20). Provisionally unsupported until the
-                                // p0Coeffs entry below is parsed, so a `table;` with no coefficients is
-                                // still refused by name rather than run at zero.
-                                if (!p.hasP0Function1) p.unsupportedFunction1 = "table (no p0Coeffs entry)";
-                            }
-                            else
-                            {
-                                ts.expect("(");
-                                std::vector<std::pair<scalar, scalar>> pts;
-                                while (!ts.eof() && ts.peek() != ")")
-                                {
-                                    ts.expect("(");
-                                    const scalar tt = ts.nextScalar();
-                                    const scalar vv = ts.nextScalar();
-                                    ts.expect(")");
-                                    pts.emplace_back(tt, vv);
-                                }
-                                ts.expect(")");
-                                setP0Table(p, std::move(pts));
-                            }
-                        }
-                        else
-                        {
-                            p.unsupportedFunction1 = m;
-                            ts.next();
-                            skipToSemicolon(ts, 0);
-                        }
-                        ts.expect(";");
-                    }
-                    else if (key == "p0Coeffs")   // the written table: `p0 table;` + this sub-dictionary
-                    {
-                        // Function1New.C reads a table's coefficients from dict.optionalSubDict(name +
-                        // "Coeffs"): `values` (a List of (t v), written with its size), and optionally
-                        // `interpolationScheme` (linear is TableBase's default) and `outOfBounds`
-                        // (clamp is the default, TableBase.C:76). brae evaluates linear + clamp only, so
-                        // anything else is named and refused rather than run as the default.
-                        ts.expect("{");
-                        std::vector<std::pair<scalar, scalar>> pts;
-                        bool haveValues = false;
-                        std::string bad;
-                        while (!ts.eof() && ts.peek() != "}")
-                        {
-                            const std::string ck = ts.next();
-                            if (ck == "values")
-                            {
-                                if (isFoamNumber(ts.peek())) ts.next();   // the list size OpenFOAM writes
-                                ts.expect("(");
-                                while (!ts.eof() && ts.peek() != ")")
-                                {
-                                    ts.expect("(");
-                                    const scalar tt = ts.nextScalar();
-                                    const scalar vv = ts.nextScalar();
-                                    ts.expect(")");
-                                    pts.emplace_back(tt, vv);
-                                }
-                                ts.expect(")");
-                                ts.expect(";");
-                                haveValues = true;
-                            }
-                            else if (ck == "interpolationScheme" || ck == "outOfBounds")
-                            {
-                                const std::string v = ts.next();
-                                ts.expect(";");
-                                const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                                if (!okv) bad = "table " + ck + " " + v;
-                            }
-                            else
-                            {
-                                if (!skipToSemicolon(ts)) ts.expect(";");
-                            }
-                        }
-                        ts.expect("}");
-                        if (!bad.empty())
-                        {
-                            p.unsupportedFunction1 = bad;
-                        }
-                        else if (haveValues)
-                        {
-                            if (p.unsupportedFunction1 == "table (no p0Coeffs entry)") p.unsupportedFunction1.clear();
-                            setP0Table(p, std::move(pts));
-                        }
-                    }
-                    else if (key == "uniformValue")   // uniformFixedValue: steady PatchFunction1 "constant <v>"
-                    {
-                        const std::string m = ts.next();     // "constant" | "uniform" | a BARE value
-                        if (m == "constant" || m == "uniform")
-                        {
-                            p.uniformValue = readFoamValue<T>(ts);
-                            p.valueUniform = true;
-                            p.hasValue = true;
-                            p.hasUniformFn1 = true;
-                            p.uniformFn1Value = p.uniformValue;
-                        }
-                        else if (m == "(" || isFoamNumber(m))
-                        {
-                            // Bare constant (see readBareFoamValue): OF's Function1 shorthand.
-                            p.uniformValue = readBareFoamValue<T>(ts, m);
-                            p.valueUniform = true;
-                            p.hasValue = true;
-                            p.hasUniformFn1 = true;
-                            p.uniformFn1Value = p.uniformValue;
-                        }
-                        else if (m == "{")
-                        {
-                            // A PatchFunction1 DICTIONARY: `{ type expression; ... }` is read for real
-                            // (readPatchFunction1Dict); any other type inside is named in
-                            // unsupportedFunction1 and refused at construction -- "a dictionary" is a
-                            // much worse error message than "table".
-                            std::string type;
-                            PatchExprSpec spec = readPatchFunction1Dict(ts, key, p.name, path, type);
-                            if (type == "expression")
-                            {
-                                p.patchExpr    = std::move(spec);
-                                p.hasPatchExpr = true;
-                            }
-                            else
-                            {
-                                p.unsupportedFunction1 = type.empty() ? std::string("a dictionary with no type") : type;
-                            }
-                            // A dictionary value has no trailing ';' in OpenFOAM's syntax, but the tutorial
-                            // form `uniformValue { ... }` may be followed by one in a hand-written file.
-                            if (ts.peek() == ";") ts.next();
-                            continue;
-                        }
-                        else   // table / polynomial / coded / csvFile ...: skip the entry, then REFUSE.
-                        {
-                            // Relying on "dispatch throws when there is no value" is not enough: a case
-                            // that overrides an earlier `type fixedValue; value uniform X;` still has
-                            // hasValue == true, so the Function1 silently degrades to the constant X.
-                            // squareBendLiq's T walls have exactly that shape (a `value uniform 350`
-                            // under an overriding uniformFixedValue); its `expression` is read above.
-                            p.unsupportedFunction1 = m;
-                            skipToSemicolon(ts, m == "(" ? 1 : 0);
-                        }
-                        ts.expect(";");
-                    }
-                    // rotatingWallVelocity (rotatingWallVelocityFvPatchVectorField.C:52-54): origin and axis
-                    // are points read with lookup, omega a Function1 of time -- read here as `constant
-                    // <value>` or a bare value; any other form is refused rather than frozen
-                    else if ((key == "origin" || key == "axis") && p.type == "rotatingWallVelocity")
-                    {
-                        ts.expect("(");
-                        const vector v{ts.nextScalar(), ts.nextScalar(), ts.nextScalar()};
-                        ts.expect(")");
-                        ts.expect(";");
-                        if (key == "origin") p.rwOrigin = v;
-                        else p.rwAxis = v;
-                    }
-                    else if (key == "omega" && p.type == "rotatingWallVelocity")
-                    {
-                        std::string w = ts.next();
-                        if (w == "constant") w = ts.next();
-                        if (!isFoamNumber(w))
-                            throw std::runtime_error(
-                                "brae: rotatingWallVelocity on patch " + p.name + " gives `omega` starting `" + w
-                                + "`. It is a Function1 of time and brae reads `constant <value>` and a bare "
-                                "value; refusing rather than holding a varying rate fixed.");
-                        p.rwOmega = std::stod(w);
-                        p.hasRwOmega = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "value")
-                    {
-                        readValueOrInternal(ts, fd, p.valueUniform, p.uniformValue, p.values);   // uniform/nonuniform/$internalField
-                        p.hasValue = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "intensity")   // turbulentIntensityKineticEnergyInlet
-                    {
-                        p.intensity = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    // OF takes a Function1 here (flowRateInletVelocityFvPatchVectorField.C:71-83). "constant
-                    // <v>" and a bare "<v>" are the steady forms; `{ type coded; ... }` is OpenFOAM's
-                    // run-time-compiled one. Any other form is refused by name -- an inline `table (...)`
-                    // used to reach std::stod and die as "stod" instead.
-                    else if (key == "volumetricFlowRate" || key == "massFlowRate")
-                    {
-                        p.hasFlowRate = true;
-                        p.flowRateIsMass = (key == "massFlowRate");
-                        std::string w = ts.next();
-                        if (w == "{")
-                        {
-                            p.flowRateFunction1 = readFlowRateFunction1Dict(ts, key, p.name, path);
-                            p.flowRate = 0.0;   // no single number exists; flowRateValue() refuses on it
-                        }
-                        else
-                        {
-                            if (w == "constant") w = ts.next();
-                            if (!isFoamNumber(w))
-                                throw std::runtime_error(
-                                    "brae: flowRateInletVelocity '" + key + "' on patch " + p.name + " starts `" + w +
-                                    "`. brae evaluates `constant <value>`, a bare value and `{ type coded; }` there; "
-                                    "refusing rather than approximating any other Function1.");
-                            p.flowRate = std::stod(w);
-                            p.flowRateFunction1 = Function1::constant(p.flowRate);
-                            ts.expect(";");
-                        }
-                    }
-                    else if (key == "flowRate")   // variableHeightFlowRateInletVelocity
-                    {
-                        std::string w = ts.next();
-                        if (w == "constant") w = ts.next();
-                        if (!isFoamNumber(w))
-                            throw std::runtime_error(
-                                "brae: `flowRate` on patch " + p.name + " starts `" + w + "`. It is a "
-                                "Function1 (variableHeightFlowRateInletVelocityFvPatchVectorField.C:57) and "
-                                "brae reads `constant <value>` and a bare value there; refusing rather than "
-                                "holding a time-varying rate fixed.");
-                        p.hasVhFlowRate = true;
-                        p.vhFlowRateFunction1 = Function1::constant(std::stod(w));
-                        ts.expect(";");
-                    }
-                    else if (key == "Umean")      // outletPhaseMeanVelocity's target mean speed
-                    {
-                        p.hasOpmvUmean = true;
-                        p.opmvUmean = std::stod(ts.next());
-                        ts.expect(";");
-                    }
-                    else if (key == "alpha")      // ...and the phase field it weights the inlet by
-                    {
-                        p.vhAlphaName = ts.next();
-                        ts.expect(";");
-                    }
-                    else if (key == "D" || key == "I")   // porousBafflePressure's two Function1s
-                    {
-                        std::string w = ts.next();
-                        if (w == "constant") w = ts.next();
-                        if (isFoamNumber(w))
-                        {
-                            if (key == "D")
-                            {
-                                p.baffleD = std::stod(w);
-                                p.hasBaffleD = true;
-                            }
-                            else
-                            {
-                                p.baffleI = std::stod(w);
-                                p.hasBaffleI = true;
-                            }
-                            ts.expect(";");
-                        }
-                        else
-                        {
-                            p.baffleUnsupported = "`" + key + " " + w + " ...`, a Function1 other than `constant`";
-                            if (!skipToSemicolon(ts)) ts.expect(";");
-                        }
-                    }
-                    else if (key == "length")
-                    {
-                        p.baffleLength = ts.nextScalar();
-                        p.hasBaffleLength = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "uniformJump")
-                    {
-                        const std::string w = ts.next();
-                        p.uniformJump = ofSwitchToken(w, "uniformJump");
-                        ts.expect(";");
-                    }
-                    else if (key == "jump")
-                    {
-                        std::string w = ts.next();
-                        if (w == "uniform")
-                        {
-                            p.jumpUniform = ts.nextScalar();
-                            p.hasJump = true;
-                            ts.expect(";");
-                        }
-                        else if (w == "nonuniform")
-                        {
-                            ts.next();
-                            const label n = ts.nextLabel();
-                            ts.expect("(");
-                            p.jumpValues.resize(static_cast<std::size_t>(n));
-                            for (label i = 0; i < n; ++i)
-                            {
-                                p.jumpValues[static_cast<std::size_t>(i)] = ts.nextScalar();
-                            }
-                            ts.expect(")");
-                            p.jumpIsUniform = false;
-                            p.hasJump = true;
-                            ts.expect(";");
-                        }
-                        else
-                        {
-                            p.baffleUnsupported = "a `jump` that is neither `uniform <value>` nor a `nonuniform` list";
-                            if (!skipToSemicolon(ts)) ts.expect(";");
-                        }
-                    }
-                    else if (key == "jumpTable")   // fan's jump curve
-                    {
-                        std::string w = ts.next();
-                        if (w == "{")
-                        {
-                            p.fanUnsupported = "`jumpTable` given as a dictionary (a file table, say), which is not read";
-                            int depth = 1;
-                            while (depth > 0)
-                            {
-                                const std::string t = ts.next();
-                                depth += (t == "{") ? 1 : (t == "}") ? -1 : 0;
-                            }
-                        }
-                        else if (w == "polynomial" || w == "table")
-                        {
-                            std::string q = ts.next();
-                            if (q != "(")
-                            {
-                                ts.expect("(");   // a leading count
-                            }
-                            std::vector<std::pair<scalar, scalar>> pts;
-                            while (ts.peek() != ")")
-                            {
-                                ts.expect("(");
-                                const scalar a = ts.nextScalar();
-                                const scalar b = ts.nextScalar();
-                                ts.expect(")");
-                                pts.emplace_back(a, b);
-                            }
-                            ts.expect(")");
-                            ts.expect(";");
-                            p.fanJumpTable = (w == "polynomial") ? Function1::polynomial(std::move(pts))
-                                                                 : Function1::table(std::move(pts));
-                            p.hasFanJumpTable = true;
-                        }
-                        else
-                        {
-                            if (w == "constant") w = ts.next();
-                            if (isFoamNumber(w))
-                            {
-                                p.fanJumpTable = Function1::constant(std::stod(w));
-                                p.hasFanJumpTable = true;
-                                ts.expect(";");
-                            }
-                            else
-                            {
-                                p.fanUnsupported = "`jumpTable " + w + " ...`, a Function1 other than polynomial, an inline "
-                                                   "table or a constant";
-                                if (!skipToSemicolon(ts)) ts.expect(";");
-                            }
-                        }
-                    }
-                    else if (key == "mode")   // fan's operating mode
-                    {
-                        p.fanMode = ts.next();
-                        ts.expect(";");
-                    }
-                    else if (key == "nonDimensional")   // fan's older spelling of `mode nonDimensional`
-                    {
-                        const std::string w = ts.next();
-                        p.fanNonDimensional = ofSwitchToken(w, "nonDimensional");
-                        ts.expect(";");
-                    }
-                    else if (key == "relax" || key == "minJump")   // fixedJump's own two
-                    {
-                        (key == "relax" ? p.hasJumpRelax : p.hasMinJump) = true;
-                        if (!skipToSemicolon(ts)) ts.expect(";");
-                    }
-                    else if (key == "alphaMin")    // the two permeable-wall conditions
-                    {
-                        p.alphaMin = ts.nextScalar();
-                        p.hasAlphaMin = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "p")           // prghPermeableAlphaTotalPressure's reference pressure
-                    {
-                        std::string w = ts.next();
-                        if (w == "uniform" || w == "constant") w = ts.next();
-                        if (isFoamNumber(w))
-                        {
-                            p.prghP = std::stod(w);
-                            p.hasPrghP = true;
-                            ts.expect(";");
-                        }
-                        else
-                        {
-                            // named by the dispatch, not died on here: skip the entry whole
-                            p.prghPUnsupported = w;
-                            int depth = (w == "{" || w == "(") ? 1 : 0;
-                            while (!ts.eof() && !(depth == 0 && ts.peek() == ";"))
-                            {
-                                const std::string t = ts.next();
-                                if (t == "{" || t == "(") ++depth;
-                                else if (t == "}" || t == ")") --depth;
-                                if (depth == 0 && (t == "}")) break;
-                            }
-                            if (!ts.eof() && ts.peek() == ";") ts.next();
-                        }
-                    }
-                    else if (key == "lowerBound")  // variableHeightFlowRate
-                    {
-                        p.lowerBound = ts.nextScalar();
-                        p.hasLowerBound = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "upperBound")
-                    {
-                        p.upperBound = ts.nextScalar();
-                        p.hasUpperBound = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "rho")
-                    {
-                        p.flowRateRhoName = ts.next();
-                        ts.expect(";");
-                    }
-                    else if (key == "rhoInlet")
-                    {
-                        p.rhoInlet = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    else if (key == "extrapolateProfile")
-                    {
-                        const std::string w = ts.next();
-                        p.extrapolateProfile = ofSwitchToken(w, "extrapolateProfile");
-                        ts.expect(";");
-                    }
-                    else if (key == "phi")    // the flux a flux-conditional condition looks up, by NAME
-                    {
-                        p.phiName = ts.next();
-                        ts.expect(";");
-                    }
-                    else if (key == "psi")    // totalPressure: selects OF's isentropic branch when != none
-                    {
-                        p.psiName = ts.next();
-                        p.psiGiven = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "gamma")   // totalPressure isentropic exponent
-                    {
-                        p.gammaTP = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    else if (key == "fanCurve")   // fanPressure: `{ type ...; ... }`, or a type word + fanCurveCoeffs
-                    {
-                        if (ts.peek() == "{")
-                        {
-                            ts.expect("{");
-                            readFanCurveCoeffs(ts, p);
-                            ts.expect("}");
-                        }
-                        else
-                        {
-                            p.fanCurveType = ts.next();
-                            ts.expect(";");
-                        }
-                    }
-                    else if (key == "fanCurveCoeffs" && ts.peek() == "{")
-                    {
-                        ts.expect("{");
-                        readFanCurveCoeffs(ts, p);
-                        ts.expect("}");
-                    }
-                    else if (key == "direction" && ts.peek() != "(" && ts.peek() != "{")   // fanPressure: in | out
-                    {
-                        p.fanDirection = ts.next();
-                        ts.expect(";");
-                    }
-                    else if (key == "T0")   // totalTemperature reference T0 (the inletValue slot, as p0)
-                    {
-                        readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
-                        p.hasInletValue = true;
-                        p.totalRefKey = "T0";
-                        ts.expect(";");
-                    }
-                    else if (key == "fieldInf")   // advective/waveTransmissive far-field value
-                    {
-                        // read as the field's Type: a scalar into both slots, a vector or tensor `( ... )` into
-                        // advFieldInfT. A `( ... )` on a scalar field is not a value OpenFOAM reads; it is skipped as
-                        // before, and the patch then has no fieldInf (the factory names what is missing)
-                        if constexpr (std::is_same_v<T, scalar>)
-                        {
-                            if (ts.peek() == "(")
-                            {
-                                skipToSemicolon(ts);
-                            }
-                            else
-                            {
-                                p.advFieldInf = ts.nextScalar();
-                                p.advFieldInfT = p.advFieldInf;
-                                p.hasAdvFieldInf = true;
-                            }
-                            ts.expect(";");
-                        }
-                        else
-                        {
-                            if (ts.peek() == "(")
-                            {
-                                p.advFieldInfT = readFoamValue<T>(ts);
-                                p.hasAdvFieldInf = true;
-                                ts.expect(";");
-                            }
-                            else
-                            {
-                                skipToSemicolon(ts);
-                                ts.expect(";");
-                            }
-                        }
-                    }
-                    else if (key == "lInf")       // advective/waveTransmissive relaxation length
-                    {
-                        p.advLInf = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    else if (key == "field")      // advective/waveTransmissive: the field it is the boundary of
-                    {
-                        p.advFieldName = ts.next();
-                        ts.expect(";");
-                    }
-                    else if (key == "Prt")   // compressible::alphatWallFunction turbulent Prandtl number
-                    {
-                        p.Prt = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    else if (key == "mixingLength")   // turbulentMixingLength*Inlet
-                    {
-                        p.mixingLength = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    // The non-ABL `Cmu`: the ABL branch above is gated on hasABL, so this is the
-                    // turbulent inlet's own entry (dead under kEpsilon, see PatchFieldData::Cmu).
-                    else if (key == "Cmu")
-                    {
-                        p.Cmu = ts.nextScalar();
-                        ts.expect(";");
-                    }
-                    else if (key == "freestreamValue")   // freestream/freestreamPressure farfield value (may be $internalField)
-                    {
-                        readValueOrInternal(ts, fd, p.valueUniform, p.uniformValue, p.values);
-                        p.hasValue = true;
-                        p.inletUniform = p.valueUniform;
-                        p.inletUniformValue = p.uniformValue;
-                        p.inletValues = p.values;
-                        p.hasInletValue = true;
-                        p.inletKey = key;
-                        ts.expect(";");
-                    }
-                    // `gradient` is fixedGradient's key, `refGradient` is mixed's. They fill the same slot
-                    // because they mean the same thing to the discretisation -- the difference is the (1-vf)
-                    // weight the kernels apply on a mixed patch (OF mixedFvPatchField.C:279-310).
-                    else if (key == "gradient" || key == "refGradient")
-                    {
-                        readValueOrInternal(ts, fd, p.gradientUniform, p.gradientUniformValue, p.gradientValues);
-                        p.hasGradient = true;
-                        ts.expect(";");
-                    }
-                    // mixedEnergy is OpenFOAM's own spelling for a mixed he patch (basicThermo maps
-                    // T `mixed` onto it), and it is what OF WRITES into an he output file -- so a
-                    // restart that read `type mixedEnergy` through a mixed-only gate lost its refValue
-                    // and rebuilt the patch around zero.
-                    else if (key == "refValue" && (p.type == "mixed" || p.type == "mixedEnergy"))
-                    {
-                        readValueOrInternal(ts, fd, p.refValueUniform, p.refValueUniformValue, p.refValues);
-                        p.hasRefValue = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "valueFraction")
-                    {
-                        // Always a SCALAR field, even on a vector patch (OF blends component-wise with one
-                        // fraction), so it cannot go through readValueOrInternal<T>.
-                        const std::string w = ts.peek();
-                        if (w == "uniform")
-                        {
-                            ts.next();
-                            p.vfUniform = true;
-                            p.vfUniformValue = std::stod(ts.next());
-                        }
-                        else
-                        {
-                            ts.next();                      // nonuniform
-                            if (ts.peek() == "List<scalar>") ts.next();
-                            const int n = std::stoi(ts.next());
-                            ts.expect("(");
-                            p.vfValues.resize(static_cast<std::size_t>(n));
-                            for (int i = 0; i < n; ++i) p.vfValues[static_cast<std::size_t>(i)] = std::stod(ts.next());
-                            ts.expect(")");
-                        }
-                        p.hasValueFraction = true;
-                        ts.expect(";");
-                    }
-                    else if (key == "Ks" || key == "Cs")    // nutkRoughWallFunction's per-face scalarFields
-                    {
-                        const bool isKs = (key == "Ks");
-                        const std::string w = ts.peek();
-                        bool uni = false;
-                        scalar uval = 0;
-                        std::vector<scalar> vals;
-                        if (w == "uniform")
-                        {
-                            ts.next();
-                            uni = true;
-                            uval = std::stod(ts.next());
-                            ts.expect(";");
-                        }
-                        else if (w == "nonuniform")
-                        {
-                            ts.next();
-                            if (ts.peek() == "List<scalar>") ts.next();
-                            const int n = std::stoi(ts.next());
-                            ts.expect("(");
-                            vals.resize(static_cast<std::size_t>(n));
-                            for (int i = 0; i < n; ++i) vals[static_cast<std::size_t>(i)] = std::stod(ts.next());
-                            ts.expect(")");
-                            ts.expect(";");
-                        }
-                        else
-                        {
-                            // a bare number, or anything else: OpenFOAM's Field::assign stops on it
-                            p.roughFormError = key + " " + w;
-                            if (!skipToSemicolon(ts)) ts.expect(";");
-                        }
-                        if (isKs)
-                        {
-                            p.hasRoughKs = true;
-                            p.roughKsUniform = uni;
-                            p.roughKsUniformValue = uval;
-                            p.roughKsValues = std::move(vals);
-                        }
-                        else
-                        {
-                            p.hasRoughCs = true;
-                            p.roughCsUniform = uni;
-                            p.roughCsUniformValue = uval;
-                            p.roughCsValues = std::move(vals);
-                        }
-                    }
-                    else if (key == "patchType")
-                    {
-                        p.patchType = ts.next();
-                        ts.expect(";");
-                    }
-                    else if (key == "useImplicit")
-                    {
-                        // an OpenFOAM Switch (Switch.C): true/false, on/off, yes/no, y/n, t/f, 1/0
-                        const std::string v = ts.next();
-                        p.useImplicit = (v == "true" || v == "on" || v == "yes" || v == "y" || v == "t" || v == "1");
-                        ts.expect(";");
-                    }
-                    else if (key == "tangentialVelocity")   // pressureInletOutletVelocity, optional
-                    {
-                        p.hasTangentialVelocity = true;
-                        // PARSED ONLY FOR pressureInletOutletVelocity: swirlInletVelocity names the same key
-                        // as a Function1<scalar> (`tangentialVelocity constant 100;`, .H:56), and reading
-                        // that as a vectorField stopped the case on a parse error before the factory's
-                        // refusal of the type could name it. A key written before `type` is not parsed
-                        // either; the claim refuses it by name (tvUnparsed).
-                        if constexpr (std::is_same<T, vector>::value)
-                        {
-                            if (p.type != "pressureInletOutletVelocity")
-                            {
-                                p.tvUnparsed = true;
-                                skipToSemicolon(ts);
-                            }
-                            else if (ts.peek() == "(" || isFoamNumber(ts.peek()))
-                            {
-                                // Field.C:254-259: a bare `(a b c)` is a FatalIOError for a Field entry --
-                                // but only on a patch with faces (Field.C:216, `if (len)`), which this
-                                // reader cannot see; the claim refuses it where OpenFOAM would stop
-                                p.tvBare = true;
-                                skipToSemicolon(ts);
-                            }
-                            else
-                            {
-                                readValueOrInternal(ts, fd, p.tvUniform, p.tvUniformValue, p.tvValues);
-                                ts.expect(";");
-                            }
-                        }
-                        else
-                        {
-                            // not a vector field: no class of this type reads it
-                            skipToSemicolon(ts);
-                        }
-                    }
-                    else
-                    {
-                        // skip any other (unhandled) entry: a plain value up to its ';', or a whole
-                        // sub-dictionary (which carries no ';' of its own)
-                        if (!skipToSemicolon(ts)) ts.expect(";");
-                    }
-                }
-                ts.expect("}");
-                if (p.type == "timeVaryingMappedFixedValue")
-                {
-                    // OF requires constant/boundaryData/<patch>; do NOT swallow a read failure into a silent
-                    // zeroGradient/fixedValue fallback -- rethrow with context so the misconfiguration is detected.
-                    try
-                    {
-                        readTimeVaryingMapped(path, p.name, p);
-                    }
-                    catch (const std::exception& e)
-                    {
-                        throw std::runtime_error("brae: timeVaryingMappedFixedValue on patch '" + p.name +
-                            "' requires constant/boundaryData/" + p.name + " (points + a time dir); read failed: " + e.what());
-                    }
-                }
-                // THE VISCOUS/INERTIAL SUBLAYER BLENDING (wallFunctionBlenders). Only four wall
-                // functions read it -- epsilonWallFunction, omegaWallFunction, nutkWallFunction and
-                // nutUWallFunction are the only classes in OpenFOAM that reference blender_ -- and each
-                // carries its OWN default: STEPWISE for the three, BINOMIAL with n = 2 for omega
-                // (epsilonWallFunctionFvPatchScalarField.C:413, nutUWallFunctionFvPatchScalarField.C:259,
-                // nutkWallFunctionFvPatchScalarField.C:216, omegaWallFunctionFvPatchScalarField.C:405).
-                // brae implements each one's default and nothing else, so a patch that names a different
-                // blender is refused BY NAME rather than run with the default: the alternatives are not
-                // small corrections -- `max`, `exponential` and `tanh` change nut and omega across the
-                // whole buffer layer, and under any blender but stepwise omega's G is added on EVERY
-                // face rather than only above yPlusLam (omegaWallFunctionFvPatchScalarField.C:604).
-                // The derived rough/lowRe wall functions override calcNut and never consult the blender,
-                // so they are deliberately not matched here.
-                {
-                    const bool omegaWf = (p.type == "omegaWallFunction");
-                    const bool blendedWf = omegaWf || p.type == "epsilonWallFunction"
-                                        || p.type == "nutkWallFunction" || p.type == "nutUWallFunction";
-                    const std::string own = omegaWf ? "binomial" : "stepwise";
-                    if (blendedWf && !p.wfBlending.empty() && p.wfBlending != own)
-                    {
-                        throw std::runtime_error("brae: boundaryField/" + p.name + " (" + p.type +
-                            ") sets `blending " + p.wfBlending + "` -- brae implements only OpenFOAM's own "
-                            "default for this wall function (" + own + "), and running " + own +
-                            " where the case asked for " + p.wfBlending + " would change nut and omega "
-                            "through the buffer layer (wallFunctionBlenders.H). Remove the entry to run "
-                            + own + ", or port the blender");
-                    }
-                    // `n` only reaches the answer under the binomial blender. omega's blender IS
-                    // binomial unless the patch says otherwise, so an `n` there is live even with no
-                    // `blending` entry; under stepwise OpenFOAM reads it and never uses it, and brae
-                    // is silent for the same reason.
-                    const bool binomialHere = blendedWf
-                        && (p.wfBlending == "binomial" || (omegaWf && p.wfBlending.empty()));
-                    if (binomialHere && p.hasWfBlendN && p.wfBlendN != 2.0)
-                    {
-                        throw std::runtime_error("brae: boundaryField/" + p.name + " (" + p.type +
-                            ") sets `n " + std::to_string(p.wfBlendN) + "` -- brae's binomial blend is "
-                            "fixed at OpenFOAM's default exponent 2 for this wall function "
-                            "(omegaWallFunctionFvPatchScalarField.C:405), and a different exponent is a "
-                            "different omega through the buffer layer. Remove the entry to run 2");
-                    }
-                }
-                // A per-patch wall-function coefficient the LEGACY drivers will NOT apply per patch:
-                // said so, with the value the case wrote and the one they run (item 16h). Silence here
-                // is what let turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at
-                // 0.41. The rhoSimpleFoam mirror honours them (16h-port) and says so before reading.
-                if (p.type.find("WallFunction") != std::string::npos && !brae::perPatchWallCoeffsHonoured()
-                    && !(p.type == "epsilonWallFunction" && brae::epsilonWallCoeffsHonoured()))
-                {
-                    auto announce = [&](const char* key, bool has, scalar v, scalar def)
-                    {
-                        if (!has || v == def) return;
-                        noticeApproximated("boundaryField/" + p.name + "/" + key,
-                            "the " + p.type + " patch writes " + key + " " + std::to_string(v) +
-                            "; brae applies its model-wide value (OpenFOAM: wallFunctionCoefficients.C reads it "
-                            "per patch, default " + std::to_string(def) + ") -- not honoured per patch");
-                    };
-                    announce("Cmu",   p.hasWfCmu,   p.wfCmu,   0.09);
-                    announce("kappa", p.hasWfKappa, p.wfKappa, 0.41);
-                    announce("E",     p.hasWfE,     p.wfE,     9.8);
-                }
-                // psi's default is the patch type's: totalPressure "none" (the member's default), waveTransmissive and
-                // totalTemperature "thermo:psi" (waveTransmissiveFvPatchField.C:76, totalTemperatureFvPatchScalarField.C:79,
-                // getOrDefault). OpenFOAM's write() leaves psi out when it is that default, so a field OpenFOAM wrote
-                // (mapFields, a restart) carried no psi and read here as "none" (2026-11-19).
-                if (!p.psiGiven && (p.type == "waveTransmissive" || p.type == "totalTemperature")) p.psiName = "thermo:psi";
-                // p0 has no default in OpenFOAM: totalPressure reads it as a Field (totalPressureFvPatchScalarField.C:67) and
-                // uniformTotalPressure as a Function1 (uniformTotalPressureFvPatchScalarField.C:68), and either stops without
-                // it. brae's writer spelled p0 `inletValue` until 2026-11-19, and this read that in its place:
-                //  * totalPressure: the written inletValue IS p0 (a field the solve never changes), so a restart from brae's
-                //    own older output keeps running, unchanged, with a notice; the next write spells it `p0`;
-                //  * uniformTotalPressure: the written inletValue was the table at t = 0, so a restart ran on with p0 held
-                //    there (pimpleFoam/RAS/TJunction: U 2.3 % and p 5.6 % off the uninterrupted run ten steps later). The
-                //    table is not in the file, so it is refused, as OpenFOAM refuses it.
-                if (p.type == "totalPressure" && !p.hasP0 && p.hasInletValue && p.totalRefKey.empty())
-                {
-                    noticeEquivalent("boundaryField/" + p.name + " in " + path,
-                        "a totalPressure with its p0 under `inletValue`, as brae wrote it before 2026-11-19, is read as p0 "
-                        "(the same value); OpenFOAM requires the key `p0` and refuses this file, and brae's next write uses it");
-                    p.totalRefKey = "p0";
-                    p.hasP0 = true;
-                }
-                if ((p.type == "totalPressure" || p.type == "uniformTotalPressure") && !p.hasP0)
-                    throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + " is a " + p.type +
-                        " with no `p0` entry, which OpenFOAM requires (" + p.type + "FvPatchScalarField.C, no default)" +
-                        (p.type == "uniformTotalPressure"
-                             ? ". brae wrote p0 as `inletValue`, its value at t = 0, before 2026-11-19: copy the p0 table "
-                               "from the case's 0/ file in its place"
-                             : std::string()));
+                readPatchEntry(ts, fd, path, p);
                 fd.boundary.push_back(std::move(p));
             }
             ts.expect("}");

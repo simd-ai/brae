@@ -156,6 +156,16 @@ PointConstraints PointConstraints::build(
                 c.kind = PointPatchConstraint::Kind::fixedValue;
                 c.value = entry->uniformValue;
             }
+            else if (entry->type == "surfaceSlipDisplacement")
+            {
+                throw std::runtime_error(
+                    std::string(WHO) + "the point patch `" + q.name + "` is `surfaceSlipDisplacement`, which projects "
+                    "the patch's points onto the surfaces its `geometry` dictionary names, searched as "
+                    "searchableSurfaces read from constant/triSurface (nearest, along the point normals, or along a "
+                    "fixed normal: surfaceSlipDisplacementPointPatchVectorField.C:53-296, 441-472). brae runs that "
+                    "projection on displacementLaplacian's point field alone (surface_slip_displacement_cpp.cuh), "
+                    "not on this motion's, so the points would not slide on the surface; refused.");
+            }
             else
             {
                 throw std::runtime_error(

@@ -84,7 +84,9 @@ row movingCone_lts movingCone yes "with ddtSchemes localEuler: rhoCentralFoam th
     system/fvSchemes 's/^(\s*default\s+)Euler;/\1localEuler;/'
 row movingCone_refine movingCone no "asks for \`dynamicFvMesh dynamicRefineFvMesh\`" \
     constant/dynamicMeshDict 's/^(dynamicFvMesh\s+)\S+;/\1dynamicRefineFvMesh;/'
-row movingCone_velocityLaplacian movingCone no "asks for \`motionSolver velocityLaplacian\`" \
+# velocityLaplacian is ported (tests/bc_rows/rows_point.py); movingCone carries pointMotionUx, so the edit stops where
+# OpenFOAM's velocityMotionSolver stops, on the MUST_READ pointMotionU it does not have
+row movingCone_velocityLaplacian movingCone no "pointMotionU does not exist" \
     constant/dynamicMeshDict 's/^(motionSolver\s+)\S+;/\1velocityLaplacian;/'
 row movingCone_diffusivity movingCone no "\`diffusivity quadratic" \
     constant/dynamicMeshDict 's/^(diffusivity\s+)directional \(1 200 0\);/\1quadratic inverseDistance (movingWall);/'
@@ -118,7 +120,13 @@ row sod_viscousSmoother shockTube no "smoother \`DIC\` for U" \
     system/fvSolution 's/^(\s*smoother\s+)GaussSeidel;/\1DIC;/'
 row sod_RAS shockTube no "simulationType RAS with a laminar mu of 0" \
     constant/turbulenceProperties 's/^(simulationType\s+)\S+;/\1RAS;/'
-row sod_partialSlip shockTube yes "is \`partialSlip\`" 0/U '/sides/,/\}/ s/zeroGradient/partialSlip/'
+# partialSlip runs on U (the slip descriptor of the shared boundary, row rhoCentralFoam/partialSlip); on T it is a
+# transform of the energy boundary, which this solver does not form, and on U without `valueFraction` OpenFOAM stops on
+# the missing keyword (partialSlipFvPatchField.C:74) where brae names it
+row sod_partialSlipOnT shockTube yes "T patch 'sides' is \`partialSlip\`" \
+    0/T '/sides/,/\}/ s/zeroGradient;/partialSlip; valueFraction uniform 0.5;/'
+row sod_partialSlipNoValueFraction shockTube yes "partialSlip on patch sides has no \`valueFraction\`" \
+    0/U '/sides/,/\}/ s/zeroGradient/partialSlip/'
 row sod_symmetryPlaneOnPatch shockTube yes "is \`symmetryPlane\` on a mesh patch of type \`patch\`" \
     0/U '/sides/,/\}/ s/zeroGradient/symmetryPlane/'
 row wedge15Ma5_zeroGradientOnSymmetryPlane wedge15Ma5 yes \
@@ -132,6 +140,16 @@ row sod_inletOutletPhi shockTube yes "is \`inletOutlet\` on \`phi phiEp\`" \
     0/T '/sides/,/\}/ s/zeroGradient;/inletOutlet; inletValue uniform 300; phi phiEp;/'
 row sod_inletOutletNoInletValue shockTube yes "is \`inletOutlet\` without \`inletValue\`" \
     0/p '/sides/,/\}/ s/zeroGradient;/inletOutlet;/'
+# the coded and expression conditions: their updateCoeffs runs at every update, which this solver does not wire
+# (rhoCentralControls.cu, refusedSharedType)
+row sod_codedFixedValue shockTube yes "is \`codedFixedValue\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/codedFixedValue; value uniform 348.4; name sidesT; code #{ operator==(348.4); #};/'
+row sod_codedMixed shockTube yes "is \`codedMixed\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/codedMixed; refValue uniform 348.4; refGradient uniform 0; valueFraction uniform 1; value uniform 348.4; name sidesTm; code #{ this->valueFraction() = 1.0; #};/'
+row sod_exprFixedValue shockTube yes "is \`exprFixedValue\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/exprFixedValue; valueExpr "348.4"; value uniform 348.4;/'
+row sod_exprMixed shockTube yes "is \`exprMixed\`. The shared factory builds it" \
+    0/T '/sides/,/\}/ s/zeroGradient;/exprMixed; valueExpr "348.4"; gradientExpr "0"; fractionExpr "1"; refValue uniform 348.4; refGradient uniform 0; valueFraction uniform 1; value uniform 348.4;/'
 # milestone J: kOmegaSST runs (tests/rho_central_turb_vs_openfoam.sh); what its port leaves out, on its cases.
 # turbrow <name> <kind> <expected words> [file sed-expression | rm file]...: the case staged as that gate stages it
 # (LadenburgJet60psi's system/ and constant/, its 0.orig for jet_sst, tests/rho_central_turb.py setup <kind>), then edited
@@ -167,8 +185,11 @@ turbrow()
 turbrow jet_kEpsilon jet_sst "RAS model \`kEpsilon\`; ported: kOmegaSST" constant/turbulenceProperties 's/kOmegaSST/kEpsilon/'
 turbrow jet_LES jet_sst "simulationType is \`LES\`; laminar and RAS (kOmegaSST, milestone J) are ported" constant/turbulenceProperties 's/^simulationType(\s+)RAS;/simulationType\1LES;/'
 turbrow jet_turbulenceOff jet_sst "RAS turbulence off" constant/turbulenceProperties 's/^(\s*turbulence\s+)on;/\1off;/'
-turbrow jet_kIntensityInlet jet_sst "k patch 'inlet' is \`turbulentIntensityKineticEnergyInlet\`" \
-    0/k '0,/fixedValue;/ s/fixedValue;/turbulentIntensityKineticEnergyInlet; intensity 0.01;/'
+# a k condition compressible RAS does not run (compressibleRAS_cpp.cu's check). This arm named
+# turbulentIntensityKineticEnergyInlet until unit U07 ported it (bc row rhoCentralFoam/turbulentIntensityKineticEnergyInlet);
+# the refusal it holds is the same check's, on a type still outside its list
+turbrow jet_kUniformFixedValue jet_sst "k patch 'inlet' is \`uniformFixedValue\`" \
+    0/k '0,/fixedValue;/ s/fixedValue;/uniformFixedValue; uniformValue constant 1;/'
 turbrow jet_wallDistPoisson jet_sst "wallDist method \`Poisson\`; ported: meshWave" system/fvSchemes 's/method meshWave;/method Poisson;/'
 turbrow jet_divMixed jet_sst "name different schemes" system/fvSchemes 's/^(\s*div\(phi,omega\)\s+)Gauss limitedLinear 1;/\1Gauss upwind;/'
 turbrow jet_noK jet_sst "the start time directory has no k" rm 0/k

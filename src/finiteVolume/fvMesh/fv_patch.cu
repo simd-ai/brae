@@ -8,7 +8,11 @@
 
 namespace brae {
 
-std::vector<FvPatch> buildPatches(const PrimitiveMesh& m, const FvGeometry& g, bool mirrorACMI)
+std::vector<FvPatch> buildPatches(
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    bool mirrorACMI,
+    bool laminarACMI)
 {
     std::vector<FvPatch> patches;
     patches.reserve(m.patches().size());
@@ -82,7 +86,11 @@ std::vector<FvPatch> buildPatches(const PrimitiveMesh& m, const FvGeometry& g, b
         // The refusal is the device drivers'. The OF-mirror interFoam host loop couples a COINCIDENT
         // pair itself (cyclic_acmi_cpp), k and epsilon included, and is gated against OpenFOAM on
         // RAS/damBreakLeakage; it says so with mirrorACMI, which no case file can set.
-        if (pi.type == "cyclicACMI" && !mirrorACMI && !std::getenv("BRAE_ALLOW_ACMI"))
+        //
+        // A LAMINAR STOKES case runs none of that transport, so the refusal's reason does not hold for it: the device
+        // drivers say so with laminarACMI (laminarStokesCase, acmi_area_scaling.cuh). Gated per solver on the
+        // tests/bc_rows cyclicACMI rows (rows_coupled.py).
+        if (pi.type == "cyclicACMI" && !mirrorACMI && !laminarACMI && !std::getenv("BRAE_ALLOW_ACMI"))
             throw std::runtime_error(
                 "brae: patch '" + pi.name + "' is type 'cyclicACMI'. The momentum, pressure and interface "
                 "flux path now matches OpenFOAM -- on pimpleFoam/RAS/oscillatingInletACMI2D run laminar "
@@ -133,6 +141,7 @@ std::vector<FvPatch> buildPatches(const PrimitiveMesh& m, const FvGeometry& g, b
         FvPatch p;
         p.name     = pi.name;
         p.type     = pi.type;
+        p.meshType = pi.meshType.empty() ? pi.type : pi.meshType;
         p.inGroups = pi.inGroups;
         p.start    = pi.start;
         p.size     = pi.size;

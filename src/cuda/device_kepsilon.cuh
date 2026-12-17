@@ -17,6 +17,7 @@
 #include "geometric_field.cuh"
 #include "near_wall_dist.cuh"
 #include "komega_sst_coeffs.cuh"
+#include "nut_wall_function.cuh"   // AtmNutkWall, the walls' atmNutkWallFunction entries
 #include "spalart_coeffs.cuh"
 #include "device_pcg.cuh"     // DeviceSolverPerf (turbulence solve report)
 #include "grad_u_memo.cuh"   // GradUMemo, the memo described below (its own header so a caller can hold
@@ -189,7 +190,14 @@ struct DeviceWallData
     // ...and the weight itself, for the partially blocked faces in between: OF blends rather than
     // switches, G[c] = (1-w)*G[c] + w*G0[c] and the same for epsilon (epsilonWallFunction.C:592).
     DeviceBuffer<scalar> wallW;
-    DeviceBuffer<scalar> wfY, wfDc, wfUwx, wfUwy, wfUwz, invNw;
+    DeviceBuffer<scalar> wfY, wfDc;
+    // the wall faces' velocity, U's patch value: a snapshot at the build, which is U's value at every later instant on a
+    // wall that fixes it. On a wall whose U is a transform of its cells (slip, partialSlip, fixedNormalSlip) the value
+    // moves with them, and refreshUw asks the closures to re-gather it from U's boundary before the wall functions read
+    // it (deviceRefreshWallVelocity) -- hence mutable: the closures hold this struct const
+    mutable DeviceBuffer<scalar> wfUwx, wfUwy, wfUwz;
+    bool                 refreshUw = false;
+    DeviceBuffer<scalar> invNw;
     // epsilonWallFunction's OWN Cmu^0.25, Cmu^0.75, kappa, E and yPlusLam per WALL face (from the
     // epsilon patch's entry, WallFunctionCoeffs; item 16h-port). Empty -> the kernels use the
     // model-wide KEpsilonCoeffs values, which is what the legacy drivers still hand them.
@@ -198,6 +206,15 @@ struct DeviceWallData
     // filling this struct still carries one flag for every wall, and the kernel falls back to the
     // scalar it is passed -- the same nullable convention as the five above.
     DeviceBuffer<scalar> wfLowRe;
+    // each wall face's epsilon (omega) condition's blender and its binomial exponent (wallFunctionBlenders; WallBlend codes,
+    // fillWallBlend). EMPTY when every wall runs its condition's default, and the kernels then run that default as before
+    DeviceBuffer<label>  wfBlend;
+    DeviceBuffer<scalar> wfBlendN;
+    // atmEpsilonWallFunction / atmOmegaWallFunction per wall face: 1 where the face's epsilon (omega) patch is one, and its
+    // z0. EMPTY when no wall face carries one, and the kernels then run the smooth wall functions on every face
+    // (fillAtmWallZ0)
+    DeviceBuffer<label>  wfAtm;
+    DeviceBuffer<scalar> wfAtmZ0;
     // Per boundary face, in the boundary descriptors' order (coupled interfaces left out, as bndIsWall_): 1 on a wall-type patch,
     // where wallDist's y is 0 -- what kOmegaSSTBase::F1 evaluates on a wall face (deviceF1OnPatch)
     DeviceBuffer<label>  isWallFace;
@@ -366,9 +383,22 @@ inline DeviceWallData buildDeviceWallData(
     const GeometricField<vector>& U,
     const std::vector<char>& wfPatch = {})
 {
+    // A wall patch that holds its file `value` until its first update (startFromValue: uniformNormalFixedValue,
+    // rotatingWallVelocity) gives the wall functions the value that update forms: OpenFOAM's wall functions read U's
+    // patch value at the turbulence correction (omegaWallFunction's G from Uw.snGrad()), after the first momentum
+    // assembly's updateCoeffs has set it (rotatingWallVelocityFvPatchVectorField.C:116-138). The file's value here held a
+    // rotating wall at it for the whole run: k on the bc_rows wall 0.46 (simpleFoam) and 0.38 (pimpleFoam) off OpenFOAM
+    // (Arrhenius 6703936).
     std::vector<std::vector<vector>> wallU(fvp.size());
     for (std::size_t pi = 0; pi < fvp.size(); ++pi)
-        if (fvp[pi].type == "wall") wallU[pi] = U.boundary[pi]->value();
+    {
+        if (fvp[pi].type != "wall")
+        {
+            continue;
+        }
+        const fvPatchField<vector>& pf = *U.boundary[pi];
+        wallU[pi] = pf.startPending() ? pf.firstUpdateValues() : pf.value();
+    }
     return buildDeviceWallData(m, g, fvp, wallU, wfPatch);
 }
 
@@ -433,12 +463,150 @@ inline void fillEpsilonWallCoeffs(
     w.wfYplLam.copyFrom(ypl);
 }
 
+// Each wall face's epsilon (omega) blender and its `lowReCorrection`, in buildDeviceWallData's walk (the same
+// isTurbWallPatch over fvp and wfPatch), from each patch's condition: its blender (WallFunctionCoeffs::blend, blendN,
+// which the factory resolved from the patch's dictionary, fv_patch_field.cuh resolveWallBlender; kind -1 on a condition
+// that does not read one, atmEpsilon and atmOmega, which override calculate) and its lowRe. `omega` says which field the
+// conditions are on, for the default: binomial with n 2 on omega, stepwise on epsilon. The blender arrays are filled only
+// when some wall face runs a blender other than that default (otherwise they stay empty and the kernel runs that
+// default); the lowRe array always, so each face's own switch decides and not the model-wide flag the kernel falls back
+// to without it (on when any wall set it)
+inline void fillWallBlend(
+    DeviceWallData& w,
+    const std::vector<FvPatch>& fvp,
+    const std::vector<char>& wfPatch,
+    bool omega,
+    const std::vector<WallBlender>& blenders,
+    const std::vector<char>& lowRes)
+{
+    w.wfBlend.resize(0);
+    w.wfBlendN.resize(0);
+    w.wfLowRe.resize(0);
+    if (blenders.empty())
+    {
+        return;
+    }
+    if (blenders.size() != fvp.size() || lowRes.size() != fvp.size())
+    {
+        throw std::runtime_error("brae: fillWallBlend: the per-patch lists do not match the patches");
+    }
+    const WallBlender def = defaultWallBlender(omega ? "omegaWallFunction" : "epsilonWallFunction");
+    bool anyBlend = false;
+    std::vector<label> blend;
+    std::vector<scalar> blendN;
+    std::vector<scalar> lowRe;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (!isTurbWallPatch(fvp, pi, wfPatch))
+        {
+            continue;
+        }
+        const bool own = blenders[pi].kind >= 0;
+        const int b = own ? blenders[pi].kind : def.kind;
+        const scalar n = own ? blenders[pi].n : def.n;
+        anyBlend = anyBlend || b != def.kind || (b == static_cast<int>(WallBlend::Binomial) && n != def.n);
+        for (label i = 0; i < fvp[pi].size; ++i)
+        {
+            blend.push_back(b);
+            blendN.push_back(n);
+            lowRe.push_back(lowRes[pi] > 0 ? scalar(1) : scalar(0));
+        }
+    }
+    if (static_cast<int>(blend.size()) != w.nWF)
+    {
+        throw std::runtime_error("brae: fillWallBlend: " + std::to_string(blend.size()) + " wall faces against the wall "
+                                 "data's " + std::to_string(w.nWF) + "; the two walks disagree on what a wall is");
+    }
+    if (anyBlend)
+    {
+        w.wfBlend.copyFrom(blend);
+        w.wfBlendN.copyFrom(blendN);
+    }
+    if (!lowRe.empty())
+    {
+        w.wfLowRe.copyFrom(lowRe);
+    }
+}
+
+// fillWallBlend's per-patch lists from the second field's conditions: each patch's blender and, on epsilon, its
+// lowReCorrection (epsilonWallFunctionFvPatchScalarField.C:414, read by atmEpsilonWallFunction too)
+inline void wallBlendLists(
+    const GeometricField<scalar>& second,
+    bool omega,
+    std::vector<WallBlender>& blenders,
+    std::vector<char>& lowRes)
+{
+    blenders.assign(second.boundary.size(), WallBlender{});
+    lowRes.assign(second.boundary.size(), 0);
+    for (std::size_t pi = 0; pi < second.boundary.size(); ++pi)
+    {
+        const WallFunctionCoeffs& wc = second.boundary[pi]->wallCoeffs();
+        blenders[pi] = WallBlender{wc.blend, wc.blendN};
+        lowRes[pi] = (!omega && second.boundary[pi]->isTurbulenceWallFunction() && wc.lowRe > 0) ? 1 : 0;
+    }
+}
+
+// atmEpsilonWallFunction / atmOmegaWallFunction on the wall faces, in buildDeviceWallData's walk (the same isTurbWallPatch
+// over fvp and wfPatch): z0PerPatch[pi] is the patch's per-face z0 where its epsilon (omega) condition is one of the two,
+// empty otherwise. No such patch leaves the arrays empty.
+inline void fillAtmWallZ0(
+    DeviceWallData& w,
+    const std::vector<FvPatch>& fvp,
+    const std::vector<char>& wfPatch,
+    const std::vector<std::vector<scalar>>& z0PerPatch)
+{
+    w.wfAtm.resize(0);
+    w.wfAtmZ0.resize(0);
+    if (z0PerPatch.empty())
+    {
+        return;
+    }
+    if (z0PerPatch.size() != fvp.size())
+    {
+        throw std::runtime_error("brae: fillAtmWallZ0: the per-patch z0 lists do not match the patches");
+    }
+    bool any = false;
+    std::vector<label> on;
+    std::vector<scalar> z0;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (!isTurbWallPatch(fvp, pi, wfPatch))
+        {
+            continue;
+        }
+        const std::vector<scalar>& zp = z0PerPatch[pi];
+        if (!zp.empty() && static_cast<label>(zp.size()) != fvp[pi].size)
+        {
+            throw std::runtime_error("brae: fillAtmWallZ0: patch " + fvp[pi].name + " carries "
+                                     + std::to_string(zp.size()) + " z0 values for " + std::to_string(fvp[pi].size)
+                                     + " faces");
+        }
+        for (label i = 0; i < fvp[pi].size; ++i)
+        {
+            on.push_back(zp.empty() ? 0 : 1);
+            z0.push_back(zp.empty() ? scalar(0) : zp[static_cast<std::size_t>(i)]);
+            any = any || !zp.empty();
+        }
+    }
+    if (static_cast<int>(on.size()) != w.nWF)
+    {
+        throw std::runtime_error("brae: fillAtmWallZ0: " + std::to_string(on.size()) + " wall faces against the wall data's "
+                                 + std::to_string(w.nWF) + "; the two walks disagree on what a wall is");
+    }
+    if (!any)
+    {
+        return;
+    }
+    w.wfAtm.copyFrom(on);
+    w.wfAtmZ0.copyFrom(z0);
+}
+
 // epsilonWallFunction near-wall values: eps0 = (1/nWall) Cmu^.75 k^1.5/(kappa y); G0 = (1/nWall)(nutw+nu)*
 // |snGrad U|*Cmu^.25 sqrt(k)/(kappa y); nutw = nutkWallFunction. (eps0/G0 zeroed then scattered with atomics.)
 void deviceWallEpsG0(const DeviceWallData& w, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& Ux,
                      const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz, scalar nu,
                      DeviceBuffer<scalar>& eps0, DeviceBuffer<scalar>& G0, const KEpsilonCoeffs& co = {}, int nutWall = 0,
-                     scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction (rough) for the G0 wall nut
+                     AtmNutkWall atm = {},   // atmNutkWallFunction (rough) on the walls for the G0 wall nut, when on
                      const DeviceBuffer<scalar>* nuFace = nullptr,       // compressible: nu = mu_b/rho_b per WALL face
                      // The STORED wall nut in WALL-face order (the nut boundary as it entered correct()).
                      // OpenFOAM's epsilonWallFunction reads nutw[facei] from the nut patch field -- the
@@ -471,7 +639,10 @@ void deviceRealizableNutBoundary(const DeviceVectorBoundary& dbU, const DeviceBu
                                  const DeviceBuffer<scalar>& eBnd, const DeviceBuffer<scalar>& gradU, int nC,
                                  const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy,
                                  const DeviceBuffer<scalar>& Uz, const DeviceBuffer<label>& calcMask, scalar A0,
-                                 DeviceBuffer<scalar>& nutBnd);
+                                 DeviceBuffer<scalar>& nutBnd,
+                                 const DeviceBuffer<scalar>* const* UbForSnGrad = nullptr);   // U's patch values to form
+                                                                                         // the snGrad from, when all three
+                                                                                         // are whole; else U's evaluate
 void deviceEpsReactionRealizable(const DeviceMesh& dm, const DeviceBuffer<scalar>& eps, const DeviceBuffer<scalar>& k,
                                  const DeviceBuffer<scalar>& magS, scalar nu, scalar C2,
                                  DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& source);
@@ -502,12 +673,14 @@ void deviceLMAddReaction(const DeviceMesh& dm, const DeviceBuffer<scalar>& sp, c
 // true wall eddy viscosity for the momentum boundary nuEff (vs the cell-value approximation).
 void deviceBoundaryNut(const DeviceBoundary& db, const DeviceBuffer<label>& isWall, const DeviceBuffer<scalar>& y,
                        const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& nut, scalar nu, DeviceBuffer<scalar>& nutBnd,
-                       const KEpsilonCoeffs& co = {}, scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction
+                       const KEpsilonCoeffs& co = {}, AtmNutkWall atm = {},   // atmNutkWallFunction on the walls, when on
                        const DeviceBuffer<scalar>* nuFace = nullptr,   // compressible: per-face nu = mu_b/rho_b
                        // kEpsilon: on a 'calculated' nut patch OF carries Cmu*k_b^2/eps_b, not the cell value.
                        const DeviceBuffer<label>*  calcMask = nullptr,
                        const DeviceBuffer<scalar>* kBnd = nullptr,
-                       const DeviceBuffer<scalar>* epsBnd = nullptr);
+                       const DeviceBuffer<scalar>* epsBnd = nullptr,
+                       // nutkWallFunction's blender on the walls (wallFunctionBlenders); kind -1 is its default, stepwise
+                       WallBlender blend = {});
 
 // One transported scalar's stop rule, from that field's OWN fvSolution entry. OpenFOAM's lduMatrix::solver reads
 // tolerance, relTol, maxIter and minIter from the dictionary of the field it solves (lduMatrixSolver.C:193-207;
@@ -582,7 +755,7 @@ void deviceKEpsilonCorrect(const DeviceMesh& dm, const DeviceWallData& wall, con
                            bool linearUpwindK = false, bool linearUpwindEps = false, bool nonOrth = false,
                            bool gsK = false, bool gsEps = false, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,
                            int nutWall = 0,   // 0=nutk 1=nutUSpalding 2=nutUBlended: near-wall G0 uses the BC-chosen nutw
-                           scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction (rough wall)
+                           AtmNutkWall atm = {},   // atmNutkWallFunction (rough wall), when on
                            const ScalarDdt& kDdt = {}, const ScalarDdt& eDdt = {},
                             const DeviceBuffer<scalar>* rho = nullptr,          // compressible: alpha*rho weighting
                             const DeviceBuffer<scalar>* muLam = nullptr,        // compressible: laminar dynamic mu
@@ -651,7 +824,7 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             bool gsK = false, bool gsEps = false, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,
                             const scalar* gammaIntEff = nullptr,   // kOmegaSSTLM transition: scales k Pk/epsilonByk
                             int nutWall = 0,   // 0=nutk 1=nutUSpalding 2=nutUBlended: near-wall G0 uses the BC-chosen nutw
-                            scalar atmZ0 = 0.0, bool atmBoundNut = true,   // z0>0 -> atmNutkWallFunction (rough wall)
+                            AtmNutkWall atm = {},   // atmNutkWallFunction (rough wall), when on
                             const ScalarDdt& kDdt = {}, const ScalarDdt& sDdt = {},   // transient fvm::ddt(k)/ddt(omega)
                             bool des = false,   // kOmegaSSTDDES: DES limiter on the k destruction
                             bool iddes = false,   // kOmegaSSTIDDES: the improved (WMLES) length scale (needs hmax+hwn)
@@ -705,9 +878,54 @@ void deviceKOmegaSSTCorrect(const DeviceMesh& dm, const DeviceWallData& wall, co
                             // OF's divU on a MOVING mesh, fvc::div(fvc::absolute(phi, U)) (kEpsilon.C, kOmegaSSTBase.C:517-519):
                             // the flux here is relative there, so the caller passes the absolute flux's divergence. Null
                             // on a static mesh: the convective flux's own, as before.
-                            const DeviceBuffer<scalar>* divUAbsolute = nullptr);
+                            const DeviceBuffer<scalar>* divUAbsolute = nullptr,
+                            // the cells of omega's fixedInternalValue patches, held in the omega equation at their values
+                            // (kOmegaSSTBase.C:592 boundaryManipulate; fixedInternalValueCells). Null: none.
+                            const DeviceBuffer<label>* omegaManipMask = nullptr);
 
 // nuWall[i] = nuBnd[wfBndIdx[i]] -- OF nu(patchi) re-indexed from boundary-face into wall-face ordering.
+// The wall functions' wall velocity re-gathered from U's boundary values at the current U, where the struct asks for it
+// (DeviceWallData::refreshUw), before omegaWallFunction / epsilonWallFunction read their G0. OpenFOAM's reads
+// mag(Uw.snGrad()) (omegaWallFunctionFvPatchScalarField.C:329, epsilonWallFunctionFvPatchScalarField.C:331), and a
+// transform patch's snGrad is formed from the patch internal field at the call (partialSlipFvPatchField.C:143-157,
+// fixedNormalSlipFvPatchField.C:136-145): the snapshot taken at the build put k on a partialSlip wall 3.7e-03 and on a
+// fixedNormalSlip wall 2.5e-02 off OpenFOAM after 20 SIMPLE iterations (bc_rows simpleFoam, Arrhenius 6715562), and with
+// the refresh every field 8.1e-12 and 9.6e-13 (6715930). CONTROL BRAE_CONTROL_WALL_U_SNAPSHOT=1: the snapshot, as
+// before (the same k figures again, 6715934).
+void deviceRefreshWallVelocity(
+    const DeviceWallData& w,
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz);
+
+// Whether a `wall` patch's U is a transform of its cells (isSymmetry: slip, partialSlip, fixedNormalSlip), or a
+// fixedShearStress whose value updateCoeffs re-forms from the cells and nuEff (fixedShearStressFvPatchVectorField.C:99-126):
+// the walls whose velocity the snapshot does not hold. MEASURED with the snapshot on a fixedShearStress wall: U on the
+// wall 2.9 (simpleFoam), 3.2 (pimpleFoam), 3.1 (rhoSimpleFoam) relative from OpenFOAM at step 20, the wall functions'
+// G0 formed from the build's wall velocity (bc rows, Arrhenius 6794041)
+inline bool wallVelocityMovesWithCells(
+    const GeometricField<vector>& U,
+    const std::vector<FvPatch>& fvp)
+{
+    for (std::size_t pi = 0; pi < fvp.size() && pi < U.boundary.size(); ++pi)
+    {
+        if (fvp[pi].type != "wall")
+        {
+            continue;
+        }
+        if (U.boundary[pi]->isSymmetry())
+        {
+            return true;
+        }
+        if (dynamic_cast<const FixedShearStressPatchField*>(U.boundary[pi].get()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void deviceGatherWallNu(const DeviceBuffer<label>& wfBndIdx, const DeviceBuffer<scalar>& nuBnd,
                         DeviceBuffer<scalar>& nuWall);
 
@@ -858,7 +1076,46 @@ void deviceBoundaryNutU(const DeviceVectorBoundary& dbU, const DeviceBuffer<labe
                         const DeviceBuffer<scalar>& nutCell, scalar nu, scalar kappa, scalar E,
                         DeviceBuffer<scalar>& nutBnd,
                         const DeviceBuffer<scalar>* nuFace = nullptr,
-    const DeviceBuffer<scalar>* nutFile = nullptr);
+    const DeviceBuffer<scalar>* nutFile = nullptr,
+    // nutUWallFunction's blender on the walls (wallFunctionBlenders); kind -1 is its default, stepwise
+    WallBlender blend = {});
+
+// nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction (law.kind): the wall faces' nut from nutWallLawValue, from
+// |U_cell - U_wall| (atmNutU: its tangential part, on U's face normals), k in the wall cell (atmNut) and the face's y and nu;
+// every other face as deviceBoundaryNutU leaves it (the patch's own nut, else the cell's) for nonWallNutPatches to finish
+void deviceBoundaryNutLaw(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& kCell,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const NutWallLawCase&       law,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile);
+
+// nutTabulatedWallFunction: the wall faces' nut from nutTabulatedValue, u+ read from the table (data, `table` its shape) at
+// Re = |U_cell - U_wall| y/nu_w, |snGrad U| = |U_cell - U_wall| deltaCoeffs; every other face as deviceBoundaryNutLaw
+// leaves it. A Re the table refuses stops the run as OpenFOAM's interpolateLog10 does (tableName names it).
+void deviceBoundaryNutTabulated(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const UPlusTableCase&       table,
+    const DeviceBuffer<scalar>& data,
+    const std::string&          tableName,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile);
 
 // nutUSpaldingWallFunction's Newton controls per boundary face, in DeviceBoundary order (every patch that is not a coupled
 // interface): each Spalding patch's own `tolerance` and `maxIter` (NutUSpaldingPatchField, read from the case with OpenFOAM's

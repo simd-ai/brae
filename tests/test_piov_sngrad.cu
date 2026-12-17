@@ -264,8 +264,8 @@ int main()
         const FieldData<vector> u4 = readField<vector>(writeU("U4", "(1 2 3)"));
         check("LEG 10 the bare form is flagged, not parsed, for the claim to refuse",
               u4.boundary.size() == 1 && u4.boundary[0].tvBare && u4.boundary[0].tvValues.empty());
-        // ...and another type naming the key (swirlInletVelocity: a Function1<scalar>) is not parsed as a
-        // vectorField, so the factory's refusal of the type is what the case meets
+        // ...and another type naming the key (swirlInletVelocity: a Function1<scalar>, .H:56) is not parsed as a
+        // vectorField: it is read as the Function1 it is, for the type's own patch field
         {
             std::ofstream o(dir / "U5");
             o << "FoamFile { version 2.0; format ascii; class volVectorField; object U; }\n"
@@ -275,7 +275,12 @@ int main()
         }
         const FieldData<vector> u5 = readField<vector>((dir / "U5").string());
         check("LEG 10 swirlInletVelocity's Function1 `tangentialVelocity` reads without a parse error",
-              u5.boundary.size() == 1 && u5.boundary[0].tvUnparsed && u5.boundary[0].type == "swirlInletVelocity");
+              u5.boundary.size() == 1 && u5.boundary[0].type == "swirlInletVelocity");
+        check("LEG 10 ...as the Function1 `constant 100`, not as a vectorField",
+              u5.boundary.size() == 1 && u5.boundary[0].geomF1.count("tangentialVelocity") == 1
+           && u5.boundary[0].geomF1.at("tangentialVelocity").isConstant()
+           && u5.boundary[0].geomF1.at("tangentialVelocity").value(0) == scalar(100)
+           && u5.boundary[0].tvValues.empty() && !u5.boundary[0].tvBare);
         std::error_code ec;
         fs::remove_all(dir, ec);
     }

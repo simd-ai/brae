@@ -306,6 +306,11 @@ arm frozen_fixedMean_alpha  refused "fixedMean"   "" "sed -i '0,/type  *zeroGrad
 arm frozen_fixedMean_U      refused "fixedMean"   "" "sed -i '0,/type  *noSlip;/s//type fixedMean; meanValue (0 0 0); value uniform (0 0 0);/' 0/U"
 arm frozen_fanPressure      refused "fanPressure" "" "sed -i '0,/type  *fixedFluxPressure;/s//type fanPressure; value uniform 0;/' 0/p_rgh"
 arm frozen_codedFixedValue  refused "codedFixedValue" "" "sed -i '0,/type  *zeroGradient;/s//type codedFixedValue; name f; value uniform 0.5;/' 0/alpha.water"
+# ...and codedMixed, and the expression pair (exprFixedValue, exprMixed), whose expressions OpenFOAM evaluates at every
+# updateCoeffs (exprFixedValueFvPatchField.C:187-223, exprMixedFvPatchField.C:285-383) and interFoam does not
+arm frozen_codedMixed       refused "codedMixed" "" "sed -i '0,/type  *zeroGradient;/s//type codedMixed; name f; refValue uniform 0.5; refGradient uniform 0; valueFraction uniform 0.5; value uniform 0.5;/' 0/alpha.water"
+arm frozen_exprFixedValue   refused "exprFixedValue" "" "sed -i '0,/type  *zeroGradient;/s//type exprFixedValue; valueExpr \"0.5\"; value uniform 0.5;/' 0/alpha.water"
+arm frozen_exprMixed        refused "exprMixed" "" "sed -i '0,/type  *zeroGradient;/s//type exprMixed; valueExpr \"0.5\"; gradientExpr \"0\"; fractionExpr \"1\"; value uniform 0.5;/' 0/alpha.water"
 
 # interpolationSchemes. interFoam NEVER READ THIS BLOCK -- zero references in its tree -- so brae
 # interpolated `linear` whatever the case named, with no throw and no notice. All 44 shipped tutorials
@@ -698,8 +703,12 @@ arm sst_wallDistPoisson     refused "wallDist { method Poisson; }" "" "$SSTBASE;
 arm sst_wallDistNoCorrect   runs    -                        "" "$SSTBASE; sed -i 's/^wallDist .*/wallDist { method meshWave; correctWalls false; }/' system/fvSchemes"
 arm sst_decayControl        refused "decayControl"            "" "$SSTBASE; sed -i 's/RASModel .*/&\\n    kOmegaSSTCoeffs { decayControl yes; kInf 1e-5; omegaInf 1; }/' constant/turbulenceProperties"
 arm sst_F3                  refused "F3"                      "" "$SSTBASE; sed -i 's/RASModel .*/&\\n    kOmegaSSTCoeffs { F3 yes; }/' constant/turbulenceProperties"
-arm sst_blending            refused "blending stepwise"       "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/omegaWallFunction;\\n        blending        stepwise;/' 0/omega"
-arm sst_nutU                refused "nutUWallFunction"        "" "$SSTBASE; sed -i '0,/nutkWallFunction/ s/nutkWallFunction/nutUWallFunction/' 0/nut"
+# omegaWallFunction's `blending` is carried (one blender for nutk, nutU, omega and epsilon), and the row gate
+# bc_row_interFoam_omegaWallFunction-blending holds every blender to OpenFOAM; a refusal would fail this arm
+arm sst_blending            runs    -                        "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/omegaWallFunction;\\n        blending        stepwise;/' 0/omega"
+# nutUWallFunction is carried under kOmegaSST (the row gate bc_row_interFoam_nutUWallFunction holds it to OpenFOAM),
+# so the same edit runs; a refusal would fail this arm
+arm sst_nutU                runs    -                        "" "$SSTBASE; sed -i '0,/nutkWallFunction/ s/nutkWallFunction/nutUWallFunction/' 0/nut"
 arm sst_wallWithoutOmegaWF  refused "omegaWallFunction"       "" "$SSTBASE; sed -i '0,/omegaWallFunction;/ s/omegaWallFunction;/zeroGradient;/' 0/omega"
 # a k turbulentIntensityKineticEnergyInlet under kOmegaSST: refused by the shared reader. On RAS/waterChannel's atmosphere it
 # sits 6.3e-05 off OpenFOAM in k at a wall/atmosphere corner on both closures (tests/interfoam_write/turb_inlet/
@@ -739,7 +748,7 @@ arm sst_nutkRough           runs    -                        "" "$SSTBASE; ${ROU
 arm sst_nutkRoughBlendMax   runs    -                        "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks uniform 1e-4; Cs uniform 0.5; blending max;}"
 arm sst_nutkRoughNoKs       refused "Required entry 'Ks' : missing" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Cs uniform 0.5;}"
 arm sst_nutkRoughBareKs     refused "Ks 1e-4\` -- Ks and Cs are scalarFields" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks 1e-4; Cs uniform 0.5;}"
-arm sst_nutkRoughBlendBad   refused "not one of OpenFOAM's blenders" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks uniform 1e-4; Cs uniform 0.5; blending sideways;}"
+arm sst_nutkRoughBlendBad   refused "sets \`blending sideways\`, which is none of stepwise" "" "$SSTBASE; ${ROUGHNUT/RSPEC/Ks uniform 1e-4; Cs uniform 0.5; blending sideways;}"
 arm sst_nutkRoughNoValue    refused "Required entry 'value' : missing" "" "$SSTBASE; python3 -c \"import re; p='0/nut'; t=open(p).read(); t=re.sub(r'leftWall\\s*\\{[^}]*\\}', 'leftWall { type nutkRoughWallFunction; Ks uniform 1e-4; Cs uniform 0.5; }', t, count=1); open(p,'w').write(t)\""
 # `correctWalls no|0|n` RUNS now -- brae skips patchWave's wall-cell override as OpenFOAM does,
 # gated on RAS/waterChannel `correctWallsOff`. `decayControl` is still refused: it adds two terms
@@ -802,6 +811,17 @@ BASE="$B"
 # fvMatrix::solve() selects `UFinal`, so real OpenFOAM stops on it. brae ran it, reading neither.
 arm mompred_noUFinal        refused "UFinal"                  "" "sed -i 's/momentumPredictor  *no;/momentumPredictor yes;/' system/fvSolution"
 arm mompred_withUFinal      runs    -                        "" "sed -i 's/momentumPredictor  *no;/momentumPredictor yes;/; s/^\( *\)U\$/\1\"U.*\"/' system/fvSolution"
+
+# PSI ON p_rgh. p_rgh is dimPressure, so the totalPressure family's psi branch looks the named field up
+# (totalPressureFvPatchScalarField.C:165-199, the lookup at :181) and interFoam registers no psi: OpenFOAM
+# stops ("failed lookup of thermo:psi", measured 2026-12-16 on the bc_rows inter fixture). brae refuses it,
+# and the refusal names the condition the case wrote: it said `totalPressure` for fanPressure and
+# uniformTotalPressure too. The opposite: `psi none`, totalPressure's own default (:65), which OpenFOAM runs.
+PSI="psi             thermo:psi;\n        gamma           1.4;"
+arm psi_totalPressure       refused "totalPressure with psi" "" "sed -i '/type  *totalPressure;/a\        $PSI' 0/p_rgh"
+arm psi_uniformTotalPressure refused "uniformTotalPressure with psi" "" "sed -i 's/type  *totalPressure;/type            uniformTotalPressure;/; s/p0  *uniform 0;/p0              constant 0;\n        $PSI/' 0/p_rgh"
+arm psi_fanPressure         refused "fanPressure with psi"   "" "sed -i 's/type  *totalPressure;/type            fanPressure;\n        direction       in;\n        fanCurve        table ((0 20) (0.01 0));\n        $PSI\n        value           uniform 0;/' 0/p_rgh"
+arm psi_none                runs    -                        "" "sed -i '/type  *totalPressure;/a\        psi             none;' 0/p_rgh"
 
 # WAVES. The host runs waveAlpha and waveVelocity over StokesI and shallowWaterAbsorption, and
 # nothing else under those names.

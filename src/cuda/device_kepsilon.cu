@@ -226,8 +226,7 @@ void wallFnKernel(
     scalar Cmu75D,
     scalar kappaD,
     scalar ED,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     int nutWall,
     bool   lowReCorrection,
     scalar* __restrict__ eps0,
@@ -242,7 +241,14 @@ void wallFnKernel(
     const scalar* __restrict__ wfYplLam,
     // the PATCH's own lowReCorrection per wall face; null -> the scalar `lowReCorrection` above,
     // which is one flag for every wall
-    const scalar* __restrict__ wfLowRe)
+    const scalar* __restrict__ wfLowRe,
+    // atmEpsilonWallFunction per wall face and its z0 (DeviceWallData::wfAtm, wfAtmZ0); null -> none
+    const label*  __restrict__ wfAtm,
+    const scalar* __restrict__ wfAtmZ0,
+    // the face's blender and its binomial exponent (DeviceWallData::wfBlend, wfBlendN); null -> stepwise on every face,
+    // epsilonWallFunction's default
+    const label*  __restrict__ wfBlend,
+    const scalar* __restrict__ wfBlendN)
 {
     // One thread per wall CELL, summing that cell's wall faces in ascending face index and writing once.
     // The per-face form needed atomicAdd here, and a cell with more than one wall face then depended on
@@ -270,9 +276,37 @@ void wallFnKernel(
         // y+ is below yPlusLam to the VISCOUS epsilon and drops its wall production ENTIRELY --
         // epsilonWallFunctionFvPatchScalarField.C:242 and :338, where the G guard is
         // `if (!lowReCorrection_ || (yPlus > yPlusLam))`. Mirrors kEpsilon_cpp's reference branch.
+        if (wfAtm && wfAtm[wf])
+        {
+            // atmEpsilonWallFunction's calculate (atmEpsilonWallFunctionFvPatchScalarField.C:86-115): the roughness length
+            // in both terms, G from the stored wall nut (the host refuses a call without it)
+            const scalar gx = (wux[wf] - Ux[c]) * dc;
+            const scalar gy = (wuy[wf] - Uy[c]) * dc;
+            const scalar gz = (wuz[wf] - Uz[c]) * dc;
+            scalar ec = scalar(0);
+            scalar gc = scalar(0);
+            atmEpsilonWallFace(iN,
+                               kc,
+                               y,
+                               wfAtmZ0[wf],
+                               nuw,
+                               nutwStored[wf],
+                               sqrt(gx*gx + gy*gy + gz*gz),
+                               Cmu25,
+                               Cmu75,
+                               kappa,
+                               yplLam,
+                               lowRe,
+                               ec,
+                               gc);
+            e0 += ec;
+            g0 += gc;
+            continue;
+        }
         const scalar yPlus = Cmu25 * y * sqrt(kc) / nuw;
         const bool   resolved = lowRe && (yPlus < yplLam);
-        if (!resolved)
+        // G on every face but a lowReCorrection one at or below yPlusLam, whatever the blender (:338)
+        if (!lowRe || yPlus > yplLam)
         {
             if (nutwStored)
             {
@@ -286,10 +320,22 @@ void wallFnKernel(
             }
             else
                 g0 += wallProductionG0(c, wf, y, dc, kc, iN, wux, wuy, wuz, Ux, Uy, Uz, nuw,
-                                       yplLam, Cmu25, kappa, E, atmZ0, atmBoundNut, nutWall);
+                                       yplLam, Cmu25, kappa, E, atm, nutWall);
         }
-        e0 += resolved ? iN * 2.0 * kc * nuw / (y * y)                 // epsilonVis
-                       : iN * Cmu75 * pow(kc, 1.5) / (kappa * y);      // epsilonLog
+        // the face's blender (epsilonWallFunctionFvPatchScalarField.C:236-327): stepwise, its default, as before; any other
+        // blends epsilonVis = 2 k nu_w/y^2 and epsilonLog = Cmu75 k^1.5/(kappa y) (:216-232) whatever lowReCorrection says
+        const int blend = wfBlend ? wfBlend[wf] : static_cast<int>(WallBlend::Stepwise);
+        if (blend == static_cast<int>(WallBlend::Stepwise))
+        {
+            e0 += resolved ? iN * 2.0 * kc * nuw / (y * y)                 // epsilonVis
+                           : iN * Cmu75 * pow(kc, 1.5) / (kappa * y);      // epsilonLog
+        }
+        else
+        {
+            const scalar epsVis = 2.0*kc*nuw/(y*y);
+            const scalar epsLog = Cmu75*pow(kc, 1.5)/(kappa*y);
+            e0 += iN * wallBlendValue(blend, wfBlendN[wf], yPlus, epsVis, epsLog, scalar(0.001), scalar(1));
+        }
     }
     G0[c]   = g0;
     eps0[c] = e0;
@@ -310,14 +356,14 @@ void boundaryNutKernel(
     scalar Cmu25,
     scalar kappa,
     scalar E,
-    scalar atmZ0,        // >0 -> atmNutkWallFunction (rough); 0 -> nutkWallFunction (smooth)
-    bool   atmBoundNut,
+    AtmNutkWall atm,     // on -> atmNutkWallFunction (rough); off -> nutkWallFunction (smooth)
     scalar* __restrict__ nutBnd,
     const scalar* __restrict__ nuFace,   // compressible: per-face nu = mu_b/rho_b, null -> the scalar nu
     const label*  __restrict__ calcMask, // 1 where the nut BC is 'calculated' -> evaluate, not extrapolate
     const scalar* __restrict__ kBnd,     // boundary k and epsilon for that evaluation
     const scalar* __restrict__ epsBnd,
-    scalar Cmu)
+    scalar Cmu,
+    WallBlender blend)   // nutkWallFunction's blender on the walls (DeviceSimpleControls::nutBlend); kind -1: stepwise
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -326,7 +372,11 @@ void boundaryNutKernel(
     const scalar nuw = nuFace ? nuFace[i] : nu;
     if (isWall[i])
     {
-        nutBnd[i] = kBasedWallNut(yPlusWall(Cmu25, y[i], k[c], nuw), y[i], atmZ0, atmBoundNut, nuw, yplLam, kappa, E);
+        // atmNutkWallFunction overrides calcNut and never consults its blender (atmNutkWallFunctionFvPatchScalarField.C:
+        // 44-107); nutkWallFunction blends (nutkWallFunctionFvPatchScalarField.C:86-167)
+        const scalar yPlus = yPlusWall(Cmu25, y[i], k[c], nuw);
+        nutBnd[i] = atm.on ? kBasedWallNut(yPlus, y[i], atm, nuw, yplLam, kappa, E)
+                           : nutkWallBlendedValue(blend, yPlus, nuw, yplLam, kappa, E);
     }
     else if (calcMask && calcMask[i] && kBnd && epsBnd)
     {
@@ -472,7 +522,7 @@ namespace
 // raises a flag the value and gradient kernels test on entry -- no host read, so the launch queue
 // never drains. The first version read the fingerprint back and synchronised at every request; on T3A
 // that cost 4-5 ms per outer iteration, more than the gradients it saved.
-constexpr int FP_MAX = 24;   // 3 U components + V + 4 arrays per component boundary, with room to spare
+constexpr int FP_MAX = 32;   // 3 U components + V + magSf + 6 arrays per component boundary + 3 stored, with room to spare
 struct FpList
 {
     int n = 0;
@@ -631,6 +681,17 @@ const GradUMemo& deviceGradUShared(
             if (db.refValue.size())      add(db.refValue.data(), db.n, 0);
             if (db.valueFraction.size()) add(db.valueFraction.data(), db.n, 0);
             if (db.refGrad.size())       add(db.refGrad.data(), db.n, 0);
+            // ...and the stored value a face returns while ioFresh is set (bcValueKernel), which fluxCorrectedVelocity
+            // re-forms at every evaluate with the cells and every coefficient above unchanged: left out, a gradient taken
+            // between the cells' correction and that evaluate is handed back after it
+            if (db.ioFresh.size() == static_cast<std::size_t>(db.n))
+            {
+                add(db.ioFresh.data(), db.n, 1);
+                if (db.ioStored.size() == static_cast<std::size_t>(db.n))
+                {
+                    add(db.ioStored.data(), db.n, 0);
+                }
+            }
         }
         // ...and the STORED patch values where they are what the gradient reads, so that a stored
         // call never returns the bits a re-derived one left. NOT DISCRIMINATED by the gate that
@@ -757,8 +818,10 @@ void deviceGradU(
             deviceCopy(cz, memo.gz[i]);
             if (ami && ami->n) { if (ami->rotational) deviceAmiAddGradRot(*ami, *Uc[i], amiURot[i], dm.V, cx, cy, cz);
                                  else interfaceAddGrad(*ami, *Uc[i], dm.V, cx, cy, cz); }
+            // a jump on U (swirlFanVelocity) is subtracted from the neighbour half of the face value, as
+            // jumpCyclicFvPatchField::patchNeighbourField does (jumpCyclicFvPatchField.C:95-128)
             if (cyc && cyc->n) { if (cyc->rotational) deviceCyclicAddGradRot(*cyc, Ux, Uy, Uz, i, dm.V, cx, cy, cz);
-                                 else interfaceAddGrad(*cyc, *Uc[i], dm.V, cx, cy, cz); }
+                                 else deviceCyclicAddGrad(*cyc, *Uc[i], dm.V, cx, cy, cz, cyc->uJumpCmpt(i)); }
             gx = &cx; gy = &cy; gz = &cz;
         }
         // async D2D on the per-thread stream (ordered before the consumer kernel): a plain cudaMemcpy here would
@@ -983,17 +1046,32 @@ void deviceRealizableNutBoundary(
     const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<label>& calcMask,
     scalar A0,
-    DeviceBuffer<scalar>& nutBnd)
+    DeviceBuffer<scalar>& nutBnd,
+    const DeviceBuffer<scalar>* const* UbForSnGrad)
 {
     const int nB = dbU.comp[0].n;
     if (nB == 0 || nutBnd.size() != static_cast<std::size_t>(nB))
     {
         return;
     }
+    bool given = UbForSnGrad != nullptr;
+    for (int k = 0; given && k < 3; ++k)
+    {
+        given = UbForSnGrad[k] && UbForSnGrad[k]->size() == static_cast<std::size_t>(nB);
+    }
     DeviceBuffer<scalar> uxb, uyb, uzb;
-    deviceBCValue(dbU.comp[0], Ux, uxb);
-    deviceBCValue(dbU.comp[1], Uy, uyb);
-    deviceBCValue(dbU.comp[2], Uz, uzb);
+    if (given)
+    {
+        deviceCopy(uxb, *UbForSnGrad[0]);
+        deviceCopy(uyb, *UbForSnGrad[1]);
+        deviceCopy(uzb, *UbForSnGrad[2]);
+    }
+    else
+    {
+        deviceBCValue(dbU.comp[0], Ux, uxb);
+        deviceBCValue(dbU.comp[1], Uy, uyb);
+        deviceBCValue(dbU.comp[2], Uz, uzb);
+    }
     rkeNutBoundaryK<<<nBlocks(nB), TPB>>>(nB, dbU.comp[0].faceCell.data(), kBnd.data(), eBnd.data(), gradU.data(), nC,
                                           dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), uxb.data(), uyb.data(), uzb.data(),
                                           Ux.data(), Uy.data(), Uz.data(), dbU.comp[0].deltaCoeffs.data(), calcMask.data(),
@@ -1135,8 +1213,7 @@ void deviceWallEpsG0(
     DeviceBuffer<scalar>& G0,
     const KEpsilonCoeffs& co,
     int nutWall,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     const DeviceBuffer<scalar>* nuFace,
     const DeviceBuffer<scalar>* nutwStored)   // see the header
 {
@@ -1147,11 +1224,16 @@ void deviceWallEpsG0(
     cudaCheck(cudaMemsetAsync(G0.data(),   0, nC*sizeof(scalar), cudaStreamPerThread), "G0 zero");
     // The WALL FUNCTIONS' Cmu, not the model's (wallCoeffs_.Cmu() in OpenFOAM, default 0.09).
     const scalar Cmu25 = std::pow(co.CmuWall, 0.25), Cmu75 = std::pow(co.CmuWall, 0.75), yplLam = yPlusLamHost(co.kappa, co.E);
+    if (w.wfAtm.size() && !(nutwStored && nutwStored->size()))
+    {
+        throw std::runtime_error("brae: atmEpsilonWallFunction forms G from the stored wall nut "
+                                 "(atmEpsilonWallFunctionFvPatchScalarField.C:48-49), and the closure was handed none");
+    }
     if (w.nWC > 0)
         wallFnKernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                               w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
                                               w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), k.data(), Ux.data(), Uy.data(),
-                                              Uz.data(), nu, yplLam, Cmu25, Cmu75, co.kappa, co.E, atmZ0, atmBoundNut, nutWall, co.epsLowRe, eps0.data(), G0.data(),
+                                              Uz.data(), nu, yplLam, Cmu25, Cmu75, co.kappa, co.E, atm, nutWall, co.epsLowRe, eps0.data(), G0.data(),
                                               (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
                                               (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr,
                                               w.wfCmu25.size()  ? w.wfCmu25.data()  : nullptr,
@@ -1159,7 +1241,11 @@ void deviceWallEpsG0(
                                               w.wfKappa.size()  ? w.wfKappa.data()  : nullptr,
                                               w.wfE.size()      ? w.wfE.data()      : nullptr,
                                               w.wfYplLam.size() ? w.wfYplLam.data() : nullptr,
-                                              w.wfLowRe.size()  ? w.wfLowRe.data()  : nullptr);
+                                              w.wfLowRe.size()  ? w.wfLowRe.data()  : nullptr,
+                                              w.wfAtm.size()    ? w.wfAtm.data()    : nullptr,
+                                              w.wfAtmZ0.size()  ? w.wfAtmZ0.data()  : nullptr,
+                                              w.wfBlend.size()  ? w.wfBlend.data()  : nullptr,
+                                              w.wfBlendN.size() ? w.wfBlendN.data() : nullptr);
     cudaCheck(cudaGetLastError(), "wallFn");
 }
 
@@ -1209,12 +1295,12 @@ void deviceBoundaryNut(
     scalar nu,
     DeviceBuffer<scalar>& nutBnd,
     const KEpsilonCoeffs& co,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     const DeviceBuffer<scalar>* nuFace,
     const DeviceBuffer<label>*  calcMask,
     const DeviceBuffer<scalar>* kBnd,
-    const DeviceBuffer<scalar>* epsBnd)
+    const DeviceBuffer<scalar>* epsBnd,
+    WallBlender blend)
 {
     // OF turbulenceModel::nu(patchi) = mu(patchi)/rho.boundaryField()[patchi] -- a per-FACE kinematic
     // viscosity. Constant-property incompressible flow makes that a single number, which is why the scalar
@@ -1223,12 +1309,13 @@ void deviceBoundaryNut(
     if (db.n == 0) return;   // a rank with no physical boundary face (deviceBCValue)
     const scalar Cmu25 = std::pow(co.Cmu, 0.25), yplLam = yPlusLamHost(co.kappa, co.E);
     boundaryNutKernel<<<nBlocks(db.n), TPB>>>(db.n, db.faceCell.data(), isWall.data(), y.data(), k.data(), nut.data(),
-                                              nu, yplLam, Cmu25, co.kappa, co.E, atmZ0, atmBoundNut, nutBnd.data(),
+                                              nu, yplLam, Cmu25, co.kappa, co.E, atm, nutBnd.data(),
                                               nuFace ? nuFace->data() : nullptr,
                                               calcMask ? calcMask->data() : nullptr,
                                               kBnd ? kBnd->data() : nullptr,
                                               epsBnd ? epsBnd->data() : nullptr,
-                                              co.Cmu);
+                                              co.Cmu,
+                                              blend);
     cudaCheck(cudaGetLastError(), "boundaryNut");
 }
 
@@ -1323,8 +1410,7 @@ void deviceKEpsilonCorrect(
     DeviceAMI* ami,
     DeviceCyclic* cyc,
     int nutWall,
-    scalar atmZ0,
-    bool atmBoundNut,
+    AtmNutkWall atm,
     const ScalarDdt& kDdt,
     const ScalarDdt& eDdt,
     const DeviceBuffer<scalar>* rho,          // compressible: alpha*rho on every RHS term + the diffusivity
@@ -1425,8 +1511,9 @@ void deviceKEpsilonCorrect(
         if (nB > 0) divideFaceK<<<nBlocks(nB), TPB>>>(nB, phiBnd.data(), rhoBnd->data(), pvB.data());
         cudaCheck(cudaGetLastError(), "keVolFlux");
         deviceDiv(dm, pvI, pvB, divU);
-        if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);
-        if (cyc && cyc->n) interfaceAddDiv(*cyc, dm.V, divU);
+        // ...and the pair's faces, whose flux is the MASS flux too (interfaceAddDivVolumetric)
+        if (ami && ami->n) interfaceAddDivVolumetric(*ami, *rho, dm.V, divU);
+        if (cyc && cyc->n) interfaceAddDivVolumetric(*cyc, *rho, dm.V, divU);
     }
     else if (divUAbsolute) deviceCopy(divU, *divUAbsolute);   // a moving mesh: the absolute flux's (see the declaration)
     else deviceCopy(divU, divPhi);
@@ -1436,7 +1523,8 @@ void deviceKEpsilonCorrect(
     }
     DeviceBuffer<scalar> eps0, G0;
     DeviceBuffer<scalar> nutwStored;
-    deviceWallEpsG0(wall, k, Ux, Uy, Uz, nu, eps0, G0, co, nutWall, atmZ0, atmBoundNut, nuWallFace,
+    deviceRefreshWallVelocity(wall, dbU, Ux, Uy, Uz);
+    deviceWallEpsG0(wall, k, Ux, Uy, Uz, nu, eps0, G0, co, nutWall, atm, nuWallFace,
                     deviceStoredWallNut(wall, nutBnd, nutwStored, "kEpsilon"));
     // BRAE_DUMP_TERMS: the wall-function inputs, BEFORE the override rewrites eps/eps0. eps0 is the raw
     // near-wall value invNw*Cmu^.75*k^1.5/(kappa*y), so a disagreement with OF here is one of invNw
@@ -1852,7 +1940,8 @@ void nutUWallKernel(
     const scalar* __restrict__ Ubx, const scalar* __restrict__ Uby, const scalar* __restrict__ Ubz,
     const scalar* __restrict__ nutCell, scalar nu, scalar kappa, scalar E, scalar yPlusLam,
     scalar* __restrict__ nutBnd, const scalar* __restrict__ nuFace,
-    const scalar* __restrict__ nutFile)
+    const scalar* __restrict__ nutFile,
+    WallBlender blend)   // the walls' blender (nutUWallFunctionFvPatchScalarField.C:76-157); kind -1: stepwise
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1862,7 +1951,7 @@ void nutUWallKernel(
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
     const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
     const scalar nuw = nuFace ? nuFace[i] : nu;
-    nutBnd[i] = nutUWallValue(magUp, y[i], nuw, kappa, E, yPlusLam);
+    nutBnd[i] = nutUWallBlendedValue(blend, magUp, y[i], nuw, kappa, E, yPlusLam);
     (void)dc;
 }
 }   // namespace
@@ -1878,7 +1967,8 @@ void deviceBoundaryNutU(
     scalar nu, scalar kappa, scalar E,
     DeviceBuffer<scalar>& nutBnd,
     const DeviceBuffer<scalar>* nuFace,
-    const DeviceBuffer<scalar>* nutFile)
+    const DeviceBuffer<scalar>* nutFile,
+    WallBlender blend)
 {
     const int n = dbU.comp[0].n;
     if (!n) return;
@@ -1891,8 +1981,213 @@ void deviceBoundaryNutU(
                                         moving ? ub[2].data() : nullptr,
                                         nutCell.data(), nu, kappa, E, yPlusLamHost(kappa, E), nutBnd.data(),
                                         nuFace ? nuFace->data() : nullptr,
-                                        nutFile ? nutFile->data() : nullptr);
+                                        nutFile ? nutFile->data() : nullptr,
+                                        blend);
     cudaCheck(cudaGetLastError(), "nutUWall");
+}
+
+namespace {
+// deviceBoundaryNutLaw's faces; the non-wall faces as nutUWallKernel leaves them
+__global__
+void nutWallLawKernel(
+    int n,
+    const label* __restrict__ fc,
+    const label* __restrict__ isWall,
+    const scalar* __restrict__ y,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    const scalar* __restrict__ kCell,
+    const scalar* __restrict__ nutCell,
+    scalar nu,
+    NutWallLawCase law,
+    scalar* __restrict__ nutBnd,
+    const scalar* __restrict__ nuFace,
+    const scalar* __restrict__ nutFile)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = fc[i];
+    if (!isWall[i])
+    {
+        nutBnd[i] = nutFile ? nutFile[i] : nutCell[c];
+        return;
+    }
+    const scalar upx = Ubx ? Ux[c] - Ubx[i] : Ux[c];
+    const scalar upy = Uby ? Uy[c] - Uby[i] : Uy[c];
+    const scalar upz = Ubz ? Uz[c] - Ubz[i] : Uz[c];
+    const scalar nuw = nuFace ? nuFace[i] : nu;
+    nutBnd[i] = nutWallLawValue(law, upx, upy, upz, nx[i], ny[i], nz[i], kCell[c], y[i], nuw);
+}
+}   // namespace
+
+void deviceBoundaryNutLaw(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& kCell,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const NutWallLawCase&       law,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile)
+{
+    const int n = dbU.comp[0].n;
+    if (!n) return;
+    if (static_cast<int>(nutBnd.size()) != n) nutBnd.resize(n);
+    if (static_cast<int>(dbU.nx.size()) != n || static_cast<int>(dbU.ny.size()) != n
+        || static_cast<int>(dbU.nz.size()) != n)
+    {
+        throw std::runtime_error("brae: the nutURough/atmNut/atmNutU wall nut: U's boundary carries "
+                                 + std::to_string(dbU.nx.size()) + " face normals for " + std::to_string(n) + " faces");
+    }
+    DeviceBuffer<scalar> ub[3];
+    const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
+    nutWallLawKernel<<<nBlocks(n), TPB>>>(n,
+                                          dbU.comp[0].faceCell.data(),
+                                          isWall.data(),
+                                          y.data(),
+                                          Ux.data(),
+                                          Uy.data(),
+                                          Uz.data(),
+                                          moving ? ub[0].data() : nullptr,
+                                          moving ? ub[1].data() : nullptr,
+                                          moving ? ub[2].data() : nullptr,
+                                          dbU.nx.data(),
+                                          dbU.ny.data(),
+                                          dbU.nz.data(),
+                                          kCell.data(),
+                                          nutCell.data(),
+                                          nu,
+                                          law,
+                                          nutBnd.data(),
+                                          nuFace ? nuFace->data() : nullptr,
+                                          nutFile ? nutFile->data() : nullptr);
+    cudaCheck(cudaGetLastError(), "nutWallLaw");
+}
+
+namespace {
+// deviceBoundaryNutTabulated's faces; the largest fault code any face raised in *fault (0: none)
+__global__
+void nutTabulatedKernel(
+    int n,
+    const label* __restrict__ fc,
+    const label* __restrict__ isWall,
+    const scalar* __restrict__ y,
+    const scalar* __restrict__ dc,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    const scalar* __restrict__ Ubx,
+    const scalar* __restrict__ Uby,
+    const scalar* __restrict__ Ubz,
+    const scalar* __restrict__ nutCell,
+    scalar nu,
+    UPlusTableCase table,
+    const scalar* __restrict__ data,
+    scalar* __restrict__ nutBnd,
+    const scalar* __restrict__ nuFace,
+    const scalar* __restrict__ nutFile,
+    int* __restrict__ fault)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = fc[i];
+    if (!isWall[i])
+    {
+        nutBnd[i] = nutFile ? nutFile[i] : nutCell[c];
+        return;
+    }
+    const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
+    const scalar nuw = nuFace ? nuFace[i] : nu;
+    int f = 0;
+    nutBnd[i] = nutTabulatedValue(table, data, magUp, magUp * dc[i], y[i], nuw, f);
+    if (f)
+    {
+        atomicMax(fault, f);
+    }
+}
+}   // namespace
+
+void deviceBoundaryNutTabulated(
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<label>&  isWall,
+    const DeviceBuffer<scalar>& y,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz,
+    const DeviceBuffer<scalar>& nutCell,
+    scalar                      nu,
+    const UPlusTableCase&       table,
+    const DeviceBuffer<scalar>& data,
+    const std::string&          tableName,
+    DeviceBuffer<scalar>&       nutBnd,
+    const DeviceBuffer<scalar>* nuFace,
+    const DeviceBuffer<scalar>* nutFile)
+{
+    const int n = dbU.comp[0].n;
+    if (!n) return;
+    if (static_cast<int>(nutBnd.size()) != n) nutBnd.resize(n);
+    if (static_cast<int>(data.size()) != table.n || table.n < 2)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction's table " + tableName + " holds "
+                                 + std::to_string(data.size()) + " values on the device for " + std::to_string(table.n));
+    }
+    DeviceBuffer<scalar> ub[3];
+    const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
+    DeviceBuffer<int> fault(1);
+    cudaCheck(cudaMemsetAsync(fault.data(), 0, sizeof(int), cudaStreamPerThread), "nutTabulated fault");
+    nutTabulatedKernel<<<nBlocks(n), TPB>>>(n,
+                                            dbU.comp[0].faceCell.data(),
+                                            isWall.data(),
+                                            y.data(),
+                                            dbU.comp[0].deltaCoeffs.data(),
+                                            Ux.data(),
+                                            Uy.data(),
+                                            Uz.data(),
+                                            moving ? ub[0].data() : nullptr,
+                                            moving ? ub[1].data() : nullptr,
+                                            moving ? ub[2].data() : nullptr,
+                                            nutCell.data(),
+                                            nu,
+                                            table,
+                                            data.data(),
+                                            nutBnd.data(),
+                                            nuFace ? nuFace->data() : nullptr,
+                                            nutFile ? nutFile->data() : nullptr,
+                                            fault.data());
+    cudaCheck(cudaGetLastError(), "nutTabulated");
+    const int f = fault.host()[0];
+    if (f == uPlusTableNotPositive)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction, table " + tableName + ": Supplied value must be greater "
+                                 "than 0 when in log10 mode (uniformInterpolationTable.C:205-210, where OpenFOAM stops)");
+    }
+    if (f == uPlusTablePastEnd)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction, table " + tableName + ": the Reynolds number reaches the "
+                                 "table's last value, where OpenFOAM's interpolate reads the entry past the table's end "
+                                 "(uniformInterpolationTable.C:173-175, interval n - 1; `bound true` clamps to xMax - "
+                                 "SMALL*dx, which rounds back to xMax). Refusing rather than invent that value; extend "
+                                 "the table.");
+    }
+    if (f == uPlusTableBelow || f == uPlusTableAbove)
+    {
+        throw std::runtime_error("brae: nutTabulatedWallFunction, table " + tableName + ": Supplied value is "
+                                 + std::string(f == uPlusTableBelow ? "less than minimum" : "greater than maximum")
+                                 + " table value (uniformInterpolationTable.C:155-170, where OpenFOAM stops; the table "
+                                 "has no `bound true`)");
+    }
 }
 
 namespace {

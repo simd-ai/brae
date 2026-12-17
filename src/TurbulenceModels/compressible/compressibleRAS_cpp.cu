@@ -6,9 +6,13 @@
 #include "foam_field_reader.cuh"
 #include "fv_patch_field.cuh"
 #include "near_wall_dist.cuh"
+#include "nut_wall_function.cuh"   // NutWall, the kind the kOmegaSST device kernel dispatches on
 #include "scheme_parse.cuh"
+#include "turbulence_setup.cuh"   // readUPlusTable
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <regex>
 #include <stdexcept>
@@ -241,6 +245,14 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
         return readField<scalar>(p);
     };
     const FieldData<scalar> kd = read("k"), wd = read("omega"), nd = read("nut"), ad = read("alphat");
+    // `useImplicit true` (refuseUseImplicit has where OpenFOAM reads it): k's and omega's matrices assemble it at their
+    // solves (kOmegaSSTBase.C:593, :618), so refused; nut and alphat are no matrix's solved field (correctNut assigns
+    // nut, EddyDiffusivity.C:38 alphat), so inert. Read past before (unit VFUI)
+    refuseUseImplicit(kd, "k", "rhoCentralFoam");
+    refuseUseImplicit(wd, "omega", "rhoCentralFoam");
+    refuseUseImplicit(nd, "nut", "rhoCentralFoam", nullptr, "nut is assigned by the model's correctNut, never solved");
+    refuseUseImplicit(ad, "alphat", "rhoCentralFoam", nullptr,
+                      "alphat is assigned by EddyDiffusivity::correctNut, never solved");
     // the patch types this port runs, field by field (OpenFOAM's own classes; the rest refused by name)
     auto check = [&](const FieldData<scalar>& fd, const char* name, const std::vector<std::string>& ok) {
         for (const FvPatch& p : patches)
@@ -269,14 +281,51 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
                        + "` (OpenFOAM's wall functions require a wall patch: nutWallFunction::checkType).");
         }
     };
-    check(kd, "k", {"fixedValue", "zeroGradient", "inletOutlet", "kqRWallFunction"});
-    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction"});
-    check(nd, "nut", {"calculated", "nutkWallFunction"});
-    check(ad, "alphat", {"calculated", "compressible::alphatWallFunction"});
-    c.k = buildField(kd, patches, nC);
-    c.omega = buildField(wd, patches, nC);
-    c.nut = buildField(nd, patches, nC);
-    c.alphat = buildField(ad, patches, nC);
+    // turbulentIntensityKineticEnergyInlet and turbulentMixingLengthFrequencyInlet: inletOutlet whose refValue the closure
+    // forms from U's (k's) patch values at the equation's construction (KOmegaSST's turbInlet masks, compressibleRAS.cu);
+    // atmBoundaryLayerInletK and atmBoundaryLayerInletOmega: inletOutlet whose refValue is the profile and whose
+    // valueFraction starts at 1 (atmBoundaryLayerInletKFvPatchScalarField.C:54-79), the factory's InletOutletPatchField
+    // seeded so, switched on the flux as inletOutlet is (the factory refuses a profile that varies in time)
+    // copiedFixedValue: a fixedValue the closure copies nut's patch values into in the k equation's construction
+    // (copiedFixedValueFvPatchScalarField.C:95-108; KOmegaSSTInput::copiedKMask), built under the scope below
+    // kLowReWallFunction: a fixedValue the closure sets from the low-Re fit in the k equation's construction
+    // (kLowReWallFunctionFvPatchScalarField.C:138-197; KOmegaSSTInput::kLowReMask), built under the scope below
+    check(kd, "k", {"fixedValue", "zeroGradient", "inletOutlet", "kqRWallFunction", "turbulentIntensityKineticEnergyInlet",
+                    "atmBoundaryLayerInletK", "copiedFixedValue", "kLowReWallFunction"});
+    // fixedInternalValue: zeroGradient whose cells the omega equation holds (KOmegaSST::omegaFivMask_, kOmegaSSTBase.C:592)
+    // atmOmegaWallFunction: omegaWallFunction's wall cells with the roughness length z0 in omega and G
+    // (atmOmegaWallFunctionFvPatchScalarField.C:37-101), the shared wall treatment's atm branch (DeviceWallData::wfAtmZ0)
+    check(wd, "omega", {"fixedValue", "zeroGradient", "inletOutlet", "omegaWallFunction", "fixedInternalValue",
+                        "turbulentMixingLengthFrequencyInlet", "atmBoundaryLayerInletOmega", "atmOmegaWallFunction"});
+    // nutUWallFunction, nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction and atmNutUWallFunction: the
+    // patch's own law (NutWallLawSpec), which the kOmegaSST device kernel's wall-nut dispatch runs (nutWallLawValue)
+    // nutTabulatedWallFunction: u+ from the patch's table (nutUTabulatedWallFunctionFvPatchScalarField.C:37-86) and
+    // extrapolatedCalculated: the face cell's value (extrapolatedCalculatedFvPatchField.C:100-113), both set after the
+    // closure's correctNut by the wrapper (KOmegaSST::correctNutPatches, compressibleRAS.cu)
+    check(nd, "nut", {"calculated", "nutkWallFunction", "atmNutkWallFunction", "nutUWallFunction", "nutLowReWallFunction",
+                      "nutURoughWallFunction", "atmNutWallFunction", "atmNutUWallFunction", "nutUSpaldingWallFunction",
+                      "nutUBlendedWallFunction", "nutkRoughWallFunction", "nutTabulatedWallFunction",
+                      "extrapolatedCalculated"});
+    // compressible::alphatJayatillekeWallFunction and convectiveHeatTransfer: fixedValue patches whose value the wrapper
+    // sets at alphat_.correctBoundaryConditions() (KOmegaSST::thermalAlphatPatches, compressibleRAS.cu)
+    check(ad, "alphat", {"calculated", "compressible::alphatWallFunction", "compressible::alphatJayatillekeWallFunction",
+                         "convectiveHeatTransfer"});
+    {
+        // the wall functions whose update this closure makes: kLowRe's wall k, atmOmega's wall cells, nutTabulated's
+        // wall nut (fv_patch_field.cuh's WallFunctionScope), and the sublayer blenders of omega's and nut's wall functions,
+        // which its kernels run per face (wallOmegaG0Kernel, wallNutDispatchKernel)
+        WallFunctionScope walls(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesWallBlending);
+        {
+            GenericUpdateScope carried(carriesCopiedFixedValue);
+            c.k = buildField(kd, patches, nC);
+        }
+        c.omega = buildField(wd, patches, nC);
+        c.nut = buildField(nd, patches, nC);
+    }
+    {
+        WallFunctionScope thermalWalls(carriesAlphatJayatilleke | carriesConvectiveHeatTransfer);
+        c.alphat = buildField(ad, patches, nC);
+    }
     // each patch as its dictionary constructor leaves it: fixedValue its value, zeroGradient (kqRWallFunction) the
     // cells', calculated and inletOutlet the file's value (brae's patch classes evaluate to exactly that before any
     // flux switch) -- the stored values the solver's fields are given too (rhoCentralCreateFields_cpp.cu)
@@ -388,6 +437,25 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
     c.wfPatch.assign(patches.size(), 0);
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
         c.wfPatch[pi] = c.omega.boundary[pi]->isTurbulenceWallFunction() && patches[pi].type == "wall" ? 1 : 0;
+    // atmOmegaWallFunction: each patch's z0, which buildDeviceWallData's walk takes (fillAtmWallZ0)
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        const std::vector<scalar>* z0 = c.omega.boundary[pi]->atmWallZ0();
+        if (!z0)
+        {
+            continue;
+        }
+        if (!c.wfPatch[pi])
+        {
+            refuse("omega patch '" + patches[pi].name + "' is atmOmegaWallFunction on a patch the wall treatment does not "
+                   "walk.");
+        }
+        if (c.atmOmegaZ0.empty())
+        {
+            c.atmOmegaZ0.assign(patches.size(), std::vector<scalar>{});
+        }
+        c.atmOmegaZ0[pi] = *z0;
+    }
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         const FvPatch& p = patches[pi];
@@ -404,24 +472,174 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
         const bool alphatWF = (at == "compressible::alphatWallFunction");
         const scalar aPrt = alphatWF ? (ade->Prt > 0 ? ade->Prt : scalar(0.85)) : c.Prt;
         const bool alphatAssign = alphatWF || at == "calculated";
+        // compressible::alphatJayatillekeWallFunction: Prt, kappa, E (alphatJayatillekeWallFunctionFvPatchScalarField.C:
+        // 179-181) and the yPlus nut's patch gives (:63-92). Only nutkWallFunction's yPlus is carried; any other nut
+        // condition there is refused by name. Its magGradU is U's snGrad, formed as deltaCoeffs*(U_wall - U_cell): a wall
+        // that fixes U's value
+        const bool jay = (at == "compressible::alphatJayatillekeWallFunction");
+        AlphatJayatillekeCase jayCase;
+        if (jay)
+        {
+            if (nt != "nutkWallFunction")
+                refuse("alphat patch '" + p.name + "' is compressible::alphatJayatillekeWallFunction over a nut patch of type `"
+                       + nt + "`; the closure carries its yPlus from nutkWallFunction only (nutkWallFunction"
+                       "FvPatchScalarField.C:243-292).");
+            if (!U.boundary[pi]->fixesValue())
+                refuse("alphat patch '" + p.name + "' is compressible::alphatJayatillekeWallFunction and its U condition does "
+                       "not fix the value; the device forms mag(snGrad U) as deltaCoeffs*|U_wall - U_cell|.");
+            jayCase.Prt = ade->Prt;
+            jayCase.kappa = ade->hasWfKappa ? ade->wfKappa : scalar(0.41);
+            jayCase.E = ade->hasWfE ? ade->wfE : scalar(9.8);
+            // pow025 (Scalar.H:368-371) and yPlusLam of nut's patch coefficients (nutkWallFunction::yPlus,
+            // nutkWallFunctionFvPatchScalarField.C:273-274)
+            jayCase.nutCmu25 = std::sqrt(std::sqrt(nc.Cmu));
+            jayCase.nutYPlusLam = nc.yPlusLam();
+        }
+        // convectiveHeatTransfer: L, a required scalar (convectiveHeatTransferFvPatchScalarField.C:77)
+        const bool conv = (at == "convectiveHeatTransfer");
+        scalar convL = 0;
+        if (conv)
+        {
+            if (!ade->hasConvectiveL)
+                refuse("alphat patch '" + p.name + "' is convectiveHeatTransfer with no scalar `L` (a required entry, "
+                       "convectiveHeatTransferFvPatchScalarField.C:77).");
+            convL = ade->convectiveL;
+        }
+        c.anyAlphatThermal = c.anyAlphatThermal || ((jay || conv) && p.size > 0);
+        // copiedFixedValue on k copies the field its sourceFieldName names; this closure hands it nut's patch values,
+        // the field lookupPatchField finds under `nut` (copiedFixedValueFvPatchScalarField.C:95-108)
+        const auto* cp = dynamic_cast<const CopiedFixedValuePatchField*>(c.k.boundary[pi].get());
+        const bool copied = cp != nullptr;
+        if (cp && cp->sourceFieldName() != "nut")
+            refuse("k patch '" + p.name + "' is copiedFixedValue from `" + cp->sourceFieldName() + "`; the closure copies "
+                   "nut's patch values only.");
+        c.anyCopiedK = c.anyCopiedK || (copied && p.size > 0);
+        // kLowReWallFunction: the patch's wall coefficients (pow025(Cmu), kappa, yPlusLam) and its own Ceps2, Ck, Bk, C
+        // (kLowReWallFunctionFvPatchScalarField.C:91-102, :163-165), with the model's near-wall y (turbModel.y(), :156)
+        const KLowReSpec* kLowRe = c.k.boundary[pi]->kLowReWall();
+        if (kLowRe && p.type != "wall")
+            refuse("k patch '" + p.name + "' is kLowReWallFunction on a `" + p.type + "`; the near-wall y is measured on "
+                   "walls only.");
+        KLowReWallCase kLowReCase;
+        if (kLowRe)
+        {
+            const WallFunctionCoeffs& kc = c.k.boundary[pi]->wallCoeffs();
+            kLowReCase.Cmu25 = std::sqrt(std::sqrt(kc.Cmu));
+            kLowReCase.kappa = kc.kappa;
+            kLowReCase.yPlusLam = kc.yPlusLam();
+            kLowReCase.Ceps2 = kLowRe->Ceps2;
+            kLowReCase.Ck = kLowRe->Ck;
+            kLowReCase.Bk = kLowRe->Bk;
+            kLowReCase.C = kLowRe->C;
+            c.anyKLowRe = c.anyKLowRe || p.size > 0;
+        }
+        // extrapolatedCalculated on nut: the face cell's value at every correctBoundaryConditions. CONTROL
+        // BRAE_CONTROL_NUT_EXTRAPOLATED_AS_CALCULATED=1: the face assigned as a calculated one -- deliberately wrong
+        static const bool extrapAsCalculated = std::getenv("BRAE_CONTROL_NUT_EXTRAPOLATED_AS_CALCULATED") != nullptr;
+        const bool extrapNamed = (nt == "extrapolatedCalculated");
+        if (extrapNamed && extrapAsCalculated)
+        {
+            std::printf("  *** CONTROL MODE: nut's extrapolatedCalculated patch '%s' is assigned as a calculated one. This "
+                        "run is deliberately wrong. ***\n", p.name.c_str());
+        }
+        const bool extrap = extrapNamed && !extrapAsCalculated;
+        c.anyNutExtrap = c.anyNutExtrap || (extrap && p.size > 0);
+        // nutTabulatedWallFunction: magGradU is mag(Uw.snGrad()) (nutUTabulatedWallFunctionFvPatchScalarField.C:55),
+        // which the device forms as deltaCoeffs*|U_cell - U_wall|, U's snGrad on a wall that fixes U's value only; and one
+        // table serves every such patch (the device holds one)
+        const bool tab = (nt == "nutTabulatedWallFunction");
+        if (tab)
+        {
+            if (!wf)
+                refuse("nut patch '" + p.name + "' is nutTabulatedWallFunction and omega's condition there is not a wall "
+                       "function; the closure measures the wall faces' y where omega's wall function is.");
+            if (!U.boundary[pi]->fixesValue())
+                refuse("nut patch '" + p.name + "' is nutTabulatedWallFunction and its U condition does not fix the "
+                       "value; the device forms mag(snGrad U) as deltaCoeffs*|U_cell - U_wall|, that condition's snGrad "
+                       "only on a fixedValue wall.");
+            if (!c.nutTableName.empty() && c.nutTableName != nde->uPlusTable)
+                refuse("0/nut carries nutTabulatedWallFunction with different tables ('" + c.nutTableName + "' and '"
+                       + nde->uPlusTable + "' on '" + p.name + "'); the closure carries one table.");
+            c.nutTableName = nde->uPlusTable;
+            c.anyNutTab = c.anyNutTab || p.size > 0;
+        }
         for (label i = 0; i < p.size; ++i)
         {
             c.wfMask.push_back(wf ? 1 : 0);
             c.f1One.push_back(f1One ? 1 : 0);
             c.yBnd.push_back(wf ? yW[pi][static_cast<std::size_t>(i)] : scalar(0));
-            c.nutCalc.push_back(nt == "calculated" ? 1 : 0);
-            c.nutKind.push_back(0);   // NutWall::Nutk, the one ported
+            c.nutCalc.push_back((nt == "calculated" || (extrapNamed && extrapAsCalculated)) ? 1 : 0);
+            // NutWall::Nutk, or AtmNutk on an atmNutkWallFunction patch (the kOmegaSST device kernel's wall-nut
+            // dispatch carries its calcNut, atmNutkWallFunctionFvPatchScalarField.C:52-88, with the patch's z0 and
+            // boundNut below)
+            const std::vector<scalar>* z0 = (nt == "atmNutkWallFunction") ? c.nut.boundary[pi]->atmNutkZ0() : nullptr;
+            const NutWallLawSpec* law = c.nut.boundary[pi]->nutWallLaw();
+            // nutkRoughWallFunction: the kernel's rough branch (nutkRoughWallValue, nutkRoughWallFunctionFvPatchScalarField.C:
+            // 58-127) from the patch's Ks and Cs (:179-180), limited against the wall nut as correctNut is entered
+            const std::vector<scalar>* rKs = (nt == "nutkRoughWallFunction") ? c.nut.boundary[pi]->nutkRoughKs() : nullptr;
+            const std::vector<scalar>* rCs = rKs ? c.nut.boundary[pi]->nutkRoughCs() : nullptr;
+            if (rKs && !rCs)
+            {
+                refuse("nut patch '" + p.name + "' is nutkRoughWallFunction and its patch object carries no Cs.");
+            }
+            c.roughKs.push_back(rKs ? (*rKs)[static_cast<std::size_t>(i)] : scalar(0));
+            c.roughCs.push_back(rCs ? (*rCs)[static_cast<std::size_t>(i)] : scalar(0));
+            // pow025 (Scalar.H:368-371), as the host's nutkRoughWallFunction forms it
+            c.roughCmu25.push_back(std::sqrt(std::sqrt(nc.Cmu)));
+            c.anyRough = c.anyRough || rKs != nullptr;
+            c.nutKind.push_back(rKs ? static_cast<label>(NutWall::NutkRough)
+                                : law ? static_cast<label>(law->kind)
+                                : z0 ? static_cast<label>(NutWall::AtmNutk) : static_cast<label>(NutWall::Nutk));
+            // ...and the law of a nutURough / atmNut / atmNutU face, its entries and the patch's coefficients
+            // ...and of a nutUSpalding / nutUBlended face, whose magGradU the kernel forms as deltaCoeffs*(U_wall - U_cell):
+            // U's snGrad on a fixedValue wall only, so another U condition there is refused by name
+            const bool seededFace = law && (law->kind == static_cast<int>(NutWall::Spalding)
+                                            || law->kind == static_cast<int>(NutWall::Blended));
+            if (seededFace && wf && !U.boundary[pi]->fixesValue())
+            {
+                refuse("nut patch '" + p.name + "' is `" + nt + "` and its U condition does not fix the value; the device "
+                       "forms mag(snGrad U) as deltaCoeffs*(U_wall - U_cell), that condition's snGrad only on a fixedValue "
+                       "wall.");
+            }
+            const bool lawFace = law && (law->kind == static_cast<int>(NutWall::NutURough)
+                                         || law->kind == static_cast<int>(NutWall::AtmNut)
+                                         || law->kind == static_cast<int>(NutWall::AtmNutU)
+                                         || seededFace);
+            c.nutLaw.push_back(lawFace ? nutWallLawCaseOf(*c.nut.boundary[pi], static_cast<std::size_t>(i))
+                                       : NutWallLawCase{});
+            c.anyNutLaw = c.anyNutLaw || lawFace;
+            // nutkWallFunction / nutUWallFunction's blender (WallFunctionCoeffs::blend, -1 on another condition)
+            c.nutBlend.push_back(nc.blend);
+            c.nutBlendN.push_back(nc.blendN);
+            c.anyNutBlend = c.anyNutBlend || nc.blend > static_cast<int>(WallBlend::Stepwise);
+            c.atmZ0.push_back(z0 ? (*z0)[static_cast<std::size_t>(i)] : scalar(0));
+            c.atmBoundNut.push_back((z0 && c.nut.boundary[pi]->atmNutkBoundNut()) ? 1 : 0);
+            c.anyAtmNutk = c.anyAtmNutk || z0 != nullptr;
             c.nutCmu25.push_back(std::pow(nc.Cmu, 0.25));
             c.nutKappa.push_back(nc.kappa);
             c.nutE.push_back(nc.E);
             c.nutYplLam.push_back(nc.yPlusLam());
+            c.copiedK.push_back(copied ? 1 : 0);
+            c.kLowReMask.push_back(kLowRe ? 1 : 0);
+            c.kLowReCo.push_back(kLowReCase);
+            c.kLowReY.push_back(kLowRe ? yW[pi][static_cast<std::size_t>(i)] : scalar(0));
+            c.nutExtrap.push_back(extrap ? 1 : 0);
+            c.nutTab.push_back(tab ? 1 : 0);
             c.alphatMask.push_back(alphatAssign ? 1 : 0);
+            c.alphatThermal.push_back(jay ? alphatThermalJayatilleke : (conv ? alphatThermalConvective : alphatThermalNone));
+            c.alphatJay.push_back(jayCase);
+            c.alphatConvL.push_back(convL);
             c.alphatPrt.push_back(aPrt);
             c.constraintFace.push_back(isConstraint(nt) || isConstraint(p.type) ? 1 : 0);
             c.bCell.push_back(p.faceCells[static_cast<std::size_t>(i)]);
         }
     }
-    (void)U;
+    // the u+ table, as nutUTabulatedWallFunction's constructor reads it from constant/ (MUST_READ,
+    // nutUTabulatedWallFunctionFvPatchScalarField.C:149-162)
+    if (c.anyNutTab)
+    {
+        readUPlusTable(caseDir + "/constant/" + c.nutTableName, c.nutTableName, c.nutTable, c.nutTableData);
+    }
     return c;
 }
 

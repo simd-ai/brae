@@ -509,6 +509,7 @@ RhoDeviceFields createDeviceFields(
             wfPatch[pi] = second.boundary[pi]->isTurbulenceWallFunction() ? 1 : 0;
         }
         d.wall = buildDeviceWallData(m, g, patches, hf.U, wfPatch);
+        d.wall.refreshUw = wallVelocityMovesWithCells(hf.U, patches);
 
         // The per-FACE question, which is not the per-cell one DeviceWallData answers: a cell can touch a
         // wall and an inlet at once, and correctNut must give those two faces different values.

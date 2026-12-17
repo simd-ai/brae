@@ -178,7 +178,10 @@ void solveScalarEqn(
     // A PERIODIC PAIR's off-diagonal, which deviceAmul applies as Apsi[own] += ifCoeff*psi[nbr]. The
     // assembly put its diagonal straight into M.diag, so the fold below adds nothing for it and the
     // solve would otherwise run a different operator from the matrix. Null = no pair.
-    DeviceCyclic* cyc = nullptr);
+    DeviceCyclic* cyc = nullptr,
+    // boundaryManipulate's other patches (fvMatrix.C:1267-1276): the cells of the field's fixedInternalValue patches, held
+    // at the field's own values after the wall constraint (fixedInternalValueFvPatchField.C:93-101). Null: none.
+    const DeviceBuffer<label>* manipMask = nullptr);
 
 // bnd[f] = field[bndCell[f]] on every boundary face `wfMask` marks, and nothing elsewhere: the one
 // assignment the epsilon and omega wall functions make to their own patches inside updateCoeffs

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 #include <memory>
 #include <filesystem>
 // thermo_parse.cuh -- read constant/thermophysicalProperties into a ThermoCoeffs.
@@ -10,6 +11,7 @@
 
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include "solution_relaxation.cuh"   // fieldRelaxation: solution.C's lookup
 #include "thermo_types.cuh"
 #include "thermo_model.cuh"   // thermoCv
 #include "foam_constants.cuh"   // foamRR(): OF's DimensionedConstants NA*k
@@ -54,6 +56,14 @@ inline void readCommonSolutionControls(
 {
     const FoamDict fvSolutionOwn = fvSolutionIn ? FoamDict{} : readDict(caseDir + "/system/fvSolution");
     const FoamDict& fvSolution = fvSolutionIn ? *fvSolutionIn : fvSolutionOwn;
+    // CONTROL BRAE_CONTROL_RHO_DEFAULT_BOUNDS=1: the bounds brae used to apply where the case names none, which
+    // OpenFOAM's rhoSimpleFoam does not have (thermo_types.cuh, ThermoCoeffs::rhoMin)
+    if (std::getenv("BRAE_CONTROL_RHO_DEFAULT_BOUNDS") != nullptr)
+    {
+        c.rhoMin = 1e-03;
+        c.rhoMax = 1e+03;
+        c.pMin = 1e+03;
+    }
     const FoamDict* simple = fvSolution.subDict("SIMPLE");
     if (simple)
     {
@@ -61,13 +71,28 @@ inline void readCommonSolutionControls(
         c.rhoMax = simple->scalarOr("rhoMax", c.rhoMax);
         c.pMin   = simple->scalarOr("pMin", c.pMin);
     }
-    // rho.relax() factor lives under relaxationFactors.fields.rho, as in OF.
-    const FoamDict* relax = fvSolution.subDict("relaxationFactors");
-    if (relax)
+    // rho.relax()'s factor: solution::relaxField("rho") (solution.C:337-376), `rho` or the fields' `default`, in the
+    // sub-dictionary or the flat form (fieldRelaxation). This read `rho` in `fields` alone, so a case relaxing rho through
+    // `default` ran it unrelaxed while rhoFieldRelaxed said it was relaxed. CONTROL BRAE_CONTROL_RELAX_DEFAULT_PARTIAL=1:
+    // the name alone, as before
+    static const bool relaxPartial = std::getenv("BRAE_CONTROL_RELAX_DEFAULT_PARTIAL") != nullptr;
+    if (relaxPartial)
     {
-        const FoamDict* fields = relax->subDict("fields");
-        if (fields) c.relaxRho = fields->scalarOr("rho", c.relaxRho);
+        const FoamDict* relax = fvSolution.subDict("relaxationFactors");
+        const FoamDict* fields = relax ? relax->subDict("fields") : nullptr;
+        if (fields)
+        {
+            c.relaxRho = fields->scalarOr("rho", c.relaxRho);
+            c.rhoFieldRelaxed = fields->found("rho") || fields->found("default");
+        }
+        return;
     }
+    const RelaxFactor rho = fieldRelaxation(fvSolution, "rho");
+    if (rho.on)
+    {
+        c.relaxRho = rho.factor;
+    }
+    c.rhoFieldRelaxed = rho.on;
 }
 
 // Reads the dictionary and fills ThermoCoeffs. Throws on anything outside the supported set.

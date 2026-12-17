@@ -46,6 +46,7 @@ set(BRAE_SMOKE_TESTS
     cell_wall_dist
     celllimited_cpp
     celllimited_vs_openfoam
+    check_fields_selftest
     colour_gs_fused
     correct_phi
     correct_uf

@@ -83,19 +83,52 @@ inline void interfaceAddDiv(const DeviceCyclic& cyc, const DeviceBuffer<scalar>&
 inline void interfaceAddDiv(const DeviceAMI& ami, const DeviceBuffer<scalar>& V, DeviceBuffer<scalar>& div)
 { deviceAmiAddDiv(ami, V, div); }
 
+// ...of the VOLUMETRIC flux, phi/interpolate(rho), where the interface carries a mass flux: a compressible turbulence
+// model's divU (compressibleTurbulenceModel.C:65-75). MEASURED on the bc rows' cyclic baffle (rhoSimpleFoam, kOmegaSST):
+// with the mass flux added there, k was 9.3 % low at the cells upstream of the baffle and the row 1.6e-02 from OpenFOAM;
+// with the volumetric flux, 5.7e-12 (fixedJump) and 5.0e-12 (uniformJump).
+// CONTROL BRAE_CONTROL_TURB_DIVU_PAIR_MASS_FLUX=1: the mass flux, as before
+inline bool turbDivUPairMassFlux()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_TURB_DIVU_PAIR_MASS_FLUX") != nullptr;
+    return on;
+}
+inline void interfaceAddDivVolumetric(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& rho,
+                                      const DeviceBuffer<scalar>& V, DeviceBuffer<scalar>& div)
+{
+    if (turbDivUPairMassFlux())
+    {
+        deviceCyclicAddDiv(cyc, V, div);
+        return;
+    }
+    deviceCyclicAddDivVolumetric(cyc, rho, V, div);
+}
+inline void interfaceAddDivVolumetric(const DeviceAMI& ami, const DeviceBuffer<scalar>& rho,
+                                      const DeviceBuffer<scalar>& V, DeviceBuffer<scalar>& div)
+{
+    if (turbDivUPairMassFlux())
+    {
+        deviceAmiAddDiv(ami, V, div);
+        return;
+    }
+    deviceAmiAddDivVolumetric(ami, rho, V, div);
+}
+
 // pressure-correction flux: phi -= ifCoeff*(p[nbr]-p[own]) across the interface.
 inline void interfaceCorrectFlux(DeviceCyclic& cyc, const DeviceBuffer<scalar>& p)
 { deviceCyclicCorrectFlux(cyc, p); }
-inline void interfaceCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p)
-{ deviceAmiCorrectFlux(ami, p); }
+// ...less a jump cyclicAMI's already-signed jump on p (DeviceLduView::amiJump), or none
+inline void interfaceCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p, const DeviceBuffer<scalar>* jump = nullptr)
+{ deviceAmiCorrectFlux(ami, p, jump); }
 
 // --- gradients (gaussGrad interface contribution) -------------------------------------------------------------
 inline void interfaceAddGrad(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& psi, const DeviceBuffer<scalar>& V,
                              DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz)
 { deviceCyclicAddGrad(cyc, psi, V, gx, gy, gz); }
 inline void interfaceAddGrad(const DeviceAMI& ami, const DeviceBuffer<scalar>& psi, const DeviceBuffer<scalar>& V,
-                             DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz)
-{ deviceAmiAddGrad(ami, psi, V, gx, gy, gz); }
+                             DeviceBuffer<scalar>& gx, DeviceBuffer<scalar>& gy, DeviceBuffer<scalar>& gz,
+                             const DeviceBuffer<scalar>* jump = nullptr)
+{ deviceAmiAddGrad(ami, psi, V, gx, gy, gz, jump); }
 
 // divDevReff stress-tensor divergence contribution (raw V*fvc::div, no /V).
 inline void interfaceAddTensorDiv(const DeviceCyclic& cyc, const DeviceBuffer<scalar>& sigmaC, int nC,

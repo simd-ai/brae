@@ -179,6 +179,21 @@ void svBndKernel(
 }
 
 
+// useImplicit's faces out of the boundary coefficients the fold adds (implicitOut below)
+static __global__
+void implicitOutKernel(
+    int nB,
+    const label* __restrict__ out,
+    scalar* __restrict__ iC,
+    scalar* __restrict__ bC)
+{
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= nB || !out[bi]) return;
+    iC[bi] = 0.0;
+    bC[bi] = 0.0;
+}
+
+
 static __global__
 void wfRelaxICKernel(
     int nB,
@@ -349,7 +364,17 @@ void deviceSolveScalarTransport(
     // what its base scheme returns (cellLimitedGrad.C:86). No coupled interface is carried by the fit, so either is
     // refused beside one. Trailing, so every existing call is unchanged (both Gauss).
     bool luLeastSquares = false,
-    bool fieldLeastSquares = false)
+    bool fieldLeastSquares = false,
+    // boundaryManipulate's other patches (fvMatrix.C:1267-1276): the cells of the field's fixedInternalValue patches, held
+    // at the field's own values (fixedInternalValueFvPatchField.C:93-101, setValues(faceCells, patchInternalField())). Null:
+    // none. Trailing, so every existing call is unchanged.
+    const DeviceBuffer<label>* manipMask = nullptr,
+    // The boundary faces of the patches whose useImplicit leaves them out of the matrix's boundary diagonal and source at
+    // the solve (1 on each, over db's faces): on a single-region solver OpenFOAM's assembly adds no face for them and
+    // addBoundaryDiag and addBoundarySource skip them (global patch id -1, fvScalarMatrix.C:189-214, fvMatrix.C:122-221),
+    // where fvMatrix::relax, on the matrix as built, still read their internal coefficients (fvMatrix.C:1102-1246).
+    // Null: none. Trailing, so every existing call is unchanged.
+    const DeviceBuffer<label>* implicitOut = nullptr)
 {
     const int nC = dm.nCells;
     DeviceBuffer<scalar> Df;
@@ -598,6 +623,12 @@ void deviceSolveScalarTransport(
     // reaching every turbulence scalar through this one call. Null for upwind and linearUpwind, whose
     // matrix IS upwind's.
     DeviceBuffer<scalar> ifWsch;
+    // A MESH WITH BOTH A CYCLIC AND AN AMI (a cyclicPeriodicAMI's periodicPatch is a cyclic) assembles, relaxes and solves
+    // across both, as OpenFOAM's matrix carries every coupled patch: the AMI's alone were taken and the cyclic's faces had
+    // no coefficient at all. CONTROL BRAE_CONTROL_CYCLIC_AMI_ONE_INTERFACE=1: the AMI's alone, as before.
+    static const bool oneInterface = std::getenv("BRAE_CONTROL_CYCLIC_AMI_ONE_INTERFACE") != nullptr;
+    const bool bothIf = ami && ami->n && cyc && cyc->n && !oneInterface;
+    DeviceBuffer<scalar> cycWsch;
     if (limited)
     {
         const DeviceBuffer<scalar>& lf = sharedLim ? *limField : field;
@@ -606,6 +637,10 @@ void deviceSolveScalarTransport(
         const DeviceBuffer<scalar>& lz = sharedLim ? *limGradZ : gz;
         if (ami && ami->n)      deviceAmiLimitedWeights(*ami, lf, lx, ly, lz, twoByk, ifWsch);
         else if (cyc && cyc->n) deviceCyclicLimitedWeights(*cyc, lf, lx, ly, lz, twoByk, ifWsch);
+        if (bothIf)
+        {
+            deviceCyclicLimitedWeights(*cyc, lf, lx, ly, lz, twoByk, cycWsch);
+        }
     }
     const DeviceBuffer<scalar>* ifW = ifWsch.size() ? &ifWsch : nullptr;
     DeviceBuffer<scalar> ifSumOff;
@@ -613,11 +648,35 @@ void deviceSolveScalarTransport(
         ifSumOff.copyFrom(std::vector<scalar>(nC, 0.0)); interfaceOffDiagSum(*ami, ifSumOff); }
     else if (cyc && cyc->n) { interfaceAssembleMomentum(*cyc, D, aD, ifW);
         ifSumOff.copyFrom(std::vector<scalar>(nC, 0.0)); interfaceOffDiagSum(*cyc, ifSumOff); }
+    if (bothIf)
+    {
+        interfaceAssembleMomentum(*cyc, D, aD, cycWsch.size() ? &cycWsch : nullptr);
+        interfaceOffDiagSum(*cyc, ifSumOff);
+    }
     // implicit fvm::ddt(f) (URANS transient turbulence): the diagonal into the assembled aD (BEFORE relax = OF assembles
     // ddt into the eqn then relaxes), the source (old-time) into src. steady (ddt.c.active==false) -> exact no-op, so this
     // stays byte-for-byte the steady scalar transport. rho=1 (incompressible). Matches the momentum ddt wiring.
     deviceFvmDdtDiag(dm.V, ddt.c, 1.0, aD);
     if (ddt.old) { DeviceBuffer<scalar> e2; deviceFvmDdtSource(ddt.V0 ? *ddt.V0 : dm.V, ddt.c, 1.0, *ddt.old, ddt.old2 ? *ddt.old2 : e2, src, ddt.ddt0, ddt.V00); }
+    // implicitOut's faces leave aIC and aBC after the relaxation, which reads them as OpenFOAM's does (before the fold,
+    // below). CONTROL BRAE_CONTROL_USE_IMPLICIT_BEFORE_RELAX=1: they leave before it, so the relaxation never sees them
+    static const bool implicitBeforeRelax = std::getenv("BRAE_CONTROL_USE_IMPLICIT_BEFORE_RELAX") != nullptr;
+    const bool implicitGiven = implicitOut && implicitOut->size();
+    if (implicitGiven && (implicitOut->size() != static_cast<std::size_t>(db.n) || aIC.size() != implicitOut->size()))
+    {
+        throw std::runtime_error(std::string("deviceSolveScalarTransport(") + fieldName + "): the useImplicit faces cover "
+                                 + std::to_string(implicitOut->size()) + " boundary faces, the field's boundary "
+                                 + std::to_string(db.n) + ".");
+    }
+    if (implicitGiven && implicitBeforeRelax)
+    {
+        implicitOutKernel<<<nBlocks(db.n), TPB>>>(
+            db.n,
+            implicitOut->data(),
+            aIC.data(),
+            aBC.data());
+        cudaCheck(cudaGetLastError(), "useImplicit faces out (before the relaxation)");
+    }
     DeviceBuffer<scalar> aRD, aDelta;
     if (relax > scalar(0))
     {
@@ -679,6 +738,42 @@ void deviceSolveScalarTransport(
         if (cyc && cyc->n) interfaceZeroWallIfCoeff(*cyc, wall->isWallCell);
         cudaCheck(cudaGetLastError(), "setValues");
     }
+    // fixedInternalValue's setValues, after the wall block. On a cell both claim the two values are one: the wall function
+    // wrote its value into the field before the assembly (the override above this function), and this takes the field.
+    if (manipMask && manipMask->size() == static_cast<std::size_t>(nC))
+    {
+        svGatherKernel<<<nBlocks(nC), TPB>>>(nC, dm.owner.data(), dm.nei.data(), dm.ownerStart.data(),
+                                            dm.losort.data(), dm.losortStart.data(), manipMask->data(), field.data(),
+                                            aU.data(), aL.data(), src.data());
+        svZeroFaceKernel<<<nBlocks(dm.nInternalFaces), TPB>>>(dm.nInternalFaces, dm.owner.data(), dm.nei.data(),
+                                                              manipMask->data(), aU.data(), aL.data());
+        svBndKernel<<<nBlocks(dm.nBndFaces), TPB>>>(dm.nBndFaces, dm.bndCell.data(), manipMask->data(), aIC.data(),
+                                                    aBC.data());
+        svCellKernel<<<nBlocks(nC), TPB>>>(nC, manipMask->data(), aRD.data(), field.data(), src.data());
+        if (ami && ami->n)
+        {
+            interfaceZeroWallIfCoeff(*ami, *manipMask);
+        }
+        if (cyc && cyc->n)
+        {
+            interfaceZeroWallIfCoeff(*cyc, *manipMask);
+        }
+        cudaCheck(cudaGetLastError(), "fixedInternalValue setValues");
+    }
+    // useImplicit: the patches out of the boundary diagonal and source the fold adds, as addBoundaryDiag and
+    // addBoundarySource leave them at the solve (fvScalarMatrix.C:210-214, fvMatrix.C:122-221: global patch id -1), after
+    // the relaxation above has read their internal coefficients. So such a cell's solved diagonal is the relaxed one
+    // less its ic (fvMatrix.C:1150, :1215, :1238, nothing adds it back) and its source carries that in (D - D0)*psi
+    // (:1245): aRD and aDelta as deviceRelaxDiag left them, the fold adding 0 on these faces
+    if (implicitGiven && !implicitBeforeRelax)
+    {
+        implicitOutKernel<<<nBlocks(db.n), TPB>>>(
+            db.n,
+            implicitOut->data(),
+            aIC.data(),
+            aBC.data());
+        cudaCheck(cudaGetLastError(), "useImplicit faces out");
+    }
     // FP-10: THE FOLDED SYSTEM IS PERSISTENT, per mesh and per field. It was two locals, so the view the
     // Krylov solve is handed carried a fresh diagonal and right-hand side on every call, and the solve
     // had to copy the matrix into its own buffers before capturing a graph against them -- at 896,000
@@ -696,7 +791,11 @@ void deviceSolveScalarTransport(
         stageDump(std::string("stage_") + fieldName + "Diff", D);
         stageDump(std::string("stage_") + fieldName + "Psi",  field);
     }
-    const DeviceLduView sv = (ami && ami->n)
+    const DeviceLduView sv = bothIf
+        ? deviceLduViewCyclicAmi(dm, diagC, aU, aL, cyc->n, cyc->ownCell.data(), cyc->nbrCell.data(), cyc->ifCoeff.data(),
+                                 ami->n, ami->ownCell.data(), ami->off.data(), ami->nbrCell.data(), ami->weight.data(),
+                                 ami->ifCoeff.data())
+        : (ami && ami->n)
         ? deviceLduViewAmi(dm, diagC, aU, aL, ami->n, ami->ownCell.data(), ami->off.data(), ami->nbrCell.data(), ami->weight.data(), ami->ifCoeff.data())
         : (cyc && cyc->n)
           ? deviceLduViewCyclic(dm, diagC, aU, aL, cyc->n, cyc->ownCell.data(), cyc->nbrCell.data(), cyc->ifCoeff.data())

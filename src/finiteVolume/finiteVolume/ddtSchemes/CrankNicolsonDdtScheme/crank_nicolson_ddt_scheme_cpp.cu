@@ -417,7 +417,7 @@ void fvcDdtPhiCorr(
         out.boundary[pi].assign(patchSizes[pi], scalar(0));
         // ddtCouplingCoeff is zero on every patch whose U fixes a value and on every cyclicAMI patch
         // (ddtScheme.C:178-181); the correction there is zero whatever the flux says
-        if (patchFixesU[pi] || q.type == "cyclicAMI") continue;
+        if (patchFixesU[pi] || q.type == "cyclicAMI" || q.type == "cyclicPeriodicAMI") continue;
         for (label i = 0; i < q.size; ++i)
         {
             const std::size_t k = static_cast<std::size_t>(i);
@@ -568,7 +568,7 @@ void fvcDdtUfCorr(
     {
         const FvPatch& q = patches[pi];
         out.boundary[pi].assign(patchSizes[pi], scalar(0));
-        if (patchFixesU[pi] || q.type == "cyclicAMI") continue;
+        if (patchFixesU[pi] || q.type == "cyclicAMI" || q.type == "cyclicPeriodicAMI") continue;
         for (label i = 0; i < q.size; ++i)
         {
             const std::size_t k = static_cast<std::size_t>(i);

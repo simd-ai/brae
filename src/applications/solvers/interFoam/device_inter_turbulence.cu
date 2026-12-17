@@ -157,6 +157,121 @@ void advanceDeviceTurbulenceOldTime(
     d.oldStepTimeIndex = timeIndex;
 }
 
+// atmEpsilonWallFunction / atmOmegaWallFunction: each patch's z0 into the wall data, where the shared wall treatment
+// (deviceWallEpsG0, deviceWallOmegaG0) takes epsilon (omega) and G over y + z0 (atmEpsilonWallFunctionFvPatchScalarField.C:
+// 91-110, atmOmegaWallFunctionFvPatchScalarField.C:76-95). Run after every buildDeviceWallData, which resets the wall data.
+// CONTROL BRAE_CONTROL_ATM_WALL_SMOOTH=1: no z0, so the smooth wall functions run there -- deliberately wrong (the variable
+// DeviceSimpleSolver reads)
+void fillInterAtmWallZ0(
+    DeviceInterTurbulence& d,
+    const GeometricField<scalar>& second,
+    const std::vector<FvPatch>& patches,
+    const std::vector<char>& wfPatch)
+{
+    std::vector<std::vector<scalar>> z0PerPatch;
+    for (std::size_t pi = 0; pi < patches.size() && pi < second.boundary.size(); ++pi)
+    {
+        const std::vector<scalar>* z0 = second.boundary[pi]->atmWallZ0();
+        if (!z0)
+        {
+            continue;
+        }
+        if (z0PerPatch.empty())
+        {
+            z0PerPatch.assign(patches.size(), std::vector<scalar>{});
+        }
+        z0PerPatch[pi] = *z0;
+    }
+    static const bool atmSmooth = std::getenv("BRAE_CONTROL_ATM_WALL_SMOOTH") != nullptr;
+    if (!z0PerPatch.empty() && atmSmooth)
+    {
+        std::printf("  *** CONTROL MODE: the atmospheric wall functions run without z0. This run is deliberately "
+                    "wrong. ***\n");
+        z0PerPatch.clear();
+    }
+    fillAtmWallZ0(d.wall, patches, wfPatch, z0PerPatch);
+}
+
+// Each wall's epsilon (omega) blender and lowReCorrection onto the wall data (fillWallBlend), where the shared wall
+// treatment (deviceWallEpsG0, deviceWallOmegaG0) blends per face (epsilonWallFunctionFvPatchScalarField.C:236-327,
+// omegaWallFunctionFvPatchScalarField.C:236-342). Run after every buildDeviceWallData, which resets the wall data
+void fillInterWallBlend(
+    DeviceInterTurbulence& d,
+    const GeometricField<scalar>& second,
+    const std::vector<FvPatch>& patches,
+    const std::vector<char>& wfPatch,
+    bool omega)
+{
+    std::vector<WallBlender> blenders;
+    std::vector<char> lowRes;
+    wallBlendLists(second, omega, blenders, lowRes);
+    fillWallBlend(d.wall, patches, wfPatch, omega, blenders, lowRes);
+}
+
+// kLowReWallFunction on k: its faces in boundary-face order with the patch's coefficients (pow025(Cmu), kappa, yPlusLam
+// from its wall coefficients; Ceps2, Ck, Bk, C its own, kLowReWallFunctionFvPatchScalarField.C:91-102, :163-165) and the
+// turbulence model's near-wall y (turbModel.y()[patchi], :156). Run by the build and by the moving-mesh refresh.
+void fillInterKLowRe(
+    DeviceInterTurbulence& d,
+    const cpu::interFoam::InterTurbulence& t,
+    const std::vector<FvPatch>& patches,
+    const std::vector<std::vector<scalar>>& yW)
+{
+    std::vector<label> mask;
+    std::vector<KLowReWallCase> co;
+    std::vector<scalar> y;
+    bool any = false;
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        if (isCoupledInterfaceType(patches[pi].type)) continue;
+        const KLowReSpec* spec = (pi < t.k.boundary.size()) ? t.k.boundary[pi]->kLowReWall() : nullptr;
+        if (spec && t.model != cpu::interFoam::InterRasModel::KOmegaSST)
+        {
+            throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is kLowReWallFunction "
+                                     "under a closure other than kOmegaSST, which does not set it.");
+        }
+        // nearWallDist measures wall patches only; OpenFOAM's y is zero on any other, which this closure does not hold
+        if (spec && patches[pi].type != "wall")
+        {
+            throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is kLowReWallFunction "
+                                     "on a `" + patches[pi].type + "`, not a `wall`; the closure measures y on walls "
+                                     "only.");
+        }
+        if (spec && (pi >= yW.size() || static_cast<label>(yW[pi].size()) != patches[pi].size))
+        {
+            throw std::runtime_error("brae interFoam (device): kLowReWallFunction on patch `" + patches[pi].name
+                                     + "` has no near-wall distance for its faces.");
+        }
+        KLowReWallCase c;
+        if (spec)
+        {
+            const WallFunctionCoeffs& wc = t.k.boundary[pi]->wallCoeffs();
+            c.Cmu25 = std::sqrt(std::sqrt(wc.Cmu));
+            c.kappa = wc.kappa;
+            c.yPlusLam = wc.yPlusLam();
+            c.Ceps2 = spec->Ceps2;
+            c.Ck = spec->Ck;
+            c.Bk = spec->Bk;
+            c.C = spec->C;
+        }
+        for (label i = 0; i < patches[pi].size; ++i)
+        {
+            mask.push_back(spec ? 1 : 0);
+            co.push_back(c);
+            y.push_back(spec ? yW[pi][static_cast<std::size_t>(i)] : scalar(0));
+            any = any || spec;
+        }
+    }
+    d.hasKLowRe = any;
+    if (!any)
+    {
+        return;
+    }
+    d.kLowReMask.copyFrom(mask);
+    d.kLowReCo.copyFrom(co);
+    d.kLowReY.copyFrom(y);
+}
+
 } // namespace
 
 
@@ -289,6 +404,14 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     // null boundary pointers.
     const bool les = (t.model == cpu::interFoam::InterRasModel::KEqnLES);
     const GeometricField<scalar>& second = sst ? t.omega : t.epsilon;
+    if (sst)
+    {
+        const std::vector<label> fiv = fixedInternalValueCells<scalar>(t.omega.boundary, patches, m.nCells());
+        if (!fiv.empty())
+        {
+            d.omegaFivMask.copyFrom(fiv);
+        }
+    }
     std::vector<char> wfPatch(patches.size(), 0);
     for (std::size_t pi = 0; pi < patches.size() && !les; ++pi)
     {
@@ -308,6 +431,36 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     d.nutBnd.copyFrom(patchValuesOf(t.nut, patches));
     // storedIoSeed: the closure reconstructs an inletOutlet patch's STORED value at its first step
     d.dbK = buildDeviceBoundary(t.k, patches, g, /*storedIoSeed=*/true);
+    // copiedFixedValue on k: the kOmegaSST closure copies nut's patch values in at the k equation's constructor
+    // (KOmegaSSTInput::copiedKMask); the reader builds the patch under kOmegaSST only (readInterTurbulence)
+    {
+        std::vector<label> copied;
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(patches[pi].type)) continue;
+            const auto* cp = dynamic_cast<const CopiedFixedValuePatchField*>(t.k.boundary[pi].get());
+            if (cp && !sst)
+            {
+                throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is copiedFixedValue "
+                                         "under a closure other than kOmegaSST, which does not carry its copy.");
+            }
+            if (cp && cp->sourceFieldName() != "nut")
+            {
+                throw std::runtime_error("brae interFoam (device): k patch `" + patches[pi].name + "` is copiedFixedValue "
+                                         "from `" + cp->sourceFieldName() + "`; the closure copies nut's patch values "
+                                         "only.");
+            }
+            d.hasCopiedK = d.hasCopiedK || (cp && patches[pi].size > 0);
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                copied.push_back(cp ? 1 : 0);
+            }
+        }
+        if (d.hasCopiedK)
+        {
+            d.copiedKMask.copyFrom(copied);
+        }
+    }
     if (!les) d.dbEps = buildDeviceBoundary(second, patches, g, /*storedIoSeed=*/true);
     // nut's own: the closure writes every other kind of face, and this decides the inletOutlet ones
     d.dbNut = buildDeviceBoundary(t.nut, patches, g, /*storedIoSeed=*/false);
@@ -390,6 +543,12 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
         part.emplace("closure build: the wall faces' data from it");
         d.wall = buildDeviceWallData(m, g, patches, wallVelocityOf(U, patches), wfPatch, &yW);
     }
+    if (!les)
+    {
+        fillInterAtmWallZ0(d, second, patches, wfPatch);
+        fillInterWallBlend(d, second, patches, wfPatch, t.model == cpu::interFoam::InterRasModel::KOmegaSST);
+    }
+    fillInterKLowRe(d, t, patches, yW);
     part.emplace("closure build: the wall functions' face lists, the inlets and the rest");
     std::vector<label> mask;
     std::vector<label> kind;
@@ -408,6 +567,16 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     // nutkRoughWallFunction's per-face inputs, boundary-face order, zero off a rough patch
     std::vector<scalar> roughKs, roughCs, roughCmu25;
     bool anyRough = false;
+    // atmNutkWallFunction's per-face z0 and boundNut, boundary-face order, zero off an atmNutk patch
+    std::vector<scalar> atmZ0;
+    std::vector<label> atmBoundNut;
+    bool anyAtm = false;
+    std::vector<NutWallLawCase> lawFaces;
+    bool anyLaw = false;
+    // nutkWallFunction / nutUWallFunction's blender per boundary face (WallFunctionCoeffs::blend, -1 on another condition)
+    std::vector<label> nutBlend;
+    std::vector<scalar> nutBlendN;
+    bool anyNutBlend = false;
     const bool nutkSmoothControl = std::getenv("BRAE_CONTROL_NUTK_SMOOTH") != nullptr
                                 || std::getenv("BRAE_CONTROL_NUTK_SMOOTH_DEVICE") != nullptr;
     label bndIdx = 0;
@@ -464,7 +633,50 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
             roughCs.push_back(rCs ? (*rCs)[static_cast<std::size_t>(i)] : scalar(0));
             // pow025 (Scalar.H:368-371), as the host's nutkRoughWallFunction forms it
             roughCmu25.push_back(std::sqrt(std::sqrt(nc.Cmu)));
+            const std::vector<scalar>* z0 = (nwk == static_cast<int>(NutWall::AtmNutk))
+                                          ? t.nut.boundary[pi]->atmNutkZ0() : nullptr;
+            anyAtm = anyAtm || z0 != nullptr;
+            atmZ0.push_back(z0 ? (*z0)[static_cast<std::size_t>(i)] : scalar(0));
+            atmBoundNut.push_back((z0 && t.nut.boundary[pi]->atmNutkBoundNut()) ? 1 : 0);
+            // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: the patch's own law (nutWallLawCaseOf); the
+            // kEpsilon reader refuses the three, so only kOmegaSST's kinds reach here
+            // ...and nutUSpaldingWallFunction / nutUBlendedWallFunction, whose magGradU the kernel forms as deltaCoeffs*(U_wall -
+            // U_cell): that is U's snGrad on a fixedValue wall only, so another U condition there is refused by name
+            const bool seededFace = nwk == static_cast<int>(NutWall::Spalding) || nwk == static_cast<int>(NutWall::Blended);
+            if (seededFace && isWF && !U.boundary[pi]->fixesValue())
+            {
+                throw std::runtime_error(
+                    "brae interFoam (device): nut patch `" + patches[pi].name + "` is a velocity wall function whose U "
+                    "condition does not fix the value; the device forms mag(snGrad U) as deltaCoeffs*(U_wall - U_cell), "
+                    "which is that condition's snGrad only on a fixedValue wall. Refused rather than run another shear.");
+            }
+            // nutTabulatedWallFunction: the table its reader attached (one for every tabulated wall), and the same rule on U
+            // as the seeded laws, since the kernel forms mag(snGrad U) the same way
+            const NutTabulatedTable* tab = (nwk == static_cast<int>(NutWall::Tabulated)) ? t.nut.boundary[pi]->nutTabulated()
+                                                                                         : nullptr;
+            if (tab && isWF && !U.boundary[pi]->fixesValue())
+            {
+                throw std::runtime_error(
+                    "brae interFoam (device): nut patch `" + patches[pi].name + "` is nutTabulatedWallFunction and its U "
+                    "condition does not fix the value; the device forms mag(snGrad U) as deltaCoeffs*(U_wall - U_cell), "
+                    "which is that condition's snGrad only on a fixedValue wall. Refused rather than run another shear.");
+            }
+            if (tab && !d.hasTabulatedWall)
+            {
+                d.hasTabulatedWall = true;
+                d.nutTable = tab->table;
+                d.nutTableData.copyFrom(tab->data);
+                d.nutTableName = tab->name;
+            }
+            const bool lawFace = nwk == static_cast<int>(NutWall::NutURough) || nwk == static_cast<int>(NutWall::AtmNut)
+                              || nwk == static_cast<int>(NutWall::AtmNutU) || seededFace;
+            anyLaw = anyLaw || lawFace;
+            lawFaces.push_back(lawFace ? nutWallLawCaseOf(*t.nut.boundary[pi], static_cast<std::size_t>(i))
+                                       : NutWallLawCase{});
             kind.push_back(nwk >= 0 ? nwk : static_cast<int>(NutWall::Nutk));
+            nutBlend.push_back(nc.blend);
+            nutBlendN.push_back(nc.blendN);
+            anyNutBlend = anyNutBlend || nc.blend > static_cast<int>(WallBlend::Stepwise);
             if (!isWF) continue;
             // A PATCH beta1 IS NOT PORTED HERE. omegaWallFunction reads its own `beta1` from the patch
             // dictionary (omegaWallFunctionFvPatchScalarField.C:404-409) and the HOST closure uses it
@@ -506,6 +718,23 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
         d.nutWfKsBnd.copyFrom(roughKs);
         d.nutWfCsBnd.copyFrom(roughCs);
         d.nutWfRoughCmu25Bnd.copyFrom(roughCmu25);
+    }
+    d.hasAtmWall = anyAtm;
+    if (anyAtm)
+    {
+        d.nutWfAtmZ0Bnd.copyFrom(atmZ0);
+        d.nutWfAtmBoundNutBnd.copyFrom(atmBoundNut);
+    }
+    d.hasLawWall = anyLaw;
+    if (anyLaw)
+    {
+        d.nutWfLawBnd.copyFrom(lawFaces);
+    }
+    d.hasNutBlend = anyNutBlend;
+    if (anyNutBlend)
+    {
+        d.nutWfBlendBnd.copyFrom(nutBlend);
+        d.nutWfBlendNBnd.copyFrom(nutBlendN);
     }
     // the gate's controls on the rough wall, read once here and announced once
     d.nutkRoughNoHistory = anyRough && std::getenv("BRAE_CONTROL_NUTKROUGH_NOHISTORY") != nullptr;
@@ -680,6 +909,12 @@ void refreshDeviceInterTurbulenceGeometry(
         part.emplace("closure refresh: the wall faces' data from it");
         d.wall = buildDeviceWallData(m, g, patches, wallVelocityOf(U, patches), wfPatch, &yW);
     }
+    if (!les)
+    {
+        fillInterAtmWallZ0(d, second, patches, wfPatch);
+        fillInterWallBlend(d, second, patches, wfPatch, sst);
+    }
+    fillInterKLowRe(d, t, patches, yW);
     part.emplace("closure refresh: the faces' y flattened and up, the cell fields up");
     std::vector<scalar> yBnd;
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -940,6 +1175,20 @@ void deviceCorrectInterTurbulence(
             sin.turbInletOmegaMask = &d.turbInletEpsMask;
             sin.turbInletOmegaLen  = &d.turbInletEpsLen;
         }
+        // ...and copiedFixedValue on k, from nut's patch values as the last correctNut left them
+        // (copiedFixedValueFvPatchScalarField.C:95-108)
+        if (d.hasCopiedK)
+        {
+            sin.copiedKMask = &d.copiedKMask;
+            sin.copiedKSource = &d.nutBnd;
+        }
+        // ...and kLowReWallFunction, from k's cells, y and the mixture's nu at the face (turbModel.nu(patchi))
+        if (d.hasKLowRe)
+        {
+            sin.kLowReMask = &d.kLowReMask;
+            sin.kLowReCo = &d.kLowReCo;
+            sin.kLowReY = &d.kLowReY;
+        }
         sin.rDeltaT = scalar(1) / in.deltaT;
         // ...or localEuler's per-cell one, as the host's Compressible::rDeltaTCells
         sin.rDeltaTCells = in.rDeltaT;
@@ -957,14 +1206,23 @@ void deviceCorrectInterTurbulence(
         sin.nutWallFace = (d.nWallFaces > 0) ? &d.nutWallIn : nullptr;
         sin.wfBndMask = &d.wfBndMask;
         sin.wallYBndFace = &d.wallYBndFace;
+        sin.omegaManipMask = d.omegaFivMask.size() ? &d.omegaFivMask : nullptr;
         sin.f1OneMask = &d.f1OneMask;
         sin.nutCalcMask = &d.nutCalcMask;
         sin.nutWfKindBnd = &d.nutWfKindBnd;
+        sin.nutWfBlendBnd  = d.hasNutBlend ? &d.nutWfBlendBnd : nullptr;
+        sin.nutWfBlendNBnd = d.hasNutBlend ? &d.nutWfBlendNBnd : nullptr;
         // nutkRoughWallFunction's inputs; its history is nutBndFace, the entry snapshot set above
         sin.nutWfKsBnd         = d.hasRoughWall ? &d.nutWfKsBnd : nullptr;
         sin.nutWfCsBnd         = d.hasRoughWall ? &d.nutWfCsBnd : nullptr;
         sin.nutWfRoughCmu25Bnd = d.hasRoughWall ? &d.nutWfRoughCmu25Bnd : nullptr;
         sin.nutkRoughNoHistory = d.nutkRoughNoHistory;
+        sin.nutWfAtmZ0Bnd       = d.hasAtmWall ? &d.nutWfAtmZ0Bnd : nullptr;
+        sin.nutWfAtmBoundNutBnd = d.hasAtmWall ? &d.nutWfAtmBoundNutBnd : nullptr;
+        sin.nutWfLawBnd         = d.hasLawWall ? &d.nutWfLawBnd : nullptr;
+        sin.nutTable            = d.hasTabulatedWall ? &d.nutTable : nullptr;
+        sin.nutTableData        = d.hasTabulatedWall ? &d.nutTableData : nullptr;
+        sin.nutTableName        = d.nutTableName;
         sin.nutWfCmu25Bnd = &d.nutWfCmu25Bnd;
         sin.nutWfKappaBnd = &d.nutWfKappaBnd;
         sin.nutWfEBnd = &d.nutWfEBnd;
@@ -1247,6 +1505,8 @@ void deviceCorrectInterTurbulence(
     kin.wfBndMask = &d.wfBndMask;
     kin.wallYBndFace = &d.wallYBndFace;
     kin.nutWfKindBnd = &d.nutWfKindBnd;
+    kin.nutWfBlendBnd  = d.hasNutBlend ? &d.nutWfBlendBnd : nullptr;
+    kin.nutWfBlendNBnd = d.hasNutBlend ? &d.nutWfBlendNBnd : nullptr;
     kin.nutWfCmu25Bnd = &d.nutWfCmu25Bnd;
     kin.nutWfKappaBnd = &d.nutWfKappaBnd;
     kin.nutWfEBnd = &d.nutWfEBnd;
@@ -1457,6 +1717,28 @@ void downloadDeviceInterTurbulence(
     d.nut.copyTo(t.nut.internal);
     t.k.evaluateBoundary();
     if (t.model != cpu::interFoam::InterRasModel::KEqnLES) second.evaluateBoundary();
+    // ...but a copiedFixedValue or kLowReWallFunction k patch holds the value the closure set on the device, which the
+    // host patch's evaluate (its stored value) does not
+    if (d.hasCopiedK || d.hasKLowRe)
+    {
+        std::vector<scalar> kb;
+        d.dbK.refValue.copyTo(kb);
+        std::size_t off = 0;
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(patches[pi].type)) continue;
+            const std::size_t n = static_cast<std::size_t>(patches[pi].size);
+            if (auto* cp = dynamic_cast<CopiedFixedValuePatchField*>(t.k.boundary[pi].get()))
+            {
+                cp->setStoredValues(std::vector<scalar>(kb.begin() + off, kb.begin() + off + n));
+            }
+            else if (auto* kl = dynamic_cast<KLowReWallFunctionPatchField<scalar>*>(t.k.boundary[pi].get()))
+            {
+                kl->setStoredValues(std::vector<scalar>(kb.begin() + off, kb.begin() + off + n));
+            }
+            off += n;
+        }
+    }
     std::vector<scalar> nb;
     d.nutBnd.copyTo(nb);
     std::size_t off = 0;

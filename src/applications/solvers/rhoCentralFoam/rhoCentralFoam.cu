@@ -3,6 +3,8 @@
 #include "rhoCentralCreateFields_cpp.cuh"
 #include "rhoCentralStep.cuh"
 #include "rhoCentralStep_cpp.cuh"
+#include "rhoCentralCellUpdate.cuh"   // thermoStage: an AMI side's T_b (amiPatchValues)
+#include "device_cyclic.cuh"          // cyclicNbrValue: an AMI side's neighbour value
 
 #include "brae_time.cuh"
 #include "device_mesh.cuh"   // the limiter selectors
@@ -15,6 +17,7 @@
 #include "foam_field_writer.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"   // milestone K
 #include "moving_mesh_write_cpp.cuh"
+#include "velocity_motion_write_cpp.cuh"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -127,6 +130,11 @@ void writeMotion(const Case& cs, const std::string& out, const std::string& time
         }
         os << "}\n\n\n// ************************************************************************* //\n";
     }
+    // velocityLaplacian's cellMotionU and pointMotionU
+    if (mo.velocityVector())
+    {
+        writeVelocityMotion(out, timeName, prec, cs.patches, *mo.velocityVector());
+    }
     if (!vc) return;
     writeVelocityComponentMotion(out, timeName, prec, cs.patches, *vc);
 }
@@ -140,8 +148,10 @@ void slipWallEntries(const Case& cs, int prec, const std::vector<vector>* msRef,
                      std::map<std::string, std::string>& uOut, std::map<std::string, std::string>& tOut)
 {
     label k0 = 0;
-    for (const FvPatch& p : cs.patches)
+    for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
     {
+        const FvPatch& p = cs.patches[pi];
+        if (cs.coupledPatch(pi)) continue;   // no flat face (Case::pCoupled)
         const auto ms = std::find(cs.msFaces.begin(), cs.msFaces.end(), k0);
         if (p.size > 0 && ms != cs.msFaces.end())
         {
@@ -180,9 +190,192 @@ void slipWallEntries(const Case& cs, int prec, const std::vector<vector>* msRef,
     }
 }
 
+// A cyclicAMI side's written `value` (cyclicAMIFvPatchField::write, cyclicAMIFvPatchField.C:1010-1019; a cyclic writes
+// none). The step leaves each of these fields evaluated on it: U and p by correctBoundaryConditions, coupledFvPatchField::
+// evaluate's lerp(patchNeighbourField, patchInternalField, w) (coupledFvPatchField.C:134-150, Scalar.H:326-329), the
+// neighbour the AMI's weighted sum of the other side's cells (cyclicAMIFvPatchField.C:297-322, cyclicNbrValue's order);
+// T by thermo.correct()'s patch half on the evaluated e, T_b = THE(e_b, p_b, T_b) (hePsiThermo.C:94-138: a coupled patch
+// does not fix its value), seeded with T's own evaluate; rho by rhoCentralFoam.C:291, psi_b*p_b. Each from the cells as
+// they are written. On a fixedJumpAMI or uniformJumpAMI T side, e's and T's neighbour values less their jumps
+// (jumpCyclicAMIFvPatchField.C:96-133; T's own entry is tJumpEntries', rho's psi_b is the jumped T_b's)
+struct AmiValues
+{
+    std::map<std::string, std::vector<vector>> U;
+    std::map<std::string, std::vector<scalar>> p, T, rho;
+};
+AmiValues amiPatchValues(const Case& cs, const State& s)
+{
+    AmiValues v;
+    static const bool templateValues = std::getenv("BRAE_CONTROL_RCF_AMI_TEMPLATE_VALUES") != nullptr;
+    if (templateValues) return v;   // a CONTROL: the template's values echoed, as before this port
+    std::vector<scalar> ux(s.U.size()), uy(s.U.size()), uz(s.U.size());
+    for (std::size_t c = 0; c < s.U.size(); ++c)
+    {
+        ux[c] = s.U[c].x;
+        uy[c] = s.U[c].y;
+        uz[c] = s.U[c].z;
+    }
+    const bool jumps = !s.eJumpPair.empty() && !s.tJumpPair.empty();
+    std::size_t place = 0;
+    for (const CyclicInterface& c : cs.pairs)
+    {
+        const std::size_t n = c.faceCells.size();
+        const std::size_t at = place;
+        place += n;
+        if (!c.ami) continue;
+        const std::string& name = cs.patches[static_cast<std::size_t>(c.patch)].name;
+        std::vector<vector>& U = v.U[name];
+        std::vector<scalar>& p = v.p[name];
+        std::vector<scalar>& T = v.T[name];
+        std::vector<scalar>& rho = v.rho[name];
+        U.resize(n);
+        p.resize(n);
+        T.resize(n);
+        rho.resize(n);
+        const CyclicNbr nbr{c.amiNbrCells.data(), c.amiOffsets.data(), c.amiWeights.data()};
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const label o = c.faceCells[i];
+            const int j = static_cast<int>(i);
+            const scalar t = c.weights[i];
+            auto lerp = [&](const std::vector<scalar>& x) { return (1 - t)*cyclicNbrValue(nbr, x.data(), j) + t*x[o]; };
+            U[i] = vector{lerp(ux), lerp(uy), lerp(uz)};
+            p[i] = lerp(s.p);
+            const scalar eJ = jumps ? s.eJumpPair[at + i] : scalar(0);
+            const scalar tJ = jumps ? s.tJumpPair[at + i] : scalar(0);
+            const scalar eb = jumps ? (1 - t)*(cyclicNbrValue(nbr, s.e.data(), j) - eJ) + t*s.e[o] : lerp(s.e);
+            const scalar seed = jumps ? (1 - t)*(cyclicNbrValue(nbr, s.T.data(), j) - tJ) + t*s.T[o] : lerp(s.T);
+            const ThermoNew th = thermoStage(eb, p[i], seed, cs.gas);
+            T[i] = th.T;
+            rho[i] = th.psi*p[i];
+        }
+    }
+    return v;
+}
+
+// a T jump's entries (Case::tJumps), as fixedJumpFvPatchField::write writes them (fixedJumpFvPatchField.C:243-270): the
+// owner's jump, and each side's value, T_b = THE(e_b, p_b, T_b) of the step's last thermo.correct() (heThermo's
+// calculate on a patch that does not fix its value), e_b the last e.correctBoundaryConditions()'s lerp(e_nbr - jump,
+// e_own, w) (jumpCyclicFvPatchField.C:93-129) and p_b p's cyclic value. THE's seed, the patch's T_b before it, moves
+// only its last rounding: T's own lerp, with T's jump. Per patch name, (value, jump), the jump empty on the other side.
+// A fixedJumpAMI's or uniformJumpAMI's the same (fixedJumpAMIFvPatchField.C:163-175), the neighbour values the AMI's
+// weighted sums (jumpCyclicAMIFvPatchField.C:96-133, cyclicNbrValue's order)
+using JumpEntries = std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>>;
+JumpEntries tJumpEntries(const Case& cs, const State& s)
+{
+    JumpEntries out;
+    if (cs.tJumps.empty() || s.eJumpPair.empty() || s.tJumpPair.empty())
+    {
+        return out;
+    }
+    std::vector<char> owner(cs.patches.size(), 0);
+    std::vector<char> jump(cs.patches.size(), 0);
+    for (const Case::TJump& J : cs.tJumps)
+    {
+        owner[J.patch] = 1;
+        jump[J.patch] = 1;
+        jump[J.nbrPatch] = 1;
+    }
+    std::size_t o = 0;
+    for (const CyclicInterface& c : cs.pairs)
+    {
+        const std::size_t pi = static_cast<std::size_t>(c.patch);
+        const std::size_t n = c.faceCells.size();
+        if (jump[pi])
+        {
+            std::vector<scalar> v(n);
+            const CyclicNbr nbr = c.ami ? CyclicNbr{c.amiNbrCells.data(), c.amiOffsets.data(), c.amiWeights.data()}
+                                        : CyclicNbr{c.nbrFaceCells.data(), nullptr, nullptr};
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const std::size_t a = static_cast<std::size_t>(c.faceCells[i]);
+                const int j = static_cast<int>(i);
+                const scalar t = c.weights[i];
+                const scalar eb = (1 - t)*(cyclicNbrValue(nbr, s.e.data(), j) - s.eJumpPair[o + i]) + t*s.e[a];
+                const scalar seed = (1 - t)*(cyclicNbrValue(nbr, s.T.data(), j) - s.tJumpPair[o + i]) + t*s.T[a];
+                const scalar pb = (1 - t)*cyclicNbrValue(nbr, s.p.data(), j) + t*s.p[a];
+                v[i] = thermoStage(eb, pb, seed, cs.gas).T;
+            }
+            std::vector<scalar> j;
+            if (owner[pi])
+            {
+                j.assign(s.tJumpPair.begin() + static_cast<std::ptrdiff_t>(o),
+                         s.tJumpPair.begin() + static_cast<std::ptrdiff_t>(o + n));
+            }
+            out[cs.patches[pi].name] = {std::move(v), std::move(j)};
+        }
+        o += n;
+    }
+    return out;
+}
+
+// swirlFanVelocity on U and fan on p across a cyclic (Case::swirls, Case::pairFans), as their write()s write them
+// (swirlFanVelocityFvPatchField.C:253-282, fanFvPatchField.C:197-210, both over fixedJumpFvPatchField.C:243-271): the
+// owner's jump, and each side's value as the step's last evaluate left it. U's the U solve's correctBoundaryConditions()
+// (:240): w*U_own + (1 - w)*(U_nbr -+ jump) (coupledFvPatchField.C:134-150, jumpCyclicFvPatchField.C:93-129) on the
+// cells as written; p's :287's (the arm's). Per patch name, (value, jump), the jump empty on the neighbour side; and
+// the swirl owner's own entries (swirlFanWriteTail) into uTail
+struct SwirlFanEntries
+{
+    std::map<std::string, std::pair<std::vector<vector>, std::vector<vector>>> U;
+    std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> p;
+};
+SwirlFanEntries swirlFanEntries(const Case& cs, const State& s, int precision, std::map<std::string, std::string>& uTail)
+{
+    SwirlFanEntries out;
+    const auto pairOf = [&](label patch) -> const CyclicInterface&
+    {
+        for (const CyclicInterface& c : cs.pairs)
+        {
+            if (c.patch == patch)
+            {
+                return c;
+            }
+        }
+        throw std::runtime_error("brae rhoCentralFoam: patch '" + cs.patches[patch].name + "' is not in the pair.");
+    };
+    if (s.swirlJump.size() == cs.swirls.size())
+    {
+        for (std::size_t k = 0; k < cs.swirls.size(); ++k)
+        {
+            const Case::SwirlFan& w = cs.swirls[k];
+            const CyclicInterface& co = pairOf(w.patch);
+            const CyclicInterface& cn = pairOf(w.nbrPatch);
+            const std::vector<vector>& J = s.swirlJump[k];
+            const std::size_t n = co.faceCells.size();
+            std::vector<vector> vo(n);
+            std::vector<vector> vn(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const vector& Uo = s.U[static_cast<std::size_t>(co.faceCells[i])];
+                const vector& Un = s.U[static_cast<std::size_t>(cn.faceCells[i])];
+                const scalar wo = co.weights[i];
+                const scalar wn = cn.weights[i];
+                vo[i] = wo*Uo + (scalar(1) - wo)*(Un - J[i]);
+                vn[i] = wn*Un + (scalar(1) - wn)*(Uo + J[i]);
+            }
+            out.U[cs.patches[w.patch].name] = {vo, J};
+            out.U[cs.patches[w.nbrPatch].name] = {vn, {}};
+            uTail[cs.patches[w.patch].name] += swirlFanWriteTail(s.swirlSpec[k], precision);
+        }
+    }
+    if (s.fanJumpP.size() == cs.pairFans.size())
+    {
+        for (std::size_t k = 0; k < cs.pairFans.size(); ++k)
+        {
+            const Case::PairFan& f = cs.pairFans[k];
+            out.p[cs.patches[f.patch].name] = {s.fanPOwn[k], s.fanJumpP[k]};
+            out.p[cs.patches[f.nbrPatch].name] = {s.fanPNbr[k], {}};
+        }
+    }
+    return out;
+}
+
 void writeTime(const Case& cs, const State& s, const RunClock& clock, bool uniformTime,
                const std::vector<scalar>* rDeltaT = nullptr, const Arm::TurbulenceOut* turb = nullptr,
-               const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr)
+               const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr,
+               const std::map<std::string, std::string>* pExtra = nullptr,
+               const std::map<std::string, std::string>* uMixed = nullptr)
 {
     const std::string& timeName = clock.timeName();
     const std::string src = cs.caseDir + "/" + cs.startName + "/";
@@ -193,15 +386,35 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
         writeUniformTime(cs.caseDir, timeName, static_cast<double>(clock.value()), clock.timeIndex(),
                          static_cast<double>(clock.deltaT()), static_cast<double>(clock.deltaT0()), cs.writePrecision);
     const int prec = cs.writePrecision;
-    // every patch value, in patch order (writeVolField's flat layout; no coupled patch is accepted here)
+    // every patch value, in patch order (writeVolField's flat layout, which skips a coupled patch: OpenFOAM's cyclic
+    // writes no value, cyclicFvPatchField.C:243-247)
     std::map<std::string, std::string> uExtra, tExtra;
     slipWallEntries(cs, prec, msRef, msVf, uExtra, tExtra);
-    writeVolField(src + "U", out + "/U", s.U, cs.patches, prec, s.UB, nullptr, uExtra.empty() ? nullptr : &uExtra);
-    writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB);
-    writeVolField(src + "T", out + "/T", s.T, cs.patches, prec, s.TB, nullptr, tExtra.empty() ? nullptr : &tExtra);
+    // ...and a codedMixed U patch's state (Arm::mixedStateEntries)
+    if (uMixed)
+    {
+        for (const auto& e : *uMixed)
+        {
+            uExtra[e.first] += e.second;
+        }
+    }
+    const AmiValues ami = amiPatchValues(cs, s);
+    const bool hasAmi = !ami.p.empty();
+    // ...and a swirlFanVelocity pair's U and a fan pair's p (swirlFanEntries)
+    const SwirlFanEntries fans = swirlFanEntries(cs, s, prec, uExtra);
+    writeVolField(src + "U", out + "/U", s.U, cs.patches, prec, s.UB, nullptr, uExtra.empty() ? nullptr : &uExtra,
+                  nullptr, fans.U.empty() ? nullptr : &fans.U, hasAmi ? &ami.U : nullptr);
+    // ...p with the state syringePressure and plenumPressure carry (Arm::pressureFamilyEntries)
+    writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB, nullptr,
+                  pExtra && !pExtra->empty() ? pExtra : nullptr, nullptr, fans.p.empty() ? nullptr : &fans.p,
+                  hasAmi ? &ami.p : nullptr);
+    const JumpEntries tJumps = tJumpEntries(cs, s);
+    writeVolField(src + "T", out + "/T", s.T, cs.patches, prec, s.TB, nullptr, tExtra.empty() ? nullptr : &tExtra,
+                  nullptr, tJumps.empty() ? nullptr : &tJumps, hasAmi ? &ami.T : nullptr);
     // rho is NO_READ, AUTO_WRITE with calculated patches (createFields.H:27-38)
     static const DerivedFieldSpec rhoSpec{"rho", "dimensions      [1 -3 0 0 0 0 0];"};
-    writeVolField(src + "T", out + "/rho", s.rho, cs.patches, prec, s.rhoB, &rhoSpec);
+    writeVolField(src + "T", out + "/rho", s.rho, cs.patches, prec, s.rhoB, &rhoSpec, nullptr, nullptr, nullptr,
+                  hasAmi ? &ami.rho : nullptr);
     // LTS (milestone I): rDeltaT is READ_IF_PRESENT, AUTO_WRITE, extrapolatedCalculated (createRDeltaT.H): its patch
     // values are the face cells' after fvc::smooth's correctBoundaryConditions
     if (rDeltaT)
@@ -238,6 +451,18 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
 #else
     setDeviceResidualFused(false);
 #endif
+    // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: the CUDA arm interpolates it at the
+    // run's time at each of U's updates (rhoCentralMappedBCs.cuh), so the reader reads the table on U; the host reference
+    // refuses the condition (Case::deviceOnlyU)
+    timeVaryingMappedTableFields() = {"U"};
+    // ...and the volScalarFields OpenFOAM's rhoCentralFoam registers, for flowRateInletVelocity's and
+    // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the row
+    // fixture (hePsiThermo, laminar), at every update of U's patches (a codedFixedValue printing
+    // db().sortedNames("volScalarField"))
+    registeredScalarFields() = {
+        "T", "c", "e", "e_0", "muEff", "p", "rPsi", "rho", "rhoE", "rhoE_0", "rho_0", "thermo:alpha", "thermo:mu",
+        "thermo:psi"
+    };
     Case csRead = readRhoCentralCase(caseDir);
     if (control == controlJanafLowOnly) csRead.gas.janafLowOnly = 1;   // the negative control (milestone I)
     // not const: a moving mesh (milestone K) moves cs.m, cs.g and cs.patches in place (fvMesh::movePoints)
@@ -366,6 +591,10 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     }
     else
     {
+        if (cs.coupled)
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "carry a coupled pair (cyclic, cyclicSlip, nonuniformTransformCyclic): its fluxes, "
+                                     "gradients and correctors see no face across the pair; the CUDA arm does.");
         if (cs.ras)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run a RAS model; milestone J ports it on the CUDA arm.");
@@ -384,6 +613,50 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
                                      "run totalPressure, totalTemperature or waveTransmissive; milestone H ports them on "
                                      "the CUDA arm.");
+        if (!cs.uhFaces.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "set uniformDensityHydrostaticPressure's formula at its first update; the CUDA arm "
+                                     "does.");
+        if (!cs.pfState.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "advance syringePressure's or plenumPressure's state; the CUDA arm does.");
+        if (!cs.ompP.empty() || !cs.ssfU.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update outletMachNumberPressure or supersonicFreestream; the CUDA arm does.");
+        if (!cs.thermal.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update T's thermal conditions (" + cs.thermal.front().type + " on patch "
+                                     + cs.thermal.front().name + "); the CUDA arm does.");
+        if (!cs.codedPatches.empty() || !cs.exprPatches.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "run codedFixedValue, codedMixed, exprFixedValue or exprMixed (their snippet and "
+                                     "expressions at every update); the CUDA arm does.");
+        if (cs.Tgradient || cs.Tmixed || cs.frU || cs.fsU || cs.fsP)
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "run a fixedGradient or mixed T (gradientEnergy and mixedEnergy on e), a "
+                                     "flowRateInletVelocity, freestreamVelocity or freestreamPressure; the CUDA arm "
+                                     "does.");
+        if (!cs.fmT.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "hold a fixedMean T patch to its mean at each Tw.evaluate(); the CUDA arm does.");
+        if (!cs.tTables.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "evaluate a uniformFixedValue T table at each step; the CUDA arm does.");
+        if (!cs.deviceOnlyU.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update U patch " + cs.deviceOnlyU.front() + " from phi, rho_b, U's cells, another "
+                                     "patch or a time table at :232, nor refresh a partialSlip or fixedNormalSlip "
+                                     "descriptor; the CUDA arm does.");
+        if (!cs.deviceOnlyT.empty())
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "update T patch " + cs.deviceOnlyT.front() + " from its outlet at :265; the CUDA "
+                                     "arm does.");
+        bool ablU = false;
+        for (const char f : cs.bIoStartsOn) ablU = ablU || f;
+        if (cs.turbulentInletU || ablU)
+            throw std::runtime_error("brae rhoCentralFoam: the host reference arm (BRAE_RHOCENTRALFOAM_ARM=cpu) does not "
+                                     "draw turbulentDFSEMInlet, turbulentDigitalFilterInlet or turbulentInlet at :232, "
+                                     "nor start atmBoundaryLayerInletVelocity's switch on; the CUDA arm does.");
         arm = cpu::rhoCentral::makeHostArm(cs, s, pf, patchControl ? control : controlNone);
     }
 
@@ -401,6 +674,14 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
     std::vector<SolverPerformance> unloggedMotion;
     const std::string motionField = (cs.motion && cs.motion->velocityComponent())
         ? "cellMotionU" + cs.motion->velocityComponent()->cmptName() : std::string();
+    // velocityLaplacian: the segregated solve's line for every component it solves, named psi.name() +
+    // componentNames[cmpt] (fvMatrixSolve.C:216-235); an empty direction's is not solved and has none
+    struct VectorMotionLog
+    {
+        SolverPerformance perf[3];
+        bool solved[3] = {false, false, false};
+    };
+    std::vector<VectorMotionLog> unloggedVectorMotion;
     std::printf("\nStarting time loop\n\n");
     // the log, OpenFOAM's lines a step: setDeltaT.H's "deltaT = " under adjustTimeStep, centralCourantNo.H's, Time
     auto flushArm = [&]()
@@ -419,6 +700,25 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
                 std::printf("DICPCG:  Solving for %s, Initial residual = %.*g, Final residual = %.*g, No Iterations %d\n",
                             motionField.c_str(), logPrec, (double)unloggedMotion[i].initialResidual, logPrec,
                             (double)unloggedMotion[i].finalResidual, unloggedMotion[i].nIterations);
+            if (!unloggedVectorMotion.empty())
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    if (!unloggedVectorMotion[i].solved[c])
+                    {
+                        continue;
+                    }
+                    const SolverPerformance& sp = unloggedVectorMotion[i].perf[c];
+                    std::printf("DICPCG:  Solving for cellMotionU%c, Initial residual = %.*g, Final residual = %.*g, "
+                                "No Iterations %d\n",
+                                "xyz"[c],
+                                logPrec,
+                                (double)sp.initialResidual,
+                                logPrec,
+                                (double)sp.finalResidual,
+                                sp.nIterations);
+                }
+            }
             std::printf("Mean and max Courant Numbers = %.*g %.*g\n", logPrec, (double)rep.meanCoNum, logPrec,
                         (double)rep.CoNum);
             if (cs.lts)   // setRDeltaT.H:26-28
@@ -449,6 +749,7 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         }
         unlogged.clear();
         unloggedMotion.clear();
+        unloggedVectorMotion.clear();
     };
     // rhoCentralFoam.C:85-97 and 288-294, !LTS: Time::run, setDeltaT.H, ++runTime, the step, runTime.write(). LTS
     // (milestone I): no setDeltaT.H -- runTime advances by the deltaT it holds (controlDict's, or the start time's
@@ -470,10 +771,21 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
         {
             const auto m0 = std::chrono::steady_clock::now();
             unloggedMotion.push_back(arm->moveMesh(clock.value(), clock.deltaT(), clock.timeIndex()));
+            if (cs.motion->velocityVector())
+            {
+                VectorMotionLog l;
+                for (int c = 0; c < 3; ++c)
+                {
+                    l.perf[c] = cs.motion->velocityVector()->lastSolve(c);
+                    l.solved[c] = cs.motion->velocityVector()->solvedComponent(c);
+                }
+                unloggedVectorMotion.push_back(l);
+            }
             motionSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count();
             interPhase::mark("loop: mesh.update()");
         }
         const auto t0 = std::chrono::steady_clock::now();
+        arm->setTime(clock.value());
         arm->step(clock.deltaT());
         stepSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         interPhase::mark("loop: the step");
@@ -489,8 +801,16 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
             std::vector<vector> msRef;
             std::vector<scalar> msVf;
             const bool ms = arm->maxwellSlipState(msRef, msVf);
+            std::map<std::string, std::string> pExtra = arm->pressureFamilyEntries(cs.writePrecision);
+            // ...and the codedMixed and exprMixed patches' state, which a restart's mixed constructor builds them from
+            // (codedMixedFvPatchField.C:315-321, exprMixedFvPatchField.C:386-393, mixedFvPatchField.C:113-137)
+            for (const auto& e : arm->mixedStateEntries("p", cs.writePrecision))
+            {
+                pExtra[e.first] += e.second;
+            }
+            const std::map<std::string, std::string> uMixed = arm->mixedStateEntries("U", cs.writePrecision);
             writeTime(cs, s, clock, control != controlNoUniformTime, arm->rDeltaT(), turb ? &to : nullptr,
-                      ms ? &msRef : nullptr, ms ? &msVf : nullptr);
+                      ms ? &msRef : nullptr, ms ? &msVf : nullptr, &pExtra, &uMixed);
             purge.written(cs.caseDir, clock.timeName());
             std::printf("written %s\n", clock.timeName().c_str());
             interPhase::mark("loop: write");

@@ -59,6 +59,7 @@
 #include "primitive_mesh.cuh"
 #include "rigid_body_mesh_motion_cpp.cuh"
 #include "velocity_component_laplacian_fv_motion_solver_cpp.cuh"
+#include "velocity_laplacian_fv_motion_solver_cpp.cuh"
 #include "solid_body_motion_function_cpp.cuh"
 #include <memory>
 #include <string>
@@ -237,6 +238,11 @@ public:
     {
         return velocity_.get();
     }
+    // the velocityLaplacian solver, or null: its pointMotionU and cellMotionU are written with the mesh (AUTO_WRITE)
+    const VelocityLaplacianFvMotionSolver* velocityVector() const
+    {
+        return velocityVector_.get();
+    }
     const std::vector<vector>& points0() const
     {
         return points0_;
@@ -315,6 +321,7 @@ private:
     std::unique_ptr<DisplacementLaplacianFvMotionSolver> displacement_;
     std::unique_ptr<RigidBodyMeshMotion> rigidBody_;
     std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> velocity_;
+    std::unique_ptr<VelocityLaplacianFvMotionSolver> velocityVector_;
     std::string motionType_;
     std::vector<vector> points0_;
     std::string cellZone_;

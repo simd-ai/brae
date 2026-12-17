@@ -22,6 +22,8 @@
 #include "geometric_field.cuh"
 #include "foam_dict.cuh"
 #include "komega_sst_coeffs.cuh"
+#include "alphat_wall_function.cuh"   // AlphatJayatillekeCase
+#include "nut_wall_function.cuh"   // NutWallLawCase, the nutURough/atmNut/atmNutU law per boundary face
 #include "primitive_mesh.cuh"
 #include <string>
 #include <vector>
@@ -62,11 +64,59 @@ struct Case
     std::vector<scalar> yCell;
     // per boundary face (flat, patch order, no coupled patch)
     std::vector<label>  wfMask, f1One, nutCalc, nutKind, alphatMask;
+    // copiedFixedValue on k: 1 on its faces; any = some k patch is one (KOmegaSSTInput::copiedKMask)
+    std::vector<label>  copiedK;
+    bool                anyCopiedK = false;
     // nut's and alphat's constraint patches (symmetryPlane, symmetry, wedge, slip, empty): their correctBoundary-
     // Conditions() after correctNut sets the patch to the face cell's value (a scalar's transform is the identity)
     std::vector<label>  constraintFace, bCell;
     std::vector<scalar> yBnd, nutCmu25, nutKappa, nutE, nutYplLam, alphatPrt;
+    // atmNutkWallFunction's z0 and boundNut per boundary face (atmNutkWallFunctionFvPatchScalarField.C:150-160), zero
+    // off such a patch; any = some nut patch is one, so the closure takes the two buffers
+    std::vector<scalar> atmZ0;
+    std::vector<label>  atmBoundNut;
+    bool                anyAtmNutk = false;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's law (nutWallLawCaseOf), a
+    // default entry off such a patch; any = some nut patch is one
+    std::vector<NutWallLawCase> nutLaw;
+    bool                anyNutLaw = false;
+    // nutkWallFunction / nutUWallFunction's blender and exponent per boundary face (-1 off such a patch); any = some face
+    // runs a blender other than their default, stepwise
+    std::vector<label>  nutBlend;
+    std::vector<scalar> nutBlendN;
+    bool                anyNutBlend = false;
+    // nutkRoughWallFunction: Ks, Cs and pow025(Cmu) per boundary face, zero off such a patch; any = some nut patch is one.
+    // Its limiter's history is the wall nut as correctNut is entered (KOmegaSSTInput::nutBndFace)
+    std::vector<scalar> roughKs;
+    std::vector<scalar> roughCs;
+    std::vector<scalar> roughCmu25;
+    bool                anyRough = false;
     std::vector<char>   wfPatch;       // per patch: omega's patch is a turbulence wall function
+    // kLowReWallFunction on k: 1 on its faces, the patch's coefficients and the near-wall y per boundary face
+    // (KOmegaSSTInput::kLowReMask); any = some k patch is one
+    std::vector<label>          kLowReMask;
+    std::vector<KLowReWallCase> kLowReCo;
+    std::vector<scalar>         kLowReY;
+    bool                        anyKLowRe = false;
+    // atmOmegaWallFunction on omega: each patch's z0 (empty off such a patch, and no entry at all when no patch is one),
+    // for fillAtmWallZ0
+    std::vector<std::vector<scalar>> atmOmegaZ0;
+    // extrapolatedCalculated on nut: 1 on its faces, whose nut_.correctBoundaryConditions() at correctNut sets the face
+    // cell's value (extrapolatedCalculatedFvPatchField.C:100-113); any = some nut patch is one
+    std::vector<label>  nutExtrap;
+    bool                anyNutExtrap = false;
+    // the thermal conditions on alphat that the wrapper sets after correctNut (alphat_wall_function.cuh): per boundary face
+    // 1 compressible::alphatJayatillekeWallFunction, 2 convectiveHeatTransfer, 0 neither; their coefficients; any = some
+    std::vector<label>                 alphatThermal;
+    std::vector<AlphatJayatillekeCase> alphatJay;
+    std::vector<scalar>                alphatConvL;
+    bool                               anyAlphatThermal = false;
+    // nutTabulatedWallFunction on nut: 1 on its faces, and the one u+ table they read (constant/<uPlusTable>)
+    std::vector<label>   nutTab;
+    bool                 anyNutTab = false;
+    std::string          nutTableName;
+    UPlusTableCase       nutTable;
+    std::vector<scalar>  nutTableData;
     // fvSchemes, fvSolution
     DivScheme kDiv, omegaDiv;
     bool correctedLaplacian = true;

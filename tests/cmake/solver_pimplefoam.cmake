@@ -236,7 +236,8 @@ endforeach()
 # a moving mesh's dynamicMeshDict updateControl other than always/timeStep refused by name (it never moved the mesh).
 add_test(NAME pimple_mesh_update_control_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_control_refusal.sh)
 set_tests_properties(pimple_mesh_update_control_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
-# a cyclicPeriodicAMI refused by name: its weights would be brae's projected-polygon overlap, not OpenFOAM's AMI weights
+# a translational cyclicPeriodicAMI against OpenFOAM on oscillatingInletPeriodicAMI2D, static, one step; controls: the weights
+# untiled, and the pair retyped cyclicAMI. The name is the refusal it held before the tiling was ported.
 add_test(NAME pimple_periodic_ami_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_periodic_ami_refusal.sh)
 set_tests_properties(pimple_periodic_ami_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 900)
 # interface tracking (interfaceTrackingFvMesh) and its free-surface conditions refused by name.

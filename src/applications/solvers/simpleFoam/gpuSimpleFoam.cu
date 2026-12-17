@@ -37,7 +37,9 @@
 #include "fvc.cuh"
 #include "device_simple_foam.cuh"
 #include "coded_bc_setup.cuh"         // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuPimpleFoam)
+#include "expr_bc_setup.cuh"          // setupExprBCs: exprFixedValue / exprMixed (shared with gpuPimpleFoam)
 #include "frozen_bc_guard.cuh"
+#include "fan_pressure.cuh"   // fanPressure: the fan curve + direction, read where caseDir is known
 #include "brae_time.cuh"
 #include "forces_fo.cuh"   // OF functionObjects::forces and forceCoeffs, every step, on the device
 #include "wall_shear_stress_fo.cuh"   // OF functionObjects::wallShearStress, on the device
@@ -440,6 +442,23 @@ int main(int argc, char** argv)
         readLinearSolverControls(fvSolution, second, ctl, "SIMPLE", "", runsAs);
 
         const FoamDict* simple = fvSolution.subDict("SIMPLE");
+        // SIMPLE/momentumPredictor, read by solutionControl with default true (solutionControl.C:48-49, a Switch).
+        // simpleFoam's UEqn.H:13-24 assembles and relaxes UEqn either way, rAU and HbyA come from it, and solves it
+        // only `if (simple.momentumPredictor())`; the device step skips just the solve (solveMomentumPredictor). This
+        // driver never read the entry, so `momentumPredictor no` printed `[unread]` and the predictor ran anyway: on
+        // the bc_rows simpleFoam fixture 9.439e-02 (p) from OpenFOAM's `no` after 20 iterations, exactly OpenFOAM's `yes`;
+        // honoured, 1.564e-12 (Arrhenius 6724237, tests/simple_momentum_predictor_vs_openfoam.py). rhoSimpleFoam's
+        // UEqn.H:19 solves unconditionally, so its drivers do not take this.
+        // CONTROL BRAE_CONTROL_SIMPLE_MOMENTUM_PREDICTOR_ALWAYS=1: the predictor solved whatever the case says, as before.
+        ctl.momentumPredictor = simple ? simple->switchOr("momentumPredictor", true) : true;
+        if (std::getenv("BRAE_CONTROL_SIMPLE_MOMENTUM_PREDICTOR_ALWAYS") != nullptr)
+        {
+            ctl.momentumPredictor = true;
+        }
+        if (!ctl.momentumPredictor)
+        {
+            std::printf("  SIMPLE momentumPredictor off: UEqn is assembled and relaxed (rAU, HbyA) but not solved\n");
+        }
         const FoamDict* resCtl = simple ? simple->subDict("residualControl") : nullptr;
         const bool hasRC = (resCtl != nullptr);
         const scalar rcP = resCtl ? resCtl->scalarOr("p", -1) : -1, rcU = resCtl ? resCtl->scalarOr("U", -1) : -1;
@@ -499,12 +518,19 @@ int main(int argc, char** argv)
         };
         PrimitiveMesh m;
         m.read(caseDir + "/constant/polyMesh");
+        // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
+        m.runMappedWallsAsWalls();
         _tsLap("mesh read");
         FvGeometry g;
         // cyclicACMI splits the coincident interface faces' areas before cell volumes are computed;
         // on a mesh without one this is exactly g.build + buildPatches.
         std::vector<FvPatch> fvpBuilt;
-        { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit); }
+        // ...once: a scale that changes with time is refused (refuseACMITimeVaryingScale)
+        refuseACMITimeVaryingScale(m, "simpleFoam");
+        {
+            std::vector<AMIInterface> amisInit;
+            buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, 0, laminarStokesCase(&turbProps));
+        }
         _tsLap("geometry build");
         const std::vector<FvPatch> fvp = std::move(fvpBuilt);
         timeRegistry.store("mesh", &m);
@@ -512,12 +538,34 @@ int main(int argc, char** argv)
         timeRegistry.store("patches", &fvp);
         const label nC = m.nCells();
 
-        // This driver maintains the coded pair per step (setupCodedBCs below) but NOT fixedMean or
-        // fanPressure -- collectFixedMean/collectFanPressure are wired in gpuPimpleFoam only -- so
-        // those two would freeze at the file `value`. Refuse them here, where the type still exists.
+        // This driver maintains the coded pair per step (setupCodedBCs below), fanPressure (collectFanPressure below), the
+        // fan's jump (DeviceSimpleSolver::computeFanJump) and fixedMean on U, but NOT fixedMean on p -- collectFixedMean is
+        // wired in gpuPimpleFoam only -- so it would freeze at the file `value`. Refuse it here, where the type still exists.
+        // exprFixedValue / exprMixed: this driver evaluates them at every update (setupExprBCs below), so the factory
+        // builds them
+        patchExpressionsEvaluated() = true;
+        // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at
+        // the iteration's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
+        timeVaryingMappedTableFields() = {"U"};
+        // ...and a freestream U patch whose freestreamBC is one with a time table: DeviceSimpleSolver re-evaluates it into the
+        // refValue at the same updates (updateTimeVaryingMappedU)
+        freestreamBCTableFields() = {"U"};
+        // ...and the volScalarFields OpenFOAM's simpleFoam registers, for flowRateInletVelocity's and
+        // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the
+        // row fixture (kOmegaSST), at every update of U's patches (a codedFixedValue printing
+        // db().sortedNames("volScalarField"))
+        registeredScalarFields() = {"(1|A(U))", "k", "nu", "nut", "omega", "p"};
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
-        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", true);
+        // fixedMean on U: DeviceSimpleSolver::updateFixedMeanU at U's updateCoeffs
+        // the mapped family on U: DeviceSimpleSolver re-samples it at every updateCoeffs OpenFOAM runs (updateMappedInlets,
+        // updateOutletMappedU), as on pimpleFoam's path. CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before
+        const bool mappedMaintained = std::getenv("BRAE_CONTROL_MAPPED_UNMAINTAINED") == nullptr;
+        // the synthetic-turbulence inlets on U: DeviceSimpleSolver draws them once an iteration at the momentum assembly
+        // (updateDfmInlets), by the iteration's clock the loop below hands it (setSteadyInletClock)
+        refuseFrozenPerStepBC(UFd, "U", "gpuSimpleFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/true,
+                              /*fanMaintained=*/false, /*fixedMeanMaintained=*/true, /*mappedMaintained=*/mappedMaintained,
+                              /*advectiveMaintained=*/false, /*turbulentInletMaintained=*/true);
         // surfaceNormalFixedValue's `ramp` (simpleCar's airIntake): this driver applies it at every update of U
         // (DeviceSimpleSolver::updateNormalRamps, on the time the loop below hands the solver each iteration), so the
         // reader's refusal is lifted here, on that type only, and the patch starts at ramp(startTime) as OpenFOAM's
@@ -530,7 +578,18 @@ int main(int argc, char** argv)
                 b.unsupportedFunction1.clear();
             }
         }
-        GeometricField<vector> U = buildField<vector>(UFd, fvp, nC);
+        // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), and so are
+        // fixedShearStress's value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU),
+        // rotatingPressureInletOutletVelocity's directionMixed value from its refValue (deviceUpdatePressureInletOutletVelocity),
+        // pressurePIDControlInletVelocity's controller (updatePIDControlU) and the opening baffles' open fraction and areas
+        // (updateActiveBaffles), so the factory is told this driver builds them
+        GeometricField<vector> U = [&]()
+        {
+            GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
+                                       | carriesRotatingPiov | carriesPressurePIDControl | carriesSwirlFanVelocity
+                                       | carriesActiveBaffle);
+            return buildField<vector>(UFd, fvp, nC);
+        }();
         std::vector<DeviceSimpleSolver::NormalRamp> normalRamps;
         {
             label start = 0;
@@ -565,14 +624,28 @@ int main(int argc, char** argv)
             }
         }
         U.evaluateBoundary();
-        // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update
-        // (DeviceSimpleSolver::applyMappedStart); the start-up flux reads it, as OpenFOAM's createPhi does
+        // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until
+        // U's first update (DeviceSimpleSolver::applyMappedStart); the start-up flux reads it, as OpenFOAM's createPhi does
         startMappedFromValue<vector>(U.boundary);
-        const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
-        refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true);
+        FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+        // a `table` uniformValue under uniformFixedValue on p, set at every pressure assembly (DeviceSimpleSolver::PTable)
+        std::vector<DeviceSimpleSolver::PTable> pTables =
+            DeviceSimpleSolver::takePTables(pFd, fvp, static_cast<scalar>(std::strtod(startStr.c_str(), nullptr)));
+        // fan and fanPressure are kept here: the pressure corrector updates a fan's jump (computeFanJump) and fanPressure's
+        // p0 (setFanPressure, below) where OpenFOAM's updateCoeffs runs
+        refuseFrozenPerStepBC(pFd, "p", "gpuSimpleFoam", true, /*fluxVelocityMaintained=*/false, /*fanMaintained=*/true);
         refuseFrozenExpressionBC(pFd, "p", "gpuSimpleFoam");
         refuseUseImplicit(pFd, "p", "gpuSimpleFoam");
-        GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC);
+        // rotatingTotalPressure's rotation, syringePressure's and plenumPressure's state on p are carried by
+        // DeviceSimpleSolver (updateTotalPressure, updatePressureFamilyState), so the factory is told this driver builds them
+        GeometricField<scalar> p = [&]()
+        {
+            // ...and p is kinematic, where totalPressure never reads psi (carriesKinematicPressure)
+            PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
+                                        | carriesJumpCyclic | carriesKinematicPressure,
+                                        startTimeValue);
+            return buildField<scalar>(pFd, fvp, nC);
+        }();
         p.evaluateBoundary();
         startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
         // pressure needs a reference iff NO p patch fixes the value (singular all-Neumann system, e.g. closed
@@ -602,8 +675,30 @@ int main(int argc, char** argv)
         // Identical to the defect already fixed for the compressible driver; this driver simply never
         // received it, which is what carrying three copies of the same behaviour costs.
         bool phiWasRead = false;
-        SurfaceScalarField phi = readPhiIfPresent(fieldDir, fvp, m.nInternalFaces(),
-                                                  fvc::flux(U, m, g, fvp), &phiWasRead);
+        // ...and whether every coupled pair's face flux came with it: a coupled fvsPatchField's `value` is MUST_READ
+        // (coupledFvsPatchField.H:89), and the strict read refuses a pair without one, where the plain read leaves it
+        // zero. A brae write made before this driver wrote the cyclic flux (cyclicAMI only) is such a file; it is read
+        // as before, and its restart keeps the pair's flux rebuilt from U (below). One read in the usual case.
+        bool phiPairsValued = false;
+        SurfaceScalarField phi = [&]()
+        {
+            const std::string phiPath = fieldDir + "/phi";
+            if (std::filesystem::exists(phiPath) || std::filesystem::exists(phiPath + ".gz"))
+            {
+                try
+                {
+                    SurfaceScalarField strict = readSurfaceField(phiPath, fvp, m.nInternalFaces(), true);
+                    phiWasRead = true;
+                    phiPairsValued = true;
+                    return strict;
+                }
+                catch (const std::runtime_error&)
+                {
+                    // a pair with no value, or any other defect, which the plain read below reports again
+                }
+            }
+            return readPhiIfPresent(fieldDir, fvp, m.nInternalFaces(), fvc::flux(U, m, g, fvp), &phiWasRead);
+        }();
 
         const std::string secondName = ctl.sst ? "omega" : "epsilon";   // the 2nd turbulence scalar
         // a gradient this driver takes that resolves to leastSquares: fitted where DeviceSimpleSolver fits it, on a mesh
@@ -616,8 +711,16 @@ int main(int argc, char** argv)
             }
             refuseDeviceDriverLeastSquares(caseDir, deviceDriverLeastSquares(ctl, false, coupled), "simpleFoam");
         }
-        TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
-                                                   "gpuSimpleFoam", true);
+        // kLowReWallFunction, the atmospheric epsilon/omega wall functions and nutTabulatedWallFunction: DeviceSimpleSolver
+        // sets them (updateKLowReWall, DeviceWallData::wfAtmZ0, deviceBoundaryNutTabulated), so the factory builds them here;
+        // it carries nutkRoughWallFunction's history too (applyNutkRoughWall), so selectNutWall takes that one
+        TurbulenceFields tf;
+        {
+            WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough
+                                            | carriesWallBlending);
+            tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
+                                      "gpuSimpleFoam", true, /*copiedKMaintained=*/true);
+        }
         startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
         startMappedFromValue<scalar>(tf.eps.boundary);
 
@@ -667,6 +770,33 @@ int main(int argc, char** argv)
                                   ctl.turbulent ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa) ? &tf.eps : nullptr, ctl.turbulent ? &tf.nut : nullptr,
                                   ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr,
                                   phiWasRead);
+        // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
+        solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
+        // ...and a restart's cyclic interface flux, as gpuPimpleFoam puts it back: the constructor rebuilds the pair's flux
+        // from U (right for a fresh start), where OpenFOAM's createPhi reads the written one (READ_IF_PRESENT), the
+        // conservative flux the previous run ended with. MEASURED on the bc rows' cyclic baffle, simpleFoam restarted at
+        // step 10 against OpenFOAM restarted: rebuilt from U, 5.7e-07 (fixedJump), 1.1e-03 (fan), 5.6e-01
+        // (porousBafflePressure, whose jump reads that flux); restored from a write that left the pair's flux out (read
+        // as zeros), 2.4e-02, 6.8e-01, 5.0e+00; restored from the written flux, 9.2e-12, 5.1e-12, 9.9e-11.
+        // CONTROL BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT=1: rebuilt from U, and not written, as before
+        static const bool cyclicPhiRebuilt = std::getenv("BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT") != nullptr;
+        if (phiWasRead && phiPairsValued && !cyclicPhiRebuilt)
+        {
+            std::vector<std::pair<label, std::vector<scalar>>> ifPhi;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type) && !phi.boundary[pi].empty())
+                {
+                    ifPhi.push_back({static_cast<label>(pi), phi.boundary[pi]});
+                }
+            }
+            if (!ifPhi.empty())
+            {
+                solver.setInterfacePatchFlux(ifPhi);
+                std::printf("  restart: the coupled interface flux restored from the written phi (%zu patches)\n",
+                            ifPhi.size());
+            }
+        }
         // uniformTotalPressure p0(t). OF samples p0_->value(t) at construction with the CURRENT
         // time and again in every updateCoeffs (uniformTotalPressureFvPatchScalarField.C:73,149),
         // so the tables are handed over before the first step and re-evaluated per step inside the
@@ -682,7 +812,20 @@ int main(int argc, char** argv)
             printBounding(b.field.c_str(), b.minValue, b.maxValue, b.average);
         clearBoundingReports();
         solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+        solver.setPTables(std::move(pTables));
         solver.setNormalRamps(std::move(normalRamps));
+        // fanPressure: the curve and direction, read here where the case directory is known, as gpuPimpleFoam reads them;
+        // updateTotalPressure shifts p0 by the curve at the patch's flow rate at every pressure assembly
+        // (fanPressureFvPatchScalarField.C:148-221). Refused by the frozen guard on this driver before
+        {
+            std::vector<DeviceSimpleSolver::FanPressure> fans = collectFanPressure(caseDir, fieldDir, fvp);
+            if (!fans.empty())
+            {
+                std::printf("  fanPressure: %zu patch(es), fan curve with %zu points\n", fans.size(),
+                            fans.front().curve.size());
+            }
+            solver.setFanPressure(std::move(fans));
+        }
         solver.setTime(static_cast<scalar>(std::strtod(startStr.c_str(), nullptr)));   // seed p0 at the START time, as OF's constructor does
         timeRegistry.store("solver", &solver);   // from here the functionObjects can resolve
         _tsLap("solver ctor (incl AMG)");
@@ -695,9 +838,10 @@ int main(int argc, char** argv)
         if (mrfCfg.active) solver.setMRF(mrfZone, m, g, mrfCfg.nonRotatingPatches);
 
         // codedFixedValue / codedMixed on U / p / turbulence scalars -> NVRTC device kernel per coded patch (compiled
-        // once; applied each SIMPLE iteration in the momentum predictor). Steady: the coded `t` stays 0 (position-based
-        // profiles); a codedFixedValue set here overrides its seed `value`. Fully device-resident.
+        // once; applied each SIMPLE iteration in the momentum predictor). The snippet's time is the iteration's (the loop
+        // below advances it, setTime). Fully device-resident.
         setupCodedBCs(solver, fieldDir, fvp, ctl, secondName, "gpuSimpleFoam");
+        setupExprBCs(solver, fieldDir, fvp, ctl, secondName, "gpuSimpleFoam");
 
         // fvOptions (system/fvOptions or constant/fvOptions), if present (else an empty no-op list)
         // Read cellZones only when an fvOptions file exists (avoids touching cellZones on cases that have none,
@@ -877,15 +1021,21 @@ int main(int argc, char** argv)
             // rebuilt from U on those faces (the constructor restores them when the file carries them). CONTROL
             // BRAE_CONTROL_SIMPLE_AMI_PHI_UNWRITTEN=1: phi written without them, as before.
             static const bool amiPhiUnwritten = std::getenv("BRAE_CONTROL_SIMPLE_AMI_PHI_UNWRITTEN") != nullptr;
+            // ...and the cyclic pairs' face fluxes, which phi's cyclic patch writes as its `value` (OpenFOAM's restart reads
+            // it, MUST_READ) and which a brae restart now restores (above): written with the AMI's, unless the AMI control
+            // is set. CONTROL BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT=1: the cyclic pairs' left out, as before
+            static const bool cyclicPhiUnwritten = std::getenv("BRAE_CONTROL_STEADY_CYCLIC_PHI_REBUILT") != nullptr;
             std::map<std::string, std::vector<scalar>> ifPhi;
-            if (!amiPhiUnwritten)
+            for (auto& b : solver.interfacePatchFlux())
             {
-                for (auto& b : solver.interfacePatchFlux())
+                if (b.first < 0 || b.first >= static_cast<label>(fvp.size()))
                 {
-                    if (b.first >= 0 && b.first < static_cast<label>(fvp.size()) && fvp[b.first].type == "cyclicAMI")
-                    {
-                        ifPhi[fvp[b.first].name] = std::move(b.second);
-                    }
+                    continue;
+                }
+                const bool ami = fvp[b.first].type == "cyclicAMI";
+                if ((ami && !amiPhiUnwritten) || (!ami && !cyclicPhiUnwritten))
+                {
+                    ifPhi[fvp[b.first].name] = std::move(b.second);
                 }
             }
             writeSurfaceField(outDir + "/phi", solver.phiInternal(), solver.phiBoundary(), fvp,
@@ -905,8 +1055,24 @@ int main(int argc, char** argv)
             const std::map<std::string, std::vector<scalar>>* amiKp = amiK.empty() ? nullptr : &amiK;
             const std::map<std::string, std::vector<scalar>>* amiEp = amiE.empty() ? nullptr : &amiE;
             const std::map<std::string, std::vector<scalar>>* amiNp = amiN.empty() ? nullptr : &amiN;
-            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr, nullptr, nullptr,
-                          nullptr, amiU.empty() ? nullptr : &amiU);
+            // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
+            auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+            // ...and fixedShearStress's tau, pressurePIDControlInletVelocity's entries and state (UPatchStateEntries)
+            for (const auto& se : solver.UPatchStateEntries(precision))
+            {
+                codedU[se.first] += se.second;
+            }
+            const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
+            const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
+            // ...and a swirlFanVelocity pair its evaluated value, the owner's jump and entries (writeSwirlFanPatchEntry)
+            const auto swirlU = solver.swirlPatchValues(fvp);
+            for (const auto& se : solver.swirlWriteEntries(precision))
+            {
+                codedU[se.first] += se.second;
+            }
+            writeVolField(wsrc + "U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,
+                          codedU.empty() ? nullptr : &codedU, nullptr, swirlU.empty() ? nullptr : &swirlU,
+                          amiU.empty() ? nullptr : &amiU);
             // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
             // fixedGradientFvPatchField::write orders them and as the transient driver writes it (#126). Without it a
             // restart, OpenFOAM's or brae's, begins from the face cells' value and a zero gradient: the dictionary
@@ -931,21 +1097,35 @@ int main(int argc, char** argv)
                     pExtra[fg.first] = os.str();
                 }
             }
+            // ...and a syringePressure or plenumPressure patch the state the solver advanced
+            for (const auto& se : solver.pressureFamilyStateEntries())
+            {
+                pExtra[se.first] += se.second;
+            }
+            // ...and a codedMixed patch its state
+            for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, precision))
+            {
+                pExtra[ce.first] += ce.second;
+            }
+            // ...and a jump cyclic's patches (fan, fixedJump, uniformJump, porousBafflePressure) their own jump and evaluated
+            // value, as pimpleFoam's writes them (writeFanPatchEntry, writeJumpCyclicPatchEntry)
+            const auto fanP = solver.fanPatchValues(fvp);
             writeVolField(wsrc + "p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
-                          pExtra.empty() ? nullptr : &pExtra, nullptr, nullptr, amiP.empty() ? nullptr : &amiP);
+                          pExtra.empty() ? nullptr : &pExtra, nullptr, fanP.empty() ? nullptr : &fanP,
+                          amiP.empty() ? nullptr : &amiP);
             if (ctl.sa)   // one-equation: the k slot holds nuTilda
             {
                 writeVolField(wsrc + "nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary(),
-                              nullptr, nullptr, nullptr, nullptr, amiKp);
+                              nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
                 writeVolField(wsrc + "nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary(),
                               nullptr, nullptr, nullptr, nullptr, amiNp);
             }
             else if (ctl.turbulent)
             {
                 writeVolField(wsrc + "k", outDir + "/k", solver.k(), fvp, precision, solver.kBoundary(),
-                              nullptr, nullptr, nullptr, nullptr, amiKp);
+                              nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
                 writeVolField(wsrc + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary(),
-                              nullptr, nullptr, nullptr, nullptr, amiEp);
+                              nullptr, codedE.empty() ? nullptr : &codedE, nullptr, nullptr, amiEp);
                 writeVolField(wsrc + "nut", outDir + "/nut", solver.nut(), fvp, precision, solver.nutBoundary(),
                               nullptr, nullptr, nullptr, nullptr, amiNp);
                 if (ctl.lm)   // kOmegaSSTLM transition fields
@@ -1007,6 +1187,20 @@ int main(int argc, char** argv)
         memProbe.startUp();
         // `brae check --setup`: everything above is the run's own setup; stop before its first iteration
         if (cli::checkSetupDone("simpleFoam")) return 0;
+        // nut's patch values as turbulence->validate() leaves them (simpleFoam.C:92, before the loop): correctNut on the
+        // fields as read, U's patch values the file's (GeometricField.C:500-535 evaluates nothing on reading). The first
+        // momentum assembly reads them (divDevReff's nuEff) and step() holds them until its turbulence correction, as
+        // pimpleFoam's driver has (gpuPimpleFoam.cu, validateNutBoundary). Made at that first assembly instead, a
+        // `calculated` nut patch took fvc::grad(U) with U's first update already applied: on the bc_rows channel's
+        // flowRateInletVelocity inlet (volumetricFlowRate 0.3 over 0.025 m2, value (10 0 0)), p 5.0e-04 from OpenFOAM at
+        // iteration 20 where pimpleFoam's row is 1.2e-11 (Arrhenius 6698956). CONTROL
+        // BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY=1: made at the first assembly, as before; the legacy update points
+        // (BRAE_CONTROL_STEADY_UPDATE_POINTS_LEGACY=1) keep that too, as they hold nothing.
+        if (std::getenv("BRAE_CONTROL_NUT_BOUNDARY_AT_FIRST_ASSEMBLY") == nullptr
+            && std::getenv("BRAE_CONTROL_STEADY_UPDATE_POINTS_LEGACY") == nullptr)
+        {
+            solver.validateNutBoundary();
+        }
         // BRAE_PHASE_TIME: start-up to here (the benchmark protocol's B) and the loop's wall time (run_timing.cuh)
         double loopStart = 0;
         if (RunTiming::on())
@@ -1028,6 +1222,10 @@ int main(int argc, char** argv)
             {
                 solver.setTime(time.timeValue());
             }
+            // ...and the iteration's index and deltaT, which syringePressure and plenumPressure advance their state by
+            solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
+            // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
+            solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
             const DeviceSimpleResidual r = solver.step();
             detail::devicePool().phase("output");
             if (iter <= 3 || iter == 5 || iter == 10 || iter % 25 == 0)
@@ -1371,7 +1569,25 @@ int main(int argc, char** argv)
                 const bool velNutWall = ctl.sa || ctl.nutWall != NutWall::Nutk;
                 const std::vector<scalar> saNutWall = velNutWall ? solver.nutWall() : std::vector<scalar>();
                 const std::vector<scalar>* nwb = velNutWall ? &saNutWall : nullptr;
-                const ForceResult F = wallForces(U, p, solver.k(), ctl.nu, m, g, fvp, walls, 1.0, 0.0, vector{0,0,0}, wCmu, wKappa, wE, nwb);
+                // the k-based wall nut under the walls' own blender, as the device closure ran it (selectNutWall,
+                // turbulence_setup.cuh): without it a `blending binomial` case printed forces from the stepwise nut
+                const ForceResult F = wallForces(U,
+                                                 p,
+                                                 solver.k(),
+                                                 ctl.nu,
+                                                 m,
+                                                 g,
+                                                 fvp,
+                                                 walls,
+                                                 1.0,
+                                                 0.0,
+                                                 vector{0,0,0},
+                                                 wCmu,
+                                                 wKappa,
+                                                 wE,
+                                                 nwb,
+                                                 nullptr,
+                                                 ctl.nutBlend);
                 std::printf("forces (walls, rhoInf=1):  pressure=(%.5e %.5e %.5e)  viscous=(%.5e %.5e %.5e)  total=(%.5e %.5e %.5e)\n",
                             F.pressure.x, F.pressure.y, F.pressure.z, F.viscous.x, F.viscous.y, F.viscous.z, F.total().x, F.total().y, F.total().z);
 

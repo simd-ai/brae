@@ -230,6 +230,15 @@ struct DeviceSimpleControls
     // FvPatchScalarField.C:192-195 and :417) and forms epsilon0 and G0 with them, not with the nut patch's or the model's.
     // EMPTY means the model-wide KEpsilonCoeffs values, for a caller that does not read epsilon's conditions.
     std::vector<scalar> epsWallCmu, epsWallKappa, epsWallE;
+    // EACH atmEpsilonWallFunction / atmOmegaWallFunction PATCH'S z0, one entry per fvPatch: the patch's per-face z0 where its
+    // epsilon (omega) condition is one of the two, empty elsewhere (fillAtmWallZ0). EMPTY when no patch carries one.
+    std::vector<std::vector<scalar>> atmWallZ0;
+    // EACH PATCH'S epsilon (omega) CONDITION, one entry per fvPatch: its sublayer blender (wallFunctionBlenders, resolved by
+    // the factory) and its lowReCorrection, for fillWallBlend; turbWallOmega says the field is omega. EMPTY when the caller
+    // did not read them
+    bool turbWallOmega = false;
+    std::vector<WallBlender> turbWallBlend;
+    std::vector<char> turbWallLowRe;
     // WHICH PATCHES CARRY A NUT WALL FUNCTION, one entry per fvPatch, 1 = yes: a `wall` patch whose 0/nut condition is one of the
     // nut wall-function family (isNutWallFnType). OpenFOAM's nut on a wall patch is whatever that patch's own nut condition
     // evaluates (nut_.correctBoundaryConditions() in correctNut), so a wall patch carrying a plain nut condition -- a slip ground
@@ -431,6 +440,11 @@ struct DeviceSimpleControls
     // the factor AND whether it was given.
     bool   hasRelaxPEqn = false;
     scalar relaxPEqn = 1.0;
+    // ...and whether relaxationFactors/fields names p or pFinal (or a `default`) at all: then p.relax() runs, a factor
+    // of 1 included (solution.C:337-376, GeometricField.C:1089-1114), and its result re-evaluates a coupled patch from
+    // the cells (GeometricFieldFunctions.C:99, coupledFvPatchField.H:198-204), a jump cyclic's pair without its jump.
+    // relaxP alone cannot tell `p 1` from no entry.
+    bool   relaxFieldPNamed = false;
     // grad(<turbulence scalar>) / grad(energy) cellLimited coefficients. Separate from gradULimitK: OF takes
     // one gradScheme entry per field, and aerofoilNACA0012 limits grad(U), grad(k) and grad(omega) alike.
     // The cellLimited coeff of the gradient the linearUpwind DIV STATEMENT names -- distinct from
@@ -526,8 +540,19 @@ struct DeviceSimpleControls
     WaleCoeffs waleCoeffs;
     NutWall nutWall = NutWall::Nutk;               // nut wall function, read from the 0/nut wall BC TYPE (not the model),
                                                    // so nutUBlended/nutUSpalding are honoured on kEpsilon/kOmegaSST like OF.
-    scalar atmZ0 = 0.0;                            // atmNutkWallFunction roughness length z0 (>0 -> rough-wall nut on the
-    bool   atmBoundNut = true;                     // k-based path); read from the 0/nut wall BC. 0 -> smooth nutkWallFunction.
+    AtmNutkWall atmNutk;                           // atmNutkWallFunction on the walls (k-based path): on, z0, boundNut, read
+                                                   // from the 0/nut wall BC; off -> smooth nutkWallFunction
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction on the walls (nutWall NutURough, AtmNut, AtmNutU): the
+    // law and its entries, read from the 0/nut wall BC by selectNutWall
+    NutWallLawCase nutLaw;
+    // nutkWallFunction / nutUWallFunction on the walls (nutWall Nutk, NutU): their sublayer blender, one for every wall
+    // (selectNutWall); kind -1 is the conditions' default, stepwise
+    WallBlender nutBlend;
+    // nutTabulatedWallFunction (nutWall == Tabulated): the walls' uPlusTable, its name, shape and values as read from
+    // constant/<name> (readUPlusTable)
+    std::string         nutTableName;
+    UPlusTableCase      nutTable;
+    std::vector<scalar> nutTableData;
     bool   needRef = false;                        // no fixedValue-p patch -> singular pressure: adjustPhi + setReference.
     label  pRefCell = 0;
     scalar pRefValue = 0.0;                        // pressure reference (fvSolution SIMPLE.pRefCell/pRefValue).

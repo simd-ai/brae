@@ -9,7 +9,8 @@
 // i.e. the single cyclic (own,nbr) pair becomes a weighted STENCIL (own, list of (tgtCell, weight)).
 //
 // Weights: an untransformed plain cyclicAMI pair takes OpenFOAM's own, cpu::ami::faceAreaWeight (the note at
-// faceAreaWeightPort in buildAMIInterfaces). A cyclicACMI, a cyclicPeriodicAMI and a transformed pair take this file's:
+// faceAreaWeightPort in buildAMIInterfaces), and so does a cyclicPeriodicAMI with a translational period, tiled as
+// OpenFOAM tiles it (periodicAMIWeights). A cyclicACMI, a rotational periodic AMI and a transformed pair take this file's:
 // map the target faces to the source side via the transform, project each src/tgt
 // polygon pair onto the plane perpendicular to the pair's own normal, and clip (Sutherland-Hodgman) -> overlap
 // area. A pair is stored when overlap/|Sf of the OWNER patch's face| > 1e-6 (faceAreaWeightAMI.C:228).
@@ -45,6 +46,9 @@ struct AMIInterface
     std::vector<label>  ownCell;                // owner cell of each SOURCE face (size = nSrc)
     std::vector<label>  srcOffset;              // CSR offsets into (nbrCell, weight), size nSrc+1
     std::vector<label>  nbrCell;                // target-face owner cell per stencil entry
+    // the target FACE per stencil entry, its index within the target patch: what interpolates a per-face quantity of
+    // the other side, as the non-owner side of a fixedJumpAMI reads the owner's jump (fixedJumpAMIFvPatchField.C:115-131)
+    std::vector<label>  nbrFace;
     std::vector<scalar> weight;                 // normalised AMI weight per stencil entry
     // per src face: the sum of the weights the interface APPLIES. 1 on a row normalised by its sum (a covered
     // cyclicAMI face, a blended cyclicACMI face), the coverage where the rows stay area-normalised.
@@ -300,6 +304,201 @@ struct FaceGrid
     }
 };
 }   // namespace ami_detail
+
+
+// cyclicPeriodicAMIPolyPatch::resetAMI (cyclicPeriodicAMIPolyPatch.C:225-515) on the OWNER of a periodic AMI pair whose
+// periodic patch is translational: OpenFOAM's weights of the two sides as they sit (faceAreaWeightAMI, requireMatch false,
+// :321), then copies of one side or the other moved a period at a time by the periodic patch's transformPosition and
+// their weights appended (AMIInterpolation::append: addresses and weights concatenated, the sums added), until each
+// side's average sum is within matchTolerance of 1 or maxIter copies are made. The side moved flips when a copy adds
+// less than the copy before it in the other direction did, or nothing (:413-421). `portedPatch` builds a
+// cpu::ami::Patch of a patch on a point list.
+template<class PortedPatch>
+inline cpu::ami::Weights periodicAMIWeights(
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    const std::vector<FvPatch>& fvp,
+    label own,
+    label nbr,
+    const PortedPatch& portedPatch)
+{
+    const std::vector<PatchInfo>& pinfo = m.patches();
+    auto byName = [&](const std::string& name) -> label
+    {
+        for (label i = 0; i < static_cast<label>(fvp.size()); ++i)
+        {
+            if (fvp[static_cast<std::size_t>(i)].name == name) return i;
+        }
+        return -1;
+    };
+    const label pp = byName(pinfo[own].periodicPatch);
+    const label pq = pp < 0 ? -1 : byName(pinfo[pp].neighbourPatch);
+    if (pp < 0 || pq < 0)
+    {
+        throw std::runtime_error("brae: cyclicPeriodicAMI patch '" + fvp[own].name + "': periodicPatch '"
+                                 + pinfo[own].periodicPatch + "' or its neighbourPatch is not a patch of this mesh.");
+    }
+    // the periodic patch's separation, Cr - Cf (coupledPolyPatch.C:396; one vector, as for a translational pair), which
+    // its transformPosition subtracts (cyclicPolyPatch.C:883-900). The two halves' normals must be opposed: a pair
+    // whose halves are not parallel is rotational, whatever its dictionary says.
+    const FvPatch& P = fvp[static_cast<std::size_t>(pp)];
+    const FvPatch& Q = fvp[static_cast<std::size_t>(pq)];
+    vector cP{0, 0, 0};
+    vector cQ{0, 0, 0};
+    vector nP{0, 0, 0};
+    vector nQ{0, 0, 0};
+    for (label i = 0; i < P.size; ++i)
+    {
+        cP += g.Cf()[P.start + i];
+        nP += g.Sf()[P.start + i]/g.magSf()[P.start + i];
+    }
+    for (label i = 0; i < Q.size; ++i)
+    {
+        cQ += g.Cf()[Q.start + i];
+        nQ += g.Sf()[Q.start + i]/g.magSf()[Q.start + i];
+    }
+    if (P.size == 0 || Q.size == 0 || mag(nP/(scalar)P.size + nQ/(scalar)Q.size) > scalar(1e-6))
+    {
+        throw std::runtime_error("brae: cyclicPeriodicAMI patch '" + fvp[own].name + "': its periodicPatch '" + P.name
+                                 + "' is not a translation (its halves are not parallel); a rotational period is not "
+                                 "ported for a periodic AMI.");
+    }
+    const vector sep = cQ/(scalar)Q.size - cP/(scalar)P.size;
+
+    // the points of each side, moved in place on a copy of the mesh's points
+    auto patchPoints = [&](const FvPatch& X)
+    {
+        std::vector<label> idx;
+        for (label i = 0; i < X.size; ++i)
+        {
+            const label f = X.start + i;
+            for (label k = m.faceOffsets()[f]; k < m.faceOffsets()[f + 1]; ++k)
+            {
+                idx.push_back(m.faceVerts()[k]);
+            }
+        }
+        std::sort(idx.begin(), idx.end());
+        idx.erase(std::unique(idx.begin(), idx.end()), idx.end());
+        return idx;
+    };
+    const std::vector<label> ownPts = patchPoints(fvp[static_cast<std::size_t>(own)]);
+    const std::vector<label> nbrPts = patchPoints(fvp[static_cast<std::size_t>(nbr)]);
+    auto transformPosition = [&](std::vector<vector>& pts, const std::vector<label>& idx)
+    {
+        for (const label q : idx)
+        {
+            pts[static_cast<std::size_t>(q)] = pts[static_cast<std::size_t>(q)] - sep;
+        }
+    };
+    std::vector<vector> thisPoints0 = m.points();
+    std::vector<vector> nbrPoints0 = m.points();
+    // the stored number of transforms (:247-268), brought within half the sectors
+    label nTransforms = pinfo[own].nTransforms;
+    const label nSectors = pinfo[own].nSectors;
+    if (nSectors > 0)
+    {
+        if (nTransforms > nSectors/2)
+        {
+            nTransforms -= nSectors;
+        }
+        else if (nTransforms < -nSectors/2)
+        {
+            nTransforms += nSectors;
+        }
+    }
+    for (label i = 0; i < nTransforms; ++i)
+    {
+        transformPosition(thisPoints0, ownPts);
+    }
+    for (label i = 0; i > nTransforms; --i)
+    {
+        transformPosition(nbrPoints0, nbrPts);
+    }
+    std::vector<vector> thisPoints = thisPoints0;
+    std::vector<vector> nbrPoints = nbrPoints0;
+    const FvPatch& S = fvp[static_cast<std::size_t>(own)];
+    const FvPatch& T = fvp[static_cast<std::size_t>(nbr)];
+    cpu::ami::Weights W = cpu::ami::faceAreaWeight(portedPatch(S, &thisPoints0),
+                                                   portedPatch(T, &nbrPoints0),
+                                                   nullptr,
+                                                   nullptr,
+                                                   false,
+                                                   false);
+    // gAverage, serial
+    auto average = [](const std::vector<scalar>& v)
+    {
+        scalar a = 0;
+        for (const scalar x : v)
+        {
+            a += x;
+        }
+        return v.empty() ? scalar(0) : a/static_cast<scalar>(v.size());
+    };
+    scalar srcSum = average(W.srcWeightsSum);
+    scalar tgtSum = average(W.tgtWeightsSum);
+    bool direction = nTransforms >= 0;
+    scalar srcSumDiff = 0;
+    // CONTROL BRAE_CONTROL_AMI_PERIODIC_UNTILED=1, a gate's, deliberately wrong: no periodic copies, the two sides' weights
+    // as they sit (tests/pimple_periodic_ami_refusal.sh)
+    static const bool untiled = std::getenv("BRAE_CONTROL_AMI_PERIODIC_UNTILED") != nullptr;
+    const label maxIter = untiled ? label(0) : pinfo[own].maxIter;
+    const scalar tol = pinfo[own].matchTolerance;
+    label iter = 0;
+    while (iter < maxIter && ((1 - srcSum > tol) || (1 - tgtSum > tol)))
+    {
+        cpu::ami::Weights add;
+        if (direction)
+        {
+            transformPosition(thisPoints, ownPts);
+            add = cpu::ami::faceAreaWeight(portedPatch(S, &thisPoints), portedPatch(T, &nbrPoints0), nullptr, nullptr,
+                                           false, false);
+        }
+        else
+        {
+            transformPosition(nbrPoints, nbrPts);
+            add = cpu::ami::faceAreaWeight(portedPatch(S, &thisPoints0), portedPatch(T, &nbrPoints), nullptr, nullptr,
+                                           false, false);
+        }
+        for (std::size_t i = 0; i < W.srcAddress.size(); ++i)
+        {
+            W.srcAddress[i].insert(W.srcAddress[i].end(), add.srcAddress[i].begin(), add.srcAddress[i].end());
+            W.srcWeights[i].insert(W.srcWeights[i].end(), add.srcWeights[i].begin(), add.srcWeights[i].end());
+            W.srcWeightsSum[i] += add.srcWeightsSum[i];
+        }
+        for (std::size_t i = 0; i < W.tgtAddress.size(); ++i)
+        {
+            W.tgtAddress[i].insert(W.tgtAddress[i].end(), add.tgtAddress[i].begin(), add.tgtAddress[i].end());
+            W.tgtWeights[i].insert(W.tgtWeights[i].end(), add.tgtWeights[i].begin(), add.tgtWeights[i].end());
+            W.tgtWeightsSum[i] += add.tgtWeightsSum[i];
+        }
+        const scalar srcSumNew = average(W.srcWeightsSum);
+        const scalar srcSumDiffNew = srcSumNew - srcSum;
+        if (srcSumDiffNew < srcSumDiff || srcSumDiffNew < scalar(1e-15))
+        {
+            direction = !direction;
+            srcSumDiff = srcSumDiffNew;
+        }
+        srcSum = srcSumNew;
+        tgtSum = average(W.tgtWeightsSum);
+        ++iter;
+    }
+    // OpenFOAM's SeriousError (:451-473), which it runs on: so does this, saying so
+    if (iter == maxIter)
+    {
+        std::fprintf(stderr, "brae: cyclicPeriodicAMI patches %s and %s do not couple to within a tolerance of %g when "
+                             "transformed according to the periodic patch %s: the sums of weights are %.17g and %.17g "
+                             "(OpenFOAM reports this as a SeriousError and runs on)\n",
+                     S.name.c_str(), T.name.c_str(), static_cast<double>(tol), P.name.c_str(),
+                     static_cast<double>(srcSum), static_cast<double>(tgtSum));
+    }
+    if (std::getenv("BRAE_AMI_REPORT"))
+    {
+        std::printf("AMI periodic (OpenFOAM's walk): %s <-> %s  copies:%d  srcSum:%.17g tgtSum:%.17g\n",
+                    S.name.c_str(), T.name.c_str(), static_cast<int>(iter), static_cast<double>(srcSum),
+                    static_cast<double>(tgtSum));
+    }
+    return W;
+}
 
 
 inline std::vector<AMIInterface> buildAMIInterfaces(
@@ -607,6 +806,22 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
                 perSep = cQ/(scalar)Q.size - cP/(scalar)P.size;
             }
         }
+        // A cyclicPeriodicAMI TAKES OpenFOAM's WEIGHTS TOO, cyclicPeriodicAMIPolyPatch::resetAMI (:225-515) on
+        // cpu::ami::faceAreaWeight with requireMatch false (:321): built once a pair on the owner, the copies of either
+        // side moved by the periodic patch's transformPosition and appended (AMIInterpolation::append), read transposed by
+        // the neighbour (below, with the plain pair's). The projected-polygon tiling below was refused by every device
+        // driver (its weights are not OpenFOAM's: 3.0e-02 on rotatingFanInRoom's AMI, the note at faceAreaWeightPort).
+        // A TRANSLATIONAL periodic patch only: a rotational one rotates the neighbour's vectors image by image, which the
+        // AMI's single forwardT does not carry, and the projected tiling (refused by the drivers) stays its path; nor a
+        // periodic AMI with a transform of its own (transformPosition of the neighbour's points, :237), refused below.
+        // CONTROL BRAE_CONTROL_AMI_PROJECTED_WEIGHTS=1: the projected tiling, as before.
+        const bool periodicPort = isPeriodic && !projectedWeightsControl && !perRot;
+        if (periodicPort && (pinfo[pi].transform == "translational" || pinfo[pi].transform == "rotational"))
+        {
+            throw std::runtime_error("brae: cyclicPeriodicAMI patch '" + fvp[pi].name + "' has `transform "
+                                     + pinfo[pi].transform + "` of its own; OpenFOAM moves the neighbour's points by it "
+                                     "before the tiling (cyclicPeriodicAMIPolyPatch.C:237), which is not ported.");
+        }
         // Move a point by k periods (k may be negative). Rotational transforms are about the periodic
         // patch's own axis and centre, which need not be the AMI's.
         auto periodShift = [&](const vector& p, label k) -> vector
@@ -735,7 +950,7 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             }
         }
         };
-        if (!faceAreaWeightPort)
+        if (!faceAreaWeightPort && !periodicPort)
         {
             accumulate(tgtW);                   // the untransformed overlap: OF's first AMI.calculate()
         }
@@ -751,7 +966,7 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
         // images come out as 0, +1, -1, +2, ... instead of marching off in one direction -- and on a
         // patch whose neighbour lies on the other side, marching the wrong way finds nothing at all and
         // burns every iteration before the loop gives up.
-        if (isPeriodic && perMaxIter > 0)
+        if (isPeriodic && !periodicPort && perMaxIter > 0)
         {
             auto meanCov = [&](const std::vector<std::vector<std::pair<label,scalar>>>& st)
             {
@@ -815,6 +1030,30 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
                             (double)srcSum, (double)tgtSum);
         }
 
+        if (periodicPort)
+        {
+            const label own = std::min(ai.patch, ai.nbrPatch);
+            const label nbr = std::max(ai.patch, ai.nbrPatch);
+            auto w = portedByOwner.find(own);
+            if (w == portedByOwner.end())
+            {
+                w = portedByOwner.emplace(own, periodicAMIWeights(m, g, fvp, own, nbr, portedPatch)).first;
+            }
+            const bool isOwner = ai.patch == own;
+            const auto& addr = isOwner ? w->second.srcAddress : w->second.tgtAddress;
+            const auto& wght = isOwner ? w->second.srcWeights : w->second.tgtWeights;
+            // overlap over the face's area already (normaliseWeights with conformal false), every image's entries
+            // appended: the rows are not divided by their sum, here or below
+            for (label i = 0; i < S.size; ++i)
+            {
+                const std::size_t ui = static_cast<std::size_t>(i);
+                stencil[ui].clear();
+                for (std::size_t k = 0; k < addr[ui].size(); ++k)
+                {
+                    stencil[ui].push_back({ addr[ui][k], wght[ui][k] });
+                }
+            }
+        }
         if (faceAreaWeightPort)
         {
             const label own = std::min(ai.patch, ai.nbrPatch);
@@ -970,6 +1209,7 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
             {
                 const label j = e.first;
                 ai.nbrCell.push_back(T.faceCells[j]);
+                ai.nbrFace.push_back(j);
                 ai.weight.push_back(e.second);
                 ai.dNbr.push_back(g.Cf()[T.start+j] - g.C()[T.faceCells[j]]);   // nbr-side delta (Cf_tgt - C_nbr), un-rotated
             }

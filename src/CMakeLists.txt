@@ -59,6 +59,7 @@ add_library(brae_core STATIC
     fvMotionSolver/fvMotionSolvers/displacement/laplacian/displacement_laplacian_fv_motion_solver_cpp.cu
     fvMotionSolver/fvMotionSolvers/displacement/laplacian/device_displacement_laplacian_assembly.cu
     fvMotionSolver/fvMotionSolvers/componentVelocity/laplacian/velocity_component_laplacian_fv_motion_solver_cpp.cu
+    fvMotionSolver/fvMotionSolvers/velocity/laplacian/velocity_laplacian_fv_motion_solver_cpp.cu
     dynamicFvMesh/dynamicMotionSolverFvMesh/dynamic_motion_solver_fv_mesh_cpp.cu
     dynamicFvMesh/dynamicMotionSolverFvMesh/device_swept_volumes.cu
     matrices/lduMatrix/lduMatrix/blas1.cu

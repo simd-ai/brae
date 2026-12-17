@@ -32,6 +32,7 @@
 #include "device_colour_gauss_seidel.cuh"   // DeviceCellColouring: the turbulence rule's sweep order
 #include "device_crank_nicolson_ddt.cuh"
 #include "device_boundary.cuh"
+#include "nut_wall_function.cuh"   // NutWallLawCase, the nutURough/atmNut/atmNutU law per boundary face
 #include "device_buffer.cuh"
 #include "device_kepsilon.cuh"
 #include "device_mesh.cuh"
@@ -62,11 +63,19 @@ struct DeviceInterTurbulence
     // wall function's own kind and coefficients
     DeviceBuffer<label> wfBndMask;
     DeviceBuffer<scalar> wallYBndFace;
+    // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
+    // boundaryManipulate); empty when omega has none
+    DeviceBuffer<label> omegaFivMask;
     DeviceBuffer<label> nutWfKindBnd;
     DeviceBuffer<scalar> nutWfCmu25Bnd;
     DeviceBuffer<scalar> nutWfKappaBnd;
     DeviceBuffer<scalar> nutWfEBnd;
     DeviceBuffer<scalar> nutWfYplLamBnd;
+    // nutkWallFunction / nutUWallFunction's blender and exponent per boundary face (-1 off such a patch), uploaded only when
+    // a face runs a blender other than their default, stepwise
+    bool hasNutBlend = false;
+    DeviceBuffer<label> nutWfBlendBnd;
+    DeviceBuffer<scalar> nutWfBlendNBnd;
     // nutkRoughWallFunction's per-face Ks, Cs and sqrt(sqrt(Cmu)) (zero off a rough patch), uploaded only when
     // a face is rough, and the gate's no-history control
     bool hasRoughWall = false;
@@ -74,6 +83,29 @@ struct DeviceInterTurbulence
     DeviceBuffer<scalar> nutWfCsBnd;
     DeviceBuffer<scalar> nutWfRoughCmu25Bnd;
     bool nutkRoughNoHistory = false;
+    // atmNutkWallFunction's per-face z0 and boundNut (KOmegaSSTInput::nutWfAtmZ0Bnd), filled when a wall carries it
+    bool hasAtmWall = false;
+    DeviceBuffer<scalar> nutWfAtmZ0Bnd;
+    DeviceBuffer<label> nutWfAtmBoundNutBnd;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's law (KOmegaSSTInput::nutWfLawBnd),
+    // filled when a wall carries one
+    bool hasLawWall = false;
+    DeviceBuffer<NutWallLawCase> nutWfLawBnd;
+    // nutTabulatedWallFunction: the one u+ table its walls read (KOmegaSSTInput::nutTable), filled when a wall carries it
+    bool hasTabulatedWall = false;
+    UPlusTableCase nutTable;
+    DeviceBuffer<scalar> nutTableData;
+    std::string nutTableName;
+    // copiedFixedValue on k (KOmegaSSTInput::copiedKMask): 1 on its faces in boundary-face order, filled when a k patch
+    // is one; its source is nut's patch values, nutBnd
+    bool hasCopiedK = false;
+    DeviceBuffer<label> copiedKMask;
+    // kLowReWallFunction on k (KOmegaSSTInput::kLowReMask): its faces, each face's coefficients and the near-wall y, in
+    // boundary-face order, filled when a k patch is one (fillInterKLowRe); y refreshed when the mesh moves
+    bool hasKLowRe = false;
+    DeviceBuffer<label> kLowReMask;
+    DeviceBuffer<KLowReWallCase> kLowReCo;
+    DeviceBuffer<scalar> kLowReY;
     // wall-face order -> boundary-face index, the order buildDeviceWallData decided
     DeviceBuffer<label> wallFaceOfBnd;
     int nWallFaces = 0;

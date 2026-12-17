@@ -66,6 +66,9 @@ struct FvPatch {
     std::vector<vector> delta;
     std::vector<scalar> nonOrthDeltaCoeffs;
     std::vector<vector> nonOrthCorrectionVectors;
+    // the type the boundary file names (PatchInfo::meshType): differs from `type` only for a cyclic under another
+    // name, a cyclicSlip or a nonuniformTransformCyclic, which runs as a cyclic and is written and refused by its own
+    std::string         meshType;
 };
 
 // The value OpenFOAM's linear scheme puts on a coupled face: w*pif + (1 - w)*pnf, from the two CELLS
@@ -145,6 +148,12 @@ void attachCyclicCoupling(
 
 // mirrorACMI: the caller is the OF-mirror interFoam host loop, which couples a coincident cyclicACMI
 // pair itself (cpu::cyclicACMI::setup); every other caller has the refusal below.
-std::vector<FvPatch> buildPatches(const PrimitiveMesh& m, const FvGeometry& g, bool mirrorACMI = false);
+// laminarACMI: the caller's case is laminar Stokes (laminarStokesCase), so the k/epsilon transport the
+// refusal is about is not run; the momentum, pressure and interface-flux path it vouches for is.
+std::vector<FvPatch> buildPatches(
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    bool mirrorACMI = false,
+    bool laminarACMI = false);
 
 } // namespace brae

@@ -571,6 +571,7 @@ struct HostGSCache
     std::vector<label>  cycOwn, cycNbr, amiOwn, amiOff, amiNbr;
     std::vector<scalar> cycCoeff[GS_FUSED_MAX], amiW, amiIfc[GS_FUSED_MAX];
     std::vector<scalar> cycJump[GS_FUSED_MAX];
+    std::vector<scalar> amiJump[GS_FUSED_MAX];
 };
 __global__ void hostGsNormK(int n, const scalar* __restrict__ sum, const scalar* __restrict__ nf, scalar* __restrict__ out)
 {
@@ -605,6 +606,7 @@ struct HostGSInterface
     const label*  amiNbr = nullptr;
     const scalar* amiW = nullptr;
     const scalar* amiIfc = nullptr;
+    const scalar* amiJump = nullptr;      // already signed, per source face (DeviceLduView::amiJump); the operand is psi
 };
 
 void hostSweep(
@@ -639,6 +641,12 @@ void hostSweep(
             for (label k = ifc->amiOff[i]; k < ifc->amiOff[i + 1]; ++k)
             {
                 acc += ifc->amiW[k]*psi[ifc->amiNbr[k]];
+            }
+            // ...and a jump cyclicAMI's jump, subtracted from the interpolated value on psi itself
+            // (jumpCyclicAMIFvPatchFields.C:63-86)
+            if (ifc->amiJump)
+            {
+                acc -= ifc->amiJump[i];
             }
             bPrime[ifc->amiOwn[i]] -= ifc->amiIfc[i]*acc;
         }
@@ -777,6 +785,13 @@ void hostSymGaussSeidelFused(
             c.amiIfc[k].resize((std::size_t)nAmi);
             cudaMemcpyAsync(c.amiIfc[k].data(), comps[k].A->amiIfc, (std::size_t)nAmi*sizeof(scalar),
                             cudaMemcpyDeviceToHost, cudaStreamPerThread);
+            c.amiJump[k].clear();
+            if (comps[k].A->amiJump)
+            {
+                c.amiJump[k].resize((std::size_t)nAmi);
+                cudaMemcpyAsync(c.amiJump[k].data(), comps[k].A->amiJump, (std::size_t)nAmi*sizeof(scalar),
+                                cudaMemcpyDeviceToHost, cudaStreamPerThread);
+            }
         }
     }
     scalar nf[GS_FUSED_MAX], init[GS_FUSED_MAX], fin[GS_FUSED_MAX];
@@ -789,7 +804,11 @@ void hostSymGaussSeidelFused(
         cudaMemcpyAsync(c.psi[k],  comps[k].psi->data(),  (std::size_t)nC*sizeof(scalar), cudaMemcpyDeviceToHost, cudaStreamPerThread);
         c.Ax[k].resize(nC);
         c.r[k].resize(nC);
-        deviceAmul(Ak, *comps[k].psi, c.Ax[k]);
+        // onField: the operand IS the solution field, as in every sweep below (hostSweep subtracts a jump cyclic's
+        // jump), so the residual takes the jump too: smoothSolver's Amul and residual run on psi itself, the one
+        // operand jumpCyclicFvPatchFields.C:63-81 applies the jump to (smoothSolver.C:131-137, :186-194). Only a view
+        // that carries cycJump sees the difference
+        deviceAmul(Ak, *comps[k].psi, c.Ax[k], /*onField=*/true);
         deviceCopy(c.r[k], *comps[k].b);
         deviceAxpy(-1.0, c.Ax[k], c.r[k]);
         deviceSumMagInto(c.r[k], c.gRes.data() + k);
@@ -856,6 +875,7 @@ void hostSymGaussSeidelFused(
             ifc.amiNbr = c.amiNbr.data();
             ifc.amiW = c.amiW.data();
             ifc.amiIfc = c.amiIfc[k].data();
+            ifc.amiJump = c.amiJump[k].empty() ? nullptr : c.amiJump[k].data();
             const bool haveIfc = (nCyc > 0 || nAmi > 0);
             const auto sweeps = [=, &topo]()
             {
@@ -879,20 +899,21 @@ void hostSymGaussSeidelFused(
             sweepMs += std::chrono::duration<double, std::milli>(PhaseClock::now() - tSweep).count();
             ++nPasses;
         }
-        // the residual, exactly as the graph evaluates it, on the uploaded field
+        // the residual, exactly as the graph evaluates it, on the uploaded field (onField: the solution field, with a
+        // jump cyclic's jump, as the initial residual above)
         for (int k = 0; k < nComp; ++k)
         {
             if (!active[k]) continue;
             cudaMemcpyAsync(comps[k].psi->data(), c.psi[k], (std::size_t)nC*sizeof(scalar), cudaMemcpyHostToDevice, cudaStreamPerThread);
             if (deviceResidualAsAmul())
             {
-                deviceAmul(*comps[k].A, *comps[k].psi, c.Ax[k]);
+                deviceAmul(*comps[k].A, *comps[k].psi, c.Ax[k], /*onField=*/true);
                 deviceCopy(c.r[k], *comps[k].b);
                 deviceAxpy(-1.0, c.Ax[k], c.r[k]);
             }
             else
             {
-                deviceResidual(*comps[k].A, *comps[k].psi, *comps[k].b, c.r[k]);
+                deviceResidual(*comps[k].A, *comps[k].psi, *comps[k].b, c.r[k], /*onField=*/true);
             }
             deviceSumMagInto(c.r[k], c.gRes.data() + k);
         }

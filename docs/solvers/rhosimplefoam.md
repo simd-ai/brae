@@ -91,8 +91,8 @@ Every condition the six rhoSimpleFoam tutorials use, 19 of 19, is compared again
 driver. `inletOutlet`, `pressureInletOutletVelocity`, the turbulent inlets and `compressible::alphatWallFunction`
 are held iteration by iteration at OpenFOAM's update points, and so is an `expression` `uniformFixedValue` on T;
 `nutUWallFunction` is held converged. [boundary-conditions.md](../boundary-conditions.md) lists each condition with
-its gates and supported variants. `alphat` is not written by the default driver; its wall function is checked
-through T.
+its gates and supported variants. The default driver writes `alphat` as OpenFOAM does, rho*nut/Prt in the cells and
+each patch's own condition on its faces, and the boundary-condition rows compare it with OpenFOAM's.
 
 ## Not supported yet
 

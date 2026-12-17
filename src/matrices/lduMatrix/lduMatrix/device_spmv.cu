@@ -94,6 +94,7 @@ void amiAmulKernel(
     const label* __restrict__ nbr,
     const scalar* __restrict__ w,
     const scalar* __restrict__ ifc,
+    const scalar* __restrict__ jump,        // already signed; null = no jump on this pair
     const scalar* __restrict__ psi,
     scalar* __restrict__ Apsi,
     const label* __restrict__ pairRank,
@@ -107,6 +108,11 @@ void amiAmulKernel(
     scalar s = 0;
     for (label k = off[i]; k < off[i+1]; ++k)
         s += w[k] * psi[nbr[k]];
+    // jumpCyclicAMIFvPatchFields.C:63-86: the interpolated neighbour value less the jump
+    if (jump)
+    {
+        s -= jump[i];
+    }
     atomicAdd(&Apsi[own[i]], ifc[i] * s);
 }
 // lduMatrix::residual (lduMatrixATmul.C:268-340) for one cell: rA = source - diag*psi, then the face loop
@@ -202,6 +208,7 @@ void amiResidualKernel(
     const label* __restrict__ nbr,
     const scalar* __restrict__ w,
     const scalar* __restrict__ ifc,
+    const scalar* __restrict__ jump,
     const scalar* __restrict__ psi,
     scalar* __restrict__ rA,
     const label* __restrict__ pairRank,
@@ -216,6 +223,10 @@ void amiResidualKernel(
     for (label k = off[i]; k < off[i+1]; ++k)
     {
         s += w[k] * psi[nbr[k]];
+    }
+    if (jump)
+    {
+        s -= jump[i];
     }
     atomicAdd(&rA[own[i]], -__dmul_rn(ifc[i], s));
 }
@@ -274,7 +285,8 @@ void deviceResidual(
         for (int pairPass = 0; pairPass < A.nPairRanks; ++pairPass)
         {
             amiResidualKernel<<<(A.nAmi + TPB - 1) / TPB, TPB>>>(A.nAmi, A.amiOwn, A.amiOff, A.amiNbr, A.amiW,
-                                                                 A.amiIfc, psi.data(), rA.data(),
+                                                                 A.amiIfc, onField ? A.amiJump : nullptr,
+                                                                 psi.data(), rA.data(),
                 A.nPairRanks > 1 ? A.pairRank : nullptr, pairPass);
         }
         cudaCheck(cudaGetLastError(), "amiResidual");
@@ -323,7 +335,7 @@ void deviceAmul(const DeviceLduView& A, const DeviceBuffer<scalar>& psi, DeviceB
         for (int pairPass = 0; pairPass < A.nPairRanks; ++pairPass)
         {
             amiAmulKernel<<<(A.nAmi + TPB - 1) / TPB, TPB>>>(A.nAmi, A.amiOwn, A.amiOff, A.amiNbr, A.amiW,
-                A.amiIfc, psi.data(), Apsi.data(),
+                A.amiIfc, onField ? A.amiJump : nullptr, psi.data(), Apsi.data(),
                 A.nPairRanks > 1 ? A.pairRank : nullptr, pairPass);
         }
         cudaCheck(cudaGetLastError(), "amiAmul");

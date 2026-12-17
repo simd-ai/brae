@@ -36,6 +36,7 @@
 #include "device_dilu.cuh"
 #include "device_colour_gauss_seidel.cuh"   // DeviceCellColouring (FP-1)
 #include "device_crank_nicolson_ddt.cuh"   // DeviceCnDdt0, deviceCnFvmDdt
+#include "nut_wall_function.cuh"         // KLowReWallCase, kLowReWallValue
 #include "device_cyclic.cuh"               // DeviceCyclic, the periodic pair
 #include "komega_sst_coeffs.cuh"
 #include "pEqn.cuh"
@@ -99,6 +100,9 @@ struct KOmegaSSTInput
     // carries them -- omegaWallFunction reads the NUT patch's coefficients for its G0 the same way.
     const DeviceBuffer<label>*  wfBndMask    = nullptr;
     const DeviceBuffer<scalar>* wallYBndFace = nullptr;
+    // the cells of omega's fixedInternalValue patches, held in the omega equation at their values (kOmegaSSTBase.C:592
+    // boundaryManipulate; fixedInternalValueCells). Null: none.
+    const DeviceBuffer<label>*  omegaManipMask = nullptr;
     // Per boundary face: 1 where F1 is 1 by construction (a wall or empty patch). See rhoCreateFields.cuh.
     const DeviceBuffer<label>*  f1OneMask    = nullptr;
 
@@ -115,11 +119,26 @@ struct KOmegaSSTInput
     const DeviceBuffer<scalar>* turbInletOmegaLen  = nullptr;
     const DeviceBuffer<label>*  turbInletKMask     = nullptr;
     const DeviceBuffer<scalar>* turbInletKInt      = nullptr;
+    // copiedFixedValue on k (copiedFixedValueFvPatchScalarField.C:95-108): k's value on the masked boundary faces copied
+    // from the source field's patch values, nut's here, in the k equation's fvMatrix constructor (kOmegaSSTBase.C:600)
+    // -- after CDkOmega and F1 took k's boundary from the previous update. Both null where no k patch is one.
+    const DeviceBuffer<label>*  copiedKMask   = nullptr;
+    const DeviceBuffer<scalar>* copiedKSource = nullptr;
+    // kLowReWallFunction on k (kLowReWallFunctionFvPatchScalarField.C:138-197), set in the same constructor from k's cells,
+    // the face's y and nu at the face (nuBndFace): 1 on its faces, each face's coefficients and y, in boundary-face order.
+    // All null where no k patch is one.
+    const DeviceBuffer<label>*          kLowReMask = nullptr;
+    const DeviceBuffer<KLowReWallCase>* kLowReCo   = nullptr;
+    const DeviceBuffer<scalar>*         kLowReY    = nullptr;
     const DeviceBuffer<scalar>* nutWfCmu25Bnd  = nullptr;
     const DeviceBuffer<scalar>* nutWfKappaBnd  = nullptr;
     const DeviceBuffer<scalar>* nutWfEBnd      = nullptr;
     const DeviceBuffer<scalar>* nutWfYplLamBnd = nullptr;
     const DeviceBuffer<label>*  nutWfKindBnd   = nullptr;
+    // nutkWallFunction / nutUWallFunction's blender and binomial exponent per boundary face (wallFunctionBlenders, WallBlend
+    // codes; -1 off such a patch); null when every face runs the default, stepwise
+    const DeviceBuffer<label>*  nutWfBlendBnd  = nullptr;
+    const DeviceBuffer<scalar>* nutWfBlendNBnd = nullptr;
     // nutkRoughWallFunction's per-face Ks, Cs and sqrt(sqrt(Cmu)), in boundary-face order; null when no face is
     // rough. Its limiter's history is nutBndFace (the wall nut as correctNut is entered), required with them.
     // `nutkRoughNoHistory` is the gate's control (BRAE_CONTROL_NUTKROUGH_NOHISTORY): the limiter against nu_w.
@@ -127,6 +146,21 @@ struct KOmegaSSTInput
     const DeviceBuffer<scalar>* nutWfCsBnd         = nullptr;
     const DeviceBuffer<scalar>* nutWfRoughCmu25Bnd = nullptr;
     bool                        nutkRoughNoHistory = false;
+    // atmNutkWallFunction's per-face z0 and boundNut (1 or 0), one per boundary face, zero off an atmNutk patch;
+    // null when no face is one. wallNutDispatchKernel runs atmNutkWallValue on a face whose kind is AtmNutk.
+    const DeviceBuffer<scalar>* nutWfAtmZ0Bnd       = nullptr;
+    const DeviceBuffer<label>*  nutWfAtmBoundNutBnd = nullptr;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's law (nutWallLawCaseOf), one
+    // per boundary face, any entry on a face of another kind; null when no face is one. wallNutDispatchKernel runs
+    // nutWallLawValue on a face whose kind is NutURough, AtmNut or AtmNutU, with U's face normals for atmNutU's
+    // tangential velocity.
+    const DeviceBuffer<NutWallLawCase>* nutWfLawBnd = nullptr;
+    // nutTabulatedWallFunction: the one u+ table every face of kind Tabulated reads (its shape and its values on the
+    // device); null when no face is one. wallNutDispatchKernel runs nutTabulatedValue there, magGradU from U's
+    // deltaCoeffs and the wall's fixed value, and stops by name where interpolateLog10 stops OpenFOAM.
+    const UPlusTableCase*       nutTable     = nullptr;
+    const DeviceBuffer<scalar>* nutTableData = nullptr;
+    std::string                 nutTableName;
     // Which boundary faces nut's own patch FILLS (a `calculated` nut), so correctNut writes those and
     // leaves a pinned fixedValue alone.
     const DeviceBuffer<label>*  nutCalcMask    = nullptr;

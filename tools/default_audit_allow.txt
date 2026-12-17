@@ -67,6 +67,16 @@ KOmegaSSTInput sstIn nutWfKsBnd     # rhoTurbulenceHook.cu: rhoSimpleFoam's read
 KOmegaSSTInput sstIn nutWfCsBnd     # same site, same refusal
 KOmegaSSTInput sstIn nutWfRoughCmu25Bnd  # same site, same refusal
 KOmegaSSTInput sstIn nutkRoughNoHistory  # same site: a gate control, meaningful only on a rough face
+KOmegaSSTInput sstIn nutWfAtmZ0Bnd  # rhoTurbulenceHook.cu: rhoSimpleFoam's OF-mirror reader refuses every nut wall function but nutk, nutU and nutLowRe by name, the atm family included (rhoCreateFields_cpp.cu:895)
+KOmegaSSTInput sstIn nutWfAtmBoundNutBnd  # same site, same refusal
+KOmegaSSTInput sstIn nutWfLawBnd  # same site, same refusal: nutURough, atmNut and atmNutU are among the refused
+KOmegaSSTInput sstIn omegaManipMask  # rhoTurbulenceHook.cu: the OF-mirror path refuses fixedInternalValue on omega by name (rhoCreateFields_cpp.cu:916, refuseFixedInternalValue)
+KOmegaSSTInput sstIn copiedKMask  # rhoTurbulenceHook.cu: the OF-mirror arm reads k with no GenericUpdateScope open (rhoCreateFields_cpp.cu:800, dispatched before gpuRhoSimpleFoam.cu opens any), so the factory refuses copiedFixedValue on k by name (fv_patch_field.cuh, carriesCopiedFixedValue); set by interFoam's builder only
+KOmegaSSTInput sstIn copiedKSource  # same site, same refusal
+KOmegaSSTInput sstIn kLowReMask  # rhoTurbulenceHook.cu: the OF-mirror arm reads k with no WallFunctionScope open (rhoCreateFields_cpp.cu:800), so the factory refuses kLowReWallFunction by name (fv_patch_field.cuh, carriesKLowRe); set by interFoam's builder only
+KOmegaSSTInput sstIn kLowReCo  # same site, same refusal
+KOmegaSSTInput sstIn kLowReY  # same site, same refusal
+NutWallLawCase law blendN  # turbulence_setup.cuh: this site builds the law for nutURough, atmNut and atmNutU only; blendN is nutUBlendedWallFunction's, set where that law is built (nut_wall_function.cuh:544)
 KOmegaSSTInput sin alphatPrtFace
 KOmegaSSTInput sin alphatWallMask
 KOmegaSSTInput sin Prt
@@ -532,3 +542,35 @@ TurbScalarGradLimits v2GradLim uLeastSq  # refused by the envelope's grad(U) che
 # and writeTime only (timeControl.C:169-268); the two names are a writeFile's (newFileAtStartTime)
 FoStep step timeName   # never read by timeControl::execute (timeControl.C:169-268)
 FoStep step startName  # no writeFile behind dynamicFvMesh's timeControl (dynamicFvMesh.C:82)
+JumpCyclicSpec s D  # porousBafflePressure's input: the jump is built from `kind`, and Fixed and Uniform return before D, I, length or uniformJump is read (device_simple_foam.cu, the coupled jump's assembly)
+JumpCyclicSpec s I  # same: read on Kind::Porous only
+JumpCyclicSpec s length  # same: read on Kind::Porous only
+JumpCyclicSpec s uniformJump  # same: read on Kind::Porous only
+JumpCyclicSpec s fileJump  # fixedJump's input: read on Kind::Fixed only; the porous site never reads it
+JumpCyclicSpec s hasJump  # same: read on Kind::Fixed only
+JumpCyclicSpec s table  # uniformJump's table: read on Kind::Uniform only; the porous site never reads it
+JumpCyclicSpec s hasTable  # same: read on Kind::Uniform only
+
+# NutWallLawSpec (fv_patch_field.cuh): one spec per wall law, built in the factory's branch for its type, each setting its
+# own law's entries. Every reader takes the law by kind: nutWallLawValue / its Spalding and Blended forms
+# (nut_wall_function.cuh, nutWallLawCaseOf and the dispatch below it) read roughnessHeight, roughnessConstant,
+# roughnessFactor, maxIter and tolerance on NutURough (7) only, maxIter and tolerance on Spalding (1), z0 and z0Min on AtmNut
+# (8), z0 and boundNut on AtmNutU (9), blendN on Blended (2), and nothing of the spec on NutU (3) or LowRe (4); the writer
+# (inter_writer_cpp.cu) writes each entry under its own type only
+NutWallLawSpec spec blendN  # read on Blended (2) only; the nutURough/atmNut site and the nutU/nutLowRe site never reach it
+NutWallLawSpec spec boundNut  # read on AtmNutU (9) only (atmNutUWallValue); the nutU/nutLowRe and nutUBlended sites never reach it
+NutWallLawSpec spec maxIter  # read on NutURough (7) and Spalding (1) only; the nutU/nutLowRe and nutUBlended sites never reach it
+NutWallLawSpec spec tolerance  # same: read on NutURough (7) and Spalding (1) only
+NutWallLawSpec spec roughnessHeight  # read on NutURough (7) only (nutURoughWallValue)
+NutWallLawSpec spec roughnessConstant  # same: read on NutURough (7) only
+NutWallLawSpec spec roughnessFactor  # same: read on NutURough (7) only
+NutWallLawSpec spec z0  # read on AtmNut (8) and AtmNutU (9) only
+NutWallLawSpec spec z0Min  # read on AtmNut (8) only (atmNutWallValue)
+
+# rhoCentralFoam's factory thermal patches (rhoCentralStep.cu, ThermalPatchInputs in): the solver takes every thermal
+# condition but totalTemperature and smoluchowskiJumpT from the factory (rhoCentralControls.cu, sharedThermalT),
+# running smoluchowskiJumpT through its own slip walls; Pr, muB and rhoB are read by ThermalPatchKind::smoluchowski only
+# (thermal_patch_fields.cuh, its case of the update)
+ThermalPatchInputs in Pr  # read on ThermalPatchKind::smoluchowski only, which this site never holds
+ThermalPatchInputs in muB  # same
+ThermalPatchInputs in rhoB  # same

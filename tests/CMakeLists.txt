@@ -37,6 +37,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/repository.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/developer.cmake)
 # What `brae -case` runs by default, without the case-solver variables below (label `default-path`)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/default_path.cmake)
+# the boundary-condition row gates, default-path too
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/bc_rows.cmake)
 # Which tests each CI tier runs (labels only; it registers nothing)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tiers.cmake)
 

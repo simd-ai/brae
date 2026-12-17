@@ -39,6 +39,41 @@ namespace {
 int nBlk(int n) { return (n + 255) / 256; }
 constexpr int TPB = 256;
 
+// copiedFixedValue's operator== on k's masked boundary faces (copiedFixedValueFvPatchScalarField.C:99-102)
+__global__ void copiedKKernel(
+    int n,
+    const label* __restrict__ mask,
+    const scalar* __restrict__ source,
+    scalar* __restrict__ refValue)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n || !mask[i])
+    {
+        return;
+    }
+    refValue[i] = source[i];
+}
+
+// kLowReWallFunction's updateCoeffs on k's masked boundary faces (kLowReWallFunctionFvPatchScalarField.C:171-192,
+// kLowReWallValue), from the face cell's k as it stands at kEqn
+__global__ void kLowReKKernel(
+    int n,
+    const label* __restrict__ mask,
+    const KLowReWallCase* __restrict__ co,
+    const scalar* __restrict__ y,
+    const label* __restrict__ faceCell,
+    const scalar* __restrict__ k,
+    const scalar* __restrict__ nuBnd,
+    scalar* __restrict__ refValue)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n || !mask[i])
+    {
+        return;
+    }
+    refValue[i] = kLowReWallValue(co[i], k[faceCell[i]], y[i], nuBnd[i]);
+}
+
 void zeroed(DeviceBuffer<scalar>& b, int n)
 {
     b.resize(static_cast<std::size_t>(n));
@@ -334,6 +369,25 @@ void wallNutDispatchKernel(
     const scalar* __restrict__ roughCs,
     const scalar* __restrict__ roughCmu25,
     int                        noHistory,
+    // atmNutkWallFunction: per-face z0 and boundNut; null when no face is one
+    const scalar* __restrict__ atmZ0,
+    const label*  __restrict__ atmBoundNut,
+    // nutURough / atmNut / atmNutU: each face's law and U's face normals; null when no face is one
+    const NutWallLawCase* __restrict__ law,
+    const scalar* __restrict__ nx,
+    const scalar* __restrict__ ny,
+    const scalar* __restrict__ nz,
+    // nutUSpalding / nutUBlended: the wall nut as correctNut was entered (each law's seed) and U's patch deltaCoeffs;
+    // null when no face carries a law
+    const scalar* __restrict__ nutSeed,
+    const scalar* __restrict__ dcU,
+    // nutTabulated: the table's shape and values, and the largest fault a face raised; null data when no face is one
+    UPlusTableCase             tab,
+    const scalar* __restrict__ tabData,
+    int*          __restrict__ tabFault,
+    // nutkWallFunction / nutUWallFunction's blender and exponent per face; null when every face runs stepwise
+    const label*  __restrict__ blendKind,
+    const scalar* __restrict__ blendN,
     scalar*       __restrict__ nutBnd)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -351,15 +405,103 @@ void wallNutDispatchKernel(
                                        noHistory ? scalar(0) : nutPrev[i], roughKs[i], roughCs[i], kappa, E);
         return;
     }
+    if (kind == static_cast<int>(NutWall::AtmNutk))
+    {
+        // kOmegaSST_cpp.cu correctNutField's atmNutk branch. Only interFoam's device closure sets this kind, and it
+        // hands z0 and boundNut over whenever it does (device_inter_turbulence.cu)
+        nutBnd[i] = atmNutkWallValue(Cmu25,
+                                     kCell[bndCell[i]],
+                                     y[i],
+                                     nuFace[i],
+                                     atmZ0[i],
+                                     kappa,
+                                     atmBoundNut[i] != 0);
+        return;
+    }
+    if (kind == static_cast<int>(NutWall::Tabulated) && tabData)
+    {
+        // kOmegaSST_cpp.cu correctNutField's tabulated branch: magUp = mag(U_cell - U_wall), magGradU = mag(dc*(U_wall -
+        // U_cell)), U's snGrad on a fixedValue wall, which the caller requires (nutUTabulatedWallFunctionFvPatchScalarField
+        // .C:52-66)
+        const int c = bndCell[i];
+        const scalar upx = Ucx[c] - Ubx[i];
+        const scalar upy = Ucy[c] - Uby[i];
+        const scalar upz = Ucz[c] - Ubz[i];
+        const scalar gx = dcU[i]*upx;
+        const scalar gy = dcU[i]*upy;
+        const scalar gz = dcU[i]*upz;
+        int f = 0;
+        nutBnd[i] = nutTabulatedValue(tab,
+                                      tabData,
+                                      sqrt(upx*upx + upy*upy + upz*upz),
+                                      sqrt(gx*gx + gy*gy + gz*gz),
+                                      y[i],
+                                      nuFace[i],
+                                      f);
+        if (f)
+        {
+            atomicMax(tabFault, f);
+        }
+        return;
+    }
+    if ((kind == static_cast<int>(NutWall::Spalding) || kind == static_cast<int>(NutWall::Blended)) && law)
+    {
+        // kOmegaSST_cpp.cu correctNutField's seeded branch. magGradU = mag(dc*(U_wall - U_cell)), U's snGrad on a
+        // fixedValue wall, which the callers that set these kinds require; the seed is the entry snapshot, since
+        // deviceSSTNutBoundary has just written every calculated face of nutBnd
+        const int c = bndCell[i];
+        const scalar upx = Ucx[c] - Ubx[i];
+        const scalar upy = Ucy[c] - Uby[i];
+        const scalar upz = Ucz[c] - Ubz[i];
+        const scalar gx = dcU[i]*upx;
+        const scalar gy = dcU[i]*upy;
+        const scalar gz = dcU[i]*upz;
+        nutBnd[i] = nutWallLawSeededValue(law[i],
+                                          upx,
+                                          upy,
+                                          upz,
+                                          nx[i],
+                                          ny[i],
+                                          nz[i],
+                                          sqrt(gx*gx + gy*gy + gz*gz),
+                                          y[i],
+                                          nuFace[i],
+                                          nutSeed[i]);
+        return;
+    }
+    if (kind == static_cast<int>(NutWall::NutURough) || kind == static_cast<int>(NutWall::AtmNut)
+        || kind == static_cast<int>(NutWall::AtmNutU))
+    {
+        // the caller has refused a null law or normals where a face carries one of the three
+        const int c = bndCell[i];
+        nutBnd[i] = nutWallLawValue(law[i],
+                                    Ucx[c] - Ubx[i],
+                                    Ucy[c] - Uby[i],
+                                    Ucz[c] - Ubz[i],
+                                    nx[i],
+                                    ny[i],
+                                    nz[i],
+                                    kCell[c],
+                                    y[i],
+                                    nuFace[i]);
+        return;
+    }
+    // the face's blender (nutUWallFunctionFvPatchScalarField.C:76-157, nutkWallFunctionFvPatchScalarField.C:86-167)
+    WallBlender blend;
+    if (blendKind)
+    {
+        blend.kind = static_cast<int>(blendKind[i]);
+        blend.n = blendN[i];
+    }
     if (kind == static_cast<int>(NutWall::NutU) && Ucx && Ubx)
     {
         const int c = bndCell[i];
         const scalar dx = Ucx[c] - Ubx[i], dy = Ucy[c] - Uby[i], dz = Ucz[c] - Ubz[i];
-        nutBnd[i] = nutUWallValue(sqrt(dx*dx + dy*dy + dz*dz), y[i], nuFace[i], kappa, E, yplLam);
+        nutBnd[i] = nutUWallBlendedValue(blend, sqrt(dx*dx + dy*dy + dz*dz), y[i], nuFace[i], kappa, E, yplLam);
         return;
     }
     const scalar yp = yPlusWall(Cmu25, y[i], kCell[bndCell[i]], nuFace[i]);
-    nutBnd[i] = nutkWallFunctionValue(yp, nuFace[i], yplLam, kappa, E);
+    nutBnd[i] = nutkWallBlendedValue(blend, yp, nuFace[i], yplLam, kappa, E);
 }
 
 // BRAE_DUMP_TERMS=<dir>: every contribution to this field's equation, separately, per cell, per call --
@@ -611,8 +753,9 @@ void correct(
 
     // nutWallFace is the STORED nut boundary, which is what omegaWallFunction's G0 reads; with it the
     // /*nutWall=*/0 literal below is inert for G0, since the stored value already carries the family.
+    deviceRefreshWallVelocity(wall, dbU, *in.Ux, *in.Uy, *in.Uz);
     deviceWallOmegaG0(wall, k, *in.Ux, *in.Uy, *in.Uz, scalar(0), omega0, G0, in.co,
-                      /*nutWall=*/0, /*atmZ0=*/0.0, /*atmBoundNut=*/true, in.nuWallFace,
+                      /*nutWall=*/0, /*atm=*/AtmNutkWall{}, in.nuWallFace,
                       in.nutWallFace);
     // The wall cells' production is the wall function's, not the strain's.
     if (wall.nWF > 0)
@@ -882,7 +1025,7 @@ void correct(
                                    // ...and the pair's off-diagonal, which deviceAmul applies as
                                    // Apsi[own] += ifCoeff*psi[nbr]: without it the solve runs a
                                    // different operator from the matrix it was handed
-                                   in.cyc);
+                                   in.cyc, in.omegaManipMask);
         // Foam::bound(omega_, omegaMin_) -- the mirror's area-weighted form, not a clamp.
         kEpsilonRAS::boundField(omega, dm, dbOmega, in.co.omegaMin, "omega");
         if (std::getenv("BRAE_SST_DEBUG"))
@@ -940,6 +1083,48 @@ void correct(
             deviceUpdateTurbulentInletK(dbU, *in.turbInletKMask, *in.turbInletKInt, dbK);
         }
         if (in.phiBnd) deviceUpdateInletOutlet(dbK, *in.phiBnd);
+        // copiedFixedValue's updateCoeffs in the same constructor. CONTROL BRAE_CONTROL_COPIED_FIXED_VALUE_FROZEN=1: the
+        // file's value (the variable DeviceSimpleSolver::updateCopiedK reads)
+        static const bool copiedFrozen = std::getenv("BRAE_CONTROL_COPIED_FIXED_VALUE_FROZEN") != nullptr;
+        if (in.copiedKMask && in.copiedKSource && !copiedFrozen)
+        {
+            const int nB = dbK.n;
+            if (static_cast<int>(in.copiedKMask->size()) != nB || static_cast<int>(in.copiedKSource->size()) != nB)
+            {
+                throw std::runtime_error("brae kOmegaSST (device): copiedFixedValue on k was handed a mask or a source "
+                                         "that is not one entry a boundary face of k.");
+            }
+            copiedKKernel<<<nBlk(nB), TPB>>>(
+                nB,
+                in.copiedKMask->data(),
+                in.copiedKSource->data(),
+                dbK.refValue.data());
+            cudaCheck(cudaGetLastError(), "kOmegaSST copiedFixedValue k");
+        }
+        // kLowReWallFunction's updateCoeffs there too. CONTROL BRAE_CONTROL_KLOWRE_FILE_VALUE=1: the file's value (the
+        // variable DeviceSimpleSolver::updateKLowReWall reads)
+        static const bool kLowReFileValue = std::getenv("BRAE_CONTROL_KLOWRE_FILE_VALUE") != nullptr;
+        if (in.kLowReMask && in.kLowReCo && in.kLowReY && !kLowReFileValue)
+        {
+            const int nB = dbK.n;
+            if (!in.nuBndFace || static_cast<int>(in.nuBndFace->size()) != nB
+                || static_cast<int>(in.kLowReMask->size()) != nB || static_cast<int>(in.kLowReCo->size()) != nB
+                || static_cast<int>(in.kLowReY->size()) != nB)
+            {
+                throw std::runtime_error("brae kOmegaSST (device): kLowReWallFunction on k was handed a mask, "
+                                         "coefficients, y or nu that is not one entry a boundary face of k.");
+            }
+            kLowReKKernel<<<nBlk(nB), TPB>>>(
+                nB,
+                in.kLowReMask->data(),
+                in.kLowReCo->data(),
+                in.kLowReY->data(),
+                dbK.faceCell.data(),
+                k.data(),
+                in.nuBndFace->data(),
+                dbK.refValue.data());
+            cudaCheck(cudaGetLastError(), "kOmegaSST kLowReWallFunction k");
+        }
 
         PressureMatrix M;
         if (sd.on && kBndLast.size()) sd.scalars("kBndLast", kBndLast.host());
@@ -1059,6 +1244,43 @@ void correctNut(
                     throw std::runtime_error(
                         "kOmegaSST(cuda): a nutkRoughWallFunction face needs Ks, Cs, its Cmu25 and the wall nut as "
                         "correctNut was entered (nutBndFace), one per boundary face; the caller supplied fewer.");
+                const bool atm = in.nutWfAtmZ0Bnd != nullptr;
+                if (atm && (!in.nutWfAtmBoundNutBnd
+                            || static_cast<int>(in.nutWfAtmZ0Bnd->size()) != nB
+                            || static_cast<int>(in.nutWfAtmBoundNutBnd->size()) != nB))
+                {
+                    throw std::runtime_error(
+                        "kOmegaSST(cuda): an atmNutkWallFunction face needs its z0 and boundNut, one per boundary "
+                        "face; the caller supplied fewer.");
+                }
+                const bool lawFaces = in.nutWfLawBnd != nullptr;
+                if (lawFaces && (static_cast<int>(in.nutWfLawBnd->size()) != nB
+                                 || static_cast<int>(dbU.nx.size()) != nB
+                                 || static_cast<int>(dbU.ny.size()) != nB
+                                 || static_cast<int>(dbU.nz.size()) != nB
+                                 || !in.nutBndFace
+                                 || static_cast<int>(in.nutBndFace->size()) != nB
+                                 || static_cast<int>(dbU.comp[0].deltaCoeffs.size()) != nB))
+                {
+                    throw std::runtime_error(
+                        "kOmegaSST(cuda): a nutURough/atmNut/atmNutU/nutUSpalding/nutUBlended face needs its law, U's face "
+                        "normal and deltaCoeffs, and the wall nut as correctNut was entered (nutBndFace), one per boundary "
+                        "face; the caller supplied fewer.");
+                }
+                const bool tabulated = in.nutTable != nullptr;
+                if (tabulated && (!in.nutTableData || static_cast<int>(in.nutTableData->size()) != in.nutTable->n
+                                  || static_cast<int>(dbU.comp[0].deltaCoeffs.size()) != nB))
+                {
+                    throw std::runtime_error(
+                        "kOmegaSST(cuda): a nutTabulatedWallFunction face needs its table's values on the device and U's "
+                        "deltaCoeffs, one per boundary face; the caller supplied fewer.");
+                }
+                DeviceBuffer<int> tabFault;
+                if (tabulated)
+                {
+                    tabFault.resize(1);
+                    cudaCheck(cudaMemsetAsync(tabFault.data(), 0, sizeof(int), cudaStreamPerThread), "nutTabulated fault");
+                }
                 DeviceBuffer<scalar> uBx, uBy, uBz;
                 deviceBCValue(dbU.comp[0], *in.Ux, uBx);
                 deviceBCValue(dbU.comp[1], *in.Uy, uBy);
@@ -1078,8 +1300,30 @@ void correctNut(
                     rough ? in.nutWfCsBnd->data() : nullptr,
                     rough ? in.nutWfRoughCmu25Bnd->data() : nullptr,
                     in.nutkRoughNoHistory ? 1 : 0,
+                    atm ? in.nutWfAtmZ0Bnd->data() : nullptr,
+                    atm ? in.nutWfAtmBoundNutBnd->data() : nullptr,
+                    lawFaces ? in.nutWfLawBnd->data() : nullptr,
+                    lawFaces ? dbU.nx.data() : nullptr,
+                    lawFaces ? dbU.ny.data() : nullptr,
+                    lawFaces ? dbU.nz.data() : nullptr,
+                    lawFaces ? in.nutBndFace->data() : nullptr,
+                    (lawFaces || tabulated) ? dbU.comp[0].deltaCoeffs.data() : nullptr,
+                    tabulated ? *in.nutTable : UPlusTableCase{},
+                    tabulated ? in.nutTableData->data() : nullptr,
+                    tabulated ? tabFault.data() : nullptr,
+                    in.nutWfBlendBnd ? in.nutWfBlendBnd->data() : nullptr,
+                    in.nutWfBlendBnd ? in.nutWfBlendNBnd->data() : nullptr,
                     nutBnd.data());
                 cudaCheck(cudaGetLastError(), "kOmegaSST wall nut");
+                if (tabulated)
+                {
+                    const int f = tabFault.host()[0];
+                    if (f)
+                    {
+                        throw std::runtime_error("brae: nutTabulatedWallFunction, table " + in.nutTableName + ": "
+                                                 + uPlusTableFaultText(f));
+                    }
+                }
             }
         }
     }

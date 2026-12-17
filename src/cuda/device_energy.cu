@@ -250,6 +250,53 @@ void kineticBoundaryK(
     atomicAdd(&sumPhi[c], phiBnd[i]);
 }
 
+// The cyclic pair's half: += phi_j*K_f on the face's own cell, K_f upwind's (pos0(phi), upwind.H:135-137; a
+// coupled patch takes the lerp of patchInternalField and patchNeighbourField, surfaceInterpolationScheme.C:284-292),
+// and phi_j into the cell's sum for the bounded correction (fvcSurfaceIntegrate.C:64-75 integrates every patch,
+// the coupled ones too). Each face of the pair is listed from both sides, phi_j out of its own cell, so the
+// neighbour's half is its twin's launch. One owner rank per launch, as divAddKernel (DeviceCyclic::ifRank).
+__global__
+void kineticCyclicK(
+    int n,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ phi,
+    const scalar* __restrict__ K,
+    scalar* __restrict__ src,
+    scalar* __restrict__ sumPhi,
+    const label* __restrict__ ownerRank,
+    int ownerPass)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    if (ownerRank && ownerRank[j] != ownerPass) return;
+    const scalar f = phi[j];
+    const scalar Kf = (f >= scalar(0)) ? K[own[j]] : cyclicNbrValue(nbr, K, j);
+    atomicAdd(&src[own[j]], f * Kf);
+    atomicAdd(&sumPhi[own[j]], f);
+}
+
+// The AMI pair's half: as the cyclic's, K_f upwind's with the neighbour value the AMI's interpolation of the neighbour
+// cells' K (cyclicAMIFvPatchField::patchNeighbourField: sum_k w_k K[nbr_k]), Knbr per source face. Every face of the
+// pair is a source face of its own side, so each side's owner cells take their own faces.
+__global__
+void kineticAmiK(
+    int n,
+    const label* __restrict__ own,
+    const scalar* __restrict__ phi,
+    const scalar* __restrict__ K,
+    const scalar* __restrict__ Knbr,
+    scalar* __restrict__ src,
+    scalar* __restrict__ sumPhi)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar f = phi[i];
+    const scalar Kf = (f >= scalar(0)) ? K[own[i]] : Knbr[i];
+    atomicAdd(&src[own[i]], f * Kf);
+    atomicAdd(&sumPhi[own[i]], f);
+}
+
 __global__
 void kineticBoundedK(
     int n,
@@ -280,8 +327,20 @@ void deviceEnergyKineticSource(
     scalar twoByk,
     bool linearUpwind,
     scalar gradLimitK,
-    bool bounded)
+    bool bounded,
+    const DeviceCyclic* cyc,
+    const DeviceAMI* ami)
 {
+    const bool hasCyc = cyc && cyc->n > 0;
+    const bool hasAmi = ami && ami->n > 0;
+    // A limited or linearUpwind Ekp across the pair needs the pair's face weight and grad(K) with the pair's faces in
+    // it (deviceGaussGrad above sees neither); neither is ported here.
+    if ((hasCyc || hasAmi) && (limited || linearUpwind))
+    {
+        throw std::runtime_error(
+            "brae: div(phi,K|Ekp) with a limitedLinear or linearUpwind scheme across a cyclic or cyclicAMI pair: only upwind "
+            "is carried across the pair's faces in the energy equation's kinetic term; refused rather than run it upwind");
+    }
     const bool ekp = (p && rho && p->size() && rho->size());
     const int nC = dm.nCells;
     const int nF = dm.nInternalFaces;
@@ -350,14 +409,41 @@ void deviceEnergyKineticSource(
 
     // K at boundary faces, from the boundary velocity (noSlip walls give K_b = 0, which is the point:
     // the flow gives up its kinetic energy there and OF puts that into the enthalpy equation).
-    if (nB > 0)
+    if (nB > 0 || hasCyc || hasAmi)
     {
         DeviceBuffer<scalar> sumPhi;
         sumPhi.resize(nC);
         cudaCheck(cudaMemsetAsync(sumPhi.data(), 0, nC*sizeof(scalar), cudaStreamPerThread), "sumPhi zero");
-        kineticBoundaryK<<<nBlocks(nB), TPB>>>(nB, dbU.comp[0].faceCell.data(), phiBnd.data(), Kb.data(),
-                                               src.data(), sumPhi.data());
-        cudaCheck(cudaGetLastError(), "kineticBoundary");
+        if (nB > 0)
+        {
+            kineticBoundaryK<<<nBlocks(nB), TPB>>>(nB, dbU.comp[0].faceCell.data(), phiBnd.data(), Kb.data(),
+                                                   src.data(), sumPhi.data());
+            cudaCheck(cudaGetLastError(), "kineticBoundary");
+        }
+        if (hasCyc)
+        {
+            for (int ownerPass = 0; ownerPass < cyc->ownerPasses(); ++ownerPass)
+            {
+                kineticCyclicK<<<nBlocks(cyc->n), TPB>>>(cyc->n, cyc->ownCell.data(), cyc->nbr(), cyc->phi.data(),
+                                                         K.data(), src.data(), sumPhi.data(),
+                                                         cyc->ownerRank(), cyc->ownerPass(ownerPass));
+            }
+            cudaCheck(cudaGetLastError(), "kineticCyclic");
+        }
+        if (hasAmi)
+        {
+            DeviceBuffer<scalar> Knbr;
+            deviceAmiInterpolate(*ami, K, Knbr);
+            kineticAmiK<<<nBlocks(ami->n), TPB>>>(
+                ami->n,
+                ami->ownCell.data(),
+                ami->phi.data(),
+                K.data(),
+                Knbr.data(),
+                src.data(),
+                sumPhi.data());
+            cudaCheck(cudaGetLastError(), "kineticAmi");
+        }
         // THE bounded CORRECTION IS PART OF THE SCHEME, NOT OF fvc::div. OF writes
         //     fvc::div(phi, Ekp)
         // and looks div(phi,Ekp) up in fvSchemes; only if that entry says `bounded` does
@@ -406,7 +492,8 @@ void deviceSolveEnergy(
     const DeviceBuffer<scalar>* alphaEffBnd,
     scalar gradLimitK,
     const DeviceWallData* fixT,
-    const DeviceBuffer<scalar>* fixTHe)
+    const DeviceBuffer<scalar>* fixTHe,
+    const DeviceBuffer<label>* implicitOut)
 {
     if (th.n == 0) return;
 
@@ -452,7 +539,27 @@ void deviceSolveEnergy(
         ScalarDdt{},
         alphaEffBnd,
         gradLimitK,   // grad(he) cellLimited coeff, from the gradient `linearUpwind` names in fvSchemes
-        false);       // no bound(he) -- OF bounds only positive-definite quantities, and he is not one
+        false,        // no bound(he) -- OF bounds only positive-definite quantities, and he is not one
+        nullptr,      // fvoSetMask
+        nullptr,      // fvoSetVal
+        nullptr,      // limField
+        nullptr,      // limGradX
+        nullptr,      // limGradY
+        nullptr,      // limGradZ
+        nullptr,      // precon
+        1,            // nSweeps
+        true,         // gsSymmetric
+        1e-15,        // boundFloor
+        0.0,          // fieldGradLimitK
+        nullptr,      // storedBnd
+        1,            // lapLimit
+        nullptr,      // fieldGradX
+        nullptr,      // fieldGradY
+        nullptr,      // fieldGradZ
+        false,        // luLeastSquares
+        false,        // fieldLeastSquares
+        nullptr,      // manipMask
+        implicitOut); // useImplicit's faces, out of the boundary diagonal and source after the relaxation
 }
 
 } // namespace brae

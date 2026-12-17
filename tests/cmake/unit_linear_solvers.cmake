@@ -156,6 +156,14 @@ add_executable(test_relaxation_final ${PROJECT_SOURCE_DIR}/tests/test_relaxation
 target_include_directories(test_relaxation_final PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(test_relaxation_final PRIVATE brae_core)
 add_test(NAME relaxation_final COMMAND test_relaxation_final)
+
+# relaxationFactors' `default` and flat form for the p field, pFinal, the transonic p equation, rhoSimpleFoam's rho field
+# and energy equation, and a scalarTransport tracer (solution.C:62-136, :337-418). Its control is
+# BRAE_CONTROL_RELAX_DEFAULT_PARTIAL=1, under which every leg marked (C) fails.
+add_executable(test_relaxation_default ${PROJECT_SOURCE_DIR}/tests/test_relaxation_default.cu)
+target_include_directories(test_relaxation_default PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(test_relaxation_default PRIVATE brae_core)
+add_test(NAME relaxation_default COMMAND test_relaxation_default)
 add_executable(test_mean_velocity_force ${PROJECT_SOURCE_DIR}/tests/test_mean_velocity_force.cu)
 target_include_directories(test_mean_velocity_force PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(test_mean_velocity_force PRIVATE brae_core)

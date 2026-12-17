@@ -168,7 +168,7 @@ int main()
                               /*bounded*/false, /*boundedEps*/false, /*limitedK*/false, /*limitedEps*/false,
                               2.0, 2.0, KEpsilonCoeffs{}, /*keCheckEvery*/1,
                               /*luK*/false, /*luEps*/false, /*nonOrth*/false, /*gsK*/false, /*gsEps*/false,
-                              /*ami*/nullptr, /*cyc*/nullptr, /*nutWall*/0, /*atmZ0*/0.0, /*atmBoundNut*/true,
+                              /*ami*/nullptr, /*cyc*/nullptr, /*nutWall*/0, /*atm*/AtmNutkWall{},
                               ScalarDdt{}, ScalarDdt{},
                               /*rho*/nullptr, /*muLam*/nullptr, /*rhoBnd*/nullptr, /*nuWallFace*/nullptr,
                               nutB, /*muBnd*/nullptr,

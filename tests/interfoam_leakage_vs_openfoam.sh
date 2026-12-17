@@ -73,19 +73,32 @@
 # steps. What it holds is cyclicACMIFvPatch::movePoints: the AMI re-run on the moved points, the face
 # areas rescaled (cpu::cyclicACMI::setup), and THE MESH FLUX scaled to them -- the coupled face by
 # magSf/geomArea, the non-overlap by 1 - mask. MEASURED, brae's host loop against OpenFOAM:
-#   alpha 3.0e-12, p_rgh 1.0e-12, U 5.1e-12 of |U| 1.1755, k 9.0e-13, epsilon 1.2e-12, nut 1.3e-12,
-#   the baffle's flux face for face, 115 of 120 p_rgh counts equal with five one apart at an edge stop.
+#   alpha 2.2e-11, p_rgh 7.5e-12, U 2.1e-11 of |U| 1.1755, k 6.3e-12, epsilon 8.6e-12, nut 1.0e-11, the
+#   baffle's flux 4.9e-12 of its largest, 111 of 120 p_rgh counts equal with nine one apart at an edge
+#   stop; p_rgh initial residuals 2.3e-14 apart while the baffle is shut and 8.9e-07 relatively once it is
+#   open, alpha's 1.6e-07 over the run.
+# THIS FIXTURE AMPLIFIES ROUND-OFF, so its bounds are OpenFOAM's own: OpenFOAM against itself with one input
+# moved by one ulp (14 runs: the shake's amplitude and omega, g, water's rho and nu, the initial k, sigma,
+# each up and down) spreads up to alpha 1.85e-10, and brae's figures above are 1.25 times the median of
+# those runs. The arm holds every figure to five times the largest (the M_* bounds of
+# test_inter_leakage_vs_openfoam.cu, which say how it was measured and why five); the static arms' bounds,
+# which this arm shared before, fail 11 of the 14 OpenFOAM-against-OpenFOAM runs. The same code with
+# epsilonWallFunction's products fused in the order GCC chose before that loop was restructured reads
+# alpha 3.0e-12, p_rgh 1.0e-12, U 5.1e-12, 115 counts equal: another rounding, the same arithmetic.
 # CONTROLS, OpenFOAM against itself: the baffle never opened 1.8e-01, opened on every face 4.6e-01, and
 # THE TANK NOT SHAKEN 1.0053e+00 -- the third is what makes this an arm about the motion.
-# FAIL-PROOFS: the mesh-flux scaling removed reads alpha 1.89, p_rgh 1.08, U 6.1e-01 and 21 red arms;
-# the ACMI setup not re-run at the move throws ("its coupling is not attached") before the first pcorr.
-# OPEN, and bracketed rather than hidden: the per-solve INITIAL RESIDUAL at the one step the baffle
-# opens is 1.229e-07 relative against 9.153e-11 for the same restart held still, and alpha's 2.195e-08
-# against 4.1e-12. Every other solve of the run is at 1e-11 or below. On a moving mesh the mask's jump
-# lands inside movePoints rather than at alphaEqn.H's lazy rescale, so the two codes build that one
-# step's transient from areas that changed at a different point of the step. It is NOT the fixture's
-# own chaos: OpenFOAM against itself with one initial alpha nudged by one ulp leaves all 240 initial
-# residuals identical to the six digits its log prints.
+# FAIL-PROOFS, each in a scratch copy, red through the arm's bounds (Arrhenius GH200, 2026-12-17):
+#   the mesh-flux scaling removed: alpha 1.89, p_rgh 1.08, U 6.1e-01, 21 red arms;
+#   Cmu^0.25 written to four digits (0.5477) in the wall functions: alpha 2.1e-07, epsilon 3.9e-06, the
+#     shut baffle's p_rgh residuals 3.8e-10 apart, 10 red arms;
+#   epsilonWallFunction's mag(Uw - Uc) rounded to single precision: epsilon 7.2e-10 against 3.4e-10 and the
+#     shut baffle's residuals 2.8e-13 against 1.7e-13, 2 red arms;
+#   kEpsilon's C1 changed by 1e-9 relatively: alpha 1.4e-09, nut 3.2e-09, epsilon's step-one residual
+#     8.0e-10, 11 red arms;
+#   the ACMI setup not re-run at the move throws ("its coupling is not attached") before the first pcorr.
+# AND GREEN: the earlier fused order above passes every arm, as a different rounding must.
+# The opening step's per-solve residual, once stated here as open, is inside OpenFOAM's own one-ulp spread
+# (6.6e-06 relatively at that step); nothing on this arm is open.
 #
 # NOT DISCRIMINATED: recomputing the face cells' volumes and centres after the rescale -- the pair's two
 # areas sum to the same face, and the recomputed cells come out bitwise the same on this mesh.

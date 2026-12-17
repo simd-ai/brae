@@ -50,6 +50,12 @@ struct DeviceLduView
     const label* amiNbr = nullptr;
     const scalar* amiW = nullptr;
     const scalar* amiIfc = nullptr;
+    // A JUMP ACROSS THE cyclicAMI PAIR (fixedJumpAMI, uniformJumpAMI), ALREADY SIGNED, one per source face: the owner
+    // side's own jump and, on the other side, the owner's jump AMI-interpolated onto it and negated
+    // (fixedJumpAMIFvPatchField.C:106-134, jumpCyclicAMIFvPatchField.C:126-132). The neighbour value it hands the matrix
+    // is interpolate(psi[nbr]) - jump, and ONLY when the operand is the solution field
+    // (jumpCyclicAMIFvPatchFields.C:67-86), as cycJump. Null = no jump on the pair.
+    const scalar* amiJump = nullptr;
     // The identity of owner/nei's CONTENT, from nextDeviceAddressingId (device_mesh.cuh): what the
     // topology caches (Gauss-Seidel levels, colouring, captured graphs) compare, since the pointer alone
     // is recycled by the pool. Trailing so the brace initialisers above stay valid; 0 = not stamped,

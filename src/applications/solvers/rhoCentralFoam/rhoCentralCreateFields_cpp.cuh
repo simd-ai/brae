@@ -19,8 +19,9 @@ using brae::rhoCentral::State;
 // and T from he. control: the gate's restartIoExtrapolate (rhoCentralState.cuh).
 State createFields(const Case& cs, PatchFields& pf, int control = brae::rhoCentral::controlNone);
 
-// Evaluates every patch of `f` on `internal` (no coupled patch is accepted, so no exchange is posted) and copies
-// the patch values into the flat boundary array, in patch order.
+// Evaluates every patch of `f` on `internal` (no coupling is attached to a cyclic's host patch, so no exchange is
+// posted: the CUDA arm carries the pair, Case::pCoupled) and copies the patch values into the flat boundary array, in
+// patch order, the coupled patches skipped.
 template <typename T>
 inline void evaluatePatches(GeometricField<T>& f, const std::vector<T>& internal, const Case& cs, std::vector<T>& flat)
 {
@@ -30,6 +31,7 @@ inline void evaluatePatches(GeometricField<T>& f, const std::vector<T>& internal
     std::size_t k = 0;
     for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
     {
+        if (cs.coupledPatch(pi)) continue;
         const std::vector<T>& v = f.boundary[pi]->value();
         for (label i = 0; i < cs.patches[pi].size; ++i) flat[k++] = v[i];
     }
@@ -44,8 +46,11 @@ inline void switchInletOutlet(GeometricField<T>& f, const std::vector<scalar>& p
     std::size_t k0 = 0;
     for (std::size_t pi = 0; pi < cs.patches.size(); ++pi)
     {
+        if (cs.coupledPatch(pi)) continue;
         const std::size_t n = static_cast<std::size_t>(cs.patches[pi].size);
-        if (f.boundary[pi]->isInletOutlet())
+        // ...and outletInlet's, pos0(phip) (outletInletFvPatchField.C:114-127), which only p carries here
+        const bool switched = f.boundary[pi]->isInletOutlet() || f.boundary[pi]->bcCategory() == 4;
+        if (switched)
             f.boundary[pi]->updateFromFlux(std::vector<scalar>(phiB.begin() + k0, phiB.begin() + k0 + n));
         k0 += n;
     }

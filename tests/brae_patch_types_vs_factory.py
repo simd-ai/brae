@@ -65,7 +65,10 @@ else:
 
 # CONTROL: a name removed from the table, and a name added without a branch, must each be caught
 victim = t[len(t) // 2]
-removed = src.replace('"%s", ' % victim, '', 1)
+# the name and its comma, wherever it sits in the list: a name that ends a line is followed by `,\n`, not `, `
+a = src.index('inline const std::vector<std::string>& patchFieldTypeNames()')
+b = src.index('return names;', a)
+removed = src[:a] + re.sub(r'"%s",\s*' % re.escape(victim), '', src[a:b], count=1) + src[b:]
 added = src.replace('"zeroGradient",', '"zeroGradient", "notABranchOfTheFactory",', 1)
 for label, mutated in (('a table name removed (%s)' % victim, removed), ('a name added with no branch', added)):
     if mutated == src:

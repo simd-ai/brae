@@ -50,9 +50,9 @@
 // convection scheme on the turbulence scalars other than `Gauss upwind` (what every tutorial of either
 // model names), a nut wall function outside nutk/nutU/nutLowRe (kEpsilon) or other than nutk
 // (kOmegaSST) or on a patch that is not a `wall`, and a ddt scheme other than Euler. Under kOmegaSST
-// also: `density variable` (no tutorial pairs them, so no gate would hold it), F3, decayControl, a
-// wall-function blending other than the default binomial n = 2, wall-function coefficients other than
-// the defaults, and a moving mesh (y is taken once). The device loop runs kEpsilon's device twin,
+// also: `density variable` (no tutorial pairs them, so no gate would hold it), F3, decayControl,
+// wall-function coefficients other than the defaults, and a moving mesh (y is taken once). The wall functions'
+// sublayer blenders are run per face (resolveWallBlender, fv_patch_field.cuh; 2026-12-16). The device loop runs kEpsilon's device twin,
 // device_inter_turbulence.cuh, and refuses kOmegaSST by name.
 #include "cell_wall_dist.cuh"   // CellWallDistCache, and PatchWaveRunner through it
 #include "inter_cn_restart.cuh"
@@ -445,6 +445,13 @@ bool readClosureCnOldTime(
 // the old-old level, so a seed after it arrives one step late.
 void seedClosureCnRestart(
     InterTurbulence& t,
+    const std::vector<FvPatch>& patches);
+
+// The first k, epsilon or omega patch whose update interFoam's device closure makes and the host closure does not
+// (copiedFixedValue and kLowReWallFunction on k, the atmospheric epsilon and omega wall functions), described for a
+// refusal; empty when there is none. The host closure and the host loop refuse such a case by name.
+std::string deviceOnlyTurbulencePatch(
+    const InterTurbulence& t,
     const std::vector<FvPatch>& patches);
 
 void correctInterTurbulence(

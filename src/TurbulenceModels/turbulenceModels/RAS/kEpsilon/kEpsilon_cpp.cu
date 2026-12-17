@@ -478,11 +478,22 @@ void correct(
             // flag is the answer -- see WallFunctionCoeffs::lowRe.
             const bool   lowRe = (wc.lowRe >= 0) ? (wc.lowRe != 0) : co.epsLowRe;
             const bool   resolved = lowRe && (yPlus < yPlusLam);
-            eps0[c] += resolved ? w * 2.0 * kc * nuAtFace(i) / (yw[i] * yw[i])               // epsilonVis
-                                : w * Cmu75 * std::pow(kc, 1.5) / (kappa * yw[i]);           // epsilonLog
-            // ...and the production override is SKIPPED ENTIRELY on a resolved face -- OF's guard is
-            // `if (!lowReCorrection_ || (yPlus > yPlusLam))`, not a scaling of the same term.
-            if (!resolved)
+            // the patch's blender (epsilonWallFunctionFvPatchScalarField.C:236-327): stepwise, its default, as before; any
+            // other blends the two values whatever lowReCorrection says
+            if (wc.blend <= static_cast<int>(WallBlend::Stepwise))
+            {
+                eps0[c] += resolved ? w * 2.0 * kc * nuAtFace(i) / (yw[i] * yw[i])               // epsilonVis
+                                    : w * Cmu75 * std::pow(kc, 1.5) / (kappa * yw[i]);           // epsilonLog
+            }
+            else
+            {
+                const scalar epsVis = 2.0*kc*nuAtFace(i)/(yw[i]*yw[i]);
+                const scalar epsLog = Cmu75*std::pow(kc, 1.5)/(kappa*yw[i]);
+                eps0[c] += w * wallBlendValue(wc.blend, wc.blendN, yPlus, epsVis, epsLog, scalar(0.001), scalar(1));
+            }
+            // ...and the production override is SKIPPED ENTIRELY on a lowReCorrection face at or below yPlusLam -- OF's
+            // guard is `if (!lowReCorrection_ || (yPlus > yPlusLam))` (:338), whatever the blender, not a scaling
+            if (!lowRe || yPlus > yPlusLam)
                 G0[c] += w * (nutw[i] + nuAtFace(i)) * magGradUw * Cmu25 * std::sqrt(kc) / (kappa * yw[i]);
         }
     }
@@ -966,7 +977,8 @@ void correctNutField(
                                      : Uc;
                     const scalar magUp = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
                     const scalar nuF = (comp && comp->nuBnd) ? (*comp->nuBnd)[pi][i] : nu;
-                    nb[i] = nutUWallValue(magUp, yWall[pi][i], nuF, nc.kappa, nc.E, yplLam);
+                    nb[i] = nutUWallBlendedValue(WallBlender{nc.blend, nc.blendN}, magUp, yWall[pi][i], nuF, nc.kappa,
+                                                 nc.E, yplLam);
                 }
                 nutField.boundary[pi]->setValue(nb);
                 continue;
@@ -981,13 +993,15 @@ void correctNutField(
                     // nutkWallFunction's OWN coefficients: the NUT patch's entry, not epsilon's and
                     // not the model's (nutkWallFunctionFvPatchScalarField.C:43-46).
                     const WallFunctionCoeffs& nc = nutField.boundary[pi]->wallCoeffs();
+                    // ...and its blender (nutkWallFunctionFvPatchScalarField.C:86-167)
+                    const WallBlender blend{nc.blend, nc.blendN};
                     if (!(comp && comp->nuBnd))
                         return nutkWallFunction(patches[pi], yWall[pi], k.internal, nu,
-                                                nc.Cmu, nc.kappa, nc.E);
+                                                nc.Cmu, nc.kappa, nc.E, blend);
                     std::vector<scalar> nf(patches[pi].size);
                     for (label i = 0; i < patches[pi].size; ++i) nf[i] = (*comp->nuBnd)[pi][i];
                     return nutkWallFunction(patches[pi], yWall[pi], k.internal, nf,
-                                            nc.Cmu, nc.kappa, nc.E);
+                                            nc.Cmu, nc.kappa, nc.E, blend);
                 }());
             continue;
         }

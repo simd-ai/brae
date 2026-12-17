@@ -12,6 +12,7 @@
 #include "device_pcg.cuh"
 
 #include <cuda_runtime.h>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -50,6 +51,19 @@ __global__ void scaleKernel(int n, scalar s, const scalar* __restrict__ a, scala
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i < n) b[i] = s*a[i];   // gammaMagSf = gamma_f*magSf, gamma_f = linear interpolate(const) = const
+}
+// useImplicit's faces out of e's boundary coefficients before the fold (solveE)
+__global__
+void implicitOutEKernel(
+    int nB,
+    const label* __restrict__ out,
+    scalar* __restrict__ iC,
+    scalar* __restrict__ bC)
+{
+    const int k = blockIdx.x*blockDim.x + threadIdx.x;
+    if (k >= nB || !out[k]) return;
+    iC[k] = 0;
+    bC[k] = 0;
 }
 
 // fvm::ddt - fvc::ddt (already in diag and source) minus fvm::laplacian: diag -= lap.diag (lduMatrix::operator-=),
@@ -121,6 +135,8 @@ __global__ void rhoTimesKernel(int n, const scalar* __restrict__ rho, const scal
 // fvc::snGrad(U) on the patch faces, the patch fields' snGrad(): fixedValue (and inletOutlet on inflow, mixed with
 // valueFraction 1) deltaCoeffs*(U_b - U_c); zeroGradient (inletOutlet on outflow) 0; symmetryPlane, symmetry and slip
 // (basicSymmetryFvPatchField.C snGrad) (transform(I - 2 n n, U_c) - U_c)*(deltaCoeffs/2). Empty faces: 0.
+// A zeroGradient or fixedGradient U face (type 0; inletOutlet on outflow too): snGrad() is the gradient itself
+// (fixedGradientFvPatchField.H:204-207; zeroGradient's Zero), the face's refGrad -- 0 but on a fixedGradient U.
 __global__ void snGradPatchKernel(int nB, const label* __restrict__ isEmpty, const int* __restrict__ kind,
                                   const tensor* __restrict__ R, const tensor* __restrict__ cellT,
                                   const label* __restrict__ bCell,
@@ -129,7 +145,9 @@ __global__ void snGradPatchKernel(int nB, const label* __restrict__ isEmpty, con
                                   const scalar* __restrict__ Ux, const scalar* __restrict__ Uy,
                                   const scalar* __restrict__ Uz, const scalar* __restrict__ UxB,
                                   const scalar* __restrict__ UyB, const scalar* __restrict__ UzB,
-                                  scalar* __restrict__ sx, scalar* __restrict__ sy, scalar* __restrict__ sz)
+                                  scalar* __restrict__ sx, scalar* __restrict__ sy, scalar* __restrict__ sz,
+                                  const scalar* __restrict__ g0, const scalar* __restrict__ g1,
+                                  const scalar* __restrict__ g2)
 {
     const int k = blockIdx.x*blockDim.x + threadIdx.x;
     if (k >= nB) return;
@@ -165,9 +183,11 @@ __global__ void snGradPatchKernel(int nB, const label* __restrict__ isEmpty, con
     // fixedValue: (U_b - U_c)*deltaCoeffs. A mixed U face here is maxwellSlipU's partialSlip (milestone I, the only
     // mixed U face rhoCentralFoam has): its snGrad is (lerp(transform(I - n n, pif), refValue, vf) - pif)*deltaCoeffs,
     // the evaluated U_b's (partialSlipFvPatchField.C:142-157, snGrad)
-    sx[k] = (t0[k] == 1 || t0[k] == 5) ? dc[k]*(UxB[k] - u.x) : scalar(0);
-    sy[k] = (t1[k] == 1 || t1[k] == 5) ? dc[k]*(UyB[k] - u.y) : scalar(0);
-    sz[k] = (t2[k] == 1 || t2[k] == 5) ? dc[k]*(UzB[k] - u.z) : scalar(0);
+    // A plain mixed U face is mixedFvPatchField's snGrad, vf*(refValue - pif)*deltaCoeffs + (1 - vf)*refGrad, the same
+    // number as the evaluated U_b's (U_b - pif)*deltaCoeffs to round-off
+    sx[k] = (t0[k] == 1 || t0[k] == 5) ? dc[k]*(UxB[k] - u.x) : (g0 ? g0[k] : scalar(0));
+    sy[k] = (t1[k] == 1 || t1[k] == 5) ? dc[k]*(UyB[k] - u.y) : (g1 ? g1[k] : scalar(0));
+    sz[k] = (t2[k] == 1 || t2[k] == 5) ? dc[k]*(UzB[k] - u.z) : (g2 ? g2[k] : scalar(0));
 }
 
 // sigmaDotU on one face: (muf*magSf*snGrad(U) + Sf & tauMC_f) & aU. muf*magSf and each product are fields of
@@ -220,24 +240,38 @@ __global__ void sigmaPatchKernel(int nB, scalar mu, const scalar* __restrict__ m
 // outflow) is gradientEnergy (mixedEnergy, valueFraction 0) whose gradient Cpv*snGrad(Tw) + dc*(he(Tw) - he(Tw)) is 0;
 // a transform T (symmetryPlane, symmetry, slip) keeps its type, and transformFvPatchField<scalar> has no gradient
 // coefficients (transformFvPatchFields.C:53-58). The matrix's = -(laplacian's): pGn = -alphaEff*magSf.
+// eGrad (null when no T face has a gradient): gradientEnergy's gradient on a T face of type 0 (zeroGradient,
+// fixedGradient), gradientInternalCoeffs 0 and gradientBoundaryCoeffs the gradient (fixedGradientFvPatchField.C); and
+// mixedEnergy's refGrad on a type-5 face, the (1 - vf)*refGrad of mixedFvPatchField::gradientBoundaryCoeffs.
 __global__ void energyPatchCoeffsKernel(int nB, scalar negAlpha, const scalar* __restrict__ negAlphaB,
                                         const label* __restrict__ isEmpty,
                                         const int* __restrict__ Tconstraint, const label* __restrict__ Ttype,
                                         const scalar* __restrict__ magSf, const scalar* __restrict__ dc,
                                         const scalar* __restrict__ eB, scalar* __restrict__ iC,
                                         scalar* __restrict__ bC, const scalar* __restrict__ vfT,
-                                        const scalar* __restrict__ eRef)
+                                        const scalar* __restrict__ eRef, const scalar* __restrict__ eGrad)
 {
     const int k = blockIdx.x*blockDim.x + threadIdx.x;
     if (k >= nB) return;
-    // mixedEnergy (milestone I, smoluchowskiJumpT's T): valueFraction T's, refValue he(p_b, Twall), refGrad 0;
-    // gradientInternalCoeffs -vf*deltaCoeffs, gradientBoundaryCoeffs vf*deltaCoeffs*refValue + (1 - vf)*0
+    // mixedEnergy (milestone I, smoluchowskiJumpT's T; a plain mixed T): valueFraction T's, refValue he(p_b, refValue),
+    // refGrad Cpv*Tw.refGrad() (0 on smoluchowskiJumpT); gradientInternalCoeffs -vf*deltaCoeffs, gradientBoundaryCoeffs
+    // vf*deltaCoeffs*refValue + (1 - vf)*refGrad (mixedFvPatchField.C), each product rounded alone
     if (eRef && !isEmpty[k] && !Tconstraint[k] && Ttype[k] == 5)
     {
         const scalar pGn = (negAlphaB ? negAlphaB[k] : negAlpha)*magSf[k];
         const scalar w = vfT[k]*dc[k];
         iC[k] = pGn*(-w);
-        bC[k] = -pGn*(w*eRef[k]);
+        if (eGrad)
+            bC[k] = -pGn*(__dmul_rn(w, eRef[k]) + __dmul_rn(1.0 - vfT[k], eGrad[k]));
+        else
+            bC[k] = -pGn*(w*eRef[k]);
+        return;
+    }
+    if (eGrad && !isEmpty[k] && !Tconstraint[k] && Ttype[k] == 0)
+    {
+        const scalar pGn = (negAlphaB ? negAlphaB[k] : negAlpha)*magSf[k];
+        iC[k] = 0;
+        bC[k] = -pGn*eGrad[k];
         return;
     }
     if (isEmpty[k] || Tconstraint[k] || Ttype[k] != 1)
@@ -309,7 +343,319 @@ __global__ void identityPatchKernel(int nB, const label* __restrict__ isEmpty, c
     f[k] = v;
 }
 
+// A COUPLED PAIR'S FACES (a translational cyclic's, both sides, each its own face). OpenFOAM's coupled patch reads the
+// cell across the pair wherever these operators meet it, never the stored patch value: interpolate and dotInterpolate
+// are lerp(patchNeighbourField, patchInternalField, w) (surfaceInterpolationScheme.C:273-299, Scalar.H:326-329), snGrad
+// deltaCoeffs*(patchNeighbourField - patchInternalField) (coupledFvPatchField.C:112-121), the laplacian's coefficients
+// the gradient coefficients -+deltaCoeffs (coupledFvPatchField.C:179-213).
+
+// fvm::laplacian(gamma, psi) on the pair (gaussLaplacianScheme.C, fvmLaplacianUncorrected's coupled branch):
+// pGamma = interpolate(gamma)*magSf, internalCoeffs = -pGamma*dc, boundaryCoeffs = -pGamma*dc. The corrector's matrix
+// is ddt - laplacian: diag[own] += pGamma*dc (fvMatrix::addBoundaryDiag), and the interface coefficient pGamma*dc that
+// GaussSeidel adds as bPrime[own] += coeff*psi[nbr] (GaussSeidelSmoother.C:117-138) and Amul subtracts; brae's matrix
+// view holds it negated (DeviceLduView::cycCoeff, A psi[own] += cycCoeff*psi[nbr]). gammaC null: gamma on every cell
+__global__ void pairLaplacianKernel(
+    int n,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ gammaC,
+    scalar gamma,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ dc,
+    const scalar* __restrict__ magSf,
+    scalar* __restrict__ diag,
+    scalar* __restrict__ negCoeff,
+    const label* __restrict__ ownerRank,
+    int ownerPass)
+{
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    if (ownerRank && ownerRank[j] != ownerPass) return;   // a cell's faces in face order (DeviceCyclic::ifRank)
+    const scalar t = w[j];
+    const scalar gO = gammaC ? gammaC[own[j]] : gamma;
+    const scalar gN = gammaC ? cyclicNbrValue(nbr, gammaC, j) : gamma;
+    const scalar gf = __dmul_rn(1.0 - t, gN) + __dmul_rn(t, gO);
+    const scalar c = __dmul_rn(__dmul_rn(gf, magSf[j]), dc[j]);
+    negCoeff[j] = -c;
+    atomicAdd(&diag[own[j]], c);
+}
+
+// a vector jump cyclic's jump in U's implicit solve: fvMatrix::solveSegregated adds the coupled patches' boundary source
+// bouCoeffs*patchNeighbourField(), U_nbr - jump (fvMatrixSolve.C:155, fvMatrix.C:205-216), then takes the interface's
+// bouCoeffs*U_nbr off it again (fvMatrixSolve.C:186-213), whose vector specialisation never applies the jump
+// (jumpCyclicFvPatchFields.C:100-159): the source keeps -bouCoeffs*jump. negCoeff the pair's -bouCoeffs
+// (pairLaplacianKernel), jump signed per face of the pair
+__global__ void pairJumpSourceKernel(
+    int n,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ negCoeff,
+    const scalar* __restrict__ jump,
+    const scalar* __restrict__ x,
+    scalar* __restrict__ b,
+    const label* __restrict__ ownerRank,
+    int ownerPass)
+{
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    if (ownerRank && ownerRank[j] != ownerPass) return;   // a cell's faces in face order (DeviceCyclic::ifRank)
+    const scalar c = -negCoeff[j];
+    const scalar xn = cyclicNbrValue(nbr, x, j);
+    const label o = own[j];
+    b[o] = b[o] + c*(xn - jump[j]);
+    b[o] = b[o] - c*xn;
+}
+
+// Sf & lerp(T_nbr, T_own, w) on the pair's faces, T packed [q*nC + c] (dotInterpSfKernel's layout and products)
+__global__ void pairSfDotTensorKernel(
+    int n,
+    int nC,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ Sfx,
+    const scalar* __restrict__ Sfy,
+    const scalar* __restrict__ Sfz,
+    const scalar* __restrict__ T,
+    scalar* __restrict__ fx,
+    scalar* __restrict__ fy,
+    scalar* __restrict__ fz)
+{
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    const label P = own[j];
+    const scalar l = w[j];
+    const scalar onet = 1.0 - l;
+    scalar t[9];
+    for (int q = 0; q < 9; ++q)
+    {
+        t[q] = __dmul_rn(onet, cyclicNbrValue(nbr, T + q*nC, j)) + __dmul_rn(l, T[q*nC + P]);   // VectorSpace lerp
+    }
+    const scalar sx = Sfx[j], sy = Sfy[j], sz = Sfz[j];
+    fx[j] = __dmul_rn(sx, t[0]) + __dmul_rn(sy, t[3]) + __dmul_rn(sz, t[6]);
+    fy[j] = __dmul_rn(sx, t[1]) + __dmul_rn(sy, t[4]) + __dmul_rn(sz, t[7]);
+    fz[j] = __dmul_rn(sx, t[2]) + __dmul_rn(sy, t[5]) + __dmul_rn(sz, t[8]);
+}
+
+// surfaceIntegrate's coupled patches (fvcSurfaceIntegrate.C:63-75): each pair face's value to its own cell, over V.
+// Added to the div the other faces gave, already over V
+__global__ void pairDivAddKernel(
+    int nC,
+    const label* __restrict__ cStart,
+    const label* __restrict__ cPerm,
+    const scalar* __restrict__ f,
+    const scalar* __restrict__ V,
+    scalar* __restrict__ d)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= nC) return;
+    const int q0 = cStart[c], q1 = cStart[c + 1];
+    if (q0 == q1) return;
+    scalar s = 0;
+    for (int q = q0; q < q1; ++q) s += f[cPerm[q]];
+    d[c] = d[c] + s/V[c];
+}
+
+// the corrected scheme's explicit part on a pair face, correctedSnGrad's fullGradCorrection (correctedSnGrad.C:56-80):
+// nonOrthCorrectionVectors & linear interpolate(grad(psi)), the interpolate on the pair lerp(grad_nbr, grad_own, w)
+__device__ __forceinline__ scalar pairGradCorrection(
+    const CyclicNbr& nbr,
+    int j,
+    int o,
+    scalar t,
+    scalar cx,
+    scalar cy,
+    scalar cz,
+    const scalar* __restrict__ gx,
+    const scalar* __restrict__ gy,
+    const scalar* __restrict__ gz)
+{
+    const scalar onet = 1.0 - t;
+    const scalar fx = __dmul_rn(onet, cyclicNbrValue(nbr, gx, j)) + __dmul_rn(t, gx[o]);
+    const scalar fy = __dmul_rn(onet, cyclicNbrValue(nbr, gy, j)) + __dmul_rn(t, gy[o]);
+    const scalar fz = __dmul_rn(onet, cyclicNbrValue(nbr, gz, j)) + __dmul_rn(t, gz[o]);
+    return cx*fx + cy*fy + cz*fz;
+}
+
+struct PairGrads   // grad(U_k) (or grad(e) in slot 0) on the cells, the pair's terms in them
+{
+    const scalar* x[3];
+    const scalar* y[3];
+    const scalar* z[3];
+};
+
+// - fvm::laplacian's explicit part on the pair's faces (gaussLaplacianSchemes.C:35-90: fvm.source() -=
+// V*fvc::div(gammaMagSf*correction(vf))): gammaMagSf*(corrVec & lerp(grad)) a face, its sum over the owner's pair faces
+// taken off the owner as the other faces' are (lapCorr_, pairSumSubtractKernel)
+__global__ void pairCorrFluxKernel(
+    int n,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ gammaC,
+    scalar gamma,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ cvx,
+    const scalar* __restrict__ cvy,
+    const scalar* __restrict__ cvz,
+    const scalar* __restrict__ gx,
+    const scalar* __restrict__ gy,
+    const scalar* __restrict__ gz,
+    scalar* __restrict__ out)
+{
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    const label o = own[j];
+    const scalar t = w[j];
+    const scalar gO = gammaC ? gammaC[o] : gamma;
+    const scalar gN = gammaC ? cyclicNbrValue(nbr, gammaC, j) : gamma;
+    const scalar gms = __dmul_rn(__dmul_rn(1.0 - t, gN) + __dmul_rn(t, gO), magSf[j]);
+    out[j] = __dmul_rn(gms, pairGradCorrection(nbr, j, o, t, cvx[j], cvy[j], cvz[j], gx, gy, gz));
+}
+
+// sigmaDotU on the pair's faces: (interpolate(muEff)*magSf*snGrad(U) + Sf & tauMC_f) & (a_pos*U_pos + a_neg*U_neg),
+// rhoCentralFoam.C:246-253; snGrad the coupled patch's dc*(U_nbr - U_own) (coupledFvPatchField.C:112-121) plus, on a
+// non-orthogonal pair (G set), correctedSnGrad's correction; muEff's interpolate the lerp of the cells
+__global__ void pairSigmaKernel(
+    int n,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ dc,
+    const scalar* __restrict__ magSf,
+    const scalar* __restrict__ cvx,
+    const scalar* __restrict__ cvy,
+    const scalar* __restrict__ cvz,
+    const scalar* __restrict__ muC,
+    const scalar* __restrict__ Ux,
+    const scalar* __restrict__ Uy,
+    const scalar* __restrict__ Uz,
+    PairGrads G,
+    bool corrected,
+    const scalar* __restrict__ d0,
+    const scalar* __restrict__ d1,
+    const scalar* __restrict__ d2,
+    const scalar* __restrict__ a0,
+    const scalar* __restrict__ a1,
+    const scalar* __restrict__ a2,
+    const scalar* __restrict__ jx,
+    const scalar* __restrict__ jy,
+    const scalar* __restrict__ jz,
+    scalar* __restrict__ out)
+{
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    const label o = own[j];
+    const scalar t = w[j];
+    const scalar muf = __dmul_rn(1.0 - t, cyclicNbrValue(nbr, muC, j)) + __dmul_rn(t, muC[o]);
+    const scalar* U[3] = {Ux, Uy, Uz};
+    const scalar* J[3] = {jx, jy, jz};
+    scalar sn[3];
+    for (int k = 0; k < 3; ++k)
+    {
+        // a swirlFanVelocity pair's neighbour value is U_nbr - jump (jumpCyclicFvPatchField::patchNeighbourField)
+        const scalar pnf = J[k] ? cyclicNbrValue(nbr, U[k], j) - J[k][j] : cyclicNbrValue(nbr, U[k], j);
+        sn[k] = dc[j]*(pnf - U[k][o]);
+        if (corrected) sn[k] = sn[k] + pairGradCorrection(nbr, j, o, t, cvx[j], cvy[j], cvz[j], G.x[k], G.y[k], G.z[k]);
+    }
+    scalar d[3];
+    if (d0)
+    {
+        d[0] = d0[j];
+        d[1] = d1[j];
+        d[2] = d2[j];
+    }
+    out[j] = sigmaFace(__dmul_rn(muf, magSf[j]), sn[0], sn[1], sn[2], d0 ? d : nullptr, a0[j], a1[j], a2[j]);
+}
+
+// a per-face flux of the pair taken off each face's own cell, unscaled: lapCorr_ holds -V*fvc::div(ffc), the owner's
+// faces subtracted (lapCorrGatherKernel, device_fvm.cu:441-470), and a pair face's flux leaves its owner. Added with
+// the other sign it moved U at the AMI row's inlet corner by -1.95 times OpenFOAM's own correction there (job 6806748;
+// fvc::div(gammaMagSf*correction(U)) dumped from OpenFOAM's solver at step 1)
+__global__ void pairSumSubtractKernel(
+    int nC,
+    const label* __restrict__ cStart,
+    const label* __restrict__ cPerm,
+    const scalar* __restrict__ f,
+    scalar* __restrict__ d)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= nC) return;
+    const int q0 = cStart[c];
+    const int q1 = cStart[c + 1];
+    if (q0 == q1) return;
+    scalar s = 0;
+    for (int q = q0; q < q1; ++q)
+    {
+        s += f[cPerm[q]];
+    }
+    d[c] = d[c] - s;
+}
+
 } // namespace
+
+// gaussGrad's coupled patches (gaussGrad.C:80-105): Sf*lerp(psi_nbr, psi_own, w) of each pair face to its own cell, the
+// shared pair term (added over V, after the other faces' sum)
+void ViscousCorrectors::addPairGrad(int nFields, const DeviceBuffer<scalar>* const* vol, DeviceBuffer<scalar>* gx,
+                                    DeviceBuffer<scalar>* gy, DeviceBuffer<scalar>* gz, const DeviceBuffer<scalar>* jump)
+{
+    if (!pair_) return;
+    for (int i = 0; i < nFields; ++i) deviceCyclicAddGrad(*pair_, *vol[i], dm_.V, gx[i], gy[i], gz[i], jump);
+}
+
+void ViscousCorrectors::addPairGradU(const DeviceBuffer<scalar>* const* vol)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        addPairGrad(1, &vol[i], &gx_[i], &gy_[i], &gz_[i], uJump_[i]);
+    }
+}
+
+// THE FAIL-PROOF BRAE_CONTROL_RCF_PAIR_NO_DIFFUSION=1: the laplacians' pair coefficients dropped, the pair's faces an
+// adiabatic, shear-free wall to U's and e's implicit correctors
+void ViscousCorrectors::addPairLaplacian(const DeviceBuffer<scalar>* gammaC, scalar gamma, DeviceBuffer<scalar>& diag,
+                                         DeviceBuffer<scalar>& negCoeff)
+{
+    if (!pair_) return;
+    static const bool noDiffusion = std::getenv("BRAE_CONTROL_RCF_PAIR_NO_DIFFUSION") != nullptr;
+    negCoeff.resize(pair_->n);
+    if (noDiffusion)
+    {
+        cudaCheck(cudaMemsetAsync(negCoeff.data(), 0, pair_->n*sizeof(scalar), cudaStreamPerThread), "pair laplacian");
+        return;
+    }
+    for (int pass = 0; pass < pair_->ownerPasses(); ++pass)
+        pairLaplacianKernel<<<blocksFor(pair_->n), kTPB>>>(pair_->n, pair_->ownCell.data(), pair_->nbr(),
+                                                           gammaC ? gammaC->data() : nullptr, gamma,
+                                                           pair_->weights.data(), pair_->deltaCoeffs.data(),
+                                                           pair_->magSf.data(), diag.data(), negCoeff.data(),
+                                                           pair_->ownerRank(), pair_->ownerPass(pass));
+    cudaCheck(cudaGetLastError(), "pair laplacian");
+}
+
+void ViscousCorrectors::addPairDiv(const DeviceBuffer<scalar>& faceValues, DeviceBuffer<scalar>& div)
+{
+    if (!pair_) return;
+    pairDivAddKernel<<<blocksFor(nC_), kTPB>>>(nC_, pair_->ifCellStart.data(), pair_->ifPerm.data(), faceValues.data(),
+                                               dm_.V.data(), div.data());
+    cudaCheck(cudaGetLastError(), "pair div");
+}
+
+void ViscousCorrectors::addPairCorr(const DeviceBuffer<scalar>* gammaC, scalar gamma, const DeviceBuffer<scalar>& gx,
+                                    const DeviceBuffer<scalar>& gy, const DeviceBuffer<scalar>& gz,
+                                    DeviceBuffer<scalar>& lapCorr)
+{
+    if (!pair_ || !pairNonOrth_) return;
+    pairFfc_.resize(pair_->n);
+    pairCorrFluxKernel<<<blocksFor(pair_->n), kTPB>>>(pair_->n, pair_->ownCell.data(), pair_->nbr(),
+                                                      gammaC ? gammaC->data() : nullptr, gamma, pair_->weights.data(),
+                                                      pair_->magSf.data(), pair_->corrVecX.data(),
+                                                      pair_->corrVecY.data(), pair_->corrVecZ.data(), gx.data(),
+                                                      gy.data(), gz.data(), pairFfc_.data());
+    pairSumSubtractKernel<<<blocksFor(nC_), kTPB>>>(nC_, pair_->ifCellStart.data(), pair_->ifPerm.data(),
+                                                    pairFfc_.data(), lapCorr.data());
+    cudaCheck(cudaGetLastError(), "pair laplacian correction");
+}
 
 // a laplacian of a cell-varying gamma (sutherland): gamma_f = linear interpolate (OpenFOAM's form), gammaMagSf =
 // gamma_f*magSf, upper = nonOrthDeltaCoeffs*gammaMagSf, diag = negSumDiag; the corrector's off-diagonal -upper
@@ -390,10 +736,16 @@ void ViscousCorrectors::foldAccount() const
     accPending_.clear();
 }
 
-ViscousCorrectors::ViscousCorrectors(const Case& cs, const DeviceMesh& dm, int control)
-    : cs_(cs), dm_(dm), control_(control), nC_(cs.nC), nIF_(cs.nIF), nB_(cs.nB)
+ViscousCorrectors::ViscousCorrectors(const Case& cs, const DeviceMesh& dm, int control, const DeviceCyclic* pair)
+    : pair_(pair), cs_(cs), dm_(dm), control_(control), nC_(cs.nC), nIF_(cs.nIF), nB_(cs.nB)
 {
     for (int k = 0; k < 3; ++k) valid_[k] = cs.sd.valid(k);
+    // the pair reaches U's and e's Gauss-Seidel sweeps through the host smoother's interface (hostSweep: the coupled
+    // term on the right-hand side at the top of each sweep, GaussSeidelSmoother.C:117-138). The device sweep
+    // (BRAE_GS_HOST_SMOOTHER=0, deviceSymGaussSeidelSweepExact) carries no interface, so that arm is refused
+    if (pair_ && !deviceGaussSeidelUsesHostSmoother())
+        throw std::runtime_error("brae rhoCentralFoam: a coupled pair with BRAE_GS_HOST_SMOOTHER=0. The device "
+                                 "Gauss-Seidel sweep carries no pair interface; the host smoother (the default) does.");
     mu_ = cs.gas.mu;
     alphaEff_ = gasAlphaEff(cs.gas);
     // the wedge faces' cellT = faceT & faceT (wedgePolyPatch.C:127-128), for their snGrad (milestone H)
@@ -429,6 +781,48 @@ ViscousCorrectors::ViscousCorrectors(const Case& cs, const DeviceMesh& dm, int c
     uKind_.copyFrom(cs.bUTransform);
     uR_.copyFrom(cs.bUR);
     bCell_.copyFrom(cs.bCell);
+    // useImplicit on turbulentTemperatureRadCoupledMixed (ThermalPatch::useImplicit, thermal_patch_fields.cuh has
+    // OpenFOAM's chain): on this single-region solver the assembly adds no face, so the patch's faces leave e's boundary
+    // diagonal and source at its solve (fvScalarMatrix.C:189-214, fvMatrix.C:122-221); the corrector has no relax.
+    // MEASURED, local OpenFOAM v2412 on the bc_rows rcf fixture at step 200: 1.736e-02 from useImplicit false with both
+    // sides implicit (p internal), 3.179e-02 with the master alone (T on the master).
+    // CONTROL BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF=1: the faces kept in the matrix, useImplicit false's form
+    {
+        static const bool implicitOff = std::getenv("BRAE_CONTROL_USE_IMPLICIT_ASSEMBLY_OFF") != nullptr;
+        std::vector<label> out(static_cast<std::size_t>(nB_), 0);
+        bool any = false;
+        for (const auto& tp : cs.thermal)
+        {
+            if (!tp.useImplicit || implicitOff)
+            {
+                continue;
+            }
+            if (tp.bndOffset < 0 || tp.bndOffset + tp.nFaces > nB_)
+            {
+                throw std::runtime_error("brae rhoCentralFoam: T patch '" + tp.name + "' useImplicit: its faces ["
+                                         + std::to_string(tp.bndOffset) + ", "
+                                         + std::to_string(tp.bndOffset + tp.nFaces) + ") are not among the "
+                                         + std::to_string(nB_) + " boundary faces.");
+            }
+            any = true;
+            for (label i = 0; i < tp.nFaces; ++i)
+            {
+                out[static_cast<std::size_t>(tp.bndOffset + i)] = 1;
+            }
+        }
+        // ...beside a coupled pair: OpenFOAM's assembled solve re-creates the pair's interface on the assembly
+        // (fvMatrix.C:477-552), a jump cyclic's jump not carried over, which this port does not carry and no gate holds
+        if (any && pair_)
+        {
+            throw std::runtime_error("brae rhoCentralFoam: a T patch sets useImplicit on a mesh with a coupled pair: "
+                                     "OpenFOAM's assembled e solve re-creates the pair's interface on the assembly "
+                                     "(fvMatrix.C:477-552), which this port does not carry; refused.");
+        }
+        if (any)
+        {
+            implicitOutE_.copyFrom(out);
+        }
+    }
     cudaCheck(cudaDeviceSynchronize(), "viscous setup");
 }
 
@@ -444,6 +838,16 @@ void ViscousCorrectors::geometry()
         const std::vector<scalar> cx = dm_.corrVecX.host(), cy = dm_.corrVecY.host(), cz = dm_.corrVecZ.host();
         for (std::size_t f = 0; f < cx.size() && !nonOrth_; ++f)
             nonOrth_ = (cx[f] != 0 || cy[f] != 0 || cz[f] != 0);
+    }
+    // ...and on the pair's own faces (an AMI side's delta is not its face normal where the two sides are faceted
+    // differently): their explicit parts are formed there too (pairCorrFluxKernel, pairSigmaKernel)
+    pairNonOrth_ = false;
+    if (pair_)
+    {
+        const std::vector<scalar> cx = pair_->corrVecX.host(), cy = pair_->corrVecY.host(), cz = pair_->corrVecZ.host();
+        for (std::size_t j = 0; j < cx.size() && !pairNonOrth_; ++j)
+            pairNonOrth_ = (cx[j] != 0 || cy[j] != 0 || cz[j] != 0);
+        nonOrth_ = nonOrth_ || pairNonOrth_;
     }
     muC_.copyFrom(std::vector<scalar>(nC_, mu_));
     muB_.copyFrom(std::vector<scalar>(nB_, mu_));
@@ -517,6 +921,7 @@ void ViscousCorrectors::beginStep(const DeviceFields& F, const DeviceVectorBound
     const DeviceBuffer<scalar>* vol[3] = {&F.Ux, &F.Uy, &F.Uz};
     const DeviceBuffer<scalar>* bv[3] = {&F.UxB, &F.UyB, &F.UzB};
     deviceGaussGradFused(dm_, 3, vol, bv, gx_, gy_, gz_);
+    addPairGradU(vol);
     for (int i = 0; i < 3; ++i)
     {
         copySlice(gradU_, 0*3 + i, nC_, gx_[i]);
@@ -526,10 +931,34 @@ void ViscousCorrectors::beginStep(const DeviceFields& F, const DeviceVectorBound
     deviceBoundaryGradU(dm_, dbU, F.Ux, F.Uy, F.Uz, gradU_, gradB_, bv);
     deviceScaledDev2T(nC_, gradU_, muC_, tauC_);
     deviceScaledDev2T(nB_, gradB_, muB_, tauB_);
+    formTauFluxes();
+}
+
+// The opening baffles moved the areas of their walls and pairs at :232 (rhoCentralStep.cu, updateActiveBaffles), after
+// :221's tauMC and before the two reads of it that take the mesh's Sf: fvc::div(tauMC) at :241 and
+// fvc::dotInterpolate(mesh.Sf(), tauMC) at :252. tauMC is kept; its face field is formed again on the new areas
+void ViscousCorrectors::areasChanged()
+{
+    formTauFluxes();
+}
+
+void ViscousCorrectors::formTauFluxes()
+{
     // fvc::div(tauMC) (Gauss linear: surfaceIntegrate(dotInterpolate(Sf, tauMC))) and sigmaDotU's Sf & tauMC_f: the
     // same face field, from the same tauMC
     deviceDotInterpolateSf(dm_, tauC_, tauB_, dTau_, dTauB_);
     for (int k = 0; k < 3; ++k) deviceDiv(dm_, dTau_[k], dTauB_[k], divTau_[k]);
+    if (pair_)   // the pair's faces: Sf & lerp(tauMC_nbr, tauMC_own, w), into fvc::div(tauMC) and kept for sigmaDotU
+    {
+        for (int k = 0; k < 3; ++k) tauPair_[k].resize(pair_->n);
+        pairSfDotTensorKernel<<<blocksFor(pair_->n), kTPB>>>(pair_->n, nC_, pair_->ownCell.data(), pair_->nbr(),
+                                                             pair_->weights.data(), pair_->Sfx.data(),
+                                                             pair_->Sfy.data(), pair_->Sfz.data(), tauC_.data(),
+                                                             tauPair_[0].data(), tauPair_[1].data(),
+                                                             tauPair_[2].data());
+        cudaCheck(cudaGetLastError(), "Sf & tauMC on the pair");
+        for (int k = 0; k < 3; ++k) addPairDiv(tauPair_[k], divTau_[k]);
+    }
 }
 
 // thermo.mu(), cells and patch faces: mu(T) of the T the fields hold (hePsiThermo::calculate)
@@ -558,6 +987,7 @@ void ViscousCorrectors::solveU(DeviceFields& F, DeviceVectorBoundary& dbU, scala
         const DeviceBuffer<scalar>* vol[3] = {&F.Ux, &F.Uy, &F.Uz};
         const DeviceBuffer<scalar>* bv[3] = {&F.UxB, &F.UyB, &F.UzB};
         deviceGaussGradFused(dm_, 3, vol, bv, gx_, gy_, gz_);
+        addPairGradU(vol);
     }
     const bool tau = (control_ != controlNoTauMC);
     GSFusedComponent comps[3];
@@ -588,6 +1018,7 @@ void ViscousCorrectors::solveU(DeviceFields& F, DeviceVectorBoundary& dbU, scala
         {
             deviceLaplacianCorrFlux(dm_, muF_, gx_[k], gy_[k], gz_[k], ffc_);
             deviceFaceDivSource(dm_, ffc_, lapCorr_);
+            addPairCorr(&muC_, mu_, gx_[k], gy_[k], gz_[k], lapCorr_);
             corr = lapCorr_.data();
         }
         diagM_.resize(nC_);
@@ -598,7 +1029,24 @@ void ViscousCorrectors::solveU(DeviceFields& F, DeviceVectorBoundary& dbU, scala
         deviceBCLaplacianCoeffsFace(dbU.comp[k], negMuB_, iC_[k], bC_[k]);
         if (wedge_) deviceWedgeLaplacianBC(dbU, k, negMuB_, F.Ux, F.Uy, F.Uz, bC_[k]);
         deviceFold(dm_, diagM_, src_[k], iC_[k], bC_[k], diagC_[k], b_[k]);
-        A_[k] = deviceLduView(dm_, diagC_[k], negUpperU_, negUpperU_);
+        if (pair_)   // the pair's coefficients, one gamma (muEff) for the three components: cycU_ the same each time
+        {
+            addPairLaplacian(&muC_, mu_, diagC_[k], cycU_);
+            if (uJump_[k])   // a swirlFanVelocity pair: its jump in the source, not in the interface
+            {
+                for (int pass = 0; pass < pair_->ownerPasses(); ++pass)
+                    pairJumpSourceKernel<<<blocksFor(pair_->n), kTPB>>>(pair_->n, pair_->ownCell.data(), pair_->nbr(),
+                                                                        cycU_.data(), uJump_[k]->data(),
+                                                                        U[k]->data(), b_[k].data(),
+                                                                        pair_->ownerRank(), pair_->ownerPass(pass));
+                cudaCheck(cudaGetLastError(), "U's jump in the pair's source");
+            }
+            A_[k] = deviceLduViewPair(dm_, diagC_[k], negUpperU_, negUpperU_, *pair_, nullptr, &cycU_);
+        }
+        else
+        {
+            A_[k] = deviceLduView(dm_, diagC_[k], negUpperU_, negUpperU_);
+        }
         deviceNormFactorInto(A_[k], *U[k], b_[k], ones_, dnf_[k]);
         comps[n] = {&A_[k], &b_[k], U[k], 1.0, dnf_[k].data()};
         solved[n++] = k;
@@ -646,6 +1094,7 @@ const DeviceBuffer<scalar>& ViscousCorrectors::divSigmaDotU(const DeviceFields& 
     {
         const DeviceBuffer<scalar>* bv[3] = {&F.UxB, &F.UyB, &F.UzB};
         deviceGaussGradFused(dm_, 3, U, bv, gx_, gy_, gz_);
+        addPairGradU(U);
     }
     for (int k = 0; k < 3; ++k)
         deviceSnGradInternal(dm_, *U[k], snG_[k], /*nonOrth=*/true, nonOrth_ ? &gx_[k] : nullptr,
@@ -658,7 +1107,10 @@ const DeviceBuffer<scalar>& ViscousCorrectors::divSigmaDotU(const DeviceFields& 
                                                     dbU.comp[0].bcType.data(), dbU.comp[1].bcType.data(),
                                                     dbU.comp[2].bcType.data(), F.Ux.data(), F.Uy.data(),
                                                     F.Uz.data(), F.UxB.data(), F.UyB.data(), F.UzB.data(),
-                                                    snGB_[0].data(), snGB_[1].data(), snGB_[2].data());
+                                                    snGB_[0].data(), snGB_[1].data(), snGB_[2].data(),
+                                                    dbU.comp[0].refGrad.size() ? dbU.comp[0].refGrad.data() : nullptr,
+                                                    dbU.comp[1].refGrad.size() ? dbU.comp[1].refGrad.data() : nullptr,
+                                                    dbU.comp[2].refGrad.size() ? dbU.comp[2].refGrad.data() : nullptr);
         cudaCheck(cudaGetLastError(), "snGrad(U) patches");
     }
     const bool tau = (control_ != controlNoTauMC);
@@ -684,6 +1136,26 @@ const DeviceBuffer<scalar>& ViscousCorrectors::divSigmaDotU(const DeviceFields& 
         cudaCheck(cudaGetLastError(), "sigmaDotU patches");
     }
     deviceDiv(dm_, sigma_, sigmaB_, divSigma_);
+    if (pair_)
+    {
+        sigmaPair_.resize(pair_->n);
+        PairGrads G{{gx_[0].data(), gx_[1].data(), gx_[2].data()}, {gy_[0].data(), gy_[1].data(), gy_[2].data()},
+                    {gz_[0].data(), gz_[1].data(), gz_[2].data()}};
+        pairSigmaKernel<<<blocksFor(pair_->n), kTPB>>>(pair_->n, pair_->ownCell.data(), pair_->nbr(),
+                                                       pair_->weights.data(), pair_->deltaCoeffs.data(),
+                                                       pair_->magSf.data(), pair_->corrVecX.data(),
+                                                       pair_->corrVecY.data(), pair_->corrVecZ.data(), muC_.data(),
+                                                       F.Ux.data(), F.Uy.data(), F.Uz.data(), G, pairNonOrth_,
+                                                       tau ? tauPair_[0].data() : nullptr,
+                                                       tau ? tauPair_[1].data() : nullptr,
+                                                       tau ? tauPair_[2].data() : nullptr, X.aUxC.data(),
+                                                       X.aUyC.data(), X.aUzC.data(),
+                                                       uJump_[0] ? uJump_[0]->data() : nullptr,
+                                                       uJump_[1] ? uJump_[1]->data() : nullptr,
+                                                       uJump_[2] ? uJump_[2]->data() : nullptr, sigmaPair_.data());
+        cudaCheck(cudaGetLastError(), "sigmaDotU on the pair");
+        addPairDiv(sigmaPair_, divSigma_);
+    }
     return divSigma_;
 }
 
@@ -726,8 +1198,10 @@ void ViscousCorrectors::solveE(DeviceFields& F, const DeviceBoundary& dbT, scala
         const DeviceBuffer<scalar>* vol[1] = {&F.e};
         const DeviceBuffer<scalar>* bv[1] = {&F.eB};
         deviceGaussGradFused(dm_, 1, vol, bv, &ge_[0], &ge_[1], &ge_[2]);
+        addPairGrad(1, vol, &ge_[0], &ge_[1], &ge_[2], eJump_);
         deviceLaplacianCorrFlux(dm_, alphaF_, ge_[0], ge_[1], ge_[2], ffc_);
         deviceFaceDivSource(dm_, ffc_, lapCorr_);
+        addPairCorr(sutherland_ ? &alphaC_ : nullptr, alphaEff_, ge_[0], ge_[1], ge_[2], lapCorr_);
         corr = lapCorr_.data();
     }
     diagE_.resize(nC_);
@@ -743,11 +1217,33 @@ void ViscousCorrectors::solveE(DeviceFields& F, const DeviceBoundary& dbT, scala
                                                           dbT.bcType.data(), dbT.magSf.data(), dbT.deltaCoeffs.data(),
                                                           F.eB.data(), iCe_.data(), bCe_.data(),
                                                           dbT.valueFraction.size() ? dbT.valueFraction.data() : nullptr,
-                                                          eRef_ ? eRef_->data() : nullptr);
+                                                          eRef_ ? eRef_->data() : nullptr,
+                                                          eGrad_ ? eGrad_->data() : nullptr);
         cudaCheck(cudaGetLastError(), "e patch coefficients");
     }
+    // useImplicit's faces out of the diagonal and source the fold adds, as addBoundaryDiag and addBoundarySource leave
+    // them (the constructor has why); account() and boundaryInflow() then read the matrix the solve had
+    if (implicitOutE_.size())
+    {
+        implicitOutEKernel<<<blocksFor(nB_), kTPB>>>(
+            nB_,
+            implicitOutE_.data(),
+            iCe_.data(),
+            bCe_.data());
+        cudaCheck(cudaGetLastError(), "useImplicit faces out of e");
+    }
     deviceFold(dm_, diagE_, srcE_, iCe_, bCe_, diagCE_, bE_);
-    AE_ = deviceLduView(dm_, diagCE_, negUpperE_, negUpperE_);
+    if (pair_)
+    {
+        addPairLaplacian(sutherland_ ? &alphaC_ : nullptr, alphaEff_, diagCE_, cycE_);
+        // e's energyJump: subtracted from the neighbour where the operand is e itself (DeviceLduView::cycJump)
+        AE_ = deviceLduViewPair(dm_, diagCE_, negUpperE_, negUpperE_, *pair_, eJump_ ? eJump_->data() : nullptr,
+                                &cycE_);
+    }
+    else
+    {
+        AE_ = deviceLduView(dm_, diagCE_, negUpperE_, negUpperE_);
+    }
     deviceNormFactorInto(AE_, F.e, bE_, ones_, dnfE_);
     GSFusedComponent comp{&AE_, &bE_, &F.e, 1.0, dnfE_.data()};
     DeviceSolverPerf perf;

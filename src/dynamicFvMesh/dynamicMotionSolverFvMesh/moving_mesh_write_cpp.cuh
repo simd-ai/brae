@@ -6,6 +6,7 @@
 // `uniform` (Field::writeEntry). Moved here unchanged from rhoCentralFoam.cu's writeMotion.
 #include "cf_types.cuh"
 #include "fv_patch.cuh"
+#include "interpolation_table_cpp.cuh"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -30,6 +31,48 @@ inline void list(std::ostream& os, const char* key, const std::vector<scalar>& v
     os << key << "nonuniform List<scalar> \n" << v.size() << "\n(\n";
     for (scalar x : v) os << x << '\n';
     os << ")\n;\n";
+}
+
+inline void vectorValue(
+    std::ostream& os,
+    const vector& v)
+{
+    os << '(' << v.x << ' ' << v.y << ' ' << v.z << ')';
+}
+
+// Field<vector>::writeEntry: `uniform (x y z)` when every entry is equal, else the list
+inline void vectorList(
+    std::ostream& os,
+    const std::string& key,
+    const std::vector<vector>& v)
+{
+    bool same = !v.empty();
+    for (const vector& x : v)
+    {
+        same = same && x.x == v.front().x && x.y == v.front().y && x.z == v.front().z;
+    }
+    if (same)
+    {
+        os << key << "uniform ";
+        vectorValue(os, v.front());
+        os << ";\n";
+        return;
+    }
+    os << key << "nonuniform List<vector> \n" << v.size() << "\n(\n";
+    for (const vector& x : v)
+    {
+        vectorValue(os, x);
+        os << '\n';
+    }
+    os << ")\n;\n";
+}
+
+// `keyword` padded as Ostream::writeKeyword pads it: to column 16, at least one space, under an 8-space indent
+inline std::string key(const std::string& k)
+{
+    std::string s = "        " + k;
+    s += std::string(k.size() < 15 ? 16 - k.size() : 1, ' ');
+    return s;
 }
 
 } // namespace movingMeshWrite
@@ -96,6 +139,14 @@ inline void writeVelocityComponentMotion(
                 os << "        value           uniform " << pp.value << ";\n";
                 if (pp.typeName == "uniformFixedValue")
                     os << "        uniformValue    constant " << pp.value << ";\n";
+                // interpolationTable::write after the value (timeVaryingUniformFixedValuePointPatchField.C:124-131,
+                // interpolationTable.C:160-168): the file as given, the bounding, and readerType only were it not
+                // openFoam, the one reader ported
+                if (pp.table)
+                {
+                    os << "        file            \"" << pp.table->fileName() << "\";\n";
+                    os << "        outOfBounds     " << repeatableBoundingName(pp.table->bounding()) << ";\n";
+                }
             }
             os << "    }\n";
         }

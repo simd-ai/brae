@@ -40,11 +40,15 @@
 # does by the same figure at the same cell; before #205 brae's restart equalled its continuous run and missed OpenFOAM's
 # restart by that 6.911e-04 (GB10, ee839c51). R1 holds:
 #   - brae's restart against OpenFOAM's restart at 0.003, every entry of p U k omega nut phi within BOUND but nut's inlet,
-#     which is reported on its own line: OpenFOAM's restart moves nut's inlet value 4.852e-06 from its continuous run and
-#     brae's restart does not, with or without the fresh-face rule. OPEN, and the same at ee839c51, so not a V1 change;
+#     which is judged on its own line, within BOUND too: OpenFOAM's restart moves nut's inlet value 4.852e-06 from its
+#     continuous run, because validate()'s correctNut takes fvc::grad(U) with the inlet's pressureInletOutletVelocity
+#     snGrad() from the constructor's valueFraction 0 (pressureInletOutletVelocityFvPatchVectorField.C:95-96,
+#     directionMixedFvPatchField.C:139-153, gaussGrad.C:157-167), not the last update's. brae's restart did not (OPEN until
+#     fix/bc-startup-value: 4.852e-06 off OpenFOAM's restart); with UbReadSn_ it does (2.958e-10, Arrhenius 6705016);
 #   - the round trip within RBOUND (total_bc_roundtrip_vs_openfoam's), restarted = continuous at 0.003 with the restarted
-#     step under BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1, which gives that step the continuous run's snGrad: it measures what the
-#     restart restores (the fields, phi, the stored inletOutlet state) as R1 did before #205;
+#     step under BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 and BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1, which give that step the
+#     continuous run's snGrad in F1 and in validate()'s nut: it measures what the restart restores (the fields, phi, the
+#     stored inletOutlet state) as R1 did before #205 (4.852e-06 with the first alone, Arrhenius 6705016);
 #   - the premise, OpenFOAM's restart not equal to its continuous run (beyond RBOUND); brae's own difference is reported.
 # Controls, each must go red on the entry it guards:
 #   BRAE_CONTROL_TURB_SWITCH_AT_MOMENTUM=1     S1 and A1: k and omega switched at the momentum assembly
@@ -56,6 +60,8 @@
 #                                               with BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 as the round trip it guards (RBOUND)
 #   BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1         R1: the restarted step's F1 reads the coefficients' snGrad on the faces a
 #                                               restart rebuilt, against OpenFOAM's restart (every entry but nut's inlet)
+#   BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1     R1: validate()'s nut on the inlet from the value as read, against
+#                                               OpenFOAM's restart (nut's inlet)
 # MEASURED (Arrhenius, one GH200, OpenFOAM v2412 serial, 2026-11-26): worst entry over steps 1-3
 #   before (develop 524e7dea, job 5805061): S1 k inlet 1.8e+05 at step 1 (zeroGradient 0.2 against OpenFOAM's 1.1e-06),
 #     outlet1 nut 9.0, omega 0.91, k 0.34; with every k and omega inlet and outlet fixed 9.1e-08, so the closure itself
@@ -251,14 +257,15 @@ ofrun "$W/R1-ofrs" || { echo "FAIL: OpenFOAM R1 restarted"; tail -5 "$W/R1-ofrs/
 setkey "$W/R1-rs" endTime 0.002
 brrun "$W/R1-rs" || { echo "FAIL: brae R1 to 0.002"; tail -5 "$W/R1-rs/log"; exit 1; }
 cp -r "$W/R1-rs" "$W/R1-ctl"
+cp -r "$W/R1-rs" "$W/R1-sn"
 setkey "$W/R1-rs" endTime 0.003
 setkey "$W/R1-rs" startFrom latestTime
 cp -r "$W/R1-rs" "$W/R1-fr"
 brrun "$W/R1-rs" || { echo "FAIL: brae R1 restarted"; tail -5 "$W/R1-rs/log"; exit 1; }
-brrun "$W/R1-fr" BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 || { echo "FAIL: brae R1 restarted, fresh-face snGrad control"; tail -5 "$W/R1-fr/log"; exit 1; }
+brrun "$W/R1-fr" BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1 || { echo "FAIL: brae R1 restarted, fresh-face snGrad control"; tail -5 "$W/R1-fr/log"; exit 1; }
 judge R1 "$TIMES" "steps 1-3 (continuous)"
 maxcmp() { python3 "$CMP" "$1" "$2" 0.003 $FIELDS phi | awk '/^MAX/{print $2, $4, $5}'; }
-# the worst entry at 0.003 but nut's inlet, R1's OPEN gap (the header), which nutin reports on its own
+# the worst entry at 0.003 but nut's inlet, which nutin judges on its own (the header)
 butnut()
 {
     python3 "$CMP" "$1" "$2" 0.003 $FIELDS phi | awk '
@@ -286,7 +293,13 @@ else
 fi
 ni=$(nutin "$W/R1-ofrs" "$W/R1-rs")
 no=$(nutin "$W/R1-of" "$W/R1-ofrs")
-say "R1: nut's inlet at 0.003, restarted against OpenFOAM's restart rel $ni (OpenFOAM's restart moves it $no; OPEN)" INFO
+if [ "$BOUND" = report ]; then
+    say "R1: nut's inlet at 0.003, restarted against OpenFOAM's restart rel $ni (OpenFOAM's restart moves it $no; report only)" INFO
+else
+    python3 -c "import sys; sys.exit(0 if '$ni' and float('$ni') <= float('$BOUND') else 1)" \
+        && say "R1: nut's inlet at 0.003, restarted = OpenFOAM's restart within $BOUND (rel $ni; OpenFOAM's restart moves it $no)" PASS \
+        || say "R1: nut's inlet at 0.003, restarted = OpenFOAM's restart within $BOUND (rel ${ni:-none}; OpenFOAM's restart moves it $no)" FAIL
+fi
 python3 "$CMP" "$W/R1-br" "$W/R1-fr" 0.003 $FIELDS phi > "$W/R1.rst"
 mr=$(awk '/^MAX/{print $2}' "$W/R1.rst")
 python3 -c "import sys; sys.exit(0 if float('$mr') <= float('$RBOUND') else 1)" \
@@ -318,7 +331,7 @@ control BRAE_CONTROL_SST_DES_COEFFS_RAS_NAME=1 D2 0.001 omega inlet
 # run, on RBOUND
 setkey "$W/R1-ctl" endTime 0.003
 setkey "$W/R1-ctl" startFrom latestTime
-brrun "$W/R1-ctl" BRAE_IO_STORED=0 BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 || { say "control BRAE_IO_STORED=0: brae ran" FAIL; }
+brrun "$W/R1-ctl" BRAE_IO_STORED=0 BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1 BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1 || { say "control BRAE_IO_STORED=0: brae ran" FAIL; }
 mc=$(python3 "$CMP" "$W/R1-br" "$W/R1-ctl" 0.003 $FIELDS | awk '/^MAX/{print $2}')
 python3 -c "import sys; sys.exit(0 if float('$mc') > float('$RBOUND') else 1)" \
     && say "control BRAE_IO_STORED=0: R1 restarted vs continuous goes red (rel $mc)" PASS \
@@ -328,6 +341,14 @@ read -r mf ff ef <<< "$(butnut "$W/R1-ofrs" "$W/R1-fr")"
 python3 -c "import sys; sys.exit(0 if float('$mf') > float('$CB') else 1)" \
     && say "control BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1: R1 restarted vs OpenFOAM's restart goes red (rel $mf, $ff $ef)" PASS \
     || say "control BRAE_CONTROL_SST_F1_FRESH_SNGRAD=1: R1 restarted vs OpenFOAM's restart goes red (rel $mf, $ff $ef)" FAIL
+# BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1 on the restarted step: nut's inlet against OpenFOAM's restart, on the bound
+setkey "$W/R1-sn" endTime 0.003
+setkey "$W/R1-sn" startFrom latestTime
+brrun "$W/R1-sn" BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1 || { say "control BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1: brae ran" FAIL; }
+ns=$(nutin "$W/R1-ofrs" "$W/R1-sn")
+python3 -c "import sys; sys.exit(0 if '$ns' and float('$ns') > float('$CB') else 1)" \
+    && say "control BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1: R1 nut inlet vs OpenFOAM's restart goes red (rel $ns)" PASS \
+    || say "control BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1: R1 nut inlet vs OpenFOAM's restart goes red (rel ${ns:-none})" FAIL
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

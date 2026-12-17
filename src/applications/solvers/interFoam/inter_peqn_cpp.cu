@@ -1,6 +1,7 @@
 // interFoam's pressure corrector -- see inter_peqn_cpp.cuh for the provenance and for the four things
 // in it that are interFoam's own.
 #include "inter_peqn_cpp.cuh"
+#include "inter_freestream_cpp.cuh"
 #include "fvc_reconstruct_cpp.cuh"
 #include "inter_set_rdeltat_cpp.cuh"   // interpolateRDeltaT: localEuler's face rDeltaT
 #include <cmath>
@@ -302,7 +303,7 @@ void ddtCorr(const DdtCorrInput&           in,
     {
         if (U.boundary[pi]->fixesValue()) continue;       // already zero, and stays zero
         const FvPatch& q = patches[pi];
-        if (q.type == "cyclicAMI") continue;
+        if (q.type == "cyclicAMI" || q.type == "cyclicPeriodicAMI") continue;
         for (label i = 0; i < q.size; ++i)
         {
             const bool havePatch = in.UOldBnd && pi < in.UOldBnd->size()
@@ -349,6 +350,94 @@ const std::vector<scalar>& namedPatchFlux(
     throw std::runtime_error(
         "brae interFoam: patch `" + patchName + "` names the flux `" + fluxName + "`. interFoam has "
         "`phi` and `rhoPhi`; OpenFOAM would look the named field up and stop when there is none.");
+}
+
+
+void updateScaledProfilePatches(
+    GeometricField<vector>& U,
+    const std::vector<std::vector<scalar>>& rhoBnd,
+    const std::vector<FvPatch>& patches)
+{
+    auto cellsOf = [&](std::size_t pi)
+    {
+        const FvPatch& q = patches[pi];
+        std::vector<vector> pif(static_cast<std::size_t>(q.size));
+        for (label i = 0; i < q.size; ++i)
+        {
+            pif[static_cast<std::size_t>(i)] = U.internal[q.faceCells[i]];
+        }
+        return pif;
+    };
+    // the matched outlets after the others: each reads its inlet patch's value after the inlet's own updateCoeffs
+    // (matchedFlowRateOutletVelocityFvPatchVectorField.C:163-166)
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (std::size_t pi = 0; pi < patches.size() && pi < U.boundary.size(); ++pi)
+        {
+            auto* sp = dynamic_cast<ScaledProfileVelocityPatchField*>(U.boundary[pi].get());
+            if (!sp || (sp->kind() == ScaledProfileKind::MatchedOutlet) != (pass == 1))
+            {
+                continue;
+            }
+            // interFoam registers `rho`, the mixture's (createFields.H), so a mass rate takes its patch values
+            if (sp->mass() && (pi >= rhoBnd.size() || rhoBnd[pi].size() != static_cast<std::size_t>(patches[pi].size)))
+            {
+                throw std::runtime_error("brae interFoam: the flow-rate velocity patch `" + patches[pi].name
+                                         + "` reached its update before rho's patch values were set");
+            }
+            static const std::vector<scalar> none;
+            const std::vector<scalar>& rhoB = sp->mass() ? rhoBnd[pi] : none;
+            scalar rate = sp->rate();
+            if (sp->kind() == ScaledProfileKind::MatchedOutlet)
+            {
+                std::size_t qi = patches.size();
+                for (std::size_t q = 0; q < patches.size(); ++q)
+                {
+                    if (patches[q].name == sp->inletPatch())
+                    {
+                        qi = q;
+                    }
+                }
+                if (qi == patches.size())
+                {
+                    throw std::runtime_error("brae interFoam: matchedFlowRateOutletVelocity on patch `" + patches[pi].name
+                                             + "` names inletPatch `" + sp->inletPatch() + "`, which this mesh does "
+                                             "not have (matchedFlowRateOutletVelocityFvPatchVectorField.C:199-204)");
+                }
+                const FvPatch& in = patches[qi];
+                const std::vector<vector>& Uin = U.boundary[qi]->value();
+                rate = 0;
+                for (label i = 0; i < in.size; ++i)
+                {
+                    const vector Sf = in.nf[i]*in.magSf[i];
+                    const scalar rho = sp->mass() ? rhoBnd[qi][static_cast<std::size_t>(i)] : scalar(1);
+                    rate -= rho*(Sf.x*Uin[i].x + Sf.y*Uin[i].y + Sf.z*Uin[i].z);
+                }
+            }
+            sp->updateFromCells(cellsOf(pi), rhoB, rate);
+        }
+    }
+}
+
+
+void assignPatchesFromCellsWhileUpdated(
+    GeometricField<vector>& U,
+    const std::vector<FvPatch>& patches)
+{
+    for (std::size_t pi = 0; pi < patches.size() && pi < U.boundary.size(); ++pi)
+    {
+        const FvPatch& q = patches[pi];
+        if (q.coupled || q.type == "empty")
+        {
+            continue;
+        }
+        std::vector<vector> pif(static_cast<std::size_t>(q.size));
+        for (label i = 0; i < q.size; ++i)
+        {
+            pif[static_cast<std::size_t>(i)] = U.internal[q.faceCells[i]];
+        }
+        U.boundary[pi]->assignFromCellsWhileUpdated(pif);
+    }
 }
 
 
@@ -410,6 +499,9 @@ void updatePressurePatchesFromVelocity(
     const std::vector<std::vector<scalar>>* rhoBnd,
     const std::vector<FvPatch>& patches)
 {
+    // freestreamPressure's updateCoeffs in the same constructor: its valueFraction from U's patch values
+    // (inter_freestream_cpp.cuh)
+    updateFreestreamValueFraction(p_rgh.boundary, U, patches);
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         // bcCategory 7 is totalPressure, the one p_rgh patch type here that reads the velocity
@@ -425,6 +517,64 @@ void updatePressurePatchesFromVelocity(
                 "form and wrong by the density.");
         }
         p_rgh.boundary[pi]->updateFromPatchVelocity(U.boundary[pi]->value(), {}, (*rhoBnd)[pi]);
+    }
+}
+
+void updatePressureFamilyState(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<FvPatch>& patches)
+{
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        auto* sp = dynamic_cast<SyringePressurePatchField*>(p_rgh.boundary[pi].get());
+        auto* pp = dynamic_cast<PlenumPressurePatchField*>(p_rgh.boundary[pi].get());
+        if (!sp && !pp)
+        {
+            continue;
+        }
+        if (phi.boundary.size() <= pi)
+        {
+            throw std::runtime_error("brae interFoam pEqn: p_rgh patch '" + patches[pi].name + "' is a "
+                                     "syringePressure or plenumPressure, and phi has no values on it.");
+        }
+        if (sp)
+        {
+            sp->advance(phi.boundary[pi], false);
+        }
+        if (pp)
+        {
+            pp->advance(phi.boundary[pi], U.boundary[pi]->value(), false);
+        }
+    }
+}
+
+void updatePrghFamily(
+    GeometricField<scalar>& p_rgh,
+    const GeometricField<vector>& U,
+    const SurfaceScalarField& phi,
+    const std::vector<std::vector<scalar>>* rhoBnd,
+    const vector* gravity,
+    scalar ghRef,
+    const std::vector<FvPatch>& patches)
+{
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        if (!p_rgh.boundary[pi]->isPrghPressureFamily())
+        {
+            continue;
+        }
+        const std::size_t n = static_cast<std::size_t>(patches[pi].size);
+        if (!gravity || !rhoBnd || rhoBnd->size() <= pi || (*rhoBnd)[pi].size() != n || phi.boundary.size() <= pi)
+        {
+            throw std::runtime_error("brae interFoam pEqn: p_rgh patch '" + patches[pi].name + "' is a prghPressure, "
+                                     "prghTotalPressure, alphaFixedPressure or phaseHydrostaticPressure, which reads g, "
+                                     "rho's patch values and phi on the patch, and the pressure corrector was handed "
+                                     "none (PressureStepInput::gravity, ::rhoBnd).");
+        }
+        p_rgh.boundary[pi]->updatePrghPressure((*rhoBnd)[pi], phi.boundary[pi], U.boundary[pi]->value(), *gravity,
+                                               ghRef);
     }
 }
 
@@ -630,7 +780,8 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
     {
         const FvPatch& q = patches[pi];
         HbyAb[pi].resize(static_cast<std::size_t>(q.size));
-        const bool takeU = !U.boundary[pi]->assignable();
+        // ...and not on a fixedFluxExtrapolatedPressure p_rgh patch (constrainHbyA.C:56-67, constrainHbyATakesU)
+        const bool takeU = constrainHbyATakesU(*U.boundary[pi], *p_rgh.boundary[pi]);
         const std::vector<vector>& ub = U.boundary[pi]->value();
         for (label i = 0; i < q.size; ++i)
             HbyAb[pi][i] = takeU ? ub[i] : HbyA[q.faceCells[i]];
@@ -916,6 +1067,8 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
     {
         // the fvMatrix constructor's updateCoeffs -- see updatePressurePatchesFromVelocity
         updatePressurePatchesFromVelocity(p_rgh, U, in.rhoBnd, patches);
+        updatePressureFamilyState(p_rgh, U, phi, patches);
+        updatePrghFamily(p_rgh, U, phi, in.rhoBnd, in.gravity, in.ghRef, patches);
         // porousBafflePressure::updateCoeffs, which fvMatrix's constructor runs at THIS assembly: the
         // owner's jump from phi as it stands -- the last corrector's, not phiHbyA -- and from the
         // stored patch values of the laminar nu and of rho; the other side takes the owner's
@@ -930,6 +1083,20 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
             const std::vector<scalar> jump = p_rgh.boundary[pi]->porousBaffleJump(
                 namedPatchFlux(p_rgh.boundary[pi]->fluxName(), pi, patches[pi].name, phi, in.rhoPhi),
                 (*in.nuBnd)[pi], (*in.rhoBnd)[pi]);
+            p_rgh.boundary[pi]->setOwnerJump(jump);
+            p_rgh.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(jump);
+        }
+        // ...and uniformJump's, its table at the step's time (uniformJumpFvPatchField.C:111-125)
+        updateUniformJumps(p_rgh.boundary, patches);
+        // ...and a fan's, its curve at the owner's flux as it stands (fanFvPatchFields.C:44-161, a volumetric phi: no rho,
+        // and no rho on the jump, which is the table's in p_rgh's units). CONTROL BRAE_CONTROL_FAN_JUMP_IGNORED=1: none
+        static const bool fanIgnored = std::getenv("BRAE_CONTROL_FAN_JUMP_IGNORED") != nullptr;
+        for (std::size_t pi = 0; pi < patches.size() && !fanIgnored; ++pi)
+        {
+            const FanCurve* fc = p_rgh.boundary[pi]->fanCurve();
+            if (!patches[pi].owner || !fc || !p_rgh.boundary[pi]->coupled()) continue;
+            const std::vector<scalar> jump = fc->jump(
+                patches[pi], namedPatchFlux("phi", pi, patches[pi].name, phi, in.rhoPhi));
             p_rgh.boundary[pi]->setOwnerJump(jump);
             p_rgh.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(jump);
         }
@@ -1134,6 +1301,12 @@ void pressureCorrector(GeometricField<scalar>&      p_rgh,
             if (in.uUpdateCoeffsFromCells && (!in.uPatchesUpdatedAtEntry || in.controlIgnoreUpdatedLag))
             {
                 in.uUpdateCoeffsFromCells();
+            }
+            // ...and the assignment `U = HbyA + ...` made above, which a fixedValue class overriding operator= keeps
+            // through the evaluate of a patch still updated() (fvPatchField::assignFromCellsWhileUpdated)
+            if (in.uPatchesUpdatedAtEntry)
+            {
+                assignPatchesFromCellsWhileUpdated(U, patches);
             }
             U.evaluateBoundary();
 

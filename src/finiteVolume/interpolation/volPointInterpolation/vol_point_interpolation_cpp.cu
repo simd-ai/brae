@@ -30,7 +30,8 @@ void VolPointInterpolation::makeWeights(
         if (isCoupledInterfaceType(p.type))
         {
             throw std::runtime_error(
-                "brae volPointInterpolation: patch `" + p.name + "` is " + p.type + ". A coupled patch "
+                "brae volPointInterpolation: patch `" + p.name + "` is " + (p.meshType.empty() ? p.type : p.meshType)
+                + ". A coupled patch "
                 "sums its points' weights across the coupling (syncUntransformedData) and a separated one "
                 "adds a normalisation; neither is ported.");
         }

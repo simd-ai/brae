@@ -38,6 +38,7 @@
 #include "forces.cuh"               // wallForces + forceCoeffs (shared with gpuSimpleFoam)
 #include "device_simple_foam.cuh"
 #include "coded_bc_setup.cuh"       // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuSimpleFoam)
+#include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam)
 #include "acmi_area_scaling.cuh"
 #include "solid_body_motion.cuh"
 #include "time_instances.cuh"   // findInstance: a solid body's points0 file, refused by name
@@ -297,7 +298,10 @@ try
     readRelaxationFactors(fvSolution, ctl);
 
     // ---- mesh + start fields ----
-    PrimitiveMesh m; m.read(caseDir + "/constant/polyMesh");
+    PrimitiveMesh m;
+    m.read(caseDir + "/constant/polyMesh");
+    // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
+    m.runMappedWallsAsWalls();
     // constant/polyMesh's points: a solid body's points0 (points0MotionSolver), whatever time the run starts from
     const std::vector<vector> constantPoints = m.points();
     // a gradient this driver takes that resolves to leastSquares: fitted where DeviceSimpleSolver fits it, on a mesh with
@@ -319,7 +323,17 @@ try
     // buildPatches on a mesh without one.
     FvGeometry g;
     std::vector<FvPatch> fvpBuilt;
-    { std::vector<AMIInterface> amisInit; buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime); }
+    // a laminar Stokes case takes a cyclicACMI: buildPatches' refusal is about the k/epsilon transport (laminarStokesCase)
+    bool laminarACMI = true;
+    if (std::filesystem::exists(caseDir + "/constant/turbulenceProperties"))
+    {
+        const FoamDict turbPropsACMI = readDict(caseDir + "/constant/turbulenceProperties");
+        laminarACMI = laminarStokesCase(&turbPropsACMI);
+    }
+    {
+        std::vector<AMIInterface> amisInit;
+        buildGeometryPatchesAndAMI(m, g, fvpBuilt, amisInit, startTime, laminarACMI);
+    }
     // not const: a moving mesh rebuilds the patches' geometry in place after every move (rebuildMovedPatches below), and the
     // patch fields hold references to these elements
     std::vector<FvPatch> fvp = std::move(fvpBuilt);
@@ -340,7 +354,7 @@ try
         {
             return;
         }
-        const std::vector<FvPatch> rebuilt = buildPatches(m, g);
+        const std::vector<FvPatch> rebuilt = buildPatches(m, g, false, laminarACMI);
         if (rebuilt.size() != fvp.size())
         {
             throw std::runtime_error("brae: the patch list changed size under a point motion.");
@@ -566,16 +580,59 @@ try
     // Info's precision: Time sets IOstream::defaultPrecision from writePrecision (Time.C readDict), so OpenFOAM's log lines
     // carry the case's digits
     const int logPrec = std::max(1, controlDict.intOr("writePrecision", 6));
+    // exprFixedValue / exprMixed: this driver evaluates them at every update (setupExprBCs below), so the factory builds
+    // them
+    patchExpressionsEvaluated() = true;
+    // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at the
+    // step's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
+    timeVaryingMappedTableFields() = {"U"};
+    // ...and a freestream U patch whose freestreamBC is one with a time table: DeviceSimpleSolver re-evaluates it into the
+    // refValue at the same updates (updateTimeVaryingMappedU)
+    freestreamBCTableFields() = {"U"};
+    // ...and the volScalarFields OpenFOAM's pimpleFoam registers, for flowRateInletVelocity's and
+    // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the row
+    // fixture (kOmegaSST), at every update of U's patches (a codedFixedValue printing
+    // db().sortedNames("volScalarField"))
+    registeredScalarFields() = {"(1|A(U))", "k", "k_0", "nu", "nut", "omega", "omega_0", "p"};
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
     refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
-    GeometricField<vector> U = buildField<vector>(UFd, fvp, nC); U.evaluateBoundary();
-    // a timeVaryingMappedFixedValue patch with a `value` holds it until U's first update (DeviceSimpleSolver::applyMappedStart):
-    // createPhi's flux below reads it, as OpenFOAM's does
+    // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), and so are fixedShearStress's
+    // value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU),
+    // rotatingPressureInletOutletVelocity's directionMixed value from its refValue (deviceUpdatePressureInletOutletVelocity),
+    // and pressurePIDControlInletVelocity's controller (updatePIDControlU),
+    // so the factory is told this driver builds them
+    // ...and swirlFanVelocity's jump (updateSwirlJump), on a static mesh: on a moving one Uf's face values cross the pair
+    // without it (device_simple_foam.cu, the Uf face values), which is not carried
+    const bool swirlCarried = !(meshMotion.active || vclMotion.active);
+    GeometricField<vector> U = [&]()
+    {
+        // ...and the opening baffles (updateActiveBaffles; DeviceSimpleSolver::moveMesh refuses them on a moving mesh)
+        GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress | carriesFluxCorrectedVelocity
+                                   | carriesRotatingPiov | carriesPressurePIDControl
+                                   | (swirlCarried ? carriesSwirlFanVelocity : 0u) | carriesActiveBaffle);
+        return buildField<vector>(UFd, fvp, nC);
+    }();
+    U.evaluateBoundary();
+    // a timeVaryingMappedFixedValue, uniformNormalFixedValue or rotatingWallVelocity patch with a `value` holds it until U's
+    // first update (DeviceSimpleSolver::applyMappedStart): createPhi's flux below reads it, as OpenFOAM's does
     startMappedFromValue<vector>(U.boundary);
-    const FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    FieldData<scalar> pFd = readField<scalar>(fieldDir + "/p");
+    // a `table` uniformValue under uniformFixedValue on p, set at every pressure assembly (DeviceSimpleSolver::PTable)
+    std::vector<DeviceSimpleSolver::PTable> pTables = DeviceSimpleSolver::takePTables(pFd, fvp, startTime);
     refuseFrozenExpressionBC(pFd, "p", "gpuPimpleFoam");   // frozen_bc_guard.cuh
     refuseUseImplicit(pFd, "p", "gpuPimpleFoam");
-    GeometricField<scalar> p = buildField<scalar>(pFd, fvp, nC); p.evaluateBoundary();
+    // rotatingTotalPressure's rotation, syringePressure's and plenumPressure's state on p are carried by DeviceSimpleSolver
+    // (updateTotalPressure, updatePressureFamilyState), so the factory is told this driver builds them
+    GeometricField<scalar> p = [&]()
+    {
+        // ...and fixedJump, uniformJump and porousBafflePressure on a cyclic pair, whose jump DeviceSimpleSolver carries
+        // as a fan's (computeFanJump); p is kinematic, where totalPressure never reads psi (carriesKinematicPressure)
+        PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
+                                    | carriesJumpCyclic | carriesKinematicPressure,
+                                    startTime);
+        return buildField<scalar>(pFd, fvp, nC);
+    }();
+    p.evaluateBoundary();
     startMappedFromValue<scalar>(p.boundary);   // ...and p's, until the first pressure assembly
     // THE PRESSURE REFERENCE, which this driver never set. pimpleFoam/createFields.H:34-36 runs
     // setRefCell(p, pimple.dict(), pRefCell, pRefValue) and pEqn.H:13-16,46 then drives adjustPhi and
@@ -625,7 +682,16 @@ try
     else
         phi = fvc::flux(U, m, g, fvp);
 
-    TurbulenceFields tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U);
+    // kLowReWallFunction, the atmospheric epsilon/omega wall functions and nutTabulatedWallFunction: DeviceSimpleSolver
+    // sets them (updateKLowReWall, DeviceWallData::wfAtmZ0, deviceBoundaryNutTabulated), so the factory builds them here;
+    // it carries nutkRoughWallFunction's history too (applyNutkRoughWall), so selectNutWall takes that one
+    TurbulenceFields tf;
+    {
+        WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough
+                                        | carriesWallBlending);
+        tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U, nullptr, false,
+                                  /*copiedKMaintained=*/true);
+    }
     startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
     startMappedFromValue<scalar>(tf.eps.boundary);
 
@@ -753,6 +819,8 @@ try
     DeviceSimpleSolver solver(m, g, fvp, U, p, phi, ctl,
                               (ctl.turbulent && !ctl.les) ? &tf.k : nullptr, (ctl.turbulent && !ctl.sa && !ctl.les) ? &tf.eps : nullptr,
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
+    // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
+    solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
     solver.setDdtCorr(ddtCorrOn);
 
     // Maxwell viscoelastic stress: sigma is a TRANSPORTED symmTensor field with its own initial
@@ -920,6 +988,7 @@ try
     // measured on pimpleFoam/RAS/TJunction as inlet p FALLING 9.32 -> 8.62 where the table asks
     // for 13.09 -> 15.11, i.e. a case that runs and silently ignores the prescribed ramp.
     solver.setTimeVaryingP0(DeviceSimpleSolver::collectTimeVaryingP0(pFd, fvp));
+    solver.setPTables(std::move(pTables));
     // fanPressure: the curve lives in the case (often an external file), so it is read here rather than in
     // the field parser, which has no case directory. Empty for every case that has no fan patch.
     {
@@ -931,7 +1000,7 @@ try
     }
     {
         std::vector<DeviceSimpleSolver::FixedMean> fm =
-            collectFixedMean(fieldDir, fvp, {"U", "k", "epsilon", "omega", "nuTilda", "nut"});
+            collectFixedMean(fieldDir, fvp, {"k", "epsilon", "omega", "nuTilda", "nut"});   // U's: updateFixedMeanU
         if (!fm.empty()) std::printf("  fixedMean: %zu pressure patch(es)\n", fm.size());
         solver.setFixedMean(std::move(fm));
     }
@@ -957,6 +1026,36 @@ try
         const std::string advDdt = ddtSchemeFor(caseDir, advDdtDefault ? "default" : "U");
         solver.setAdvectiveDdtScheme(advDdt);
         std::printf("  advective U patch(es): ddt scheme `%s` (the entry `U` looks up)\n", advDdt.c_str());
+    }
+    // uniformDensityHydrostaticPressure and rotatingTotalPressure p patches: the device holds the values (the rotation)
+    // the classes formed on the face centres the mesh starts with, where OpenFOAM's updateCoeffs reads patch().Cf() as it
+    // moves (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142, rotatingTotalPressureFvPatchScalarField.C:
+    // 108-119). Refused by name on a moving mesh
+    if (meshMotion.active || vclMotion.active)
+    {
+        for (const auto& b : p.boundary)
+        {
+            if (dynamic_cast<const UniformDensityHydrostaticPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae: a uniformDensityHydrostaticPressure p patch on a moving mesh is not ported "
+                                         "(its values are formed once, on the face centres the mesh starts with).");
+            }
+            if (dynamic_cast<const RotatingTotalPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae: a rotatingTotalPressure p patch on a moving mesh is not ported (its "
+                                         "rotation is formed on the face centres the mesh starts with).");
+            }
+            // ...and syringePressure's and plenumPressure's state, integrated from phi's patch values, which on a moving
+            // mesh are the flux relative to the faces (fvc::makeRelative) at one point of the step and absolute at
+            // another: not verified, refused by name
+            if (dynamic_cast<const SyringePressurePatchField*>(b.get())
+                || dynamic_cast<const PlenumPressurePatchField*>(b.get()))
+            {
+                throw std::runtime_error("brae: a syringePressure or plenumPressure p patch on a moving mesh is not "
+                                         "ported (its state is integrated from phi, whose relative form on a moving mesh "
+                                         "is not verified here).");
+            }
+        }
     }
     // turbulentDigitalFilterInlet U patches: FSM's correlation coefficients follow deltaT under adjustTimeStep; the digital
     // filter's do not, which OpenFOAM's constructor warns about and runs (turbulentDigitalFilterInletFvPatchField.C:277-283).
@@ -1068,7 +1167,14 @@ try
             if (present("U_0"))
             {
                 const FieldData<vector> U0d = readField<vector>(fieldDir + "/U_0");
-                GeometricField<vector> U0f = buildField<vector>(U0d, fvp, nC);
+                // U_0 carries U's patch types, fixedMeanOutletInlet's among them (U's own build above)
+                GeometricField<vector> U0f = [&]()
+                {
+                    GenericUpdateScope carried(carriesFixedMeanOutletInlet | carriesFixedShearStress
+                                               | carriesFluxCorrectedVelocity | carriesRotatingPiov | carriesPressurePIDControl
+                                               | (swirlCarried ? carriesSwirlFanVelocity : 0u) | carriesActiveBaffle);
+                    return buildField<vector>(U0d, fvp, nC);
+                }();
                 r.U0 = U0f.internal;
                 // ...and its patch values, which the old-old level is at the first restarted step: on every face under
                 // backward and CrankNicolson (their fvc::ddtCorr), else on an advective patch. They are what OpenFOAM's constructors leave: a
@@ -1130,6 +1236,8 @@ try
             }
             if (turbLevels && present(turbName + "_0"))
             {
+                // k_0 carries k's patch types, copiedFixedValue's among them (readTurbulenceFields)
+                GenericUpdateScope carried(carriesCopiedFixedValue);
                 r.k0 = buildField<scalar>(readField<scalar>(fieldDir + "/" + turbName + "_0"), fvp, nC).internal;
                 read += " " + turbName + "_0";
             }
@@ -1306,6 +1414,7 @@ try
     // codedFixedValue / codedMixed on U / p / turbulence scalars -> NVRTC device kernel per coded patch (compiled once;
     // applied each step in the momentum predictor). Runs fully on the GPU -- no host-side per-step BC evaluation.
     setupCodedBCs(solver, fieldDir, fvp, ctl, secondName, "gpuPimpleFoam");
+    setupExprBCs(solver, fieldDir, fvp, ctl, secondName, "gpuPimpleFoam");
 
     std::printf("gpuPimpleFoam: deltaT=%g endTime=%g ddt=%s nOuterCorrectors=%d nCorrectors=%d nNonOrth=%d nu=%g "
                 "turbulence=%s nCells=%d\n\n",
@@ -1362,12 +1471,25 @@ try
         const std::string mpPath = fieldDir + "/" + vclMotion.fieldName;
         if (!std::filesystem::exists(mpPath) && !std::filesystem::exists(mpPath + ".gz"))
             throw std::runtime_error(
-                "brae: velocityComponentLaplacian needs the point-motion field '" + vclMotion.fieldName +
+                std::string("brae: ") + (vclMotion.vectorForm ? "velocityLaplacian" : "velocityComponentLaplacian") +
+                " needs the point-motion field '" + vclMotion.fieldName +
                 "' in " + fieldDir + " -- it carries the prescribed wall motion, which is the whole "
                 "boundary condition of the motion equation.");
-        const FieldData<scalar> pmFd = readField<scalar>(mpPath);
-        cellMotionU = buildCellMotionField(pmFd, fvp, nC);
-        vclConstraints = pointMotionConstraints(m, fvp, pmFd);
+        // the driver's own copy's state, built for its control arm only: its builders refuse every point condition but
+        // fixedValue, uniformFixedValue, slip/symmetry/zeroGradient and empty by name, which stopped the shared solver's
+        // timeVaryingUniformFixedValue and zeroFixedValue before it ran (tests/bc_rows/rows_point.py)
+        static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
+        if (ownMotion && vclMotion.vectorForm)
+        {
+            throw std::runtime_error("brae: BRAE_CONTROL_VCL_MOTION_OWN runs the driver's own velocityComponentLaplacian, "
+                                     "which has no vector form; velocityLaplacian runs the shared port alone.");
+        }
+        if (ownMotion)
+        {
+            const FieldData<scalar> pmFd = readField<scalar>(mpPath);
+            cellMotionU = buildCellMotionField(pmFd, fvp, nC);
+            vclConstraints = pointMotionConstraints(m, fvp, pmFd);
+        }
         vpi.build(m, g, fvp);
         // The motion itself is the shared port of OpenFOAM's solver (fvMotionSolver/.../componentVelocity/laplacian, gated
         // against OpenFOAM on movingCone by tests/rho_central_moving_vs_openfoam.sh): cellMotionU<c> solved with the case's
@@ -1378,14 +1500,20 @@ try
         // with the driver's copy the moved points were 9.4e-09 from OpenFOAM's after the first step (it moves 5e-06) and
         // meshPhi 1.9e-03 of its scale; with this one 1.7e-18 and 2.1e-13 (Arrhenius 6036789); see
         // tests/pimple_moving_mesh_motion_vs_openfoam.sh. CONTROL BRAE_CONTROL_VCL_MOTION_OWN=1: the driver's own copy, as before.
-        static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
         if (!ownMotion)
         {
             vclSolver = std::make_unique<PimpleVclMotion>(caseDir, fieldDir, m, g, fvp);
         }
-        std::printf("  mesh motion: velocityComponentLaplacian, component %c, diffusivity (%g %g %g)\n",
-                    "xyz"[vclMotion.cmpt], vclMotion.diffusivity.x, vclMotion.diffusivity.y,
-                    vclMotion.diffusivity.z);
+        if (vclMotion.vectorForm)
+        {
+            std::printf("  mesh motion: velocityLaplacian\n");
+        }
+        else
+        {
+            std::printf("  mesh motion: velocityComponentLaplacian, component %c, diffusivity (%g %g %g)\n",
+                        "xyz"[vclMotion.cmpt], vclMotion.diffusivity.x, vclMotion.diffusivity.y,
+                        vclMotion.diffusivity.z);
+        }
     }
     std::vector<char> mwvPatch(fvp.size(), 0);
     if (meshMotion.active || vclMotion.active)
@@ -1517,8 +1645,24 @@ try
         // a cyclicAMI patch's evaluated value, as cyclicAMIFvPatchField::write writes it (DeviceSimpleSolver::amiPatchValues)
         using AmiF = DeviceSimpleSolver::AmiValueField;
         const auto amiU = solver.amiPatchValuesU(fvp);
-        writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr, nullptr, nullptr,
-                      nullptr, amiU.empty() ? nullptr : &amiU);
+        // a codedMixed patch's refValue, refGradient and valueFraction as its snippet last set them (codedMixedWriteEntries)
+        auto codedU = codedMixedWriteEntries<vector>(solver, 0, precision);
+        // ...and fixedShearStress's tau, pressurePIDControlInletVelocity's entries and state (UPatchStateEntries)
+        for (const auto& se : solver.UPatchStateEntries(precision))
+        {
+            codedU[se.first] += se.second;
+        }
+        const auto codedK = codedMixedWriteEntries<scalar>(solver, 2, precision);
+        const auto codedE = codedMixedWriteEntries<scalar>(solver, 3, precision);
+        // ...and a swirlFanVelocity pair its evaluated value, the owner's jump and entries (writeSwirlFanPatchEntry)
+        const auto swirlU = solver.swirlPatchValues(fvp);
+        for (const auto& se : solver.swirlWriteEntries(precision))
+        {
+            codedU[se.first] += se.second;
+        }
+        writeVolField(fieldDir + "/U", outDir + "/U", solver.U(), fvp, precision, solver.UBoundary(), nullptr,
+                      codedU.empty() ? nullptr : &codedU, nullptr, swirlU.empty() ? nullptr : &swirlU,
+                      amiU.empty() ? nullptr : &amiU);
         // a fan pair's patches carry their own jump and evaluated value (writeFanPatchEntry)
         const auto fanP = solver.fanPatchValues(fvp);
         // ...and a fixedFluxPressure patch its `gradient`, the one constrainPressure last set, before its value, as
@@ -1539,6 +1683,16 @@ try
             os << "        gradient        ";
             writeFieldValue(os, uniform, uniform ? g.front() : scalar(0), g);
             pExtra[fg.first] = os.str();
+        }
+        // ...and a syringePressure or plenumPressure patch the state the solver advanced
+        for (const auto& se : solver.pressureFamilyStateEntries())
+        {
+            pExtra[se.first] += se.second;
+        }
+        // ...and a codedMixed patch its state
+        for (const auto& ce : codedMixedWriteEntries<scalar>(solver, 1, precision))
+        {
+            pExtra[ce.first] += ce.second;
         }
         const auto amiP = solver.amiPatchValues(AmiF::p, fvp);
         writeVolField(fieldDir + "/p", outDir + "/p", solver.p(), fvp, precision, solver.pBoundary(), nullptr,
@@ -1663,14 +1817,14 @@ try
                           nullptr, nullptr, nullptr, nullptr, amiNp);
         } else if (ctl.sa) {
             writeVolField(fieldDir + "/nuTilda", outDir + "/nuTilda", solver.k(),   fvp, precision, solver.nuTildaBoundary(),
-                          nullptr, nullptr, nullptr, nullptr, amiKp);
+                          nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
             writeVolField(fieldDir + "/nut",     outDir + "/nut",     solver.nut(), fvp, precision, solver.nutBoundary(),
                           nullptr, nullptr, nullptr, nullptr, amiNp);
         } else if (ctl.turbulent) {
             writeVolField(fieldDir + "/k",          outDir + "/k",          solver.k(),   fvp, precision, solver.kBoundary(),
-                          nullptr, nullptr, nullptr, nullptr, amiKp);
+                          nullptr, codedK.empty() ? nullptr : &codedK, nullptr, nullptr, amiKp);
             writeVolField(fieldDir + "/" + secondName, outDir + "/" + secondName, solver.eps(), fvp, precision, solver.epsBoundary(),
-                          nullptr, nullptr, nullptr, nullptr, amiEp);
+                          nullptr, codedE.empty() ? nullptr : &codedE, nullptr, nullptr, amiEp);
             writeVolField(fieldDir + "/nut",        outDir + "/nut",        solver.nut(), fvp, precision, solver.nutBoundary(),
                           nullptr, nullptr, nullptr, nullptr, amiNp);
             if (ctl.lm) {
@@ -1760,8 +1914,11 @@ try
             static const bool noOldWrite = std::getenv("BRAE_CONTROL_BACKWARD_NO_OLD_WRITE") != nullptr;
             if (!noOldWrite && solver.oldLevelsWritten())
             {
+                // a codedMixed or exprMixed patch's refValue, refGradient and valueFraction: the current ones, which the
+                // solver holds; the old level's own (the last update of the step before) is not stored
+                const auto codedU0 = codedMixedWriteEntries<vector>(solver, 0, precision);
                 writeVolField(fieldDir + "/U", outDir + "/U_0", solver.Uold(), fvp, precision, solver.UoldBoundary(),
-                              nullptr, nullptr, "U_0");
+                              nullptr, codedU0.empty() ? nullptr : &codedU0, "U_0");
                 if (!movingPhiOld && (solver.isBackward() ? solver.ddtCorrOn() : solver.cnPhiOldWritten()))
                 {
                     std::map<std::string, std::vector<scalar>> ifPhi0;
@@ -1777,15 +1934,19 @@ try
                 }
                 if (ctl.sa)
                 {
+                    const auto codedK0 = codedMixedWriteEntries<scalar>(solver, 2, precision);
                     writeVolField(fieldDir + "/nuTilda", outDir + "/nuTilda_0", solver.kOld(), fvp, precision,
-                                  solver.kOldBoundary(), nullptr, nullptr, "nuTilda_0");
+                                  solver.kOldBoundary(), nullptr, codedK0.empty() ? nullptr : &codedK0, "nuTilda_0");
                 }
                 else if (ctl.turbulent && !ctl.les)
                 {
+                    const auto codedK0 = codedMixedWriteEntries<scalar>(solver, 2, precision);
+                    const auto codedE0 = codedMixedWriteEntries<scalar>(solver, 3, precision);
                     writeVolField(fieldDir + "/k", outDir + "/k_0", solver.kOld(), fvp, precision, solver.kOldBoundary(),
-                                  nullptr, nullptr, "k_0");
+                                  nullptr, codedK0.empty() ? nullptr : &codedK0, "k_0");
                     writeVolField(fieldDir + "/" + secondName, outDir + "/" + secondName + "_0", solver.e2Old(), fvp, precision,
-                                  solver.e2OldBoundary(), nullptr, nullptr, (secondName + "_0").c_str());
+                                  solver.e2OldBoundary(), nullptr, codedE0.empty() ? nullptr : &codedE0,
+                                  (secondName + "_0").c_str());
                 }
             }
         }
@@ -1934,6 +2095,8 @@ try
         solver.setTime(t);   // feed the current time to any codedFixedValue snippet's `t`
         // runTime.timeIndex() of this step, which backward's first-step fvc::ddtCorr reads (DeviceSimpleSolver::setTimeIndex)
         solver.setTimeIndex(clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex);
+        // ...which syringePressure and plenumPressure advance their state by, with this step's deltaT
+        solver.setPressureFamilyClock(clock ? static_cast<long>(clock->timeIndex()) : startIndex + timeIndex, deltaT);
         // This step's write decision, taken once (Time::operator++ sets writeTime_ before the step): the mesh's
         // `updateControl writeTime` reads it before the solve, the write after it, and the fixed-step path's runTime
         // branch latches its index, so it must not be asked twice.

@@ -96,6 +96,21 @@ def read(f):
                 k = s.index('}', k) + 1
                 break
             key = m.group(1)
+            if s.startswith('{', m.end()):
+                # a sub-dictionary in the patch's entry (uniformTotalPressure's p0Coeffs): skipped whole, braces
+                # balanced, so its lists and semicolons are not read as the patch's own entries
+                depth = 0
+                j = m.end()
+                while True:
+                    if s[j] == '{':
+                        depth += 1
+                    elif s[j] == '}':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                k = j + 1
+                continue
             v, e = values(s, m.end(), binary)
             if v is not None:
                 if key == 'value':
@@ -130,6 +145,10 @@ def relative(a, b, scale=0.0):
         g = numpy.abs(b)
     num = float(numpy.dot(d, d))
     den = max(float(numpy.dot(g, g)), scale * scale * len(b))
+    if num != num or den != den:
+        # a NaN on either side (a run that diverged) compares false with every bound, so a caller's `r > bound` never
+        # failed it and an all-NaN run read as agreeing: it is as far from the reference as a result can be
+        return float('inf')
     if den == 0.0:
         return 0.0 if num == 0.0 else float('inf')
     return (num / den) ** 0.5

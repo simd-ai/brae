@@ -420,14 +420,20 @@ void wallOmegaG0Kernel(
     scalar Cmu25,
     scalar kappa,
     scalar E,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     scalar beta1,
     int nutWall,
     scalar* __restrict__ omega0,
     scalar* __restrict__ G0,
     const scalar* __restrict__ nuFace,   // compressible: per-wall-face nu, null -> the scalar nu
-    const scalar* __restrict__ nutwStored)   // the STORED wall nut, wall-face order; null -> recompute
+    const scalar* __restrict__ nutwStored,   // the STORED wall nut, wall-face order; null -> recompute
+    // atmOmegaWallFunction per wall face and its z0 (DeviceWallData::wfAtm, wfAtmZ0); null -> none
+    const label*  __restrict__ wfAtm,
+    const scalar* __restrict__ wfAtmZ0,
+    // the face's blender and its binomial exponent (DeviceWallData::wfBlend, wfBlendN); null -> binomial with n 2 on every
+    // face, omegaWallFunction's default
+    const label*  __restrict__ wfBlend,
+    const scalar* __restrict__ wfBlendN)
 {
     // One thread per wall CELL, fixed face order, single write -- the kEpsilon twin. See buildDeviceWallData.
     const int wc = blockIdx.x * blockDim.x + threadIdx.x;
@@ -444,7 +450,36 @@ void wallOmegaG0Kernel(
         // with a hot wall that is several times the freestream value, so the scalar fallback is only for the
         // constant-property incompressible case.
         const scalar nuw = nuFace ? nuFace[wf] : nu;
-        if (nutwStored)
+        if (wfAtm && wfAtm[wf])
+        {
+            // atmOmegaWallFunction's calculate (atmOmegaWallFunctionFvPatchScalarField.C:84-100): the roughness length in
+            // both terms, G from the stored wall nut (the host refuses a call without it)
+            const scalar gx = (wux[wf] - Ux[c]) * dc;
+            const scalar gy = (wuy[wf] - Uy[c]) * dc;
+            const scalar gz = (wuz[wf] - Uz[c]) * dc;
+            scalar oc = scalar(0);
+            scalar gc = scalar(0);
+            atmOmegaWallFace(iN,
+                             kc,
+                             y,
+                             wfAtmZ0[wf],
+                             nuw,
+                             nutwStored[wf],
+                             sqrt(gx*gx + gy*gy + gz*gz),
+                             Cmu25,
+                             kappa,
+                             oc,
+                             gc);
+            w0 += oc;
+            g0 += gc;
+            continue;
+        }
+        // the face's blender (omegaWallFunctionFvPatchScalarField.C:236-326) and its y+ (:208-214). G is added on every face
+        // but under stepwise, where only above yPlusLam (:333)
+        const int    blend = wfBlend ? wfBlend[wf] : static_cast<int>(WallBlend::Binomial);
+        const scalar yPlus = yPlusWall(Cmu25, y, kc, nuw);
+        const bool   addG = blend != static_cast<int>(WallBlend::Stepwise) || yPlus > yplLam;
+        if (addG && nutwStored)
         {
             // G0 = w*(nutw + nuw)*|snGrad U|*Cmu25*sqrt(k)/(kappa*y) with nutw the STORED patch value,
             // as omegaWallFunctionFvPatchScalarField::calculate reads it (.C:199-200, used at :335-340).
@@ -455,13 +490,24 @@ void wallOmegaG0Kernel(
             const scalar magGradUw = sqrt(gx*gx + gy*gy + gz*gz);
             g0 += iN * (nutwStored[wf] + nuw) * magGradUw * Cmu25 * sqrt(kc) / (kappa * y);
         }
-        else
+        else if (addG)
             g0 += wallProductionG0(c, wf, y, dc, kc, iN, wux, wuy, wuz, Ux, Uy, Uz, nuw,
-                                   yplLam, Cmu25, kappa, E, atmZ0, atmBoundNut, nutWall);
+                                   yplLam, Cmu25, kappa, E, atm, nutWall);
         // beta1*(y*y), as OpenFOAM's sqr() makes it -- see the host twin for the measurement
         const scalar omegaVis = 6.0 * nuw / (beta1 * (y * y));
         const scalar omegaLog = sqrt(kc) / (Cmu25 * kappa * y);
-        w0 += iN * sqrt(omegaVis*omegaVis + omegaLog*omegaLog);   // BINOMIAL n=2 (distinct omega wall value)
+        if (blend == static_cast<int>(WallBlend::Binomial) && (!wfBlendN || wfBlendN[wf] == scalar(2)))
+        {
+            w0 += iN * sqrt(omegaVis*omegaVis + omegaLog*omegaLog);   // BINOMIAL n=2 (distinct omega wall value)
+        }
+        else if (blend == static_cast<int>(WallBlend::Stepwise))
+        {
+            w0 += iN * ((yPlus > yplLam) ? omegaLog : omegaVis);
+        }
+        else
+        {
+            w0 += iN * wallBlendValue(blend, wfBlendN[wf], yPlus, omegaVis, omegaLog, scalar(0.01), scalar(5));
+        }
     }
     G0[c]     = g0;
     omega0[c] = w0;
@@ -646,6 +692,32 @@ void deviceGatherWallNu(
     nuWall.resize(n);
     gatherWallNuK<<<nBlocks(n), TPB>>>(n, wfBndIdx.data(), nuBnd.data(), nuWall.data());
     cudaCheck(cudaGetLastError(), "gatherWallNu");
+}
+
+void deviceRefreshWallVelocity(
+    const DeviceWallData& w,
+    const DeviceVectorBoundary& dbU,
+    const DeviceBuffer<scalar>& Ux,
+    const DeviceBuffer<scalar>& Uy,
+    const DeviceBuffer<scalar>& Uz)
+{
+    static const bool snapshot = std::getenv("BRAE_CONTROL_WALL_U_SNAPSHOT") != nullptr;
+    if (!w.refreshUw || w.nWF == 0 || snapshot)
+    {
+        return;
+    }
+    if (static_cast<int>(w.wfBnd.size()) != w.nWF)
+    {
+        throw std::runtime_error("brae: deviceRefreshWallVelocity: the wall faces' boundary indices are not built.");
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        const DeviceBuffer<scalar>& Uk = (k == 0) ? Ux : (k == 1) ? Uy : Uz;
+        DeviceBuffer<scalar>& out = (k == 0) ? w.wfUwx : (k == 1) ? w.wfUwy : w.wfUwz;
+        DeviceBuffer<scalar> ub;
+        deviceBCValue(dbU.comp[k], Uk, ub);
+        deviceGatherWallNu(w.wfBnd, ub, out);
+    }
 }
 
 const DeviceBuffer<scalar>* deviceStoredWallNut(
@@ -970,8 +1042,7 @@ void deviceWallOmegaG0(
     DeviceBuffer<scalar>& G0,
     const KOmegaSSTCoeffs& co,
     int nutWall,
-    scalar atmZ0,
-    bool   atmBoundNut,
+    AtmNutkWall atm,
     const DeviceBuffer<scalar>* nuFace,   // compressible: nu = mu_b/rho_b per WALL face (OF nu(patchi))
     const DeviceBuffer<scalar>* nutwStored)   // the STORED wall nut, wall-face order; null -> recompute
 {
@@ -987,14 +1058,23 @@ void deviceWallOmegaG0(
     static const bool wallCmuBetaStar = std::getenv("BRAE_CONTROL_SST_WALL_CMU_BETASTAR") != nullptr;
     const scalar Cmu25 = std::pow(wallCmuBetaStar ? co.betaStar : co.CmuWall, 0.25);
     const scalar yplLam = yPlusLamHost(co.kappa, co.E);
+    if (w.wfAtm.size() && !(nutwStored && nutwStored->size()))
+    {
+        throw std::runtime_error("brae: atmOmegaWallFunction forms G from the stored wall nut "
+                                 "(atmOmegaWallFunctionFvPatchScalarField.C:48-49), and the closure was handed none");
+    }
     if (w.nWC > 0)
         wallOmegaG0Kernel<<<nBlocks(w.nWC), TPB>>>(w.nWC, w.wcCell.data(), w.wcStart.data(), w.wcFace.data(),
                                                    w.wfY.data(), w.wfDc.data(), w.wfUwx.data(),
                                                    w.wfUwy.data(), w.wfUwz.data(), w.invNw.data(), k.data(), Ux.data(),
-                                                   Uy.data(), Uz.data(), nu, yplLam, Cmu25, co.kappa, co.E, atmZ0, atmBoundNut, co.beta1,
+                                                   Uy.data(), Uz.data(), nu, yplLam, Cmu25, co.kappa, co.E, atm, co.beta1,
                                                    nutWall, omega0.data(), G0.data(),
                                                    (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
-                                                   (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr);
+                                                   (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr,
+                                                   w.wfAtm.size() ? w.wfAtm.data() : nullptr,
+                                                   w.wfAtmZ0.size() ? w.wfAtmZ0.data() : nullptr,
+                                                   w.wfBlend.size() ? w.wfBlend.data() : nullptr,
+                                                   w.wfBlendN.size() ? w.wfBlendN.data() : nullptr);
     cudaCheck(cudaGetLastError(), "wallOmegaG0");
 }
 
@@ -1114,6 +1194,12 @@ void deviceCellLimitGradU(
         if (cyc && cyc->n > 0)
         {
             deviceCyclicNbrValue(*cyc, *U[j], Ux, Uy, Uz, j, cycNbr);
+            // ...less a jump on U (swirlFanVelocity): the range reads patchNeighbourField (cellLimitedGrad.C:132-134,
+            // jumpCyclicFvPatchField.C:95-128)
+            if (cyc->uJumpCmpt(j))
+            {
+                deviceAxpy(scalar(-1), *cyc->uJumpCmpt(j), cycNbr);
+            }
             ifs[nIfs++] = { cyc->n, cyc->ownCell.data(), cycNbr.data(),
                             cyc->dOwnX.data(), cyc->dOwnY.data(), cyc->dOwnZ.data() };
         }
@@ -1202,8 +1288,7 @@ void deviceKOmegaSSTCorrect(
     DeviceCyclic* cyc,
     const scalar* gammaIntEff,
     int nutWall,
-    scalar atmZ0,
-    bool atmBoundNut,
+    AtmNutkWall atm,
     const ScalarDdt& kDdt,
     const ScalarDdt& sDdt,
     bool des,
@@ -1228,7 +1313,8 @@ void deviceKOmegaSSTCorrect(
     const DeviceBuffer<scalar>* kBndStored,
     const DeviceBuffer<scalar>* omegaBndStored,
     const std::function<void()>* kUpdateAtKEqn,
-    const DeviceBuffer<scalar>* divUAbsolute)
+    const DeviceBuffer<scalar>* divUAbsolute,
+    const DeviceBuffer<label>* omegaManipMask)
 {
     requireTurbGradLimits(gradLim, "deviceKOmegaSSTCorrect");
     const int nC = dm.nCells;
@@ -1272,8 +1358,9 @@ void deviceKOmegaSSTCorrect(
         if (nB > 0) nuFromMuRhoK<<<nBlocks(nB), TPB>>>(nB, phiBnd.data(), rhoBnd->data(), phiVolBnd.data());
         cudaCheck(cudaGetLastError(), "phiVolBnd");
         deviceDiv(dm, phiVolInt, phiVolBnd, divU);
-        if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);
-        if (cyc && cyc->n) interfaceAddDiv(*cyc, dm.V, divU);
+        // ...and the pair's faces, whose flux is the MASS flux too (interfaceAddDivVolumetric)
+        if (ami && ami->n) interfaceAddDivVolumetric(*ami, *rho, dm.V, divU);
+        if (cyc && cyc->n) interfaceAddDivVolumetric(*cyc, *rho, dm.V, divU);
     }
     else if (divUAbsolute)
     {
@@ -1312,7 +1399,8 @@ void deviceKOmegaSSTCorrect(
     // grad(omega)/CDkOmega/F1/F2 and the reaction all see the wall-corrected omega (matches kOmegaSSTBase::correct).
     DeviceBuffer<scalar> omega0, G0;
     DeviceBuffer<scalar> nutwStored;
-    deviceWallOmegaG0(wall, k, Ux, Uy, Uz, nu, omega0, G0, co, nutWall, atmZ0, atmBoundNut, nuWallFace,
+    deviceRefreshWallVelocity(wall, dbU, Ux, Uy, Uz);
+    deviceWallOmegaG0(wall, k, Ux, Uy, Uz, nu, omega0, G0, co, nutWall, atm, nuWallFace,
                       deviceStoredWallNut(wall, nutBnd, nutwStored, "kOmegaSST"));
     overrideKernel<<<nBlocks(nC), TPB>>>(nC, wall.isWallCell.data(), G0.data(), omega0.data(), G.data(), omega.data(),
                                           wall.wallW.size() ? wall.wallW.data() : nullptr);
@@ -1537,7 +1625,8 @@ void deviceKOmegaSSTCorrect(
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, nSweeps, gsSymmetric,
                                /*boundFloor*/co.omegaMin, oEqnGradLimit, luStored ? &obv : nullptr, lapLimit,
-                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq);
+                               /*fieldGrad*/nullptr, nullptr, nullptr, gradLim.eLULeastSq, gradLim.eFieldLeastSq,
+                               omegaManipMask);
 
     // deviceSolveScalarTransport just bound omega, as it binds every transported field here: a second bound would find
     // nothing below the floor and forget bound.C:59's patch half (deviceBoundCap).
@@ -1551,6 +1640,12 @@ void deviceKOmegaSSTCorrect(
     if (kUpdateAtKEqn && *kUpdateAtKEqn)
     {
         (*kUpdateAtKEqn)();
+        // ...which may have moved the stored values themselves: a fixedValue kind's updateCoeffs assigns its patch value,
+        // and kEqn's gradients read it (the driver's kUpdate writes those faces into kBndStored; the rest are as taken)
+        if (kStoredGiven)
+        {
+            deviceCopy(kbv, *kBndStored);
+        }
     }
 
     // k equation (loose solve)

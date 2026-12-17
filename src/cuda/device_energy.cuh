@@ -82,7 +82,10 @@ void deviceSolveEnergy(
     // fvOptions fixedTemperatureConstraint: OF's `eqn.setValues(cells, he(T))`. Reuses the SAME matrix
     // manipulation the epsilon wall function uses -- a mask of constrained cells and their he value.
     const DeviceWallData* fixT = nullptr,
-    const DeviceBuffer<scalar>* fixTHe = nullptr);
+    const DeviceBuffer<scalar>* fixTHe = nullptr,
+    // the boundary faces of the T patches whose useImplicit leaves them out of the matrix's boundary diagonal and source
+    // at the solve (1 on each, over dbHe's faces): deviceSolveScalarTransport's implicitOut. Null: none
+    const DeviceBuffer<label>* implicitOut = nullptr);
 
 // V*div(phi, K) with K = 0.5|U|^2, upwind-interpolated and "bounded" exactly as OF's
 // div(phi,K) bounded Gauss upwind is. OF's rhoSimpleFoam EEqn.H carries this term next to div(phi,he);
@@ -106,6 +109,11 @@ void deviceEnergyKineticSource(
     bool linearUpwind = false,              // div(phi,K|Ekp) Gauss linearUpwind (explicit term, so the
                                             // correction goes straight into the face value)
     scalar gradLimitK = 0.0,               // cellLimited coeff of grad(K|Ekp); 0 = unlimited
-    bool bounded = false);                 // div(phi,K|Ekp) `bounded` -> subtract surfaceIntegrate(phi)*Ekp
+    bool bounded = false,                  // div(phi,K|Ekp) `bounded` -> subtract surfaceIntegrate(phi)*Ekp
+    // the cyclic pair, whose faces are outside dbU: their flux cyc->phi carries Ekp across like an internal
+    // face's. Null: no pair. Upwind only; limitedLinear or linearUpwind with a pair throws.
+    const DeviceCyclic* cyc = nullptr,
+    // ...and the AMI pair, the same through its stencil (ami->phi, the neighbour's Ekp interpolated)
+    const DeviceAMI* ami = nullptr);
 
 } // namespace brae

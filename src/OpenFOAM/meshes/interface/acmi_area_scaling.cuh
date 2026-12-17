@@ -40,6 +40,7 @@
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "ami_interface.cuh"
+#include "foam_dict.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -207,6 +208,52 @@ inline void rebuildGeometryWithACMI(
     g.buildCellGeometry(m);
 }
 
+// True when constant/turbulenceProperties (null: absent) makes the case laminar Stokes: simulationType laminar (the
+// default), and the laminar model `model` (or its pre-v2006 spelling `laminarModel`, laminarModel.C) Stokes or absent. The
+// device drivers' cyclicACMI refusal (buildPatches) is about the k/epsilon transport; such a case runs none, nor any
+// other transported closure field (Maxwell's sigma).
+inline bool laminarStokesCase(const FoamDict* turbProps)
+{
+    if (!turbProps)
+    {
+        return true;
+    }
+    if (turbProps->wordOr("simulationType", "laminar") != "laminar")
+    {
+        return false;
+    }
+    const FoamDict* lam = turbProps->subDict("laminar");
+    if (!lam)
+    {
+        return true;
+    }
+    const std::string model = lam->found("model") ? lam->wordOr("model", "Stokes") : lam->wordOr("laminarModel", "Stokes");
+    return model == "Stokes";
+}
+
+// A driver that splits the ACMI areas ONCE, at its start (simpleFoam's and rhoSimpleFoam's), cannot follow a scale that
+// changes with time: OpenFOAM re-evaluates it at every time index, an iteration of a steady run included
+// (cyclicACMIPolyPatch::updateAreas, cyclicACMIPolyPatch.C:47-136, reached lazily from cyclicACMIFvPatch::updateAreas,
+// cyclicACMIFvPatch.H:190-230, against prevTimeIndex_). Such a scale is refused by name rather than frozen at its value at
+// t = 0, the time buildGeometryPatchesAndAMI splits at; a constant one is the same number at every time.
+inline void refuseACMITimeVaryingScale(
+    const PrimitiveMesh& m,
+    const char* driver)
+{
+    for (const PatchInfo& p : m.patches())
+    {
+        if (p.type != "cyclicACMI") continue;
+        if (p.acmiScaleCoded || (!p.acmiScale.empty() && !p.acmiScale.isConstant()))
+        {
+            throw std::runtime_error(
+                std::string("brae: cyclicACMI '") + p.name + "' has a `scale` that changes with time ("
+                + (p.acmiScaleCoded ? "coded" : p.acmiScale.typeName()) + "); " + driver + " splits the interface's "
+                "areas once, at its start, where OpenFOAM re-evaluates the scale at every iteration "
+                "(cyclicACMIPolyPatch::updateAreas). Refused rather than frozen at its first value.");
+        }
+    }
+}
+
 // True if any cyclicACMI carries a `scale` -- the interface then changes with TIME even on a mesh that
 // never moves, so the geometry has to be rebuilt every step (TJunctionSwitching is static).
 inline bool hasACMITimeScale(const PrimitiveMesh& m)
@@ -216,15 +263,17 @@ inline bool hasACMITimeScale(const PrimitiveMesh& m)
     return false;
 }
 
+// laminarACMI: buildPatches' (the case is laminar Stokes, laminarStokesCase)
 inline void buildGeometryPatchesAndAMI(
     const PrimitiveMesh& m,
     FvGeometry& g,
     std::vector<FvPatch>& fvp,
     std::vector<AMIInterface>& amis,
-    scalar t = 0)
+    scalar t = 0,
+    bool laminarACMI = false)
 {
     g.build(m);
-    fvp = buildPatches(m, g);
+    fvp = buildPatches(m, g, false, laminarACMI);
 
     if (!meshHasACMI(m))
     {
@@ -244,7 +293,7 @@ inline void buildGeometryPatchesAndAMI(
     // Pass 2: everything downstream of the corrected cell centres -- patch deltaCoeffs, and the AMI's
     // own deltas and flux areas -- rebuilt. The weights are still normalised by the RAW areas, so the
     // mask survives and the weight sums stay on OF's ACMI (non-conformal) branch.
-    fvp  = buildPatches(m, g);
+    fvp  = buildPatches(m, g, false, laminarACMI);
     amis = buildAMIInterfaces(m, g, fvp);
 }
 

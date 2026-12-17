@@ -7,6 +7,7 @@
 #include "function1.cuh"   // cyclicACMI `scale`: the interface open-area fraction as a function of time
 #include "codedPatchFunction1.cuh"   // ...or a per-face coded one
 #include "foam_token_reader.cuh"
+#include <cstdlib>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -32,6 +33,10 @@ struct PatchInfo
     std::string periodicPatch;
     label       maxIter = 36;
     scalar      matchTolerance = 1e-4;
+    // ...and where the tiling starts: the periodic transforms already applied, and the sectors they wrap at
+    // (cyclicPeriodicAMIPolyPatch.C, the dictionary constructor: nTransforms and nSectors, default 0)
+    label       nTransforms = 0;
+    label       nSectors = 0;
     std::vector<std::string> inGroups;  // polyBoundaryMesh groups this patch belongs to (boundaryField group match)
     std::string transform;       // cyclic: "translational" / "rotational" / "unknown"
     vector      rotationAxis{0, 0, 1};    // cyclic rotational: axis direction
@@ -47,8 +52,18 @@ struct PatchInfo
     std::string mappedSampleRegion;
     std::string mappedSamplePatch;
     std::string mappedOffsetMode;
+    // ...and the patch group whose other patch it samples where it names no samplePatch (coupleGroupIdentifier,
+    // mappedPatchBaseI.H:42-90): createBaffles writes it on a mappedWall pair
+    std::string mappedCoupleGroup;
     vector      mappedOffset{0, 0, 0};
     bool        hasMappedOffset = false;
+    // ...and the other two offset forms (mappedPatchBase.C:1382-1420): offsetMode nonuniform's `offsets`, one per face,
+    // and offsetMode normal's `distance`. Set only by mapped::ownSampling, from a condition's own dictionary
+    // (mappedField, mappedMixedField): this reader names both in mappedOther, refused, so the mesh cache never carries them
+    std::vector<vector> mappedOffsets;
+    bool        hasMappedOffsets = false;
+    scalar      mappedDistance = 0;
+    bool        hasMappedDistance = false;
     std::string mappedOther;
     // cyclicACMI `scale` (OF cyclicACMIPolyPatch: PatchFunction1<scalar>::NewIfPresent(*this, "scale")):
     // a PRESCRIBED open-area fraction multiplying the geometric overlap mask, re-evaluated every step:
@@ -61,6 +76,9 @@ struct PatchInfo
     // that evaluates it is the interFoam host loop's cyclic_acmi_cpp; applyACMIAreaScaling refuses it.
     bool                     acmiScaleCoded = false;
     CodedPatchFunction1Spec  acmiScaleCodedSpec;
+    // the type the boundary file names, where `type` is the one brae runs it as: a cyclicSlip or a
+    // nonuniformTransformCyclic is run as a cyclic (isCyclicAliasType). Every other patch: the same as type.
+    std::string meshType;
 };
 
 // A cyclicACMI's `scale` belongs to the PAIR, not to one patch. OF keeps it on the OWNER (the half with
@@ -167,6 +185,36 @@ public:
     const std::vector<label>&     owner()       const { return owner_; }
     const std::vector<label>&     neighbour()   const { return neighbour_; }
     const std::vector<PatchInfo>& patches()     const { return patches_; }
+    // Run patch i as `type`, keeping the boundary file's name in meshType (as readCyclicAlias does for a cyclic's
+    // aliases): a driver that runs a mappedWall as the wall it derives from (mappedWallPolyPatch is a wallPolyPatch)
+    void runPatchAs(
+        std::size_t i,
+        const std::string& type)
+    {
+        patches_.at(i).type = type;
+    }
+
+    // A mappedWall is a wall: mappedWallPolyPatch derives from wallPolyPatch (mappedWallPolyPatch.H:60-63) and
+    // mappedWallFvPatch from wallFvPatch (mappedWallFvPatch.H:52-54), so OpenFOAM's wall distance (findPatchIDs
+    // <wallPolyPatch>, wallDist.C:145, isA in polyBoundaryMeshTemplates.C:39), the wall functions' check (isA<wallFvPatch>,
+    // nutWallFunctionFvPatchScalarField.C:47) and the turbulence models take it as one. brae keys those on type `wall`
+    // and ran it as a plain patch. A solver that runs one calls this after its mesh read; meshType keeps `mappedWall`
+    // for what samples through it and what is written. rhoCentralFoam refuses a mappedWall by name instead
+    // (rhoCentralControls.cu) and does not call it. CONTROL BRAE_CONTROL_MAPPED_WALL_AS_PATCH=1: left as read, as before
+    void runMappedWallsAsWalls()
+    {
+        if (std::getenv("BRAE_CONTROL_MAPPED_WALL_AS_PATCH") != nullptr)
+        {
+            return;
+        }
+        for (PatchInfo& p : patches_)
+        {
+            if (p.type == "mappedWall")
+            {
+                p.type = "wall";
+            }
+        }
+    }
 
     label faceSize(label f)  const { return faceOffsets_[f + 1] - faceOffsets_[f]; }
     label faceVert(label f, label k) const { return faceVerts_[faceOffsets_[f] + k]; }

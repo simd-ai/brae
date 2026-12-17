@@ -215,6 +215,13 @@ if echo " $PROFILES " | grep -q " piston "; then
         "$(printf "$SUB" system/fvSchemes '(laplacianSchemes\s*\{\s*default\s+)Gauss linear corrected;' '\1Gauss linear uncorrected;')" || rc=1
     refuse slipPatch "is \`slip\`" \
         "$(printf "$SUB" 0/pointDisplacement '(top\s*\{\s*type\s+)zeroGradient;' '\1slip;')" || rc=1
+    # surfaceSlipDisplacement projects onto a searchablePlane alone (tests/bc_rows/rows_point.py
+    # b_surface_slip_displacement): another searchable surface is named rather than searched as a plane, and the
+    # condition's `scale` (a PatchFunction1) is named rather than dropped
+    refuse surfaceSlipBox "(surfaceSlipDisplacement): the surface \`box\` of \`geometry\` is \`box\`. Only searchablePlane" \
+        "$(printf "$SUB" 0/pointDisplacement '(top\s*\{\s*type\s+)zeroGradient;' '\1surfaceSlipDisplacement; geometry { box { type box; min (-1 -1 -1); max (1 1 1); } } projectMode nearest;')" || rc=1
+    refuse surfaceSlipScale "(surfaceSlipDisplacement): \`scale\`, a PatchFunction1" \
+        "$(printf "$SUB" 0/pointDisplacement '(top\s*\{\s*type\s+)zeroGradient;' '\1surfaceSlipDisplacement; geometry { lid { type plane; point (0 0 0); normal (0 1 0); } } projectMode nearest; scale constant 2;')" || rc=1
     refuse motionType "knows piston, flap and solitary" \
         "$(printf "$SUB" 0/pointDisplacement 'motionType\s+piston;' 'motionType wiggle;')" || rc=1
     refuse noValue "has no \`value\`" \

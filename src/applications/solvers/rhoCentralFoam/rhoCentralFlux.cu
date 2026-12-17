@@ -13,6 +13,7 @@
 #include "device_limiter.cuh"
 
 #include <cuda_runtime.h>
+#include <cstdlib>
 
 namespace brae {
 namespace gpu {
@@ -165,6 +166,174 @@ __global__ void faceKernel(int nIF, bool tadmor, int ctrl,
                           meshPhi ? meshPhi[f] : scalar(0)), O, f);
 }
 
+// A COUPLED FACE (a translational cyclic's, either side): OpenFOAM's directed interpolate takes the cell across the
+// pair, not a patch value. limitedSurfaceInterpolationScheme::weights (limitedSurfaceInterpolationScheme.C:156-170) forms
+// w = limiter*CDweights + (1 - limiter)*pos0(dir) on a coupled patch as on an internal face, the limiter from
+// LimitedScheme's coupled branch (LimitedScheme.C:89-120): phiP and gradcP the patchInternalField, phiN and gradcN the
+// patchNeighbourField (cyclicFvPatchField.C:131-150, the neighbour patch's face cells), d the patch's delta()
+// (cyclicFvPatch.C:62-90, DeviceCyclic::dX), CDweights the patch's (cyclicFvPatch.C:45-59). The value is
+// lerp(pnf, pif, w) = (1 - w)*pnf + w*pif (surfaceInterpolationScheme.C:273-299, Scalar.H:326-329, VectorI.H:259-273),
+// not the internal faces' w*(P - N) + N. One side's face never reads the other side's flux: each is its own face, with
+// its own Sf, as OpenFOAM's two patches are.
+struct PairSide
+{
+    scalar q[7];   // rho, rhoUx, rhoUy, rhoUz, rPsi, e, c
+    vector g[7];   // their Gauss gradients
+};
+
+// one side's cell values and gradients; nbr the pair's neighbour stencil (CyclicNbr), null for the owner side
+__device__ __forceinline__
+PairSide pairSide(
+    const CellInputs& F,
+    const Grads& G,
+    const CyclicNbr* nbr,
+    int cell,
+    int j)
+{
+    const scalar* q[7] = {F.rho, F.rhoUx, F.rhoUy, F.rhoUz, F.rPsi, F.e, F.c};
+    PairSide s;
+#pragma unroll
+    for (int i = 0; i < 7; ++i)
+    {
+        if (nbr)
+        {
+            s.q[i] = cyclicNbrValue(*nbr, q[i], j);
+            s.g[i] = vector{cyclicNbrValue(*nbr, G.x[i], j), cyclicNbrValue(*nbr, G.y[i], j),
+                            cyclicNbrValue(*nbr, G.z[i], j)};
+        }
+        else
+        {
+            s.q[i] = q[i][cell];
+            s.g[i] = vector{G.x[i][cell], G.y[i][cell], G.z[i][cell]};
+        }
+    }
+    return s;
+}
+
+// NVDTVD::r (NVDTVD.H:96-122) and the limited weight, on values: limitedFaceWeight's arithmetic (device_limiter.cuh)
+// with the upwind gradient chosen by faceFlux > 0
+__device__ __forceinline__
+scalar pairScalarWeight(
+    scalar faceFlux,
+    scalar cdw,
+    scalar phiP,
+    scalar phiN,
+    const vector& gP,
+    const vector& gN,
+    const vector& d,
+    scalar lim)
+{
+    const vector& g = (faceFlux > 0.0) ? gP : gN;
+    const scalar gradcf = d.x*g.x + d.y*g.y + d.z*g.z;
+    const scalar gradf = phiN - phiP;
+    scalar r;
+    if (fabs(gradcf) >= 1000.0*fabs(gradf))
+        r = 2.0*1000.0*sgnD(gradcf)*sgnD(gradf) - 1.0;
+    else
+        r = 2.0*(gradcf/gradf) - 1.0;
+    return limitedW(limiterOfR(r, lim), cdw, faceFlux);
+}
+
+// NVDVTVDV::r (NVDVTVDV.H:96-132) on values: gradfV & (d & gradc), gradc the upwind side's tensor (rows the three
+// derivatives of rhoU's components); scalarOnV the control limiterScalarOnV, as limitedV
+__device__ __forceinline__
+scalar pairVectorLimiter(
+    scalar faceFlux,
+    const PairSide& P,
+    const PairSide& N,
+    const vector& d,
+    scalar lim,
+    bool scalarOnV)
+{
+    if (lim == kLinearReconTwoByk) return 1.0;
+    const PairSide& up = (faceFlux > 0) ? P : N;
+    vector dg;
+    dg.x = d.x*up.g[gUx].x + d.y*up.g[gUx].y + d.z*up.g[gUx].z;
+    dg.y = d.x*up.g[gUy].x + d.y*up.g[gUy].y + d.z*up.g[gUy].z;
+    dg.z = d.x*up.g[gUz].x + d.y*up.g[gUz].y + d.z*up.g[gUz].z;
+    if (scalarOnV)
+    {
+        const scalar gf = N.q[gUx] - P.q[gUx];
+        const scalar gcf = dg.x;
+        const scalar rx = (fabs(gcf) >= 1000*fabs(gf)) ? 2*1000*sgnD(gcf)*sgnD(gf) - 1 : 2*(gcf/gf) - 1;
+        return limiterOfR(rx, lim);
+    }
+    const vector gradfV{N.q[gUx] - P.q[gUx], N.q[gUy] - P.q[gUy], N.q[gUz] - P.q[gUz]};
+    const scalar gradf = gradfV.x*gradfV.x + gradfV.y*gradfV.y + gradfV.z*gradfV.z;
+    const scalar gradcf = gradfV.x*dg.x + gradfV.y*dg.y + gradfV.z*dg.z;
+    scalar r;
+    if (fabs(gradcf) >= 1000*fabs(gradf)) r = 2*1000*sgnD(gradcf)*sgnD(gradf) - 1;
+    else                                 r = 2*(gradcf/gradf) - 1;
+    return limiterOfR(r, lim);
+}
+
+// asBoundary: the fail-proof control BRAE_CONTROL_RCF_PAIR_AS_BOUNDARY, the neighbour across the pair replaced by the
+// owner cell (its values and its gradients), the pair's face run as a zeroGradient patch face
+__global__
+void coupledFaceKernel(
+    int n,
+    bool tadmor,
+    int ctrl,
+    const label* __restrict__ own,
+    CyclicNbr nbr,
+    const scalar* __restrict__ w,
+    const scalar* __restrict__ dX,
+    const scalar* __restrict__ dY,
+    const scalar* __restrict__ dZ,
+    const scalar* __restrict__ Sfx,
+    const scalar* __restrict__ Sfy,
+    const scalar* __restrict__ Sfz,
+    const scalar* __restrict__ magSf,
+    scalar limRho,
+    scalar limT,
+    scalar limU,
+    CellInputs F,
+    Grads G,
+    FaceOutputs O,
+    bool asBoundary,
+    const scalar* __restrict__ eJump)
+{
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    const int c = own[j];
+    const PairSide P = pairSide(F, G, nullptr, c, j);
+    PairSide N = asBoundary ? P : pairSide(F, G, &nbr, c, j);
+    // e's patchNeighbourField on a jump cyclic: the cell across less the jump (jumpCyclicFvPatchField.C:93-129), which
+    // the limiter's phiN and the interpolate both read (LimitedScheme.C:89-120, surfaceInterpolationScheme.C:273-299)
+    if (eJump && !asBoundary)
+    {
+        N.q[gE] -= eJump[j];
+    }
+    const vector d{dX[j], dY[j], dZ[j]};
+    const scalar cdw = w[j];
+    FaceStates in;
+#pragma unroll
+    for (int k = 0; k < 2; ++k)
+    {
+        const scalar dir = (k == 0) ? 1.0 : -1.0;   // the `pos` and `neg` surface fields, createFields.H
+        auto scalarRecon = [&](int gi, scalar lim)
+        {
+            const scalar wq = (ctrl == controlUpwind)
+                ? limitedW(0.0, cdw, dir)
+                : (lim == kLinearReconTwoByk)
+                    ? limitedW(1.0, cdw, dir)
+                    : pairScalarWeight(dir, cdw, P.q[gi], N.q[gi], P.g[gi], N.g[gi], d, lim);
+            return (1.0 - wq)*N.q[gi] + wq*P.q[gi];
+        };
+        in.rho[k] = scalarRecon(gRho, limRho);
+        const scalar wU = limitedW((ctrl == controlUpwind)
+                                       ? 0.0
+                                       : pairVectorLimiter(dir, P, N, d, limU, ctrl == controlLimiterScalarOnV),
+                                   cdw, dir);
+        const scalar onet = 1.0 - wU;
+        in.rhoU[k] = vector{onet*N.q[gUx] + wU*P.q[gUx], onet*N.q[gUy] + wU*P.q[gUy], onet*N.q[gUz] + wU*P.q[gUz]};
+        in.rPsi[k] = scalarRecon(gRPsi, limT);
+        in.e[k] = scalarRecon(gE, limT);
+        in.c[k] = scalarRecon(gC, limT);
+    }
+    store(centralFaceFlux(in, Sfx[j], Sfy[j], Sfz[j], magSf[j], tadmor, ctrl), O, j);
+}
+
 __global__ void patchFaceKernel(int nB, int nIF, bool tadmor, int ctrl, scalar deltaT,
                                 const label* __restrict__ isEmpty,
                                 const scalar* __restrict__ Sfx, const scalar* __restrict__ Sfy,
@@ -233,7 +402,8 @@ void DeviceFluxes::allocate(int nC, int nIF, int nB)
 
 
 void centralFluxes(const DeviceMesh& dm, const Case& cs, int control, DeviceFields& F, DeviceFluxes& X,
-                   double* outflow, scalar deltaT, const scalar* meshPhiI, const scalar* meshPhiB)
+                   double* outflow, scalar deltaT, const scalar* meshPhiI, const scalar* meshPhiB,
+                   const DeviceCyclic* pair, const DeviceBuffer<scalar>* eJump)
 {
     const int nC = cs.nC, nB = cs.nB, nIF = cs.nIF;
     const scalar CpByCv = gasCp(cs.gas)/gasCv(cs.gas);
@@ -257,6 +427,12 @@ void centralFluxes(const DeviceMesh& dm, const Case& cs, int control, DeviceFiel
         deviceGaussGradFused(dm, 3, vol, bv, X.gx, X.gy, X.gz, nullptr);
         deviceGaussGradFused(dm, 3, vol + 3, bv + 3, X.gx + 3, X.gy + 3, X.gz + 3, nullptr);
         deviceGaussGradFused(dm, 1, vol + 6, bv + 6, X.gx + 6, X.gy + 6, X.gz + 6, nullptr);
+        // ...and the pair's faces, linear on the cells either side (gaussGrad.C:80-105; the coupled patch's
+        // interpolate is lerp(pnf, pif, w), surfaceInterpolationScheme.C:273-299), added once the sum is over V
+        // (deviceCyclicAddGrad, the shared pair term)
+        if (pair)
+            for (int i = 0; i < 7; ++i)
+                deviceCyclicAddGrad(*pair, *vol[i], dm.V, X.gx[i], X.gy[i], X.gz[i], (i == gE) ? eJump : nullptr);
     }
     Grads G;
     for (int i = 0; i < 7; ++i)
@@ -307,6 +483,32 @@ void centralFluxes(const DeviceMesh& dm, const Case& cs, int control, DeviceFiel
         cudaCheck(cudaGetLastError(), "rhoCentral patch faces");
         outflowStepKernel<<<1, 32>>>(outflow, deltaT);
         cudaCheck(cudaGetLastError(), "rhoCentral outflow");
+    }
+    if (pair && pair->n)
+    {
+        const int n = pair->n;
+        for (DeviceBuffer<scalar>* b : {&X.phiC, &X.phiUxC, &X.phiUyC, &X.phiUzC, &X.phiEpC, &X.amaxSfC}) b->resize(n);
+        const CellInputs Fi{F.rho.data(), F.rhoUx.data(), F.rhoUy.data(), F.rhoUz.data(), X.rPsi.data(), F.e.data(),
+                            X.c.data()};
+        FaceOutputs O{X.phiC.data(), X.phiUxC.data(), X.phiUyC.data(), X.phiUzC.data(), X.phiEpC.data(),
+                      X.amaxSfC.data()};
+        if (cs.viscous)
+        {
+            X.aUxC.resize(n);
+            X.aUyC.resize(n);
+            X.aUzC.resize(n);
+            O.aUx = X.aUxC.data();
+            O.aUy = X.aUyC.data();
+            O.aUz = X.aUzC.data();
+        }
+        // THE FAIL-PROOF: the pair's faces run as zeroGradient patch faces, the owner cell on both sides
+        static const bool asBoundary = std::getenv("BRAE_CONTROL_RCF_PAIR_AS_BOUNDARY") != nullptr;
+        coupledFaceKernel<<<blocksFor(n), kTPB>>>(n, cs.tadmor, control, pair->ownCell.data(), pair->nbr(),
+                                                  pair->weights.data(), pair->dX.data(), pair->dY.data(),
+                                                  pair->dZ.data(), pair->Sfx.data(), pair->Sfy.data(),
+                                                  pair->Sfz.data(), pair->magSf.data(), limRho, limT, limU, Fi, G, O,
+                                                  asBoundary, eJump ? eJump->data() : nullptr);
+        cudaCheck(cudaGetLastError(), "rhoCentral coupled faces");
     }
 }
 

@@ -396,15 +396,87 @@ void amiFaceValueKernel(int n, const label* __restrict__ own, const scalar* __re
 }
 }   // namespace
 
-void deviceAmiFaceValue(const DeviceAMI& ami, const DeviceBuffer<scalar>& cell, DeviceBuffer<scalar>& out)
+namespace {
+// the jump cyclicAMI's neighbour value: the interpolated cells less the already-signed jump
+// (jumpCyclicAMIFvPatchField.C:126-132)
+__global__
+void amiSubtractJumpKernel(
+    int n,
+    const scalar* __restrict__ jump,
+    scalar* __restrict__ nbrInterp)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    nbrInterp[i] -= jump[i];
+}
+}   // namespace
+
+// a jump of the wrong length is a wiring error, not a pair without one
+static void amiSubtractJump(
+    const DeviceAMI& ami,
+    const DeviceBuffer<scalar>* jump,
+    DeviceBuffer<scalar>& nbrInterp,
+    const char* who)
+{
+    if (!jump)
+    {
+        return;
+    }
+    if (static_cast<int>(jump->size()) != ami.n)
+    {
+        throw std::runtime_error(std::string("brae: ") + who + ": the cyclicAMI jump holds "
+                                 + std::to_string(jump->size()) + " values for " + std::to_string(ami.n)
+                                 + " interface faces.");
+    }
+    amiSubtractJumpKernel<<<nBlocks(ami.n),TPB>>>(ami.n, jump->data(), nbrInterp.data());
+    cudaCheck(cudaGetLastError(), "amiSubtractJump");
+}
+
+void deviceAmiFaceValue(const DeviceAMI& ami, const DeviceBuffer<scalar>& cell, DeviceBuffer<scalar>& out,
+                        const DeviceBuffer<scalar>* jump)
 {
     out.resize(ami.n);
     if (ami.n == 0) return;
     DeviceBuffer<scalar> nbr;
     deviceAmiInterpolate(ami, cell, nbr);
+    amiSubtractJump(ami, jump, nbr, "deviceAmiFaceValue");
     amiFaceValueKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.weights.data(),
                                                cell.data(), nbr.data(), out.data());
     cudaCheck(cudaGetLastError(), "amiFaceValue");
+}
+
+
+namespace {
+// out = a/b, face by face: the interface's mass flux over its face rho
+__global__
+void amiQuotientKernel(
+    int n,
+    const scalar* __restrict__ a,
+    const scalar* __restrict__ b,
+    scalar* __restrict__ out)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = a[i] / b[i];
+}
+}   // namespace
+
+
+void deviceAmiAddDivVolumetric(
+    const DeviceAMI& ami,
+    const DeviceBuffer<scalar>& rho,
+    const DeviceBuffer<scalar>& V,
+    DeviceBuffer<scalar>& div)
+{
+    if (ami.n == 0) return;
+    DeviceBuffer<scalar> rhoF;
+    deviceAmiFaceValue(ami, rho, rhoF);
+    DeviceBuffer<scalar> phiVol;
+    phiVol.resize(ami.n);
+    amiQuotientKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.phi.data(), rhoF.data(), phiVol.data());
+    cudaCheck(cudaGetLastError(), "amiDivVolumetric quotient");
+    amiDivAddKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), phiVol.data(), V.data(), div.data());
+    cudaCheck(cudaGetLastError(), "amiDivVolumetric");
 }
 
 
@@ -414,11 +486,13 @@ void deviceAmiAddGrad(
     const DeviceBuffer<scalar>& V,
     DeviceBuffer<scalar>& gx,
     DeviceBuffer<scalar>& gy,
-    DeviceBuffer<scalar>& gz)
+    DeviceBuffer<scalar>& gz,
+    const DeviceBuffer<scalar>* jump)
 {
     if (ami.n==0) return;
     DeviceBuffer<scalar> pN;
     deviceAmiInterpolate(ami, psi, pN);
+    amiSubtractJump(ami, jump, pN, "deviceAmiAddGrad");
     amiGradAddKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.weights.data(), psi.data(), pN.data(),
         ami.Sfx.data(),ami.Sfy.data(),ami.Sfz.data(), V.data(), gx.data(),gy.data(),gz.data());
     cudaCheck(cudaGetLastError(),"amiGrad");
@@ -626,11 +700,12 @@ void deviceAmiAddTensorDiv(
 }
 
 
-void deviceAmiCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p)
+void deviceAmiCorrectFlux(DeviceAMI& ami, const DeviceBuffer<scalar>& p, const DeviceBuffer<scalar>* jump)
 {
     if (ami.n==0) return;
     DeviceBuffer<scalar> pN;
     deviceAmiInterpolate(ami, p, pN);
+    amiSubtractJump(ami, jump, pN, "deviceAmiCorrectFlux");
     amiFluxCorrKernel<<<nBlocks(ami.n),TPB>>>(ami.n, ami.ownCell.data(), ami.ifCoeff.data(), pN.data(), p.data(), ami.phi.data());
     cudaCheck(cudaGetLastError(),"amiFluxCorr");
 }

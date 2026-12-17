@@ -197,6 +197,20 @@ struct AmgPcgKnobs
 };
 const AmgPcgKnobs& amgPcgKnobs();
 
+// A SOLVE THE AMG-PCG LEFT SHORT: it ran out of iterations above both of its stopping tests -- the predicate
+// deviceAMGPCG stops on (device_amg_pcg.cu:700), read from what it returned. Across a non-conforming AMI such a solve
+// is redone with Jacobi-BiCGStab (DeviceInterPressureInput::nonConformingAmi).
+inline bool amgPcgStalled(
+    const DeviceSolverPerf& perf,
+    scalar tol,
+    scalar relTol,
+    int maxIter)
+{
+    const bool converged = perf.finalResidual < tol
+                        || (relTol > scalar(0) && perf.finalResidual < relTol*perf.initialResidual);
+    return !converged && perf.nIterations >= maxIter;
+}
+
 AMGData deviceAmgPcgHierarchy(
     const PrimitiveMesh& m,
     const FvGeometry& g,
@@ -293,6 +307,11 @@ struct DeviceInterPressureInput
     // THE PRESSURE RULE (CLAUDE.md): every entry runs brae's AMG-preconditioned PCG instead, on this cache's
     // hierarchy. Required unless BRAE_PRESSURE_CASE_SOLVER=1 asks for the case's own solver.
     struct DeviceAmgPcgCache* amgPcg = nullptr;
+    // ACROSS A NON-CONFORMING AMI the operator is not self-adjoint, and a solve the AMG-PCG leaves short there
+    // (amgPcgStalled) is redone from its starting field with Jacobi-BiCGStab, the legacy simpleFoam driver's solver
+    // there (amiSideNonConforming, cyclic_interface.cuh; the measurements are at the driver's rule,
+    // inter_driver_device.cu). The patch's name, which the notice gives; empty = no such pair, no redo.
+    std::string nonConformingAmi;
     // the coarsest-level solve of every V-cycle, in order; null = not kept
     GamgSolveLog* gamgLog = nullptr;
     // appended to, one record per solve -- the solver's own initial/final residual and iteration

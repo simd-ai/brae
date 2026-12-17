@@ -30,20 +30,25 @@
 //   1. the diffusivity: 1/interpolate(y), y the meshWave distance to the named patches. y's boundary
 //      value is the wave's own on those patches and the next cell's on every other (zeroGradient);
 //   2. the point boundary conditions' updateCoeffs, in patch order, each writing its values straight
-//      into the point field -- so a point two patches share takes the later patch's value;
+//      into the point field -- so a point two patches share takes the later patch's value. surfaceSlipDisplacement
+//      writes its projection there too, though it fixes no value;
 //   3. the cell boundary conditions' updateCoeffs: on every patch whose point condition fixes a value,
-//      cellMotion, the face average of THAT point field;
+//      cellMotion, the face average of THAT point field; surfaceSlipDisplacement's cell patch is a slip, which keeps
+//      the value its last evaluate left;
 //   4. laplacian(diffusivity, cellDisplacement) with the case's `Gauss linear corrected`, solved one
 //      component at a time from the last step's solution, the empty direction skipped;
 //   5. the cell displacement to the points: cells to interior points, boundary faces to patch points,
-//      then the point boundary conditions evaluated again in patch order;
+//      then the point boundary conditions evaluated again in patch order (surfaceSlipDisplacement, updated in
+//      step 2, is not updated again: pointPatchField.C:300-310);
 //   6. points0 + pointDisplacement, then the 2-D correction.
 //
 // NOT PORTED, refused by name where the dictionaries are read: every diffusivity but inverseDistance;
-// `interpolation`, `frozenPointsZone`, a cellZone or cellSet, a pointLocation field, a cellDisplacement
-// field to start from; point conditions other than fixedValue, zeroGradient, empty and waveMaker; a
-// solver for cellDisplacement other than GAMG; and any scheme on the equation's path other than Gauss
-// linear corrected, Gauss linear and linear.
+// `interpolation`, `frozenPointsZone`, a cellZone or cellSet, a pointLocation field; point conditions other
+// than fixedValue, zeroGradient, empty, waveMaker, the prescribed ones (displacement_point_patch_fields_cpp.cuh),
+// uniformInterpolatedDisplacement, surfaceDisplacement (surface_displacement_cpp.cuh) and surfaceSlipDisplacement
+// (surface_slip_displacement_cpp.cuh); a solver for
+// cellDisplacement other than GAMG; and any scheme on the equation's path other than Gauss linear corrected,
+// Gauss linear and linear.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
 #include "fv_geometry.cuh"
@@ -54,6 +59,9 @@
 #include "primitive_mesh.cuh"
 #include "two_d_point_corrector_cpp.cuh"
 #include "vol_point_interpolation_cpp.cuh"
+#include "displacement_point_patch_fields_cpp.cuh"
+#include "surface_displacement_cpp.cuh"
+#include "surface_slip_displacement_cpp.cuh"
 #include "wave_maker_point_patch_vector_field_cpp.cuh"
 #include <functional>
 #include <memory>
@@ -113,10 +121,12 @@ public:
         const FvGeometry& g,
         const std::vector<FvPatch>& patches);
 
-    // motionSolver::newPoints(): solve() at `time`, then curPoints(). finalIteration selects the
-    // cellDisplacementFinal entry, as fvMatrix::solverDict() does under PIMPLE's last iteration.
+    // motionSolver::newPoints(): solve() at `time`, then curPoints(). deltaT is the step's (Time::deltaTValue,
+    // which surfaceDisplacement's velocity limit reads). finalIteration selects the cellDisplacementFinal entry,
+    // as fvMatrix::solverDict() does under PIMPLE's last iteration.
     std::vector<vector> newPoints(
         scalar time,
+        scalar deltaT,
         bool finalIteration,
         const PrimitiveMesh& m,
         const FvGeometry& g,
@@ -159,7 +169,15 @@ public:
         fixedValue,
         zeroGradient,
         empty,
-        waveMaker
+        waveMaker,
+        // a fixedValue-derived condition computed from the time and the patch's points
+        // (displacement_point_patch_fields_cpp.cuh): oscillatingDisplacement, angularOscillatingDisplacement,
+        // waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, solidBodyMotionDisplacement; and
+        // uniformInterpolatedDisplacement and surfaceDisplacement, which read more of the motion's state
+        prescribed,
+        // surfaceSlipDisplacement: a pointPatchField that writes its projection into the point field and fixes no
+        // value, so its cell patch is not cellMotion but a slip (cellMotionBoundaryTypes)
+        surfaceSlip
     };
 
     struct PointPatch
@@ -170,12 +188,15 @@ public:
         std::vector<label> meshPoints;
         std::vector<vector> value;
         std::unique_ptr<WaveMakerPointPatchVectorField> waveMaker;
+        std::unique_ptr<DisplacementPointPatchCondition> prescribed;
+        std::unique_ptr<SurfaceSlipDisplacementPointPatchVectorField> surfaceSlip;
         // the dictionary entry, kept until attach() has the patch's points
         const FoamDict* dict = nullptr;
         // cellMotionBoundaryTypes: fixedValue and what derives from it give the cell field cellMotion
         bool fixesValue() const
         {
-            return type == PointPatchType::fixedValue || type == PointPatchType::waveMaker;
+            return type == PointPatchType::fixedValue || type == PointPatchType::waveMaker
+                || type == PointPatchType::prescribed;
         }
     };
     // the point patches, in the mesh's patch order: what the writer echoes into pointDisplacement and
@@ -204,6 +225,7 @@ private:
         const FvMatrix<vector>& host) const;
     void solve(
         scalar time,
+        scalar deltaT,
         bool finalIteration,
         const PrimitiveMesh& m,
         const FvGeometry& g,
@@ -215,6 +237,9 @@ private:
         const std::vector<FvPatch>& patches);
 
     std::string caseDir_;
+    // a restart's: cellDisplacement in the start directory, and constant/polyMesh where points0 is read from
+    std::string cellDisplacementPath_;
+    std::string points0Dir_;
     FoamDict pointDisplacementDict_;
     std::vector<std::string> diffusivityPatches_;
     GamgControls controls_;

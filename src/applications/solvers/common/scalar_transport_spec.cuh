@@ -9,8 +9,8 @@
 // stops once a solve's initial residual is below it); div(phi,<schemesField>) and the laplacian from fvSchemes,
 // grad(<field>) for the limiter and the corrected laplacian (LimitedScheme.C:54, correctedSnGrad.C:52-55); the linear
 // solver from fvSolution solvers/<schemesField> (sEqn.solve(schemesField_) -> fvMatrix::solve(solverDict(name)),
-// fvMatrixSolve.C:350-353); and the equation's relaxation factor from relaxationFactors/equations (mesh.relaxEquation,
-// solution.C:379-416: 0 when the case names none, and fvMatrix::relax(0) returns untouched, fvMatrix.C:1104-1107).
+// fvMatrixSolve.C:350-353); and the equation's relaxation factor, its name or the equations' `default` (mesh.relaxEquation,
+// solution.C:379-418: 0 when the case names neither, and fvMatrix::relax(0) returns untouched, fvMatrix.C:1104-1107).
 #include "foam_dict.cuh"
 #include "brae_notice.cuh"           // noticeIgnored
 #include "scheme_parse.cuh"          // parseFieldDivScheme, parseFieldGradScheme, parseNamedGradScheme, requireUncappedLaplacian
@@ -93,10 +93,27 @@ inline TracerSolverControls readTracerSolverControls(const FoamDict& fvSolution,
                                  "', which brae has not ported for a scalar (PBiCGStab, PBiCG, smoothSolver).");
     else
         c.preconditioner = s->wordOr("preconditioner", "");
-    const FoamDict* rf = fvSolution.subDict("relaxationFactors");
-    const FoamDict* re = rf ? rf->subDict("equations") : nullptr;
-    scalar a = 0.0;
-    if (relaxLookup(re, field, a)) c.relax = a;
+    // scalarTransport.C:253-254: relaxEquation(schemesField_, relaxCoeff), the name or the equations' `default`, in the
+    // sub-dictionary or the flat form (equationRelaxation, solution.C:379-418); unanswered, relaxCoeff stays 0 and
+    // sEqn.relax(0) relaxes nothing. This read the name in `equations` alone. CONTROL BRAE_CONTROL_RELAX_DEFAULT_PARTIAL=1:
+    // that, as before
+    static const bool relaxPartial = std::getenv("BRAE_CONTROL_RELAX_DEFAULT_PARTIAL") != nullptr;
+    if (relaxPartial)
+    {
+        const FoamDict* rf = fvSolution.subDict("relaxationFactors");
+        const FoamDict* re = rf ? rf->subDict("equations") : nullptr;
+        scalar a = 0.0;
+        if (relaxLookup(re, field, a))
+        {
+            c.relax = a;
+        }
+        return c;
+    }
+    const RelaxFactor r = equationRelaxation(fvSolution, field);
+    if (r.on)
+    {
+        c.relax = r.factor;
+    }
     return c;
 }
 

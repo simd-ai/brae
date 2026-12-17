@@ -68,23 +68,46 @@ const scalar D_NUT = 3e-10;
 const scalar D_PHI = 2e-11;
 const scalar B_PRES_CLOSED = 8e-13;
 const scalar B_PRES_OPEN = 7e-9;
-// THE MOVING ARM'S SOLVE-HISTORY BOUNDS. Its FIELDS are held to the same numbers as the static arms
-// and pass them -- alpha 3.0e-12, p_rgh 1.0e-12, U 5.1e-12 of |U| 1.1755, k 9.0e-13, epsilon 1.2e-12,
-// nut 1.3e-12, the baffle's flux face for face -- and 115 of its 120 p_rgh counts are OpenFOAM's with
-// the other five one apart at an edge stop. What is larger is the per-solve INITIAL RESIDUAL at the
-// ONE step the baffle opens: 1.229e-07 relative there against 9.153e-11 for the same restart with the
-// mesh held still, and alpha 2.195e-08 against 4.1e-12. Every other solve of the run is at 1e-11 or
-// below on both. The opening step is where the pair's mask jumps from the tolerance to 1 - tolerance,
-// and on a MOVING mesh that jump lands inside cyclicACMIFvPatch::movePoints rather than at
-// alphaEqn.H's lazy rescale, so the two codes form that step's transient from areas that changed at a
-// different point of the step.
-// NOT THE CASE'S OWN CHAOS: OpenFOAM against itself with one initial alpha nudged by one ulp leaves
-// every one of the 120 p_rgh and 120 alpha initial residuals identical to the six digits its log
-// prints, so this fixture does not amplify a last-bit difference into a visible one over 40 steps.
-// The bounds are five times the measurement, as the device arm's are, and the residue is stated in
-// the script's header as open.
-const scalar M_PRES_OPEN = 6e-7;
-const scalar M_ALPHA_RUN = 1e-7;
+// THE MOVING ARM'S OWN BOUNDS, each five times OPENFOAM'S OWN ONE-ULP ENVELOPE on this fixture. The shaken
+// tank turns a last-bit difference anywhere in a step into a visible one within its 40 steps, so OpenFOAM
+// against itself is the floor a second code sits on. MEASURED, serial OpenFOAM v2412, 14 runs each with ONE
+// input moved by one ulp, up and down -- the shake's amplitude and omega, g, water's rho and nu, the initial
+// k, sigma -- against the run as staged (two runs as staged agree to the last bit). The largest spread, of
+// the fields at the end and of the solve histories, comes from water's nu one ulp up: alpha 1.85e-10
+// absolute, p_rgh 6.4e-11, U 2.4e-10, k 5.4e-11, epsilon 7.0e-11, nut 3.9e-11, the baffle's flux 6.5e-11 of
+// its largest; p_rgh initial residuals 3.6e-14 apart absolutely while the baffle is shut (the amplitude
+// up) and 6.6e-06 relatively once it is open; alpha's 7.2e-07 over the run, epsilon's 8.5e-11, k's
+// 6.4e-11. It depends on the input and on the direction: on alpha from sigma's 1.2e-14 to nu's 1.85e-10,
+// and the two directions of one input up to 23 times apart (the initial k). Every p_rgh count stays
+// OpenFOAM's or one apart at an edge stop, every alpha count equal.
+// brae's host loop sits in the MIDDLE of that spread: 1.25 times its median on every field (alpha 2.2e-11
+// against 1.8e-11, p_rgh 7.5e-12 against 6.0e-12), 0.08 to 0.26 of its largest. Its last bits moved when
+// GCC on aarch64 began fusing the products of epsilonWallFunction's mag(Uw - Uc) in another order -- the
+// order OpenFOAM's compiled library uses -- once the loop around it was restructured: the same arithmetic
+// rounded differently, which this fixture turns into the numbers above. The static arms' bounds, which this
+// arm used to share, fail 11 of the 14 OpenFOAM-against-OpenFOAM runs: they could not tell OpenFOAM from
+// itself here. The opening step's p_rgh residual, once stated as open, is inside the envelope too.
+// WHY FIVE: the envelope is a sample, and a sample's largest grows with it -- the two amplitude runs first
+// measured gave alpha 7.7e-11, the fourteen 2.4 times that. A rounding reordered anywhere in the loop is a
+// one-ulp nudge to some input the fourteen did not try, and five times their largest leaves room for it
+// at little cost in resolution: MEASURED, OpenFOAM against itself with water's nu changed relatively by
+// 1e-7 reads 2.2 times these bounds (epsilon) and grows linearly above it (1e-6: 22 times), and with
+// kEpsilon's C1 changed by 1e-10, 1.8 times the shut-baffle residual bound (1e-9: 17 times). A nu change of
+// 1e-8 is at the envelope itself (1.1 times), so below it no bound can tell a change from round-off on this
+// fixture; the factor five gives away 1e-8 to 1e-7. The fail-proofs in the script's header turn the arm
+// red through these bounds.
+const scalar M_ALPHA = 9.2e-10;
+const scalar M_PRGH = 3.2e-10;
+const scalar M_U = 1.2e-9;
+const scalar M_K = 2.6e-10;
+const scalar M_EPSILON = 3.4e-10;
+const scalar M_NUT = 1.9e-10;
+const scalar M_PHI = 3.2e-10;
+const scalar M_PRES_CLOSED = 1.7e-13;
+const scalar M_PRES_OPEN = 3.3e-5;
+const scalar M_ALPHA_RUN = 3.5e-6;
+const scalar M_EPSILON_RUN = 4.2e-10;
+const scalar M_K_RUN = 3.2e-10;
 
 namespace {
 int failures = 0;
@@ -334,20 +357,21 @@ int main(
         check("the staged tolerance was read", tolP > scalar(0) && tolP < scalar(1e-12));
         check("the baffle opened inside the run", openStep > 0 && openStep < nSteps);
         check("every p_rgh count is OpenFOAM's, or one apart at an edge stop", nOther == 0 && nSame > nEdge);
-        check("...from OpenFOAM's round-off residuals while the baffle is shut", closedAbs < B_PRES_CLOSED);
+        check("...from OpenFOAM's round-off residuals while the baffle is shut",
+              closedAbs < (movingArm ? M_PRES_CLOSED : B_PRES_CLOSED));
         check("...and from its initial residuals once it is open",
               openRel < (movingArm ? M_PRES_OPEN : B_PRES_OPEN));
     }
     failures += brae::gatecheck::compareSolves("host", r.alphaSolves, ofA, nSteps, fin.alphaName.c_str(),
                                                scalar(1e-10), movingArm ? M_ALPHA_RUN : scalar(1e-9));
     failures += brae::gatecheck::compareSolves("host", r.epsilonSolves, ofE, nSteps, "epsilon",
-                                               scalar(1e-10), scalar(1e-10), scalar(1e-5));
+                                               scalar(1e-10), movingArm ? M_EPSILON_RUN : scalar(1e-10), scalar(1e-5));
     // k's FINAL residual is not held: pinned at 1e-13, it ends near 5.7e-14, where round-off sets the
     // last digits (MEASURED 1.1e-02 apart relatively, 6e-16 absolutely). What that arm exists for --
     // the same smoother, not a Krylov solver that also takes one sweep -- epsilon's holds exactly, under
     // the same `(U|k|epsilon).*` entry.
     failures += brae::gatecheck::compareSolves("host", r.kSolves, ofK, nSteps, "k",
-                                               scalar(1e-10), scalar(1e-10));
+                                               scalar(1e-10), movingArm ? M_K_RUN : scalar(1e-10));
 
     // BEFORE any fmax: std::fmax drops a NaN -- see tests/device_gate_finite.cuh
     failures += brae::gatecheck::nonFinite("brae alpha", fin.alpha1.internal);
@@ -435,13 +459,13 @@ int main(
     check("OpenFOAM wrote phi on the four baffle patches", nPhiFaces == 52);
     check("water leaks through the opening: phi on the coupled faces is not zero", phiScale > scalar(1e-8));
 
-    check("alpha agrees with OpenFOAM's absolutely", dA.linf < B_ALPHA);
-    check("p_rgh agrees with OpenFOAM's relatively", dP.rel() < B_PRGH);
-    check("U agrees with OpenFOAM's relatively", dU.rel() < B_U);
-    check("k agrees with OpenFOAM's relatively", dK.rel() < B_K);
-    check("epsilon agrees with OpenFOAM's relatively", dE.rel() < B_EPSILON);
-    check("nut agrees with OpenFOAM's relatively", dN.rel() < B_NUT);
-    check("the flux through the baffle is OpenFOAM's, face by face", dPhi <= B_PHI*phiScale);
+    check("alpha agrees with OpenFOAM's absolutely", dA.linf < (movingArm ? M_ALPHA : B_ALPHA));
+    check("p_rgh agrees with OpenFOAM's relatively", dP.rel() < (movingArm ? M_PRGH : B_PRGH));
+    check("U agrees with OpenFOAM's relatively", dU.rel() < (movingArm ? M_U : B_U));
+    check("k agrees with OpenFOAM's relatively", dK.rel() < (movingArm ? M_K : B_K));
+    check("epsilon agrees with OpenFOAM's relatively", dE.rel() < (movingArm ? M_EPSILON : B_EPSILON));
+    check("nut agrees with OpenFOAM's relatively", dN.rel() < (movingArm ? M_NUT : B_NUT));
+    check("the flux through the baffle is OpenFOAM's, face by face", dPhi <= (movingArm ? M_PHI : B_PHI)*phiScale);
 
     // THE CONTROLS, on the oracle
     const Diff dClosed = compare(readVectorCells(closedDir + "/U"), ofU);

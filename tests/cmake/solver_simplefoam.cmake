@@ -981,7 +981,9 @@ set_tests_properties(simple_realizableke_nut_vs_openfoam PROPERTIES SKIP_RETURN_
 add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
 set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
 
-# `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p).
+# `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p),
+# and by rhoSimpleFoam's and rhoCentralFoam's but on turbulentTemperatureRadCoupledMixed, which they carry, and on a field
+# no matrix solves (the bc_rows plate fixtures; every arm together ran in 25 s, 2026-12-16)
 add_test(NAME use_implicit_refusal COMMAND bash ${PROJECT_SOURCE_DIR}/tests/use_implicit_refusal.sh)
 set_tests_properties(use_implicit_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_SIMPLE_BIN=$<TARGET_FILE:brae>")
@@ -998,3 +1000,14 @@ set_tests_properties(v2_turb_grad_refusal PROPERTIES
                      DEPENDS brae
                      RESOURCE_LOCK brae_gpu
                      TIMEOUT 900)
+
+# SIMPLE/momentumPredictor as OpenFOAM reads it (solutionControl.C:48-49): simpleFoam solves UEqn only when it is set
+# (UEqn.H:19-24), rhoSimpleFoam whatever it says (its UEqn.H:19). On the bc_rows fixtures, 20 iterations at the rows'
+# bound: `no` against OpenFOAM's `no`, with OpenFOAM's `yes` as the control; `off` read as `no`; `maybe` refused as
+# OpenFOAM refuses it; the predictor solved anyway (BRAE_CONTROL_SIMPLE_MOMENTUM_PREDICTOR_ALWAYS=1, set by the test
+# for its fail-proof arm) fails the gate.
+add_test(NAME simple_momentum_predictor_vs_openfoam
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/default_path_run.sh BRAE_BIN=$<TARGET_FILE:brae>
+                 python3 ${PROJECT_SOURCE_DIR}/tests/simple_momentum_predictor_vs_openfoam.py)
+set_tests_properties(simple_momentum_predictor_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                     LABELS default-path)

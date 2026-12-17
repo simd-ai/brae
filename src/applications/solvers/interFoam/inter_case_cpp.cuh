@@ -59,6 +59,8 @@
 #include "inter_waves_cpp.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
 #include "mules_cpp.cuh"
+#include "coded_bc_specs.cuh"    // CodedBCSpec: a codedFixedValue or codedMixed as its field file holds it
+#include "expr_bc_specs.cuh"     // ExprBCSpec, ExprPatchPlan: an exprFixedValue or exprMixed and what its update evaluates
 #include <memory>
 #include <map>
 #include <string>
@@ -107,6 +109,10 @@ struct InterFields
     GeometricField<vector> U;
     GeometricField<scalar> p_rgh;
     SurfaceScalarField     phi;            // read if present, else linearInterpolate(U) & Sf
+    // p_rgh's `value` from the file on each fan, fixedJump, uniformJump and porousBafflePressure patch that has one, per
+    // patch index: what their constructors read (fixedJumpFvPatchField.C:93-99) and the pair holds until p_rgh's first
+    // evaluate, which a swirlFanVelocity on U reads at the first momentum assembly (swirlFanVelocityFvPatchField.C:43-52)
+    std::vector<std::pair<label, std::vector<scalar>>> prghJumpStartValues;
 
     // --- derived
     std::vector<scalar> alpha2, rho, mu, nu, gh, p;
@@ -257,6 +263,17 @@ struct InterFields
     // mesh update (movingWallVelocityFvPatchVectorField::updateCoeffs). The shared factory builds
     // them as fixedValue, which is what they are on a mesh that does not move.
     std::vector<char> movingWallVelocityPatch;
+    // codedFixedValue and codedMixed on U and p_rgh, exprFixedValue and exprMixed on p_rgh: the patch index and what
+    // its updates run, read from the field files' text (coded_bc_specs.cuh, expr_bc_specs.cuh). The device loop runs
+    // them at OpenFOAM's update points (inter_coded_bc_cpp.cuh); the host loop refuses them
+    struct ExprPatch
+    {
+        ExprBCSpec spec;
+        ExprPatchPlan plan;
+    };
+    std::vector<std::pair<std::size_t, CodedBCSpec>> codedU;
+    std::vector<std::pair<std::size_t, CodedBCSpec>> codedPrgh;
+    std::vector<std::pair<std::size_t, ExprPatch>> exprPrgh;
     // fvc::interpolate(U) at the start and fvc::correctUf's result after every pressure corrector
     // (createUfIfPresent.H, pEqn.H:70): the face velocity a moving mesh's ddtCorr reads at its OLD
     // time. Empty on a mesh that does not move.
@@ -428,6 +445,26 @@ void pushFluxToPatches(
 void pushAlphaToPatches(
     InterFields& f,
     const std::vector<FvPatch>& patches);
+
+// advective and acousticWaveTransmissive on U (AdvectivePatchField), carried by the device loop's U hook.
+// keepAdvectiveOldTime: field.oldTime().boundaryField() (advectiveFvPatchField.C:186-191, :275), the patch values as a time
+// step starts, taken at its top before any update of the step. updateAdvectivePatches: their updateCoeffs
+// (advectiveFvPatchField.C:171-319, Euler's form; buildInterFields refuses the schemes that take another) on the flux the
+// hook has just handed them, at every call where OpenFOAM's patches run updateCoeffs. True when the field has one.
+bool keepAdvectiveOldTime(GeometricField<vector>& U);
+void updateAdvectivePatches(
+    GeometricField<vector>& U,
+    scalar deltaT);
+
+
+// ...and to a moving contact angle (dynamicAlphaContactAngle, timeVaryingAlphaContactAngle) what its theta() reads at
+// the next curvature pass: U on the patch and in its face cells (U_.boundaryField()[patchi], interfaceProperties.C:
+// 72-75; Up.patchInternalField(), dynamicAlphaContactAngleFvPatchScalarField.C:132) and the time's value
+// (timeVaryingAlphaContactAngleFvPatchScalarField.C:109). Called before every pass.
+void tellContactAngles(
+    InterFields& f,
+    const std::vector<FvPatch>& patches,
+    scalar time);
 
 // The case's dictionaries and fields -> InterFields. Throws, by name, on anything not ported.
 // Rebuild the boundary blends from alpha's current patch values. Called wherever mixture.correct()

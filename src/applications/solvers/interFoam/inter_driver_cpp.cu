@@ -1,13 +1,20 @@
 // brae's interFoam time loop -- see inter_driver_cpp.cuh for why the driver owns no numerics and for
 // the four old-time fields that are its actual content.
+#include "turbulent_inlet_draws_cpp.cuh"
 #include <optional>
 #include <filesystem>
 #include "inter_phase_time.cuh"
 #include "inter_driver_cpp.cuh"
+#include "inter_uniform_fixed_value_cpp.cuh"
 #include "inter_amr_cpp.cuh"
 #include "inter_correct_phi_cpp.cuh"
 #include "inter_solve_cpp.cuh"
 #include "inter_peqn_cpp.cuh"
+#include "inter_fan_pressure_cpp.cuh"   // setFanPressureTime
+#include "inter_freestream_cpp.cuh"
+#include "inter_velocity_updates_cpp.cuh"
+#include "inter_mapped_cpp.cuh"
+#include "inter_fixed_mean_cpp.cuh"
 #include "interface_properties_cpp.cuh"
 #include "time_controls.cuh"
 #include "foam_field_reader.cuh"
@@ -285,7 +292,8 @@ void interMeshUpdate(
     // through an empty stencil by every coupled field
     for (const FvPatch& q : *mutableMesh->patches)
     {
-        if (q.type == "cyclicAMI" && (!q.coupled || q.amiOffsets.size() != static_cast<std::size_t>(q.size) + 1))
+        if (cpu::cyclicAMIFvPatch::isCyclicAMIFvPatchType(q.type)
+            && (!q.coupled || q.amiOffsets.size() != static_cast<std::size_t>(q.size) + 1))
         {
             throw std::runtime_error(
                 "brae interFoam: the cyclicAMI patch `" + q.name + "` was not coupled again after "
@@ -433,6 +441,63 @@ RunReport runInterFoam(
     InterWriter* writer)
 {
     InterFields f = buildInterFields(caseDir, startDir, m, g, patches);
+    // advective and acousticWaveTransmissive on U are carried by the device loop's U hook (updateAdvectivePatches) and
+    // by no update of this loop's: refused by name rather than held at the dictionary constructor's state
+    for (std::size_t pi = 0; pi < f.U.boundary.size(); ++pi)
+    {
+        if (f.U.boundary[pi]->isAdvective())
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + patches[pi].name + "` is advective or acousticWaveTransmissive, whose "
+                "refValue and valueFraction updateCoeffs rebuilds every update (advectiveFvPatchField.C:171-319). The "
+                "device loop (`brae <case>`, -device) carries it; this host reference loop does not.");
+        }
+    }
+    // fixedShearStress, fluxCorrectedVelocity, pressureInletOutletParSlipVelocity and pressurePIDControlInletVelocity on
+    // U are carried by the device loop's U hook (inter_velocity_updates_cpp.cuh) and by no update of this loop's
+    {
+        const std::pair<std::string, std::string> carried = firstCarriedVelocityPatch(f.U, patches);
+        if (!carried.first.empty())
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch `" + carried.first + "` is " + carried.second + ", whose update the device loop "
+                "(`brae <case>`, -device) makes at U's updateCoeffs and evaluate; this host reference loop does not.");
+        }
+    }
+    // ...and the mapped family on U, which the device loop's U hook updates (InterMappedU, inter_mapped_cpp.cuh)
+    {
+        const InterMappedU mapped(m, g, patches, f.U);
+        if (!mapped.empty())
+        {
+            throw std::runtime_error(
+                "brae interFoam: U patch(es) " + mapped.names(patches) + " are of the mapped family, whose update the "
+                "device loop (`brae <case>`, -device) makes at U's updateCoeffs; this host reference loop does not.");
+        }
+    }
+    // ...and fixedMean and fixedMeanOutletInlet on alpha, which the device loop's alpha hooks update
+    // (inter_fixed_mean_cpp.cuh)
+    if (hasFixedMeanAlpha(f.alpha1))
+    {
+        throw std::runtime_error(
+            "brae interFoam: " + f.alphaName + " has a fixedMean or fixedMeanOutletInlet patch, whose value the device "
+            "loop (`brae <case>`, -device) holds to its mean at alpha's updateCoeffs; this host reference loop does not.");
+    }
+    // ...and the turbulence conditions whose update the device loop's closure makes (deviceOnlyTurbulencePatch)
+    {
+        const std::string only = deviceOnlyTurbulencePatch(f.turbulence, patches);
+        if (!only.empty())
+        {
+            throw std::runtime_error("brae interFoam: " + only + ", whose update the device loop's closure (`brae <case>`, "
+                                     "-device) makes; this host reference loop does not.");
+        }
+    }
+    // the coded and expression conditions run on the device loop only (inter_coded_bc_cpp.cuh)
+    if (!f.codedU.empty() || !f.codedPrgh.empty() || !f.exprPrgh.empty())
+    {
+        throw std::runtime_error(
+            "brae interFoam: the host loop does not run codedFixedValue, codedMixed, exprFixedValue or exprMixed (their "
+            "snippet and expressions at every update); the device loop (-device, what `brae -case` runs) does.");
+    }
     if (writer)
     {
         registerUnwritten(*writer, f, patches);
@@ -476,6 +541,16 @@ RunReport runInterFoam(
     }
 
     DynamicMotionSolverFvMesh* dyn = f.dynamicMesh.get();
+    // the synthetic-turbulence inlets on U (turbulentDigitalFilterInlet, turbulentDFSEMInlet, turbulentInlet), drawn once a
+    // time index at UEqn's assembly (turbulent_inlet_draws_cpp.cuh). On a moving or adapting mesh the patch the box or the
+    // eddies were built on moves: not ported, refused by name
+    TurbulentInletDraws turbulentInlets(m, g, patches, f.U);
+    if (!turbulentInlets.empty() && (dyn || (f.amr && f.amr->active)))
+    {
+        throw std::runtime_error("brae interFoam: U patch(es) " + turbulentInlets.names(patches) + " draw a synthetic-"
+                                 "turbulence inlet, built once on the patch as it is; on a moving or adapting mesh that "
+                                 "is not ported. Refusing rather than drawing on the start's geometry.");
+    }
     if (dyn)
     {
         // THE PERMEABLE-WALL PAIR ON A MOVING MESH -- SOLVED, and the refusal that stood here is
@@ -601,7 +676,7 @@ RunReport runInterFoam(
         bool hasAMI = false;
         for (const FvPatch& q : patches)
         {
-            hasAMI = hasAMI || q.type == "cyclicAMI";
+            hasAMI = hasAMI || cpu::cyclicAMIFvPatch::isCyclicAMIFvPatchType(q.type);
         }
         if (hasAMI && (!amiPairs || amiPairs->empty()))
         {
@@ -1158,6 +1233,9 @@ RunReport runInterFoam(
                     {
                         writer->noteAlphaOldCreation(f.alpha1);
                     }
+                    // a moving contact angle's U and time for this stage's curvature passes and mixtureCorrect's:
+                    // U does not move until UEqn, and the clock has moved (advanceTime)
+                    tellContactAngles(f, patches, rep.time);
                     AlphaStepInput ai;
                     // alphaEqn.H:18-56: the off-centring coefficient the scheme constructed for
                     // ddt(alpha) gives -- 0 for Euler, and 0 on the first step of a cold start under
@@ -1448,6 +1526,14 @@ RunReport runInterFoam(
                     // step's own time and time index, so a wave model the alpha sub-cycles updated
                     // updates AGAIN, from the alpha they left. Ahead of everything that reads U_b.
                     updateWaveVelocity(f.waves, f.alpha1, f.U, rep.time, rep.steps, m, g, patches);
+                    // ...and the synthetic-turbulence inlets', which draw for the step's new index here and at no other
+                    // update of the step (turbulentDigitalFilterInletFvPatchField.C:376-403,
+                    // turbulentDFSEMInletFvPatchVectorField.C:873-984, turbulentInletFvPatchField.C:149-189)
+                    if (!turbulentInlets.empty())
+                    {
+                        turbulentInlets.update(f.U, static_cast<long>(f.startTimeIndex) + static_cast<long>(rep.steps),
+                                               rep.deltaT, !f.lts && f.timeCtl.base.adjustTimeStep);
+                    }
                     // ...AND pressureInletOutletVelocity's, WHICH RE-EVALUATES THE PATCH VALUE, not
                     // only its coefficients: its updateCoeffs() ends in directionMixed::evaluate()
                     // (pressureInletOutletVelocityFvPatchVectorField.C:118-131), and that evaluate
@@ -1457,6 +1543,9 @@ RunReport runInterFoam(
                     // step has just moved the flux: measured on damBreak, alpha 8.4e-11 from OpenFOAM
                     // and the p_rgh residuals 5e-07 from step two without it, 1.2e-12 with.
                     updateVelocityPatchesFromCells(f.U, patches);
+                    // ...and a freestreamVelocity's valueFraction, from its own stored value
+                    // (inter_freestream_cpp.cuh)
+                    updateFreestreamValueFraction(f.U.boundary, f.U, patches);
 
                     // UEqn.H uses mixture.surfaceTensionForce(), which reads the K the LAST
                     // mixture.correct() left -- it does not recompute one. An extra pass here would
@@ -1620,6 +1709,24 @@ RunReport runInterFoam(
                     // brae's largest velocity was 1.9e-04 m/s against OpenFOAM's 0.21 -- U 100% out, with
                     // no notice. waterChannel's volumetric inlet carries no `value`, so its constructor
                     // had already built the right one.
+                    // a uniformFixedValue over a time table the same way (inter_uniform_fixed_value_cpp.cuh)
+                    updateUniformFixedValueTables(f.U, rep.time);
+                    // ...and a timeVaryingMappedFixedValue, its first mapped value or its boundaryData table at this time
+                    updateTimeVaryingMappedU(f.U, rep.time);
+                    // ...and the time uniformTotalPressure's p0 and rotatingTotalPressure's omega read at this step's
+                    // pressure assemblies (db().time().timeOutputValue(), uniformTotalPressureFvPatchScalarField.C:151,
+                    // rotatingTotalPressureFvPatchScalarField.C:108), and the deltaT syringePressure and plenumPressure
+                    // integrate their state over
+                    setPressureFamilyClock(f.p_rgh.boundary, rep.time, rep.deltaT);
+                    // ...and fanPressure's, which reads rpm and dm at it when nonDimensional
+                    interFoam::setFanPressureTime(f.p_rgh.boundary, rep.time);
+                    // ...and a condition still holding the file's `value` (buildInterFields' startFromValue) forms
+                    // its own: its updateCoeffs ends in operator==, so the stored value moves here. Not one held to
+                    // the first evaluate (startHeldToEvaluate: its updateCoeffs moves only its coefficients)
+                    f.U.evaluateBoundaryWhere([&](std::size_t pi)
+                    {
+                        return f.U.boundary[pi]->startPending() && !f.U.boundary[pi]->startHeldToEvaluate();
+                    });
                     for (std::size_t pi = 0; pi < patches.size(); ++pi)
                     {
                         if (f.U.boundary[pi]->isFlowRateInlet())
@@ -1640,6 +1747,20 @@ RunReport runInterFoam(
                                     "without it.");
                             f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), rep.time);
                         }
+                        // ...and an interstitialInletVelocity, inletVelocity over the phase field it names, its stored
+                        // values on this patch (interstitialInletVelocityFvPatchVectorField.C:131-142)
+                        if (f.U.boundary[pi]->isInterstitialInletVelocity())
+                        {
+                            if (f.U.boundary[pi]->alphaFieldName() != f.alphaName)
+                            {
+                                throw std::runtime_error(
+                                    "brae interFoam: U patch `" + patches[pi].name + "` is an "
+                                    "interstitialInletVelocity naming `alpha " + f.U.boundary[pi]->alphaFieldName()
+                                    + "`, and this case's phase field is `" + f.alphaName + "`. OpenFOAM looks the "
+                                    "named field up and stops without it.");
+                            }
+                            f.U.boundary[pi]->updateFromAlphaPatch(f.alpha1.boundary[pi]->value(), rep.time);
+                        }
                         // ...and an outletPhaseMeanVelocity, from the phase field's stored patch values and
                         // U's face cells as they stand at the assembly (the step's starting U)
                         if (f.U.boundary[pi]->isOutletPhaseMeanVelocity() && !opmvFrozen)
@@ -1654,6 +1775,9 @@ RunReport runInterFoam(
                                                               g.Sf(), g.magSf());
                         }
                     }
+                    // ...and the flow-rate outlets' and the extrapolated flowRateInletVelocity's, from the cells as the
+                    // step starts (ScaledProfileVelocityPatchField)
+                    updateScaledProfilePatches(f.U, f.rhoBnd, patches);
                     // ...and a cold start's U.oldTime(), created by this first assembly's fvm::ddt with the
                     // patch values updateCoeffs has just left -- see UOldCreationPending
                     if (cnDdt && UOldCreationPending)
@@ -1769,6 +1893,10 @@ RunReport runInterFoam(
                     pin.controlIgnoreUpdatedLag = opmvIgnoreLag;
                     pin.uUpdateCoeffsFromCells = [&]()
                     {
+                        // ...and a freestreamVelocity's, from the value the last evaluate left on the patch
+                        updateFreestreamValueFraction(f.U.boundary, f.U, patches);
+                        // ...and the flow-rate outlets', from the corrected cells
+                        updateScaledProfilePatches(f.U, f.rhoBnd, patches);
                         if (opmvFrozen) return;
                         for (std::size_t pi = 0; pi < patches.size(); ++pi)
                         {
@@ -1779,6 +1907,8 @@ RunReport runInterFoam(
                     };
                     pin.UEqn = &UEqn; pin.rho = &f.rho; pin.gh = &f.gh; pin.ghf = &f.ghfInternal;
                     pin.ghfBnd = &f.ghfBoundary;
+                    pin.gravity = &f.g;
+                    pin.ghRef = f.ghRefValue;
                     pin.stf = &stf; pin.snGradRho = &snRho; pin.ddt = &dc;
                     pin.rhoBnd = &f.rhoBnd;
                     pin.nuBnd = &f.nuBnd;

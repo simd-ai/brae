@@ -730,9 +730,29 @@ void correct(
             const scalar omegaVis = 6.0*nuFace[i]/(owc.beta1*(yw[i]*yw[i]));
             const scalar omegaLog = std::sqrt(kc)/(oCmu25*owc.kappa*yw[i]);
             const scalar magGradUw = mag(snUw[i]);
-            om0[c] += w * std::sqrt(omegaVis*omegaVis + omegaLog*omegaLog);
-            G0[c]  += w * (nutw[i] + nuFace[i]) * magGradUw * oCmu25 * std::sqrt(kc)
-                        / (owc.kappa * yw[i]);
+            // the patch's blender (omegaWallFunctionFvPatchScalarField.C:236-326), binomial with n 2 by default, and the G
+            // gate (:333): every face but under stepwise, where only above yPlusLam
+            const int    blend = (owc.blend >= 0) ? owc.blend : static_cast<int>(WallBlend::Binomial);
+            const scalar blendN = (owc.blend >= 0) ? owc.blendN : scalar(2);
+            const scalar yPlus = yPlusWall(oCmu25, yw[i], kc, nuFace[i]);
+            const scalar yplLamW = owc.yPlusLam();
+            if (blend == static_cast<int>(WallBlend::Binomial) && blendN == scalar(2))
+            {
+                om0[c] += w * std::sqrt(omegaVis*omegaVis + omegaLog*omegaLog);
+            }
+            else if (blend == static_cast<int>(WallBlend::Stepwise))
+            {
+                om0[c] += w * ((yPlus > yplLamW) ? omegaLog : omegaVis);
+            }
+            else
+            {
+                om0[c] += w * wallBlendValue(blend, blendN, yPlus, omegaVis, omegaLog, scalar(0.01), scalar(5));
+            }
+            if (blend != static_cast<int>(WallBlend::Stepwise) || yPlus > yplLamW)
+            {
+                G0[c] += w * (nutw[i] + nuFace[i]) * magGradUw * oCmu25 * std::sqrt(kc)
+                         / (owc.kappa * yw[i]);
+            }
         }
     }
     std::vector<label> wallCells;
@@ -1203,6 +1223,141 @@ void correctNutField(
         // the patch's current value -- the previous correctNut's, or the file's before the first -- because
         // its limiter is relative to it; the stored value is never reset between calls (the fixedValue
         // operator= is empty, so the field assignment above does not touch it).
+        // atmNutkWallFunction, on the same dispatch: calcNut from the patch's own z0 and boundNut
+        // (atmNutkWallFunctionFvPatchScalarField.C:44-103), the near-wall cell's k, the wall distance and the
+        // patch's own Cmu and kappa. Every face is overwritten; the stored value is not read.
+        // nutUWallFunction, nutLowReWallFunction, nutURoughWallFunction, atmNutWallFunction, atmNutUWallFunction: the
+        // patch's own law (nutWallLawValue) from Up = U_cell - U_wall (atmNutU: its tangential part, on the face's unit
+        // normal Sf/|Sf|), the near-wall cell's k, the wall distance and nu_w. Every face is overwritten; the stored value
+        // is not read (nutUWallFunctionFvPatchScalarField.C:37-213, nutLowReWallFunctionFvPatchScalarField.C:38-42,
+        // nutURoughWallFunctionFvPatchScalarField.C:38-80, atmNutWallFunctionFvPatchScalarField.C:88-109,
+        // atmNutUWallFunctionFvPatchScalarField.C:57-96).
+        // nutUSpaldingWallFunction and nutUBlendedWallFunction on the same dispatch: each starts from the face's own nut as
+        // this call is entered (`nutw = *this`, nutUSpaldingWallFunctionFvPatchScalarField.C:135, :145,
+        // nutUBlendedWallFunctionFvPatchScalarField.C:95, :103) and reads mag(Uw.snGrad()), U's own patch snGrad
+        // (Spalding's .C:53, Blended's .C:51). The new value is STORED (setStoredValues), as operator== stores it, so the next call starts from it
+        // whatever evaluates the patch in between.
+        const NutWallLawSpec* seededLaw = nutField.boundary[pi]->nutWallLaw();
+        if (seededLaw && (seededLaw->kind == static_cast<int>(NutWall::Spalding)
+                          || seededLaw->kind == static_cast<int>(NutWall::Blended)))
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const std::vector<vector>& Uw = U.boundary[pi]->value();
+            const std::vector<vector> snU = U.boundary[pi]->snGrad(U.internal);
+            const std::vector<scalar> seed = nutField.boundary[pi]->value();
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                const label c = patches[pi].faceCells[i];
+                const label gf = patches[pi].start + i;
+                const vector& Uc = U.internal[static_cast<std::size_t>(c)];
+                const vector Sf = g.Sf()[gf];
+                const scalar magSf = g.magSf()[gf];
+                const scalar magGradU = std::sqrt(snU[f].x*snU[f].x + snU[f].y*snU[f].y + snU[f].z*snU[f].z);
+                nutw[f] = nutWallLawSeededValue(nutWallLawCaseOf(*nutField.boundary[pi], f),
+                                                Uc.x - Uw[f].x,
+                                                Uc.y - Uw[f].y,
+                                                Uc.z - Uw[f].z,
+                                                Sf.x/magSf,
+                                                Sf.y/magSf,
+                                                Sf.z/magSf,
+                                                magGradU,
+                                                yWall[pi][f],
+                                                nuw[f],
+                                                seed[f]);
+            }
+            nutField.boundary[pi]->setStoredValues(nutw);
+            continue;
+        }
+        // nutTabulatedWallFunction, once its driver has attached the table (interFoam's): u+ at Re = magUp*y/nu_w from it,
+        // magGradU = mag(Uw.snGrad()), U's own patch snGrad (nutUTabulatedWallFunctionFvPatchScalarField.C:37-66). Every
+        // face is overwritten; the stored value is not read. Where interpolateLog10 stops OpenFOAM, this stops by name
+        if (const NutTabulatedTable* tab = nutField.boundary[pi]->nutTabulated())
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const std::vector<vector>& Uw = U.boundary[pi]->value();
+            const std::vector<vector> snU = U.boundary[pi]->snGrad(U.internal);
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            int fault = 0;
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                const vector& Uc = U.internal[static_cast<std::size_t>(patches[pi].faceCells[i])];
+                const scalar ux = Uc.x - Uw[f].x;
+                const scalar uy = Uc.y - Uw[f].y;
+                const scalar uz = Uc.z - Uw[f].z;
+                const scalar magUp = std::sqrt(ux*ux + uy*uy + uz*uz);
+                const scalar magGradU = std::sqrt(snU[f].x*snU[f].x + snU[f].y*snU[f].y + snU[f].z*snU[f].z);
+                int faceFault = 0;
+                nutw[f] = nutTabulatedValue(tab->table,
+                                            tab->data.data(),
+                                            magUp,
+                                            magGradU,
+                                            yWall[pi][f],
+                                            nuw[f],
+                                            faceFault);
+                fault = std::max(fault, faceFault);
+            }
+            if (fault)
+            {
+                throw std::runtime_error("brae: nutTabulatedWallFunction on patch " + patches[pi].name + ", table "
+                                         + tab->name + ": " + uPlusTableFaultText(fault));
+            }
+            nutField.boundary[pi]->setValue(nutw);
+            continue;
+        }
+        if (nutField.boundary[pi]->nutWallLaw())
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const std::vector<vector>& Uw = U.boundary[pi]->value();
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                const label c = patches[pi].faceCells[i];
+                const label gf = patches[pi].start + i;
+                const vector& Uc = U.internal[static_cast<std::size_t>(c)];
+                const vector Sf = g.Sf()[gf];
+                const scalar magSf = g.magSf()[gf];
+                nutw[f] = nutWallLawValue(nutWallLawCaseOf(*nutField.boundary[pi], f),
+                                          Uc.x - Uw[f].x,
+                                          Uc.y - Uw[f].y,
+                                          Uc.z - Uw[f].z,
+                                          Sf.x/magSf,
+                                          Sf.y/magSf,
+                                          Sf.z/magSf,
+                                          k.internal[static_cast<std::size_t>(c)],
+                                          yWall[pi][f],
+                                          nuw[f]);
+            }
+            nutField.boundary[pi]->setValue(nutw);
+            continue;
+        }
+        if (const std::vector<scalar>* z0 = nutField.boundary[pi]->atmNutkZ0())
+        {
+            const std::vector<scalar> nuw = comp && comp->nuBnd ? (*comp->nuBnd)[pi]
+                                                                : std::vector<scalar>(patches[pi].size, nu);
+            const scalar Cmu25 = std::sqrt(std::sqrt(nwc.Cmu));
+            const bool boundNut = nutField.boundary[pi]->atmNutkBoundNut();
+            std::vector<scalar> nutw(static_cast<std::size_t>(patches[pi].size));
+            for (label i = 0; i < patches[pi].size; ++i)
+            {
+                const std::size_t f = static_cast<std::size_t>(i);
+                nutw[f] = atmNutkWallValue(Cmu25,
+                                           k.internal[static_cast<std::size_t>(patches[pi].faceCells[i])],
+                                           yWall[pi][f],
+                                           nuw[f],
+                                           (*z0)[f],
+                                           nwc.kappa,
+                                           boundNut);
+            }
+            nutField.boundary[pi]->setValue(nutw);
+            continue;
+        }
         const std::vector<scalar>* Ks = nutField.boundary[pi]->nutkRoughKs();
         // A GATE'S CONTROL, reachable only on a rough patch: run it as nutkWallFunction. WRONG.
         if (Ks && std::getenv("BRAE_CONTROL_NUTK_SMOOTH"))
@@ -1234,7 +1389,7 @@ void correctNutField(
             nutkWallFunction(patches[pi], yWall[pi], k.internal,
                              comp && comp->nuBnd ? (*comp->nuBnd)[pi]
                                                  : std::vector<scalar>(patches[pi].size, nu),
-                             nwc.Cmu, nwc.kappa, nwc.E));
+                             nwc.Cmu, nwc.kappa, nwc.E, WallBlender{nwc.blend, nwc.blendN}));
     }
 
     // OpenFOAM assigns nut_ as a FIELD -- nut_ = a1*k/max(a1*omega, b1*F23*sqrt(S2)) -- and a field

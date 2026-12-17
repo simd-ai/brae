@@ -2064,6 +2064,7 @@ void amgMemoryReport(
         addS("pcgCycCoeff", c.gCycCoeff);
         addS("pcgCycJump", c.gCycJump);
         addS("pcgAmiIfc", c.gAmiIfc);
+        addS("pcgAmiJump", c.gAmiJump);
     }
     flush("hierarchy-wide");
     std::fprintf(stderr, "[amg-mem] %s %s total %zu bytes (%.3f GiB) over %d levels\n", when, who, total, total/1073741824.0, G);

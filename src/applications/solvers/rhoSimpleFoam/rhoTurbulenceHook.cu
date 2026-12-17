@@ -124,6 +124,9 @@ void correctTurbulence(
     kin.nutWfKindBnd  = &dev.nutWfKindBnd;
     kin.nutWfCmu25Bnd = &dev.nutWfCmu25Bnd;   kin.nutWfKappaBnd  = &dev.nutWfKappaBnd;
     kin.nutWfEBnd     = &dev.nutWfEBnd;       kin.nutWfYplLamBnd = &dev.nutWfYplLamBnd;
+    // EXPLICITLY null, the walls' default blender: this path carries none (see the kOmegaSST input below)
+    kin.nutWfBlendBnd  = nullptr;
+    kin.nutWfBlendNBnd = nullptr;
     kin.Ux = &f.Ux; kin.Uy = &f.Uy; kin.Uz = &f.Uz;
     // Passing null here is NOT "no turbulent inlet" -- it is silently no turbulent inlet at all, on a
     // case whose 0/k asks for one.
@@ -197,9 +200,20 @@ void correctTurbulence(
         // The second-scalar mask encodes 1 = epsilon, 2 = omega, so the kEpsilon buffers serve both.
         sstIn.turbInletOmegaMask = kin.turbInletEpsMask;  sstIn.turbInletOmegaLen = kin.turbInletEpsLen;
         sstIn.turbInletKMask     = kin.turbInletKMask;    sstIn.turbInletKInt     = kin.turbInletKInt;
+        // EXPLICITLY null, the walls' default blender (stepwise): this mirror path opens no WallFunctionScope naming
+        // carriesWallBlending (BRAE_RHOSIMPLEFOAM_MIRROR returns in gpuRhoSimpleFoam.cu before the legacy driver's
+        // scope), so resolveWallBlender (fv_patch_field.cuh) refuses any other blender by name when the field is read
+        sstIn.nutWfBlendBnd = nullptr;
+        sstIn.nutWfBlendNBnd = nullptr;
         sstIn.nutWfCmu25Bnd = kin.nutWfCmu25Bnd;  sstIn.nutWfKappaBnd = kin.nutWfKappaBnd;
         sstIn.nutWfEBnd     = kin.nutWfEBnd;      sstIn.nutWfYplLamBnd = kin.nutWfYplLamBnd;
         sstIn.nutWfKindBnd  = kin.nutWfKindBnd;   sstIn.nutCalcMask    = &dev.nutCalcMask;
+        // EXPLICITLY null: this path's wall-nut kinds are nutk, nutU and nutLowRe alone (rhoCreateFields_cpp.cu refuses
+        // every other nut wall function by name, nutTabulatedWallFunction among them), so no face is Tabulated and the
+        // closure reads no u+ table
+        sstIn.nutTable = nullptr;
+        sstIn.nutTableData = nullptr;
+        sstIn.nutTableName = std::string();
         sstIn.Ux = kin.Ux;  sstIn.Uy = kin.Uy;  sstIn.Uz = kin.Uz;
         sstIn.yCell = &dev.yCell;
         sstIn.alphatWallMask = kin.alphatWallMask;  sstIn.alphatPrtFace = kin.alphatPrtFace;
