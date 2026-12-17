@@ -1864,6 +1864,13 @@ private:
         std::vector<vector> nbrNf;
         std::vector<scalar> nbrDelta;
         bool nbrLater = false;
+        // mappedField and mappedMixedField sampling by nearestPatchFaceAMI or nearestFace (mapped::Stencil): the nbr* lists
+        // above hold one ENTRY each, face i reading entries [rowStart[i], rowStart[i + 1]) weighted by rowW (none: zero);
+        // the per-entry values (cells, assigned values, deltaCoeffs, weights) are summed with these weights, in entry
+        // order from zero, as interpolateToSource sums (AMIInterpolationTemplates.C:34-80)
+        bool stencil = false;
+        std::vector<label> rowStart;
+        std::vector<scalar> rowW;
         // nearestCell (Pushed): the cell each face samples
         DeviceBuffer<label> sampleCells;
         bool cellSampling = false;

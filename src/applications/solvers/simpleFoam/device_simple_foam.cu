@@ -1961,11 +1961,17 @@ SimplecSnGrad simplecSnGrad(
                     // mappedField: the sampling its own dictionary gives, in place of the mesh patch's
                     // (mappedFieldFvPatchField.C:47-58). A nearestPatchFace sampler is a Mapped2U (kind Field) below
                     PatchInfo info = m.patches()[pi];
-                    if (const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp))
+                    const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp);
+                    if (mf)
                     {
                         info = mapped::ownSampling(info, mf->sampling());
                     }
-                    if (!(info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace"))
+                    // ...and mappedField's nearestPatchFaceAMI and nearestFace are a Mapped2U (kind Field) too, through
+                    // a weighted stencil (mapped::amiStencil, mapped::nearestFaceStencil)
+                    const bool viaStencil = mf
+                                         && (info.mappedSampleMode == "nearestPatchFaceAMI"
+                                             || info.mappedSampleMode == "nearestFace");
+                    if (!(info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace") && !viaStencil)
                     {
                         mapped_.push_back(mappedInletOf(m, g, fvp[pi], info, *mp, offset));
                     }
@@ -2131,7 +2137,9 @@ SimplecSnGrad simplecSnGrad(
                     {
                         fi = mapped::ownSampling(fi, fvField->sampling());
                     }
-                    fvFace = fi.type == "mappedPatch" && fi.mappedSampleMode == "nearestPatchFace";
+                    fvFace = (fi.type == "mappedPatch" && fi.mappedSampleMode == "nearestPatchFace")
+                          || (fvField
+                              && (fi.mappedSampleMode == "nearestPatchFaceAMI" || fi.mappedSampleMode == "nearestFace"));
                 }
                 if (!mm && !iv && !fx && !fvFace)
                 {
@@ -2208,22 +2216,56 @@ SimplecSnGrad simplecSnGrad(
                                                  "(mappedPatchFieldBase.C:819-850), which OpenFOAM does not define for "
                                                  "that mode; only nearestPatchFace is ported. Refused.");
                     }
-                    const std::vector<label> sampled = nearestPatchFaces(m, g, fvp[pi], info, fvp);
-                    const label si = patchIndex(info.mappedSamplePatch);
+                    // mappedField by nearestPatchFaceAMI or nearestFace, mappedMixedField by nearestPatchFaceAMI: a weighted
+                    // stencil over one sampled patch (mapped::Stencil), its entries in the nbr* lists. mappedMixedField by
+                    // nearestFace is not: its update takes samplePolyPatch() (mappedPatchFieldBase.C:819-850), which stops
+                    // without a samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one
+                    // (mappedPatchBase.C:524-529); nearestPatchFaces refuses it by name
+                    const bool amiMode = info.mappedSampleMode == "nearestPatchFaceAMI";
+                    const bool viaStencil = (fvField && (amiMode || info.mappedSampleMode == "nearestFace"))
+                                         || (mm && mm->ownSampling() && amiMode);
+                    std::vector<label> sampled;
+                    label si = -1;
+                    if (viaStencil)
+                    {
+                        const MappedSampling& ms = fvField ? fvField->sampling() : mm->sampling();
+                        const mapped::Stencil st = amiMode
+                                                 ? mapped::amiStencil(m, fvp[pi], info, fvp, ms.requireMatch, ms.amiOther)
+                                                 : mapped::nearestFaceStencil(m, g, fvp[pi], info, fvp);
+                        if (st.patch < 0)
+                        {
+                            throw std::runtime_error(who + "no face's sample reads a boundary patch (every value zero); "
+                                                     "the sampling is ported where one does. Refused.");
+                        }
+                        si = st.patch;
+                        sampled = st.face;
+                        e.stencil = true;
+                        e.rowStart = st.start;
+                        e.rowW = st.weight;
+                    }
+                    else
+                    {
+                        sampled = nearestPatchFaces(m, g, fvp[pi], info, fvp);
+                        si = patchIndex(info.mappedSamplePatch);
+                    }
                     if (si < 0 || start[static_cast<std::size_t>(si)] < 0)
                     {
-                        throw std::runtime_error(who + "its samplePatch '" + info.mappedSamplePatch + "' is not an uncoupled "
-                                                 "patch of this mesh.");
+                        throw std::runtime_error(who + "its samplePatch '" + (si < 0 ? info.mappedSamplePatch
+                                                                                     : fvp[static_cast<std::size_t>(si)].name)
+                                                 + "' is not an uncoupled patch of this mesh.");
                     }
                     const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
                     e.nbrLater = si > static_cast<label>(pi);
                     std::vector<label> nc;
                     for (label i = 0; i < fvp[pi].size; ++i)
                     {
-                        const label j = sampled[static_cast<std::size_t>(i)];
+                        e.myDelta.push_back(fvp[pi].deltaCoeffs[static_cast<std::size_t>(i)]);
+                    }
+                    // one entry a face (nearestPatchFace), or the stencil's entries
+                    for (const label j : sampled)
+                    {
                         e.nbrFaces.push_back(start[static_cast<std::size_t>(si)] + j);
                         nc.push_back(sp.faceCells[static_cast<std::size_t>(j)]);
-                        e.myDelta.push_back(fvp[pi].deltaCoeffs[static_cast<std::size_t>(i)]);
                         e.nbrDelta.push_back(sp.deltaCoeffs[static_cast<std::size_t>(j)]);
                         e.nbrNf.push_back(sp.nf[static_cast<std::size_t>(j)]);
                     }
@@ -11586,7 +11628,7 @@ SimplecSnGrad simplecSnGrad(
                     deviceGatherCells(dk_, e.nbrCells, s);
                     kNbr = s.host();
                 }
-                for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t i = 0; i < n && !e.stencil; ++i)
                 {
                     scalar my = e.myDelta[i];
                     scalar nbr = e.nbrDelta[i];
@@ -11596,6 +11638,46 @@ SimplecSnGrad simplecSnGrad(
                         nbr *= kNbr[i];
                     }
                     vf[i] = nbr/(nbr + my);
+                }
+                if (e.stencil)
+                {
+                    // mappedInternalField and mappedWeightField through the AMI (mappedPatchFieldBase.C:819-940): the
+                    // sampled cells' values, and each sampled face's deltaCoeffs (times k's cell there) formed before the
+                    // interpolate, summed over the face's entries; this side's weight its own
+                    std::vector<scalar> rv[3];
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        rv[k].assign(n, scalar(0));
+                    }
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        scalar my = e.myDelta[i];
+                        if (e.weight == 2)
+                        {
+                            my *= kMy[i];
+                        }
+                        scalar nbr = 0;
+                        for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                        {
+                            const std::size_t a = static_cast<std::size_t>(q);
+                            const scalar w = e.rowW[a];
+                            scalar nw = e.nbrDelta[a];
+                            if (e.weight == 2)
+                            {
+                                nw *= kNbr[a];
+                            }
+                            nbr += w*nw;
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                rv[k][i] += w*hc[k][a];
+                            }
+                        }
+                        vf[i] = nbr/(nbr + my);
+                    }
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        hc[k] = std::move(rv[k]);
+                    }
                 }
                 const std::vector<scalar> zero(n, scalar(0));
                 for (int k = 0; k < 3; ++k)
@@ -11618,14 +11700,34 @@ SimplecSnGrad simplecSnGrad(
             // assignment's boundary value (captureMapped2Assigned)
             std::vector<vector> v(n);
             const bool assigned = !atAssembly && !e.cellSampling && e.nbrLater && !storedAsCells;
-            if (assigned && (!mapped2Assigned_ || e.assigned.size() != n))
+            // one value an entry: a face's, or a stencil entry's
+            const std::size_t ne = e.stencil ? e.rowW.size() : n;
+            if (assigned && (!mapped2Assigned_ || e.assigned.size() != ne))
             {
                 throw std::runtime_error("brae: the mapped U patch '" + e.name + "' reached its corrector update before the "
                                          "corrector's assignment was taken");
             }
-            for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t i = 0; i < n && !e.stencil; ++i)
             {
                 v[i] = assigned ? e.assigned[i] : vector{hc[0][i], hc[1][i], hc[2][i]};
+            }
+            if (e.stencil)
+            {
+                // the sampled patch's values summed over each face's entries from zero (interpolateToSource,
+                // AMIInterpolationTemplates.C:34-80); a face with none reads zero (nearestFace's internal and empty faces,
+                // mappedPatchFieldBase.C:730-778)
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    vector acc{0, 0, 0};
+                    for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                    {
+                        const std::size_t a = static_cast<std::size_t>(q);
+                        const vector x = assigned ? e.assigned[a] : vector{hc[0][a], hc[1][a], hc[2][a]};
+                        const scalar w = e.rowW[a];
+                        acc = vector{acc.x + w*x.x, acc.y + w*x.y, acc.z + w*x.z};
+                    }
+                    v[i] = acc;
+                }
             }
             if (e.setAverage)
             {
@@ -11746,7 +11848,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 continue;
             }
-            const std::size_t n = static_cast<std::size_t>(e.count);
+            // one term an entry: a face's, or a stencil entry's (Mapped2U::stencil)
+            const std::size_t n = e.nbrDelta.size();
             DeviceBuffer<scalar> s;
             deviceGatherCells(drAtU, e.nbrCells, s);
             const std::vector<scalar> d = s.host();
@@ -11790,7 +11893,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 continue;
             }
-            const std::size_t n = static_cast<std::size_t>(e.count);
+            // one value an entry: a face's, or a stencil entry's (Mapped2U::stencil)
+            const std::size_t n = e.nbrDelta.size();
             DeviceBuffer<scalar> s;
             deviceGatherCells(rAtU, e.nbrCells, s);
             const std::vector<scalar> r = s.host();

@@ -132,6 +132,61 @@ def b_mapped_field(fx, base):
                          [('U', 'inlet', lambda c: 'type mappedField; sampleMode nearestCell; offsetMode nonuniform; '
                                                    'offsets %s; %s' % (offsets(c), tail))],
                          [('U', 'inlet', lambda c: uniform)]))
+    if fx['app'] in STENCIL_SOLVERS:
+        arms += stencil_field_arms(fx)
+    return arms
+
+
+# the solvers whose drivers sample nearestPatchFaceAMI and nearestFace (mapped::Stencil): the simple driver
+# (device_simple_foam.cu), interFoam's (inter_mapped_cpp.cuh) and rhoCentralFoam's (rhoCentralMappedBCs.cu)
+STENCIL_SOLVERS = ('simpleFoam', 'pimpleFoam', 'rhoSimpleFoam', 'interFoam', 'rhoCentralFoam')
+
+# nearestPatchFaceAMI's offset: OpenFOAM adds it to the SAMPLE patch's points (mappedPatchBase.C:1118, samplePoints
+# .C:1772-1775), so (-L, dy/2, 0) lays the outlet on the inlet's plane half a face up: each inlet face overlaps two outlet
+# faces by half (the bottom one only its upper half's, weight 0.5 in all)
+AMI_OFFSET = '(%r %r 0)' % (-fixtures.L, 0.5 * fixtures.H / fixtures.NY)
+
+
+def nearest_face_offsets(centres):
+    """offsetMode nonuniform for nearestFace: every fourth inlet face (by height, from the second) moved to x = 1.0125, a
+    quarter of a cell past the internal face at x = 1 (the nearest centre the cell's at 1.025, its nearest face that
+    internal one, 0.0125 against 0.02 for the next), the others to x = 1.99, a fifth of a cell short of the outlet (the
+    last cell's, its outlet face 0.01 away against 0.0217)"""
+    ys = sorted(c[1] for c in centres)
+    rank = {y: k for k, y in enumerate(ys)}
+    out = []
+    for c in centres:
+        x = 1.0125 if rank[c[1]] % 4 == 1 else 1.99
+        out.append('(%r 0 0)' % x)
+    return 'nonuniform List<vector> %d(%s)' % (len(out), ' '.join(out))
+
+
+def stencil_field_arms(fx):
+    """mappedField's other two sampleModes (mappedPatchBase.C:1331):
+    nearestPatchFaceAMI (calcAMI .C:1094-1150, interpolateToSource): each inlet face the area-weighted sum of the two
+    outlet faces it overlaps (AMI_OFFSET). Wrong: nearestPatchFace on the outlet face opposite, taken whole.
+    nearestFace (.C:522-559): the face nearest each sample among the nearest cell's faces, a boundary face's value and
+    ZERO on an internal one (mappedPatchFieldBase.C:730-778); every fourth face samples an internal face, the
+    others the outlet, the profile scaled to the inflow's mean (setAverage, the zeros at a quarter keep the scaling
+    branch). Wrong: nearestCell at the same points, which reads the cells there"""
+    # Measured (local OpenFOAM v2412, 2026-12-17; PREMISE wrong vs right, NOISE the internal U moved by 1e-12 relative,
+    # at the row's last step): AMI 1.319e+00/1.2e-12 simpleFoam, 3.079e-02/2.4e-12 pimpleFoam, 3.809e-02/2.7e-12
+    # rhoSimpleFoam, 7.204e-02/1.4e-12 interFoam, 9.054e-02/1.0e-12 rhoCentralFoam; nearestFace 1.338e+00/2.5e-13,
+    # 1.177e+00/1.9e-13, 1.394e+00/3.6e-13, 3.064e-01/7.3e-13, 5.235e-01/9.8e-13. Nearby settings on simpleFoam: the AMI
+    # offset's 0.015625 at 0.01, 2.879e-01; nearestFace's 1.0125 at 1.01 (the same internal faces), 1.338e+00. OpenFOAM's
+    # log for the AMI: source sum(weights) min 0.5 (the bottom face), max 1
+    u = rows.u_speed(fx)
+    tail = 'field U; value uniform (%r 0 0);' % u
+    face = 'type mappedField; sampleMode nearestPatchFace; samplePatch outlet; offset (%r 0 0); %s' % (fixtures.L, tail)
+    ami = 'type mappedField; sampleMode nearestPatchFaceAMI; samplePatch outlet; offset %s; %s' % (AMI_OFFSET, tail)
+    avg = 'setAverage true; average (%r 0 0); ' % u
+    arms = [rows.arm('U_inlet_ami', 'U', 'inlet', [('U', 'inlet', ami)], [('U', 'inlet', face)])]
+    arms.append(rows.arm('U_inlet_nearestFace', 'U', 'inlet',
+                         [('U', 'inlet', lambda c: 'type mappedField; sampleMode nearestFace; offsetMode nonuniform; '
+                                                   'offsets %s; %s%s' % (nearest_face_offsets(c), avg, tail))],
+                         [('U', 'inlet', lambda c: 'type mappedField; sampleMode nearestCell; offsetMode nonuniform; '
+                                                   'offsets %s; interpolationScheme cell; %s%s'
+                                                   % (nearest_face_offsets(c), avg, tail))]))
     return arms
 
 
@@ -202,7 +257,43 @@ def b_mapped_mixed_field(fx, base):
                                                    'outlet; offsetMode nonuniform; offsets %s; %s value uniform (%r 0 0);'
                                                    % (offsets(c), mix, u))],
                          [('U', 'inlet', lambda c: e[0][2])]))
+    arms.append(normal_bottom_arm(fx, mix))
+    # ...and sampleMode nearestPatchFaceAMI (calcAMI, mappedPatchBase.C:1094-1150): refValue and the sampled deltaCoeffs
+    # the area-weighted sums over the two outlet faces each inlet face overlaps (AMI_OFFSET). Wrong: nearestPatchFace on the
+    # outlet face opposite, each taken whole. PREMISE/NOISE (as stencil_field_arms): 5.116e-01/1.2e-12 simpleFoam,
+    # 3.203e-02/5.5e-13 pimpleFoam, 2.055e-02/4.8e-13 rhoSimpleFoam, 1.082e+00/7.5e-11 interFoam, 7.491e-02/1.0e-12
+    # rhoCentralFoam
+    if fx['app'] in STENCIL_SOLVERS:
+        ami = 'type mappedMixedField; sampleMode nearestPatchFaceAMI; samplePatch outlet; offset %s; %s value uniform ' \
+              '(%r 0 0);' % (AMI_OFFSET, mix, u)
+        arms.append(rows.arm('U_inlet_ami', 'U', 'inlet', [('U', 'inlet', ami)], e))
     return arms
+
+
+# offsetMode normal's distance on the inlet, whose outward normal is -x: each face centre moved 0.525 into the channel,
+# over the centre (x = 0.525) of the bottom wall's face between x = 0.5 and 0.55
+NORMAL_DISTANCE = -OFFSET_CELL
+
+
+def normal_bottom_arm(fx, mix):
+    """offsetMode normal (mappedPatchBase.C:1399-1403 reads `distance`, samplePoints .C:1784-1791 moves each face centre
+    along its outward unit normal) with nearestPatchFace on the bottom wall (.C:380-449): every inlet face's sample point
+    lies over the bottom face between x = 0.5 and 0.55, which is then the nearest face (at the height of the inlet face
+    above it; its neighbours 0.025 further along), so each inlet face takes that wall face's cell and deltaCoeffs
+    (mappedPatchFieldBase.C:819-940). The channel's outlet cannot witness `normal` (it is parallel to the inlet: any
+    distance along the normal keeps the face opposite nearest); the bottom wall runs along the normal, and the cells
+    over it change along it as the wall layer grows. Wrong: the same entry without the offset, collocated (.C:1414
+    allows it for nearestPatchFace), each inlet face the bottom face at x = 0 to 0.05; a distance read as zero or along
+    the inward normal (+0.525 samples x = -0.525, whose nearest bottom face is the same first one) lands there too"""
+    # Measured (local OpenFOAM v2412, 2026-12-17; PREMISE/NOISE as stencil_field_arms): 1.736e+00/1.9e-12 simpleFoam,
+    # 9.033e-01/5.3e-13 pimpleFoam, 2.216e+00/1.7e-11 rhoSimpleFoam, 3.294e-01/9.9e-13 interFoam, 2.510e-01/7.5e-13
+    # rhoCentralFoam; a nearby distance, -0.51 (the same wall face), 1.736e+00 on simpleFoam
+    u = rows.u_speed(fx)
+    s = 'sampleMode nearestPatchFace; samplePatch bottom;'
+    tail = '%s value uniform (%r 0 0);' % (mix, u)
+    e = [('U', 'inlet', 'type mappedMixedField; %s offsetMode normal; distance %r; %s' % (s, NORMAL_DISTANCE, tail))]
+    w = [('U', 'inlet', 'type mappedMixedField; %s %s' % (s, tail))]
+    return rows.arm('U_inlet_normal', 'U', 'inlet', e, w)
 
 
 def b_mapped_fixed_internal(fx, base):

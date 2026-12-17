@@ -6040,6 +6040,11 @@ struct MappedSampling
     scalar      distance = 0;
     bool        hasDistance = false;
     std::string other;
+    // the AMI's keys, which its constructor reads in every sampleMode and nearestPatchFaceAMI uses
+    // (AMIInterpolation.C:562-564, advancingFrontAMI.C:496-523, faceAreaWeightAMI.C:599): requireMatch, and the first
+    // of the others present, refused by name there (mapped::amiStencil)
+    bool        requireMatch = true;
+    std::string amiOther;
 };
 
 // A pointField entry as Field<vector>::assign reads it (Field.C:214-267): `uniform (x y z)` for every face, or
@@ -12183,6 +12188,23 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 {
                     sm.other = "surface";
                 }
+                // the AMI's keys (MappedSampling)
+                if (const std::vector<std::string>* rm = literal("requireMatch"))
+                {
+                    if (rm->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`requireMatch` is not a switch.");
+                    }
+                    sm.requireMatch = ofSwitchToken(rm->front(), "requireMatch");
+                }
+                for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
+                                      "areaNormalisationMode", "restartUncoveredSourceFace"})
+                {
+                    if (sm.amiOther.empty() && literal(k))
+                    {
+                        sm.amiOther = k;
+                    }
+                }
                 return std::make_unique<MappedFieldPatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
                                                                average, std::move(sm));
             }
@@ -12314,6 +12336,23 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 if (sm.other.empty() && e->subDict("surface"))
                 {
                     sm.other = "surface";
+                }
+                // the AMI's keys (MappedSampling)
+                if (const std::vector<std::string>* rm = literal("requireMatch"))
+                {
+                    if (rm->size() != 1)
+                    {
+                        throw std::runtime_error(who + "`requireMatch` is not a switch.");
+                    }
+                    sm.requireMatch = ofSwitchToken(rm->front(), "requireMatch");
+                }
+                for (const char* k : {"lowWeightCorrection", "maxDistance2", "minCosAngle", "triMode",
+                                      "areaNormalisationMode", "restartUncoveredSourceFace"})
+                {
+                    if (sm.amiOther.empty() && literal(k))
+                    {
+                        sm.amiOther = k;
+                    }
                 }
             }
             // interpolationScheme: required under nearestCell (mappedPatchFieldBase.C:384-387), which neither update can

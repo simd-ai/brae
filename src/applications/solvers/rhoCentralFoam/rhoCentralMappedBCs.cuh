@@ -137,6 +137,12 @@ private:
         DeviceBuffer<label> nbrCells;
         std::vector<label> nbrFacesHost;
         bool nbrLater = false;
+        // a stencil (mappedField by nearestPatchFaceAMI or nearestFace, mappedMixedField by nearestPatchFaceAMI): the
+        // nbr* lists (and the mixed pair's nbrDelta) hold one ENTRY each, face i reading entries [rowStart[i],
+        // rowStart[i + 1]) weighted by rowW (none: zero)
+        bool stencil = false;
+        std::vector<label> rowStart;
+        std::vector<scalar> rowW;
         bool setAverage = false;
         vector average{0, 0, 0};
         std::vector<scalar> magSf;

@@ -69,6 +69,28 @@ std::vector<vector> gatherU(
     return v;
 }
 
+// a stencil's per-entry values summed over each face's entries, weight times value from zero, in entry order
+// (interpolateToSource, AMIInterpolationTemplates.C:34-80); a face with no entries reads zero (nearestFace's internal and
+// empty faces, mappedPatchFieldBase.C:730-778)
+template<class Entry>
+std::vector<vector> stencilSum(
+    const Entry& e,
+    const std::vector<vector>& x)
+{
+    const std::size_t n = e.rowStart.size() - 1;
+    std::vector<vector> v(n, vector{0, 0, 0});
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+        {
+            const std::size_t a = static_cast<std::size_t>(q);
+            const scalar w = e.rowW[a];
+            v[i] = vector{v[i].x + w*x[a].x, v[i].y + w*x[a].y, v[i].z + w*x[a].z};
+        }
+    }
+    return v;
+}
+
 void putSlice(
     DeviceBuffer<scalar>& b,
     label first,
@@ -196,15 +218,45 @@ MappedPatches::MappedPatches(
         const bool nearestCell = info.type == "mappedPatch" && info.mappedSampleMode == "nearestCell";
         // nearestPatchFace: the sampled faces, their cells, and whether the sampled patch's value at :232 is the step
         // before's (this patch or a later one) or what :232 has just evaluated (an earlier one)
+        // ...or, for mappedField by nearestPatchFaceAMI or nearestFace and mappedMixedField by nearestPatchFaceAMI, a
+        // weighted stencil over one sampled patch (mapped::Stencil), its entries in the nbr* lists. mappedMixedField by
+        // nearestFace is not: its update takes samplePolyPatch() (mappedPatchFieldBase.C:819-850), which stops without a
+        // samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one (mappedPatchBase.C:524-529);
+        // nearestPatchFaces refuses it by name
+        const bool amiMode = info.mappedSampleMode == "nearestPatchFaceAMI";
+        const bool viaStencil = (mf && (amiMode || info.mappedSampleMode == "nearestFace"))
+                             || (mm && mm->ownSampling() && amiMode);
         auto sampleFaces = [&]() -> label
         {
-            const std::vector<label> sampled = mapped::nearestPatchFaces(cs.m, cs.g, p, info, fvp);
-            const label si = patchIndex(info.mappedSamplePatch);
+            std::vector<label> sampled;
+            label si = -1;
+            if (viaStencil)
+            {
+                const MappedSampling& ms = mf ? mf->sampling() : mm->sampling();
+                const mapped::Stencil st = amiMode
+                                         ? mapped::amiStencil(cs.m, p, info, fvp, ms.requireMatch, ms.amiOther)
+                                         : mapped::nearestFaceStencil(cs.m, cs.g, p, info, fvp);
+                if (st.patch < 0)
+                {
+                    throw std::runtime_error(who + "no face's sample reads a boundary patch (every value zero); the "
+                                             "sampling is ported where one does. Refused.");
+                }
+                si = st.patch;
+                sampled = st.face;
+                e.stencil = true;
+                e.rowStart = st.start;
+                e.rowW = st.weight;
+            }
+            else
+            {
+                sampled = mapped::nearestPatchFaces(cs.m, cs.g, p, info, fvp);
+                si = patchIndex(info.mappedSamplePatch);
+            }
             const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
             std::vector<label> nc;
-            for (label i = 0; i < p.size; ++i)
+            // one entry a face (nearestPatchFace), or the stencil's entries
+            for (const label j : sampled)
             {
-                const label j = sampled[static_cast<std::size_t>(i)];
                 e.nbrFacesHost.push_back(first[static_cast<std::size_t>(si)] + j);
                 nc.push_back(sp.faceCells[static_cast<std::size_t>(j)]);
             }
@@ -255,7 +307,7 @@ MappedPatches::MappedPatches(
             e.weightField = wf;
             const label si = sampleFaces();
             const FvPatch& sp = fvp[static_cast<std::size_t>(si)];
-            for (label i = 0; i < p.size; ++i)
+            for (label i = 0; i < p.size && !e.stencil; ++i)
             {
                 const label j = e.nbrFacesHost[static_cast<std::size_t>(i)] - first[static_cast<std::size_t>(si)];
                 const scalar my = p.deltaCoeffs[static_cast<std::size_t>(i)];
@@ -263,6 +315,28 @@ MappedPatches::MappedPatches(
                 e.valueFraction.push_back(nbr/(nbr + my));
                 e.myDelta.push_back(my);
                 e.nbrDelta.push_back(nbr);
+            }
+            if (e.stencil)
+            {
+                // nbrDelta one an entry; valueFraction from their sum over each face's entries from zero
+                // (mappedWeightField's distribute, mappedPatchFieldBase.C:889-940; interpolateToSource)
+                for (const label fl : e.nbrFacesHost)
+                {
+                    const label j = fl - first[static_cast<std::size_t>(si)];
+                    e.nbrDelta.push_back(sp.deltaCoeffs[static_cast<std::size_t>(j)]);
+                }
+                for (label i = 0; i < p.size; ++i)
+                {
+                    const scalar my = p.deltaCoeffs[static_cast<std::size_t>(i)];
+                    scalar nbr = 0;
+                    for (label q = e.rowStart[static_cast<std::size_t>(i)]; q < e.rowStart[static_cast<std::size_t>(i) + 1];
+                         ++q)
+                    {
+                        nbr += e.rowW[static_cast<std::size_t>(q)]*e.nbrDelta[static_cast<std::size_t>(q)];
+                    }
+                    e.valueFraction.push_back(nbr/(nbr + my));
+                    e.myDelta.push_back(my);
+                }
             }
             std::vector<label> mc(p.faceCells.begin(), p.faceCells.end());
             e.myCells.copyFrom(mc);
@@ -336,7 +410,7 @@ MappedPatches::MappedPatches(
             e.kind = UPatch::Mapped;
             e.setAverage = mp->setAverage();
             e.average = mp->average();
-            if (info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace")
+            if ((info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace") || viaStencil)
             {
                 requireEarlierZeroGradient(sampleFaces());
             }
@@ -534,6 +608,10 @@ void MappedPatches::updateU(
             {
                 v = gatherU(F.UxB, F.UyB, F.UzB, e.nbrFaces);
             }
+            if (e.stencil)
+            {
+                v = stencilSum(e, v);
+            }
             if (e.setAverage)
             {
                 mapped::setAverage(v, e.magSf, e.average, shiftOnly);
@@ -641,7 +719,8 @@ void MappedPatches::updateU(
             }
             // refValue the sampled patch's cells (mappedInternalField), refGrad 0, valueFraction its deltaCoeffs' weight
             // (mappedMixedFvPatchField.C:178-215, mappedMixedFieldFvPatchField.C:136-173)
-            const std::vector<vector> v = gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells);
+            const std::vector<vector> v = e.stencil ? stencilSum(e, gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells))
+                                                    : gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells);
             putRefValue(dbU, e.first, v, "mappedMixed refValue");
             // ...and with a weightField, nbrKDelta/(nbrKDelta + myKDelta), KDelta each side's deltaCoeffs times the
             // field's cells as they stand at this update. CONTROL BRAE_CONTROL_MAPPED_WEIGHT_DROPPED=1: the deltaCoeffs
@@ -657,7 +736,17 @@ void MappedPatches::updateU(
                 for (std::size_t i = 0; i < n; ++i)
                 {
                     const scalar my = e.myDelta[i]*wMy[i].x;
-                    const scalar nbr = e.nbrDelta[i]*wNbr[i].x;
+                    scalar nbr = 0;
+                    if (!e.stencil)
+                    {
+                        nbr = e.nbrDelta[i]*wNbr[i].x;
+                    }
+                    // through a stencil: each entry's deltaCoeffs times the field's cell there, summed from zero
+                    for (label q = e.stencil ? e.rowStart[i] : 0; e.stencil && q < e.rowStart[i + 1]; ++q)
+                    {
+                        const std::size_t a = static_cast<std::size_t>(q);
+                        nbr += e.rowW[a]*(e.nbrDelta[a]*wNbr[a].x);
+                    }
                     e.valueFraction[i] = nbr/(nbr + my);
                 }
             }
