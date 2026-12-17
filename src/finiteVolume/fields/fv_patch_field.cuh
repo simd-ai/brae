@@ -10111,6 +10111,17 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             "which this solver does not apply -- it would silently run with zero tangential velocity. Only "
             "interFoam's host loop carries it.");
     }
+    // totalPressure's p0 is a scalarField (totalPressureFvPatchScalarField.C:67), and OpenFOAM's Field reader takes
+    // `uniform` or `nonuniform` and stops on anything else (Field.C:221-265). The reader takes a Function1's forms for
+    // uniformTotalPressure, whose p0 is one; on totalPressure they ran a case OpenFOAM refuses (interFoam built the
+    // patch at a table's first value and never ramped it). prghTotalPressure refuses the same below.
+    if (d.type == "totalPressure" && d.hasP0 && d.totalRefKey != "p0")
+    {
+        throw std::runtime_error(
+            "brae: patch " + p.name + " is totalPressure with a `p0` that is not `uniform` or `nonuniform`. OpenFOAM's "
+            "totalPressure reads p0 as a field (totalPressureFvPatchScalarField.C:67) and stops on any other form "
+            "(Field.C:221-265); a time-varying p0 is uniformTotalPressure's.");
+    }
     // `table` is implemented (Function1::table + the solver's per-step p0 refresh), so it is not in
     // unsupportedFunction1 at all. Anything still recorded there -- polynomial, csvFile, expression --
     // is genuinely unevaluated and must stay named rather than silently frozen at its t=0 value.

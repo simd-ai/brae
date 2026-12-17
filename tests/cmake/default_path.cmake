@@ -104,3 +104,12 @@ add_test(NAME default_path_mesh_cache_mapped_rows
                  simpleFoam/mapped simpleFoam/cyclicAMI rhoSimpleFoam/compressible-turbulentTemperatureCoupledBaffleMixed)
 set_tests_properties(default_path_mesh_cache_mapped_rows PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
                      LABELS default-path)
+
+# totalPressure's p0 IS A FIELD (tests/total_pressure_p0_field_vs_openfoam.sh): a table, `constant` or bare p0 on
+# totalPressure is refused by name at start-up on simpleFoam, pimpleFoam, rhoSimpleFoam and interFoam, where OpenFOAM
+# stops on the same three (Field.C:221-265); `uniform` and `$internalField` run on both.
+add_test(NAME total_pressure_p0_field_vs_openfoam
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 bash ${PROJECT_SOURCE_DIR}/tests/total_pressure_p0_field_vs_openfoam.sh)
+set_tests_properties(total_pressure_p0_field_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                     LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
