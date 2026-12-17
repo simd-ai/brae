@@ -1171,6 +1171,32 @@ inline void writePatchEntry(
         }
         writeFieldValue(os, d.inletUniform, d.inletUniformValue, d.inletValues);
     }
+    // freestreamFvPatchField::write (:194-199): where the free stream came from the `freestreamBC` sub-dictionary (the entry gave
+    // no freestreamValue, :73-82), that condition's own write in a freestreamBC block, before the value. The sub-condition's
+    // entries are its inputs as read; its `value` too, where OpenFOAM writes the one its last evaluate gave: neither code reads
+    // that back as the free stream, which the restart's first update evaluates afresh (:178-182). Indented one level deeper
+    // than a patch's entry, but for a binary list's bytes, which take no indent
+    if (d.type == "freestream" && !d.hasInletValue && d.freestreamBC)
+    {
+        std::ostringstream sub;
+        writePatchEntry(sub, "freestreamBC", *d.freestreamBC);
+        const std::string text = sub.str();
+        if (fieldWriteFormat().binary)
+        {
+            os << text;
+        }
+        else
+        {
+            std::size_t from = 0;
+            while (from < text.size())
+            {
+                const std::size_t eol = text.find('\n', from);
+                const std::size_t to = eol == std::string::npos ? text.size() : eol + 1;
+                os << "    " << text.substr(from, to - from);
+                from = to;
+            }
+        }
+    }
     // mappedFixedValueFvPatchField::write (.C:139-144): mappedPatchFieldBase::write (.C:995-1015) -- `field` only when it is not
     // the field's own (brae refuses that), setAverage and average when set, interpolationScheme on a nearestCell patch (the
     // only mode brae reads) -- then the value. The inputs are echoed from the entry they were read from
@@ -1343,6 +1369,11 @@ inline void writePatchEntry(
         const FoamDict file = readDict(d.sourcePath);
         const FoamDict* bf = file.subDict("boundaryField");
         const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+        // an entry read from a sub-dictionary of the patch's (freestream's freestreamBC) echoes that sub-dictionary's
+        if (e && !d.subDictKey.empty())
+        {
+            e = e->subDict(d.subDictKey);
+        }
         // literal keys only, the last occurrence, its tokens joined by a space
         auto literal = [&](const char* key) -> std::string
         {

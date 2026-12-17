@@ -374,6 +374,20 @@ int main(int argc, char** argv)
         // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at
         // the iteration's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
         timeVaryingMappedTableFields() = {"U"};
+        // ...and a freestream U patch whose freestreamBC is one with a time table: DeviceSimpleSolver re-evaluates it into the
+        // refValue at the same updates (updateTimeVaryingMappedU)
+        freestreamBCTableFields() = {"U"};
+        // ...and the volScalarFields OpenFOAM's rhoSimpleFoam registers, for flowRateInletVelocity's and
+        // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the
+        // row fixture (heRhoThermo, kOmegaSST), at every update of U's patches (a codedFixedValue printing
+        // db().sortedNames("volScalarField"))
+        registeredScalarFields() = {
+            "(1|A(U))", "T", "alphat", "e", "k", "nut", "omega", "p", "pPrevIter", "rho", "rhoPrevIter",
+            "thermo:alpha", "thermo:mu", "thermo:psi", "thermo:rho"
+        };
+        // ...of which DeviceSimpleSolver hands the update heRhoThermo's thermo:rho as it stands there (thermoRhoBoundary,
+        // which refuses it under a psiThermo)
+        carriedDensityFields() = {"thermo:rho"};
         const FieldData<vector> UFd = readField<vector>(t0 + "/U");
         const FieldData<scalar> pFd = readField<scalar>(t0 + "/p");
         const FieldData<scalar> TFd = readField<scalar>(t0 + "/T");

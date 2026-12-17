@@ -75,6 +75,11 @@ inline void updateFreestreamValueFraction(
 template <class T>
 inline void seedFreestreamValueFraction(std::vector<std::unique_ptr<fvPatchField<T>>>& boundary)
 {
+    // the factory's seed's control (fv_patch_field.cuh, freestreamSeedHalf): 0.5 here too
+    if (freestreamSeedHalf())
+    {
+        return;
+    }
     for (std::size_t pi = 0; pi < boundary.size(); ++pi)
     {
         MixedPatchField<T>* mp = dynamic_cast<MixedPatchField<T>*>(boundary[pi].get());

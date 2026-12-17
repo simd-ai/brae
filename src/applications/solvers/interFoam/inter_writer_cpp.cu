@@ -2333,14 +2333,11 @@ void volPatch(
         listEntry(os, 8, "value", value, precision);
     }
     // freestreamFvPatchField.C:189-205: fvPatchField's write (type, [patchType]: its dictionary constructor
-    // runs readDict, .C:56), [phi], freestreamValue -- or the freestreamBC sub-dictionary's own write when
-    // the file names one, which brae does not carry -- then the value
+    // runs readDict, .C:56), [phi], freestreamValue -- or, where the free stream came from the freestreamBC
+    // sub-dictionary (the entry gave no freestreamValue, :73-82), that condition's own write in a `freestreamBC` block
+    // (:194-199) -- then the value
     else if (type == "freestream")
     {
-        if (pd->subDict("freestreamBC"))
-        {
-            refuseWrite(field, p, "it names a `freestreamBC` sub-dictionary, whose condition brae does not write");
-        }
         baseEntries(
             os,
             field,
@@ -2352,7 +2349,35 @@ void volPatch(
         {
             wordEntry(os, 8, "phi", phiName);
         }
-        listEntry(os, 8, "freestreamValue", bc.refValues(), precision);
+        const auto* fs = dynamic_cast<const FreestreamBCPatchField<T>*>(&bc);
+        if (fs)
+        {
+            const FoamDict* sd = pd->subDict("freestreamBC");
+            if (!sd)
+            {
+                refuseWrite(field, p, "its free stream came from a `freestreamBC` the start's file does not hold");
+            }
+            // the sub-condition's write through its own type's branch, its value the one its last evaluate gave, which
+            // is the free stream the patch holds (:180-181); one level deeper than a patch's entry
+            FvPatch sp = p;
+            sp.name = "freestreamBC";
+            const std::vector<T> subValue = bc.refValues();
+            std::ostringstream sub;
+            volPatch<T>(sub, field, sp, sd, fs->freestreamBC(), nullptr, &subValue, nullptr, precision, sourcePath);
+            const std::string text = sub.str();
+            std::size_t from = 0;
+            while (from < text.size())
+            {
+                const std::size_t eol = text.find('\n', from);
+                const std::size_t to = eol == std::string::npos ? text.size() : eol + 1;
+                os << "    " << text.substr(from, to - from);
+                from = to;
+            }
+        }
+        else
+        {
+            listEntry(os, 8, "freestreamValue", bc.refValues(), precision);
+        }
         listEntry(os, 8, "value", value, precision);
     }
     // freestreamPressureFvPatchScalarField.C:125-131: the type (its constructor builds mixed's (p, iF) base,

@@ -1616,6 +1616,9 @@ public:
     bool isFlowRateInlet() const override { return true; }
     bool flowRateIsMass()  const override { return isMass_; }
     scalar flowRateRhoInlet() const override { return rhoInlet_; }
+    // the registered field a mass rate divides by, `rho` unless the entry names one the driver carries (flowRateDensity)
+    const std::string& densityField() const { return densityField_; }
+    void setDensityField(const std::string& name) { densityField_ = name; }
     bool flowRateHadValue()   const override { return hadValue_; }
     const char* patchName()   const override { return this->patch_.name.c_str(); }
 
@@ -1664,6 +1667,7 @@ private:
     // no rho field is registered and rhoInlet IS OpenFOAM's divisor (.C:233).
     scalar rhoInlet_ = -1.0;
     bool   hadValue_ = false;
+    std::string densityField_ = "rho";
 
     static std::vector<vector> build(
         const FvPatch& p,
@@ -4840,6 +4844,10 @@ public:
     bool mass() const { return mass_; }
     // rhoOutlet|rhoInlet, the density where no rho is registered; negative where the case gave none
     scalar rhoFallback() const { return rhoFallback_; }
+    // the registered field a mass rate is weighted by, `rho` unless the entry names one the driver carries
+    // (flowRateDensity)
+    const std::string& densityField() const { return densityField_; }
+    void setDensityField(const std::string& name) { densityField_ = name; }
     const std::string& inletPatch() const { return inletPatch_; }
     // the clipping direction: +1 an outlet's outflow, -1 the inlet's inflow
     scalar sign() const { return kind_ == ScaledProfileKind::InletExtrapolated ? scalar(-1) : scalar(1); }
@@ -4909,6 +4917,7 @@ private:
     bool mass_;
     scalar rhoFallback_;
     std::string inletPatch_;
+    std::string densityField_ = "rho";
 };
 
 // THE GEOMETRIC VELOCITY INLETS: a fixedValue formed from the faces' positions about an axis.
@@ -5598,6 +5607,41 @@ public:
 
 private:
     bool extrapolatePending_ = false;
+};
+
+// freestream whose free-stream value comes from a condition of its own, the `freestreamBC` sub-dictionary
+// (freestreamFvPatchField.C:73-82): OpenFOAM builds that condition on the same patch (fvPatchField::New), and at every
+// updateCoeffs evaluates it and takes its values as the refValue (:178-182) before inletOutlet's switch (:184). The patch's
+// own value is the entry's `value`, which OpenFOAM requires in this form (:79-81, MUST_READ). The factory builds the
+// sub-condition (makeFreestreamBC) and puts its evaluated values in the refValue; a timeVaryingMappedFixedValue with a
+// boundaryData time table is re-evaluated by the driver at every update of the field (freestreamBCTableFields), as the
+// same condition on the patch itself is.
+template <typename T>
+class FreestreamBCPatchField : public InletOutletPatchField<T>
+{
+public:
+    FreestreamBCPatchField(
+        const FvPatch& p,
+        std::shared_ptr<fvPatchField<T>> sub,
+        std::vector<T> refValue,
+        std::vector<T> readValue,
+        bool subEvaluated)
+        : InletOutletPatchField<T>(p, false, T{}, std::move(refValue), std::move(readValue), false),
+          sub_(std::move(sub)),
+          subEvaluated_(subEvaluated)
+    {
+    }
+    // the sub-condition as built: its entries for the writer, its evaluate for a driver that runs it at every update
+    const fvPatchField<T>& freestreamBC() const { return *sub_; }
+    // false under the factory's control, which holds the patch's value as the free stream: a driver then evaluates nothing
+    bool subEvaluated() const { return subEvaluated_; }
+    // the sub-condition is built on the patch as constructed: a mesh change maps it too in OpenFOAM (autoMap, :142-149),
+    // which this class does not, so a mesh change is refused
+    bool autoMapComplete() const override { return false; }
+
+private:
+    std::shared_ptr<fvPatchField<T>> sub_;
+    bool subEvaluated_ = true;
 };
 
 // advective (advectiveFvPatchField.C): a mixed condition whose refValue and valueFraction updateCoeffs rebuilds at every
@@ -9208,6 +9252,160 @@ inline bool& patchExpressionsEvaluated()
     return evaluated;
 }
 
+// CONTROL BRAE_CONTROL_FREESTREAM_SEED_HALF=1: freestreamVelocity's and freestreamPressure's valueFraction 0.5 until their
+// first update, as MixedPatchField seeds it, in place of the dictionary constructors' 1 and 0 (the factory below); interFoam's
+// seedFreestreamValueFraction and rhoCentralFoam's device seed take it too. The fail-proof of the freestream restart rows
+inline bool freestreamSeedHalf()
+{
+    static const bool half = std::getenv("BRAE_CONTROL_FREESTREAM_SEED_HALF") != nullptr;
+    if (half)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FREESTREAM_SEED_HALF): freestreamVelocity and freestreamPressure "
+                                 "start from valueFraction 0.5\n");
+        }
+    }
+    return half;
+}
+
+// The fields whose freestream patches' `freestreamBC` timeVaryingMappedFixedValue a driver re-evaluates at every update of the
+// field when its boundaryData holds more than one time (OpenFOAM evaluates the sub-condition at every updateCoeffs,
+// freestreamFvPatchField.C:178-182, and MappedFile::value interpolates the table in the run's time, MappedFile.C:655-757).
+// A driver that does names them before it reads the field; anywhere else such a table is refused by name, since the
+// refValue would hold its value at the start for the run.
+inline std::vector<std::string>& freestreamBCTableFields()
+{
+    static std::vector<std::string> fields;
+    return fields;
+}
+
+// The volScalarFields the running solver registers, for the conditions that look a density up by name and take a constant
+// where the database has none (flowRateInletVelocityFvPatchVectorField.C:215-233, flowRateOutletVelocity...C:199-217).
+// Each driver names them before it reads U: what OpenFOAM v2412's own solver held at every update of U's patches on the
+// row fixtures (MEASURED locally, a codedFixedValue printing db().sortedNames("volScalarField"); each driver cites its
+// list). Empty: the driver has not said, and a name other than `rho` or `none` is refused.
+inline std::vector<std::string>& registeredScalarFields()
+{
+    static std::vector<std::string> names;
+    return names;
+}
+
+// ...and the registered ones besides `rho` a driver hands these conditions' update as the density they name, its patch
+// values at each update as OpenFOAM's registry holds them there (rhoSimpleFoam's thermo:rho under heRhoThermo,
+// DeviceSimpleSolver::thermoRhoBoundary). Empty: only `rho`.
+inline std::vector<std::string>& carriedDensityFields()
+{
+    static std::vector<std::string> names;
+    return names;
+}
+
+// What a mass rate divides by: a positive constant, or the registered field whose patch values the driver hands it
+struct FlowRateDensity
+{
+    scalar      constant = 0;
+    std::string field = "rho";
+};
+
+// flowRateInletVelocity's and flowRateOutletVelocity's density under a mass rate: the registered volScalarField `rho` names
+// (.C:215-221 and :199-205), or where the database has none the constant rhoInlet|rhoOutlet (.C:223-233 and :207-217).
+// The constant, positive, where the name is one no solver field carries; else the field: the solver's registered `rho`
+// (the driver's density, as before; also for `none`, the volumetric branch, .C:208 and :192, which reads none), or one the
+// driver carries (carriedDensityFields). A constant c scales every sum the update forms (gSum(rho*magSf) = c gSum(magSf),
+// gSum(rho*magSf*nUp) = c gSum(magSf*nUp), and the clip c E > 0.5 F is E > 0.5 F/c), so the caller builds the
+// volumetric update at the rate F/c.
+// A name brae cannot tell is unregistered is refused, never taken as the constant: the solver's own (the driver's list),
+// a field the case's time directory holds, an old-time or previous-iteration copy (`_0`, `PrevIter`), a model-scoped or
+// temporary field (`:` or `(`), and the transported fields of every turbulence and thermo model (a model the fixture
+// did not run registers its own). MEASURED (local OpenFOAM v2412, tests/bc_rows/rows_vfuv.py): `rho rhoInf` with the
+// constant against the default's registered rho on rhoSimpleFoam, interFoam and rhoCentralFoam. CONTROL
+// BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO=1: such a name (a constant's or a carried field's) read as the default `rho`,
+// which is the constant itself where the solver registers no rho (simpleFoam, pimpleFoam); CONTROL
+// BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_NONE=1: a constant's name read as `none`, the mass rate taken as a volumetric one.
+inline FlowRateDensity flowRateDensity(
+    const FvPatch& p,
+    const PatchFieldData<vector>& d,
+    scalar constant,
+    const char* constantKey)
+{
+    FlowRateDensity out;
+    if (!d.flowRateIsMass || d.flowRateRhoName.empty() || d.flowRateRhoName == "rho" || d.flowRateRhoName == "none")
+    {
+        return out;
+    }
+    const std::string& name = d.flowRateRhoName;
+    const std::string who = "brae: " + d.type + " on patch " + p.name + " names `rho " + name + "`";
+    static const bool asRho = std::getenv("BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO") != nullptr;
+    const std::vector<std::string>& carried = carriedDensityFields();
+    if (std::find(carried.begin(), carried.end(), name) != carried.end())
+    {
+        if (asRho)
+        {
+            std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO): %s on patch %s reads `rho %s` as "
+                         "the default `rho`.\n", d.type.c_str(), p.name.c_str(), name.c_str());
+            return out;
+        }
+        out.field = name;
+        return out;
+    }
+    const std::vector<std::string>& reg = registeredScalarFields();
+    if (reg.empty())
+    {
+        throw std::runtime_error(who + "; this driver does not say which fields it registers, and OpenFOAM divides the "
+                                 "mass rate by that field's patch values where the database holds one.");
+    }
+    static const std::vector<std::string> modelFields = {
+        "p", "p_rgh", "T", "e", "h", "he", "k", "epsilon", "omega", "nut", "nuTilda", "nu", "kl", "kt", "ReThetat",
+        "gammaInt", "v2", "f", "alphat", "mut", "rho", "psi", "mu", "alpha", "kappa", "Cp", "Cv", "gh", "c", "muEff",
+        "rPsi", "rhoE", "nu1", "nu2", "nuSgs", "delta", "y", "yPlus", "G", "R"};
+    bool known = std::find(reg.begin(), reg.end(), name) != reg.end()
+              || std::find(modelFields.begin(), modelFields.end(), name) != modelFields.end()
+              || name.find(':') != std::string::npos
+              || name.find('(') != std::string::npos
+              || (name.size() > 2 && name.compare(name.size() - 2, 2, "_0") == 0)
+              || name.find("PrevIter") != std::string::npos
+              || name.rfind("alpha.", 0) == 0;
+    if (!known && !d.sourcePath.empty())
+    {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(d.sourcePath).parent_path();
+        known = std::filesystem::exists(dir / name, ec) || std::filesystem::exists(dir / (name + ".gz"), ec);
+    }
+    if (known)
+    {
+        throw std::runtime_error(who + ", a field this solver registers or may register; OpenFOAM divides the mass rate "
+                                 "by that field's patch values (flowRateInletVelocityFvPatchVectorField.C:215-221, "
+                                 "flowRateOutletVelocityFvPatchVectorField.C:199-205), and brae hands this condition "
+                                 "the solver's `rho` and the fields the driver carries only (carriedDensityFields).");
+    }
+    if (!(constant > 0))
+    {
+        throw std::runtime_error(who + ", which this solver does not register, and gives no positive " + constantKey
+                                 + ": OpenFOAM stops at the first update (\"Did not find registered density field " + name
+                                 + " and no constant density '" + constantKey + "' specified\", flowRateInletVelocity"
+                                 "FvPatchVectorField.C:225-231, flowRateOutletVelocityFvPatchVectorField.C:209-215), or "
+                                 "divides by zero at 0.");
+    }
+    if (asRho)
+    {
+        std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_RHO): %s on patch %s reads `rho %s` as the "
+                     "default `rho`.\n", d.type.c_str(), p.name.c_str(), name.c_str());
+        return out;
+    }
+    static const bool asNone = std::getenv("BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_NONE") != nullptr;
+    if (asNone)
+    {
+        std::fprintf(stderr, "CONTROL MODE (BRAE_CONTROL_FLOWRATE_RHO_NAME_AS_NONE): %s on patch %s reads `rho %s` as "
+                     "`none`.\n", d.type.c_str(), p.name.c_str(), name.c_str());
+        out.constant = 1;
+        return out;
+    }
+    out.constant = constant;
+    return out;
+}
+
 // ...and every one it built, by the field file it was read from and its patch: setupExprBCs refuses any it does not
 // evaluate (a field it does not carry, or a file it cannot read the expressions from)
 inline std::vector<std::pair<std::string, std::string>>& builtExprPatches()
@@ -9325,7 +9523,9 @@ inline std::unique_ptr<fvPatchField<vector>> makeScaledProfileVelocity(
     const PatchFieldData<vector>& d,
     ScaledProfileKind kind,
     bool mass,
-    scalar rhoFallback)
+    scalar rhoFallback,
+    scalar rateOverDensity = 1,
+    const std::string& densityField = "rho")
 {
     const std::string who = "brae: " + d.type + (kind == ScaledProfileKind::InletExtrapolated
                                                  ? std::string(" with extrapolateProfile") : std::string())
@@ -9352,14 +9552,17 @@ inline std::unique_ptr<fvPatchField<vector>> makeScaledProfileVelocity(
             throw std::runtime_error(who + " gives its rate as a " + std::string(f.typeName()) + "; brae takes a "
                                      "constant rate here, where OpenFOAM evaluates the Function1 at every update.");
         }
-        rate = f.value(0);
+        // a mass rate over a constant density (flowRateDensity): the volumetric update at the rate F/c
+        rate = f.value(0) / rateOverDensity;
     }
     if (p.nf.size() != static_cast<std::size_t>(p.size) || p.magSf.size() != static_cast<std::size_t>(p.size))
     {
         throw std::runtime_error(who + ": the patch carries no face normals or areas.");
     }
-    return std::make_unique<ScaledProfileVelocityPatchField>(p, kind, rate, mass, rhoFallback, d.inletPatchName,
-                                                             std::move(readValue));
+    auto sp = std::make_unique<ScaledProfileVelocityPatchField>(p, kind, rate, mass, rhoFallback, d.inletPatchName,
+                                                                std::move(readValue));
+    sp->setDensityField(densityField);
+    return sp;
 }
 
 // THE SUBLAYER BLENDER of one patch dictionary (wallFunctionBlenders.C:58-83). Every class derived from the four that read
@@ -9434,6 +9637,114 @@ WallBlender resolveWallBlender(const PatchFieldData<T>& d)
                                  "or omega (wallFunctionBlenders.H). Refused rather than run the default.");
     }
     return b;
+}
+
+// freestream with a `freestreamBC` sub-dictionary and no freestreamValue (freestreamFvPatchField.C:73-82). OpenFOAM requires
+// the patch's own `value` here (:81, readValueEntry MUST_READ) and builds the sub-condition with fvPatchField::New, any type
+// its dictionary names. brae builds it with this factory and takes its evaluated values as the refValue, for the
+// sub-conditions whose evaluate it forms here:
+//  * fixedValue: evaluate() leaves its value as read (fixedValueFvPatchField.H: no updateCoeffs of its own);
+//  * timeVaryingMappedFixedValue: MappedFile::value at the update's time (timeVaryingMappedFixedValueFvPatchField.C:
+//    171-190), its boundaryData mapped once and held where it has one time (MappedFile.C:685-690), or a table the driver
+//    interpolates at every update (freestreamBCTableFields).
+// Any other sub-condition is refused by name: evaluating it needs the driver to run its updateCoeffs inside freestream's.
+// CONTROL BRAE_CONTROL_FREESTREAM_BC_OUTER_VALUE=1: the refValue is the patch's own `value`, the sub-condition read and
+// not evaluated (the fail-proof of tests/bc_rows/rows_vfuv.py's freestream-freestreamBC rows)
+template <typename T>
+std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFieldData<T>& d);
+
+template <typename T>
+std::unique_ptr<fvPatchField<T>> makeFreestreamBC(
+    const FvPatch& p,
+    const PatchFieldData<T>& d)
+{
+    const std::string who = "brae: patch '" + p.name + "' is `freestream` with its free-stream value from a `freestreamBC` "
+                            "sub-dictionary";
+    if (!d.freestreamBC)
+    {
+        throw std::runtime_error(who + ", which brae cannot read (" + d.freestreamBCError + "); OpenFOAM builds the "
+                                 "condition from it (freestreamFvPatchField.C:76-77).");
+    }
+    const PatchFieldData<T>& sd = *d.freestreamBC;
+    if (!d.hasValue)
+    {
+        throw std::runtime_error(who + " and no `value`, which OpenFOAM then requires (freestreamFvPatchField.C:79-81, "
+                                 "MUST_READ).");
+    }
+    std::vector<T> readValue;
+    if (d.valueUniform)
+    {
+        readValue.assign(static_cast<std::size_t>(p.size), d.uniformValue);
+    }
+    else
+    {
+        readValue = d.values;
+    }
+    if (readValue.size() != static_cast<std::size_t>(p.size))
+    {
+        throw std::runtime_error(who + ": its `value` holds " + std::to_string(readValue.size()) + " values for "
+                                 + std::to_string(p.size) + " faces.");
+    }
+    if (sd.type != "fixedValue" && sd.type != "timeVaryingMappedFixedValue")
+    {
+        throw std::runtime_error(who + " naming `" + sd.type + "`. brae evaluates a fixedValue or a "
+                                 "timeVaryingMappedFixedValue there; OpenFOAM runs any condition's updateCoeffs inside "
+                                 "freestream's (freestreamFvPatchField.C:178-182), which brae does not for this one.");
+    }
+    std::shared_ptr<fvPatchField<T>> sub(makePatchField<T>(p, sd).release());
+    // freestream's updateCoeffs evaluates the sub-condition before it takes its values (:178-181): a fixedValue's are
+    // its entry's, a timeVaryingMappedFixedValue's the mapping (its dictionary `value` stands only until then). The
+    // factory constructs neither evaluated, so its value() is still zero here: taken unevaluated, the refValue was 0 on
+    // every face (Arrhenius 6838874, the U arms refused for a patch velocity of zero, k and T far from OpenFOAM)
+    sub->evaluate(std::vector<T>());
+    std::vector<T> refValue;
+    if (const auto* tv = dynamic_cast<const TimeVaryingMappedPatchField<T>*>(sub.get()))
+    {
+        if (tv->hasTimeTable())
+        {
+            const std::size_t slash = d.sourcePath.rfind('/');
+            const std::string field = slash == std::string::npos ? d.sourcePath : d.sourcePath.substr(slash + 1);
+            bool claimed = false;
+            for (const std::string& f : freestreamBCTableFields())
+            {
+                claimed = claimed || f == field;
+            }
+            if (!claimed)
+            {
+                throw std::runtime_error(who + " naming a timeVaryingMappedFixedValue with a boundaryData time table, "
+                                         "which OpenFOAM interpolates in the run's time at every update "
+                                         "(freestreamFvPatchField.C:178-182, MappedFile.C:655-757). This driver does "
+                                         "not re-evaluate it on " + field + "; refusing rather than hold its value at "
+                                         "the start.");
+            }
+        }
+        // the start's mapped values (the table's at the start time): what the first update's evaluate gives where the
+        // driver does not re-evaluate it, and its seed where it does
+        refValue = tv->mappedValues();
+    }
+    else
+    {
+        refValue = sub->value();
+    }
+    if (refValue.size() != static_cast<std::size_t>(p.size))
+    {
+        throw std::runtime_error(who + ": its `" + sd.type + "` gives " + std::to_string(refValue.size())
+                                 + " values for " + std::to_string(p.size) + " faces.");
+    }
+    static const bool outerValue = std::getenv("BRAE_CONTROL_FREESTREAM_BC_OUTER_VALUE") != nullptr;
+    if (outerValue)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            std::printf("  *** CONTROL MODE: freestream's freestreamBC is not evaluated, the patch's value stands as the "
+                        "free stream. This run is deliberately wrong. ***\n");
+            said = true;
+        }
+        refValue = readValue;
+    }
+    return std::make_unique<FreestreamBCPatchField<T>>(p, std::move(sub), std::move(refValue), std::move(readValue),
+                                                      !outerValue);
 }
 
 template <typename T>
@@ -11209,13 +11520,15 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                     throw std::runtime_error(who + " has neither 'volumetricFlowRate' nor 'massFlowRate' (OpenFOAM "
                                              "stops the same way, flowRateOutletVelocityFvPatchVectorField.C:79-85).");
                 }
-                if (d.flowRateRhoName != "rho" && d.flowRateRhoName != "none")
+                // `rho <name>` this solver does not register: the constant rhoOutlet (.C:207-217); one it carries: that
+                // field's patch values (.C:199-205)
+                const FlowRateDensity rd = flowRateDensity(p, d, d.rhoOutlet, "rhoOutlet");
+                if (rd.constant > 0)
                 {
-                    throw std::runtime_error(who + " asks for density field '" + d.flowRateRhoName + "'; brae looks "
-                                             "up the registered 'rho' only, or takes 'none'.");
+                    return makeScaledProfileVelocity(p, d, ScaledProfileKind::Outlet, false, d.rhoOutlet, rd.constant);
                 }
                 const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none";
-                return makeScaledProfileVelocity(p, d, ScaledProfileKind::Outlet, isMass, d.rhoOutlet);
+                return makeScaledProfileVelocity(p, d, ScaledProfileKind::Outlet, isMass, d.rhoOutlet, 1, rd.field);
             }
             if (d.inletPatchName.empty())
             {
@@ -11239,23 +11552,41 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error("brae: flowRateInletVelocity on patch " + p.name +
                     " has neither 'volumetricFlowRate' nor 'massFlowRate' (OF fails the same way).");
             // `rho none;` takes OpenFOAM's volumetric branch whatever the rate was called
-            // (flowRateInletVelocityFvPatchVectorField.C:205-207: `volumetric_ || rhoName_ == "none"`
-            // -> updateValues(one{})). Any OTHER non-default rho name would have this patch divide by a
-            // field brae does not look up, so it is refused by name rather than run against rho.
-            if (d.flowRateRhoName != "rho" && d.flowRateRhoName != "none")
-                throw std::runtime_error("brae: flowRateInletVelocity on patch " + p.name + " asks for "
-                    "density field '" + d.flowRateRhoName + "'; only the default 'rho' and 'none' are "
-                    "implemented. OpenFOAM would divide the flow rate by that field's patch values.");
-            const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none";
+            // (flowRateInletVelocityFvPatchVectorField.C:208: `volumetric_ || rhoName_ == "none"` -> updateValues(one{})).
+            // `rho <name>` this solver does not register: the constant rhoInlet (.C:223-233), the volumetric update at
+            // the rate F/rhoInlet; one the driver carries: that field's patch values (.C:215-221); any other registered
+            // one is refused (flowRateDensity)
+            const FlowRateDensity rd = flowRateDensity(p, d, d.rhoInlet, "rhoInlet");
+            const scalar rhoConst = rd.constant;
+            const bool isMass = d.flowRateIsMass && d.flowRateRhoName != "none" && !(rhoConst > 0);
             // `extrapolateProfile true`: the cells' profile scaled to the rate (ScaledProfileVelocityPatchField), for a
             // constant rate and a read value only
             if (d.extrapolateProfile)
             {
-                return makeScaledProfileVelocity(p, d, ScaledProfileKind::InletExtrapolated, isMass, d.rhoInlet);
+                return makeScaledProfileVelocity(p, d, ScaledProfileKind::InletExtrapolated, isMass, d.rhoInlet,
+                                                 rhoConst > 0 ? rhoConst : scalar(1), rd.field);
+            }
+            if (rhoConst > 0)
+            {
+                const Function1 f = d.flowRateFunction1.empty() ? Function1::constant(d.flowRate) : d.flowRateFunction1;
+                if (!f.isConstant())
+                {
+                    throw std::runtime_error("brae: flowRateInletVelocity on patch " + p.name + " gives its mass rate as "
+                                             "a " + std::string(f.typeName()) + " over the constant rhoInlet of `rho "
+                                             + d.flowRateRhoName + "`; brae takes a constant rate there.");
+                }
+                return std::make_unique<FlowRateInletVelocityPatchField>(
+                    p,
+                    Function1::constant(f.value(0) / rhoConst),
+                    false,
+                    d.rhoInlet,
+                    d.valueUniform,
+                    d.uniformValue,
+                    d.values);
             }
             // The Function1 the reader built -- `constant` or `coded`. A PatchFieldData assembled by hand
             // (the harnesses) carries only the number, which is the constant it always meant.
-            return std::make_unique<FlowRateInletVelocityPatchField>(
+            auto fr = std::make_unique<FlowRateInletVelocityPatchField>(
                 p,
                 d.flowRateFunction1.empty() ? Function1::constant(d.flowRate) : d.flowRateFunction1,
                 isMass,
@@ -11263,6 +11594,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 d.valueUniform,
                 d.uniformValue,
                 d.values);
+            fr->setDensityField(rd.field);
+            return fr;
         }
         else throw std::runtime_error("brae: flowRateInletVelocity is a velocity (vector) BC");
     }
@@ -12489,10 +12822,9 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "freestream" && d.inletKey.empty())
     {
         if (d.hasFreestreamBC)
-            throw std::runtime_error(
-                "brae: patch '" + p.name + "' is `freestream` with its free-stream value from a `freestreamBC` "
-                "sub-dictionary, a condition OpenFOAM evaluates in place at every update (freestreamFvPatchField.C:"
-                "174-181). brae does not run a condition inside another; give `freestreamValue` instead.");
+        {
+            return makeFreestreamBC(p, d);
+        }
         throw std::runtime_error(
             "brae: patch '" + p.name + "' is `freestream` with neither `freestreamValue` nor a `freestreamBC` "
             "sub-dictionary; OpenFOAM stops on it (freestreamFvPatchField.C:76-77, dict.subDict(\"freestreamBC\")).");
@@ -12503,12 +12835,49 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // freestreamVelocity / freestreamPressure derive from mixedFvPatchField in OF -> CONTINUOUS Robin blend
     // vf = 0.5 -/+ 0.5*(U.n)/|U| (flow-angle, not the binary switch). The device recomputes vf each step.
     // readValueOf: OF's mixed constructor keeps the file's `value` verbatim on read.
+    // Until the first update, the valueFraction is the dictionary constructor's, which snGrad() and the matrix coefficients
+    // read: 1 on freestreamVelocity (freestreamVelocityFvPatchVectorField.C:55), 0 on freestreamPressure
+    // (freestreamPressureFvPatchScalarField.C:61); seedValueFraction keeps the file's value (no blend). The SIMPLE driver
+    // reads p's before the first pressure assembly, in SIMPLEC's fvc::snGrad(p) (simpleFoam pEqn.H:14; device_simple_foam.cu,
+    // deviceBCLaplacianCoeffs on dbP_), so a restart's first iteration took this class's 0.5. MEASURED on the VFUV
+    // simpleFoam/freestream-freestreamBCtable restart (Arrhenius 6838874; local OpenFOAM v2412 on the kept case): the first
+    // restarted iteration's momentum solve OpenFOAM's (Ux 0.209089, Uy 0.553808 initial residuals), the pressure's initial
+    // residual 0.287587 against OpenFOAM's 0.383535, and 3.2e-01 off OpenFOAM's restart at step 20. U's is read by the
+    // turbulence model's validate(), in fvc::grad(U)'s patch snGrad (device_simple_foam.cu, UbReadSn_). interFoam
+    // (seedFreestreamValueFraction) and rhoCentralFoam (rhoCentralStep.cu) seeded these already.
+    // CONTROL BRAE_CONTROL_FREESTREAM_SEED_HALF=1: 0.5 (freestreamSeedHalf).
     if (d.type == "freestreamVelocity")   // mixed, velocity sign (0.5 - 0.5 U.n/|U|)
-        return std::make_unique<MixedPatchField<T>>(p, d.inletUniform, d.inletUniformValue, d.inletValues,
-                                                    true, /*freestream*/true, readValueOf());
+    {
+        auto mp = std::make_unique<MixedPatchField<T>>(
+            p,
+            d.inletUniform,
+            d.inletUniformValue,
+            d.inletValues,
+            true,
+            /*freestream*/ true,
+            readValueOf());
+        if (!freestreamSeedHalf())
+        {
+            mp->seedValueFraction(scalar(1));
+        }
+        return mp;
+    }
     if (d.type == "freestreamPressure")   // mixed, pressure sign (0.5 + 0.5 U.n/|U|)
-        return std::make_unique<MixedPatchField<T>>(p, d.inletUniform, d.inletUniformValue, d.inletValues,
-                                                    false, /*freestream*/true, readValueOf());
+    {
+        auto mp = std::make_unique<MixedPatchField<T>>(
+            p,
+            d.inletUniform,
+            d.inletUniformValue,
+            d.inletValues,
+            false,
+            /*freestream*/ true,
+            readValueOf());
+        if (!freestreamSeedHalf())
+        {
+            mp->seedValueFraction(scalar(0));
+        }
+        return mp;
+    }
     // Plain `mixed` (Robin): refValue + refGradient + valueFraction, all given by the case. Unlike
     // freestream*/inletOutlet the valueFraction is FIXED, not recomputed from the flux, so the device does
     // not need a per-step update -- the seeded vf is the answer. This is the shape basicThermo maps a

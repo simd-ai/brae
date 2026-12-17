@@ -840,6 +840,26 @@ inline ThermalPatch readThermalPatch(
     if (d.type == "lumpedMassWallTemperature")
     {
         tp.kind = ThermalPatchKind::lumpedMass;
+        // kappaMethod lookup, whatever `kappa` names: OpenFOAM v2412 stops at this condition's first update. A registered
+        // volScalarField's patch values come back by reference (temperatureCoupledBase.C:363), a const tmp (tmpI.H:94)
+        // whose tkappa.ref() (lumpedMassWallTemperatureFvPatchScalarField.C:166-168) aborts, "Attempted non-const
+        // reference to const object" (tmpI.H:246); a name nothing registers stops with "Did not find field"
+        // (temperatureCoupledBase.C:383-391). MEASURED, local v2412 on the bc_rows channel, rhoSimpleFoam and rhoCentralFoam:
+        // `kappa thermo:alpha` the abort, `kappa kappaNotRegistered` the error. Only a volSymmTensorField would run
+        // (n & K & n is a new tmp, :378), and these solvers register none. Checked before readThermalKappa, so that what
+        // that reader carries for the coupled conditions never reaches this one
+        const std::vector<std::string>* km = thermalEntry(e, "kappaMethod");
+        if (km && km->size() == 1 && km->front() == "lookup")
+        {
+            const std::vector<std::string>* kn = thermalEntry(e, "kappa");
+            const std::string named = kn && kn->size() == 1 ? "`kappa " + kn->front() + "`" : std::string("no `kappa`");
+            throw std::runtime_error(who + "kappaMethod lookup (" + named + "): OpenFOAM v2412 stops at this condition's "
+                                     "first update, on a registered volScalarField with \"Attempted non-const reference "
+                                     "to const object\" (tkappa.ref() on the const tmp kappa(Tp) returns, temperature"
+                                     "CoupledBase.C:363, lumpedMassWallTemperatureFvPatchScalarField.C:168, tmpI.H:246), "
+                                     "on any other name with \"Did not find field\" (temperatureCoupledBase.C:383); brae "
+                                     "carries fluidThermo here.");
+        }
         readThermalKappa(tp, e, who);
         // OpenFOAM v2412 stops here at the first update: `tkappa.ref()` on the tmp kappaFunction1_ returns
         // (lumpedMassWallTemperatureFvPatchScalarField.C:166-168), "Attempted non-const reference to const object"
@@ -849,14 +869,6 @@ inline ThermalPatch readThermalPatch(
             throw std::runtime_error(who + "kappaMethod function: OpenFOAM v2412 stops at this condition's first update "
                                      "(tkappa.ref() on the const tmp the kappaValue function returns, lumpedMassWall"
                                      "TemperatureFvPatchScalarField.C:166-168); brae carries fluidThermo here.");
-        }
-        // lookup returns the field's patch values by reference (temperatureCoupledBase.C:355-364), the same const tmp
-        if (tp.kappaMethod == ThermalKappaMethod::lookupT || tp.kappaMethod == ThermalKappaMethod::lookupField)
-        {
-            throw std::runtime_error(who + "kappaMethod lookup: OpenFOAM v2412 stops at this condition's first update "
-                                     "(tkappa.ref() on the const tmp kappa(Tp) returns for a looked-up field's patch "
-                                     "values, temperatureCoupledBase.C:355-364, lumpedMassWallTemperatureFvPatchScalar"
-                                     "Field.C:166-168); brae carries fluidThermo here.");
         }
         tp.Cp = requiredScalarEntry(e, "Cp", who, "lumpedMassWallTemperatureFvPatchScalarField.C:84");
         tp.mass = requiredScalarEntry(e, "mass", who, "lumpedMassWallTemperatureFvPatchScalarField.C:85");

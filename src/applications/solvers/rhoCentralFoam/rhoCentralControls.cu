@@ -644,13 +644,9 @@ std::vector<std::string> checkPatchFieldTypes(const FieldData<T>& fd, const std:
             // freestreamFvPatchField.C:58-70); the switch reads the surfaceScalarField its `phi` entry names (default
             // phi), the mass flux of rhoCentralFoam.C:195. Any other name would look up another registered field (phiEp
             // is one during the energy solve): not ported. A freestreamBC stands in for freestreamValue (freestreamFvPatch
-            // Field.C:59-82), so it is named here, where the missing value would otherwise be blamed
-            if (type == "freestream" && d->hasFreestreamBC)
-            {
-                refuse(field + " patch '" + p.name + "' is `freestream` with a `freestreamBC`, which OpenFOAM evaluates "
-                       "in place of the free-stream value (freestreamFvPatchField.C:59-82, 174-181); not ported.");
-            }
-            if (!d->hasInletValue)
+            // Field.C:59-82): the factory builds it (makeFreestreamBC), and refuses there what it does not evaluate
+            const bool fromSub = type == "freestream" && d->hasFreestreamBC;
+            if (!d->hasInletValue && !fromSub)
                 refuse(field + " patch '" + p.name + "' is `" + type + "` without `"
                        + (type == "freestream" ? "freestreamValue" : "inletValue") + "`; OpenFOAM requires it "
                        "(inletOutletFvPatchField.C, freestreamFvPatchField.C).");
@@ -1812,13 +1808,11 @@ Case readRhoCentralCase(const std::string& caseDir)
         // with rho not none) divides by the registered rho's patch values at every updateCoeffs
         // (flowRateInletVelocityFvPatchVectorField.C:194-195, :215-220), which the CUDA arm does at every :232; with
         // extrapolateProfile the factory builds the scaled profile (ScaledProfileVelocityPatchField), updated there too
+        // A `rho <name>` other than rho or none is the factory's (flowRateDensity): a name this solver does not
+        // register takes the constant rhoInlet (.C:223-233), built as the volumetric form at the rate F/rhoInlet, and a
+        // registered one other than rho is refused there
         if (Ut == "flowRateInletVelocity")
         {
-            const PatchFieldData<vector>* fd = findPatchEntry(Ufd, p);
-            if (fd && fd->flowRateIsMass && fd->flowRateRhoName != "none" && fd->flowRateRhoName != "rho")
-                refuse("U patch '" + p.name + "' is `flowRateInletVelocity` with `rho " + fd->flowRateRhoName + "`; "
-                       "OpenFOAM looks that field up (flowRateInletVelocityFvPatchVectorField.C:215-220) and this solver "
-                       "registers `rho` only.");
             cs.frU = true;
         }
         if (isFluxDrivenU(Ut) || Ut == "partialSlip" || Ut == "fixedNormalSlip" || isMappedFamilyU(Ut)
@@ -1907,17 +1901,9 @@ Case readRhoCentralCase(const std::string& caseDir)
         const bool thermalT = sharedThermalT(Ttypes[pi]);
         const bool thermalIo = Ttypes[pi] == "inletOutletTotalTemperature";
         cs.Tmixed = cs.Tmixed || Ttypes[pi] == "mixed" || (thermalT && !thermalIo);
-        // freestream: an inletOutlet to freestreamValue (freestreamFvPatchField.C), unless a freestreamBC stands in
-        // for it (:76-77), which is not ported
-        if (Ut == "freestream")
-        {
-            const FoamDict ud = readDict(dir + "/U");
-            const FoamDict* bf = ud.subDict("boundaryField");
-            const FoamDict* pd = bf ? bf->subDict(p.name) : nullptr;
-            if (pd && pd->subDict("freestreamBC"))
-                refuse("U patch '" + p.name + "' is `freestream` with a `freestreamBC`, which OpenFOAM evaluates in place "
-                       "of the free-stream value (freestreamFvPatchField.C:76-77, 171-185); not ported.");
-        }
+        // freestream: an inletOutlet to freestreamValue (freestreamFvPatchField.C), or to its freestreamBC's values
+        // (:76-77, 178-182), which the factory evaluates (makeFreestreamBC): a fixedValue, or a timeVaryingMappedFixedValue
+        // of one boundaryData time; a time table is refused there, this solver not claiming it (freestreamBCTableFields)
         cs.fsU = cs.fsU || Ut == "freestreamVelocity";
         cs.fsP = cs.fsP || ptypes[pi] == "freestreamPressure";
         // outletMachNumberPressure on p and supersonicFreestream on U: their entries through the shared classes

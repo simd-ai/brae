@@ -2202,6 +2202,11 @@ private:
     // The boundary rho the turbulence model reads: its rho_, the solver's registered and relaxed field (rhoBndP_), on
     // rhoSimpleStep's update points; thermo's (rhoBnd_) otherwise
     const DeviceBuffer<scalar>& turbulenceRhoBnd() const;
+    // heRhoThermo's registered thermo:rho on the boundary, as OpenFOAM's registry holds it at an update of U's patches: the
+    // last EEqn's thermo.correct() made it (rhoBndEEqn_), and before the first the thermo's construction (rhoBnd_, the
+    // step top's from the start's p and T). Refuses where the driver does not keep it (not heRhoThermo, or not on
+    // rhoSimpleStep's update points)
+    const DeviceBuffer<scalar>& thermoRhoBoundary(const std::string& patch) const;
     // BRAE_PTRACE: which SIMPLE iteration the pressure stage trace is on. Advanced once per call to
     // correctPressureVelocity, read by the pre-limit dump, so P0..P6 of one iteration share an index.
     int pTraceIt_ = 0;
@@ -2217,7 +2222,8 @@ private:
     //   mass, rho registered           -> gSum(rho_b*magSf)           (.C:215-220) -- the compressible arms
     //   mass, no rho, rhoInlet given   -> rhoInlet*gSum(magSf)        (.C:233)     -- the incompressible arms
     //   mass, no rho, no rhoInlet      -> OpenFOAM FatalErrors        (.C:225-231)
-    struct FlowRatePatch { scalar mdot; bool isMass; scalar rhoInlet; std::string name; };
+    // thermoRho: the entry names `rho thermo:rho` (flowRateDensity), which the update takes from thermoRhoBoundary()
+    struct FlowRatePatch { scalar mdot; bool isMass; scalar rhoInlet; std::string name; bool thermoRho = false; };
     std::vector<FlowRatePatch> frPatches_;
     std::vector<DeviceBuffer<scalar>> frMagSf_;
     DeviceBuffer<scalar> frNx_, frNy_, frNz_;
@@ -2294,6 +2300,10 @@ private:
     std::vector<label>   spMass_;
     std::vector<scalar>  spRhoFallback_;
     std::vector<label>   spMatched_;
+    // the faces (start, count) of those whose entry names `rho thermo:rho`, and the density the update weights by there
+    // (rhoBndP_ elsewhere, thermoRhoBoundary() on them)
+    std::vector<std::pair<label, label>> spThermoRho_;
+    DeviceBuffer<scalar> spRho_;
     DeviceBuffer<label>  spStart_;
     DeviceBuffer<label>  spCount_;
     DeviceBuffer<scalar> spSign_;
@@ -2375,6 +2385,8 @@ private:
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result
     DeviceBuffer<scalar> pPrevIter_;
     bool freestreamStored() const { return UbStored_[0].size() > 0; }
+    // p's patch values as the field holds them, where rhoSimpleFoam's EEqn and thermo read them (pBoundaryHeld)
+    void pBoundaryHeld(DeviceBuffer<scalar>& pb);
     // U's inletOutlet faces as the last evaluate left them -- the file's value until the first momentum solve -- for the
     // momentum assembly's fvc::grad(U), which reads them after the assembly's updateCoeffs has switched the valueFraction
     // (the freestream faces' UbStored_, for the flux-switched family). Empty without an inletOutlet U patch.

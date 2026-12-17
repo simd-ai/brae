@@ -1056,10 +1056,11 @@ public:
         dbT_ = buildDeviceBoundary(pf.T, cs.patches, cs.g);
         // the freestream family's valueFraction as OpenFOAM's dictionary constructors set it, 1 on freestreamVelocity
         // (freestreamVelocityFvPatchVectorField.C:55) and 0 on freestreamPressure (freestreamPressureFvPatchScalar
-        // Field.C:61), before any update: step one's fvc::grad(U) (:221) takes U's mixed snGrad with it. The shared
-        // builder seeds 0.5 (fv_patch_field.cuh, MixedPatchField), which its other callers update before any read.
-        // Measured on the row fixture (Arrhenius 6708149): with 0.5, p 2.4e-05 off OpenFOAM's after 200 steps.
-        if (cs.fsU || cs.fsP)
+        // Field.C:61), before any update: step one's fvc::grad(U) (:221) takes U's mixed snGrad with it. Measured on the
+        // row fixture (Arrhenius 6708149): with 0.5, p 2.4e-05 off OpenFOAM's after 200 steps. The shared factory seeds
+        // them so too now (fv_patch_field.cuh); its control BRAE_CONTROL_FREESTREAM_SEED_HALF=1 (freestreamSeedHalf) leaves
+        // 0.5 here too
+        if ((cs.fsU || cs.fsP) && !freestreamSeedHalf())
         {
             const std::vector<label> fsU = dbU_.comp[0].freestreamMask.host();
             for (int c = 0; c < 3; ++c)

@@ -1736,6 +1736,10 @@ SimplecSnGrad simplecSnGrad(
                 spMass_.push_back(sp->mass() ? 1 : 0);
                 spRhoFallback_.push_back(sp->rhoFallback());
                 spMatched_.push_back(inStart >= 0 ? 1 : 0);
+                if (sp->mass() && sp->densityField() == "thermo:rho")
+                {
+                    spThermoRho_.emplace_back(offsetOf[pi], fvp[pi].size);
+                }
             }
             hasScaledProfileU_ = !pStart.empty();
             if (hasScaledProfileU_)
@@ -2005,6 +2009,13 @@ SimplecSnGrad simplecSnGrad(
                     continue;
                 }
                 const auto* tv = dynamic_cast<const TimeVaryingMappedPatchField<vector>*>(U.boundary[pi].get());
+                // ...and a freestream whose freestreamBC is one: OpenFOAM evaluates it into the refValue at every update
+                // of U (freestreamFvPatchField.C:178-182), which is the refValue slot this writes
+                const auto* fs = dynamic_cast<const FreestreamBCPatchField<vector>*>(U.boundary[pi].get());
+                if (fs && fs->subEvaluated())
+                {
+                    tv = dynamic_cast<const TimeVaryingMappedPatchField<vector>*>(&fs->freestreamBC());
+                }
                 if (tv && tv->hasTimeTable())
                 {
                     TimeVaryingMappedU e;
@@ -2380,6 +2391,19 @@ SimplecSnGrad simplecSnGrad(
                 // update (fvPatchField::startHeldToEvaluate): fixedGradient's snGrad is gradient_ (fixedGradientFvPatchField.H:204-207)
                 const bool zeroCoeffs = (cat == 6) || ((cat == 3 || cat == 4) && !pf.constructedFullyFixed())
                                      || pf.startHeldToEvaluate();
+                // ...and a freestreamVelocity face: mixed, its snGrad vf*(refValue - U_c)*deltaCoeffs (refGrad 0) at the
+                // constructor's valueFraction, 1 (freestreamVelocityFvPatchVectorField.C:55), so the value whose
+                // (v - U_c)*deltaCoeffs that is, vf*refValue + (1 - vf)*U_c: freestreamValue, where the value as read is the
+                // last evaluate's blend on a restart. MEASURED on the VFUV restart rows (Arrhenius 6842232): with the value as
+                // read, simpleFoam/freestreamVelocity-restart 6.932e-04 off OpenFOAM's restart and rhoSimpleFoam's 2.984e-04,
+                // which is OpenFOAM's own restart against its straight run there (a local v2412 run): brae's restart carried
+                // what OpenFOAM's loses; with this, 1.883e-11 and 6.668e-13 (6843172; rhoSimpleFoam's with pBoundaryHeld
+                // too). BRAE_CONTROL_VALIDATE_SNGRAD_AS_READ=1 takes the value as read here too; CONTROL
+                // BRAE_CONTROL_VALIDATE_FREESTREAM_SNGRAD_AS_READ=1 on these faces only
+                static const bool fsSnAsRead = std::getenv("BRAE_CONTROL_VALIDATE_FREESTREAM_SNGRAD_AS_READ") != nullptr;
+                const std::vector<scalar>* fsVf =
+                    (cat == 5 && pf.freestreamValueFraction() && !fsSnAsRead) ? pf.valueFractionPtr() : nullptr;
+                const std::vector<vector> fsRef = fsVf ? pf.refValues() : std::vector<vector>();
                 for (label i = 0; i < fvp[pi].size; ++i, ++bi)
                 {
                     if (zeroCoeffs && !snAsRead)
@@ -2388,6 +2412,15 @@ SimplecSnGrad simplecSnGrad(
                         sn[0][bi] = uc.x;
                         sn[1][bi] = uc.y;
                         sn[2][bi] = uc.z;
+                    }
+                    else if (fsVf && !snAsRead)
+                    {
+                        const vector& uc = U.internal[fvp[pi].faceCells[i]];
+                        const scalar f = (*fsVf)[static_cast<std::size_t>(i)];
+                        const vector& r = fsRef[static_cast<std::size_t>(i)];
+                        sn[0][bi] = f * r.x + (scalar(1) - f) * uc.x;
+                        sn[1][bi] = f * r.y + (scalar(1) - f) * uc.y;
+                        sn[2][bi] = f * r.z + (scalar(1) - f) * uc.z;
                     }
                 }
             }
@@ -2459,6 +2492,8 @@ SimplecSnGrad simplecSnGrad(
                                                    U.boundary[pi]->flowRateIsMass(),
                                                    U.boundary[pi]->flowRateRhoInlet(),
                                                    U.boundary[pi]->patchName()});
+                const auto* fr = dynamic_cast<const FlowRateInletVelocityPatchField*>(U.boundary[pi].get());
+                frPatches_.back().thermoRho = fr && fr->flowRateIsMass() && fr->densityField() == "thermo:rho";
             }
             if (hasFlowRate_) { frNx_.copyFrom(nx); frNy_.copyFrom(ny); frNz_.copyFrom(nz); }
         }
@@ -3496,6 +3531,27 @@ SimplecSnGrad simplecSnGrad(
         return out;
     }
 
+    // p's patch values as the field holds them: the blend of its coefficients, but on the freestream faces the stored
+    // values (pbStored_: the file's until the first evaluate, then what each evaluate or relaxation left). OpenFOAM's thermo
+    // (heRhoThermo::calculate's rho_b, psiThermo's psi_b*p_b) and EEqn's Ekp (EEqn.H:9, p/rho) read p.boundaryField(),
+    // which before p's first update is the file's value, while the coefficients are the dictionary constructor's
+    // (valueFraction 0, freestreamPressureFvPatchScalarField.C:61), so their blend there is the cell's value. From an
+    // evaluate on the two agree. MEASURED on the VFUV rhoSimpleFoam freestreamBC rows restarted at iteration 10 (top with
+    // inflow, heRhoThermo; Arrhenius 6842232): 5.818e-07 (U_top_fixed) and 4.170e-07 (U_top_table) off OpenFOAM's
+    // restart with the blend; 7.208e-08 on the table with the seed 0.5 (6842762), and OpenFOAM run from brae's
+    // iteration-10 write equals OpenFOAM's own restart (a local v2412 run); with Ekp's p alone held, 6.821e-07 and
+    // 5.150e-07 (6842758); with every read here held, 3.279e-13 and 4.252e-13, freestreamVelocity-restart 4.723e-08 ->
+    // 6.668e-13 (6843172, 6843177). CONTROL BRAE_CONTROL_RHO_FREESTREAM_P_COEFFS=1: the blend, as before
+    void DeviceSimpleSolver::pBoundaryHeld(DeviceBuffer<scalar>& pb)
+    {
+        deviceBCValue(dbP_, dp_, pb);
+        static const bool coeffs = std::getenv("BRAE_CONTROL_RHO_FREESTREAM_P_COEFFS") != nullptr;
+        if (freestreamStored() && !coeffs && pbStored_.size() == pb.size())
+        {
+            deviceStoredFreestreamValues(dbP_, pbStored_, pb);
+        }
+    }
+
     void DeviceSimpleSolver::revalidateAfterThermo(const std::vector<scalar>* rhoBndSeed)
     {
         if (!compressible_) return;
@@ -3549,7 +3605,12 @@ SimplecSnGrad simplecSnGrad(
         // Same three steps the outer iteration runs, in the same order, so this is OF's validate() with
         // the state OF has at that point -- not a special startup path that could drift from the real one.
         deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, TBnd_);
-        deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBnd_);
+        {
+            // the thermo's constructor's rho_b, on p's patch values as read (pBoundaryHeld)
+            DeviceBuffer<scalar> pbHeld;
+            pBoundaryHeld(pbHeld);
+            deviceThermoRhoBoundaryFromValues(pbHeld, TBnd_, tc_, rhoBnd_);
+        }
         // Seed the solver rho field's BOUNDARY half, and its prevIter, so the first rho.relax() blends
         // toward the same state OF's does. Seeding prevIter lazily on first use instead makes the first
         // relaxation a no-op and leaves the unrelaxed density in place for the whole run.
@@ -4310,7 +4371,13 @@ SimplecSnGrad simplecSnGrad(
             }
             else if (rhoRegistered)
             {
-                sumRhoA = deviceDot(frRho, frMagSf_[k]);              // .C:215-220
+                // `rho thermo:rho`: that registered field's patch values (.C:215-221), heRhoThermo's
+                const DeviceBuffer<scalar>& rho = fp.thermoRho ? thermoRhoBoundary(fp.name) : frRho;
+                sumRhoA = deviceDot(rho, frMagSf_[k]);              // .C:215-220
+            }
+            else if (fp.thermoRho)
+            {
+                thermoRhoBoundary(fp.name);
             }
             else if (fp.rhoInlet > 0.0)
             {
@@ -4963,6 +5030,36 @@ SimplecSnGrad simplecSnGrad(
                 TBnd.data());
             cudaCheck(cudaGetLastError(), "holdMixedT");
         }
+    }
+
+    // A flowRateInletVelocity or flowRateOutletVelocity naming `rho thermo:rho` (flowRateDensity) divides by that registered
+    // field's patch values (flowRateInletVelocityFvPatchVectorField.C:215-221, flowRateOutletVelocity...C:199-205).
+    // heRhoThermo's rho_ is thermo:rho (rhoThermo.C:50), set at the thermo's construction and at each thermo.correct()
+    // (heRhoThermo.C calculate) only, so at the momentum assembly it is the last EEqn's and at pEqn.H's
+    // U.correctBoundaryConditions() this iteration's EEqn's, where the registered rho is still the last tail's (pEqn.H:105
+    // comes after). brae keeps both: rhoBndEEqn_ from each EEqn, and before the first the step top's rhoBnd_, the thermo
+    // of the start's p and T (also what a construction's evaluate reads). MEASURED (local OpenFOAM v2412,
+    // tests/bc_rows/rows_vfuv.py): `rho thermo:rho` against `rho rho`, U inlet 3.9e-03 with rho relaxed 0.5 and the outlet
+    // 8.6e-04 with rho relaxed 0.1. psiThermo registers no thermo:rho (OpenFOAM takes the constant there): refused.
+    const DeviceBuffer<scalar>& DeviceSimpleSolver::thermoRhoBoundary(const std::string& patch) const
+    {
+        const std::size_t n = static_cast<std::size_t>(dbP_.n);
+        if (!compressible_ || !tc_.rhoThermoType)
+        {
+            throw std::runtime_error("brae: the flow-rate velocity patch '" + patch + "' names `rho thermo:rho`, which only "
+                                     "a heRhoThermo registers (rhoThermo.C:50), and this run has none (OpenFOAM then takes "
+                                     "the constant rhoInlet|rhoOutlet). Refused.");
+        }
+        if (rhoBndEEqn_.size() == n)
+        {
+            return rhoBndEEqn_;
+        }
+        if (rhoBnd_.size() != n)
+        {
+            throw std::runtime_error("brae: the flow-rate velocity patch '" + patch + "' (rho thermo:rho) reached its update "
+                                     "before thermo's boundary rho was formed");
+        }
+        return rhoBnd_;
     }
 
     // CompressibleTurbulenceModel reads the solver's rho through rho_: nu(patchi) = mu_b/rho_b (CompressibleTurbulenceModel.H),
@@ -11812,9 +11909,27 @@ SimplecSnGrad simplecSnGrad(
                                          + "; OpenFOAM stops there.");
             }
         }
+        // a patch naming `rho thermo:rho` weights its sums by that field's patch values (flowRateOutletVelocityFvPatch
+        // VectorField.C:199-205), the others by rho's: one buffer on the boundary layout, rho's with those runs replaced
+        const DeviceBuffer<scalar>* rhoB = registered ? &rhoBndP_ : nullptr;
+        if (!spThermoRho_.empty())
+        {
+            const std::vector<scalar> tr = thermoRhoBoundary(spName_.front()).host();
+            std::vector<scalar> rho = rhoBndP_.host();
+            for (const auto& run : spThermoRho_)
+            {
+                for (label j = 0; j < run.second; ++j)
+                {
+                    const std::size_t f = static_cast<std::size_t>(run.first + j);
+                    rho[f] = tr[f];
+                }
+            }
+            spRho_.copyFrom(rho);
+            rhoB = &spRho_;
+        }
         deviceUpdateScaledProfileVelocity(dbU_, spStart_, spCount_, spSign_, spRate_, spMassD_, spRhoFallbackD_,
                                           spInStart_, spInCount_, spN_, Uk_[0], Uk_[1], Uk_[2],
-                                          registered ? &rhoBndP_ : nullptr);
+                                          rhoB);
         // each is a fixedValue whose updateCoeffs ends in operator== (flowRateOutletVelocityFvPatchVectorField.C:181,
         // matchedFlowRateOutletVelocity...C:184, flowRateInletVelocity...C:191): the stored value the assembly's
         // fvc::grad(U) reads moves with it, as updatePressureFluxU's fixedValue kinds' does.
@@ -15569,7 +15684,12 @@ SimplecSnGrad simplecSnGrad(
         {
             holdInletOutletT(TBnd_);
         }
-        deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBnd_);
+        {
+            // rho_b = rho(p_b, T_b) on p's patch values as the field holds them (pBoundaryHeld)
+            DeviceBuffer<scalar> pbHeld;
+            pBoundaryHeld(pbHeld);
+            deviceThermoRhoBoundaryFromValues(pbHeld, TBnd_, tc_, rhoBnd_);
+        }
         deviceThermoMuBoundary(TBnd_, tc_, muBnd_);
         // OF nu(patchi) = mu_b/rho_b, rho the registered field (turbulenceRhoBnd): the last correctNut's, whose wall nut the
         // momentum assembly below makes again
@@ -15647,7 +15767,11 @@ SimplecSnGrad simplecSnGrad(
         if (eAmi) interfaceAddDiv(ami_, dm.V, divPhiHe);
         DeviceBuffer<scalar> kineticSrc;
         DeviceBuffer<scalar> pBndK;
-        if (tc_.internalEnergy) deviceBCValue(dbP_, dp_, pBndK);
+        // Ekp's p/rho (EEqn.H:9) on p's patch values as the field holds them (pBoundaryHeld)
+        if (tc_.internalEnergy)
+        {
+            pBoundaryHeld(pBndK);
+        }
         // Ekp's p/rho on a patch face divides by the REGISTERED rho's patch value (EEqn.H's p/rho, createFields.H's rho), what
         // the last `rho = thermo.rho()` and rho.relax() left (rhoBndP_): a heRhoThermo's rho_ from the p before the last
         // pressure solve, a psiThermo's psi_b p_b from the p after it, relaxed where rho is. brae divided by thermo's rho_b at
@@ -15826,7 +15950,10 @@ SimplecSnGrad simplecSnGrad(
             }
             if (heRhoLag)
             {
-                deviceThermoRhoBoundary(dbP_, dp_, TBnd_, tc_, rhoBndEEqn_);
+                // ...on p's patch values as the field holds them (pBoundaryHeld)
+                DeviceBuffer<scalar> pbHeld;
+                pBoundaryHeld(pbHeld);
+                deviceThermoRhoBoundaryFromValues(pbHeld, TBnd_, tc_, rhoBndEEqn_);
             }
         }
 

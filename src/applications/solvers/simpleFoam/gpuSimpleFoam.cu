@@ -547,6 +547,14 @@ int main(int argc, char** argv)
         // a timeVaryingMappedFixedValue U patch with more than one boundaryData time: DeviceSimpleSolver interpolates it at
         // the iteration's time at every update of U (updateTimeVaryingMappedU), so the reader reads the table on U
         timeVaryingMappedTableFields() = {"U"};
+        // ...and a freestream U patch whose freestreamBC is one with a time table: DeviceSimpleSolver re-evaluates it into the
+        // refValue at the same updates (updateTimeVaryingMappedU)
+        freestreamBCTableFields() = {"U"};
+        // ...and the volScalarFields OpenFOAM's simpleFoam registers, for flowRateInletVelocity's and
+        // flowRateOutletVelocity's `rho <name>` (flowRateDensity): MEASURED with local OpenFOAM v2412 on the
+        // row fixture (kOmegaSST), at every update of U's patches (a codedFixedValue printing
+        // db().sortedNames("volScalarField"))
+        registeredScalarFields() = {"(1|A(U))", "k", "nu", "nut", "omega", "p"};
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
         refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
         // fixedMean on U: DeviceSimpleSolver::updateFixedMeanU at U's updateCoeffs
