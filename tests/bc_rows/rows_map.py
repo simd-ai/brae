@@ -48,8 +48,17 @@ def fixed(u):
 # :56-76 modifies only a face's weights); cellPatchConstrained is the cell's value at facei -1
 # (interpolationCellPatchConstrained.C:53-65), so its wrong form is cellPoint, not cell. Wrong for the rest: cell, the
 # same sample cells. pointMVC reads all of a cell's points, the top row's on the top: interFoam's top is
-# pressureInletOutletVelocity, whose value a corrector's update reads is the corrector's assignment (not ported for a
-# stencil, refused by name, inter_mapped_cpp.cuh requireFixedStencil), so interFoam has no pointMVC arm.
+# pressureInletOutletVelocity, after the inlet in the boundary, whose value the inlet's update reads is its stored one at
+# the assembly and, at a corrector, the value pEqn.H:58's assignment has just left through its operator=
+# (pressureInletOutletVelocityFvPatchVectorField.C:205-213) with the valueFraction of its last updateCoeffs (unit MAPV,
+# inter_mapped_cpp.cuh resolveStencilFaces); the top's three faces around the column carry the top row's points' values.
+# interFoam's pointMVC arms (unit MAPV, local serial v2412, 2026-12-17): PREMISE against cell 8.394e-02 (U inlet) on
+# mapped and mappedField, 1.796e-01 on mappedFixedPushedInternalValue; against cellPoint, the nearby scheme, 1.979e-02 and
+# 4.457e-02; NOISE (U's internal value moved by 1e-12) 8.803e-13 and 1.553e-12. GATE 2.008e-10, 2.008e-10 and 1.064e-09
+# (U outlet; job 6845244). FAIL-PROOFS (jobs 6845246, 6845245): BRAE_CONTROL_MAPPED_INTERP_CELL=1 (every scheme the cell's
+# value) 8.394e-02, 8.394e-02, 1.796e-01 (U inlet); BRAE_CONTROL_MAPPED_SAMPLED_STORED=1 (a corrector reads the top's
+# stored value, not the assignment's) 4.229e-05, 4.229e-05 (U inlet), 2.204e-04 (U top), the cellPoint arms, whose tets
+# stay off the top, green under it.
 # PREMISE (OpenFOAM with the scheme against its wrong form) / NOISE (OpenFOAM against itself, U's internal value moved by
 # 1e-12), local serial v2412 at this offset: simpleFoam cellPoint 1.474e+00/1.983e-13, cellPointFace 1.475e+00/1.874e-13,
 # pointMVC 1.347e+00/1.357e-13, cellPointWallModified 1.474e+00 (OpenFOAM's run identical to cellPoint's, 0),
@@ -75,8 +84,6 @@ def interp_arms(fx, head, patch_type):
     pt = {'inlet': patch_type} if patch_type else None
     arms = []
     for scheme in INTERP_SCHEMES:
-        if scheme == 'pointMVC' and fx['app'] == 'interFoam':
-            continue
         wrong = 'cellPoint' if scheme == 'cellPatchConstrained' else 'cell'
         arms.append(rows.arm('U_inlet_' + scheme, 'U', 'inlet',
                              [('U', 'inlet', head + 'interpolationScheme %s; ' % scheme + tail)],

@@ -259,6 +259,18 @@ public:
     {
         return active_;
     }
+    // the stencil faces (asHeld[j], in stencilPatches order) whose value the driver forms as OpenFOAM holds it when this
+    // patch updates -- the boundary's order and a pressure corrector's assignment included (interFoam,
+    // inter_mapped_cpp.cuh) -- so that a value of theirs that changes during the run is the run's own and is taken, not
+    // refused; every other face keeps the refusal
+    void takeFaceValuesAsHeld(const std::vector<char>& asHeld)
+    {
+        if (asHeld.size() != facePatch_.size())
+        {
+            throw std::runtime_error(who_ + "the faces taken as held do not match the interpolation's stencil.");
+        }
+        asHeld_ = asHeld;
+    }
     // the cells whose values `values` reads, in the order it reads them
     const std::vector<label>& stencilCells() const
     {
@@ -293,7 +305,8 @@ public:
         // the stencil's boundary faces hold one value through the run: OpenFOAM's interpolation reads each face's value
         // as it stands when this patch updates, which for a value that changes depends on whether that patch has
         // updated yet in the same sweep (the patch order of fvMatrix's updateCoeffs); that order is not ported here, so
-        // a changing value is refused by name the first time it changes
+        // a changing value is refused by name the first time it changes -- but on a face whose value the driver forms
+        // as OpenFOAM holds it at this update (takeFaceValuesAsHeld)
         if (!haveFaceValues0_)
         {
             faceValues0_ = faceValues;
@@ -301,6 +314,10 @@ public:
         }
         for (std::size_t j = 0; j < faceValues.size(); ++j)
         {
+            if (j < asHeld_.size() && asHeld_[j])
+            {
+                continue;
+            }
             const vector& a = faceValues[j];
             const vector& b = faceValues0_[j];
             if (a.x != b.x || a.y != b.y || a.z != b.z)
@@ -1130,6 +1147,7 @@ private:
 
     Scheme scheme_ = Scheme::Cell;
     bool active_ = false;
+    std::vector<char> asHeld_;
     std::string who_;
     mutable std::vector<vector> faceValues0_;
     mutable bool haveFaceValues0_ = false;

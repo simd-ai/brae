@@ -6769,18 +6769,37 @@ public:
             for (label i = 0; i < n; ++i)
             {
                 const bool inflow = i < (label)phi_.size() && phi_[i] < scalar(0);
-                if (!inflow) { v[i] = Ucell[i]; continue; }        // outflow: zeroGradient
-                if (!tangentialRef_.empty() && !controlDropRefFromValue_)
-                {
-                    v[i] = inflowValueWithRef(i, Ucell[i]);
-                    continue;
-                }
-                const vector& nf = this->patch_.nf[i];
-                const scalar nd = nf.x*Ucell[i].x + nf.y*Ucell[i].y + nf.z*Ucell[i].z;
-                v[i] = vector{ nd*nf.x, nd*nf.y, nd*nf.z };        // inflow: normal component only
+                v[i] = valueAt(i, inflow, Ucell[i]);
             }
             this->setStoredValues(std::move(v));
         }
+    }
+    // The value at face i from the velocity x behind it, inflow or not as the flux an updateCoeffs read gave the
+    // valueFraction: the evaluate above (x the face cell's velocity), and also this class's operator=
+    // (pressureInletOutletVelocityFvPatchVectorField.C:205-213), transform(vf, refValue) + transform(I - vf, x), the
+    // same arithmetic with x the assigned value. A mapped interpolation stencil reads the operator='s value at a
+    // pressure corrector, with the flux of this patch's LAST updateCoeffs (interFoam, inter_mapped_cpp.cuh)
+    vector valueAt(
+        label i,
+        bool inflow,
+        const vector& x) const
+    {
+        if (!inflow)
+        {
+            return x;                                            // outflow: zeroGradient
+        }
+        if (!tangentialRef_.empty() && !controlDropRefFromValue_)
+        {
+            return inflowValueWithRef(i, x);
+        }
+        const vector& nf = this->patch_.nf[i];
+        const scalar nd = nf.x*x.x + nf.y*x.y + nf.z*x.z;
+        return vector{ nd*nf.x, nd*nf.y, nd*nf.z };              // inflow: normal component only
+    }
+    // the flux its last updateFromFlux handed it: what its valueFraction is formed from
+    const std::vector<scalar>& flux() const
+    {
+        return phi_;
     }
     // ...and this is the class that reads `Ucell`, on a vector field
     bool readsPatchCellVelocity() const override
