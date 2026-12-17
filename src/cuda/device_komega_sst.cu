@@ -429,7 +429,11 @@ void wallOmegaG0Kernel(
     const scalar* __restrict__ nutwStored,   // the STORED wall nut, wall-face order; null -> recompute
     // atmOmegaWallFunction per wall face and its z0 (DeviceWallData::wfAtm, wfAtmZ0); null -> none
     const label*  __restrict__ wfAtm,
-    const scalar* __restrict__ wfAtmZ0)
+    const scalar* __restrict__ wfAtmZ0,
+    // the face's blender and its binomial exponent (DeviceWallData::wfBlend, wfBlendN); null -> binomial with n 2 on every
+    // face, omegaWallFunction's default
+    const label*  __restrict__ wfBlend,
+    const scalar* __restrict__ wfBlendN)
 {
     // One thread per wall CELL, fixed face order, single write -- the kEpsilon twin. See buildDeviceWallData.
     const int wc = blockIdx.x * blockDim.x + threadIdx.x;
@@ -470,7 +474,12 @@ void wallOmegaG0Kernel(
             g0 += gc;
             continue;
         }
-        if (nutwStored)
+        // the face's blender (omegaWallFunctionFvPatchScalarField.C:236-326) and its y+ (:208-214). G is added on every face
+        // but under stepwise, where only above yPlusLam (:333)
+        const int    blend = wfBlend ? wfBlend[wf] : static_cast<int>(WallBlend::Binomial);
+        const scalar yPlus = yPlusWall(Cmu25, y, kc, nuw);
+        const bool   addG = blend != static_cast<int>(WallBlend::Stepwise) || yPlus > yplLam;
+        if (addG && nutwStored)
         {
             // G0 = w*(nutw + nuw)*|snGrad U|*Cmu25*sqrt(k)/(kappa*y) with nutw the STORED patch value,
             // as omegaWallFunctionFvPatchScalarField::calculate reads it (.C:199-200, used at :335-340).
@@ -481,13 +490,24 @@ void wallOmegaG0Kernel(
             const scalar magGradUw = sqrt(gx*gx + gy*gy + gz*gz);
             g0 += iN * (nutwStored[wf] + nuw) * magGradUw * Cmu25 * sqrt(kc) / (kappa * y);
         }
-        else
+        else if (addG)
             g0 += wallProductionG0(c, wf, y, dc, kc, iN, wux, wuy, wuz, Ux, Uy, Uz, nuw,
                                    yplLam, Cmu25, kappa, E, atm, nutWall);
         // beta1*(y*y), as OpenFOAM's sqr() makes it -- see the host twin for the measurement
         const scalar omegaVis = 6.0 * nuw / (beta1 * (y * y));
         const scalar omegaLog = sqrt(kc) / (Cmu25 * kappa * y);
-        w0 += iN * sqrt(omegaVis*omegaVis + omegaLog*omegaLog);   // BINOMIAL n=2 (distinct omega wall value)
+        if (blend == static_cast<int>(WallBlend::Binomial) && (!wfBlendN || wfBlendN[wf] == scalar(2)))
+        {
+            w0 += iN * sqrt(omegaVis*omegaVis + omegaLog*omegaLog);   // BINOMIAL n=2 (distinct omega wall value)
+        }
+        else if (blend == static_cast<int>(WallBlend::Stepwise))
+        {
+            w0 += iN * ((yPlus > yplLam) ? omegaLog : omegaVis);
+        }
+        else
+        {
+            w0 += iN * wallBlendValue(blend, wfBlendN[wf], yPlus, omegaVis, omegaLog, scalar(0.01), scalar(5));
+        }
     }
     G0[c]     = g0;
     omega0[c] = w0;
@@ -1052,7 +1072,9 @@ void deviceWallOmegaG0(
                                                    (nuFace && nuFace->size()) ? nuFace->data() : nullptr,
                                                    (nutwStored && nutwStored->size()) ? nutwStored->data() : nullptr,
                                                    w.wfAtm.size() ? w.wfAtm.data() : nullptr,
-                                                   w.wfAtmZ0.size() ? w.wfAtmZ0.data() : nullptr);
+                                                   w.wfAtmZ0.size() ? w.wfAtmZ0.data() : nullptr,
+                                                   w.wfBlend.size() ? w.wfBlend.data() : nullptr,
+                                                   w.wfBlendN.size() ? w.wfBlendN.data() : nullptr);
     cudaCheck(cudaGetLastError(), "wallOmegaG0");
 }
 

@@ -35,6 +35,40 @@ def t_jump(base):
     return 0.05 * float(base['T']['internal'].split()[-1])
 
 
+def t_fan(fx, base):
+    """rhoCentralFoam's fan, on T (t_jump says why): its curve of the face's normal velocity, max(phi_p, 0) divided by
+    rho's patch value under the mass flux and by magSf (fanFvPatchFields.C:52-90), a drop of twice t_jump at rest and
+    of t_jump at the inlet's speed, so its slope acts on every face the walls slow. The jump is zero until the first
+    update (fanFvPatchField.C:74-127 reads no `jump`) and is formed again at each energyJump update (energyJumpFvPatch
+    ScalarField.C:95-130: Tbp.evaluate())
+
+    Measured on local OpenFOAM v2412 at step 200: the right and wrong forms 2.979e-02 apart (p internal), the jump
+    -24.6 K on the faces at the walls and -14.6 K mid-channel. OpenFOAM against itself: the inlet U moved by 1e-12
+    1.291e-12, by 1e-15 2.005e-13; the internal T moved by 1e-12 5.103e-13; the curve's slope moved by 1e-12 4.684e-14.
+    Nearby settings: the slope moved by 1 % 4.639e-04, the curve flat at its inlet-speed value (-15 K, what a jump
+    frozen at its first update reads) 9.461e-03. OpenFOAM restarted at step 100 against its continuous run 2.768e-04:
+    e's energyJump starts at zero again at construction (the fixedJump (p, iF) constructor)"""
+    tj = t_jump(base)
+    return 'type fan; patchType cyclic; jumpTable polynomial 2((%r 0) (%r 1)); value %s;' % (
+        -2 * tj, tj / rows.u_speed(fx), base['T']['internal'])
+
+
+def t_fan_modes(fx, base):
+    """rhoCentralFoam's fan in its other two modes (fanFvPatchFields.C:93-116), each an arm whose wrong form is the
+    default mode velocity on the same curve (t_fan's): uniformVelocity, the curve at the patch's area-weighted mean of
+    the face velocities, the same jump on every face; volumeFlowRate, the curve at the patch's flow rate gSum(max(phi_p,
+    0)/rho_p) in m3/s (about 15 at the inlet's speed on the 0.025 m2 baffle, so a near-flat -1.97 t_jump). The fourth,
+    nonDimensional (rpm, dm), is refused by name (rhoCentralControls.cu, fv_patch_field.cuh's fan branch)
+
+    Measured on local OpenFOAM v2412 at step 200, each mode against the default on the same curve: uniformVelocity
+    8.437e-03, volumeFlowRate 4.630e-02 (T at baffle_slave). OpenFOAM against itself with the inlet U moved by 1e-12:
+    1.293e-12 and 1.284e-12. Nearby, the curve's slope moved by 1 %: 2.653e-04 and 6.813e-06 (the flow-rate curve is
+    near flat at the patch's 15 m3/s)"""
+    fan = t_fan(fx, base)
+    return [baffle_arm(fx, 'T', fan.replace('type fan;', 'type fan; mode %s;' % m), fan, name='T_baffle_' + m)
+            for m in ('uniformVelocity', 'volumeFlowRate')]
+
+
 def head(fx):
     """the inlet's dynamic head in the units of the fixture's pressure field: kinematic in the incompressible solvers,
     Pa in the others (water's density in interFoam's p_rgh)"""
@@ -105,6 +139,8 @@ def b_fan(fx, base):
     faster than the water the head is reckoned in, and the jump is lagged a corrector, so the full slope fed back
     unstably. Measured on OpenFOAM alone, PCG against GAMG at the same 1e-12: U moved 2.6e-04 by step 20 at the full
     slope (brae was 1.4e-04 from OpenFOAM), 5.4e-10 at a tenth"""
+    if fx['app'] == 'rhoCentralFoam':
+        return [baffle_arm(fx, 'T', t_fan(fx, base), 'type cyclic;')] + t_fan_modes(fx, base), dict(BAFFLES)
     pf = rows.pressure(fx)
     dp = 0.2 * head(fx)
     u = rows.u_speed(fx)
@@ -193,6 +229,8 @@ def b_swirl_fan(fx, base):
     about the baffle's mean normal (swirlFanVelocityFvPatchField.C:37-119), a jump of U, from the pressure jump of a fan
     on p across the same baffle (a constant curve, 20 % of the dynamic head). Wrong: U a plain cyclic, the fan on p
     kept. rhoSimpleFoam under SIMPLEC with p unrelaxed"""
+    if fx['app'] == 'rhoCentralFoam':
+        return swirl_fan_rcf()
     pf = rows.pressure(fx)
     fan = 'type fan; patchType cyclic; jumpTable constant %r; value %s;' % (0.2 * head(fx), p_level(fx, base))
     # the swirl's speed: deltaP/(rEff omega) with deltaP the fan's (in Pa divided by rho under a mass flux), a fifth of
@@ -230,6 +268,59 @@ def b_swirl_fan(fx, base):
         sol = sol.replace(relax, 'relaxationFactors { fields { rho 1; } equations { U 0.9; e 0.9; ".*" 0.9; } }')
         out['system'] = {'fvSolution': sol}
     return [a], out
+
+
+# rhoCentralFoam's swirl arm: the laminar channel (fixture rcf) made 3-D, SWIRL_NZ cells across a depth of SWIRL_DEPTH
+# between two symmetry planes (one `symmetry` patch: a symmetryPlane must be a single plane, symmetryPlanePolyPatch.C:
+# 78), so that the swirl's z component is solved. On the 2-D channel the swirl points along z, the empty direction, and
+# the premise was 1.862e-14. Measured with OpenFOAM v2412 on this arm (200 steps): the swirl against U a plain cyclic
+# 2.731e-03 (p at baffle_master; U's cells 1.165e-03, T's 3.532e-04); OpenFOAM against itself with the inlet U moved by
+# 1e-12 1.252e-12, by 1e-15 8.571e-14; rEff 0.1 -> 0.101 1.037e-03. rhoCentralFoam's swirl reaches the flow in the
+# viscous terms only: grad(U) and snGrad(U) (rhoCentralFoam.C:221, :251) and the U solve's coupled boundary source
+# (:238, fvMatrixSolve.C:155-213; without that source brae's gate read 1.706e-03, job 6830910), hence a viscous fixture
+SWIRL_NZ = 4
+SWIRL_DEPTH = 0.1
+
+
+def swirl_mesh_3d():
+    """the channel's blockMeshDict (fixtures.block_mesh) with frontAndBack a symmetry patch, SWIRL_NZ cells deep over
+    SWIRL_DEPTH"""
+    text = fixtures.block_mesh({'frontAndBack': 'symmetry'})
+    cells = '(%d %d 1)' % (fixtures.NX, fixtures.NY)
+    if text.count(cells) != 1:
+        raise SystemExit('row error: the channel\'s blockMeshDict changed')
+    text = text.replace(cells, '(%d %d %d)' % (fixtures.NX, fixtures.NY, SWIRL_NZ))
+    deep = ' %r)\n' % fixtures.D
+    if text.count(deep) != 4:
+        raise SystemExit('row error: the channel\'s blockMeshDict changed')
+    return text.replace(deep, ' %r)\n' % SWIRL_DEPTH)
+
+
+def swirl_fan_rcf():
+    """rhoCentralFoam's arm of b_swirl_fan: the same fan on p and swirl on U, on the laminar channel made 3-D"""
+    fx = fixtures.FIXTURES['rcf']
+    base = fixtures.base_fields(fx)
+    fan = 'type fan; patchType cyclic; jumpTable constant %r; value %s;' % (0.2 * head(fx), p_level(fx, base))
+    rpm = 0.2 * head(fx) / (0.2 * rows.u_speed(fx) * 0.1) * 60 / (2 * 3.141592653589793) / 1.16
+    swirl = ('type swirlFanVelocity; patchType cyclic; jump uniform (0 0 0); rpm constant %r; rEff 0.1; p p; '
+             'value uniform %s;' % (rpm, fixtures.vec(rows.u_speed(fx))))
+    sides = [(f, 'frontAndBack', 'type symmetry;') for f in sorted(base)]
+    a = rows.arm('U_baffle', 'U', 'baffle_master', sides, [])
+    mesh = swirl_mesh_3d()
+    a['system'] = {'createBafflesDict': baffles_dict({'p': fan, 'U': swirl}), 'blockMeshDict': mesh}
+    a['wrong_system'] = {'createBafflesDict': baffles_dict({'p': fan, 'U': 'type cyclic;'}), 'blockMeshDict': mesh}
+    # useRealRadius (swirlFanVelocityFvPatchField.C:74-92): each face's own radius |Cf - origin| between rInner and
+    # rOuter, zero swirl elsewhere. Wrong: the default, rEff for every face. The face radii about the default origin,
+    # the patch's centre, run from 0.020 to 0.237; rInner 0.07 and rOuter 0.19 sit in gaps between them (0.060-0.079,
+    # 0.176-0.204), so no face lies near either cut, and leave the middle and the corners without swirl. Measured on local
+    # OpenFOAM v2412 at step 200: against rEff 7.767e-02 (U at baffle_slave); against itself with the inlet U moved by
+    # 1e-12 1.262e-12; nearby, the origin moved by 1 mm along y 5.790e-04 (rInner 0.08, with a face at 0.079: rInner
+    # moved by 1 % 0, the origin by 1 mm 2.246e-02, a face crossing the cut)
+    real = swirl.replace('rEff 0.1;', 'rEff 0.1; useRealRadius true; rInner 0.07; rOuter 0.19;')
+    b = rows.arm('U_baffle_realRadius', 'U', 'baffle_master', sides, [])
+    b['system'] = {'createBafflesDict': baffles_dict({'p': fan, 'U': real}), 'blockMeshDict': mesh}
+    b['wrong_system'] = {'createBafflesDict': baffles_dict({'p': fan, 'U': swirl}), 'blockMeshDict': mesh}
+    return [a, b], dict(BAFFLES, fixture='rcf', restart=100)
 
 
 def plain_baffle():
@@ -415,7 +506,33 @@ def b_active_pressure_force_baffle(fx, base):
              'openingTime %r; maxOpenFractionDelta %r; minThresholdValue %r; forceBased false; opening true; '
              'value uniform (0 0 0);')
     threshold = 0.1 * head(fx)
-    return [opening_arm(fx, base, entry % (20 * dt, 0.02, threshold), entry % (20 * dt, 0.0, threshold))], dict(OPENING)
+    arms = [opening_arm(fx, base, entry % (20 * dt, 0.02, threshold), entry % (20 * dt, 0.0, threshold))]
+    # the variants (phase2_bc_variants.csv), each key set in the arm and its other value in the wrong form.
+    # forceBased (.C:109): the threshold compared (:299) with the pair's summed p*|Sf| instead of its area average
+    # (:278-281). The arm's threshold is the base arm's times the pair's area (the 16 faces at x = 1, H*D), so the
+    # force crosses it at the step the base arm's average does; the wrong form, the same number against the average,
+    # crosses at the first step (the start's 0.025 head against 0.0025 head). MEASURED on simpleFoam (local OpenFOAM
+    # v2412): the force 0.031 then 0.268 against 0.125, the wrong form's average 1.25 against 0.125 at step 1; premise
+    # 1.329e-01 (p internal); OpenFOAM against itself with the inlet's U moved by 1e-12 (relative) 1.9e-12, with the
+    # threshold moved by 1e-12 or 10 % 0 (no step's force lies between)
+    force = ('type activePressureForceBaffleVelocity; cyclicPatch baffle_master; openFraction 0.5; '
+             'openingTime %r; maxOpenFractionDelta 0.02; minThresholdValue %r; forceBased %s; opening true; '
+             'value uniform (0 0 0);')
+    area = fixtures.H * fixtures.D
+    a = opening_arm(fx, base, force % (20 * dt, threshold * area, 'true'), force % (20 * dt, threshold * area, 'false'))
+    a['name'] = 'U_' + BAFFLE_WALL + '_forceBased'
+    arms.append(a)
+    # opening false (.C:111): the pair's areas take 1 - openFraction and the wall's openFraction (:320-342), the
+    # baffle closing as the fraction grows; the wrong form opens. MEASURED on simpleFoam: premise 9.854e-01 (p
+    # internal); OpenFOAM against itself with the inlet's U moved by 1e-12 2.0e-12, with the threshold moved by 1e-12
+    # or 10 % 0
+    close = ('type activePressureForceBaffleVelocity; cyclicPatch baffle_master; openFraction 0.5; '
+             'openingTime %r; maxOpenFractionDelta 0.02; minThresholdValue %r; forceBased false; opening %s; '
+             'value uniform (0 0 0);')
+    a = opening_arm(fx, base, close % (20 * dt, threshold, 'false'), close % (20 * dt, threshold, 'true'))
+    a['name'] = 'U_' + BAFFLE_WALL + '_closing'
+    arms.append(a)
+    return arms, dict(OPENING)
 
 
 ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'

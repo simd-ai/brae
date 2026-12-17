@@ -64,6 +64,11 @@ struct WallFunctionCoeffs
     // exactly the answer they had. One field rather than a value plus a `set` bool, so the two
     // cannot disagree.
     signed char lowRe = -1;
+    // the patch's sublayer blender and its binomial exponent (wallFunctionBlenders.C:58-83), resolved by the factory
+    // (makePatchField) for the four conditions whose calculation reads it, each with its own default: a WallBlend code
+    // (nut_wall_function.cuh). -1 on every other condition, and on a patch built outside the factory
+    int    blend = -1;
+    scalar blendN = -1;
     // wallFunctionCoefficients.C:40-52: ten fixed-point iterations of ypl = log(max(E ypl, 1))/kappa from 11.
     scalar yPlusLam() const
     {
@@ -82,19 +87,73 @@ struct WallFunctionCoeffs
 //     velocity (default)   jump = jumpTable(q/magSf)                           per face
 //     uniformVelocity      jump = jumpTable(sum((q/magSf)*magSf)/sum(magSf))   on every face
 //     volumeFlowRate       jump = jumpTable(sum(q))                            on every face
+//     nonDimensional       jump = FanNonDimensional's rise of jumpTable(FanNonDimensional's rate of sum(q)), every face
 // then setJump (the other side reads its negative) and fixedJump's relax, off unless `relax` is set (refused).
-// nonDimensional (rpm, dm) is refused by name. The jump starts at ZERO, whatever the file's `jump` says: fan's dictionary
-// constructor hands needValue = false down to fixedJump (fanFvPatchField.C:63, uniformJumpFvPatchField.C:72), which then
-// never reads `jump` and starts at Zero (fixedJumpFvPatchField.C:84-101).
+// The jump starts at ZERO, whatever the file's `jump` says: fan's dictionary constructor hands needValue = false down to
+// fixedJump (fanFvPatchField.C:63, uniformJumpFvPatchField.C:72), which then never reads `jump` and starts at Zero
+// (fixedJumpFvPatchField.C:84-101).
+//
+// A fan's nonDimensional reading, shared by fan's mode nonDimensional (fanFvPatchFields.C:119-147) and fanPressure's
+// nonDimensional (fanPressureFvPatchScalarField.C:184-212), unit VTP: rpm and dm Function1s of the time's output value
+// (fanFvPatchField.C:111-115, fanPressureFvPatchScalarField.C:109-113); the flow rate made 120 Q over
+// stabilise(pow3(pi dm) rpm, VSMALL) (Scalar.H:457-467), the curve read there, and its non-dimensional rise made
+// pd pow4(pi) sqr(rpm dm)/1800. Each caller keeps its own order of operations: fanPressure divides 120 Q by the
+// stabilised term (:192-197), fan multiplies Q by 120 over it (:129-137). CONTROL BRAE_CONTROL_FAN_NONDIMENSIONAL_
+// UNSCALED=1: the curve read at Q and its value taken as the rise, rpm and dm left out, on fan and fanPressure alike
+struct FanNonDimensional
+{
+    Function1 rpm;
+    Function1 dm;
+
+    static bool unscaled()
+    {
+        static const bool off = std::getenv("BRAE_CONTROL_FAN_NONDIMENSIONAL_UNSCALED") != nullptr;
+        return off;
+    }
+
+    // stabilise(pow3(pi*meanDiam)*rpm, VSMALL), pow3(s) = s*sqr(s) (Scalar.H:344-347)
+    static scalar stabilised(
+        scalar rpm,
+        scalar dm)
+    {
+        const scalar piDm = 3.14159265358979323846*dm;
+        const scalar s = piDm*(piDm*piDm)*rpm;
+        return s >= 0 ? s + planarInterp::ofVSMALL : s - planarInterp::ofVSMALL;   // doubleScalar.H VSMALL
+    }
+
+    // pd*pow4(pi)*sqr(rpm*dm)/1800, pow4(s) = sqr(sqr(s)) (Scalar.H:350-353); fan's sqr(meanDiam*rpm) is the same product
+    static scalar rise(
+        scalar pd,
+        scalar rpm,
+        scalar dm)
+    {
+        const scalar pi = 3.14159265358979323846;
+        const scalar pi2 = pi*pi;
+        const scalar rd = rpm*dm;
+        return pd*(pi2*pi2)*(rd*rd)/1800.0;
+    }
+};
+
 struct FanCurve
 {
-    enum class Mode { Velocity, UniformVelocity, VolFlowRate };
+    enum class Mode { Velocity, UniformVelocity, VolFlowRate, NonDimensional };
 
     Function1           table;
     bool                hasTable = false;   // OpenFOAM reads `jumpTable` on the owner side only
     Mode                mode = Mode::Velocity;
+    FanNonDimensional   nonDim;             // mode NonDimensional: rpm and dm (read on both sides)
     // the file's `jump`, which OpenFOAM does not read for a fan; kept for BRAE_CONTROL_FAN_FILE_JUMP alone
     std::vector<scalar> fileJump;
+    // the time rpm and dm are read at, db().time().timeOutputValue() (fanFvPatchFields.C:125-126): set by the driver
+    // before each update (setPressureFamilyClock on a host-coupled pair, DeviceSimpleSolver::computeFanJump otherwise)
+    scalar              time = 0;
+    bool                timeSet = false;
+
+    void setTime(scalar t)
+    {
+        time = t;
+        timeSet = true;
+    }
 
     std::vector<scalar> jump(
         const FvPatch& p,
@@ -117,7 +176,9 @@ struct FanCurve
             q[i] = std::max(phip[i], scalar(0));
         }
         std::vector<scalar> out(n);
-        if (mode == Mode::Velocity)
+        // CONTROL BRAE_CONTROL_FAN_MODE_VELOCITY=1: every mode read as velocity, face by face (unit VTP)
+        static const bool asVelocity = std::getenv("BRAE_CONTROL_FAN_MODE_VELOCITY") != nullptr;
+        if (mode == Mode::Velocity || asVelocity)
         {
             for (std::size_t i = 0; i < n; ++i)
             {
@@ -136,7 +197,7 @@ struct FanCurve
             const scalar v = table.value(sumUnA/area);
             std::fill(out.begin(), out.end(), v);
         }
-        else
+        else if (mode == Mode::VolFlowRate)
         {
             scalar sumQ = 0;
             for (std::size_t i = 0; i < n; ++i)
@@ -144,6 +205,29 @@ struct FanCurve
                 sumQ += q[i];
             }
             const scalar v = table.value(sumQ);
+            std::fill(out.begin(), out.end(), v);
+        }
+        else
+        {
+            if (!timeSet)
+            {
+                throw std::runtime_error("brae: fan on patch '" + p.name + "' in mode nonDimensional was updated before "
+                                         "the driver gave it the step's time, which rpm and dm are read at.");
+            }
+            scalar sumQ = 0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                sumQ += q[i];
+            }
+            const scalar rpm = nonDim.rpm.value(time);
+            const scalar dm = nonDim.dm.value(time);
+            const bool unscaled = FanNonDimensional::unscaled();
+            if (!unscaled)
+            {
+                sumQ *= (120.0/FanNonDimensional::stabilised(rpm, dm));
+            }
+            const scalar pdNonDim = table.value(sumQ);
+            const scalar v = unscaled ? pdNonDim : FanNonDimensional::rise(pdNonDim, rpm, dm);
             std::fill(out.begin(), out.end(), v);
         }
         return out;
@@ -192,6 +276,65 @@ struct JumpCyclicSpec
         return kind == Kind::Fixed ? "fixedJump" : kind == Kind::Uniform ? "uniformJump" : "porousBafflePressure";
     }
 };
+
+// porousBafflePressure's jump on the OWNER side (porousBafflePressureFvPatchField.C:130-182), the one law of the drivers
+// that carry it on the device (DeviceSimpleSolver's pair on p, rhoCentralFoam's on T):
+//     Un   = phi_p/magSf, divided by rho_p under a mass flux (:137-144); gAverage(Un), the plain mean of the faces'
+//            values, on every face under uniformJump (:146-149)
+//     jump = -sign(Un)*(D*nu_p + I*0.5*|Un|)*|Un|*length (:165-172), sign() OpenFOAM's: +1 at zero
+//     jump *= rho_p on a field with the dimensions of pressure (:174-180); a kinematic p and T are not
+// nup is turbModel.nu(patchi), the LAMINAR nu on the patch: mu_p/rho_p under a compressible closure
+// (CompressibleTurbulenceModel.H:127-131). rhop is rho's patch value, read when massFlux or onPressure is set.
+inline std::vector<scalar> porousBafflePressureJump(
+    const JumpCyclicSpec& spec,
+    const FvPatch& p,
+    const std::vector<scalar>& phip,
+    const std::vector<scalar>& rhop,
+    const std::vector<scalar>& nup,
+    bool massFlux,
+    bool onPressure)
+{
+    const std::size_t n = static_cast<std::size_t>(p.size);
+    if (phip.size() < n || nup.size() < n || ((massFlux || onPressure) && rhop.size() < n))
+    {
+        throw std::runtime_error("brae: porousBafflePressure on patch '" + p.name + "' needs phi, the laminar nu and "
+                                 "(under a mass flux or on a pressure) rho on every face of the patch; it was handed "
+                                 "fewer.");
+    }
+    std::vector<scalar> Un(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        Un[i] = phip[i]/p.magSf[i];
+        if (massFlux)
+        {
+            Un[i] /= rhop[i];
+        }
+    }
+    // CONTROL BRAE_CONTROL_POROUS_JUMP_PER_FACE=1: uniformJump left out, each face's jump from its own Un (unit VTP's
+    // fail-proof, carried here when the drivers' own loops moved into this shared law)
+    static const bool perFace = std::getenv("BRAE_CONTROL_POROUS_JUMP_PER_FACE") != nullptr;
+    if (spec.uniformJump && n > 0 && !perFace)
+    {
+        scalar sum = 0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            sum += Un[i];
+        }
+        std::fill(Un.begin(), Un.end(), sum/static_cast<scalar>(n));
+    }
+    std::vector<scalar> J(n, scalar(0));
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const scalar magUn = std::fabs(Un[i]);
+        const scalar sgn = (Un[i] >= scalar(0)) ? scalar(1) : scalar(-1);
+        J[i] = -sgn*(spec.D*nup[i] + spec.I*scalar(0.5)*magUn)*magUn*spec.length;
+        if (onPressure)
+        {
+            J[i] *= rhop[i];
+        }
+    }
+    return J;
+}
 
 // swirlFanVelocity (swirlFanVelocityFvPatchField, a fixedJump<vector> on U): the entries its constructor reads
 // (swirlFanVelocityFvPatchField.C:144-176) and fixedJump's `jump` (fixedJumpFvPatchField.C:83-88). Its jump is formed
@@ -3732,6 +3875,26 @@ private:
 // `kind` is the NutWall code of nut_wall_function.cuh (7, 8, 9; 3, 4 for nutUWallFunction and nutLowReWallFunction, which
 // read none of the entries here; 1 and 2 for nutUSpaldingWallFunction, maxIter 10 and tolerance 0.01 by default, and
 // nutUBlendedWallFunction, blendN); z0 is the uniform value brae reads, per face.
+// atmNutUWallFunction's boundNut as its dictionary constructor reads it, true by default
+// (atmNutUWallFunctionFvPatchScalarField.C:152), for every driver that builds the law: the factory's NutWallLawSpec and
+// the legacy drivers' NutWallLawCase (turbulence_setup.cuh). CONTROL BRAE_CONTROL_ATMNUTU_BOUNDNUT_DEFAULT=1: `boundNut
+// false` runs as true, the wall nut bounded at zero where the law makes it negative (:93-96). Deliberately wrong
+inline bool atmNutUBoundNut(
+    bool has,
+    bool value,
+    const std::string& patch)
+{
+    const bool b = has ? value : true;
+    static const bool asDefault = std::getenv("BRAE_CONTROL_ATMNUTU_BOUNDNUT_DEFAULT") != nullptr;
+    if (asDefault && !b)
+    {
+        std::printf("  *** CONTROL MODE: atmNutUWallFunction on `%s` runs boundNut true, its default, where the case says "
+                    "false. This run is deliberately wrong. ***\n", patch.c_str());
+        return true;
+    }
+    return b;
+}
+
 struct NutWallLawSpec
 {
     int    kind = 0;
@@ -6840,7 +7003,9 @@ public:
         {
             Un[i] = phip[i]/p.magSf[i];
         }
-        if (uniformJump_ && n > 0)
+        // CONTROL BRAE_CONTROL_POROUS_JUMP_PER_FACE=1: uniformJump left out, each face's jump from its own Un (unit VTP)
+        static const bool perFace = std::getenv("BRAE_CONTROL_POROUS_JUMP_PER_FACE") != nullptr;
+        if (uniformJump_ && n > 0 && !perFace)
         {
             scalar sum = 0;
             for (std::size_t i = 0; i < n; ++i)
@@ -6888,6 +7053,12 @@ public:
     const FanCurve* fanCurve() const override { return &curve_; }
     // FALSE, as porousBafflePressure's: the blocker is the coupled base's map, not this class's state
     bool autoMapComplete() const override { return false; }
+
+    // the step's time, which mode nonDimensional reads rpm and dm at (setPressureFamilyClock)
+    void setFanTime(scalar t)
+    {
+        curve_.setTime(t);
+    }
 
 private:
     FanCurve curve_;
@@ -7225,7 +7396,12 @@ enum PressureFamilyCarried : unsigned
     // outletMachNumberPressure on p: its value from the patch's mean Mach number, p's old time and U's patch values at
     // every update (outletMachNumberPressureFvPatchScalarField.C:142-242), set by rhoSimpleFoam's DeviceSimpleSolver and
     // rhoCentralFoam's CUDA arm (mach_number_patch_fields.cuh)
-    carriesOutletMachNumber = 64u
+    carriesOutletMachNumber = 64u,
+    // the p this driver builds is kinematic (dimPressure/dimDensity: simpleFoam's, pimpleFoam's): totalPressure's
+    // updateCoeffs takes its incompressible branch there and never reads psi (totalPressureFvPatchScalarField.C:203-207),
+    // though the constructor still requires gamma once psi is named (:66). On a dimPressure p without
+    // carriesTotalPressurePsi (interFoam's p_rgh) a named psi is looked up (:181) and refused
+    carriesKinematicPressure = 128u
 };
 
 inline unsigned& pressureFamilyCarried()
@@ -7237,6 +7413,11 @@ inline unsigned& pressureFamilyCarried()
 inline bool totalPressurePsiCarried()
 {
     return (pressureFamilyCarried() & carriesTotalPressurePsi) != 0;
+}
+
+inline bool kinematicPressureBuilt()
+{
+    return (pressureFamilyCarried() & carriesKinematicPressure) != 0;
 }
 
 // the start time syringePressure's constructor evaluates its value at (db().time().value(), syringePressureFvPatch
@@ -8122,10 +8303,13 @@ public:
             return;
         }
         std::vector<scalar> pb = this->value();
+        // CONTROL BRAE_CONTROL_PLENUM_RHO_ONE=1: the volumetric flux weighted by 1, not by `rho` (unit VTP)
+        static const bool rhoOne = std::getenv("BRAE_CONTROL_PLENUM_RHO_ONE") != nullptr;
+        const scalar rho = rhoOne ? scalar(1) : state_.rho;
         scalar sum = 0;
         for (std::size_t i = 0; i < pb.size() && i < phi.size(); ++i)
         {
-            sum += massFlux ? phi[i] : state_.rho*phi[i];
+            sum += massFlux ? phi[i] : rho*phi[i];
         }
         const scalar plenumPressure = state_.advance(clockIndex_, deltaT_, -sum);
         for (std::size_t i = 0; i < pb.size() && i < phi.size() && i < U.size(); ++i)
@@ -8225,6 +8409,11 @@ inline void setPressureFamilyClock(
         if (auto* jp = dynamic_cast<JumpCyclicPatchField*>(b.get()))
         {
             jp->setJumpTime(t);
+        }
+        // ...and a fan's rpm and dm in mode nonDimensional on a host-coupled pair (FanPatchField)
+        if (auto* fp = dynamic_cast<FanPatchField*>(b.get()))
+        {
+            fp->setFanTime(t);
         }
         if (auto* sp = dynamic_cast<SyringePressurePatchField*>(b.get()))
         {
@@ -8899,7 +9088,10 @@ enum WallFunctionCarried : unsigned
     // the thermal conditions on alphat whose updateCoeffs runs at alphat_.correctBoundaryConditions() in correctNut
     // (alphat_wall_function.cuh): built as fixedValue patches whose value the closure sets
     carriesAlphatJayatilleke = 16u,
-    carriesConvectiveHeatTransfer = 32u
+    carriesConvectiveHeatTransfer = 32u,
+    // a sublayer blender other than the condition's own default on nutkWallFunction, nutUWallFunction, epsilonWallFunction
+    // or omegaWallFunction (wallFunctionBlenders): carried by the closures that blend per face (makePatchField)
+    carriesWallBlending = 64u
 };
 
 // The types above, by name, for `brae capabilities` and `brae check`: built only where a WallFunctionScope names them, which
@@ -9106,6 +9298,80 @@ inline std::unique_ptr<fvPatchField<vector>> makeScaledProfileVelocity(
                                                              std::move(readValue));
 }
 
+// THE SUBLAYER BLENDER of one patch dictionary (wallFunctionBlenders.C:58-83). Every class derived from the four that read
+// it reads `blending` and `n` in its base constructor: a word that is none of the five is refused there
+// (Enum::getOrDefault, FatalIOError) and so is an `n` below zero (getCheckOrDefault with scalarMinMax::ge(0)), whether
+// the class then uses them or not. Only nutkWallFunction, nutUWallFunction, epsilonWallFunction and omegaWallFunction use
+// them (their calcNut / calculate); the derived atmospheric and rough classes override that and never do, so there the
+// entries are checked and dropped, as OpenFOAM drops them. On the four, a blender other than the condition's default is
+// run only by a driver whose closures blend per face (WallFunctionScope naming carriesWallBlending) and refused by name
+// everywhere else. CONTROL BRAE_CONTROL_WALL_BLENDING_DEFAULT=1: every condition that names a blender other than its
+// default runs its default; =<blender> (one of the five words): it runs that blender, with the default n, instead. The
+// second form is for nutkWallFunction's and nutUWallFunction's `max`, which IS their stepwise default (yPlusLam is where
+// nutVis and nutLog cross), so only another blender can tell a run that dropped it. Deliberately wrong
+template <typename T>
+WallBlender resolveWallBlender(const PatchFieldData<T>& d)
+{
+    const bool derived = d.type == "nutkRoughWallFunction" || d.type == "atmNutkWallFunction"
+                      || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction"
+                      || d.type == "atmEpsilonWallFunction" || d.type == "atmOmegaWallFunction";
+    const bool reads = readsWallBlender(d.type);
+    if (!reads && !derived)
+    {
+        return WallBlender{};
+    }
+    const std::string who = "brae: boundaryField/" + d.name + " (" + d.type + ")";
+    const int named = d.wfBlending.empty() ? -2 : wallBlendOf(d.wfBlending);
+    if (named == -1)
+    {
+        throw std::runtime_error(who + " sets `blending " + d.wfBlending + "`, which is none of stepwise, max, binomial, "
+                                 "exponential and tanh; OpenFOAM refuses it (wallFunctionBlenders.C:35-46, 68-74).");
+    }
+    if (d.hasWfBlendN && !(d.wfBlendN >= scalar(0)))
+    {
+        throw std::runtime_error(who + " sets `n " + std::to_string(d.wfBlendN) + "`; OpenFOAM requires n >= 0 "
+                                 "(wallFunctionBlenders.C:75-81).");
+    }
+    if (!reads)
+    {
+        return WallBlender{};
+    }
+    const WallBlender def = defaultWallBlender(d.type);
+    WallBlender b;
+    b.kind = (named >= 0) ? named : def.kind;
+    b.n = d.hasWfBlendN ? d.wfBlendN : def.n;
+    static const char* const asDefault = std::getenv("BRAE_CONTROL_WALL_BLENDING_DEFAULT");
+    const bool other = b.kind != def.kind || (b.kind == static_cast<int>(WallBlend::Binomial) && b.n != def.n);
+    if (other && asDefault)
+    {
+        const int instead = wallBlendOf(asDefault);
+        WallBlender c = def;
+        if (instead >= 0)
+        {
+            c.kind = instead;
+        }
+        static bool said = false;
+        if (!said)
+        {
+            std::printf("  *** CONTROL MODE: every wall function that names a blender runs %s instead. This run is "
+                        "deliberately wrong. ***\n",
+                        instead >= 0 ? wallBlendName(instead) : "its own default");
+            said = true;
+        }
+        return c;
+    }
+    if (other && !(wallFunctionCarried() & carriesWallBlending))
+    {
+        throw std::runtime_error(who + " sets `blending " + std::string(wallBlendName(b.kind))
+                                 + (b.kind == static_cast<int>(WallBlend::Binomial) ? "` with n " + std::to_string(b.n)
+                                                                                     : std::string("`"))
+                                 + "; this driver's closures run the condition's default only ("
+                                 + wallBlendName(def.kind) + "), which through the buffer layer is another nut, epsilon "
+                                 "or omega (wallFunctionBlenders.H). Refused rather than run the default.");
+    }
+    return b;
+}
+
 template <typename T>
 std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFieldData<T>& d)
 {
@@ -9115,8 +9381,26 @@ std::unique_ptr<fvPatchField<T>> makePatchField(const FvPatch& p, const PatchFie
         // ...and the patch's own `lowReCorrection`, 0 or 1 rather than -1: the reader HAS the patch
         // dictionary here, so the flag is always known at this point. -1 is for the drivers that
         // never consult it -- see WallFunctionCoeffs::lowRe.
-        f->setWallCoeffs(WallFunctionCoeffs{d.wfCmu, d.wfKappa, d.wfE, d.wfBeta1,
-                                           static_cast<signed char>(d.epsLowRe ? 1 : 0)});
+        WallFunctionCoeffs wc{d.wfCmu, d.wfKappa, d.wfE, d.wfBeta1, static_cast<signed char>(d.epsLowRe ? 1 : 0)};
+        // CONTROL BRAE_CONTROL_WALL_LOWRE_OFF=1: every patch's lowReCorrection off, the log-layer epsilon and the wall
+        // production on every face whatever the case says (epsilonWallFunctionFvPatchScalarField.C:242, :338).
+        // Deliberately wrong
+        static const bool lowReOff = std::getenv("BRAE_CONTROL_WALL_LOWRE_OFF") != nullptr;
+        if (lowReOff && d.epsLowRe)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                std::printf("  *** CONTROL MODE: every wall function's lowReCorrection is off. This run is deliberately "
+                            "wrong. ***\n");
+                said = true;
+            }
+            wc.lowRe = 0;
+        }
+        const WallBlender b = resolveWallBlender(d);
+        wc.blend = b.kind;
+        wc.blendN = b.n;
+        f->setWallCoeffs(wc);
         // ...AND THE FLUX NAME ONLY FOR A CLASS THAT READS ONE. `fixedFluxPressure` has NO `phiName_`
         // member at all in v2412: its dictionary constructor reads the gradient and value entries and
         // nothing else (fixedFluxPressureFvPatchScalarField.C -- `readGradientEntry` / `readValueEntry`,
@@ -9245,9 +9529,60 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "pressureInletOutletVelocity" && d.hasTangentialVelocity)
     {
         // OF: refValue = tangentialVelocity - n*(n & tangentialVelocity), i.e. the tangential component
-        // is DRIVEN, not free. Every solver's piov path but interFoam's host fixes it to zero, so this
-        // refusal stays for all of them; interFoam claims the entry before the factory runs
-        // (inter_case_cpp.cu, claimTangentialVelocity) and hands it to the built patch field.
+        // is DRIVEN, not free (pressureInletOutletVelocityFvPatchVectorField.C:86-92, :130-136, formed once at
+        // construction). interFoam claims the entry before the factory runs (inter_case_cpp.cu,
+        // claimTangentialVelocity) and hands it to the built patch field. A driver whose update forms the
+        // directionMixed value from the refValue (carriesRotatingPiov: simpleFoam's, pimpleFoam's and rhoSimpleFoam's
+        // DeviceSimpleSolver, rhoCentralFoam's createFields) is handed it here, as rotatingPressureInletOutletVelocity's
+        // refValue is below; every other caller keeps the refusal.
+        if constexpr (std::is_same<T, vector>::value)
+        {
+            if (genericUpdateCarried() & carriesRotatingPiov)
+            {
+                const std::string who = "brae: patch " + p.name + " is pressureInletOutletVelocity with a "
+                                        "`tangentialVelocity` ";
+                auto piov = std::make_unique<PressureInletOutletVelocityPatchField<T>>(
+                    p,
+                    d.valueUniform,
+                    d.uniformValue,
+                    d.values);
+                // Field::assign reads nothing for a patch with no faces (Field.C:216, `if (len)`), so neither the
+                // entry's form nor its length can stop OpenFOAM there; the refValue it makes is empty
+                if (p.size == 0)
+                {
+                    return piov;
+                }
+                if (d.tvUnparsed)
+                {
+                    throw std::runtime_error(who + "written before its `type`; brae's reader parses the entry only once "
+                                             "it knows the patch is pressureInletOutletVelocity. Write `type` first.");
+                }
+                if (d.tvBare)
+                {
+                    throw std::runtime_error(who + "without `uniform` or `nonuniform`; OpenFOAM reads it as a "
+                                             "vectorField and stops there (Field.C:254-259).");
+                }
+                std::vector<vector> tv;
+                if (d.tvUniform)
+                {
+                    tv.assign(static_cast<std::size_t>(p.size), d.tvUniformValue);
+                }
+                else
+                {
+                    tv = d.tvValues;
+                }
+                // CONTROL BRAE_CONTROL_PIOV_TANGENTIAL_DROPPED=1: the entry read and dropped, a plain
+                // pressureInletOutletVelocity with refValue zero -- the bc_rows tangential arm's wrong form
+                static const bool dropped = std::getenv("BRAE_CONTROL_PIOV_TANGENTIAL_DROPPED") != nullptr;
+                if (!dropped)
+                {
+                    // vectorField(name, dict, p.size()): a list of another length is a FatalIOError (Field.C), and
+                    // setTangentialVelocity refuses it by name
+                    piov->setTangentialVelocity(std::move(tv));
+                }
+                return piov;
+            }
+        }
         throw std::runtime_error(
             "brae: patch " + p.name + " is pressureInletOutletVelocity with a `tangentialVelocity` entry, "
             "which this solver does not apply -- it would silently run with zero tangential velocity. Only "
@@ -9663,10 +9998,18 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "update (rotatingTotalPressureFvPatchScalarField.C:101-122). Refusing rather than "
                                          "run it as totalPressure.");
             }
-            if (d.psiName != "none" && !totalPressurePsiCarried())
+            // on a kinematic p psi is never read (totalPressureFvPatchScalarField.C:203-207): the case runs
+            if (d.psiName != "none" && !totalPressurePsiCarried() && !kinematicPressureBuilt())
             {
                 throw std::runtime_error(who + "it names psi '" + d.psiName + "' (the high-speed branch, "
                                          "totalPressureFvPatchScalarField.C:175-197), which this solver does not carry.");
+            }
+            // with psi named, gamma is required (totalPressureFvPatchScalarField.C:66, dict.get), on a kinematic p too:
+            // the reader's default 1 would run the linearised form in place of the case's gas
+            if (d.psiName != "none" && !d.gammaGiven)
+            {
+                throw std::runtime_error(who + "it names psi '" + d.psiName + "' without `gamma`, which OpenFOAM then "
+                                         "requires (totalPressureFvPatchScalarField.C:66).");
             }
             if (!d.hasP0 || !d.hasInletValue)
             {
@@ -9782,12 +10125,22 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         // compressible low-speed form with rho). The high-speed branch a named psi selects is different
         // physics, carried by rhoSimpleFoam (carriesTotalPressurePsi) and rhoCentralFoam (its own nozzle
         // update); anywhere else it is refused rather than approximated -- it would converge and be wrong at
-        // the inlet. On a kinematic p OpenFOAM ignores psi (totalPressureFvPatchScalarField.C:203-207) and
-        // in interFoam it stops on the lookup of thermo:psi (:181), so neither has a form to run.
-        if (d.psiName != "none" && !totalPressurePsiCarried())
+        // the inlet. On a kinematic p (simpleFoam's, pimpleFoam's: kinematicPressureBuilt) OpenFOAM never reads psi
+        // (totalPressureFvPatchScalarField.C:203-207) and the case runs the kinematic form, which brae does; interFoam's
+        // p_rgh is dimPressure, where OpenFOAM looks the named psi up (:181) and stops on a field interFoam does not
+        // register. With psi named, gamma is required (totalPressureFvPatchScalarField.C:66, uniformTotalPressure
+        // FvPatchScalarField.C:67, dict.get; fanPressure's is totalPressure's), on a kinematic p too: the reader's
+        // default 1 would run the linearised form in place of the case's gas, and OpenFOAM stops without it
+        if (d.psiName != "none" && (totalPressurePsiCarried() || kinematicPressureBuilt()) && !d.gammaGiven)
+        {
+            throw std::runtime_error("brae: " + d.type + " with psi '" + d.psiName + "' on patch " + p.name
+                                     + " has no `gamma`, which OpenFOAM then requires (totalPressureFvPatchScalarField"
+                                     ".C:66).");
+        }
+        if (d.psiName != "none" && !totalPressurePsiCarried() && !kinematicPressureBuilt())
         {
             throw std::runtime_error(
-                "brae: totalPressure with psi '" + d.psiName + "' on patch " + p.name +
+                "brae: " + d.type + " with psi '" + d.psiName + "' on patch " + p.name +
                 " selects OpenFOAM's high-speed branch (p0/(1+0.5*psi*gM1ByG*|U|^2)^(1/gM1ByG)), which this "
                 "solver does not carry (rhoSimpleFoam and rhoCentralFoam do). Remove the psi entry to use the "
                 "low-speed form, which brae reproduces exactly.");
@@ -9995,18 +10348,37 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             if (p.coupled && p.owner && !d.hasFanJumpTable)
                 throw std::runtime_error(
                     who + " has no `jumpTable`, which OpenFOAM's uniformJump reads on the owner side.");
-            if (d.fanNonDimensional || d.fanMode == "nonDimensional")
-                throw std::runtime_error(
-                    who + " runs in nonDimensional mode (rpm, dm; fanFvPatchFields.C:119-147), which is not ported.");
+            // the mode as OpenFOAM's constructor resolves it, the older switches included (fanOperatingMode)
+            const std::string mode = fanOperatingMode(d);
             FanCurve c;
-            c.mode = d.uniformJump ? FanCurve::Mode::UniformVelocity : FanCurve::Mode::Velocity;
-            if (d.fanMode == "uniformVelocity")
+            if (mode == "velocity")
+                c.mode = FanCurve::Mode::Velocity;
+            else if (mode == "uniformVelocity")
                 c.mode = FanCurve::Mode::UniformVelocity;
-            else if (d.fanMode == "volumeFlowRate")
+            else if (mode == "volumeFlowRate")
                 c.mode = FanCurve::Mode::VolFlowRate;
-            else if (!d.fanMode.empty() && d.fanMode != "velocity")
+            else if (mode == "nonDimensional")
+            {
+                // rpm and dm, Function1s of time, required on both sides (Function1<scalar>::New, fanFvPatchField.C:
+                // 111-115)
+                c.mode = FanCurve::Mode::NonDimensional;
+                for (const char* k : {"rpm", "dm"})
+                {
+                    const auto un = d.geomF1Unparsed.find(k);
+                    if (un != d.geomF1Unparsed.end())
+                        throw std::runtime_error(who + " in mode nonDimensional gives `" + std::string(k) + " "
+                                                 + un->second + " ...`; brae reads a Function1 of time as `constant "
+                                                 "<v>`, a bare value, an inline table or a polynomial.");
+                    if (d.geomF1.find(k) == d.geomF1.end())
+                        throw std::runtime_error(who + " in mode nonDimensional has no `" + std::string(k) + "`, which "
+                                                 "OpenFOAM then requires (fanFvPatchField.C:111-115).");
+                }
+                c.nonDim.rpm = d.geomF1.at("rpm");
+                c.nonDim.dm = d.geomF1.at("dm");
+            }
+            else
                 throw std::runtime_error(
-                    who + " names `mode " + d.fanMode + "`; OpenFOAM's are velocity, uniformVelocity, volumeFlowRate and "
+                    who + " names `mode " + mode + "`; OpenFOAM's are velocity, uniformVelocity, volumeFlowRate and "
                     "nonDimensional (fanFvPatchField.C:34-41).");
             if (d.hasJumpRelax || d.hasMinJump)
                 throw std::runtime_error(
@@ -12013,6 +12385,22 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // value when present, else the refValue (no extrapolation, unlike its inletOutlet base).
     if (d.type == "freestream" || d.type == "freestreamVelocity" || d.type == "freestreamPressure")
         requireInletKey("freestreamValue");
+    // freestream without freestreamValue: OpenFOAM builds the `freestreamBC` sub-dictionary's condition and copies its
+    // evaluated value into freestreamValue at every updateCoeffs (freestreamFvPatchField.C:59-82, :174-181); with
+    // neither entry dict.subDict("freestreamBC") stops it (:76-77). With freestreamValue present the sub-dictionary is
+    // never read (:59-71). brae does not build a condition inside another, and before this refusal it ran the switch
+    // to a zero free stream.
+    if (d.type == "freestream" && d.inletKey.empty())
+    {
+        if (d.hasFreestreamBC)
+            throw std::runtime_error(
+                "brae: patch '" + p.name + "' is `freestream` with its free-stream value from a `freestreamBC` "
+                "sub-dictionary, a condition OpenFOAM evaluates in place at every update (freestreamFvPatchField.C:"
+                "174-181). brae does not run a condition inside another; give `freestreamValue` instead.");
+        throw std::runtime_error(
+            "brae: patch '" + p.name + "' is `freestream` with neither `freestreamValue` nor a `freestreamBC` "
+            "sub-dictionary; OpenFOAM stops on it (freestreamFvPatchField.C:76-77, dict.subDict(\"freestreamBC\")).");
+    }
     if (d.type == "freestream")
         return std::make_unique<InletOutletPatchField<T>>(p, d.inletUniform, d.inletUniformValue, d.inletValues,
                                                           readValueOf(), /*extrapolateIfAbsent=*/false);
@@ -12291,7 +12679,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "getCheckOrDefault refuses (atmNutWallFunctionFvPatchScalarField.C:167-171).");
             }
             spec.z0Min = d.hasZ0Min ? d.z0Min : scalar(1.0e-15);
-            spec.boundNut = d.hasAtmBoundNut ? d.atmBoundNut : true;
+            spec.boundNut = (d.type == "atmNutUWallFunction") ? atmNutUBoundNut(d.hasAtmBoundNut, d.atmBoundNut, p.name)
+                                                               : (d.hasAtmBoundNut ? d.atmBoundNut : true);
         }
         return std::make_unique<NutWallLawPatchField<T>>(
             p,
@@ -12984,8 +13373,11 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     {
         // pressureInletOutletVelocity whose refValue is the tangential part of -omega ^ (Cf - axis (axis & Cf)), set at
         // construction (rotatingPressureInletOutletVelocityFvPatchVectorField.C:35-50, :92-94): the tangentialVelocity
-        // the piov branch above refuses for every solver but interFoam, which claims this entry before the factory
-        // runs (inter_case_cpp.cu, claimTangentialVelocity) and builds it as that pressureInletOutletVelocity.
+        // the piov branch above builds for the drivers that carry it, and interFoam claims before the factory runs
+        // (inter_case_cpp.cu, claimTangentialVelocity) and builds as that pressureInletOutletVelocity. A
+        // `tangentialVelocity` entry of the rotating type's own is read by the base constructor (pressureInletOutlet
+        // VelocityFvPatchVectorField.C:86-92) and overwritten by this refValue (:97), its write leaving it out
+        // (:127-136): read and never used, so it is not parsed here either (foam_field_reader.cuh, tvUnparsed).
         // A driver whose update forms the directionMixed value from the refValue (carriesRotatingPiov: simpleFoam's,
         // pimpleFoam's and rhoSimpleFoam's DeviceSimpleSolver) is handed the same pressureInletOutletVelocity here,
         // the tangential velocity formed as interFoam's claim forms it.

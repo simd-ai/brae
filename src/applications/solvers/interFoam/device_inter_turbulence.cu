@@ -192,6 +192,22 @@ void fillInterAtmWallZ0(
     fillAtmWallZ0(d.wall, patches, wfPatch, z0PerPatch);
 }
 
+// Each wall's epsilon (omega) blender and lowReCorrection onto the wall data (fillWallBlend), where the shared wall
+// treatment (deviceWallEpsG0, deviceWallOmegaG0) blends per face (epsilonWallFunctionFvPatchScalarField.C:236-327,
+// omegaWallFunctionFvPatchScalarField.C:236-342). Run after every buildDeviceWallData, which resets the wall data
+void fillInterWallBlend(
+    DeviceInterTurbulence& d,
+    const GeometricField<scalar>& second,
+    const std::vector<FvPatch>& patches,
+    const std::vector<char>& wfPatch,
+    bool omega)
+{
+    std::vector<WallBlender> blenders;
+    std::vector<char> lowRes;
+    wallBlendLists(second, omega, blenders, lowRes);
+    fillWallBlend(d.wall, patches, wfPatch, omega, blenders, lowRes);
+}
+
 // kLowReWallFunction on k: its faces in boundary-face order with the patch's coefficients (pow025(Cmu), kappa, yPlusLam
 // from its wall coefficients; Ceps2, Ck, Bk, C its own, kLowReWallFunctionFvPatchScalarField.C:91-102, :163-165) and the
 // turbulence model's near-wall y (turbModel.y()[patchi], :156). Run by the build and by the moving-mesh refresh.
@@ -530,6 +546,7 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     if (!les)
     {
         fillInterAtmWallZ0(d, second, patches, wfPatch);
+        fillInterWallBlend(d, second, patches, wfPatch, t.model == cpu::interFoam::InterRasModel::KOmegaSST);
     }
     fillInterKLowRe(d, t, patches, yW);
     part.emplace("closure build: the wall functions' face lists, the inlets and the rest");
@@ -556,6 +573,10 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     bool anyAtm = false;
     std::vector<NutWallLawCase> lawFaces;
     bool anyLaw = false;
+    // nutkWallFunction / nutUWallFunction's blender per boundary face (WallFunctionCoeffs::blend, -1 on another condition)
+    std::vector<label> nutBlend;
+    std::vector<scalar> nutBlendN;
+    bool anyNutBlend = false;
     const bool nutkSmoothControl = std::getenv("BRAE_CONTROL_NUTK_SMOOTH") != nullptr
                                 || std::getenv("BRAE_CONTROL_NUTK_SMOOTH_DEVICE") != nullptr;
     label bndIdx = 0;
@@ -653,6 +674,9 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
             lawFaces.push_back(lawFace ? nutWallLawCaseOf(*t.nut.boundary[pi], static_cast<std::size_t>(i))
                                        : NutWallLawCase{});
             kind.push_back(nwk >= 0 ? nwk : static_cast<int>(NutWall::Nutk));
+            nutBlend.push_back(nc.blend);
+            nutBlendN.push_back(nc.blendN);
+            anyNutBlend = anyNutBlend || nc.blend > static_cast<int>(WallBlend::Stepwise);
             if (!isWF) continue;
             // A PATCH beta1 IS NOT PORTED HERE. omegaWallFunction reads its own `beta1` from the patch
             // dictionary (omegaWallFunctionFvPatchScalarField.C:404-409) and the HOST closure uses it
@@ -705,6 +729,12 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     if (anyLaw)
     {
         d.nutWfLawBnd.copyFrom(lawFaces);
+    }
+    d.hasNutBlend = anyNutBlend;
+    if (anyNutBlend)
+    {
+        d.nutWfBlendBnd.copyFrom(nutBlend);
+        d.nutWfBlendNBnd.copyFrom(nutBlendN);
     }
     // the gate's controls on the rough wall, read once here and announced once
     d.nutkRoughNoHistory = anyRough && std::getenv("BRAE_CONTROL_NUTKROUGH_NOHISTORY") != nullptr;
@@ -882,6 +912,7 @@ void refreshDeviceInterTurbulenceGeometry(
     if (!les)
     {
         fillInterAtmWallZ0(d, second, patches, wfPatch);
+        fillInterWallBlend(d, second, patches, wfPatch, sst);
     }
     fillInterKLowRe(d, t, patches, yW);
     part.emplace("closure refresh: the faces' y flattened and up, the cell fields up");
@@ -1179,6 +1210,8 @@ void deviceCorrectInterTurbulence(
         sin.f1OneMask = &d.f1OneMask;
         sin.nutCalcMask = &d.nutCalcMask;
         sin.nutWfKindBnd = &d.nutWfKindBnd;
+        sin.nutWfBlendBnd  = d.hasNutBlend ? &d.nutWfBlendBnd : nullptr;
+        sin.nutWfBlendNBnd = d.hasNutBlend ? &d.nutWfBlendNBnd : nullptr;
         // nutkRoughWallFunction's inputs; its history is nutBndFace, the entry snapshot set above
         sin.nutWfKsBnd         = d.hasRoughWall ? &d.nutWfKsBnd : nullptr;
         sin.nutWfCsBnd         = d.hasRoughWall ? &d.nutWfCsBnd : nullptr;
@@ -1472,6 +1505,8 @@ void deviceCorrectInterTurbulence(
     kin.wfBndMask = &d.wfBndMask;
     kin.wallYBndFace = &d.wallYBndFace;
     kin.nutWfKindBnd = &d.nutWfKindBnd;
+    kin.nutWfBlendBnd  = d.hasNutBlend ? &d.nutWfBlendBnd : nullptr;
+    kin.nutWfBlendNBnd = d.hasNutBlend ? &d.nutWfBlendNBnd : nullptr;
     kin.nutWfCmu25Bnd = &d.nutWfCmu25Bnd;
     kin.nutWfKappaBnd = &d.nutWfKappaBnd;
     kin.nutWfEBnd = &d.nutWfEBnd;

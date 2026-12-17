@@ -1257,9 +1257,11 @@ void volPatch(
             }
         }
         wordEntry(os, 8, "type", type);
+        // lowReCorrection where true, as a bool is written (writeEntryIfDifferent<bool>,
+        // atmEpsilonWallFunctionFvPatchScalarField.C:124); it was refused here, so a case setting it could not write
         if (type == "atmEpsilonWallFunction" && leafBool(*pd, "lowReCorrection"))
         {
-            refuseWrite(field, p, "it sets lowReCorrection, which this writer does not write");
+            wordEntry(os, 8, "lowReCorrection", "1");
         }
         keyword(os, 8, "z0");
         os << "constant " << fmt(z0->empty() ? scalar(0) : z0->front(), precision) << ";\n";
@@ -1664,10 +1666,6 @@ void volPatch(
         {
             refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
         }
-        if (type == "fan" && (leaf(*pd, "rpm") || leaf(*pd, "dm")))
-        {
-            refuseWrite(field, p, "a nonDimensional fan's rpm and dm are not written");
-        }
         if (setsUseImplicit(*pd) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
         {
             refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
@@ -1729,12 +1727,18 @@ void volPatch(
                     wordEntry(os, 8, k, w);
                 }
             }
-            // the operating mode: the file's, else uniformJump's switch picks it (fanFvPatchField.C:83-107)
+            // the operating mode: the file's, else the older switches pick it (fanFvPatchField.C:83-107); in mode
+            // nonDimensional rpm and dm follow, as read (fanFvPatchField.C:205-209, unit VTP)
             const FanCurve* fc = bc.fanCurve();
             const char* mode = fc->mode == FanCurve::Mode::UniformVelocity ? "uniformVelocity"
                              : fc->mode == FanCurve::Mode::VolFlowRate     ? "volumeFlowRate"
+                             : fc->mode == FanCurve::Mode::NonDimensional  ? "nonDimensional"
                                                                             : "velocity";
             wordEntry(os, 8, "mode", mode);
+            if (fc->mode == FanCurve::Mode::NonDimensional)
+            {
+                echoPatchEntries(os, *pd, {}, {"rpm", "dm"});
+            }
         }
     }
     // prghPermeableAlphaTotalPressureFvPatchScalarField.C:262-278 over mixedFvPatchField.C:315-323: type,
@@ -2452,7 +2456,8 @@ void volPatch(
     // type, [U], [phi], rho, psi, gamma, p0 -- the FILE's p0, not the one the fan shifted -- value), then the curve's
     // writeData, Table.C:103-124: `fanCurve table;` and a fanCurveCoeffs block holding [outOfBounds] and
     // [interpolationScheme] (TableBase.C:348-365, neither written at the defaults interFoam's fan carries) and
-    // `values` as a List writes it; then direction. nonDimensional is refused at start-up, so never written.
+    // `values` as a List writes it; then direction; then, nonDimensional, `nonDimensional true` and rpm and dm as read
+    // (.C:229-234, unit VTP).
     else if (type == "fanPressure")
     {
         const auto* fan = dynamic_cast<const FanPressurePatchField*>(&bc);
@@ -2489,6 +2494,11 @@ void volPatch(
         os << ")\n;\n";
         os << "        }\n";
         wordEntry(os, 8, "direction", fan->direction());
+        if (fan->nonDimensional())
+        {
+            wordEntry(os, 8, "nonDimensional", "true");
+            echoPatchEntries(os, *pd, {}, {"rpm", "dm"});
+        }
     }
     // interfaceCompressionFvPatchScalarField.C:108-115: the type (fixedValue's (p, iF) base, .C:55-58, so no
     // patchType) and the value updateCoeffs last set
@@ -4606,10 +4616,11 @@ void InterWriter::write(const InterWriteState& s)
     // A displacementLaplacian motion's own fields. pointDisplacement: MUST_READ/AUTO_WRITE
     // (displacementMotionSolver.C:50-61), the total displacement from points0 after curPoints; its patches
     // write as pointPatchFields do -- fixedValue its value, zeroGradient and empty their type, waveMaker
-    // every member and the value (waveMakerPointPatchVectorField.C:449-464). cellDisplacement:
-    // READ_IF_PRESENT/AUTO_WRITE (displacementLaplacianFvMotionSolver.C:71-84), this step's Laplace
-    // solution; a value-fixing point patch makes its patch cellMotion (cellMotionBoundaryTypes), type and
-    // value (cellMotionFvPatchField.C:126-131), the others keep their type.
+    // every member and the value (waveMakerPointPatchVectorField.C:449-464), surfaceSlipDisplacement its entries
+    // and no value. cellDisplacement: READ_IF_PRESENT/AUTO_WRITE (displacementLaplacianFvMotionSolver.C:71-84),
+    // this step's Laplace solution; a value-fixing point patch makes its patch cellMotion (cellMotionBoundaryTypes),
+    // type and value (cellMotionFvPatchField.C:126-131), surfaceSlipDisplacement its own slip, type and value, the
+    // others keep their type.
     if (displacement_)
     {
         const DisplacementLaplacianFvMotionSolver* dm = s.displacement;
@@ -4630,6 +4641,48 @@ void InterWriter::write(const InterWriteState& s)
             throw std::runtime_error("brae interFoam writer: the start time's pointDisplacement was not read");
         }
         std::ostringstream os;
+        // a point condition's own entries (PointPatchEntry), in the order its write() gives them
+        auto writeEntries = [&](const std::vector<PointPatchEntry>& entries)
+        {
+            for (const PointPatchEntry& e : entries)
+            {
+                switch (e.kind)
+                {
+                    case PointPatchEntry::Kind::scalarValue:
+                    {
+                        scalarEntry(os, 8, e.keyword, e.s, precision_);
+                        break;
+                    }
+                    case PointPatchEntry::Kind::vectorValue:
+                    {
+                        keyword(os, 8, e.keyword);
+                        os << fmt(e.v, precision_) << ";\n";
+                        break;
+                    }
+                    case PointPatchEntry::Kind::vectorList:
+                    {
+                        listEntry(os, 8, e.keyword, e.list, precision_);
+                        break;
+                    }
+                    case PointPatchEntry::Kind::quotedText:
+                    {
+                        keyword(os, 8, e.keyword);
+                        os << '"' << e.text << "\";\n";
+                        break;
+                    }
+                    case PointPatchEntry::Kind::raw:
+                    {
+                        wordEntry(os, 8, e.keyword, e.text);
+                        break;
+                    }
+                    case PointPatchEntry::Kind::block:
+                    {
+                        os << "        " << e.keyword << "\n        {\n" << e.text << "        }\n";
+                        break;
+                    }
+                }
+            }
+        };
         os << header("pointVectorField", name, "pointDisplacement");
         keyword(os, 0, "dimensions");
         os << pdt.dimensions << ";\n\n";
@@ -4677,48 +4730,22 @@ void InterWriter::write(const InterWriteState& s)
                 {
                     listEntry(os, 8, "value", pp.value, precision_);
                 }
-                for (const PointPatchEntry& e : c->entries())
-                {
-                    switch (e.kind)
-                    {
-                        case PointPatchEntry::Kind::scalarValue:
-                        {
-                            scalarEntry(os, 8, e.keyword, e.s, precision_);
-                            break;
-                        }
-                        case PointPatchEntry::Kind::vectorValue:
-                        {
-                            keyword(os, 8, e.keyword);
-                            os << fmt(e.v, precision_) << ";\n";
-                            break;
-                        }
-                        case PointPatchEntry::Kind::vectorList:
-                        {
-                            listEntry(os, 8, e.keyword, e.list, precision_);
-                            break;
-                        }
-                        case PointPatchEntry::Kind::quotedText:
-                        {
-                            keyword(os, 8, e.keyword);
-                            os << '"' << e.text << "\";\n";
-                            break;
-                        }
-                        case PointPatchEntry::Kind::raw:
-                        {
-                            wordEntry(os, 8, e.keyword, e.text);
-                            break;
-                        }
-                        case PointPatchEntry::Kind::block:
-                        {
-                            os << "        " << e.keyword << "\n        {\n" << e.text << "        }\n";
-                            break;
-                        }
-                    }
-                }
+                writeEntries(c->entries());
                 if (!c->valueFirst())
                 {
                     listEntry(os, 8, "value", pp.value, precision_);
                 }
+            }
+            else if (pp.type == PT::surfaceSlip)
+            {
+                // pointPatchField::write's type and the condition's entries, no value
+                // (surfaceSlipDisplacementPointPatchVectorField.C:475-501)
+                if (!pp.surfaceSlip)
+                {
+                    refuseWrite("pointDisplacement", patches_[pi], "a surfaceSlipDisplacement without its model");
+                }
+                wordEntry(os, 8, "type", "surfaceSlipDisplacement");
+                writeEntries(pp.surfaceSlip->entries());
             }
             else
             {
@@ -4769,6 +4796,17 @@ void InterWriter::write(const InterWriteState& s)
                     refuseWrite("cellDisplacement", patches_[pi], "no cellMotion value for this patch");
                 }
                 wordEntry(oc, 8, "type", "cellMotion");
+                listEntry(oc, 8, "value", cb[pi], precision_);
+            }
+            else if (pp.type == PT::surfaceSlip)
+            {
+                // surfaceSlipDisplacementFvPatchField::write: the slip's type, then the value
+                // (surfaceSlipDisplacementFvPatchField.H:137-142)
+                if (pi >= cb.size())
+                {
+                    refuseWrite("cellDisplacement", patches_[pi], "no slip value for this patch");
+                }
+                wordEntry(oc, 8, "type", "surfaceSlipDisplacement");
                 listEntry(oc, 8, "value", cb[pi], precision_);
             }
             else

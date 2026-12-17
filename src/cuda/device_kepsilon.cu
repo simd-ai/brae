@@ -244,7 +244,11 @@ void wallFnKernel(
     const scalar* __restrict__ wfLowRe,
     // atmEpsilonWallFunction per wall face and its z0 (DeviceWallData::wfAtm, wfAtmZ0); null -> none
     const label*  __restrict__ wfAtm,
-    const scalar* __restrict__ wfAtmZ0)
+    const scalar* __restrict__ wfAtmZ0,
+    // the face's blender and its binomial exponent (DeviceWallData::wfBlend, wfBlendN); null -> stepwise on every face,
+    // epsilonWallFunction's default
+    const label*  __restrict__ wfBlend,
+    const scalar* __restrict__ wfBlendN)
 {
     // One thread per wall CELL, summing that cell's wall faces in ascending face index and writing once.
     // The per-face form needed atomicAdd here, and a cell with more than one wall face then depended on
@@ -301,7 +305,8 @@ void wallFnKernel(
         }
         const scalar yPlus = Cmu25 * y * sqrt(kc) / nuw;
         const bool   resolved = lowRe && (yPlus < yplLam);
-        if (!resolved)
+        // G on every face but a lowReCorrection one at or below yPlusLam, whatever the blender (:338)
+        if (!lowRe || yPlus > yplLam)
         {
             if (nutwStored)
             {
@@ -317,8 +322,20 @@ void wallFnKernel(
                 g0 += wallProductionG0(c, wf, y, dc, kc, iN, wux, wuy, wuz, Ux, Uy, Uz, nuw,
                                        yplLam, Cmu25, kappa, E, atm, nutWall);
         }
-        e0 += resolved ? iN * 2.0 * kc * nuw / (y * y)                 // epsilonVis
-                       : iN * Cmu75 * pow(kc, 1.5) / (kappa * y);      // epsilonLog
+        // the face's blender (epsilonWallFunctionFvPatchScalarField.C:236-327): stepwise, its default, as before; any other
+        // blends epsilonVis = 2 k nu_w/y^2 and epsilonLog = Cmu75 k^1.5/(kappa y) (:216-232) whatever lowReCorrection says
+        const int blend = wfBlend ? wfBlend[wf] : static_cast<int>(WallBlend::Stepwise);
+        if (blend == static_cast<int>(WallBlend::Stepwise))
+        {
+            e0 += resolved ? iN * 2.0 * kc * nuw / (y * y)                 // epsilonVis
+                           : iN * Cmu75 * pow(kc, 1.5) / (kappa * y);      // epsilonLog
+        }
+        else
+        {
+            const scalar epsVis = 2.0*kc*nuw/(y*y);
+            const scalar epsLog = Cmu75*pow(kc, 1.5)/(kappa*y);
+            e0 += iN * wallBlendValue(blend, wfBlendN[wf], yPlus, epsVis, epsLog, scalar(0.001), scalar(1));
+        }
     }
     G0[c]   = g0;
     eps0[c] = e0;
@@ -345,7 +362,8 @@ void boundaryNutKernel(
     const label*  __restrict__ calcMask, // 1 where the nut BC is 'calculated' -> evaluate, not extrapolate
     const scalar* __restrict__ kBnd,     // boundary k and epsilon for that evaluation
     const scalar* __restrict__ epsBnd,
-    scalar Cmu)
+    scalar Cmu,
+    WallBlender blend)   // nutkWallFunction's blender on the walls (DeviceSimpleControls::nutBlend); kind -1: stepwise
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -354,7 +372,11 @@ void boundaryNutKernel(
     const scalar nuw = nuFace ? nuFace[i] : nu;
     if (isWall[i])
     {
-        nutBnd[i] = kBasedWallNut(yPlusWall(Cmu25, y[i], k[c], nuw), y[i], atm, nuw, yplLam, kappa, E);
+        // atmNutkWallFunction overrides calcNut and never consults its blender (atmNutkWallFunctionFvPatchScalarField.C:
+        // 44-107); nutkWallFunction blends (nutkWallFunctionFvPatchScalarField.C:86-167)
+        const scalar yPlus = yPlusWall(Cmu25, y[i], k[c], nuw);
+        nutBnd[i] = atm.on ? kBasedWallNut(yPlus, y[i], atm, nuw, yplLam, kappa, E)
+                           : nutkWallBlendedValue(blend, yPlus, nuw, yplLam, kappa, E);
     }
     else if (calcMask && calcMask[i] && kBnd && epsBnd)
     {
@@ -1221,7 +1243,9 @@ void deviceWallEpsG0(
                                               w.wfYplLam.size() ? w.wfYplLam.data() : nullptr,
                                               w.wfLowRe.size()  ? w.wfLowRe.data()  : nullptr,
                                               w.wfAtm.size()    ? w.wfAtm.data()    : nullptr,
-                                              w.wfAtmZ0.size()  ? w.wfAtmZ0.data()  : nullptr);
+                                              w.wfAtmZ0.size()  ? w.wfAtmZ0.data()  : nullptr,
+                                              w.wfBlend.size()  ? w.wfBlend.data()  : nullptr,
+                                              w.wfBlendN.size() ? w.wfBlendN.data() : nullptr);
     cudaCheck(cudaGetLastError(), "wallFn");
 }
 
@@ -1275,7 +1299,8 @@ void deviceBoundaryNut(
     const DeviceBuffer<scalar>* nuFace,
     const DeviceBuffer<label>*  calcMask,
     const DeviceBuffer<scalar>* kBnd,
-    const DeviceBuffer<scalar>* epsBnd)
+    const DeviceBuffer<scalar>* epsBnd,
+    WallBlender blend)
 {
     // OF turbulenceModel::nu(patchi) = mu(patchi)/rho.boundaryField()[patchi] -- a per-FACE kinematic
     // viscosity. Constant-property incompressible flow makes that a single number, which is why the scalar
@@ -1289,7 +1314,8 @@ void deviceBoundaryNut(
                                               calcMask ? calcMask->data() : nullptr,
                                               kBnd ? kBnd->data() : nullptr,
                                               epsBnd ? epsBnd->data() : nullptr,
-                                              co.Cmu);
+                                              co.Cmu,
+                                              blend);
     cudaCheck(cudaGetLastError(), "boundaryNut");
 }
 
@@ -1914,7 +1940,8 @@ void nutUWallKernel(
     const scalar* __restrict__ Ubx, const scalar* __restrict__ Uby, const scalar* __restrict__ Ubz,
     const scalar* __restrict__ nutCell, scalar nu, scalar kappa, scalar E, scalar yPlusLam,
     scalar* __restrict__ nutBnd, const scalar* __restrict__ nuFace,
-    const scalar* __restrict__ nutFile)
+    const scalar* __restrict__ nutFile,
+    WallBlender blend)   // the walls' blender (nutUWallFunctionFvPatchScalarField.C:76-157); kind -1: stepwise
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1924,7 +1951,7 @@ void nutUWallKernel(
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
     const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
     const scalar nuw = nuFace ? nuFace[i] : nu;
-    nutBnd[i] = nutUWallValue(magUp, y[i], nuw, kappa, E, yPlusLam);
+    nutBnd[i] = nutUWallBlendedValue(blend, magUp, y[i], nuw, kappa, E, yPlusLam);
     (void)dc;
 }
 }   // namespace
@@ -1940,7 +1967,8 @@ void deviceBoundaryNutU(
     scalar nu, scalar kappa, scalar E,
     DeviceBuffer<scalar>& nutBnd,
     const DeviceBuffer<scalar>* nuFace,
-    const DeviceBuffer<scalar>* nutFile)
+    const DeviceBuffer<scalar>* nutFile,
+    WallBlender blend)
 {
     const int n = dbU.comp[0].n;
     if (!n) return;
@@ -1953,7 +1981,8 @@ void deviceBoundaryNutU(
                                         moving ? ub[2].data() : nullptr,
                                         nutCell.data(), nu, kappa, E, yPlusLamHost(kappa, E), nutBnd.data(),
                                         nuFace ? nuFace->data() : nullptr,
-                                        nutFile ? nutFile->data() : nullptr);
+                                        nutFile ? nutFile->data() : nullptr,
+                                        blend);
     cudaCheck(cudaGetLastError(), "nutUWall");
 }
 

@@ -6,11 +6,13 @@
 # (omegaWallFunctionFvPatchScalarField.C:405). brae implements each one's default and nothing else, and
 # used to skip the entry silently -- a case asking `blending tanh` got stepwise with no notice.
 #
-# The refusal must be exactly as wide as the gap: it fires on a blender brae does not run, it does NOT
-# fire on the wall function's own default (arms 4 and 6, which is why one global default would be wrong
-# -- `stepwise` is right on nut and WRONG on omega), it does NOT fire on a derived wall function that
-# overrides calcNut and never consults the blender, and it must not have taught the reader to swallow
-# `n` where `n` is a vector.
+# The refusal must be exactly as wide as the gap. Since 2026-12-16 (Phase 2, VWALL) the legacy drivers, interFoam and
+# rhoCentralFoam run every blender per face (resolveWallBlender, fv_patch_field.cuh; gated against OpenFOAM by the bc_row
+# <solver>/<type>-blending rows), so arms 2, 3, 5 and 7, which refused a blender brae did not run, now assert that it
+# runs; what is left to refuse is what OpenFOAM itself refuses, a word that is none of the five and an `n` below zero
+# (wallFunctionBlenders.C:68-81, arms 12 and 13). The checks do NOT fire on the wall function's own default (arms 4 and
+# 6), on a derived wall function that overrides calcNut and never consults the blender, and must not have taught the
+# reader to swallow `n` where `n` is a vector.
 #
 # Fixture: validation/pitzDaily (nutkWallFunction + epsilonWallFunction on kEpsilon, omegaWallFunction
 # with the model switched to kOmegaSST). One time step is enough: the refusal is in the field reader.
@@ -51,20 +53,19 @@ ran "$out" && ! refused "$out" \
     && say "pitzDaily kEpsilon with no blending entry runs (control)" ok \
     || { echo "$out" | tail -3; say "pitzDaily kEpsilon with no blending entry runs (control)" FAIL; }
 
-# ---- arm 2: a blender brae does not run, on nut, refuses BY NAME ----------------------------------
+# ---- arm 2: a blender other than nut's default runs (ported 2026-12-16) ----------------------------
 stage kEpsilon; add nut nutkWallFunction "blending        max;"
 out=$(run)
-echo "$out" | grep -q "nutkWallFunction) sets \`blending max\`" \
-    && echo "$out" | grep -q "stepwise" \
-    && say "nutkWallFunction + \`blending max\` refuses, naming patch, type and blender" ok \
-    || { echo "$out" | tail -3; say "nutkWallFunction + \`blending max\` refuses, naming patch, type and blender" FAIL; }
+ran "$out" && ! refused "$out" \
+    && say "nutkWallFunction + \`blending max\` runs (the blender is ported)" ok \
+    || { echo "$out" | tail -3; say "nutkWallFunction + \`blending max\` runs (the blender is ported)" FAIL; }
 
 # ---- arm 3: the same on epsilon ------------------------------------------------------------------
 stage kEpsilon; add epsilon epsilonWallFunction "blending        tanh;"
 out=$(run)
-echo "$out" | grep -q "epsilonWallFunction) sets \`blending tanh\`" \
-    && say "epsilonWallFunction + \`blending tanh\` refuses by name" ok \
-    || { echo "$out" | tail -3; say "epsilonWallFunction + \`blending tanh\` refuses by name" FAIL; }
+ran "$out" && ! refused "$out" \
+    && say "epsilonWallFunction + \`blending tanh\` runs (the blender is ported)" ok \
+    || { echo "$out" | tail -3; say "epsilonWallFunction + \`blending tanh\` runs (the blender is ported)" FAIL; }
 
 # ---- arm 4 (control): the wall function's OWN default is accepted, not refused --------------------
 stage kEpsilon; add nut nutkWallFunction "blending        stepwise;"
@@ -73,13 +74,12 @@ ran "$out" && ! refused "$out" \
     && say "nutkWallFunction + \`blending stepwise\` runs (its own default, not blanket)" ok \
     || { echo "$out" | tail -3; say "nutkWallFunction + \`blending stepwise\` runs (its own default, not blanket)" FAIL; }
 
-# ---- arm 5: stepwise is WRONG on omega -- the default is per wall function, not global ------------
+# ---- arm 5: stepwise on omega, not its default (binomial), runs (ported 2026-12-16) ------------------
 stage kOmegaSST; add omega omegaWallFunction "blending        stepwise;"
 out=$(run)
-echo "$out" | grep -q "omegaWallFunction) sets \`blending stepwise\`" \
-    && echo "$out" | grep -q "binomial" \
-    && say "omegaWallFunction + \`blending stepwise\` refuses (omega's default is binomial)" ok \
-    || { echo "$out" | tail -3; say "omegaWallFunction + \`blending stepwise\` refuses (omega's default is binomial)" FAIL; }
+ran "$out" && ! refused "$out" \
+    && say "omegaWallFunction + \`blending stepwise\` runs (the blender is ported)" ok \
+    || { echo "$out" | tail -3; say "omegaWallFunction + \`blending stepwise\` runs (the blender is ported)" FAIL; }
 
 # ---- arm 6 (control): binomial IS omega's default and runs ----------------------------------------
 stage kOmegaSST; add omega omegaWallFunction "blending        binomial;"
@@ -88,13 +88,12 @@ ran "$out" && ! refused "$out" \
     && say "omegaWallFunction + \`blending binomial\` runs (its own default)" ok \
     || { echo "$out" | tail -3; say "omegaWallFunction + \`blending binomial\` runs (its own default)" FAIL; }
 
-# ---- arm 7: `n` is live on omega even with no blending entry, because binomial is its default -----
+# ---- arm 7: `n` is live on omega even with no blending entry, because binomial is its default: it runs --
 stage kOmegaSST; add omega omegaWallFunction "n               4;"
 out=$(run)
-echo "$out" | grep -q "omegaWallFunction) sets \`n 4" \
-    && echo "$out" | grep -q "exponent 2" \
-    && say "omegaWallFunction + \`n 4\` refuses with no blending entry present" ok \
-    || { echo "$out" | tail -3; say "omegaWallFunction + \`n 4\` refuses with no blending entry present" FAIL; }
+ran "$out" && ! refused "$out" \
+    && say "omegaWallFunction + \`n 4\` runs (binomial's exponent is ported)" ok \
+    || { echo "$out" | tail -3; say "omegaWallFunction + \`n 4\` runs (binomial's exponent is ported)" FAIL; }
 
 # ---- arm 8 (control): the same `n` under stepwise is inert in OpenFOAM, so brae is silent ---------
 stage kEpsilon; add nut nutkWallFunction "n               4;"
@@ -150,6 +149,20 @@ out=$(run)
 ran "$out" && ! refused "$out" && echo "$out" | grep -q "nut wall function: nutkRoughWallFunction" \
     && say "nutkRoughWallFunction + \`blending max\` runs as nutkRough (no blender in OpenFOAM)" ok \
     || { echo "$out" | tail -3; say "nutkRoughWallFunction + \`blending max\` runs as nutkRough (no blender in OpenFOAM)" FAIL; }
+
+# ---- arm 12: a word that is none of the five is refused, as OpenFOAM's Enum refuses it -------------
+stage kEpsilon; add nut nutkWallFunction "blending        smooth;"
+out=$(run)
+echo "$out" | grep -q "nutkWallFunction) sets \`blending smooth\`" \
+    && say "nutkWallFunction + \`blending smooth\` refuses by name (wallFunctionBlenders.C:68-74)" ok \
+    || { echo "$out" | tail -3; say "nutkWallFunction + \`blending smooth\` refuses by name (wallFunctionBlenders.C:68-74)" FAIL; }
+
+# ---- arm 13: an `n` below zero is refused, as OpenFOAM's getCheckOrDefault refuses it ---------------
+stage kOmegaSST; add omega omegaWallFunction "n               -1;"
+out=$(run)
+echo "$out" | grep -q "omegaWallFunction) sets \`n -1" \
+    && say "omegaWallFunction + \`n -1\` refuses by name (wallFunctionBlenders.C:75-81)" ok \
+    || { echo "$out" | tail -3; say "omegaWallFunction + \`n -1\` refuses by name (wallFunctionBlenders.C:75-81)" FAIL; }
 
 [ "$fail" = 0 ] && echo "== PASSED ==" || echo "== FAILED =="
 exit "$fail"

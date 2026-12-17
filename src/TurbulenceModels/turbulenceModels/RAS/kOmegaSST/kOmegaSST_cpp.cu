@@ -730,9 +730,29 @@ void correct(
             const scalar omegaVis = 6.0*nuFace[i]/(owc.beta1*(yw[i]*yw[i]));
             const scalar omegaLog = std::sqrt(kc)/(oCmu25*owc.kappa*yw[i]);
             const scalar magGradUw = mag(snUw[i]);
-            om0[c] += w * std::sqrt(omegaVis*omegaVis + omegaLog*omegaLog);
-            G0[c]  += w * (nutw[i] + nuFace[i]) * magGradUw * oCmu25 * std::sqrt(kc)
-                        / (owc.kappa * yw[i]);
+            // the patch's blender (omegaWallFunctionFvPatchScalarField.C:236-326), binomial with n 2 by default, and the G
+            // gate (:333): every face but under stepwise, where only above yPlusLam
+            const int    blend = (owc.blend >= 0) ? owc.blend : static_cast<int>(WallBlend::Binomial);
+            const scalar blendN = (owc.blend >= 0) ? owc.blendN : scalar(2);
+            const scalar yPlus = yPlusWall(oCmu25, yw[i], kc, nuFace[i]);
+            const scalar yplLamW = owc.yPlusLam();
+            if (blend == static_cast<int>(WallBlend::Binomial) && blendN == scalar(2))
+            {
+                om0[c] += w * std::sqrt(omegaVis*omegaVis + omegaLog*omegaLog);
+            }
+            else if (blend == static_cast<int>(WallBlend::Stepwise))
+            {
+                om0[c] += w * ((yPlus > yplLamW) ? omegaLog : omegaVis);
+            }
+            else
+            {
+                om0[c] += w * wallBlendValue(blend, blendN, yPlus, omegaVis, omegaLog, scalar(0.01), scalar(5));
+            }
+            if (blend != static_cast<int>(WallBlend::Stepwise) || yPlus > yplLamW)
+            {
+                G0[c] += w * (nutw[i] + nuFace[i]) * magGradUw * oCmu25 * std::sqrt(kc)
+                         / (owc.kappa * yw[i]);
+            }
         }
     }
     std::vector<label> wallCells;
@@ -1369,7 +1389,7 @@ void correctNutField(
             nutkWallFunction(patches[pi], yWall[pi], k.internal,
                              comp && comp->nuBnd ? (*comp->nuBnd)[pi]
                                                  : std::vector<scalar>(patches[pi].size, nu),
-                             nwc.Cmu, nwc.kappa, nwc.E));
+                             nwc.Cmu, nwc.kappa, nwc.E, WallBlender{nwc.blend, nwc.blendN}));
     }
 
     // OpenFOAM assigns nut_ as a FIELD -- nut_ = a1*k/max(a1*omega, b1*F23*sqrt(S2)) -- and a field

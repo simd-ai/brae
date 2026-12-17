@@ -124,8 +124,36 @@ struct Case
         // a jump cyclicAMI's other side, face by face: its stencil over the owner's faces (offsets, owner face, weight)
         std::vector<label> nbrOff, nbrFace;
         std::vector<scalar> nbrW;
+        // fan or porousBafflePressure (fixedJumps both, so e's patch is an energyJump, basicThermo.C:222-225): T's jump
+        // formed again from the pair's mass flux at every update (fanFvPatchFields.C:45-161,
+        // porousBafflePressureFvPatchField.C:130-197), zero from construction; each law the factory's own, taken from
+        // T's placeholder patch field when the arm is built (FanCurve, JumpCyclicSpec)
+        bool fan = false;
+        bool porous = false;
     };
     std::vector<TJump> tJumps;
+    // fan on p across a cyclic (fanFvPatchField<scalar>, a fixedJump): its jump on p's patch values only, which the pair's
+    // p.correctBoundaryConditions() forms at rhoCentralFoam.C:287 from the flux (fanFvPatchFields.C:45-161) and
+    // swirlFanVelocity reads. p never enters the fluxes (:284-288), so it acts through the swirl and p's written patch.
+    // The owner's patch and its neighbour; each side's file `value`, p_b until the first :287 (the fan's dictionary
+    // constructor reads it, fanFvPatchField.C:123-126). Its curve is p's placeholder's (FanCurve), taken by the arm
+    struct PairFan
+    {
+        label patch = -1;
+        label nbrPatch = -1;
+        std::vector<scalar> valueOwn;
+        std::vector<scalar> valueNbr;
+    };
+    std::vector<PairFan> pairFans;
+    // swirlFanVelocity on U across a cyclic (swirlFanVelocityFvPatchField.C:37-119): the owner's patch and its neighbour.
+    // Its spec is U's placeholder's (SwirlFanSpec), taken by the arm; deltaP reads p's patch values on the same pair, a
+    // fan's (PairFan)
+    struct SwirlFan
+    {
+        label patch = -1;
+        label nbrPatch = -1;
+    };
+    std::vector<SwirlFan> swirls;
 
     // the transform patches (milestone C), face by face; see rhoCentralPatchUpdate.cuh for what each one changes
     std::vector<char>   bRhoConstraint;   // 1: the mesh patch is symmetryPlane, symmetry or wedge
@@ -202,6 +230,10 @@ struct Case
         label first = 0, count = 0, bndStart = 0;
         scalar dir = 1;
         Function1 curve;
+        // nonDimensional: the rate and the rise scaled by rpm and dm (FanNonDimensional, fanPressureFvPatchScalarField.C:
+        // 184-212), unit VTP
+        bool nonDimensional = false;
+        FanNonDimensional nd;
     };
     std::vector<TpTimed>    tpTimed;
     std::vector<TpRotating> tpRotating;

@@ -233,6 +233,12 @@ struct DeviceSimpleControls
     // EACH atmEpsilonWallFunction / atmOmegaWallFunction PATCH'S z0, one entry per fvPatch: the patch's per-face z0 where its
     // epsilon (omega) condition is one of the two, empty elsewhere (fillAtmWallZ0). EMPTY when no patch carries one.
     std::vector<std::vector<scalar>> atmWallZ0;
+    // EACH PATCH'S epsilon (omega) CONDITION, one entry per fvPatch: its sublayer blender (wallFunctionBlenders, resolved by
+    // the factory) and its lowReCorrection, for fillWallBlend; turbWallOmega says the field is omega. EMPTY when the caller
+    // did not read them
+    bool turbWallOmega = false;
+    std::vector<WallBlender> turbWallBlend;
+    std::vector<char> turbWallLowRe;
     // WHICH PATCHES CARRY A NUT WALL FUNCTION, one entry per fvPatch, 1 = yes: a `wall` patch whose 0/nut condition is one of the
     // nut wall-function family (isNutWallFnType). OpenFOAM's nut on a wall patch is whatever that patch's own nut condition
     // evaluates (nut_.correctBoundaryConditions() in correctNut), so a wall patch carrying a plain nut condition -- a slip ground
@@ -539,6 +545,9 @@ struct DeviceSimpleControls
     // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction on the walls (nutWall NutURough, AtmNut, AtmNutU): the
     // law and its entries, read from the 0/nut wall BC by selectNutWall
     NutWallLawCase nutLaw;
+    // nutkWallFunction / nutUWallFunction on the walls (nutWall Nutk, NutU): their sublayer blender, one for every wall
+    // (selectNutWall); kind -1 is the conditions' default, stepwise
+    WallBlender nutBlend;
     // nutTabulatedWallFunction (nutWall == Tabulated): the walls' uPlusTable, its name, shape and values as read from
     // constant/<name> (readUPlusTable)
     std::string         nutTableName;

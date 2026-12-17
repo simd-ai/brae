@@ -52,10 +52,20 @@ def b_piov(fx, base):
     pressureInletOutletVelocity leaves it zeroGradient"""
     u_entry = 'type pressureInletOutletVelocity; value uniform (0 0 0);'
     w = [('U', 'top', 'type inletOutlet; inletValue uniform (0 0 0); value uniform (0 0 0);')]
+    # the variant tangentialVelocity (.C:86-92): the inflow's tangential components fixed at the entry's, refValue
+    # tv - n*(n & tv) formed once at construction (:130-136), where without it they are fixed at zero (:93-96). Half the
+    # inlet's speed along the channel. Wrong: the key's default, no entry. MEASURED on simpleFoam (local OpenFOAM
+    # v2412): premise 1.955e+00 (k internal); OpenFOAM against itself with the tangential velocity moved by 1e-12
+    # (relative) 1.6e-12, and at 0.55 of the inlet's speed (nearby) 1.5e-01
+    tv = 'type pressureInletOutletVelocity; tangentialVelocity uniform (%r 0 0); value uniform (0 0 0);' % (
+        0.5 * rows.u_speed(fx))
     if fx['fluid'] == 'twoPhase':
-        return [rows.arm('U_top', 'U', 'top', [('U', 'top', u_entry)], w)]
+        return [rows.arm('U_top', 'U', 'top', [('U', 'top', u_entry)], w),
+                rows.arm('U_top_tangential', 'U', 'top', [('U', 'top', tv)], [('U', 'top', u_entry)])]
     e = rows.freestream_top(fx, base, u_entry, top_pressure(fx))
-    return [rows.arm('U_top', 'U', 'top', e, w, {'top': 'patch'})]
+    et = rows.freestream_top(fx, base, tv, top_pressure(fx))
+    return [rows.arm('U_top', 'U', 'top', e, w, {'top': 'patch'}),
+            rows.arm('U_top_tangential', 'U', 'top', et, [('U', 'top', u_entry)], {'top': 'patch'})]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -78,8 +88,11 @@ def b_constant_angle(fx, base):
 
 
 TYPES = {
+    # restart: the condition keeps no state, but it writes its tangentialVelocity (pressureInletOutletVelocity
+    # FvPatchVectorField.C:187-199) and a restart builds the refValue again from that write (:86-92), so a write that
+    # left it out would restart the inflow's tangential velocity at zero
     'pressureInletOutletVelocity': ('any', b_piov, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam',
-                                    False),
+                                    True),
     # the gradient correctContactAngle set is the state a restart reads back
     # (alphaContactAngleTwoPhaseFvPatchScalarField.C:73-77), as for the moving angles of rows_multiphase.py
     'constantAlphaContactAngle': ('any', b_constant_angle, 'interFoam', True),

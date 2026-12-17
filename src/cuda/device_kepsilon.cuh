@@ -206,6 +206,10 @@ struct DeviceWallData
     // filling this struct still carries one flag for every wall, and the kernel falls back to the
     // scalar it is passed -- the same nullable convention as the five above.
     DeviceBuffer<scalar> wfLowRe;
+    // each wall face's epsilon (omega) condition's blender and its binomial exponent (wallFunctionBlenders; WallBlend codes,
+    // fillWallBlend). EMPTY when every wall runs its condition's default, and the kernels then run that default as before
+    DeviceBuffer<label>  wfBlend;
+    DeviceBuffer<scalar> wfBlendN;
     // atmEpsilonWallFunction / atmOmegaWallFunction per wall face: 1 where the face's epsilon (omega) patch is one, and its
     // z0. EMPTY when no wall face carries one, and the kernels then run the smooth wall functions on every face
     // (fillAtmWallZ0)
@@ -459,6 +463,89 @@ inline void fillEpsilonWallCoeffs(
     w.wfYplLam.copyFrom(ypl);
 }
 
+// Each wall face's epsilon (omega) blender and its `lowReCorrection`, in buildDeviceWallData's walk (the same
+// isTurbWallPatch over fvp and wfPatch), from each patch's condition: its blender (WallFunctionCoeffs::blend, blendN,
+// which the factory resolved from the patch's dictionary, fv_patch_field.cuh resolveWallBlender; kind -1 on a condition
+// that does not read one, atmEpsilon and atmOmega, which override calculate) and its lowRe. `omega` says which field the
+// conditions are on, for the default: binomial with n 2 on omega, stepwise on epsilon. The blender arrays are filled only
+// when some wall face runs a blender other than that default (otherwise they stay empty and the kernel runs that
+// default); the lowRe array always, so each face's own switch decides and not the model-wide flag the kernel falls back
+// to without it (on when any wall set it)
+inline void fillWallBlend(
+    DeviceWallData& w,
+    const std::vector<FvPatch>& fvp,
+    const std::vector<char>& wfPatch,
+    bool omega,
+    const std::vector<WallBlender>& blenders,
+    const std::vector<char>& lowRes)
+{
+    w.wfBlend.resize(0);
+    w.wfBlendN.resize(0);
+    w.wfLowRe.resize(0);
+    if (blenders.empty())
+    {
+        return;
+    }
+    if (blenders.size() != fvp.size() || lowRes.size() != fvp.size())
+    {
+        throw std::runtime_error("brae: fillWallBlend: the per-patch lists do not match the patches");
+    }
+    const WallBlender def = defaultWallBlender(omega ? "omegaWallFunction" : "epsilonWallFunction");
+    bool anyBlend = false;
+    std::vector<label> blend;
+    std::vector<scalar> blendN;
+    std::vector<scalar> lowRe;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (!isTurbWallPatch(fvp, pi, wfPatch))
+        {
+            continue;
+        }
+        const bool own = blenders[pi].kind >= 0;
+        const int b = own ? blenders[pi].kind : def.kind;
+        const scalar n = own ? blenders[pi].n : def.n;
+        anyBlend = anyBlend || b != def.kind || (b == static_cast<int>(WallBlend::Binomial) && n != def.n);
+        for (label i = 0; i < fvp[pi].size; ++i)
+        {
+            blend.push_back(b);
+            blendN.push_back(n);
+            lowRe.push_back(lowRes[pi] > 0 ? scalar(1) : scalar(0));
+        }
+    }
+    if (static_cast<int>(blend.size()) != w.nWF)
+    {
+        throw std::runtime_error("brae: fillWallBlend: " + std::to_string(blend.size()) + " wall faces against the wall "
+                                 "data's " + std::to_string(w.nWF) + "; the two walks disagree on what a wall is");
+    }
+    if (anyBlend)
+    {
+        w.wfBlend.copyFrom(blend);
+        w.wfBlendN.copyFrom(blendN);
+    }
+    if (!lowRe.empty())
+    {
+        w.wfLowRe.copyFrom(lowRe);
+    }
+}
+
+// fillWallBlend's per-patch lists from the second field's conditions: each patch's blender and, on epsilon, its
+// lowReCorrection (epsilonWallFunctionFvPatchScalarField.C:414, read by atmEpsilonWallFunction too)
+inline void wallBlendLists(
+    const GeometricField<scalar>& second,
+    bool omega,
+    std::vector<WallBlender>& blenders,
+    std::vector<char>& lowRes)
+{
+    blenders.assign(second.boundary.size(), WallBlender{});
+    lowRes.assign(second.boundary.size(), 0);
+    for (std::size_t pi = 0; pi < second.boundary.size(); ++pi)
+    {
+        const WallFunctionCoeffs& wc = second.boundary[pi]->wallCoeffs();
+        blenders[pi] = WallBlender{wc.blend, wc.blendN};
+        lowRes[pi] = (!omega && second.boundary[pi]->isTurbulenceWallFunction() && wc.lowRe > 0) ? 1 : 0;
+    }
+}
+
 // atmEpsilonWallFunction / atmOmegaWallFunction on the wall faces, in buildDeviceWallData's walk (the same isTurbWallPatch
 // over fvp and wfPatch): z0PerPatch[pi] is the patch's per-face z0 where its epsilon (omega) condition is one of the two,
 // empty otherwise. No such patch leaves the arrays empty.
@@ -591,7 +678,9 @@ void deviceBoundaryNut(const DeviceBoundary& db, const DeviceBuffer<label>& isWa
                        // kEpsilon: on a 'calculated' nut patch OF carries Cmu*k_b^2/eps_b, not the cell value.
                        const DeviceBuffer<label>*  calcMask = nullptr,
                        const DeviceBuffer<scalar>* kBnd = nullptr,
-                       const DeviceBuffer<scalar>* epsBnd = nullptr);
+                       const DeviceBuffer<scalar>* epsBnd = nullptr,
+                       // nutkWallFunction's blender on the walls (wallFunctionBlenders); kind -1 is its default, stepwise
+                       WallBlender blend = {});
 
 // One transported scalar's stop rule, from that field's OWN fvSolution entry. OpenFOAM's lduMatrix::solver reads
 // tolerance, relTol, maxIter and minIter from the dictionary of the field it solves (lduMatrixSolver.C:193-207;
@@ -987,7 +1076,9 @@ void deviceBoundaryNutU(const DeviceVectorBoundary& dbU, const DeviceBuffer<labe
                         const DeviceBuffer<scalar>& nutCell, scalar nu, scalar kappa, scalar E,
                         DeviceBuffer<scalar>& nutBnd,
                         const DeviceBuffer<scalar>* nuFace = nullptr,
-    const DeviceBuffer<scalar>* nutFile = nullptr);
+    const DeviceBuffer<scalar>* nutFile = nullptr,
+    // nutUWallFunction's blender on the walls (wallFunctionBlenders); kind -1 is its default, stepwise
+    WallBlender blend = {});
 
 // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction (law.kind): the wall faces' nut from nutWallLawValue, from
 // |U_cell - U_wall| (atmNutU: its tangential part, on U's face normals), k in the wall cell (atmNut) and the face's y and nu;

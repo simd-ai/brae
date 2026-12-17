@@ -122,6 +122,9 @@ private:
     DeviceBuffer<label>  atmBoundNut_;
     // the nutURough / atmNut / atmNutU law per boundary face (Case::nutLaw)
     DeviceBuffer<NutWallLawCase> nutLaw_;
+    // nutkWallFunction / nutUWallFunction's blender and exponent per boundary face, when some face runs one but stepwise
+    DeviceBuffer<label>  nutBlend_;
+    DeviceBuffer<scalar> nutBlendN_;
     // nutkRoughWallFunction's Ks, Cs and pow025(Cmu) per boundary face (Case::roughKs, roughCs, roughCmu25)
     DeviceBuffer<scalar> roughKs_;
     DeviceBuffer<scalar> roughCs_;

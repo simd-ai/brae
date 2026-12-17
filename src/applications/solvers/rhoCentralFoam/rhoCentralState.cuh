@@ -22,6 +22,12 @@ struct State
     // a T jump across a cyclic pair (Case::tJumps): e's and T's jumps signed per face of the pair (DeviceCyclic's order,
     // zero off a jump), as the device arm last updated them; empty without one
     std::vector<scalar> eJumpPair, tJumpPair;
+    // swirlFanVelocity on U across a cyclic (Case::swirls): each one's owner jump as the last :232 formed it (the file's
+    // before it) and its spec, for its written entry; fan on p across a cyclic (Case::pairFans): each one's owner jump of
+    // the last :287 and p's patch values on both sides; empty without one
+    std::vector<std::vector<vector>> swirlJump;
+    std::vector<SwirlFanSpec> swirlSpec;
+    std::vector<std::vector<scalar>> fanJumpP, fanPOwn, fanPNbr;
 };
 
 // The boundary conditions of the three fields the case supplies, as brae's patch-field objects

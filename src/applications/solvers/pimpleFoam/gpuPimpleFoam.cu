@@ -618,9 +618,9 @@ try
     GeometricField<scalar> p = [&]()
     {
         // ...and fixedJump, uniformJump and porousBafflePressure on a cyclic pair, whose jump DeviceSimpleSolver carries
-        // as a fan's (computeFanJump)
+        // as a fan's (computeFanJump); p is kinematic, where totalPressure never reads psi (carriesKinematicPressure)
         PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
-                                    | carriesJumpCyclic,
+                                    | carriesJumpCyclic | carriesKinematicPressure,
                                     startTime);
         return buildField<scalar>(pFd, fvp, nC);
     }();
@@ -679,7 +679,8 @@ try
     // it carries nutkRoughWallFunction's history too (applyNutkRoughWall), so selectNutWall takes that one
     TurbulenceFields tf;
     {
-        WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough);
+        WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough
+                                        | carriesWallBlending);
         tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U, nullptr, false,
                                   /*copiedKMaintained=*/true);
     }

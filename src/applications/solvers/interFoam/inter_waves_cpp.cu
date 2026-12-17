@@ -1,6 +1,8 @@
 // interFoam's wave boundary conditions. See inter_waves_cpp.cuh.
 #include "inter_waves_cpp.cuh"
 #include "foam_token_reader.cuh"
+#include <algorithm>
+#include <cctype>
 #include <memory>
 #include <filesystem>
 #include <fstream>
@@ -17,12 +19,33 @@ namespace {
 const char* const WHO = "brae interFoam: ";
 
 // Whether the file holds a double-quoted string outside its comments, read from the raw bytes (the
-// tokenizer drops the quotes)
+// tokenizer drops the quotes). The FoamFile header is not looked at: the reader strips it and the writer
+// writes its own, so its quotes are never echoed. Every <time>/uniform/waveProperties.<patch> OpenFOAM and
+// brae write carries `arch "LSB;label=32;scalar=64";` and `location "<time>/uniform";` there
+// (IOobjectWriteHeader.C:168, :185), and counting them stopped every restart of a wave case at its first write
+// (MEASURED: bc_rows interFoam/waveAlpha and waveVelocity, Arrhenius 6831725)
 bool holdsQuotedString(const std::string& path)
 {
     const std::vector<char> raw = gzSlurp(path);
+    const std::string header = "FoamFile";
     for (std::size_t i = 0; i < raw.size(); ++i)
     {
+        const bool startsWord = i == 0 || std::isspace(static_cast<unsigned char>(raw[i - 1]));
+        if (startsWord && raw.size() - i > header.size()
+            && std::equal(header.begin(), header.end(), raw.begin() + static_cast<std::ptrdiff_t>(i))
+            && !std::isalnum(static_cast<unsigned char>(raw[i + header.size()])))
+        {
+            // the header is one flat sub-dictionary: skip to its closing brace
+            while (i < raw.size() && raw[i] != '{')
+            {
+                ++i;
+            }
+            while (i < raw.size() && raw[i] != '}')
+            {
+                ++i;
+            }
+            continue;
+        }
         if (raw[i] == '/' && i + 1 < raw.size() && raw[i + 1] == '/')
         {
             while (i < raw.size() && raw[i] != '\n')

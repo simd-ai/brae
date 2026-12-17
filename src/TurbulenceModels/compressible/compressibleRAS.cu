@@ -334,6 +334,14 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
         }
         fillAtmWallZ0(wall_, patches, c.wfPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : c.atmOmegaZ0);
     }
+    // each omega wall's blender onto the wall data the omega wall treatment reads per face (fillWallBlend,
+    // omegaWallFunctionFvPatchScalarField.C:236-342)
+    {
+        std::vector<WallBlender> blenders;
+        std::vector<char> lowRes;
+        wallBlendLists(c.omega, true, blenders, lowRes);
+        fillWallBlend(wall_, patches, c.wfPatch, true, blenders, lowRes);
+    }
     // extrapolatedCalculated and nutTabulatedWallFunction on nut (correctNutPatches)
     if (c.anyNutExtrap || c.anyNutTab)
     {
@@ -375,6 +383,11 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     if (c.anyNutLaw)
     {
         nutLaw_.copyFrom(c.nutLaw);
+    }
+    if (c.anyNutBlend)
+    {
+        nutBlend_.copyFrom(c.nutBlend);
+        nutBlendN_.copyFrom(c.nutBlendN);
     }
     if (c.anyRough)
     {
@@ -442,6 +455,8 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
     in_.nutWfAtmZ0Bnd = c.anyAtmNutk ? &atmZ0_ : nullptr;
     in_.nutWfAtmBoundNutBnd = c.anyAtmNutk ? &atmBoundNut_ : nullptr;
     in_.nutWfLawBnd = c.anyNutLaw ? &nutLaw_ : nullptr;
+    in_.nutWfBlendBnd = c.anyNutBlend ? &nutBlend_ : nullptr;
+    in_.nutWfBlendNBnd = c.anyNutBlend ? &nutBlendN_ : nullptr;
     in_.nutWfKsBnd = c.anyRough ? &roughKs_ : nullptr;
     in_.nutWfCsBnd = c.anyRough ? &roughCs_ : nullptr;
     in_.nutWfRoughCmu25Bnd = c.anyRough ? &roughCmu25_ : nullptr;

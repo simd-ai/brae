@@ -304,8 +304,9 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
                          "convectiveHeatTransfer"});
     {
         // the wall functions whose update this closure makes: kLowRe's wall k, atmOmega's wall cells, nutTabulated's
-        // wall nut (fv_patch_field.cuh's WallFunctionScope)
-        WallFunctionScope walls(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated);
+        // wall nut (fv_patch_field.cuh's WallFunctionScope), and the sublayer blenders of omega's and nut's wall functions,
+        // which its kernels run per face (wallOmegaG0Kernel, wallNutDispatchKernel)
+        WallFunctionScope walls(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesWallBlending);
         {
             GenericUpdateScope carried(carriesCopiedFixedValue);
             c.k = buildField(kd, patches, nC);
@@ -599,6 +600,10 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
             c.nutLaw.push_back(lawFace ? nutWallLawCaseOf(*c.nut.boundary[pi], static_cast<std::size_t>(i))
                                        : NutWallLawCase{});
             c.anyNutLaw = c.anyNutLaw || lawFace;
+            // nutkWallFunction / nutUWallFunction's blender (WallFunctionCoeffs::blend, -1 on another condition)
+            c.nutBlend.push_back(nc.blend);
+            c.nutBlendN.push_back(nc.blendN);
+            c.anyNutBlend = c.anyNutBlend || nc.blend > static_cast<int>(WallBlend::Stepwise);
             c.atmZ0.push_back(z0 ? (*z0)[static_cast<std::size_t>(i)] : scalar(0));
             c.atmBoundNut.push_back((z0 && c.nut.boundary[pi]->atmNutkBoundNut()) ? 1 : 0);
             c.anyAtmNutk = c.anyAtmNutk || z0 != nullptr;

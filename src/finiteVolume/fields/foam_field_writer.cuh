@@ -11,6 +11,7 @@
 #include "fv_patch.cuh"            // FvPatch (name / type / inGroups)
 #include "field_write_format.cuh"   // FieldWriteFormat: binary, fast
 #include "coded_patch_entries.cuh"  // readPatchDicts, codedWriteEntries: a coded patch's name and code, echoed
+#include "nut_wall_function.cuh"     // defaultWallBlender, wallBlendName: the wall functions' blender as written
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -457,13 +458,15 @@ inline void writeWallFunctionEntries(
     };
     auto blending = [&]()
     {
-        // the reader refuses any blender but the wall function's own default (binomial with n 2 for omega, stepwise for
-        // the others), so the default is what this run used
-        const std::string b = d.wfBlending.empty() ? (omega ? "binomial" : "stepwise") : d.wfBlending;
+        // wallFunctionBlenders::writeEntries (wallFunctionBlenders.C:88-96): the blender always, n under binomial only, each
+        // with the condition's own default where the case named none (defaultWallBlender: n 2 for omega and epsilon, 4 for
+        // nutk and nutU). n 2 on a nut patch restarted a `blending binomial;` wall on another exponent
+        const WallBlender def = defaultWallBlender(d.type);
+        const std::string b = d.wfBlending.empty() ? std::string(wallBlendName(def.kind)) : d.wfBlending;
         os << "        blending        " << b << ";\n";
         if (b == "binomial")
         {
-            os << "        n               " << (d.hasWfBlendN ? d.wfBlendN : scalar(2)) << ";\n";
+            os << "        n               " << (d.hasWfBlendN ? d.wfBlendN : def.n) << ";\n";
         }
     };
     // nutTabulatedWallFunction's writeLocalEntries replaces nutWallFunction's: uPlusTable alone, no wall coefficients
@@ -650,6 +653,34 @@ inline void writeGenericEntries(
     }
 }
 
+// A Function1<scalar> of a fan's, as Function1::writeData forms it: `<key> constant <v>;` for a constant
+// (Constant.C:116-122), else `<key> table|polynomial N((x y) ...);` from its points
+inline void writeFanFunction1(
+    std::ostream& os,
+    const std::string& key,
+    const Function1& f)
+{
+    std::string pad(16 > key.size() ? 16 - key.size() : 1, ' ');
+    if (f.isPolynomial() || f.entries().size() > 1)
+    {
+        const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
+        os << "        " << key << pad << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size() << "(";
+        for (std::size_t i = 0; i < pts.size(); ++i)
+        {
+            os << (i ? " (" : "(");
+            formatFoamValue(os, pts[i].first);
+            os << ' ';
+            formatFoamValue(os, pts[i].second);
+            os << ')';
+        }
+        os << ");\n";
+        return;
+    }
+    os << "        " << key << pad << "constant ";
+    formatFoamValue(os, f.value(0));
+    os << ";\n";
+}
+
 // THE PRESSURE FAMILY OF U11: the inputs each condition's write() emits that the shared reader keeps no slot for,
 // echoed token for token from the entry they were read from (none of them changes in a run). The state a condition
 // carries (the plenum's density and temperature, the syringe's mass) is the solver's, handed over in `extra`.
@@ -747,8 +778,10 @@ inline void writePressureFamilyInputs(
     if (d.type == "compressible::thermalBaffle1D<hConstSolidThermoPhysics>"
         || d.type == "compressible::thermalBaffle1D<hPowerSolidThermoPhysics>")
     {
-        keys = {"sampleMode", "sampleRegion", "samplePatch", "coupleGroup", "baffleActivated", "thickness", "qs", "specie",
-                "transport", "thermodynamics", "equationOfState", "qr", "qrRelaxation"};
+        // not baffleActivated: write() leaves it out (thermalBaffle1DFvPatchScalarField.C:422-440), so OpenFOAM's restart
+        // from its own write runs the baffle active (getOrDefault true, :101) whatever the start file said
+        keys = {"sampleMode", "sampleRegion", "samplePatch", "coupleGroup", "thickness", "qs", "specie", "transport",
+                "thermodynamics", "equationOfState", "qr", "qrRelaxation"};
     }
     if (keys.empty() || d.sourcePath.empty())
     {
@@ -1411,6 +1444,21 @@ inline void writePatchEntry(
             os << "        }\n";
         }
         if (!d.fanDirection.empty()) os << "        direction       " << d.fanDirection << ";\n";
+        // nonDimensional, then rpm_ and dm_->writeData (fanPressureFvPatchScalarField.C:229-234), unit VTP
+        if (d.fanNonDimensional)
+        {
+            os << "        nonDimensional  true;\n";
+            for (const char* k : {"rpm", "dm"})
+            {
+                const auto it = d.geomF1.find(k);
+                if (it == d.geomF1.end())
+                {
+                    throw std::runtime_error("brae: fanPressure patch '" + d.name + "' is nonDimensional and carries no `"
+                                             + std::string(k) + "` to write.");
+                }
+                writeFanFunction1(os, k, it->second);
+            }
+        }
     }
     // Plain `mixed` (and mixedEnergy, its he spelling): OpenFOAM writes refValue, refGradient and valueFraction
     // (mixedFvPatchField.C write) and its reader REQUIRES all three, as brae's factory does ("is `mixed` but has no
@@ -1796,6 +1844,27 @@ inline void writePatchEntry(
         os << "        phi             " << d.phiName << ";\n";
         os << "        omega           constant (" << d.rpOmega.x << " " << d.rpOmega.y << " " << d.rpOmega.z << ");\n";
     }
+    // pressureInletOutletVelocity's tangentialVelocity, before the value (pressureInletOutletVelocityFvPatchVectorField.C:
+    // 187-199): Field::writeEntry, `uniform` when every face holds one value. Without it a restart, OpenFOAM's or brae's,
+    // runs the inflow's tangential velocity at zero
+    if constexpr (std::is_same_v<T, vector>)
+    {
+        if (d.type == "pressureInletOutletVelocity" && d.hasTangentialVelocity && !d.tvBare && !d.tvUnparsed)
+        {
+            bool one = d.tvUniform;
+            if (!one && !d.tvValues.empty())
+            {
+                one = true;
+                for (const vector& v : d.tvValues)
+                {
+                    one = one && v.x == d.tvValues[0].x && v.y == d.tvValues[0].y && v.z == d.tvValues[0].z;
+                }
+            }
+            os << "        tangentialVelocity ";
+            writeFieldValue(os, one, d.tvUniform ? d.tvUniformValue : (d.tvValues.empty() ? T{} : d.tvValues[0]),
+                            d.tvValues);
+        }
+    }
     if (extra) os << *extra;
     if (computed && nComputed)
     {
@@ -1944,8 +2013,23 @@ inline void writeFanPatchEntry(
             os << ";\n";
         }
     }
-    const std::string mode = d.fanMode.empty() ? (d.uniformJump ? "uniformVelocity" : "velocity") : d.fanMode;
+    // the mode as the constructor resolved it, the older switches included (fanOperatingMode); in mode nonDimensional
+    // rpm and dm follow (fanFvPatchField.C:203-209), as read (unit VTP)
+    const std::string mode = fanOperatingMode(d);
     os << "        mode            " << mode << ";\n";
+    if (mode == "nonDimensional")
+    {
+        for (const char* k : {"rpm", "dm"})
+        {
+            const auto it = d.geomF1.find(k);
+            if (it == d.geomF1.end())
+            {
+                throw std::runtime_error("brae: fan patch '" + name + "' in mode nonDimensional carries no `"
+                                         + std::string(k) + "` to write.");
+            }
+            writeFanFunction1(os, k, it->second);
+        }
+    }
     os << "    }\n";
 }
 

@@ -1190,6 +1190,12 @@ public:
         label  start = 0, count = 0;
         scalar p0 = 0, dir = -1;
         std::vector<std::pair<scalar, scalar>> curve;
+        // nonDimensional: the rate and the rise scaled by rpm and dm (FanNonDimensional; fanPressureFvPatchScalarField.C:
+        // 184-212), as fanPressure's write echoes them (:229-234)
+        bool nonDimensional = false;
+        FanNonDimensional nd;
+        std::vector<std::string> rpmTokens;
+        std::vector<std::string> dmTokens;
         scalar dp(scalar q) const
         {
             if (curve.empty()) return 0;
@@ -1341,8 +1347,13 @@ public:
             }
             for (const auto& b : pFd.boundary)
             {
+                // fanPressure hands totalPressure::updateCoeffs its shifted p0 (fanPressureFvPatchScalarField.C:214-218),
+                // so a named psi takes the same high-speed branch (totalPressureFvPatchScalarField.C:175-197) on the p0
+                // the fan update leaves in dbP_.p0. It was left out of this list: the factory accepted the psi and the
+                // patch ran the low-speed form, the psi silently dropped. CONTROL
+                // BRAE_CONTROL_TOTAL_PRESSURE_PSI_LOW_SPEED=1 drops it again
                 const bool total = b.type == "totalPressure" || b.type == "uniformTotalPressure"
-                                || b.type == "rotatingTotalPressure";
+                                || b.type == "rotatingTotalPressure" || b.type == "fanPressure";
                 if (b.name != fp.name || !total || b.psiName == "none")
                 {
                     continue;

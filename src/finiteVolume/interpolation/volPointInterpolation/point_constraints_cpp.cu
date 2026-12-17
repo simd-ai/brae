@@ -162,8 +162,9 @@ PointConstraints PointConstraints::build(
                     std::string(WHO) + "the point patch `" + q.name + "` is `surfaceSlipDisplacement`, which projects "
                     "the patch's points onto the surfaces its `geometry` dictionary names, searched as "
                     "searchableSurfaces read from constant/triSurface (nearest, along the point normals, or along a "
-                    "fixed normal: surfaceSlipDisplacementPointPatchVectorField.C:53-296, 413-451). brae ports no "
-                    "surface search, so the points would not slide on the surface; refused.");
+                    "fixed normal: surfaceSlipDisplacementPointPatchVectorField.C:53-296, 441-472). brae runs that "
+                    "projection on displacementLaplacian's point field alone (surface_slip_displacement_cpp.cuh), "
+                    "not on this motion's, so the points would not slide on the surface; refused.");
             }
             else
             {

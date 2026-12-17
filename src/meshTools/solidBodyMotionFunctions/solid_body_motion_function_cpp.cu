@@ -1,5 +1,6 @@
 #include "solid_body_motion_function_cpp.cuh"
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -405,22 +406,41 @@ public:
         }
         std::stringstream buffer;
         buffer << in.rdbuf();
-        const std::string text = buffer.str();
-        // List<Tuple2<scalar, Vector2D<vector>>>: a count, then (t ((tx ty tz) (rx ry rz))) per entry
+        // List<Tuple2<scalar, Vector2D<vector>>> (tabulated6DoFMotion.C:158-174), read as List::readList reads it
+        // (ListIO.C:176-304): its count then `(` (:196), or `(` alone with the count left out (:290-294), then (t ((tx
+        // ty tz) (rx ry rz))) per entry. Comments are not tokens (ISstream.C:135-160), so an entry commented out is no
+        // entry: the tutorial interFoam/laminar/oscillatingBox/constant/6DoF.dat has no count and comments two out.
+        // CONTROL BRAE_CONTROL_SIXDOF_COMMENTS_READ=1: the comments read as data -- the bc_rows count-less arm's
+        // wrong form
+        static const bool commentsRead = std::getenv("BRAE_CONTROL_SIXDOF_COMMENTS_READ") != nullptr;
+        const std::string text = commentsRead ? buffer.str() : stripFoamComments(buffer.str());
+        const std::size_t first = text.find_first_not_of(" \t\r\n");
+        const bool countless = first != std::string::npos && text[first] == '(';
         static const std::regex number(R"([-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)");
         std::vector<scalar> values;
         for (std::sregex_iterator it(text.begin(), text.end(), number), end; it != end; ++it)
         {
             values.push_back(std::stod(it->str()));
         }
-        if (values.empty() || (values.size() - 1)%7 != 0
-            || static_cast<std::size_t>(values[0]) != (values.size() - 1)/7)
+        const std::size_t head = countless ? 0 : 1;
+        bool listed = values.size() > head && (values.size() - head)%7 == 0;
+        if (listed && !countless)
+        {
+            // the counted form: an integer, then the list's `(` (N{...}, the uniform form, is not a table)
+            const std::size_t after = text.find_first_not_of("0123456789", first);
+            const std::size_t open = after == std::string::npos ? after : text.find_first_not_of(" \t\r\n", after);
+            listed = after != first
+                     && open != std::string::npos
+                     && text[open] == '('
+                     && static_cast<std::size_t>(values[0]) == (values.size() - 1)/7;
+        }
+        if (!listed)
         {
             throw std::runtime_error(
                 std::string(WHO) + "tabulated6DoFMotion: " + file + " is not a list of "
-                "(time ((translation) (rotation))) entries headed by its count.");
+                "(time ((translation) (rotation))) entries, with or without its count.");
         }
-        for (std::size_t k = 1; k + 6 < values.size(); k += 7)
+        for (std::size_t k = head; k + 6 < values.size(); k += 7)
         {
             times_.push_back(values[k]);
             translation_.push_back(vector{values[k + 1], values[k + 2], values[k + 3]});

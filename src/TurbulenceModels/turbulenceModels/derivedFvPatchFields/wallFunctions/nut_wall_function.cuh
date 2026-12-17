@@ -43,6 +43,174 @@ static_assert(static_cast<int>(NutWall::NutURough) == 7 && static_cast<int>(NutW
               && static_cast<int>(NutWall::LowRe) == 4 && static_cast<int>(NutWall::Spalding) == 1
               && static_cast<int>(NutWall::Blended) == 2, "NutWallLawSpec::kind codes");
 
+// THE SUBLAYER BLENDER (wallFunctionBlenders, OpenFOAM v2412): how a wall function joins its viscous and log-layer values.
+// The codes are the order of OpenFOAM's Enum (wallFunctionBlenders.C:35-46). Each condition that reads one keeps it with
+// its own default -- stepwise and n 4 for nutkWallFunction and nutUWallFunction (nutkWallFunctionFvPatchScalarField.C:216,
+// nutUWallFunctionFvPatchScalarField.C:259), stepwise and n 2 for epsilonWallFunction (epsilonWallFunctionFvPatchScalar
+// Field.C:413), binomial and n 2 for omegaWallFunction (omegaWallFunctionFvPatchScalarField.C:405) -- and only those four
+// classes' own calculation uses it; their atmospheric and rough derivatives read it in the base constructor and never
+// consult it (they override calcNut / calculate).
+enum class WallBlend : int
+{
+    Stepwise = 0,
+    Max = 1,
+    Binomial = 2,
+    Exponential = 3,
+    Tanh = 4
+};
+
+// a patch's blender and its binomial exponent; kind -1 is "the condition's own default", which the consumer knows
+struct WallBlender
+{
+    int    kind = -1;
+    scalar n = -1;
+};
+
+// the `blending` word as wallFunctionBlenders' Enum reads it (wallFunctionBlenders.C:35-46); -1 for a word that is none of
+// them, which OpenFOAM's getOrDefault refuses (FatalIOError)
+inline int wallBlendOf(const std::string& w)
+{
+    if (w == "stepwise")
+    {
+        return static_cast<int>(WallBlend::Stepwise);
+    }
+    if (w == "max")
+    {
+        return static_cast<int>(WallBlend::Max);
+    }
+    if (w == "binomial")
+    {
+        return static_cast<int>(WallBlend::Binomial);
+    }
+    if (w == "exponential")
+    {
+        return static_cast<int>(WallBlend::Exponential);
+    }
+    if (w == "tanh")
+    {
+        return static_cast<int>(WallBlend::Tanh);
+    }
+    return -1;
+}
+
+inline const char* wallBlendName(int b)
+{
+    static const char* const names[] = {"stepwise", "max", "binomial", "exponential", "tanh"};
+    return (b >= 0 && b <= 4) ? names[b] : "default";
+}
+
+// The four conditions whose calculation reads the blender, and each one's default (the constructors cited above)
+inline bool readsWallBlender(const std::string& type)
+{
+    return type == "nutkWallFunction" || type == "nutUWallFunction" || type == "epsilonWallFunction"
+        || type == "omegaWallFunction";
+}
+
+inline WallBlender defaultWallBlender(const std::string& type)
+{
+    WallBlender b;
+    if (type == "omegaWallFunction")
+    {
+        b.kind = static_cast<int>(WallBlend::Binomial);
+        b.n = scalar(2);
+    }
+    else if (type == "epsilonWallFunction")
+    {
+        b.kind = static_cast<int>(WallBlend::Stepwise);
+        b.n = scalar(2);
+    }
+    else
+    {
+        b.kind = static_cast<int>(WallBlend::Stepwise);
+        b.n = scalar(4);
+    }
+    return b;
+}
+
+// Foam::pow4, sqr(sqr(s)) (Scalar.H)
+BRAE_HD inline scalar wallPow4(scalar s)
+{
+    const scalar s2 = s*s;
+    return s2*s2;
+}
+
+// One face's blend of the viscous value `vis` and the log-layer value `logv` under every blender but stepwise, whose switch
+// differs between the conditions and stays with the caller. Expression for expression the four conditions' own:
+//     max          max(vis, logv)                                                     (Foam::max, a comparison)
+//     binomial     pow(pow(vis, n) + pow(logv, n), 1/n)
+//     exponential  vis*exp(-Gamma) + logv*exp(-1/(Gamma + ROOTVSMALL)),  Gamma = gA*pow4(y+)/(1 + gB*y+)
+//     tanh         phi*(vis + logv) + (1 - phi)*pow(pow(vis, 1.2) + pow(logv, 1.2), 1/1.2),  phi = tanh(pow4(0.1*y+))
+// gA, gB are 0.01, 5 in nutk (.C:135), nutU (.C:126) and omega (.C:286), and 0.001, 1 in epsilon (.C:290-291).
+// ROOTVSMALL is doubleScalar's 1e-150
+BRAE_HD inline scalar wallBlendValue(
+    int    blend,
+    scalar n,
+    scalar yPlus,
+    scalar vis,
+    scalar logv,
+    scalar gA,
+    scalar gB)
+{
+    if (blend == static_cast<int>(WallBlend::Max))
+    {
+        return (vis > logv) ? vis : logv;
+    }
+    if (blend == static_cast<int>(WallBlend::Binomial))
+    {
+        return pow(pow(vis, n) + pow(logv, n), scalar(1)/n);
+    }
+    if (blend == static_cast<int>(WallBlend::Exponential))
+    {
+        const scalar Gamma = gA*wallPow4(yPlus)/(scalar(1) + gB*yPlus);
+        const scalar invGamma = scalar(1)/(Gamma + scalar(1.0e-150));
+        return vis*exp(-Gamma) + logv*exp(-invGamma);
+    }
+    // tanh (KAS:Eqs. 33-34)
+    const scalar b1 = vis + logv;
+    const scalar b2 = pow(pow(vis, scalar(1.2)) + pow(logv, scalar(1.2)), scalar(1.0)/scalar(1.2));
+    const scalar phiTanh = tanh(wallPow4(scalar(0.1)*yPlus));
+    return phiTanh*b1 + (scalar(1) - phiTanh)*b2;
+}
+
+// nutkWallFunction / nutUWallFunction's wall nut under a blender other than stepwise (nutkWallFunctionFvPatchScalarField.C:
+// 104-165, nutUWallFunctionFvPatchScalarField.C:94-155): nutVis = nu_w, nutLog = nu_w*y+*kappa/log(max(E*y+, 1 + 1e-4)),
+// blended, then `nutw -= nutVis` (.C:167, :157). yPlus is the condition's own: k-based for nutk (.C:68-71), calcYPlus's for
+// nutU (nutUYPlus). Stepwise stays nutkWallFunctionValue / nutUWallValue, so a default case runs what it ran before
+BRAE_HD inline scalar nutBlendedWallValue(
+    int    blend,
+    scalar n,
+    scalar yPlus,
+    scalar nu,
+    scalar kappa,
+    scalar E)
+{
+    const scalar nutLog = nu*yPlus*kappa/log(fmax(E*yPlus, scalar(1) + scalar(1e-4)));
+    return wallBlendValue(blend, n, yPlus, nu, nutLog, scalar(0.01), scalar(5)) - nu;
+}
+
+// nutUWallFunction::calcYPlus on one face (nutUWallFunctionFvPatchScalarField.C:193-210): from yPlusLam,
+// yp <- (kappaRe + yp)/(1 + log(E*yp)) while it moves by more than 0.01 yPlusLam, at most 10 passes; max(0, yp)
+BRAE_HD inline scalar nutUYPlus(
+    scalar magUp,
+    scalar y,
+    scalar nu,
+    scalar kappa,
+    scalar E,
+    scalar yPlusLam)
+{
+    const scalar kappaRe = kappa*magUp*y/nu;
+    scalar yp = yPlusLam;
+    const scalar ryPlusLam = scalar(1.0)/yp;
+    int iter = 0;
+    scalar yPlusLast = scalar(0.0);
+    do
+    {
+        yPlusLast = yp;
+        yp = (kappaRe + yp)/(scalar(1.0) + log(E*yp));
+    } while (fabs(ryPlusLam*(yp - yPlusLast)) > scalar(0.01) && ++iter < 10);
+    return fmax(scalar(0), yp);
+}
+
 // nutTabulatedWallFunction's u+ table, a uniformInterpolationTable read from constant/<uPlusTable>
 // (uniformInterpolationTable.C:66-76): data (at least two values, checkTable :33-43), x0, dx, log10 and bound (both false
 // unless given). The values themselves sit in a device buffer beside it; n is their count.
@@ -596,6 +764,41 @@ BRAE_HD inline scalar nutUWallValue(scalar magUp, scalar y, scalar nu, scalar ka
     return fmax(scalar(0), nutLog - nu);
 }
 
+// nutUWallFunction's wall nut under the patch's blender: stepwise (or the default, kind -1) is nutUWallValue, as before;
+// any other blends the face's calcYPlus value (nutUWallFunctionFvPatchScalarField.C:57-58, :62-157)
+BRAE_HD inline scalar nutUWallBlendedValue(
+    WallBlender blend,
+    scalar      magUp,
+    scalar      y,
+    scalar      nu,
+    scalar      kappa,
+    scalar      E,
+    scalar      yPlusLam)
+{
+    if (blend.kind <= static_cast<int>(WallBlend::Stepwise))
+    {
+        return nutUWallValue(magUp, y, nu, kappa, E, yPlusLam);
+    }
+    return nutBlendedWallValue(blend.kind, blend.n, nutUYPlus(magUp, y, nu, kappa, E, yPlusLam), nu, kappa, E);
+}
+
+// nutkWallFunction's wall nut under the patch's blender, from the face's k-based y+ (nutkWallFunctionFvPatchScalarField.C:
+// 68-71): stepwise (or the default) is nutkWallFunctionValue, as before
+BRAE_HD inline scalar nutkWallBlendedValue(
+    WallBlender blend,
+    scalar      yPlus,
+    scalar      nu,
+    scalar      yplLam,
+    scalar      kappa,
+    scalar      E)
+{
+    if (blend.kind <= static_cast<int>(WallBlend::Stepwise))
+    {
+        return nutkWallFunctionValue(yPlus, nu, yplLam, kappa, E);
+    }
+    return nutBlendedWallValue(blend.kind, blend.n, yPlus, nu, kappa, E);
+}
+
 // nutUBlendedWallFunction: binomial n=4 blend of viscous/log velocity scales (OF, 10 iters, tol 1e-3, under-relaxed).
 BRAE_HD inline scalar blendedNutValue(scalar magUp, scalar magGradU, scalar y, scalar nu, scalar kappa, scalar E, scalar nutSeed)
 {
@@ -681,7 +884,8 @@ std::vector<scalar> nutkWallFunction(
     scalar nu,
     scalar Cmu = 0.09,
     scalar kappa = 0.41,
-    scalar E = 9.8);
+    scalar E = 9.8,
+    WallBlender blend = {});   // the patch's blender (nutkWallBlendedValue); kind -1, the default, stepwise
 
 // PER-FACE nu. The incompressible lineage has one kinematic viscosity for the whole domain; the
 // compressible one has mu(T)/rho, which differs face by face along a wall with a temperature gradient --
@@ -694,7 +898,8 @@ std::vector<scalar> nutkWallFunction(
     const std::vector<scalar>& nuFace,
     scalar Cmu = 0.09,
     scalar kappa = 0.41,
-    scalar E = 9.8);
+    scalar E = 9.8,
+    WallBlender blend = {});
 
 // nutkRoughWallFunction::calcNut (nutkRoughWallFunctionFvPatchScalarField.C:58-127), HOST. NOT nutk with a
 // modified E: it has no yPlusLam branch, it keeps the log law's `- 1` (the turbulent part only), and it is
@@ -734,6 +939,9 @@ struct NutWallLawCase
     int    boundNut = 1;
     // nutUBlendedWallFunction's exponent (nutUBlendedWallFunctionFvPatchScalarField.C:173, 4 by default)
     scalar blendN = scalar(4);
+    // nutUWallFunction's sublayer blender and its binomial exponent (wallFunctionBlenders; kind -1, its default, stepwise)
+    int    wallBlend = -1;
+    scalar wallBlendN = scalar(4);
 };
 
 // Face i's law on a nut patch field that carries one (nutWallLaw() not null): its wall coefficients and its entries.
@@ -760,6 +968,8 @@ inline NutWallLawCase nutWallLawCaseOf(
     law.z0Min = spec->z0Min;
     law.boundNut = spec->boundNut ? 1 : 0;
     law.blendN = spec->blendN;
+    law.wallBlend = co.blend;
+    law.wallBlendN = co.blendN;
     return law;
 }
 
@@ -793,7 +1003,10 @@ BRAE_HD inline scalar nutWallLawValue(
     const scalar magUp = sqrt(upx*upx + upy*upy + upz*upz);
     if (law.kind == static_cast<int>(NutWall::NutU))
     {
-        return nutUWallValue(magUp, y, nuw, law.kappa, law.E, law.yPlusLam);
+        WallBlender blend;
+        blend.kind = law.wallBlend;
+        blend.n = law.wallBlendN;
+        return nutUWallBlendedValue(blend, magUp, y, nuw, law.kappa, law.E, law.yPlusLam);
     }
     if (law.kind == static_cast<int>(NutWall::AtmNut))
     {

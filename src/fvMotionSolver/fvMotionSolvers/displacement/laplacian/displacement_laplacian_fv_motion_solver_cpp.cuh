@@ -30,19 +30,23 @@
 //   1. the diffusivity: 1/interpolate(y), y the meshWave distance to the named patches. y's boundary
 //      value is the wave's own on those patches and the next cell's on every other (zeroGradient);
 //   2. the point boundary conditions' updateCoeffs, in patch order, each writing its values straight
-//      into the point field -- so a point two patches share takes the later patch's value;
+//      into the point field -- so a point two patches share takes the later patch's value. surfaceSlipDisplacement
+//      writes its projection there too, though it fixes no value;
 //   3. the cell boundary conditions' updateCoeffs: on every patch whose point condition fixes a value,
-//      cellMotion, the face average of THAT point field;
+//      cellMotion, the face average of THAT point field; surfaceSlipDisplacement's cell patch is a slip, which keeps
+//      the value its last evaluate left;
 //   4. laplacian(diffusivity, cellDisplacement) with the case's `Gauss linear corrected`, solved one
 //      component at a time from the last step's solution, the empty direction skipped;
 //   5. the cell displacement to the points: cells to interior points, boundary faces to patch points,
-//      then the point boundary conditions evaluated again in patch order;
+//      then the point boundary conditions evaluated again in patch order (surfaceSlipDisplacement, updated in
+//      step 2, is not updated again: pointPatchField.C:300-310);
 //   6. points0 + pointDisplacement, then the 2-D correction.
 //
 // NOT PORTED, refused by name where the dictionaries are read: every diffusivity but inverseDistance;
 // `interpolation`, `frozenPointsZone`, a cellZone or cellSet, a pointLocation field; point conditions other
 // than fixedValue, zeroGradient, empty, waveMaker, the prescribed ones (displacement_point_patch_fields_cpp.cuh),
-// uniformInterpolatedDisplacement and surfaceDisplacement (surface_displacement_cpp.cuh); a solver for
+// uniformInterpolatedDisplacement, surfaceDisplacement (surface_displacement_cpp.cuh) and surfaceSlipDisplacement
+// (surface_slip_displacement_cpp.cuh); a solver for
 // cellDisplacement other than GAMG; and any scheme on the equation's path other than Gauss linear corrected,
 // Gauss linear and linear.
 #include "cf_types.cuh"
@@ -57,6 +61,7 @@
 #include "vol_point_interpolation_cpp.cuh"
 #include "displacement_point_patch_fields_cpp.cuh"
 #include "surface_displacement_cpp.cuh"
+#include "surface_slip_displacement_cpp.cuh"
 #include "wave_maker_point_patch_vector_field_cpp.cuh"
 #include <functional>
 #include <memory>
@@ -169,7 +174,10 @@ public:
         // (displacement_point_patch_fields_cpp.cuh): oscillatingDisplacement, angularOscillatingDisplacement,
         // waveDisplacement, timeVaryingUniformFixedValue, zeroFixedValue, solidBodyMotionDisplacement; and
         // uniformInterpolatedDisplacement and surfaceDisplacement, which read more of the motion's state
-        prescribed
+        prescribed,
+        // surfaceSlipDisplacement: a pointPatchField that writes its projection into the point field and fixes no
+        // value, so its cell patch is not cellMotion but a slip (cellMotionBoundaryTypes)
+        surfaceSlip
     };
 
     struct PointPatch
@@ -181,6 +189,7 @@ public:
         std::vector<vector> value;
         std::unique_ptr<WaveMakerPointPatchVectorField> waveMaker;
         std::unique_ptr<DisplacementPointPatchCondition> prescribed;
+        std::unique_ptr<SurfaceSlipDisplacementPointPatchVectorField> surfaceSlip;
         // the dictionary entry, kept until attach() has the patch's points
         const FoamDict* dict = nullptr;
         // cellMotionBoundaryTypes: fixedValue and what derives from it give the cell field cellMotion

@@ -632,8 +632,9 @@ int main(int argc, char** argv)
         // DeviceSimpleSolver (updateTotalPressure, updatePressureFamilyState), so the factory is told this driver builds them
         GeometricField<scalar> p = [&]()
         {
+            // ...and p is kinematic, where totalPressure never reads psi (carriesKinematicPressure)
             PressureFamilyScope carried(carriesRotatingTotalPressure | carriesSyringePressure | carriesPlenumPressure
-                                        | carriesJumpCyclic,
+                                        | carriesJumpCyclic | carriesKinematicPressure,
                                         startTimeValue);
             return buildField<scalar>(pFd, fvp, nC);
         }();
@@ -707,7 +708,8 @@ int main(int argc, char** argv)
         // it carries nutkRoughWallFunction's history too (applyNutkRoughWall), so selectNutWall takes that one
         TurbulenceFields tf;
         {
-            WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough);
+            WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough
+                                            | carriesWallBlending);
             tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U,
                                       "gpuSimpleFoam", true, /*copiedKMaintained=*/true);
         }
@@ -1559,7 +1561,25 @@ int main(int argc, char** argv)
                 const bool velNutWall = ctl.sa || ctl.nutWall != NutWall::Nutk;
                 const std::vector<scalar> saNutWall = velNutWall ? solver.nutWall() : std::vector<scalar>();
                 const std::vector<scalar>* nwb = velNutWall ? &saNutWall : nullptr;
-                const ForceResult F = wallForces(U, p, solver.k(), ctl.nu, m, g, fvp, walls, 1.0, 0.0, vector{0,0,0}, wCmu, wKappa, wE, nwb);
+                // the k-based wall nut under the walls' own blender, as the device closure ran it (selectNutWall,
+                // turbulence_setup.cuh): without it a `blending binomial` case printed forces from the stepwise nut
+                const ForceResult F = wallForces(U,
+                                                 p,
+                                                 solver.k(),
+                                                 ctl.nu,
+                                                 m,
+                                                 g,
+                                                 fvp,
+                                                 walls,
+                                                 1.0,
+                                                 0.0,
+                                                 vector{0,0,0},
+                                                 wCmu,
+                                                 wKappa,
+                                                 wE,
+                                                 nwb,
+                                                 nullptr,
+                                                 ctl.nutBlend);
                 std::printf("forces (walls, rhoInf=1):  pressure=(%.5e %.5e %.5e)  viscous=(%.5e %.5e %.5e)  total=(%.5e %.5e %.5e)\n",
                             F.pressure.x, F.pressure.y, F.pressure.z, F.viscous.x, F.viscous.y, F.viscous.z, F.total().x, F.total().y, F.total().z);
 

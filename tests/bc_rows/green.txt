@@ -12,7 +12,9 @@ interFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 9.418e-10 (nut in
 interFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
 interFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 9.418e-10 (nut internal)
 interFoam/atmEpsilonWallFunction	job 6800861 on f2183bd5: gate 3.324e-10 (U outlet)
+interFoam/atmEpsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 2.731e-10 (U outlet), restart 2.820e-10
 interFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 1.032e-09 (nut internal)
+interFoam/atmNutUWallFunction-boundNut	job 6836959 on 69e491a7: gate 9.574e-10 (nut internal), restart 1.713e-09
 interFoam/atmNutWallFunction	job 6740512 on c95406fe: gate 8.939e-10 (nut internal)
 interFoam/atmNutkWallFunction	job 6737824 on b3bbe180: gate 8.940e-10 (nut internal)
 interFoam/atmNutkWallFunction-boundNut	job 6737824 on b3bbe180: gate 8.786e-10 (nut internal), restart 1.269e-09
@@ -33,11 +35,18 @@ interFoam/directionMixed-outlet	job 6746091 on f73ba727: gate 5.309e-10 (U inter
 interFoam/dynamicAlphaContactAngle	job 6793774 on d0a1464f: gate 7.653e-10 (U outlet) (worst of 4 arms), restart 5.467e-10
 interFoam/empty	job 6737824 on b3bbe180: gate 3.253e-10 (U outlet)
 interFoam/epsilonWallFunction	job 6737824 on b3bbe180: gate 3.326e-10 (U outlet)
+interFoam/epsilonWallFunction-blending	job 6836959 on 69e491a7: gate 2.786e-10 (U outlet) (worst of 4 arms), restart 2.815e-10
+interFoam/epsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 2.669e-10 (U outlet), restart 2.705e-10
 interFoam/exprFixedValue	job 6793774 on d0a1464f: gate 3.343e-10 (U internal) (worst of 2 arms), restart 6.367e-10
 interFoam/exprMixed	job 6793774 on d0a1464f: gate 4.551e-10 (U internal) (worst of 5 arms), restart 1.107e-09
+interFoam/exprMixed-emptyExpr	job 6836959 on 69e491a7: gate 4.551e-10 (U internal) (worst of 2 arms)
 interFoam/extrapolatedCalculated	job 6737824 on b3bbe180: gate 8.798e-10 (nut internal)
 interFoam/fan	job 6746091 on f73ba727: gate 9.911e-11 (U outlet), restart 1.227e-10
+interFoam/fan-modes	job 6836959 on 69e491a7: gate 1.201e-10 (U outlet) (worst of 2 arms), restart 1.136e-10
+interFoam/fan-nonDimensional	job 6836959 on 69e491a7: gate 1.201e-10 (U outlet) (worst of 3 arms), restart 1.136e-10
 interFoam/fanPressure	job 6737824 on b3bbe180: gate 2.024e-10 (U internal)
+interFoam/fanPressure-in	job 6836959 on 69e491a7: gate 6.501e-10 (U outlet)
+interFoam/fanPressure-nonDimensional	job 6836959 on 69e491a7: gate 2.024e-10 (U internal) (worst of 2 arms)
 interFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 3.305e-10 (U outlet), restart 2.750e-10
 interFoam/fixedGradient	job 6737824 on b3bbe180: gate 4.909e-10 (U top)
 interFoam/fixedInternalValue	job 6740512 on c95406fe: gate 8.798e-10 (nut internal)
@@ -83,16 +92,22 @@ interFoam/nutUBlendedWallFunction	job 6740512 on c95406fe: gate 8.803e-10 (nut i
 interFoam/nutURoughWallFunction	job 6740512 on c95406fe: gate 8.823e-10 (nut internal)
 interFoam/nutUSpaldingWallFunction	job 6740512 on c95406fe: gate 8.802e-10 (nut internal), restart 1.268e-09
 interFoam/nutUWallFunction	job 6740512 on c95406fe: gate 8.804e-10 (nut internal)
+interFoam/nutUWallFunction-blending	job 6836959 on 69e491a7: gate 9.930e-10 (nut internal) (worst of 5 arms), restart 1.749e-09
 interFoam/nutkRoughWallFunction	job 6740512 on c95406fe: gate 8.804e-10 (nut internal), restart 1.269e-09
 interFoam/nutkWallFunction	job 6737824 on b3bbe180: gate 8.799e-10 (nut internal)
+interFoam/nutkWallFunction-blending	job 6836959 on 69e491a7: gate 9.896e-10 (nut internal) (worst of 5 arms), restart 1.747e-09
 interFoam/omegaWallFunction	job 6737824 on b3bbe180: gate 8.799e-10 (nut internal)
+interFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 9.869e-10 (nut internal) (worst of 5 arms), restart 1.746e-09
 interFoam/oscillatingDisplacement	job 6783729 on c42c7be6: gate 9.055e-13 (Uf internal), restart 6.397e-13
 interFoam/outletInlet	job 6737824 on b3bbe180: gate 5.442e-10 (U internal)
 interFoam/outletMappedUniformInlet	job 6824070 on 56ad3eaa: gate 9.189e-10 (U outlet), restart 7.904e-10
 interFoam/partialSlip	job 6737824 on b3bbe180: gate 3.229e-10 (U outlet)
+interFoam/permeableAlphaPressureInletOutletVelocity-alpha	job 6836959 on 69e491a7: gate 2.103e-10 (U internal)
 interFoam/phaseHydrostaticPressure	job 6793774 on d0a1464f: gate 5.346e-10 (U internal), restart 8.744e-10
 interFoam/plenumPressure	job 6737824 on b3bbe180: gate 3.005e-10 (U outlet), restart 3.123e-10
+interFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 3.164e-10 (U outlet), restart 3.332e-10
 interFoam/porousBafflePressure	job 6737824 on b3bbe180: gate 2.897e-10 (U outlet), restart 2.275e-10
+interFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 2.733e-10 (U outlet), restart 2.383e-10
 interFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 2.075e-10 (U outlet)
 interFoam/pressureDirectedInletVelocity	job 6737824 on b3bbe180: gate 1.794e-10 (U outlet)
 interFoam/pressureInletOutletParSlipVelocity	job 6800861 on f2183bd5: gate 2.724e-10 (U internal)
@@ -113,7 +128,9 @@ interFoam/slip	job 6737824 on b3bbe180: gate 3.221e-10 (U outlet)
 interFoam/solidBodyMotionDisplacement	job 6783729 on c42c7be6: gate 3.156e-12 (U internal), restart 3.679e-12 (worst of 6 arms)
 interFoam/surfaceDisplacement	job 6824070 on 56ad3eaa: gate 6.631e-09 (Uf top) (worst of 4 arms), restart 6.630e-09
 interFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 1.796e-10 (U outlet)
+interFoam/surfaceSlipDisplacement	job 6836959 on 69e491a7: gate 1.031e-12 (Uf internal) (worst of 4 arms), restart 8.956e-13
 interFoam/swirlFanVelocity	job 6808693 on c501a1ee: gate 2.628e-09 (nut outlet)
+interFoam/swirlFanVelocity-useRealRadius	job 6836959 on 69e491a7: gate 2.627e-09 (nut outlet)
 interFoam/swirlFlowRateInletVelocity	job 6737824 on b3bbe180: gate 2.901e-10 (U outlet)
 interFoam/swirlInletVelocity	job 6737824 on b3bbe180: gate 3.270e-10 (U outlet)
 interFoam/symmetry	job 6737824 on b3bbe180: gate 3.221e-10 (U outlet)
@@ -157,7 +174,9 @@ pimpleFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 3.613e-12 (p int
 pimpleFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 3.613e-12 (p internal)
 pimpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 3.613e-12 (p internal)
 pimpleFoam/atmEpsilonWallFunction	job 6798080 on a8454e6a: gate 4.574e-12 (p internal)
+pimpleFoam/atmEpsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 1.770e-11 (p internal), restart 1.770e-11
 pimpleFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 1.905e-11 (p internal)
+pimpleFoam/atmNutUWallFunction-boundNut	job 6836959 on 69e491a7: gate 2.988e-12 (p internal), restart 2.988e-12
 pimpleFoam/atmNutWallFunction	job 6740512 on c95406fe: gate 6.114e-12 (p internal)
 pimpleFoam/atmNutkWallFunction	job 6737824 on b3bbe180: gate 9.348e-10 (p internal)
 pimpleFoam/atmNutkWallFunction-boundNut	job 6737824 on b3bbe180: gate 1.018e-11 (p internal), restart 1.018e-11
@@ -175,11 +194,19 @@ pimpleFoam/directionMixed	job 6746091 on f73ba727: gate 1.767e-12 (p internal)
 pimpleFoam/directionMixed-outlet	job 6746091 on f73ba727: gate 3.474e-12 (p internal)
 pimpleFoam/empty	job 6737824 on b3bbe180: gate 1.698e-11 (p internal)
 pimpleFoam/epsilonWallFunction	job 6737824 on b3bbe180: gate 2.431e-12 (p internal)
+pimpleFoam/epsilonWallFunction-blending	job 6836959 on 69e491a7: gate 7.782e-12 (p internal) (worst of 4 arms), restart 7.782e-12
+pimpleFoam/epsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 9.712e-12 (p internal), restart 9.712e-12
 pimpleFoam/exprFixedValue	job 6740512 on c95406fe: gate 4.972e-12 (p internal), restart 3.429e-12
 pimpleFoam/exprMixed	job 6740512 on c95406fe: gate 1.617e-11 (p internal), restart 1.617e-11
+pimpleFoam/exprMixed-emptyExpr	job 6836959 on 69e491a7: gate 1.617e-11 (p internal) (worst of 2 arms)
 pimpleFoam/extrapolatedCalculated	job 6737824 on b3bbe180: gate 1.757e-11 (p internal)
 pimpleFoam/fan	job 6746091 on f73ba727: gate 2.999e-12 (nut internal), restart 5.665e-12
+pimpleFoam/fan-modes	job 6836959 on 69e491a7: gate 3.072e-12 (nut internal) (worst of 2 arms), restart 6.657e-12
+pimpleFoam/fan-nonDimensional	job 6836959 on 69e491a7: gate 3.071e-12 (nut internal) (worst of 3 arms), restart 6.657e-12
 pimpleFoam/fanPressure	job 6737824 on b3bbe180: gate 4.371e-13 (p internal)
+pimpleFoam/fanPressure-in	job 6836959 on 69e491a7: gate 9.562e-13 (p internal)
+pimpleFoam/fanPressure-inflow	job 6836959 on 69e491a7: gate 4.821e-12 (p internal)
+pimpleFoam/fanPressure-nonDimensional	job 6836959 on 69e491a7: gate 4.871e-12 (p internal)
 pimpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 3.457e-12 (p bottom), restart 3.457e-12
 pimpleFoam/fixedFluxPressure	job 6737824 on b3bbe180: gate 1.962e-11 (p internal), restart 1.962e-11
 pimpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 1.102e-11 (p internal)
@@ -217,15 +244,20 @@ pimpleFoam/nutLowReWallFunction	job 6737824 on b3bbe180: gate 1.018e-11 (p inter
 pimpleFoam/nutTabulatedWallFunction	job 6798080 on a8454e6a: gate 2.442e-12 (p internal)
 pimpleFoam/nutURoughWallFunction	job 6740512 on c95406fe: gate 3.514e-12 (p internal)
 pimpleFoam/nutUWallFunction	job 6737824 on b3bbe180: gate 4.424e-12 (p internal)
+pimpleFoam/nutUWallFunction-blending	job 6836959 on 69e491a7: gate 2.915e-11 (p internal) (worst of 5 arms), restart 2.915e-11
 pimpleFoam/nutkRoughWallFunction	job 6798080 on a8454e6a: gate 7.018e-12 (p internal), restart 7.018e-12
 pimpleFoam/nutkWallFunction	job 6737824 on b3bbe180: gate 1.698e-11 (p internal)
+pimpleFoam/nutkWallFunction-blending	job 6836959 on 69e491a7: gate 2.006e-11 (p internal) (worst of 5 arms), restart 2.006e-11
 pimpleFoam/omegaWallFunction	job 6737824 on b3bbe180: gate 1.698e-11 (p internal)
+pimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 2.079e-11 (p internal) (worst of 5 arms), restart 2.079e-11
 pimpleFoam/oscillatingVelocity	job 6783729 on c42c7be6: gate 1.292e-11 (p internal), restart 1.292e-11
 pimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 1.827e-11 (p internal), restart 1.827e-11
 pimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 3.258e-12 (p internal)
 pimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 9.153e-12 (p internal)
 pimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 9.423e-12 (p internal), restart 9.428e-12
+pimpleFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 1.405e-12 (p internal), restart 1.414e-12
 pimpleFoam/porousBafflePressure	job 6746091 on f73ba727: gate 3.091e-12 (nut internal), restart 2.838e-12
+pimpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 3.072e-12 (nut internal), restart 2.910e-12
 pimpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 1.628e-12 (p internal)
 pimpleFoam/pressureDirectedInletVelocity	job 6737824 on b3bbe180: gate 2.470e-12 (nut inlet)
 pimpleFoam/pressureInletOutletParSlipVelocity	job 6737824 on b3bbe180: gate 1.620e-11 (p internal)
@@ -242,6 +274,7 @@ pimpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 1.968e-11 (p internal)
 pimpleFoam/slip	job 6737824 on b3bbe180: gate 9.945e-12 (p internal)
 pimpleFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 1.968e-11 (p internal)
 pimpleFoam/swirlFanVelocity	job 6808693 on c501a1ee: gate 4.381e-12 (nut internal)
+pimpleFoam/swirlFanVelocity-useRealRadius	job 6836959 on 69e491a7: gate 3.924e-12 (nut outlet)
 pimpleFoam/swirlFlowRateInletVelocity	job 6737824 on b3bbe180: gate 3.439e-11 (p internal)
 pimpleFoam/swirlInletVelocity	job 6737824 on b3bbe180: gate 7.303e-12 (p internal)
 pimpleFoam/symmetry	job 6737824 on b3bbe180: gate 8.298e-12 (p internal)
@@ -251,6 +284,7 @@ pimpleFoam/timeVaryingMappedFixedValue	job 6748860 on 89097929: gate 1.450e-11 (
 pimpleFoam/timeVaryingMappedFixedValue_variants	job 6785876 on 1dc54735: gate 1.793e-11 (p internal) (worst of 2 arms), restart 1.830e-11
 pimpleFoam/timeVaryingUniformFixedValue	job 6783729 on c42c7be6: gate 8.242e-12 (p internal), restart 8.050e-12
 pimpleFoam/totalPressure	job 6737824 on b3bbe180: gate 4.125e-12 (p internal)
+pimpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 3.626e-12 (p internal)
 pimpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.337e-12 (p internal)
 pimpleFoam/turbulentDFSEMInlet	job 6824070 on 56ad3eaa: gate 1.029e-10 (p internal), restart 1.073e-10
 pimpleFoam/turbulentDigitalFilterInlet	job 6824070 on 56ad3eaa: gate 1.688e-11 (p internal) (worst of 3 arms), restart 3.647e-12
@@ -274,8 +308,10 @@ rhoCentralFoam/atmBoundaryLayerInletK	job 6788949 on 7b0709d1: gate 8.356e-12 (p
 rhoCentralFoam/atmBoundaryLayerInletOmega	job 6788949 on 7b0709d1: gate 8.356e-12 (p internal)
 rhoCentralFoam/atmBoundaryLayerInletVelocity	job 6788949 on 7b0709d1: gate 8.356e-12 (p internal)
 rhoCentralFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 6.305e-13 (alphat top)
+rhoCentralFoam/atmNutUWallFunction-boundNut	job 6836959 on 69e491a7: gate 7.752e-13 (omega top), restart 7.738e-13
 rhoCentralFoam/atmNutWallFunction	job 6740512 on c95406fe: gate 5.111e-12 (alphat top)
 rhoCentralFoam/atmNutkWallFunction	job 6824070 on 56ad3eaa: gate 4.256e-12 (alphat top) (worst of 2 arms)
+rhoCentralFoam/atmNutkWallFunction-boundNut-sheared	job 6836959 on 69e491a7: gate 4.690e-13 (alphat internal), restart 4.710e-13
 rhoCentralFoam/atmOmegaWallFunction	job 6824070 on 56ad3eaa: gate 5.886e-11 (p internal)
 rhoCentralFoam/calculated	job 6737824 on b3bbe180: gate 1.271e-11 (p internal)
 rhoCentralFoam/codedFixedValue	job 6793774 on d0a1464f: gate 2.640e-12 (p internal) (worst of 3 arms), restart 2.277e-12
@@ -286,7 +322,10 @@ rhoCentralFoam/compressible-alphatWallFunction-Prt	job 6826694 on 08e80fbc: gate
 rhoCentralFoam/compressible-thermalBaffle1D<hConstSolidThermoPhysics>	job 6826694 on 08e80fbc: gate 4.126e-13 (p internal) (worst of 2 arms), restart 4.126e-13
 rhoCentralFoam/compressible-thermalBaffle1D<hPowerSolidThermoPhysics>	job 6826694 on 08e80fbc: gate 8.784e-14 (p internal) (worst of 2 arms)
 rhoCentralFoam/compressible-turbulentTemperatureCoupledBaffleMixed	job 6826694 on 08e80fbc: gate 1.511e-13 (p internal)
+rhoCentralFoam/compressible-turbulentTemperatureCoupledBaffleMixed-kappaFunction	job 6836959 on 69e491a7: gate 4.089e-13 (p internal)
+rhoCentralFoam/compressible-turbulentTemperatureCoupledBaffleMixed-kappaLookup	job 6836959 on 69e491a7: gate 5.418e-14 (p internal)
 rhoCentralFoam/compressible-turbulentTemperatureRadCoupledMixed	job 6826694 on 08e80fbc: gate 2.372e-13 (p internal) (worst of 2 arms)
+rhoCentralFoam/compressible-turbulentTemperatureRadCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 4.134e-13 (p internal) (worst of 2 arms)
 rhoCentralFoam/convectiveHeatTransfer	job 6824070 on 56ad3eaa: gate 9.669e-12 (p internal)
 rhoCentralFoam/copiedFixedValue	job 6824070 on 56ad3eaa: gate 1.177e-11 (p internal)
 rhoCentralFoam/cyclic	job 6826694 on 08e80fbc: gate 8.638e-15 (p internal)
@@ -299,11 +338,17 @@ rhoCentralFoam/directionMixed	job 6746091 on f73ba727: gate 3.960e-13 (p interna
 rhoCentralFoam/empty	job 6737824 on b3bbe180: gate 1.818e-13 (p internal)
 rhoCentralFoam/exprFixedValue	job 6793774 on d0a1464f: gate 1.807e-13 (p internal) (worst of 2 arms), restart 1.823e-13
 rhoCentralFoam/exprMixed	job 6793774 on d0a1464f: gate 1.838e-13 (p internal) (worst of 5 arms), restart 1.840e-13
+rhoCentralFoam/exprMixed-emptyExpr	job 6836959 on 69e491a7: gate 1.827e-13 (p internal) (worst of 2 arms)
 rhoCentralFoam/externalWallHeatFluxTemperature	job 6783729 on c42c7be6: gate 6.096e-13 (p internal)
 rhoCentralFoam/externalWallHeatFluxTemperature-kappaFunction	job 6783729 on c42c7be6: gate 3.242e-13 (p internal)
+rhoCentralFoam/externalWallHeatFluxTemperature-kappaLookup	job 6836959 on 69e491a7: gate 2.763e-13 (p internal)
 rhoCentralFoam/externalWallHeatFluxTemperature-modes	job 6783729 on c42c7be6: gate 9.906e-13 (p internal) (worst of 4 arms)
 rhoCentralFoam/extrapolatedCalculated	job 6824070 on 56ad3eaa: gate 3.411e-11 (p internal)
+rhoCentralFoam/fan	job 6836959 on 69e491a7: gate 9.513e-14 (p internal) (worst of 3 arms), restart 9.575e-14
 rhoCentralFoam/fanPressure	job 6798080 on a8454e6a: gate 3.822e-14 (p internal)
+rhoCentralFoam/fanPressure-in	job 6836959 on 69e491a7: gate 8.185e-14 (p internal)
+rhoCentralFoam/fanPressure-nonDimensional	job 6836959 on 69e491a7: gate 3.800e-14 (p internal)
+rhoCentralFoam/fanPressure-psi	job 6836959 on 69e491a7: gate 3.750e-14 (p internal) (worst of 2 arms)
 rhoCentralFoam/fixedGradient	job 6737824 on b3bbe180: gate 1.806e-13 (p internal)
 rhoCentralFoam/fixedInternalValue	job 6740512 on c95406fe: gate 3.191e-11 (k top)
 rhoCentralFoam/fixedJump	job 6824070 on 56ad3eaa: gate 9.268e-14 (p internal), restart 9.357e-14
@@ -324,6 +369,7 @@ rhoCentralFoam/freestream	job 6737824 on b3bbe180: gate 2.859e-14 (p internal)
 rhoCentralFoam/freestreamPressure	job 6737824 on b3bbe180: gate 3.753e-14 (p internal)
 rhoCentralFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 3.753e-14 (p internal)
 rhoCentralFoam/humidityTemperatureCoupledMixed	job 6826694 on 08e80fbc: gate 9.402e-13 (p internal) (worst of 2 arms)
+rhoCentralFoam/humidityTemperatureCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 4.090e-13 (p internal)
 rhoCentralFoam/inletOutletTotalTemperature	job 6783729 on c42c7be6: gate 7.168e-14 (p internal)
 rhoCentralFoam/kLowReWallFunction	job 6824070 on 56ad3eaa: gate 5.649e-12 (p internal)
 rhoCentralFoam/kqRWallFunction	job 6737824 on b3bbe180: gate 1.271e-11 (p internal)
@@ -337,7 +383,9 @@ rhoCentralFoam/mappedMixed	job 6808693 on c501a1ee: gate 4.786e-14 (p internal) 
 rhoCentralFoam/mappedMixedField	job 6808693 on c501a1ee: gate 4.786e-14 (p internal) (worst of 2 arms), restart 4.815e-14
 rhoCentralFoam/mappedVelocityFlux	job 6808693 on c501a1ee: gate 3.605e-14 (p internal), restart 3.604e-14
 rhoCentralFoam/matchedFlowRateOutletVelocity	job 6798080 on a8454e6a: gate 1.786e-13 (p internal)
+rhoCentralFoam/matchedFlowRateOutletVelocity-volumetric	job 6836959 on 69e491a7: gate 8.117e-15 (p internal)
 rhoCentralFoam/maxwellSlipU	job 6737824 on b3bbe180: gate 3.019e-15 (p internal)
+rhoCentralFoam/maxwellSlipU-variants	job 6836959 on 69e491a7: gate 3.027e-15 (p internal) (worst of 2 arms)
 rhoCentralFoam/mixed	job 6737824 on b3bbe180: gate 1.595e-13 (p internal)
 rhoCentralFoam/movingWallVelocity	job 6737824 on b3bbe180: gate 3.543e-14 (p internal)
 rhoCentralFoam/noSlip	job 6737824 on b3bbe180: gate 1.818e-13 (p internal)
@@ -348,9 +396,12 @@ rhoCentralFoam/nutUBlendedWallFunction	job 6740512 on c95406fe: gate 9.600e-12 (
 rhoCentralFoam/nutURoughWallFunction	job 6740512 on c95406fe: gate 7.080e-12 (p internal)
 rhoCentralFoam/nutUSpaldingWallFunction	job 6740512 on c95406fe: gate 9.472e-11 (k bottom), restart 9.471e-11
 rhoCentralFoam/nutUWallFunction	job 6740512 on c95406fe: gate 1.226e-11 (p internal)
+rhoCentralFoam/nutUWallFunction-blending	job 6836959 on 69e491a7: gate 1.835e-12 (p internal) (worst of 5 arms), restart 1.835e-12
 rhoCentralFoam/nutkRoughWallFunction	job 6740512 on c95406fe: gate 8.032e-12 (k top), restart 8.032e-12
 rhoCentralFoam/nutkWallFunction	job 6737824 on b3bbe180: gate 1.271e-11 (p internal)
+rhoCentralFoam/nutkWallFunction-blending	job 6836959 on 69e491a7: gate 1.835e-12 (p internal) (worst of 5 arms), restart 1.835e-12
 rhoCentralFoam/omegaWallFunction	job 6737824 on b3bbe180: gate 1.271e-11 (p internal)
+rhoCentralFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 5.226e-12 (omega bottom) (worst of 5 arms), restart 5.227e-12
 rhoCentralFoam/oscillatingVelocity	job 6783729 on c42c7be6: gate 2.048e-13 (p internal), restart 2.056e-13
 rhoCentralFoam/outletInlet-supersonic	job 6740512 on c95406fe: gate 1.827e-13 (p internal), restart 1.822e-13
 rhoCentralFoam/outletMachNumberPressure	job 6824070 on 56ad3eaa: gate 2.571e-13 (p internal) (worst of 2 arms), restart 2.576e-13
@@ -359,6 +410,7 @@ rhoCentralFoam/outletMappedUniformInletHeatAddition	job 6808693 on c501a1ee: gat
 rhoCentralFoam/partialSlip	job 6798080 on a8454e6a: gate 9.302e-14 (p internal) (worst of 2 arms)
 rhoCentralFoam/permeableAlphaPressureInletOutletVelocity	job 6793774 on d0a1464f: gate 2.992e-13 (p internal)
 rhoCentralFoam/plenumPressure	job 6737824 on b3bbe180: gate 1.240e-13 (p internal), restart 1.245e-13
+rhoCentralFoam/porousBafflePressure	job 6836959 on 69e491a7: gate 9.750e-14 (p internal) (worst of 2 arms), restart 9.585e-14
 rhoCentralFoam/pressureDirectedInletOutletVelocity	job 6798080 on a8454e6a: gate 2.411e-11 (p internal)
 rhoCentralFoam/pressureDirectedInletVelocity	job 6798080 on a8454e6a: gate 2.411e-11 (p internal)
 rhoCentralFoam/pressureInletOutletParSlipVelocity	job 6824070 on 56ad3eaa: gate 6.263e-14 (p internal)
@@ -375,6 +427,7 @@ rhoCentralFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 4.663e-14 (p inter
 rhoCentralFoam/slip	job 6737824 on b3bbe180: gate 1.042e-13 (p internal)
 rhoCentralFoam/supersonicFreestream	job 6824070 on 56ad3eaa: gate 1.174e-13 (p internal)
 rhoCentralFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 7.644e-14 (p internal)
+rhoCentralFoam/swirlFanVelocity	job 6836959 on 69e491a7: gate 1.269e-13 (p internal) (worst of 2 arms), restart 1.271e-13
 rhoCentralFoam/swirlFlowRateInletVelocity	job 6798080 on a8454e6a: gate 1.882e-13 (p internal)
 rhoCentralFoam/swirlInletVelocity	job 6798080 on a8454e6a: gate 1.208e-11 (p internal)
 rhoCentralFoam/symmetry	job 6737824 on b3bbe180: gate 9.863e-14 (p internal)
@@ -411,7 +464,9 @@ rhoSimpleFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 2.111e-12 (p 
 rhoSimpleFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
 rhoSimpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 2.111e-12 (p internal)
 rhoSimpleFoam/atmEpsilonWallFunction	job 6798080 on a8454e6a: gate 2.992e-12 (p internal)
+rhoSimpleFoam/atmEpsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 5.216e-13 (epsilon internal), restart 4.615e-13
 rhoSimpleFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 2.979e-12 (p internal)
+rhoSimpleFoam/atmNutUWallFunction-boundNut	job 6836959 on 69e491a7: gate 4.580e-13 (k bottom), restart 4.831e-13
 rhoSimpleFoam/atmNutWallFunction	job 6740512 on c95406fe: gate 2.978e-12 (p internal)
 rhoSimpleFoam/atmNutkWallFunction	job 6737824 on b3bbe180: gate 2.978e-12 (p internal)
 rhoSimpleFoam/atmNutkWallFunction-boundNut	job 6737824 on b3bbe180: gate 2.880e-12 (p internal), restart 8.282e-11
@@ -424,7 +479,10 @@ rhoSimpleFoam/compressible-alphatWallFunction-Prt	job 6826694 on 08e80fbc: gate 
 rhoSimpleFoam/compressible-thermalBaffle1D<hConstSolidThermoPhysics>	job 6808693 on c501a1ee: gate 2.804e-13 (k bottom) (worst of 2 arms), restart 3.389e-13
 rhoSimpleFoam/compressible-thermalBaffle1D<hPowerSolidThermoPhysics>	job 6808693 on c501a1ee: gate 3.955e-13 (k bottom) (worst of 2 arms)
 rhoSimpleFoam/compressible-turbulentTemperatureCoupledBaffleMixed	job 6808693 on c501a1ee: gate 2.128e-13 (k bottom) (worst of 2 arms)
+rhoSimpleFoam/compressible-turbulentTemperatureCoupledBaffleMixed-kappaFunction	job 6836959 on 69e491a7: gate 1.991e-13 (k bottom)
+rhoSimpleFoam/compressible-turbulentTemperatureCoupledBaffleMixed-kappaLookup	job 6836959 on 69e491a7: gate 3.162e-13 (k bottom)
 rhoSimpleFoam/compressible-turbulentTemperatureRadCoupledMixed	job 6808693 on c501a1ee: gate 2.173e-13 (k bottom) (worst of 2 arms)
+rhoSimpleFoam/compressible-turbulentTemperatureRadCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 3.021e-13 (k plate_master) (worst of 2 arms)
 rhoSimpleFoam/convectiveHeatTransfer	job 6824070 on 56ad3eaa: gate 2.336e-13 (alphat top)
 rhoSimpleFoam/copiedFixedValue	job 6746091 on f73ba727: gate 2.893e-12 (p internal)
 rhoSimpleFoam/cyclic	job 6737824 on b3bbe180: gate 1.481e-12 (U inlet)
@@ -437,14 +495,23 @@ rhoSimpleFoam/directionMixed	job 6746091 on f73ba727: gate 2.898e-12 (p internal
 rhoSimpleFoam/directionMixed-outlet	job 6746091 on f73ba727: gate 2.817e-12 (p internal)
 rhoSimpleFoam/empty	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
 rhoSimpleFoam/epsilonWallFunction	job 6737824 on b3bbe180: gate 2.750e-12 (p internal)
+rhoSimpleFoam/epsilonWallFunction-blending	job 6836959 on 69e491a7: gate 5.823e-13 (epsilon top) (worst of 4 arms), restart 4.832e-13
+rhoSimpleFoam/epsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 5.965e-13 (epsilon internal), restart 6.230e-13
 rhoSimpleFoam/exprFixedValue	job 6740512 on c95406fe: gate 2.908e-12 (p internal), restart 8.307e-11
 rhoSimpleFoam/exprMixed	job 6740512 on c95406fe: gate 2.902e-12 (p internal), restart 8.441e-11
+rhoSimpleFoam/exprMixed-emptyExpr	job 6836959 on 69e491a7: gate 1.656e-13 (omega internal) (worst of 2 arms)
 rhoSimpleFoam/externalWallHeatFluxTemperature-flux	job 6783729 on c42c7be6: gate 2.897e-12 (p internal)
 rhoSimpleFoam/externalWallHeatFluxTemperature-kappaFunction	job 6783729 on c42c7be6: gate 2.876e-12 (p internal)
+rhoSimpleFoam/externalWallHeatFluxTemperature-kappaLookup	job 6836959 on 69e491a7: gate 1.293e-13 (k internal)
 rhoSimpleFoam/externalWallHeatFluxTemperature-modes	job 6783729 on c42c7be6: gate 2.897e-12 (p internal) (worst of 4 arms)
 rhoSimpleFoam/extrapolatedCalculated	job 6737824 on b3bbe180: gate 2.914e-12 (p internal)
 rhoSimpleFoam/fan	job 6800861 on f2183bd5: gate 4.349e-12 (nut outlet), restart 4.135e-12
+rhoSimpleFoam/fan-modes	job 6836959 on 69e491a7: gate 4.167e-12 (nut outlet) (worst of 2 arms), restart 3.284e-12
+rhoSimpleFoam/fan-nonDimensional	job 6836959 on 69e491a7: gate 4.167e-12 (nut outlet) (worst of 3 arms), restart 3.284e-12
 rhoSimpleFoam/fanPressure	job 6824070 on 56ad3eaa: gate 2.066e-13 (k top)
+rhoSimpleFoam/fanPressure-in	job 6836959 on 69e491a7: gate 7.657e-13 (U outlet)
+rhoSimpleFoam/fanPressure-nonDimensional	job 6836959 on 69e491a7: gate 2.066e-13 (k top)
+rhoSimpleFoam/fanPressure-psi	job 6836959 on 69e491a7: gate 2.204e-12 (alphat internal) (worst of 2 arms)
 rhoSimpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 2.919e-12 (p bottom), restart 8.517e-11
 rhoSimpleFoam/fixedFluxPressure	job 6737824 on b3bbe180: gate 7.265e-09 (U internal), restart 7.435e-09
 rhoSimpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 2.921e-12 (p internal)
@@ -469,6 +536,7 @@ rhoSimpleFoam/freestream	job 6737824 on b3bbe180: gate 2.756e-12 (p internal)
 rhoSimpleFoam/freestreamPressure	job 6737824 on b3bbe180: gate 2.193e-12 (k internal)
 rhoSimpleFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 2.191e-12 (k internal)
 rhoSimpleFoam/humidityTemperatureCoupledMixed	job 6808693 on c501a1ee: gate 2.342e-13 (k plate_master) (worst of 2 arms)
+rhoSimpleFoam/humidityTemperatureCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 1.991e-13 (k bottom)
 rhoSimpleFoam/inletOutletTotalTemperature	job 6783729 on c42c7be6: gate 2.858e-12 (p internal)
 rhoSimpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 2.837e-12 (p internal)
 rhoSimpleFoam/kqRWallFunction	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
@@ -495,9 +563,12 @@ rhoSimpleFoam/nutUBlendedWallFunction	job 6740512 on c95406fe: gate 2.889e-12 (p
 rhoSimpleFoam/nutURoughWallFunction	job 6740512 on c95406fe: gate 2.873e-12 (p internal)
 rhoSimpleFoam/nutUSpaldingWallFunction	job 6740512 on c95406fe: gate 2.844e-12 (p internal), restart 9.458e-11
 rhoSimpleFoam/nutUWallFunction	job 6737824 on b3bbe180: gate 2.886e-12 (p internal)
+rhoSimpleFoam/nutUWallFunction-blending	job 6836959 on 69e491a7: gate 1.160e-12 (nut inlet) (worst of 5 arms), restart 4.931e-13
 rhoSimpleFoam/nutkRoughWallFunction	job 6798080 on a8454e6a: gate 2.850e-12 (p internal), restart 1.152e-10
 rhoSimpleFoam/nutkWallFunction	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
+rhoSimpleFoam/nutkWallFunction-blending	job 6836959 on 69e491a7: gate 4.804e-13 (k bottom) (worst of 5 arms), restart 4.335e-13
 rhoSimpleFoam/omegaWallFunction	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
+rhoSimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 6.742e-13 (k bottom) (worst of 5 arms), restart 1.612e-09
 rhoSimpleFoam/outletInlet	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
 rhoSimpleFoam/outletMachNumberPressure	job 6824070 on 56ad3eaa: gate 2.235e-13 (nut internal) (worst of 2 arms), restart 2.347e-13
 rhoSimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 4.292e-12 (U inlet), restart 2.571e-11
@@ -506,6 +577,7 @@ rhoSimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 2.892e-12 (p internal)
 rhoSimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 8.915e-11 (alphat internal)
 rhoSimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 2.035e-12 (nut inlet), restart 6.949e-11
 rhoSimpleFoam/porousBafflePressure	job 6800861 on f2183bd5: gate 4.209e-12 (nut outlet), restart 4.526e-12
+rhoSimpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 5.488e-12 (nut outlet), restart 4.412e-12
 rhoSimpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 2.885e-12 (p internal)
 rhoSimpleFoam/pressureDirectedInletVelocity	job 6737824 on b3bbe180: gate 2.951e-12 (p internal)
 rhoSimpleFoam/pressureInletOutletParSlipVelocity	job 6737824 on b3bbe180: gate 2.694e-12 (p inlet)
@@ -525,6 +597,7 @@ rhoSimpleFoam/smoluchowskiJumpT	job 6783729 on c42c7be6: gate 2.858e-12 (p inter
 rhoSimpleFoam/supersonicFreestream	job 6824070 on 56ad3eaa: gate 1.346e-13 (k internal)
 rhoSimpleFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 2.757e-12 (p internal)
 rhoSimpleFoam/swirlFanVelocity	job 6824070 on 56ad3eaa: gate 6.368e-12 (alphat outlet)
+rhoSimpleFoam/swirlFanVelocity-useRealRadius	job 6836959 on 69e491a7: gate 5.680e-12 (alphat outlet)
 rhoSimpleFoam/swirlFlowRateInletVelocity	job 6737824 on b3bbe180: gate 1.905e-12 (nut inlet)
 rhoSimpleFoam/swirlInletVelocity	job 6737824 on b3bbe180: gate 2.764e-12 (p internal)
 rhoSimpleFoam/symmetry	job 6737824 on b3bbe180: gate 2.941e-12 (p internal)
@@ -563,7 +636,9 @@ simpleFoam/atmBoundaryLayerInletK	job 6737824 on b3bbe180: gate 2.383e-12 (p int
 simpleFoam/atmBoundaryLayerInletOmega	job 6737824 on b3bbe180: gate 2.383e-12 (p internal)
 simpleFoam/atmBoundaryLayerInletVelocity	job 6737824 on b3bbe180: gate 2.383e-12 (p internal)
 simpleFoam/atmEpsilonWallFunction	job 6798080 on a8454e6a: gate 2.209e-11 (p internal)
+simpleFoam/atmEpsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 2.630e-12 (p internal), restart 2.630e-12
 simpleFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 1.035e-12 (p internal)
+simpleFoam/atmNutUWallFunction-boundNut	job 6836959 on 69e491a7: gate 1.231e-11 (p internal), restart 1.231e-11
 simpleFoam/atmNutWallFunction	job 6740512 on c95406fe: gate 3.204e-12 (p internal)
 simpleFoam/atmNutkWallFunction	job 6737824 on b3bbe180: gate 7.666e-10 (p internal)
 simpleFoam/atmNutkWallFunction-boundNut	job 6737824 on b3bbe180: gate 4.193e-11 (p internal), restart 4.193e-11
@@ -582,11 +657,19 @@ simpleFoam/directionMixed	job 6746091 on f73ba727: gate 9.358e-12 (p internal)
 simpleFoam/directionMixed-outlet	job 6746091 on f73ba727: gate 1.881e-12 (p internal)
 simpleFoam/empty	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/epsilonWallFunction	job 6737824 on b3bbe180: gate 1.259e-11 (p internal)
+simpleFoam/epsilonWallFunction-blending	job 6836959 on 69e491a7: gate 8.732e-12 (p internal) (worst of 4 arms), restart 8.732e-12
+simpleFoam/epsilonWallFunction-lowReCorrection	job 6836959 on 69e491a7: gate 8.229e-12 (p internal), restart 8.229e-12
 simpleFoam/exprFixedValue	job 6740512 on c95406fe: gate 2.510e-12 (p internal), restart 2.510e-12
 simpleFoam/exprMixed	job 6740512 on c95406fe: gate 1.346e-11 (p internal), restart 1.346e-11
+simpleFoam/exprMixed-emptyExpr	job 6836959 on 69e491a7: gate 2.946e-12 (p internal) (worst of 2 arms)
 simpleFoam/extrapolatedCalculated	job 6737824 on b3bbe180: gate 7.581e-12 (p internal)
 simpleFoam/fan	job 6746091 on f73ba727: gate 5.429e-12 (p baffle_slave), restart 5.069e-12
+simpleFoam/fan-modes	job 6836959 on 69e491a7: gate 8.599e-12 (p baffle_slave) (worst of 2 arms), restart 3.460e-12
+simpleFoam/fan-nonDimensional	job 6836959 on 69e491a7: gate 8.528e-12 (p baffle_slave) (worst of 3 arms), restart 3.470e-12
 simpleFoam/fanPressure	job 6746091 on f73ba727: gate 6.342e-14 (p internal)
+simpleFoam/fanPressure-in	job 6836959 on 69e491a7: gate 3.399e-13 (p internal)
+simpleFoam/fanPressure-inflow	job 6836959 on 69e491a7: gate 4.047e-12 (p internal)
+simpleFoam/fanPressure-nonDimensional	job 6836959 on 69e491a7: gate 4.036e-12 (p internal)
 simpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 1.704e-12 (p bottom), restart 1.704e-12
 simpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 1.517e-11 (p internal)
 simpleFoam/fixedInternalValue	job 6740512 on c95406fe: gate 8.029e-12 (p internal)
@@ -626,15 +709,20 @@ simpleFoam/nutTabulatedWallFunction	job 6798080 on a8454e6a: gate 1.247e-11 (p i
 simpleFoam/nutUBlendedWallFunction	job 6737824 on b3bbe180: gate 1.270e-11 (p internal)
 simpleFoam/nutURoughWallFunction	job 6740512 on c95406fe: gate 7.335e-12 (p internal)
 simpleFoam/nutUWallFunction	job 6737824 on b3bbe180: gate 1.256e-11 (p internal)
+simpleFoam/nutUWallFunction-blending	job 6836959 on 69e491a7: gate 1.026e-11 (p internal) (worst of 5 arms), restart 1.026e-11
 simpleFoam/nutkRoughWallFunction	job 6798080 on a8454e6a: gate 2.710e-12 (p internal), restart 2.710e-12
 simpleFoam/nutkWallFunction	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
+simpleFoam/nutkWallFunction-blending	job 6836959 on 69e491a7: gate 7.411e-12 (p internal) (worst of 5 arms), restart 7.411e-12
 simpleFoam/omegaWallFunction	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
+simpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 5.451e-12 (p internal) (worst of 5 arms), restart 5.451e-12
 simpleFoam/outletInlet	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 2.919e-11 (p internal), restart 2.919e-11
 simpleFoam/partialSlip	job 6737824 on b3bbe180: gate 8.144e-12 (p internal)
 simpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 3.251e-09 (U internal)
 simpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 1.576e-11 (p internal), restart 1.578e-11
+simpleFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 1.141e-11 (p internal), restart 1.141e-11
 simpleFoam/porousBafflePressure	job 6746091 on f73ba727: gate 6.712e-11 (k internal), restart 9.899e-11
+simpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 6.733e-12 (nut outlet), restart 3.085e-12
 simpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 2.879e-12 (p internal)
 simpleFoam/pressureDirectedInletVelocity	job 6737824 on b3bbe180: gate 4.182e-12 (p internal)
 simpleFoam/pressureInletOutletParSlipVelocity	job 6737824 on b3bbe180: gate 1.441e-11 (p internal)
@@ -650,6 +738,7 @@ simpleFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 3.441e-12 (p inter
 simpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 2.157e-12 (p internal)
 simpleFoam/slip	job 6737824 on b3bbe180: gate 4.983e-12 (p internal)
 simpleFoam/swirlFanVelocity	job 6808693 on c501a1ee: gate 1.021e-11 (p internal)
+simpleFoam/swirlFanVelocity-useRealRadius	job 6836959 on 69e491a7: gate 8.192e-12 (p baffle_slave)
 simpleFoam/swirlFlowRateInletVelocity	job 6737824 on b3bbe180: gate 4.848e-12 (p internal)
 simpleFoam/swirlInletVelocity	job 6737824 on b3bbe180: gate 8.126e-12 (p internal)
 simpleFoam/symmetry	job 6737824 on b3bbe180: gate 4.980e-12 (p internal)
@@ -657,6 +746,7 @@ simpleFoam/symmetryPlane	job 6737824 on b3bbe180: gate 4.980e-12 (p internal)
 simpleFoam/syringePressure	job 6737824 on b3bbe180: gate 2.419e-11 (p internal), restart 2.415e-11
 simpleFoam/timeVaryingMappedFixedValue	job 6748860 on 89097929: gate 1.438e-11 (p internal), restart 1.438e-11
 simpleFoam/timeVaryingMappedFixedValue_variants	job 6785876 on 1dc54735: gate 2.529e-11 (p internal) (worst of 2 arms), restart 2.529e-11
+simpleFoam/totalPressure-psi-kinematic	job 6836959 on 69e491a7: gate 4.293e-12 (p internal)
 simpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.009e-12 (p internal)
 simpleFoam/turbulentDFSEMInlet	job 6788949 on 7b0709d1: gate 7.913e-12 (p internal), restart 2.658e-11
 simpleFoam/turbulentDigitalFilterInlet	job 6788949 on 7b0709d1: gate 7.933e-12 (p internal) (worst of 3 arms), restart 1.269e-11

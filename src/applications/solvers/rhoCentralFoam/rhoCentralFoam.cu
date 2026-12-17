@@ -309,6 +309,68 @@ JumpEntries tJumpEntries(const Case& cs, const State& s)
     return out;
 }
 
+// swirlFanVelocity on U and fan on p across a cyclic (Case::swirls, Case::pairFans), as their write()s write them
+// (swirlFanVelocityFvPatchField.C:253-282, fanFvPatchField.C:197-210, both over fixedJumpFvPatchField.C:243-271): the
+// owner's jump, and each side's value as the step's last evaluate left it. U's the U solve's correctBoundaryConditions()
+// (:240): w*U_own + (1 - w)*(U_nbr -+ jump) (coupledFvPatchField.C:134-150, jumpCyclicFvPatchField.C:93-129) on the
+// cells as written; p's :287's (the arm's). Per patch name, (value, jump), the jump empty on the neighbour side; and
+// the swirl owner's own entries (swirlFanWriteTail) into uTail
+struct SwirlFanEntries
+{
+    std::map<std::string, std::pair<std::vector<vector>, std::vector<vector>>> U;
+    std::map<std::string, std::pair<std::vector<scalar>, std::vector<scalar>>> p;
+};
+SwirlFanEntries swirlFanEntries(const Case& cs, const State& s, int precision, std::map<std::string, std::string>& uTail)
+{
+    SwirlFanEntries out;
+    const auto pairOf = [&](label patch) -> const CyclicInterface&
+    {
+        for (const CyclicInterface& c : cs.pairs)
+        {
+            if (c.patch == patch)
+            {
+                return c;
+            }
+        }
+        throw std::runtime_error("brae rhoCentralFoam: patch '" + cs.patches[patch].name + "' is not in the pair.");
+    };
+    if (s.swirlJump.size() == cs.swirls.size())
+    {
+        for (std::size_t k = 0; k < cs.swirls.size(); ++k)
+        {
+            const Case::SwirlFan& w = cs.swirls[k];
+            const CyclicInterface& co = pairOf(w.patch);
+            const CyclicInterface& cn = pairOf(w.nbrPatch);
+            const std::vector<vector>& J = s.swirlJump[k];
+            const std::size_t n = co.faceCells.size();
+            std::vector<vector> vo(n);
+            std::vector<vector> vn(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const vector& Uo = s.U[static_cast<std::size_t>(co.faceCells[i])];
+                const vector& Un = s.U[static_cast<std::size_t>(cn.faceCells[i])];
+                const scalar wo = co.weights[i];
+                const scalar wn = cn.weights[i];
+                vo[i] = wo*Uo + (scalar(1) - wo)*(Un - J[i]);
+                vn[i] = wn*Un + (scalar(1) - wn)*(Uo + J[i]);
+            }
+            out.U[cs.patches[w.patch].name] = {vo, J};
+            out.U[cs.patches[w.nbrPatch].name] = {vn, {}};
+            uTail[cs.patches[w.patch].name] += swirlFanWriteTail(s.swirlSpec[k], precision);
+        }
+    }
+    if (s.fanJumpP.size() == cs.pairFans.size())
+    {
+        for (std::size_t k = 0; k < cs.pairFans.size(); ++k)
+        {
+            const Case::PairFan& f = cs.pairFans[k];
+            out.p[cs.patches[f.patch].name] = {s.fanPOwn[k], s.fanJumpP[k]};
+            out.p[cs.patches[f.nbrPatch].name] = {s.fanPNbr[k], {}};
+        }
+    }
+    return out;
+}
+
 void writeTime(const Case& cs, const State& s, const RunClock& clock, bool uniformTime,
                const std::vector<scalar>* rDeltaT = nullptr, const Arm::TurbulenceOut* turb = nullptr,
                const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr,
@@ -338,11 +400,14 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
     }
     const AmiValues ami = amiPatchValues(cs, s);
     const bool hasAmi = !ami.p.empty();
+    // ...and a swirlFanVelocity pair's U and a fan pair's p (swirlFanEntries)
+    const SwirlFanEntries fans = swirlFanEntries(cs, s, prec, uExtra);
     writeVolField(src + "U", out + "/U", s.U, cs.patches, prec, s.UB, nullptr, uExtra.empty() ? nullptr : &uExtra,
-                  nullptr, nullptr, hasAmi ? &ami.U : nullptr);
+                  nullptr, fans.U.empty() ? nullptr : &fans.U, hasAmi ? &ami.U : nullptr);
     // ...p with the state syringePressure and plenumPressure carry (Arm::pressureFamilyEntries)
     writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB, nullptr,
-                  pExtra && !pExtra->empty() ? pExtra : nullptr, nullptr, nullptr, hasAmi ? &ami.p : nullptr);
+                  pExtra && !pExtra->empty() ? pExtra : nullptr, nullptr, fans.p.empty() ? nullptr : &fans.p,
+                  hasAmi ? &ami.p : nullptr);
     const JumpEntries tJumps = tJumpEntries(cs, s);
     writeVolField(src + "T", out + "/T", s.T, cs.patches, prec, s.TB, nullptr, tExtra.empty() ? nullptr : &tExtra,
                   nullptr, tJumps.empty() ? nullptr : &tJumps, hasAmi ? &ami.T : nullptr);

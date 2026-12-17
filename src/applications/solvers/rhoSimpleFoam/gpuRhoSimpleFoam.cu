@@ -1044,7 +1044,8 @@ int main(int argc, char** argv)
         // it carries nutkRoughWallFunction's history too (applyNutkRoughWall), so selectNutWall takes that one
         if (ctl.turbulent)
         {
-            WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough);
+            WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough
+                                            | carriesWallBlending);
             tf = readTurbulenceFields(t0, fvp, nC, ctl, second, U, perStepGuard ? frozenWho : nullptr,
                                       !codedUnwired, /*copiedKMaintained=*/true);
         }

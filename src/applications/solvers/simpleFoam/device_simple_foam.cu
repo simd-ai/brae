@@ -4447,7 +4447,8 @@ SimplecSnGrad simplecSnGrad(
                 deviceBoundaryNutU(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu,
                                    ctl_.keCoeffs.kappa, ctl_.keCoeffs.E, dnutBndWall_,
                                    compressible_ ? &nuWallBnd_ : nullptr,
-                                   nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                                   nutBndFile_.size() ? &nutBndFile_ : nullptr,
+                                   ctl_.nutBlend);
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
@@ -4536,7 +4537,8 @@ SimplecSnGrad simplecSnGrad(
                                   compressible_ ? &nuWallBnd_ : nullptr,
                                   keNut ? &nutCalcMask_ : nullptr,
                                   keNut ? &kB : nullptr,
-                                  keNut ? &eB : nullptr);
+                                  keNut ? &eB : nullptr,
+                                  ctl_.nutBlend);
                 // SST: the 'calculated' patches carry a1*k_b/max(a1*om_b, b1*F2_b*sqrt(S2_b)) -- a different
                 // expression from kEpsilon's, needing boundary F2 and S2. Overwrites those faces only.
                 if (hasNutCalc_ && ctl_.sst)
@@ -4747,6 +4749,10 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         fillAtmWallZ0(wall_, fvp_, ctl_.turbWallPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : ctl_.atmWallZ0);
+        // each wall's epsilon (omega) blender and lowReCorrection, per face (fillWallBlend): the kernels took
+        // omegaWallFunction's binomial and epsilonWallFunction's stepwise on every face, and one lowReCorrection for every
+        // wall, on when any epsilon patch set it
+        fillWallBlend(wall_, fvp_, ctl_.turbWallPatch, ctl_.turbWallOmega, ctl_.turbWallBlend, ctl_.turbWallLowRe);
         static const bool modelWide = std::getenv("BRAE_CONTROL_EPS_WALL_COEFFS_MODEL") != nullptr;
         if (modelWide)
         {
@@ -5365,11 +5371,14 @@ SimplecSnGrad simplecSnGrad(
                     : std::string("The density must be specified when using a volumetric flux."))
                     + " (plenumPressureFvPatchScalarField.C:213-243)");
             }
+            // CONTROL BRAE_CONTROL_PLENUM_RHO_ONE=1: the volumetric flux weighted by 1, not by `rho` (unit VTP)
+            static const bool rhoOne = std::getenv("BRAE_CONTROL_PLENUM_RHO_ONE") != nullptr;
+            const scalar rho = rhoOne ? scalar(1) : e.st.rho;
             scalar sum = 0;
             for (label i = 0; i < e.count; ++i)
             {
                 const std::size_t f = static_cast<std::size_t>(e.start + i);
-                sum += compressible_ ? phi[f] : e.st.rho*phi[f];
+                sum += compressible_ ? phi[f] : rho*phi[f];
             }
             const scalar plenumPressure = e.st.advance(pfTimeIndex_, pfDeltaT_, -sum);
             for (label i = 0; i < e.count; ++i)
@@ -5490,7 +5499,24 @@ SimplecSnGrad simplecSnGrad(
                         sum += rhoh.empty() ? phih[f] : phih[f]/rhoh[f];
                     }
                 }
-                const scalar v = e.p0 - e.dir * e.dp(std::max(e.dir * sum, scalar(0)));
+                // fanPressureFvPatchScalarField.C:184-218: nonDimensional scales the rate before the curve and the
+                // rise after it, rpm and dm at the step's time (FanNonDimensional)
+                scalar volFlowRate = e.dir * sum;
+                scalar rpm = 0;
+                scalar meanDiam = 0;
+                const bool scaled = e.nonDimensional && !FanNonDimensional::unscaled();
+                if (scaled)
+                {
+                    rpm = e.nd.rpm.value(time_);
+                    meanDiam = e.nd.dm.value(time_);
+                    volFlowRate = 120.0*volFlowRate/FanNonDimensional::stabilised(rpm, meanDiam);
+                }
+                scalar pdFan = e.dp(std::max(volFlowRate, scalar(0)));
+                if (scaled)
+                {
+                    pdFan = FanNonDimensional::rise(pdFan, rpm, meanDiam);
+                }
+                const scalar v = e.p0 - e.dir * pdFan;
                 for (label i = 0; i < e.count; ++i)
                 {
                     const label f = e.start + i;
@@ -16328,9 +16354,11 @@ SimplecSnGrad simplecSnGrad(
         {
             rhoCells = th_.rho.host();
         }
-        for (const FanPair& f : fanPairs_)
+        for (FanPair& f : fanPairs_)
         {
             std::vector<scalar> phip(phiCyc.begin() + f.ownStart, phiCyc.begin() + f.ownStart + f.n);
+            // mode nonDimensional reads rpm and dm at the step's time (fanFvPatchFields.C:125-126)
+            f.curve.setTime(time_);
             // fixedJump: held from construction; uniformJump and porousBafflePressure: their own rule (jumpPairJump)
             if (!f.isFan && f.spec.kind == JumpCyclicSpec::Kind::Fixed)
             {
@@ -16377,41 +16405,16 @@ SimplecSnGrad simplecSnGrad(
             std::fill(J.begin(), J.end(), v);
             return J;
         }
-        // porousBafflePressureFvPatchField.C:137-180: Un = phi_p/magSf, divided by rho_p under a mass flux (:141-144), its
-        // patch average under uniformJump (gAverage, the plain mean of the faces' values), and a kinematic p takes the jump
-        // as it is while a p in Pa takes it times rho_p (:174-180). nu_p is the constant laminar nu, mu_b/rho_p under the
-        // mass flux (setCompressible refuses a Sutherland mu). sign() is OpenFOAM's, +1 at zero
+        // porousBafflePressureFvPatchField.C:137-180, the shared law (porousBafflePressureJump): a kinematic p takes the
+        // jump as it is, rhoSimpleFoam's p in Pa under its mass flux times rho_p (:174-180). nu_p is the constant laminar
+        // nu, mu_b/rho_p under the mass flux (setCompressible refuses a Sutherland mu)
         const bool massFlux = !rhoB.empty();
-        std::vector<scalar> Un(n);
+        std::vector<scalar> nu(n);
         for (std::size_t i = 0; i < n; ++i)
         {
-            Un[i] = phip[i]/pp.magSf[i];
-            if (massFlux)
-            {
-                Un[i] /= rhoB[i];
-            }
+            nu[i] = massFlux ? tc_.mu0/rhoB[i] : ctl_.nu;
         }
-        if (f.spec.uniformJump && n > 0)
-        {
-            scalar sum = 0;
-            for (std::size_t i = 0; i < n; ++i)
-            {
-                sum += Un[i];
-            }
-            std::fill(Un.begin(), Un.end(), sum/static_cast<scalar>(n));
-        }
-        for (std::size_t i = 0; i < n; ++i)
-        {
-            const scalar magUn = std::fabs(Un[i]);
-            const scalar sgn = (Un[i] >= scalar(0)) ? scalar(1) : scalar(-1);
-            const scalar nu = massFlux ? tc_.mu0/rhoB[i] : ctl_.nu;
-            J[i] = -sgn*(f.spec.D*nu + f.spec.I*scalar(0.5)*magUn)*magUn*f.spec.length;
-            if (massFlux)
-            {
-                J[i] *= rhoB[i];
-            }
-        }
-        return J;
+        return porousBafflePressureJump(f.spec, pp, phip, rhoB, nu, massFlux, massFlux);
     }
 
     std::vector<scalar> DeviceSimpleSolver::jumpPairRho(

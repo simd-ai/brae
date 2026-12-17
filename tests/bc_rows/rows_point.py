@@ -230,7 +230,56 @@ def b_solid_body_motion_displacement(fx, base):
              'tilt { solidBodyMotionFunction rotatingMotion; rotatingMotionCoeffs { origin (0 0 0); axis (0 0 1); '
              'omega -0.1; } }')):
         arms.append(paddle_arm(name, sbm(function, right), sbm(function, wrong)))
-    return arms, tank()
+    # SDA (SDA.C:79-118): sway, heave and roll about x, of which the channel's x-y plane takes the sway alone (heave and
+    # roll move points along the empty z). lamda 2 runs the coefficients' rescaling (:131-139); dTp is not zero, as
+    # the roll phase divides by dTp/dTi (:88). Wrong: the sway's amplitude negated. MEASURED (local OpenFOAM v2412):
+    # premise 2.000e+00 (meshPhi bottom); OpenFOAM against itself with swayA moved by 1e-12 (relative) 1.1e-12, and
+    # swayA 0.0044 (nearby) 1.0e-01 from this arm
+    sda = ('CofG (0 0 0); lamda 2; rollAmax 0; rollAmin 0; heaveA 0; swayA %r; Q 1; Tp 0.5; Tpn 0.5; dTi 1; dTp 0.1;')
+    arms.append(paddle_arm('SDA', sbm('SDA', sda % 0.004), sbm('SDA', sda % -0.004)))
+    # tabulated6DoFMotion (tabulated6DoFMotion.C:76-129): a table of translation and rotation (degrees, XYZ order)
+    # against time, spline-interpolated (the default, :155-160), its times spanning the run; the paddle slides along x
+    # and turns about z at its foot. Wrong: the table's values negated. MEASURED: premise 5.576e+00 (Uf internal);
+    # OpenFOAM against itself with the 0.1 s translation moved by 1e-12 (relative) 1.8e-12, and 10 % larger (nearby)
+    # 4.5e-02 from this arm. drivenLinearMotion, the one function left out, is refused by name
+    # (solid_body_motion_function_cpp.cu): its displacement is a registry field something else drives
+    tab = ('CofG (0 0 0); timeDataFileName "$FOAM_CASE/constant/%s";')
+    arms.append(paddle_arm('tabulated6DoF', sbm('tabulated6DoFMotion', tab % 'motion6DoF.dat'),
+                           sbm('tabulated6DoFMotion', tab % 'motion6DoF_wrong.dat')))
+    # the table as the tutorial interFoam/laminar/oscillatingBox/constant/6DoF.dat writes it: no count
+    # (ListIO.C:290-294 reads the list from its `(`) and an entry commented out. Wrong: that entry read, as a reader
+    # taking the comment for data would. MEASURED (local OpenFOAM v2412): premise 3.219e-01 (Uf internal); OpenFOAM
+    # against itself with the 0.1 s translation moved by 1e-12 (relative) 1.8e-12, and 10 % larger (nearby) 4.5e-02
+    # from this arm
+    arms.append(paddle_arm('tabulated6DoF_countless', sbm('tabulated6DoFMotion', tab % 'motion6DoF_countless.dat'),
+                           sbm('tabulated6DoFMotion', tab % 'motion6DoF_countless_wrong.dat')))
+    return arms, tank({'motion6DoF.dat': six_dof_table(1), 'motion6DoF_wrong.dat': six_dof_table(-1),
+                       'motion6DoF_countless.dat': six_dof_table_countless(True),
+                       'motion6DoF_countless_wrong.dat': six_dof_table_countless(False)})
+
+
+def six_dof_table(sign):
+    """tabulated6DoFMotion's file: a List<Tuple2<scalar, Vector2D<vector>>> (tabulated6DoFMotion.C:158-174) headed
+    by its count, as the tutorials' (interFoam/laminar/sloshingTank3D6DoF/constant/6DoF.dat), x translation and z
+    rotation in degrees at each time, the last time past the run's end (0.2 s) as the table must hold the time
+    (:76-95). OpenFOAM reads the list without its count too (ListIO.C:290-294), which brae refused before Arrhenius
+    6831725 showed it and reads now (six_dof_table_countless, the arm tabulated6DoF_countless)"""
+    rows_ = ((0.0, 0.0, 0.0), (0.05, 0.002, 0.3), (0.1, 0.006, 0.8), (0.15, 0.008, 1.0), (0.2, 0.007, 0.9),
+             (0.25, 0.004, 0.5))
+    return ('%d\n(\n' % len(rows_) + ''.join('    (%r ((%r 0 0) (0 0 %r)))\n' % (t, sign * x, sign * r)
+                                             for t, x, r in rows_) + ')\n')
+
+
+def six_dof_table_countless(commented):
+    """six_dof_table(1)'s entries without the count, with one more entry between 0.1 and 0.15 s commented out by `//`
+    (commented True) or read (False), as oscillatingBox/constant/6DoF.dat comments entries out"""
+    rows_ = ((0.0, 0.0, 0.0), (0.05, 0.002, 0.3), (0.1, 0.006, 0.8), (0.12, 0.012, 2.0), (0.15, 0.008, 1.0),
+             (0.2, 0.007, 0.9), (0.25, 0.004, 0.5))
+    lines = []
+    for t, x, r in rows_:
+        mark = '//' if (commented and t == 0.12) else ''
+        lines.append('    %s(%r ((%r 0 0) (0 0 %r)))\n' % (mark, t, x, r))
+    return '(\n' + ''.join(lines) + ')\n'
 
 
 def wave_maker(motion, extra=''):
@@ -359,6 +408,86 @@ def b_surface_displacement(fx, base):
         paddle_arm('wedgePlane',
                    surface_displacement(PLANE_TILTED_Z, 'fixedNormal', 'projectDirection (1 0 0); wedgePlane 2;'),
                    surface_displacement(PLANE_TILTED_Z, 'fixedNormal', 'projectDirection (1 0 0);'))], tank()
+
+
+def surface_slip(plane, mode, extra=''):
+    """a surfaceSlipDisplacement entry on the floor: the plane (a searchable surface's dictionary body), the projectMode
+    and what follows it. No `value`: the condition is a pointPatchField, not a fixedValue (its .H:74-76)"""
+    return ('type surfaceSlipDisplacement; geometry { floor { %s } } projectMode %s; %s' % (plane, mode, extra))
+
+
+def floor_file(floor):
+    """the paddle tank's pointDisplacement with the paddle oscillating and `floor` on the bottom"""
+    osc = 'type oscillatingDisplacement; amplitude (%r 0 0); omega %r; value uniform (0 0 0);' % (AMP, OMEGA)
+    return point_field('pointVectorField', 'pointDisplacement', '[0 1 0 0 0 0 0]', ZERO_V, [
+        ('inlet', osc),
+        ('outlet', 'type fixedValue; value uniform (0 0 0);'),
+        ('top', 'type zeroGradient;'),
+        ('bottom', floor),
+        ('frontAndBack', 'type empty;')])
+
+
+def floor_arm(name, floor, wrong):
+    """the condition on the bottom (the floor), its arm's field cellDisplacement: the point patch writes no `value`
+    (pointPatchField::write, :475-501) and the cell field's slip writes one (surfaceSlipDisplacementFvPatchField.H:
+    137-142), so the restart's check of the written patch reads the cell field"""
+    a = rows.arm(name, 'cellDisplacement', 'bottom', TANK, [])
+    a['internal'] = {'U': 'uniform (0 0 0)'}
+    a['system'] = {'../0/pointDisplacement': floor_file(floor)}
+    a['wrong_system'] = {'../0/pointDisplacement': floor_file(wrong)}
+    return a
+
+
+# the plane y + 0.2 z = 0.009 just above and below the floor, tilted across the empty direction: the floor's front
+# corners (z = 0) lie 9 mm under it and its back corners (z = 0.05) 1 mm over it, at every x, so the projection moves
+# them up on one side and down on the other, and the rays one way miss where the other way hits
+PLANE_FLOOR = ('type searchablePlane; planeType pointAndNormal; '
+               'pointAndNormalDict { point (0 0.009 0); normal (0 1 0.2); }')
+PLANE_FLOOR_EQUATION = ('type searchablePlane; planeType planeEquation; '
+                        'planeEquationDict { a 0; b 1; c 0.2; d -0.009; }')
+PLANE_FLOOR_EMBEDDED = ('type searchablePlane; planeType embeddedPoints; '
+                        'embeddedPointsDict { point1 (0 0.009 0); point2 (1 0.009 0); point3 (0 0.004 0.025); }')
+
+
+def b_surface_slip_displacement(fx, base):
+    """surfaceSlipDisplacement: the floor's points, as the point field holds them, projected onto the searchable
+    surfaces of `geometry` by projectMode and written into the point field (surfaceSlipDisplacementPointPatchVectorField
+    .C:53-296, 441-472); the cell field's patch is a slip (cellMotionBoundaryTypes, fvMotionSolverTemplates.C:36-67).
+    The projection is surfaceDisplacement's, but it reaches the mesh only through the cellMotion patches that share the
+    floor's points: displacementLaplacian projects in solve() (:345), the paddle's and the outlet's face averages read
+    the projected corners (:349), and curPoints does not project again (pointPatchField.C:300-310), so the floor's own
+    points take the interpolated slip values. MEASURED with OpenFOAM v2412 on this tank: the floor never leaves y = 0
+    (largest |dy| of its points at step 20: 0), and the paddle's first cellMotion face holds y 1.9e-03 from its corner.
+    Here a plane tilted across the empty direction, read in three planeTypes; the paddle oscillates. One arm per
+    projectMode and one with wedgePlane, each with its own wrong form (OpenFOAM against the wrong form at step 20):
+      nearest      the nearest point on the plane; wrong: a plain slip, no projection: 9.046e-02 (U internal)
+      pointNormal  both ways along the floor's point normals; wrong: nearest, along the plane's normal:
+                   1.447e-02 (cellDisplacement outlet)
+      fixedNormal  both ways along projectDirection (0.3 1 0); wrong: pointNormal: 9.795e-02 (U internal)
+      wedgePlane   fixedNormal along y with z (the empty direction) knocked out and put back; wrong: wedgePlane dropped,
+                   the front and back corners hitting the tilted plane at different heights: 9.407e-02 (cellDisplacement
+                   outlet)
+    OpenFOAM against itself with the plane moved by 1e-12 (relative): 1.0e-12, 1.4e-12, 1.4e-12, 1.1e-12 in the four
+    arms, so no point sits on a knife edge (SMALL's on-the-surface test, the rays' ends). A nearby plane: its tilt
+    0.2 -> 0.22 (nearest, fixedNormal; pointNormal its third point 0.5 mm lower) 9.9e-03, 1.7e-02, 9.7e-03; under
+    wedgePlane the tilt across z moves nothing (6.1e-13: it is knocked out, as it should be), and the plane 0.5 mm
+    higher 9.4e-03 (local premise, OpenFOAM v2412).
+    restart: the condition keeps nothing of its own; the point field and the cell field are written and read back, and
+    the slip's value is evaluated again from the read cells on the start mesh (basicSymmetryFvPatchField.C:58-68): both
+    codes restart half way"""
+    return [
+        floor_arm('nearest',
+                  surface_slip(PLANE_FLOOR, 'nearest'),
+                  'type slip;'),
+        floor_arm('pointNormal',
+                  surface_slip(PLANE_FLOOR_EMBEDDED, 'pointNormal'),
+                  surface_slip(PLANE_FLOOR_EMBEDDED, 'nearest')),
+        floor_arm('fixedNormal',
+                  surface_slip(PLANE_FLOOR_EQUATION, 'fixedNormal', 'projectDirection (0.3 1 0);'),
+                  surface_slip(PLANE_FLOOR_EQUATION, 'pointNormal')),
+        floor_arm('wedgePlane',
+                  surface_slip(PLANE_FLOOR, 'fixedNormal', 'projectDirection (0 1 0); wedgePlane 2;'),
+                  surface_slip(PLANE_FLOOR, 'fixedNormal', 'projectDirection (0 1 0);'))], tank()
 
 
 def b_lumped_point_displacement(fx, base):
@@ -515,8 +644,12 @@ TYPES = {
     'edgeSlipDisplacement': ('lam', b_edge_slip_displacement, 'interFoam', False),
     'pointAttraction': ('lam', b_point_attraction, 'interFoam', False),
     'surfaceDisplacement': ('lam', b_surface_displacement, 'interFoam', True),
+    'surfaceSlipDisplacement': ('lam', b_surface_slip_displacement, 'interFoam', True),
     'lumpedPointDisplacement': ('lam', b_lumped_point_displacement, 'interFoam', False),
-    'uniformInterpolatedDisplacement': ('lam', b_uniform_interpolated_displacement, 'interFoam', False),
+    # restart: the samples' times are listed and their interpolation weights taken at the time of the first update
+    # (uniformInterpolatedDisplacementPointPatchVectorField.C:122-160), from the case's time directories as they then
+    # stand, so a restart lists them again from its own write
+    'uniformInterpolatedDisplacement': ('lam', b_uniform_interpolated_displacement, 'interFoam', True),
     'timeVaryingUniformFixedValue': ('lam', b_time_varying_uniform_fixed_value, 'interFoam pimpleFoam rhoCentralFoam',
                                      True),
     'zeroFixedValue': ('lam', b_zero_fixed_value, 'interFoam pimpleFoam rhoCentralFoam', False),
@@ -571,4 +704,11 @@ CASE_SOLVER = {
     'interFoam/uniformInterpolatedDisplacement': (
         'BRAE_PRESSURE_CASE_SOLVER',
         _why('4.05e-9 (6778495)', '2.4e-10 (6778496)')),
+    # the paddle of oscillatingDisplacement's row, whose default-path figure (2.67e-8, Uf top) this row's repeats
+    'interFoam/surfaceSlipDisplacement': (
+        'BRAE_PRESSURE_CASE_SOLVER',
+        'default path 2.65e-8 to 2.88e-8 (Uf top; the floor within 3.3e-10), restarts the same (Arrhenius 6825619): '
+        'brae\'s AMG-PCG and the case\'s PCG/DIC stop at different iterates of the same p_rgh and pcorr systems and the '
+        'free surface over the moving wall carries the difference into Uf; with the case\'s solver 7.2e-13 to '
+        '1.03e-12, restarts 7.9e-13 to 9.0e-13 (Arrhenius 6826243)'),
 }

@@ -80,6 +80,11 @@ struct Case
     // default entry off such a patch; any = some nut patch is one
     std::vector<NutWallLawCase> nutLaw;
     bool                anyNutLaw = false;
+    // nutkWallFunction / nutUWallFunction's blender and exponent per boundary face (-1 off such a patch); any = some face
+    // runs a blender other than their default, stepwise
+    std::vector<label>  nutBlend;
+    std::vector<scalar> nutBlendN;
+    bool                anyNutBlend = false;
     // nutkRoughWallFunction: Ks, Cs and pow025(Cmu) per boundary face, zero off such a patch; any = some nut patch is one.
     // Its limiter's history is the wall nut as correctNut is entered (KOmegaSSTInput::nutBndFace)
     std::vector<scalar> roughKs;

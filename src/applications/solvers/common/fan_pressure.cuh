@@ -77,6 +77,59 @@ inline std::vector<std::pair<scalar, scalar>> parseFanTableTokens(const std::vec
     return out;
 }
 
+// A fan's Function1<scalar> of time from its patch dictionary (Function1<scalar>::New, Function1New.C): a bare value,
+// `constant <v>`, an inline `table [N]((x y) ...)` or `polynomial [N]((c e) ...)`; required (no default). Any other form
+// (a dictionary, a file, another type) is refused by name. `tokens` keeps the entry as read, for the writer
+inline Function1 readFanFunction1(
+    const FoamDict& b,
+    const std::string& key,
+    const std::string& who,
+    std::vector<std::string>& tokens)
+{
+    const std::vector<std::string>* v = b.find(key);
+    if (!v || v->empty())
+    {
+        if (b.subDict(key))
+        {
+            throw std::runtime_error(who + "`" + key + "` is a dictionary; brae reads a Function1 of time as `constant "
+                                     "<v>`, a bare value, an inline table or a polynomial.");
+        }
+        throw std::runtime_error(who + "Required entry '" + key + "' missing (Function1<scalar>::New).");
+    }
+    tokens = *v;
+    std::size_t used = 0;
+    const std::string& w0 = v->front();
+    if (v->size() == 1 || (v->size() == 2 && w0 == "constant"))
+    {
+        const std::string& num = v->back();
+        scalar x = 0;
+        try
+        {
+            x = std::stod(num, &used);
+        }
+        catch (const std::exception&)
+        {
+            used = 0;
+        }
+        if (used != num.size() || used == 0)
+        {
+            throw std::runtime_error(who + "`" + key + "` holds `" + num + "`, which is not a number; brae reads a "
+                                     "Function1 of time as `constant <v>`, a bare value, an inline table or a "
+                                     "polynomial.");
+        }
+        return Function1::constant(x);
+    }
+    if (w0 == "table" || w0 == "polynomial")
+    {
+        std::vector<std::string> t = *v;
+        t.front() = "table";
+        std::vector<std::pair<scalar, scalar>> pts = parseFanTableTokens(t);
+        return w0 == "table" ? Function1::table(std::move(pts)) : Function1::polynomial(std::move(pts));
+    }
+    throw std::runtime_error(who + "`" + key + " " + w0 + " ...` is a Function1 brae does not read here; it reads "
+                             "`constant <v>`, a bare value, an inline table or a polynomial.");
+}
+
 // One entry per patch whose p field says `type fanPressure`. timeDir is the directory the p field was
 // read from, so a restart picks up the same boundary specification the run is actually using.
 inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
@@ -118,11 +171,28 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has direction '" + dirw
                                          + "'; OpenFOAM allows only `in` or `out`.");
             e.dir = (dirw == "out") ? scalar(1) : scalar(-1);   // OF: 2*ffd - 1, ffdIn = 0
-            if (b->wordOr("nonDimensional", "false") == "true")
-                throw std::runtime_error(
-                    "brae: fanPressure on patch " + fp.name + " is nonDimensional, which rescales the curve "
-                    "by rpm and mean diameter (fanPressureFvPatchScalarField.C). Not implemented; the "
-                    "dimensional form is.");
+            // nonDimensional is a bool read through Switch (getOrDefault, fanPressureFvPatchScalarField.C:92): `on`,
+            // `yes`, `y`, `t`, `1` and `any` switch it on as `true` does. Only the literal `true` was refused here, so
+            // the other spellings ran the dimensional curve with rpm and dm unread (WP0 audit, 2026-12-14)
+            bool nonDimensional = false;
+            try
+            {
+                nonDimensional = ofSwitchToken(b->wordOr("nonDimensional", "false"), "nonDimensional");
+            }
+            catch (const std::exception& x)
+            {
+                throw std::runtime_error("brae: fanPressure on patch " + fp.name + ": " + x.what()
+                                         + " (fanPressureFvPatchScalarField.C:92).");
+            }
+            // ...and with it rpm and dm, Function1s of time (fanPressureFvPatchScalarField.C:109-113), which rescale the
+            // flow rate and the curve's rise (:184-212, FanNonDimensional; unit VTP)
+            e.nonDimensional = nonDimensional;
+            if (nonDimensional)
+            {
+                const std::string who = "brae: fanPressure on patch " + fp.name + " (nonDimensional): ";
+                e.nd.rpm = readFanFunction1(*b, "rpm", who, e.rpmTokens);
+                e.nd.dm = readFanFunction1(*b, "dm", who, e.dmTokens);
+            }
             // The curve as cases write it, `fanCurve { type table; file ...; }`, or as OpenFOAM writes it
             // (Function1::writeData): `fanCurve table;` + `fanCurveCoeffs { file ...; }` -- what a restart from
             // OpenFOAM's output, or brae's, carries. The second was refused here as having no fanCurve entry.

@@ -122,8 +122,11 @@ State createFields(const Case& cs, PatchFields& pf, int control)
         // valueFraction 1 (supersonicFreestreamFvPatchVectorField.C:76-84); the CUDA arm sets both at :232 (Case::ssfU)
         // The opening baffles are built with their dictionary's open fraction, which the CUDA arm moves at :232 with
         // the areas of the wall and the pair (updateActiveBaffles)
+        // swirlFanVelocity across a cyclic pair (Case::swirls): built as the factory's placeholder carrying its spec;
+        // the CUDA arm forms its jump at :232 and carries it in grad(U) and snGrad(U)
         GenericUpdateScope carried(carriesRotatingPiov | carriesFluxCorrectedVelocity | carriesFixedShearStress
-                                   | carriesPressurePIDControl | carriesSupersonicFreestream | carriesActiveBaffle);
+                                   | carriesPressurePIDControl | carriesSupersonicFreestream | carriesActiveBaffle
+                                   | carriesSwirlFanVelocity);
         pf.U = buildField(asBuiltU(readField<vector>(dir + "/U")), cs.patches, cs.nC);
     }
     s.p = pf.p.internal;
