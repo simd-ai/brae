@@ -1973,7 +1973,7 @@ SimplecSnGrad simplecSnGrad(
                                              || info.mappedSampleMode == "nearestFace");
                     if (!(info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace") && !viaStencil)
                     {
-                        mapped_.push_back(mappedInletOf(m, g, fvp[pi], info, *mp, offset));
+                        mapped_.push_back(mappedInletOf(m, g, fvp, fvp[pi], info, *mp, offset));
                     }
                 }
                 offset += fvp[pi].size;
@@ -2193,9 +2193,10 @@ SimplecSnGrad simplecSnGrad(
                 if (nearestCell && e.kind == Mapped2U::Pushed)
                 {
                     // mapped's sampling, the pushed type's own (mappedFixedPushedInternalValueFvPatchField.C:104-105)
-                    MappedInlet in = mappedInletOf(m, g, fvp[pi], info, *iv, start[pi]);
+                    MappedInlet in = mappedInletOf(m, g, fvp, fvp[pi], info, *iv, start[pi]);
                     e.sampleCells = std::move(in.cells);
                     e.cellSampling = true;
+                    e.interp = std::move(in.interp);
                 }
                 else
                 {
@@ -11346,6 +11347,7 @@ SimplecSnGrad simplecSnGrad(
     DeviceSimpleSolver::MappedInlet DeviceSimpleSolver::mappedInletOf(
         const PrimitiveMesh& m,
         const FvGeometry& g,
+        const std::vector<FvPatch>& patches,
         const FvPatch& p,
         const PatchInfo& info,
         const MappedFixedValuePatchField& field,
@@ -11363,7 +11365,99 @@ SimplecSnGrad simplecSnGrad(
             in.magSf.push_back(g.magSf()[p.start + i]);
         }
         in.cells.copyFrom(cells);
+        // interpolationScheme, read under nearestCell (mappedPatchFieldBase.C:384-387): a scheme other than cell
+        // interpolates at the sample points (mapped_interpolation.cuh); its boundary faces at dbU_'s uncoupled layout
+        const std::string who = "brae: mapped patch '" + p.name + "': ";
+        const mapped::Scheme scheme = mapped::interpolationSchemeOf(field.interpolationScheme(),
+                                                                    field.hasInterpolationScheme(), who);
+        auto interp = std::make_shared<mapped::SampleInterpolation>();
+        interp->build(m, g, patches, p, info, cells, scheme, who);
+        if (interp->active())
+        {
+            std::vector<label> start(patches.size(), -1);
+            label at = 0;
+            for (std::size_t pi = 0; pi < patches.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(patches[pi].type))
+                {
+                    continue;
+                }
+                start[pi] = at;
+                at += patches[pi].size;
+            }
+            std::vector<label> faces;
+            for (std::size_t j = 0; j < interp->stencilPatches().size(); ++j)
+            {
+                const label pi = interp->stencilPatches()[j];
+                if (start[static_cast<std::size_t>(pi)] < 0)
+                {
+                    throw std::runtime_error(who + "its interpolation reads coupled patch '"
+                                             + patches[static_cast<std::size_t>(pi)].name + "'. Refused.");
+                }
+                faces.push_back(start[static_cast<std::size_t>(pi)] + interp->stencilPatchFaces()[j]);
+            }
+            in.interp.cells.copyFrom(interp->stencilCells());
+            in.interp.faces.copyFrom(faces);
+            in.interp.interp = std::move(interp);
+            in.interp.name = p.name;
+        }
         return in;
+    }
+
+    // mappedPatchFieldBase::mappedField's NEARESTCELL branch with an interpolationScheme other than cell
+    // (mappedPatchFieldBase.C:637-683): U on the stencil's cells and on its boundary faces as they stand (deviceBCValue:
+    // a fixedValue face its stored value, any other the value its last evaluate made from the cells as they are now), and
+    // the scheme's value at each face's sample point (mapped::SampleInterpolation)
+    std::vector<vector> DeviceSimpleSolver::interpolatedMappedU(MappedInterp& mi)
+    {
+        const std::size_t nc = mi.cells.size();
+        const std::size_t nf = mi.faces.size();
+        // the stencil's boundary faces hold a fixed value, whose stored value is what OpenFOAM's interpolation reads at
+        // any instant; another face's value there depends on which patches the boundary's evaluation has reached and on
+        // the corrector's assignment, which is not ported for an interpolationScheme other than cell
+        if (!mi.checked && nf > 0)
+        {
+            const std::vector<label> at = mi.faces.host();
+            for (int k = 0; k < 3; ++k)
+            {
+                const std::vector<label> ty = dbU_.comp[k].bcType.host();
+                for (const label f : at)
+                {
+                    if (ty[static_cast<std::size_t>(f)] != 1)
+                    {
+                        throw std::runtime_error("brae: mapped patch '" + mi.name + "': its interpolation reads a boundary "
+                                                 "face that does not hold a fixed value on U; ported for fixed-value faces "
+                                                 "only. Refused.");
+                    }
+                }
+            }
+        }
+        mi.checked = true;
+        std::vector<vector> cv(nc, vector{0, 0, 0});
+        std::vector<vector> fv(nf, vector{0, 0, 0});
+        for (int k = 0; k < 3; ++k)
+        {
+            DeviceBuffer<scalar> s;
+            deviceGatherCells(Uk_[k], mi.cells, s);
+            const std::vector<scalar> hc = s.host();
+            for (std::size_t i = 0; i < nc; ++i)
+            {
+                (k == 0 ? cv[i].x : (k == 1 ? cv[i].y : cv[i].z)) = hc[i];
+            }
+            if (nf == 0)
+            {
+                continue;
+            }
+            DeviceBuffer<scalar> ub;
+            deviceBCValue(dbU_.comp[k], Uk_[k], ub);
+            deviceGatherCells(ub, mi.faces, s);
+            const std::vector<scalar> hf = s.host();
+            for (std::size_t i = 0; i < nf; ++i)
+            {
+                (k == 0 ? fv[i].x : (k == 1 ? fv[i].y : fv[i].z)) = hf[i];
+            }
+        }
+        return mi.interp->values(cv, fv);
     }
 
     void DeviceSimpleSolver::updateMappedInlets()
@@ -11378,10 +11472,10 @@ SimplecSnGrad simplecSnGrad(
         for (MappedInlet& in : mapped_)
         {
             // mappedPatchFieldBase::mappedField (.C:630-690, NEARESTCELL with interpolationScheme cell): each face takes
-            // the sampled cell's value
+            // the sampled cell's value; another scheme its value at the sample point (.C:637-683)
             DeviceBuffer<scalar> s[3];
             std::vector<vector> v(static_cast<std::size_t>(in.count));
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < 3 && !in.interp.active(); ++k)
             {
                 deviceGatherCells(Uk_[k], in.cells, s[k]);
                 const std::vector<scalar> h = s[k].host();
@@ -11390,6 +11484,10 @@ SimplecSnGrad simplecSnGrad(
                     (k == 0 ? v[static_cast<std::size_t>(i)].x : (k == 1 ? v[static_cast<std::size_t>(i)].y : v[static_cast<std::size_t>(i)].z))
                         = h[static_cast<std::size_t>(i)];
                 }
+            }
+            if (in.interp.active())
+            {
+                v = interpolatedMappedU(in.interp);
             }
             // ...and setAverage (.C:788-802, mapped::setAverage). CONTROL BRAE_CONTROL_MAPPED_SHIFT_ONLY=1: always the
             // shift, never the scaling (for tests/pimple_mapped_inlet_vs_openfoam.sh)
@@ -11728,6 +11826,12 @@ SimplecSnGrad simplecSnGrad(
                     }
                     v[i] = acc;
                 }
+            }
+            // nearestCell with an interpolationScheme other than cell: the scheme's value at each sample point
+            // (mappedPatchFieldBase.C:637-683)
+            if (e.cellSampling && e.interp.active())
+            {
+                v = interpolatedMappedU(e.interp);
             }
             if (e.setAverage)
             {

@@ -40,6 +40,7 @@
 #include "device_boundary.cuh"
 #include "device_buffer.cuh"
 #include "fv_patch_field.cuh"
+#include "mapped_interpolation.cuh"   // a nearestCell sampler's interpolationScheme
 #include "rhoCentralControls.cuh"
 #include "rhoCentralState.cuh"
 #include "rhoCentralThermo.cuh"
@@ -128,9 +129,13 @@ private:
         std::string name;
         label first = 0;
         label count = 0;
-        // nearestCell: the cell each face samples
+        // nearestCell: the cell each face samples, and its interpolationScheme's stencil (mapped_interpolation.cuh): the
+        // cells and the boundary faces (flat indices) it reads, inactive for cell
         bool cellSampling = false;
         DeviceBuffer<label> sampleCells;
+        std::shared_ptr<mapped::SampleInterpolation> interp;
+        DeviceBuffer<label> stencilCells;
+        DeviceBuffer<label> stencilFaces;
         // nearestPatchFace: the sampled faces (flat boundary indices) and their cells; nbrLater: the sampled patch is
         // this one or comes after it, so at :232 its value is the step before's
         DeviceBuffer<label> nbrFaces;

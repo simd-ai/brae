@@ -6016,10 +6016,30 @@ public:
     {
         return average_;
     }
+    // `interpolationScheme` as the entry gives it, and whether it does. OpenFOAM reads it under sampleMode nearestCell
+    // only (mappedPatchFieldBase.C:384-387, mandatory there), which the mesh patch decides for mapped: the solver's
+    // sampler checks it where it knows the mode (mapped::interpolationSchemeOf, mapped_interpolation.cuh)
+    void setInterpolationScheme(
+        std::string scheme,
+        bool given)
+    {
+        interpolationScheme_ = std::move(scheme);
+        hasInterpolationScheme_ = given;
+    }
+    const std::string& interpolationScheme() const
+    {
+        return interpolationScheme_;
+    }
+    bool hasInterpolationScheme() const
+    {
+        return hasInterpolationScheme_;
+    }
 
 private:
     bool setAverage_ = false;
     vector average_{0, 0, 0};
+    std::string interpolationScheme_;
+    bool hasInterpolationScheme_ = false;
 };
 
 // The sampling a mappedPatchBase reads from a dictionary (mappedPatchBase.C:1322-1421), as the mesh reader keeps a
@@ -12100,13 +12120,14 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "it samples another field (`field " + fieldKey->front() + "`), which is "
                                          "not ported: only the patch's own field.");
             }
+            // interpolationScheme: kept as given, checked by the solver's sampler where the sampleMode is known (OpenFOAM
+            // reads it under nearestCell only, mappedPatchFieldBase.C:384-387; on a nearestPatchFace patch it is never read)
             const std::vector<std::string>* schemeKey = literal("interpolationScheme");
-            const std::string scheme = (schemeKey && !schemeKey->empty()) ? schemeKey->front() : std::string("cell");
-            if (scheme != "cell")
+            if (schemeKey && schemeKey->empty())
             {
-                throw std::runtime_error(who + "`interpolationScheme " + scheme + "` is not ported: only `cell`, the sampled "
-                                         "cell's own value.");
+                throw std::runtime_error(who + "`interpolationScheme` has no value.");
             }
+            const std::string scheme = schemeKey ? schemeKey->front() : std::string();
             const bool setAverage = literal("setAverage") ? e->switchOr("setAverage", false) : false;
             vector average{0, 0, 0};
             if (setAverage)
@@ -12205,17 +12226,23 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                         sm.amiOther = k;
                     }
                 }
-                return std::make_unique<MappedFieldPatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
-                                                               average, std::move(sm));
+                auto out = std::make_unique<MappedFieldPatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
+                                                                   average, std::move(sm));
+                out->setInterpolationScheme(scheme, schemeKey != nullptr);
+                return out;
             }
             if (d.type == "mappedFixedInternalValue" || d.type == "mappedFixedPushedInternalValue")
             {
-                return std::make_unique<MappedInternalValuePatchField>(p, d.valueUniform, d.uniformValue, d.values,
-                                                                       setAverage, average,
-                                                                       d.type == "mappedFixedPushedInternalValue");
+                auto out = std::make_unique<MappedInternalValuePatchField>(p, d.valueUniform, d.uniformValue, d.values,
+                                                                           setAverage, average,
+                                                                           d.type == "mappedFixedPushedInternalValue");
+                out->setInterpolationScheme(scheme, schemeKey != nullptr);
+                return out;
             }
-            return std::make_unique<MappedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
-                                                                average);
+            auto out = std::make_unique<MappedFixedValuePatchField>(p, d.valueUniform, d.uniformValue, d.values, setAverage,
+                                                                    average);
+            out->setInterpolationScheme(scheme, schemeKey != nullptr);
+            return out;
         }
     }
     // mappedMixed and mappedMixedField (unit MAP2), on U. Both read mappedPatchFieldBase's entries (mappedPatchFieldBase.C:

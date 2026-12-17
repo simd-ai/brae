@@ -91,6 +91,28 @@ std::vector<vector> stencilSum(
     return v;
 }
 
+// a nearestCell sampler's values: the sampled cells' (interpolationScheme cell), or the scheme's at each sample point from
+// U's cells and its boundary values as they stand (mappedPatchFieldBase.C:637-683, mapped_interpolation.cuh)
+std::vector<vector> cellSampled(
+    const DeviceFields& F,
+    const DeviceBuffer<label>& sampleCells,
+    const mapped::SampleInterpolation* interp,
+    const DeviceBuffer<label>& stencilCells,
+    const DeviceBuffer<label>& stencilFaces)
+{
+    if (!interp || !interp->active())
+    {
+        return gatherU(F.Ux, F.Uy, F.Uz, sampleCells);
+    }
+    const std::vector<vector> cv = gatherU(F.Ux, F.Uy, F.Uz, stencilCells);
+    std::vector<vector> fv;
+    if (stencilFaces.size() > 0)
+    {
+        fv = gatherU(F.UxB, F.UyB, F.UzB, stencilFaces);
+    }
+    return interp->values(cv, fv);
+}
+
 void putSlice(
     DeviceBuffer<scalar>& b,
     label first,
@@ -360,6 +382,44 @@ MappedPatches::MappedPatches(
                 // mapped's sampling, the pushed type's own (mappedFixedPushedInternalValueFvPatchField.C:104-105)
                 e.sampleCells.copyFrom(mapped::nearestCells(cs.m, cs.g, p, info));
                 e.cellSampling = true;
+                // its interpolationScheme (mappedPatchFieldBase.C:384-387, mapped_interpolation.cuh): the stencil's
+                // boundary faces must hold a fixed value, whose stored value is what OpenFOAM's interpolation reads
+                // whichever patch :232 has evaluated first
+                {
+                    const MappedFixedValuePatchField& fld = *iv;
+                    auto in = std::make_shared<mapped::SampleInterpolation>();
+                    in->build(cs.m, cs.g, fvp, p, info, e.sampleCells.host(),
+                              mapped::interpolationSchemeOf(fld.interpolationScheme(), fld.hasInterpolationScheme(), who),
+                              who);
+                    if (in->active())
+                    {
+                        std::vector<label> sf;
+                        for (std::size_t j = 0; j < in->stencilPatches().size(); ++j)
+                        {
+                            const std::size_t q = static_cast<std::size_t>(in->stencilPatches()[j]);
+                            const label at = first[q] + in->stencilPatchFaces()[j];
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                if (uType[k].empty())
+                                {
+                                    uType[k] = dbU.comp[k].bcType.host();
+                                }
+                                if (uType[k][static_cast<std::size_t>(at)] != 1)
+                                {
+                                    throw std::runtime_error(who + "its interpolation reads patch '" + fvp[q].name + "', "
+                                                             "which does not hold a fixed value on U: what OpenFOAM reads "
+                                                             "there depends on the boundary's evaluation order, which is "
+                                                             "not ported for an interpolationScheme other than cell. "
+                                                             "Refused.");
+                                }
+                            }
+                            sf.push_back(at);
+                        }
+                        e.stencilCells.copyFrom(in->stencilCells());
+                        e.stencilFaces.copyFrom(sf);
+                        e.interp = std::move(in);
+                    }
+                }
             }
             else
             {
@@ -405,7 +465,7 @@ MappedPatches::MappedPatches(
         }
         else if (mp)
         {
-            // mapped and mappedField: nearestCell with interpolationScheme cell (the factory refuses another scheme), or
+            // mapped and mappedField: nearestCell with its interpolationScheme (mapped_interpolation.cuh), or
             // nearestPatchFace, the sampled patch's values (mappedPatchFieldBase.C:696-724) as the pushed type reads them
             e.kind = UPatch::Mapped;
             e.setAverage = mp->setAverage();
@@ -418,6 +478,44 @@ MappedPatches::MappedPatches(
             {
                 e.sampleCells.copyFrom(mapped::nearestCells(cs.m, cs.g, p, info));
                 e.cellSampling = true;
+                // its interpolationScheme (mappedPatchFieldBase.C:384-387, mapped_interpolation.cuh): the stencil's
+                // boundary faces must hold a fixed value, whose stored value is what OpenFOAM's interpolation reads
+                // whichever patch :232 has evaluated first
+                {
+                    const MappedFixedValuePatchField& fld = *mp;
+                    auto in = std::make_shared<mapped::SampleInterpolation>();
+                    in->build(cs.m, cs.g, fvp, p, info, e.sampleCells.host(),
+                              mapped::interpolationSchemeOf(fld.interpolationScheme(), fld.hasInterpolationScheme(), who),
+                              who);
+                    if (in->active())
+                    {
+                        std::vector<label> sf;
+                        for (std::size_t j = 0; j < in->stencilPatches().size(); ++j)
+                        {
+                            const std::size_t q = static_cast<std::size_t>(in->stencilPatches()[j]);
+                            const label at = first[q] + in->stencilPatchFaces()[j];
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                if (uType[k].empty())
+                                {
+                                    uType[k] = dbU.comp[k].bcType.host();
+                                }
+                                if (uType[k][static_cast<std::size_t>(at)] != 1)
+                                {
+                                    throw std::runtime_error(who + "its interpolation reads patch '" + fvp[q].name + "', "
+                                                             "which does not hold a fixed value on U: what OpenFOAM reads "
+                                                             "there depends on the boundary's evaluation order, which is "
+                                                             "not ported for an interpolationScheme other than cell. "
+                                                             "Refused.");
+                                }
+                            }
+                            sf.push_back(at);
+                        }
+                        e.stencilCells.copyFrom(in->stencilCells());
+                        e.stencilFaces.copyFrom(sf);
+                        e.interp = std::move(in);
+                    }
+                }
             }
         }
         else if (fr)
@@ -593,12 +691,12 @@ void MappedPatches::updateU(
                 continue;
             }
             // mappedPatchFieldBase::mappedField (.C:630-694, NEARESTCELL with interpolationScheme cell): each face the
-            // sampled cell's value; NEARESTPATCHFACE (.C:696-724) the sampled patch's values, read as the pushed type
-            // reads them below; setAverage (.C:788-802)
+            // sampled cell's value, another scheme its value at the sample point (.C:637-683); NEARESTPATCHFACE
+            // (.C:696-724) the sampled patch's values, read as the pushed type reads them below; setAverage (.C:788-802)
             std::vector<vector> v;
             if (e.cellSampling)
             {
-                v = gatherU(F.Ux, F.Uy, F.Uz, e.sampleCells);
+                v = cellSampled(F, e.sampleCells, e.interp.get(), e.stencilCells, e.stencilFaces);
             }
             else if (!atConstruction && !e.nbrLater)
             {
@@ -767,7 +865,7 @@ void MappedPatches::updateU(
             std::vector<vector> v;
             if (e.cellSampling)
             {
-                v = gatherU(F.Ux, F.Uy, F.Uz, e.sampleCells);
+                v = cellSampled(F, e.sampleCells, e.interp.get(), e.stencilCells, e.stencilFaces);
             }
             else if (!atConstruction && !e.nbrLater)
             {

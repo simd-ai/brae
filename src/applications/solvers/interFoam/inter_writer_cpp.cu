@@ -3314,13 +3314,18 @@ void volPatch(
                         echo("setAverage", "true");
                         echo("average", literalIn(*pd, "average"));
                     }
-                    // written on a nearestCell sampler only: mapped's is always one (the only mode brae reads for it), the
-                    // condition's own dictionary says it for mappedField; the others' as read, as the shared writer does
-                    if (type == "mapped" || (type == "mappedField" && literalIn(*pd, "sampleMode") == "nearestCell"))
+                    // as read, as the shared writer does: OpenFOAM writes it on a nearestCell sampler only
+                    // (mappedPatchFieldBase.C:1010-1013), where its read requires it (:384-387, the sampler refuses its
+                    // absence); mapped's mode is the mesh patch's, so its entry is echoed when the case gave it, and
+                    // mappedField's own dictionary says its mode. A restart re-reads the scheme the case named
+                    if (type == "mappedField")
                     {
-                        echo("interpolationScheme", "cell");
+                        if (literalIn(*pd, "sampleMode") == "nearestCell")
+                        {
+                            echo("interpolationScheme", literalIn(*pd, "interpolationScheme"));
+                        }
                     }
-                    else if (type != "mappedField")
+                    else
                     {
                         echo("interpolationScheme", literalIn(*pd, "interpolationScheme"));
                     }

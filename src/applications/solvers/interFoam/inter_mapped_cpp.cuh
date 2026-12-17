@@ -70,6 +70,7 @@
 //   BRAE_CONTROL_MAPPED_OLD_BEFORE_WRITE=1         the run's first old level taken before the internal-value write
 //                                                  (inter_driver_device.cu)
 #include "mapped_patch_sampling.cuh"
+#include "mapped_interpolation.cuh"
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "fv_patch_field.cuh"
@@ -281,9 +282,14 @@ public:
                 if (nearestCell && iv->pushed())
                 {
                     // mapped's own sampling, which the pushed type takes (mappedFixedPushedInternalValueFvPatchField.C:
-                    // 104-105)
+                    // 104-105), and its interpolationScheme (mapped_interpolation.cuh)
                     e.sampleCells = mapped::nearestCells(m, g, p, info);
                     e.cellSampling = true;
+                    e.interp.build(m, g, fvp, p, info, e.sampleCells,
+                                   mapped::interpolationSchemeOf(iv->interpolationScheme(), iv->hasInterpolationScheme(),
+                                                                 who),
+                                   who);
+                    requireFixedStencil(U, e.interp, fvp, who);
                 }
                 else
                 {
@@ -326,8 +332,8 @@ public:
             }
             else if (mp)
             {
-                // mapped and mappedField: nearestCell with interpolationScheme cell (the factory refuses another scheme),
-                // or nearestPatchFace, the sampled patch's values (mappedPatchFieldBase.C:696-724) as the pushed type reads
+                // mapped and mappedField: nearestCell with its interpolationScheme (mapped_interpolation.cuh), or
+                // nearestPatchFace, the sampled patch's values (mappedPatchFieldBase.C:696-724) as the pushed type reads
                 // them
                 e.kind = Kind::Mapped;
                 e.setAverage = mp->setAverage();
@@ -341,6 +347,11 @@ public:
                 {
                     e.sampleCells = mapped::nearestCells(m, g, p, info);
                     e.cellSampling = true;
+                    e.interp.build(m, g, fvp, p, info, e.sampleCells,
+                                   mapped::interpolationSchemeOf(mp->interpolationScheme(), mp->hasInterpolationScheme(),
+                                                                 who),
+                                   who);
+                    requireFixedStencil(U, e.interp, fvp, who);
                 }
             }
             else if (fr)
@@ -505,9 +516,10 @@ public:
                     continue;
                 }
                 // mappedPatchFieldBase::mappedField, NEARESTCELL with interpolationScheme cell (.C:630-694): each face the
-                // sampled cell's value; NEARESTPATCHFACE (.C:696-724) the sampled patch's values; setAverage (.C:788-802);
-                // operator== (mappedFixedValueFvPatchField.C:131)
-                std::vector<vector> v = e.cellSampling ? gatherCells(U, e.sampleCells)
+                // sampled cell's value, another scheme its value at the sample point (.C:637-683); NEARESTPATCHFACE
+                // (.C:696-724) the sampled patch's values; setAverage (.C:788-802); operator==
+                // (mappedFixedValueFvPatchField.C:131)
+                std::vector<vector> v = e.cellSampling ? cellSampled(U, e)
                                                        : sampledValues(e, atAssembly || sampledStored, U);
                 // NEARESTPATCHFACEAMI (.C:696-724, interpolateToSource) and NEARESTFACE (.C:730-778): the entries'
                 // values summed into the faces' before the average
@@ -614,7 +626,7 @@ public:
                 continue;
             }
             // the internal-value pair and mappedVelocityFlux: the sampled cells (nearestCell) or the sampled patch's values
-            std::vector<vector> v = e.cellSampling ? gatherCells(U, e.sampleCells)
+            std::vector<vector> v = e.cellSampling ? cellSampled(U, e)
                                                    : sampledValues(e, atAssembly || sampledStored, U);
             if (e.setAverage)
             {
@@ -688,9 +700,10 @@ private:
         std::string type;
         std::vector<scalar> magSf;
         std::vector<vector> nf;
-        // nearestCell: the cell each face samples
+        // nearestCell: the cell each face samples, and its interpolationScheme's stencil (inactive for cell)
         bool cellSampling = false;
         std::vector<label> sampleCells;
+        mapped::SampleInterpolation interp;
         // nearestPatchFace: the sampled patch, each face's sampled face within it and that face's cell and deltaCoeffs
         label si = -1;
         std::vector<label> nbrFaces;
@@ -722,6 +735,49 @@ private:
     scalar time_ = 0;
     // rho's cells as they stand for this update (setWeightCells), a mixed pair's weightField
     const std::vector<scalar>* rhoCells_ = nullptr;
+
+    // the stencil's boundary faces hold a fixed value (fixedValue and what derives from it, noSlip), whose stored value is
+    // what OpenFOAM's interpolation reads at any instant; another face's value there depends on which patches the
+    // boundary's evaluation has reached and on the corrector's assignment, which is not ported for an interpolationScheme
+    // other than cell
+    static void requireFixedStencil(
+        const GeometricField<vector>& U,
+        const mapped::SampleInterpolation& in,
+        const std::vector<FvPatch>& fvp,
+        const std::string& who)
+    {
+        for (const label q : in.stencilPatches())
+        {
+            const fvPatchField<vector>* b = U.boundary[static_cast<std::size_t>(q)].get();
+            if (!dynamic_cast<const FixedValuePatchField<vector>*>(b) && !dynamic_cast<const NoSlipPatchField<vector>*>(b))
+            {
+                throw std::runtime_error(who + "its interpolation reads patch '" + fvp[static_cast<std::size_t>(q)].name
+                                         + "', which does not hold a fixed value on U; ported for fixed-value patches "
+                                         "only. Refused.");
+            }
+        }
+    }
+
+    // a nearestCell sampler's values: the sampled cells' (interpolationScheme cell), or the scheme's at each sample point
+    // from U's cells and its patches' values as they stand (mappedPatchFieldBase.C:637-683, mapped_interpolation.cuh)
+    static std::vector<vector> cellSampled(
+        const GeometricField<vector>& U,
+        const Entry& e)
+    {
+        if (!e.interp.active())
+        {
+            return gatherCells(U, e.sampleCells);
+        }
+        const std::vector<vector> cv = gatherCells(U, e.interp.stencilCells());
+        std::vector<vector> fv;
+        for (std::size_t j = 0; j < e.interp.stencilPatches().size(); ++j)
+        {
+            const std::size_t pi = static_cast<std::size_t>(e.interp.stencilPatches()[j]);
+            const std::size_t fi = static_cast<std::size_t>(e.interp.stencilPatchFaces()[j]);
+            fv.push_back(U.boundary[pi]->value()[fi]);
+        }
+        return e.interp.values(cv, fv);
+    }
 
     static std::vector<vector> gatherCells(
         const GeometricField<vector>& U,

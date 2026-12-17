@@ -29,6 +29,7 @@
 #include "device_simple.cuh"
 #include "solution_directions.cuh"   // polyMesh::solutionD(): which U components OpenFOAM solves
 #include "device_boundary.cuh"
+#include "mapped_interpolation.cuh"   // a mapped nearestCell sampler's interpolationScheme
 #include "thermo_types.cuh"
 #include "device_thermo.cuh"
 #include "alphat_wall_function.cuh"   // alphat's thermal conditions, the laws rhoCentralFoam's closure runs too
@@ -1776,6 +1777,21 @@ private:
         std::vector<vector> value;
     };
     std::vector<TurbInlet> turbInlet_;
+    // a nearestCell sampler's interpolationScheme other than cell (mapped_interpolation.cuh): the cells and boundary
+    // faces its stencil reads, the faces at their index in dbU_'s uncoupled layout
+    struct MappedInterp
+    {
+        std::shared_ptr<mapped::SampleInterpolation> interp;
+        DeviceBuffer<label> cells;
+        DeviceBuffer<label> faces;
+        std::string name;
+        // the stencil's faces checked to hold a fixed value (interpolatedMappedU's first call)
+        bool checked = false;
+        bool active() const
+        {
+            return interp && interp->active();
+        }
+    };
     // ...and the mapped (nearestCell) U patches: each face's sampled cell, found once on the start's mesh
     struct MappedInlet
     {
@@ -1785,12 +1801,15 @@ private:
         std::vector<scalar> magSf;
         bool setAverage = false;
         vector average{0, 0, 0};
+        MappedInterp interp;
     };
     std::vector<MappedInlet> mapped_;
     void updateMappedInlets();
+    std::vector<vector> interpolatedMappedU(MappedInterp& mi);
     static MappedInlet mappedInletOf(
         const PrimitiveMesh& m,
         const FvGeometry& g,
+        const std::vector<FvPatch>& patches,
         const FvPatch& p,
         const PatchInfo& info,
         const MappedFixedValuePatchField& field,
@@ -1871,9 +1890,10 @@ private:
         bool stencil = false;
         std::vector<label> rowStart;
         std::vector<scalar> rowW;
-        // nearestCell (Pushed): the cell each face samples
+        // nearestCell (Pushed): the cell each face samples, and the interpolation its scheme makes there
         DeviceBuffer<label> sampleCells;
         bool cellSampling = false;
+        MappedInterp interp;
         // this patch's cells (a weightField reads them) and, for the internal-value kinds, the cells written with the face
         // whose value each takes: UIndirectList's assignment in face order leaves the last face's value on a repeated cell
         DeviceBuffer<label> myCells;

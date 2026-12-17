@@ -1234,7 +1234,16 @@ inline void writePatchEntry(
             os << "        setAverage      true;\n";
             os << "        average         " << avg << ";\n";
         }
-        os << "        interpolationScheme cell;\n";
+        // interpolationScheme as read: OpenFOAM writes it on a nearestCell patch (mappedPatchFieldBase.C:1010-1013), where
+        // its read requires it (:384-387, refused by the sampler when absent), and not on another, where brae's entry
+        // does not have it either unless the case gave it
+        if (const std::vector<std::string>* v = literal("interpolationScheme"))
+        {
+            if (!v->empty())
+            {
+                os << "        interpolationScheme " << v->front() << ";\n";
+            }
+        }
     }
     // the rest of the mapped family on U, echoed from the entry it was read from (none of its inputs changes in the run):
     // mappedFieldFvPatchField::write (.C:191-197) = mappedPatchBase::write (mappedPatchBase.C:2024-2090: sampleMode,
@@ -1312,7 +1321,8 @@ inline void writePatchEntry(
             }
             if (mode == "nearestCell")
             {
-                os << "        interpolationScheme cell;\n";
+                // as read (mappedPatchFieldBase.C:1010-1013); the sampler refuses its absence there
+                os << "        interpolationScheme " << literalIn(e, "interpolationScheme") << ";\n";
             }
         }
         if (d.type == "mappedFlowRate")

@@ -36,6 +36,54 @@ def fixed(u):
     return 'type fixedValue; value uniform (%r 0 0);' % u
 
 
+# THE interpolationScheme ARMS (unit MAPI). mappedPatchFieldBase.C:384-387 reads the scheme under nearestCell, :637-683
+# evaluates interpolation<Type>::New(scheme, U).interpolate(samplePoint, cell) at each face's sample point; `cell` (:684-687)
+# is the cell's value, every arm above. The sample point here is inside the column of cells between x = 0.5 and 0.55, off
+# its cell centres (at the centre the cell-point schemes return the cell's value): 0.002 downstream of the column's centre
+# and 0.01 below the row's, inside the pyramid of each cell's lower face (0.01/0.015625 of the half height against
+# 0.002/0.025 of the half length), off the face's diagonal (0.002 at z = 0), so the tets read only that face's points and
+# the bottom row's reach the bottom wall, noSlip in every fixture. Each face samples its own row's cell (16 faces, 16
+# rows). Every scheme a nearestCell patch can name in these solvers (interpolationNew.C's table): cellPoint,
+# cellPointFace and pointMVC each a formula; cellPointWallModified is cellPoint at facei -1 (cellPointWeightWallModified.C
+# :56-76 modifies only a face's weights); cellPatchConstrained is the cell's value at facei -1
+# (interpolationCellPatchConstrained.C:53-65), so its wrong form is cellPoint, not cell. Wrong for the rest: cell, the
+# same sample cells. pointMVC reads all of a cell's points, the top row's on the top: interFoam's top is
+# pressureInletOutletVelocity, whose value a corrector's update reads is the corrector's assignment (not ported for a
+# stencil, refused by name, inter_mapped_cpp.cuh requireFixedStencil), so interFoam has no pointMVC arm.
+# PREMISE (OpenFOAM with the scheme against its wrong form) / NOISE (OpenFOAM against itself, U's internal value moved by
+# 1e-12), local serial v2412 at this offset: simpleFoam cellPoint 1.474e+00/1.983e-13, cellPointFace 1.475e+00/1.874e-13,
+# pointMVC 1.347e+00/1.357e-13, cellPointWallModified 1.474e+00 (OpenFOAM's run identical to cellPoint's, 0),
+# cellPatchConstrained 2.975e+00 (identical to cell's, 0); interFoam cellPoint 6.549e-02/8.330e-13, cellPointFace
+# 6.575e-02/8.428e-13, cellPointWallModified 6.549e-02, cellPatchConstrained 6.567e-02. The schemes against each other
+# (what a gate at 1e-8 tells apart besides the control): cellPoint/cellPointFace 9.364e-04 simpleFoam, 2.066e-03
+# interFoam; cellPoint/pointMVC 2.904e-01 simpleFoam. The other solvers' premises are the gate's own (row_gate PREMISE).
+# A first offset, (0.51 0.005 0), in the upstream face's pyramid, put every top-row tet on a top point: refused on
+# interFoam (job 6844717), green elsewhere
+OFFSET_INTERP = (0.527, -0.01)
+INTERP_SCHEMES = ('cellPoint', 'cellPointFace', 'pointMVC', 'cellPointWallModified', 'cellPatchConstrained')
+
+
+def interp_patch():
+    return 'mappedPatch; sampleMode nearestCell; offset (%r %r 0)' % OFFSET_INTERP
+
+
+def interp_arms(fx, head, patch_type):
+    """the interpolationScheme arms of one condition: `head` the entry up to the scheme, `patch_type` the inlet's mesh type
+    (None where the condition carries its own sampling), the inflow's mean held by setAverage as U_inlet holds it"""
+    u = rows.u_speed(fx)
+    tail = 'setAverage true; average (%r 0 0); value uniform (%r 0 0);' % (u, u)
+    pt = {'inlet': patch_type} if patch_type else None
+    arms = []
+    for scheme in INTERP_SCHEMES:
+        if scheme == 'pointMVC' and fx['app'] == 'interFoam':
+            continue
+        wrong = 'cellPoint' if scheme == 'cellPatchConstrained' else 'cell'
+        arms.append(rows.arm('U_inlet_' + scheme, 'U', 'inlet',
+                             [('U', 'inlet', head + 'interpolationScheme %s; ' % scheme + tail)],
+                             [('U', 'inlet', head + 'interpolationScheme %s; ' % wrong + tail)], pt))
+    return arms
+
+
 def b_mapped(fx, base):
     """U on the inlet, a nearestCell mappedPatch: each face the velocity of the cell a quarter of the channel down
     (mappedFixedValueFvPatchField.C:114-135, mappedPatchFieldBase.C:630-694), scaled to the inflow's mean (setAverage,
@@ -50,7 +98,8 @@ def b_mapped(fx, base):
     ef = [('U', 'inlet', 'type mapped; value uniform (%r 0 0);' % u)]
     return [rows.arm('U_inlet', 'U', 'inlet', e, [('U', 'inlet', fixed(u))], {'inlet': cell_patch()}),
             rows.arm('U_inlet_face', 'U', 'inlet', ef, [('U', 'inlet', fixed(u))], {'inlet': face_patch()})] \
-        + set_average_arms(fx, 'type mapped; interpolationScheme cell; ', cell_patch(), shift=True)
+        + set_average_arms(fx, 'type mapped; interpolationScheme cell; ', cell_patch(), shift=True) \
+        + interp_arms(fx, 'type mapped; ', interp_patch())
 
 
 def set_average_arms(fx, head, patch_type, shift=False):
@@ -132,6 +181,8 @@ def b_mapped_field(fx, base):
                          [('U', 'inlet', lambda c: 'type mappedField; sampleMode nearestCell; offsetMode nonuniform; '
                                                    'offsets %s; %s' % (offsets(c), tail))],
                          [('U', 'inlet', lambda c: uniform)]))
+    # ...and its interpolationScheme (interp_arms), the sampling in its own entry
+    arms += interp_arms(fx, 'type mappedField; sampleMode nearestCell; offset (%r %r 0); field U; ' % OFFSET_INTERP, None)
     if fx['app'] in STENCIL_SOLVERS:
         arms += stencil_field_arms(fx)
     return arms
@@ -329,6 +380,9 @@ def b_mapped_fixed_pushed(fx, base):
     # are ported: pimpleFoam's U_0, made after the push (DeviceSimpleSolver::updateMapped2U), and rhoSimpleFoam's
     # validate() nut, made before it (cellsAsRead_). Before them: 4.572e-05 (p) and 6.560e-05 (alphat) from OpenFOAM
     arms += set_average_arms(fx, 'type mappedFixedPushedInternalValue; interpolationScheme cell; ', cell_patch())
+    # ...and its interpolationScheme (interp_arms), on pimpleFoam and rhoSimpleFoam too now that the first push's U_0
+    # and validate() nut are ported (above); before them every arm there was red, 8.5e-03 and 1.7e-04 (job 6844797)
+    arms += interp_arms(fx, 'type mappedFixedPushedInternalValue; ', interp_patch())
     return arms
 
 
