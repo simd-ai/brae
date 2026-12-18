@@ -7936,6 +7936,8 @@ RunReport runInterFoamDevice(
                 // switches the `turbulence` consumer off)
                 ti.rDeltaT = (f.lts && !ltsScalar.count("turbulence")) ? &dRDeltaT : nullptr;
                 ti.deltaT = rep.deltaT;
+                // ...and its time, at which a z0 table of time is evaluated
+                ti.time = stepTime;
                 // the step's index and the corrector, as the host loop supplies them -- `s + 1` is the
                 // expression the CrankNicolson block already uses for this step's index
                 ti.timeIndex = s + 1;

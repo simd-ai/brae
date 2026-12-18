@@ -520,8 +520,10 @@ void deviceSelectFixedFlux(const DeviceBuffer<label>& adjustable, const DeviceBu
 // second side 1 = epsilon, 2 = omega.
 void deviceUpdateTurbulentInletK(const DeviceVectorBoundary& dbU, const DeviceBuffer<label>& mask,
                                  const DeviceBuffer<scalar>& intensity, DeviceBoundary& dbK);
+// cmuFace: each face's own Cmu for the dissipation inlet (TurbulentInletMasks::mlCmu); null -> Cmu on every face
 void deviceUpdateTurbulentInletSecond(const DeviceBoundary& dbK, const DeviceBuffer<label>& mask,
-                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond);
+                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond,
+                                      const DeviceBuffer<scalar>* cmuFace = nullptr);
 // The same two from the PATCH VALUES OpenFOAM reads, `Up` and `kp` (lookupPatchField: what the field's last
 // evaluate left), one value per boundary face. The two above read the refValue arrays instead, which is the
 // patch value only on a face that is fixedValue: on a pressureInletOutletVelocity inlet U's refValue holds
@@ -530,7 +532,8 @@ void deviceUpdateTurbulentInletK(const DeviceBuffer<scalar>& Ubx, const DeviceBu
                                  const DeviceBuffer<scalar>& Ubz, const DeviceBuffer<label>& mask,
                                  const DeviceBuffer<scalar>& intensity, DeviceBoundary& dbK);
 void deviceUpdateTurbulentInletSecond(const DeviceBuffer<scalar>& kb, const DeviceBuffer<label>& mask,
-                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond);
+                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond,
+                                      const DeviceBuffer<scalar>* cmuFace = nullptr);
 // BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue form above where a caller has the patch values, as before (the
 // simpleFoam path, tests/pimple_tjunction_boundary_vs_openfoam.sh; the device kEpsilon and kOmegaSST closures,
 // tests/interfoam_write/turb_inlet/)

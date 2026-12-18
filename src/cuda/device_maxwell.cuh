@@ -63,8 +63,22 @@ void deviceDivNuMGradU(const DeviceMesh& dm, const DeviceVectorBoundary& dbU,
                        scalar nuM,
                        DeviceBuffer<scalar>& outX, DeviceBuffer<scalar>& outY, DeviceBuffer<scalar>& outZ);
 
-// magSqr(sigma) per cell -- the scalar the vanAlbada limiter is built from. OF's limited schemes for a
-// non-scalar type take limitFuncs::magSqr, so ONE limiter per face serves all six components.
+// magSqr(sigma) per cell: the CONTROL BRAE_CONTROL_SIGMA_LIMITER_MAGSQR's limiter scalar, the one brae used before.
 void deviceSymmMagSqr(int nC, const DeviceBuffer<scalar>* sigma, DeviceBuffer<scalar>& out);
+
+// tr(sigma) per entry (cells, or a boundary's faces) -- the scalar the vanAlbada limiter is built from. OpenFOAM's
+// limited schemes for a non-scalar type take limitFuncs::magSqr, whose symmTensor specialisation returns tr(phi), not
+// magSqr(phi) (LimitFuncs.C:54-62), so ONE limiter per face serves all six components.
+void deviceSymmTrace(const DeviceBuffer<scalar>* sigma, DeviceBuffer<scalar>& out);
+
+// sigma's value on a symmetry / symmetryPlane MESH patch face, as a TENSOR: (iF + transform(I - 2nn, iF))/2
+// (basicSymmetryFvPatchField.C:99-116, symmetryPlaneFvPatchField.C:134-151). sBnd holds the six components' patch
+// values from deviceBCValue; only the faces geom.gradSymMask marks are overwritten, with geom.gradSymN's normal (the
+// face's own on a `symmetry`, the patch's one normal on a `symmetryPlane`). geom is U's boundary: the mask follows the
+// mesh patch type, which is what puts the constraint type on sigma's patch too (fvPatchFieldNew.C).
+void deviceSymmTensorSymmetryValues(const DeviceMesh& dm,
+                                    const DeviceBoundary& geom,
+                                    const DeviceBuffer<scalar>* sigma,
+                                    DeviceBuffer<scalar>* sBnd);
 
 } // namespace brae
