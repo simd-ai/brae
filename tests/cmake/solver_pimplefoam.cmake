@@ -562,3 +562,16 @@ set_tests_properties(pimple_mesh_update_controls_vs_openfoam PROPERTIES SKIP_RET
 # name, on pimpleFoam's and rhoCentralFoam's movingCone; the premise is OpenFOAM's own run with and without the file
 add_test(NAME cell_motion_file_types COMMAND ${PROJECT_SOURCE_DIR}/tests/cell_motion_file_types.sh)
 set_tests_properties(cell_motion_file_types PROPERTIES SKIP_RETURN_CODE 77)
+
+# The Maxwell model's sigma against OpenFOAM: planarPoiseuille's symmetryPlane takes the tensor's mirror average, planar
+# Contraction's vanAlbada limiter is built from tr(sigma), and sigma stops on its own solver entry; two steps each, every
+# solve tight, 1e-8; three controls.
+add_test(NAME pimple_maxwell_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_maxwell_vs_openfoam.sh)
+set_tests_properties(pimple_maxwell_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# IDDESDelta's y and wall normal from the case's wallDist method: exactDistance on a box over a sloped wall, y, hmax and
+# delta per cell against OpenFOAM's own SpalartAllmarasIDDES (tools/dumpSAIDDES) at 1e-8; control meshWave.
+add_test(NAME pimple_iddes_exact_distance_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_iddes_exact_distance_vs_openfoam.sh)
+set_tests_properties(pimple_iddes_exact_distance_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

@@ -9,6 +9,9 @@
 //
 // THE LEGS.
 //   1. parse: the fixture's keys are read off the ASCII boundary, each one set somewhere (so no leg compares "" to "").
+//      Since CFM7 they include a mapped patch's `offsets` and `distance` and its AMI keys (requireMatch, a method other
+//      than faceAreaWeightAMI), every one in a form OpenFOAM reads (pointField("offsets", ...) takes `uniform` or
+//      `nonuniform` only, Field.C:213-265)
 //   2. warm: the cache written, the ASCII boundary then rewritten with other values and the cache made the newest file:
 //      the warm read must equal leg 1's on every field, and must not be the rewritten file's (so the blob served it).
 //      Fail-proof: BRAE_CONTROL_MESH_CACHE_DROP_MAPPED=1 writes those keys as a default patch's, and this leg fails.
@@ -59,11 +62,15 @@ void writeBoundary(
       << "        offsetMode uniform;\n        offset " << (alt ? "(0 0 9)" : "(0 0 0.5)") << ";\n    }\n"
       << "    plate_slave\n    {\n        type mappedWall;\n        nFaces 1;\n        startFace 1;\n"
       << "        sampleMode nearestPatchFace;\n        samplePatch " << (alt ? "outer" : "plate_master") << ";\n"
-      << "        offsets 1((0 0 0));\n    }\n"
+      << "        offsetMode nonuniform;\n"
+      << "        offsets nonuniform List<vector> 1(" << (alt ? "(0 0 2)" : "(0 0 1)") << ");\n"
+      << "        sampleDatabase " << (alt ? "false" : "true") << ";\n    }\n"
       << "    sampler\n    {\n        type mappedPatch;\n        nFaces 1;\n        startFace 2;\n"
       << "        sampleMode " << (alt ? "nearestFace" : "nearestCell") << ";\n"
       << "        offsetMode " << (alt ? "uniform" : "normal") << ";\n"
-      << (alt ? "" : "        distance 0.1;\n") << "    }\n"
+      << (alt ? "" : "        distance 0.1;\n")
+      << "        requireMatch " << (alt ? "true" : "false") << ";\n"
+      << "        AMIMethod " << (alt ? "faceAreaWeightAMI" : "nearestFaceAMI") << ";\n    }\n"
       << "    ami1\n    {\n        type cyclicAMI;\n        nFaces 1;\n        startFace 3;\n        neighbourPatch ami2;\n"
       << "        transform translational;\n        separationVector " << (alt ? "(7 0 0)" : "(1 0 0)") << ";\n    }\n"
       << "    ami2\n    {\n        type cyclicAMI;\n        nFaces 1;\n        startFace 4;\n        neighbourPatch ami1;\n"
@@ -134,6 +141,15 @@ std::string firstDifference(
     if (!sameVector(a.mappedOffset, b.mappedOffset)) return "offset";
     if (a.hasMappedOffset != b.hasMappedOffset) return "hasMappedOffset";
     if (a.mappedOther != b.mappedOther) return "mappedOther";
+    if (a.mappedOffsets.size() != b.mappedOffsets.size()) return "offsets";
+    for (std::size_t i = 0; i < a.mappedOffsets.size(); ++i)
+    {
+        if (!sameVector(a.mappedOffsets[i], b.mappedOffsets[i])) return "offsets";
+    }
+    if (a.hasMappedOffsets != b.hasMappedOffsets) return "hasMappedOffsets";
+    if (a.mappedDistance != b.mappedDistance || a.hasMappedDistance != b.hasMappedDistance) return "distance";
+    if (a.mappedRequireMatch != b.mappedRequireMatch) return "requireMatch";
+    if (a.mappedAmiOther != b.mappedAmiOther) return "amiOther";
     return "";
 }
 
@@ -195,7 +211,7 @@ int main()
     {
         int set = 0;
         bool sep = false, mode = false, region = false, patch = false, offMode = false, group = false, off = false;
-        bool other = false;
+        bool other = false, offs = false, dist = false, match = false, amiOther = false;
         for (const PatchInfo& p : cold.patches())
         {
             sep = sep || p.hasSeparationVector;
@@ -206,13 +222,17 @@ int main()
             group = group || !p.mappedCoupleGroup.empty();
             off = off || p.hasMappedOffset;
             other = other || !p.mappedOther.empty();
+            offs = offs || (p.hasMappedOffsets && p.mappedOffsets.size() == 1 && p.mappedOffsets[0].z == 1);
+            dist = dist || (p.hasMappedDistance && p.mappedDistance == scalar(0.1));
+            match = match || !p.mappedRequireMatch;
+            amiOther = amiOther || p.mappedAmiOther == "AMIMethod";
         }
-        for (const bool b : {sep, mode, region, patch, offMode, group, off, other})
+        for (const bool b : {sep, mode, region, patch, offMode, group, off, other, offs, dist, match, amiOther})
         {
             set += b ? 1 : 0;
         }
-        check(set == 8, "parse: separationVector and the seven mapped keys each set on some patch (" + std::to_string(set)
-                        + " of 8)");
+        check(set == 12, "parse: separationVector and the eleven mapped keys each set on some patch (" + std::to_string(set)
+                         + " of 12)");
     }
 
     // 2. warm

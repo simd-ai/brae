@@ -1391,6 +1391,13 @@ inline void writePatchEntry(
                 os << "        offsetMode      " << (offsetMode.empty() ? "uniform" : offsetMode) << ";\n";
                 os << "        offset          " << offset << ";\n";
             }
+            // ...and the AMI's requireMatch, which AMIInterpolation::write gives when it is false (AMIInterpolation.C:
+            // 1321-1339): left out, a restart from this file ran the AMI with requireMatch true
+            const std::string requireMatch = literalIn(e, "requireMatch");
+            if (!requireMatch.empty())
+            {
+                os << "        requireMatch    " << requireMatch << ";\n";
+            }
             if (literalIn(e, "setAverage") == "true" || literalIn(e, "setAverage") == "yes"
                 || literalIn(e, "setAverage") == "on")
             {
@@ -1574,6 +1581,8 @@ inline void writePatchEntry(
                 echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                 echo("offset", offset);
             }
+            // the AMI's requireMatch, as mappedField's above
+            echo("requireMatch", literal("requireMatch"));
         }
         if (d.type == "mappedMixed" || d.type == "mappedMixedField" || d.type == "mappedFixedInternalValue"
             || d.type == "mappedFixedPushedInternalValue")
