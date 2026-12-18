@@ -2972,7 +2972,12 @@ inline void readPatchEntry(
             p.fanDirection = ts.next();
             ts.expect(";");
         }
-        else if (key == "T0")   // totalTemperature reference T0 (the inletValue slot, as p0)
+        // totalTemperature's reference T0 (the inletValue slot, as p0), a field of a SCALAR T
+        // (totalTemperatureFvPatchScalarField.C:81, T0_("T0", dict, p.size())). On another field's patch a `T0` is
+        // another condition's own entry -- velocityFilmShell's film temperature, a scalar its liquidFilmModel reads
+        // (liquidFilmModel.C:240) -- and is skipped with the rest: read as a vector it stopped pimpleFoam/laminar/
+        // filmPanel0 and inclinedPlaneFilm on "TokenStream: expected '(' got '300'" before the condition was refused.
+        else if (key == "T0" && std::is_same_v<T, scalar>)
         {
             readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
             p.hasInletValue = true;
