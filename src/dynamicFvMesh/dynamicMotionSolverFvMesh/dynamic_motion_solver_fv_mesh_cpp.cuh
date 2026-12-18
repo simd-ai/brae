@@ -44,7 +44,7 @@
 //
 // NOT PORTED, refused by name where the dictionary is read: every dynamicFvMesh but
 // dynamicMotionSolverFvMesh (and staticFvMesh, which is no motion); every motionSolver but solidBody,
-// displacementLaplacian, rigidBodyMotion and velocityComponentLaplacian;
+// displacementLaplacian, rigidBodyMotion, sixDoFRigidBodyMotion and velocityComponentLaplacian;
 // a `cellZone` or `cellSet` (the motion of part of a mesh deforms the cells around it, and the
 // interFoam tutorial that asks for one slides it on an AMI); a `points0` file; and a start from a
 // time directory that carries its own polyMesh/points.
@@ -58,6 +58,7 @@
 #include "fvc.cuh"
 #include "primitive_mesh.cuh"
 #include "rigid_body_mesh_motion_cpp.cuh"
+#include "sixdof_rigid_body_motion_solver_cpp.cuh"
 #include "velocity_component_laplacian_fv_motion_solver_cpp.cuh"
 #include "velocity_laplacian_fv_motion_solver_cpp.cuh"
 #include "solid_body_motion_function_cpp.cuh"
@@ -120,10 +121,13 @@ public:
     // as before -- and reads the mesh's points from the start time's own instance (polyMesh's pointsInstance), so a
     // start directory with its polyMesh/points is a restart it handles: a velocity solver moves the points from where
     // they are, with no points0
+    // `gravityRegistered`: the solver registers g on Time (interFoam's meshObjects::gravity), which a
+    // sixDoFRigidBodyMotion body then takes in place of its coefficients' own (sixDoFRigidBodyMotionSolver.C:211-220)
     static std::unique_ptr<DynamicMotionSolverFvMesh> New(
         const std::string& caseDir,
         const std::string& startDir,
-        bool velocitySolvers = false);
+        bool velocitySolvers = false,
+        bool gravityRegistered = false);
 
     // ...AND THE MOTION OF A REFINING MESH: dynamicRefineFvMesh IS a dynamicMotionSolverListFvMesh
     // (dynamicRefineFvMesh.H:92-95), which builds one motionSolver per sub-dictionary of `solvers`
@@ -232,6 +236,16 @@ public:
     {
         return rigidBody_.get();
     }
+    const SixDoFMeshMotion* sixDoF() const
+    {
+        return sixDoF_.get();
+    }
+    // a motion whose points come from a body the fluid drives, which update() must be handed the load for
+    bool needsBodyLoad() const
+    {
+        return rigidBody_ != nullptr || (sixDoF_ != nullptr && !sixDoF_->testMode())
+            || (displacement_ != nullptr && displacement_->needsBodyLoad());
+    }
     // the velocityComponentLaplacian solver, or null: its pointMotionU<c> and cellMotionU<c> are written with the
     // mesh (AUTO_WRITE), and its last solve is the cellMotionU<c> line of the solver's log
     const VelocityComponentLaplacianFvMotionSolver* velocityComponent() const
@@ -273,7 +287,7 @@ public:
     // pointDisplacement, a rigid body's pointDisplacement and uniform/rigidBodyMotionState)
     bool solidBodyOnly() const
     {
-        return SBMF_ != nullptr && !displacement_ && !rigidBody_;
+        return SBMF_ != nullptr && !displacement_ && !rigidBody_ && !sixDoF_;
     }
     // the displacementLaplacian motion solver, or null: its pointDisplacement and cellDisplacement are
     // written with the mesh (displacementMotionSolver.C:50-61, displacementLaplacianFvMotionSolver.C:71-84)
@@ -312,7 +326,8 @@ private:
         const std::string& caseDir,
         const std::string& startDir,
         bool               listForm,
-        bool               velocitySolvers = false);
+        bool               velocitySolvers = false,
+        bool               gravityRegistered = false);
 
     PrimitiveMesh* m_ = nullptr;
     FvGeometry* g_ = nullptr;
@@ -320,6 +335,7 @@ private:
     std::unique_ptr<SolidBodyMotionFunction> SBMF_;
     std::unique_ptr<DisplacementLaplacianFvMotionSolver> displacement_;
     std::unique_ptr<RigidBodyMeshMotion> rigidBody_;
+    std::unique_ptr<SixDoFMeshMotion> sixDoF_;
     std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> velocity_;
     std::unique_ptr<VelocityLaplacianFvMotionSolver> velocityVector_;
     std::string motionType_;

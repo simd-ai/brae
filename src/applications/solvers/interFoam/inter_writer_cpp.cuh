@@ -47,6 +47,7 @@ struct InterAmr;
 }   // namespace cpu
 class DisplacementLaplacianFvMotionSolver;
 class RigidBodyMeshMotion;
+class SixDoFMeshMotion;
 namespace cpu {
 namespace interFoam {
 
@@ -117,6 +118,8 @@ struct InterWriteState
     const DisplacementLaplacianFvMotionSolver* displacement = nullptr;
     // a rigidBodyMotion's solver, whose pointDisplacement and uniform/rigidBodyMotionState are written
     const RigidBodyMeshMotion* rigidBody = nullptr;
+    // a sixDoFRigidBodyMotion's solver, whose pointDisplacement and uniform/sixDoFRigidBodyMotionState are written
+    const SixDoFMeshMotion* sixDoF = nullptr;
     // a refining mesh: the live mesh (its faces, owner, neighbour) and the adaptive-mesh state (hexRef8's
     // levels and history, level0Edge, the zones, points0 when it also moves)
     const PrimitiveMesh* mesh = nullptr;
@@ -185,6 +188,21 @@ public:
     void writeDisplacement() { displacement_ = true; }
     // ...or a rigidBodyMotion's: pointDisplacement, uniform/rigidBodyMotionState
     void writeRigidBody() { rigidBody_ = true; }
+    // ...or a sixDoFRigidBodyMotion's: pointDisplacement, uniform/sixDoFRigidBodyMotionState
+    // (in the run's own stream format, sixDoFRigidBodyMotionSolver.C:298-320: binary is refused, its scalars would be
+    // their bytes)
+    void writeSixDoF()
+    {
+        sixDoF_ = true;
+        if (binary_)
+        {
+            refuseAtFirstWrite("uniform/sixDoFRigidBodyMotionState", "`writeFormat binary` writes its scalars as their "
+                               "bytes, which this writer does not carry");
+        }
+    }
+    // the sixDoF motion solver's blend, written once into the start time as OpenFOAM writes it at construction
+    // (scale_.write(), sixDoFRigidBodyMotionSolver.C:148): a restart's start time holds it too
+    void writeMotionScale(const SixDoFMeshMotion& sb) const;
     // a refining mesh's own state: the polyMesh files after the first topology change, hexRef8's files and
     // the cellLevel field at every write, and Uf -- which a mesh that also moves writes with writeMeshMotion
     void writeRefineMesh(bool alsoMoves)
@@ -306,6 +324,7 @@ private:
     bool crankNicolson_ = false;
     bool displacement_ = false;
     bool rigidBody_ = false;
+    bool sixDoF_ = false;
     bool refine_ = false;
     bool refineMoves_ = false;
     bool rAU_ = false;

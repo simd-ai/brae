@@ -189,7 +189,7 @@ int main(int argc, char** argv)
     }
 
     const ForceResult R =
-        bodyForces(U, pB, rhoB, nuEffB, m, g, patches, ids, vector{0, 0, 0}, scalar(0));
+        bodyForces(U, pB, rhoB, nuEffB, m, g, patches, ids, vector{0, 0, 0}, scalar(0), scalar(1));
 
     vector ofTotal{0, 0, 0}, ofP{0, 0, 0}, ofV{0, 0, 0};
     const bool haveDat = readForceDat(caseDir + "/postProcessing/forces/0/force.dat", ofTotal, ofP, ofV);
@@ -269,7 +269,7 @@ int main(int argc, char** argv)
         {
             one[pi].assign(rhoB[pi].size(), scalar(1));
         }
-        const ForceResult K = bodyForces(U, pB, one, nuEffB, m, g, patches, ids, vector{0,0,0}, scalar(0));
+        const ForceResult K = bodyForces(U, pB, one, nuEffB, m, g, patches, ids, vector{0,0,0}, scalar(0), scalar(1));
         std::printf("  CONTROL: rhoInf = 1 instead of the per-face density: viscous relative %.3e\n",
                     (double)rel(K.viscous, ofV));
         check("...the two-phase density is what the viscous stress is built on",

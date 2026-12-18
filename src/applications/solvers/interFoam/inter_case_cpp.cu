@@ -1506,7 +1506,8 @@ InterFields buildInterFields(const std::string&          caseDir,
         // ...and an adaptive mesh's OWN motion, when its `solvers` list names one: the refinement is
         // InterAmr's below, the motion this object's, and the driver runs the change and then the move
         f.dynamicMesh = adaptive ? DynamicMotionSolverFvMesh::NewForRefine(caseDir, startDir)
-                                 : DynamicMotionSolverFvMesh::New(caseDir, startDir);
+                                 : DynamicMotionSolverFvMesh::New(caseDir, startDir, /*velocitySolvers=*/false,
+                                                                  /*gravityRegistered=*/true);
         // ...AND THE ADAPTIVE MESH ITSELF, BUILT HERE AND NOWHERE ELSE. It used to be built by the HOST
         // driver, which is why the device arm ran an adaptive case with no InterAmr at all: its branch
         // asks `f.amr && f.amr->active`, and a null pointer answered no. MEASURED on

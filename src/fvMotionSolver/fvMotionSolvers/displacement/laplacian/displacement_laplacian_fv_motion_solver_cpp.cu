@@ -176,10 +176,15 @@ std::vector<vector> slipValues(
 std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMotionSolver::New(
     const FoamDict& coeffs,
     const std::string& caseDir,
-    const std::string& startDir)
+    const std::string& startDir,
+    bool gravityRegistered,
+    bool densityField)
 {
     std::unique_ptr<DisplacementLaplacianFvMotionSolver> s(new DisplacementLaplacianFvMotionSolver());
     s->caseDir_ = caseDir;
+    s->gravityRegistered_ = gravityRegistered;
+    s->densityField_ = densityField;
+    s->bodyClock_ = SixDoFStepClock::fromCase(caseDir, startDir);
 
     // motionDiffusivity::New(mesh, coeffDict().lookup("diffusivity"))
     const std::vector<std::string> diffusivity = coeffs.wordListOr("diffusivity", {});
@@ -528,6 +533,47 @@ void DisplacementLaplacianFvMotionSolver::attach(
             pp.value = c->startValue();
             pp.prescribed = std::move(c);
         }
+        else if (type == "sixDoFRigidBodyDisplacement" || type == "uncoupledSixDoFRigidBodyDisplacement")
+        {
+            if (gravityRegistered_ && !std::filesystem::exists(caseDir_ + "/constant/g"))
+            {
+                throw std::runtime_error(std::string(WHO) + "the solver registers g and the case has no constant/g.");
+            }
+            std::unique_ptr<SixDoFRigidBodyDisplacementPointPatch> c =
+                std::make_unique<SixDoFRigidBodyDisplacementPointPatch>(
+                    type == "sixDoFRigidBodyDisplacement",
+                    *d,
+                    std::string(WHO) + "pointDisplacement patch " + p.name + " (" + type + ")",
+                    startTime_,
+                    caseDir_,
+                    localPoints,
+                    gravityRegistered_ ? &g_ : nullptr,
+                    densityField_);
+            pp.type = PointPatchType::prescribed;
+            // the `value` fixedValuePointPatchField reads (MUST_READ): uniform, or a restart's list
+            const std::vector<std::string>* vt = d->find("value");
+            const std::vector<scalar> vc = d->scalarListOr("value", {});
+            const std::size_t n = pp.meshPoints.size();
+            if (vt && !vt->empty() && vt->front() == "uniform" && vc.size() == 3)
+            {
+                pp.value.assign(n, vector{vc[0], vc[1], vc[2]});
+            }
+            else if (vt && !vt->empty() && vt->front() == "nonuniform" && vc.size() == 3*n + 1
+                     && static_cast<std::size_t>(vc[0]) == n)
+            {
+                pp.value.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    pp.value[i] = vector{vc[1 + 3*i], vc[2 + 3*i], vc[3 + 3*i]};
+                }
+            }
+            else if (vt)
+            {
+                throw std::runtime_error(std::string(WHO) + "pointDisplacement patch " + p.name + ": `value` is not a "
+                                         "uniform vector or a list of the patch's " + std::to_string(n) + " points.");
+            }
+            pp.prescribed = std::move(c);
+        }
         else if (type == "surfaceSlipDisplacement")
         {
             // no value: the condition is a pointPatchVectorField and writes its projection straight into the point
@@ -839,6 +885,15 @@ void DisplacementLaplacianFvMotionSolver::solve(
             }
             pp.value = surface->updateCoeffs(current, points0_, m.points(), deltaT);
         }
+        else if (pp.type == PointPatchType::prescribed && !frozen
+                 && dynamic_cast<SixDoFRigidBodyDisplacementPointPatch*>(pp.prescribed.get()))
+        {
+            // the body's one update of this solve (sixDoFRigidBodyDisplacementPointPatchVectorField.C:171-253)
+            auto* six = static_cast<SixDoFRigidBodyDisplacementPointPatch*>(pp.prescribed.get());
+            const label patchIndex = static_cast<label>(&pp - pointPatches_.data());
+            pp.value = six->updateBody(bodyTimeIndex_, time, deltaT, bodyClock_.deltaT0, bodyLoad_, m, g, patches,
+                                       patchIndex);
+        }
         else if (pp.type == PointPatchType::prescribed && !frozen)
         {
             std::vector<vector> localPoints(pp.meshPoints.size());
@@ -1126,14 +1181,33 @@ std::vector<vector> DisplacementLaplacianFvMotionSolver::newPoints(
     const PrimitiveMesh& m,
     const FvGeometry& g,
     const std::vector<FvPatch>& patches,
-    GamgAgglomerationCache& agglomeration)
+    GamgAgglomerationCache& agglomeration,
+    label timeIndex,
+    const BodyLoad* load)
 {
     if (!attached_)
     {
         throw std::runtime_error(std::string(WHO) + "newPoints() before attach().");
     }
+    bodyClock_.advance(timeIndex, deltaT);
+    bodyTimeIndex_ = timeIndex;
+    bodyLoad_ = load;
     solve(time, deltaT, finalIteration, m, g, patches, agglomeration);
+    bodyLoad_ = nullptr;
     return curPoints(m, g, patches);
+}
+
+bool DisplacementLaplacianFvMotionSolver::needsBodyLoad() const
+{
+    for (const PointPatch& pp : pointPatches_)
+    {
+        const auto* six = dynamic_cast<const SixDoFRigidBodyDisplacementPointPatch*>(pp.prescribed.get());
+        if (six && six->coupled())
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace brae

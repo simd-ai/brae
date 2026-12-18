@@ -56,6 +56,16 @@ PointPatchDist pointPatchDist(
     const std::vector<FvPatch>& patches,
     const std::vector<label>&   patchIDs);
 
+// ...on given points in place of the mesh's (pointPatchDist(pMesh, patchIDs, points), pointPatchDist.C:40-60):
+// sixDoFRigidBodyMotionSolver hands it points0 (sixDoFRigidBodyMotionSolver.C:121), which a restart of a moved mesh
+// does not stand on
+PointPatchDist pointPatchDist(
+    const PrimitiveMesh&        m,
+    const MeshEdges&            e,
+    const std::vector<FvPatch>& patches,
+    const std::vector<label>&   patchIDs,
+    const std::vector<vector>&  points);
+
 // rigidBodyMeshMotion.C:178-205 -- 1 up to innerDistance, linearly down to 0 at outerDistance, then
 // turned into a cosine. Both clamps are OpenFOAM's and both are needed: the ratio leaves [0, 1] on
 // either side of the band, and the cosine of a clamped ratio is not the clamp of a cosine.

@@ -47,7 +47,10 @@ struct PointPatchEntry
         vectorList,
         quotedText,
         raw,
-        block
+        block,
+        // a sixDoF body's own entries (sixDoFRigidBodyMotion::write), which the writer asks the condition for at its
+        // precision
+        motionText
     };
     std::string keyword;
     Kind kind = Kind::raw;

@@ -69,7 +69,8 @@ PointPatchDist pointPatchDist(
     const PrimitiveMesh&        m,
     const MeshEdges&            e,
     const std::vector<FvPatch>& patches,
-    const std::vector<label>&   patchIDs)
+    const std::vector<label>&   patchIDs,
+    const std::vector<vector>&  points)
 {
     for (const label pi : patchIDs)
     {
@@ -91,7 +92,7 @@ PointPatchDist pointPatchDist(
     }
 
     const label nPoints = m.nPoints();
-    const std::vector<vector>& pts = m.points();
+    const std::vector<vector>& pts = points;
     std::vector<EpePoint> pointInfo(static_cast<std::size_t>(nPoints));
     std::vector<EpePoint> edgeInfo(static_cast<std::size_t>(e.nEdges()));
     std::vector<char> changedPoint(static_cast<std::size_t>(nPoints), 0);
@@ -221,6 +222,15 @@ std::vector<scalar> rigidBodyMeshMotionScale(
         scale[i] = std::fmin(std::fmax(scalar(0.5) - scalar(0.5)*std::cos(c*pi), scalar(0)), scalar(1));
     }
     return scale;
+}
+
+PointPatchDist pointPatchDist(
+    const PrimitiveMesh&        m,
+    const MeshEdges&            e,
+    const std::vector<FvPatch>& patches,
+    const std::vector<label>&   patchIDs)
+{
+    return pointPatchDist(m, e, patches, patchIDs, m.points());
 }
 
 } // namespace brae

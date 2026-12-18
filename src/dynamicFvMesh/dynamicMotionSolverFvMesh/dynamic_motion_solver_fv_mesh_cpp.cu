@@ -102,7 +102,8 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::fromMotion
     const std::string& caseDir,
     const std::string& startDir,
     bool               listForm,
-    bool               velocitySolvers)
+    bool               velocitySolvers,
+    bool               gravityRegistered)
 {
     std::unique_ptr<DynamicMotionSolverFvMesh> mesh(new DynamicMotionSolverFvMesh());
     // motionSolver::New reads the name with getCompat<word>("motionSolver", {{"solver", -1612}})
@@ -120,15 +121,15 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::fromMotion
             "have to be carried through every topology change.");
     }
     if (solver != "solidBody" && solver != "displacementLaplacian" && solver != "rigidBodyMotion"
+        && solver != "sixDoFRigidBodyMotion"
         && !(velocitySolvers && (solver == "velocityComponentLaplacian" || solver == "velocityLaplacian")))
     {
         throw std::runtime_error(
             std::string(WHO) + "constant/dynamicMeshDict asks for `motionSolver " + solver + "`. Only "
-            "solidBody -- a prescribed rigid transformation of the points -- displacementLaplacian and "
-            "rigidBodyMotion are ported (velocityComponentLaplacian and velocityLaplacian for rhoCentralFoam only). "
-            "The others solve for the point motion another way (velocityLaplacian outside rhoCentralFoam, "
-            "displacementSBRStress, ...) or integrate a body's equations of motion another way "
-            "(sixDoFRigidBodyMotion).");
+            "solidBody -- a prescribed rigid transformation of the points -- displacementLaplacian, "
+            "rigidBodyMotion and sixDoFRigidBodyMotion are ported (velocityComponentLaplacian and velocityLaplacian "
+            "for rhoCentralFoam only). The others solve for the point motion another way (velocityLaplacian "
+            "outside rhoCentralFoam, displacementSBRStress, ...).");
     }
 
     // motionSolver::coeffDict(): optionalSubDict(typeName + "Coeffs")
@@ -187,9 +188,12 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::fromMotion
     // pointMotionU's written values) and displacementLaplacian on a mesh that does
     // not refine carry that (DisplacementLaplacianFvMotionSolver::New/attach: points0 from constant/polyMesh/points,
     // pointDisplacement's written values, cellDisplacement READ_IF_PRESENT); the others are refused.
+    // sixDoFRigidBodyMotion carries it the same way: points0 from constant/polyMesh/points, the body's state from
+    // the start's uniform/sixDoFRigidBodyMotionState (SixDoFMeshMotion::New/attach)
     const bool restartCarried = (velocitySolvers && (solver == "velocityComponentLaplacian"
                                                      || solver == "velocityLaplacian"))
-                             || (solver == "displacementLaplacian" && !listForm);
+                             || (solver == "displacementLaplacian" && !listForm)
+                             || solver == "sixDoFRigidBodyMotion";
     if (!startIsConstant && !restartCarried
         && (std::filesystem::exists(startDir + "/polyMesh/points")
             || std::filesystem::exists(startDir + "/polyMesh/points.gz")))
@@ -216,13 +220,21 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::fromMotion
     }
     if (solver == "displacementLaplacian")
     {
-        mesh->displacement_ = DisplacementLaplacianFvMotionSolver::New(coeffs, caseDir, startDir);
+        // every solver that builds this class (interFoam, rhoCentralFoam) has a `rho` field
+        mesh->displacement_ = DisplacementLaplacianFvMotionSolver::New(coeffs, caseDir, startDir, gravityRegistered,
+                                                                       /*densityField=*/true);
         mesh->motionType_ = solver;
         return mesh;
     }
     if (solver == "rigidBodyMotion")
     {
         mesh->rigidBody_ = RigidBodyMeshMotion::New(caseDir, startDir);
+        mesh->motionType_ = solver;
+        return mesh;
+    }
+    if (solver == "sixDoFRigidBodyMotion")
+    {
+        mesh->sixDoF_ = SixDoFMeshMotion::New(caseDir, startDir, gravityRegistered);
         mesh->motionType_ = solver;
         return mesh;
     }
@@ -248,7 +260,8 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::fromMotion
 std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::New(
     const std::string& caseDir,
     const std::string& startDir,
-    bool velocitySolvers)
+    bool velocitySolvers,
+    bool gravityRegistered)
 {
     const std::string path = caseDir + "/constant/dynamicMeshDict";
     // dynamicFvMeshNew.C: no dictionary, a static mesh
@@ -271,7 +284,7 @@ std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::New(
             "the mesh as written would solve a different problem.");
     }
 
-    return fromMotionDict(d, caseDir, startDir, false, velocitySolvers);
+    return fromMotionDict(d, caseDir, startDir, false, velocitySolvers, gravityRegistered);
 }
 
 std::unique_ptr<DynamicMotionSolverFvMesh> DynamicMotionSolverFvMesh::NewForRefine(
@@ -362,6 +375,12 @@ void DynamicMotionSolverFvMesh::attach(
         // rigidBodyMeshMotion.C:172-206: the blend is built ONCE, on points0
         rigidBody_->attach(m, g, patches, points0_);
     }
+    if (sixDoF_)
+    {
+        // sixDoFRigidBodyMotionSolver.C:116-149: the scale is built ONCE, on points0 (constant/polyMesh/points,
+        // which the motion reads again on a restart of a moved mesh)
+        sixDoF_->attach(m, g, patches, points0_);
+    }
     oldPoints_ = m.points();
     meshPhi_.internal.assign(static_cast<std::size_t>(m.nInternalFaces()), scalar(0));
     meshPhi_.boundary.resize(patches.size());
@@ -415,6 +434,12 @@ void DynamicMotionSolverFvMesh::update(
         }
         newPoints = rigidBody_->newPoints(time, deltaT, timeIndex, m, g, *patches_, *load);
     }
+    else if (sixDoF_)
+    {
+        // a body in `test` mode moves under gravity alone (sixDoFRigidBodyMotionSolver.C:225-233) and reads no load
+        static const BodyLoad noLoad;
+        newPoints = sixDoF_->newPoints(time, deltaT, timeIndex, m, g, *patches_, load ? *load : noLoad);
+    }
     else if (displacement_)
     {
         if (!agglomeration)
@@ -423,7 +448,8 @@ void DynamicMotionSolverFvMesh::update(
                 std::string(WHO) + "the displacementLaplacian solve needs the run's GAMG agglomeration "
                 "cache: the hierarchy is a MeshObject of the mesh, and every GAMG solve shares it.");
         }
-        newPoints = displacement_->newPoints(time, deltaT, finalIteration, m, g, *patches_, *agglomeration);
+        newPoints = displacement_->newPoints(time, deltaT, finalIteration, m, g, *patches_, *agglomeration, timeIndex,
+                                             load);
     }
     else if (velocity_)
     {

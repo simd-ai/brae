@@ -241,7 +241,7 @@ std::vector<vector> RigidBodyMeshMotion::newPoints(
     {
         throw std::runtime_error(std::string(WHO) + "newPoints() before attach().");
     }
-    if (!load.U || !load.p || !load.rho || !load.nuEff)
+    if (!load.deviceSums && (!load.U || !load.p || !load.rho || !load.nuEff))
     {
         throw std::runtime_error(
             std::string(WHO) + "the mesh motion was asked to move without the fluid load. A rigid "
@@ -269,8 +269,14 @@ std::vector<vector> RigidBodyMeshMotion::newPoints(
     // pRef 0 and, because interFoam's p carries pressure dimensions, a reference density of 1
     // (forces.C:344-359) -- so the pressure term is Sf*p and the live mixture density is in the
     // viscous one. `spatialVector(momentEff, forceEff)` is ANGULAR FIRST.
-    const ForceResult fr = bodyForces(*load.U, *load.p, *load.rho, *load.nuEff, m, g, patches,
-                                      bodyPatches_, vector{0, 0, 0}, scalar(0));
+    const ForceResult fr = load.deviceSums
+        ? load.deviceSums(bodyPatches_,
+                          vector{0, 0, 0},
+                          scalar(0),
+                          scalar(1),
+                          scalar(0))
+        : bodyForces(*load.U, *load.p, *load.rho, *load.nuEff, m, g, patches,
+                     bodyPatches_, vector{0, 0, 0}, scalar(0), scalar(1));
     // Instrument: BRAE_TRACE_BODY_LOAD=1 prints the load at every solve, pressure and viscous apart, so two
     // arms can be held against each other at the first one that differs. Costs one getenv per solve.
     if (std::getenv("BRAE_TRACE_BODY_LOAD") != nullptr)
