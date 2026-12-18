@@ -185,6 +185,7 @@ add_library(brae_core STATIC
     cuda/device_coded_bc.cu
     cuda/device_energy.cu
     thermophysicalModels/device_thermo.cu
+    thermophysicalModels/radiation/radiationModels/P1/radiationP1_cpp.cu
     finiteVolume/cfdTools/MRF/device_mrf.cu
     finiteVolume/cfdTools/fvOptions/device_fvoptions.cu
     finiteVolume/cfdTools/fvOptions/rotor_disk.cu
