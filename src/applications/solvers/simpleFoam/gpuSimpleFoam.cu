@@ -405,7 +405,15 @@ int main(int argc, char** argv)
             const bool amgCacheOff = amgCache && std::atoi(amgCache) == 0;
             ctl.writeCache = std::getenv("BRAE_MESH_CACHE") != nullptr || !amgCacheOff;
         }
-        ctl.nu = transport.scalarOr("nu", 1e-5);
+        // OpenFOAM requires both entries: viscosityModel::New reads transportModel with dict.get (viscosityModelNew.C:43)
+        // and Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107). brae defaulted them to Newtonian
+        // and 1e-5, which ran a case without a viscosity at a viscosity it never named.
+        if (!transport.found("transportModel"))
+        {
+            throw std::runtime_error(
+                "constant/transportProperties has no transportModel entry -- OpenFOAM requires one and stops "
+                "(viscosityModelNew.C:43, dict.get<word>(\"transportModel\")); brae will not assume Newtonian.");
+        }
         // brae is Newtonian-only; a non-Newtonian transportModel has no top-level nu, so it would silently run with
         // the default constant nu (the wrong viscosity for a shear-thinning/thickening fluid). Fail loud instead.
         {
@@ -414,6 +422,13 @@ int main(int argc, char** argv)
                 throw std::runtime_error("constant/transportProperties transportModel '" + tModel + "' is not"
                     " supported -- brae is Newtonian-only and would silently use a constant nu. Only 'Newtonian' is supported.");
         }
+        if (!transport.found("nu"))
+        {
+            throw std::runtime_error(
+                "constant/transportProperties has no nu entry -- OpenFOAM's Newtonian model requires it and "
+                "stops (Newtonian.C:56 reads it MUST_READ, dimensionedType.C:102-107); brae will not assume a viscosity.");
+        }
+        ctl.nu = transport.scalarOr("nu", 1e-5);
         // read schemes: div(phi,U) "bounded" -> -Sp(div(phi),.); "linearUpwind" -> deferred gradient correction;
         // laplacian/snGrad "corrected" -> non-orthogonal correction (nonOrthDeltaCoeffs implicit + corrVec.grad explicit).
         parseFvSchemesControls(caseDir, ctl);

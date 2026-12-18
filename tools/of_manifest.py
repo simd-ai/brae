@@ -28,7 +28,11 @@ import sys
 
 OFSCAN = os.environ.get("OFSCAN_ROOT", os.path.join(os.path.dirname(__file__),
                                                     "..", "..", "ofscan"))
-OF = os.environ.get("FOAM_ROOT", "/usr/lib/openfoam/openfoam2412")
+# The OpenFOAM tree the provenance paths are checked against: FOAM_ROOT when named, else the sourced installation's
+# own WM_PROJECT_DIR (set by OpenFOAM's etc/bashrc, wherever it is installed), else the default install. A box whose
+# OpenFOAM is elsewhere read the default before and reported every path missing. A path missing from the tree it
+# does find is still a PROVENANCE ERROR.
+OF = os.environ.get("FOAM_ROOT") or os.environ.get("WM_PROJECT_DIR") or "/usr/lib/openfoam/openfoam2412"
 
 # --------------------------------------------------------------------------------------------------
 # CURATED half: classification + status. One entry per component of the solver's closure.

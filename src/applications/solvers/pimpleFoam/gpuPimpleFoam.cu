@@ -243,6 +243,15 @@ try
     // viscosityModel: TJunctionArrheniusBirdCarreauTransport's ArrheniusBirdCarreau) makes nu a field OpenFOAM
     // recomputes every step, and was run here at the constant nu instead -- the steady driver already refuses it
     // (gpuSimpleFoam.cu), so the same refusal stands here.
+    // OpenFOAM requires both entries: viscosityModel::New reads transportModel with dict.get (viscosityModelNew.C:43)
+    // and Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107). brae defaulted them to Newtonian
+    // and 1e-5, which ran a case without a viscosity at a viscosity it never named.
+    if (!transport.found("transportModel"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no transportModel entry -- OpenFOAM requires one and stops "
+            "(viscosityModelNew.C:43, dict.get<word>(\"transportModel\")); brae will not assume Newtonian.");
+    }
     {
         const std::string tModel = transport.wordOr("transportModel", "Newtonian");
         if (tModel != "Newtonian")
@@ -251,6 +260,12 @@ try
                 "constant/transportProperties transportModel '" + tModel + "' is not supported -- brae is "
                 "Newtonian-only and would silently use a constant nu. Only 'Newtonian' is supported.");
         }
+    }
+    if (!transport.found("nu"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no nu entry -- OpenFOAM's Newtonian model requires it and "
+            "stops (Newtonian.C:56 reads it MUST_READ, dimensionedType.C:102-107); brae will not assume a viscosity.");
     }
     const scalar nu = transport.scalarOr("nu", 1e-5);
 

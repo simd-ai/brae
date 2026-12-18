@@ -1,0 +1,8 @@
+# Environment reds of the rhoCentralFoam gates: a FAIL that one build of brae shows and another does not, measured to be
+# OpenFOAM's own round-off sensitivity, registered with the condition it holds under and a magnitude ceiling.
+# `tools/known_red_check.py --env-red` holds a gate's FAILs to these rows: every FAIL must match a row whose condition
+# holds for the build, within its ceiling; any other FAIL, a FAIL past its ceiling or a FAIL under another condition
+# fails the check. The gate's bounds are untouched.
+# Columns, tab-separated: gate, condition (the host compiler that built brae: gcc>=X.Y), FAIL glob, kind, limits (as in
+# rho_central_known_red_ceilings.tsv, plus times=<the only field-times allowed, |-separated>), example, note.
+rho_central_wedge_vs_openfoam	gcc>=14.3	oblique17 (host reference): fields above the bound at*	fields	ratio=1.2,count=1,times=9:T	oblique17 (host reference): fields above the bound at 9:T(1.168e-09>1.110e-09)	measured 2026-12-18 on a GH200: the host reference reads 9:T 1.168e-09 (1.052x the bound) built with GCC 14.3 and 15.2 (bit-identical) and 3.840e-10 (0.346x) with GCC 12.3; the CUDA arm 3.530e-10 (0.318x) with all three. OpenFOAM against itself in 13 copies each with one value moved by one ulp reads 9:T from 1.050e-10 to 1.154e-09 (median 4.249e-10): the bound, 10x its 2- and 4-way decomposition spread, is below its own one-ulp response. The host reference is 1.01x that largest one-ulp response at 9:T, 1.197x at worst over 40 field-times

@@ -820,6 +820,26 @@ int runSimpleFoamV2(const std::string& caseDir)
     const FoamDict fvSolution  = readDict(caseDir + "/system/fvSolution");
     const FoamDict transport   = readDict(caseDir + "/constant/transportProperties");
 
+    // OpenFOAM requires both entries: viscosityModel::New reads transportModel with dict.get (viscosityModelNew.C:43)
+    // and Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107). brae defaulted them to Newtonian
+    // and 1e-5, which ran a case without a viscosity at a viscosity it never named.
+    if (!transport.found("transportModel"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no transportModel entry -- OpenFOAM requires one and stops "
+            "(viscosityModelNew.C:43, dict.get<word>(\"transportModel\")); brae will not assume Newtonian.");
+    }
+    if (transport.wordOr("transportModel", "") != "Newtonian")
+    {
+        throw std::runtime_error("constant/transportProperties transportModel '" + transport.wordOr("transportModel", "")
+                                 + "' is not supported -- brae is Newtonian-only. Only 'Newtonian' is supported.");
+    }
+    if (!transport.found("nu"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no nu entry -- OpenFOAM's Newtonian model requires it and "
+            "stops (Newtonian.C:56 reads it MUST_READ, dimensionedType.C:102-107); brae will not assume a viscosity.");
+    }
     const scalar nu = transport.scalarOr("nu", 1e-5);
     const FoamDict* simpleDict = fvSolution.subDict("SIMPLE");
 
