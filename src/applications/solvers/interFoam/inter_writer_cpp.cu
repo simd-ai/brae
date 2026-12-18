@@ -1878,6 +1878,15 @@ void volPatch(
             os << "(" << fmt(e.first, precision) << " " << fmt(e.second, precision) << ")\n";
         }
         os << ")\n;\n";
+        // TableBase::writeEntries (TableBase.C:348-365): outOfBounds and interpolationScheme where not the defaults
+        if (tbl->tableKeys().bounding != TableBounding::clamp)
+        {
+            wordEntry(os, 12, "outOfBounds", tableBoundingName(tbl->tableKeys().bounding));
+        }
+        if (tbl->tableKeys().spline)
+        {
+            wordEntry(os, 12, "interpolationScheme", "spline");
+        }
         os << "        }\n";
         listEntry(os, 8, "value", value, precision);
     }
@@ -3100,15 +3109,35 @@ void volPatch(
         scalar gamma = 1;
         leafScalar(*pd, "gamma", gamma);
         scalarEntry(os, 8, "gamma", gamma, precision);
+        // an inline table's outOfBounds and interpolationScheme, read from the patch dictionary (Function1New.C:121-132,
+        // TableBase.C:69-86): echoed there, so a restart reads them again. Dropped, a restart from brae's write ran the
+        // table clamped where the start ran it repeated
+        const auto tableKeys = [&]()
+        {
+            for (const char* k : {"outOfBounds", "interpolationScheme"})
+            {
+                if (const std::vector<std::string>* v = leaf(*pd, k))
+                {
+                    std::string joined;
+                    for (const std::string& t : *v)
+                    {
+                        joined += (joined.empty() ? "" : " ") + t;
+                    }
+                    wordEntry(os, 8, k, joined);
+                }
+            }
+        };
         if (rotating)
         {
             listEntry(os, 8, "p0", bc.refValues(), precision);
             listEntry(os, 8, "value", value, precision);
             echo("omega");
+            tableKeys();
         }
         else
         {
             echo("p0");
+            tableKeys();
             listEntry(os, 8, "value", value, precision);
         }
     }

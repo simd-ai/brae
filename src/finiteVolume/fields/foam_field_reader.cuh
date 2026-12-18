@@ -25,6 +25,7 @@
 #include <vector>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <memory>
 #include <utility>
 
@@ -160,6 +161,12 @@ struct PatchFieldData
     // "table" beside it, so the factory still refuses it on every driver that does not claim it.
     Function1      uniformValueTable;
     bool           hasUniformValueTable = false;
+    // a Function1 table's outOfBounds and interpolationScheme (the words, "" where absent), where TableBase reads them:
+    // the coefficients the table is built on, <key>Coeffs when the patch has that dictionary, else the patch dictionary
+    // itself (Function1New.C:121-132, TableBase.C:69-86). Key "" holds the patch's own; applyTableKeys hands them to
+    // every table of the patch once it is read
+    std::map<std::string, std::pair<std::string, std::string>> tableKeyWords;
+    std::set<std::string> tableCoeffsSeen;
     // pressureInletOutletVelocity's optional `tangentialVelocity`, read as OpenFOAM reads it:
     // vectorField("tangentialVelocity", dict, p.size()) (pressureInletOutletVelocityFvPatchVectorField.C:90),
     // `uniform`, `nonuniform` or `$internalField`. OpenFOAM turns it into refValue = tv - n*(n & tv) once,
@@ -295,6 +302,9 @@ struct PatchFieldData
     // p0 - 0.5*rho*neg(phi)*|U|^2; a NAMED psi -> the isentropic high-speed form with gamma, which brae
     // does not implement. Recorded so it can be refused by name instead of silently running low-speed.
     std::string    psiName      = "none";
+    // the total-pressure family's `U`, the velocity field its dynamic head looks up (totalPressureFvPatchScalarField.C:62
+    // UName_ default "U", :233 lookupPatchField(UName())); read for that family alone
+    std::string    totalUName   = "U";
     bool           psiGiven     = false;   // `psi` was in the dictionary (else the type's default, set after the entry)
     bool           hasP0        = false;   // a `p0` entry, in any of its forms (totalPressure, uniformTotalPressure, fanPressure)
     scalar         gammaTP      = 1.0;
@@ -579,6 +589,7 @@ struct PatchFieldData
     bool           profileIsPolynomial = false;
     std::vector<std::pair<scalar, T>> profileTable;
     std::vector<std::pair<T, T>>      profilePolynomial;
+    TableKeys      profileKeys;   // the table's outOfBounds and interpolationScheme (applyTableKeys)
     bool           hasProfileDirection = false;
     vector         profileDirection{0, 0, 0};
     bool           hasProfileOrigin = false;
@@ -1672,6 +1683,57 @@ inline std::vector<scalar> readInternalScalarField(const std::string& path, std:
     throw std::runtime_error("readInternalScalarField: " + path + " has no value entry");
 }
 
+// every Function1 table the patch carries takes its outOfBounds and interpolationScheme from where TableBase reads them:
+// its <key>Coeffs dictionary when the patch has one, else the patch dictionary (Function1New.C:121-132, TableBase.C:
+// 69-86). Before, an inline table's patch-level keys were skipped and the table ran clamped and linear (a table ending
+// before the run did held its last value where `outOfBounds repeat` wraps the time back). CONTROL
+// BRAE_CONTROL_TABLE_KEYS_IGNORED=1: every table clamped and linear, as before
+template <typename T>
+inline void applyTableKeys(
+    PatchFieldData<T>& p,
+    const std::string& path)
+{
+    static const bool ignored = std::getenv("BRAE_CONTROL_TABLE_KEYS_IGNORED") != nullptr;
+    if (ignored)
+    {
+        return;
+    }
+    const auto keysFor = [&](const std::string& key)
+    {
+        const std::string from = p.tableCoeffsSeen.count(key) ? key : std::string();
+        const auto it = p.tableKeyWords.find(from);
+        const std::string oob = it == p.tableKeyWords.end() ? std::string() : it->second.first;
+        const std::string interp = it == p.tableKeyWords.end() ? std::string() : it->second.second;
+        return readTableKeys(oob, interp, "boundaryField/" + p.name + " `" + key + "` in " + path);
+    };
+    const auto apply = [&](Function1& f, const std::string& key)
+    {
+        if (std::string(f.typeName()) == "table")
+        {
+            f.setTableKeys(keysFor(key));
+        }
+    };
+    if (p.hasP0Function1)
+    {
+        apply(p.p0Function1, "p0");
+    }
+    if (p.hasUniformValueTable)
+    {
+        apply(p.uniformValueTable, "uniformValue");
+    }
+    apply(p.rampFunction1, "ramp");
+    apply(p.fanJumpTable, "jumpTable");
+    apply(p.swirlRpm, "rpm");
+    if (p.hasProfile && !p.profileIsPolynomial)
+    {
+        p.profileKeys = keysFor("profile");
+    }
+    for (auto& kv : p.geomF1)
+    {
+        apply(kv.second, kv.first);
+    }
+}
+
 // One patch entry of a boundaryField, `{ ... }`, read into p (whose name and sourcePath the caller sets): every key the
 // conditions brae ports read, then the checks that need the whole entry. Its own function so that a sub-dictionary
 // holding a whole condition -- freestream's `freestreamBC` (freestreamFvPatchField.C:75-77, fvPatchField::New on
@@ -1911,6 +1973,7 @@ inline void readPatchEntry(
         else if (key == "rampCoeffs" && (p.type == "surfaceNormalFixedValue"
                                       || p.type == "uniformNormalFixedValue"))
         {
+            p.tableCoeffsSeen.insert("ramp");
             // the written table (TableBase::writeEntries), read as the p0Coeffs entry is: `values`,
             // and interpolationScheme/outOfBounds only at their defaults (linear, clamp)
             ts.expect("{");
@@ -1938,10 +2001,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to the ramp's table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv) bad = "ramp table " + ck + " " + v;
+                    (ck == "outOfBounds" ? p.tableKeyWords["ramp"].first : p.tableKeyWords["ramp"].second) = v;
                 }
                 else
                 {
@@ -2135,6 +2198,7 @@ inline void readPatchEntry(
         }
         else if (key == "p0Coeffs")   // the written table: `p0 table;` + this sub-dictionary
         {
+            p.tableCoeffsSeen.insert("p0");
             // Function1New.C reads a table's coefficients from dict.optionalSubDict(name +
             // "Coeffs"): `values` (a List of (t v), written with its size), and optionally
             // `interpolationScheme` (linear is TableBase's default) and `outOfBounds`
@@ -2165,10 +2229,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to p0's table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv) bad = "table " + ck + " " + v;
+                    (ck == "outOfBounds" ? p.tableKeyWords["p0"].first : p.tableKeyWords["p0"].second) = v;
                 }
                 else
                 {
@@ -2467,6 +2531,7 @@ inline void readPatchEntry(
             // (clamp by default, TableBase.C:348-365). brae evaluates a values list, linear and clamped:
             // anything else is left unparsed, for the claim to refuse by name (unit VFUT)
             const std::string stem = key.substr(0, key.size() - 6);
+            p.tableCoeffsSeen.insert(stem);
             ts.expect("{");
             std::vector<std::pair<scalar, scalar>> pts;
             bool haveValues = false;
@@ -2495,13 +2560,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to the table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv)
-                    {
-                        bad = "table; with " + ck + " " + v;
-                    }
+                    (ck == "outOfBounds" ? p.tableKeyWords[stem].first : p.tableKeyWords[stem].second) = v;
                 }
                 else
                 {
@@ -2747,6 +2809,7 @@ inline void readPatchEntry(
         }
         else if (key == "jumpTableCoeffs" && ts.peek() == "{")   // the written table, as p0Coeffs above
         {
+            p.tableCoeffsSeen.insert("jumpTable");
             // `values` (a List of (t v), written with its size), and optionally interpolationScheme (linear,
             // TableBase's default) and outOfBounds (clamp, TableBase.C:76); anything else is named
             ts.expect("{");
@@ -2777,13 +2840,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to the table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv)
-                    {
-                        bad = "`jumpTable` with " + ck + " " + v;
-                    }
+                    (ck == "outOfBounds" ? p.tableKeyWords["jumpTable"].first : p.tableKeyWords["jumpTable"].second) = v;
                 }
                 else
                 {
@@ -3296,6 +3356,12 @@ inline void readPatchEntry(
         }
         // translatingWallVelocity's wall velocity: `U constant (x y z);` or `U (x y z);`. Any other Function1
         // (table, sine, ...) is named and skipped whole, and the factory refuses it
+        else if (key == "U" && (p.type == "totalPressure" || p.type == "uniformTotalPressure"
+                                || p.type == "rotatingTotalPressure" || p.type == "fanPressure"))
+        {
+            p.totalUName = ts.next();
+            ts.expect(";");
+        }
         else if (key == "U" && p.type == "translatingWallVelocity")
         {
             if (ts.peek() == "constant")
@@ -3465,6 +3531,37 @@ inline void readPatchEntry(
                 }
             }
         }
+        else if ((key == "outOfBounds" || key == "interpolationScheme") && ts.peek() != "{")
+        {
+            // a Function1 table's keys at the patch's level: TableBase reads them from the patch dictionary when no
+            // <key>Coeffs dictionary is there (Function1New.C:121-132, TableBase.C:69-86); applyTableKeys hands them on
+            const std::string v = ts.next();
+            ts.expect(";");
+            (key == "outOfBounds" ? p.tableKeyWords[""].first : p.tableKeyWords[""].second) = v;
+        }
+        else if (key.size() > 6 && key.compare(key.size() - 6, 6, "Coeffs") == 0 && ts.peek() == "{")
+        {
+            // any other <key>Coeffs dictionary: where TableBase reads <key>'s table keys in its place
+            // (Function1New.C:121-132), whatever else it holds
+            const std::string stem = key.substr(0, key.size() - 6);
+            p.tableCoeffsSeen.insert(stem);
+            ts.expect("{");
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string ck = ts.next();
+                if ((ck == "outOfBounds" || ck == "interpolationScheme") && ts.peek() != "{")
+                {
+                    const std::string v = ts.next();
+                    ts.expect(";");
+                    (ck == "outOfBounds" ? p.tableKeyWords[stem].first : p.tableKeyWords[stem].second) = v;
+                }
+                else if (!skipToSemicolon(ts))
+                {
+                    ts.expect(";");
+                }
+            }
+            ts.expect("}");
+        }
         else
         {
             // skip any other (unhandled) entry: a plain value up to its ';', or a whole
@@ -3473,6 +3570,7 @@ inline void readPatchEntry(
         }
     }
     ts.expect("}");
+    applyTableKeys(p, path);
     if (p.type == "timeVaryingMappedFixedValue")
     {
         // OF requires constant/boundaryData/<patch>; do NOT swallow a read failure into a silent

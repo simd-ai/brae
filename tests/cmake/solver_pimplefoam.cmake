@@ -556,3 +556,9 @@ set_tests_properties(pimple_mesh_update_interval_vs_openfoam PROPERTIES SKIP_RET
 add_test(NAME pimple_mesh_update_controls_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_controls_vs_openfoam.sh)
 set_tests_properties(pimple_mesh_update_controls_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
                      RESOURCE_LOCK brae_gpu ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+
+# A case's own 0/cellMotionUx: OpenFOAM builds the cell motion field's patches from it (GeometricField.C:245-258), brae
+# runs the types the point patches give it (fvMotionSolverTemplates.C:37-60) and refuses a file naming another, by
+# name, on pimpleFoam's and rhoCentralFoam's movingCone; the premise is OpenFOAM's own run with and without the file
+add_test(NAME cell_motion_file_types COMMAND ${PROJECT_SOURCE_DIR}/tests/cell_motion_file_types.sh)
+set_tests_properties(cell_motion_file_types PROPERTIES SKIP_RETURN_CODE 77)

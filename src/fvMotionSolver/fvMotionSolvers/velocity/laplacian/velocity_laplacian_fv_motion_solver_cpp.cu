@@ -1,6 +1,7 @@
 #include "velocity_laplacian_fv_motion_solver_cpp.cuh"
 #include "inter_phase_time.cuh"   // BRAE_INTER_PHASE_TIME (off by default)
 #include "face_cpp.cuh"
+#include "cell_motion_file_types.cuh"   // refuseCellMotionFileTypes: the cell motion file's own patch types
 #include "foam_field_reader.cuh"
 #include "fv_patch_field.cuh"
 #include "fvm.cuh"
@@ -384,6 +385,7 @@ void VelocityLaplacianFvMotionSolver::attach(
             }
             cellMotionU_ = cfd.internalField;
         }
+        refuseCellMotionFileTypes(cfd, patches, cellMotionUTypes_, WHO, cmPath);
     }
     cellMotionUBoundary_.assign(patches.size(), std::vector<vector>());
     for (std::size_t pi = 0; pi < patches.size(); ++pi)

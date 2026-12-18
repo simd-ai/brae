@@ -54,6 +54,11 @@ target_link_libraries(test_frozen_bc_guard PRIVATE brae_core)
 add_test(NAME frozen_bc_guard COMMAND test_frozen_bc_guard)
 add_test(NAME frozen_bc_refusals COMMAND ${PROJECT_SOURCE_DIR}/tests/frozen_bc_refusals.sh)
 set_tests_properties(frozen_bc_refusals PROPERTIES SKIP_RETURN_CODE 77)
+# settings OpenFOAM acts on that a path ran past silently, now refused by name where it does not carry them: simpleFoam's
+# moving mesh and p field factor <= 0, simpleFoamV2's turbulence relaxation lookup, the rhoSimpleFoam mirror's
+# useImplicit and limitTemperatureCoeffs; each with a negative control
+add_test(NAME silent_path_refusals COMMAND ${PROJECT_SOURCE_DIR}/tests/silent_path_refusals.sh)
+set_tests_properties(silent_path_refusals PROPERTIES SKIP_RETURN_CODE 77)
 
 # The default simpleFoam driver runs nSweeps 1 on U and the turbulence solves and symGaussSeidel on
 # nuTilda whatever the case names (kept by user decision 2026-10-15) -- and must SAY so: notices on

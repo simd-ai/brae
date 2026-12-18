@@ -144,6 +144,9 @@ struct FanCurve
     FanNonDimensional   nonDim;             // mode NonDimensional: rpm and dm (read on both sides)
     // the file's `jump`, which OpenFOAM does not read for a fan; kept for BRAE_CONTROL_FAN_FILE_JUMP alone
     std::vector<scalar> fileJump;
+    // the entry names `rho thermo:rho`: the pair's rho_p is that field's (fanFvPatchFields.C:60-64 lookupPatchField
+    // (rhoName_)), heRhoThermo's thermo:rho, not the solver's registered rho (DeviceSimpleSolver::formPairRhoThermo)
+    bool                thermoRho = false;
     // the time rpm and dm are read at, db().time().timeOutputValue() (fanFvPatchFields.C:125-126): set by the driver
     // before each update (setPressureFamilyClock on a host-coupled pair, DeviceSimpleSolver::computeFanJump otherwise)
     scalar              time = 0;
@@ -5094,6 +5097,10 @@ public:
         return startPending_ ? firstUpdate_ : this->value();
     }
     GeometricInletKind kind() const { return kind_; }
+    // swirlFlowRateInletVelocity naming `rho thermo:rho`: its mass-flux update divides by that field's patch values
+    // (swirlFlowRateInletVelocityFvPatchVectorField.C:181-184 lookupPatchField(rhoName_)), heRhoThermo's thermo:rho
+    bool thermoRho() const { return thermoRho_; }
+    void setThermoRho(bool on) { thermoRho_ = on; }
     const vector& origin() const { return origin_; }
     const vector& axis() const { return axis_; }
     // swirlFlowRateInletVelocity's two terms, axisHat ^ omega*(Cf - origin) and n*avgU
@@ -5212,6 +5219,7 @@ private:
         return v;
     }
 
+    bool thermoRho_ = false;
     GeometricInletKind kind_;
     vector origin_;
     vector axis_;
@@ -8127,19 +8135,28 @@ public:
         {
             throw std::runtime_error(who + "Required entry '" + key + "' missing.");
         }
+        // TableBase reads outOfBounds and interpolationScheme from the dictionary the table is built on (TableBase.C:69-86):
+        // the `{ type table; ... }` entry itself, else <key>Coeffs, else (an inline table with no <key>Coeffs) the patch
+        // dictionary (Function1New.C:121-132)
+        const FoamDict* keysFrom = coeffs ? coeffs : e.subDict(key + "Coeffs");
+        if (!keysFrom)
+        {
+            keysFrom = &e;
+        }
+        const auto word = [&](const char* k)
+        {
+            const std::vector<std::string>* o = literalEntry(*keysFrom, k);
+            return (o && !o->empty()) ? o->front() : std::string();
+        };
+        // CONTROL BRAE_CONTROL_TABLE_KEYS_IGNORED=1 (applyTableKeys, foam_field_reader.cuh): clamped and linear, as before
+        static const bool keysIgnored = std::getenv("BRAE_CONTROL_TABLE_KEYS_IGNORED") != nullptr;
+        f.keys_ = keysIgnored ? TableKeys()
+                              : readTableKeys(word("outOfBounds"), word("interpolationScheme"), who + "`" + key + "`");
         if (coeffs)
         {
-            for (const char* k : {"outOfBounds", "interpolationScheme", "file"})
+            if (literalEntry(*coeffs, "file"))
             {
-                const std::vector<std::string>* o = literalEntry(*coeffs, k);
-                const bool deflt = o && !o->empty()
-                                && ((std::string(k) == "outOfBounds" && o->front() == "clamp")
-                                    || (std::string(k) == "interpolationScheme" && o->front() == "linear"));
-                if (o && !deflt)
-                {
-                    throw std::runtime_error(who + "`" + key + "` sets `" + k + "`; brae carries the table's own values "
-                                             "under clamp and linear (TableBase.C:72-86).");
-                }
+                throw std::runtime_error(who + "`" + key + "` sets `file`; brae carries the table's own values.");
             }
             const std::vector<std::string>* v = literalEntry(*coeffs, "values");
             if (!v)
@@ -8204,9 +8221,36 @@ public:
     }
 
     // TableBase<vector>::value (TableBase.C:270-294) under clamp: the end values outside the table, the point itself on
-    // one, else w0*y0 + w1*y1 with w0 = (t1 - t)/(t1 - t0), w1 = 1 - w0 (linearInterpolationWeights.C:136-148)
+    // one, else w0*y0 + w1*y1 with w0 = (t1 - t)/(t1 - t0), w1 = 1 - w0 (linearInterpolationWeights.C:136-148). Under
+    // another outOfBounds or the spline, the shared table rules (tableBound, tableWeights)
     vector value(scalar t) const
     {
+        if (table_.size() > 1 && !keys_.defaults())
+        {
+            const int side = tableBound(keys_.bounding, table_.front().first, table_.back().first, t, "table");
+            if (side != 0)
+            {
+                return side < 0 ? table_.front().second : table_.back().second;
+            }
+            std::vector<scalar> smp(table_.size());
+            for (std::size_t i = 0; i < smp.size(); ++i)
+            {
+                smp[i] = table_[i].first;
+            }
+            int idx[4];
+            scalar w[4];
+            const int n = tableWeights(smp, t, keys_.spline, idx, w);
+            const vector& a = table_[static_cast<std::size_t>(idx[0])].second;
+            vector v{w[0]*a.x, w[0]*a.y, w[0]*a.z};
+            for (int i = 1; i < n; ++i)
+            {
+                const vector& b = table_[static_cast<std::size_t>(idx[i])].second;
+                v.x += w[i]*b.x;
+                v.y += w[i]*b.y;
+                v.z += w[i]*b.z;
+            }
+            return v;
+        }
         if (table_.size() == 1 || t <= table_.front().first)
         {
             return table_.front().second;
@@ -8237,8 +8281,11 @@ public:
         return table_.back().second;
     }
 
+    const TableKeys& tableKeys() const { return keys_; }
+
 private:
     std::vector<std::pair<scalar, vector>> table_;
+    TableKeys keys_;
 };
 
 // uniformTotalPressure (uniformTotalPressureFvPatchScalarField.C): totalPressure whose p0 is a Function1 of time, sampled
@@ -8714,6 +8761,38 @@ inline T genericProfileValue(
         return y;
     }
     const auto& tb = d.profileTable;
+    if (!d.profileKeys.defaults())
+    {
+        // the table's own outOfBounds or the spline (TableBase.C:69-86, :270-294), read where TableBase reads them
+        // (applyTableKeys); the defaults keep the arithmetic below
+        const int side = tableBound(d.profileKeys.bounding, tb.front().first, tb.back().first, x, "profile");
+        if (side != 0)
+        {
+            return side < 0 ? tb.front().second : tb.back().second;
+        }
+        std::vector<scalar> smp(tb.size());
+        for (std::size_t i = 0; i < smp.size(); ++i)
+        {
+            smp[i] = tb[i].first;
+        }
+        int idx[4];
+        scalar w[4];
+        const int n = tableWeights(smp, x, d.profileKeys.spline, idx, w);
+        if constexpr (std::is_same_v<T, scalar> || std::is_same_v<T, vector>)
+        {
+            T y = w[0] * tb[static_cast<std::size_t>(idx[0])].second;
+            for (int i = 1; i < n; ++i)
+            {
+                y = y + w[i] * tb[static_cast<std::size_t>(idx[i])].second;
+            }
+            return y;
+        }
+        else
+        {
+            throw std::runtime_error("brae: fixedProfile's table on patch " + d.name + " is carried for scalar "
+                                     "and vector fields only.");
+        }
+    }
     if (x <= tb.front().first) return tb.front().second;
     if (x >= tb.back().first) return tb.back().second;
     for (std::size_t i = 1; i < tb.size(); ++i)
@@ -10810,8 +10889,10 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
             const GeometricInletKind kind = swirl ? GeometricInletKind::Swirl
                                           : (cylindrical ? GeometricInletKind::Cylindrical
                                                          : GeometricInletKind::SwirlFlowRate);
-            return std::make_unique<GeometricInletVelocityPatchField>(p, kind, origin, axis, std::move(f1),
-                                                                      std::move(readValue));
+            auto made = std::make_unique<GeometricInletVelocityPatchField>(p, kind, origin, axis, std::move(f1),
+                                                                           std::move(readValue));
+            made->setThermoRho(kind == GeometricInletKind::SwirlFlowRate && d.flowRateRhoName == "thermo:rho");
+            return made;
         }
         else
         {
@@ -10928,6 +11009,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                                          "`phi` exists and stops.");
             c.table = d.fanJumpTable;
             c.hasTable = d.hasFanJumpTable;
+            c.thermoRho = d.flowRateRhoName == "thermo:rho";
             const std::size_t nf = static_cast<std::size_t>(p.size);
             c.fileJump.assign(nf, scalar(0));
             if (d.hasJump && d.jumpIsUniform)

@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <optional>
 #include "face_cpp.cuh"
+#include "cell_motion_file_types.cuh"   // refuseCellMotionFileTypes: the cell motion file's own patch types
 #include "foam_field_reader.cuh"
 #include "fv_patch_field.cuh"
 #include "fvm.cuh"
@@ -364,6 +365,7 @@ void VelocityComponentLaplacianFvMotionSolver::attach(
             cellMotionU_ = cfd.internalField;
         }
         cellMotionURead_ = true;
+        refuseCellMotionFileTypes(cfd, patches, cellMotionUTypes_, WHO, cmPath);
     }
     cellMotionUBoundary_.assign(patches.size(), std::vector<scalar>());
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
