@@ -704,7 +704,8 @@ public:
     }
     // Per-face turbulent-inlet data, so the boundary values can be refreshed per iteration (OF parity).
     void setTurbulentInlets(const std::vector<label>& tiMask, const std::vector<scalar>& tiIntensity,
-                            const std::vector<label>& mlMask, const std::vector<scalar>& mlLength)
+                            const std::vector<label>& mlMask, const std::vector<scalar>& mlLength,
+                            const std::vector<scalar>& mlCmu = {})
     {
         label nTi = 0, nMl = 0;
         for (label m : tiMask) if (m) ++nTi;
@@ -719,6 +720,10 @@ public:
         if (!nTi && !nMl) return;
         tiMask_.copyFrom(tiMask); tiIntensity_.copyFrom(tiIntensity);
         mlMask_.copyFrom(mlMask); mlLength_.copyFrom(mlLength);
+        if (mlCmu.size() == mlMask.size() && !mlCmu.empty())
+        {
+            mlCmu_.copyFrom(mlCmu);
+        }
         hasTurbInlet_ = true;
     }
     std::vector<scalar> k()   const { return dk_.host(); }
@@ -2096,6 +2101,20 @@ private:
     void updateKLowReWall(DeviceBuffer<scalar>* stored);
     DeviceBuffer<scalar> nutBndFile_;   // nut's own boundaryField (OF reads nut_b from here, not cells)
     SpaldingFaceControls spaldingControls_;   // each nutUSpaldingWallFunction patch's own tolerance and maxIter, per boundary face
+    // each boundary face's nut wall function's own Cmu^0.25, kappa, E, yPlusLam and nutUBlended n (NutWallFaceCoeffs), from
+    // its nut patch, built once at start-up: the nutk, atmNutk, nutU, nutUSpalding and nutUBlended kernels read them per face
+    NutWallFaceCoeffs nutFaceCo_;
+    // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's own law (nutWallLawCaseOf), so
+    // two walls with their own entries each run theirs; empty when the walls carry none of the three
+    DeviceBuffer<NutWallLawCase> nutLawFace_;
+    // atmNutkWallFunction's z0 per boundary face (ctl_.atmNutk.z0Bnd points here), and the faces of the atmospheric wall
+    // functions whose z0 is a table of time: wall_.wfAtmZ0's (atmEpsilon, atmOmega), this array's (atmNutk) and nutLawFace_'s
+    // (atmNut, atmNutU), each rewritten at the step's time by applyAtmZ0Time
+    DeviceBuffer<scalar> atmNutkZ0Bnd_;
+    std::vector<AtmZ0Slot> atmWallZ0Slots_;
+    std::vector<AtmZ0Slot> atmNutkZ0Slots_;
+    std::vector<AtmZ0Slot> nutLawZ0Slots_;
+    void applyAtmZ0Time();
     bool hasNutCalc_ = false;
     bool hasNutFixed_ = false;
     DeviceBuffer<label> nutCalcSel_;   // complement of nutCalcMask_ (0 on calc faces), for deviceSelectFixedFlux
@@ -2333,6 +2352,7 @@ private:
     DeviceBuffer<scalar> tiIntensity_;
     DeviceBuffer<label>  mlMask_;      // 1 = epsilon, 2 = omega
     DeviceBuffer<scalar> mlLength_;
+    DeviceBuffer<scalar> mlCmu_;       // each dissipation inlet face's own Cmu (TurbulentInletMasks::mlCmu)
     bool hasTurbInlet_ = false;
     bool hasFlowRate_ = false;
     // flowRateInletVelocity's updateCoeffs, at OpenFOAM's point for it: the momentum assembly.

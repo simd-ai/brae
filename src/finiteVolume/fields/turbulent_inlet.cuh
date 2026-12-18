@@ -74,6 +74,10 @@ struct TurbulentInletMasks
     std::vector<scalar> tiIntensity;
     std::vector<label>  mlMask;        // 1 = mixingLength epsilon, 2 = mixingLength omega
     std::vector<scalar> mlLength;
+    // turbulentMixingLengthDissipationRateInlet's own Cmu per face (its patch dictionary, default 0.09,
+    // turbulentMixingLengthDissipationRateInletFvPatchScalarField.C:91): the inlet's Cmu where the model's coeffDict carries
+    // none (:149). 0.09 on every other face
+    std::vector<scalar> mlCmu;
     bool any() const
     {
         for (label m : tiMask) if (m) return true;
@@ -103,6 +107,7 @@ inline TurbulentInletMasks buildTurbulentInletMasks(
             m.mlMask.push_back(ml);
             // mixingLength must be > 0: OF requires it (scalarMinMax::ge(SMALL)) and 1/L would be inf.
             m.mlLength.push_back(ml ? sb->mixingLength : scalar(1));
+            m.mlCmu.push_back(ml == 1 ? sb->Cmu : scalar(0.09));
         }
     }
     return m;

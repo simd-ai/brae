@@ -2186,12 +2186,15 @@ void mixingLengthInletKernel(
     const scalar* __restrict__ kRef,
     scalar Cmu75,
     scalar Cmu25,
-    scalar* __restrict__ sRef)
+    scalar* __restrict__ sRef,
+    // each face's own Cmu (TurbulentInletMasks::mlCmu) for the dissipation inlet; null -> Cmu75 on every face
+    const scalar* __restrict__ cmuFace)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || !mask[i]) return;
     const scalar kb = fmax(kRef[i], scalar(0));
-    sRef[i] = (mask[i] == 1) ? Cmu75 * pow(kb, scalar(1.5)) / len[i]
+    const scalar c75 = (cmuFace && mask[i] == 1) ? pow(cmuFace[i], scalar(0.75)) : Cmu75;
+    sRef[i] = (mask[i] == 1) ? c75 * pow(kb, scalar(1.5)) / len[i]
                              : sqrt(kb) / (Cmu25 * len[i]);
 }
 
@@ -2221,13 +2224,15 @@ void deviceUpdateTurbulentInletSecond(
     const DeviceBuffer<label>& mask,
     const DeviceBuffer<scalar>& len,
     scalar Cmu,
-    DeviceBoundary& dbSecond)
+    DeviceBoundary& dbSecond,
+    const DeviceBuffer<scalar>* cmuFace)
 {
     const int n = dbSecond.n;
     if (!n || !mask.size()) return;
     mixingLengthInletKernel<<<nBlocks(n), TPB>>>(n, mask.data(), len.data(), dbK.refValue.data(),
                                                  pow(Cmu, scalar(0.75)), pow(Cmu, scalar(0.25)),
-                                                 dbSecond.refValue.data());
+                                                 dbSecond.refValue.data(),
+                                                 cmuFace ? cmuFace->data() : nullptr);
     cudaCheck(cudaGetLastError(), "mixingLengthInlet");
 }
 
@@ -2254,7 +2259,8 @@ void deviceUpdateTurbulentInletSecond(
     const DeviceBuffer<label>& mask,
     const DeviceBuffer<scalar>& len,
     scalar Cmu,
-    DeviceBoundary& dbSecond)
+    DeviceBoundary& dbSecond,
+    const DeviceBuffer<scalar>* cmuFace)
 {
     const int n = dbSecond.n;
     if (!n || !mask.size()) return;
@@ -2262,7 +2268,8 @@ void deviceUpdateTurbulentInletSecond(
         throw std::runtime_error("brae: a turbulentMixingLength inlet was handed k patch values of the wrong size");
     mixingLengthInletKernel<<<nBlocks(n), TPB>>>(n, mask.data(), len.data(), kb.data(),
                                                  pow(Cmu, scalar(0.75)), pow(Cmu, scalar(0.25)),
-                                                 dbSecond.refValue.data());
+                                                 dbSecond.refValue.data(),
+                                                 cmuFace ? cmuFace->data() : nullptr);
     cudaCheck(cudaGetLastError(), "mixingLengthInlet (patch values)");
 }
 

@@ -101,6 +101,11 @@ struct Case
     // atmOmegaWallFunction on omega: each patch's z0 (empty off such a patch, and no entry at all when no patch is one),
     // for fillAtmWallZ0
     std::vector<std::vector<scalar>> atmOmegaZ0;
+    // the atmospheric wall functions whose z0 is a table of time: (patch index, table) for atmOmega, and the boundary faces
+    // of atmNutk's z0 (atmZ0) and of the laws (nutLaw) for atmNut and atmNutU, rewritten at the step's time (deviceApplyAtmZ0)
+    std::vector<std::pair<std::size_t, Function1>> atmOmegaZ0Time;
+    std::vector<AtmZ0Slot> atmNutkZ0Slots;
+    std::vector<AtmZ0Slot> nutLawZ0Slots;
     // extrapolatedCalculated on nut: 1 on its faces, whose nut_.correctBoundaryConditions() at correctNut sets the face
     // cell's value (extrapolatedCalculatedFvPatchField.C:100-113); any = some nut patch is one
     std::vector<label>  nutExtrap;
