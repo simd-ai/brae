@@ -4075,6 +4075,27 @@ SimplecSnGrad simplecSnGrad(
                                                               ctl_.sigmaRelTol(),
                                                               ctl_.sigmaMaxIter(),
                                                               ctl_.sigmaMinIter()};
+        // ...and runs the smoother its entry names, symGaussSeidel in both tutorials, in OpenFOAM's cell order, with the
+        // entry's nSweeps: every component on its own, as fvMatrix<symmTensor>::solveSegregated solves them. It ran
+        // BiCGStab before, whatever the entry said: planarContraction end to end 3.2e-6 off OpenFOAM at 0.01 with every
+        // other defect fixed, where OpenFOAM's own envelope is 6.2e-8. The device sweep carries no cyclic or AMI
+        // interface, so on such a mesh (planarPoiseuille) the scalar transport still runs BiCGStab, and says so.
+        // CONTROL BRAE_CONTROL_SIGMA_BICGSTAB=1: BiCGStab whatever the entry names, as before.
+        static const bool sigmaBiCGStab = std::getenv("BRAE_CONTROL_SIGMA_BICGSTAB") != nullptr;
+        const bool sigmaGS = ctl_.sigmaGS() && !sigmaBiCGStab;
+        if (sigmaGS && (hasCyclic_ || hasAMI_))
+        {
+            static bool told = false;
+            if (!told)
+            {
+                noticeApproximated("solvers/sigma smoother",
+                                   std::string("case asks a GaussSeidel smoothSolver; brae's device sweep does not carry a ")
+                                       + (hasAMI_ ? "cyclicAMI" : "cyclic")
+                                       + " interface, so sigma is solved by BiCGStab on this mesh, under the entry's "
+                                         "tolerance, relTol, maxIter and minIter");
+                told = true;
+            }
+        }
         for (int k = 0; k < 6; ++k)
         {
             const ScalarDdt sDdt{ ddtc, &sigOld_[k],
@@ -4085,7 +4106,7 @@ SimplecSnGrad simplecSnGrad(
                 dm, dbSig_[k], sig_[k], "sigma", zeroD, phiInt_, phiBnd_, divU,
                 /*bounded=*/false, /*limited=*/vanAlbada, /*linearUpwind=*/false, /*nonOrth=*/false,
                 /*twoByk=*/scalar(0),   // 0 selects vanAlbada in the shared limiter kernel
-                ctl_.relaxSigma, sigmaStop, ctl_.bicgCheckEvery, /*useGS=*/ctl_.gsSigma,
+                ctl_.relaxSigma, sigmaStop, ctl_.bicgCheckEvery, /*useGS=*/sigmaGS,
                 [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src)
                 { deviceMaxwellReaction(dm.V, rLambda, P[k], diag, src); },
                 nullptr, nullptr, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, sDdt,
@@ -4093,7 +4114,10 @@ SimplecSnGrad simplecSnGrad(
                 /*fvoSetMask=*/nullptr, /*fvoSetVal=*/nullptr,
                 // the shared tr(sigma) limiter -- one per face for all six components (LimitFuncs.C:54-62)
                 vanAlbada ? &trSig : nullptr, vanAlbada ? &mgx : nullptr,
-                vanAlbada ? &mgy : nullptr, vanAlbada ? &mgz : nullptr);
+                vanAlbada ? &mgy : nullptr, vanAlbada ? &mgz : nullptr,
+                /*precon=*/nullptr,
+                sigmaGS ? ctl_.sigmaNSweeps() : 1,
+                ctl_.sigmaGSSym());
         }
     }
 

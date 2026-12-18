@@ -584,18 +584,36 @@ inline void readLinearSolverControls(
             readFinal("sigmaFinal", ctl.sigmaFinalMissing, ctl.tolSigmaFinal, ctl.relTolSigmaFinal,
                       ctl.maxIterSigmaFinal, ctl.minIterSigmaFinal,
                       ctl.tolSigma, ctl.relTolSigma, ctl.maxIterSigma, ctl.minIterSigma);
-            // The stop rule is the entry's; the solver is not: correctMaxwell runs every sigma component on the
-            // scalar-transport Krylov path (gsSigma stays false), whatever the entry names.
-            const FoamDict* ss = solvers->subDict("sigma");
-            const std::string want = ss->wordOr("solver", "");
-            if (want != "PBiCGStab")
+            // ...and its solver: a smoothSolver with a GaussSeidel-family smoother runs that smoother (OpenFOAM's
+            // order, device_sym_gauss_seidel.cuh) with the entry's nSweeps, each component on its own as
+            // fvMatrix<symmTensor>::solveSegregated does; sigmaFinal's own on PIMPLE's final iteration. Anything else
+            // is solved by the scalar-transport BiCGStab, and said.
+            ctl.gsSigma = useSymGS("sigma");
+            ctl.gsSigmaSym = gsIsSymmetric("sigma");
+            ctl.nSweepsSigma = solverNSweeps("sigma", 1);
+            const bool finalFound = solvers->subDict("sigmaFinal") != nullptr;
+            const std::string finalName = finalFound ? "sigmaFinal" : "sigma";
+            ctl.gsSigmaFinal = useSymGS(finalName);
+            ctl.gsSigmaSymFinal = gsIsSymmetric(finalName);
+            ctl.nSweepsSigmaFinal = solverNSweeps(finalName, 1);
+            std::vector<std::string> sigmaEntries{"sigma"};
+            if (finalFound)
             {
-                noticeApproximated("solvers/sigma solver",
-                                   "case asks '" + want
-                                       + (ss->wordOr("smoother", "").empty() ? std::string()
-                                                                             : "(" + ss->wordOr("smoother", "") + ")")
-                                       + "', brae solves each sigma component with its scalar-transport BiCGStab, "
-                                         "stopped by the entry's tolerance, relTol, maxIter and minIter");
+                sigmaEntries.push_back("sigmaFinal");
+            }
+            for (const std::string& f : sigmaEntries)
+            {
+                const FoamDict* ss = solvers->subDict(f);
+                const std::string want = ss->wordOr("solver", "");
+                if (!useSymGS(f) && want != "PBiCGStab")
+                {
+                    noticeApproximated("solvers/" + f + " solver",
+                                       "case asks '" + want
+                                           + (ss->wordOr("smoother", "").empty() ? std::string()
+                                                                                 : "(" + ss->wordOr("smoother", "") + ")")
+                                           + "', brae solves each sigma component with its scalar-transport BiCGStab, "
+                                             "stopped by the entry's tolerance, relTol, maxIter and minIter");
+                }
             }
         }
     }

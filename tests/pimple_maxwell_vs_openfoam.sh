@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# MAXWELL'S STRESS AGAINST REAL OPENFOAM: pimpleFoam's two Maxwell tutorials, two steps each, every solve tightened in
-# both codes (p by PCG + DIC, U and sigma by symGaussSeidel, to 1e-14 with relTol 0), U, p and sigma compared at both
-# writes, each field relative to its own scale in OpenFOAM's run: the largest |U|, the largest sigma component, and for p
-# the larger of its largest value and the largest |U|^2. Not per component: in planarPoiseuille p, U_y and sigma_yy are
+# MAXWELL'S STRESS AGAINST REAL OPENFOAM: pimpleFoam's two Maxwell tutorials, two steps each, every solve but
+# sigma's in ARM G tightened in both codes (p by PCG + DIC, U and sigma by symGaussSeidel, to 1e-14 with relTol 0),
+# U, p and sigma compared at both writes, each field relative to its own scale in OpenFOAM's run, the row harness's
+# convention (per field, not per component): the largest |U|, the largest sigma component, and for p, kinematic, the
+# larger of its largest value and the largest |U|^2. Not per component: in planarPoiseuille p, U_y and sigma_yy are
 # round-off in OpenFOAM (4e-15, 2e-18, 1e-19), and a per-component scale divided one round-off by another (p "3.97" for
-# a difference of 2.6e-14). Three defects the stock tutorials end to end found (the user's decision of 2026-12-18), each
+# a difference of 2.6e-14). Four defects the stock tutorials end to end found (the user's decision of 2026-12-18), each
 # with its own control:
 #   ARM S  planarPoiseuille, Maxwell setup (40 cells beside a symmetryPlane centreline). sigma's value on a symmetry plane
 #          is the TENSOR averaged with its mirror image, (iF + transform(I - 2nn, iF))/2 (basicSymmetryFvPatchField.C:
@@ -19,8 +20,18 @@
 #          sigma stops where its own entry says (sigma, sigmaFinal on the final iteration; fvMatrix.C:1536-1542). brae
 #          solved it on the turbulence slot's tolerance and relTol, never read in a laminar case: 3e-5 off OpenFOAM's
 #          sigma at step 2 with the limiter fixed. Control BRAE_CONTROL_SIGMA_STOP_FROM_TURBULENCE=1 must leave the bound.
-# Step 1 cannot see either defect: sigma starts at zero. Labels: slow. Honours OFBASHRC and BRAE_BIN; exits 77 without
-# OpenFOAM, a GPU or the binary.
+#   ARM G  planarContraction with sigma's entries as the case ships them (smoothSolver symGaussSeidel, tolerance 1e-6,
+#          relTol 0.1; sigmaFinal relTol 0), p and U tight. brae solved sigma with its scalar-transport BiCGStab whatever
+#          the entry named; it now runs the entry's smoother in OpenFOAM's cell order, each component on its own as
+#          fvMatrix<symmTensor>::solveSegregated does. ARM L cannot see this: solved to 1e-14 both solvers reach the same
+#          sigma. Stock planarContraction end to end: U 3.2e-6 off OpenFOAM at 0.01 with BiCGStab, 5.5e-8 with the
+#          smoother, where OpenFOAM's own one-ulp spread is 6.2e-8.
+#          Control BRAE_CONTROL_SIGMA_BICGSTAB=1 (BiCGStab, as before) must leave the bound.
+# Step 1 cannot see the symmetry or limiter defect: sigma starts at zero.
+# MEASURED (GH200, 2026-12-18): S 6.3e-12, L 3.5e-12 and G 1.3e-11 with the fixes; the controls 4.6e-5 (symmetry per
+# component), 2.8e-2 (magSqr limiter), 3.5e-5 (stop rule from the turbulence slot) and 3.0e-4 (BiCGStab on sigma); the
+# release before the fixes S 4.6e-5, L 2.8e-2.
+# Labels: slow. Honours OFBASHRC and BRAE_BIN; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae}"
@@ -50,12 +61,13 @@ say()
 }
 
 # two steps written at full precision, every solve tight; the functions (probes) removed
-tighten()
+tighten()   # tighten <case> [shipped-sigma]
 {
-    python3 - "$1" <<'EOF'
+    python3 - "$1" "${2:-}" <<'EOF'
 import re
 import sys
 c = sys.argv[1]
+keep_sigma = sys.argv[2] == 'shipped-sigma'
 p = c + '/system/controlDict'
 s = open(p).read()
 dt = float(re.search(r'(?m)^deltaT\s+([^;]+);', s).group(1))
@@ -85,6 +97,19 @@ tight = '''solvers
     sigma { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-14; relTol 0; maxIter 1000; }
     sigmaFinal { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-14; relTol 0; maxIter 1000; }
 }'''
+if keep_sigma:
+    # arm G: sigma's entries as planarContraction ships them ("(U|sigma)", "(U|sigma)Final" { $U; relTol 0; }), written
+    # out because the block above replaces the regex; refused if the tutorial no longer says this
+    shipped = re.sub(r'\s+', ' ', s[m.start():k])
+    want = '"(U|sigma)" { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-6; relTol 0.1; }'
+    if want not in shipped:
+        sys.exit('arm G: the shipped sigma entry is no longer ' + want)
+    tight = tight.replace(
+        'sigma { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-14; relTol 0; maxIter 1000; }',
+        'sigma { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-6; relTol 0.1; }')
+    tight = tight.replace(
+        'sigmaFinal { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-14; relTol 0; maxIter 1000; }',
+        'sigmaFinal { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-6; relTol 0; }')
 s = s[:m.start()] + tight + s[k:]
 open(p, 'w').write(s)
 EOF
@@ -104,13 +129,13 @@ stage_poiseuille()
     tighten "$c"
 }
 
-stage_contraction()
+stage_contraction()   # stage_contraction <case> [shipped-sigma]
 {
     local c=$1
     mkdir -p "$c"
     cp -aRL "$PC/." "$c/"
     ( cd "$c" && blockMesh > log.blockMesh 2>&1 ) || { echo "FAIL: meshing planarContraction"; tail -3 "$c/log.blockMesh"; exit 1; }
-    tighten "$c"
+    tighten "$c" "${2:-}" || { echo "FAIL: staging planarContraction"; exit 1; }
 }
 
 # compare <of case> <brae case>: "<worst rel> <field@time>" over U, p and sigma at both writes
@@ -212,6 +237,10 @@ stage_contraction "$L"
 check "L planarContraction, two steps" "$(run_pair "$L" fixed)"
 control "SIGMA_LIMITER_MAGSQR: L" "$(run_pair "$L" ctl BRAE_CONTROL_SIGMA_LIMITER_MAGSQR=1)"
 control "SIGMA_STOP_FROM_TURBULENCE: L" "$(run_pair "$L" ctlstop BRAE_CONTROL_SIGMA_STOP_FROM_TURBULENCE=1)"
+G=$W/G
+stage_contraction "$G" shipped-sigma
+check "G planarContraction, sigma's shipped smoothSolver entry, two steps" "$(run_pair "$G" fixed)"
+control "SIGMA_BICGSTAB: G" "$(run_pair "$G" ctl BRAE_CONTROL_SIGMA_BICGSTAB=1)"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

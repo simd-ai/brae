@@ -296,6 +296,12 @@ struct DeviceSimpleControls
     scalar tolSigma = 1e-6, relTolSigma = 0.0, tolSigmaFinal = 1e-6, relTolSigmaFinal = 0.0;
     int    maxIterSigma = 1000, minIterSigma = 0, maxIterSigmaFinal = 1000, minIterSigmaFinal = 0;
     bool   sigmaFinalMissing = false;
+    // its solver: smoothSolver + a GaussSeidel-family smoother, which one, and nSweeps (sigma, sigmaFinal)
+    bool   gsSigmaSym = true, gsSigmaFinal = false, gsSigmaSymFinal = true;
+    int    nSweepsSigma = 1, nSweepsSigmaFinal = 1;
+    bool   sigmaGS()      const { return finalIter ? gsSigmaFinal      : gsSigma; }
+    bool   sigmaGSSym()   const { return finalIter ? gsSigmaSymFinal   : gsSigmaSym; }
+    int    sigmaNSweeps() const { return finalIter ? nSweepsSigmaFinal : nSweepsSigma; }
     scalar sigmaTol()     const { return finalIter ? tolSigmaFinal     : tolSigma; }
     scalar sigmaRelTol()  const { return finalIter ? relTolSigmaFinal  : relTolSigma; }
     int    sigmaMaxIter() const { return finalIter ? maxIterSigmaFinal : maxIterSigma; }
