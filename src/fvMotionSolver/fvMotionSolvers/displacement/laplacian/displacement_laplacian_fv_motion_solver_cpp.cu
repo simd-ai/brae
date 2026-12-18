@@ -2,6 +2,7 @@
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
 #include "uniform_interpolated_displacement_cpp.cuh"
 #include "face_cpp.cuh"
+#include "cell_motion_file_types.cuh"   // refuseCellMotionFileTypes: the cell motion file's own patch types
 #include "foam_field_reader.cuh"
 #include "time_instances.cuh"
 #include "fv_patch_field.cuh"
@@ -420,6 +421,7 @@ void DisplacementLaplacianFvMotionSolver::attach(
     };
     pointPatches_.clear();
     pointPatches_.resize(patches.size());
+    std::vector<std::string> pointTypeNames(patches.size());   // each patch's pointDisplacement type, as written
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         const FvPatch& p = patches[pi];
@@ -455,6 +457,7 @@ void DisplacementLaplacianFvMotionSolver::attach(
                 std::string(WHO) + "pointDisplacement has no boundaryField entry for patch `" + p.name + "`.");
         }
         pp.dict = d;
+        pointTypeNames[pi] = type;
         const PrimitivePatchAddressing addressing = primitivePatch(m, faceRange(p.start, p.size));
         pp.meshPoints = addressing.meshPoints;
         std::vector<vector> localPoints(pp.meshPoints.size());
@@ -597,6 +600,16 @@ void DisplacementLaplacianFvMotionSolver::attach(
     if (!cellDisplacementPath_.empty())
     {
         const FieldData<vector> cd = readField<vector>(cellDisplacementPath_);
+        // cellMotionBoundaryTypes: cellMotion on a fixedValue-derived point patch, the point type's name elsewhere
+        std::vector<std::string> derived(patches.size());
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            const PointPatchType t = pointPatches_[pi].type;
+            const bool fixes = t == PointPatchType::fixedValue || t == PointPatchType::waveMaker
+                            || t == PointPatchType::prescribed;
+            derived[pi] = fixes ? std::string("cellMotion") : pointTypeNames[pi];
+        }
+        refuseCellMotionFileTypes(cd, patches, derived, WHO, cellDisplacementPath_);
         if (cd.internalUniform)
         {
             cellDisplacement_.assign(static_cast<std::size_t>(m.nCells()), cd.internalUniformValue);

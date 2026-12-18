@@ -1394,6 +1394,7 @@ int main(int argc, char** argv)
         mark__("solver constructed");
         solver.setCompressible(tc, rc, std::move(dbHe));
         solver.setTotalPressurePsi(DeviceSimpleSolver::collectTotalPressurePsi(pFd, fvp));
+        solver.setTotalPressureThermoRho(DeviceSimpleSolver::collectTotalPressureThermoRho(pFd, fvp));
         solver.holdEnergyStart(heldTIdx, heldHe);
         mark__("setCompressible done");
         // T's `expression` patches: the function T's patch parsed, its fvPatch, and its first face in the flat

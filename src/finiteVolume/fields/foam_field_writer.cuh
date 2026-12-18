@@ -624,6 +624,25 @@ inline void writeWallFunctionEntries(
     }
 }
 
+// a table's outOfBounds and interpolationScheme where they are not TableBase's defaults (TableBase::writeEntries,
+// TableBase.C:348-365), at `indent`: inside the <key>Coeffs a table is written with, or at the patch's level after an
+// inline table, where the reader takes them back from (Function1New.C:121-132)
+inline void writeTableKeys(
+    std::ostream& os,
+    const TableKeys& k,
+    int indent)
+{
+    const std::string pad(static_cast<std::size_t>(indent), ' ');
+    if (k.bounding != TableBounding::clamp)
+    {
+        os << pad << "outOfBounds     " << tableBoundingName(k.bounding) << ";\n";
+    }
+    if (k.spline)
+    {
+        os << pad << "interpolationScheme spline;\n";
+    }
+}
+
 // The generic family's own entries (U14), as each one's write() emits them: uniformFixedGradient's uniformGradient
 // (uniformFixedGradientFvPatchField.C:170-180), uniformInletOutlet's uniformInletValue (uniformInletOutletFvPatchField.C
 // :180-186), uniformMixed's three (uniformMixedFvPatchField.C:247-266), scaledFixedValue's scale and refValue dictionary
@@ -694,6 +713,7 @@ inline void writeGenericEntries(
             }
         }
         os << ");\n";
+        writeTableKeys(os, d.profileKeys, 8);
         os << "        direction       ";
         formatFoamValue(os, d.profileDirection);
         os << ";\n        origin          " << d.profileOrigin << ";\n";
@@ -749,7 +769,8 @@ inline void writePressureFamilyInputs(
     }
     if (d.type == "rotatingTotalPressure")
     {
-        keys = {"omega"};
+        // ...and an inline omega table's patch-level outOfBounds and interpolationScheme (Function1New.C:121-132)
+        keys = {"omega", "outOfBounds", "interpolationScheme"};
     }
     if (d.type == "syringePressure")
     {
@@ -967,6 +988,12 @@ inline void writePatchEntry(
     {
         if (d.type == "waveTransmissive" && !d.advFieldName.empty())
             os << "        field           " << d.advFieldName << ";\n";
+        // U where it is not U (totalPressureFvPatchScalarField.C:241, writeEntryIfDifferent): a restart reads the same
+        // velocity field again
+        if (d.type != "totalTemperature" && d.type != "waveTransmissive" && d.totalUName != "U")
+        {
+            os << "        U               " << d.totalUName << ";\n";
+        }
         if (d.phiName != "phi") os << "        phi             " << d.phiName << ";\n";
         if (d.type != "totalTemperature") os << "        rho             " << d.flowRateRhoName << ";\n";
         os << "        psi             " << d.psiName << ";\n";
@@ -1172,7 +1199,9 @@ inline void writePatchEntry(
                 os << "        ramp            table;\n        rampCoeffs\n        {\n            values          "
                    << pts.size() << "\n(\n";
                 for (const auto& e : pts) os << '(' << e.first << ' ' << e.second << ")\n";
-                os << ")\n;\n        }\n";
+                os << ")\n;\n";
+                writeTableKeys(os, d.rampFunction1.tableKeys(), 12);
+                os << "        }\n";
             }
             else
             {
@@ -1190,7 +1219,9 @@ inline void writePatchEntry(
             os << "        p0              table;\n        p0Coeffs\n        {\n            values          "
                << pts.size() << "\n(\n";
             for (const auto& e : pts) os << '(' << e.first << ' ' << e.second << ")\n";
-            os << ")\n;\n        }\n";
+            os << ")\n;\n";
+            writeTableKeys(os, d.p0Function1.tableKeys(), 12);
+            os << "        }\n";
         }
         else
         {
@@ -1805,6 +1836,36 @@ inline void writePatchEntry(
             }
             os << ";\n";
         }
+        // the tables' outOfBounds and interpolationScheme at the patch's level, where the restart reads them back for
+        // the inline tables written above (Function1New.C:121-132); tables that disagree cannot share that one place
+        const Function1* keyed = nullptr;
+        for (const auto& kv : d.geomF1)
+        {
+            if (std::string(kv.second.typeName()) != "table" || kv.second.tableKeys().defaults())
+            {
+                continue;
+            }
+            if (keyed && !(keyed->tableKeys() == kv.second.tableKeys()))
+            {
+                throw std::runtime_error("brae: patch '" + d.name + "' carries Function1 tables with different "
+                                         "outOfBounds or interpolationScheme, which brae's inline write cannot keep "
+                                         "apart; not written.");
+            }
+            keyed = &kv.second;
+        }
+        for (const auto& kv : d.geomF1)
+        {
+            if (keyed && std::string(kv.second.typeName()) == "table" && !(keyed->tableKeys() == kv.second.tableKeys()))
+            {
+                throw std::runtime_error("brae: patch '" + d.name + "' carries Function1 tables with different "
+                                         "outOfBounds or interpolationScheme, which brae's inline write cannot keep "
+                                         "apart; not written.");
+            }
+        }
+        if (keyed)
+        {
+            writeTableKeys(os, keyed->tableKeys(), 8);
+        }
     }
     // the wall velocities of unit U12 (half B), with the entries their dictionary constructors require, as their write()
     // emits them: partialSlip's writeValue, refValue and valueFraction (partialSlipFvPatchField.C:200-214),
@@ -1906,6 +1967,7 @@ inline void writePatchEntry(
             os << "(" << e.first << " " << e.second << ") ";
         }
         os << ");\n";
+        writeTableKeys(os, d.uniformValueTable.tableKeys(), 8);
     }
     if (d.hasPatchExpr) writePatchExprDict(os, d.patchExpr);
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: OF builds flowDir, zDir, Uref, Zref, z0 and d as
@@ -2230,6 +2292,10 @@ inline void writeFanPatchEntry(
                 os << ')';
             }
             os << ");\n";
+            if (!f.isPolynomial())
+            {
+                writeTableKeys(os, f.tableKeys(), 8);
+            }
         }
         else
         {
@@ -2370,6 +2436,10 @@ inline void writeJumpCyclicPatchEntry(
                 os << ')';
             }
             os << ");\n";
+            if (!f.isPolynomial())
+            {
+                writeTableKeys(os, f.tableKeys(), 8);
+            }
         }
         else
         {

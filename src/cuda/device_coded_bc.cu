@@ -5,6 +5,9 @@
 #include <cuda_runtime.h>
 #include <cuda.h>          // driver API: CUmodule/CUfunction, cuModuleLoadData, cuLaunchKernel
 #include <nvrtc.h>         // runtime CUDA compiler
+#include <cctype>
+#include <cstdlib>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,18 +38,54 @@ CodedBcKernel compileSource(
     const std::string& src,
     const std::string& fn,
     const std::string& name,
-    const char* typeName)
+    const char* typeName,
+    const CodedBcExtras& extras)
 {
+    // the headers codeInclude names: OpenFOAM's API, for which the shim above stands in as it does for the template's
+    // own (fixedValueFvPatchFieldTemplate.C:29-35), handed to NVRTC empty. A name the snippet then uses and the shim does
+    // not carry is a compile error naming it, never a substitute
+    std::vector<std::string> headerNames;
+    {
+        static const std::regex inc("^[ \\t]*#[ \\t]*include[ \\t]*[\"<]([^\">]+)[\">]");
+        std::size_t p = 0;
+        while (p <= extras.include.size())
+        {
+            const std::size_t e = extras.include.find('\n', p);
+            const std::string line = extras.include.substr(p, e == std::string::npos ? std::string::npos : e - p);
+            std::smatch m;
+            if (std::regex_search(line, m, inc))
+            {
+                headerNames.push_back(m[1].str());
+            }
+            if (e == std::string::npos)
+            {
+                break;
+            }
+            p = e + 1;
+        }
+    }
+    std::vector<const char*> headerSources(headerNames.size(), "");
+    std::vector<const char*> headerPtrs;
+    for (const std::string& h : headerNames)
+    {
+        headerPtrs.push_back(h.c_str());
+    }
     nvrtcProgram prog;
-    nvrtcCheck(nvrtcCreateProgram(&prog, src.c_str(), "coded_bc.cu", 0, nullptr, nullptr), "createProgram");
+    nvrtcCheck(nvrtcCreateProgram(&prog, src.c_str(), "coded_bc.cu", static_cast<int>(headerNames.size()),
+                                  headerSources.empty() ? nullptr : headerSources.data(),
+                                  headerPtrs.empty() ? nullptr : headerPtrs.data()), "createProgram");
     int dev = 0;
     cudaGetDevice(&dev);
     int major = 0, minor = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     const std::string arch = "--gpu-architecture=compute_" + std::to_string(major) + std::to_string(minor);
-    const char* opts[] = { arch.c_str(), "--std=c++17" };
-    const nvrtcResult crc = nvrtcCompileProgram(prog, 2, opts);
+    std::vector<const char*> opts = { arch.c_str(), "--std=c++17" };
+    for (const std::string& d : extras.defines)
+    {
+        opts.push_back(d.c_str());
+    }
+    const nvrtcResult crc = nvrtcCompileProgram(prog, static_cast<int>(opts.size()), opts.data());
     if (crc != NVRTC_SUCCESS)
     {
         std::size_t logSize = 0;
@@ -147,6 +186,151 @@ const char* VEC3_PREAMBLE =
     "  __device__ const ofTime& time() const { return time_; }\n"
     "};\n";
 
+// codeContext's value text as get<T> reads it: a number for scalar, an integer for label, `(x y z)` for vector
+bool contextNumber(
+    const std::string& v)
+{
+    char* end = nullptr;
+    std::strtod(v.c_str(), &end);
+    return !v.empty() && end && *end == '\0';
+}
+
+bool contextIntegral(
+    const std::string& v)
+{
+    bool integral = !v.empty();
+    for (std::size_t i = 0; i < v.size(); ++i)
+    {
+        const char c = v[i];
+        integral = integral && (std::isdigit(static_cast<unsigned char>(c)) || (i == 0 && (c == '-' || c == '+')));
+    }
+    return integral && v != "-" && v != "+";
+}
+
+bool contextVector(
+    const std::string& v,
+    std::string parts[3])
+{
+    static const std::regex vec("^\\(\\s*(\\S+)\\s+(\\S+)\\s+(\\S+)\\s*\\)$");
+    std::smatch m;
+    if (!std::regex_match(v, m, vec))
+    {
+        return false;
+    }
+    for (int c = 0; c < 3; ++c)
+    {
+        parts[c] = m[c + 1].str();
+        if (!contextNumber(parts[c]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// What the snippet's file holds between the shim and its class, as OpenFOAM's template orders it: codeContext's
+// dictionary, which the class's codeContext() returns (fixedValueFvPatchFieldTemplate.H:139-143, the patch's
+// `codeContext` handed over at codedFixedValueFvPatchField.C:257-270; dictionary::null without one, :64-69), then
+// codeInclude's text (fixedValueFvPatchFieldTemplate.C:37-39). The dictionary's numbers and vectors are baked in;
+// get<T>(key) and getOrDefault<T>(key, d) look them up per call (dictionary::get, getOrDefault). A key get<T> asks for
+// that the dictionary lacks stops the kernel, as OpenFOAM's get stops the run; codeContextKeysChecked names it first
+std::string fileScope(const CodedBcExtras& x)
+{
+    std::string scalars;
+    std::string labels;
+    std::string vectors;
+    for (const auto& kv : x.context)
+    {
+        const std::string& v = kv.second;
+        std::string parts[3];
+        if (contextNumber(v))
+        {
+            scalars += "    if (same(k, \"" + kv.first + "\")) { v = " + v + "; return true; }\n";
+        }
+        if (contextIntegral(v))
+        {
+            labels += "    if (same(k, \"" + kv.first + "\")) { v = " + v + "; return true; }\n";
+        }
+        if (contextVector(v, parts))
+        {
+            vectors += "    if (same(k, \"" + kv.first + "\")) { v = ofVec(" + parts[0] + ", " + parts[1] + ", " + parts[2]
+                     + "); return true; }\n";
+        }
+    }
+    return std::string(
+        "typedef int label;\n"
+        "struct ofCodeContext {\n"
+        "  __device__ static bool same(const char* a, const char* b) {\n"
+        "    while (*a != 0 && *a == *b) { ++a; ++b; }\n"
+        "    return *a == *b; }\n"
+        "  __device__ bool find(const char* k, double& v) const {\n")
+        + scalars +
+        "    return false; }\n"
+        "  __device__ bool find(const char* k, int& v) const {\n"
+        + labels +
+        "    return false; }\n"
+        "  __device__ bool find(const char* k, ofVec& v) const {\n"
+        + vectors +
+        "    return false; }\n"
+        "  template <class T> __device__ T get(const char* k) const {\n"
+        "    T v;\n"
+        "    if (!find(k, v)) { __trap(); }\n"
+        "    return v; }\n"
+        "  template <class T> __device__ T getOrDefault(const char* k, const T& d) const {\n"
+        "    T v;\n"
+        "    return find(k, v) ? v : d; }\n"
+        "};\n"
+        + x.include + "\n";
+}
+
+// Every get<T>("key") on codeContext() the snippet writes, checked against the dictionary before compiling: OpenFOAM's
+// dictionary::get stops on a missing entry ("Entry 'key' not found"), and a stop inside the kernel would not say which
+void codeContextKeysChecked(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& x)
+{
+    if (body.find("codeContext") == std::string::npos)
+    {
+        return;
+    }
+    static const std::regex get("\\b(get|getOrDefault)\\s*<\\s*([A-Za-z_]\\w*)\\s*>\\s*\\(\\s*\"([^\"]*)\"");
+    for (std::sregex_iterator it(body.begin(), body.end(), get), end; it != end; ++it)
+    {
+        const bool required = (*it)[1].str() == "get";
+        const std::string type = (*it)[2].str();
+        const std::string key = (*it)[3].str();
+        const std::string* value = nullptr;
+        for (const auto& kv : x.context)
+        {
+            if (kv.first == key)
+            {
+                value = &kv.second;
+            }
+        }
+        if (!value)
+        {
+            if (required)
+            {
+                throw std::runtime_error("brae coded BC '" + name + "': its code reads codeContext entry '" + key + "', "
+                                         "which the patch's codeContext does not hold; OpenFOAM stops there too "
+                                         "(dictionary::get, \"Entry '" + key + "' not found\").");
+            }
+            continue;
+        }
+        std::string parts[3];
+        const bool fits = (type == "scalar" && contextNumber(*value))
+                       || (type == "label" && contextIntegral(*value))
+                       || (type == "vector" && contextVector(*value, parts));
+        if (!fits)
+        {
+            throw std::runtime_error("brae coded BC '" + name + "': its code reads codeContext entry '" + key + "' as `"
+                                     + type + "` from `" + *value + "`. brae carries a codeContext's scalars, labels and "
+                                     "vectors to the device; this one it does not read.");
+        }
+    }
+}
+
 // The context members every snippet sees, before the type's own: brae's per-face names, and OpenFOAM's
 // this->patch(), this->db() and Zero. `T` is the field's per-face type, `pif_` the face cell's value
 // (patchInternalField()).
@@ -158,7 +342,8 @@ std::string commonContext(const char* T)
         "  ofDb db_;\n"
         "  ofZero Zero;\n"
         "  __device__ const ofPatch& patch() const { return p_; }\n"
-        "  __device__ const ofDb& db() const { return db_; }\n")
+        "  __device__ const ofDb& db() const { return db_; }\n"
+        "  __device__ ofCodeContext codeContext() const { return ofCodeContext(); }\n")
         + "  " + T + " pif_;\n"
         + "  __device__ " + T + " patchInternalField() const { return pif_; }\n";
 }
@@ -204,11 +389,15 @@ static void rejectFieldReductions(const std::string& name, const std::string& bo
 // last update left them), not from zero. The body runs in its own block inside a member function: OF
 // snippets say `this->patch().Cf()` and `operator==(v)`, which need a `this`, and a snippet's own local
 // named `out` shadows the per-face name rather than colliding with it.
-CodedBcKernel compileCodedVectorBc(const std::string& name, const std::string& body)
+CodedBcKernel compileCodedVectorBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras)
 {
     rejectFieldReductions(name, body);
+    codeContextKeysChecked(name, body, extras);
     const std::string fn = "bc_" + name;
-    const std::string src = std::string(VEC3_PREAMBLE) +
+    const std::string src = std::string(VEC3_PREAMBLE) + fileScope(extras) +
         "struct Ctx {\n"
         + commonContext("ofVec") +
         "  double cx, cy, cz;\n"
@@ -253,14 +442,18 @@ CodedBcKernel compileCodedVectorBc(const std::string& name, const std::string& b
         "    refY[g] = out.y;\n"
         "    refZ[g] = out.z;\n"
         "}\n";
-    return compileSource(src, fn, name, "codedFixedValue");
+    return compileSource(src, fn, name, "codedFixedValue", extras);
 }
 
-CodedBcKernel compileCodedScalarBc(const std::string& name, const std::string& body)
+CodedBcKernel compileCodedScalarBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras)
 {
     rejectFieldReductions(name, body);
+    codeContextKeysChecked(name, body, extras);
     const std::string fn = "bc_" + name;
-    const std::string src = std::string(VEC3_PREAMBLE) +
+    const std::string src = std::string(VEC3_PREAMBLE) + fileScope(extras) +
         "struct Ctx {\n"
         + commonContext("double") +
         "  double cc;\n"
@@ -297,7 +490,7 @@ CodedBcKernel compileCodedScalarBc(const std::string& name, const std::string& b
         "    ctx.run(out);\n"
         "    ref[g] = out;\n"
         "}\n";
-    return compileSource(src, fn, name, "codedFixedValue");
+    return compileSource(src, fn, name, "codedFixedValue", extras);
 }
 
 void launchCodedVectorBc(
@@ -377,11 +570,15 @@ void launchCodedScalarBc(
 // brae's own names stay: `out` is refValue's storage and `vf` valueFraction's (they defaulted to 0 and 1 at every
 // update before, which no OpenFOAM snippet can see). The body runs in its own block, so a snippet's local `out` or
 // `vf` shadows them.
-CodedBcKernel compileCodedMixedVectorBc(const std::string& name, const std::string& body)
+CodedBcKernel compileCodedMixedVectorBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras)
 {
     rejectFieldReductions(name, body);
+    codeContextKeysChecked(name, body, extras);
     const std::string fn = "bc_" + name;
-    const std::string src = std::string(VEC3_PREAMBLE) +
+    const std::string src = std::string(VEC3_PREAMBLE) + fileScope(extras) +
         "struct Ctx {\n"
         + commonContext("ofVec") +
         "  double cx, cy, cz;\n"
@@ -442,14 +639,18 @@ CodedBcKernel compileCodedMixedVectorBc(const std::string& name, const std::stri
         "    vfY[g] = ctx.vf_;\n"
         "    vfZ[g] = ctx.vf_;\n"
         "}\n";
-    return compileSource(src, fn, name, "codedMixed");
+    return compileSource(src, fn, name, "codedMixed", extras);
 }
 
-CodedBcKernel compileCodedMixedScalarBc(const std::string& name, const std::string& body)
+CodedBcKernel compileCodedMixedScalarBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras)
 {
     rejectFieldReductions(name, body);
+    codeContextKeysChecked(name, body, extras);
     const std::string fn = "bc_" + name;
-    const std::string src = std::string(VEC3_PREAMBLE) +
+    const std::string src = std::string(VEC3_PREAMBLE) + fileScope(extras) +
         "struct Ctx {\n"
         + commonContext("double") +
         "  double cc;\n"
@@ -493,7 +694,7 @@ CodedBcKernel compileCodedMixedScalarBc(const std::string& name, const std::stri
         "    rg[g] = ctx.rg_;\n"
         "    vfrac[g] = ctx.vf_;\n"
         "}\n";
-    return compileSource(src, fn, name, "codedMixed");
+    return compileSource(src, fn, name, "codedMixed", extras);
 }
 
 void launchCodedMixedVectorBc(
