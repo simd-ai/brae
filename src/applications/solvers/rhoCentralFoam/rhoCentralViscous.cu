@@ -741,11 +741,13 @@ ViscousCorrectors::ViscousCorrectors(const Case& cs, const DeviceMesh& dm, int c
 {
     for (int k = 0; k < 3; ++k) valid_[k] = cs.sd.valid(k);
     // the pair reaches U's and e's Gauss-Seidel sweeps through the host smoother's interface (hostSweep: the coupled
-    // term on the right-hand side at the top of each sweep, GaussSeidelSmoother.C:117-138). The device sweep
-    // (BRAE_GS_HOST_SMOOTHER=0, deviceSymGaussSeidelSweepExact) carries no interface, so that arm is refused
-    if (pair_ && !deviceGaussSeidelUsesHostSmoother())
+    // term on the right-hand side at the top of each sweep, GaussSeidelSmoother.C:117-138), which a coupled matrix
+    // takes by default. The device sweep (BRAE_GS_HOST_SMOOTHER=0, deviceSymGaussSeidelSweepExact) carries no
+    // interface, so that arm is refused
+    if (pair_ && !deviceGaussSeidelUsesHostSmoother(/*coupled=*/true))
         throw std::runtime_error("brae rhoCentralFoam: a coupled pair with BRAE_GS_HOST_SMOOTHER=0. The device "
-                                 "Gauss-Seidel sweep carries no pair interface; the host smoother (the default) does.");
+                                 "Gauss-Seidel sweep carries no pair interface; the host smoother (the default for a "
+                                 "coupled pair) does.");
     mu_ = cs.gas.mu;
     alphaEff_ = gasAlphaEff(cs.gas);
     // the wedge faces' cellT = faceT & faceT (wedgePolyPatch.C:127-128), for their snGrad (milestone H)

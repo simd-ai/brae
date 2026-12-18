@@ -213,8 +213,9 @@ int main()
     }
     else
     {
-        check(!deviceGaussSeidelUsesHostSmoother(),
-              "the device arm runs the LEVEL-SCHEDULED GPU sweep, not the CPU one it defaults to");
+        // a box with no coupled pair: the default and BRAE_GS_HOST_SMOOTHER=0 both take the GPU sweep
+        check(!deviceGaussSeidelUsesHostSmoother(/*coupled=*/false),
+              "the device arm runs the LEVEL-SCHEDULED GPU sweep, not the CPU one");
         DeviceMesh dm = buildDeviceMesh(m, g, fvp);
         std::vector<scalar> diagC = M.diag, b = M.source;
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
