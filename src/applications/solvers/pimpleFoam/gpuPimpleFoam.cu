@@ -867,21 +867,9 @@ try
         // step's Ux initial residual was 8.35e-05 against OpenFOAM's 5.71e-05, Uy and Uz agreeing to 4 digits. CONTROL
         // BRAE_CONTROL_MVF_GRADIENT_UNREAD=1: the file is not read, the gradient starts from 0, as before
         static const bool mvfGradientUnread = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
-        if (fvo.mvfActive && !mvfGradientUnread)
+        if (!mvfGradientUnread)
         {
-            const std::string props = fieldDir + "/uniform/" + fvo.mvfName + "Properties";
-            if (std::filesystem::exists(props) || std::filesystem::exists(props + ".gz"))
-            {
-                const FoamDict pd = readDict(props);
-                if (!pd.found("gradient"))
-                {
-                    throw std::runtime_error("gpuPimpleFoam: " + props + " has no 'gradient' entry, which OpenFOAM's "
-                                             "meanVelocityForce reads (readEntry)");
-                }
-                fvo.mvfGradP0 = pd.scalarOr("gradient", scalar(0));
-                std::printf("  meanVelocityForce %s: initial pressure gradient %g, read from %s\n", fvo.mvfName.c_str(),
-                            static_cast<double>(fvo.mvfGradP0), props.c_str());
-            }
+            readMeanVelocityForceGradient(fieldDir, fvo);
         }
         if (mvfGradientUnread)
         {
@@ -2004,14 +1992,7 @@ try
         static const bool mvfGradientUnwritten = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
         if (solver.mvfActive() && !mvfGradientUnwritten)
         {
-            std::filesystem::create_directories(outDir + "/uniform");
-            std::string body = detail::entry("gradient", detail::foamScalar(static_cast<double>(solver.mvfGradP()), precision));
-            body.resize(body.size() - 1);   // the entry's blank line is the footer's
-            detail::writeDictFile(
-                outDir + "/uniform/" + fvo.mvfName + "Properties",
-                tname + "/uniform",
-                fvo.mvfName + "Properties",
-                body);
+            writeMeanVelocityForceGradient(outDir, tname, fvo.mvfName, solver.mvfGradP(), precision);
         }
         time.writeControl().recordWritten(caseDir, tname);
     };

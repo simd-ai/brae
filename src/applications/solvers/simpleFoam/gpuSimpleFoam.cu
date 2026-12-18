@@ -851,7 +851,22 @@ int main(int argc, char** argv)
             std::ifstream a(caseDir + "/system/fvOptions"), b(caseDir + "/constant/fvOptions");
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // meanVelocityForce's gradient from the start's uniform/<name>Properties, as its constructor reads it whatever the
+        // solver (meanVelocityForce.C:104-117), and written at every write time below. simpleFoam read none and wrote none:
+        // pimpleFoam/LES/periodicHill/steadyState, which hands its gradient to the transient, wrote nothing to hand over, and
+        // a restart started from 0 (tests/simple_mvf_gradient_vs_openfoam.sh). CONTROL BRAE_CONTROL_MVF_GRADIENT_UNREAD=1:
+        // neither read nor written, as before
+        static const bool mvfGradientUnread = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
+        if (!mvfGradientUnread)
+        {
+            readMeanVelocityForceGradient(fieldDir, fvo);
+        }
+        else
+        {
+            std::printf("  *** CONTROL MODE: meanVelocityForce's gradient neither read nor written. This run is deliberately "
+                        "wrong. ***\n");
+        }
         if (!fvo.unsupported.empty())   // fail loud rather than run a valid-looking case with a silently-dropped source
         {
             std::string msg = "fvOptions contains source(s) brae cannot apply (they would be SILENTLY dropped -> wrong physics):";
@@ -1134,6 +1149,10 @@ int main(int argc, char** argv)
                     writeVolField(wsrc + "ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision);
                     writeVolField(wsrc + "gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision);
                 }
+            }
+            if (solver.mvfActive() && !mvfGradientUnread)
+            {
+                writeMeanVelocityForceGradient(outDir, tname, fvo.mvfName, solver.mvfGradP(), precision);
             }
             std::printf("written %s/{U,p%s}\n", outDir.c_str(),
                         ctl.turbulent ? (ctl.sa ? ",nuTilda,nut" : ctl.sst ? ",k,omega,nut" : ",k,epsilon,nut") : "");
