@@ -1,6 +1,7 @@
 #include "point_constraints_cpp.cuh"
 
 #include "foam_field_reader.cuh"
+#include "point_constraint_cpp.cuh"
 #include "patch_entry_lookup.cuh"
 #include "primitive_patch_cpp.cuh"
 #include <algorithm>
@@ -13,77 +14,6 @@ namespace brae {
 namespace {
 
 const char* const WHO = "brae pointConstraints: ";
-
-// OpenFOAM's pointConstraint, Tuple2<label, vector>: the number of constraints and a direction
-struct PointConstraint
-{
-    label  first = 0;
-    vector second{0, 0, 0};
-};
-
-// pointConstraintI.H:60-86
-void applyConstraint(
-    PointConstraint& pc,
-    const vector&    cd)
-{
-    if (pc.first == 0)
-    {
-        pc.first = 1;
-        pc.second = cd;
-    }
-    else if (pc.first == 1)
-    {
-        // cd ^ second(), VectorI.H:163-172
-        const vector planeNormal = cross(cd, pc.second);
-        const scalar magPlaneNormal =
-            std::sqrt(planeNormal.x*planeNormal.x + planeNormal.y*planeNormal.y + planeNormal.z*planeNormal.z);
-        if (magPlaneNormal > scalar(1e-3))
-        {
-            pc.first = 2;
-            pc.second = vector{planeNormal.x/magPlaneNormal, planeNormal.y/magPlaneNormal,
-                               planeNormal.z/magPlaneNormal};
-        }
-    }
-    else if (pc.first == 2)
-    {
-        const scalar d = cd.x*pc.second.x + cd.y*pc.second.y + cd.z*pc.second.z;
-        if (std::fabs(d) > scalar(1e-3))
-        {
-            pc.first = 3;
-            pc.second = vector{0, 0, 0};
-        }
-    }
-}
-
-// pointConstraintI.H:130-148. sqr(v) is the symmTensor (x*x, x*y, x*z, y*y, y*z, z*z) (SymmTensorI.H:612-620),
-// I - S negates the off-diagonals (:679-687), and the tensor is its symmetric fill (TensorI.H:74-79).
-tensor constraintTransformation(const PointConstraint& pc)
-{
-    const vector& v = pc.second;
-    if (pc.first == 1)
-    {
-        const scalar xx = v.x*v.x;
-        const scalar xy = v.x*v.y;
-        const scalar xz = v.x*v.z;
-        const scalar yy = v.y*v.y;
-        const scalar yz = v.y*v.z;
-        const scalar zz = v.z*v.z;
-        return tensor{scalar(1) - xx, -xy, -xz,
-                      -xy, scalar(1) - yy, -yz,
-                      -xz, -yz, scalar(1) - zz};
-    }
-    if (pc.first == 2)
-    {
-        const scalar xx = v.x*v.x;
-        const scalar xy = v.x*v.y;
-        const scalar xz = v.x*v.z;
-        const scalar yy = v.y*v.y;
-        const scalar yz = v.y*v.z;
-        const scalar zz = v.z*v.z;
-        return tensor{xx, xy, xz, xy, yy, yz, xz, yz, zz};
-    }
-    return tensor{0, 0, 0, 0, 0, 0, 0, 0, 0};
-}
 
 // tensor & vector, row by row, summed left to right (TensorI.H:1207-1214)
 vector dotTV(
