@@ -1214,12 +1214,19 @@ public:
             if (curve.empty()) return 0;
             if (q <= curve.front().first) return curve.front().second;
             if (q >= curve.back().first)  return curve.back().second;
+            // TableBase::value's linear weights (linearInterpolationWeights.C:88-150) and sum (TableBase.C:287-291),
+            // w0*v0 and then w1*v1 in one fused multiply-add, as the aarch64 GCC build of OpenFOAM v2412 computes it
+            // (TableBase<double>::value's fmadd, Function1Ops<scalar>::addProduct in function1.cuh); this had
+            // v0 + (v1 - v0)*(q - q0)/(q1 - q0), another last bit
             for (std::size_t i = 1; i < curve.size(); ++i)
+            {
                 if (q <= curve[i].first)
                 {
-                    const scalar t = (q - curve[i-1].first) / (curve[i].first - curve[i-1].first);
-                    return curve[i-1].second + t*(curve[i].second - curve[i-1].second);
+                    const scalar w0 = (curve[i].first - q)/(curve[i].first - curve[i - 1].first);
+                    const scalar w1 = scalar(1) - w0;
+                    return std::fma(w1, curve[i].second, w0*curve[i - 1].second);
                 }
+            }
             return curve.back().second;
         }
     };
@@ -1893,11 +1900,11 @@ private:
         std::vector<label> outletStart;
         std::vector<label> outletCount;
         std::vector<std::vector<scalar>> outletMagSf;
-        std::vector<scalar> fraction;
-        std::vector<vector> shift;
-        // each outlet's timeDelay and its history's key in outletMapHistories
-        std::vector<scalar> timeDelay;
+        // each outlet's Function1s (offset, fraction, timeDelay) and its history's key in outletMapHistories
+        std::vector<OutletMappedUniformInletPatchField::Outlet> outlet;
         std::vector<std::string> historyKey;
+        // the patch's uniformValue, null when absent
+        std::shared_ptr<const Function1Of<vector>> uniformValue;
         std::string name;
     };
     std::vector<OutletMappedU> outletMappedU_;

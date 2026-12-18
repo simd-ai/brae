@@ -883,15 +883,16 @@ constexpr scalar kSmall = 1.0e-15;
 // its patch values u on the faces [start, start + count) of a flat boundary layout, gSum(phi*U_b)/gSum(phi)*fraction +
 // offset when gSum(phi) > SMALL, else gSum(magSf*U_b)/gSum(magSf), magSf the outlet's own; the sums in face order as
 // gSum's. With no timeDelay the stored history is that one value at t, which interpolateXY returns as it is
-// (interpolateXY.C:106-109)
+// (interpolateXY.C:106-109). offset and fraction are the outlet's Function1s at t, evaluated in that order and only
+// where OpenFOAM evaluates them, under a positive net flux (.C:350-360)
 inline vector outletMappedValue(
     const std::vector<scalar>& phi,
     const std::vector<scalar>* const u[3],
     label start,
     label count,
     const std::vector<scalar>& magSf,
-    scalar fraction,
-    const vector& offset)
+    const OutletMappedUniformInletPatchField::Outlet& outlet,
+    scalar t)
 {
     scalar sumPhi = 0;
     for (label i = 0; i < count; ++i)
@@ -907,6 +908,8 @@ inline vector outletMappedValue(
             const vector pu{phi[f]*(*u[0])[f], phi[f]*(*u[1])[f], phi[f]*(*u[2])[f]};
             acc = acc + pu;
         }
+        const vector offset = outlet.offsetAt(t);
+        const scalar fraction = outlet.fractionAt(t);
         const vector mean{acc.x/sumPhi, acc.y/sumPhi, acc.z/sumPhi};
         return mean*fraction + offset;
     }

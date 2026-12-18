@@ -728,6 +728,11 @@ inline void writeFanFunction1(
     const Function1& f)
 {
     std::string pad(16 > key.size() ? 16 - key.size() : 1, ' ');
+    if (const Function1Of<scalar>* g = f.generalForm())
+    {
+        g->write(os, key, "        ", [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        return;
+    }
     if (f.isPolynomial() || f.entries().size() > 1)
     {
         const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
@@ -1148,7 +1153,13 @@ inline void writePatchEntry(
         writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
         // ...and its `ramp`, as OpenFOAM writes it after refValue (ramp_->writeData: a table as `ramp table;` and
         // `rampCoeffs { values ...; }`, the form the reader takes back). Dropped, a restart ran without it.
-        if (d.hasRamp)
+        if (d.hasRamp && d.rampFunction1.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            d.rampFunction1.generalForm()->write(os, "ramp", "        ",
+                                                 [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (d.hasRamp)
         {
             const auto& pts = d.rampFunction1.entries();
             if (pts.size() > 1)
@@ -1171,7 +1182,13 @@ inline void writePatchEntry(
         // Function1::writeData: a table as `p0 table;` + `p0Coeffs { values ...; }` (TableBase::writeEntries), which the
         // reader takes back (its p0Coeffs entry); any other p0 the reader accepts for this type is a constant
         const auto& pts = d.p0Function1.entries();
-        if (d.hasP0Function1 && !d.p0Function1.isCoded() && pts.size() > 1)
+        if (d.hasP0Function1 && d.p0Function1.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            d.p0Function1.generalForm()->write(os, "p0", "        ",
+                                               [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (d.hasP0Function1 && !d.p0Function1.isCoded() && pts.size() > 1)
         {
             os << "        p0              table;\n        p0Coeffs\n        {\n            values          "
                << pts.size() << "\n(\n";
@@ -1328,7 +1345,7 @@ inline void writePatchEntry(
     // sampleRegion -- its own region's name when the entry gave none, region0 --, samplePatch, then offsetMode and offset
     // unless a nearestPatchFace sample is collocated) and mappedPatchFieldBase::write as mapped's above;
     // mappedFlowRateFvPatchVectorField::write (.C:185-195) nbrPhi (phi and rho are refused when they differ from their
-    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset,
+    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) uniformValue, the outlets with their offset,
     // fraction and timeDelay and the two history lists as the solver left them (outletMapHistories), empty without a
     // timeDelay (.C:388-396)
     if ((d.type == "mappedField" || d.type == "mappedFlowRate" || d.type == "outletMappedUniformInlet")
@@ -1411,23 +1428,34 @@ inline void writePatchEntry(
         if (d.type == "outletMappedUniformInlet")
         {
             const FoamDict* outlets = e ? e->subDict("outlets") : nullptr;
+            // uniformValue, offset, fraction and timeDelay as their writeData writes them (.C:427-446), read again from
+            // the entry by the shared parser (Function1Of::write)
+            Function1Context ctx;
+            ctx.who = "boundaryField/" + d.name + " in " + d.sourcePath + ": ";
+            ctx.caseDir = std::filesystem::path(d.sourcePath).parent_path().parent_path().string();
+            const auto num = [](std::ostream& o, scalar v) { formatFoamValue(o, v); };
+            if (e)
+            {
+                if (const auto uv = function1New<vector>("uniformValue", *e, ctx, false))
+                {
+                    uv->write(os, "uniformValue", "        ", num);
+                }
+            }
             os << "        outlets\n        {\n";
             if (outlets)
             {
                 for (const auto& sub : outlets->subs)
                 {
                     os << "            " << sub.first << "\n            {\n";
-                    for (const char* k : {"offset", "fraction", "timeDelay"})
+                    if (const auto f = function1New<vector>("offset", sub.second, ctx, false))
                     {
-                        std::string v = literalIn(&sub.second, k);
-                        if (v.rfind("constant ", 0) == 0)
+                        f->write(os, "offset", "                ", num);
+                    }
+                    for (const char* k : {"fraction", "timeDelay"})
+                    {
+                        if (const auto f = function1New<scalar>(k, sub.second, ctx, false))
                         {
-                            v = v.substr(9);
-                        }
-                        if (!v.empty())
-                        {
-                            os << "                " << k << std::string(16 - std::strlen(k), ' ') << "constant " << v
-                               << ";\n";
+                            f->write(os, k, "                ", num);
                         }
                     }
                     // the outlet's history as the solver left it (outletMapHistories), as UList::writeEntry writes it
@@ -1761,6 +1789,12 @@ inline void writePatchEntry(
         }
         for (const auto& kv : d.geomF1)
         {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            if (const Function1Of<scalar>* g = kv.second.generalForm())
+            {
+                g->write(os, kv.first, "        ", [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+                continue;
+            }
             os << "        " << kv.first << std::string(kv.first.size() < 16 ? 16 - kv.first.size() : 1, ' ');
             const Function1& f = kv.second;
             const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
@@ -1906,7 +1940,14 @@ inline void writePatchEntry(
     }
     // ...and a `table` uniformValue the same way, its points as they were read (uniformFixedValueFvPatchField::write
     // writes the PatchFunction1, uniformFixedValueFvPatchField.C:186-195), so a restart re-reads the same table
-    if (d.hasUniformValueTable && !d.hasUniformFn1)
+    if (d.hasUniformValueTable && !d.hasUniformFn1 && d.uniformValueTable.generalForm())
+    {
+        // a form the shared parser read: written as the PatchFunction1's Function1 writes it (UniformValueField::
+        // writeData, Function1Of::write)
+        d.uniformValueTable.generalForm()->write(os, "uniformValue", "        ",
+                                                 [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+    }
+    else if (d.hasUniformValueTable && !d.hasUniformFn1)
     {
         os << "        uniformValue    table (";
         for (const auto& e : d.uniformValueTable.entries())
@@ -2226,7 +2267,13 @@ inline void writeFanPatchEntry(
     if (owner && d.hasFanJumpTable)
     {
         const Function1& f = d.fanJumpTable;
-        if (f.isPolynomial() || f.entries().size() > 1)
+        if (f.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            f.generalForm()->write(os, "jumpTable", "        ",
+                                   [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (f.isPolynomial() || f.entries().size() > 1)
         {
             const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
             os << "        jumpTable       " << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size() << "(";
@@ -2369,7 +2416,13 @@ inline void writeJumpCyclicPatchEntry(
     if (owner && (d.type == "uniformJump" || d.type == "uniformJumpAMI") && d.hasFanJumpTable)
     {
         const Function1& f = d.fanJumpTable;
-        if (f.isPolynomial() || f.entries().size() > 1)
+        if (f.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            f.generalForm()->write(os, "jumpTable", "        ",
+                                   [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (f.isPolynomial() || f.entries().size() > 1)
         {
             const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
             os << "        jumpTable       " << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size()

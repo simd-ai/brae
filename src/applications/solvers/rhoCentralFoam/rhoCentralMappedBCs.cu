@@ -530,6 +530,7 @@ MappedPatches::MappedPatches(
         else if (om)
         {
             e.kind = UPatch::OutletMean;
+            e.uniformValue = om->uniformValue();
             for (const OutletMappedUniformInletPatchField::Outlet& o : om->outlets())
             {
                 const label oi = patchIndex(o.name);
@@ -547,9 +548,7 @@ MappedPatches::MappedPatches(
                     a.push_back(cs.g.magSf()[op.start + i]);
                 }
                 e.outletMagSf.push_back(std::move(a));
-                e.fraction.push_back(o.fraction);
-                e.shift.push_back(o.offset);
-                e.timeDelay.push_back(o.timeDelay);
+                e.outlet.push_back(o);
                 e.historyKey.push_back(outletMapKey(p.name, o.name));
                 const bool later = oi >= static_cast<label>(pi);
                 e.outletLater.push_back(later ? 1 : 0);
@@ -778,16 +777,21 @@ void MappedPatches::updateU(
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
                 const vector v = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
-                                                           e.fraction[o], e.shift[o]);
+                                                           e.outlet[o], time);
                 if (delayIgnored)
                 {
                     inletFld = inletFld + v;
                     continue;
                 }
                 inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[e.historyKey[o]], time,
-                                                                  e.timeDelay[o], v,
+                                                                  e.outlet[o].timeDelayAt(time), v,
                                                                   "brae rhoCentralFoam: outletMappedUniformInlet patch '"
                                                                   + e.name + "'");
+            }
+            // ...plus the uniformValue at t (.C:404-411)
+            if (e.uniformValue)
+            {
+                inletFld = inletFld + e.uniformValue->value(time);
             }
             putRefValue(dbU, e.first, std::vector<vector>(n, inletFld), "outletMappedUniformInlet values");
             continue;
