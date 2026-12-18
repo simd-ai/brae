@@ -765,6 +765,7 @@ inline int checkCommand(int argc, char** argv)
     // the turbulence model, through readTurbulenceModel, as the solver's main calls it
     std::string second = "epsilon";
     DeviceSimpleControls turbCtl;   // the model as read, for the leastSquares refusal below
+    bool turbRead = false;          // ...and whether it was read: the boundary step skips no field on a model it could not read
     if (legacyFamily)
     {
         checkStep(r, "turbulence", [&]() {
@@ -779,6 +780,7 @@ inline int checkCommand(int argc, char** argv)
             readTurbulenceModel(tp, checkCtl, {app.c_str(), app == "rhoSimpleFoam", true});
             if (checkCtl.sst) second = "omega";
             turbCtl = checkCtl;
+            turbRead = true;
             return simType + (checkCtl.modelName.empty() ? std::string() : " " + checkCtl.modelName);
         });
     }
@@ -913,7 +915,56 @@ inline int checkCommand(int argc, char** argv)
         int fields = 0;
         int entries = 0;
         int unusedEntries = 0;
+        int unreadFields = 0;
         std::vector<std::string> refused;
+        // ONLY the turbulence fields the case's model reads. readTurbulenceFields (turbulence_setup.cuh) reads nut alone
+        // under an algebraic LES model, nuTilda and nut under the Spalart-Allmaras family, k, epsilon|omega and nut under
+        // a two-equation model (kOmegaSSTLM adds ReThetat and gammaInt), and none on a laminar case -- as OpenFOAM's models
+        // construct theirs MUST_READ (SpalartAllmarasBase.C:316-328 nuTilda_, eddyViscosity.C:60-72 nut_; no k_ in either).
+        // Check read every file in the start directory, so LES/surfaceMountedCube/fullCase (SpalartAllmarasIDDES) was
+        // refused on 0/k's timeVaryingMappedFixedValue inlet, whose boundaryData holds no k: a field neither code opens.
+        // Any other field is still checked.
+        std::set<std::string> turbulenceRead;
+        if (turbRead && turbCtl.turbulent)
+        {
+            if (turbCtl.les)
+            {
+                turbulenceRead = {"nut"};
+            }
+            else if (turbCtl.sa)
+            {
+                turbulenceRead = {"nuTilda", "nut"};
+            }
+            else
+            {
+                turbulenceRead = {"k", second, "nut"};
+                if (turbCtl.lm)
+                {
+                    turbulenceRead.insert("ReThetat");
+                    turbulenceRead.insert("gammaInt");
+                }
+            }
+        }
+        const std::set<std::string> turbulenceNames = {"k", "epsilon", "omega", "nuTilda", "nut", "ReThetat", "gammaInt",
+                                                       "kl", "kt", "f", "v2", "q", "zeta"};
+        // OpenFOAM's first two passes over a field's boundaryField (GeometricBoundaryField.C:206-268): the patch's own name,
+        // then a patch group written literally, the last such entry in the file winning
+        auto literalEntry = [](const auto& boundary, const CheckPatch& mp) {
+            using Entry = std::remove_reference_t<decltype(boundary.front())>;
+            const Entry* hit = nullptr;
+            for (const auto& b : boundary)
+            {
+                if (b.name == mp.name) return &b;
+            }
+            for (const auto& b : boundary)
+            {
+                for (const std::string& g : mp.inGroups)
+                {
+                    if (b.name == g) hit = &b;
+                }
+            }
+            return hit;
+        };
         for (const auto& e : std::filesystem::directory_iterator(dir))
         {
             if (!e.is_regular_file()) continue;
@@ -921,10 +972,15 @@ inline int checkCommand(int argc, char** argv)
             const std::string cls = fieldClass(path);
             std::vector<std::pair<std::string, std::string>> types;
             const std::string field = e.path().filename().string();
+            if (turbRead && turbulenceNames.count(field) && !turbulenceRead.count(field))
+            {
+                ++unreadFields;
+                continue;
+            }
             // ONLY the entries a mesh patch resolves to, by the solver's own rule (findPatchEntry: name, group, regex): an
             // entry no patch takes is never built, by OpenFOAM or by brae. occDrivAerStaticMesh's fields #includeEtc
             // caseDicts/setConstraintTypes, whose cyclicSlip, processor, overset ... entries check refused on a mesh that has
-            // none of those patches. A patch no entry covers stops both codes.
+            // none of those patches. A patch no entry covers stops both codes -- but an empty one.
             auto resolve = [&](const auto& boundary) {
                 if (meshPatches.empty())
                 {
@@ -934,6 +990,15 @@ inline int checkCommand(int argc, char** argv)
                 std::set<const void*> taken;
                 for (const CheckPatch& mp : meshPatches)
                 {
+                    // an empty patch that no entry names, by its own name or a literal group, is given an empty patch
+                    // field before any pattern is tried (GeometricBoundaryField.C:274-292); only another patch with no
+                    // entry stops OpenFOAM (:314-336). pimpleFoam/laminar/movingCone's fields carry none for `axis`, and
+                    // check refused the case its solver runs.
+                    if (mp.type == "empty" && !literalEntry(boundary, mp))
+                    {
+                        types.emplace_back(mp.name, "empty");
+                        continue;
+                    }
                     const auto* b = findPatchEntry(boundary, mp);
                     if (!b)
                     {
@@ -1063,7 +1128,9 @@ inline int checkCommand(int argc, char** argv)
         }
         return std::to_string(fields) + " fields at time " + start + ", " + std::to_string(entries) +
                " patch entries, every type one the factory implements" +
-               (unusedEntries ? " (" + std::to_string(unusedEntries) + " entries no patch takes, not built)" : std::string());
+               (unusedEntries ? " (" + std::to_string(unusedEntries) + " entries no patch takes, not built)" : std::string()) +
+               (unreadFields ? " (" + std::to_string(unreadFields) + " turbulence field(s) the model does not read, not built)"
+                             : std::string());
     });
 
     // the multi-GPU layer's own rules for the case, in its lines (brae-mgpu check: the solver, the decomposition, what the

@@ -3377,6 +3377,9 @@ void volPatch(
                         echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                         echo("offset", offset);
                     }
+                    // ...and the AMI's requireMatch, which AMIInterpolation::write gives when it is false
+                    // (AMIInterpolation.C:1321-1339): left out, a restart from this file ran the AMI with requireMatch true
+                    echo("requireMatch", literalIn(*pd, "requireMatch"));
                 }
                 if (type == "mapped" || type == "mappedField" || type == "mappedFixedInternalValue"
                     || type == "mappedFixedPushedInternalValue" || type == "mappedMixed" || type == "mappedMixedField")
