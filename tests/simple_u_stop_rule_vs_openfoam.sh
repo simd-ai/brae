@@ -28,8 +28,9 @@
 # CHECKS
 #   COUNT    the steady rows, brae in OpenFOAM's order (BRAE_SIMPLE_CASE_SOLVER=1) and under the colour rule: every Ux and
 #            Uy solve's sweep count is OpenFOAM's, solve for solve. OpenFOAM's order has three stop tests of its own, each
-#            held: the host smoother (BRAE_GS_HOST_SMOOTHER=1), the device's graph (the default, pinned by
-#            BRAE_GS_HOST_SMOOTHER=0) and the device's host-driven loop (BRAE_GS_HOST_SMOOTHER=0 BRAE_GS_HOST_LOOP=1).
+#            held: the host smoother (BRAE_GS_HOST_SMOOTHER=1), the device's graph (BRAE_GS_HOST_SMOOTHER=0; the
+#            default on a mesh of enough cells a level) and the device's host-driven loop (BRAE_GS_HOST_SMOOTHER=0
+#            BRAE_GS_HOST_LOOP=1).
 #            Not the PIMPLE row: brae_pimpleFoam prints no line a solve, so it is held by its field alone, in the three
 #            arms of OpenFOAM's order (the transient driver has no colour rule).
 #   FIELD    brae in OpenFOAM's order, on the minIter rows: U at the end within the row's bound of OpenFOAM's (relative L2

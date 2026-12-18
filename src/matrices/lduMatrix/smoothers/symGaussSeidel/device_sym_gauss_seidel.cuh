@@ -122,6 +122,8 @@ bool gsLevelGatherEnabled(const DeviceGaussSeidelLevels& lv);
 // Whether the sweeps walk every level in one block (no level outgrows it and BRAE_GS_PER_LEVEL is unset)
 // or launch per level; the announces report this, so they say what actually ran.
 bool gsSingleBlockWalk(const DeviceGaussSeidelLevels& lv);
+// The widest level one block walks: a mesh whose widest level is wider takes the per-level launches.
+int gsSingleBlockMaxWidth();
 
 // losort/losortStart/ownerStart are the VIEW's own (downloaded), so the CSR replays gsCellUpdate's loops
 // on the same arrays it reads; pass them empty to build the levels without the CSR.
@@ -131,6 +133,19 @@ DeviceGaussSeidelLevels buildDeviceGaussSeidelLevels(const std::vector<label>& o
                                                      const std::vector<label>& losort = {},
                                                      const std::vector<label>& losortStart = {},
                                                      const std::vector<label>& ownerStart = {});
+
+// The levels and the widest level buildDeviceGaussSeidelLevels gives this addressing (its levels() and
+// maxLevelWidth), counted on the host without building or uploading the schedule: what deviceSymGaussSeidel's
+// path rule reads before it decides whether the schedule is needed at all.
+struct GSLevelShape
+{
+    int levels = 0;
+    int widest = 0;
+};
+GSLevelShape gsLevelShape(
+    const std::vector<label>& owner,
+    const std::vector<label>& nei,
+    label nCells);
 
 // The level-scheduled sweeps, cached per matrix (keyed on A.owner, as the colouring was).
 const DeviceGaussSeidelLevels& gsLevelsFor(const DeviceLduView& A);

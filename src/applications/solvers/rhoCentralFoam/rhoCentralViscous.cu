@@ -744,7 +744,7 @@ ViscousCorrectors::ViscousCorrectors(const Case& cs, const DeviceMesh& dm, int c
     // term on the right-hand side at the top of each sweep, GaussSeidelSmoother.C:117-138), which a coupled matrix
     // takes by default. The device sweep (BRAE_GS_HOST_SMOOTHER=0, deviceSymGaussSeidelSweepExact) carries no
     // interface, so that arm is refused
-    if (pair_ && !deviceGaussSeidelUsesHostSmoother(/*coupled=*/true))
+    if (pair_ && !deviceGaussSeidelCoupledUsesHostSmoother())
         throw std::runtime_error("brae rhoCentralFoam: a coupled pair with BRAE_GS_HOST_SMOOTHER=0. The device "
                                  "Gauss-Seidel sweep carries no pair interface; the host smoother (the default for a "
                                  "coupled pair) does.");

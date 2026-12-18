@@ -619,7 +619,7 @@ int runMirrorCuda(const std::string& caseDir)
     // FP-1 (bench/rhoSimpleFoam/FASTPATH.md): the same colour-order sweep on the ENERGY field and the
     // transported turbulence scalars wherever the case names a GaussSeidel-family smoothSolver there.
     // Before it, those entries ran OpenFOAM's own index-order sweep -- on ONE CPU thread, then the default
-    // (device_amg_gauss_seidel.cu hostSmootherFor) -- and on squareBendLiq's 112k cells the e solve
+    // (device_amg_gauss_seidel.cu, the path rule) -- and on squareBendLiq's 112k cells the e solve
     // cost 6.1 ms per iteration and the turbulence block 13.3, against 1.0 and 4.3 for squareBend's
     // device BiCGStab on the same mesh. The engine takes one component (deviceColourGaussSeidelFused,
     // nComp 1; tests/test_colour_gs_fused arm (m)); the stop rule is the entry's; the iterate after n

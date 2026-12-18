@@ -9,15 +9,18 @@
 #
 #   ARM 1   validation/T3A under V2, 50 iterations: U (two components, fused on the device arm) and
 #           k/omega/ReThetat/gammaInt (scalar solves) under the host smoother (BRAE_GS_HOST_SMOOTHER=1)
-#           and under the default, the device loop (the variable removed) -- lines and fields identical.
+#           and under the device loop (BRAE_GS_HOST_SMOOTHER=0) -- lines and fields identical.
 #   ARM 2   validation/cav3d_cf, 30 iterations: three components, the ascending-only GaussSeidel, Uz
 #           starting converged (the host path must leave it alone from the first sweep).
 #   ARM 3   validation/duct3d_cf (72,000 cells), 20 iterations.
-#   ARMS    the host arm announces the host smoother; the default arm announces the device loop and not
-#           the host smoother (the default without a coupled pair is the device loop since 2026-12-18).
+#   ARMS    the host arm announces the host smoother; the device arm announces the device loop and not
+#           the host smoother.
 #   CONTROL T3A at relTol 0.01 on U under the device loop differs from ARM 1's device arm.
-# No fixture here has a coupled pair. A matrix with one keeps the host smoother by default, the only sweep
-# that carries the pair; tests/interfoam_write/identity/gs_coupled_host_default.sh holds that.
+# Both arms are pinned. Unset, the path rule (device_amg_gauss_seidel.cu) sends each mesh to one of the two by its
+# cells a level -- T3A (26,820 cells, 465 levels) to the host smoother, cav3d_cf (70 levels) and duct3d_cf (138) to
+# the device loop -- so an unset arm would be one of the pinned arms again; tests/gs_path_rule.sh holds the rule.
+# No fixture here has a coupled pair. A matrix with one keeps the host smoother by default, which carries the pair
+# as OpenFOAM's sweep does; tests/interfoam_write/identity/gs_coupled_host_default.sh holds that.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRAE="${BRAE_BIN:-$ROOT/build/brae}"
@@ -52,10 +55,10 @@ arm() {   # arm <label> <fixture> <endTime> <minLines> <fields...>
     local dh="$W/${fx}_h" dd="$W/${fx}_d"
     prep "$dh" "$fx" "$n"; prep "$dd" "$fx" "$n"
     run "$dh" "BRAE_GS_HOST_SMOOTHER=1 BRAE_SIMPLEFOAM_V2=1"
-    run "$dd" "-u BRAE_GS_HOST_SMOOTHER BRAE_SIMPLEFOAM_V2=1"           # the default
+    run "$dd" "BRAE_GS_HOST_SMOOTHER=0 BRAE_SIMPLEFOAM_V2=1"
     grep -q "smoothSolver: host smoother" "$dh/log" && say "$label  the host arm announces the host smoother" ok || say "$label  the host arm announces the host smoother" FAIL
-    grep -q "smoothSolver: host smoother" "$dd/log" && say "$label  the default arm does not" FAIL || say "$label  the default arm does not" ok
-    grep -q "smoothSolver: device loop\|symGaussSeidel: fused walk" "$dd/log" && say "$label  the default arm announces the device loop" ok || say "$label  the default arm announces the device loop" FAIL
+    grep -q "smoothSolver: host smoother" "$dd/log" && say "$label  the device arm does not" FAIL || say "$label  the device arm does not" ok
+    grep -q "smoothSolver: device loop\|symGaussSeidel: fused walk" "$dd/log" && say "$label  the device arm announces the device loop" ok || say "$label  the device arm announces the device loop" FAIL
     local nl; nl=$(lines "$dh" | wc -l); echo "  $label  $fx: $nl log lines compared"
     [ "$nl" -ge "$minl" ] || say "$label  the runs produced the expected number of report lines" FAIL
     if diff <(lines "$dh") <(lines "$dd") > /dev/null; then say "$label  $fx: host smoother and device loop, every Time=/Solving-for line identical" ok
@@ -67,7 +70,7 @@ arm() {   # arm <label> <fixture> <endTime> <minLines> <fields...>
 arm "ARM 1" T3A 50 200 U p k omega nut ReThetat gammaInt phi
 arm "ARM 2" cav3d_cf 30 120 U p phi
 arm "ARM 3" duct3d_cf 20 100 U p phi
-prep "$W/T3A_c" T3A 50 0.01; run "$W/T3A_c" "-u BRAE_GS_HOST_SMOOTHER BRAE_SIMPLEFOAM_V2=1"
+prep "$W/T3A_c" T3A 50 0.01; run "$W/T3A_c" "BRAE_GS_HOST_SMOOTHER=0 BRAE_SIMPLEFOAM_V2=1"
 if diff <(lines "$W/T3A_d") <(lines "$W/T3A_c") > /dev/null; then say "CONTROL  relTol 0.01 on U changes the Solving-for lines (so ARM 1 can fail)" FAIL
 else say "CONTROL  relTol 0.01 on U changes the Solving-for lines (so ARM 1 can fail)" ok; fi
 [ $fail -eq 0 ] && echo "PASS: the host smoother is the device smoothSolver loop, byte for byte"

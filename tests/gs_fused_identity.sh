@@ -23,9 +23,10 @@
 #           not the per-component walk compared with itself.
 #   CONTROL T3A at relTol 0.01 on U under BRAE_GS_FUSED=0 must DIFFER from ARM 1's unfused run in its
 #           Solving-for lines, so the line comparison has resolution.
-# The device loop this gate is about is the default again (the user's decision of 2026-12-18; item 68 had
-# made the host smoother the default); BRAE_GS_HOST_SMOOTHER=0 keeps it pinned, so a later default cannot
-# turn the arms into a comparison of the host smoother with itself (the announce assertions would fail loudly).
+# The device loop this gate is about is the default only on a mesh wide enough for it (the user's decision of
+# 2026-12-18; device_amg_gauss_seidel.cu, the path rule), which T3A is not: BRAE_GS_HOST_SMOOTHER=0 pins it on
+# every fixture, so the default cannot turn the arms into a comparison of the host smoother with itself (the
+# announce assertions would fail loudly).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRAE="${BRAE_BIN:-$ROOT/build/brae}"

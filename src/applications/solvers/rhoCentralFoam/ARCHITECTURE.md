@@ -709,8 +709,12 @@ slower. An automatic choice was built and withdrawn before review: timing both a
 each between two synchronisations, picked the device loop on LadenburgJet60psi and movingCone and made those runs 15
 to 30 % slower, because neither measure saw what the unsynchronised run pays (LadenburgJet60psi: 2.25 against 2.3 ms
 a step in the trial, 3.0 against 2.26 ms in the run). The default stayed the CPU sweep until the user's decision of
-2026-12-18 made the device walk the default for every matrix without a coupled pair (a pair keeps the CPU sweep, which
-carries it); BRAE_GS_HOST_SMOOTHER=1 restores the CPU sweep, and every written file and solve line is the same either way.
+2026-12-18 made the device walk the default where the mesh's shape, not a timing, says it is the quicker: a matrix
+without a coupled pair on a mesh of at least 138 cells a level of the walk's schedule (400 where the walk launches level
+by level; device_amg_gauss_seidel.cu, the path rule). The 2-D tutorials stay on the CPU sweep (shockTube 1 cell a level,
+obliqueShock 20, movingCone 17: the device walk 5.3, 1.3 and 1.14 times slower by wall time, Arrhenius 6918562), and a
+pair keeps it too, since it carries the pair. BRAE_GS_HOST_SMOOTHER=1 or 0 picks one sweep for every matrix, and every
+written file and solve line is the same either way.
 
 Running kOmegaSST on the device exposed a shared defect. turbulence_transport.cu built k's and omega's matrix view
 without the mesh's addressingId, and both GaussSeidel schedule caches (gsLevelsFor, hostGsTopoFor) are keyed on the

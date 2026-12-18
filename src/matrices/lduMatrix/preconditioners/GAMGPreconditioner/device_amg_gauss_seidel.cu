@@ -14,6 +14,7 @@
 #include "device_pcg.cuh"          // normFactorOnHost / announceNormFactorMode / deviceReadScalar
 #include <cuda_runtime.h>
 #include <map>
+#include <stdexcept>
 #include <cstring>
 #include <thread>
 #include <string>
@@ -236,21 +237,15 @@ static void deviceSymGaussSeidelGraph(
     sA.diag = o.gsDiag[0].data();
     sA.upper = o.gsUpper.data();
     sA.lower = o.gsLower.data();  // stable values + mesh topology
-    // this solve's operands in walk order (item 60b): permuted once here, read by every captured sweep
-    gsLevelCoefsRefresh(sA, lv, o.lc);
-    gsLevelCellsRefresh(sA, o.gsB[0], lv, o.cc[0]);
+    // this solve's operands in walk order (item 60b): permuted once here, read by every captured sweep. GaussSeidel's
+    // ascending walk reads the forward half only, so only a symmetric solve sizes and fills the backward one
+    // (16 B a cell and 16 B an internal face of the 80 and 80 a one-component walk adds)
+    gsLevelCoefsRefresh(sA, lv, o.lc, symmetric);
+    gsLevelCellsRefresh(sA, o.gsB[0], lv, o.cc[0], symmetric);
     const unsigned long long opsGeneration = gsOperandsGeneration(o);
     DeviceBuffer<scalar>& gsB = o.gsB[0];
     DeviceBuffer<scalar>& Ax = o.Ax[0];
     DeviceBuffer<scalar>& r = o.r[0];
-    static bool announced = false;
-    if (!announced)
-    {
-        announced = true;
-        std::printf("  smoothSolver: device loop, %s gather (%d levels, widest %d: %s)\n",
-                    gsLevelGatherEnabled(lv) ? "level-ordered" : "index", lv.levels(), lv.maxLevelWidth,
-                    gsSingleBlockWalk(lv) ? "single-block" : "per-level launches");
-    }
     // initial residual (also PRE-SIZES Ax/r and the reduction scratch, so the capture allocates nothing)
     deviceAmul(sA, psi, Ax);
     deviceCopy(r, gsB);
@@ -461,12 +456,13 @@ static void deviceSymGaussSeidelGraphFused(
     for (int k = 0; k < nComp; ++k)
         if (!comps[k].dNormFactor)
             cudaMemcpyAsync(c.gNormF.data() + k, nfH + k, sizeof(scalar), cudaMemcpyHostToDevice, cudaStreamPerThread);
-    // this solve's operands in walk order (item 60b): the shared coefficients once, the cells per component
-    gsLevelCoefsRefresh(sA[0], lv, o.lc);
+    // this solve's operands in walk order (item 60b): the shared coefficients once, the cells per component; the
+    // backward half for a symmetric solve only, as in the scalar graph above
+    gsLevelCoefsRefresh(sA[0], lv, o.lc, symmetric);
     const GSLevelCells* ccp[GS_FUSED_MAX] = {};
     for (int k = 0; k < nComp; ++k)
     {
-        gsLevelCellsRefresh(sA[k], o.gsB[k], lv, o.cc[k]);
+        gsLevelCellsRefresh(sA[k], o.gsB[k], lv, o.cc[k], symmetric);
         ccp[k] = &o.cc[k];
     }
     const unsigned long long opsGeneration = gsOperandsGeneration(o);
@@ -588,8 +584,8 @@ static void deviceSymGaussSeidelGraphFused(
 // one thread per component, and EVERYTHING THAT DECIDES stays on the device: after each batch of
 // sweeps the field is uploaded and the residual is the same amul/copy/axpy/sumMag the graph path runs,
 // the stop test is gsSetCondK's on the same doubles, and the report is the same numbers. Byte-identical
-// to the device loop (tests/gs_host_smoother_identity); BRAE_GS_HOST_SMOOTHER=1 selects it, and a matrix
-// with a coupled pair takes it by default (hostSmootherFor below says why).
+// to the device loop (tests/gs_host_smoother_identity); BRAE_GS_HOST_SMOOTHER=1 selects it, and by default
+// a matrix with a coupled pair or on a narrow mesh takes it (WHICH SWEEP RUNS, below, says why).
 namespace
 {
 struct HostGSTopo
@@ -1062,24 +1058,59 @@ void hostSymGaussSeidelFused(
                     sweepMs);
     }
 }
-// WHICH SWEEP RUNS. The level-scheduled device loop, by default (the user's decision of 2026-12-18: solver
-// work stays on the GPU); the host smoother above under BRAE_GS_HOST_SMOOTHER=1, or for a COUPLED matrix.
-// The walk pays per LEVEL (a dependent step each), the host sweep per cell, so the device wins where a mesh has
-// many cells a level and loses on a narrow one. One GH200, 2026-12-18, time per step, host sweep -> device
-// loop, cells per level in brackets: pimpleFoam TJunction (U/k/epsilon symGaussSeidel) 3,875 cells 5.13 ->
-// 7.83 ms (34), 104,625 21.9 -> 17.6 ms (305), 248,000 43.9 -> 28.9 ms (541), 3.875 M 0.710 -> 0.140 s
-// (3,375), 19.04 M 4.28 -> 0.418 s (9,748); simpleFoam pitzDaily on OpenFOAM's order 12,225 cells 6.9 ->
-// 10.8 ms (47), 48,900 20.8 -> 23.2 ms (94), 110,025 43.9 -> 35.3 ms (140), 305,625 126 -> 90 ms (233);
-// rhoCentralFoam's viscous 1-D tube (1,000 cells, one a level) 1.9 -> 9.1 s a run. Every written field and
-// every solve's residuals and sweep count byte-identical between the two. The walk keeps the mesh's level
-// schedule and one operand set (GSOperandSet) on the device: peak 41,046 -> 46,902 MiB at 19.04 M cells.
+// WHICH SWEEP RUNS, by a rule on the matrix's shape (the user's decision of 2026-12-18: the GPU walk by default
+// only where numerical identity, runtime and memory measurements justify it, and a deterministic fallback where it
+// offers no benefit). BRAE_GS_HOST_SMOOTHER unset:
+//  - a matrix with a coupled pair takes the host smoother above, which carries the pair as OpenFOAM does (below);
+//  - any other takes the level-scheduled device loop when its mesh averages at least GS_DEVICE_MIN_CELLS_PER_LEVEL
+//    cells a level -- nCells over the levels of its schedule (gsLevelShape: the levels and the widest level
+//    buildDeviceGaussSeidelLevels makes) -- or GS_DEVICE_MIN_CELLS_PER_LEVEL_LAUNCHED when its widest level is too
+//    wide for one block and the walk launches level by level; the host smoother below that.
+// BRAE_GS_HOST_SMOOTHER=1 sends every matrix to the host smoother, =0 every matrix to the device loop.
+// The levels are a function of the addressing alone, so the same mesh always takes the same path, on any GPU.
+// WHY CELLS A LEVEL. The device walk pays per LEVEL, a dependent step each (a barrier of the single block, or a
+// launch), whatever the level's width; the host sweep pays per cell. Their ratio is the cells a level, and the cell
+// count does not decide: pitzDaily refined to 195,600 cells is 1.67x SLOWER on the device at 54 cells a level and
+// 1.32x faster at 226. Measured per step on one GH200 against the host smoother on its Grace CPU, each mesh both
+// ways twice, U, k and epsilon (or the case's GaussSeidel fields) on smoothSolver (Arrhenius 6918562, 6919195,
+// 6906907; pp = pimpleFoam pitzDaily refined sx by sy, tj = pimpleFoam TJunction refined by x y z):
+//   mesh                cells  levels  widest  cells/level  device/host
+//   rhoCentral sod       1000    1000       1          1.0  5.3   (wall time)
+//   movingCone           1900     114      35         16.7  1.08
+//   damBreak             2268      95      46         23.9  1.13
+//   TJunction            3875     113      50         34.3  1.52
+//   pp 1x1              12225     261      57         46.8  1.16
+//   pp 16x1            195600    3597      57         54.4  1.67
+//   pp 12x2            293400    2735     114        107.3  1.12
+//   pp 1x4              48900     432     223        113.2  1.00
+//   pp 2x3              73350     580     171        126.5  0.95
+//   tj 2x4x2            62000     465      80        133.3  1.04
+//   tj 2x2x2            31000     228     200        136.0  1.12
+//   pp 3x3             110025     785     171        140.2  0.91
+//   pp 1x8              97800     660     223        148.2  0.81
+//   tj 2x3x2            46500     283     250        164.3  1.04
+//   tj 4x2x2            62000     338     400        183.4  0.96
+//   pp 2x8             195600     865     446        226.1  0.76
+//   tj 3x3x3           104625     343     450        305.0  0.79
+//   pitzDaily 1M       990225    2357     513        420.1  0.60
+//   TJunction 248k     248000     458     800        541.5  0.61
+//   TJunction 3.9M    3875000    1148    5000       3375.4  0.19  (per-level launches)
+//   TJunction 19M    19037875    1953   14450       9748.0  0.10  (per-level launches)
+// Between about 110 and 180 cells a level the two are within 12 % of each other, 2-D pitzDaily crossing near 115
+// and 3-D TJunction near 175. 138 sits between tj 2x2x2 (136.0, the device 12 % slower) and pp 3x3 (140.2, 9 %
+// faster): of the 36 meshes timed per step, none under it would have been more than 5.6 % faster on the device
+// (pp 2x3), none over it is more than 4.0 % slower there (tj 2x3x2), the smallest worst case of any threshold.
+// The walk launched level by level costs more a level: forced on meshes the single block walks
+// (BRAE_GS_PER_LEVEL=1), device/host was 1.57 at 140 cells a level, 1.39 at 187, 1.14 at 305, 0.97 at 420 and
+// 0.80 at 541, so that walk takes the device from 400.
+// Every written field and every solve's residuals and sweep count byte-identical between the two paths.
 //
 // WHY THE TWO GIVE THE SAME DOUBLES on a matrix with no coupled pair (nCyc == nAmi == 0):
 //  ORDER. symGaussSeidelSmoother.C:147-172 walks celli ascending: psii = bPrime[celli], less upper[f]*psi[u[f]]
 //   over the cell's own faces (its UPPER neighbours, not yet visited: old), divided by diag, then
 //   bPrime[u[f]] -= lower[f]*psii hands the new value up; :176-198 walks descending from that bPrime, the upper
 //   neighbours now new. GaussSeidelSmoother.C:147-172 is the ascending walk alone. hostSweep is that text. The
-//   device walk levels the same recurrences: buildDeviceGaussSeidelLevels (device_sym_gauss_seidel.cu:387-406)
+//   device walk levels the same recurrences: buildDeviceGaussSeidelLevels (device_sym_gauss_seidel.cu:415-434)
 //   makes owner[f] a dependency of nei[f] going up and nei[f] one of owner[f] coming down, and schedule
 //   (:350-370) puts a cell one level past its deepest dependency. With owner < neighbour on every internal
 //   face, OpenFOAM's upper-triangular order (primitiveMeshCheck.C:922-1065; buildDeviceMesh keeps OpenFOAM's
@@ -1100,11 +1131,16 @@ void hostSymGaussSeidelFused(
 //   after each block and stop on (r < tol || r < relTol*init || n >= maxIter) && n >= minIter
 //   (smoothSolver.C:159-208): the host loop above, gsSetCondK and gsFusedCondK, on the same doubles.
 // A COUPLED matrix is not that. OpenFOAM moves the pair's term to the right-hand side at the top of every
-// sweep (symGaussSeidelSmoother.C:116-141, GaussSeidelSmoother.C:116-141); hostSweep does; the device walk
-// carries no pair at all. That is a missing term, not an order, so a cyclic or cyclicAMI matrix keeps the host
-// smoother unless BRAE_GS_HOST_SMOOTHER=0 asks for the device loop by name
+// sweep (symGaussSeidelSmoother.C:116-141, GaussSeidelSmoother.C:116-141), and hostSweep does it the same way.
+// The graphed walk carries no pair; the host-driven device loop in deviceSymGaussSeidel carries it as the
+// difference of two products, which is other arithmetic, launched sweep by sweep. On a 91,200-cell cyclicAMI
+// pipe (U, k and epsilon on GaussSeidel, 200 iterations, Arrhenius 6898835) that loop took 9.69 s to the host
+// smoother's 5.47 s, and its written fields were not the host smoother's. So a cyclic or cyclicAMI matrix keeps
+// the host smoother unless BRAE_GS_HOST_SMOOTHER=0 asks for the device loop by name
 // (tests/interfoam_write/identity/gs_coupled_host_default.sh).
-//
+constexpr double GS_DEVICE_MIN_CELLS_PER_LEVEL = 138.0;
+constexpr double GS_DEVICE_MIN_CELLS_PER_LEVEL_LAUNCHED = 400.0;
+
 // BRAE_GS_HOST_SMOOTHER, read once: -1 unset, 0 for "0" (the device loop for every matrix), 1 otherwise
 // (the host smoother for every matrix).
 int hostSmootherSetting()
@@ -1121,36 +1157,153 @@ bool viewCoupled(const DeviceLduView& A)
 {
     return A.nCyc > 0 || A.nAmi > 0;
 }
-bool hostSmootherFor(bool coupled)
+
+// A mesh's cells and levels, for the rule: counted once per addressing on the host from its owner and
+// neighbour (one download each, as gsLevelsFor's first use pays), with nothing built or kept on the device.
+// Keyed and invalidated as gsLevelsFor is: the pool recycles an owner pointer, the addressing id names the
+// content.
+struct GSShape
+{
+    int nCells = 0;
+    int nInternalFaces = 0;
+    unsigned long long addressingId = 0;
+    int levels = 0;
+    int widest = 0;
+    double cellsPerLevel() const { return (levels > 0) ? static_cast<double>(nCells) / levels : 0.0; }
+    // the walk the mesh's own schedule takes (gsSingleBlockWalk without the BRAE_GS_PER_LEVEL test arm)
+    bool singleBlock() const { return widest <= gsSingleBlockMaxWidth(); }
+    double threshold() const
+    {
+        return singleBlock() ? GS_DEVICE_MIN_CELLS_PER_LEVEL : GS_DEVICE_MIN_CELLS_PER_LEVEL_LAUNCHED;
+    }
+};
+const GSShape& gsShapeFor(
+    const DeviceLduView& A)
+{
+    static auto& cache = *new std::map<const label*, GSShape>();          // leaked, as the caches above
+    cacheStat("gs-shape", cache.size());
+    auto it = cache.find(A.owner);
+    if (it != cache.end()
+     && (it->second.nCells != A.nCells || it->second.nInternalFaces != A.nInternalFaces
+      || it->second.addressingId != A.addressingId))
+    {
+        cache.erase(it);
+        it = cache.end();
+    }
+    if (it == cache.end())
+    {
+        const int nF = A.nInternalFaces;
+        std::vector<label> ownerH((std::size_t)nF), neiH((std::size_t)nF);
+        cudaCheck(cudaMemcpy(ownerH.data(), A.owner, (std::size_t)nF*sizeof(label), cudaMemcpyDeviceToHost), "gs shape owner");
+        cudaCheck(cudaMemcpy(neiH.data(), A.nei, (std::size_t)nF*sizeof(label), cudaMemcpyDeviceToHost), "gs shape neighbour");
+        GSShape s;
+        s.nCells = A.nCells;
+        s.nInternalFaces = nF;
+        s.addressingId = A.addressingId;
+        const GSLevelShape ls = gsLevelShape(ownerH, neiH, A.nCells);
+        s.levels = ls.levels;
+        s.widest = ls.widest;
+        it = cache.emplace(A.owner, s).first;
+    }
+    return it->second;
+}
+
+// Why a matrix takes the path it takes; the announce says it.
+enum class GSWhy
+{
+    switchHost,         // BRAE_GS_HOST_SMOOTHER=1
+    switchDevice,       // BRAE_GS_HOST_SMOOTHER=0
+    coupled,            // unset: a coupled pair, which the host smoother carries as OpenFOAM does
+    narrow,             // unset: under the threshold of its walk, in cells a level
+    wide                // unset: at or over it
+};
+GSWhy gsWhyFor(
+    const DeviceLduView& A,
+    bool coupled)
 {
     const int s = hostSmootherSetting();
-    if (s >= 0) return s == 1;
-    return coupled;
+    if (s == 1) return GSWhy::switchHost;
+    if (s == 0) return GSWhy::switchDevice;
+    if (coupled) return GSWhy::coupled;
+    const GSShape& shape = gsShapeFor(A);
+    return (shape.cellsPerLevel() >= shape.threshold()) ? GSWhy::wide : GSWhy::narrow;
+}
+bool gsWhyHost(
+    GSWhy w)
+{
+    return w == GSWhy::switchHost || w == GSWhy::coupled || w == GSWhy::narrow;
+}
+bool hostSmootherFor(
+    const DeviceLduView& A,
+    bool coupled)
+{
+    return gsWhyHost(gsWhyFor(A, coupled));
+}
+
+// Once per field (its solution buffer; a vector's components solved together by their first), the path it
+// takes and why, with the numbers the rule read. On the device path the schedule the walk runs is the one the
+// rule counted: a different level count would be a defect in one of the two, and stops the run.
+void announceGsPath(
+    const void* field,
+    const DeviceLduView& A,
+    int nComp,
+    GSWhy why)
+{
+    static auto& seen = *new std::map<const void*, int>();
+    if (seen.count(field)) return;
+    const int ordinal = static_cast<int>(seen.size()) + 1;
+    seen[field] = ordinal;
+    const bool counted = (why == GSWhy::narrow || why == GSWhy::wide);
+    char shape[200] = "";
+    if (counted)
+    {
+        const GSShape& s = gsShapeFor(A);
+        std::snprintf(shape, sizeof shape, "%d levels, widest %d, %.1f cells a level: %s the %.0f from which the %s walk is faster",
+                      s.levels, s.widest, s.cellsPerLevel(), (why == GSWhy::wide) ? "at or over" : "under",
+                      s.threshold(), s.singleBlock() ? "single-block" : "per-level-launch");
+    }
+    if (gsWhyHost(why))
+    {
+        const char* reason = "";
+        if (why == GSWhy::switchHost)
+            reason = "selected by BRAE_GS_HOST_SMOOTHER";
+        else if (why == GSWhy::coupled)
+            reason = "for a coupled pair, carried as OpenFOAM's sweep carries it; BRAE_GS_HOST_SMOOTHER=0 sweeps it on the GPU";
+        else
+            reason = "BRAE_GS_HOST_SMOOTHER=0 sweeps it on the GPU";
+        std::printf("  smoothSolver: host smoother for field %d (%d component(s), %d cells%s%s): OpenFOAM's sweep on the CPU, "
+                    "%d thread(s), residual, stop and report on the device; %s\n",
+                    ordinal, nComp, A.nCells, counted ? ", " : "", shape, nComp, reason);
+        return;
+    }
+    const DeviceGaussSeidelLevels& lv = gsLevelsFor(A);
+    if (counted && (lv.levels() != gsShapeFor(A).levels || lv.maxLevelWidth != gsShapeFor(A).widest))
+        throw std::logic_error("deviceSymGaussSeidel: the path rule counted " + std::to_string(gsShapeFor(A).levels)
+                               + " levels, widest " + std::to_string(gsShapeFor(A).widest) + ", and the device schedule holds "
+                               + std::to_string(lv.levels()) + ", widest " + std::to_string(lv.maxLevelWidth));
+    const char* reason = (why == GSWhy::wide) ? "BRAE_GS_HOST_SMOOTHER=1 sweeps it on the host"
+                       : viewCoupled(A) ? "selected by BRAE_GS_HOST_SMOOTHER=0; the coupled pair on the right-hand side at "
+                                          "the top of every sweep, sweep by sweep (the graph does not carry it)"
+                                        : "selected by BRAE_GS_HOST_SMOOTHER=0";
+    std::printf("  smoothSolver: device loop for field %d (%d component(s), %d cells%s%s): %s gather (%d levels, widest %d: %s); %s\n",
+                ordinal, nComp, A.nCells, counted ? ", " : "", shape,
+                gsLevelGatherEnabled(lv) ? "level-ordered" : "index", lv.levels(), lv.maxLevelWidth,
+                gsSingleBlockWalk(lv) ? "single-block" : "per-level launches", reason);
 }
 }   // namespace
 
 // For a gate that has to PROVE which sweep ran: the mode is fixed at first use from
 // BRAE_GS_HOST_SMOOTHER, so a test that sets the variable and then asks gets the truth, where one that
 // only sets it is trusting that nothing solved first.
-bool deviceGaussSeidelUsesHostSmoother(bool coupled)
+bool deviceGaussSeidelUsesHostSmoother(
+    const DeviceLduView& A)
 {
-    return hostSmootherFor(coupled);
+    return hostSmootherFor(A, viewCoupled(A));
 }
-
-namespace {
-// Once a process, with the reason: the switch, or (unset) a coupled pair, the only way here without it.
-void announceHostSmoother(int nComp)
+bool deviceGaussSeidelCoupledUsesHostSmoother()
 {
-    static bool announced = false;
-    if (announced) return;
-    announced = true;
-    std::printf("  smoothSolver: host smoother (OpenFOAM's sweep on the CPU, %d thread(s); residual, stop and report on the device), %s\n",
-                nComp,
-                (hostSmootherSetting() == 1)
-                    ? "selected by BRAE_GS_HOST_SMOOTHER; unset, a matrix without a coupled pair sweeps on the GPU"
-                    : "for a coupled pair, which the device loop does not carry; BRAE_GS_HOST_SMOOTHER=0 sweeps it on the GPU without the pair");
+    return hostSmootherSetting() != 0;
 }
-}   // namespace
 
 void deviceSymGaussSeidelFused(
     int nComp,
@@ -1178,17 +1331,21 @@ void deviceSymGaussSeidelFused(
     static const bool hostLoopArm = std::getenv("BRAE_GS_HOST_LOOP") != nullptr;
     bool coupled = false;
     for (int k = 0; k < nComp; ++k) coupled = coupled || viewCoupled(*comps[k].A);
-    if (shared && !optIn && !hostLoopArm && hostSmootherFor(coupled))
+    if (shared && !optIn && !hostLoopArm)
     {
-        announceHostSmoother(nComp);
-        hostSymGaussSeidelFused(nComp, comps, tol, relTol, maxIter, minIter, (nSweeps > 1) ? nSweeps : 1, symmetric, perf);
-        gsReport(nComp, perf);
-        return;
+        // the components share the addressing (`shared`), so the first one's shape is the matrix's
+        const GSWhy why = gsWhyFor(*comps[0].A, coupled);
+        announceGsPath(comps[0].psi->data(), *comps[0].A, nComp, why);
+        if (gsWhyHost(why))
+        {
+            hostSymGaussSeidelFused(nComp, comps, tol, relTol, maxIter, minIter, (nSweeps > 1) ? nSweeps : 1, symmetric, perf);
+            gsReport(nComp, perf);
+            return;
+        }
     }
 #ifdef BRAE_HAS_GS_DEVICE
-    static const bool hostLoop = std::getenv("BRAE_GS_HOST_LOOP") != nullptr;
     // the graphed fused loop does not carry a coupled pair: the per-component loop below does
-    if (shared && !hostLoop && !optIn && comps[0].A->nCyc == 0 && comps[0].A->nAmi == 0)
+    if (shared && !optIn && !hostLoopArm && !coupled)
     {
         static bool announced = false;
         if (!announced)
@@ -1203,8 +1360,8 @@ void deviceSymGaussSeidelFused(
         deviceSymGaussSeidelGraphFused(nComp, comps, tol, relTol, maxIter, minIter, (nSweeps > 1) ? nSweeps : 1, symmetric, perf);
         gsReport(nComp, perf);
         return;
-    }
 #endif
+    }
     for (int k = 0; k < nComp; ++k)
     {
         if (comps[k].dNormFactor)
@@ -1320,16 +1477,20 @@ scalar deviceSymGaussSeidel(
     // iterations. BRAE_GS_HOST_LOOP=1 forces the host loop (identity checks and measurement); a toolkit
     // without conditional graph nodes (CUDA < 13) takes it unconditionally.
     static const bool hostLoopArm = std::getenv("BRAE_GS_HOST_LOOP") != nullptr;   // the device graph's identity arm keeps its loop
-    if (hostSmootherFor(viewCoupled(A)) && !hostLoopArm)
+    if (!hostLoopArm)
     {
-        announceHostSmoother(1);
-        GSFusedComponent one;
-        one.A = &A; one.b = &b; one.psi = &psi; one.normFactor = normFactor;
-        DeviceSolverPerf p;
-        hostSymGaussSeidelFused(1, &one, tol, relTol, maxIter, minIter, sweepsPer, symmetric, &p);
-        if (perf) *perf = p;
-        gsReport(1, &p);
-        return p.initialResidual;
+        const GSWhy why = gsWhyFor(A, viewCoupled(A));
+        announceGsPath(psi.data(), A, 1, why);
+        if (gsWhyHost(why))
+        {
+            GSFusedComponent one;
+            one.A = &A; one.b = &b; one.psi = &psi; one.normFactor = normFactor;
+            DeviceSolverPerf p;
+            hostSymGaussSeidelFused(1, &one, tol, relTol, maxIter, minIter, sweepsPer, symmetric, &p);
+            if (perf) *perf = p;
+            gsReport(1, &p);
+            return p.initialResidual;
+        }
     }
 #ifdef BRAE_HAS_GS_DEVICE
     static const bool hostLoop = std::getenv("BRAE_GS_HOST_LOOP") != nullptr;
@@ -1528,16 +1689,20 @@ scalar deviceSymGaussSeidel(
     const int  sweepsPer = (nSweeps > 1) ? nSweeps : 1;
     static const bool optIn = std::getenv("BRAE_TURB_FP32") != nullptr || std::getenv("BRAE_TURB_JACOBI") != nullptr;
     static const bool hostLoopArm = std::getenv("BRAE_GS_HOST_LOOP") != nullptr;
-    if (!optIn && !hostLoopArm && hostSmootherFor(viewCoupled(A)))
+    if (!optIn && !hostLoopArm)
     {
-        announceHostSmoother(1);
-        GSFusedComponent one;
-        one.A = &A; one.b = &b; one.psi = &psi; one.dNormFactor = dNormFactor;
-        DeviceSolverPerf p;
-        hostSymGaussSeidelFused(1, &one, tol, relTol, maxIter, minIter, sweepsPer, symmetric, &p);
-        if (perf) *perf = p;
-        gsReport(1, &p);
-        return p.initialResidual;
+        const GSWhy why = gsWhyFor(A, viewCoupled(A));
+        announceGsPath(psi.data(), A, 1, why);
+        if (gsWhyHost(why))
+        {
+            GSFusedComponent one;
+            one.A = &A; one.b = &b; one.psi = &psi; one.dNormFactor = dNormFactor;
+            DeviceSolverPerf p;
+            hostSymGaussSeidelFused(1, &one, tol, relTol, maxIter, minIter, sweepsPer, symmetric, &p);
+            if (perf) *perf = p;
+            gsReport(1, &p);
+            return p.initialResidual;
+        }
     }
 #ifdef BRAE_HAS_GS_DEVICE
     // the graphed loop does not carry a coupled pair; the loop the call below ends in does

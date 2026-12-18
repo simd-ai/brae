@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # A Gauss-Seidel solve whose matrix has a COUPLED PAIR keeps the host smoother by default.
 #
-# The user's decision of 2026-12-18 made the level-scheduled device loop the default sweep, which is OpenFOAM's
-# sweep to the bit on a matrix without a pair (tests/gs_host_smoother_identity.sh). A pair is another matter.
-# OpenFOAM's sweep starts every pass with bPrime = source and moves the pair's term on psi as it stands into it
-# (symGaussSeidelSmoother.C:116-141, GaussSeidelSmoother.C:116-141); the host smoother does that (hostSweep);
-# the device walk (device_sym_gauss_seidel.cu) carries no pair at all. So a cyclic or cyclicAMI matrix stays on
+# The user's decision of 2026-12-18 made the level-scheduled device loop the default sweep on a mesh wide enough
+# for it (tests/gs_path_rule.sh), OpenFOAM's sweep to the bit on a matrix without a pair
+# (tests/gs_host_smoother_identity.sh). A pair is another matter. OpenFOAM's sweep starts every pass with
+# bPrime = source and moves the pair's term on psi as it stands into it (symGaussSeidelSmoother.C:116-141,
+# GaussSeidelSmoother.C:116-141); the host smoother does that (hostSweep); the graphed device walk carries no pair,
+# and the device loop that does carries it in other arithmetic, slower. So a cyclic or cyclicAMI matrix stays on
 # the host smoother unless BRAE_GS_HOST_SMOOTHER=0 asks for the device loop by name
-# (device_amg_gauss_seidel.cu, hostSmootherFor).
+# (device_amg_gauss_seidel.cu, WHICH SWEEP RUNS).
 #
 # On RAS/damBreakPorousBaffle's W row (a cyclic baffle through the column, 2,268 cells, two pinned steps): alpha's
 # MULESCorr pre-solve and k and epsilon on symGaussSeidel in OpenFOAM's order (lib.sh), every matrix with the pair.

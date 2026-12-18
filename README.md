@@ -48,9 +48,11 @@ All rows below come from one NVIDIA GH200: brae on its GPU (96 GiB HBM3), OpenFO
 </p>
 
 ¹ pimpleFoam's U, k and epsilon Gauss-Seidel solves run on the GPU, in OpenFOAM's cell order; measured with
-`BRAE_GS_HOST_SMOOTHER=0`, which was the GPU sweep's opt-in before it became the default. `BRAE_GS_HOST_SMOOTHER=1`
-sweeps them on one CPU thread, 2.5× *slower* than OpenFOAM at 19.8 M cells; both write the same fields, byte for
-byte. A matrix with a cyclic or cyclicAMI pair keeps the CPU sweep, the one that carries the pair.
+`BRAE_GS_HOST_SMOOTHER=0`, which was the GPU sweep's opt-in before it became the default. The GPU sweep is the
+default on a mesh of at least 138 cells a level of its schedule, which every pimpleFoam mesh in the chart is; a
+narrower mesh, where it measured slower, and a matrix with a cyclic or cyclicAMI pair keep the CPU sweep.
+`BRAE_GS_HOST_SMOOTHER=1` sweeps every matrix on the CPU, 2.5× *slower* than OpenFOAM at 19.8 M cells; both sweeps
+write the same fields, byte for byte.
 
 How it was measured: [benchmarks →](docs/performance.md#one-gh200-four-solvers).
 
