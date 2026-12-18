@@ -92,12 +92,15 @@ int main()
     }
 
     // ---- Leg 2: an unimplemented motion solver is REFUSED, and named --------------------------------
+    // displacementSBRStress (fvMotionSolvers/displacement/SBRStress) has no brae port. This leg named
+    // sixDoFRigidBodyMotion until that was ported (the shared sixDoF motion solver); a refusal arm must name a
+    // solver that is still refused, or it fails on the port instead of on a missing refusal.
     {
         const std::string e = readMotion(
             "dynamicFvMesh   dynamicMotionSolverFvMesh;\n"
-            "motionSolver    sixDoFRigidBodyMotion;\n");
+            "motionSolver    displacementSBRStress;\n");
         check(!e.empty(), "an unimplemented motionSolver is refused");
-        check(e.find("sixDoFRigidBodyMotion") != std::string::npos,
+        check(e.find("displacementSBRStress") != std::string::npos,
               "...and the message names it, so the gap is identifiable from the error alone");
     }
     {
