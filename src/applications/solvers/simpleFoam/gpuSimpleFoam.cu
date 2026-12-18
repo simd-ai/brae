@@ -871,7 +871,8 @@ int main(int argc, char** argv)
         // the 0.0038-0.0067 the 5% intensity implies: a 200x inlet that fed the entrance region and
         // decayed only by the pipe exit (wall-cell k 31x OpenFOAM's at x<1.3, 1.02x at x>8.7).
         solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
-                                  tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength);
+                                  tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength,
+                                  tf.turbInletMasks.mlCmu);
         if (!fvo.empty())
         {
             solver.setFvOptions(fvo);
@@ -1564,13 +1565,25 @@ int main(int argc, char** argv)
                 const scalar wCmu   = ctl.sst ? ctl.ksstCoeffs.betaStar : ctl.keCoeffs.Cmu;
                 const scalar wKappa = ctl.sst ? ctl.ksstCoeffs.kappa    : ctl.keCoeffs.kappa;
                 const scalar wE     = ctl.sst ? ctl.ksstCoeffs.E        : ctl.keCoeffs.E;
-                // Velocity-based wall nut (SA-Spalding, or nutUSpalding/nutUBlended on kEps/kOmegaSST): use the device
-                // wall nut for the viscous force, not the k-based one, matching the BC. nutk cases keep nwb=nullptr.
+                // the wall nut the device closure made last (nutBndAll_, every wall function under its own patch's
+                // coefficients), the value the forces functionObject reads (forcePatchSums): forces.C:219-233 takes
+                // devRhoReff from the model's nuEff on the patch, its solved nut. The host nutkWallFunction under the model's Cmu, kappa and E
+                // printed another force where a wall wrote its own coefficients, or was atmNutk's rough law. Velocity
+                // wall laws (SA-Spalding, nutUSpalding/nutUBlended) went through the device's own wall nut before.
+                // CONTROL BRAE_CONTROL_FORCES_PRINT_HOST_NUT=1: the host nutk law under the model's coefficients again
+                const bool hostNutControl = std::getenv("BRAE_CONTROL_FORCES_PRINT_HOST_NUT") != nullptr;
                 const bool velNutWall = ctl.sa || ctl.nutWall != NutWall::Nutk;
-                const std::vector<scalar> saNutWall = velNutWall ? solver.nutWall() : std::vector<scalar>();
-                const std::vector<scalar>* nwb = velNutWall ? &saNutWall : nullptr;
-                // the k-based wall nut under the walls' own blender, as the device closure ran it (selectNutWall,
-                // turbulence_setup.cuh): without it a `blending binomial` case printed forces from the stepwise nut
+                const std::vector<scalar> devNutWall = hostNutControl ? (velNutWall ? solver.nutWall()
+                                                                                    : std::vector<scalar>())
+                                                                      : solver.nutBoundary();
+                const std::vector<scalar>* nwb = devNutWall.empty() ? nullptr : &devNutWall;
+                if (hostNutControl)
+                {
+                    std::printf("*** CONTROL MODE: the end-of-run forces print takes the host nutkWallFunction under the "
+                                "model's Cmu, kappa and E, not the device's wall nut. This print is deliberately wrong. ***\n");
+                }
+                // the control's k-based wall nut under the walls' own blender, as the device closure ran it
+                // (selectNutWall, turbulence_setup.cuh): without it a `blending binomial` case printed the stepwise nut
                 const ForceResult F = wallForces(U,
                                                  p,
                                                  solver.k(),

@@ -155,6 +155,13 @@ bool switchesAtTurbulenceCorrection(const DeviceSimpleControls& c)
 // the case writes one, and betaStar, which this driver handed the inlet, is a key the inlet never reads. Equal at the
 // defaults; see tests/pimple_tjunction_sst_vs_openfoam.sh for the measurement. kEpsilon's coeffDict carries the model's
 // own Cmu, which keCoeffs holds. CONTROL BRAE_CONTROL_SST_INLET_CMU_BETASTAR=1: betaStar, as before.
+//
+// turbulentMixingLengthDissipationRateInlet takes the same lookup with its OWN patch Cmu as the fallback (turbulentMixing
+// LengthDissipationRateInletFvPatchScalarField.C:91, :149). kEpsilon's and RNGkEpsilon's coeffDict always carry a Cmu
+// (their constructors add it, kEpsilon.C:104-108, RNGkEpsilon.C:104-110); realizableKE's does not (realizableKE.C:151-182
+// adds A0 C2 sigmak sigmaEps), so there the inlet runs its patch's own Cmu, unless the case writes one in that dictionary.
+// brae ran keCoeffs.Cmu, 0.09, there. mixingLengthInletPatchCmu says when; CONTROL BRAE_CONTROL_WALL_COEFFS_MODEL=1:
+// never, the model-wide value, as before -- deliberately wrong
 scalar mixingLengthInletCmu(const DeviceSimpleControls& c)
 {
     static const bool betaStar = std::getenv("BRAE_CONTROL_SST_INLET_CMU_BETASTAR") != nullptr;
@@ -162,7 +169,16 @@ scalar mixingLengthInletCmu(const DeviceSimpleControls& c)
     {
         return betaStar ? c.ksstCoeffs.betaStar : c.ksstCoeffs.Cmu;
     }
+    if (c.keCoeffs.realizable && c.realizableDictCmu > 0)
+    {
+        return c.realizableDictCmu;
+    }
     return c.keCoeffs.Cmu;
+}
+
+bool mixingLengthInletPatchCmu(const DeviceSimpleControls& c)
+{
+    return !c.sst && c.keCoeffs.realizable && !(c.realizableDictCmu > 0) && !wallCoeffsModelControl();
 }
 
 // The level-0 fine coefficients over the EXTENDED edge list the AMG hierarchy was built from:
@@ -1171,9 +1187,47 @@ SimplecSnGrad simplecSnGrad(
             // nut from this, never from the adjacent cell -- extrapolating is 607x wrong at a
             // `calculated` inlet (rhosimplefoam-ground-truth-port.md section 3).
             std::vector<scalar> nb;
+            // EACH WALL'S OWN nut COEFFICIENTS per boundary face (NutWallFaceCoeffs): the nut patch's Cmu, kappa and E
+            // (wallFunctionCoefficients.C:73-78, read by nutkWallFunctionFvPatchScalarField.C:43 and the nutU family through
+            // nutWallFunctionFvPatchScalarField.C:46) and nutUBlendedWallFunction's n (nutUBlendedWallFunctionFvPatchScalarField
+            // .C:173). The kernels took the model's keCoeffs (or saCoeffs) on every wall: a patch's own value was announced
+            // and not applied, and RNGkEpsilon's Cmu 0.0845 stood in for the wall function's 0.09. See
+            // tests/bc_rows/rows_wfcoeff.py for the measurement
+            std::vector<scalar> fCmu25;
+            std::vector<scalar> fKappa;
+            std::vector<scalar> fE;
+            std::vector<scalar> fYpl;
+            std::vector<scalar> fN;
+            // ...and the velocity laws' whole case per face (nutURough, atmNut, atmNutU: their entries and these coefficients,
+            // nutWallLawCaseOf), where the driver took one patch's for every wall and refused a second wall's own
+            std::vector<NutWallLawCase> lawFaces;
+            bool anyLawFace = false;
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
                 if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                const NutWallLawSpec* lawOf = nut->boundary[pi]->nutWallLaw();
+                const bool lawPatch = lawOf && (lawOf->kind == static_cast<int>(NutWall::NutURough)
+                                                || lawOf->kind == static_cast<int>(NutWall::AtmNut)
+                                                || lawOf->kind == static_cast<int>(NutWall::AtmNutU));
+                anyLawFace = anyLawFace || lawPatch;
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    lawFaces.push_back(lawPatch ? nutWallLawCaseOf(*nut->boundary[pi], static_cast<std::size_t>(i))
+                                                : NutWallLawCase{});
+                }
+                const WallFunctionCoeffs& nwc = nut->boundary[pi]->wallCoeffs();
+                const scalar nwcYpl = nwc.yPlusLam();
+                const NutWallLawSpec* lawSpec = nut->boundary[pi]->nutWallLaw();
+                const scalar blendedN = (lawSpec && lawSpec->kind == static_cast<int>(NutWall::Blended)) ? lawSpec->blendN
+                                                                                                        : scalar(4);
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    fCmu25.push_back(std::pow(nwc.Cmu, 0.25));
+                    fKappa.push_back(nwc.kappa);
+                    fE.push_back(nwc.E);
+                    fYpl.push_back(nwcYpl);
+                    fN.push_back(blendedN);
+                }
                 const int nutCat = nut->boundary[pi]->bcCategory();
                 const bool calc = !nutWallPatch(pi) && (nutCat == 2);
                 // A non-wall `fixedValue` nut patch is NOT a `calculated` one and must not be lumped in
@@ -1201,6 +1255,18 @@ SimplecSnGrad simplecSnGrad(
             if (hasNutCalc_) { nutCalcMask_.copyFrom(cm); nutCalcSel_.copyFrom(cs); }
             if (hasNutFixed_) nutFixedMask_.copyFrom(fx);
             nutBndFile_.copyFrom(nb);
+            if (!fCmu25.empty())
+            {
+                nutFaceCo_.Cmu25.copyFrom(fCmu25);
+                nutFaceCo_.kappa.copyFrom(fKappa);
+                nutFaceCo_.E.copyFrom(fE);
+                nutFaceCo_.yPlusLam.copyFrom(fYpl);
+                nutFaceCo_.blendedN.copyFrom(fN);
+            }
+            if (anyLawFace)
+            {
+                nutLawFace_.copyFrom(lawFaces);
+            }
             // nutkRoughWallFunction's faces (selectNutWall chose it for the walls): each face's index among the boundary
             // faces, its patch's wall coefficients and its own Ks and Cs (applyNutkRoughWall)
             if (ctl_.nutWall == NutWall::NutkRough)
@@ -4153,7 +4219,8 @@ SimplecSnGrad simplecSnGrad(
         if (switchHere) deviceUpdateInletOutlet(dbEps_, phiBnd_);
         if (patchValues)
             deviceUpdateTurbulentInletSecond(kb, mlMask_, mlLength_,
-                                             mixingLengthInletCmu(ctl_), dbEps_);
+                                             mixingLengthInletCmu(ctl_), dbEps_,
+                                             (mixingLengthInletPatchCmu(ctl_) && mlCmu_.size()) ? &mlCmu_ : nullptr);
         // ...and epsilon's or omega's coded and expression conditions, in the same updateCoeffs (codedTurbulenceAtClosure)
         if (codedTurbulenceAtClosure() && !ctl_.sa)
         {
@@ -4212,7 +4279,8 @@ SimplecSnGrad simplecSnGrad(
         {
             deviceUpdateTurbulentInletK(dbU_, tiMask_, tiIntensity_, dbK_);
             deviceUpdateTurbulentInletSecond(dbK_, mlMask_, mlLength_,
-                                             mixingLengthInletCmu(ctl_), dbEps_);
+                                             mixingLengthInletCmu(ctl_), dbEps_,
+                                             (mixingLengthInletPatchCmu(ctl_) && mlCmu_.size()) ? &mlCmu_ : nullptr);
         }
         // The no-penetration oracle on the boundary velocity THIS function hands the closures.
         // OpenFOAM's basicSymmetry evaluate() gives U_b = U_c - n(n.U_c), so n.U_b == 0 at every call.
@@ -4500,7 +4568,9 @@ SimplecSnGrad simplecSnGrad(
                     deviceCopy(dnutBndWall_, nutBndFile_);
                 }
                 deviceBoundaryNutSpalding(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu, ctl_.saCoeffs, dnutBndWall_, spaldingControls_,
-                                          compressible_ ? &nuWallBnd_ : nullptr);
+                                          compressible_ ? &nuWallBnd_ : nullptr,
+                                          nullptr,
+                                          &nutFaceCo_);
                 if (lesExtrapolated)
                 {
                     deviceAxpy(1.0, dnutBndWall_, nuEffBnd);
@@ -4563,7 +4633,8 @@ SimplecSnGrad simplecSnGrad(
                 // compressible case ran Spalding's law on ctl_.nu: rhoSimpleFoam's nutUSpaldingWallFunction row 2.169e-02
                 // (k top) off OpenFOAM (Arrhenius 6727374).
                 deviceBoundaryNutSpalding(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu, ctl_.saCoeffs, dnutBndWall_, spaldingControls_,
-                                          compressible_ ? &nuWallBnd_ : nullptr, nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                                          compressible_ ? &nuWallBnd_ : nullptr, nutBndFile_.size() ? &nutBndFile_ : nullptr,
+                                          &nutFaceCo_);
                 // SPALART-ALLMARAS: the `calculated` patches carry nuTilda_b*fv1(chi_b), which is what OF's
                 // correctNut leaves there -- `nut_ = nuTilda_*fv1` is a GeometricField assignment, so the
                 // patch value comes from nuTilda's PATCH value. brae had no SA branch here at all (the
@@ -4592,7 +4663,8 @@ SimplecSnGrad simplecSnGrad(
                                    ctl_.keCoeffs.kappa, ctl_.keCoeffs.E, dnutBndWall_,
                                    compressible_ ? &nuWallBnd_ : nullptr,
                                    nutBndFile_.size() ? &nutBndFile_ : nullptr,
-                                   ctl_.nutBlend);
+                                   ctl_.nutBlend,
+                                   &nutFaceCo_);
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
@@ -4600,7 +4672,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceBoundaryNutBlended(dbU_, bndIsWall_, bndY_, Uk_[0], Uk_[1], Uk_[2], dnut_, ctl_.nu, ctl_.keCoeffs.kappa, ctl_.keCoeffs.E, dnutBndWall_,
                                          compressible_ ? &nuWallBnd_ : nullptr,
-                                   nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                                         nutBndFile_.size() ? &nutBndFile_ : nullptr,
+                                         &nutFaceCo_);
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
@@ -4664,7 +4737,8 @@ SimplecSnGrad simplecSnGrad(
                                      ctl_.nutLaw,
                                      dnutBndWall_,
                                      compressible_ ? &nuWallBnd_ : nullptr,
-                                     nutBndFile_.size() ? &nutBndFile_ : nullptr);
+                                     nutBndFile_.size() ? &nutBndFile_ : nullptr,
+                                     nutLawFace_.size() ? &nutLawFace_ : nullptr);
                 nonWallNutPatches(dnutBndWall_, false);
                 addWallNutToMuEff(dnutBndWall_, nuEffBnd);
             }
@@ -4682,7 +4756,8 @@ SimplecSnGrad simplecSnGrad(
                                   keNut ? &nutCalcMask_ : nullptr,
                                   keNut ? &kB : nullptr,
                                   keNut ? &eB : nullptr,
-                                  ctl_.nutBlend);
+                                  ctl_.nutBlend,
+                                  &nutFaceCo_);
                 // SST: the 'calculated' patches carry a1*k_b/max(a1*om_b, b1*F2_b*sqrt(S2_b)) -- a different
                 // expression from kEpsilon's, needing boundary F2 and S2. Overwrites those faces only.
                 if (hasNutCalc_ && ctl_.sst)
@@ -4909,7 +4984,8 @@ SimplecSnGrad simplecSnGrad(
             }
             return;
         }
-        fillEpsilonWallCoeffs(wall_, fvp_, ctl_.turbWallPatch, ctl_.epsWallCmu, ctl_.epsWallKappa, ctl_.epsWallE);
+        fillEpsilonWallCoeffs(wall_, fvp_, ctl_.turbWallPatch, ctl_.epsWallCmu, ctl_.epsWallKappa, ctl_.epsWallE,
+                              ctl_.omegaWallBeta1);
     }
 
     // rhoSimpleStep holds nut's patch values from one correctNut to the next, as OpenFOAM does: they move only where correctNut

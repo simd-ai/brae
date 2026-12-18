@@ -564,6 +564,7 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     std::vector<scalar> eKappa;
     std::vector<scalar> eE;
     std::vector<scalar> eYpl;
+    std::vector<scalar> eBeta1;
     // nutkRoughWallFunction's per-face inputs, boundary-face order, zero off a rough patch
     std::vector<scalar> roughKs, roughCs, roughCmu25;
     bool anyRough = false;
@@ -678,17 +679,11 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
             nutBlendN.push_back(nc.blendN);
             anyNutBlend = anyNutBlend || nc.blend > static_cast<int>(WallBlend::Stepwise);
             if (!isWF) continue;
-            // A PATCH beta1 IS NOT PORTED HERE. omegaWallFunction reads its own `beta1` from the patch
-            // dictionary (omegaWallFunctionFvPatchScalarField.C:404-409) and the HOST closure uses it
-            // (kOmegaSST_cpp.cu's omega wall loop); this closure's kernel takes beta1 as one scalar for
-            // the whole field (device_komega_sst.cu:371), so a patch's own would be silently replaced by
-            // the model's. Refused rather than run the wrong beta1 at the wall.
-            if (!les && ec.beta1 != t.sstCoeffs.beta1)
-                throw std::runtime_error(
-                    "brae interFoam (device): omega patch `" + patches[pi].name + "` names `beta1 "
-                    + std::to_string(ec.beta1) + "`, its own omegaWallFunction coefficient. The device "
-                    "closure carries one beta1 for the whole field; the host honours the patch's. "
-                    "Refused rather than run the model's value at the wall.");
+            // omegaWallFunction's own `beta1`, read from its patch dictionary (omegaWallFunctionFvPatchScalarField.C:
+            // 404-409) and used in omegaVis (:222): per wall face, as the host closure uses it (kOmegaSST_cpp.cu's omega
+            // wall loop). This device closure refused any beta1 but the model's, and took the patch's Cmu, kappa and E
+            // only into epsilon's kernel: the omega kernel now reads all four per face (deviceWallOmegaG0)
+            eBeta1.push_back(ec.beta1);
             eCmu25.push_back(std::pow(ec.Cmu, 0.25));
             eCmu75.push_back(std::pow(ec.Cmu, 0.75));
             eKappa.push_back(ec.kappa);
@@ -750,6 +745,7 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     d.wall.wfE.copyFrom(eE);
     d.wall.wfYplLam.copyFrom(eYpl);
     d.wall.wfLowRe.copyFrom(eLowRe);
+    d.wall.wfBeta1.copyFrom(eBeta1);
     d.nWallFaces = static_cast<int>(wallFaceOfBnd.size());
     if (d.nWallFaces > 0)
     {

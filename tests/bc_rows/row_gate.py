@@ -186,8 +186,14 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     system.update(arm.get('system') or {})
     if wrong:
         system.update(arm.get('wrong_system') or {})
+    # constant/ files: the row's, the arm's, and (the wrong form) the arm's wrong ones over them -- for a condition that
+    # lives in a model dictionary (constant/turbulenceProperties) rather than on a patch
+    constant = dict(spec.get('constant') or {})
+    constant.update(arm.get('constant') or {})
+    if wrong:
+        constant.update(arm.get('wrong_constant') or {})
     fixtures.write_case(case, fx, fields, steps, write_at, dt, types, spec.get('schemes'), spec.get('solution'),
-                        spec.get('constant'), spec.get('libs'), spec.get('geometry'), spec.get('set_box'),
+                        constant, spec.get('libs'), spec.get('geometry'), spec.get('set_box'),
                         spec.get('p_solver'), system)
     if not foam(case, 'blockMesh', log=name + ' mesh'):
         return case, False

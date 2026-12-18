@@ -363,7 +363,12 @@ void boundaryNutKernel(
     const scalar* __restrict__ kBnd,     // boundary k and epsilon for that evaluation
     const scalar* __restrict__ epsBnd,
     scalar Cmu,
-    WallBlender blend)   // nutkWallFunction's blender on the walls (DeviceSimpleControls::nutBlend); kind -1: stepwise
+    WallBlender blend,   // nutkWallFunction's blender on the walls (DeviceSimpleControls::nutBlend); kind -1: stepwise
+    // the face's nut patch's own Cmu^0.25, kappa, E and yPlusLam (NutWallFaceCoeffs); null -> the scalars above
+    const scalar* __restrict__ fCmu25,
+    const scalar* __restrict__ fKappa,
+    const scalar* __restrict__ fE,
+    const scalar* __restrict__ fYplLam)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -372,11 +377,17 @@ void boundaryNutKernel(
     const scalar nuw = nuFace ? nuFace[i] : nu;
     if (isWall[i])
     {
+        // the face's own coefficients: nutkWallFunction's wallCoeffs_ (nutkWallFunctionFvPatchScalarField.C:43), and
+        // atmNutkWallFunction's through that base (atmNutkWallFunctionFvPatchScalarField.C:61-63)
+        const scalar Cmu25F  = fCmu25  ? fCmu25[i]  : Cmu25;
+        const scalar kappaF  = fKappa  ? fKappa[i]  : kappa;
+        const scalar EF      = fE      ? fE[i]      : E;
+        const scalar yplLamF = fYplLam ? fYplLam[i] : yplLam;
         // atmNutkWallFunction overrides calcNut and never consults its blender (atmNutkWallFunctionFvPatchScalarField.C:
         // 44-107); nutkWallFunction blends (nutkWallFunctionFvPatchScalarField.C:86-167)
-        const scalar yPlus = yPlusWall(Cmu25, y[i], k[c], nuw);
-        nutBnd[i] = atm.on ? kBasedWallNut(yPlus, y[i], atm, nuw, yplLam, kappa, E)
-                           : nutkWallBlendedValue(blend, yPlus, nuw, yplLam, kappa, E);
+        const scalar yPlus = yPlusWall(Cmu25F, y[i], k[c], nuw);
+        nutBnd[i] = atm.on ? kBasedWallNut(yPlus, y[i], atm, nuw, yplLamF, kappaF, EF)
+                           : nutkWallBlendedValue(blend, yPlus, nuw, yplLamF, kappaF, EF);
     }
     else if (calcMask && calcMask[i] && kBnd && epsBnd)
     {
@@ -1300,7 +1311,8 @@ void deviceBoundaryNut(
     const DeviceBuffer<label>*  calcMask,
     const DeviceBuffer<scalar>* kBnd,
     const DeviceBuffer<scalar>* epsBnd,
-    WallBlender blend)
+    WallBlender blend,
+    const NutWallFaceCoeffs* faceCo)
 {
     // OF turbulenceModel::nu(patchi) = mu(patchi)/rho.boundaryField()[patchi] -- a per-FACE kinematic
     // viscosity. Constant-property incompressible flow makes that a single number, which is why the scalar
@@ -1308,6 +1320,7 @@ void deviceBoundaryNut(
     nutBnd.resize(db.n);
     if (db.n == 0) return;   // a rank with no physical boundary face (deviceBCValue)
     const scalar Cmu25 = std::pow(co.Cmu, 0.25), yplLam = yPlusLamHost(co.kappa, co.E);
+    const bool perFace = faceCo && faceCo->filled(db.n) && !wallCoeffsModelControl();
     boundaryNutKernel<<<nBlocks(db.n), TPB>>>(db.n, db.faceCell.data(), isWall.data(), y.data(), k.data(), nut.data(),
                                               nu, yplLam, Cmu25, co.kappa, co.E, atm, nutBnd.data(),
                                               nuFace ? nuFace->data() : nullptr,
@@ -1315,7 +1328,11 @@ void deviceBoundaryNut(
                                               kBnd ? kBnd->data() : nullptr,
                                               epsBnd ? epsBnd->data() : nullptr,
                                               co.Cmu,
-                                              blend);
+                                              blend,
+                                              perFace ? faceCo->Cmu25.data() : nullptr,
+                                              perFace ? faceCo->kappa.data() : nullptr,
+                                              perFace ? faceCo->E.data() : nullptr,
+                                              perFace ? faceCo->yPlusLam.data() : nullptr);
     cudaCheck(cudaGetLastError(), "boundaryNut");
 }
 
@@ -1733,7 +1750,10 @@ void spaldingNutKernel(
     const scalar* __restrict__ tolerance,   // the face's patch's own Newton controls (SpaldingFaceControls)
     const label* __restrict__ maxIter,
     const scalar* __restrict__ nuFace,   // compressible: per-face nu = mu_b/rho_b, null -> the scalar nu
-    const scalar* __restrict__ nutFile)  // the patch's OWN nut boundaryField, null -> extrapolate
+    const scalar* __restrict__ nutFile,  // the patch's OWN nut boundaryField, null -> extrapolate
+    // the face's nut patch's own kappa and E (NutWallFaceCoeffs; nutWallFunctionFvPatchScalarField.C:46); null -> the scalars
+    const scalar* __restrict__ fKappa,
+    const scalar* __restrict__ fE)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1745,7 +1765,9 @@ void spaldingNutKernel(
     const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
     const scalar magGradU = magUp * dc[i];
     const scalar nuw = nuFace ? nuFace[i] : nu;
-    nutBnd[i] = spaldingNutValue(magUp, magGradU, y[i], nuw, kappa, E, nutBnd[i], tolerance[i], static_cast<int>(maxIter[i]));
+    const scalar kappaF = fKappa ? fKappa[i] : kappa;
+    const scalar EF = fE ? fE[i] : E;
+    nutBnd[i] = spaldingNutValue(magUp, magGradU, y[i], nuw, kappaF, EF, nutBnd[i], tolerance[i], static_cast<int>(maxIter[i]));
 }
 
 
@@ -1781,7 +1803,11 @@ void blendedNutKernel(
     scalar E,
     scalar* __restrict__ nutBnd,
     const scalar* __restrict__ nuFace,   // compressible: per-face nu = mu_b/rho_b, null -> the scalar nu
-    const scalar* __restrict__ nutFile)  // the patch's OWN nut boundaryField, null -> extrapolate
+    const scalar* __restrict__ nutFile,  // the patch's OWN nut boundaryField, null -> extrapolate
+    // the face's nut patch's own kappa, E and n (NutWallFaceCoeffs); null -> the scalars and n 4
+    const scalar* __restrict__ fKappa,
+    const scalar* __restrict__ fE,
+    const scalar* __restrict__ fN)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1790,6 +1816,8 @@ void blendedNutKernel(
     // OF evaluates nut on a non-wall patch from that patch's OWN boundaryField; extrapolating the
     // adjacent cell is 607x wrong at a `calculated` inlet (see rhosimplefoam-ground-truth-port.md).
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
+    const scalar kappaF = fKappa ? fKappa[i] : kappa;
+    const scalar EF = fE ? fE[i] : E;
     const scalar magGradU = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i) * dc[i];
     scalar magUp = magGradU / dc[i];
     if (nx)
@@ -1804,7 +1832,15 @@ void blendedNutKernel(
         magUp = sqrt(upx * upx + upy * upy + upz * upz);
     }
     const scalar nuw = nuFace ? nuFace[i] : nu;
-    nutBnd[i] = blendedNutValue(magUp, magGradU, y[i], nuw, kappa, E, nutBnd[i]);   // shared with G0 (nut_wall_function.cuh)
+    // the patch's own exponent n (nutUBlendedWallFunctionFvPatchScalarField.C:115, :173): its default 4 keeps the form this
+    // kernel has always run (and G0 shares, nut_wall_function.cuh); another takes calcUTau's pow form, as the interFoam and
+    // rhoCentralFoam closures run it (nutUBlendedWallValue)
+    if (fN && fN[i] != scalar(4))
+    {
+        nutBnd[i] = nutUBlendedWallValue(magUp, magGradU, y[i], nuw, kappaF, EF, fN[i], nutBnd[i]);
+        return;
+    }
+    nutBnd[i] = blendedNutValue(magUp, magGradU, y[i], nuw, kappaF, EF, nutBnd[i]);   // shared with G0 (nut_wall_function.cuh)
 }
 } // namespace
 
@@ -1844,7 +1880,8 @@ void deviceBoundaryNutSpalding(
     DeviceBuffer<scalar>& nutBnd,
     const SpaldingFaceControls& controls,
     const DeviceBuffer<scalar>* nuFace,
-    const DeviceBuffer<scalar>* nutFile)
+    const DeviceBuffer<scalar>* nutFile,
+    const NutWallFaceCoeffs* faceCo)
 {
     // OF turbulenceModel::nu(patchi) = mu(patchi)/rho.boundaryField()[patchi] -- a per-FACE kinematic
     // viscosity. Constant-property incompressible flow makes that a single number, which is why the scalar
@@ -1860,6 +1897,7 @@ void deviceBoundaryNutSpalding(
     if (static_cast<int>(controls.tolerance.size()) != n || static_cast<int>(controls.maxIter.size()) != n)
         throw std::logic_error("deviceBoundaryNutSpalding: " + std::to_string(controls.tolerance.size()) + " faces' Newton controls for "
                                + std::to_string(n) + " boundary faces (spaldingFaceControls)");
+    const bool perFace = faceCo && faceCo->filled(n) && !wallCoeffsModelControl();
     DeviceBuffer<scalar> ub[3];
     const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
     spaldingNutKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].faceCell.data(), isWall.data(), y.data(),
@@ -1869,7 +1907,9 @@ void deviceBoundaryNutSpalding(
                                            nutCell.data(), nu, co.kappa, co.E, nutBnd.data(),
                                            controls.tolerance.data(), controls.maxIter.data(),
                                            nuFace ? nuFace->data() : nullptr,
-                                           nutFile ? nutFile->data() : nullptr);
+                                           nutFile ? nutFile->data() : nullptr,
+                                           perFace ? faceCo->kappa.data() : nullptr,
+                                           perFace ? faceCo->E.data() : nullptr);
     cudaCheck(cudaGetLastError(), "spaldingNut");
 }
 
@@ -1889,7 +1929,8 @@ void deviceBoundaryNutBlended(
     scalar E,
     DeviceBuffer<scalar>& nutBnd,
     const DeviceBuffer<scalar>* nuFace,
-    const DeviceBuffer<scalar>* nutFile)
+    const DeviceBuffer<scalar>* nutFile,
+    const NutWallFaceCoeffs* faceCo)
 {
     // OF turbulenceModel::nu(patchi) = mu(patchi)/rho.boundaryField()[patchi] -- a per-FACE kinematic
     // viscosity. Constant-property incompressible flow makes that a single number, which is why the scalar
@@ -1901,6 +1942,9 @@ void deviceBoundaryNutBlended(
         nutBnd.resize(n);
         wallNutFirstSeed(nutBnd, nutFile, n, "blended init");
     }
+    const bool perFace = faceCo && faceCo->filled(n) && !wallCoeffsModelControl();
+    // the exponent n is the patch's own condition, not a coefficient the control reverts
+    const bool perFaceN = faceCo && faceCo->blendedN.size() == static_cast<std::size_t>(n) && n > 0;
     if (n == 0) return;   // a rank with no physical boundary face (deviceBCValue)
     DeviceBuffer<scalar> ub[3];
     const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
@@ -1921,7 +1965,10 @@ void deviceBoundaryNutBlended(
                                           normalKept ? nullptr : dbU.nz.data(),
                                           nutCell.data(), nu, kappa, E, nutBnd.data(),
                                           nuFace ? nuFace->data() : nullptr,
-                                          nutFile ? nutFile->data() : nullptr);
+                                          nutFile ? nutFile->data() : nullptr,
+                                          perFace ? faceCo->kappa.data() : nullptr,
+                                          perFace ? faceCo->E.data() : nullptr,
+                                          perFaceN ? faceCo->blendedN.data() : nullptr);
     cudaCheck(cudaGetLastError(), "blendedNut");
 }
 
@@ -1938,10 +1985,20 @@ void nutUWallKernel(
     const scalar* __restrict__ y, const scalar* __restrict__ dc,
     const scalar* __restrict__ Ux, const scalar* __restrict__ Uy, const scalar* __restrict__ Uz,
     const scalar* __restrict__ Ubx, const scalar* __restrict__ Uby, const scalar* __restrict__ Ubz,
-    const scalar* __restrict__ nutCell, scalar nu, scalar kappa, scalar E, scalar yPlusLam,
-    scalar* __restrict__ nutBnd, const scalar* __restrict__ nuFace,
+    const scalar* __restrict__ nutCell,
+    scalar nu,
+    scalar kappa,
+    scalar E,
+    scalar yPlusLam,
+    scalar* __restrict__ nutBnd,
+    const scalar* __restrict__ nuFace,
     const scalar* __restrict__ nutFile,
-    WallBlender blend)   // the walls' blender (nutUWallFunctionFvPatchScalarField.C:76-157); kind -1: stepwise
+    WallBlender blend,   // the walls' blender (nutUWallFunctionFvPatchScalarField.C:76-157); kind -1: stepwise
+    // the face's nut patch's own kappa, E and yPlusLam (NutWallFaceCoeffs; nutUWallFunctionFvPatchScalarField.C:46); null ->
+    // the scalars
+    const scalar* __restrict__ fKappa,
+    const scalar* __restrict__ fE,
+    const scalar* __restrict__ fYplLam)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1951,7 +2008,10 @@ void nutUWallKernel(
     if (!isWall[i]) { nutBnd[i] = nutFile ? nutFile[i] : nutCell[c]; return; }
     const scalar magUp = magRelativeToWall(Ux, Uy, Uz, Ubx, Uby, Ubz, c, i);
     const scalar nuw = nuFace ? nuFace[i] : nu;
-    nutBnd[i] = nutUWallBlendedValue(blend, magUp, y[i], nuw, kappa, E, yPlusLam);
+    const scalar kappaF = fKappa ? fKappa[i] : kappa;
+    const scalar EF = fE ? fE[i] : E;
+    const scalar yplLamF = fYplLam ? fYplLam[i] : yPlusLam;
+    nutBnd[i] = nutUWallBlendedValue(blend, magUp, y[i], nuw, kappaF, EF, yplLamF);
     (void)dc;
 }
 }   // namespace
@@ -1968,11 +2028,13 @@ void deviceBoundaryNutU(
     DeviceBuffer<scalar>& nutBnd,
     const DeviceBuffer<scalar>* nuFace,
     const DeviceBuffer<scalar>* nutFile,
-    WallBlender blend)
+    WallBlender blend,
+    const NutWallFaceCoeffs* faceCo)
 {
     const int n = dbU.comp[0].n;
     if (!n) return;
     if (static_cast<int>(nutBnd.size()) != n) nutBnd.resize(n);
+    const bool perFace = faceCo && faceCo->filled(n) && !wallCoeffsModelControl();
     DeviceBuffer<scalar> ub[3];
     const bool moving = wallVelocity(dbU, Ux, Uy, Uz, ub);
     nutUWallKernel<<<nBlocks(n), TPB>>>(n, dbU.comp[0].faceCell.data(), isWall.data(), y.data(),
@@ -1982,7 +2044,10 @@ void deviceBoundaryNutU(
                                         nutCell.data(), nu, kappa, E, yPlusLamHost(kappa, E), nutBnd.data(),
                                         nuFace ? nuFace->data() : nullptr,
                                         nutFile ? nutFile->data() : nullptr,
-                                        blend);
+                                        blend,
+                                        perFace ? faceCo->kappa.data() : nullptr,
+                                        perFace ? faceCo->E.data() : nullptr,
+                                        perFace ? faceCo->yPlusLam.data() : nullptr);
     cudaCheck(cudaGetLastError(), "nutUWall");
 }
 
@@ -2009,7 +2074,8 @@ void nutWallLawKernel(
     NutWallLawCase law,
     scalar* __restrict__ nutBnd,
     const scalar* __restrict__ nuFace,
-    const scalar* __restrict__ nutFile)
+    const scalar* __restrict__ nutFile,
+    const NutWallLawCase* __restrict__ lawFace)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -2023,7 +2089,7 @@ void nutWallLawKernel(
     const scalar upy = Uby ? Uy[c] - Uby[i] : Uy[c];
     const scalar upz = Ubz ? Uz[c] - Ubz[i] : Uz[c];
     const scalar nuw = nuFace ? nuFace[i] : nu;
-    nutBnd[i] = nutWallLawValue(law, upx, upy, upz, nx[i], ny[i], nz[i], kCell[c], y[i], nuw);
+    nutBnd[i] = nutWallLawValue(lawFace ? lawFace[i] : law, upx, upy, upz, nx[i], ny[i], nz[i], kCell[c], y[i], nuw);
 }
 }   // namespace
 
@@ -2040,10 +2106,12 @@ void deviceBoundaryNutLaw(
     const NutWallLawCase&       law,
     DeviceBuffer<scalar>&       nutBnd,
     const DeviceBuffer<scalar>* nuFace,
-    const DeviceBuffer<scalar>* nutFile)
+    const DeviceBuffer<scalar>* nutFile,
+    const DeviceBuffer<NutWallLawCase>* lawFace)
 {
     const int n = dbU.comp[0].n;
     if (!n) return;
+    const bool perFace = lawFace && lawFace->size() == static_cast<std::size_t>(n) && !wallCoeffsModelControl();
     if (static_cast<int>(nutBnd.size()) != n) nutBnd.resize(n);
     if (static_cast<int>(dbU.nx.size()) != n || static_cast<int>(dbU.ny.size()) != n
         || static_cast<int>(dbU.nz.size()) != n)
@@ -2072,7 +2140,8 @@ void deviceBoundaryNutLaw(
                                           law,
                                           nutBnd.data(),
                                           nuFace ? nuFace->data() : nullptr,
-                                          nutFile ? nutFile->data() : nullptr);
+                                          nutFile ? nutFile->data() : nullptr,
+                                          perFace ? lawFace->data() : nullptr);
     cudaCheck(cudaGetLastError(), "nutWallLaw");
 }
 

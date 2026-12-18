@@ -3490,10 +3490,12 @@ inline void readPatchEntry(
     // THE SUBLAYER BLENDER (`blending`, `n`) is checked and resolved where the patch is built, by the
     // factory's resolveWallBlender (fv_patch_field.cuh): it knows whether the driver's closures blend per
     // face (WallFunctionScope), which this reader does not.
-    // A per-patch wall-function coefficient the LEGACY drivers will NOT apply per patch:
-    // said so, with the value the case wrote and the one they run (item 16h). Silence here
-    // is what let turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at
-    // 0.41. The rhoSimpleFoam mirror honours them (16h-port) and says so before reading.
+    // A per-patch wall-function coefficient a driver will NOT apply per patch: said so, with
+    // the value the case wrote and the one it runs (item 16h). Silence here is what let
+    // turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at 0.41. The drivers
+    // that honour them per face say so before reading (perPatchWallCoeffsHonoured): the
+    // rhoSimpleFoam mirror, interFoam, rhoCentralFoam's closure and the legacy
+    // simpleFoam/pimpleFoam/rhoSimpleFoam closure (turbulence_setup.cuh readTurbulenceFields).
     if (p.type.find("WallFunction") != std::string::npos && !brae::perPatchWallCoeffsHonoured()
         && !(p.type == "epsilonWallFunction" && brae::epsilonWallCoeffsHonoured()))
     {

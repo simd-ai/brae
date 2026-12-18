@@ -236,6 +236,10 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
     c.Prt = (coeffs ? coeffs : ras)->scalarOr("Prt", 1.0);
     c.on = true;
 
+    // EVERY WALL FUNCTION'S OWN Cmu, kappa and E are applied per face on this closure: nut's (nutCmu25 .. nutYplLam below),
+    // omega's and its beta1 (CompressibleRAS's fillEpsilonWallCoeffs), kLowRe's and alphatJayatilleke's per face. So the
+    // reader no longer announces them as unhonoured, as it did on every rhoCentralFoam case that wrote one
+    brae::perPatchWallCoeffsHonoured() = true;
     // the fields, MUST_READ (kOmegaSSTBase.C's k_ and omega_, eddyViscosity's nut_, EddyDiffusivity's alphat_)
     const label nC = m.nCells();
     auto read = [&](const char* name) {

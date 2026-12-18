@@ -342,6 +342,24 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
         wallBlendLists(c.omega, true, blenders, lowRes);
         fillWallBlend(wall_, patches, c.wfPatch, true, blenders, lowRes);
     }
+    // ...and each omega wall's own Cmu, kappa, E and beta1 (omegaWallFunctionFvPatchScalarField.C:191-193, :408; the atm one
+    // through that base), per wall face: the omega wall treatment took the model's kappa and E (from kOmegaSSTCoeffs, which
+    // OpenFOAM never reads there), Cmu 0.09 and the model's beta1 on every wall. See tests/bc_rows/rows_wfcoeff.py
+    {
+        std::vector<scalar> cmu;
+        std::vector<scalar> kappa;
+        std::vector<scalar> E;
+        std::vector<scalar> beta1;
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            const WallFunctionCoeffs& wc = c.omega.boundary[pi]->wallCoeffs();
+            cmu.push_back(wc.Cmu);
+            kappa.push_back(wc.kappa);
+            E.push_back(wc.E);
+            beta1.push_back(wc.beta1);
+        }
+        fillEpsilonWallCoeffs(wall_, patches, c.wfPatch, cmu, kappa, E, beta1);
+    }
     // extrapolatedCalculated and nutTabulatedWallFunction on nut (correctNutPatches)
     if (c.anyNutExtrap || c.anyNutTab)
     {

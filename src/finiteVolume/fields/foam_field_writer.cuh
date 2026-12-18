@@ -437,9 +437,16 @@ inline void writeWallFunctionEntries(
     }
     const bool omega = d.type == "omegaWallFunction";
     const bool epsilon = d.type == "epsilonWallFunction";
-    // atmNutWallFunction and atmNutUWallFunction write nutWallFunction's entries too (their write() calls it first,
-    // atmNutWallFunctionFvPatchScalarField.C:235-240, atmNutUWallFunctionFvPatchScalarField.C:214-219)
-    const bool nut = d.type.compare(0, 3, "nut") == 0 || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction";
+    // atmNutWallFunction, atmNutUWallFunction and atmNutkWallFunction write nutWallFunction's entries too (their write()
+    // calls it first, atmNutWallFunctionFvPatchScalarField.C:235-240, atmNutUWallFunctionFvPatchScalarField.C:214-219,
+    // atmNutkWallFunctionFvPatchScalarField.C:222-227; writeLocalEntries is not virtual, so nutWallFunction's own, the wall
+    // coefficients, nutWallFunctionFvPatchScalarField.C:73-80, :188-195). atmNutk's were dropped: a restart from brae's own
+    // write ran 0.09 and 0.41 where the wall had said 0.085 and 0.40 (RESTART 5.760e-02 from OpenFOAM's, pimpleFoam
+    // atmNutkWallFunction-coeffs, the arm's own run, 2026-12-18). CONTROL BRAE_CONTROL_ATMNUTK_COEFFS_DROPPED=1: not
+    // written, as before
+    static const bool atmNutkDropped = std::getenv("BRAE_CONTROL_ATMNUTK_COEFFS_DROPPED") != nullptr;
+    const bool nut = d.type.compare(0, 3, "nut") == 0 || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction"
+                     || (d.type == "atmNutkWallFunction" && !atmNutkDropped);
     const bool blended = omega || epsilon || d.type == "nutkWallFunction" || d.type == "nutUWallFunction";
     auto coefficients = [&]()
     {
