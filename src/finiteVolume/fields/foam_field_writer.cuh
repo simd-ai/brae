@@ -301,6 +301,46 @@ inline void writeFoamListEntry(
     os << ")\n;\n";
 }
 
+// An atmospheric wall function's z0 as OpenFOAM writes the PatchFunction1 back, so a restart reads the same function: a
+// ConstantField as `constant <v>` when uniform and as its nonuniform list otherwise (ConstantField.C:314-331), a table of time
+// as Table::writeData, `table;` and the points under z0Coeffs (Table.C:103-124; clamp and linear, the only ones read, are
+// TableBase's defaults and not written, TableBase.C:348-366)
+template <typename T>
+inline void writeAtmZ0(
+    std::ostream& os,
+    const PatchFieldData<T>& d)
+{
+    if (d.hasAblZ0Values && d.unsupportedFunction1 == "z0 nonuniform")
+    {
+        // Field::writeEntry: `uniform` when every face holds one value
+        const std::vector<scalar>& v = d.ablZ0Values;
+        if (!v.empty() && std::all_of(v.begin(), v.end(), [&](scalar x) { return x == v.front(); }))
+        {
+            os << "        z0              uniform " << v.front() << ";\n";
+            return;
+        }
+        os << "        z0              nonuniform List<scalar>";
+        writeFoamListEntry(os, v.data(), v.size());
+        return;
+    }
+    if (d.hasAblZ0Table && d.unsupportedFunction1 == "z0 table")
+    {
+        const std::vector<std::pair<scalar, scalar>>& e = d.ablZ0Table.entries();
+        os << "        z0              table;\n"
+           << "        z0Coeffs\n"
+           << "        {\n"
+           << "            values          " << e.size() << "(";
+        for (std::size_t i = 0; i < e.size(); ++i)
+        {
+            os << (i ? " (" : "(") << e[i].first << ' ' << e[i].second << ')';
+        }
+        os << ");\n"
+           << "        }\n";
+        return;
+    }
+    os << "        z0              constant " << d.ablZ0 << ";\n";
+}
+
 // Write "uniform <v>;" or "nonuniform List<...> N (...);" for a boundary entry field.
 // OpenFOAM's FoamFile `location` is the TIME DIRECTORY NAME -- `location "269";` -- never a path. brae's
 // surface writer put the whole output path there, so two otherwise identical runs in different
@@ -437,9 +477,16 @@ inline void writeWallFunctionEntries(
     }
     const bool omega = d.type == "omegaWallFunction";
     const bool epsilon = d.type == "epsilonWallFunction";
-    // atmNutWallFunction and atmNutUWallFunction write nutWallFunction's entries too (their write() calls it first,
-    // atmNutWallFunctionFvPatchScalarField.C:235-240, atmNutUWallFunctionFvPatchScalarField.C:214-219)
-    const bool nut = d.type.compare(0, 3, "nut") == 0 || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction";
+    // atmNutWallFunction, atmNutUWallFunction and atmNutkWallFunction write nutWallFunction's entries too (their write()
+    // calls it first, atmNutWallFunctionFvPatchScalarField.C:235-240, atmNutUWallFunctionFvPatchScalarField.C:214-219,
+    // atmNutkWallFunctionFvPatchScalarField.C:222-227; writeLocalEntries is not virtual, so nutWallFunction's own, the wall
+    // coefficients, nutWallFunctionFvPatchScalarField.C:73-80, :188-195). atmNutk's were dropped: a restart from brae's own
+    // write ran 0.09 and 0.41 where the wall had said 0.085 and 0.40 (RESTART 5.760e-02 from OpenFOAM's, pimpleFoam
+    // atmNutkWallFunction-coeffs, the arm's own run, 2026-12-18). CONTROL BRAE_CONTROL_ATMNUTK_COEFFS_DROPPED=1: not
+    // written, as before
+    static const bool atmNutkDropped = std::getenv("BRAE_CONTROL_ATMNUTK_COEFFS_DROPPED") != nullptr;
+    const bool nut = d.type.compare(0, 3, "nut") == 0 || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction"
+                     || (d.type == "atmNutkWallFunction" && !atmNutkDropped);
     const bool blended = omega || epsilon || d.type == "nutkWallFunction" || d.type == "nutUWallFunction";
     auto coefficients = [&]()
     {
@@ -534,7 +581,7 @@ inline void writeWallFunctionEntries(
         {
             os << "        lowReCorrection 1;\n";
         }
-        os << "        z0              constant " << d.ablZ0 << ";\n";
+        writeAtmZ0(os, d);
         coefficients();
         return;
     }
@@ -1869,8 +1916,8 @@ inline void writePatchEntry(
         static const bool boundNutAlways = std::getenv("BRAE_CONTROL_ATM_BOUNDNUT_ALWAYS") != nullptr;
         if (boundNutAlways)
         {
-            os << "        z0              constant " << d.ablZ0 << ";\n"
-               << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
+            writeAtmZ0(os, d);
+            os << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
         }
         else
         {
@@ -1878,7 +1925,7 @@ inline void writePatchEntry(
             {
                 os << "        boundNut        1;\n";
             }
-            os << "        z0              constant " << d.ablZ0 << ";\n";
+            writeAtmZ0(os, d);
         }
     }
     // atmNutWallFunction and atmNutUWallFunction: z0, which OpenFOAM requires on reading, and the entry each writes where it
@@ -1894,7 +1941,7 @@ inline void writePatchEntry(
         {
             os << "        boundNut        0;\n";
         }
-        os << "        z0              constant " << d.ablZ0 << ";\n";
+        writeAtmZ0(os, d);
     }
     if (d.hasFlowRate)
     {

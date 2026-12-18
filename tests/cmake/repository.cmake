@@ -135,6 +135,14 @@ add_test(NAME brae_cli
                  $<TARGET_FILE:brae> ${PROJECT_BINARY_DIR}/brae_cli_work ${PROJECT_SOURCE_DIR}
                  ${PROJECT_BINARY_DIR})
 set_tests_properties(brae_cli PROPERTIES TIMEOUT 900)
+# `brae check` on two stock pimpleFoam tutorials it refused while their solver reads them: movingCone (an empty patch no
+# entry names, GeometricBoundaryField.C:274-292) and surfaceMountedCube/fullCase (0/k, which SpalartAllmarasIDDES never
+# reads), each with the control OpenFOAM itself refuses (a plain patch with no entry; a model that reads k)
+add_test(NAME brae_check_tutorial_fields
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/brae_check_tutorial_fields.sh
+                 $<TARGET_FILE:brae> ${PROJECT_BINARY_DIR}/brae_check_tutorial_fields_work)
+set_tests_properties(brae_check_tutorial_fields PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                     ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 # patchFieldTypeNames (what `brae capabilities` lists and `brae check` consults) is the boundary-condition factory's branches,
 # with its own mutation control
 add_test(NAME brae_patch_types_vs_factory

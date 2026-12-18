@@ -44,6 +44,7 @@
 #include "kEpsilon.cuh"
 #include "kOmegaSST.cuh"
 #include "primitive_mesh.cuh"
+#include <limits>
 #include <vector>
 
 namespace brae {
@@ -91,6 +92,12 @@ struct DeviceInterTurbulence
     // filled when a wall carries one
     bool hasLawWall = false;
     DeviceBuffer<NutWallLawCase> nutWfLawBnd;
+    // the faces of the atmospheric wall functions whose z0 is a table of time: wall.wfAtmZ0's (atmEpsilon, atmOmega),
+    // nutWfAtmZ0Bnd's (atmNutk) and nutWfLawBnd's (atmNut, atmNutU), rewritten at the step's time by
+    // deviceCorrectInterTurbulence (deviceApplyAtmZ0)
+    std::vector<AtmZ0Slot> atmWallZ0Slots;
+    std::vector<AtmZ0Slot> atmNutkZ0Slots;
+    std::vector<AtmZ0Slot> nutLawZ0Slots;
     // nutTabulatedWallFunction: the one u+ table its walls read (KOmegaSSTInput::nutTable), filled when a wall carries it
     bool hasTabulatedWall = false;
     UPlusTableCase nutTable;
@@ -236,6 +243,9 @@ struct DeviceInterTurbulenceStepInput
     const DeviceBuffer<scalar>* nu = nullptr;
     const DeviceBuffer<scalar>* nuBnd = nullptr;
     scalar deltaT = 0;
+    // the step's time, at which a table-of-time z0 is evaluated (atmNutkWallFunctionFvPatchScalarField.C:71-72); NaN until
+    // the caller sets it, which a case carrying such a z0 refuses
+    scalar time = std::numeric_limits<scalar>::quiet_NaN();
     // A MOVING MESH, which the closures' ddt and divU both need: the volumes the cells had BEFORE this
     // step's move (the Euler source takes V0 while the diagonal keeps V) and the mesh flux (divU is
     // the divergence of the ABSOLUTE flux, phi + meshPhi). Null on a mesh that does not move. The HOST
