@@ -7262,6 +7262,30 @@ SimplecSnGrad simplecSnGrad(
         // OVERWRITES dGradP_, so only the last increment before this line is ever banked. Without it the
         // driving gradient compounds every corrector and the channel diverges rather than holding Ubar.
         if (mvfActive_) { mvfGradP0_ += mvfDGradP_; mvfDGradP_ = 0; }
+        // ...and its correct(U) on the solved velocity, inside UEqn.H's `if (momentumPredictor)` after the solve (UEqn.H:23):
+        // the flow-rate kick U += rAU*dGradP on the selection, which H() then reads from the selection's neighbours. brae
+        // corrected only after the pressure correctors. MEASURED on LES/periodicHill/transient (inletCellZone, the cells
+        // beside the inlet pair) from steadyState's 1500, every solve tight: U 8.5e-05 rms off OpenFOAM on the zone at step
+        // 1, 2.4e-05 on the outlet's column across the pair, 2.7e-07 mid-channel (Arrhenius 6902155). CONTROL
+        // BRAE_CONTROL_MVF_PREDICTOR_CORRECT_OMITTED=1: no correct after the predictor, as before
+        static const bool mvfPredictorCorrectOmitted = std::getenv("BRAE_CONTROL_MVF_PREDICTOR_CORRECT_OMITTED") != nullptr;
+        if (mvfActive_ && ctl_.momentumPredictor && !mvfPredictorCorrectOmitted)
+        {
+            // rA = 1/A, A = (relaxed diagonal + cmptAv(internalCoeffs))/V, as correctPressureVelocity builds it from the
+            // same matrix
+            DeviceBuffer<scalar> cmptAvIC;
+            if (hasCmptBC_)
+            {
+                deviceCopy(cmptAvIC, iC[0]);
+                deviceAxpy(1.0, iC[1], cmptAvIC);
+                deviceAxpy(1.0, iC[2], cmptAvIC);
+                deviceScale(cmptAvIC, 1.0/3.0);
+            }
+            DeviceBuffer<scalar> diagA, dumb, rAU;
+            deviceFold(dm_, mDiagR, zeroSrc_, hasCmptBC_ ? cmptAvIC : iC[0], zeroBndU_, diagA, dumb);
+            deviceReciprocalV(dm_, diagA, rAU);
+            mvfCorrect(rAU);
+        }
     }
 
     // constrainPressure (constrainPressure.C:37-78): each fixedFluxPressure face's gradient becomes
@@ -7331,6 +7355,38 @@ SimplecSnGrad simplecSnGrad(
         {
             deviceConstrainPressure(dbP_, phiHb, sfUBnd, nullptr, rAtUBnd);
         }
+    }
+
+    // meanVelocityForce::correct(U) (meanVelocityForce.C:146-187): dGradP = relax*(|Ubar| - magUbarAve)/rAUave, assigned, and
+    // U += flowDir*rAU*dGradP on the selection. OpenFOAM calls it after the momentum predictor's solve (UEqn.H:23, simpleFoam's
+    // and pimpleFoam's) and after every pressure corrector (pEqn.H's last line), with rA = 1/A of the momentum matrix
+    // (constrain, :224-244). Reductions and the correction use maskV/mask01 so selectionMode all and cellZone both work.
+    void DeviceSimpleSolver::mvfCorrect(const DeviceBuffer<scalar>& rAU)
+    {
+        const scalar magUbarAve = (mvfFlowDir_.x*deviceDot(Uk_[0], mvfMaskV_) + mvfFlowDir_.y*deviceDot(Uk_[1], mvfMaskV_)
+                                 + mvfFlowDir_.z*deviceDot(Uk_[2], mvfMaskV_)) / mvfVtot_;
+        const scalar rAUave = deviceDot(rAU, mvfMaskV_) / mvfVtot_;
+        const scalar dGradP = mvfRelax_ * (mvfUbarMag_ - magUbarAve) / rAUave;
+        // ASSIGN, never accumulate -- OF meanVelocityForce::correct sets dGradP_ outright
+        // (meanVelocityForce.C:170), so a second correct() in the same matrix REPLACES the first
+        // rather than adding to it. Only constrain() folds an increment into the running total, and
+        // it does so once per momentum-matrix build.
+        //
+        // brae accumulated on every call. With OF's own call pattern -- correct(U) after the
+        // momentum predictor AND again after U = HbyA - rAU*grad(p) -- that is two increments
+        // banked per step where OF banks one, so the driving pressure gradient grew about twice as
+        // fast as the flow could respond. The result is a feedback loop that oscillates with
+        // GROWING amplitude rather than settling: measured on LES/periodicPlaneChannel, gradP went
+        // 0.116 -> 0.229 -> -0.143 -> -0.382 -> 0.600 while the mean velocity it is supposed to
+        // pin at Ubar = 0.1335 ran away to 1.476 -- eleven times the target, L2rel(U) = 1.00e+01
+        // against OpenFOAM, which held 0.129 throughout.
+        mvfDGradP_ = dGradP;
+        if (std::getenv("BRAE_MVF_DEBUG")) std::printf("    mvf: magUbarAve=%.6g rAUave=%.6g dGradP=%.6g gradP=%.6g\n", magUbarAve, rAUave, dGradP, mvfGradP0_ + mvfDGradP_);
+        DeviceBuffer<scalar> rAUm;
+        deviceHadamard(rAUm, rAU, mvfMask01_);              // rAU in the selection, 0 else
+        deviceAxpy(mvfFlowDir_.x*dGradP, rAUm, Uk_[0]);
+        deviceAxpy(mvfFlowDir_.y*dGradP, rAUm, Uk_[1]);
+        deviceAxpy(mvfFlowDir_.z*dGradP, rAUm, Uk_[2]);
     }
 
     void DeviceSimpleSolver::correctPressureVelocity(
@@ -8322,7 +8378,8 @@ SimplecSnGrad simplecSnGrad(
                 // as shipped (backward, cyclic both ways) did not run. On a moving mesh the pair's levels are the face
                 // velocity's, Sf & Uf.oldTime() and Sf & Uf.oldTime().oldTime() on the current areas
                 // (oldFluxesFromFaceVelocity, UfOld2Cyc_), as backwardDdtScheme::fvcDdtUfCorr reads them on every face; it
-                // was refused by name there. Still refused: a restart whose first step has no second level on the pair.
+                // was refused by name there. A restart's first step has the pair's second level too (advanceTime,
+                // setOldLevelsRestart); a step still without one is refused.
                 // CONTROLS BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1: Euler's form across the pair at every step;
                 // BRAE_CONTROL_BACKWARD_MOVING_CYCLIC_REFUSED=1: a moving mesh refused, as before.
                 static const bool cycDdtOmitted = std::getenv("BRAE_CONTROL_CYCLIC_DDTCORR_OMITTED") != nullptr;
@@ -9776,30 +9833,7 @@ SimplecSnGrad simplecSnGrad(
         // and the body force/correction use maskV/mask01 so selectionMode all (whole field) and cellZone both work.
         if (mvfActive_)
         {
-            const scalar magUbarAve = (mvfFlowDir_.x*deviceDot(Uk_[0], mvfMaskV_) + mvfFlowDir_.y*deviceDot(Uk_[1], mvfMaskV_)
-                                     + mvfFlowDir_.z*deviceDot(Uk_[2], mvfMaskV_)) / mvfVtot_;
-            const scalar rAUave = deviceDot(rAU, mvfMaskV_) / mvfVtot_;
-            const scalar dGradP = mvfRelax_ * (mvfUbarMag_ - magUbarAve) / rAUave;
-            // ASSIGN, never accumulate -- OF meanVelocityForce::correct sets dGradP_ outright
-            // (meanVelocityForce.C:170), so a second correct() in the same matrix REPLACES the first
-            // rather than adding to it. Only constrain() folds an increment into the running total, and
-            // it does so once per momentum-matrix build.
-            //
-            // brae accumulated on every call. With OF's own call pattern -- correct(U) after the
-            // momentum predictor AND again after U = HbyA - rAU*grad(p) -- that is two increments
-            // banked per step where OF banks one, so the driving pressure gradient grew about twice as
-            // fast as the flow could respond. The result is a feedback loop that oscillates with
-            // GROWING amplitude rather than settling: measured on LES/periodicPlaneChannel, gradP went
-            // 0.116 -> 0.229 -> -0.143 -> -0.382 -> 0.600 while the mean velocity it is supposed to
-            // pin at Ubar = 0.1335 ran away to 1.476 -- eleven times the target, L2rel(U) = 1.00e+01
-            // against OpenFOAM, which held 0.129 throughout.
-            mvfDGradP_ = dGradP;
-            if (std::getenv("BRAE_MVF_DEBUG")) std::printf("    mvf: magUbarAve=%.6g rAUave=%.6g dGradP=%.6g gradP=%.6g\n", magUbarAve, rAUave, dGradP, mvfGradP0_ + mvfDGradP_);
-            DeviceBuffer<scalar> rAUm;
-            deviceHadamard(rAUm, rAU, mvfMask01_);              // rAU in the selection, 0 else
-            deviceAxpy(mvfFlowDir_.x*dGradP, rAUm, Uk_[0]);
-            deviceAxpy(mvfFlowDir_.y*dGradP, rAUm, Uk_[1]);
-            deviceAxpy(mvfFlowDir_.z*dGradP, rAUm, Uk_[2]);
+            mvfCorrect(rAU);
         }
         // ...and the last line of OF's pEqn.H: make the flux this corrector produced relative to the mesh
         // motion. phiHbyA is an ABSOLUTE flux (fvc::flux(HbyA)), so phi = phiHbyA - pEqn.flux() is too;
@@ -13631,11 +13665,14 @@ SimplecSnGrad simplecSnGrad(
         }
         seed(phiOldInt_, r.phi0Internal, phiInt_, "phi_0 (internal faces)");
         seed(phiOldBnd_, r.phi0Boundary, phiBnd_, "phi_0 (boundary faces)");
-        // ...and on the pair under CrankNicolson: phi_0's cyclic and cyclicAMI values, which advanceTime ages into the pair's
-        // old-old flux at the first restarted step (GeometricField::readOldTimeIfPresent reads every patch). CONTROL
-        // BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1: the pair's left as the copy made at that step
+        // ...and on the pair under CrankNicolson and backward: phi_0's cyclic and cyclicAMI values, which advanceTime ages into
+        // the pair's old-old flux at the first restarted step (GeometricField::readOldTimeIfPresent reads every patch, and
+        // makes phi_0_0 a copy of phi_0 as read: GeometricField.C:130-166). backward reads that level on the pair at once
+        // (backwardDdtScheme.C:738-776). CONTROL BRAE_CONTROL_CN_PAIR_PHI0_UNREAD=1: the pair's left as the copy made at
+        // that step
         static const bool pairPhi0Unread = std::getenv("BRAE_CONTROL_CN_PAIR_PHI0_UNREAD") != nullptr;
-        if (ddtScheme_ == DdtScheme::CrankNicolson && !r.phi0Internal.empty() && (hasCyclic_ || hasAMI_) && !pairPhi0Unread)
+        const bool pairPhi0Scheme = ddtScheme_ == DdtScheme::CrankNicolson || ddtScheme_ == DdtScheme::backward;
+        if (pairPhi0Scheme && !r.phi0Internal.empty() && (hasCyclic_ || hasAMI_) && !pairPhi0Unread)
         {
             interfacePatchFluxInto(r.phi0Interface, cycPhiOld_, amiPhiOld_, "the start's phi_0");
         }
@@ -14122,6 +14159,18 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceCopy(phiOldInt_, phiInt_);
                 deviceCopy(phiOldBnd_, phiBnd_);
+            }
+            // ...and on a cyclic pair under backward, whose ddtCorr reads phi.oldTime().oldTime() there at this step: with no
+            // phi_0 in the start both levels are copies of phi as it stands (GeometricField::oldTime, GeometricField.C:
+            // 944-961, asked for by backwardDdtScheme::fvcDdtPhiCorr, backwardDdtScheme.C:738-776), so the pair's correction
+            // is coefft*(phi_o - flux(U_o)). It was refused by name: LES/periodicHill/transient as shipped, restarted from
+            // steadyState's 1500 at index 1500, did not run. CONTROL BRAE_CONTROL_BACKWARD_RESTART_PAIR_REFUSED=1: refused,
+            // as before
+            static const bool pairRestartRefused = std::getenv("BRAE_CONTROL_BACKWARD_RESTART_PAIR_REFUSED") != nullptr;
+            if (ddtScheme_ == DdtScheme::backward && hasCyclic_ && cyc_.phi.size() && cycPhiOld_.size() != cyc_.phi.size()
+                && !pairRestartRefused)
+            {
+                deviceCopy(cycPhiOld_, cyc_.phi);
             }
             if (ctl_.turbulent && !ctl_.les)
             {
@@ -17871,6 +17920,10 @@ SimplecSnGrad simplecSnGrad(
         {
             mvfActive_ = true;
             mvfRelax_ = fo.mvfRelax;
+            // the gradient the constructor reads from the start's <name>Properties, 0 without one (meanVelocityForce.C:88,
+            // 104-117); dGradP_ starts at 0 (:89)
+            mvfGradP0_ = fo.mvfGradP0;
+            mvfDGradP_ = 0;
             const scalar m = std::sqrt(fo.mvfUbar.x*fo.mvfUbar.x + fo.mvfUbar.y*fo.mvfUbar.y + fo.mvfUbar.z*fo.mvfUbar.z);
             mvfUbarMag_ = m;
             mvfFlowDir_ = m > 0 ? vector{fo.mvfUbar.x/m, fo.mvfUbar.y/m, fo.mvfUbar.z/m} : vector{1,0,0};

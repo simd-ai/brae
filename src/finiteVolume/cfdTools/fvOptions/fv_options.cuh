@@ -66,6 +66,8 @@ struct FvOptionsData
     vector              mvfUbar{0,0,0};
     scalar              mvfRelax = 1.0;
     std::vector<label>  mvfCells;                   // empty => all cells (selectionMode all)
+    std::string         mvfName;                    // the source's name: its state file is <time>/uniform/<name>Properties
+    scalar              mvfGradP0 = 0;              // gradient read from the start's state file (the driver sets it)
     // limitVelocity (fvConstraint): clamp |U| <= max on a selection, post-solve (aero/atmospheric stabiliser).
     bool                limUActive = false;
     scalar              limUMax = 0;
@@ -315,6 +317,7 @@ inline FvOptionsData readFvOptions(
                 const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
                 if (it != zones.end()) fo.mvfCells = it->second;
             }   // else (all): empty mvfCells -> whole domain
+            fo.mvfName = s.first;
             fo.mvfActive = true;
             ++fo.count;
             continue;
