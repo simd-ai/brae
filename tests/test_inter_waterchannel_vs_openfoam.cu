@@ -329,8 +329,7 @@ int main(
     }
     if (patchBeta1Differs)
     {
-        std::printf("  this case's omega wall patch names its OWN beta1 -- the host honours it, the "
-                    "device refuses\n");
+        std::printf("  this case's omega wall patch names its OWN beta1 -- the host and the device both carry it\n");
     }
 
     // THE DEVICE LOOP REFUSES, by name
@@ -344,34 +343,15 @@ int main(
     {
         std::printf("  (no CUDA device: the device refusal is not exercised)\n");
     }
-    else if (patchBeta1Differs)
-    {
-        // THE DEVICE REFUSES A PATCH `beta1`, and the condition is read from the CASE rather than passed
-        // as a profile name: omegaWallFunction reads its own beta1 from the patch dictionary
-        // (omegaWallFunctionFvPatchScalarField.C:404-409) and the host closure uses it, while the device
-        // kernel takes one beta1 for the whole field (device_komega_sst.cu:371). Refused there rather
-        // than run the model's value at the wall.
-        InterFields dev;
-        bool named = false;
-        try
-        {
-            runInterFoamDevice(caseDir, startDir, m, g, patches, nSteps, false, &dev);
-            std::printf("  FAIL the device arm RAN a case it carries one setting for\n");
-            ++failures;
-        }
-        catch (const std::exception& e)
-        {
-            const std::string w = e.what();
-            named = w.find("its own omegaWallFunction coefficient") != std::string::npos;
-            std::printf("  device refusal: %s\n", e.what());
-        }
-        check("the device arm refuses a patch beta1 under its own name", named);
-    }
     else
     {
         // THE DEVICE RUNS THIS CASE NOW, and it is the one fixture where the three device modules meet:
         // kOmegaSST on the device, nut's inletOutlet outlet evaluated against the flux, and a GAMG whose
         // smoother the case names GaussSeidel. Held to the host's own bounds, which are OpenFOAM's.
+        // A patch's own beta1 included: omegaWallFunction reads it from its patch dictionary
+        // (omegaWallFunctionFvPatchScalarField.C:404-409) and uses it in omegaVis (:222), and the device's omega
+        // kernel takes it per wall face (DeviceWallData::wfBeta1), where it refused any beta1 but the model's.
+        // FAIL-PROOF BRAE_CONTROL_WALL_COEFFS_MODEL=1: the model's coefficients on every wall face, as before.
         InterFields dev;
         const RunReport rd = runInterFoamDevice(caseDir, startDir, m, g, patches, nSteps, false, &dev);
         check("the device driver ran the same number of steps", rd.steps == nSteps);
@@ -422,6 +402,16 @@ int main(
             check("...its k", eK.rel() < scalar(DEV_BOUND_K));
             check("...its omega", eO.rel() < scalar(DEV_BOUND_OMEGA));
             check("...and its nut", eN.rel() < scalar(DEV_BOUND_NUT));
+            // ...and, where the walls name their own coefficients, OpenFOAM's run at the defaults (argv[7]) is far
+            // from the device: the coefficients the device carries move the answer more than the device misses it by
+            if (patchBeta1Differs && argc > 7)
+            {
+                const Diff dShipDevN = compare(readCells(std::string(argv[7]) + "/nut"), ofNut);
+                std::printf("  CONTROL (device): OpenFOAM at the default coefficients, nut relative %.4e against the "
+                            "device's %.4e\n", (double)dShipDevN.rel(), (double)eN.rel());
+                check("...the walls' own coefficients move OpenFOAM's nut far more than the device is from it",
+                      dShipDevN.rel() > scalar(1000)*std::fmax(eN.rel(), scalar(1e-14)));
+            }
         }
     }
 
