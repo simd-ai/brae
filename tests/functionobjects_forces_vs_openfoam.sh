@@ -6,6 +6,7 @@
 # CASES (each 3 iterations, written at 3, ascii at 17 digits, OpenFOAM's sweep order):
 #   sst   validation/pitzDailySST, kOmegaSST, grad(U) cellLimited Gauss linear 1 (the official DrivAer's scheme)
 #   ke    validation/pitzDaily, kEpsilon, nutkWallFunction walls
+#   kc    ke with upperWall's nutkWallFunction under its own Cmu 0.085, kappa 0.40, E 9.0 (wallFunctionCoefficients.C:73-78)
 #   cav   validation/cav3d_cf, laminar, 3-D: forces and moments in all three directions
 # OBJECTS on each case:
 #   fcA   forceCoeffs on a regular expression of the walls; rhoInf 1.2, pRef 3.5, an off-centre CofR, drag and lift off the
@@ -18,6 +19,12 @@
 # CONTROLS (must be red, sst):
 #   BRAE_CONTROL_FORCES_GRAD_CELL    the wall gradient without gaussGrad's boundary correction (the viscous force)
 #   BRAE_CONTROL_FORCES_GLOBAL_AXES  the global components whatever the axes
+# PRINT (ke, kc): the end-of-run "forces (walls, rhoInf=1)" line simpleFoam prints, its pressure, viscous and total, against
+#   OpenFOAM's fA (both walls, rhoInf 1, pRef 0) on brae's fields at 3, each vector within 1e-5 of its largest component:
+#   the line carries six significant digits (%.5e), so 5e-6 is its rounding. kc's coefficients move OpenFOAM's own viscous
+#   force by 2.4e-4 of it at 3 (ke against kc, local serial OpenFOAM v2412, 2026-12-18). Control (must be red, kc):
+#   BRAE_CONTROL_FORCES_PRINT_HOST_NUT  the line from the host nutkWallFunction under the model's Cmu, kappa and E, the
+#   wall nut it printed before it read the device's
 # LIFECYCLE (sst, 4 iterations, the case writing at 3; OpenFOAM's own run of the same case gives the times):
 #   L2 writeInterval 2; Lstart timeStart 2 timeEnd 3; Lwrite writeControl writeTime; Lexec executeInterval 2 and writeInterval 2;
 #   Loff enabled false: each object's rows at the times OpenFOAM's are, and no file where OpenFOAM writes none
@@ -54,6 +61,7 @@ import math, os, re, sys
 
 WALLS = {'sst': ('(upper|lower)Wall', 'lowerWall', 'upperWall lowerWall', 'lower.*'),
          'ke': ('(upper|lower)Wall', 'upperWall', 'lowerWall upperWall', 'upper.*'),
+         'kc': ('(upper|lower)Wall', 'upperWall', 'lowerWall upperWall', 'upper.*'),
          'cav': ('(movingWall|fixedWalls)', 'fixedWalls', 'movingWall fixedWalls', 'moving.*')}
 
 
@@ -197,6 +205,12 @@ def stage(src, dst, case, end, write, funcs):
             s = s.rstrip() + '\n%s %s;\n' % (k, v)
     s = s.rstrip() + '\n\nfunctions\n{\n' + funcs + '}\n'
     open(p, 'w').write(s)
+    if case == 'kc':
+        p = dst + '/0/nut'
+        s = open(p).read()
+        s, n = re.subn(r'(upperWall\s*\{\s*type\s+nutkWallFunction;)', r'\1\n        Cmu 0.085;\n        kappa 0.40;\n        E 9.0;', s)
+        assert n == 1
+        open(p, 'w').write(s)
     if case == 'sst':
         p = dst + '/system/fvSchemes'
         s = open(p).read()
@@ -264,6 +278,26 @@ if what == 'stage':
 elif what == 'compare':
     worst, n, bad = compare(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]))
     print('%.3e %d %s' % (worst, n, ' | '.join(bad[:3])))
+elif what == 'print':
+    # the log's end-of-run forces line against OpenFOAM's fA row t: pressure, viscous and total, each relative to its own
+    # largest component
+    br, of, t, bound = sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
+    line = [l for l in open(br + '/log') if l.startswith('forces (walls, rhoInf=1):')]
+    if not line:
+        print('nan no forces line in the log')
+        sys.exit(0)
+    v = [float(x) for x in re.findall(r'[-+]?\d\.\d+e[-+]\d+', line[-1])]
+    pr = v[6:9] + v[0:3] + v[3:6]
+    d = os.path.join(of, 'postProcessing/fA')
+    ref = rows(os.path.join(d, os.listdir(d)[0], 'force.dat'))[1].get(t)
+    if ref is None or len(v) != 9:
+        print('nan no fA row at %s or no nine components' % t)
+        sys.exit(0)
+    e = 0.0
+    for k in (0, 3, 6):
+        scale = max(abs(y) for y in ref[k:k + 3]) or 1.0
+        e = max(e, max(abs(x - y) for x, y in zip(pr[k:k + 3], ref[k:k + 3])) / scale)
+    print('%.3e %s' % (e, 'within' if e <= bound else 'beyond'))
 elif what == 'times':
     a, b = times(sys.argv[2]), times(sys.argv[3])
     keys = sorted(set(a) | set(b))
@@ -272,6 +306,7 @@ elif what == 'times':
 PY
 FO="python3 -I -B $W/fo.py"
 BOUND=1e-12
+PRINT_BOUND=1e-5
 run_brae()   # run_brae <dir> [env...]
 {
     local d=$1
@@ -286,11 +321,11 @@ oracle()   # oracle <brae dir> <OpenFOAM dir> <time>: OpenFOAM's functionObjects
     ( cd "$2" && simpleFoam -postProcess -time "$3" > log.post 2>&1; echo $? > rc.post )
 }
 echo "== the same fields: brae's objects every step, OpenFOAM's on brae's written fields at 3"
-for c in sst ke cav
+for c in sst ke kc cav
 do
     case $c in
         sst) src=$ROOT/validation/pitzDailySST ;;
-        ke) src=$ROOT/validation/pitzDaily ;;
+        ke|kc) src=$ROOT/validation/pitzDaily ;;
         cav) src=$ROOT/validation/cav3d_cf ;;
     esac
     $FO stage "$src" "$W/$c" $c 3 3 objects
@@ -310,7 +345,22 @@ do
     [ "$nfiles" = 6 ] && say "$c: premise: OpenFOAM wrote the 6 files (coefficient x2, force and moment x2)" ok || say "$c: premise: OpenFOAM wrote $nfiles files, not 6" FAIL
     r=$(grep -v '^#' "$W/$c/postProcessing/fcA/0/coefficient.dat" | awk '{printf "%s ", $1}')
     [ "$r" = "1 2 3 " ] && say "$c: premise: brae's fcA rows at 1 2 3 (every step)" ok || say "$c: premise: brae's fcA rows at [$r]" FAIL
+    if [ "$c" = ke ] || [ "$c" = kc ]
+    then
+        read -r e verdict <<< "$($FO print "$W/$c" "$W/$c-of" 3 $PRINT_BOUND)"
+        [ "$verdict" = within ] && say "$c: the end-of-run forces line against OpenFOAM's fA at 3: $e of each vector's largest (bound $PRINT_BOUND)" ok \
+                                || say "$c: the end-of-run forces line against OpenFOAM's fA at 3: $e $verdict" FAIL
+    fi
 done
+echo "== control (must be red): the forces line from the host nutkWallFunction under the model's coefficients, kc"
+rm -rf "$W/ctlp"
+cp -r "$W/kc" "$W/ctlp"
+rm -rf "$W/ctlp/postProcessing" "$W/ctlp/1" "$W/ctlp/2" "$W/ctlp/3"
+run_brae "$W/ctlp" BRAE_CONTROL_FORCES_PRINT_HOST_NUT=1
+grep -q "CONTROL MODE: the end-of-run forces print" "$W/ctlp/log" || say "control BRAE_CONTROL_FORCES_PRINT_HOST_NUT: injected (its line in the log)" FAIL
+read -r e verdict <<< "$($FO print "$W/ctlp" "$W/kc-of" 3 $PRINT_BOUND)"
+[ "$verdict" = beyond ] && say "control BRAE_CONTROL_FORCES_PRINT_HOST_NUT: red, $e of a vector's largest" ok \
+                        || say "control BRAE_CONTROL_FORCES_PRINT_HOST_NUT: NOT red ($e): the check cannot see it" FAIL
 echo "== controls (must be red): sst"
 for ctl in BRAE_CONTROL_FORCES_GRAD_CELL BRAE_CONTROL_FORCES_GLOBAL_AXES
 do

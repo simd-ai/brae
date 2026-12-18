@@ -378,7 +378,9 @@ void kOmegaSSTIDDESfactorKernel(
     const scalar hm = fmax(hmax[c], scalar(1e-300));
     const scalar delta = fmin(fmax(fmax(co.Cw*y[c], co.Cw*hm), hwn[c]), hm);   // IDDES delta = min(max(max(Cw*y,Cw*hmax),hwn), hmax)
     const scalar lLES = CDES*delta;
-    const scalar kd2 = fmax(co.kappa*co.kappa*y[c]*y[c], scalar(1e-300));
+    // the DES model's kappa, from its coefficient dictionary (kOmegaSSTDES.C:202-206, used in rd at kOmegaSSTIDDES.C:69),
+    // not the walls'
+    const scalar kd2 = fmax(co.desKappa*co.desKappa*y[c]*y[c], scalar(1e-300));
     const scalar rdt = fmin(nut[c] / (magGradU*kd2), scalar(10));     // turbulent rd (SST nut)
     const scalar rdl = fmin(nu     / (magGradU*kd2), scalar(10));     // laminar rd (nu)
     const scalar adt = co.Cdt1*rdt;   const scalar fdt = scalar(1) - tanh(adt*adt*adt);
@@ -416,12 +418,12 @@ void wallOmegaG0Kernel(
     const scalar* __restrict__ Uy,
     const scalar* __restrict__ Uz,
     scalar nu,
-    scalar yplLam,
-    scalar Cmu25,
-    scalar kappa,
-    scalar E,
+    scalar yplLamD,
+    scalar Cmu25D,
+    scalar kappaD,
+    scalar ED,
     AtmNutkWall atm,
-    scalar beta1,
+    scalar beta1D,
     int nutWall,
     scalar* __restrict__ omega0,
     scalar* __restrict__ G0,
@@ -433,7 +435,14 @@ void wallOmegaG0Kernel(
     // the face's blender and its binomial exponent (DeviceWallData::wfBlend, wfBlendN); null -> binomial with n 2 on every
     // face, omegaWallFunction's default
     const label*  __restrict__ wfBlend,
-    const scalar* __restrict__ wfBlendN)
+    const scalar* __restrict__ wfBlendN,
+    // the face's omega condition's OWN Cmu^0.25, kappa, E, yPlusLam and beta1 (DeviceWallData::wfCmu25 .. wfBeta1,
+    // fillOmegaWallCoeffs); null -> the scalars above, one value for every wall
+    const scalar* __restrict__ wfCmu25,
+    const scalar* __restrict__ wfKappa,
+    const scalar* __restrict__ wfE,
+    const scalar* __restrict__ wfYplLam,
+    const scalar* __restrict__ wfBeta1)
 {
     // One thread per wall CELL, fixed face order, single write -- the kEpsilon twin. See buildDeviceWallData.
     const int wc = blockIdx.x * blockDim.x + threadIdx.x;
@@ -450,6 +459,14 @@ void wallOmegaG0Kernel(
         // with a hot wall that is several times the freestream value, so the scalar fallback is only for the
         // constant-property incompressible case.
         const scalar nuw = nuFace ? nuFace[wf] : nu;
+        // the face's own coefficients: omegaWallFunction takes Cmu25, kappa and yPlusLam from its patch's wallCoeffs_ and
+        // beta1 from its patch dictionary (omegaWallFunctionFvPatchScalarField.C:191-193, :408), and atmOmegaWallFunction
+        // the same through that base (atmOmegaWallFunctionFvPatchScalarField.C:58-60)
+        const scalar Cmu25  = wfCmu25  ? wfCmu25[wf]  : Cmu25D;
+        const scalar kappa  = wfKappa  ? wfKappa[wf]  : kappaD;
+        const scalar E      = wfE      ? wfE[wf]      : ED;
+        const scalar yplLam = wfYplLam ? wfYplLam[wf] : yplLamD;
+        const scalar beta1  = wfBeta1  ? wfBeta1[wf]  : beta1D;
         if (wfAtm && wfAtm[wf])
         {
             // atmOmegaWallFunction's calculate (atmOmegaWallFunctionFvPatchScalarField.C:84-100): the roughness length in
@@ -1058,6 +1075,15 @@ void deviceWallOmegaG0(
     static const bool wallCmuBetaStar = std::getenv("BRAE_CONTROL_SST_WALL_CMU_BETASTAR") != nullptr;
     const scalar Cmu25 = std::pow(wallCmuBetaStar ? co.betaStar : co.CmuWall, 0.25);
     const scalar yplLam = yPlusLamHost(co.kappa, co.E);
+    // EACH WALL'S OWN COEFFICIENTS, per wall face, where the driver filled them (fillOmegaWallCoeffs on the default simpleFoam,
+    // pimpleFoam and rhoSimpleFoam path, the interFoam and rhoCentralFoam closures' builds): omegaWallFunction takes Cmu25,
+    // kappa and yPlusLam from its patch's wallCoeffs_ and beta1 from its patch dictionary (omegaWallFunctionFvPatchScalarField
+    // .C:191-193, :408). The kernel took the model-wide scalars above on every face, so a patch's own (stock atmFlatTerrain's
+    // kappa 0.4) ran at 0.41. See tests/bc_rows/rows_wfcoeff.py for the measurement. CONTROL BRAE_CONTROL_WALL_COEFFS_MODEL=1
+    // (wallCoeffsModelControl): the scalars on every face, as before
+    const bool perFace = !wallCoeffsModelControl() && w.wfCmu25.size() == static_cast<std::size_t>(w.nWF)
+                      && w.wfKappa.size() == static_cast<std::size_t>(w.nWF) && w.wfE.size() == static_cast<std::size_t>(w.nWF)
+                      && w.wfYplLam.size() == static_cast<std::size_t>(w.nWF) && w.nWF > 0;
     if (w.wfAtm.size() && !(nutwStored && nutwStored->size()))
     {
         throw std::runtime_error("brae: atmOmegaWallFunction forms G from the stored wall nut "
@@ -1074,7 +1100,12 @@ void deviceWallOmegaG0(
                                                    w.wfAtm.size() ? w.wfAtm.data() : nullptr,
                                                    w.wfAtmZ0.size() ? w.wfAtmZ0.data() : nullptr,
                                                    w.wfBlend.size() ? w.wfBlend.data() : nullptr,
-                                                   w.wfBlendN.size() ? w.wfBlendN.data() : nullptr);
+                                                   w.wfBlendN.size() ? w.wfBlendN.data() : nullptr,
+                                                   (perFace && !wallCmuBetaStar) ? w.wfCmu25.data() : nullptr,
+                                                   perFace ? w.wfKappa.data() : nullptr,
+                                                   perFace ? w.wfE.data() : nullptr,
+                                                   perFace ? w.wfYplLam.data() : nullptr,
+                                                   (perFace && w.wfBeta1.size()) ? w.wfBeta1.data() : nullptr);
     cudaCheck(cudaGetLastError(), "wallOmegaG0");
 }
 

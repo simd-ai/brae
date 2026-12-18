@@ -3,9 +3,10 @@
 // The renormalisation-group k-epsilon differs from the standard model in TWO ways, and a port that
 // takes only the second is wrong everywhere, not just where the extra term bites:
 //
-//   1. EVERY coefficient. Cmu 0.0845 (not 0.09), C1 1.42, C2 1.68, C3 -0.33, sigmak = sigmaEps
-//      = 0.71942. Cmu feeds nut = Cmu k^2/eps AND the nut wall functions, so reading an RNG case with
-//      kEpsilon's defaults is a ~7% error on the eddy viscosity before any strain is involved.
+//   1. EVERY coefficient. Cmu 0.0845 (not 0.09), C1 1.42, C2 1.68, C3 0, sigmak = sigmaEps
+//      = 0.71942 (RNGkEpsilon.C:102-173, v2412). Cmu feeds nut = Cmu k^2/eps AND the nut wall functions,
+//      so reading an RNG case with kEpsilon's defaults is a ~7% error on the eddy viscosity before any
+//      strain is involved.
 //
 //   2. The epsilon production coefficient becomes (C1 - R):
 //          eta = sqrt(|S2|)*k/eps,   R = eta*(1 - eta/eta0)/(1 + beta*eta^3),   eta0 = 4.38, beta = 0.012
@@ -81,7 +82,9 @@ int main()
         check(c.rng, "parser: RASModel RNGkEpsilon selects the RNG path");
         check(std::fabs(c.Cmu - 0.0845) < 1e-14, "Cmu = 0.0845 (NOT kEpsilon's 0.09 -- it feeds nut and the wall functions)");
         check(std::fabs(c.C1 - 1.42) < 1e-14 && std::fabs(c.C2 - 1.68) < 1e-14, "C1 = 1.42, C2 = 1.68");
-        check(std::fabs(c.C3 + 0.33) < 1e-14, "C3 = -0.33, and it is NEGATIVE (kEpsilon's is 0)");
+        // OpenFOAM v2412 defaults C3 to 0 (RNGkEpsilon.C:129-137). This leg said -0.33 until the rhoSimpleFoam RNG rows
+        // (tests/bc_rows/rows_wfcoeff.py) measured 6.6e-05 from OpenFOAM through C3's divU SuSp (:287)
+        check(c.C3 == 0.0, "C3 = 0, OpenFOAM v2412's default (RNGkEpsilon.C:129-137), not -0.33");
         check(std::fabs(c.sigmaK - 0.71942) < 1e-14 && std::fabs(c.sigmaEps - 0.71942) < 1e-14,
               "sigmak = sigmaEps = 0.71942");
         check(std::fabs(c.eta0 - 4.38) < 1e-14 && std::fabs(c.beta - 0.012) < 1e-14, "eta0 = 4.38, beta = 0.012");
@@ -133,7 +136,7 @@ int main()
     const label nC = m.nCells();
 
     KEpsilonCoeffs rc;
-    rc.rng = true; rc.Cmu = 0.0845; rc.C1 = 1.42; rc.C2 = 1.68; rc.C3 = -0.33;
+    rc.rng = true; rc.Cmu = 0.0845; rc.C1 = 1.42; rc.C2 = 1.68; rc.C3 = 0;
     rc.sigmaK = rc.sigmaEps = 0.71942; rc.eta0 = 4.38; rc.beta = 0.012;
 
     // eta = sqrt(S2)*k/eps swept across eta0 = 4.38: with k = 1 and eps = 1, eta = sqrt(S2), so S2 from
