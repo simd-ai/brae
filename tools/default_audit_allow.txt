@@ -523,6 +523,8 @@ Flow fv rDeltaT                # validate: no ddt term in correctNut
 Flow fv rDeltaTCells           # same, under localEuler
 Flow fv rhoOld                 # same: rho.oldTime() is fvm::ddt's, in correct() only
 Flow fv controlPhiUndivided    # a negative control of correct()'s phi(); validate reads no phi
+Flow fv time                   # validate reads no time: a z0 table of time holds its start-time value from the read (AtmZ0 in
+                               # fv_patch_field.cuh, OpenFOAM's start-up evaluation), and correct() alone applies it per step
 
 # ---- TurbScalarGradLimits at the rebuilt simpleFoam (simpleFoamV2.cu, v2GradLim) ----------------------------
 # The least-squares flags stay false, Gauss linear, because the rebuilt driver's envelope refuses by name every
@@ -566,6 +568,8 @@ NutWallLawSpec spec roughnessConstant  # same: read on NutURough (7) only
 NutWallLawSpec spec roughnessFactor  # same: read on NutURough (7) only
 NutWallLawSpec spec z0  # read on AtmNut (8) and AtmNutU (9) only
 NutWallLawSpec spec z0Min  # read on AtmNut (8) only (atmNutWallValue)
+NutWallLawSpec spec z0Time  # read through atmZ0Time() on AtmNut (8) and AtmNutU (9) only; nutUWallFunction, nutLowReWallFunction and nutUBlendedWallFunction read no z0 (no z0 in nutWallFunctions/{nutUWallFunction,nutLowReWallFunction,nutUBlendedWallFunction}/*.C)
+NutWallLawSpec spec z0Timed  # same: false is those three laws' value, and atmZ0Time() then answers no table
 
 # rhoCentralFoam's factory thermal patches (rhoCentralStep.cu, ThermalPatchInputs in): the solver takes every thermal
 # condition but totalTemperature and smoluchowskiJumpT from the factory (rhoCentralControls.cu, sharedThermalT),
@@ -574,3 +578,19 @@ NutWallLawSpec spec z0Min  # read on AtmNut (8) only (atmNutWallValue)
 ThermalPatchInputs in Pr  # read on ThermalPatchKind::smoluchowski only, which this site never holds
 ThermalPatchInputs in muB  # same
 ThermalPatchInputs in rhoB  # same
+
+# mapped::meshAmiKeys (mapped_patch_sampling.cuh): the AMI keys a mesh patch's dictionary gives, where the condition
+# carries no sampling of its own. Its three callers (inter_mapped_cpp.cuh, rhoCentralMappedBCs.cu, device_simple_foam.cu)
+# read ms.requireMatch and ms.amiOther alone, handed to amiStencil; the sample mode, region, patch and offsets come from
+# the mesh patch itself (PatchInfo), which amiStencil and nearestFaceStencil take whole
+MappedSampling ms mode  # never read from this site's struct (see above)
+MappedSampling ms region  # same
+MappedSampling ms patch  # same
+MappedSampling ms offsetMode  # same
+MappedSampling ms offset  # same
+MappedSampling ms hasOffset  # same
+MappedSampling ms offsets  # same
+MappedSampling ms hasOffsets  # same
+MappedSampling ms distance  # same
+MappedSampling ms hasDistance  # same
+MappedSampling ms other  # same
