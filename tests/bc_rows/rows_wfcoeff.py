@@ -434,12 +434,17 @@ ALL = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam'
 KE = 'simpleFoam pimpleFoam rhoSimpleFoam interFoam'
 # the drivers that run realizableKE and RNGkEpsilon: interFoam refuses both by name (its own model reader), rhoSimpleFoam
 # realizableKE ("not rho-weighted"), both before any field is read (the release binary's message on these rows' first
-# run); those rows belong to the models' own units. rhoSimpleFoam runs RNGkEpsilon, but 6.6e-05 from OpenFOAM with the
-# model at its defaults and the walls at theirs (GATE 6.588e-05 at nut's outlet on the wallKappaE row's right form,
-# 7.013e-05 on the flat row, the fixed build, 2026-12-18): a gap of the model's own on that driver, not of the wall
-# coefficients (kEpsilon's rows on rhoSimpleFoam are within 1e-8), so its RNGkEpsilon rows belong to the models' unit too
+# run); those rows belong to the models' own units. rhoSimpleFoam runs RNGkEpsilon. WITNESS: it was 6.6e-05 from OpenFOAM
+# with the model at its defaults and the walls at theirs (GATE 6.588e-05 at nut's outlet on the wallKappaE row's right
+# form, 7.013e-05 on the flat row, Arrhenius 6890918, 2026-12-18), kEpsilon's rows on that driver within 1e-8. Its C3
+# defaulted to -0.33 where OpenFOAM v2412's is 0 (RNGkEpsilon.C:129-137); C3 multiplies divU in epsilon's SuSp (:287),
+# where the flow is compressible: OpenFOAM's own RNGkEpsilon instrumented (tools/dumpRNGkEpsilon) reads C3 0 and divU up to
+# 0.199 on the row's fixture, and OpenFOAM run with C3 -0.33 lands 6.588e-05 from its default run, brae's gap to the digit.
+# On simpleFoam's and pimpleFoam's incompressible flow divU is the continuity error only: under
+# BRAE_CONTROL_RNG_C3_DEFAULT=1 (C3 -0.33 again, turbulence_setup.cuh) their rows stay within 4e-11 while rhoSimpleFoam's
+# go back to 6.588e-05 / 7.013e-05 (Arrhenius 6892032)
 RKE = 'simpleFoam pimpleFoam'
-RNG = 'simpleFoam pimpleFoam'
+RNG = 'simpleFoam pimpleFoam rhoSimpleFoam'
 LEGACY = 'simpleFoam pimpleFoam rhoSimpleFoam'
 
 # Restart on the rows whose coefficients brae carries through its own write: a writer that drops one restarts on the

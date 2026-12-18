@@ -211,6 +211,32 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     return case, True
 
 
+def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
+    """an arm on which OpenFOAM stops (rows.arm's `stop`: the regex of OpenFOAM's FatalError message, and what it is):
+    PREMISE OpenFOAM stops on the case with that message; GATE brae stops too, with the message OpenFOAM gave, and the arm
+    fails where brae runs on or stops on another"""
+    pattern, what = arm['stop']
+    right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
+    say('%s: OpenFOAM meshes the case' % tag, m1)
+    if not m1:
+        return
+    ok_of = foam(right, fx['app'], log=tag + ' OpenFOAM (expected to stop)')
+    log_of = os.path.join(right, fx['app'] + '.log')
+    m_of = re.search(pattern, open(log_of, errors='replace').read()) if os.path.exists(log_of) else None
+    say('%s: PREMISE OpenFOAM stops: %s' % (tag, what), not ok_of and m_of is not None,
+        'MEASURED %s' % (('"%s"' % m_of.group(0)) if m_of else ('it ran to the end' if ok_of else 'another stop')))
+    if premise_only or m_of is None:
+        return
+    ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
+    ok_brae = m3 and brae(ours, tag + ' brae (expected to stop)')
+    log_br = os.path.join(ours, 'brae.log')
+    text = open(log_br, errors='replace').read() if os.path.exists(log_br) else ''
+    said = m_of.group(0) in text
+    say('%s: GATE brae stops where OpenFOAM stops, with its message' % tag, m3 and not ok_brae and said,
+        'MEASURED %s' % ('brae ran to the end' if ok_brae else ('"%s" in its log' % m_of.group(0)) if said
+                         else 'brae stopped on another message'))
+
+
 def main():
     args = sys.argv[1:]
     premise_only = args[:1] == ['--premise']
@@ -270,6 +296,9 @@ def main():
         print('   wrong form: %s' % show(arm['wrong']))
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
+        if arm.get('stop'):
+            stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only)
+            continue
         right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
         wrong, m2 = stage(A, 'of_wrong', fx, base, arm, spec, steps, write_at, dt, wrong=True)
         say('%s: OpenFOAM meshes both cases' % tag, m1 and m2)

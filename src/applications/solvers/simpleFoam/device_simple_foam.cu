@@ -1202,9 +1202,30 @@ SimplecSnGrad simplecSnGrad(
             // nutWallLawCaseOf), where the driver took one patch's for every wall and refused a second wall's own
             std::vector<NutWallLawCase> lawFaces;
             bool anyLawFace = false;
+            // atmNutkWallFunction's z0 per boundary face (AtmNutkWall::z0Bnd), and the faces of every atm nut patch whose
+            // z0 is a table of time, which correctTurbulence rewrites once a step (applyAtmZ0Time)
+            std::vector<scalar> atmZ0Bnd;
+            bool anyAtmNutkFace = false;
+            atmNutkZ0Slots_.clear();
+            nutLawZ0Slots_.clear();
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
                 if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                const label bndStart = static_cast<label>(atmZ0Bnd.size());
+                const std::vector<scalar>* atmNutkZ0 = nut->boundary[pi]->atmNutkZ0();
+                for (label i = 0; i < fvp[pi].size; ++i)
+                {
+                    atmZ0Bnd.push_back(atmNutkZ0 ? (*atmNutkZ0)[static_cast<std::size_t>(i)] : scalar(0));
+                }
+                anyAtmNutkFace = anyAtmNutkFace || atmNutkZ0 != nullptr;
+                if (const Function1* z0t = nut->boundary[pi]->atmZ0Time())
+                {
+                    AtmZ0Slot sl;
+                    sl.start = bndStart;
+                    sl.count = fvp[pi].size;
+                    sl.fn = *z0t;
+                    (atmNutkZ0 ? atmNutkZ0Slots_ : nutLawZ0Slots_).push_back(std::move(sl));
+                }
                 const NutWallLawSpec* lawOf = nut->boundary[pi]->nutWallLaw();
                 const bool lawPatch = lawOf && (lawOf->kind == static_cast<int>(NutWall::NutURough)
                                                 || lawOf->kind == static_cast<int>(NutWall::AtmNut)
@@ -1266,6 +1287,13 @@ SimplecSnGrad simplecSnGrad(
             if (anyLawFace)
             {
                 nutLawFace_.copyFrom(lawFaces);
+            }
+            // each face's own z0 in the k-based wall nut (deviceBoundaryNut), where the driver had one z0 for every
+            // atmNutkWallFunction wall and refused a nonuniform or table one
+            if (anyAtmNutkFace)
+            {
+                atmNutkZ0Bnd_.copyFrom(atmZ0Bnd);
+                ctl_.atmNutk.z0Bnd = atmNutkZ0Bnd_.data();
             }
             // nutkRoughWallFunction's faces (selectNutWall chose it for the walls): each face's index among the boundary
             // faces, its patch's wall coefficients and its own Ks and Cs (applyNutkRoughWall)
@@ -4131,8 +4159,19 @@ SimplecSnGrad simplecSnGrad(
         return on;
     }
 
+    // z0 tables of time on the atmospheric wall functions, at the step's time: OpenFOAM evaluates z0_->value(t) in the wall
+    // updates of turbulence->correct() and in its correctNut (atmNutkWallFunctionFvPatchScalarField.C:71-72,
+    // atmEpsilonWallFunctionFvPatchScalarField.C:68-69), so the wall nut the next momentum assembly reads is this step's
+    void DeviceSimpleSolver::applyAtmZ0Time()
+    {
+        deviceApplyAtmZ0(wall_.wfAtmZ0, atmWallZ0Slots_, time_);
+        deviceApplyAtmZ0(atmNutkZ0Bnd_, atmNutkZ0Slots_, time_);
+        deviceApplyAtmZ0(nutLawFace_, nutLawZ0Slots_, time_);
+    }
+
     void DeviceSimpleSolver::correctTurbulence(bool releaseGradUMemo)
     {
+        applyAtmZ0Time();
         const DeviceMesh& dm = dm_;
         // OF calls turbulence->correct() every outer corrector whatever the model is, and for a laminar
         // Maxwell fluid THAT is the stress transport -- there is no nut and no k. It runs before the
@@ -4968,6 +5007,8 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         fillAtmWallZ0(wall_, fvp_, ctl_.turbWallPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : ctl_.atmWallZ0);
+        // ...and the faces of those whose z0 is a table of time, rewritten once a step (applyAtmZ0Time)
+        atmWallZ0Slots_ = atmSmooth ? std::vector<AtmZ0Slot>{} : atmWallZ0Slots(fvp_, ctl_.turbWallPatch, ctl_.atmWallZ0Time);
         // each wall's epsilon (omega) blender and lowReCorrection, per face (fillWallBlend): the kernels took
         // omegaWallFunction's binomial and epsilonWallFunction's stepwise on every face, and one lowReCorrection for every
         // wall, on when any epsilon patch set it

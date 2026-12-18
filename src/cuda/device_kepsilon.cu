@@ -386,7 +386,13 @@ void boundaryNutKernel(
         // atmNutkWallFunction overrides calcNut and never consults its blender (atmNutkWallFunctionFvPatchScalarField.C:
         // 44-107); nutkWallFunction blends (nutkWallFunctionFvPatchScalarField.C:86-167)
         const scalar yPlus = yPlusWall(Cmu25F, y[i], k[c], nuw);
-        nutBnd[i] = atm.on ? kBasedWallNut(yPlus, y[i], atm, nuw, yplLamF, kappaF, EF)
+        // the face's own z0 where the driver hands them per boundary face (a nonuniform list, a table of time)
+        AtmNutkWall atmF = atm;
+        if (atm.z0Bnd)
+        {
+            atmF.z0 = atm.z0Bnd[i];
+        }
+        nutBnd[i] = atm.on ? kBasedWallNut(yPlus, y[i], atmF, nuw, yplLamF, kappaF, EF)
                            : nutkWallBlendedValue(blend, yPlus, nuw, yplLamF, kappaF, EF);
     }
     else if (calcMask && calcMask[i] && kBnd && epsBnd)
@@ -1294,6 +1300,94 @@ void deviceKReaction(
     kReactionKernel<<<nBlocks(dm.nCells), TPB>>>(dm.nCells, dm.V.data(), k.data(), eps.data(), G.data(), divU.data(),
                                                  diag.data(), source.data(), rho ? rho->data() : nullptr);
     cudaCheck(cudaGetLastError(), "kReaction");
+}
+
+
+__global__
+void atmZ0FillKernel(
+    int n,
+    scalar v,
+    scalar* __restrict__ z0)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    z0[i] = v;
+}
+
+
+__global__
+void atmZ0LawFillKernel(
+    int n,
+    scalar v,
+    NutWallLawCase* __restrict__ law)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    law[i].z0 = v;
+}
+
+
+static bool atmZ0FrozenControl()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_ATM_Z0_FROZEN") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("  *** CONTROL MODE: a table-of-time z0 holds its value at the time the field was read. This run is "
+                    "deliberately wrong. ***\n");
+    }
+    return on;
+}
+
+
+void deviceApplyAtmZ0(
+    DeviceBuffer<scalar>& z0,
+    const std::vector<AtmZ0Slot>& slots,
+    scalar t)
+{
+    if (slots.empty() || atmZ0FrozenControl())
+    {
+        return;
+    }
+    for (const AtmZ0Slot& sl : slots)
+    {
+        if (sl.start < 0 || static_cast<std::size_t>(sl.start + sl.count) > z0.size())
+        {
+            throw std::runtime_error("brae: deviceApplyAtmZ0: a table-of-time z0's faces fall outside the device z0 array.");
+        }
+        if (sl.count == 0)
+        {
+            continue;
+        }
+        atmZ0FillKernel<<<nBlocks(sl.count), TPB>>>(sl.count, sl.fn.value(t), z0.data() + sl.start);
+    }
+    cudaCheck(cudaGetLastError(), "atmZ0Fill");
+}
+
+
+void deviceApplyAtmZ0(
+    DeviceBuffer<NutWallLawCase>& law,
+    const std::vector<AtmZ0Slot>& slots,
+    scalar t)
+{
+    if (slots.empty() || atmZ0FrozenControl())
+    {
+        return;
+    }
+    for (const AtmZ0Slot& sl : slots)
+    {
+        if (sl.start < 0 || static_cast<std::size_t>(sl.start + sl.count) > law.size())
+        {
+            throw std::runtime_error("brae: deviceApplyAtmZ0: a table-of-time z0's faces fall outside the device wall laws.");
+        }
+        if (sl.count == 0)
+        {
+            continue;
+        }
+        atmZ0LawFillKernel<<<nBlocks(sl.count), TPB>>>(sl.count, sl.fn.value(t), law.data() + sl.start);
+    }
+    cudaCheck(cudaGetLastError(), "atmZ0LawFill");
 }
 
 

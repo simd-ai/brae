@@ -2052,6 +2052,14 @@ private:
     // nutURoughWallFunction / atmNutWallFunction / atmNutUWallFunction: each boundary face's own law (nutWallLawCaseOf), so
     // two walls with their own entries each run theirs; empty when the walls carry none of the three
     DeviceBuffer<NutWallLawCase> nutLawFace_;
+    // atmNutkWallFunction's z0 per boundary face (ctl_.atmNutk.z0Bnd points here), and the faces of the atmospheric wall
+    // functions whose z0 is a table of time: wall_.wfAtmZ0's (atmEpsilon, atmOmega), this array's (atmNutk) and nutLawFace_'s
+    // (atmNut, atmNutU), each rewritten at the step's time by applyAtmZ0Time
+    DeviceBuffer<scalar> atmNutkZ0Bnd_;
+    std::vector<AtmZ0Slot> atmWallZ0Slots_;
+    std::vector<AtmZ0Slot> atmNutkZ0Slots_;
+    std::vector<AtmZ0Slot> nutLawZ0Slots_;
+    void applyAtmZ0Time();
     bool hasNutCalc_ = false;
     bool hasNutFixed_ = false;
     DeviceBuffer<label> nutCalcSel_;   // complement of nutCalcMask_ (0 on calc faces), for deviceSelectFixedFlux

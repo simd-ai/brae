@@ -459,6 +459,10 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
             c.atmOmegaZ0.assign(patches.size(), std::vector<scalar>{});
         }
         c.atmOmegaZ0[pi] = *z0;
+        if (const Function1* z0t = c.omega.boundary[pi]->atmZ0Time())
+        {
+            c.atmOmegaZ0Time.emplace_back(pi, *z0t);
+        }
     }
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
@@ -566,6 +570,15 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
                        + nde->uPlusTable + "' on '" + p.name + "'); the closure carries one table.");
             c.nutTableName = nde->uPlusTable;
             c.anyNutTab = c.anyNutTab || p.size > 0;
+        }
+        // a table-of-time z0 on this nut patch: its boundary faces in atmNutk's z0 or in the laws, by the patch's type
+        if (const Function1* z0t = c.nut.boundary[pi]->atmZ0Time())
+        {
+            AtmZ0Slot sl;
+            sl.start = static_cast<label>(c.wfMask.size());
+            sl.count = p.size;
+            sl.fn = *z0t;
+            (nt == "atmNutkWallFunction" ? c.atmNutkZ0Slots : c.nutLawZ0Slots).push_back(std::move(sl));
         }
         for (label i = 0; i < p.size; ++i)
         {

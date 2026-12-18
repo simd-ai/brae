@@ -1039,7 +1039,17 @@ inline void readTurbulenceModel(
                     c.Cmu = 0.0845;
                     c.C1 = 1.42;
                     c.C2 = 1.68;
-                    c.C3 = -0.33;
+                    // C3 0, OpenFOAM v2412's default (RNGkEpsilon.C:129-137, getOrAddToDict "C3" 0). It was -0.33: C3 multiplies
+                    // divU in epsilon's SuSp (:287), zero on an incompressible flow, so simpleFoam and pimpleFoam never saw it;
+                    // rhoSimpleFoam's RNG rows were 6.6e-05 from OpenFOAM at the defaults (tests/bc_rows/rows_wfcoeff.py).
+                    // CONTROL BRAE_CONTROL_RNG_C3_DEFAULT=1: -0.33, as before. Deliberately wrong
+                    static const bool rngC3Old = std::getenv("BRAE_CONTROL_RNG_C3_DEFAULT") != nullptr;
+                    c.C3 = rngC3Old ? scalar(-0.33) : scalar(0);
+                    if (rngC3Old)
+                    {
+                        std::printf("  *** CONTROL MODE: RNGkEpsilon's C3 defaults to -0.33, not OpenFOAM's 0. This run is "
+                                    "deliberately wrong. ***\n");
+                    }
                     c.sigmaK = 0.71942;
                     c.sigmaEps = 0.71942;
                     // RNGkEpsilon.C:104-171: Cmu C1 C2 C3 sigmak sigmaEps eta0 beta from coeffDict_ (rasCoeffDict); no kappa,
@@ -1138,6 +1148,17 @@ inline void readUPlusTable(
     table.dx = d.scalarOr("dx", 1);
     table.log10 = d.switchOr("log10", false) ? 1 : 0;
     table.bound = d.switchOr("bound", false) ? 1 : 0;
+    // CONTROL BRAE_CONTROL_UPLUS_TABLE_BOUND=1: the table is clamped inside its range (bound 2, uPlusTableValue) where
+    // OpenFOAM stops outside it (uniformInterpolationTable.C:150-170), so brae runs on past the stop. `bound true` itself
+    // would not do: its clamp rounds back to xMax, which brae refuses (measured on the outOfTable rows, Arrhenius 6892032).
+    // Deliberately wrong
+    static const bool boundControl = std::getenv("BRAE_CONTROL_UPLUS_TABLE_BOUND") != nullptr;
+    if (boundControl && !table.bound)
+    {
+        std::printf("  *** CONTROL MODE: the uPlusTable %s is clamped inside its range where OpenFOAM stops outside it. "
+                    "This run is deliberately wrong. ***\n", name.c_str());
+        table.bound = 2;
+    }
     table.n = static_cast<int>(data.size());
     if (table.n < 2)
     {
@@ -1410,12 +1431,17 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             // the wall-function patches above, and OpenFOAM applies them to wall-type patches only as it does the base
             // classes (a non-wall patch is refused by guardWallFn)
             ctl.atmWallZ0.clear();
+            ctl.atmWallZ0Time.clear();
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
                 const std::vector<scalar>* z0 = eps.boundary[pi]->atmWallZ0();
                 if (!z0)
                 {
                     continue;
+                }
+                if (const Function1* z0t = eps.boundary[pi]->atmZ0Time())
+                {
+                    ctl.atmWallZ0Time.emplace_back(pi, *z0t);
                 }
                 if (ctl.atmWallZ0.empty())
                 {

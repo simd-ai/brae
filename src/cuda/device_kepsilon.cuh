@@ -636,6 +636,49 @@ inline void fillAtmWallZ0(
     w.wfAtmZ0.copyFrom(z0);
 }
 
+// The slots of the wall faces' z0 (DeviceWallData::wfAtmZ0), in fillAtmWallZ0's walk: tables holds (patch index, table) for
+// each atmEpsilon/atmOmega patch whose z0 is one
+inline std::vector<AtmZ0Slot> atmWallZ0Slots(
+    const std::vector<FvPatch>& fvp,
+    const std::vector<char>& wfPatch,
+    const std::vector<std::pair<std::size_t, Function1>>& tables)
+{
+    std::vector<AtmZ0Slot> out;
+    label start = 0;
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        if (!isTurbWallPatch(fvp, pi, wfPatch))
+        {
+            continue;
+        }
+        for (const auto& t : tables)
+        {
+            if (t.first == pi)
+            {
+                AtmZ0Slot sl;
+                sl.start = start;
+                sl.count = fvp[pi].size;
+                sl.fn = t.second;
+                out.push_back(std::move(sl));
+            }
+        }
+        start += fvp[pi].size;
+    }
+    return out;
+}
+
+// z0[start + i] = fn(t) on each slot's faces, and the same into a NutWallLawCase array's z0. CONTROL
+// BRAE_CONTROL_ATM_Z0_FROZEN=1: nothing written, the table held at its value at the time the field was read (the frozen
+// roughness). Deliberately wrong
+void deviceApplyAtmZ0(
+    DeviceBuffer<scalar>& z0,
+    const std::vector<AtmZ0Slot>& slots,
+    scalar t);
+void deviceApplyAtmZ0(
+    DeviceBuffer<NutWallLawCase>& law,
+    const std::vector<AtmZ0Slot>& slots,
+    scalar t);
+
 // epsilonWallFunction near-wall values: eps0 = (1/nWall) Cmu^.75 k^1.5/(kappa y); G0 = (1/nWall)(nutw+nu)*
 // |snGrad U|*Cmu^.25 sqrt(k)/(kappa y); nutw = nutkWallFunction. (eps0/G0 zeroed then scattered with atomics.)
 void deviceWallEpsG0(const DeviceWallData& w, const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& Ux,

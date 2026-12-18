@@ -169,12 +169,17 @@ void fillInterAtmWallZ0(
     const std::vector<char>& wfPatch)
 {
     std::vector<std::vector<scalar>> z0PerPatch;
+    std::vector<std::pair<std::size_t, Function1>> tables;
     for (std::size_t pi = 0; pi < patches.size() && pi < second.boundary.size(); ++pi)
     {
         const std::vector<scalar>* z0 = second.boundary[pi]->atmWallZ0();
         if (!z0)
         {
             continue;
+        }
+        if (const Function1* z0t = second.boundary[pi]->atmZ0Time())
+        {
+            tables.emplace_back(pi, *z0t);
         }
         if (z0PerPatch.empty())
         {
@@ -188,8 +193,10 @@ void fillInterAtmWallZ0(
         std::printf("  *** CONTROL MODE: the atmospheric wall functions run without z0. This run is deliberately "
                     "wrong. ***\n");
         z0PerPatch.clear();
+        tables.clear();
     }
     fillAtmWallZ0(d.wall, patches, wfPatch, z0PerPatch);
+    d.atmWallZ0Slots = atmWallZ0Slots(patches, wfPatch, tables);
 }
 
 // Each wall's epsilon (omega) blender and lowReCorrection onto the wall data (fillWallBlend), where the shared wall
@@ -581,11 +588,35 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
     const bool nutkSmoothControl = std::getenv("BRAE_CONTROL_NUTK_SMOOTH") != nullptr
                                 || std::getenv("BRAE_CONTROL_NUTK_SMOOTH_DEVICE") != nullptr;
     label bndIdx = 0;
+    d.atmNutkZ0Slots.clear();
+    d.nutLawZ0Slots.clear();
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
         // ...and neither is it in any of the per-face arrays below, which are indexed by the device's
         // boundary-face number. A coupled patch is never a wall and never a turbulence inlet.
         if (isCoupledInterfaceType(patches[pi].type)) continue;
+        // a table-of-time z0 on this nut patch: its faces in atmNutk's per-face z0 or in the laws, by the patch's kind
+        if (const Function1* z0t = t.nut.boundary[pi]->atmZ0Time())
+        {
+            const int pk = (pi < t.nutWallKind.size()) ? t.nutWallKind[pi] : -1;
+            AtmZ0Slot sl;
+            sl.start = bndIdx;
+            sl.count = patches[pi].size;
+            sl.fn = *z0t;
+            if (pk == static_cast<int>(NutWall::AtmNutk))
+            {
+                d.atmNutkZ0Slots.push_back(std::move(sl));
+            }
+            else if (pk == static_cast<int>(NutWall::AtmNut) || pk == static_cast<int>(NutWall::AtmNutU))
+            {
+                d.nutLawZ0Slots.push_back(std::move(sl));
+            }
+            else
+            {
+                throw std::runtime_error("brae interFoam (device): nut patch `" + patches[pi].name + "` carries a z0 table "
+                                         "of time under a wall-function kind this closure does not write it into.");
+            }
+        }
         const bool isWF = isTurbWallPatch(patches, pi, wfPatch);
         // each wall function's OWN coefficients: the nut patch's for nutkWallFunction, the epsilon
         // patch's for epsilonWallFunction
@@ -1011,6 +1042,18 @@ void deviceCorrectInterTurbulence(
             "brae interFoam (device): deviceCorrectInterTurbulence needs the step's timeIndex and "
             "finalIter; the caller supplied " + std::to_string(in.timeIndex) + " and "
             + std::to_string(in.finalIter) + ".");
+    // a table-of-time z0 at the step's time, before the wall updates and correctNut read it
+    if (!d.atmWallZ0Slots.empty() || !d.atmNutkZ0Slots.empty() || !d.nutLawZ0Slots.empty())
+    {
+        if (std::isnan(in.time))
+        {
+            throw std::runtime_error("brae interFoam (device): deviceCorrectInterTurbulence: a z0 table of time needs the "
+                                     "step's time, which the caller did not supply.");
+        }
+        deviceApplyAtmZ0(d.wall.wfAtmZ0, d.atmWallZ0Slots, in.time);
+        deviceApplyAtmZ0(d.nutWfAtmZ0Bnd, d.atmNutkZ0Slots, in.time);
+        deviceApplyAtmZ0(d.nutWfLawBnd, d.nutLawZ0Slots, in.time);
+    }
     advanceDeviceTurbulenceOldTime(d, in.timeIndex, /*second=*/t.model != cpu::interFoam::InterRasModel::KEqnLES,
                                    /*patchLevels=*/in.cn != nullptr
                                        && t.model == cpu::interFoam::InterRasModel::KEpsilon);
