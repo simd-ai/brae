@@ -474,6 +474,11 @@ set_tests_properties(pimple_cyclic_backward_restart_vs_openfoam PROPERTIES SKIP_
 add_test(NAME pimple_periodic_hill_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_periodic_hill_vs_openfoam.sh)
 set_tests_properties(pimple_periodic_hill_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# SpalartAllmaras's grad(nuTilda) with a cyclicAMI pair's faces (gaussGrad.C:89-101): a 2-D channel through a non-matching
+# noOrdering AMI, six steps, every entry of U, p, phi, nuTilda and nut against OpenFOAM; control BRAE_CONTROL_SA_GRAD_AMI_OMITTED.
+add_test(NAME pimple_sa_ami_grad_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_sa_ami_grad_vs_openfoam.sh)
+set_tests_properties(pimple_sa_ami_grad_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 # fvc::ddtCorr across a rotational cyclic under Euler, backward and CrankNicolson 0.9 and 1 (0.9 restarted both ways): a 30-degree
 # annular sector with a swirl, six steps, every entry of U, p and phi against OpenFOAM within 8e-12 (CrankNicolson 9e-12), premises
 # and controls (Arrhenius 6210922, 6224989: 7.0e-13, CrankNicolson 8.6e-13; develop 56.1, CrankNicolson refused by name).

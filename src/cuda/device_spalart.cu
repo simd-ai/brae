@@ -418,6 +418,7 @@ void deviceSpalartAllmarasCorrect(
     // in the interior; the run diverged at step 88 (Arrhenius les-6898041). CONTROL BRAE_CONTROL_SA_GRAD_PAIR_OMITTED=1:
     // the pair's faces left out, as before
     static const bool gradPairOmitted = std::getenv("BRAE_CONTROL_SA_GRAD_PAIR_OMITTED") != nullptr;
+    static const bool gradAmiOmitted = std::getenv("BRAE_CONTROL_SA_GRAD_AMI_OMITTED") != nullptr;
     auto gradNuTilda = [&](const DeviceBuffer<scalar>& bv,
                            DeviceBuffer<scalar>& gx,
                            DeviceBuffer<scalar>& gy,
@@ -433,6 +434,13 @@ void deviceSpalartAllmarasCorrect(
             if (cyc && cyc->n && !gradPairOmitted)
             {
                 deviceCyclicAddGrad(*cyc, nuTilda, dm.V, gx, gy, gz);
+            }
+            // ...and a cyclicAMI's, w*nuTilda[own] + (1 - w)*nuTilda interpolated from the other side (gaussGrad.C:89-101
+            // through cyclicAMIFvPatchField::patchNeighbourField): a scalar, so no transform. They were left out as the
+            // cyclic pair's were. CONTROL BRAE_CONTROL_SA_GRAD_AMI_OMITTED=1: the AMI faces left out, as before
+            if (ami && ami->n && !gradAmiOmitted)
+            {
+                deviceAmiAddGrad(*ami, nuTilda, dm.V, gx, gy, gz);
             }
         }
     };
