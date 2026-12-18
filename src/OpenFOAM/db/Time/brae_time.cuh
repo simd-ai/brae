@@ -40,6 +40,7 @@
 #include "run_timing.cuh"   // BRAE_PHASE_TIME: each functionObject's own wall time (the benchmark protocol's D)
 #include "start_time.cuh"   // OF Time::setControls() startFrom (Time.C:149)   // OF writeControl/writeInterval cadence, which Time owns   // noticeIgnored: the established "never drop an input silently" channel
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -493,12 +494,27 @@ public:
     WriteControl&      writeControl()    { return owned_; }
 
     // The run's absolute time index at its start, for a driver that reads it from the start's uniform/time (gpuPimpleFoam
-    // at a fixed deltaT, Time.C:302-307): a functionObject's step index is then this plus the steps run, as OpenFOAM's
-    // runTime.timeIndex() is. Without it the index is estimated as startTime/deltaT, which is OpenFOAM's only when every
-    // earlier step had this deltaT and the start directory carried its index.
+    // at a fixed deltaT, gpuSimpleFoam and gpuRhoSimpleFoam; Time.C:302-307), 0 where that file is absent, as OpenFOAM
+    // keeps setTime(startTime_, 0)'s: a functionObject's step index and writeControl timeStep's switch (writeIndex) are
+    // then this plus the steps run, as OpenFOAM's runTime.timeIndex() is. Without it a functionObject's index is estimated
+    // as startTime/deltaT, and the write switch counts from the restart.
     void setStartIndex(long index)
     {
         startIndex_ = index;
+    }
+
+    // runTime.timeIndex() at iteration `iter`, which writeControl timeStep's switch tests (`!(timeIndex_ %
+    // label(writeInterval_))`, Time.C:1111-1112): the start's index plus the iterations run. It counted from the restart:
+    // a case restarted from OpenFOAM's write at index 10 under writeInterval 4 wrote 14 and 18 where OpenFOAM writes 12,
+    // 16 and 20 (tests/bc_rows/write_index_restart.py). CONTROL BRAE_CONTROL_WRITE_INDEX_FROM_RESTART=1: counted from the restart
+    long writeIndex(int iter) const
+    {
+        static const bool fromRestart = std::getenv("BRAE_CONTROL_WRITE_INDEX_FROM_RESTART") != nullptr;
+        if (fromRestart)
+        {
+            return iter;
+        }
+        return (startIndex_ ? *startIndex_ : 0) + iter;
     }
 
     // A driver on OpenFOAM's adaptive clock (gpuPimpleFoam's RunClock under adjustTimeStep): the step just solved, as
@@ -552,7 +568,7 @@ public:
     bool writeTime()
     {
         if (iter_ >= nSteps_) return false;   // the final write is the solver's own, as in OF writeAndEnd
-        if (!wc_ || !wc_->isWriteTime(iter_, timeValue())) return false;
+        if (!wc_ || !wc_->isWriteTime(static_cast<int>(writeIndex(iter_)), timeValue())) return false;
         writtenAt_ = iter_;
         return true;
     }

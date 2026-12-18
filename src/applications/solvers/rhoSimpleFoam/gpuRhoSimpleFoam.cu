@@ -1830,10 +1830,20 @@ int main(int argc, char** argv)
         // BRAE_CONTROL_RHO_WRITE_PRECISION_12=1: 12 whatever the case asks, as before.
         static const bool writePrecision12 = std::getenv("BRAE_CONTROL_RHO_WRITE_PRECISION_12") != nullptr;
         const int volPrecision = writePrecision12 ? 12 : std::max(12, controlDict.intOr("writePrecision", 12));
+        // the write's time value and runTime.timeIndex(), which uniform/time records (set by each call below)
+        double writeValue = 0;
+        long writeIndexAbs = 0;
+        const int timePrecision = controlDict.intOr("writePrecision", 6);
         auto writeTimeDir = [&](const std::string& tname, bool finalWrite)
         {
             const std::string outDir = caseDir + "/" + tname;
             std::filesystem::create_directories(outDir);
+            // uniform/time first, as Time::writeTimeDict does before the objects (TimeIO.C:508-539): its index is what a
+            // restart from this write -- brae's or OpenFOAM's -- resumes runTime.timeIndex() from (Time.C:302-307). This
+            // driver wrote none, so a restart from its own write counted from 0 where OpenFOAM's from its write resumes
+            // the index. deltaT0 is deltaT: a steady run's step never changes
+            writeUniformTime(caseDir, tname, writeValue, writeIndexAbs, static_cast<double>(wc.deltaT()),
+                             static_cast<double>(wc.deltaT()), timePrecision);
             // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's
             // write() writes it, after its execute (:379-389), which ScalarTransportFO::write does. Here only at the
             // final write, after Time::end()'s last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, before
@@ -2140,6 +2150,12 @@ int main(int argc, char** argv)
                 + startName + "): there is nothing to run. endTime is an ABSOLUTE time, not a number of "
                 "iterations -- on a restart set it past the time you are restarting from.");
         Time time(controlDict, &wc, static_cast<int>(nSteps), foTypes);
+        // runTime.timeIndex() at the start: the start's uniform/time index (Time.C:302-307), 0 without that file, as
+        // OpenFOAM keeps setTime(startTime_, 0)'s. Time takes it for writeControl timeStep's switch and the
+        // functionObjects' index; the radiation model's solverFreq counts it (below)
+        const std::optional<long> startIndexRead = readUniformTimeIndex(t0);
+        const long startIndex = startIndexRead.value_or(0);
+        time.setStartIndex(startIndex);
         // OpenFOAM's scalarTransport on a mass flux solves fvm::ddt(rho, s) + fvm::div(phi, s) - fvm::laplacian(D, s)
         // (scalarTransport.C:319) under the case's ddt default; rhoSimpleStep's solvePassiveScalar carries none. The RAS
         // refusal above covers a turbulent case; this covers a laminar one.
@@ -2161,12 +2177,10 @@ int main(int argc, char** argv)
         // `brae check --setup`: everything above is the run's own setup; stop before its first iteration
         if (cli::checkSetupDone("rhoSimpleFoam")) return 0;
         // runTime.timeIndex() as OpenFOAM carries it across a restart, which the radiation model's solverFreq counts
-        // (radiationModel.C:235): the start's uniform/time index (Time.C:302-307) plus the iterations run; without that
-        // file, startTime/deltaT, the estimate brae's functionObjects take (brae_time.cuh, stepContext). brae's
-        // time.timeIndex() counts from the restart (1 at iteration 11), so under solverFreq 3 its solves fell on 13, 16 and
-        // 19 where OpenFOAM's fall on 12, 15 and 18: the solverFreq arm of tests/bc_rows/rows_radiation.py restarted at
-        // iteration 10 ended 5.9e-04 from OpenFOAM's restart on qr (Arrhenius 6894703)
-        const std::optional<long> startIndex = readUniformTimeIndex(t0);
+        // (radiationModel.C:235): the start's index (startIndex above) plus the iterations run. brae's time.timeIndex()
+        // counts from the restart (1 at iteration 11), so under solverFreq 3 its solves fell on 13, 16 and 19 where
+        // OpenFOAM's fall on 12, 15 and 18: the solverFreq arm of tests/bc_rows/rows_radiation.py restarted at iteration 10
+        // ended 5.9e-04 from OpenFOAM's restart on qr (Arrhenius 6894703)
         while (time.loop())
         {
             const int iter = time.timeIndex();
@@ -2188,8 +2202,7 @@ int main(int argc, char** argv)
             // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
             solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
             // ...and which the radiation model's solverFreq counts (radiationModel.C:235)
-            solver.setRadiationTimeIndex(startIndex ? *startIndex + static_cast<long>(iter)
-                                                    : std::llround(time.timeValue()/time.deltaT()));
+            solver.setRadiationTimeIndex(startIndex + static_cast<long>(iter));
             const DeviceSimpleResidual r = solver.rhoSimpleStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;
@@ -2227,7 +2240,12 @@ int main(int argc, char** argv)
             if (resControl.converged(achieved)) { converged = true; nIter = iter; time.stop(); break; }
             // Intermediate write. Skipped on the last iteration, which the final write below covers.
             const scalar tval = wc.timeValue(iter);
-            if (time.writeTime()) writeTimeDir(WriteControl::timeName(tval), false);
+            if (time.writeTime())
+            {
+                writeValue = static_cast<double>(tval);
+                writeIndexAbs = startIndex + iter;
+                writeTimeDir(WriteControl::timeName(tval), false);
+            }
         }
         time.end();   // OF Time.C:801 -- final time step
         std::printf(converged ? "SIMPLE solution converged in %d iterations\n"
@@ -2236,6 +2254,8 @@ int main(int argc, char** argv)
         // Always write the final (converged / endTime) state, as OF's writeAndEnd does. Named from the
         // TIME VALUE, not the iteration count, so a case with deltaT != 1 gets OF's directory names.
         const std::string finalName = WriteControl::timeName(wc.timeValue(nIter));
+        writeValue = static_cast<double>(wc.timeValue(nIter));
+        writeIndexAbs = startIndex + nIter;
         writeTimeDir(finalName, true);
         std::printf("brae_rhoSimpleFoam: wrote %s\n", (caseDir + "/" + finalName).c_str());
         return 0;
