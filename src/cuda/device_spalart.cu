@@ -410,6 +410,14 @@ void deviceSpalartAllmarasCorrect(
                                  "interface, which the least-squares fit does not carry here.");
     }
     // fvc::grad(nuTilda) under its own entry (fvcGrad.C:143-149): the Cb2 term's and ZDES2020's below
+    // ...with a cyclic pair's faces, which the Gauss sum over the mesh's own faces leaves out: gaussGrad sums every patch's
+    // face value, a coupled one's interpolated across the pair (gaussGrad.C:89-101). Without them the cell beside the pair
+    // lost its face's Sf*nuTilda_f, a gradient of order nuTilda/dx, and the Cb2 term (SpalartAllmarasBase.C:471) made
+    // nuTilda there grow as its own square. MEASURED on LES/periodicHill/transient (SpalartAllmarasIDDES, cyclic both ways)
+    // from steadyState's 1500 at step 50: nuTilda 9.3x OpenFOAM's on the cells beside both pairs, 2.5x beside one, 1.000
+    // in the interior; the run diverged at step 88 (Arrhenius les-6898041). CONTROL BRAE_CONTROL_SA_GRAD_PAIR_OMITTED=1:
+    // the pair's faces left out, as before
+    static const bool gradPairOmitted = std::getenv("BRAE_CONTROL_SA_GRAD_PAIR_OMITTED") != nullptr;
     auto gradNuTilda = [&](const DeviceBuffer<scalar>& bv,
                            DeviceBuffer<scalar>& gx,
                            DeviceBuffer<scalar>& gy,
@@ -422,6 +430,10 @@ void deviceSpalartAllmarasCorrect(
         else
         {
             deviceGaussGrad(dm, nuTilda, bv, gx, gy, gz);
+            if (cyc && cyc->n && !gradPairOmitted)
+            {
+                deviceCyclicAddGrad(*cyc, nuTilda, dm.V, gx, gy, gz);
+            }
         }
     };
     DeviceBuffer<scalar> gradU;
