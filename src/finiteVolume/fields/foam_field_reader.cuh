@@ -196,6 +196,9 @@ struct PatchFieldData
     // replacing it by the constraint (pointPatchFieldNew.C:143-161, fvPatchFieldNew.C). Recorded so the
     // readers that honour the constraint can refuse it.
     std::string    patchType;
+    // the `type` as the file wrote it, before a reader or a driver rewrites `type` (empty on an entry no file wrote): what
+    // fvPatchField::New checks against a constraint patch's type (geometric_field.cuh, buildField)
+    std::string    fileType;
     // `useImplicit`, which fvPatchFieldBase::readDict reads for every patch field (readIfPresent<bool>,
     // fvPatchFieldBase.C:109): a coupled patch then joins its field's matrix implicitly (lduPrimitiveMeshAssembly)
     // instead of coupling through the interface. Recorded so the drivers that do not assemble it can refuse it.
@@ -1792,6 +1795,7 @@ inline void readPatchEntry(
         if (key == "type")
         {
             p.type = ts.next();
+            p.fileType = p.type;
             ts.expect(";");
             if (p.type.rfind("atmBoundaryLayer", 0) == 0) p.hasABL = true;
         }
@@ -3157,7 +3161,12 @@ inline void readPatchEntry(
             p.fanDirection = ts.next();
             ts.expect(";");
         }
-        else if (key == "T0")   // totalTemperature reference T0 (the inletValue slot, as p0)
+        // totalTemperature's reference T0 (the inletValue slot, as p0), a field of a SCALAR T
+        // (totalTemperatureFvPatchScalarField.C:81, T0_("T0", dict, p.size())). On another field's patch a `T0` is
+        // another condition's own entry -- velocityFilmShell's film temperature, a scalar its liquidFilmModel reads
+        // (liquidFilmModel.C:240) -- and is skipped with the rest: read as a vector it stopped pimpleFoam/laminar/
+        // filmPanel0 and inclinedPlaneFilm on "TokenStream: expected '(' got '300'" before the condition was refused.
+        else if (key == "T0" && std::is_same_v<T, scalar>)
         {
             readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
             p.hasInletValue = true;

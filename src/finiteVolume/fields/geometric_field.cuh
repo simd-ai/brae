@@ -6,6 +6,7 @@
 #include "fv_patch_field.cuh"
 #include "foam_field_reader.cuh"
 #include "foam_dict.cuh"   // compileFoamRegex ((?i) flag) + isConstraintPatchType
+#include "patch_entry_lookup.cuh"   // findPatchEntry: OpenFOAM's three passes
 #include <memory>
 #include <regex>
 #include <stdexcept>
@@ -48,69 +49,49 @@ public:
     }
 };
 
-// Build a GeometricField from parsed file data + the mesh patches (matched by name).
-// THE boundaryField ENTRY FOR A PATCH, as GeometricBoundaryField resolves it: the entry whose keyword
-// IS the patch name wins (pass 1); else a literal keyword selects by group membership and a regex
-// keyword matches the patch name or a group name, the LAST such pattern winning (pass 2,
-// polyBoundaryMesh::indices(key, useGroups=true)). Null when nothing matches. Public because a solver
-// that needs to know a patch's TYPE -- not only the object the factory builds for it -- has to
-// resolve the same way, or a `"(left|right)"` keyword names no patch it recognises.
+// THE boundaryField ENTRY FOR A PATCH, as GeometricBoundaryField resolves it (patch_entry_lookup.cuh): the patch's own
+// name, else the last literal group keyword, else -- an empty patch -- the empty entry, else the last pattern matching
+// the patch's name. Null when nothing applies. Public because a solver that needs to know a patch's TYPE -- not only
+// the object the factory builds for it -- has to resolve the same way, or a `"(left|right)"` keyword names no patch it
+// recognises.
 template <typename T>
 const PatchFieldData<T>* findPatchEntry(
     const FieldData<T>& fd,
     const FvPatch& p)
 {
-    const PatchFieldData<T>* d = nullptr;
-    for (const PatchFieldData<T>& b : fd.boundary)              // exact patch-NAME entry wins (GeometricBoundaryField pass 1)
-        if (b.name == p.name)
-        {
-            d = &b;
-            break;
-        }
-    // else group / regex (pass 2 = polyBoundaryMesh::indices(key, useGroups=true)): a LITERAL keyword selects
-    // by group membership; a regex keyword matches the patch name OR a group name. (OF: last pattern wins.)
-    if (!d)
-        for (const PatchFieldData<T>& b : fd.boundary)
-        {
-            bool hit = false;
-            for (const std::string& gname : p.inGroups)        // literal group name
-                if (b.name == gname)
-                {
-                    hit = true;
-                    break;
-                }
-            if (!hit)
-            {
-                try
-                {
-                    const std::regex re = compileFoamRegex(b.name);
-                    // a patch-name regex, else a group-name regex
-                    if (std::regex_match(p.name, re))
-                    {
-                        hit = true;
-                    }
-                    else
-                    {
-                        for (const std::string& gname : p.inGroups)
-                        {
-                            if (std::regex_match(gname, re))
-                            {
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                catch (const std::regex_error&) {}
-            }
-            if (hit)
-            {
-                d = &b;
-            }
-        }
-    return d;
+    return findPatchEntry(fd.boundary, p);
 }
 
+// The mesh patch types that have a patch field of their own name (OpenFOAM's finiteVolume constraint patch fields,
+// makePatchFields, and overset's, oversetFvPatchFields.C:39): on such a patch fvPatchField::New accepts no other field
+// type (fvPatchFieldNew.C:134-145).
+inline bool isConstraintPatchFieldType(const std::string& t)
+{
+    static const char* const types[] = {
+        "cyclic",
+        "cyclicACMI",
+        "cyclicAMI",
+        "cyclicSlip",
+        "empty",
+        "nonuniformTransformCyclic",
+        "overset",
+        "processor",
+        "processorCyclic",
+        "symmetry",
+        "symmetryPlane",
+        "wedge",
+    };
+    for (const char* c : types)
+    {
+        if (t == c)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Build a GeometricField from parsed file data + the mesh patches.
 template <typename T>
 GeometricField<T> buildField(
     const FieldData<T>& fd,
@@ -128,17 +109,40 @@ GeometricField<T> buildField(
     for (const FvPatch& p : patches)
     {
         const PatchFieldData<T>* d = findPatchEntry(fd, p);
-        // Constraint patches (empty/symmetry/wedge/cyclic/cyclicAMI/...) may be omitted from the field file, OF auto-
-        // selects the matching constraint fvPatchField from the mesh patch type (what #includeEtc setConstraintTypes
-        // defaults). Synthesise that entry here so such cases run unmodified.
+        // An EMPTY patch no entry names is given an empty patch field (GeometricBoundaryField.C:279-292). No other patch
+        // is: a symmetry, wedge or cyclic patch the file has no entry for -- by name, group (its own type is one,
+        // polyPatch.C:100-103) or pattern -- stops OpenFOAM with "Cannot find patchField entry for <patch>"
+        // (GeometricBoundaryField.C:313-337), and it stops brae. An entry of the patch's own constraint type used to be
+        // made up here, so a field OpenFOAM refuses to read ran.
         PatchFieldData<T> synth;
-        if (!d && isConstraintPatchType(p.type))
+        if (d == &emptyPatchEntry<PatchFieldData<T>>())
         {
             synth.name = p.name;
-            synth.type = p.type;
+            synth.type = "empty";
             d = &synth;
         }
-        if (!d) throw std::runtime_error("brae: no boundaryField entry for patch " + p.name);
+        if (!d)
+        {
+            throw std::runtime_error("brae: no boundaryField entry for patch " + p.name + " (type " + p.type + ")"
+                                     + (fd.boundary.empty() || fd.boundary.front().sourcePath.empty()
+                                            ? std::string()
+                                            : " in " + fd.boundary.front().sourcePath)
+                                     + ": OpenFOAM stops on it too, \"Cannot find patchField entry for " + p.name
+                                     + "\" (GeometricBoundaryField.C:313-337).");
+        }
+        // A constraint patch takes a patch field of its own type unless the entry's `patchType` names the patch's type:
+        // fvPatchField::New stops on any other, "inconsistent patch and patchField types" (fvPatchFieldNew.C:134-145),
+        // where brae ran the entry's own condition. The types are those with a patch field of their own name
+        // (finiteVolume/fields/fvPatchFields/constraint, makePatchFields).
+        // Only an entry a file wrote: a field brae makes up for itself is built the way OpenFOAM builds one from a type
+        // name, the constraint's own patch field on a constraint patch, with no check.
+        if (!d->fileType.empty() && (d->patchType.empty() || d->patchType != p.type) && isConstraintPatchFieldType(p.type)
+            && d->fileType != p.type)
+        {
+            throw std::runtime_error("brae: inconsistent patch and patchField types for\n    patch type " + p.type
+                                     + " and patchField type " + d->fileType + " (patch " + p.name + "): OpenFOAM stops on "
+                                     "it too (fvPatchFieldNew.C:134-145).");
+        }
         gf.boundary.push_back(makePatchField<T>(p, *d));
     }
     return gf;

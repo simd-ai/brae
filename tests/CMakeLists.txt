@@ -58,6 +58,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/developer.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/default_path.cmake)
 # the boundary-condition row gates, default-path too
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/bc_rows.cmake)
+# the stock tutorials end to end, opt-in (-DBRAE_TUTORIAL_E2E=ON), default-path too
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tutorial_e2e.cmake)
 # Which tests each CI tier runs (labels only; it registers nothing)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tiers.cmake)
 

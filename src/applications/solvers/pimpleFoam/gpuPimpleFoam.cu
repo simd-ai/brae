@@ -1018,8 +1018,25 @@ try
         solver.setFanPressure(std::move(fans));
     }
     {
+        // fixedMean on a turbulence field is refused (collectFixedMean), on the fields the model READS and no others:
+        // OpenFOAM's model opens only its own (nut for an algebraic LES, eddyViscosity.C:64-67; nuTilda and nut for
+        // Spalart-Allmaras; k, its second field and nut for the two-equation models), so a laminar case's leftover 0/k,
+        // or an omega beside a kEpsilon, cannot stop it -- and was read, and could stop brae, here.
+        std::vector<std::string> modelRead;
+        if (ctl.turbulent && ctl.les)
+        {
+            modelRead = {"nut"};
+        }
+        else if (ctl.turbulent && ctl.sa)
+        {
+            modelRead = {"nuTilda", "nut"};
+        }
+        else if (ctl.turbulent)
+        {
+            modelRead = {"k", secondName, "nut"};
+        }
         std::vector<DeviceSimpleSolver::FixedMean> fm =
-            collectFixedMean(fieldDir, fvp, {"k", "epsilon", "omega", "nuTilda", "nut"});   // U's: updateFixedMeanU
+            collectFixedMean(fieldDir, fvp, modelRead);   // U's: updateFixedMeanU
         if (!fm.empty()) std::printf("  fixedMean: %zu pressure patch(es)\n", fm.size());
         solver.setFixedMean(std::move(fm));
     }

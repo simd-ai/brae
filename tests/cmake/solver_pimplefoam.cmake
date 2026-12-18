@@ -243,6 +243,12 @@ set_tests_properties(pimple_periodic_ami_refusal PROPERTIES SKIP_RETURN_CODE 77 
 # interface tracking (interfaceTrackingFvMesh) and its free-surface conditions refused by name.
 add_test(NAME pimple_free_surface_refusals COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_free_surface_refusals.sh)
 set_tests_properties(pimple_free_surface_refusals PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600)
+# A field's boundaryField read as OpenFOAM reads it: the three passes that give each patch its entry (an empty patch takes
+# no pattern, a literal group beats a pattern, a pattern never matches a group name), a patch nothing covers refused, T0
+# on a vector field skipped, fixedMean looked for on the turbulence fields the model reads (the user's decision of
+# 2026-12-18)
+add_test(NAME boundary_field_reading_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/boundary_field_reading_vs_openfoam.sh)
+set_tests_properties(boundary_field_reading_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 900)
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
