@@ -10,6 +10,7 @@
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
 #include "foam_token_reader.cuh"
 #include "function1_new.cuh"   // a dictionary jumpTable, written as its Function1 writes itself
+#include "frozen_bc_guard.cuh"   // openFoamNeverReadsUseImplicit
 #include "brae_notice.cuh"
 #include "inter_phase_time.cuh"
 #include <charconv>
@@ -848,7 +849,9 @@ void baseEntries(
     const FoamDict& pd,
     const std::string& type)
 {
-    if (setsUseImplicit(pd))
+    // ...but for a type whose constructor never reads it (openFoamNeverReadsUseImplicit, frozen_bc_guard.cuh): its flag
+    // stays false, and fvPatchField::write writes no entry (fvPatchField.C:387-390)
+    if (setsUseImplicit(pd) && !openFoamNeverReadsUseImplicit(type))
     {
         refuseWrite(field, p, "it sets `useImplicit`, which brae does not honour");
     }
@@ -1105,7 +1108,8 @@ void volPatch(
                               || type == "pressurePIDControlInletVelocity" || type == "fixedMean"
                               || type == "fixedMeanOutletInlet" || type == "copiedFixedValue"
                               || type == "activeBaffleVelocity" || type == "activePressureForceBaffleVelocity";
-    if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || setsUseImplicit(*pd)))
+    const bool writesUseImplicit = pd && setsUseImplicit(*pd) && !openFoamNeverReadsUseImplicit(type);
+    if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || writesUseImplicit))
     {
         refuseWrite(field, p, "it sets `patchType` or `useImplicit`, which this condition's branch does not write");
     }
@@ -1712,7 +1716,8 @@ void volPatch(
         {
             refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
         }
-        if (setsUseImplicit(*pd) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
+        // fixedJumpAMI and uniformJumpAMI never read useImplicit (openFoamNeverReadsUseImplicit): no entry to write
+        if ((setsUseImplicit(*pd) && !openFoamNeverReadsUseImplicit(type)) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
         {
             refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
         }

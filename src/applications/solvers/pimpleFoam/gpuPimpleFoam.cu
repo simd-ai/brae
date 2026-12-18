@@ -595,7 +595,11 @@ try
     // db().sortedNames("volScalarField"))
     registeredScalarFields() = {"(1|A(U))", "k", "k_0", "nu", "nut", "omega", "omega_0", "p"};
     const FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
-    refuseUseImplicit(UFd, "U", "gpuPimpleFoam");   // frozen_bc_guard.cuh
+    // frozen_bc_guard.cuh. U's flag stops OpenFOAM only where U is solved, `if (pimple.momentumPredictor())` (UEqn.H:19-21)
+    refuseUseImplicit(UFd, "U", "gpuPimpleFoam", nullptr,
+                      pimpleAlg.momentumPredictor ? nullptr
+                                                  : "with momentumPredictor off pimpleFoam solves no matrix of U "
+                                                    "(UEqn.H:19-21)");
     // fixedMeanOutletInlet's refValue on U is DeviceSimpleSolver's to update (updateFixedMeanU), and so are fixedShearStress's
     // value (updateFixedShearStressU), fluxCorrectedVelocity's evaluate (updateFluxCorrectedU),
     // rotatingPressureInletOutletVelocity's directionMixed value from its refValue (deviceUpdatePressureInletOutletVelocity),
@@ -690,7 +694,7 @@ try
         WallFunctionScope wallFunctions(carriesKLowRe | carriesAtmEpsilonOmega | carriesNutTabulated | carriesNutkRough
                                         | carriesWallBlending);
         tf = readTurbulenceFields(fieldDir, fvp, nC, ctl, secondName, U, nullptr, false,
-                                  /*copiedKMaintained=*/true);
+                                  /*copiedKMaintained=*/true, /*useImplicitDriver=*/"gpuPimpleFoam");
     }
     startMappedFromValue<scalar>(tf.k.boundary);     // ...and the turbulence fields', until their own equations
     startMappedFromValue<scalar>(tf.eps.boundary);

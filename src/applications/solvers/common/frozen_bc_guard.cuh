@@ -14,8 +14,12 @@
 #include "brae_notice.cuh"         // noticeEquivalent: refuseUseImplicit's inert fields
 #include "foam_field_reader.cuh"
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace brae {
 
@@ -174,22 +178,122 @@ inline void refuseFrozenExpressionBC(
     }
 }
 
-// `useImplicit true` on a patch (fvPatchFieldBase::readDict, fvPatchFieldBase.C:109, for every patch field).
-// OpenFOAM reads the flag in four places only: the matrix of the field it is on, at its construction
-// (fvMatrix::checkImplicit, fvMatrix.C:321-352, on psi's own patches) and its solve (a scalar's assembled solve,
-// fvScalarMatrix.C:189-214, which joins a coupled patch's faces implicitly and leaves any other patch out of the
-// boundary diagonal and source, lduPrimitiveMeshAssemblyTemplates.C:58-104, fvMatrix.C:122-221; a vector's or
-// tensor's solve stops on it, fvMatrixSolve.C:116-120); heThermo's copy of T's flags onto he (heThermo.C:86);
-// turbulentTemperatureRadCoupledMixed's own source (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:655-656);
-// and the write (fvPatchField.C:387-390). basic/simpleFoam/implicitAMI sets it on p's two cyclicAMI patches;
-// simpleFoam coupled through the interface and read past it: on validation/implicitAMI, brae restarted from
-// OpenFOAM's write was 1.2e-02 from OpenFOAM's own restart, and both codes started from the same p with the entry
-// removed agreed to 1e-12 (Arrhenius 6099438). Refused by name, as interFoam's writer does.
-// portedType: a condition type whose useImplicit the driver carries (rhoSimpleFoam's and rhoCentralFoam's
-// turbulentTemperatureRadCoupledMixed on T, thermal_patch_fields.cuh); null: none.
-// inertWhy: why no matrix of this driver has the field as its solved field, so OpenFOAM's answer does not depend on
-// the flag (the write above re-emits it, brae's does not): a notice naming the patch in place of the refusal; null:
-// refused. BRAE_CONTROL_USE_IMPLICIT_IGNORED=1: unrefused, as before.
+// The patch-field types whose dictionary constructor never reads `useImplicit`: it calls its base's constructor without
+// the dictionary and no fvPatchFieldBase::readDict (fvPatchFieldBase.C:106-110) follows, so the flag stays false
+// (fvPatchFieldBase.C:57-64) and OpenFOAM ignores the entry everywhere, its write included (fvPatchField.C:387-390).
+// The dictionary selector reads no flag of its own (fvPatchFieldNew.C:129-176). The bypass, per type (OpenFOAM v2412):
+//   advective; acousticWaveTransmissive, waveTransmissive advectiveFvPatchField.C:85, via it
+//                                                          (acousticWaveTransmissiveFvPatchField.C:72,
+//                                                          waveTransmissiveFvPatchField.C:75)
+//   atmBoundaryLayerInletEpsilon, -K, -Omega             their .C:63, :62, :61
+//   constant-, dynamic-, timeVaryingAlphaContactAngle    alphaContactAngleTwoPhaseFvPatchScalarField.C:70
+//   externalCoupledTemperature                           externalCoupledTemperatureMixedFvPatchScalarField.C:121
+//   externalWallHeatFluxTemperature                      externalWallHeatFluxTemperatureFvPatchScalarField.C:88
+//   fixedJumpAMI; uniformJumpAMI                         fixedJumpAMIFvPatchField.C:66; uniformJumpAMIFvPatchField.C:67
+//   freestreamPressure                                   freestreamPressureFvPatchScalarField.C:55
+//   humidityTemperatureCoupledMixed                      humidityTemperatureCoupledMixedFvPatchScalarField.C:214
+//   interfaceCompression                                 interfaceCompressionFvPatchScalarField.C:53
+//   prghPermeableAlphaTotalPressure                      prghPermeableAlphaTotalPressureFvPatchScalarField.C:65
+//   turbulentMixingLengthDissipationRateInlet, -Frequency- their .C:85, :81
+//   wallHeatTransfer                                     wallHeatTransferFvPatchScalarField.C:72
+//   compressible::turbulentTemperatureCoupledBaffleMixed turbulentTemperatureCoupledBaffleMixedFvPatchScalarField.C:99
+//   compressible::thermalBaffle1D<...>                   thermalBaffle1DFvPatchScalarField.C:99
+//   smoluchowskiJumpT                                    rhoCentralFoam/BCs/T/smoluchowskiJumpTFvPatchScalarField.C:85
+// MEASURED (Arrhenius 6892426, the row fixtures, OpenFOAM with the entry against without it): atmBoundaryLayerInletK on
+// k (pimpleFoam, interFoam), wallHeatTransfer on T (rhoSimpleFoam, rhoCentralFoam), constantAlphaContactAngle on
+// alpha.water (interFoam): 0 in every field, and no lduPrimitiveAssembly in the log
+inline bool openFoamNeverReadsUseImplicit(const std::string& type)
+{
+    static const char* const never[] = {
+        "advective", "acousticWaveTransmissive",
+        "waveTransmissive", "atmBoundaryLayerInletEpsilon", "atmBoundaryLayerInletK", "atmBoundaryLayerInletOmega",
+        "constantAlphaContactAngle", "dynamicAlphaContactAngle", "timeVaryingAlphaContactAngle",
+        "externalCoupledTemperature", "externalWallHeatFluxTemperature", "fixedJumpAMI",
+        "uniformJumpAMI", "freestreamPressure", "humidityTemperatureCoupledMixed", "interfaceCompression",
+        "prghPermeableAlphaTotalPressure", "turbulentMixingLengthDissipationRateInlet",
+        "turbulentMixingLengthFrequencyInlet", "wallHeatTransfer", "compressible::turbulentTemperatureCoupledBaffleMixed",
+        "smoluchowskiJumpT"};
+    for (const char* n : never)
+    {
+        if (type == n) return true;
+    }
+    return type.rfind("compressible::thermalBaffle1D<", 0) == 0;
+}
+
+// The polyPatch type of `patch` in the boundary file of the case the field file `fieldPath` (<case>/<time>/<field>)
+// belongs to; "" when either cannot be read
+inline std::string polyPatchTypeOf(
+    const std::string& fieldPath,
+    const std::string& patch)
+{
+    const std::size_t a = fieldPath.find_last_of('/');
+    if (a == std::string::npos) return "";
+    const std::size_t b = fieldPath.find_last_of('/', a == 0 ? 0 : a - 1);
+    const std::string caseDir = (b == std::string::npos) ? std::string(".") : fieldPath.substr(0, b);
+    std::ifstream f(caseDir + "/constant/polyMesh/boundary");
+    if (!f) return "";
+    const std::string text = stripFoamComments(std::string((std::istreambuf_iterator<char>(f)),
+                                                           std::istreambuf_iterator<char>()));
+    std::size_t i = text.find("FoamFile");
+    i = (i == std::string::npos) ? 0 : text.find('}', i);
+    if (i == std::string::npos) return "";
+    std::istringstream ts(text.substr(i + 1));
+    std::string tok, prev;
+    while (ts >> tok)
+    {
+        if (tok == "{" && prev == patch)
+        {
+            std::string k, v;
+            while (ts >> k && k != "}")
+            {
+                if (k != "type") continue;
+                ts >> v;
+                while (!v.empty() && v.back() == ';') v.pop_back();
+                return v;
+            }
+            return "";
+        }
+        prev = tok;
+    }
+    return "";
+}
+
+// A polyPatch whose class answers masterImplicit() (cyclicPolyPatch.H:365-368, cyclicAMIPolyPatch.H:369-372,
+// mappedPolyPatch.H:260-263, mappedWallPolyPatch.H:262-265, and the classes derived from them: cyclicSlip,
+// nonuniformTransformCyclic, cyclicACMI, cyclicPeriodicAMI, mappedWallVariableThickness). Any other polyPatch inherits
+// polyPatch::masterImplicit, which is NotImplemented (polyPatch.H:349-354)
+inline bool polyPatchAnswersMasterImplicit(const std::string& polyType)
+{
+    static const char* const answers[] = {
+        "cyclic", "cyclicSlip", "nonuniformTransformCyclic", "cyclicAMI", "cyclicACMI", "cyclicPeriodicAMI",
+        "mappedPatch", "mappedWall", "mappedWallVariableThickness"};
+    for (const char* n : answers)
+    {
+        if (polyType == n) return true;
+    }
+    return false;
+}
+
+// `useImplicit true` on a patch. What OpenFOAM v2412 does with it, read from its source and measured on the row
+// fixtures (Arrhenius 6892426, OpenFOAM with the entry against without it):
+//  - a type whose constructor never reads it (openFoamNeverReadsUseImplicit): nothing. Run, with a notice.
+//  - a field no matrix of the driver solves (inertWhy: nut, alphat, rhoCentralFoam's p, U without a momentum solve):
+//    fvMatrix::checkImplicit reads the flag on the solved field's own matrix only (fvMatrix.C:321-352), so nothing.
+//    Measured: nut on simpleFoam, alphat on rhoSimpleFoam, p on rhoCentralFoam, U on interFoam with its momentum
+//    predictor off: 0 in every field.
+//  - a solved vector field (U): the solve stops, "Implicit option is not allowed for type: vector"
+//    (fvMatrixSolve.C:116-120). Measured on simpleFoam, pimpleFoam, rhoSimpleFoam and (viscous) rhoCentralFoam.
+//  - a solved scalar field (p, p_rgh, k, epsilon, omega, alpha.water, he through T, heThermo.C:86): its solve builds an
+//    lduPrimitiveMeshAssembly (fvScalarMatrix.C:189-191), whose update asks the patch's polyPatch masterImplicit()
+//    (lduPrimitiveMeshAssemblyTemplates.C:58-60). A patch or wall polyPatch does not answer it: the solve stops,
+//    "Not implemented" from polyPatch::masterImplicit (polyPatch.H:349-354). Measured on all five solvers (k, epsilon,
+//    omega on walls and inlets; p; p_rgh; alpha.water; T). A coupled or mapped polyPatch answers it and the matrix is
+//    assembled: its faces joined, or (single region, mappedPatchBaseI.H:301-304) the patch left out of the boundary
+//    diagonal and source (fvMatrix.C:122-221). That assembly is not ported but for turbulentTemperatureRadCoupledMixed
+//    on T (portedType): refused by name.
+// So brae stops where OpenFOAM stops, with OpenFOAM's message, before any step (OpenFOAM stops at the field's first
+// solve and writes nothing). portedType: a condition type whose useImplicit the driver carries (thermal_patch_fields.cuh);
+// null: none. BRAE_CONTROL_USE_IMPLICIT_IGNORED=1: every entry read past, as brae did before it refused any.
 template<class T>
 inline void refuseUseImplicit(
     const FieldData<T>&  fd,
@@ -206,22 +310,48 @@ inline void refuseUseImplicit(
     {
         if (!b.useImplicit) continue;
         if (portedType && b.type == portedType) continue;
+        const std::string where = std::string(driver) + ": " + fieldName + " patch '" + b.name + "'";
+        if (openFoamNeverReadsUseImplicit(b.type))
+        {
+            noticeEquivalent(where,
+                             "`useImplicit true` read past: OpenFOAM's " + b.type + " constructor never reads the "
+                             "entry (it bypasses fvPatchFieldBase::readDict, fvPatchFieldBase.C:106-110), so OpenFOAM "
+                             "ignores it, and does not write it back (fvPatchField.C:387-390)");
+            continue;
+        }
         if (inertWhy)
         {
-            noticeEquivalent(std::string(driver) + ": " + fieldName + " patch '" + b.name + "'",
+            noticeEquivalent(where,
                              std::string("`useImplicit true` read past: ") + inertWhy
                              + ", and OpenFOAM reads the flag only on a solved field's matrix (fvMatrix.C:321-352), "
                              "so its answer is the same without it. OpenFOAM writes the entry back "
                              "(fvPatchField.C:387-390); brae's write does not");
             continue;
         }
+        const std::string head = std::string("brae: ") + driver + ": " + fieldName + " patch '" + b.name + "' (type `"
+                               + b.type + "`) sets `useImplicit true`. ";
+        if (std::is_same<T, scalar>::value == false)
+        {
+            throw std::runtime_error(
+                head + "OpenFOAM stops on it at " + fieldName + "'s first solve: \"FOAM FATAL ERROR: Implicit option "
+                "is not allowed for type: vector\" (fvMatrix<Type>::solveSegregated, fvMatrixSolve.C:116-120). "
+                "Stopping as OpenFOAM does.");
+        }
+        const std::string polyType = polyPatchTypeOf(b.sourcePath, b.name);
+        if (!polyType.empty() && !polyPatchAnswersMasterImplicit(polyType))
+        {
+            throw std::runtime_error(
+                head + "OpenFOAM stops on it at " + fieldName + "'s first solve: the solve assembles the matrix "
+                "(fvScalarMatrix.C:189-191), whose lduPrimitiveMeshAssembly::update asks the " + polyType
+                + " polyPatch masterImplicit() (lduPrimitiveMeshAssemblyTemplates.C:58-60), and polyPatch's is "
+                "\"FOAM FATAL ERROR: Not implemented\" (polyPatch.H:349-354). Stopping as OpenFOAM does.");
+        }
         throw std::runtime_error(
-            std::string("brae: ") + driver + ": " + fieldName + " patch '" + b.name + "' (type `" + b.type
-            + "`) sets `useImplicit true`, which OpenFOAM reads on every patch field (fvPatchFieldBase.C:109) and "
-            "honours in the solve of " + fieldName + "'s matrix: a scalar's solve assembles the patch "
-            "(fvMatrix.C:321-352, fvScalarMatrix.C:189-214; a coupled patch's faces joined implicitly, any other patch "
-            "left out of the boundary diagonal and source) and a vector's solve stops on it (fvMatrixSolve.C:116-120). "
-            "brae does not port that for this patch. Refusing rather than running another scheme: remove the entry "
+            head + "OpenFOAM reads it on this type (fvPatchFieldBase.C:109) and assembles " + fieldName + "'s matrix "
+            "with it (fvScalarMatrix.C:189-214): the " + (polyType.empty() ? std::string("patch's") : polyType)
+            + " polyPatch's faces joined implicitly, or, a mapped patch in one region, the patch left out of the "
+            "boundary diagonal and source (lduPrimitiveMeshAssemblyTemplates.C:58-104, fvMatrix.C:122-221). brae does "
+            "not port that assembly for this patch. Refusing rather than running another scheme: remove the entry "
             "from both codes' case to compare them.");
     }
 }

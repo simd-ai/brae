@@ -66,6 +66,11 @@ GeometricField<scalar> readTurbulenceField(
     const FieldData<scalar> fd = readField<scalar>(path);
     // interFoam evaluates no `expression` uniformValue on its turbulence fields (frozen_bc_guard.cuh)
     refuseFrozenExpressionBC(fd, name, "interFoam");
+    // `useImplicit true`: k, epsilon and omega are their model's solved matrices, where OpenFOAM stops on a patch's flag
+    // (refuseUseImplicit; MEASURED, Arrhenius 6892426: kqRWallFunction, epsilonWallFunction, omegaWallFunction with it
+    // stopped interFoam, "Not implemented", polyPatch.H:352); nut never is
+    refuseUseImplicit(fd, name, "interFoam", nullptr,
+                      name == "nut" ? "nut is assigned by the model's correctNut, never solved" : nullptr);
     // ...nor a coded or expression condition: interFoam runs them on U and p_rgh (inter_coded_bc_cpp.cuh), and the
     // factory would build one here from its file state and hold it there for the run, where OpenFOAM runs the snippet or
     // the expressions at every updateCoeffs of the field (codedFixedValueFvPatchField.C:277-296, codedMixedFvPatchField.C:
