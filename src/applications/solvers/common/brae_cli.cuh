@@ -413,9 +413,16 @@ inline std::vector<Capability> capabilities()
             v.push_back(cap("div scheme", std::string(r.label) + " " + s, "implemented", legacy3, "1 GPU",
                             "div(phi," + std::string(r.label) + ") Gauss " + s + ", bounded or not"));
         for (const std::string& s : r.approximated)
+        {
+            // refused on the three drivers (deviceDriverDivURefused); accepted by the parse for the rhoSimpleFoam mirror
+            if (std::string(r.label) == "U" && s == "limitedLinear") continue;
             v.push_back(cap("div scheme", std::string(r.label) + " " + s, "approximated", legacy3, "1 GPU",
                             "run as a near-equivalent, with a brae WARNING (not OpenFOAM to the bit)"));
+        }
     }
+    v.push_back(cap("div scheme", "U limitedLinear", "refused", legacy3, "1 GPU",
+                    "by name at start-up: no vector limitedLinear on these drivers (it ran as upwind); the rhoSimpleFoam "
+                    "OF-mirror arms compute it"));
     // snGrad / laplacian: readSnGrad's four
     for (const char* s : {"corrected", "uncorrected", "orthogonal", "limited [corrected] <psi>"})
         v.push_back(cap("snGrad", s, "implemented", legacy3, "1 GPU",
@@ -435,12 +442,22 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("linear solver", "U, k, epsilon, omega, nuTilda: any other entry", "approximated", legacy3, "1 GPU",
                     "brae's PBiCGStab (DILU honoured) to the entry's criteria, with a NOTICE"));
     // gradients
-    v.push_back(cap("grad scheme", "Gauss linear, cellLimited Gauss linear <k>", "implemented", legacy3, "1 GPU", ""));
-    v.push_back(cap("grad scheme", "leastSquares", "approximated", legacy3, "1 GPU", "run as Gauss linear, with a brae WARNING"));
-    v.push_back(cap("grad scheme", "cellMDLimited", "approximated", legacy3, "1 GPU", "the limiter is not applied, with a brae WARNING"));
+    v.push_back(cap("grad scheme", "Gauss linear, cellLimited Gauss linear <k>", "implemented", legacy3, "1 GPU",
+                    "grad(p) and grad(pcorr) unlimited only: a limiter there is refused by name"));
+    v.push_back(cap("grad scheme", "leastSquares, cellLimited leastSquares <k>", "implemented", "simpleFoam pimpleFoam", "1 GPU",
+                    "fitted on grad(p), grad(U), the turbulence fields' and linearUpwind's named gradients, limited only "
+                    "where the Gauss one is, on a mesh with no coupled interface; refused by name elsewhere (coupled "
+                    "meshes, pure LES, kOmegaSSTLM) and on rhoSimpleFoam's default path"));
+    v.push_back(cap("grad scheme", "any other base or limiter (cellMDLimited, faceLimited, faceMDLimited, Gauss pointLinear, ...)",
+                    "refused", legacy3, "1 GPU",
+                    "by name at start-up on grad(p), grad(U), grad(pcorr), the gradient div(phi,U)'s linearUpwind or LUST "
+                    "names and the turbulence fields' gradients"));
     // mesh and parallel
     v.push_back(cap("mesh", "polyMesh ascii / binary / gzip", "implemented", "all", "1 GPU", "cellZones ascii and binary"));
-    v.push_back(cap("mesh", "cyclic, cyclicAMI, cyclicACMI", "implemented", "all", "1 GPU", "simpleFoamV2 refuses coupled patches"));
+    v.push_back(cap("mesh", "cyclic, cyclicAMI", "implemented", "all", "1 GPU", "simpleFoamV2 refuses coupled patches"));
+    v.push_back(cap("mesh", "cyclicACMI", "refused", "all", "1 GPU",
+                    "by name at start-up (fv_patch.cu), except on a laminar Stokes case and on interFoam's host loop "
+                    "(a coincident pair)"));
     v.push_back(cap("parallel", "-parallel (processor patches, decomposition)", mgpuSibling().empty() ? "refused" : "implemented",
                     "", "multi-GPU", mgpuSibling().empty() ? "this install has no multi-GPU layer (brae-mgpu)"
                                                          : "handed to brae-mgpu; its entries follow"));
