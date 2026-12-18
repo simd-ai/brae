@@ -595,7 +595,11 @@ int main(int argc, char** argv)
         // db().sortedNames("volScalarField"))
         registeredScalarFields() = {"(1|A(U))", "k", "nu", "nut", "omega", "p"};
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
-        refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
+        // U's flag stops OpenFOAM only where U is solved, `if (simple.momentumPredictor())` (UEqn.H:19-21)
+        refuseUseImplicit(UFd, "U", "gpuSimpleFoam", nullptr,
+                          ctl.momentumPredictor ? nullptr
+                                                : "with momentumPredictor off simpleFoam solves no matrix of U "
+                                                  "(UEqn.H:19-21)");
         // fixedMean on U: DeviceSimpleSolver::updateFixedMeanU at U's updateCoeffs
         // the mapped family on U: DeviceSimpleSolver re-samples it at every updateCoeffs OpenFOAM runs (updateMappedInlets,
         // updateOutletMappedU), as on pimpleFoam's path. CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before

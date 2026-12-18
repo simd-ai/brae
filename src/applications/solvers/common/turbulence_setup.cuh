@@ -1131,7 +1131,10 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
                                              bool frozenGuardCodedMaintained = false,
                                              // copiedFixedValue on k from nut: kept where the driver's DeviceSimpleSolver
                                              // makes the copy at k's updateCoeffs (updateCopiedK)
-                                             bool copiedKMaintained = false)
+                                             bool copiedKMaintained = false,
+                                             // `useImplicit true` (refuseUseImplicit) is checked under this name where
+                                             // frozenGuardDriver is null: gpuPimpleFoam's, which read it past before
+                                             const char* useImplicitDriver = nullptr)
 {
     auto guardFrozen = [&](const FieldData<scalar>& fd, const std::string& nm)
     {
@@ -1140,7 +1143,17 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             // a coded condition is maintained on k, nuTilda and epsilon|omega only: setupCodedBCs registers no nut
             // (coded_bc_setup.cuh), so one there would hold its file `value`
             refuseFrozenPerStepBC(fd, nm, frozenGuardDriver, frozenGuardCodedMaintained && nm != "nut");
-            refuseUseImplicit(fd, nm, frozenGuardDriver);
+        }
+        // k, epsilon, omega, nuTilda: each is its own model's solved matrix (kOmegaSSTBase.C:593, :618; kEpsilon.C:268,
+        // :288; SpalartAllmarasBase.C:485), where OpenFOAM stops on a patch's flag; nut never is. MEASURED (Arrhenius
+        // 6892426): kqRWallFunction, epsilonWallFunction, omegaWallFunction and a k inlet with the flag stopped
+        // OpenFOAM's simpleFoam, pimpleFoam and rhoSimpleFoam, "Not implemented" (polyPatch.H:352); nutkWallFunction
+        // with it moved nothing (0). pimpleFoam ran all three to the end (1.7e-11 from OpenFOAM without the flag)
+        const char* const useImplicitWho = frozenGuardDriver ? frozenGuardDriver : useImplicitDriver;
+        if (useImplicitWho)
+        {
+            refuseUseImplicit(fd, nm, useImplicitWho, nullptr,
+                              nm == "nut" ? "nut is assigned by the model's correctNut, never solved" : nullptr);
         }
         // no driver that reads its turbulence fields here evaluates an `expression` uniformValue
         refuseFrozenExpressionBC(fd, nm, frozenGuardDriver ? frozenGuardDriver : "this solver's device path");

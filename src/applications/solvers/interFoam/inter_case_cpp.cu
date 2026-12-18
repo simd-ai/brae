@@ -1900,6 +1900,12 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false,
                           /*fluxVelocityMaintained=*/false, /*fanMaintained=*/false, /*fixedMeanMaintained=*/true);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
+    // `useImplicit true` (refuseUseImplicit): alpha is a solved matrix only in the MULESCorr pre-solve
+    // (VoF/alphaEqn.H:99-122, alpha1Eqn.solve()); the explicit MULES solve builds none. MEASURED (Arrhenius 6892426):
+    // variableHeightFlowRate on the inlet with it stopped OpenFOAM's interFoam under MULESCorr yes, "Not implemented"
+    refuseUseImplicit(alphaData, f.alphaName, "interFoam", nullptr,
+                      f.alphaCtl.MULESCorr ? nullptr
+                                           : "with MULESCorr off interFoam solves no matrix of alpha (VoF/alphaEqn.H:99)");
     // the synthetic-turbulence inlets on U: both loops draw them once a time index at UEqn's assembly
     // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
     // advective and acousticWaveTransmissive ARE maintained on U: the device loop's U hook rebuilds them where OpenFOAM's
@@ -1910,6 +1916,11 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/true,
                           /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/true,
                           /*advectiveMaintained=*/true, /*turbulentInletMaintained=*/true);
+    // `useImplicit true` on U stops OpenFOAM only where U is solved, `if (pimple.momentumPredictor())` (UEqn.H:16-31).
+    // MEASURED (Arrhenius 6892426): freestream on U with it, momentumPredictor no: 0 from OpenFOAM without it
+    refuseUseImplicit(UData, "U", "interFoam", nullptr,
+                      f.momentumPredictorOn ? nullptr
+                                            : "with momentumPredictor off interFoam solves no matrix of U (UEqn.H:16-31)");
     // the samplers are resolved once, on the mesh as read (InterMappedU's constructor); mappedPatchBase re-resolves its map
     // when the mesh moves or changes (mappedPatchBase::map()), which is not ported
     for (const auto& b : UData.boundary)
@@ -2067,6 +2078,9 @@ InterFields buildInterFields(const std::string&          caseDir,
                           /*fanMaintained=*/true);
     refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
+    // ...and `useImplicit true` on p_rgh, the pressure equation's solved field (pEqn.H:50). MEASURED (Arrhenius
+    // 6892426): prghPressure on the outlet with it stopped OpenFOAM's interFoam, "Not implemented" (polyPatch.H:352)
+    refuseUseImplicit(prghData, "p_rgh", "interFoam");
     {
         // rotatingTotalPressure's rotation on p_rgh is carried by both loops' totalPressure update (the patch object's
         // updateFromPatchVelocity, at the time setPressureFamilyTime gives it), so the factory is told this driver builds it
