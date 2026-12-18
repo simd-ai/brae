@@ -9,6 +9,7 @@
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
 #include "foam_token_reader.cuh"
+#include "function1_new.cuh"   // a dictionary jumpTable, written as its Function1 writes itself
 #include "frozen_bc_guard.cuh"   // openFoamNeverReadsUseImplicit
 #include "brae_notice.cuh"
 #include "inter_phase_time.cuh"
@@ -1737,10 +1738,24 @@ void volPatch(
         if ((type == "uniformJump" || type == "fan" || type == "uniformJumpAMI") && p.owner)
         {
             const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
-            if (!toks)
+            if (!toks && pd->subDict("jumpTable"))
+            {
+                // a dictionary entry (`jumpTable { type tableFile; ... }`): written as Function1::writeData writes the
+                // Function1 it builds, `jumpTable <type>;` and its jumpTableCoeffs (Function1Of::write)
+                Function1Context ctx;
+                ctx.who = "boundaryField/" + p.name + " in " + sourcePath + ": ";
+                ctx.caseDir = std::filesystem::path(sourcePath).parent_path().parent_path().string();
+                function1New<scalar>("jumpTable", *pd, ctx, true)
+                    ->write(os, "jumpTable", "        ", [&](std::ostream& o, scalar v) { o << fmt(v, precision); });
+            }
+            else if (!toks)
             {
                 refuseWrite(field, p, "its `jumpTable` is in no form this writer echoes");
             }
+        }
+        if ((type == "uniformJump" || type == "fan" || type == "uniformJumpAMI") && p.owner && leaf(*pd, "jumpTable"))
+        {
+            const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
             std::string tokens;
             for (const std::string& t : *toks)
             {
@@ -2091,6 +2106,12 @@ void volPatch(
         for (const auto& kv : gi->function1s())
         {
             const Function1& f = kv.second;
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            if (const Function1Of<scalar>* g = f.generalForm())
+            {
+                g->write(os, kv.first, "        ", [&](std::ostream& o, scalar v) { o << fmt(v, precision); });
+                continue;
+            }
             keyword(os, 8, kv.first);
             const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
             if (!f.isPolynomial() && pts.size() == 1)
@@ -3421,21 +3442,29 @@ void volPatch(
                     {
                         refuseWrite(field, p, "its `outlets` dictionary is missing");
                     }
+                    // uniformValue, offset, fraction and timeDelay as their writeData writes them (.C:427-446), read
+                    // again from the entry by the shared parser (Function1Of::write)
+                    Function1Context ctx;
+                    ctx.who = "boundaryField/" + p.name + " in " + sourcePath + ": ";
+                    ctx.caseDir = std::filesystem::path(sourcePath).parent_path().parent_path().string();
+                    const auto num = [&](std::ostream& o, scalar v) { o << fmt(v, precision); };
+                    if (const auto uv = function1New<vector>("uniformValue", *pd, ctx, false))
+                    {
+                        uv->write(os, "uniformValue", "        ", num);
+                    }
                     os << "        outlets\n        {\n";
                     for (const auto& sub : outlets->subs)
                     {
                         os << "            " << sub.first << "\n            {\n";
-                        for (const char* k : {"offset", "fraction", "timeDelay"})
+                        if (const auto f = function1New<vector>("offset", sub.second, ctx, false))
                         {
-                            std::string v = literalIn(sub.second, k);
-                            if (v.rfind("constant ", 0) == 0)
+                            f->write(os, "offset", "                ", num);
+                        }
+                        for (const char* k : {"fraction", "timeDelay"})
+                        {
+                            if (const auto f = function1New<scalar>(k, sub.second, ctx, false))
                             {
-                                v = v.substr(9);
-                            }
-                            if (!v.empty())
-                            {
-                                os << "                " << k << std::string(16 - std::strlen(k), ' ') << "constant " << v
-                                   << ";\n";
+                                f->write(os, k, "                ", num);
                             }
                         }
                         // the outlet's history as the update left it (outletMapHistories), as UList::writeEntry writes

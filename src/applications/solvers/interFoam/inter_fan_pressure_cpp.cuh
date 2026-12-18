@@ -152,9 +152,9 @@ private:
             {
                 const scalar w0 = (curve_[i].first - x)/(curve_[i].first - curve_[i - 1].first);
                 const scalar w1 = scalar(1) - w0;
-                scalar t = w0*curve_[i - 1].second;
-                t += w1*curve_[i].second;
-                return t;
+                // TableBase.C:287-291's `t += w1*v1` is one fused multiply-add in the aarch64 GCC build of OpenFOAM
+                // v2412 (TableBase<double>::value's fmadd, Function1Ops<scalar>::addProduct in function1.cuh)
+                return std::fma(w1, curve_[i].second, w0*curve_[i - 1].second);
             }
         }
         return curve_.back().second;

@@ -2197,11 +2197,10 @@ SimplecSnGrad simplecSnGrad(
                             a.push_back(g.magSf()[op.start + i]);
                         }
                         e.outletMagSf.push_back(std::move(a));
-                        e.fraction.push_back(o.fraction);
-                        e.shift.push_back(o.offset);
-                        e.timeDelay.push_back(o.timeDelay);
+                        e.outlet.push_back(o);
                         e.historyKey.push_back(outletMapKey(fvp[pi].name, o.name));
                     }
+                    e.uniformValue = om->uniformValue();
                     e.name = fvp[pi].name;
                     outletMappedU_.push_back(std::move(e));
                 }
@@ -12058,7 +12057,7 @@ SimplecSnGrad simplecSnGrad(
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
                 v[o] = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
-                                                 e.fraction[o], e.shift[o]);
+                                                 e.outlet[o], time_);
             }
             vector inletFld{0, 0, 0};
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
@@ -12069,8 +12068,13 @@ SimplecSnGrad simplecSnGrad(
                     continue;
                 }
                 inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[e.historyKey[o]], time_,
-                                                                  e.timeDelay[o], v[o],
+                                                                  e.outlet[o].timeDelayAt(time_), v[o],
                                                                   "brae: outletMappedUniformInlet patch '" + e.name + "'");
+            }
+            // ...plus the uniformValue at t (.C:404-411)
+            if (e.uniformValue)
+            {
+                inletFld = inletFld + e.uniformValue->value(time_);
             }
             putURefValues(dbU_, e.offset, std::vector<vector>(static_cast<std::size_t>(e.count), inletFld),
                           "outletMappedUniformInlet values");

@@ -13,6 +13,7 @@
 // WM_PRECISION_OPTION=SP decodes at the wrong stride -- see the note there.
 #include "cf_types.cuh"
 #include "function1.cuh"   // OF Function1: constant / table
+#include "function1_new.cuh"   // every other Function1 form, read from the patch dictionary (resolveFunction1Forms)
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
@@ -469,6 +470,7 @@ struct PatchFieldData
     vector         swirlJumpUniformValue{0, 0, 0};
     std::vector<vector> swirlJumpValues;
     std::string    swirlUnsupported;
+    bool           swirlRpmGeneral = false;   // rpm in a form the shared parser reads (resolveFunction1Forms)
     bool           hasPrghP     = false;
     scalar         prghP        = 0.0;
     std::string    prghPUnsupported;
@@ -913,8 +915,25 @@ inline void readSwirlFanEntry(
         }
         else
         {
-            p.swirlUnsupported = "`rpm " + w + " ...`, a Function1 other than a constant, an inline table or a polynomial";
-            if (!skipToSemicolon(ts))
+            // any other Function1 form (a sine, a ramp, a table's dictionary or file forms, ...): read after the entry
+            // from the patch dictionary by the shared parser (resolveFunction1Forms), as Function1<scalar>::New reads it
+            p.swirlRpmGeneral = true;
+            if (w == "{")
+            {
+                for (int depth = 1; depth > 0;)
+                {
+                    const std::string t = ts.next();
+                    if (t == "{")
+                    {
+                        ++depth;
+                    }
+                    else if (t == "}")
+                    {
+                        --depth;
+                    }
+                }
+            }
+            else if (!skipToSemicolon(ts))
             {
                 ts.expect(";");
             }
@@ -1773,6 +1792,149 @@ inline void applyTableKeys(
     for (auto& kv : p.geomF1)
     {
         apply(kv.second, kv.first);
+    }
+}
+
+// The first word Function1<scalar>::New selects the type by for `key` in a patch dictionary (Function1New.C:46-99): the
+// `type` of a dictionary entry, the first token of a primitive one when it is a word, "" for a value or when absent
+inline std::string function1TypeWord(
+    const FoamDict& e,
+    const std::string& key)
+{
+    const FoamDict* sd = function1Detail::literalSub(e, key);
+    if (sd)
+    {
+        const std::vector<std::string>* t = function1Detail::literalLeaf(*sd, "type");
+        return (t && !t->empty()) ? t->front() : std::string();
+    }
+    const std::vector<std::string>* v = function1Detail::literalLeaf(e, key);
+    if (v && !v->empty() && function1Detail::isWordToken(v->front()))
+    {
+        return v->front();
+    }
+    return std::string();
+}
+
+// The Function1 types function1New builds (makeFunction1s.C's list less functionObjectValue, functionObjectTrigger and
+// coded, which it refuses by name): a word naming one of these selects a form the shared parser reads
+inline bool sharedFunction1Type(
+    const std::string& w)
+{
+    static const std::set<std::string> types = {
+        "constant", "uniform", "zero", "one", "none", "table", "tableFile", "csvFile", "polynomial", "sine", "cosine",
+        "square", "scale", "inputValueMapper", "linearRamp", "quadraticRamp", "halfCosineRamp", "quarterSineRamp",
+        "quarterCosineRamp", "step"};
+    return types.count(w) > 0;
+}
+
+// Function1 entries the token reader above leaves to the shared parser: every form of a fan's or fanPressure's rpm and
+// dm, of swirlInletVelocity's, cylindricalInletVelocity's and swirlFlowRateInletVelocity's Function1s (geomF1Unparsed)
+// and of swirlFanVelocity's rpm; and, on a scalar field, uniformFixedValue's uniformValue (a PatchFunction1 whose
+// Function1 types are wrapped as UniformValueField, which builds Function1<Type>::New(entryName, coeffs, type):
+// UniformValueField.C:36-54, PatchFunction1New.C:36-160), uniformTotalPressure's p0 and the normal conditions' ramp in
+// any form the token reader names unsupported. Each is read from the patch's own dictionary by function1New
+// (function1_new.cuh) the way Function1<scalar>::New reads it, and handed to the slot the drivers already evaluate at
+// every update for an inline table (uniformValueTable with the "table" mark, p0Function1, rampFunction1 with the
+// "ramp" mark), so a driver that runs a table runs every form and one that refuses a table refuses every form. A coded
+// entry stays where it was (its own readers and refusals). The dictionary is read again from the field file, as the
+// writer's echoes read it.
+template <typename T>
+inline void resolveFunction1Forms(
+    PatchFieldData<T>& p,
+    const std::string& path)
+{
+    bool any = p.swirlRpmGeneral;
+    for (const auto& kv : p.geomF1Unparsed)
+    {
+        any = any || kv.second != "coded";
+    }
+    const bool scalarField = std::is_same_v<T, scalar>;
+    const bool uvCandidate = scalarField && p.type == "uniformFixedValue" && !p.hasUniformValueTable
+                             && !p.hasUniformFn1 && !p.hasPatchExpr && !p.unsupportedFunction1.empty();
+    const bool p0Candidate = scalarField && p.type == "uniformTotalPressure" && !p.hasP0Function1
+                             && !p.unsupportedFunction1.empty();
+    const bool rampCandidate = (p.type == "surfaceNormalFixedValue" || p.type == "uniformNormalFixedValue")
+                               && !p.hasRamp && p.unsupportedFunction1.rfind("ramp", 0) == 0;
+    // fan's (and uniformJump's) jumpTable in a form the token reader names in fanUnsupported: a dictionary entry, a
+    // file table, `jumpTable <type>;` with jumpTableCoeffs (fanFvPatchField.C:111-115 builds it with Function1::New)
+    const bool jumpCandidate = (p.type == "fan" || p.type == "uniformJump" || p.type == "uniformJumpAMI")
+                               && !p.hasFanJumpTable && p.fanUnsupported.rfind("`jumpTable", 0) == 0;
+    any = any || uvCandidate || p0Candidate || rampCandidate || jumpCandidate;
+    if (!any)
+    {
+        return;
+    }
+    const FoamDict file = readDict(path);
+    const FoamDict* bf = file.subDict("boundaryField");
+    const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+    if (!e)
+    {
+        throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + ": the entry could not be read again "
+                                 "for its Function1s");
+    }
+    Function1Context ctx;
+    ctx.who = "boundaryField/" + p.name + " in " + path + ": ";
+    ctx.caseDir = std::filesystem::path(path).parent_path().parent_path().string();
+    const auto general = [&](const std::string& key) -> bool
+    {
+        if (function1TypeWord(*e, key) == "coded")
+        {
+            return false;
+        }
+        return true;
+    };
+    for (auto it = p.geomF1Unparsed.begin(); it != p.geomF1Unparsed.end();)
+    {
+        if (!general(it->first))
+        {
+            ++it;
+            continue;
+        }
+        p.geomF1[it->first] = Function1::general(function1New<scalar>(it->first, *e, ctx, true));
+        it = p.geomF1Unparsed.erase(it);
+    }
+    if (p.swirlRpmGeneral && general("rpm"))
+    {
+        p.swirlRpm = Function1::general(function1New<scalar>("rpm", *e, ctx, true));
+        p.hasSwirlRpm = true;
+        p.swirlRpmGeneral = false;
+    }
+    else if (p.swirlRpmGeneral)
+    {
+        p.swirlUnsupported = "`rpm coded`, a coded Function1, which this condition does not compile";
+    }
+    if (uvCandidate && sharedFunction1Type(function1TypeWord(*e, "uniformValue")))
+    {
+        p.uniformValueTable = Function1::general(function1New<scalar>("uniformValue", *e, ctx, true));
+        p.hasUniformValueTable = true;
+        // the mark the drivers clear where they evaluate uniformValueTable at every update
+        p.unsupportedFunction1 = "table";
+    }
+    if (p0Candidate && sharedFunction1Type(function1TypeWord(*e, "p0")))
+    {
+        p.p0Function1 = Function1::general(function1New<scalar>("p0", *e, ctx, true));
+        p.hasP0Function1 = true;
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            // as setP0Table seeds it: the constant slot at t = 0 until a driver evaluates p0 at its time
+            p.inletUniformValue = p.p0Function1.value(0);
+            p.inletUniform = true;
+            p.hasInletValue = true;
+        }
+        p.unsupportedFunction1.clear();
+    }
+    if (jumpCandidate && sharedFunction1Type(function1TypeWord(*e, "jumpTable")))
+    {
+        p.fanJumpTable = Function1::general(function1New<scalar>("jumpTable", *e, ctx, true));
+        p.hasFanJumpTable = true;
+        p.fanUnsupported.clear();
+    }
+    if (rampCandidate && sharedFunction1Type(function1TypeWord(*e, "ramp")))
+    {
+        p.rampFunction1 = Function1::general(function1New<scalar>("ramp", *e, ctx, true));
+        p.hasRamp = true;
+        // the mark the drivers clear where they apply the ramp at every update
+        p.unsupportedFunction1 = "ramp";
     }
 }
 
@@ -3705,6 +3867,7 @@ inline void readPatchEntry(
     }
     ts.expect("}");
     applyTableKeys(p, path);
+    resolveFunction1Forms(p, path);
     if (p.type == "timeVaryingMappedFixedValue")
     {
         // OF requires constant/boundaryData/<patch>; do NOT swallow a read failure into a silent

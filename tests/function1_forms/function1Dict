@@ -1,0 +1,410 @@
+// Every Function1 form of makeFunction1s.C (scalar and vector) with keys away from their defaults, for
+// tests/function1_forms_vs_openfoam.sh. Each function's perturb comment (`perturb: <old> -> <new>`) is the gate's control: that one
+// key changed must move brae's numbers off OpenFOAM's (`none` where OpenFOAM stops on the entry as written).
+times       (-0.3 0 0.05 0.1 0.2 0.25 0.3 0.5 0.7 1 1.2 1.5 2 2.25 3 4.5);
+intervals   ((0.1 0.7) (0 1) (0.25 1.75) (0.5 0.5) (0.7 0.1) (-1 0.5) (0.3 2.9));
+// the functions read from a file, written as a restart writes them (Function1<Type>::writeData): the gate compares the
+// text with OpenFOAM's and reads it back
+writes      (tableFileDict tableFileType csvScalar csvVectorMerge csvScalarRepeat csvVectorUniform);
+
+functions
+{
+    constBare
+    {
+        valueType   scalar;
+        f           2.5;            // perturb: 2.5 -> 2.6
+    }
+    constWord
+    {
+        valueType   scalar;
+        f           constant 3.25;  // perturb: 3.25 -> 3.5
+    }
+    constDict
+    {
+        valueType   scalar;
+        f           { type constant; value 4.5; }   // perturb: 4.5 -> 4.75
+    }
+    uniformVector
+    {
+        valueType   vector;
+        f           uniform (1 2 3);    // perturb: (1 2 3) -> (1 2 4)
+    }
+    zeroScalar
+    {
+        valueType   scalar;
+        f           zero;           // perturb: zero -> one
+    }
+    oneVector
+    {
+        valueType   vector;
+        f           one;            // perturb: one -> zero
+    }
+    noneScalar
+    {
+        valueType   scalar;
+        f           none;           // perturb: none
+    }
+    tableInline
+    {
+        valueType   scalar;
+        f           table ((0 1) (0.5 3) (1 2) (2 5));  // perturb: (1 2) -> (1 2.5)
+    }
+    // interpolated values no double holds: v0 + (v1 - v0)*f and OpenFOAM's fma(w1, v1, w0*v0) differ in the last bit
+    // at six of the times (0.05, 0.1, 0.5, 1, 1.5, 2.25)
+    tableInlineDecimals
+    {
+        valueType   scalar;
+        f           table ((0 0.1) (0.7 0.3) (1.3 0.9) (3 0.2));     // perturb: (1.3 0.9) -> (1.3 0.8)
+    }
+    tableSized
+    {
+        valueType   scalar;
+        f           table 3((0 1) (1 2) (2 0));         // perturb: (2 0) -> (2 0.5)
+    }
+    tableKeysFlat
+    {
+        valueType   scalar;
+        f           table ((0 1) (0.5 3) (1 2) (2 5) (3 4));
+        outOfBounds repeat;         // perturb: repeat -> clamp
+        interpolationScheme spline;
+    }
+    tableSplineFlat
+    {
+        valueType   scalar;
+        f           table ((0 1) (0.5 3) (1 2) (2 5) (3 4));
+        interpolationScheme spline; // perturb: spline -> linear
+    }
+    tableCoeffs
+    {
+        valueType   scalar;
+        f           table;
+        fCoeffs
+        {
+            values      ((0 0) (1 1) (2 4) (3 9));
+            outOfBounds warn;
+            interpolationScheme spline; // perturb: spline -> linear
+        }
+    }
+    tableDict
+    {
+        valueType   scalar;
+        f
+        {
+            type        table;
+            values      4((0 0) (1 1) (2 4) (3 9));
+            outOfBounds repeat;     // perturb: repeat -> clamp
+        }
+    }
+    tableInlinePlusCoeffs
+    {
+        valueType   scalar;
+        f           table ((0 1) (1 2));    // perturb: none
+        fCoeffs
+        {
+            outOfBounds repeat;
+        }
+    }
+    tableOutOfOrder
+    {
+        valueType   scalar;
+        f           table ((0 1) (0 2) (1 3));  // perturb: none
+    }
+    tableErrorBounds
+    {
+        valueType   scalar;
+        f           table ((0 1) (2 3));    // perturb: (2 3) -> (2 4)
+        outOfBounds error;
+    }
+    tableFileDict
+    {
+        valueType   scalar;
+        f
+        {
+            type        table;
+            file        "<constant>/f1table.dat";
+            interpolationScheme linear;
+            outOfBounds repeat;     // perturb: repeat -> clamp
+        }
+    }
+    tableFileType
+    {
+        valueType   scalar;
+        f           tableFile;
+        fCoeffs
+        {
+            file        "$FOAM_CASE/constant/f1table.dat";
+            outOfBounds warn;       // perturb: warn -> repeat
+        }
+    }
+    tableVector
+    {
+        valueType   vector;
+        f           table ((0 (0 0 0)) (1 (1 2 3)) (2 (0 1 0)));    // perturb: (1 2 3) -> (1 2 3.5)
+    }
+    tableVectorSplineRepeat
+    {
+        valueType   vector;
+        f
+        {
+            type        table;
+            values      ((0 (0 0 0)) (0.5 (1 0 2)) (1 (1 2 3)) (2 (0 1 0)) (3 (2 2 2)));
+            interpolationScheme spline;
+            outOfBounds repeat;     // perturb: repeat -> clamp
+        }
+    }
+    csvScalar
+    {
+        valueType   scalar;
+        f           csvFile;
+        fCoeffs
+        {
+            nHeaderLine     1;
+            refColumn       0;
+            componentColumns (2);   // perturb: (2) -> (3)
+            separator       ",";
+            mergeSeparators no;
+            file            "<constant>/f1.csv";
+        }
+    }
+    csvVectorMerge
+    {
+        valueType   vector;
+        f
+        {
+            type            csvFile;
+            nHeaderLine     2;      // perturb: 2 -> 3
+            refColumn       0;
+            componentColumns (1 2 3);
+            separator       " ";
+            mergeSeparators yes;
+            file            "<constant>/f1merge.csv";
+            outOfBounds     clamp;
+        }
+    }
+    csvScalarRepeat
+    {
+        valueType   scalar;
+        f           csvFile;
+        fCoeffs
+        {
+            outOfBounds     repeat; // perturb: repeat -> clamp
+            nHeaderLine     1;
+            refColumn       0;
+            componentColumns (1);
+            separator       ",";
+            mergeSeparators false;
+            file            "$FOAM_CASE/constant/f1.csv";
+        }
+    }
+    csvVectorUniform
+    {
+        valueType   vector;
+        f
+        {
+            type            csvFile;
+            nHeaderLine     1;
+            refColumn       0;
+            componentColumns (2 2 2);   // perturb: (2 2 2) -> (2 2 3)
+            separator       ",";
+            mergeSeparators off;
+            file            "<constant>/f1.csv";
+        }
+    }
+    polynomialInline
+    {
+        valueType   scalar;
+        f           polynomial ((1 0) (2 1) (-0.5 2.5));    // perturb: (2 1) -> (2.5 1)
+    }
+    polynomialVector
+    {
+        valueType   vector;
+        f
+        {
+            type        polynomial;
+            coeffs      (((1 2 3) (0 1 2)) ((0.5 0.5 0.5) (2 2 3)));    // perturb: (2 2 3) -> (2 2 2)
+        }
+    }
+    polynomialNoIntegral
+    {
+        valueType   scalar;
+        f           polynomial ((1 -1) (2 0));  // perturb: (2 0) -> (3 0)
+    }
+    sineCoeffs
+    {
+        valueType   scalar;
+        f           sine;
+        fCoeffs
+        {
+            frequency   2;
+            amplitude   0.5;
+            scale       2;
+            level       1;
+            t0          0.1;        // perturb: 0.1 -> 0.15
+        }
+    }
+    sinePeriodTable
+    {
+        valueType   scalar;
+        f
+        {
+            type        sine;
+            period      0.4;        // perturb: 0.4 -> 0.45
+            amplitude   table ((0 0) (1 1));
+            scale       1.5;
+            level       0.25;
+        }
+    }
+    sineFrequencyTable
+    {
+        valueType   scalar;
+        f           sine;
+        frequency   table ((0 1) (2 3));    // perturb: (2 3) -> (2 3.5)
+        scale       1;
+        level       0;
+    }
+    cosineVector
+    {
+        valueType   vector;
+        f           cosine;
+        fCoeffs
+        {
+            frequency   1.5;
+            scale       (1 2 3);
+            level       (0 0 1);    // perturb: (0 0 1) -> (0 0 1.5)
+        }
+    }
+    squareScalar
+    {
+        valueType   scalar;
+        f
+        {
+            type        square;
+            frequency   2;
+            mark        1;
+            space       3;          // perturb: 3 -> 1
+            amplitude   2;
+            scale       1;
+            level       0;
+        }
+    }
+    squareVectorMarkSpace
+    {
+        valueType   vector;
+        f           square;
+        frequency   1;
+        markSpace   2;              // perturb: 2 -> 0.5
+        scale       (1 0 0);
+        level       (0 1 0);
+    }
+    scaleRamp
+    {
+        valueType   scalar;
+        f
+        {
+            type        scale;
+            scale       linearRamp;
+            scaleCoeffs
+            {
+                start       0.2;    // perturb: 0.2 -> 0.3
+                duration    1;
+            }
+            value       table ((0 1) (2 3));
+        }
+    }
+    scaleVector
+    {
+        valueType   vector;
+        f           scale;
+        fCoeffs
+        {
+            scale       2;          // perturb: 2 -> 2.5
+            value       (1 2 3);
+        }
+    }
+    mapperMinMax
+    {
+        valueType   scalar;
+        f
+        {
+            type        inputValueMapper;
+            mode        minMax;
+            min         0.2;
+            max         1.5;        // perturb: 1.5 -> 1.25
+            value       table ((0 0) (1 2) (2 3));
+        }
+    }
+    mapperFunction
+    {
+        valueType   scalar;
+        f
+        {
+            type        inputValueMapper;
+            mode        function;
+            function    polynomial ((0 0) (2 1));   // perturb: (2 1) -> (3 1)
+            value       polynomial ((1 1) (1 2));
+        }
+    }
+    mapperNoneVector
+    {
+        valueType   vector;
+        f           inputValueMapper;
+        fCoeffs
+        {
+            mode        none;
+            value       table ((0 (1 2 3)) (2 (3 2 1)));    // perturb: (3 2 1) -> (3 2 2)
+        }
+    }
+    linearRamp
+    {
+        valueType   scalar;
+        f           linearRamp;
+        fCoeffs
+        {
+            start       0.2;
+            duration    1.3;        // perturb: 1.3 -> 1.4
+        }
+    }
+    quadraticRamp
+    {
+        valueType   scalar;
+        f           { type quadraticRamp; start 0.1; duration 2; }   // perturb: 0.1 -> 0.2
+    }
+    halfCosineRamp
+    {
+        valueType   scalar;
+        f           halfCosineRamp;
+        start       0.25;           // perturb: 0.25 -> 0.3
+        duration    1.5;
+    }
+    quarterSineRamp
+    {
+        valueType   scalar;
+        f           quarterSineRamp;
+        duration    2.5;            // perturb: 2.5 -> 2
+    }
+    quarterCosineRamp
+    {
+        valueType   scalar;
+        f           { type quarterCosineRamp; start -0.5; duration 3; } // perturb: -0.5 -> -0.25
+    }
+    stepScalar
+    {
+        valueType   scalar;
+        f           step;
+        start       0.5;            // perturb: 0.5 -> 0.6
+        duration    1;
+    }
+    rampVector
+    {
+        valueType   vector;
+        f           linearRamp;     // perturb: none
+        duration    1;
+    }
+    functionObjectValueScalar
+    {
+        valueType   scalar;
+        f           functionObjectValue;    // perturb: none
+        functionObject probes;
+        functionObjectResult average(p);
+    }
+}

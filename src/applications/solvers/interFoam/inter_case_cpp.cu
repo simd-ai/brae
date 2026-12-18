@@ -2388,6 +2388,20 @@ InterFields buildInterFields(const std::string&          caseDir,
     // reaching the closure either way. The measurement refuted the fix, not the cause.
     // fvSolution's cache block, before validate(): kOmegaSST's validate is the first to form grad(U)
     f.gradUCache.on = readCacheGradU(caseDir, fvSolution);
+    // ...and a swirlFanVelocity's `jump` on U handed from the owner to the other side before it: validate's grad(U)
+    // reads both halves' jump (fixedJumpFvPatchField::jump() on the other side is the owner's, at any time), and at a
+    // restart the file's jump is not zero
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        if (!patches[pi].coupled || !patches[pi].owner)
+        {
+            continue;
+        }
+        if (const std::vector<vector>* j = f.U.boundary[pi]->coupledJump())
+        {
+            f.U.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(*j);
+        }
+    }
     validateInterTurbulence(f.turbulence, f.U, f.nu, f.nuBnd, f.phi, m, g, patches, f.gradUCache);
 
     // createMRF.H -> IOMRFZoneList (READ_IF_PRESENT); a zone is active unless it says otherwise
