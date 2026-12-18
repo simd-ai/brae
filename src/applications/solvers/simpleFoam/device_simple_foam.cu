@@ -1277,7 +1277,28 @@ SimplecSnGrad simplecSnGrad(
             if (hasNutCalc_) { nutCalcMask_.copyFrom(cm); nutCalcSel_.copyFrom(cs); }
             if (hasNutFixed_) nutFixedMask_.copyFrom(fx);
             nutBndFile_.copyFrom(nb);
-            if (!fCmu25.empty())
+            // Empty buffers mean the scalars each wrapper is handed (NutWallFaceCoeffs): keCoeffs' Cmu, kappa and E with
+            // their yPlusLam in deviceBoundaryNut, deviceBoundaryNutU and deviceBoundaryNutBlended (n 4), saCoeffs' kappa
+            // and E in deviceBoundaryNutSpalding. When every face's own values ARE those scalars the buffers change no
+            // kernel's input, and five of them on every boundary face cost 80 MiB on a 1M-cell 2-D pitzDaily, whose
+            // empty faces are boundary faces too. Kept as soon as one face differs, so a patch's own value still reaches it
+            WallFunctionCoeffs modelWc;
+            modelWc.Cmu = ctl_.keCoeffs.Cmu;
+            modelWc.kappa = ctl_.keCoeffs.kappa;
+            modelWc.E = ctl_.keCoeffs.E;
+            const scalar modelCmu25 = std::pow(modelWc.Cmu, 0.25);
+            const scalar modelYpl = modelWc.yPlusLam();
+            bool facesAreModel = ctl_.saCoeffs.kappa == modelWc.kappa && ctl_.saCoeffs.E == modelWc.E;
+            for (std::size_t i = 0; facesAreModel && i < fCmu25.size(); ++i)
+            {
+                facesAreModel = fCmu25[i] == modelCmu25
+                                && fKappa[i] == modelWc.kappa
+                                && fE[i] == modelWc.E
+                                && fYpl[i] == modelYpl
+                                && fN[i] == scalar(4);
+            }
+            static const bool faceCoAlwaysFilled = std::getenv("BRAE_CONTROL_NUT_FACE_COEFFS_ALWAYS") != nullptr;
+            if (!fCmu25.empty() && (!facesAreModel || faceCoAlwaysFilled))
             {
                 nutFaceCo_.Cmu25.copyFrom(fCmu25);
                 nutFaceCo_.kappa.copyFrom(fKappa);
