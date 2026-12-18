@@ -38,7 +38,10 @@ inlet runs under k-epsilon. `electrostaticDeposition` is deferred.
 
 ## How it is checked
 
-- All 42 `interFoam` tutorials shipped with OpenFOAM v2412 run to their own end time.
+- All 42 `interFoam` tutorials shipped with OpenFOAM v2412 start and run. None has yet been run to its end time
+  and compared with OpenFOAM there: the tutorial census (`tools/interfoam_tutorial_sweep.sh`) runs two steps and
+  compares nothing, and the gates compare windows of 2 to 520 steps. An earlier version of this page said every
+  tutorial ran to its end time; no run backed that.
 - The solver's steps are held to serial OpenFOAM on staged tutorial rows, field by field, in the test suite
   (856 tests on a GB10).
 - The pressure equation is the one deliberate difference: whatever linear solver the case names for `p_rgh`,
