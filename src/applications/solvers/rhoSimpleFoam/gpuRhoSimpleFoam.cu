@@ -1997,6 +1997,14 @@ int main(int argc, char** argv)
                     {
                         entry(os, "        qrPrevious      ", tp.qrPrevious);
                     }
+                    // externalWallHeatFluxTemperature's mixed state, as its last update left it, which a restart's
+                    // constructor reads back and relaxation lerps from (:532-535, :151-162)
+                    if (ewhf && !tp.mixedRefValue.empty())
+                    {
+                        entry(os, "        refValue        ", tp.mixedRefValue);
+                        entry(os, "        refGradient     ", tp.mixedRefGrad);
+                        entry(os, "        valueFraction   ", tp.mixedValueFraction);
+                    }
                     if (!os.str().empty())
                     {
                         TExtra[tp.name] = os.str();

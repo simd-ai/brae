@@ -862,6 +862,28 @@ inline void writePressureFamilyInputs(
     {
         return;
     }
+    // externalWallHeatFluxTemperature writes relaxation only in the coefficient mode and below 1 (:498-506), so a restart
+    // from its write runs the other modes at relaxation 1
+    if (d.type == "externalWallHeatFluxTemperature")
+    {
+        std::string mode;
+        std::string relaxation;
+        for (const auto& l : e->leaves)
+        {
+            if (l.first == "mode" && l.second.size() == 1)
+            {
+                mode = l.second.front();
+            }
+            if (l.first == "relaxation" && l.second.size() == 1)
+            {
+                relaxation = l.second.front();
+            }
+        }
+        if (mode != "coefficient" || relaxation.empty() || std::stod(relaxation) >= 1)
+        {
+            keys.erase(std::remove(keys.begin(), keys.end(), std::string("relaxation")), keys.end());
+        }
+    }
     for (const std::string& key : keys)
     {
         const std::vector<std::string>* hit = nullptr;

@@ -127,6 +127,15 @@ struct ThermalPatch
     // :139-149, :313-323, :524-530; thermalBaffle1DFvPatchScalarField.C:106-111, :125-128, :366-374, :435-437)
     scalar              qrRelaxation = 1;
     std::vector<scalar> qrPrevious;
+    // externalWallHeatFluxTemperature's relaxation (getOrDefault 1, :95): each update's refValue and valueFraction
+    // lerped from the last update's (:311-312, :455-456), in every mode. The state is the mixed condition's own,
+    // refValue, refGradient and valueFraction: the constructor's (refValue the `value` entry, refGrad 0, valueFraction 1)
+    // or, at a full restart, the entries (:151-162, mixedFvPatchField.C:34-80); each update leaves its result here,
+    // which the drivers write (:532-535)
+    scalar              relaxation = 1;
+    std::vector<scalar> mixedRefValue;
+    std::vector<scalar> mixedRefGrad;
+    std::vector<scalar> mixedValueFraction;
     std::vector<scalar> alphaWall;
     scalar              Q = 0;           // externalWallHeatFluxTemperature: power
     std::vector<scalar> q;               // ...flux
@@ -905,13 +914,25 @@ inline ThermalPatch readThermalPatch(
                           : std::vector<scalar>(static_cast<std::size_t>(p.size), scalar(0));
         }
         const std::string mode = thermalWordOr(e, "mode", "");
-        // relaxation lerps the coefficients from the last update's (:455-456), state brae does not carry
-        const scalar relaxation = thermalScalarOr(e, "relaxation", 1, who);
-        if (relaxation != scalar(1))
+        // relaxation (:95) and the mixed state it lerps from: readMixedEntries' (mixedFvPatchField.C:34-80: refValue
+        // present requires the other two), else refValue the value, refGrad 0, valueFraction 1 (:151-162)
+        tp.relaxation = thermalScalarOr(e, "relaxation", 1, who);
+        if (thermalEntry(e, "refValue"))
         {
-            throw std::runtime_error(who + "relaxation " + std::to_string(relaxation) + " blends each update's "
-                                     "coefficients with the last update's (externalWallHeatFluxTemperatureFvPatchScalar"
-                                     "Field.C:455-456), which brae does not carry; it carries relaxation 1.");
+            if (!thermalEntry(e, "refGradient") || !thermalEntry(e, "valueFraction"))
+            {
+                throw std::runtime_error(who + "refValue without refGradient and valueFraction: OpenFOAM requires all "
+                                         "three once refValue is there (mixedFvPatchField.C:44-64).");
+            }
+            tp.mixedRefValue = thermalFieldEntry(e, "refValue", p.size, who, false);
+            tp.mixedRefGrad = thermalFieldEntry(e, "refGradient", p.size, who, false);
+            tp.mixedValueFraction = thermalFieldEntry(e, "valueFraction", p.size, who, false);
+        }
+        else
+        {
+            tp.mixedRefValue = value;
+            tp.mixedRefGrad.assign(static_cast<std::size_t>(p.size), scalar(0));
+            tp.mixedValueFraction.assign(static_cast<std::size_t>(p.size), scalar(1));
         }
         if (mode == "power")
         {
@@ -1583,6 +1604,25 @@ inline void thermalPatchCoeffs(
             }
             break;
         }
+    }
+    // externalWallHeatFluxTemperature: valueFraction and refValue lerped from the last update's by relaxation
+    // (:455-456, lerp Scalar.H:326-329), in every mode; the result is the next update's state. CONTROL
+    // BRAE_CONTROL_THERMAL_NO_RELAXATION=1: relaxation taken as 1, the last update's coefficients ignored
+    const bool ewhf = tp.kind == ThermalPatchKind::externalPower
+                   || tp.kind == ThermalPatchKind::externalFlux
+                   || tp.kind == ThermalPatchKind::externalCoefficient;
+    if (ewhf)
+    {
+        static const bool noRelaxation = std::getenv("BRAE_CONTROL_THERMAL_NO_RELAXATION") != nullptr;
+        const scalar t = noRelaxation ? scalar(1) : tp.relaxation;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            out.valueFraction[i] = (scalar(1) - t)*tp.mixedValueFraction[i] + t*out.valueFraction[i];
+            out.refValue[i] = (scalar(1) - t)*tp.mixedRefValue[i] + t*out.refValue[i];
+        }
+        tp.mixedRefValue = out.refValue;
+        tp.mixedRefGrad = out.refGrad;
+        tp.mixedValueFraction = out.valueFraction;
     }
 }
 
