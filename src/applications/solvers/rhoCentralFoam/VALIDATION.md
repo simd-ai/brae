@@ -43,10 +43,22 @@ out of its ctest step (`-LE known-red`) and runs them in a step of their own thr
 That step passes only when what is red is exactly these 24:
 - no FAIL outside the registry;
 - each registry row matching the number of FAILs that `tests/data/rho_central_known_red.tsv` gives it;
-- each gate passing its expected number of checks.
+- each gate passing its expected number of checks;
+- each registered FAIL within the ceiling of its row in `tests/data/rho_central_known_red_ceilings.tsv`: the field
+  ratios and field-time count, the Courant ratio, the timestep sequence or the count of solves that differ, as the FAIL
+  line prints it. A ceiling is 2x the larger of the two uncached measurements (GB10 and GH200), or OpenFOAM's own
+  one-ulp figure where that is tighter and not below brae's (plate_sst, 689 solves); a field-time count may not grow.
+  A FAIL line the checker cannot read fails too.
 
-A new failure, a registered check going green, or an arm that stops running fails that step until the registry,
-the expectations and this table change together. `ctest -L known-red` runs the six as they are.
+A new failure, a registered check going green or getting worse, or an arm that stops running fails that step until
+the registry, the expectations, the ceilings and this table change together. `ctest -L known-red` runs the six as they
+are.
+
+`tests/data/rho_central_env_red.tsv` holds the one environment red: rho_central_wedge_vs_openfoam's oblique17 host
+reference reads 9:T 1.168e-09 against the bound 1.110e-09 when brae's host code is built with GCC 14.3 or later
+(3.840e-10 with GCC 12.3; the CUDA arm 3.530e-10 with all three), and OpenFOAM against itself one ulp apart reads up to
+1.154e-09 there. The bound stays. `tools/known_red_check.py --env-red --test-dir build --log GATE=FILE` passes only
+when that is the gate's sole FAIL, within 1.2x the bound, under that compiler.
 
 | # | gate | case (arm) | what the gate measured (brae > bound) | category |
 |---|---|---|---|---|
