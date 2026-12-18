@@ -26,6 +26,18 @@ mkdir -p "$WORK"
 setup; sed -i 's/transportModel .*/transportModel CrossPowerLaw;/' "$CASE/constant/transportProperties"
 expect "non-Newtonian(#15)" "transportModel"
 
+# a transportProperties with no transportModel or no nu: OpenFOAM stops on both (viscosityModelNew.C:43; Newtonian.C:56,
+# dimensionedType.C:102-107), brae ran them as Newtonian at nu 1e-5. The rebuilt path (BRAE_SIMPLEFOAM_V2=1) reads the
+# same dictionary on its own and is held to the same refusals.
+setup; sed -i '/transportModel/d' "$CASE/constant/transportProperties"
+expect "no-transportModel" "has no transportModel entry"
+setup; sed -i -E '/^\s*nu\b/d' "$CASE/constant/transportProperties"
+expect "no-nu" "has no nu entry"
+setup; sed -i '/transportModel/d' "$CASE/constant/transportProperties"
+BRAE_SIMPLEFOAM_V2=1 expect "no-transportModel(v2)" "has no transportModel entry"
+setup; sed -i -E '/^\s*nu\b/d' "$CASE/constant/transportProperties"
+BRAE_SIMPLEFOAM_V2=1 expect "no-nu(v2)" "has no nu entry"
+
 # #18 endTime < 1 (fractional truncation footgun)
 setup; sed -i 's/endTime .*/endTime 0;/' "$CASE/system/controlDict"
 expect "endTime<1(#18)" "< 1)"
