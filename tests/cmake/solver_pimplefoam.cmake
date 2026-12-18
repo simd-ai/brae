@@ -187,6 +187,15 @@ set_tests_properties(pimple_turbulent_inlet_vs_openfoam PROPERTIES SKIP_RETURN_C
 # OpenFOAM's; the driver's own motion copy and the start's patches as the controls.
 add_test(NAME pimple_moving_mesh_motion_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_mesh_motion_vs_openfoam.sh)
 set_tests_properties(pimple_moving_mesh_motion_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# the sixDoF body coupled end to end in pimpleFoam (the stock wingMotion2D_pimpleFoam, its first twenty steps: the motion
+# solver and both point conditions): the fields, the moved points and the body's state against real OpenFOAM, both codes'
+# restarts, the frozen-body, no-moment and stale-load-geometry controls, and an unported motion solver refused by name
+add_test(NAME pimple_sixdof_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_sixdof_vs_openfoam.sh)
+set_tests_properties(pimple_sixdof_vs_openfoam PROPERTIES
+                     SKIP_RETURN_CODE 77
+                     LABELS slow
+                     TIMEOUT 3600
+                     ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR};BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 # mapped (nearestCell) on U (pisoFoam/LES/pitzDailyMapped's inlet, run by pimpleFoam): five steps, setAverage on and off, a
 # restart each way; two controls.
 add_test(NAME pimple_mapped_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mapped_inlet_vs_openfoam.sh)

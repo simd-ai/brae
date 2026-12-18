@@ -12,7 +12,9 @@
 #include "patch_set.cuh"
 #include "patch_wave_cpp.cuh"
 #include "primitive_patch_cpp.cuh"
+#include "scheme_parse.cuh"
 #include "solution_directions.cuh"
+#include <sstream>
 #include <cstring>
 #include <cstdio>
 #include <optional>
@@ -33,28 +35,30 @@ bool fileExists(const std::string& path)
     return std::filesystem::exists(path) || std::filesystem::exists(path + ".gz");
 }
 
-// the tokens of an fvSchemes entry, the specific key first and `default` after it
+// the tokens of an fvSchemes entry, the specific key first and `default` after it (fvSchemes.C: the named scheme, else
+// the block's default). Read by STATEMENT (fvSchemesStatement): FoamDict splits a key such as
+// `laplacian(diffusivity,cellDisplacement)` at its parenthesis, so a lookup by that key never found the case's own entry
+// and the default stood in for it -- MEASURED on wingMotion2D_pimpleFoam's displacement form, whose named entry
+// `Gauss linear corrected` was read as the default `Gauss linear limited corrected 0.5` and refused
 std::vector<std::string> schemeTokens(
-    const FoamDict& fvSchemes,
-    const std::string& section,
+    const std::string& caseDir,
+    const char* section,
     const std::string& key)
 {
-    const FoamDict* d = fvSchemes.subDict(section);
-    if (!d)
-    {
-        throw std::runtime_error(std::string(WHO) + "system/fvSchemes has no `" + section + "`.");
-    }
-    const std::vector<std::string>* v = d->find(key);
-    if (!v)
-    {
-        v = d->find("default");
-    }
-    if (!v || v->empty())
+    const std::string statement = fvSchemesStatement(caseDir, section, key);
+    if (statement.empty())
     {
         throw std::runtime_error(
             std::string(WHO) + "system/fvSchemes' " + section + " has neither `" + key + "` nor a default.");
     }
-    return *v;
+    std::vector<std::string> tokens;
+    std::istringstream in(statement);
+    std::string t;
+    while (in >> t)
+    {
+        tokens.push_back(t);
+    }
+    return tokens;
 }
 
 std::string joined(const std::vector<std::string>& tokens)
@@ -177,10 +181,15 @@ std::vector<vector> slipValues(
 std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMotionSolver::New(
     const FoamDict& coeffs,
     const std::string& caseDir,
-    const std::string& startDir)
+    const std::string& startDir,
+    bool gravityRegistered,
+    bool densityField)
 {
     std::unique_ptr<DisplacementLaplacianFvMotionSolver> s(new DisplacementLaplacianFvMotionSolver());
     s->caseDir_ = caseDir;
+    s->gravityRegistered_ = gravityRegistered;
+    s->densityField_ = densityField;
+    s->bodyClock_ = SixDoFStepClock::fromCase(caseDir, startDir);
 
     // motionDiffusivity::New(mesh, coeffDict().lookup("diffusivity"))
     const std::vector<std::string> diffusivity = coeffs.wordListOr("diffusivity", {});
@@ -294,14 +303,14 @@ std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMoti
     // the schemes on the equation's path
     const FoamDict fvSchemes = readDict(caseDir + "/system/fvSchemes");
     const std::vector<std::string> lap =
-        schemeTokens(fvSchemes, "laplacianSchemes", "laplacian(diffusivity,cellDisplacement)");
+        schemeTokens(caseDir, "laplacianSchemes", "laplacian(diffusivity,cellDisplacement)");
     if (joined(lap) != "Gauss linear corrected")
     {
         throw std::runtime_error(
             std::string(WHO) + "laplacian(diffusivity,cellDisplacement) is `" + joined(lap) + "`. Only "
             "`Gauss linear corrected` is ported for the displacement equation.");
     }
-    const std::vector<std::string> grad = schemeTokens(fvSchemes, "gradSchemes", "grad(cellDisplacement)");
+    const std::vector<std::string> grad = schemeTokens(caseDir, "gradSchemes", "grad(cellDisplacement)");
     if (joined(grad) != "Gauss linear")
     {
         throw std::runtime_error(
@@ -309,7 +318,7 @@ std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMoti
             "correction takes, is `" + joined(grad) + "`. Only `Gauss linear` is ported there.");
     }
     // wallDist's y is named "y" & "patch" -- word::operator& capitalises -- and interpolated by name
-    const std::vector<std::string> interp = schemeTokens(fvSchemes, "interpolationSchemes", "interpolate(yPatch)");
+    const std::vector<std::string> interp = schemeTokens(caseDir, "interpolationSchemes", "interpolate(yPatch)");
     if (joined(interp) != "linear")
     {
         throw std::runtime_error(
@@ -529,6 +538,47 @@ void DisplacementLaplacianFvMotionSolver::attach(
             pp.type = PointPatchType::prescribed;
             // the `value` the dictionary constructor reads (MUST_READ): nothing projects before the first solve
             pp.value = c->startValue();
+            pp.prescribed = std::move(c);
+        }
+        else if (type == "sixDoFRigidBodyDisplacement" || type == "uncoupledSixDoFRigidBodyDisplacement")
+        {
+            if (gravityRegistered_ && !std::filesystem::exists(caseDir_ + "/constant/g"))
+            {
+                throw std::runtime_error(std::string(WHO) + "the solver registers g and the case has no constant/g.");
+            }
+            std::unique_ptr<SixDoFRigidBodyDisplacementPointPatch> c =
+                std::make_unique<SixDoFRigidBodyDisplacementPointPatch>(
+                    type == "sixDoFRigidBodyDisplacement",
+                    *d,
+                    std::string(WHO) + "pointDisplacement patch " + p.name + " (" + type + ")",
+                    startTime_,
+                    caseDir_,
+                    localPoints,
+                    gravityRegistered_ ? &g_ : nullptr,
+                    densityField_);
+            pp.type = PointPatchType::prescribed;
+            // the `value` fixedValuePointPatchField reads (MUST_READ): uniform, or a restart's list
+            const std::vector<std::string>* vt = d->find("value");
+            const std::vector<scalar> vc = d->scalarListOr("value", {});
+            const std::size_t n = pp.meshPoints.size();
+            if (vt && !vt->empty() && vt->front() == "uniform" && vc.size() == 3)
+            {
+                pp.value.assign(n, vector{vc[0], vc[1], vc[2]});
+            }
+            else if (vt && !vt->empty() && vt->front() == "nonuniform" && vc.size() == 3*n + 1
+                     && static_cast<std::size_t>(vc[0]) == n)
+            {
+                pp.value.resize(n);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    pp.value[i] = vector{vc[1 + 3*i], vc[2 + 3*i], vc[3 + 3*i]};
+                }
+            }
+            else if (vt)
+            {
+                throw std::runtime_error(std::string(WHO) + "pointDisplacement patch " + p.name + ": `value` is not a "
+                                         "uniform vector or a list of the patch's " + std::to_string(n) + " points.");
+            }
             pp.prescribed = std::move(c);
         }
         else if (type == "surfaceSlipDisplacement")
@@ -852,6 +902,15 @@ void DisplacementLaplacianFvMotionSolver::solve(
             }
             pp.value = surface->updateCoeffs(current, points0_, m.points(), deltaT);
         }
+        else if (pp.type == PointPatchType::prescribed && !frozen
+                 && dynamic_cast<SixDoFRigidBodyDisplacementPointPatch*>(pp.prescribed.get()))
+        {
+            // the body's one update of this solve (sixDoFRigidBodyDisplacementPointPatchVectorField.C:171-253)
+            auto* six = static_cast<SixDoFRigidBodyDisplacementPointPatch*>(pp.prescribed.get());
+            const label patchIndex = static_cast<label>(&pp - pointPatches_.data());
+            pp.value = six->updateBody(bodyTimeIndex_, time, deltaT, bodyClock_.deltaT0, bodyLoad_, m, g, patches,
+                                       patchIndex);
+        }
         else if (pp.type == PointPatchType::prescribed && !frozen)
         {
             std::vector<vector> localPoints(pp.meshPoints.size());
@@ -1139,14 +1198,33 @@ std::vector<vector> DisplacementLaplacianFvMotionSolver::newPoints(
     const PrimitiveMesh& m,
     const FvGeometry& g,
     const std::vector<FvPatch>& patches,
-    GamgAgglomerationCache& agglomeration)
+    GamgAgglomerationCache& agglomeration,
+    label timeIndex,
+    const BodyLoad* load)
 {
     if (!attached_)
     {
         throw std::runtime_error(std::string(WHO) + "newPoints() before attach().");
     }
+    bodyClock_.advance(timeIndex, deltaT);
+    bodyTimeIndex_ = timeIndex;
+    bodyLoad_ = load;
     solve(time, deltaT, finalIteration, m, g, patches, agglomeration);
+    bodyLoad_ = nullptr;
     return curPoints(m, g, patches);
+}
+
+bool DisplacementLaplacianFvMotionSolver::needsBodyLoad() const
+{
+    for (const PointPatch& pp : pointPatches_)
+    {
+        const auto* six = dynamic_cast<const SixDoFRigidBodyDisplacementPointPatch*>(pp.prescribed.get());
+        if (six && six->coupled())
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace brae

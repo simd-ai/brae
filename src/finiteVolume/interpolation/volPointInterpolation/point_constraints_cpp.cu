@@ -1,6 +1,7 @@
 #include "point_constraints_cpp.cuh"
 
 #include "foam_field_reader.cuh"
+#include "point_constraint_cpp.cuh"
 #include "patch_entry_lookup.cuh"
 #include "primitive_patch_cpp.cuh"
 #include <algorithm>
@@ -13,77 +14,6 @@ namespace brae {
 namespace {
 
 const char* const WHO = "brae pointConstraints: ";
-
-// OpenFOAM's pointConstraint, Tuple2<label, vector>: the number of constraints and a direction
-struct PointConstraint
-{
-    label  first = 0;
-    vector second{0, 0, 0};
-};
-
-// pointConstraintI.H:60-86
-void applyConstraint(
-    PointConstraint& pc,
-    const vector&    cd)
-{
-    if (pc.first == 0)
-    {
-        pc.first = 1;
-        pc.second = cd;
-    }
-    else if (pc.first == 1)
-    {
-        // cd ^ second(), VectorI.H:163-172
-        const vector planeNormal = cross(cd, pc.second);
-        const scalar magPlaneNormal =
-            std::sqrt(planeNormal.x*planeNormal.x + planeNormal.y*planeNormal.y + planeNormal.z*planeNormal.z);
-        if (magPlaneNormal > scalar(1e-3))
-        {
-            pc.first = 2;
-            pc.second = vector{planeNormal.x/magPlaneNormal, planeNormal.y/magPlaneNormal,
-                               planeNormal.z/magPlaneNormal};
-        }
-    }
-    else if (pc.first == 2)
-    {
-        const scalar d = cd.x*pc.second.x + cd.y*pc.second.y + cd.z*pc.second.z;
-        if (std::fabs(d) > scalar(1e-3))
-        {
-            pc.first = 3;
-            pc.second = vector{0, 0, 0};
-        }
-    }
-}
-
-// pointConstraintI.H:130-148. sqr(v) is the symmTensor (x*x, x*y, x*z, y*y, y*z, z*z) (SymmTensorI.H:612-620),
-// I - S negates the off-diagonals (:679-687), and the tensor is its symmetric fill (TensorI.H:74-79).
-tensor constraintTransformation(const PointConstraint& pc)
-{
-    const vector& v = pc.second;
-    if (pc.first == 1)
-    {
-        const scalar xx = v.x*v.x;
-        const scalar xy = v.x*v.y;
-        const scalar xz = v.x*v.z;
-        const scalar yy = v.y*v.y;
-        const scalar yz = v.y*v.z;
-        const scalar zz = v.z*v.z;
-        return tensor{scalar(1) - xx, -xy, -xz,
-                      -xy, scalar(1) - yy, -yz,
-                      -xz, -yz, scalar(1) - zz};
-    }
-    if (pc.first == 2)
-    {
-        const scalar xx = v.x*v.x;
-        const scalar xy = v.x*v.y;
-        const scalar xz = v.x*v.z;
-        const scalar yy = v.y*v.y;
-        const scalar yz = v.y*v.z;
-        const scalar zz = v.z*v.z;
-        return tensor{xx, xy, xz, xy, yy, yz, xz, yz, zz};
-    }
-    return tensor{0, 0, 0, 0, 0, 0, 0, 0, 0};
-}
 
 // tensor & vector, row by row, summed left to right (TensorI.H:1207-1214)
 vector dotTV(
@@ -102,7 +32,8 @@ PointConstraints PointConstraints::build(
     const std::string&          fieldPath,
     const PrimitiveMesh&        m,
     const std::vector<FvPatch>& patches,
-    const std::vector<vector>&  Sf)
+    const std::vector<vector>&  Sf,
+    const FvGeometry*           g)
 {
     const FieldData<vector> fd = readField<vector>(fieldPath);
     PointConstraints pc;
@@ -124,6 +55,18 @@ PointConstraints PointConstraints::build(
                     "ported.");
             }
             c.kind = PointPatchConstraint::Kind::symmetryPlane;
+        }
+        else if (q.type == "empty" && g)
+        {
+            // pointPatchFieldNew.C:143-161, as for symmetryPlane: the empty type whatever the entry
+            if (entry && !entry->patchType.empty())
+            {
+                throw std::runtime_error(
+                    std::string(WHO) + fieldPath + ": patch `" + q.name + "` names `patchType "
+                    + entry->patchType + "`, which keeps the entry's own type on a constraint patch. Not "
+                    "ported.");
+            }
+            c.kind = PointPatchConstraint::Kind::empty;
         }
         else if (q.type == "patch" || q.type == "wall")
         {
@@ -179,9 +122,9 @@ PointConstraints PointConstraints::build(
         {
             throw std::runtime_error(
                 std::string(WHO) + "the mesh patch `" + q.name + "` is `" + q.type + "`. Only patch, wall and "
-                "symmetryPlane are ported: symmetry, wedge, empty and the cyclics apply constraints of their "
-                "own (or are coupled), and a mesh with an empty or wedge patch is corrected by "
-                "twoDPointCorrector as well (pointConstraints.C:419-423).");
+                "symmetryPlane (and empty, where the motion hands in the mesh's geometry) are ported: symmetry, "
+                "wedge and the cyclics apply constraints of their own (or are coupled), and a mesh with a wedge "
+                "patch is corrected by twoDPointCorrector as well (pointConstraints.C:419-423).");
         }
 
         const PrimitivePatchAddressing addr = primitivePatch(m, faceRange(q.start, q.size));
@@ -243,6 +186,8 @@ PointConstraints PointConstraints::build(
         std::sort(bp.begin(), bp.end());
         bp.erase(std::unique(bp.begin(), bp.end()), bp.end());
         const PointPatchConstraint& c = pc.patches_[pi];
+        // pointConstraints.C:59-63, :88-92: an emptyPointPatch takes no part
+        if (c.kind == PointPatchConstraint::Kind::empty) continue;
         for (const label lp : bp)
         {
             const label mp = c.meshPoints[static_cast<std::size_t>(lp)];
@@ -274,6 +219,15 @@ PointConstraints PointConstraints::build(
             pc.cornerPoints_.push_back(slotPoint[k]);
             pc.cornerTensors_.push_back(constraintTransformation(slotConstraint[k]));
             pc.cornerCounts_.push_back(slotConstraint[k].first);
+        }
+    }
+    // twoDPointCorrector::New(mesh): required where the mesh has two geometric directions (an empty patch)
+    for (const PointPatchConstraint& c : pc.patches_)
+    {
+        if (c.kind == PointPatchConstraint::Kind::empty)
+        {
+            pc.twoD_.build(m, *g, patches);
+            break;
         }
     }
     return pc;
@@ -332,10 +286,21 @@ void PointConstraints::constrainCorners(std::vector<vector>& d) const
 }
 
 
-void PointConstraints::constrainDisplacement(std::vector<vector>& d) const
+void PointConstraints::constrainDisplacement(
+    std::vector<vector>&       d,
+    const std::vector<vector>* meshPoints) const
 {
     evaluate(d);
     constrainCorners(d);
+    // pointConstraints.C:419-423, after the corners
+    if (twoD_.required())
+    {
+        if (!meshPoints)
+        {
+            throw std::logic_error(std::string(WHO) + "a 2-D mesh's displacement constrained without the mesh's points");
+        }
+        twoD_.correctDisplacement(*meshPoints, d);
+    }
 }
 
 } // namespace brae

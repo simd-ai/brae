@@ -5,7 +5,7 @@
 // provenance:
 //   openfoam: src/meshTools/twoDPointCorrector/twoDPointCorrector.C:44 (edgeOrthogonalityTol),
 //                 :49-175 (calcAddressing), :200-212 (required_: nGeometricD() == 2),
-//                 :270-307 (correctPoints)
+//                 :270-307 (correctPoints), :310-357 (correctDisplacement)
 //             src/meshTools/meshTools/meshTools.C:628-646 (constrainToMeshCentre)
 //             src/OpenFOAM/meshes/primitiveMesh/primitiveMeshEdges.C (the edges it walks)
 //             src/dynamicMesh/motionSolvers/motionSolver/motionSolver.C:207-210 (twoDCorrectPoints)
@@ -53,6 +53,13 @@ public:
     void correctPoints(
         const std::vector<vector>& meshPoints,
         std::vector<vector>& p) const;
+
+    // correctDisplacement(p, disp): the same correction on the points p + disp, written back as displacements from p
+    // (the mesh's current points, whose bounds give the mid-plane), as pointConstraints::constrainDisplacement applies
+    // it (pointConstraints.C:419-423)
+    void correctDisplacement(
+        const std::vector<vector>& meshPoints,
+        std::vector<vector>& disp) const;
 
 private:
     bool required_ = false;

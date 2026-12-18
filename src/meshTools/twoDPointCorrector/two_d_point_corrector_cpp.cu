@@ -235,4 +235,63 @@ void TwoDPointCorrector::correctPoints(
     }
 }
 
+void TwoDPointCorrector::correctDisplacement(
+    const std::vector<vector>& meshPoints,
+    std::vector<vector>& disp) const
+{
+    if (!required_) return;
+
+    // mesh.bounds(), as correctPoints takes them
+    vector bbMin = meshPoints.front();
+    vector bbMax = meshPoints.front();
+    for (const vector& q : meshPoints)
+    {
+        bbMin = vector{std::fmin(bbMin.x, q.x), std::fmin(bbMin.y, q.y), std::fmin(bbMin.z, q.z)};
+        bbMax = vector{std::fmax(bbMax.x, q.x), std::fmax(bbMax.y, q.y), std::fmax(bbMax.z, q.z)};
+    }
+    const scalar minC[3] = {bbMin.x, bbMin.y, bbMin.z};
+    const scalar maxC[3] = {bbMax.x, bbMax.y, bbMax.z};
+
+    const vector& pn = planeNormal_;
+    for (std::size_t edgei = 0; edgei < normalEdgeStart_.size(); ++edgei)
+    {
+        const std::size_t si = static_cast<std::size_t>(normalEdgeStart_[edgei]);
+        const std::size_t ei = static_cast<std::size_t>(normalEdgeEnd_[edgei]);
+        // twoDPointCorrector.C:333-337: the points the displacement puts them at
+        vector pStart = meshPoints[si] + disp[si];
+        vector pEnd = meshPoints[ei] + disp[ei];
+
+        // :340-341, the average point constrained to the mesh centre
+        vector A = 0.5*(pStart + pEnd);
+        scalar a[3] = {A.x, A.y, A.z};
+        for (int cmpt = 0; cmpt < 3; ++cmpt)
+        {
+            if (emptyDir_[cmpt])
+            {
+                a[cmpt] = 0.5*(minC[cmpt] + maxC[cmpt]);
+            }
+        }
+        A = vector{a[0], a[1], a[2]};
+
+        if (isWedge_)
+        {
+            // :343-349
+            const vector axA = wedgeAxis_*dot(wedgeAxis_, A);
+            const scalar ADash = mag(A - axA);
+            const vector pDash = (ADash*std::tan(wedgeAngle_))*pn;
+            auto sgn = [](scalar v) { return v >= 0 ? scalar(1) : scalar(-1); };
+            pStart = A + sgn(dot(pn, pStart))*pDash;
+            pEnd = A + sgn(dot(pn, pEnd))*pDash;
+            disp[si] = pStart - meshPoints[si];
+            disp[ei] = pEnd - meshPoints[ei];
+        }
+        else
+        {
+            // :352-354
+            disp[si] = (A + pn*dot(pn, pStart - A)) - meshPoints[si];
+            disp[ei] = (A + pn*dot(pn, pEnd - A)) - meshPoints[ei];
+        }
+    }
+}
+
 } // namespace brae

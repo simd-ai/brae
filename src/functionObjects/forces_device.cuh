@@ -56,6 +56,16 @@ struct DeviceForceFields
     bool correctGrad = true;
 };
 
+struct DeviceMesh;
+
+// A selection on a MOVING mesh: its Sf and Cf retaken from the device mesh as it stands, so that no face geometry
+// goes up from the host at a move. Sf is the mesh's (Sfx/Sfy/Sfz at nInternalFaces + bnd); Cf is the face cell's
+// centre plus the boundary offset the mesh keeps, C + (Cf - C), which is Cf to within a rounding unit of the
+// coordinates -- the moment arm, where OpenFOAM reads mesh.C()'s boundary field.
+void deviceForceFacesGeometry(
+    DeviceForceFaces& faces,
+    const DeviceMesh& dm);
+
 // Per selected patch, twelve sums in order: fP (3), fV (3), mP (3), mV (3). Host vector of 12*patches.
 std::vector<double> deviceForcePatchSums(
     const DeviceForceFaces& faces,

@@ -83,6 +83,7 @@ Note
 #include "fvOptions.H"
 #include "localEulerDdtScheme.H"
 #include "fvcSmooth.H"
+#include "wallDist.H"
 // dumpPimpleFoam: OpenFOAM v2412's pimpleFoam with writes added, for brae's stage dumps to be compared against. The equations,
 // their order and every coefficient are pimpleFoam's own; only writes are added. At the time index BRAE_DUMP_ITER (default 1),
 // first outer corrector, first pressure corrector, each quantity goes to <case>/of_stage/<name> as brae's stage dumps do:
@@ -120,6 +121,25 @@ namespace dumpPimple
         {
             o << v.x() << " " << v.y() << " " << v.z() << "\n";
         }
+    }
+    // a field's patch values, every patch in order (an empty patch holds none), as brae's boundary arrays lay them
+    inline void bscalars(const Foam::Time& t, const std::string& name, const Foam::surfaceScalarField& f)
+    {
+        Foam::scalarField all;
+        forAll(f.boundaryField(), pi)
+        {
+            all.append(f.boundaryField()[pi]);
+        }
+        scalars(t, name, all);
+    }
+    inline void bvectors(const Foam::Time& t, const std::string& name, const Foam::volVectorField& f)
+    {
+        Foam::vectorField all;
+        forAll(f.boundaryField(), pi)
+        {
+            all.append(f.boundaryField()[pi]);
+        }
+        vectors(t, name, all);
     }
 }
 
@@ -190,11 +210,37 @@ int main(int argc, char *argv[])
 
                     if (correctPhi)
                     {
+                        // the moved geometry and the flux at each point of the projection, for brae's stage_cp_* dumps
+                        const bool mvDump = pimple.firstIter() && dumpPimple::active(runTime);
+                        if (mvDump)
+                        {
+                            dumpPimple::scalars(runTime, "of_phiPre", phi.primitiveField());
+                            dumpPimple::bscalars(runTime, "of_phiPreB", phi);
+                            dumpPimple::vectors(runTime, "of_UfPre", Uf().primitiveField());
+                            dumpPimple::vectors(runTime, "of_Sf", mesh.Sf().primitiveField());
+                            dumpPimple::vectors(runTime, "of_Cf", mesh.Cf().primitiveField());
+                            dumpPimple::vectors(runTime, "of_C", mesh.C().primitiveField());
+                            dumpPimple::scalars(runTime, "of_nonOrthDeltaCoeffs", mesh.nonOrthDeltaCoeffs().primitiveField());
+                            dumpPimple::vectors(runTime, "of_nonOrthCorrVec", mesh.nonOrthCorrectionVectors().primitiveField());
+                            dumpPimple::scalars(runTime, "of_weights", mesh.weights().primitiveField());
+                            dumpPimple::bvectors(runTime, "of_UbPre", U);
+                        }
                         // Calculate absolute flux
                         // from the mapped surface velocity
                         phi = mesh.Sf() & Uf();
+                        if (mvDump)
+                        {
+                            dumpPimple::scalars(runTime, "of_phiSfUf", phi.primitiveField());
+                            dumpPimple::bscalars(runTime, "of_phiSfUfB", phi);
+                        }
 
                         #include "correctPhi.H"
+                        if (mvDump)
+                        {
+                            dumpPimple::scalars(runTime, "of_phiAbs", phi.primitiveField());
+                            dumpPimple::bscalars(runTime, "of_phiAbsB", phi);
+                            dumpPimple::bvectors(runTime, "of_UbPost", U);
+                        }
 
                         // Make the flux relative to the mesh motion
                         fvc::makeRelative(phi, U);
@@ -210,6 +256,10 @@ int main(int argc, char *argv[])
             if (pimple.firstIter() && dumpPimple::active(runTime))
             {
                 dumpPimple::scalars(runTime, "of_phiIn", phi.primitiveField());
+                dumpPimple::bscalars(runTime, "of_phiInB", phi);
+                dumpPimple::vectors(runTime, "of_U0", U.oldTime().primitiveField());
+                dumpPimple::scalars(runTime, "of_nut", turbulence->nut()().primitiveField());
+                dumpPimple::scalars(runTime, "of_y", wallDist::New(mesh).y().primitiveField());
                 dumpPimple::scalars(runTime, "of_V", mesh.V().field());
                 if (mesh.moving())
                 {

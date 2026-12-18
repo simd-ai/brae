@@ -31,13 +31,20 @@
 // THE NORMAL IS FROZEN at construction (symmetryPlanePolyPatch.C:48: only while n_ is still rootMax), from
 // the face areas the mesh had then -- on a moving mesh the construction-time plane, never the live one.
 //
+// AN EMPTY MESH PATCH (a 2-D mesh) adds no corner constraint -- makePatchPatchAddressing skips emptyPointPatch
+// (pointConstraints.C:59-63, :88-92) -- and its emptyPointPatchField evaluates nothing; the mesh's normal edges are then
+// put back on lines normal to its plane by twoDPointCorrector::correctDisplacement, about the mid-plane of the mesh's
+// CURRENT points (pointConstraints.C:419-423), which is why constrainDisplacement then needs them. Built only when the
+// caller hands in the geometry the corrector's plane normal comes from.
+//
 // NOT PORTED, refused by name at build: a point patch other than fixedValue (uniform), calculated and a
-// symmetryPlane mesh patch; any other constraint mesh patch (symmetry, wedge, empty, cyclic*, processor --
-// their applyConstraint differs or they are coupled); a mesh with fewer than three geometric directions
-// (twoDPointCorrector acts there, pointConstraints.C:419-423).
+// symmetryPlane or empty mesh patch; any other constraint mesh patch (symmetry, wedge, cyclic*, processor --
+// their applyConstraint differs or they are coupled); an empty patch where the caller hands in no geometry.
 #include "cf_types.cuh"
+#include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "primitive_mesh.cuh"
+#include "two_d_point_corrector_cpp.cuh"
 #include <string>
 #include <vector>
 
@@ -49,7 +56,8 @@ struct PointPatchConstraint
     {
         calculated,
         fixedValue,
-        symmetryPlane
+        symmetryPlane,
+        empty
     };
     std::string        name;
     Kind               kind = Kind::calculated;
@@ -66,11 +74,13 @@ class PointConstraints
 public:
     // Built ONCE: the entries of the pointDisplacement file at fieldPath, the mesh patch types, and every
     // symmetryPlane normal from Sf as it stands now (the construction-time face areas).
+    // `g`: the mesh's geometry, which an empty patch's twoDPointCorrector is built from; null refuses an empty patch
     static PointConstraints build(
         const std::string&          fieldPath,
         const PrimitiveMesh&        m,
         const std::vector<FvPatch>& patches,
-        const std::vector<vector>&  Sf);
+        const std::vector<vector>&  Sf,
+        const FvGeometry*           g = nullptr);
 
     // pf.correctBoundaryConditions(): every patch evaluated in patch order, each writing into the shared
     // point field
@@ -79,9 +89,12 @@ public:
     // constrainCorners: d[p] = T & d[p] at every constrained point
     void constrainCorners(std::vector<vector>& d) const;
 
-    // constrainDisplacement with overrideFixedValue false: evaluate, then constrainCorners (the coupled
-    // sync and twoDPointCorrector are no-ops on the meshes build() accepts)
-    void constrainDisplacement(std::vector<vector>& d) const;
+    // constrainDisplacement with overrideFixedValue false: evaluate, then constrainCorners, then on a 2-D mesh
+    // twoDPointCorrector::correctDisplacement about `meshPoints`, the mesh's current points (the coupled sync is a
+    // no-op on the meshes build() accepts)
+    void constrainDisplacement(
+        std::vector<vector>&       d,
+        const std::vector<vector>* meshPoints = nullptr) const;
 
     const std::vector<PointPatchConstraint>& patchConstraints() const { return patches_; }
     // patchPatchPointConstraintPoints_ / _Tensors_ and each point's constraint count, in OpenFOAM's order
@@ -94,6 +107,7 @@ private:
     std::vector<label>                cornerPoints_;
     std::vector<tensor>               cornerTensors_;
     std::vector<label>                cornerCounts_;
+    TwoDPointCorrector                twoD_;
 };
 
 } // namespace brae

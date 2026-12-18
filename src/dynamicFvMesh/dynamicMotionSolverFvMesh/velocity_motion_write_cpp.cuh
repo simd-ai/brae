@@ -87,6 +87,7 @@ inline void writeVelocityMotion(
                             os << key(e.keyword) << e.text << ";\n";
                             break;
                         case PointPatchEntry::Kind::block:
+                        case PointPatchEntry::Kind::motionText:
                             throw std::runtime_error("brae: pointMotionU's patch " + pp.name + " (" + pp.typeName +
                                                      ") writes a sub-dictionary, which this writer does not echo.");
                     }

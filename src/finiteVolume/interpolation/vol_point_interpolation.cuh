@@ -37,6 +37,14 @@
 
 namespace brae {
 
+// volPointInterpolation/vol_point_interpolation_cpp.cuh defines another class brae::VolPointInterpolation (the motion
+// solvers'), so the two shared one mangled name and their implicit destructors were one weak symbol: the linker kept
+// one copy, and brae_pimpleFoam destroyed the velocityComponentLaplacian solver's interpolation with this class's
+// layout (MEASURED: munmap_chunk(): invalid pointer at exit, in ~VolPointInterpolation under
+// ~VelocityComponentLaplacianFvMotionSolver, on movingCone). The inline namespace gives this one its own symbols and
+// leaves its name in the source as it was.
+inline namespace driverVolPoint {
+
 class VolPointInterpolation
 {
 public:
@@ -184,4 +192,5 @@ private:
     label               nBndFaces_ = 0;
 };
 
+}   // namespace driverVolPoint
 } // namespace brae

@@ -409,6 +409,7 @@ pimpleFoam/rotatingTotalPressure	job 6737824 on b3bbe180: gate 4.636e-12 (p inte
 pimpleFoam/rotatingTotalPressure-tableBounds	job 6892295 on 858c3670: gate 3.776e-12 (p internal), restart 3.745e-12
 pimpleFoam/rotatingWallVelocity	job 6737824 on b3bbe180: gate 6.375e-12 (p internal)
 pimpleFoam/scaledFixedValue	job 6737824 on b3bbe180: gate 1.968e-11 (p internal)
+pimpleFoam/sixDoFRigidBodyDisplacement	job 6917157 on c6e4d742: gate 2.971e-11 (p internal), restart 2.971e-11
 pimpleFoam/slip	job 6737824 on b3bbe180: gate 9.945e-12 (p internal)
 pimpleFoam/surfaceNormalFixedValue	job 6737824 on b3bbe180: gate 1.968e-11 (p internal)
 pimpleFoam/swirlFanVelocity	job 6808693 on c501a1ee: gate 4.381e-12 (nut internal)
@@ -436,6 +437,8 @@ pimpleFoam/turbulentDigitalFilterInlet	job 6824070 on 56ad3eaa: gate 1.688e-11 (
 pimpleFoam/turbulentInlet	job 6824070 on 56ad3eaa: gate 1.362e-11 (p internal), restart 3.855e-11
 pimpleFoam/turbulentMixingLengthDissipationRateInlet	job 6737824 on b3bbe180: gate 1.220e-11 (p internal)
 pimpleFoam/turbulentMixingLengthDissipationRateInlet-CmuRealizableKE	job 6891030 on 57187676: gate 3.926e-12 (p internal)
+pimpleFoam/uncoupledSixDoFRigidBodyDisplacement	job 6917157 on c6e4d742: gate 1.970e-11 (p internal) (worst of 11 arms), restart 1.970e-11
+pimpleFoam/uncoupledSixDoFRigidBodyDisplacement-linearSpringDamper	job 6917157 on c6e4d742: gate 1.913e-11 (p internal)
 pimpleFoam/uniformDensityHydrostaticPressure	job 6737824 on b3bbe180: gate 1.056e-11 (p internal)
 pimpleFoam/uniformFixedGradient	job 6737824 on b3bbe180: gate 1.287e-11 (p internal)
 pimpleFoam/uniformFixedValue-forms	job 6898941 on 60e8ff02: gate 1.841e-12 (p internal) (worst of 2 arms), restart 1.840e-12

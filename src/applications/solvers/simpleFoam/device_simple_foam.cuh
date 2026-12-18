@@ -759,6 +759,19 @@ public:
         scalar rhoV,
         scalar pRef,
         const vector& origin);
+    // ...on a moving body's patches (sixDoFRigidBodyMotionSolver.C:238-247, sixDoFRigidBodyDisplacementPointPatchVectorField.C
+    // updateCoeffs: a forces object on the body's patches, built at the update): `faces` is the caller's, its selection rebuilt
+    // when `patches` changes and its Sf and Cf taken from the device mesh as it stands (deviceForceFacesGeometry), so no face
+    // geometry goes up from the host for it. The patches' sums in the order given.
+    std::vector<double> bodyForcePatchSums(
+        DeviceForceFaces& faces,
+        std::vector<label>& selected,
+        const std::vector<label>& patches,
+        const std::vector<FvPatch>& fvp,
+        scalar rhoP,
+        scalar rhoV,
+        scalar pRef,
+        const vector& origin);
     // functionObjects::wallShearStress on the given faces (wall_shear_stress_fo.cuh): (-Sf/magSf) & devReff at each, three doubles
     // a face in the selection's order, from the same boundary fields as forcePatchSums
     std::vector<double> wallShearStress(const DeviceForceFaces& faces);

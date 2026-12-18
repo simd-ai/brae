@@ -209,13 +209,16 @@ DeviceInterTurbulence buildDeviceInterTurbulence(
 //   DeviceWallData            -- the wall faces' y, deltaCoeffs and wall velocity
 // The topology is fixed by a move, so every array keeps its length and its face order; this asserts
 // that rather than trusting it.
+//   the k, epsilon|omega and nut boundary descriptors' patch geometry (deltaCoeffs, |Sf|), from the device mesh `dm`
+//                                after its own refresh (deviceRefreshBoundaryGeometry)
 void refreshDeviceInterTurbulenceGeometry(
     DeviceInterTurbulence& d,
     const cpu::interFoam::InterTurbulence& t,
     const GeometricField<vector>& U,
     const PrimitiveMesh& m,
     const FvGeometry& g,
-    const std::vector<FvPatch>& patches);
+    const std::vector<FvPatch>& patches,
+    const DeviceMesh& dm);
 
 struct DeviceInterTurbulenceStepInput
 {

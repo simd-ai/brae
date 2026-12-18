@@ -34,6 +34,7 @@
 #include "inter_peqn_cpp.cuh"
 #include "device_inter_step.cuh"
 #include "inter_writer_cpp.cuh"
+#include "rigid_body_mesh_motion_cpp.cuh"   // BodyLoad, whose device sums interMeshUpdate passes on
 #include <string>
 
 namespace brae {
@@ -109,6 +110,22 @@ struct MutableMesh
     cpu::cyclicAMIFvPatch::Interfaces* ami = nullptr;
 };
 
+// fvMesh::init (fvMesh.C:329-363): a start time that holds meshPhi makes the mesh MOVING before its first update.
+// initCorrectPhi's CorrectPhi then sees mesh.changing() and runs correctUphiBCs (correctUphiBCs.C:40-62): every
+// value-fixing U patch is evaluated, a movingWallVelocity on a wall that has not moved (oldPoints() is the points,
+// polyMesh.C:1135-1153) and on a mesh flux that is ZERO at the start, measured (see the definition), so the wall's
+// velocity goes to ~0. The body's load at the first corrector reads that U. `meshPhi` is set to the start's flux, zero,
+// for the start-up CorrectPhi. Returns false, with `meshPhi` untouched, when the start holds no meshPhi; a start that
+// holds one on a mesh with no motion is refused by name.
+bool startMeshPhi(
+    InterFields& f,
+    const DynamicMotionSolverFvMesh* dyn,
+    const std::string& startDir,
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    const std::vector<FvPatch>& patches,
+    SurfaceScalarField& meshPhi);
+
 // interFoam.C:112-149 -- the mesh update at the top of an outer corrector, in OpenFOAM's order:
 // mesh.update(), then, if the mesh changed, gh and ghf off the moved centres, the MRF, and under
 // `correctPhi` the absolute flux from the face velocity, CorrectPhi, fvc::makeRelative(phi, U) and
@@ -142,7 +159,10 @@ void interMeshUpdate(
     // the closure's wall-distance wave run elsewhere (PatchWaveRunner): the device loop hands in its GPU wave,
     // so that THIS call -- the one wallDist::movePoints corresponds to, ahead of CorrectPhi -- is the only time
     // a move computes the distance. Null runs the host's wave.
-    const PatchWaveRunner* waveRunner = nullptr);
+    const PatchWaveRunner* waveRunner = nullptr,
+    // the body's load as one reduction on the device (BodyLoad::deviceSums): the device loop hands it in so that
+    // the host copies of U and the closure are not brought down for it. Null takes the load from the host fields.
+    const decltype(BodyLoad::deviceSums)* bodySums = nullptr);
 
 // fvc::meshPhi(U) (fvcMeshPhi.C:35-45): the mesh flux the ddt scheme named for `ddt(U)` gives, which
 // is mesh().phi() under Euler and the off-centred combination under CrankNicolson. Every makeRelative,
