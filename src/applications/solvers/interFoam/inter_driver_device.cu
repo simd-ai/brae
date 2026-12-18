@@ -46,6 +46,8 @@
 #include "time_controls.cuh"
 #include "device_mesh.cuh"
 #include "device_boundary.cuh"
+#include "device_kepsilon.cuh"   // deviceGradU, for the body's shear
+#include "forces_device.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -671,6 +673,205 @@ void formInterSwirlJump(
         f.U.boundary[s.nbrPatch]->setOwnerJump(jumps.back());
     }
     uploadInterSwirlJump(pairs, jumps, cyc);
+}
+
+// The body's faces for the device's load (deviceInterBodyLoad), kept across moves: the selection is rebuilt only when
+// the body's patches or the boundary change, and its patch values live in boundary-sized buffers whose body slots are
+// rewritten at every move.
+struct InterBodyLoadFaces
+{
+    DeviceForceFaces faces;
+    std::vector<label> patches;
+    int nBnd = -1;
+    std::vector<long long> slot;
+    DeviceBuffer<scalar> p;
+    DeviceBuffer<scalar> rho;
+    DeviceBuffer<scalar> nu;
+    DeviceBuffer<scalar> nuEff;
+};
+
+// bodyForces (forces.cuh) as one reduction on the device: the pressure p_rgh + rho*ghf at the body's faces, the face's
+// own rho, nuEff = nut + nu with the closure's patch nut where it lives on the device, grad(U) by Gauss linear on the
+// device's U, and forces.C's twelve sums a patch (deviceForcePatchSums). The patches are added in the order given, as
+// bodyForces adds them; inside a patch the device's fixed tree replaces the host's running sum, a rounding unit of
+// the patch's sum apart.
+ForceResult deviceInterBodyLoad(
+    InterBodyLoadFaces&           s,
+    const std::vector<label>&     bodyPatches,
+    const vector&                 CofR,
+    scalar                        pRef,
+    scalar                        rhoRefP,
+    scalar                        rhoViscous,
+    const InterFields&            f,
+    const std::vector<FvPatch>&   fvp,
+    const DeviceMesh&             dm,
+    const DeviceVectorBoundary&   dbU,
+    const DeviceBuffer<scalar>&   Ux,
+    const DeviceBuffer<scalar>&   Uy,
+    const DeviceBuffer<scalar>&   Uz,
+    DeviceCyclic*                 cyc,
+    const DeviceBuffer<scalar>*   nutBnd)
+{
+    // grad(U) is taken with the one-to-one pairs (DeviceCyclic) and nothing else: an AMI's weighted stencil is not in it
+    for (const FvPatch& q : fvp)
+    {
+        if (q.type == "cyclicAMI" || q.type == "cyclicACMI")
+        {
+            throw std::runtime_error(
+                "brae interFoam (device): a moving body's load on a mesh with a " + q.type + " patch (`" + q.name
+                + "`): the device's grad(U) for the body's shear does not carry an AMI interface.");
+        }
+    }
+    if (s.nBnd != dm.nBndFaces || s.patches != bodyPatches)
+    {
+        s.slot.assign(fvp.size(), -1);
+        long long off = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            s.slot[pi] = off;
+            off += fvp[pi].size;
+        }
+        if (off != dm.nBndFaces)
+        {
+            throw std::logic_error("deviceInterBodyLoad: the patches' faces do not make the device's boundary");
+        }
+        std::vector<label> bnd;
+        s.faces.patchOffset.assign(1, 0);
+        for (const label pi : bodyPatches)
+        {
+            const std::size_t k = static_cast<std::size_t>(pi);
+            if (s.slot[k] < 0)
+            {
+                throw std::runtime_error("brae interFoam (device): the body's patch `" + fvp[k].name
+                                         + "` is a coupled interface");
+            }
+            for (label i = 0; i < fvp[k].size; ++i)
+            {
+                bnd.push_back(static_cast<label>(s.slot[k] + i));
+            }
+            s.faces.patchOffset.push_back(static_cast<int>(bnd.size()));
+        }
+        s.faces.nFaces = static_cast<int>(bnd.size());
+        s.faces.bnd.copyFrom(bnd);
+        const std::vector<scalar> zero(static_cast<std::size_t>(dm.nBndFaces), scalar(0));
+        s.p.copyFrom(zero);
+        s.rho.copyFrom(zero);
+        s.nu.copyFrom(zero);
+        s.nBnd = dm.nBndFaces;
+        s.patches = bodyPatches;
+    }
+    // BRAE_CONTROL_BODY_LOAD_GEOMETRY_STALE=1: the selection's Sf and Cf kept from the first move, where the mesh moves
+    // under them -- the gate's control, deliberately wrong
+    static const bool geometryStale = std::getenv("BRAE_CONTROL_BODY_LOAD_GEOMETRY_STALE") != nullptr;
+    if (!geometryStale || s.faces.Sf.size() != static_cast<std::size_t>(3)*s.faces.nFaces)
+    {
+        deviceForceFacesGeometry(s.faces, dm);
+    }
+    else
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("  *** CONTROL MODE: the body's load keeps the face geometry of its first move. This run is "
+                        "deliberately wrong. ***\n");
+        }
+    }
+    // the host's patch values on the body's faces: `p == p_rgh + rho*gh` at the face centres (pEqn.H), the live
+    // mixture density, and nu (+ nut when the closure is the host's), each in its patch's run of the boundary slots
+    std::vector<scalar> hp;
+    std::vector<scalar> hr;
+    std::vector<scalar> hn;
+    for (const label pi : bodyPatches)
+    {
+        const std::size_t k = static_cast<std::size_t>(pi);
+        const std::size_t n = static_cast<std::size_t>(fvp[k].size);
+        const std::vector<scalar>& prghB = f.p_rgh.boundary[k]->value();
+        const std::vector<scalar>& rb = f.rhoBnd[k];
+        const std::vector<scalar>& gb = f.ghfBoundary[k];
+        const std::vector<scalar>& nb = f.nuBnd[k];
+        if (prghB.size() != n || rb.size() != n || gb.size() != n || nb.size() != n)
+        {
+            throw std::logic_error("deviceInterBodyLoad: a patch value list of the body is not the patch's size");
+        }
+        hp.resize(n);
+        hr.resize(n);
+        hn.resize(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            hp[i] = prghB[i] + rb[i]*gb[i];
+            hr[i] = rb[i];
+            hn[i] = nb[i];
+        }
+        if (!nutBnd && f.turbulence.on)
+        {
+            const std::vector<scalar>& tb = f.turbulence.nut.boundary[k]->value();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                hn[i] = tb[i] + nb[i];
+            }
+        }
+        const std::size_t at = static_cast<std::size_t>(s.slot[k]);
+        cudaCheck(cudaMemcpyAsync(s.p.data() + at, hp.data(), n*sizeof(scalar), cudaMemcpyHostToDevice,
+                                  cudaStreamPerThread), "the body's p up");
+        cudaCheck(cudaMemcpyAsync(s.rho.data() + at, hr.data(), n*sizeof(scalar), cudaMemcpyHostToDevice,
+                                  cudaStreamPerThread), "the body's rho up");
+        cudaCheck(cudaMemcpyAsync(s.nu.data() + at, hn.data(), n*sizeof(scalar), cudaMemcpyHostToDevice,
+                                  cudaStreamPerThread), "the body's nu up");
+        // the host vectors are reused by the next patch: the copies must have left them
+        cudaCheck(cudaStreamSynchronize(cudaStreamPerThread), "the body's patch values up");
+    }
+    // eddyViscosity::nuEff = nut + nu at each face (interNuEff), the closure's patch nut as its last correctNut left it
+    deviceCopy(s.nuEff, s.nu);
+    if (nutBnd)
+    {
+        if (nutBnd->size() != static_cast<std::size_t>(dm.nBndFaces))
+        {
+            throw std::logic_error("deviceInterBodyLoad: the closure's patch nut is not the device's boundary");
+        }
+        deviceAxpy(scalar(1), *nutBnd, s.nuEff);
+    }
+    DeviceBuffer<scalar> gradU;
+    deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, nullptr, cyc);
+    DeviceBuffer<scalar> UB[3];
+    deviceBCValue(dbU.comp[0], Ux, UB[0]);
+    deviceBCValue(dbU.comp[1], Uy, UB[1]);
+    deviceBCValue(dbU.comp[2], Uz, UB[2]);
+    DeviceForceFields fl;
+    fl.faceCellB = dm.bndCell.data();
+    fl.dcB = dbU.comp[0].deltaCoeffs.data();
+    fl.pB = s.p.data();
+    for (int k = 0; k < 3; ++k)
+    {
+        fl.UB[k] = UB[k].data();
+    }
+    fl.U[0] = Ux.data();
+    fl.U[1] = Uy.data();
+    fl.U[2] = Uz.data();
+    fl.gradU = gradU.data();
+    fl.nCells = dm.nCells;
+    fl.nuEffB = s.nuEff.data();
+    // rhoViscous > 0: forces::rho(patchi) is the case's rhoInf, uniform; else the face's own density
+    fl.rhoB = rhoViscous > scalar(0) ? nullptr : s.rho.data();
+    fl.rhoV = rhoViscous;
+    fl.rhoP = rhoRefP;
+    fl.pRef = pRef;
+    fl.origin = CofR;
+    const std::vector<double> sums = deviceForcePatchSums(s.faces, fl);
+    ForceResult R;
+    for (std::size_t q = 0; q < bodyPatches.size(); ++q)
+    {
+        const double* o = sums.data() + 12*q;
+        R.pressure = R.pressure + vector{o[0], o[1], o[2]};
+        R.viscous = R.viscous + vector{o[3], o[4], o[5]};
+        R.momentP = R.momentP + vector{o[6], o[7], o[8]};
+        R.momentV = R.momentV + vector{o[9], o[10], o[11]};
+    }
+    return R;
 }
 
 }   // namespace
@@ -1391,6 +1592,11 @@ RunReport runInterFoamDevice(
             }
         }
         dyn->attach(*mutableMesh->m, *mutableMesh->g, *mutableMesh->patches);
+        // OpenFOAM writes the sixDoF solver's motionScale at the solver's construction; the blend exists from here
+        if (writer && dyn->sixDoF())
+        {
+            writer->writeMotionScale(*dyn->sixDoF());
+        }
     }
     // THE NON-ORTHOGONAL CORRECTION IS ON THE DEVICE NOW, module by module and each transcribed from the
     // host: the pressure laplacian's loop and its face-flux correction (device_inter_pressure_step.cu),
@@ -1542,6 +1748,13 @@ RunReport runInterFoamDevice(
         const SurfaceScalarField rAUfStart = f.correctPhi ? fvc::interpolate(f.rAU, m, g, fvp) : one;
         CorrectPhiInput cin;
         cin.rAUf = &rAUfStart;
+        // a restart's meshPhi makes the mesh moving from the start: see startMeshPhi
+        SurfaceScalarField startPhiMesh;
+        cin.meshChanging = startMeshPhi(f, dyn, startDir, m, g, fvp, startPhiMesh);
+        if (cin.meshChanging)
+        {
+            cin.meshPhi = &startPhiMesh;
+        }
         cin.rhoPhi = &f.rhoPhi;
         cin.solveLog = &initPcorrSolves;
         correctPhi(f.U, f.phi, f.p_rgh, cin, cpc, m, g, fvp);
@@ -5700,6 +5913,8 @@ RunReport runInterFoamDevice(
       if (!cyclics.empty()) dGhfIf.copyFrom(coupledFace(gf, cyclics)); }
     DeviceBuffer<scalar> dRho, dMu, dNu;
     DeviceVectorBoundary dbU = buildDeviceVectorBoundary(f.U, fvp, g);
+    // the body's faces for its load on the device, kept across moves (deviceInterBodyLoad)
+    InterBodyLoadFaces bodyLoadFaces;
     // the io switch on the state the run starts from, as rhoSimpleFoam's device arm does right after its
     // own build (rhoSimpleFoam.cu:391): anything that reads dbU before the first momentum assembly --
     // correctPhi's constrainHbyA, the alpha step's gradients -- would otherwise see an inletOutlet as a
@@ -6835,33 +7050,47 @@ RunReport runInterFoamDevice(
                 {
                     dV0.copyFrom(dm.V.host());
                 }
-                // THE BODY'S LOAD reads U (its cells beside the body's patches, for the shear) and nuEff
-                // = nut + nu on those patches, as they stand now. The closure's nut is the device's on
-                // this arm, and the host copy is whatever the build uploaded; U's cells are the device's
-                // after the last corrector. Stale, either would move the body by the wrong load with
-                // nothing saying so. BRAE_CONTROL_DEVICE_BODY_STALE=1 skips both -- the gate's control.
-                if (dyn->rigidBody() && std::getenv("BRAE_CONTROL_DEVICE_BODY_STALE") != nullptr)
+                // THE BODY'S LOAD AS ONE REDUCTION ON THE DEVICE (BodyLoad::deviceSums): forces' face integration
+                // (forces_device.cuh) on the device's U, its grad(U) and the closure's patch nut, as the fields stand
+                // at the move. The patch values of p, rho and nu are the ones this driver keeps on the host (the
+                // hooks evaluate them there), so the body's faces of those three go up, and twelve sums a patch come
+                // down. Before it, every move brought U's cells and the whole closure down and summed on the host.
+                // BRAE_CONTROL_DEVICE_BODY_STALE=1 sums on the host copies of U and nut as they stand, never brought
+                // down -- the control of tests/interfoam_moving_vs_openfoam.sh and interfoam_write/device_body.
+                const bool bodyStale = std::getenv("BRAE_CONTROL_DEVICE_BODY_STALE") != nullptr;
+                if (dyn->needsBodyLoad() && bodyStale)
                 {
                     std::printf("  *** CONTROL MODE: the body's load is taken from the host copies as they "
                                 "stand, stale. This run is deliberately wrong. ***\n");
                 }
-                if (dyn->rigidBody() && std::getenv("BRAE_CONTROL_DEVICE_BODY_STALE") == nullptr)
+                decltype(BodyLoad::deviceSums) bodySums;
+                if (dyn->needsBodyLoad() && !bodyStale)
                 {
-                    if (deviceClosure && dTurb.k.size() == static_cast<std::size_t>(nC))
+                    bodySums = [&](
+                        const std::vector<label>& bodyPatches,
+                        const vector&             CofR,
+                        scalar                    pRef,
+                        scalar                    rhoRefP,
+                        scalar                    rhoViscous) -> ForceResult
                     {
-                        downloadDeviceInterTurbulence(dTurb, f.turbulence, fvp);
-                    }
-                    std::vector<scalar> cx;
-                    std::vector<scalar> cy;
-                    std::vector<scalar> cz;
-                    dUx.copyTo(cx);
-                    dUy.copyTo(cy);
-                    dUz.copyTo(cz);
-                    for (label c = 0; c < nC; ++c)
-                    {
-                        const std::size_t cs = static_cast<std::size_t>(c);
-                        f.U.internal[cs] = vector{cx[cs], cy[cs], cz[cs]};
-                    }
+                        interPhase::Nested timedLoad("update: the body's load, one reduction on the device");
+                        return deviceInterBodyLoad(
+                            bodyLoadFaces,
+                            bodyPatches,
+                            CofR,
+                            pRef,
+                            rhoRefP,
+                            rhoViscous,
+                            f,
+                            fvp,
+                            dm,
+                            dbU,
+                            dUx,
+                            dUy,
+                            dUz,
+                            dCyc.n > 0 ? &dCyc : nullptr,
+                            deviceClosure && f.turbulence.on ? &dTurb.nutBnd : nullptr);
+                    };
                 }
                 // ...and alpha's values on an `empty` patch, where the hooks left them to the GPU: the update's
                 // curvature pass reads every patch's (calculateK whole, whose patch snGrad is the value less
@@ -6893,7 +7122,8 @@ RunReport runInterFoamDevice(
                                     f.pimple.nOuterCorrectors,
                                     f.ddtU == DdtScheme::CrankNicolson ? &cnClock : nullptr,
                                     writer ? &cpDiv : nullptr,
-                                    turbWaveRunner ? &turbWaveRunner : nullptr);
+                                    turbWaveRunner ? &turbWaveRunner : nullptr,
+                                    bodySums ? &bodySums : nullptr);
                 }
                 interPhase::Nested timedRefresh("mesh: the device refresh after it (geometry, fluxes, boundary)");
                 std::optional<interPhase::Nested> refreshPart;
@@ -7070,7 +7300,7 @@ RunReport runInterFoamDevice(
                     }
                     if (deviceClosure)
                     {
-                        refreshDeviceInterTurbulenceGeometry(dTurb, f.turbulence, f.U, m, g, fvp);
+                        refreshDeviceInterTurbulenceGeometry(dTurb, f.turbulence, f.U, m, g, fvp, dm);
                     }
                 }
                 // CorrectPhi and makeRelative rewrote phi on the host -- but ONLY under `correctPhi`
@@ -8297,6 +8527,7 @@ RunReport runInterFoamDevice(
             ws.points = &m.points();
             ws.displacement = f.dynamicMesh ? f.dynamicMesh->displacement() : nullptr;
             ws.rigidBody = f.dynamicMesh ? f.dynamicMesh->rigidBody() : nullptr;
+            ws.sixDoF = f.dynamicMesh ? f.dynamicMesh->sixDoF() : nullptr;
             ws.rAU = &f.rAU;
             // CrankNicolson on a moving mesh: the scheme's registry state as the step left it, brought
             // down in the host loop's own form (InterWriteCrankNicolson)
