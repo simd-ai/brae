@@ -171,13 +171,9 @@ static void refuseUnhonouredAmiKeys(
         }
         else if (key == "rotationAngle")
         {
-            // read on a rotational pair only (cyclicAMIPolyPatch.C:704-714); brae takes a rotational pair's angle from
-            // its faces (ami_interface.cuh), where OpenFOAM builds the rotation from this one (cyclicAMIPolyPatch.C:105-150)
-            if (pi.transform == "rotational")
-            {
-                refuse(kv, "OpenFOAM builds the pair's rotation from it (cyclicAMIPolyPatch.C:105-150); brae takes the "
-                           "angle from the pair's faces.");
-            }
+            // read on a rotational pair only (cyclicAMIPolyPatch.C:704-714) and honoured there: readBoundary keeps it and
+            // the pair's rotation is built from it (ami_interface.cuh, openfoamRotationalAmiForwardT)
+            if (pi.transform == "rotational") amiScalar(pi, key, v);
         }
         else if (key == "createAMIFaces")
         {
@@ -252,7 +248,8 @@ struct FastScan
     }
 };
 
-constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D38;   // "CFM8"
+constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D39;   // "CFM9"
+// Bumped CFM8 -> CFM9 when the record gained a rotational AMI pair's rotationAngle, which its transform is now built from.
 // Bumped CFM7 -> CFM8 when the boundary reader began refusing an AMI pair's keys at values brae does not honour
 // (refuseUnhonouredAmiKeys): a cache written before holds such a mesh, read past the refusal.
 // Bumped CFM6 -> CFM7 when the boundary reader took a mapped patch's `offsets` and `distance` (offsetMode nonuniform and
@@ -339,6 +336,8 @@ void PrimitiveMesh::writeBinary(const std::string& path) const
         wstr(f, p.transform);
         std::fwrite(&p.rotationAxis, sizeof(p.rotationAxis), 1, f);
         std::fwrite(&p.rotationCentre, sizeof(p.rotationCentre), 1, f);
+        std::fwrite(&p.rotationAngle, sizeof(p.rotationAngle), 1, f);
+        std::fwrite(&p.rotationAngleDefined, sizeof(p.rotationAngleDefined), 1, f);
         // CONTROL BRAE_CONTROL_MESH_CACHE_DROP_MAPPED=1: these written as a default PatchInfo's, the layout kept, so a warm
         // read loses them as the CFM5 record did
         static const bool dropMapped = std::getenv("BRAE_CONTROL_MESH_CACHE_DROP_MAPPED") != nullptr;
@@ -397,6 +396,8 @@ bool PrimitiveMesh::loadBinary(const std::string& path)
             ok = ok && rstr(f, p.transform)
                  && std::fread(&p.rotationAxis, sizeof(p.rotationAxis), 1, f) == 1
                  && std::fread(&p.rotationCentre, sizeof(p.rotationCentre), 1, f) == 1
+                 && std::fread(&p.rotationAngle, sizeof(p.rotationAngle), 1, f) == 1
+                 && std::fread(&p.rotationAngleDefined, sizeof(p.rotationAngleDefined), 1, f) == 1
                  && std::fread(&p.separationVector, sizeof(p.separationVector), 1, f) == 1
                  && std::fread(&p.hasSeparationVector, sizeof(p.hasSeparationVector), 1, f) == 1
                  && rstr(f, p.mappedSampleMode)
@@ -939,6 +940,15 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
         }
         if (pi.type == "cyclicAMI" || pi.type == "cyclicACMI" || pi.type == "cyclicPeriodicAMI")
         {
+            // a rotational pair's own angle, in degrees as written (cyclicAMIPolyPatch.C:704-714 reads it there only)
+            for (const auto& kv : amiKeys)
+            {
+                if (kv.first == "rotationAngle" && pi.transform == "rotational")
+                {
+                    pi.rotationAngle = amiScalar(pi, kv.first, kv.second);
+                    pi.rotationAngleDefined = true;
+                }
+            }
             refuseUnhonouredAmiKeys(pi, amiKeys);
         }
         // `scale` makes the interface's open area a prescribed function of time (TJunctionSwitching

@@ -2746,6 +2746,9 @@ private:
     DeviceBuffer<label>  amgIfAmiSrc_;   // per appended AMI edge: its source face (index into ami_.ifCoeff)
     DeviceBuffer<scalar> amgIfAmiW_;     // per appended AMI edge: its stencil weight
     std::vector<label>   amgIfOwn_, amgIfNbr_;
+    // the hierarchy's inputs but the AMI's: the internal faces and the cyclic edges, kept for buildPressureAmg
+    std::vector<label>   amgIntOwn_, amgIntNei_, amgCycOwn_, amgCycNbr_;
+    std::vector<scalar>  amgIntFw_, amgCycFw_;
     DeviceBuffer<scalar> amgFineUpper_, amgFineLower_;   // [internal faces | interface entries]
     std::vector<std::pair<label, label>> cycRuns_, amiRuns_;
     // DILU for the momentum solves (OF's `preconditioner DILU`). The level schedule depends only on the
@@ -2758,6 +2761,35 @@ private:
     DeviceCellColouring colouring_;
     bool   hasAMI_ = false;                                     // any cyclicAMI interface -> Jacobi-PCG pressure (no AMG)
     bool   amiNonConforming_ = false;                           // ...and a face with >1 partner -> BiCGStab (see below)
+    // the side that does not conform, by name, empty when every side does: the reason p leaves the PCG
+    std::string amiNonConformingPatch_;
+    // THE RUN'S RECORD across an AMI pair (the user's decision of 2026-12-18: the fallback explicit and observable): the
+    // conformity assessments (the start mesh and every AMI rebuild), the p solves by path and how many were left short,
+    // pcorr's Jacobi-PCG solves and their Jacobi-BiCGStab redos. Printed by the destructor.
+    struct AmiRecord
+    {
+        long assessments = 0;
+        long nonConforming = 0;
+        long changes = 0;
+        long pPcg = 0;
+        long pPcgShort = 0;
+        long pBiCGStab = 0;
+        long pBiCGStabShort = 0;
+        long pcorrPcg = 0;
+        long pcorrPcgShort = 0;
+        long pcorrRedone = 0;
+        long pcorrRedoneShort = 0;
+    };
+    AmiRecord amiRecord_;
+    // assesses every AMI pair's conformity (amiSideNonConforming) and sets amiNonConforming_: at start-up with t < 0,
+    // and at every AMI rebuild of a moving mesh with the time, where a change is announced
+    void buildPressureAmg(
+        const std::vector<AMIInterface>& amis,
+        bool mayUseCache);
+    void assessAmiConformity(
+        const std::vector<AMIInterface>& amis,
+        const std::vector<FvPatch>& patches,
+        scalar t);
     DeviceAMI    ami_;                                          // cyclicAMI weighted-stencil coupling (translational path)
     // ami_.phi came from the written phi (the constructor's restore, or setInterfacePatchFlux's), not from fvc::flux(U):
     // revalidateAfterThermo keeps it

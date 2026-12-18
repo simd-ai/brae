@@ -82,6 +82,9 @@ struct DevicePcorrSolver
     // Across one the operator is not self-adjoint, and a solve the AMG-PCG leaves short (amgPcgStalled) is redone
     // from its starting field with Jacobi-BiCGStab, the legacy simpleFoam driver's solver there.
     std::string nonConformingAmi;
+    // ...assessed again at every solve on the patches it is handed (nonConformingAmiPatch), the AMI as the last rebuild
+    // left it, where the rule is on; false keeps the start mesh's above (the rule off, or its control)
+    bool reassess = false;
 
     // pcorrEqn.solve() on the GPU, whatever its entry names (`asked`, for the notice): the boundary folded as
     // fvMatrix::solveSegregated folds it, then deviceAMGPCG with the entry's stopping controls.

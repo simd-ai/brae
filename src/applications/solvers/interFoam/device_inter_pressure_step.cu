@@ -578,7 +578,9 @@ scalar deviceInterPressureStep(
             perf = deviceAMGPCG(A, amg, b, p_rgh, nf, tolUsed, relTol, maxIter, graph, knobs.checkEvery,
                                 knobs.corrScaling, minIter);
             timedPart.reset();
-            if (mayRedo && amgPcgStalled(perf, tolUsed, relTol, maxIter))
+            const bool stalled = amgPcgStalled(perf, tolUsed, relTol, maxIter);
+            const bool redo = mayRedo && stalled;
+            if (redo)
             {
                 static bool redoAnnounced = false;
                 if (!redoAnnounced)
@@ -597,9 +599,29 @@ scalar deviceInterPressureStep(
                 }
                 timedPart.emplace("pressure: the Jacobi-BiCGStab redo (a non-conforming AMI)");
                 deviceCopy(p_rgh, start);
-                perf = deviceJacobiBiCGStab(A, b, p_rgh, nf, tolUsed, relTol, maxIter, knobs.checkEvery, minIter);
+                int legs = 0;
+                perf = deviceJacobiBiCGStabTrue(A,
+                                                b,
+                                                p_rgh,
+                                                nf,
+                                                tolUsed,
+                                                relTol,
+                                                maxIter,
+                                                knobs.checkEvery,
+                                                minIter,
+                                                &legs);
                 timedPart.reset();
+                std::printf("  p_rgh: redone with Jacobi-BiCGStab across `%s`: %d iterations, final residual %.9e, "
+                            "recomputed from the matrix %.9e, tolerance %.9e relTol %g, %d leg(s)\n",
+                            in.nonConformingAmi.c_str(),
+                            perf.nIterations,
+                            static_cast<double>(perf.finalResidual),
+                            static_cast<double>(deviceTrueResidual(A, b, p_rgh, nf)),
+                            static_cast<double>(tolUsed),
+                            static_cast<double>(relTol),
+                            legs);
             }
+            amiPressurePathRecord(0, stalled, redo, redo && solveMissed(perf, tolUsed, relTol));
         }
         else if (gamg)
         {
@@ -817,6 +839,69 @@ scalar deviceInterPressureStep(
     }
 
     return perf.finalResidual;
+}
+
+scalar deviceTrueResidual(
+    const DeviceLduView& A,
+    const DeviceBuffer<scalar>& b,
+    const DeviceBuffer<scalar>& psi,
+    scalar normFactor)
+{
+    DeviceBuffer<scalar> Ax(b.size());
+    DeviceBuffer<scalar> r(b.size());
+    deviceAmul(A, psi, Ax, /*onField=*/true);
+    deviceCopy(r, b);
+    deviceAxpy(-1.0, Ax, r);
+    return deviceSumMag(r)/normFactor;
+}
+
+AmiPressurePaths& amiPressurePaths()
+{
+    static AmiPressurePaths paths;
+    return paths;
+}
+
+void amiPressurePathRecord(
+    int which,
+    bool stalled,
+    bool redone,
+    bool redoStalled)
+{
+    AmiPressurePaths& r = amiPressurePaths();
+    if (redone)
+    {
+        ++r.redone[which];
+        if (redoStalled) ++r.redoneShort[which];
+    }
+    else if (stalled)
+    {
+        ++r.amgPcgShortConforming[which];
+    }
+    else
+    {
+        ++r.amgPcgConverged[which];
+    }
+}
+
+void amiPressurePathsReport()
+{
+    const AmiPressurePaths& r = amiPressurePaths();
+    std::printf("AMI pressure paths over the run: conformity assessed %ld times (the start mesh and every AMI rebuild), "
+                "a side not conforming at %ld, changed at %ld\n",
+                r.assessments,
+                r.nonConforming,
+                r.changes);
+    const char* names[2] = {"p_rgh", "pcorr"};
+    for (int k = 0; k < 2; ++k)
+    {
+        std::printf("  %s: %ld AMG-PCG converged; %ld left short with every AMI side conforming (stands); %ld left "
+                    "short across a non-conforming side and redone with Jacobi-BiCGStab, %ld of them short again\n",
+                    names[k],
+                    r.amgPcgConverged[k],
+                    r.amgPcgShortConforming[k],
+                    r.redone[k],
+                    r.redoneShort[k]);
+    }
 }
 
 const AmgPcgKnobs& amgPcgKnobs()

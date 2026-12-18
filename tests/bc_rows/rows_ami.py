@@ -30,10 +30,11 @@ and brae with the key against OpenFOAM without, in simpleFoam / pimpleFoam / rho
                              topology change (cyclicAMIPolyPatchTopologyChange.C), which a static mesh never runs
 The others do not move OpenFOAM on a flat interface (the normal distance between the sides' faces is zero, their normals
 parallel, their quads planar; restartUncoveredSourceFace acts only where the advancing front leaves a face uncovered;
-rotationAngle on a rotational pair, which no fixture here has), and on the release brae ran each to the end.
+rotationAngle on a rotational pair, which the shifted cut is not), and on the release brae ran each to the end.
 
 Now every one is refused at the mesh read by name (PrimitiveMesh::readBoundary, refuseUnhonouredAmiKeys) at any value but
-its default, on every solver: this row's REFUSAL arms. Its control arm, `defaults`, writes every key at its default
+its default, on every solver: this row's REFUSAL arms. rotationAngle is the exception: a rotational pair's transform is
+now built as OpenFOAM builds it (below, the row cyclicAMI-rotational), from that angle when the pair gives one. Its control arm, `defaults`, writes every key at its default
 into the boundary file (the alias partialFaceAreaWeightAMI, flipNormals true overruled by reverseTarget false, the
 createAMIFaces sizes without it, a rotationAngle on an untransformed pair, an empty surface) and gates brae against
 OpenFOAM on it, the wrong form AMIMethod nearestFaceAMI.
@@ -44,6 +45,7 @@ so the pair's two end faces are covered in part: ami_a's top face half, ami_b's 
 overlap, so OpenFOAM's default (requireMatch true) runs it. The cyclicACMI and cyclicPeriodicAMI arms take rows_coupled's
 own meshes.
 """
+import math
 import re
 
 import fixtures
@@ -153,10 +155,7 @@ def b_ami_keys(fx, base):
     arms[10]['refused'] = r"AMI patch 'ami_a' \(cyclicAMI\) sets `surface searchableCylinder`"
     # createAMIFaces is the key refused, its sizes beside it
     arms[11]['refused'] = r"AMI patch 'ami_a' \(cyclicAMI\) sets `createAMIFaces true`"
-    # a rotational pair's own angle: the pair made rotational about the z axis through the cut's centre
-    rot = set_keys(('ami_a', 'ami_b'), (('transform', 'rotational'), ('rotationAxis', '(0 0 1)'),
-                                        ('rotationCentre', '(1 0.25 0)'), ('rotationAngle', '30')))
-    arms.append(refusal(base, 'rotationAngle', (('rotationAngle', '30'),), edit=rot))
+    # (a rotational pair's rotationAngle is honoured: the row cyclicAMI-rotational gates it)
     # the other AMI pairs: a cyclicACMI's method, a cyclicPeriodicAMI's low-weight correction
     built = rows_coupled.b_cyclic_acmi(fx, base)
     acmi = (built[0] if isinstance(built, tuple) else built)[0]
@@ -177,6 +176,94 @@ def b_ami_keys(fx, base):
     return arms + [control]
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# a rotational cyclicAMI pair: the transform OpenFOAM builds for it
+#
+# OpenFOAM builds a rotational pair's rotation from the dictionary's rotationAngle when it gives one, and otherwise from
+# the frames of the two sides' faces furthest from the axis (cyclicAMIPolyPatch::calcTransforms, cyclicAMIPolyPatch.C:76-240).
+# brae took the angle between the two sides' first faces about the axis. The three agree where the sides are faceted
+# alike (the `matched` arm); on the graded sector below they do not: about the first faces 19.8899 degrees, about the
+# faces furthest from the axis 19.9837, and 20 from `rotationAngle 20`. MEASURED on the release build (Arrhenius job
+# 6893240), brae against OpenFOAM after 20 steps, simpleFoam / pimpleFoam / rhoSimpleFoam:
+#   matched         9.950e-12 / 1.546e-11 / 2.059e-12
+#   graded          6.184e-03 / 2.462e-03 / 3.659e-03
+#   rotationAngle   7.264e-03 / 2.890e-03 / 4.298e-03
+# and OpenFOAM's simpleFoam on the graded sector, run on brae's angle (each side's rotationAngle the first faces' signed
+# angle), was 6.184e-03 from OpenFOAM on its own and 7.264e-03 from OpenFOAM on `rotationAngle 20`: brae's two figures,
+# so the angle was the whole of it. With OpenFOAM's rule (ami_interface.cuh, openfoamRotationalAmiForwardT; Arrhenius
+# job 6893672): matched 9.791e-12 / 1.057e-11 / 1.912e-12, graded 6.053e-11 / 3.725e-11 / 2.445e-12, rotationAngle
+# 4.487e-11 / 3.417e-12 / 9.294e-13, each restarted at step 10 within the same; under its control
+# BRAE_CONTROL_AMI_FIRST_FACE_ANGLE=1 the graded and rotationAngle arms read the release's figures again (job 6893673).
+
+# the sector: about the z axis through the origin, its two sides the same straight line turned by SECTOR degrees, the line
+# from radius R_IN on the x axis to radius R_OUT at SLANT degrees (a side that is not a radius, so a face's azimuth depends
+# on where along the side it sits)
+SECTOR = 20.0
+SLANT = 10.0
+R_IN = 1.0
+R_OUT = 3.0
+
+
+def sector_mesh(types, graded, slant=SLANT):
+    """the fixture's block (fixtures.block_mesh, its patch names and faces) bent into the sector: x along the side, y
+    across the sector, the bottom the side at azimuth 0 and the top the same side turned by SECTOR degrees. `graded`: the
+    top's x-edges graded rows_coupled.GRADING and the bottom's uniform, so the two sides are faceted differently and no
+    face of one sits where a face of the other does"""
+    text = fixtures.block_mesh(types)
+    s = math.radians(slant)
+    a = math.radians(SECTOR)
+    turn = lambda p: (p[0] * math.cos(a) - p[1] * math.sin(a), p[0] * math.sin(a) + p[1] * math.cos(a))
+    p0 = (R_IN, 0.0)
+    p1 = (R_OUT * math.cos(s), R_OUT * math.sin(s))
+    corners = []
+    for z in (0.0, fixtures.D):
+        for x, y in (p0, p1, turn(p1), turn(p0)):
+            corners.append((x, y, z))
+    old = [(0, 0, 0), (fixtures.L, 0, 0), (fixtures.L, fixtures.H, 0), (0, fixtures.H, 0),
+           (0, 0, fixtures.D), (fixtures.L, 0, fixtures.D), (fixtures.L, fixtures.H, fixtures.D), (0, fixtures.H, fixtures.D)]
+    for o, c in zip(old, corners):
+        was = '    (%r %r %r)' % o
+        if text.count(was) != 1:
+            raise SystemExit('rows_ami: the fixture channel no longer has the corner %s' % was)
+        text = text.replace(was, '    (%r %r %r)' % c)
+    if graded:
+        edges = (1, rows_coupled.GRADING, rows_coupled.GRADING, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+        old = 'simpleGrading (1 1 1)'
+        if text.count(old) != 1:
+            raise SystemExit('rows_ami: the fixture channel no longer carries `%s`' % old)
+        text = text.replace(old, 'edgeGrading (%s)' % ' '.join('%r' % g for g in edges))
+    return text
+
+
+def rotational_types(extra=''):
+    tail = ('; ' + extra) if extra else ''
+    pair = 'cyclicAMI; neighbourPatch %s; transform rotational; rotationAxis (0 0 1); rotationCentre (0 0 0)%s'
+    return {'top': pair % ('bottom', tail), 'bottom': pair % ('top', tail)}
+
+
+def b_ami_rotational(fx, base):
+    """the channel bent into a 20 degree sector about the z axis, its top and bottom a rotational cyclicAMI pair the flow
+    crosses (the sides slant, so the outward flow from the inner radius crosses them). Three arms: `matched` (both sides
+    faceted alike, face i of one the other's face i turned by the sector), `graded` (the top's faces graded, so the sides'
+    first faces and their faces furthest from the axis sit at different places along the side) and `rotationAngle` (the
+    graded pair with the dictionary's own angle). Wrong: the pair cut, each side a slip"""
+    a, b2 = 'top', 'bottom'
+    typ = 'cyclicAMI'
+    e = rows.constraint(base, a, typ) + rows.constraint(base, b2, typ)
+    w = rows.open_patch(base, fx, a, 'type slip;') + rows.open_patch(base, fx, b2, 'type slip;')
+    wrong_types = {a: 'patch', b2: 'patch'}
+    arms = []
+    for name, graded, extra in (('matched', False, ''), ('graded', True, ''),
+                                ('rotationAngle', True, 'rotationAngle %r' % SECTOR)):
+        types = rotational_types(extra)
+        arm = rows.arm(name, 'U', a, e, w, types, wrong_types)
+        arm['system'] = {'blockMeshDict': sector_mesh(types, graded)}
+        arm['wrong_system'] = {'blockMeshDict': sector_mesh(rows_coupled.with_types(types, wrong_types), graded)}
+        arms.append(arm)
+    return arms
+
+
 TYPES = {
     'cyclicAMI-amiKeys': ('lam', b_ami_keys, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'cyclicAMI-rotational': ('lam', b_ami_rotational, 'simpleFoam pimpleFoam rhoSimpleFoam', True),
 }

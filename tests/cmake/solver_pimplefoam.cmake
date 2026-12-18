@@ -484,6 +484,13 @@ set_tests_properties(pimple_rotational_pair_gradient_vs_openfoam PROPERTIES SKIP
 
 # A translational cyclicAMI, its separationVector read: a channel graded differently at its inlet and outlet, every entry of p
 # and U (the AMI patches' own included) against OpenFOAM over three steps; the control (the centroid difference) is refused.
+# A cyclicAMI pair whose conformity changes during the run (a rotor annulus turning inside a stator, faceted alike): the
+# pressure's path assessed at every AMI rebuild, p by Jacobi-BiCGStab once a side stops conforming, pcorr's Jacobi-PCG left
+# short there redone by it; the run's record, every true residual below tolerance, U p phi at every write, the flux through
+# the pair and a restart against OpenFOAM (PBiCGStab), and the start's assessment kept as the control.
+add_test(NAME pimple_ami_conformity_changes_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_conformity_changes_vs_openfoam.sh)
+set_tests_properties(pimple_ami_conformity_changes_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 add_test(NAME pimple_ami_translational_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_translational_vs_openfoam.sh)
 set_tests_properties(pimple_ami_translational_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

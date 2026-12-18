@@ -124,6 +124,43 @@ void scatterCellsK(
         f[cells[i]] = v[i];
     }
 }
+
+// |b - A psi| summed over the cells, over the norm factor: a solve's TRUE final residual, recomputed from the matrix it
+// was handed (deviceJacobiBiCGStab reports its recurrence's), as interFoam's deviceTrueResidual
+scalar amiTrueResidual(
+    const DeviceLduView& A,
+    const DeviceBuffer<scalar>& b,
+    const DeviceBuffer<scalar>& psi,
+    scalar normFactor)
+{
+    DeviceBuffer<scalar> Ax(b.size());
+    DeviceBuffer<scalar> r(b.size());
+    deviceAmul(A, psi, Ax, /*onField=*/true);
+    deviceCopy(r, b);
+    deviceAxpy(-1.0, Ax, r);
+    return deviceSumMag(r)/normFactor;
+}
+
+// the solve met neither its tolerance nor its relTol, however it stopped
+bool solveMissed(
+    const DeviceSolverPerf& perf,
+    scalar tol,
+    scalar relTol)
+{
+    return !(perf.finalResidual < tol || (relTol > scalar(0) && perf.finalResidual < relTol*perf.initialResidual));
+}
+
+// the solve met neither its tolerance nor its relTol and used every iteration it was allowed
+bool solveLeftShort(
+    const DeviceSolverPerf& perf,
+    scalar tol,
+    scalar relTol,
+    int maxIter)
+{
+    const bool converged = perf.finalResidual < tol
+                        || (relTol > scalar(0) && perf.finalResidual < relTol*perf.initialResidual);
+    return !converged && perf.nIterations >= maxIter;
+}
 } // namespace
 
 void deviceScatterCells(
@@ -607,15 +644,13 @@ SimplecSnGrad simplecSnGrad(
         // cap with the residual GROWING (1.00 -> 1.32) where OF's GAMG converged in 12. Same failure and
         // same remedy as the transonic pressure matrix below.
         // The test is amiSideNonConforming (cyclic_interface.cuh), the one interFoam's device loop reads too.
-        for (const AMIInterface& a : amis)
-        {
-            if (amiSideNonConforming(a.ownCell.size(), a.nbrCell.size()))
-            {
-                amiNonConforming_ = true;
-                break;
-            }
-        }
-        if (std::getenv("BRAE_AMI_PCG")) amiNonConforming_ = false;   // attribution escape hatch
+        // It is assessed here, on the start mesh, and again at every AMI rebuild of a moving mesh (pimpleStep's 1b): a
+        // pair that conforms as meshed stops conforming once a side turns, and the pressure must then leave the CG it
+        // was assessed for -- the user's decision of 2026-12-18 (assessAmiConformity). MEASURED (Arrhenius 6894251, the
+        // release, which assessed it once): a rotor annulus faceted as its stator, conforming as meshed and turned 4
+        // degrees a step -- the AMG-PCG on the turned pair ran its 5,000 iterations to a residual of 3.4e+14 in the first
+        // step and the run stopped at 0.02 (tests/pimple_ami_conformity_changes_vs_openfoam.sh).
+        assessAmiConformity(amis, fvp, -1);
         if (hasCyclic_ || hasAMI_) ctl_.useGraph = false;   // V-cycle graph replay not interface-safe; minor perf only.
         // A leastSquares gradient of the step beside a coupled interface: no least-squares fit here carries a cyclic,
         // cyclicAMI or cyclicACMI face (leastSquaresGrad.C:108-119 folds the neighbour in). The drivers refuse it by name
@@ -2713,77 +2748,26 @@ SimplecSnGrad simplecSnGrad(
         // [internal faces | interface entries] and level-0 Galerkin reads them with no extra addressing.
         // nAmgIfEdges_ records how many were added; zero on a mesh without interfaces, which leaves the
         // hierarchy and every existing case bit-identical.
-        nAmgIfEdges_ = 0;
-        amgIfOwn_.clear();
-        amgIfNbr_.clear();
-        if (hasCyclic_ || hasAMI_)
+        // kept for a rebuild of the hierarchy when an AMI pair comes back to conforming (buildPressureAmg)
+        amgIntOwn_ = ownerInt;
+        amgIntNei_ = neiInt;
+        amgIntFw_ = fwAMG;
+        amgCycOwn_.clear();
+        amgCycNbr_.clear();
+        amgCycFw_.clear();
+        for (const CyclicInterface& c : cyclics)
         {
-            const std::vector<AMIInterface> amis = buildAMIInterfaces(m, g, fvp);
-            for (const CyclicInterface& c : cyclics)
-                for (std::size_t i = 0; i < c.faceCells.size(); ++i)
-                {
-                    amgIfOwn_.push_back(c.faceCells[i]);
-                    amgIfNbr_.push_back(c.nbrFaceCells[i]);
-                    // |Sf| of this patch face, the same geometric weight the internal faces carry.
-                    fwAMG.push_back(fvp[c.patch].magSf[i]);
-                }
-            for (const AMIInterface& a : amis)
-                for (std::size_t i = 0; i < a.ownCell.size(); ++i)
-                    for (label k = a.srcOffset[i]; k < a.srcOffset[i+1]; ++k)
-                    {
-                        amgIfOwn_.push_back(a.ownCell[i]);
-                        amgIfNbr_.push_back(a.nbrCell[k]);
-                        fwAMG.push_back(a.magSf[i] * a.weight[k]);   // the AMI weight IS the edge's share
-                    }
+            for (std::size_t i = 0; i < c.faceCells.size(); ++i)
             {
-                std::vector<label>  aSrc;
-                std::vector<scalar> aW;
-                for (const AMIInterface& a : amis)
-                    for (std::size_t i = 0; i < a.ownCell.size(); ++i)
-                        for (label k = a.srcOffset[i]; k < a.srcOffset[i+1]; ++k)
-                        {
-                            aSrc.push_back(static_cast<label>(i));
-                            aW.push_back(a.weight[k]);
-                        }
-                nAmgAmiEdges_ = static_cast<label>(aSrc.size());
-                if (nAmgAmiEdges_) { amgIfAmiSrc_.copyFrom(aSrc); amgIfAmiW_.copyFrom(aW); }
+                amgCycOwn_.push_back(c.faceCells[i]);
+                amgCycNbr_.push_back(c.nbrFaceCells[i]);
+                // |Sf| of this patch face, the same geometric weight the internal faces carry.
+                amgCycFw_.push_back(fvp[c.patch].magSf[i]);
             }
-            ownerInt.insert(ownerInt.end(), amgIfOwn_.begin(), amgIfOwn_.end());
-            neiInt.insert(neiInt.end(), amgIfNbr_.begin(), amgIfNbr_.end());
-            nAmgIfEdges_  = static_cast<label>(amgIfOwn_.size());
-            nAmgCycEdges_ = nAmgIfEdges_ - nAmgAmiEdges_;
-            std::printf("  AMG: %d interface edge(s) agglomerated alongside %d internal faces\n",
-                        (int)nAmgIfEdges_, (int)nIf_);
         }
         ctorMark("pre-AMG");
-        // The hierarchy CACHE keys on the mesh only, so a run that adds interface edges must not reload a
-        // hierarchy built without them (or vice versa). Interface meshes therefore build fresh.
-        // BRAE_AMG_CACHE=0 builds it here and touches no file, read or write (interFoam's switch, the same word).
-        static const bool amgCacheOff = []()
-        {
-            const char* e = std::getenv("BRAE_AMG_CACHE");
-            return e && std::atoi(e) == 0;
-        }();
-        if (nAmgIfEdges_ || amgCacheOff)
-        {
-            amg_ = buildAMG(ownerInt, neiInt, fwAMG, nC_);
-        }
-        else
-        {
-            const std::string dir = ctl_.caseDir + "/constant/polyMesh";
-            AMGCacheRead how = AMGCacheRead::absent;
-            amg_ = buildOrLoadAMG(ownerInt, neiInt, fwAMG, nC_, dir, ctl_.writeCache, nullptr, &how);
-            if (how == AMGCacheRead::loaded)
-                std::printf("  AMG hierarchy: read from the cache in %s (this mesh's, written by this build); "
-                            "BRAE_AMG_CACHE=0 builds it\n", dir.c_str());
-            else if (ctl_.writeCache)
-                std::printf("  AMG hierarchy: built and written to the cache in %s for the next run%s; "
-                            "BRAE_AMG_CACHE=0 writes none\n", dir.c_str(),
-                            how == AMGCacheRead::absent ? "" : " (the file there was another mesh's or build's, or unreadable)");
-        }
-        // ...and with its interface edges in the agglomeration this hierarchy's coarse matrices hold the pair:
-        // the pressure solver must not carry it on the grids a second time (AMGData::pairInCoarseMatrices)
-        amg_.pairInCoarseMatrices = nAmgIfEdges_ > 0;
+        buildPressureAmg(hasAMI_ ? buildAMIInterfaces(m, g, fvp) : std::vector<AMIInterface>(),
+                         /*mayUseCache*/true);
 
         // initial device state.
         {
@@ -9081,13 +9065,56 @@ SimplecSnGrad simplecSnGrad(
                     cudaCheck(cudaGetLastError(), "amgFineCoeff");
                     amgGalerkin(amg_, diagCp_, amgFineUpper_, amgFineLower_);
                 }
+                // across a side that does not conform, held to its TRUE final residual (deviceJacobiBiCGStabTrue)
+                int pLegs = 0;
                 pp = amiNonConforming_
-                   ? deviceJacobiBiCGStab(pvc, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(),
-                                          ctl_.pcgCheckEvery, ctl_.pMinIter())
+                   ? deviceJacobiBiCGStabTrue(pvc,
+                                              bp_,
+                                              dp_,
+                                              nfp,
+                                              ctl_.pTol(),
+                                              ctl_.pRelTol(),
+                                              ctl_.pMaxIter(),
+                                              ctl_.pcgCheckEvery,
+                                              ctl_.pMinIter(),
+                                              &pLegs)
                    : amgHere
                    ? deviceAMGPCG(pvc, amg_, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(),
                                   /*captureVcycle*/false, ctl_.pcgCheckEvery, /*corrScaling*/false, ctl_.pMinIter())
                    : deviceJacobiPCG(pvc, bp_, dp_, nfp, ctl_.pTol(), ctl_.pRelTol(), ctl_.pMaxIter(), ctl_.pMinIter());
+                if (hasAMI_)
+                {
+                    // a BiCGStab is short however it stopped (a breakdown stops it before maxIter); the PCG at maxIter
+                    const bool shortHere = amiNonConforming_
+                                         ? solveMissed(pp,
+                                                       ctl_.pTol(),
+                                                       ctl_.pRelTol())
+                                         : solveLeftShort(pp,
+                                                          ctl_.pTol(),
+                                                          ctl_.pRelTol(),
+                                                          ctl_.pMaxIter());
+                    long& solves = amiNonConforming_ ? amiRecord_.pBiCGStab : amiRecord_.pPcg;
+                    long& shorts = amiNonConforming_ ? amiRecord_.pBiCGStabShort : amiRecord_.pPcgShort;
+                    ++solves;
+                    if (shortHere)
+                    {
+                        ++shorts;
+                    }
+                    // the true residual is a reduction and a host read per solve, so only under the solver diagnostics
+                    static const bool solverDebug = std::getenv("BRAE_SOLVER_DEBUG") != nullptr;
+                    if (solverDebug && amiNonConforming_)
+                    {
+                        std::printf("    p: Jacobi-BiCGStab across `%s`: %d iterations, final residual %.9e, recomputed "
+                                    "from the matrix %.9e, tolerance %.9e relTol %g, %d leg(s)\n",
+                                    amiNonConformingPatch_.c_str(),
+                                    pp.nIterations,
+                                    static_cast<double>(pp.finalResidual),
+                                    static_cast<double>(amiTrueResidual(pvc, bp_, dp_, nfp)),
+                                    static_cast<double>(ctl_.pTol()),
+                                    static_cast<double>(ctl_.pRelTol()),
+                                    pLegs);
+                    }
+                }
             }
             else if (compressible_ && ctl_.transonic)
             {
@@ -9935,6 +9962,14 @@ SimplecSnGrad simplecSnGrad(
             if (phiKeep.size() == ami_.phi.size()) ami_.phi = std::move(phiKeep);
             amiRuns_.clear();
             for (const auto& a : amis) amiRuns_.push_back({a.patch, (label)a.ownCell.size()});
+            const bool wasNonConforming = amiNonConforming_;
+            assessAmiConformity(amis, fvp, time_);
+            static const bool hierarchyOnce = std::getenv("BRAE_CONTROL_AMI_HIERARCHY_ONCE") != nullptr;
+            if (wasNonConforming && !amiNonConforming_ && nAmgIfEdges_ && !hierarchyOnce)
+            {
+                buildPressureAmg(amis,
+                                 /*mayUseCache*/false);
+            }
         }
 
         // 1c. A cyclic pair's geometry. fvMesh::movePoints recomputes every coupled patch's areas, weights and deltas, and a
@@ -10871,14 +10906,75 @@ SimplecSnGrad simplecSnGrad(
                     : deviceLduViewAmi(dm, diagC, pcU, pcL, ami_.n, ami_.ownCell.data(), ami_.off.data(), ami_.nbrCell.data(), ami_.weight.data(), ami_.ifCoeff.data()))
                 : deviceLduView(dm, diagC, pcU, pcL);
             const scalar nf = deviceNormFactor(pv, pcorr, b, ones_);
-            const DeviceSolverPerf r = deviceJacobiPCG(pv,
-                                                       b,
-                                                       pcorr,
-                                                       nf,
-                                                       finalPass ? ctl_.tolPcorrFinal : ctl_.tolPcorr,
-                                                       finalPass ? ctl_.relTolPcorrFinal : ctl_.relTolPcorr,
-                                                       finalPass ? ctl_.maxIterPcorrFinal : ctl_.maxIterPcorr,
-                                                       finalPass ? ctl_.minIterPcorrFinal : ctl_.minIterPcorr);
+            const scalar pcTol = finalPass ? ctl_.tolPcorrFinal : ctl_.tolPcorr;
+            const scalar pcRelTol = finalPass ? ctl_.relTolPcorrFinal : ctl_.relTolPcorr;
+            const int pcMaxIter = finalPass ? ctl_.maxIterPcorrFinal : ctl_.maxIterPcorr;
+            const int pcMinIter = finalPass ? ctl_.minIterPcorrFinal : ctl_.minIterPcorr;
+            // the starting field, for a redo across a pair that does not conform
+            DeviceBuffer<scalar> pcorrStart;
+            if (hasAMI_ && amiNonConforming_)
+            {
+                deviceCopy(pcorrStart, pcorr);
+            }
+            DeviceSolverPerf r = deviceJacobiPCG(pv,
+                                                 b,
+                                                 pcorr,
+                                                 nf,
+                                                 pcTol,
+                                                 pcRelTol,
+                                                 pcMaxIter,
+                                                 pcMinIter);
+            // A Jacobi-PCG left short across an AMI side that does not conform -- an operator that is not self-adjoint,
+            // the constructor's measurement -- is redone from its starting field with Jacobi-BiCGStab, as p is solved
+            // there and as interFoam's device loop redoes its pcorr; a solve that met its stopping test stands, so
+            // every pcorr that converged before converges to the same field. The user's decision of 2026-12-18.
+            // CONTROL BRAE_CONTROL_AMI_PCORR_PCG=1: the Jacobi-PCG's result stands there too, as before.
+            static const bool pcorrPcgStands = std::getenv("BRAE_CONTROL_AMI_PCORR_PCG") != nullptr;
+            if (hasAMI_)
+            {
+                const bool shortHere = solveLeftShort(r,
+                                                      pcTol,
+                                                      pcRelTol,
+                                                      pcMaxIter);
+                ++amiRecord_.pcorrPcg;
+                if (shortHere && amiNonConforming_ && !pcorrPcgStands)
+                {
+                    deviceCopy(pcorr, pcorrStart);
+                    int legs = 0;
+                    r = deviceJacobiBiCGStabTrue(pv,
+                                                 b,
+                                                 pcorr,
+                                                 nf,
+                                                 pcTol,
+                                                 pcRelTol,
+                                                 pcMaxIter,
+                                                 ctl_.pcgCheckEvery,
+                                                 pcMinIter,
+                                                 &legs);
+                    ++amiRecord_.pcorrRedone;
+                    const bool shortAgain = solveMissed(r,
+                                                        pcTol,
+                                                        pcRelTol);
+                    if (shortAgain)
+                    {
+                        ++amiRecord_.pcorrRedoneShort;
+                    }
+                    std::printf("  pcorr: the Jacobi-PCG stopped short across `%s`, which does not conform; redone with "
+                                "Jacobi-BiCGStab: %d iterations, final residual %.9e, recomputed from the matrix %.9e, "
+                                "tolerance %.9e relTol %g, %d leg(s)\n",
+                                amiNonConformingPatch_.c_str(),
+                                r.nIterations,
+                                static_cast<double>(r.finalResidual),
+                                static_cast<double>(amiTrueResidual(pv, b, pcorr, nf)),
+                                static_cast<double>(pcTol),
+                                static_cast<double>(pcRelTol),
+                                legs);
+                }
+                else if (shortHere)
+                {
+                    ++amiRecord_.pcorrPcgShort;
+                }
+            }
             if (pass == 0) pr = r;
 
             if (finalPass)   // OF: phi -= pcorrEqn.flux() on the FINAL non-orthogonal pass only
@@ -16776,8 +16872,174 @@ SimplecSnGrad simplecSnGrad(
     }
 
 
+    void DeviceSimpleSolver::assessAmiConformity(
+        const std::vector<AMIInterface>& amis,
+        const std::vector<FvPatch>& patches,
+        scalar t)
+    {
+        // CONTROL BRAE_CONTROL_AMI_CONFORMITY_ONCE=1: the start mesh's assessment for the whole run, as before
+        static const bool once = std::getenv("BRAE_CONTROL_AMI_CONFORMITY_ONCE") != nullptr;
+        if (t >= scalar(0) && once)
+        {
+            return;
+        }
+        std::string side;
+        for (const AMIInterface& a : amis)
+        {
+            if (amiSideNonConforming(a.ownCell.size(), a.nbrCell.size()))
+            {
+                side = patches[a.patch].name;
+                break;
+            }
+        }
+        // the attribution escape hatch: the PCG whatever the pair
+        if (std::getenv("BRAE_AMI_PCG"))
+        {
+            side.clear();
+        }
+        ++amiRecord_.assessments;
+        if (!side.empty())
+        {
+            ++amiRecord_.nonConforming;
+        }
+        const bool was = amiNonConforming_;
+        const std::string wasSide = amiNonConformingPatch_;
+        amiNonConforming_ = !side.empty();
+        amiNonConformingPatch_ = side;
+        const std::string now = side.empty()
+                              ? std::string("every side conforms: p by the PCG")
+                              : "`" + side + "` does not conform: p by Jacobi-BiCGStab, pcorr's PCG redone by it if left short";
+        if (t < scalar(0))
+        {
+            if (!amis.empty())
+            {
+                std::printf("  p across the AMI pair: conformity assessed on the start mesh and at every AMI rebuild: %s\n",
+                            now.c_str());
+            }
+            return;
+        }
+        if (was != amiNonConforming_)
+        {
+            ++amiRecord_.changes;
+            if (amiRecord_.changes <= 10)
+            {
+                std::printf("  AMI conformity changed at time %.9g: %s (it was: %s)\n",
+                            static_cast<double>(t),
+                            now.c_str(),
+                            was ? ("`" + wasSide + "` did not conform").c_str() : "every side conformed");
+            }
+        }
+    }
+
+
+    // The pressure hierarchy: the internal faces and, appended after them, the coupled pair's edges -- a cyclic's
+    // faces and an AMI's stencil entries, its weights folded in -- as the constructor's comment above has it. Built
+    // once, at construction, and again when an AMI pair comes back to conforming (moveMesh, 1b): the AMG-PCG runs only
+    // on a conforming pair, and a hierarchy agglomerated from another stencil is no preconditioner for it. MEASURED
+    // (Arrhenius 6895627, tests/pimple_ami_conformity_changes_vs_openfoam.sh): restarted at 0.1, where the pair does not
+    // conform, the hierarchy took that stencil's two entries a face; at 0.15, where the pair conforms again, the
+    // AMG-PCG ran its 5,000 iterations to 3.8e-02 where the uninterrupted run's, on the start's conforming hierarchy,
+    // converged in 93, and the restart ended 3.2e-03 from OpenFOAM; rebuilt here, 4.4e-10 (Arrhenius 6895711).
+    // CONTROL BRAE_CONTROL_AMI_HIERARCHY_ONCE=1: the constructor's hierarchy for the whole run, as before.
+    void DeviceSimpleSolver::buildPressureAmg(
+        const std::vector<AMIInterface>& amis,
+        bool mayUseCache)
+    {
+        std::vector<label> ownerInt(amgIntOwn_);
+        std::vector<label> neiInt(amgIntNei_);
+        std::vector<scalar> fwAMG(amgIntFw_);
+        nAmgIfEdges_ = 0;
+        amgIfOwn_.clear();
+        amgIfNbr_.clear();
+        if (hasCyclic_ || hasAMI_)
+        {
+            amgIfOwn_ = amgCycOwn_;
+            amgIfNbr_ = amgCycNbr_;
+            fwAMG.insert(fwAMG.end(), amgCycFw_.begin(), amgCycFw_.end());
+            for (const AMIInterface& a : amis)
+                for (std::size_t i = 0; i < a.ownCell.size(); ++i)
+                    for (label k = a.srcOffset[i]; k < a.srcOffset[i+1]; ++k)
+                    {
+                        amgIfOwn_.push_back(a.ownCell[i]);
+                        amgIfNbr_.push_back(a.nbrCell[k]);
+                        fwAMG.push_back(a.magSf[i] * a.weight[k]);   // the AMI weight IS the edge's share
+                    }
+            {
+                std::vector<label>  aSrc;
+                std::vector<scalar> aW;
+                for (const AMIInterface& a : amis)
+                    for (std::size_t i = 0; i < a.ownCell.size(); ++i)
+                        for (label k = a.srcOffset[i]; k < a.srcOffset[i+1]; ++k)
+                        {
+                            aSrc.push_back(static_cast<label>(i));
+                            aW.push_back(a.weight[k]);
+                        }
+                nAmgAmiEdges_ = static_cast<label>(aSrc.size());
+                if (nAmgAmiEdges_) { amgIfAmiSrc_.copyFrom(aSrc); amgIfAmiW_.copyFrom(aW); }
+            }
+            ownerInt.insert(ownerInt.end(), amgIfOwn_.begin(), amgIfOwn_.end());
+            neiInt.insert(neiInt.end(), amgIfNbr_.begin(), amgIfNbr_.end());
+            nAmgIfEdges_  = static_cast<label>(amgIfOwn_.size());
+            nAmgCycEdges_ = nAmgIfEdges_ - nAmgAmiEdges_;
+            std::printf("  AMG: %d interface edge(s) agglomerated alongside %d internal faces\n",
+                        (int)nAmgIfEdges_, (int)nIf_);
+        }
+        // The hierarchy CACHE keys on the mesh only, so a run that adds interface edges must not reload a
+        // hierarchy built without them (or vice versa). Interface meshes therefore build fresh.
+        // BRAE_AMG_CACHE=0 builds it here and touches no file, read or write (interFoam's switch, the same word).
+        static const bool amgCacheOff = []()
+        {
+            const char* e = std::getenv("BRAE_AMG_CACHE");
+            return e && std::atoi(e) == 0;
+        }();
+        if (nAmgIfEdges_ || amgCacheOff || !mayUseCache)
+        {
+            amg_ = buildAMG(ownerInt, neiInt, fwAMG, nC_);
+        }
+        else
+        {
+            const std::string dir = ctl_.caseDir + "/constant/polyMesh";
+            AMGCacheRead how = AMGCacheRead::absent;
+            amg_ = buildOrLoadAMG(ownerInt, neiInt, fwAMG, nC_, dir, ctl_.writeCache, nullptr, &how);
+            if (how == AMGCacheRead::loaded)
+                std::printf("  AMG hierarchy: read from the cache in %s (this mesh's, written by this build); "
+                            "BRAE_AMG_CACHE=0 builds it\n", dir.c_str());
+            else if (ctl_.writeCache)
+                std::printf("  AMG hierarchy: built and written to the cache in %s for the next run%s; "
+                            "BRAE_AMG_CACHE=0 writes none\n", dir.c_str(),
+                            how == AMGCacheRead::absent ? "" : " (the file there was another mesh's or build's, or unreadable)");
+        }
+        // ...and with its interface edges in the agglomeration this hierarchy's coarse matrices hold the pair:
+        // the pressure solver must not carry it on the grids a second time (AMGData::pairInCoarseMatrices)
+        amg_.pairInCoarseMatrices = nAmgIfEdges_ > 0;
+    }
+
+
     DeviceSimpleSolver::~DeviceSimpleSolver()
     {
+        // the run's record across an AMI pair, explicit as the user's decision of 2026-12-18 asks
+        if (hasAMI_)
+        {
+            const AmiRecord& r = amiRecord_;
+            std::printf("AMI pressure paths over the run: conformity assessed %ld times (the start mesh and every AMI "
+                        "rebuild), a side not conforming at %ld, changed at %ld\n",
+                        r.assessments,
+                        r.nonConforming,
+                        r.changes);
+            std::printf("  p: %ld by the PCG with every side conforming, %ld of them left short; %ld by Jacobi-BiCGStab "
+                        "across a non-conforming side, %ld of them left short\n",
+                        r.pPcg,
+                        r.pPcgShort,
+                        r.pBiCGStab,
+                        r.pBiCGStabShort);
+            std::printf("  pcorr: %ld by Jacobi-PCG; %ld left short with every side conforming or under the control "
+                        "(stands); %ld left short across a non-conforming side and redone with Jacobi-BiCGStab, %ld of "
+                        "them short again\n",
+                        r.pcorrPcg,
+                        r.pcorrPcgShort,
+                        r.pcorrRedone,
+                        r.pcorrRedoneShort);
+        }
         // Every buffer this object owns goes back to the device pool here, and the pool reissues a
         // freed block to the next same-size request -- so the next solver can receive these very
         // addresses. Captured CUDA graphs key on pointers and would see nothing change; the generation
