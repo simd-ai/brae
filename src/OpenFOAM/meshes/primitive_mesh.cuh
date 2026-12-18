@@ -41,6 +41,13 @@ struct PatchInfo
     std::string transform;       // cyclic: "translational" / "rotational" / "unknown"
     vector      rotationAxis{0, 0, 1};    // cyclic rotational: axis direction
     vector      rotationCentre{0, 0, 0};  // cyclic rotational: a point on the axis
+    // a rotational AMI pair's rotationAngle in degrees as the file gives it (cyclicAMIPolyPatch.C:704-714 reads it on a
+    // rotational pair only); rotationAngleDefined says it was given, and the transform is then built from it
+    scalar      rotationAngle = 0;
+    bool        rotationAngleDefined = false;
+    // faceAreaWeightAMI's restartUncoveredSourceFace (faceAreaWeightAMI.C:597-600, default true): false leaves a face
+    // the advancing front covered under 95% as it is (faceAreaWeightAMI.C:687)
+    bool        amiRestartUncovered = true;
     // cyclicAMI translational: the dictionary's separationVector (cyclicAMIPolyPatch.C:733-735 reads it, MUST_READ), which
     // transformPosition subtracts from the neighbour's points; hasSeparationVector says it was given
     vector      separationVector{0, 0, 0};

@@ -73,10 +73,16 @@ void checkBoundaryEntry(
         {
             continue;
         }
-        // advancingFrontAMI's walk: whether an uncovered source face restarts the front. brae evaluates
-        // every pair and refuses an uncovered face outright, so the value changes nothing it computes.
+        // faceAreaWeightAMI's search again of a face its front covered in part (faceAreaWeightAMI.C:599): the
+        // default true, which OpenFOAM writes back, is what the walk here does. The mesh reader now carries `false`
+        // to the device drivers' weights (PatchInfo::amiRestartUncovered); this walk does not take it
         if (key == "restartUncoveredSourceFace")
         {
+            if (value == "false" || value == "no" || value == "off" || value == "0")
+            {
+                refuse("OpenFOAM then leaves a face its advancing front covered in part as it is "
+                       "(faceAreaWeightAMI.C:687); this walk searches such a face again, as the default does.");
+            }
             continue;
         }
         if (key == "transform")

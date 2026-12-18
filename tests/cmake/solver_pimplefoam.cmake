@@ -438,6 +438,13 @@ add_test(NAME pimple_ami_coupling_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}
 set_tests_properties(pimple_ami_coupling_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# NOT REGISTERED WHILE RED: tests/pimple_ami_fan_shipped_vs_openfoam.sh, rotatingFanInRoom as shipped (U, k and omega by
+# the case's smoothSolver symGaussSeidel across the AMI, nine steps, the first five judged). k, omega and nut pass
+# (3.78e-05, within 3.86e-04); p and U are 2.39e-04 against 2.08e-04, each bound twice OpenFOAM's own largest spread
+# (Arrhenius 6896514, 6896794), the worst p on the desk patch at the second write, where brae's p is Jacobi-BiCGStab
+# across the non-conforming AMI1. Localised to the p solves' stopping point: solved tight in both codes, 6.1e-10
+# (Arrhenius 6897463). Register it here once it is within its bound.
+
 # The LES width and vanDriest's wall distance recomputed on a moving mesh: movingCone under Smagorinsky with vanDriest and
 # with cubeRootVol deltaCoeff 2, every entry of U, p, phi and nut over six steps against OpenFOAM, a control on each.
 add_test(NAME pimple_les_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_les_moving_vs_openfoam.sh)
@@ -484,6 +491,13 @@ set_tests_properties(pimple_rotational_pair_gradient_vs_openfoam PROPERTIES SKIP
 
 # A translational cyclicAMI, its separationVector read: a channel graded differently at its inlet and outlet, every entry of p
 # and U (the AMI patches' own included) against OpenFOAM over three steps; the control (the centroid difference) is refused.
+# A cyclicAMI pair whose conformity changes during the run (a rotor annulus turning inside a stator, faceted alike): the
+# pressure's path assessed at every AMI rebuild, p by Jacobi-BiCGStab once a side stops conforming, pcorr's Jacobi-PCG left
+# short there redone by it; the run's record, every true residual below tolerance, U p phi at every write, the flux through
+# the pair and a restart against OpenFOAM (PBiCGStab), and the start's assessment kept as the control.
+add_test(NAME pimple_ami_conformity_changes_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_conformity_changes_vs_openfoam.sh)
+set_tests_properties(pimple_ami_conformity_changes_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 add_test(NAME pimple_ami_translational_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_translational_vs_openfoam.sh)
 set_tests_properties(pimple_ami_translational_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

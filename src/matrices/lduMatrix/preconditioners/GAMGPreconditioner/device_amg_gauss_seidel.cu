@@ -1026,7 +1026,8 @@ void deviceSymGaussSeidelFused(
     }
 #ifdef BRAE_HAS_GS_DEVICE
     static const bool hostLoop = std::getenv("BRAE_GS_HOST_LOOP") != nullptr;
-    if (shared && !hostLoop && !optIn)
+    // the graphed fused loop does not carry a coupled pair: the per-component loop below does
+    if (shared && !hostLoop && !optIn && comps[0].A->nCyc == 0 && comps[0].A->nAmi == 0)
     {
         static bool announced = false;
         if (!announced)
@@ -1111,9 +1112,12 @@ scalar deviceSymGaussSeidel(
     // sweep takes the host loop.
     const int  sweepsPer = (nSweeps > 1) ? nSweeps : 1;
     const bool batched   = sweepsPer > 1;
+    // a coupled pair (cyclic, cyclicAMI): the FP32 and Jacobi opt-ins and the graphed loop do not carry it, the host
+    // smoother and the loop at the end do (gsInterfaceRhs)
+    const bool coupled = A.nCyc > 0 || A.nAmi > 0;
     // BRAE_TURB_FP32: solve in FP32 (half the bytes on the BW-bound sweeps; loose turbulence tol >> FP32 eps).
     static const bool turbF32 = std::getenv("BRAE_TURB_FP32") != nullptr;
-    if (turbF32 && !floored && !batched && symmetric)
+    if (turbF32 && !floored && !batched && symmetric && !coupled)
     {
         scalar r = deviceSymGaussSeidelF32(A, b, psi, normFactor, tol, relTol, maxIter);
         if (perf) *perf = {r, r, 1};
@@ -1122,7 +1126,7 @@ scalar deviceSymGaussSeidel(
     // BRAE_TURB_JACOBI: weighted-Jacobi solve (fully parallel, no colour sync). Experiment only -- Jacobi needs ~2x
     // the sweeps -> ~2x the bandwidth on this BW-bound path, so it is slower than the graphed GS. Same stop test as GS.
     static const bool turbJac = std::getenv("BRAE_TURB_JACOBI") != nullptr;
-    if (turbJac && !floored && !batched && symmetric)
+    if (turbJac && !floored && !batched && symmetric && !coupled)
     {
         DeviceBuffer<scalar> Ax, r;
         deviceAmul(A, psi, Ax);
@@ -1166,7 +1170,7 @@ scalar deviceSymGaussSeidel(
     }
 #ifdef BRAE_HAS_GS_DEVICE
     static const bool hostLoop = std::getenv("BRAE_GS_HOST_LOOP") != nullptr;
-    if (!hostLoop)
+    if (!hostLoop && !coupled)
     {
         DeviceSolverPerf p;
         static thread_local auto& dNf = *new DeviceBuffer<scalar>(1);
@@ -1200,12 +1204,39 @@ scalar deviceSymGaussSeidel(
     // (n < maxIter && !converged) || n < minIter -- minIter outranks maxIter.
     int sweeps = 0;
     scalar finalRes = initRes;
+    // the pair's own terms off the operator the sweep walks: its off-diagonal goes to the right-hand side
+    DeviceLduView Ainternal = A;
+    Ainternal.nCyc = 0;
+    Ainternal.nAmi = 0;
+    DeviceBuffer<scalar> bPrime;
+    DeviceBuffer<scalar> Aint;
     for (;;)
     {
         // OpenFOAM's own sweep, level-scheduled: forward then reverse in strict cell-index order.
         // This used to be two multicolour half-sweeps, which is a DIFFERENT smoother wearing the same
         // name -- see device_sym_gauss_seidel.cuh, and tests/gs_ladder for the 1.36x-to-6.88x it cost.
-        for (int s = 0; s < sweepsPer; ++s) deviceSymGaussSeidelSweepExact(A, b, psi, lv, symmetric, &lc, &cc);
+        for (int s = 0; s < sweepsPer; ++s)
+        {
+            if (!coupled)
+            {
+                deviceSymGaussSeidelSweepExact(A, b, psi, lv, symmetric, &lc, &cc);
+                continue;
+            }
+            // A COUPLED PAIR, as OpenFOAM's sweep carries it: at the top of every sweep bPrime = source and the
+            // interface's contribution on psi as it stands is moved into it, the pair "treated as an effective jacobi
+            // interface" (symGaussSeidelSmoother.C:116-132; GaussSeidelSmoother.C:117-143), and the walk solves the
+            // internal faces against bPrime. A_interface is the full product less the internal one, on the field
+            // itself (a jump pair subtracts its jump there, as hostSweep does). brae took Jacobi-BiCGStab on such a
+            // mesh where the case named this smoother (rotatingFanInRoom: omega 7% off OpenFOAM's after one step in the
+            // cells along AMI2, Arrhenius 6895528) -- the user's decision of 2026-12-18.
+            deviceAmul(A, psi, Ax, /*onField*/true);
+            deviceAmul(Ainternal, psi, Aint);
+            deviceCopy(bPrime, b);
+            deviceAxpy(-1.0, Ax, bPrime);
+            deviceAxpy(1.0, Aint, bPrime);
+            gsLevelCellsRefresh(Ainternal, bPrime, lv, cc);
+            deviceSymGaussSeidelSweepExact(Ainternal, bPrime, psi, lv, symmetric, &lc, &cc);
+        }
         sweeps += sweepsPer;
         if (deviceResidualAsAmul())
         {
@@ -1340,7 +1371,8 @@ scalar deviceSymGaussSeidel(
         return p.initialResidual;
     }
 #ifdef BRAE_HAS_GS_DEVICE
-    if (!optIn && !hostLoopArm)
+    // the graphed loop does not carry a coupled pair; the loop the call below ends in does
+    if (!optIn && !hostLoopArm && A.nCyc == 0 && A.nAmi == 0)
     {
         DeviceSolverPerf p;
         deviceSymGaussSeidelGraph(A, b, psi, dNormFactor, tol, relTol, maxIter, minIter, sweepsPer, symmetric, p);

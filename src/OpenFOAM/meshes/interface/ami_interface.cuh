@@ -500,6 +500,125 @@ inline cpu::ami::Weights periodicAMIWeights(
     return W;
 }
 
+// A face's area normal as OpenFOAM's face::areaNormal sums it (face.C:576-630): a triangle's directly, any other face's
+// triangles about the mean of its points, the mean point last in each.
+inline vector openfoamFaceAreaNormal(
+    const PrimitiveMesh& m,
+    label f)
+{
+    const std::vector<vector>& p = m.points();
+    const label b = m.faceOffsets()[f];
+    const label n = m.faceOffsets()[f + 1] - b;
+    auto pt = [&](label k) -> const vector&
+    {
+        return p[static_cast<std::size_t>(m.faceVerts()[b + k])];
+    };
+    // triPointRef::areaNormal, triangleI.H:175-183
+    auto tri = [](const vector& p0, const vector& p1, const vector& p2)
+    {
+        return scalar(0.5)*cross(p1 - p0, p2 - p0);
+    };
+    if (n == 3) return tri(pt(0), pt(1), pt(2));
+    vector c{0, 0, 0};
+    for (label k = 0; k < n; ++k)
+    {
+        c += pt(k);
+    }
+    c = c/static_cast<scalar>(n);
+    vector a{0, 0, 0};
+    for (label k = 0; k < n; ++k)
+    {
+        a += tri(pt(k), pt(k + 1 < n ? k + 1 : 0), c);
+    }
+    return a;
+}
+
+// OpenFOAM's forwardT of a ROTATIONAL AMI pair (cyclicAMI, and the cyclicACMI and cyclicPeriodicAMI that inherit it), as
+// cyclicAMIPolyPatch::calcTransforms builds it on every initGeometry (cyclicAMIPolyPatch.C:76-240, 452-502), this patch
+// half0 and its neighbour half1:
+//   - with the dictionary's rotationAngle (read on a rotational pair only, :704-714, in degrees, degToRad
+//     unitConversion.H:48-51): revT = T + cos(a)(I - T) + sin(a)S for a and for -a, T the axis's outer product and S its
+//     skew tensor (:104-127); -a taken where the neighbour's face area vectors turned by it cancel this patch's better
+//     than by +a AND to within matchTolerance (:129-151), +a otherwise -- also where neither cancels, when OpenFOAM warns
+//     (:153-168) and so does this;
+//   - without it, each side's face furthest from the axis (findFaceNormalMaxRadius, :52-73): the frames
+//     E0 = (axis, n0 ^ axis, n0) and E1 = (axis, -n1 ^ axis, -n1), revT = E1.T() & E0 (:177-213), which is the rotational
+//     cyclic's construction (openfoamRotationalForwardT);
+// and forwardT = revT.T() (:229), the neighbour's points turned onto this patch's (transformPosition, :1011-1023).
+// brae took the angle between the two sides' FIRST faces about the axis. That is OpenFOAM's only where the two first faces
+// are images of each other; on a pair faceted differently along a side that is not a radius (the sector of
+// tests/bc_rows/rows_ami.py, its top graded) it was 19.8899 degrees where OpenFOAM's is 19.9837 (and 20 with
+// `rotationAngle 20`): brae was 6.184e-03 from OpenFOAM after 20 iterations of simpleFoam (2.5e-03 pimpleFoam, 3.7e-03
+// rhoSimpleFoam; 7.264e-03 with rotationAngle 20), as OpenFOAM itself is when it is given brae's angle (Arrhenius 6893240).
+// With this rule 6.1e-11 and 4.5e-11 (6893672). CONTROL BRAE_CONTROL_AMI_FIRST_FACE_ANGLE=1: the first faces' angle,
+// rotationAngle unread, as before.
+inline tensor openfoamRotationalAmiForwardT(
+    const PrimitiveMesh& m,
+    const PatchInfo& info,
+    const FvPatch& S,
+    const FvPatch& T,
+    const FvGeometry& g)
+{
+    const vector axis = info.rotationAxis/mag(info.rotationAxis);
+    static const bool firstFaces = std::getenv("BRAE_CONTROL_AMI_FIRST_FACE_ANGLE") != nullptr;
+    if (firstFaces)
+    {
+        const vector& ctr = info.rotationCentre;
+        const vector po = g.Cf()[S.start] - ctr;
+        const vector pn = g.Cf()[T.start] - ctr;
+        const vector perpO = po - dot(po, axis)*axis;
+        const vector perpN = pn - dot(pn, axis)*axis;
+        return rotationTensor(axis, std::atan2(dot(cross(perpN, perpO), axis), dot(perpN, perpO)));
+    }
+    if (!info.rotationAngleDefined)
+    {
+        return openfoamRotationalForwardT(info, S, T, g);
+    }
+    const scalar angle = info.rotationAngle*M_PI/180.0;
+    const tensor tAxis = outer(axis, axis);
+    const tensor skew = {0, -axis.z, axis.y,
+                         axis.z, 0, -axis.x,
+                         -axis.y, axis.x, 0};
+    const tensor identity = {1, 0, 0,
+                             0, 1, 0,
+                             0, 0, 1};
+    const tensor revTPos = tAxis + std::cos(angle)*(identity - tAxis) + std::sin(angle)*skew;
+    const tensor revTNeg = tAxis + std::cos(-angle)*(identity - tAxis) + std::sin(-angle)*skew;
+    // the sides' face area vectors from their points (OpenFOAM's half0Areas and half1Areas, :458-468): an ACMI's areas
+    // in the geometry are scaled by its mask by now, the patch's faces are not
+    vector area0{0, 0, 0};
+    for (label i = 0; i < S.size; ++i)
+    {
+        area0 += openfoamFaceAreaNormal(m, S.start + i);
+    }
+    vector turnedPos{0, 0, 0};
+    vector turnedNeg{0, 0, 0};
+    for (label j = 0; j < T.size; ++j)
+    {
+        const vector a1 = openfoamFaceAreaNormal(m, T.start + j);
+        turnedPos += dot(a1, revTPos);
+        turnedNeg += dot(a1, revTNeg);
+    }
+    // ROOTVSMALL, the double build's
+    const scalar magArea0 = mag(area0) + scalar(1e-150);
+    const scalar errorPos = mag(turnedPos + area0);
+    const scalar errorNeg = mag(turnedNeg + area0);
+    const scalar normErrorPos = errorPos/magArea0;
+    const scalar normErrorNeg = errorNeg/magArea0;
+    const bool negative = errorPos > errorNeg && normErrorNeg < info.matchTolerance;
+    const scalar areaError = std::fmin(normErrorPos, normErrorNeg);
+    if (areaError > info.matchTolerance)
+    {
+        std::fprintf(stderr, "brae: rotational AMI patch %s (neighbour %s): the patch areas are not consistent within "
+                             "%g %% indicating a possible error in the specified angle of rotation: angle %.17g deg, "
+                             "area error %.17g %% (OpenFOAM warns of it and runs on, cyclicAMIPolyPatch.C:153-168)\n",
+                     S.name.c_str(), T.name.c_str(), static_cast<double>(100*info.matchTolerance),
+                     static_cast<double>(negative ? -info.rotationAngle : info.rotationAngle),
+                     static_cast<double>(100*areaError));
+    }
+    return transpose(negative ? revTNeg : revTPos);
+}
+
 
 inline std::vector<AMIInterface> buildAMIInterfaces(
     const PrimitiveMesh& m,
@@ -590,17 +709,12 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
         const FvPatch& S = fvp[pi];
         const FvPatch& T = fvp[ai.nbrPatch];
 
-        // transform (nbr/target -> own/source); same convention as cyclic
-        vector axis{0,0,1};
+        // transform (nbr/target -> own/source); same convention as cyclic: OpenFOAM's (openfoamRotationalAmiForwardT)
         vector ctr{0,0,0};
         if (!ai.translational)
         {
-            axis = pinfo[pi].rotationAxis / mag(pinfo[pi].rotationAxis);
             ctr = pinfo[pi].rotationCentre;
-            const vector po = g.Cf()[S.start] - ctr, pn = g.Cf()[T.start] - ctr;
-            const vector perpO = po - dot(po,axis)*axis, perpN = pn - dot(pn,axis)*axis;
-            const scalar angle = std::atan2(dot(cross(perpN, perpO), axis), dot(perpN, perpO));
-            ai.forwardT = rotationTensor(axis, angle);
+            ai.forwardT = openfoamRotationalAmiForwardT(m, pinfo[pi], S, T, g);
         }
         // The centroid difference, mean(Cf_tgt) - mean(Cf_src), is what a plain cyclicAMI took before it read its own
         // separationVector (below); it remains the control's, and a rotational pair's unused separation.
@@ -1075,8 +1189,14 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
                     }
                     nbrPoints = &shifted;
                 }
+                // the owner's restartUncoveredSourceFace (PatchInfo), as OpenFOAM's neighbour reads its owner's AMI
                 w = portedByOwner.emplace(own, cpu::ami::faceAreaWeight(portedPatch(fvp[own], &m.points()),
-                                                                         portedPatch(fvp[nbr], nbrPoints))).first;
+                                                                         portedPatch(fvp[nbr], nbrPoints),
+                                                                         nullptr,
+                                                                         nullptr,
+                                                                         false,
+                                                                         true,
+                                                                         pinfo[own].amiRestartUncovered)).first;
             }
             const bool isOwner = ai.patch == own;
             const auto& addr = isOwner ? w->second.srcAddress : w->second.tgtAddress;

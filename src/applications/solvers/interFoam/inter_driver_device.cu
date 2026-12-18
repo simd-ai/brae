@@ -846,10 +846,30 @@ RunReport runInterFoamDevice(
     //     8.9e-05 (Arrhenius 6799278).
     //   RAS/mixerVesselAMI's pair (baffles, rotating) does not conform either, and its AMG-PCG converges
     //     (tests/interfoam_write/amg_pcg/coupled_pair_in_hierarchy.sh, pcorr_across_pair.sh).
-    // DECIDED ONCE, ON THE START MESH, as simpleFoam decides it in its constructor. Not under
-    // BRAE_PRESSURE_CASE_SOLVER=1, which runs the case's own entry.
+    // ASSESSED ON THE START MESH AND AGAIN AT EVERY AMI REBUILD (the user's decision of 2026-12-18). It was decided
+    // once, on the start mesh, as simpleFoam decides it in its constructor; but a pair that moves -- RAS/mixerVesselAMI's,
+    // any rotating or sliding AMI -- conforms at one position and not at the next, and one that conformed at the start
+    // then had no redo after any move. The driver assesses again where it rebuilds the pair on the moved mesh (`cyclics`,
+    // in the step loop), pcorr at its own solve (DevicePcorrSolver::reassess: the mesh update's pcorr comes before that
+    // rebuild), and the run records how many solves took each path and why (AmiPressurePaths), printed at its end; each
+    // redo prints its own figures, the BiCGStab's final residual and the true one recomputed from the matrix, which the
+    // redo is held to (deviceJacobiBiCGStabTrue). MEASURED (Arrhenius 6894616, tests/interfoam_write/amg_pcg/
+    // ami_conformity_changes.sh): a rotor annulus faceted as its stator, conforming as meshed and turned 4 degrees a
+    // step, with the start's assessment kept (the control below) blew up -- Co 1.1e+12 and alpha not finite at 0.09;
+    // reassessed, the AMG-PCG left 47 of 60 p_rgh solves and 16 of 21 pcorr solves short across the turned pair, and
+    // every one was redone.
+    // Not under BRAE_PRESSURE_CASE_SOLVER=1, which runs the case's own entry.
     // CONTROL BRAE_CONTROL_AMI_NONCONFORMING_PCG=1: no redo; what the AMG-PCG left stands, as before.
+    // CONTROL BRAE_CONTROL_AMI_CONFORMITY_ONCE=1: the start mesh's assessment kept for the whole run, as before.
     std::string nonConformingAmi;
+    const bool amiRuleOn = std::getenv("BRAE_PRESSURE_CASE_SOLVER") == nullptr
+                        && std::getenv("BRAE_CONTROL_AMI_NONCONFORMING_PCG") == nullptr;
+    static const bool amiConformityOnce = std::getenv("BRAE_CONTROL_AMI_CONFORMITY_ONCE") != nullptr;
+    bool amiPair = false;
+    for (const CyclicInterface& c : cyclics)
+    {
+        amiPair = amiPair || (c.ami && !c.amiOffsets.empty());
+    }
     if (std::getenv("BRAE_PRESSURE_CASE_SOLVER") == nullptr)
     {
         const label at = firstNonConformingAmi(cyclics);
@@ -864,6 +884,22 @@ RunReport runInterFoamDevice(
                         nonConformingAmi.c_str());
             nonConformingAmi.clear();
         }
+    }
+    if (amiPair && amiRuleOn)
+    {
+        AmiPressurePaths& paths = amiPressurePaths();
+        ++paths.assessments;
+        if (!nonConformingAmi.empty()) ++paths.nonConforming;
+        const std::string found = nonConformingAmi.empty()
+                                ? std::string("every side conforms")
+                                : "`" + nonConformingAmi + "` does not conform";
+        std::printf("  p_rgh and pcorr across the AMI pair: brae's AMG-PCG, and a solve it leaves short across a side that "
+                    "does not conform (a face meets more than one face of the other side) redone with Jacobi-BiCGStab; "
+                    "conformity assessed on the start mesh%s: %s\n",
+                    amiConformityOnce ? " only (CONTROL BRAE_CONTROL_AMI_CONFORMITY_ONCE: kept for the whole run, as "
+                                        "before. This run is deliberately wrong)"
+                                      : " and at every AMI rebuild",
+                    found.c_str());
     }
     // stf and snGrad(rho) on the pair, refilled by the interfaceForces hook every step; ghf is the
     // mesh's and is built once, below.
@@ -1455,8 +1491,10 @@ RunReport runInterFoamDevice(
     DevicePcorrSolver pcorrSolver;
     pcorrSolver.caseDir = caseDir;
     pcorrSolver.amgMemo = &amgHierarchyMemo;
-    // ...and a solve it leaves short across a non-conforming AMI redone in Jacobi-BiCGStab (the rule above)
+    // ...and a solve it leaves short across a non-conforming AMI redone in Jacobi-BiCGStab (the rule above), the
+    // conformity the patches' at each solve
     pcorrSolver.nonConformingAmi = nonConformingAmi;
+    pcorrSolver.reassess = amiPair && amiRuleOn && !amiConformityOnce;
     // a mesh that moves and does not refine keeps its topology, so pcorr's hierarchy is built once: the case
     // for its smoothed-aggregation hierarchy (DevicePcorrSolver::fixedTopology)
     pcorrSolver.fixedTopology = dyn != nullptr && !(f.amr && f.amr->active);
@@ -7007,6 +7045,35 @@ RunReport runInterFoamDevice(
                 {
                     cyclics = buildCyclicInterfaces(m, g, fvp, /*includeCoupledACMI=*/true,
                                                     /*includeCoupledAMI=*/true);
+                    // THE NON-CONFORMING AMI RULE on the rebuilt pair (the rule's note, above): what the p_rgh solves
+                    // of this step and the next take, until the next rebuild
+                    if (amiPair && amiRuleOn && !amiConformityOnce)
+                    {
+                        const label at = firstNonConformingAmi(cyclics);
+                        const std::string now = at < 0
+                            ? std::string()
+                            : fvp[static_cast<std::size_t>(cyclics[static_cast<std::size_t>(at)].patch)].name;
+                        AmiPressurePaths& paths = amiPressurePaths();
+                        ++paths.assessments;
+                        if (!now.empty()) ++paths.nonConforming;
+                        if (now != nonConformingAmi)
+                        {
+                            ++paths.changes;
+                            // the first changes named; the rest counted (a pair turning every step changes often)
+                            if (paths.changes <= 10)
+                            {
+                                std::printf("  AMI conformity changed at time %.9g: %s (it was: %s)%s\n",
+                                            static_cast<double>(stepTime),
+                                            now.empty() ? "every side conforms" : ("`" + now + "` does not conform").c_str(),
+                                            nonConformingAmi.empty()
+                                                ? "every side conforms"
+                                                : ("`" + nonConformingAmi + "` did not conform").c_str(),
+                                            paths.changes == 10 ? "; further changes are counted, not named" : "");
+                            }
+                        }
+                        nonConformingAmi = now;
+                        C.nonConformingAmi = now;
+                    }
                     if (std::getenv("BRAE_CONTROL_DEVICE_PAIR_STALE") == nullptr)
                     {
                         refreshDeviceCyclicAfterMove(dCyc, cyclics, g, fvp);
@@ -8519,6 +8586,11 @@ RunReport runInterFoamDevice(
     {
         interPhase::Nested timed("write: waiting for the last write at the end of the run");
         writer->finish();
+    }
+    // the record under the no-redo control too, which a gate reads
+    if (amiPair && std::getenv("BRAE_PRESSURE_CASE_SOLVER") == nullptr)
+    {
+        amiPressurePathsReport();
     }
     interPhase::report(static_cast<long>(rep.steps));
     return rep;

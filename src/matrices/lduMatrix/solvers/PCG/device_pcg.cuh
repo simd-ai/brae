@@ -130,6 +130,26 @@ DeviceSolverPerf deviceJacobiBiCGStab(const DeviceLduView& A, const DeviceBuffer
                                       scalar tol, scalar relTol, int maxIter, int checkEvery = 1, int minIter = 0,
                                       const DeviceDilu* precon = nullptr, AMGData* amg = nullptr,
                                       int polyDeg = 1);
+// THE NON-CONFORMING AMI FALLBACK's solve (the user's decision of 2026-12-18: the BiCGStab fallback validated on its TRUE
+// final residual): Jacobi-BiCGStab, whose stopping test reads its recurrence residual, checked against the true one,
+// sum|b - A psi| over the norm factor, recomputed from the matrix; while that misses the tolerance (and the relTol of the
+// first leg's initial residual) and iterations remain of maxIter, the solve is restarted from the iterate it reached --
+// a fresh shadow residual, which also restarts it past a breakdown. MEASURED where it was introduced (Arrhenius
+// 6894616): on a rotor whose cells along the pair are 0.01 and 0.5 deep, interFoam's pcorr redos stopped on a recurrence
+// below 1e-12 with the true residual up to 2.9e-12, the legacy driver's up to 1.0e-11, and one of its p solves broke
+// down at 148 iterations at 1.5e-02. The perf returned carries the first leg's initial residual, the TRUE final residual
+// and every leg's iterations; `legs` the number of legs.
+DeviceSolverPerf deviceJacobiBiCGStabTrue(
+    const DeviceLduView& A,
+    const DeviceBuffer<scalar>& b,
+    DeviceBuffer<scalar>& psi,
+    scalar normFactor,
+    scalar tol,
+    scalar relTol,
+    int maxIter,
+    int checkEvery,
+    int minIter,
+    int* legs = nullptr);
 // the same solve with the normFactor on the device (item 66)
 DeviceSolverPerf deviceJacobiBiCGStab(const DeviceLduView& A, const DeviceBuffer<scalar>& b,
                                       DeviceBuffer<scalar>& psi, const scalar* dNormFactor,
