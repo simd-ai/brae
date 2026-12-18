@@ -214,6 +214,19 @@ inline DeviceBoundary buildDeviceBoundary(
     return db;
 }
 
+struct DeviceMesh;
+// A MESH MOVE moves the patch geometry this descriptor copied at its construction: deltaCoeffs, 1/|nf & (Cf - C)|
+// (fvPatch.C:156-161, basicFvGeometryScheme's patch deltaCoeffs, as fv_patch.cu forms them), and |Sf|. Formed here
+// from the device mesh after its own refresh (dm.dBnd* = Cf - C, dm.Sf*, dm.magSf over [internal | boundary]), one
+// kernel, no transfer. The descriptor's faces are the device mesh's boundary slots (both skip the coupled patches in
+// patch order), which this asserts by count. MEASURED on interFoam RAS/floatingObject under displacementLaplacian
+// (tests/interfoam_sixdof_vs_openfoam.sh): with the closure's k and epsilon descriptors left at the construction's
+// geometry, the device arm's k read 4.6e-08 from OpenFOAM after one step and 2.0e-04 after ten, every differing cell
+// under one of the 58 atmosphere faces that flow in (inletOutlet's fixedValue faces, whose diffusion reads deltaCoeffs).
+void deviceRefreshBoundaryGeometry(
+    DeviceBoundary& db,
+    const DeviceMesh& dm);
+
 // inletOutlet: recompute the effective per-face bcType from the patch flux sign (OF valueFraction = neg(phi)):
 // inflow phiBnd<0 -> fixedValue(1, =inletValue), outflow phiBnd>=0 -> zeroGradient(0). Only ioMask=1 faces change.
 // Call at the start of each SIMPLE step (before assembly), with the previous step's boundary flux (matches OF).

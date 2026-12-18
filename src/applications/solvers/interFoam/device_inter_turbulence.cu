@@ -899,12 +899,34 @@ void refreshDeviceInterTurbulenceGeometry(
     const GeometricField<vector>& U,
     const PrimitiveMesh& m,
     const FvGeometry& g,
-    const std::vector<FvPatch>& patches)
+    const std::vector<FvPatch>& patches,
+    const DeviceMesh& dm)
 {
     if (!t.on) return;
     const bool sst = (t.model == cpu::interFoam::InterRasModel::KOmegaSST);
     const bool les = (t.model == cpu::interFoam::InterRasModel::KEqnLES);
     const GeometricField<scalar>& second = sst ? t.omega : t.epsilon;
+
+    // THE DESCRIPTORS' PATCH GEOMETRY, which buildDeviceBoundary copied at the closure's construction: every
+    // fixed-value face's diffusion reads its deltaCoeffs. See deviceRefreshBoundaryGeometry for the measurement.
+    // BRAE_CONTROL_CLOSURE_BOUNDARY_STALE=1 is a gate's CONTROL, deliberately wrong: the construction's geometry kept.
+    static const bool boundaryStale = std::getenv("BRAE_CONTROL_CLOSURE_BOUNDARY_STALE") != nullptr;
+    if (boundaryStale)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("  *** CONTROL MODE: the closure's boundary descriptors keep the geometry of the mesh they "
+                        "were built on. This run is deliberately wrong. ***\n");
+        }
+    }
+    else
+    {
+        deviceRefreshBoundaryGeometry(d.dbK, dm);
+        if (!les) deviceRefreshBoundaryGeometry(d.dbEps, dm);
+        deviceRefreshBoundaryGeometry(d.dbNut, dm);
+    }
 
     // The SAME predicate the build walked, recomputed rather than stored: a stored copy is one more
     // thing that can go stale, and the two walks have to agree face for face or the arrays below

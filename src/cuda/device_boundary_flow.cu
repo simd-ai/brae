@@ -4,6 +4,7 @@
 // (the BC matrix/flux contributions are in device_boundary_assembly.cu). Shared decls: device_boundary.cuh.
 #include "device_boundary.cuh"
 #include "device_blas.cuh"   // deviceDotInto / deviceSumMagInto: FP-9 keeps the inlet reduction on the device
+#include "device_mesh.cuh"   // DeviceMesh: deviceRefreshBoundaryGeometry
 #include <map>
 #include <cstdio>
 #include <vector>
@@ -38,6 +39,35 @@ void ioUpdateKernel(
     else if (oioMask[i]) bcType[i] = (phiB[i] >= 0.0) ? 1 : 0;            // outflow = fixedValue(outletValue)
     else return;
     if (ioFresh) ioFresh[i] = 0;
+}
+
+
+// fv_patch.cu's patch deltaCoeffs on the moved mesh: nHat = Sf/magSf by division, then 1/|dot(Cf - C, nHat)| summed
+// left to right, the host's order, with the products and sums rounded one by one (no contraction into an fma)
+__global__
+void boundaryGeometryKernel(
+    int n,
+    int nIf,
+    const scalar* __restrict__ Sfx,
+    const scalar* __restrict__ Sfy,
+    const scalar* __restrict__ Sfz,
+    const scalar* __restrict__ magSfAll,
+    const scalar* __restrict__ dBndX,
+    const scalar* __restrict__ dBndY,
+    const scalar* __restrict__ dBndZ,
+    scalar* __restrict__ deltaCoeffs,
+    scalar* __restrict__ magSf)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int f = nIf + i;
+    const scalar m = magSfAll[f];
+    const scalar nx = Sfx[f]/m;
+    const scalar ny = Sfy[f]/m;
+    const scalar nz = Sfz[f]/m;
+    const scalar nd = __dadd_rn(__dadd_rn(__dmul_rn(dBndX[i], nx), __dmul_rn(dBndY[i], ny)), __dmul_rn(dBndZ[i], nz));
+    deltaCoeffs[i] = 1.0/fabs(nd);
+    magSf[i] = m;
 }
 
 
@@ -621,6 +651,26 @@ void deviceUpdateFlowRateInlet(
                                         haveVal ? UyBnd->data() : nullptr,
                                         haveVal ? UzBnd->data() : nullptr);
     cudaCheck(cudaGetLastError(), "frUpdate");
+}
+
+void deviceRefreshBoundaryGeometry(
+    DeviceBoundary& db,
+    const DeviceMesh& dm)
+{
+    if (db.n == 0) return;
+    if (db.n != dm.nBndFaces
+     || static_cast<int>(db.deltaCoeffs.size()) != db.n
+     || static_cast<int>(db.magSf.size()) != db.n)
+    {
+        throw std::runtime_error(
+            "brae: a device boundary holds " + std::to_string(db.n) + " faces and the device mesh "
+            + std::to_string(dm.nBndFaces) + " boundary slots; the descriptor was not built on this mesh, so its "
+            "geometry cannot follow the move.");
+    }
+    boundaryGeometryKernel<<<nBlocks(db.n), TPB>>>(db.n, dm.nInternalFaces, dm.Sfx.data(), dm.Sfy.data(),
+                                                   dm.Sfz.data(), dm.magSf.data(), dm.dBndX.data(), dm.dBndY.data(),
+                                                   dm.dBndZ.data(), db.deltaCoeffs.data(), db.magSf.data());
+    cudaCheck(cudaGetLastError(), "boundaryGeometry");
 }
 
 void deviceUpdateInletOutlet(DeviceBoundary& db, const DeviceBuffer<scalar>& phiBnd)
