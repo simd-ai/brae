@@ -41,7 +41,7 @@ endforeach()
 add_executable(test_adjust_phi_guards ${PROJECT_SOURCE_DIR}/tests/test_adjust_phi_guards.cu)
 target_include_directories(test_adjust_phi_guards PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_adjust_phi_guards PRIVATE brae_core)
-add_test(NAME adjust_phi_guards COMMAND test_adjust_phi_guards)
+add_test(NAME adjust_phi_guards COMMAND test_adjust_phi_guards ${PROJECT_SOURCE_DIR}/validation/rhoBox)
 
 add_executable(test_powerlaw_dict_guards ${PROJECT_SOURCE_DIR}/tests/test_powerlaw_dict_guards.cu)
 target_include_directories(test_powerlaw_dict_guards PRIVATE ${BRAE_HEADER_DIRS})
@@ -709,21 +709,18 @@ set_tests_properties(tutorial_turbulentflatplate_kepsilon PROPERTIES SKIP_RETURN
 
 # The two tutorials that had never been compared to OpenFOAM at all.
 #
-# motorBike is the big one -- 353700 cells from snappyHexMesh, kOmegaSST -- and the only tutorial here
-# whose OpenFOAM side runs IN PARALLEL (decomposePar, snappyHexMesh and simpleFoam on 6 processors, then
-# reconstructPar). Its ~5% on U is the LOOSEST agreement of any gated tutorial, and it is not a
-# convergence artefact: run both codes 5x longer, to 2500, and the comparison is the same (U 5.58e-02
-# against 5.00e-02, nut 9.56e-03 against 1.06e-02) while OpenFOAM's residual falls to 6.0e-05 and brae's
-# to 1.4e-04. That is why the steady-state threshold is passed as 3e-04 here -- the extra iterations move
-# the residual and not the answer -- and why the case is gated AS SHIPPED at its own endTime of 500.
-# OpenFOAM's run is also potentialFoam-initialised and brae's is not, which is in the bounds too.
+# motorBike is the big one -- 353,730 cells from snappyHexMesh, kOmegaSST. It was compared at iteration 500 of a cold
+# start against a parallel, potentialFoam-started OpenFOAM and labelled known-red, so it ran nowhere. The coarse
+# motorBike is not steady at 500 and the case's own choice of pressure solver moves it as far as brae differs, so the
+# gate is now a HOLD against serial OpenFOAM (tests/motorbike_hold_vs_openfoam.sh has the measurements): brae restarted
+# from OpenFOAM's state at 500 stays within 1.5x OpenFOAM's own pressure-solver multiplicity over 100 iterations, its
+# control red on every field; the cold start is reported, not bounded. 435 s on a GH200 (the mesh, serial OpenFOAM's 500
+# iterations and two 100-iteration holds), 84 s with them restored from the oracle cache; `motorbike` lets a tier leave
+# it out (ctest -LE motorbike). The user's decision of 2026-12-18.
 add_test(NAME tutorial_motorbike
-         COMMAND ${PROJECT_SOURCE_DIR}/tests/tutorial_vs_openfoam.sh
-                 motorBike U=8e-02,p=9e-02,k=1.7e-01,omega=1.0e-01,nut=2e-02 3e-04)
-# known-red (2026-11-08, the user's decision): on the coarse mesh the cold start's pressure solver picks one of two steady states
-# 9-10 % apart that both codes hold, OpenFOAM's GAMG one and brae's AMG-PCG the other (SIM-24, 2026-11-03), so the bounds are
-# not met and stay as they are. The GB10 CI leaves the label out (.github/workflows/gpu-test.yml); ctest -L known-red runs it
-set_tests_properties(tutorial_motorbike PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;known-red" TIMEOUT 5400)
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/motorbike_hold_vs_openfoam.sh)
+set_tests_properties(tutorial_motorbike PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;motorbike" TIMEOUT 3600
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae>")
 
 # pitzDailyExptInlet ships no Allrun at all (blockMesh + simpleFoam) and its residualControl is very loose
 # -- p 1e-2, U 1e-3. That looseness is most of the gap: at the case's own settings brae reads U 2.866e-02
