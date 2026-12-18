@@ -128,6 +128,17 @@ std::vector<tensor> gaussGrad(const GeometricField<vector>& U,
                               const FvGeometry& g,
                               const std::vector<FvPatch>& patches);
 
+// ...with each coupled patch's neighbour half as the field's patch forms it (fvPatchField::patchNeighbourField):
+// on a jump cyclic the cell across LESS the jump (jumpCyclicFvPatchField.C:93-130), which OpenFOAM's
+// interpolate reads for fvc::grad(U): lerp(patchNeighbourField, patchInternalField, pLambda)
+// (surfaceInterpolationScheme.C:284-293, through dotInterpolate at :317). The forms above take the cell across
+// alone and cannot see a jump; a patch without one gives their bits.
+std::vector<tensor> gaussGradCoupledJump(
+    const GeometricField<vector>& U,
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    const std::vector<FvPatch>& patches);
+
 // ...and at a subset's cells, left in at.gradU: gaussGrad's own body over the subset's faces. A force integral
 // reads the gradient at the walls' cells only, and the whole mesh's took most of a force sample on the boxy5
 // UAV (4.94 M cells: 29 % of the run's host time with the forces sampled every iteration). Held to the whole
