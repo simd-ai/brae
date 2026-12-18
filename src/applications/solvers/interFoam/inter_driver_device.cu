@@ -7063,8 +7063,38 @@ RunReport runInterFoamDevice(
                     std::printf("  *** CONTROL MODE: the body's load is taken from the host copies as they "
                                 "stand, stale. This run is deliberately wrong. ***\n");
                 }
+                // BRAE_INTER_DEVICE_BODY_LOAD=1 takes the load as that one reduction; unset, U's cells and the closure
+                // are brought down at every move and the load is summed on the host (bodyForces), as before it. The
+                // reduction's loads agree with the host's to a rounding unit of the sum (1e-14 on RAS/DTCHullMoving),
+                // but its first-step pointDisplacement is 7.3e-8 of the field's largest value from OpenFOAM's where the
+                // host sum's is 0 (Arrhenius 6928458), and OpenFOAM's own first step does not move under the hull's
+                // mass changed by 550 rounding units (6929209): the difference is not localised, so the reduction
+                // stays a selection until it is.
+                static const bool deviceLoad = []
+                {
+                    const char* e = std::getenv("BRAE_INTER_DEVICE_BODY_LOAD");
+                    return e != nullptr && std::atoi(e) != 0;
+                }();
                 decltype(BodyLoad::deviceSums) bodySums;
-                if (dyn->needsBodyLoad() && !bodyStale)
+                if (dyn->needsBodyLoad() && !bodyStale && !deviceLoad)
+                {
+                    if (deviceClosure && dTurb.k.size() == static_cast<std::size_t>(nC))
+                    {
+                        downloadDeviceInterTurbulence(dTurb, f.turbulence, fvp);
+                    }
+                    std::vector<scalar> cx;
+                    std::vector<scalar> cy;
+                    std::vector<scalar> cz;
+                    dUx.copyTo(cx);
+                    dUy.copyTo(cy);
+                    dUz.copyTo(cz);
+                    for (label c = 0; c < nC; ++c)
+                    {
+                        const std::size_t cs = static_cast<std::size_t>(c);
+                        f.U.internal[cs] = vector{cx[cs], cy[cs], cz[cs]};
+                    }
+                }
+                if (dyn->needsBodyLoad() && !bodyStale && deviceLoad)
                 {
                     bodySums = [&](
                         const std::vector<label>& bodyPatches,

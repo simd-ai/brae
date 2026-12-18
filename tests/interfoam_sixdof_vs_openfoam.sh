@@ -198,7 +198,7 @@ do
     then
         BD="$W/brd_$form"
         stage "$form" "$BD"
-        runbrae "$BD" -device
+        runbrae "$BD" -device BRAE_INTER_DEVICE_BODY_LOAD=1
         compare "$O" "$BD" "${form}_device" && say "[$form] device: every written file OpenFOAM's (worst $worst)" ok \
                                             || say "[$form] device: every written file OpenFOAM's (worst $worst)" FAIL
         # DEVICE CONTROL: the closure's k and epsilon boundaries keep the geometry they were built on; under
@@ -219,7 +219,7 @@ do
         then
             BDS="$W/brds_$form"
             stage "$form" "$BDS"
-            runbrae "$BDS" -device BRAE_CONTROL_BODY_LOAD_GEOMETRY_STALE=1
+            runbrae "$BDS" -device BRAE_INTER_DEVICE_BODY_LOAD=1 BRAE_CONTROL_BODY_LOAD_GEOMETRY_STALE=1
             compare "$O" "$BDS" "${form}_device_geom"
             python3 -c "import sys; sys.exit(0 if ${worst%% *} > $BOUND else 1)" \
                 && say "[$form] device control (the body's load on its first move's face geometry) misses OpenFOAM (worst ${worst% *})" ok \
