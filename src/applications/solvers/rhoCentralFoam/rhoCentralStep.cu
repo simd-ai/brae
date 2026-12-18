@@ -4457,6 +4457,8 @@ public:
         fl.rDeltaT = rDeltaT;
         fl.rDeltaTCells = cs_.lts ? &rDT_ : nullptr;
         fl.controlPhiUndivided = (control_ == controlRasPhiUndivided);
+        // the step's time, at which a z0 table of time is evaluated
+        fl.time = time_;
         patchThermo(fl);
         turb_->correct(fl, dbU_);
         const auto& r = turb_->residuals();

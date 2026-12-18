@@ -521,6 +521,9 @@ struct PatchFieldData
     // triangulates them (pointToPointPlanarInterpolation.C:215-221). OpenFOAM's default when the entry is absent,
     // MappedFile.C:48 getOrDefault 1e-5.
     scalar      mapPerturb = 1.0e-5;
+    // `points`: the name of the sample points file in constant/boundaryData/<patch> (MappedFile.C:50 getOrDefault
+    // "points", read at :497-503)
+    std::string mapPointsName = "points";
     scalar ablUref = 0, ablZref = 0, ablZ0 = 0.1, ablD = 0, ablKappa = 0.41, ablCmu = 0.09;
     // YGCJ curve-fit coefficients (atmBoundaryLayer.C:70-71 getOrDefault; .H:178-179). The DEFAULTS
     // make sqrt(C1*log(..)+C2) exactly 1, which is the only profile brae computed before these were
@@ -534,6 +537,17 @@ struct PatchFieldData
     // whether the entry named z0: atmNutkWallFunction's roughness has no default (PatchFunction1::New(p.patch(), "z0", dict),
     // atmNutkWallFunctionFvPatchScalarField.C:161), so the entry is refused without it and ablZ0's 0.1 never stands in
     bool   hasAblZ0 = false;
+    // z0's two other PatchFunction1 forms (PatchFunction1New.C:93-108, makePatchFunction1s.C): a nonuniform list, one value
+    // per face (ConstantField), and a table of time, one value on every face at a time (UniformValueField over Table), read as
+    // `z0 table (...)` or as OpenFOAM writes it back, `z0 table;` with `z0Coeffs { values (...); }` (Table.C:103-124). The
+    // five atmospheric wall functions evaluate them (atmZ0Faces, fv_patch_field.cuh); unsupportedFunction1 still names them
+    // ("z0 nonuniform", "z0 table"), so every other reader of z0 (atmBoundaryLayerInlet*) refuses them as before
+    std::vector<scalar> ablZ0Values;
+    bool   hasAblZ0Values = false;
+    Function1 ablZ0Table;
+    bool   hasAblZ0Table = false;
+    // `z0 table;` read, its z0Coeffs not yet
+    bool   ablZ0TablePending = false;
     // nutUSpaldingWallFunction's Newton controls, OpenFOAM's defaults when the entry is absent
     // (nutUSpaldingWallFunctionFvPatchScalarField.C:256-257, getOrDefault maxIter 10, tolerance 0.01). Recorded on every entry
     // that carries them; only the Spalding patch reads them. brae used to stop every Newton at these defaults whatever the case
@@ -689,6 +703,28 @@ inline bool isFoamNumber(const std::string& t)
 // accepts a bare value as shorthand for `constant <v>`. Consume the keyword so the caller sees the value.
 // Anything else (table / polynomial / sine / coded) IS time-varying: name it so dispatch can refuse,
 // because reading past it would leave the caller's scalar/vector at its default and look like a run.
+// A Function1 table's points, `N((x y) ...)` or `((x y) ...)`, the count optional (TableBase's List<Tuple2>), the cursor on
+// the count or the '('; left after the closing ')'
+inline std::vector<std::pair<scalar, scalar>> readScalarTablePoints(TokenStream& ts)
+{
+    if (ts.peek() != "(")
+    {
+        ts.next();   // the count
+    }
+    ts.expect("(");
+    std::vector<std::pair<scalar, scalar>> pts;
+    while (ts.peek() != ")")
+    {
+        ts.expect("(");
+        const scalar x = ts.nextScalar();
+        const scalar y = ts.nextScalar();
+        ts.expect(")");
+        pts.emplace_back(x, y);
+    }
+    ts.expect(")");
+    return pts;
+}
+
 inline bool takeConstantFunction1(TokenStream& ts, std::string& unsupported, const std::string& key)
 {
     const std::string m = ts.peek();
@@ -1341,7 +1377,10 @@ inline void readTimeVaryingMapped(
                 ". OpenFOAM fatals here (MappedFile.C:593-604); brae will not silently run before "
                 "the table starts.");
     }
-    p.mapPoints = readBoundaryDataList<vector>(bd + "/points");
+    // CONTROL BRAE_CONTROL_TVM_POINTS_DEFAULT=1: the default file `points` whatever the entry names (the fail-proof of
+    // tests/bc_rows/rows_map4.py's points row)
+    static const bool pointsDefault = std::getenv("BRAE_CONTROL_TVM_POINTS_DEFAULT") != nullptr;
+    p.mapPoints = readBoundaryDataList<vector>(bd + "/" + (pointsDefault ? std::string("points") : p.mapPointsName));
     p.mapValues = p.mapSetAverage ? readBoundaryDataList<T>(bd + "/" + best + "/" + field, p.mapAverage)
                                   : readBoundaryDataList<T>(bd + "/" + best + "/" + field);
     p.hasMapData = (p.mapPoints.size() == p.mapValues.size() && !p.mapPoints.empty());
@@ -1724,6 +1763,81 @@ inline void readPatchEntry(
                 ts.expect(";");
             }
         }
+        else if (key == "z0" && ts.peek() == "nonuniform")
+        {
+            // ConstantField's nonuniform list (PatchFunction1New.C:93-108, Field.C:213-268)
+            p.hasAblZ0 = true;
+            ts.next();
+            ts.next();   // List<scalar>
+            const label n = ts.nextLabel();
+            ts.expect("(");
+            p.ablZ0Values.resize(static_cast<std::size_t>(n));
+            for (label i = 0; i < n; ++i)
+            {
+                p.ablZ0Values[static_cast<std::size_t>(i)] = ts.nextScalar();
+            }
+            ts.expect(")");
+            ts.expect(";");
+            p.hasAblZ0Values = true;
+            p.unsupportedFunction1 = "z0 nonuniform";
+        }
+        else if (key == "z0" && ts.peek() == "table")
+        {
+            // UniformValueField over Table: inline points, or `table;` with the points in z0Coeffs (Table.C:103-124)
+            p.hasAblZ0 = true;
+            ts.next();
+            p.unsupportedFunction1 = "z0 table";
+            if (ts.peek() == ";")
+            {
+                ts.next();
+                p.ablZ0TablePending = true;
+            }
+            else
+            {
+                p.ablZ0Table = Function1::table(readScalarTablePoints(ts));
+                p.hasAblZ0Table = true;
+                ts.expect(";");
+            }
+        }
+        else if (key == "z0Coeffs" && p.ablZ0TablePending)
+        {
+            // TableBase's entries: outOfBounds clamp and interpolationScheme linear, its defaults (TableBase.C:68-86), which
+            // Function1::table runs. Any other entry is named and refused: another bounding or scheme, Table's `file`, and
+            // PatchFunction1's coordinateSystem and scale1-3, which this dictionary would carry (coordinateScaling.C:40-62)
+            ts.expect("{");
+            while (ts.peek() != "}")
+            {
+                const std::string k = ts.next();
+                if (k == "values")
+                {
+                    p.ablZ0Table = Function1::table(readScalarTablePoints(ts));
+                    p.hasAblZ0Table = true;
+                    ts.expect(";");
+                }
+                else if ((k == "outOfBounds" && ts.peek() == "clamp")
+                         || (k == "interpolationScheme" && ts.peek() == "linear"))
+                {
+                    ts.next();
+                    ts.expect(";");
+                }
+                else
+                {
+                    p.unsupportedFunction1 = "z0 table with " + k;
+                    if (ts.peek() == "{")
+                    {
+                        ts.next();
+                        skipToSemicolon(ts, 1);
+                    }
+                    else
+                    {
+                        skipToSemicolon(ts);
+                        ts.expect(";");
+                    }
+                }
+            }
+            ts.expect("}");
+            p.ablZ0TablePending = false;
+        }
         else if (key == "z0")
         {
             p.hasAblZ0 = true;
@@ -2009,6 +2123,17 @@ inline void readPatchEntry(
         { p.mapFilterRadius = ts.nextScalar(); ts.expect(";"); }
         else if (key == "filterSweeps" && p.type == "timeVaryingMappedFixedValue")
         { p.mapFilterSweeps = ts.nextLabel(); ts.expect(";"); }
+        else if (key == "points" && p.type == "timeVaryingMappedFixedValue" && ts.peek() != "(")
+        {
+            // MappedFile.C:50: a word, the points file's name in constant/boundaryData/<patch> (:497-503)
+            std::string w = ts.next();
+            if (w.size() >= 2 && w.front() == '"' && w.back() == '"')
+            {
+                w = w.substr(1, w.size() - 2);
+            }
+            p.mapPointsName = w;
+            ts.expect(";");
+        }
         else if ((key == "sampleFormat" || key == "sampleFile" || key == "coordinateSystem"
                || key == "scale1" || key == "scale2" || key == "scale3"
                || key == "points" || key == "fieldTable")
@@ -3490,10 +3615,12 @@ inline void readPatchEntry(
     // THE SUBLAYER BLENDER (`blending`, `n`) is checked and resolved where the patch is built, by the
     // factory's resolveWallBlender (fv_patch_field.cuh): it knows whether the driver's closures blend per
     // face (WallFunctionScope), which this reader does not.
-    // A per-patch wall-function coefficient the LEGACY drivers will NOT apply per patch:
-    // said so, with the value the case wrote and the one they run (item 16h). Silence here
-    // is what let turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at
-    // 0.41. The rhoSimpleFoam mirror honours them (16h-port) and says so before reading.
+    // A per-patch wall-function coefficient a driver will NOT apply per patch: said so, with
+    // the value the case wrote and the one it runs (item 16h). Silence here is what let
+    // turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at 0.41. The drivers
+    // that honour them per face say so before reading (perPatchWallCoeffsHonoured): the
+    // rhoSimpleFoam mirror, interFoam, rhoCentralFoam's closure and the legacy
+    // simpleFoam/pimpleFoam/rhoSimpleFoam closure (turbulence_setup.cuh readTurbulenceFields).
     if (p.type.find("WallFunction") != std::string::npos && !brae::perPatchWallCoeffsHonoured()
         && !(p.type == "epsilonWallFunction" && brae::epsilonWallCoeffsHonoured()))
     {

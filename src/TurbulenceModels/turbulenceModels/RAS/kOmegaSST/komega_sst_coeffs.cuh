@@ -6,6 +6,7 @@
 // default-constructed struct reproduces the OF defaults exactly, so callers that don't read a dict stay faithful.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include <cstdlib>
 #include <string>
 
 namespace brae {
@@ -107,8 +108,19 @@ inline void readKOmegaSSTCoeffs(const FoamDict* ras, KOmegaSSTCoeffs& c, const s
     c.c1 = kc->scalarOr("c1", c.c1);
     const std::string f3 = kc->wordOr("F3", c.F3 ? "true" : "false");   // Switch: true/on/yes/1
     c.F3 = (f3 == "true" || f3 == "on" || f3 == "yes" || f3 == "1");
-    c.kappa = kc->scalarOr("kappa", c.kappa);
-    c.E = kc->scalarOr("E", c.E);
+    // kappa and E: kOmegaSSTBase reads neither (kOmegaSSTBase.C:260-430); its omega and nut wall functions take their own
+    // patch's (omegaWallFunctionFvPatchScalarField.C:191-193, wallFunctionCoefficients.C:73-78), and a kappa or an E written
+    // here is dead text. brae read both and ran them at every wall: the walls' kappa and E stay the patch defaults below,
+    // and the dictionary's kappa is kept for the DES family alone, whose kOmegaSSTDES reads it from this same dictionary
+    // (kOmegaSSTDES.C:202-206; kOmegaSSTIDDES's rd through it, kOmegaSSTIDDES.C:69). See tests/bc_rows/rows_wfcoeff.py.
+    // CONTROL BRAE_CONTROL_WALL_COEFFS_MODEL=1: the dictionary's kappa and E at the walls, as before -- deliberately wrong
+    c.desKappa = kc->scalarOr("kappa", c.desKappa);
+    static const bool modelWide = std::getenv("BRAE_CONTROL_WALL_COEFFS_MODEL") != nullptr;
+    if (modelWide)
+    {
+        c.kappa = kc->scalarOr("kappa", c.kappa);
+        c.E = kc->scalarOr("E", c.E);
+    }
     c.CmuInDict = kc->found("Cmu");
     c.Cmu = kc->scalarOr("Cmu", c.Cmu);
 }
