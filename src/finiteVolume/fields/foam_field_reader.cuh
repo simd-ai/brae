@@ -16,6 +16,7 @@
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
+#include "case_order.cuh"   // BRAE_RENUMBER: a field's values into the run's cell order as they are read
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -1716,6 +1717,8 @@ inline std::vector<scalar> readInternalScalarField(const std::string& path, std:
                 throw std::runtime_error("readInternalScalarField: " + path + " holds " + std::to_string(list.size())
                                          + " values for " + std::to_string(nCells) + " cells");
             }
+            // BRAE_RENUMBER: the cells in the run's order
+            cellsToRunOrder(list, path);
             return list;
         }
     }
@@ -3843,6 +3846,24 @@ inline FieldData<T> readField(const std::string& path)
             ts.expect("}");
         }
         // dimensions and other top-level entries are skipped token-by-token.
+    }
+    // BRAE_RENUMBER: a vol field's cells into the run's order. A surface field's internal faces are taken there by
+    // readSurfaceField, which knows whether the field is a flux; a point field's points keep their numbers. Any other
+    // list the run cannot place is refused rather than read in the files' order onto a renumbered mesh.
+    if (caseOrder().active && !fd.internalUniform)
+    {
+        // the header's class says what the values sit on (the token stream skips the header)
+        const std::string fieldClass = foamClass(path);
+        if (fieldClass.rfind("vol", 0) == 0)
+        {
+            cellsToRunOrder(fd.internalField, path);
+        }
+        else if (fieldClass.rfind("surface", 0) != 0 && fieldClass.rfind("point", 0) != 0)
+        {
+            throw std::runtime_error("brae: BRAE_RENUMBER=" + caseOrder().method + ": " + path + " is a '" + fieldClass
+                                     + "' with a nonuniform internalField, which brae cannot place in the renumbered "
+                                     "mesh: run without BRAE_RENUMBER");
+        }
     }
     return fd;
 }

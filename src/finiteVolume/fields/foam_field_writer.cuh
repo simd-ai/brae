@@ -2588,6 +2588,9 @@ inline void writeVolField(
     // amiPatchValues), which cyclicAMIFvPatchField::write writes; a coupled patch not named keeps the template's, as before
     const std::map<std::string, std::vector<typename FieldWriterNoDeduce<T>::type>>* coupledValues = nullptr)
 {
+    // BRAE_RENUMBER: the cells in the case's order (a patch's values sit on boundary faces, which keep their numbers)
+    std::vector<T> fileOrderScratch;
+    const std::vector<T>& fileValues = cellsToFileOrder(values, fileOrderScratch);
     const FieldWriteFormat& wf = fieldWriteFormat();
     FieldWriteStats& stats = fieldWriteStats();
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -2653,13 +2656,13 @@ inline void writeVolField(
     if (wf.binary)
     {
         out << "internalField   nonuniform " << foamListType(T{});
-        writeFoamBinaryList(out, values.data(), values.size());
+        writeFoamBinaryList(out, fileValues.data(), fileValues.size());
         out << ";\n\n";
     }
     else
     {
-        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << values.size() << "\n(\n";
-        writeFoamValues(out, values.data(), values.size(), '\n');
+        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << fileValues.size() << "\n(\n";
+        writeFoamValues(out, fileValues.data(), fileValues.size(), '\n');
         out << ")\n;\n\n";
     }
     out << "boundaryField\n{\n";
@@ -2825,6 +2828,9 @@ inline void writeSurfaceField(
     // the header's `object`: phi, or an old time level of it (phi_0, written under backward)
     const std::string& objectName = "phi")
 {
+    // BRAE_RENUMBER: the internal faces in the case's order, the flux negated where the run holds a face the other way round
+    std::vector<scalar> fileOrderScratch;
+    const std::vector<scalar>& filePhi = facesToFileOrder(phiInternal, true, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -2843,7 +2849,7 @@ inline void writeSurfaceField(
         << "\n\n";
     out << "dimensions      " << dimensions << ";\n\n";
     out << "internalField   nonuniform List<scalar>";
-    writeFoamListEntry(out, phiInternal.data(), phiInternal.size());
+    writeFoamListEntry(out, filePhi.data(), filePhi.size());
     out << "\n";
     out << "boundaryField\n{\n";
     std::size_t off = 0;
@@ -2896,6 +2902,9 @@ inline void writeSurfaceVectorField(
     const std::string& dimensions,
     const std::string& objectName)
 {
+    // BRAE_RENUMBER: the internal faces in the case's order; a face velocity keeps its sign on a flipped face
+    std::vector<vector> fileOrderScratch;
+    const std::vector<vector>& fileInternal = facesToFileOrder(internal, false, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -2914,7 +2923,7 @@ inline void writeSurfaceVectorField(
         << "\n\n";
     out << "dimensions      " << dimensions << ";\n\n";
     out << "internalField   nonuniform List<vector>";
-    writeFoamListEntry(out, internal.data(), internal.size());
+    writeFoamListEntry(out, fileInternal.data(), fileInternal.size());
     out << "\n";
     out << "boundaryField\n{\n";
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -2952,6 +2961,9 @@ inline void writeInternalScalarFieldRaw(
     const std::vector<scalar>& values,
     int precision = 16)
 {
+    // BRAE_RENUMBER: the cells in the case's order
+    std::vector<scalar> fileOrderScratch;
+    const std::vector<scalar>& fileValues = cellsToFileOrder(values, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -2974,13 +2986,13 @@ inline void writeInternalScalarFieldRaw(
     if (fieldWriteFormat().binary)
     {
         out << "value           nonuniform " << foamListType(scalar{});
-        writeFoamBinaryList(out, values.data(), values.size());
+        writeFoamBinaryList(out, fileValues.data(), fileValues.size());
         out << ";\n";
     }
     else
     {
-        out << "value           nonuniform " << foamListType(scalar{}) << "\n" << values.size() << "\n(\n";
-        writeFoamValues(out, values.data(), values.size(), '\n');
+        out << "value           nonuniform " << foamListType(scalar{}) << "\n" << fileValues.size() << "\n(\n";
+        writeFoamValues(out, fileValues.data(), fileValues.size(), '\n');
         out << ")\n;\n";
     }
     out << "\n\n// ************************************************************************* //\n";
@@ -3003,6 +3015,9 @@ inline void writeVolFieldRaw(
     // DeviceBoundary uses, so a solver buffer can be handed over unchanged. Empty -> echo the input.
     const std::vector<T>& computedBoundary = {})
 {
+    // BRAE_RENUMBER: the cells in the case's order
+    std::vector<T> fileOrderScratch;
+    const std::vector<T>& fileValues = cellsToFileOrder(values, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -3022,13 +3037,13 @@ inline void writeVolFieldRaw(
     if (fieldWriteFormat().binary)
     {
         out << "internalField   nonuniform " << foamListType(T{});
-        writeFoamBinaryList(out, values.data(), values.size());
+        writeFoamBinaryList(out, fileValues.data(), fileValues.size());
         out << ";\n\n";
     }
     else
     {
-        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << values.size() << "\n(\n";
-        writeFoamValues(out, values.data(), values.size(), '\n');
+        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << fileValues.size() << "\n(\n";
+        writeFoamValues(out, fileValues.data(), fileValues.size(), '\n');
         out << ")\n;\n\n";
     }
     out << "boundaryField\n{\n";

@@ -9338,6 +9338,8 @@ inline std::map<std::string, std::vector<label>> readCaseFaceZones(
             }
         }
         ts.expect("}");
+        // BRAE_RENUMBER: the zone's faces as the run numbers them
+        faceLabelsToRunOrder(faces, caseDir + "/constant/polyMesh");
         zones[name] = std::move(faces);
     }
     return zones;

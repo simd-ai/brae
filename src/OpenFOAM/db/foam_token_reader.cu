@@ -1096,6 +1096,31 @@ std::string foamFormat(const std::string& path)
     return "ascii";
 }
 
+std::string foamClass(const std::string& path)
+{
+    const std::vector<char> b = gzSlurp(path, 4096);   // gz-aware; only the header is needed
+    const std::string s = stripFoamComments(std::string(b.begin(), b.end()));
+    const std::size_t ff = s.find("FoamFile");
+    if (ff == std::string::npos) return "";
+    const std::size_t open = s.find('{', ff);
+    const std::size_t close = open == std::string::npos ? std::string::npos : s.find('}', open);
+    if (close == std::string::npos) return "";
+    const std::string head = s.substr(open + 1, close - open - 1);
+    std::istringstream in(head);
+    std::string key;
+    while (in >> key)
+    {
+        if (key == "class")
+        {
+            std::string value;
+            in >> value;
+            if (!value.empty() && value.back() == ';') value.pop_back();
+            return value;
+        }
+    }
+    return "";
+}
+
 std::vector<vector> readBinaryPoints(const std::string& path)
 {
     const std::vector<char> b = readBytes(path);

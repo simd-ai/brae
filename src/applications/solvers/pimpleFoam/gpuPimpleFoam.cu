@@ -69,6 +69,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "case_renumbering.cuh"   // BRAE_RENUMBER
 
 using namespace brae;
 
@@ -298,8 +299,18 @@ try
     readRelaxationFactors(fvSolution, ctl);
 
     // ---- mesh + start fields ----
+    // BRAE_RENUMBER: a static mesh only. A moving one's motion solver, its old volumes and its points files are not
+    // carried through the renumbering, and are refused rather than moved in another order.
+    if (caseRenumberingRequested() && (meshMotion.active || vclMotion.active))
+    {
+        throw std::runtime_error("brae: BRAE_RENUMBER=" + renumberMethodSelected() + ": pimpleFoam takes a renumbering on a static "
+                                 "mesh only, and this case's mesh moves (constant/dynamicMeshDict): unset BRAE_RENUMBER");
+    }
+    caseRenumberingTaken() = true;
     PrimitiveMesh m;
     m.read(caseDir + "/constant/polyMesh");
+    // ...put into BRAE_RENUMBER's cell order before anything is built from it (case_renumbering.cuh)
+    applyCaseRenumbering(m, caseDir + "/constant/polyMesh", "pimpleFoam");
     // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
     m.runMappedWallsAsWalls();
     // constant/polyMesh's points: a solid body's points0 (points0MotionSolver), whatever time the run starts from
@@ -671,6 +682,12 @@ try
         ctl.pRefValue = pimple ? pimple->scalarOr("pRefValue", 0.0) : 0.0;
         std::printf("  pressure needs reference (no fixedValue-p): pRefCell=%d pRefValue=%.4g\n",
                     (int)ctl.pRefCell, ctl.pRefValue);
+        // BRAE_RENUMBER: the case's cell as the run numbers it. CONTROL BRAE_CONTROL_RENUMBER_PREF_UNMAPPED=1: the file's label
+        // taken as the run's, for tests/renumber_restart.sh
+        if (std::getenv("BRAE_CONTROL_RENUMBER_PREF_UNMAPPED") == nullptr)
+        {
+            ctl.pRefCell = cellLabelToRunOrder(ctl.pRefCell);
+        }
     }
     // phi: on restart READ the previously-written conservative face flux (surfaceScalarField) so the resumed run
     // continues the EXACT flux state (the >=17-digit write makes the phi write->read round-trip bit-identical) -- no
