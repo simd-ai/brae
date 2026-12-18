@@ -880,6 +880,21 @@ try
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // meanVelocityForce's constructor reads its gradient from the start's uniform/<name>Properties when the file exists
+        // (meanVelocityForce.C:104-117), and correct() writes it there at every write time (:49-73, 186). brae read none and
+        // started from 0: on LES/periodicHill/transient, restarted from steadyState's 1500 (gradient 65.5961), the first
+        // step's Ux initial residual was 8.35e-05 against OpenFOAM's 5.71e-05, Uy and Uz agreeing to 4 digits. CONTROL
+        // BRAE_CONTROL_MVF_GRADIENT_UNREAD=1: the file is not read, the gradient starts from 0, as before
+        static const bool mvfGradientUnread = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
+        if (!mvfGradientUnread)
+        {
+            readMeanVelocityForceGradient(fieldDir, fvo);
+        }
+        if (mvfGradientUnread)
+        {
+            std::printf("  *** CONTROL MODE: meanVelocityForce's gradient not read from the start. This run is deliberately "
+                        "wrong. ***\n");
+        }
         if (!fvo.unsupported.empty())
         {
             std::string msg = "fvOptions contains source(s) brae cannot apply (they would be SILENTLY dropped -> wrong physics):";
@@ -2006,6 +2021,14 @@ try
                 static_cast<double>(deltaT),
                 static_cast<double>(deltaT),
                 precision);
+        }
+        // meanVelocityForce's state, <time>/uniform/<name>Properties with gradP0_ + dGradP_ (meanVelocityForce.C:49-73),
+        // which a restart reads (above). Written with the dictionary's ascii header as uniform/time is. CONTROL
+        // BRAE_CONTROL_MVF_GRADIENT_UNREAD=1 writes none either, as before
+        static const bool mvfGradientUnwritten = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
+        if (solver.mvfActive() && !mvfGradientUnwritten)
+        {
+            writeMeanVelocityForceGradient(outDir, tname, fvo.mvfName, solver.mvfGradP(), precision);
         }
         time.writeControl().recordWritten(caseDir, tname);
     };

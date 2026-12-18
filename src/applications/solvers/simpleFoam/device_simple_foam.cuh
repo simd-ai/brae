@@ -325,6 +325,8 @@ public:
     // fvc::correctUf(Uf, U, phi) -- rebuild the face velocity from the current U and the ABSOLUTE flux.
     // Called at the end of each pressure corrector, before makeFluxRelative, exactly as pEqn.H does.
     void correctUf();
+    // meanVelocityForce::correct(U) with rA = 1/A of the momentum matrix (device_simple_foam.cu)
+    void mvfCorrect(const DeviceBuffer<scalar>& rAU);
     // OF createUfIfPresent.H: the face velocity exists only on a dynamic mesh, and is constructed as
     // fvc::interpolate(U) at case setup -- BEFORE any motion, which is why the driver calls this once
     // before the time loop rather than letting the first mesh move trigger it. No mesh motion, no Uf,
@@ -1114,6 +1116,9 @@ public:
     // fvSchemes: Euler and CrankNicolson take one form, backward the other, and anything else is refused here as OpenFOAM
     // stops on it (:259, :309). Required before the first step when hasAdvective().
     bool hasAdvective() const { return hasAdvective_; }
+    // meanVelocityForce's gradP0_ + dGradP_, what its writeProps writes at a write time (meanVelocityForce.C:181-186)
+    bool mvfActive() const { return mvfActive_; }
+    scalar mvfGradP() const { return mvfGradP0_ + mvfDGradP_; }
     void setAdvectiveDdtScheme(const std::string& entry);
 
     // turbulentDigitalFilterInlet U patches. Their updateCoeffs draws a new value at each time index

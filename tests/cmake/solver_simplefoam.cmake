@@ -871,6 +871,13 @@ target_include_directories(test_fvoptions_sources_key PRIVATE ${BRAE_HEADER_DIRS
 target_link_libraries(test_fvoptions_sources_key PRIVATE brae_core)
 add_test(NAME fvoptions_sources_key COMMAND test_fvoptions_sources_key)
 
+# meanVelocityForce's Ubar, fields and cell selection read as OpenFOAM's constructor reads them: a missing or short Ubar, a
+# cellZone not in the mesh, a missing selectionMode or fields, refused by name where brae dropped the source or took every cell
+add_executable(test_mvf_selection ${PROJECT_SOURCE_DIR}/tests/test_mvf_selection.cu)
+target_include_directories(test_mvf_selection PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(test_mvf_selection PRIVATE brae_core)
+add_test(NAME mvf_selection COMMAND test_mvf_selection)
+
 # MRF increment M1: MRFZone frame flux + Coriolis source (serial)
 add_executable(test_mrf_zone ${PROJECT_SOURCE_DIR}/tests/test_mrf_zone.cu)
 target_include_directories(test_mrf_zone PRIVATE ${BRAE_HEADER_DIRS})
@@ -982,6 +989,12 @@ set_tests_properties(simple_realizableke_nut_vs_openfoam PROPERTIES SKIP_RETURN_
 # restarts from those writes in both directions, on validation/pipeCyclicAMI.
 add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
 set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# meanVelocityForce's uniform/<name>Properties read at a restart and written at every write time by simpleFoam
+# (meanVelocityForce.C:49-73, 104-117): a periodic 2-D channel under SIMPLEC, from 0 and restarted from OpenFOAM's write;
+# control BRAE_CONTROL_MVF_GRADIENT_UNREAD.
+add_test(NAME simple_mvf_gradient_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_mvf_gradient_vs_openfoam.sh)
+set_tests_properties(simple_mvf_gradient_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae>")
 
 # `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p),
 # and by rhoSimpleFoam's and rhoCentralFoam's but on turbulentTemperatureRadCoupledMixed, which they carry, and on a field

@@ -17,11 +17,15 @@
 #include "foam_dict.cuh"
 #include "cell_selection.cuh"   // OF cellSetOption: all|cellZone|cellSet resolved in ONE place
 #include "rotor_disk.cuh"
+#include "time_dict_writer.cuh"   // writeDictFile: meanVelocityForce's uniform/<name>Properties
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -66,6 +70,8 @@ struct FvOptionsData
     vector              mvfUbar{0,0,0};
     scalar              mvfRelax = 1.0;
     std::vector<label>  mvfCells;                   // empty => all cells (selectionMode all)
+    std::string         mvfName;                    // the source's name: its state file is <time>/uniform/<name>Properties
+    scalar              mvfGradP0 = 0;              // gradient read from the start's state file (the driver sets it)
     // limitVelocity (fvConstraint): clamp |U| <= max on a selection, post-solve (aero/atmospheric stabiliser).
     bool                limUActive = false;
     scalar              limUMax = 0;
@@ -305,16 +311,85 @@ inline FvOptionsData readFvOptions(
 
         if (isMvf)   // meanVelocityForce (channel-flow driver)
         {
+            // OpenFOAM's constructor reads Ubar with get<vector> and `fields` with readEntry, neither with a default, and
+            // stops unless `fields` names one field (meanVelocityForce.C:87, 94-100); cellSetOption reads selectionMode with
+            // Enum::get, no default (cellSetOption.C:362), the zones from `cellZones (...)` or else `cellZone` (:115-126), and
+            // stops with "No matching cellZones" when they match none in the mesh (:284-299). brae dropped the source without
+            // a word when Ubar was not three numbers, and took every cell for a zone it did not find, for a cellSet and for a
+            // missing selectionMode: the force then drove the mean over the whole domain (tests/test_mvf_selection.cu)
             const std::vector<scalar> ub = co.scalarListOr("Ubar", opt.scalarListOr("Ubar", {}));
-            if (ub.size() < 3) continue;
-            fo.mvfUbar = vector{ub[ub.size()-3], ub[ub.size()-2], ub[ub.size()-1]};
-            fo.mvfRelax = co.scalarOr("relaxation", opt.scalarOr("relaxation", 1.0));
-            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", "all"));
-            if (selMode == "cellZone")
+            if (ub.size() != 3)
             {
-                const auto it = zones.find(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
-                if (it != zones.end()) fo.mvfCells = it->second;
-            }   // else (all): empty mvfCells -> whole domain
+                fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce) has no Ubar vector ("
+                                         + std::to_string(ub.size()) + " numbers read); OpenFOAM reads it with no default "
+                                         "and stops");
+                continue;
+            }
+            const std::vector<std::string> fields = co.wordListOr("fields", opt.wordListOr("fields", {}));
+            if (fields.size() != 1 || fields.front() != "U")
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce) names " + std::to_string(fields.size())
+                                         + " fields; OpenFOAM requires exactly one (it stops otherwise) and brae drives U");
+                continue;
+            }
+            const std::string selMode = co.wordOr("selectionMode", opt.wordOr("selectionMode", ""));
+            if (selMode == "cellZone" || selMode == "cellSet")
+            {
+                // a cellSet has been put into `zones` under its own name by the shared resolver above
+                std::vector<std::string> wanted = selMode == "cellSet"
+                    ? std::vector<std::string>{co.wordOr("cellSet", opt.wordOr("cellSet", ""))}
+                    : co.wordListOr("cellZones", opt.wordListOr("cellZones", {}));
+                if (wanted.empty())
+                {
+                    wanted.push_back(co.wordOr("cellZone", opt.wordOr("cellZone", "")));
+                }
+                std::set<label> picked;
+                std::string missing;
+                for (const std::string& zn : wanted)
+                {
+                    const auto it = zones.find(zn);
+                    if (zn.empty() || it == zones.end())
+                    {
+                        missing += (missing.empty() ? "" : ", ") + (zn.empty() ? std::string("(none named)") : zn);
+                        continue;
+                    }
+                    picked.insert(it->second.begin(), it->second.end());
+                }
+                if (!missing.empty() && picked.empty())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): no " + selMode + " " + missing
+                                             + " in the mesh (OpenFOAM: \"No matching cellZones\", and it stops)");
+                    continue;
+                }
+                // OpenFOAM takes the zones the names match, as words, patterns or zone groups (zones.indices, cellSetOption.C:
+                // 287), and passes over a name that matches none; brae matches names exactly, so it cannot tell such a name
+                // from a pattern or a group whose cells it would leave out
+                if (!missing.empty())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): " + selMode + " " + missing
+                                             + " is not a zone in the mesh, and brae does not match zone names as patterns "
+                                             "or groups as OpenFOAM does");
+                    continue;
+                }
+                // an empty selection is not the whole mesh: OpenFOAM divides by its zero volume (meanVelocityForce.C:140)
+                if (picked.empty())
+                {
+                    fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce): its " + selMode
+                                             + " selects no cells (OpenFOAM: \"No cells selected!\", then a zero volume)");
+                    continue;
+                }
+                fo.mvfCells.assign(picked.begin(), picked.end());
+            }
+            else if (selMode != "all")
+            {
+                fo.unsupported.push_back("source '" + s.first + "' (meanVelocityForce) selects its cells by `selectionMode "
+                                         + (selMode.empty() ? std::string("(none: OpenFOAM requires one)") : selMode)
+                                         + "`; brae implements all, cellZone and cellSet");
+                continue;
+            }   // all: empty mvfCells -> whole domain
+            fo.mvfUbar = vector{ub[0], ub[1], ub[2]};
+            fo.mvfRelax = co.scalarOr("relaxation", opt.scalarOr("relaxation", 1.0));
+            fo.mvfName = s.first;
             fo.mvfActive = true;
             ++fo.count;
             continue;
@@ -804,6 +879,53 @@ inline FvOptionsData readFvOptions(
         }
     }
     return fo;
+}
+
+// meanVelocityForce's state, <time>/uniform/<name>Properties. Its constructor reads `gradient` from the start's when the
+// file exists, with readEntry (meanVelocityForce.C:104-117), and correct() writes gradP0_ + dGradP_ there at every write
+// time (writeProps, :49-73, 186) -- in pimpleFoam and simpleFoam alike, both of which call fvOptions.correct(U) (simpleFoam's
+// UEqn.H:23 and pEqn.H's last line). Sets fo.mvfGradP0 and returns true when the start holds the file
+inline bool readMeanVelocityForceGradient(
+    const std::string& fieldDir,
+    FvOptionsData& fo)
+{
+    if (!fo.mvfActive)
+    {
+        return false;
+    }
+    const std::string props = fieldDir + "/uniform/" + fo.mvfName + "Properties";
+    if (!std::filesystem::exists(props) && !std::filesystem::exists(props + ".gz"))
+    {
+        return false;
+    }
+    const FoamDict pd = readDict(props);
+    if (!pd.found("gradient"))
+    {
+        throw std::runtime_error("brae: " + props + " has no 'gradient' entry, which OpenFOAM's meanVelocityForce reads "
+                                 "(readEntry)");
+    }
+    fo.mvfGradP0 = pd.scalarOr("gradient", scalar(0));
+    std::printf("  meanVelocityForce %s: initial pressure gradient %g, read from %s\n", fo.mvfName.c_str(),
+                static_cast<double>(fo.mvfGradP0), props.c_str());
+    return true;
+}
+
+// ...and written, with the dictionary's ascii header as uniform/time is
+inline void writeMeanVelocityForceGradient(
+    const std::string& outDir,
+    const std::string& tname,
+    const std::string& name,
+    scalar gradP,
+    int precision)
+{
+    std::filesystem::create_directories(outDir + "/uniform");
+    std::string body = detail::entry("gradient", detail::foamScalar(static_cast<double>(gradP), precision));
+    body.resize(body.size() - 1);   // the entry's blank line is the footer's
+    detail::writeDictFile(
+        outDir + "/uniform/" + name + "Properties",
+        tname + "/uniform",
+        name + "Properties",
+        body);
 }
 
 } // namespace brae

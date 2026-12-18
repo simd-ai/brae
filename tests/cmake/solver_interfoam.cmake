@@ -480,7 +480,8 @@ add_test(NAME interfoam_ras_dambreak_vs_openfoam
 
 # ...and kOmegaSST, on RAS/waterChannel as shipped: the ordinary incompressible model handed the
 # mixture's nu, the cell wall distance, omega and nutk wall functions, and a convection scheme named
-# through a pattern key. The control is OpenFOAM's own laminar run; the device loop must refuse by name.
+# through a pattern key. The control is OpenFOAM's own laminar run. The device loop runs it too, the wallCoeffs profile's
+# own beta1 on omega's walls included (fail-proof BRAE_CONTROL_WALL_COEFFS_MODEL=1).
 add_executable(test_inter_waterchannel_vs_openfoam ${PROJECT_SOURCE_DIR}/tests/test_inter_waterchannel_vs_openfoam.cu)
 target_include_directories(test_inter_waterchannel_vs_openfoam PRIVATE ${BRAE_HEADER_DIRS}
                            ${PROJECT_SOURCE_DIR}/tests)
