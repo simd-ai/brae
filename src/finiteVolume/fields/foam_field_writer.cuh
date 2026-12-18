@@ -804,7 +804,7 @@ inline void writePressureFamilyInputs(
     // ...and the coupled ones of unit TBAF: temperatureCoupledBase::write's and each write()'s own (turbulentTemperature
     // CoupledBaffleMixedFvPatchScalarField.C:441-470, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:957-990,
     // humidityTemperatureCoupledMixedFvPatchScalarField.C:762-800, thermalBaffle1DFvPatchScalarField.C:423-440 with
-    // mappedPatchBase::write). None carries state (thermalBaffle1D's qrPrevious is 0 under qr none)
+    // mappedPatchBase::write). thermalBaffle1D's qrPrevious, its only state, is the solver's, in `extra`
     const std::vector<std::string> kappaKeys = {"kappaMethod", "kappa", "alpha", "alphaAni", "kappaValue", "alphaValue"};
     // the P1 model's Marshak conditions on G: their write()s' own entries after mixed's (MarshakRadiationFvPatchScalarField.
     // C:158-165, the T name where it is not T; MarshakRadiationFixedTemperatureFvPatchScalarField.C:181-188, Trad, which

@@ -2256,6 +2256,9 @@ private:
     std::vector<ThermalPatch>        thermal_;
     DeviceBuffer<label>              thermalFaceCells_;   // every thermal face's cell, patch after patch, then the coupled
                                                           // conditions' neighbours' face cells
+    // the boundary faces whose qr the conditions naming it read (ThermalPatch::qrOff, qrNbrOff): gathered from the
+    // radiation model's qr beside thermalFaceCells_' T, in the same copy; empty when no condition names qr
+    DeviceBuffer<label>              thermalQrFaces_;
     DeviceBuffer<label>              fixedRhoFaces_;      // setFixedRho
     DeviceBuffer<scalar>             fixedRhoValues_;
     // rho_b on the fixedRho faces back to their values, where the registered rho is assigned from thermo's

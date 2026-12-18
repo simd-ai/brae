@@ -1762,6 +1762,16 @@ Case readRhoCentralCase(const std::string& caseDir)
                                         : d->values;
                 }
                 cs.thermal.push_back(readThermalPatch(*d, p, k0, v));
+                // rhoCentralFoam carries no radiation model, so nothing registers qr and OpenFOAM's lookup of it stops the
+                // run (lookupPatchField, e.g. externalWallHeatFluxTemperatureFvPatchScalarField.C:317-321): refused by name
+                for (const std::string* q : {&cs.thermal.back().qrName, &cs.thermal.back().qrNbrName})
+                {
+                    if (*q != "none")
+                    {
+                        refuse(w + ": it adds the radiative flux `" + *q + "`, which no radiation model of rhoCentralFoam "
+                               "provides; brae carries qr and qrNbr none here.");
+                    }
+                }
                 // the coupled ones name their neighbour by the mesh patch (resolveThermalPairs, after this loop)
                 cs.thermal.back().patchIndex = static_cast<label>(pi);
             }

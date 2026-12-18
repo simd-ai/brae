@@ -1476,6 +1476,32 @@ int main(int argc, char** argv)
                 }
                 tp.radiationEmissivity = rp.emissivity;
             }
+            // a condition naming a radiative flux reads that field's patch values by name (lookupPatchField, e.g.
+            // externalWallHeatFluxTemperatureFvPatchScalarField.C:317-321): the P1 model registers qr (P1.C:66-77), and
+            // brae hands the conditions that one; any other name, or no P1 model, is refused here, before the run
+            for (const ThermalPatch& tp : thermal)
+            {
+                for (const std::string* name : {&tp.qrName, &tp.qrNbrName})
+                {
+                    if (*name == "none")
+                    {
+                        continue;
+                    }
+                    if (*name != "qr")
+                    {
+                        throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + ") names the radiative "
+                                                 "flux `" + *name + "`; brae hands these conditions the radiation model's "
+                                                 "qr only. Refused.");
+                    }
+                    if (fvo.radiation.empty()
+                        || radiation::readRadiationProperties(caseDir, true).model != "P1")
+                    {
+                        throw std::runtime_error("brae: T patch '" + tp.name + "' (" + tp.type + ") names the radiative "
+                                                 "flux qr, which only the radiation model registers (P1.C:66-77); the case "
+                                                 "has no P1 radiation fvOption. Refused.");
+                    }
+                }
+            }
             // pPrevIter is registered where p is a relaxed field (solutionControlTemplates.C:36-53, solution.C:320-327),
             // which kappaMethod lookup may then name
             solver.setThermalPatches(std::move(thermal), fieldRelaxation(fvSolution, "p").on);
@@ -1935,25 +1961,46 @@ int main(int argc, char** argv)
                 std::vector<scalar> Tout(nC);
                 th.T.copyTo(Tout);
                 // fixedIncidentRadiation writes the gradient its last update set (fixedGradientFvPatchField::write,
-                // fixedIncidentRadiationFvPatchScalarField.C:192), the start file's until the first update
+                // fixedIncidentRadiationFvPatchScalarField.C:192), the start file's until the first update; externalWall
+                // HeatFluxTemperature naming qr and thermalBaffle1D their qr state, qrPrevious, which their constructors
+                // read back (externalWallHeatFluxTemperatureFvPatchScalarField.C:139-149, :524-530, written with qr
+                // named; thermalBaffle1DFvPatchScalarField.C:125-128, :435, always).
+                // CONTROL BRAE_CONTROL_THERMAL_QRPREVIOUS_UNWRITTEN=1: qrPrevious left out, a restart starts it at zero
+                static const bool qrPreviousUnwritten = std::getenv("BRAE_CONTROL_THERMAL_QRPREVIOUS_UNWRITTEN") != nullptr;
+                const auto entry = [&](
+                    std::ostringstream& os,
+                    const char* key,
+                    const std::vector<scalar>& v)
+                {
+                    bool uniform = true;
+                    for (const scalar x : v)
+                    {
+                        uniform = uniform && x == v.front();
+                    }
+                    os << key;
+                    writeFieldValue(os, uniform, uniform ? v.front() : scalar(0), v);
+                };
                 std::map<std::string, std::string> TExtra;
                 for (const ThermalPatch& tp : solver.thermalPatches())
                 {
-                    if (tp.kind != ThermalPatchKind::fixedIncidentRadiation || tp.lastGradient.empty())
-                    {
-                        continue;
-                    }
-                    const std::vector<scalar>& gr = tp.lastGradient;
-                    bool uniform = true;
-                    for (const scalar v : gr)
-                    {
-                        uniform = uniform && v == gr.front();
-                    }
                     std::ostringstream os;
                     os << std::setprecision(volPrecision);
-                    os << "        gradient        ";
-                    writeFieldValue(os, uniform, uniform ? gr.front() : scalar(0), gr);
-                    TExtra[tp.name] = os.str();
+                    if (tp.kind == ThermalPatchKind::fixedIncidentRadiation && !tp.lastGradient.empty())
+                    {
+                        entry(os, "        gradient        ", tp.lastGradient);
+                    }
+                    const bool ewhf = tp.kind == ThermalPatchKind::externalPower
+                                   || tp.kind == ThermalPatchKind::externalFlux
+                                   || tp.kind == ThermalPatchKind::externalCoefficient;
+                    const bool qrState = (ewhf && tp.qrName != "none") || tp.kind == ThermalPatchKind::baffle1D;
+                    if (qrState && !tp.qrPrevious.empty() && !qrPreviousUnwritten)
+                    {
+                        entry(os, "        qrPrevious      ", tp.qrPrevious);
+                    }
+                    if (!os.str().empty())
+                    {
+                        TExtra[tp.name] = os.str();
+                    }
                 }
                 writeVolField(wsrc + "T", outDir + "/T", Tout, fvp, volPrecision, solver.TBoundary(), nullptr,
                               TExtra.empty() ? nullptr : &TExtra, nullptr, nullptr, amiT.empty() ? nullptr : &amiT);

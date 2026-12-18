@@ -11,6 +11,7 @@ the flow through it, and every field (G and qr included) is compared.
 """
 import fixtures
 import rows
+import rows_tbaf
 
 
 SIGMA = 5.670374e-08
@@ -38,10 +39,12 @@ constantAbsorptionEmissionCoeffs
 """ % (solver_freq, absorptivity, emissivity, sc)
 
 
-def boundary_radiation_properties():
-    """constant/boundaryRadiationProperties, lookup on every patch (boundaryRadiationPropertiesPatch.C:56, lookup.C:64-76)"""
+def boundary_radiation_properties(more=()):
+    """constant/boundaryRadiationProperties, lookup on every patch (boundaryRadiationPropertiesPatch.C:56, lookup.C:64-76);
+    `more` the plate's two sides, which MarshakRadiation's emissivity lookup stops without ("Patch : plate_master is not
+    found in the boundaryRadiationProperties", boundaryRadiationProperties.C:202)"""
     out = fixtures.header('dictionary', 'boundaryRadiationProperties') + '\n'
-    for patch, e in (('inlet', 1), ('outlet', 1), ('top', 0.6), ('bottom', 1)):
+    for patch, e in (('inlet', 1), ('outlet', 1), ('top', 0.6), ('bottom', 1)) + tuple(more):
         out += '%s { type lookup; emissivity %r; absorptivity 0; }\n' % (patch, e)
     return out
 
@@ -201,7 +204,115 @@ def b_fixed_incident_radiation(fx, base):
     ], extra(fx)
 
 
+def ewhf(entries):
+    return 'type externalWallHeatFluxTemperature; kappaMethod fluidThermo; %s value uniform 350;' % entries
+
+
+def b_ewhf_qr(fx, base):
+    """externalWallHeatFluxTemperature reading the radiation model's qr on its patch
+    (externalWallHeatFluxTemperatureFvPatchScalarField.C:98, :313-322): qr = lerp(qrPrevious, qr_b, qrRelaxation), then
+    qrPrevious = qr, the flux mode's refGrad (q + qr)/kappa (:338-348), the coefficient mode's refValue and valueFraction
+    by the sign of qr (:425-446). qrPrevious is written beside qrRelaxation and read back (:139-149, :524-530); it starts
+    at zero. top: flux, q 0, so the wall's whole flux is the radiation's; wrong: qr none, qr ignored. top under the
+    coefficient mode, h 10 W/m2/K to 400 K; wrong: qr none. top, flux, qrRelaxation 0.3: the state carried from one
+    update to the next and across the restart; wrong: qrRelaxation 1. MEASURED premises (OpenFOAM, qr top, Arrhenius
+    6896490): flux 8.860e-02, coefficient 9.293e-02, qrRelaxation 1.026e-04"""
+    p = 'top'
+    flux = 'mode flux; q uniform 0;'
+    coeff = 'mode coefficient; h uniform 10; Ta constant 400;'
+    return [
+        rows.arm('T_top_flux', 'T', p, [('T', p, ewhf(flux + ' qr qr;'))], [('T', p, ewhf(flux + ' qr none;'))]),
+        rows.arm('T_top_coefficient', 'T', p, [('T', p, ewhf(coeff + ' qr qr;'))], [('T', p, ewhf(coeff + ' qr none;'))]),
+        rows.arm('T_top_qrRelaxation', 'T', p,
+                 [('T', p, ewhf(flux + ' qr qr; qrRelaxation 0.3;'))],
+                 [('T', p, ewhf(flux + ' qr qr; qrRelaxation 1;'))]),
+    ], extra(fx)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The coupled conditions on rows_tbaf.py's plate (createBaffles -overwrite through the channel's third face row, the gap
+# under it fed hot), with the radiation model: G on both sides of the plate is the fixture's bottom wall's, MarshakRadiation,
+# so createBaffles writes it there, and the radiation model's qr on the plate is -gammaRad snGrad(G) of each side
+
+def plate_extra(fx):
+    out = extra(fx)
+    out.update(rows_tbaf.PLATE)
+    out['constant']['boundaryRadiationProperties'] = boundary_radiation_properties(
+        ((rows_tbaf.MASTER, 0.8), (rows_tbaf.SLAVE, 0.8)))
+    return out
+
+
+def plate_base(base):
+    return dict(base, G=g_field())
+
+
+def tb1d_qr(fx, typ, entries):
+    """thermalBaffle1D, hConst's constant-kappa solid (rows_tbaf.solid_const) or hPower's kappa0 (T/Tref)^3"""
+    solid = rows_tbaf.solid_const(fx) if 'hConst' in typ else rows_tbaf.solid_power(fx, 3.0)
+    return 'type %s; coupleGroup %s; thickness uniform 0.02; qs uniform 0; %s %s value uniform 300;' % (
+        typ, rows_tbaf.GROUP, entries, solid)
+
+
+def b_tb1d_qr(typ):
+    def b(fx, base):
+        """thermalBaffle1D reading the radiation model's qr on its side of the plate
+        (thermalBaffle1DFvPatchScalarField.C:111, :366-374): qr = qrRelaxation qr_b + (1 - qrRelaxation) qrPrevious, then
+        qrPrevious = qr, alpha = KDeltaSolid - qr/Tp (:394); qrPrevious is written and read back (:125-128, :435-437),
+        zero at the start. qrRelaxation is read as an INTEGER: getOrDefaultCompat's default is the literal 1 (:109), so
+        OpenFOAM v2412 stops on 0.3 ("Expected integral (int32), found non-integral value ... double 0.3", MEASURED,
+        Arrhenius 6896433). T_plate_qr: wrong, qr none, qr ignored. T_plate_qrRelaxation2: qrRelaxation 2, qr = 2 qr_b -
+        qrPrevious, the state carried from one update to the next; wrong: qrRelaxation 1. T_plate_qrPrevious:
+        qrRelaxation 0 and qrPrevious 500, qr the state read from the entry and held; wrong: qrRelaxation 0 without it,
+        zero. MEASURED premises (OpenFOAM, Arrhenius 6896490): hConst 1.773e-01, 1.065e+00, 2.617e+00; hPower
+        2.103e-01, 1.143e+00, 1.994e+00 (qr on the plate)"""
+        b0 = plate_base(base)
+        return [
+            rows_tbaf.plate_arm(fx, b0, 'T_plate_qr', 'wall', tb1d_qr(fx, typ, 'qr qr;'), tb1d_qr(fx, typ, 'qr none;')),
+            rows_tbaf.plate_arm(fx, b0, 'T_plate_qrRelaxation2', 'wall', tb1d_qr(fx, typ, 'qr qr; qrRelaxation 2;'),
+                                tb1d_qr(fx, typ, 'qr qr; qrRelaxation 1;')),
+            rows_tbaf.plate_arm(fx, b0, 'T_plate_qrPrevious', 'wall',
+                                tb1d_qr(fx, typ, 'qr qr; qrRelaxation 0; qrPrevious uniform 500;'),
+                                tb1d_qr(fx, typ, 'qr qr; qrRelaxation 0;')),
+        ], plate_extra(fx)
+    return b
+
+
+def b_rad_coupled_qr(fx, base):
+    """compressible::turbulentTemperatureRadCoupledMixed reading qr on its own side and qrNbr, the neighbour's, mapped
+    (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:218-219, :538-559): refGrad (qr + qrNbr)/kappa (:643-662).
+    T_plate_qr: both; wrong: qr none and qrNbr none, the radiation ignored. T_plate_qrOwn: qr only; wrong: none.
+    MEASURED premises (OpenFOAM, qr plate_slave, Arrhenius 6896490): 4.041e-01, 1.086e-01"""
+    typ = 'type compressible::turbulentTemperatureRadCoupledMixed; Tnbr T; kappaMethod fluidThermo; '
+    v = 'value uniform 300;'
+    b0 = plate_base(base)
+    return [
+        rows_tbaf.plate_arm(fx, b0, 'T_plate_qr', 'mappedWall', typ + 'qr qr; qrNbr qr; ' + v,
+                            typ + 'qr none; qrNbr none; ' + v),
+        rows_tbaf.plate_arm(fx, b0, 'T_plate_qrOwn', 'mappedWall', typ + 'qr qr; qrNbr none; ' + v,
+                            typ + 'qr none; qrNbr none; ' + v),
+    ], plate_extra(fx)
+
+
+def b_humidity_qr(fx, base):
+    """humidityTemperatureCoupledMixed without a mode, reading qr on its own side and qrNbr, the neighbour's, mapped
+    (humidityTemperatureCoupledMixedFvPatchScalarField.C:222-223, :707-726): alpha = KDeltaNbr + mpCpdt - (qr + qrNbr)/Tp.
+    T_plate_qr: both; wrong: none. MEASURED premise (OpenFOAM, qr plate_slave, Arrhenius 6896490): 4.041e-01"""
+    typ = 'type humidityTemperatureCoupledMixed; kappaMethod fluidThermo; '
+    v = 'value uniform 300;'
+    return [
+        rows_tbaf.plate_arm(fx, plate_base(base), 'T_plate_qr', 'mappedWall', typ + 'qr qr; qrNbr qr; ' + v,
+                            typ + 'qr none; qrNbr none; ' + v),
+    ], plate_extra(fx)
+
+
 TYPES = {
+    'compressible::thermalBaffle1D<hConstSolidThermoPhysics>-qr':
+        ('ras', b_tb1d_qr('compressible::thermalBaffle1D<hConstSolidThermoPhysics>'), 'rhoSimpleFoam', True),
+    'compressible::thermalBaffle1D<hPowerSolidThermoPhysics>-qr':
+        ('ras', b_tb1d_qr('compressible::thermalBaffle1D<hPowerSolidThermoPhysics>'), 'rhoSimpleFoam', False),
+    'compressible::turbulentTemperatureRadCoupledMixed-qr': ('ras', b_rad_coupled_qr, 'rhoSimpleFoam', False),
+    'humidityTemperatureCoupledMixed-qr': ('ras', b_humidity_qr, 'rhoSimpleFoam', False),
+    'externalWallHeatFluxTemperature-qr': ('ras', b_ewhf_qr, 'rhoSimpleFoam', True),
     'fixedIncidentRadiation': ('ras', b_fixed_incident_radiation, 'rhoSimpleFoam', True),
     'MarshakRadiation': ('ras', b_marshak, 'rhoSimpleFoam', True),
     'MarshakRadiationFixedTemperature': ('ras', b_marshak_fixed_temperature, 'rhoSimpleFoam', True),

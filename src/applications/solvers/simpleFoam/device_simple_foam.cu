@@ -14975,6 +14975,36 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         thermalFaceCells_.copyFrom(cells);
+        // the radiation model's qr on the faces of each condition naming qr, then on its neighbour's faces where it names
+        // qrNbr (in the neighbour's face order, which its nbrMap reads)
+        std::vector<label> qrFaces;
+        for (ThermalPatch& tp : patches)
+        {
+            if (tp.qrName != "none")
+            {
+                tp.qrOff = static_cast<label>(qrFaces.size());
+                for (label i = 0; i < tp.nFaces; ++i)
+                {
+                    qrFaces.push_back(tp.bndOffset + i);
+                }
+            }
+            if (tp.qrNbrName != "none")
+            {
+                if (!isCoupledThermalKind(tp.kind))
+                {
+                    throw std::logic_error("brae: T patch '" + tp.name + "' names qrNbr without a neighbour.");
+                }
+                tp.qrNbrOff = static_cast<label>(qrFaces.size());
+                for (label j = 0; j < tp.nbrFaces; ++j)
+                {
+                    qrFaces.push_back(tp.nbrOffset + j);
+                }
+            }
+        }
+        if (!qrFaces.empty())
+        {
+            thermalQrFaces_.copyFrom(qrFaces);
+        }
         // externalWallHeatFluxTemperature does not fix T's value (externalWallHeatFluxTemperatureFvPatchScalarField.H:
         // 255-258), so heRhoThermo::calculate inverts its T_b from the solved he_b (heRhoThermo.C:112-141) where every
         // other mixed T keeps the assembly's evaluate: its faces leave the mixed hold (holdInletOutletT). MEASURED on the
@@ -15090,9 +15120,26 @@ SimplecSnGrad simplecSnGrad(
         {
             return std::vector<scalar>(all.begin() + off, all.begin() + off + n);
         };
+        // the face cells' T and, where a condition names it, the radiation model's qr on its faces as the model's last
+        // calculate() left them (OpenFOAM's T update in the EEqn's construction precedes the fvOption's correct(), so qr
+        // is the previous iteration's, or the start's as P1 reads it, READ_IF_PRESENT, P1.C:66-77): one buffer, one copy,
+        // nothing added where no condition names qr
+        const std::size_t nTc = thermalFaceCells_.size();
+        const std::size_t nQr = thermalQrFaces_.size();
+        if (nQr && !radiation_)
+        {
+            throw std::runtime_error("brae: a T condition names the radiative flux qr, which only the radiation model "
+                                     "registers; the case has none. Refused.");
+        }
         DeviceBuffer<scalar> gathered;
-        deviceGatherIndexed(th_.T, thermalFaceCells_, gathered);
+        gathered.resize(nTc + nQr);
+        deviceGatherIndexedInto(th_.T, thermalFaceCells_, gathered.data());
+        if (nQr)
+        {
+            deviceGatherIndexedInto(radiation_->qrPatchDevice(), thermalQrFaces_, gathered.data() + nTc);
+        }
         const std::vector<scalar> TcAll = gathered.host();
+        const scalar* qrAll = nQr ? TcAll.data() + nTc : nullptr;
         bool needU = false;
         for (const ThermalPatch& tp : thermal_)
         {
@@ -15274,6 +15321,7 @@ SimplecSnGrad simplecSnGrad(
             in.deltaT = pfDeltaT_;
             in.timeIndex = pfTimeIndex_;
             in.time = time_;
+            in.qr = qrAll;
             // the coupled conditions read the other patch of their pair, mapped face by face (mappedPatchBase::
             // distribute): its face cells' T (patchInternalField), its alphaEff and deltaCoeffs (its kappa(), KDelta),
             // and its T on the patch (thermalBaffle1D's nbrTp, thermalBaffle1DFvPatchScalarField.C:378-380). That last is

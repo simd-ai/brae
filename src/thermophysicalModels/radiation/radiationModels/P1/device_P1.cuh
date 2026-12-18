@@ -70,6 +70,11 @@ public:
     std::vector<scalar> GCells() const;
     std::vector<scalar> GPatchValues() const;
     std::vector<scalar> qrPatchValues() const;
+    // ...and qr's patch values on the device, which the thermal conditions naming qr read at their update
+    const DeviceBuffer<scalar>& qrPatchDevice() const
+    {
+        return qrB_;
+    }
     const std::vector<scalar>& qrCells() const
     {
         return qrCells_;
