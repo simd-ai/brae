@@ -134,6 +134,41 @@ full-residency peer. Two rows are blank because SPUMA was not run at that mesh s
 
 Per-case tables: [rhoSimpleFoam on a GH200](../bench/results/rhoSimpleFoam/rhoSimpleFoam_gh200.md).
 
+## Mesh renumbering
+
+`BRAE_RENUMBER=cm` solves the case in OpenFOAM's CuthillMcKee cell order. `BRAE_RENUMBER=rcm` uses its reverse.
+`BRAE_RENUMBER=none`, the default, keeps the case's order. Any other value is refused by name.
+
+- The mesh is put in the order `renumberMesh -overwrite` would write: the same algorithm and the same ties.
+  This happens after the polyMesh is read and before anything is built from it.
+- The case on disk is not changed. Every field is mapped in on read and mapped back on write. A restart, a
+  function object's file and a later OpenFOAM run all see the case's own numbering.
+- Supported: simpleFoam and pimpleFoam on one GPU, static meshes.
+- Refused by name: moving meshes, cyclicAMI, cyclicACMI, processor patches and the other solvers.
+
+What it buys is the Gauss-Seidel sweep: memory locality when the sweep runs on a host thread, and fewer
+level-schedule steps when it runs on the device. The other kernels take the same time in either order. GPU memory
+does not change. Measured on one GH200 (Arrhenius jobs 6918926 and 6919622):
+
+| case | case order | CuthillMcKee | renumbering at start-up |
+|---|---|---|---|
+| pimpleFoam, 1M cells, 2-D, host sweep | 255 ms/step | 116 ms/step (2.2x) | 8 s |
+| pimpleFoam, 19.8M cells, 3-D, host sweep | 4,458 ms/step | 1,915 ms/step (2.3x) | 18 s |
+| pimpleFoam, 19.8M cells, device sweep | 461 ms/step | no change: the case's order already has the fewest levels | |
+| simpleFoam, 12k to 1.9M cells | | 0.96x to 1.10x | |
+
+Why it is not the default:
+
+- A different order gives a different Gauss-Seidel sweep, DILU factorisation and pressure agglomeration. The
+  answer moves by what the solvers leave unconverged, as OpenFOAM's own run of a renumbered case does. On pitzDaily
+  the run differs from the case-order run by 3.296232e-8; OpenFOAM's two orders differ by 3.296226e-8
+  (`renumber_restart`).
+- It does not always help: on motorBike the CuthillMcKee order has more levels than the case's, 266 against 93.
+
+Use `cm` on pimpleFoam cases whose order has many levels. The notice at start-up prints the level count before and
+after renumbering. A case decomposed for several GPUs is renumbered once, with OpenFOAM's `renumberMesh`, before
+`decomposePar`.
+
 ## Accuracy is not traded for speed
 
 | | |
