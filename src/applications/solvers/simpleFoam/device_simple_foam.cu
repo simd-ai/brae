@@ -3,6 +3,7 @@
 // the class declaration (members + method signatures) stays in the header. Prerequisite for the PIMPLE solver,
 // which reuses solveMomentumPredictor / correctPressureVelocity / correctTurbulence under a transient loop.
 #include <functional>
+#include <limits>
 #include "les_delta_cpp.cuh"   // cubeRootVol (3-D and 2-D) for the device LES width
 #include "device_simple_foam.cuh"
 #include "swept_volume.cuh"   // meshPhi + makeRelative (OF fvcMeshPhi)
@@ -1960,20 +1961,20 @@ SimplecSnGrad simplecSnGrad(
                 {
                     // mappedField: the sampling its own dictionary gives, in place of the mesh patch's
                     // (mappedFieldFvPatchField.C:47-58). A nearestPatchFace sampler is a Mapped2U (kind Field) below
-                    PatchInfo info = m.patches()[pi];
+                    PatchInfo info = mapped::samplingOf(m.patches()[pi]);
                     const auto* mf = dynamic_cast<const MappedFieldPatchField*>(mp);
                     if (mf)
                     {
                         info = mapped::ownSampling(info, mf->sampling());
                     }
-                    // ...and mappedField's nearestPatchFaceAMI and nearestFace are a Mapped2U (kind Field) too, through
-                    // a weighted stencil (mapped::amiStencil, mapped::nearestFaceStencil)
-                    const bool viaStencil = mf
-                                         && (info.mappedSampleMode == "nearestPatchFaceAMI"
-                                             || info.mappedSampleMode == "nearestFace");
+                    // ...and nearestPatchFaceAMI and nearestFace, mappedField's or mapped's through its mesh patch, are a
+                    // Mapped2U (kind Field) too, through a weighted stencil (mapped::amiStencil, mapped::nearestFaceStencil)
+                    const bool viaStencil = info.mappedSampleMode == "nearestPatchFaceAMI"
+                                         || info.mappedSampleMode == "nearestFace";
                     if (!(info.type == "mappedPatch" && info.mappedSampleMode == "nearestPatchFace") && !viaStencil)
                     {
                         mapped_.push_back(mappedInletOf(m, g, fvp, fvp[pi], info, *mp, offset));
+                        mapped_.back().patch = static_cast<label>(pi);
                     }
                 }
                 offset += fvp[pi].size;
@@ -2070,7 +2071,7 @@ SimplecSnGrad simplecSnGrad(
                 }
                 if (dynamic_cast<const MappedFlowRatePatchField*>(U.boundary[pi].get()))
                 {
-                    const PatchInfo& info = m.patches()[pi];
+                    const PatchInfo info = mapped::samplingOf(m.patches()[pi]);
                     const std::vector<label> sampled = nearestPatchFaces(m, g, fvp[pi], info, fvp);
                     const label si = patchIndex(info.mappedSamplePatch);
                     if (si < 0 || start[static_cast<std::size_t>(si)] < 0)
@@ -2132,14 +2133,14 @@ SimplecSnGrad simplecSnGrad(
                 bool fvFace = false;
                 if (fv)
                 {
-                    PatchInfo fi = m.patches()[pi];
+                    PatchInfo fi = mapped::samplingOf(m.patches()[pi]);
                     if (fvField)
                     {
                         fi = mapped::ownSampling(fi, fvField->sampling());
                     }
                     fvFace = (fi.type == "mappedPatch" && fi.mappedSampleMode == "nearestPatchFace")
-                          || (fvField
-                              && (fi.mappedSampleMode == "nearestPatchFaceAMI" || fi.mappedSampleMode == "nearestFace"));
+                          || fi.mappedSampleMode == "nearestPatchFaceAMI"
+                          || fi.mappedSampleMode == "nearestFace";
                 }
                 if (!mm && !iv && !fx && !fvFace)
                 {
@@ -2158,6 +2159,7 @@ SimplecSnGrad simplecSnGrad(
                 }
                 Mapped2U e;
                 e.name = fvp[pi].name;
+                e.patch = static_cast<label>(pi);
                 e.offset = start[pi];
                 e.count = fvp[pi].size;
                 e.kind = mm ? Mapped2U::Mixed
@@ -2166,7 +2168,7 @@ SimplecSnGrad simplecSnGrad(
                                             : (iv->pushed() ? Mapped2U::Pushed : Mapped2U::InternalValue)));
                 // mappedMixedField and mappedField: the sampling their own dictionary gives, in place of the mesh patch's
                 // (mappedMixedFieldFvPatchField.C:54-64, mappedFieldFvPatchField.C:47-58)
-                PatchInfo info = m.patches()[pi];
+                PatchInfo info = mapped::samplingOf(m.patches()[pi]);
                 if (mm && mm->ownSampling())
                 {
                     info = mapped::ownSampling(info, mm->sampling());
@@ -2217,19 +2219,28 @@ SimplecSnGrad simplecSnGrad(
                                                  "(mappedPatchFieldBase.C:819-850), which OpenFOAM does not define for "
                                                  "that mode; only nearestPatchFace is ported. Refused.");
                     }
-                    // mappedField by nearestPatchFaceAMI or nearestFace, mappedMixedField by nearestPatchFaceAMI: a weighted
-                    // stencil over one sampled patch (mapped::Stencil), its entries in the nbr* lists. mappedMixedField by
-                    // nearestFace is not: its update takes samplePolyPatch() (mappedPatchFieldBase.C:819-850), which stops
-                    // without a samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one
+                    // mappedField and mapped by nearestPatchFaceAMI or nearestFace, mappedMixedField and mappedMixed by
+                    // nearestPatchFaceAMI: a weighted stencil over one sampled patch (mapped::Stencil), its entries in the
+                    // nbr* lists, the sampling the condition's own dictionary's or the mesh patch's (mapped::meshAmiKeys).
+                    // The internal-value pair by either too, through its mesh patch: its face values mappedFixedValue's
+                    // (the same stencil), and mappedFixedInternalValue's cells the sampled patch's patchInternalField
+                    // distributed by the same map (mappedFixedInternalValueFvPatchField.C:137-170: AMI's
+                    // interpolateToSource, mappedPatchBaseTemplates.C:36-46; nearestFace's every boundary face's cells).
+                    // mappedVelocityFlux too: U and phi on the sampled patch (or every boundary face, nearestFace)
+                    // distributed by the map (mappedVelocityFluxFixedValueFvPatchField.C:166-213).
+                    // The mixed pair by nearestFace is not: its update takes samplePolyPatch() (mappedPatchFieldBase.C:
+                    // 819-850), which stops without a samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one
                     // (mappedPatchBase.C:524-529); nearestPatchFaces refuses it by name
                     const bool amiMode = info.mappedSampleMode == "nearestPatchFaceAMI";
-                    const bool viaStencil = (fvField && (amiMode || info.mappedSampleMode == "nearestFace"))
-                                         || (mm && mm->ownSampling() && amiMode);
+                    const bool viaStencil = ((fvFace || iv || fx) && (amiMode || info.mappedSampleMode == "nearestFace"))
+                                         || (mm && amiMode);
                     std::vector<label> sampled;
                     label si = -1;
                     if (viaStencil)
                     {
-                        const MappedSampling& ms = fvField ? fvField->sampling() : mm->sampling();
+                        const bool own = fvField || (mm && mm->ownSampling());
+                        const MappedSampling ms = own ? (fvField ? fvField->sampling() : mm->sampling())
+                                                      : mapped::meshAmiKeys(info);
                         const mapped::Stencil st = amiMode
                                                  ? mapped::amiStencil(m, fvp[pi], info, fvp, ms.requireMatch, ms.amiOther)
                                                  : mapped::nearestFaceStencil(m, g, fvp[pi], info, fvp);
@@ -5896,15 +5907,12 @@ SimplecSnGrad simplecSnGrad(
         {
             updateDfmInlets();
         }
-        // mapped: its updateCoeffs inside this assembly's fvMatrix constructor samples the U the iteration starts from
-        if (!mapped_.empty())
-        {
-            updateMappedInlets();
-        }
+        // mapped: its updateCoeffs inside this assembly's fvMatrix constructor samples the U the iteration starts from;
         // ...and the rest of the family (unit MAP2), in the same constructor: the mixed pair's coefficients, the internal-value
         // kinds' values and their cells, which this assembly then reads, mappedVelocityFlux's values and its flux, which the
-        // convection term reads (the constructor runs before any term reads phi's patch: fvOptions(U) builds an fvMatrix too)
-        updateMapped2U(/*atAssembly=*/true);
+        // convection term reads (the constructor runs before any term reads phi's patch: fvOptions(U) builds an fvMatrix too).
+        // All in boundary order (updateMappedFamilyU)
+        updateMappedFamilyU(/*atAssembly=*/true);
         // U.oldTime() exists from here to the end of the time step (updateMapped2U wrote it where it is created)
         UOldCreationPending_ = false;
         // the rest of the mapped family on U, in the same constructor: mappedFlowRate from the flux the last corrector left,
@@ -9362,14 +9370,11 @@ SimplecSnGrad simplecSnGrad(
         // from the assembly (mappedFixedValueFvPatchField.C:114-135). CONTROL BRAE_CONTROL_MAPPED_ASSEMBLY_ONLY=1: the
         // assembly's sample for the whole pass
         static const bool mappedAssemblyOnly = std::getenv("BRAE_CONTROL_MAPPED_ASSEMBLY_ONLY") != nullptr;
-        if (!mapped_.empty() && !mappedAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
+        // ...and the rest of the family (unit MAP2), by the same rule, all in boundary order (updateMappedFamilyU)
+        if ((!mapped_.empty() || !mapped2U_.empty()) && !mappedAssemblyOnly
+            && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
         {
-            updateMappedInlets();
-        }
-        // ...and the rest of the family (unit MAP2), by the same rule
-        if (!mapped2U_.empty() && !mappedAssemblyOnly && (ctl_.innerCorrector > 0 || ctl_.momentumPredictor))
-        {
-            updateMapped2U(/*atAssembly=*/false);
+            updateMappedFamilyU(/*atAssembly=*/false);
         }
         // ...and mappedFlowRate, from the corrected flux (mappedFlowRateFvPatchVectorField.C:107-182). outletMappedUniformInlet
         // keeps its value through the time index (.C:298) and the timeVaryingMappedFixedValue table its time: neither moves
@@ -11433,12 +11438,84 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         mi.checked = true;
-        std::vector<vector> cv(nc, vector{0, 0, 0});
-        std::vector<vector> fv(nf, vector{0, 0, 0});
+        // OpenFOAM's point field, made once a pass at the first point-scheme patch's update (SampleInterpolation::values):
+        // the stencils of every point-scheme sampler gathered then, one list, and each later sampler's points read from
+        // it, its cell and face values live. CONTROL BRAE_CONTROL_MAPPED_POINTS_PER_PATCH=1: every sampler's points from
+        // the cells as they stand at its own update, as before (the fail-proof of tests/bc_rows/rows_map3.py's
+        // mapped-pointSnapshot rows)
+        static const bool perPatch = std::getenv("BRAE_CONTROL_MAPPED_POINTS_PER_PATCH") != nullptr;
+        if (pointSamplers_ < 0)
+        {
+            std::vector<MappedInterp*> all;
+            for (MappedInlet& in : mapped_)
+            {
+                if (in.interp.active())
+                {
+                    all.push_back(&in.interp);
+                }
+            }
+            for (Mapped2U& e : mapped2U_)
+            {
+                if (e.cellSampling && e.interp.active())
+                {
+                    all.push_back(&e.interp);
+                }
+            }
+            std::vector<label> cells;
+            std::vector<label> faces;
+            for (MappedInterp* s : all)
+            {
+                s->snapCellAt = static_cast<label>(cells.size());
+                s->snapFaceAt = static_cast<label>(faces.size());
+                const std::vector<label> c = s->cells.host();
+                const std::vector<label> f = s->faces.host();
+                cells.insert(cells.end(), c.begin(), c.end());
+                faces.insert(faces.end(), f.begin(), f.end());
+            }
+            pointSnapCells_.copyFrom(cells);
+            pointSnapFaces_.copyFrom(faces);
+            pointSamplers_ = static_cast<int>(all.size());
+        }
+        std::vector<vector> cv;
+        std::vector<vector> fv;
+        if (pointSamplers_ < 2 || perPatch)
+        {
+            stencilUValues(mi.cells, mi.faces, cv, fv);
+            return mi.interp->values(cv, fv);
+        }
+        const std::size_t c0 = static_cast<std::size_t>(mi.snapCellAt);
+        const std::size_t f0 = static_cast<std::size_t>(mi.snapFaceAt);
+        if (!pointSnapValid_)
+        {
+            // the pass's first point-scheme update: the snapshot is what it reads
+            stencilUValues(pointSnapCells_, pointSnapFaces_, pointSnapCv_, pointSnapFv_);
+            pointSnapValid_ = true;
+            cv.assign(pointSnapCv_.begin() + c0, pointSnapCv_.begin() + c0 + nc);
+            fv.assign(pointSnapFv_.begin() + f0, pointSnapFv_.begin() + f0 + nf);
+            return mi.interp->values(cv, fv);
+        }
+        stencilUValues(mi.cells, mi.faces, cv, fv);
+        const std::vector<vector> pc(pointSnapCv_.begin() + c0, pointSnapCv_.begin() + c0 + nc);
+        const std::vector<vector> pf(pointSnapFv_.begin() + f0, pointSnapFv_.begin() + f0 + nf);
+        return mi.interp->values(cv, fv, &pc, &pf);
+    }
+
+    // U on `cells` and on the uncoupled boundary faces `faces` as they stand (deviceBCValue: a fixedValue face its stored
+    // value)
+    void DeviceSimpleSolver::stencilUValues(
+        const DeviceBuffer<label>& cells,
+        const DeviceBuffer<label>& faces,
+        std::vector<vector>& cv,
+        std::vector<vector>& fv)
+    {
+        const std::size_t nc = cells.size();
+        const std::size_t nf = faces.size();
+        cv.assign(nc, vector{0, 0, 0});
+        fv.assign(nf, vector{0, 0, 0});
         for (int k = 0; k < 3; ++k)
         {
             DeviceBuffer<scalar> s;
-            deviceGatherCells(Uk_[k], mi.cells, s);
+            deviceGatherCells(Uk_[k], cells, s);
             const std::vector<scalar> hc = s.host();
             for (std::size_t i = 0; i < nc; ++i)
             {
@@ -11450,17 +11527,43 @@ SimplecSnGrad simplecSnGrad(
             }
             DeviceBuffer<scalar> ub;
             deviceBCValue(dbU_.comp[k], Uk_[k], ub);
-            deviceGatherCells(ub, mi.faces, s);
+            deviceGatherCells(ub, faces, s);
             const std::vector<scalar> hf = s.host();
             for (std::size_t i = 0; i < nf; ++i)
             {
                 (k == 0 ? fv[i].x : (k == 1 ? fv[i].y : fv[i].z)) = hf[i];
             }
         }
-        return mi.interp->values(cv, fv);
     }
 
-    void DeviceSimpleSolver::updateMappedInlets()
+    // THE ORDER. OpenFOAM updates a field's patches in boundary order: the fvMatrix constructor's updateCoeffs
+    // (fvMatrix.C:377-398) and correctBoundaryConditions' evaluate (GeometricField.C:1041-1050) walk the boundary list, and
+    // the internal-value kinds write their cells inside their update (mappedFixedPushedInternalValueFvPatchField.C:98-111,
+    // mappedFixedInternalValueFvPatchField.C:181-183). A nearestCell mapped or mappedField patch after such a pair samples
+    // the cells as the pair wrote them (mappedPatchFieldBase.C:630-690), one before it as they were. So the two lists,
+    // mapped_ (nearestCell mapped and mappedField) and mapped2U_ (the rest of the family), update merged by patch index.
+    // Before, every mapped_ patch updated first: tests/bc_rows/rows_map3.py's mapped-boundaryOrder rows measured it.
+    // CONTROL BRAE_CONTROL_MAPPED_INLETS_FIRST=1: mapped_ before mapped2U_ whatever the boundary order, as before (the
+    // fail-proof of those rows)
+    void DeviceSimpleSolver::updateMappedFamilyU(bool atAssembly)
+    {
+        static const bool inletsFirst = std::getenv("BRAE_CONTROL_MAPPED_INLETS_FIRST") != nullptr;
+        // a pass: the point field is made again at its first point-scheme update (interpolatedMappedU)
+        pointSnapValid_ = false;
+        std::size_t next = 0;
+        auto inletsBefore = [&](label patch)
+        {
+            while (next < mapped_.size() && (inletsFirst || mapped_[next].patch < patch))
+            {
+                updateMappedInlet(mapped_[next]);
+                ++next;
+            }
+        };
+        updateMapped2U(atAssembly, inletsBefore);
+        inletsBefore(std::numeric_limits<label>::max());
+    }
+
+    void DeviceSimpleSolver::updateMappedInlet(MappedInlet& in)
     {
         // CONTROL BRAE_CONTROL_MAPPED_FROZEN=1: never sampled, the patch held at its file `value` (the fail-proof of the
         // mapped and mappedField rows, tests/bc_rows/rows_map.py)
@@ -11469,45 +11572,42 @@ SimplecSnGrad simplecSnGrad(
         {
             return;
         }
-        for (MappedInlet& in : mapped_)
+        // mappedPatchFieldBase::mappedField (.C:630-690, NEARESTCELL with interpolationScheme cell): each face takes
+        // the sampled cell's value; another scheme its value at the sample point (.C:637-683)
+        DeviceBuffer<scalar> s[3];
+        std::vector<vector> v(static_cast<std::size_t>(in.count));
+        for (int k = 0; k < 3 && !in.interp.active(); ++k)
         {
-            // mappedPatchFieldBase::mappedField (.C:630-690, NEARESTCELL with interpolationScheme cell): each face takes
-            // the sampled cell's value; another scheme its value at the sample point (.C:637-683)
-            DeviceBuffer<scalar> s[3];
-            std::vector<vector> v(static_cast<std::size_t>(in.count));
-            for (int k = 0; k < 3 && !in.interp.active(); ++k)
+            deviceGatherCells(Uk_[k], in.cells, s[k]);
+            const std::vector<scalar> h = s[k].host();
+            for (label i = 0; i < in.count; ++i)
             {
-                deviceGatherCells(Uk_[k], in.cells, s[k]);
-                const std::vector<scalar> h = s[k].host();
-                for (label i = 0; i < in.count; ++i)
-                {
-                    (k == 0 ? v[static_cast<std::size_t>(i)].x : (k == 1 ? v[static_cast<std::size_t>(i)].y : v[static_cast<std::size_t>(i)].z))
-                        = h[static_cast<std::size_t>(i)];
-                }
+                (k == 0 ? v[static_cast<std::size_t>(i)].x : (k == 1 ? v[static_cast<std::size_t>(i)].y : v[static_cast<std::size_t>(i)].z))
+                    = h[static_cast<std::size_t>(i)];
             }
-            if (in.interp.active())
+        }
+        if (in.interp.active())
+        {
+            v = interpolatedMappedU(in.interp);
+        }
+        // ...and setAverage (.C:788-802, mapped::setAverage). CONTROL BRAE_CONTROL_MAPPED_SHIFT_ONLY=1: always the
+        // shift, never the scaling (for tests/pimple_mapped_inlet_vs_openfoam.sh)
+        if (in.setAverage)
+        {
+            static const bool shiftOnly = std::getenv("BRAE_CONTROL_MAPPED_SHIFT_ONLY") != nullptr;
+            mapped::setAverage(v, in.magSf, in.average, shiftOnly);
+        }
+        std::vector<scalar> c(static_cast<std::size_t>(in.count));
+        for (int k = 0; k < 3; ++k)
+        {
+            for (label i = 0; i < in.count; ++i)
             {
-                v = interpolatedMappedU(in.interp);
+                const vector& u = v[static_cast<std::size_t>(i)];
+                c[static_cast<std::size_t>(i)] = k == 0 ? u.x : (k == 1 ? u.y : u.z);
             }
-            // ...and setAverage (.C:788-802, mapped::setAverage). CONTROL BRAE_CONTROL_MAPPED_SHIFT_ONLY=1: always the
-            // shift, never the scaling (for tests/pimple_mapped_inlet_vs_openfoam.sh)
-            if (in.setAverage)
-            {
-                static const bool shiftOnly = std::getenv("BRAE_CONTROL_MAPPED_SHIFT_ONLY") != nullptr;
-                mapped::setAverage(v, in.magSf, in.average, shiftOnly);
-            }
-            std::vector<scalar> c(static_cast<std::size_t>(in.count));
-            for (int k = 0; k < 3; ++k)
-            {
-                for (label i = 0; i < in.count; ++i)
-                {
-                    const vector& u = v[static_cast<std::size_t>(i)];
-                    c[static_cast<std::size_t>(i)] = k == 0 ? u.x : (k == 1 ? u.y : u.z);
-                }
-                cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
-                                     static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
-                          "mapped inlet values");
-            }
+            cudaCheck(cudaMemcpy(dbU_.comp[k].refValue.data() + in.offset, c.data(),
+                                 static_cast<std::size_t>(in.count)*sizeof(scalar), cudaMemcpyHostToDevice),
+                      "mapped inlet values");
         }
     }
 
@@ -11672,7 +11772,9 @@ SimplecSnGrad simplecSnGrad(
     // BRAE_CONTROL_MAPPED_VELOCITY_FLUX_PHI_UNSET=1 mappedVelocityFlux's phi never written;
     // BRAE_CONTROL_MAPPED_STORED_AS_CELLS=1 at a corrector, the sampled patch's corrected cells where the assignment's
     // boundary value stands
-    void DeviceSimpleSolver::updateMapped2U(bool atAssembly)
+    void DeviceSimpleSolver::updateMapped2U(
+        bool atAssembly,
+        const std::function<void(label)>& before)
     {
         static const bool mixedFrozen = std::getenv("BRAE_CONTROL_MAPPED_MIXED_FROZEN") != nullptr;
         static const bool unwritten = std::getenv("BRAE_CONTROL_MAPPED_INTERNAL_UNWRITTEN") != nullptr;
@@ -11695,6 +11797,8 @@ SimplecSnGrad simplecSnGrad(
         bool phiChanged = false;
         for (Mapped2U& e : mapped2U_)
         {
+            // the nearestCell mapped patches ahead of this one in the boundary (updateMappedFamilyU)
+            before(e.patch);
             if (e.kind == Mapped2U::Field && mappedFrozen)
             {
                 continue;
@@ -11853,7 +11957,24 @@ SimplecSnGrad simplecSnGrad(
                     }
                     cellsAsRead_.push_back(std::move(r));
                 }
-                // UIndirectList<Type>(intFld, faceCells) = nbrIntFld (InternalValue) or *this (Pushed)
+                // UIndirectList<Type>(intFld, faceCells) = nbrIntFld (InternalValue) or *this (Pushed); nbrIntFld through
+                // a stencil the sampled cells summed over each face's entries from zero, as the face values are
+                if (e.kind == Mapped2U::InternalValue && e.stencil)
+                {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        std::vector<scalar> r(n, scalar(0));
+                        for (std::size_t i = 0; i < n; ++i)
+                        {
+                            for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                            {
+                                const std::size_t a = static_cast<std::size_t>(q);
+                                r[i] += e.rowW[a]*hc[k][a];
+                            }
+                        }
+                        hc[k] = std::move(r);
+                    }
+                }
                 const std::vector<label> wf = e.writeFaces.host();
                 for (int k = 0; k < 3; ++k)
                 {
@@ -11898,9 +12019,24 @@ SimplecSnGrad simplecSnGrad(
                 {
                     phiHost = phiBnd_.host();
                 }
+                // read whole before it is written; through a stencil the entries' fluxes summed from zero
+                // (interpolateToSource)
+                std::vector<scalar> nbrPhi(n, scalar(0));
+                for (std::size_t i = 0; i < n && !e.stencil; ++i)
+                {
+                    nbrPhi[i] = phiHost[static_cast<std::size_t>(e.nbrFaces[i])];
+                }
+                for (std::size_t i = 0; i < n && e.stencil; ++i)
+                {
+                    for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                    {
+                        const std::size_t a = static_cast<std::size_t>(q);
+                        nbrPhi[i] += e.rowW[a]*phiHost[static_cast<std::size_t>(e.nbrFaces[a])];
+                    }
+                }
                 for (std::size_t i = 0; i < n; ++i)
                 {
-                    phiHost[static_cast<std::size_t>(e.offset) + i] = phiHost[static_cast<std::size_t>(e.nbrFaces[i])];
+                    phiHost[static_cast<std::size_t>(e.offset) + i] = nbrPhi[i];
                 }
                 phiChanged = true;
             }

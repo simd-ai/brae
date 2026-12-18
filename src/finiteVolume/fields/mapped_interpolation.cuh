@@ -287,11 +287,27 @@ public:
     }
 
     // each face's interpolated value, from U on stencilCells (cellValues) and on stencilPatches/stencilPatchFaces
-    // (faceValues), as they stand when the condition updates
+    // (faceValues), as they stand when the condition updates; the stencil's POINTS from pointCells and pointFaces, the same
+    // lists as they stood when the pass's point field was made (nullptr: the live ones). volPointInterpolation's field is
+    // cached on the mesh as "volPointInterpolate(U)" (interpolationCellPoint.C:33-48, interpolationCellPointFace.C:38-53,
+    // interpolationPointMVC.C) and remade only when U's event number has moved past it (volPointInterpolate.C:418-484,
+    // regIOobject.C:407-444): once in a pass that updates U's patches, at its first point-scheme patch, since both passes
+    // move the number once at their start (correctBoundaryConditions, GeometricField.C:1041-1050; the fvMatrix
+    // constructor's boundaryFieldRef, GeometricField.C:879-891 and fvMatrix.C:394-397) and an internal-value pair's cell
+    // write (a const_cast, mappedFixedPushedInternalValueFvPatchField.C:98-111) moves nothing. The cell's own value and
+    // cellPointFace's face value (psis_ = linearInterpolate(psi), made at each interpolation's construction) are live
     std::vector<vector> values(
         const std::vector<vector>& cellValues,
-        const std::vector<vector>& faceValues) const
+        const std::vector<vector>& faceValues,
+        const std::vector<vector>* pointCells = nullptr,
+        const std::vector<vector>* pointFaces = nullptr) const
     {
+        const std::vector<vector>& pc = pointCells ? *pointCells : cellValues;
+        const std::vector<vector>& pf = pointFaces ? *pointFaces : faceValues;
+        if (pc.size() != cellValues.size() || pf.size() != faceValues.size())
+        {
+            throw std::runtime_error(who_ + "the point field's snapshot does not match the interpolation's stencil.");
+        }
         static const bool control = std::getenv("BRAE_CONTROL_MAPPED_INTERP_CELL") != nullptr;
         std::vector<vector> out(static_cast<std::size_t>(nFaces_), vector{0, 0, 0});
         if (control)
@@ -312,18 +328,19 @@ public:
             faceValues0_ = faceValues;
             haveFaceValues0_ = true;
         }
-        for (std::size_t j = 0; j < faceValues.size(); ++j)
+        for (std::size_t j = 0; j < 2*faceValues.size(); ++j)
         {
-            if (j < asHeld_.size() && asHeld_[j])
+            const std::size_t jj = j % faceValues.size();
+            if (jj < asHeld_.size() && asHeld_[jj])
             {
                 continue;
             }
-            const vector& a = faceValues[j];
-            const vector& b = faceValues0_[j];
+            const vector& a = j < faceValues.size() ? faceValues[jj] : pf[jj];
+            const vector& b = faceValues0_[jj];
             if (a.x != b.x || a.y != b.y || a.z != b.z)
             {
-                throw std::runtime_error(who_ + "the value of face " + std::to_string(faceOfPatch_[j]) + " of patch "
-                                         + std::to_string(facePatch_[j]) + ", which its interpolation reads, changed "
+                throw std::runtime_error(who_ + "the value of face " + std::to_string(faceOfPatch_[jj]) + " of patch "
+                                         + std::to_string(facePatch_[jj]) + ", which its interpolation reads, changed "
                                          "during the run; the order of that patch's update and this one's is not "
                                          "ported for an interpolationScheme other than cell. Refused.");
             }
@@ -337,8 +354,8 @@ public:
             vector v{0, 0, 0};
             for (std::size_t j = 0; j < q.src.size(); ++j)
             {
-                const vector& s = q.patch ? faceValues[static_cast<std::size_t>(q.src[j])]
-                                          : cellValues[static_cast<std::size_t>(q.src[j])];
+                const vector& s = q.patch ? pf[static_cast<std::size_t>(q.src[j])]
+                                          : pc[static_cast<std::size_t>(q.src[j])];
                 v += q.w[j]*s;
             }
             psip[k] = v;

@@ -103,6 +103,9 @@ void coupleThermalPatches(
             sample.mappedOther.clear();
             sample.mappedOffsetMode.clear();
             sample.hasMappedOffset = false;
+            sample.mappedOffsets.clear();
+            sample.hasMappedOffsets = false;
+            sample.hasMappedDistance = false;
             sample.mappedSampleMode = "nearestPatchFace";
             sample.mappedSampleRegion = tp.sampleRegion;
             sample.mappedSamplePatch = tp.samplePatch;
