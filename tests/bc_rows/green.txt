@@ -27,6 +27,7 @@ interFoam/copiedFixedValue	job 6800861 on f2183bd5: gate 8.803e-10 (nut internal
 interFoam/cyclic	job 6737824 on b3bbe180: gate 1.953e-10 (U internal)
 interFoam/cyclicACMI	job 6737824 on b3bbe180: gate 8.627e-10 (U outlet)
 interFoam/cyclicAMI	job 6737824 on b3bbe180: gate 7.378e-10 (U outlet)
+interFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: 15 refusal arms, brae stops and names each key
 interFoam/cyclicPeriodicAMI	job 6800861 on f2183bd5: gate 1.555e-10 (U ami_a)
 interFoam/cyclicSlip	job 6737824 on b3bbe180: gate 1.953e-10 (U internal)
 interFoam/cylindricalInletVelocity	job 6737824 on b3bbe180: gate 3.751e-10 (U outlet)
@@ -210,6 +211,7 @@ pimpleFoam/copiedFixedValue	job 6746091 on f73ba727: gate 9.976e-12 (p internal)
 pimpleFoam/cyclic	job 6737824 on b3bbe180: gate 4.194e-12 (p internal)
 pimpleFoam/cyclicACMI	job 6737824 on b3bbe180: gate 1.909e-10 (p internal)
 pimpleFoam/cyclicAMI	job 6737824 on b3bbe180: gate 2.792e-11 (p internal)
+pimpleFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: gate 2.486e-11 (p ami_b); 15 refusal arms, brae stops and names each key
 pimpleFoam/cyclicPeriodicAMI	job 6737824 on b3bbe180: gate 3.507e-11 (p internal)
 pimpleFoam/cyclicSlip	job 6737824 on b3bbe180: gate 4.194e-12 (p internal)
 pimpleFoam/cylindricalInletVelocity	job 6737824 on b3bbe180: gate 6.381e-11 (p internal)
@@ -385,6 +387,7 @@ rhoCentralFoam/copiedFixedValue	job 6824070 on 56ad3eaa: gate 1.177e-11 (p inter
 rhoCentralFoam/cyclic	job 6826694 on 08e80fbc: gate 8.638e-15 (p internal)
 rhoCentralFoam/cyclicACMI	job 6826694 on 08e80fbc: gate 4.252e-13 (p internal)
 rhoCentralFoam/cyclicAMI	job 6824070 on 56ad3eaa: gate 3.832e-15 (p bottom)
+rhoCentralFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: gate 2.485e-13 (p internal); 15 refusal arms, brae stops and names each key
 rhoCentralFoam/cyclicPeriodicAMI	job 6824070 on 56ad3eaa: gate 4.313e-14 (p internal)
 rhoCentralFoam/cyclicSlip	job 6826694 on 08e80fbc: gate 8.638e-15 (p internal)
 rhoCentralFoam/cylindricalInletVelocity	job 6798080 on a8454e6a: gate 4.056e-14 (p internal)
@@ -576,6 +579,7 @@ rhoSimpleFoam/copiedFixedValue	job 6746091 on f73ba727: gate 2.893e-12 (p intern
 rhoSimpleFoam/cyclic	job 6737824 on b3bbe180: gate 1.481e-12 (U inlet)
 rhoSimpleFoam/cyclicACMI	job 6737824 on b3bbe180: gate 3.431e-12 (p acmi_b)
 rhoSimpleFoam/cyclicAMI	job 6737824 on b3bbe180: gate 1.516e-12 (U bottom)
+rhoSimpleFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: gate 3.121e-13 (U ami_a); 15 refusal arms, brae stops and names each key
 rhoSimpleFoam/cyclicPeriodicAMI	job 6737824 on b3bbe180: gate 1.610e-12 (U ami_b)
 rhoSimpleFoam/cyclicSlip	job 6737824 on b3bbe180: gate 1.481e-12 (U inlet)
 rhoSimpleFoam/cylindricalInletVelocity	job 6737824 on b3bbe180: gate 1.595e-12 (nut internal)
@@ -766,6 +770,7 @@ simpleFoam/copiedFixedValue	job 6746091 on f73ba727: gate 8.537e-12 (p internal)
 simpleFoam/cyclic	job 6737824 on b3bbe180: gate 1.880e-10 (p internal)
 simpleFoam/cyclicACMI	job 6737824 on b3bbe180: gate 4.736e-11 (p acmi_b)
 simpleFoam/cyclicAMI	job 6737824 on b3bbe180: gate 1.117e-10 (p top)
+simpleFoam/cyclicAMI-amiKeys	job 6892444 on 91f0b4b1: gate 2.736e-11 (p ami_a); 15 refusal arms, brae stops and names each key
 simpleFoam/cyclicPeriodicAMI	job 6737824 on b3bbe180: gate 1.463e-10 (p ami_b)
 simpleFoam/cyclicSlip	job 6737824 on b3bbe180: gate 1.880e-10 (p internal)
 simpleFoam/cylindricalInletVelocity	job 6737824 on b3bbe180: gate 4.105e-12 (p internal)
