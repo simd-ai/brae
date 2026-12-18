@@ -117,5 +117,9 @@ jobs:
         # that fingerprint. The store is in the runner's home, so it outlives this fresh checkout, and it is shared
         # with gpu-full.yml: a pass recorded by either tier holds for both. The same selection as
         # `ctest --preset gpu-smoke`.
+        # flock: gpu-full.yml takes the same lock, so the two never share the GPU (waits up to an hour)
+        env:
+          OMPI_MCA_hwloc_base_binding_policy: none
+          PYTHONUNBUFFERED: '1'
         run: |
-          python3 tools/ctest_cached.py --test-dir build --output-on-failure -j4 -L smoke -LE known-red
+          flock -E 75 -w 3600 /var/tmp/brae-gpu.lock python3 -u tools/ctest_cached.py --test-dir build --output-on-failure -j4 -L smoke -LE known-red
