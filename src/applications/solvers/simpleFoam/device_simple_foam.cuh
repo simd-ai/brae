@@ -1146,7 +1146,14 @@ public:
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
     // patch's dbU_ refValue on the device). setTime feeds the current time to the snippet's `t`.
     // target: 0=U (vector), 1=p, 2=k/nuTilda, 3=second (omega/epsilon). mixed=true -> codedMixed (also writes valueFraction).
-    void addCodedBC(const std::string& name, const std::string& code, int offset, int count, int target = 0, bool mixed = false);
+    void addCodedBC(
+        const std::string& name,
+        const std::string& code,
+        int offset,
+        int count,
+        int target = 0,
+        bool mixed = false,
+        const CodedBcExtras& extras = CodedBcExtras());
     void setTime(scalar t) { time_ = t; }
     // the patch a coded condition registered by addCodedBC is on, for codedMixedState: set on the last one added
     void setLastCodedPatch(const std::string& patch);
@@ -1327,6 +1334,45 @@ public:
         scalar gamma = 1;
     };
     void setTotalPressurePsi(const std::vector<TotalPressurePsi>& v);
+    // totalPressure, uniformTotalPressure, rotatingTotalPressure and fanPressure naming `rho thermo:rho`: the rho their
+    // update reads is the field of that name (totalPressureFvPatchScalarField.C:172 lookupPatchField(rhoName_),
+    // fanPressureFvPatchScalarField.C:169), heRhoThermo's thermo:rho (rhoThermo.C:50), not the solver's registered
+    // and relaxed rho. Their faces in DeviceBoundary order; setTotalPressureThermoRho keeps them
+    struct FaceRange
+    {
+        label start = 0;
+        label count = 0;
+    };
+    static std::vector<FaceRange> collectTotalPressureThermoRho(
+        const FieldData<scalar>& pFd,
+        const std::vector<FvPatch>& patches)
+    {
+        std::vector<FaceRange> out;
+        label start = 0;
+        for (const FvPatch& fp : patches)
+        {
+            if (isCoupledInterfaceType(fp.type))
+            {
+                continue;
+            }
+            for (const auto& b : pFd.boundary)
+            {
+                const bool total = b.type == "totalPressure" || b.type == "uniformTotalPressure"
+                                || b.type == "rotatingTotalPressure" || b.type == "fanPressure";
+                if (b.name == fp.name && total && b.flowRateRhoName == "thermo:rho")
+                {
+                    FaceRange r;
+                    r.start = start;
+                    r.count = fp.size;
+                    out.push_back(r);
+                    break;
+                }
+            }
+            start += fp.size;
+        }
+        return out;
+    }
+    void setTotalPressureThermoRho(std::vector<FaceRange> v) { tpThermoRho_ = std::move(v); }
     // syringePressure's and plenumPressure's clock: runTime.timeIndex() and deltaTValue() of this step (iteration), which
     // their updateCoeffs read (syringePressureFvPatchScalarField.C:194-199, plenumPressureFvPatchScalarField.C:194-205)
     void setPressureFamilyClock(
@@ -1547,6 +1593,15 @@ private:
     };
     std::vector<RotatingTotalP> rotTotalP_;
     DeviceBuffer<label>  tpPsiFaces_;   // totalPressure's psi-named faces (setTotalPressurePsi), empty for none
+    // the faces of the total-pressure family naming `rho thermo:rho` (setTotalPressureThermoRho), and the boundary rho
+    // their update reads: the registered rho with those faces taken from thermo:rho (totalPressureRho)
+    std::vector<FaceRange> tpThermoRho_;
+    DeviceBuffer<scalar>   tpRhoNamed_;
+    const DeviceBuffer<scalar>* totalPressureRho(const DeviceBuffer<scalar>* registered);
+    const DeviceBuffer<scalar>& withThermoRhoRuns(
+        const DeviceBuffer<scalar>& registered,
+        const std::vector<FaceRange>& runs,
+        DeviceBuffer<scalar>& out) const;
     DeviceBuffer<scalar> tpPsiGamma_;   // ...and each face's gamma
     std::vector<FanPressure>   fanP0_;  // fanPressure: p0 shifted by the fan curve each step
     std::vector<FixedMean>     fixedMean_;   // fixedMean: refValue re-derived from the adjacent cells each step
@@ -1792,6 +1847,10 @@ private:
         std::string name;
         // the stencil's faces checked to hold a fixed value (interpolatedMappedU's first call)
         bool checked = false;
+        // where this sampler's stencil cells and faces start in the pass's point snapshot (pointSnapCells_,
+        // pointSnapFaces_)
+        label snapCellAt = -1;
+        label snapFaceAt = -1;
         bool active() const
         {
             return interp && interp->active();
@@ -1800,6 +1859,8 @@ private:
     // ...and the mapped (nearestCell) U patches: each face's sampled cell, found once on the start's mesh
     struct MappedInlet
     {
+        // the patch's index in the boundary: the family updates in boundary order (updateMappedFamilyU)
+        label patch = -1;
         label offset = 0;
         label count = 0;
         DeviceBuffer<label> cells;
@@ -1809,8 +1870,22 @@ private:
         MappedInterp interp;
     };
     std::vector<MappedInlet> mapped_;
-    void updateMappedInlets();
+    void updateMappedInlet(MappedInlet& in);
     std::vector<vector> interpolatedMappedU(MappedInterp& mi);
+    // THE PASS'S POINT FIELD: every point-scheme sampler's stencil values as they stood at the pass's first point-scheme
+    // update (mapped_interpolation.cuh, SampleInterpolation::values), each sampler's at its snapCellAt/snapFaceAt;
+    // updateMappedFamilyU starts a pass
+    DeviceBuffer<label> pointSnapCells_;
+    DeviceBuffer<label> pointSnapFaces_;
+    std::vector<vector> pointSnapCv_;
+    std::vector<vector> pointSnapFv_;
+    int  pointSamplers_ = -1;
+    bool pointSnapValid_ = false;
+    void stencilUValues(
+        const DeviceBuffer<label>& cells,
+        const DeviceBuffer<label>& faces,
+        std::vector<vector>& cv,
+        std::vector<vector>& fv);
     static MappedInlet mappedInletOf(
         const PrimitiveMesh& m,
         const FvGeometry& g,
@@ -1877,6 +1952,8 @@ private:
         };
         Kind kind = Mixed;
         std::string name;
+        // the patch's index in the boundary (updateMappedFamilyU)
+        label patch = -1;
         label offset = 0;
         label count = 0;
         // nearestPatchFace: the sampled faces on the uncoupled layout, their cells, unit normals and deltaCoeffs. nbrLater:
@@ -1931,7 +2008,11 @@ private:
         DeviceBuffer<scalar> values[3];
     };
     std::vector<CellsAsRead> cellsAsRead_;
-    void updateMapped2U(bool atAssembly);
+    void updateMapped2U(
+        bool atAssembly,
+        const std::function<void(label)>& before);
+    // the two lists above, mapped_ and mapped2U_, in one pass in boundary order
+    void updateMappedFamilyU(bool atAssembly);
     bool mapped2ReadsAssigned() const;
     void captureMapped2OldTerm(
         const DeviceBuffer<scalar>& drAtU,
@@ -2382,6 +2463,9 @@ private:
     // in swTang_, n*avgU in swNormal_), for a compressible driver's update, refValue = swTang_ + swNormal_/rho_b
     // (updateSwirlFlowRateMassU). Empty without such a patch.
     bool hasSwirlFlowRateU_ = false;
+    // ...the faces of those naming `rho thermo:rho`, and the rho their update divides by (updateSwirlFlowRateMassU)
+    std::vector<FaceRange> swThermoRho_;
+    DeviceBuffer<scalar>   swRhoNamed_;
     DeviceBuffer<label>  swMask_;
     DeviceBuffer<scalar> swTang_[3];
     DeviceBuffer<scalar> swNormal_[3];
@@ -2508,8 +2592,20 @@ private:
         // value there until the first rho.relax() on a start with no rho file (revalidateAfterThermo); empty otherwise
         std::vector<scalar> pStart;
         std::vector<scalar> rhoStart;
+        // under SIMPLEC (`consistent yes`): rho's patch value on the owner side as pcEqn.H:1's `rho = thermo.rho()` leaves
+        // it before this iteration's pressure assembly, thermo's rho(p_b, T_b) (formPairRhoThermo); empty otherwise
+        std::vector<scalar> rhoThermo;
     };
     std::vector<FanPair>  fanPairs_;
+    // pcEqn.H:1 on a fan's and a porousBafflePressure's pair: rhoThermo from p's owner-side patch value and T's coupled
+    // evaluate as EEqn's thermo.correct() found them (heRhoThermo.C:102-140), at the top of each SIMPLEC pressure stage
+    void formPairRhoThermo();
+    label                 pairRhoThermoForms_ = 0;
+    // formPairRhoThermo's gather: the pairs' owner then neighbour cells, each pair's offset, and T's and p's values there
+    DeviceBuffer<label>      pairCells_;
+    std::vector<std::size_t> pairCellStart_;
+    DeviceBuffer<scalar>     pairT_;
+    DeviceBuffer<scalar>     pairP_;
     // rho.relax() has run (rhoSimpleStep): rho's patch value on a pair is now the coupled evaluate of its relaxed cells
     bool                  pairRhoRelaxed_ = false;
     // rho's patch value on a jump pair's owner faces, as a fan's and a porousBafflePressure's updateCoeffs read it under the
@@ -2740,6 +2836,10 @@ private:
     DeviceBuffer<label>  amgIfAmiSrc_;   // per appended AMI edge: its source face (index into ami_.ifCoeff)
     DeviceBuffer<scalar> amgIfAmiW_;     // per appended AMI edge: its stencil weight
     std::vector<label>   amgIfOwn_, amgIfNbr_;
+    const char*          pSolvedBy_ = "AMG-PCG";   // the coupled-mesh p solve's path, for the debug line
+    // the hierarchy's inputs but the AMI's: the internal faces and the cyclic edges, kept for buildPressureAmg
+    std::vector<label>   amgIntOwn_, amgIntNei_, amgCycOwn_, amgCycNbr_;
+    std::vector<scalar>  amgIntFw_, amgCycFw_;
     DeviceBuffer<scalar> amgFineUpper_, amgFineLower_;   // [internal faces | interface entries]
     std::vector<std::pair<label, label>> cycRuns_, amiRuns_;
     // DILU for the momentum solves (OF's `preconditioner DILU`). The level schedule depends only on the
@@ -2752,6 +2852,36 @@ private:
     DeviceCellColouring colouring_;
     bool   hasAMI_ = false;                                     // any cyclicAMI interface -> Jacobi-PCG pressure (no AMG)
     bool   amiNonConforming_ = false;                           // ...and a face with >1 partner -> BiCGStab (see below)
+    // the side that does not conform, by name, empty when every side does: the reason p leaves the PCG
+    std::string amiNonConformingPatch_;
+    // THE RUN'S RECORD across an AMI pair (the user's decision of 2026-12-18: the fallback explicit and observable): the
+    // conformity assessments (the start mesh and every AMI rebuild), the p solves by path and how many were left short,
+    // pcorr's Jacobi-PCG solves and their Jacobi-BiCGStab redos. Printed by the destructor.
+    struct AmiRecord
+    {
+        long assessments = 0;
+        long nonConforming = 0;
+        long changes = 0;
+        long pPcg = 0;
+        long pPcgShort = 0;
+        long pBiCGStab = 0;
+        long pBiCGStabShort = 0;
+        long pcorrPcg = 0;
+        long pcorrPcgShort = 0;
+        long pcorrRedone = 0;
+        long pcorrRedoneShort = 0;
+    };
+    AmiRecord amiRecord_;
+    // assesses every AMI pair's conformity (amiSideNonConforming) and sets amiNonConforming_: at start-up with t < 0,
+    // and at every AMI rebuild of a moving mesh with the time, where a change is announced
+    bool interfaceGsBicgstab() const;
+    void buildPressureAmg(
+        const std::vector<AMIInterface>& amis,
+        bool mayUseCache);
+    void assessAmiConformity(
+        const std::vector<AMIInterface>& amis,
+        const std::vector<FvPatch>& patches,
+        scalar t);
     DeviceAMI    ami_;                                          // cyclicAMI weighted-stencil coupling (translational path)
     // ami_.phi came from the written phi (the constructor's restore, or setInterfacePatchFlux's), not from fvc::flux(U):
     // revalidateAfterThermo keeps it

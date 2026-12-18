@@ -41,12 +41,19 @@ struct PatchInfo
     std::string transform;       // cyclic: "translational" / "rotational" / "unknown"
     vector      rotationAxis{0, 0, 1};    // cyclic rotational: axis direction
     vector      rotationCentre{0, 0, 0};  // cyclic rotational: a point on the axis
+    // a rotational AMI pair's rotationAngle in degrees as the file gives it (cyclicAMIPolyPatch.C:704-714 reads it on a
+    // rotational pair only); rotationAngleDefined says it was given, and the transform is then built from it
+    scalar      rotationAngle = 0;
+    bool        rotationAngleDefined = false;
+    // faceAreaWeightAMI's restartUncoveredSourceFace (faceAreaWeightAMI.C:597-600, default true): false leaves a face
+    // the advancing front covered under 95% as it is (faceAreaWeightAMI.C:687)
+    bool        amiRestartUncovered = true;
     // cyclicAMI translational: the dictionary's separationVector (cyclicAMIPolyPatch.C:733-735 reads it, MUST_READ), which
     // transformPosition subtracts from the neighbour's points; hasSeparationVector says it was given
     vector      separationVector{0, 0, 0};
     bool        hasSeparationVector = false;
     // mappedPatch (mappedPatchBase's dictionary, mappedPatchBase.C:1015-1140): how the patch samples. Empty strings are
-    // keys the file does not give; mappedOther names a key this reader does not interpret (offsets, distance, ...), so a
+    // keys the file does not give; mappedOther names a key this reader does not interpret (sampleDatabase, ...), so a
     // consumer can refuse it by name
     std::string mappedSampleMode;
     std::string mappedSampleRegion;
@@ -58,13 +65,18 @@ struct PatchInfo
     vector      mappedOffset{0, 0, 0};
     bool        hasMappedOffset = false;
     // ...and the other two offset forms (mappedPatchBase.C:1382-1420): offsetMode nonuniform's `offsets`, one per face,
-    // and offsetMode normal's `distance`. Set only by mapped::ownSampling, from a condition's own dictionary
-    // (mappedField, mappedMixedField): this reader names both in mappedOther, refused, so the mesh cache never carries them
+    // and offsetMode normal's `distance`, from the boundary file or a condition's own dictionary (mapped::ownSampling:
+    // mappedField, mappedMixedField)
     std::vector<vector> mappedOffsets;
     bool        hasMappedOffsets = false;
     scalar      mappedDistance = 0;
     bool        hasMappedDistance = false;
     std::string mappedOther;
+    // ...and the AMI's keys (nearestPatchFaceAMI, mapped::meshAmiKeys): requireMatch, and the first tuning key the file
+    // gives at other than its default (AMIInterpolation::write and its methods' write it only then, but
+    // restartUncoveredSourceFace, which faceAreaWeightAMI writes at its default true too), refused by name in amiStencil
+    bool        mappedRequireMatch = true;
+    std::string mappedAmiOther;
     // cyclicACMI `scale` (OF cyclicACMIPolyPatch: PatchFunction1<scalar>::NewIfPresent(*this, "scale")):
     // a PRESCRIBED open-area fraction multiplying the geometric overlap mask, re-evaluated every step:
     //     scaledMask = min(1 - tol, max(tol, scale(t)*mask))

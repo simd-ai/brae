@@ -801,12 +801,17 @@ void deviceSolveScalarTransport(
           ? deviceLduViewCyclic(dm, diagC, aU, aL, cyc->n, cyc->ownCell.data(), cyc->nbrCell.data(), cyc->ifCoeff.data())
           : deviceLduView(dm, diagC, aU, aL);
     // Linear solver SELECTED FROM fvSolution like OF (solvers.<field>: solver smoothSolver; smoother symGaussSeidel
-    // -> useGS, set by the caller from the dict). cf's multicolor GS does NOT carry the interface (cyclic/AMI)
-    // off-diagonal, so interface LDUs fall back to BiCGStab (which folds the interface into Amul), a documented GPU
-    // limitation, NOT a heuristic. BRAE_SCALAR_GS overrides for debugging (=0 force off, !=0 force on).
+    // -> useGS, set by the caller from the dict). BRAE_SCALAR_GS overrides for debugging (=0 force off, !=0 force on).
+    // A coupled pair (cyclic, cyclicAMI) is carried by OpenFOAM's sweep, its term on the right-hand side at the top of
+    // every sweep (deviceSymGaussSeidel); the colour sweep does not carry it, so a coupled mesh sweeps in OpenFOAM's
+    // order. This took BiCGStab on such a mesh, the case's smoother substituted: rotatingFanInRoom's omega was 7% off
+    // OpenFOAM's after one step in the cells along AMI2 (Arrhenius 6895528). CONTROL BRAE_CONTROL_INTERFACE_GS_
+    // BICGSTAB=1: BiCGStab on a coupled mesh, as before.
     bool wantGS = useGS;
     if (const char* e = std::getenv("BRAE_SCALAR_GS")) wantGS = (std::atoi(e) != 0);
-    const bool gs = wantGS && !(ami && ami->n) && !(cyc && cyc->n);
+    const bool coupledPair = (ami && ami->n) || (cyc && cyc->n);
+    static const bool interfaceBicgstab = std::getenv("BRAE_CONTROL_INTERFACE_GS_BICGSTAB") != nullptr;
+    const bool gs = wantGS && !(coupledPair && interfaceBicgstab);
     // OF lduMatrix::solver::normFactor, NOT sum|b|.
     //
     //     sumA   = row sums of A            (matrix_.sumA(...))
@@ -873,11 +878,11 @@ void deviceSolveScalarTransport(
     // The smoothSolver the case asked for, algorithm included: OpenFOAM's own sweep, level-scheduled
     // (device_sym_gauss_seidel.cuh), symmetric or ascending-only as the `smoother` entry names.
     const TurbColourRule& colourRule = turbColourRule();
-    folded.colourSwept = gs && colourRule.colouring;
+    folded.colourSwept = gs && colourRule.colouring && !coupledPair;
     const bool fixedCap = scalarFixedCapControl();
     const int maxIter = fixedCap ? kUnreadEntryMaxIter : stop.maxIter;
     const int minIter = fixedCap ? 0 : stop.minIter;
-    if (gs && colourRule.colouring)
+    if (gs && colourRule.colouring && !coupledPair)
     {
         GSFusedComponent one;
         one.A = &sv;

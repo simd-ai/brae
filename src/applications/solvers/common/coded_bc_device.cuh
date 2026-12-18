@@ -67,11 +67,13 @@ public:
     {
         if (spec.mixed)
         {
-            kernel_ = vector ? compileCodedMixedVectorBc(spec.name, spec.code) : compileCodedMixedScalarBc(spec.name, spec.code);
+            kernel_ = vector ? compileCodedMixedVectorBc(spec.name, spec.code, spec.extras)
+                             : compileCodedMixedScalarBc(spec.name, spec.code, spec.extras);
         }
         else
         {
-            kernel_ = vector ? compileCodedVectorBc(spec.name, spec.code) : compileCodedScalarBc(spec.name, spec.code);
+            kernel_ = vector ? compileCodedVectorBc(spec.name, spec.code, spec.extras)
+                             : compileCodedScalarBc(spec.name, spec.code, spec.extras);
         }
         for (int k = 0; k < comps(); ++k)
         {

@@ -743,6 +743,52 @@ DeviceSolverPerf deviceJacobiBiCGStab(
     return perf;
 }
 
+DeviceSolverPerf deviceJacobiBiCGStabTrue(
+    const DeviceLduView& A,
+    const DeviceBuffer<scalar>& b,
+    DeviceBuffer<scalar>& psi,
+    scalar normFactor,
+    scalar tol,
+    scalar relTol,
+    int maxIter,
+    int checkEvery,
+    int minIter,
+    int* legs)
+{
+    DeviceBuffer<scalar> Ax(b.size());
+    DeviceBuffer<scalar> r(b.size());
+    auto trueResidual = [&]()
+    {
+        deviceAmul(A, psi, Ax, /*onField=*/true);
+        deviceCopy(r, b);
+        deviceAxpy(-1.0, Ax, r);
+        return deviceSumMag(r)/normFactor;
+    };
+    DeviceSolverPerf leg = deviceJacobiBiCGStab(A, b, psi, normFactor, tol, relTol, maxIter, checkEvery, minIter);
+    DeviceSolverPerf perf = leg;
+    int n = 1;
+    perf.finalResidual = trueResidual();
+    auto met = [&](scalar res)
+    {
+        return res < tol || (relTol > scalar(0) && res < relTol*perf.initialResidual);
+    };
+    // a leg that made no iteration cannot move the iterate: the restart would repeat it
+    // a restart's own stopping test is the first leg's, made absolute: its initial residual is the restart's
+    const scalar legTol = relTol > scalar(0) ? std::max(tol, relTol*perf.initialResidual) : tol;
+    while (!met(perf.finalResidual) && perf.nIterations < maxIter && leg.nIterations > 0)
+    {
+        leg = deviceJacobiBiCGStab(A, b, psi, normFactor, legTol, scalar(0), maxIter - perf.nIterations, checkEvery, 0);
+        perf.nIterations += leg.nIterations;
+        perf.finalResidual = trueResidual();
+        ++n;
+    }
+    if (legs)
+    {
+        *legs = n;
+    }
+    return perf;
+}
+
 // ---- distributed (multi-GPU) Jacobi-PCG ------------------------------------------------------------------
 // The device counterpart of host parallelPCG: same recurrence as deviceJacobiPCG, but A*x uses the
 // interface-coupled deviceParallelAmul and every reduction is global (Pstream::allReduce, tier-1).

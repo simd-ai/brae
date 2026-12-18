@@ -295,6 +295,9 @@ struct Case
     std::vector<label> mwFaces;
     bool piovU = false;
     std::vector<char> tpRho;
+    // ...and which of them name `U rhoU`: their dynamic head reads rhoCentralFoam's registered rhoU (rhoCentralFoam.C
+    // createFields, rho*U) in place of U (totalPressureFvPatchScalarField.C:233 lookupPatchField(UName()))
+    std::vector<char> tpRhoU;
     // permeableAlphaPressureInletOutletVelocity on U, the `alpha none` form alone (rhoCentralControls.cu): its flat
     // boundary faces, whose mixed refValue (phi/(rho_b*magSf))*n and valueFraction neg(phi) both arms set at :232's
     // U.correctBoundaryConditions() (pressurePermeableAlphaInletOutletVelocityFvPatchVectorField.C:135-158)

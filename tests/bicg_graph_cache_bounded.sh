@@ -7,7 +7,10 @@
 # recurring and the cache took an entry an iteration: implicitAMI 101 after 100 iterations, every entry a graph and
 # its work vectors. The corrector now writes into U's own block, so each field's graph is captured once.
 #
-#   ARM      validation/implicitAMI (laminar, cyclicAMI: U by Jacobi-BiCGStab, no colour sweep), BRAE_CACHE_STATS=1,
+#   ARM      validation/implicitAMI (laminar, cyclicAMI, no colour sweep) with U's entry `PBiCGStab` with `diagonal`, which
+#            brae runs as Jacobi-BiCGStab; the fixture's own `smoothSolver GaussSeidel` is now swept as the case names it
+#            across the pair (it took Jacobi-BiCGStab on a coupled mesh before, and this test then SKIPPED for want of a
+#            BiCGStab solve: Arrhenius 6896333), BRAE_CACHE_STATS=1,
 #            100 iterations: the bicg-graph cache's high mark is at most the number of fields the log solves with
 #            Jacobi-BiCGStab, and it is the high mark of a 20-iteration run (it does not grow with the iterations).
 #   PREMISE  the run solved with Jacobi-BiCGStab and reported the cache (a CUDA 12 build has no BiCGStab graph and
@@ -27,6 +30,14 @@ prep() {   # prep <dir> <endTime>
     mkdir -p "$1"; cp -r "$ROOT/validation/implicitAMI/constant" "$ROOT/validation/implicitAMI/system" "$1/"
     cp -r "$ROOT/validation/implicitAMI/0" "$1/0"
     sed -i '/useImplicit/d' "$1"/0/*   # brae refuses useImplicit by name (refuseUseImplicit)
+    python3 - "$1/system/fvSolution" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s, n = re.subn(r'(\n    U\n    \{[^}]*?)solver\s+smoothSolver;\s*smoother\s+GaussSeidel;', r'\1solver          PBiCGStab;\n        preconditioner  diagonal;', s)
+assert n == 1, 'implicitAMI U entry moved'
+open(p, 'w').write(s)
+PY
     python3 - "$1" "$2" <<'PY'
 import re, sys
 d, n = sys.argv[1:3]

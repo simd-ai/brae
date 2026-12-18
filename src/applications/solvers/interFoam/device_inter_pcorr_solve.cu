@@ -7,6 +7,7 @@
 #include "fv_matrix_ops.cuh"   // matrixFlux, the check's oracle
 #include "device_mesh.cuh"   // nextDeviceAddressingId
 #include "device_pcg.cuh"    // deviceNormFactor
+#include "interface/cyclic_interface.cuh"   // nonConformingAmiPatch
 #include <optional>
 #include <vector>
 #include <string>
@@ -315,8 +316,13 @@ bool DevicePcorrSolver::solve(
     DeviceSolverPerf r = deviceAMGPCG(A, amg, dSource, dPsi, nf, tol, relTol, oneIteration ? 1 : maxIter,
                                       knobs.graph, knobs.checkEvery, knobs.corrScaling, minIter);
     // THE NON-CONFORMING AMI RULE (inter_driver_device.cu), as the p_rgh solve takes it: a solve the AMG-PCG left
-    // short across such a pair is redone from its starting field -- psi, still on the host -- with Jacobi-BiCGStab
-    if (!nonConformingAmi.empty() && !oneIteration && amgPcgStalled(r, tol, relTol, maxIter))
+    // short across such a pair is redone from its starting field -- psi, still on the host -- with Jacobi-BiCGStab.
+    // The pair's conformity is the patches' as this solve is handed them (`reassess`): the mesh update's pcorr runs
+    // after the AMI's rebuild and before the driver's own reassessment, so the driver's would be the last step's.
+    const std::string across = reassess ? nonConformingAmiPatch(patches) : nonConformingAmi;
+    const bool stalled = !oneIteration && amgPcgStalled(r, tol, relTol, maxIter);
+    const bool redo = !across.empty() && stalled;
+    if (redo)
     {
         static bool said = false;
         if (!said)
@@ -330,12 +336,32 @@ bool DevicePcorrSolver::solve(
                         maxIter,
                         static_cast<double>(r.finalResidual),
                         static_cast<double>(tol),
-                        nonConformingAmi.c_str());
+                        across.c_str());
         }
         timedPart.emplace("pcorr: the Jacobi-BiCGStab redo (a non-conforming AMI)");
         dPsi.copyFrom(psi);
-        r = deviceJacobiBiCGStab(A, dSource, dPsi, nf, tol, relTol, maxIter, knobs.checkEvery, minIter);
+        int legs = 0;
+        r = deviceJacobiBiCGStabTrue(A,
+                                     dSource,
+                                     dPsi,
+                                     nf,
+                                     tol,
+                                     relTol,
+                                     maxIter,
+                                     knobs.checkEvery,
+                                     minIter,
+                                     &legs);
+        std::printf("  pcorr: redone with Jacobi-BiCGStab across `%s`: %d iterations, final residual %.9e, recomputed "
+                    "from the matrix %.9e, tolerance %.9e relTol %g, %d leg(s)\n",
+                    across.c_str(),
+                    r.nIterations,
+                    static_cast<double>(r.finalResidual),
+                    static_cast<double>(deviceTrueResidual(A, dSource, dPsi, nf)),
+                    static_cast<double>(tol),
+                    static_cast<double>(relTol),
+                    legs);
     }
+    amiPressurePathRecord(1, stalled, redo, redo && solveMissed(r, tol, relTol));
     timedPart.emplace("pcorr: the download");
     dPsi.copyTo(psi);
     timedPart.reset();

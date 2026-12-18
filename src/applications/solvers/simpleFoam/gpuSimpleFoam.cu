@@ -63,6 +63,41 @@
 
 using namespace brae;
 
+// simpleFoam builds its mesh as a dynamicFvMesh (simpleFoam.C:87, createDynamicFvMesh.H) and moves it at the top of
+// every iteration (simpleFoam.C:103, mesh.controlledUpdate()). A constant/dynamicMeshDict selects the class by its
+// `dynamicFvMesh` word (dynamicFvMeshNew.C:53-57); without the file the mesh is a staticFvMesh (:112). brae's
+// simpleFoam does not move a mesh: on the boundary-row channel turned at 0.01 rad/s by solidBody rotatingMotion it
+// solved on the unmoved mesh, p 1.03 from OpenFOAM's at iteration 20 (measured 2026-12-18). Refused by name until the
+// motion is ported. CONTROL BRAE_CONTROL_SIMPLE_MOTION_IGNORED=1: unrefused, as before
+static void refuseSimpleFoamMeshMotion(const std::string& caseDir)
+{
+    if (std::getenv("BRAE_CONTROL_SIMPLE_MOTION_IGNORED") != nullptr)
+    {
+        return;
+    }
+    const std::string path = caseDir + "/constant/dynamicMeshDict";
+    if (!std::filesystem::exists(path))
+    {
+        return;
+    }
+    const FoamDict dict = readDict(path);
+    const std::string type = dict.wordOr("dynamicFvMesh", "");
+    if (type == "staticFvMesh")
+    {
+        return;
+    }
+    if (type.empty())
+    {
+        throw std::runtime_error("brae: simpleFoam: constant/dynamicMeshDict has no `dynamicFvMesh` entry, which "
+                                 "OpenFOAM stops on (dynamicFvMeshNew.C:57).");
+    }
+    throw std::runtime_error("brae: simpleFoam: constant/dynamicMeshDict selects `dynamicFvMesh " + type + "`, which "
+                             "OpenFOAM's simpleFoam moves at the top of every iteration (simpleFoam.C:87, :103); brae's "
+                             "simpleFoam does not move the mesh. Refusing rather than solving on the unmoved mesh: "
+                             "remove the file, or select `dynamicFvMesh staticFvMesh;`, in both codes' case to compare "
+                             "them.");
+}
+
 static void printUsage()
 {
     std::printf(
@@ -228,6 +263,10 @@ int main(int argc, char** argv)
         // read or CUDA init. -partition is solver-agnostic prep (mesh + AMG cache) and always runs here.
         // Registry + rules: solvers/common/solver_dispatch.cuh.
         if (!partition) dispatchSolver(caseDir, argc, argv);
+        if (!partition)
+        {
+            refuseSimpleFoamMeshMotion(caseDir);
+        }
 
         // The REBUILT simpleFoam (UEqn.cu + pEqn.cu + simpleFoam.cu), selected with BRAE_SIMPLEFOAM_V2=1.
         // It covers a strict subset of what the code below runs, so it is opt-in -- but once selected it
@@ -556,7 +595,11 @@ int main(int argc, char** argv)
         // db().sortedNames("volScalarField"))
         registeredScalarFields() = {"(1|A(U))", "k", "nu", "nut", "omega", "p"};
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
-        refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
+        // U's flag stops OpenFOAM only where U is solved, `if (simple.momentumPredictor())` (UEqn.H:19-21)
+        refuseUseImplicit(UFd, "U", "gpuSimpleFoam", nullptr,
+                          ctl.momentumPredictor ? nullptr
+                                                : "with momentumPredictor off simpleFoam solves no matrix of U "
+                                                  "(UEqn.H:19-21)");
         // fixedMean on U: DeviceSimpleSolver::updateFixedMeanU at U's updateCoeffs
         // the mapped family on U: DeviceSimpleSolver re-samples it at every updateCoeffs OpenFOAM runs (updateMappedInlets,
         // updateOutletMappedU), as on pimpleFoam's path. CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before

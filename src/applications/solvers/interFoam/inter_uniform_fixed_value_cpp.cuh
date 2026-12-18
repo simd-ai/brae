@@ -36,9 +36,11 @@ public:
     UniformFixedValueTablePatchField(
         const FvPatch& p,
         std::vector<vector> value,
-        std::vector<std::pair<scalar, vector>> table)
+        std::vector<std::pair<scalar, vector>> table,
+        TableKeys keys = TableKeys())
         : FixedValuePatchField<vector>(p, false, vector{0, 0, 0}, std::move(value)),
-          table_(std::move(table))
+          table_(std::move(table)),
+          keys_(keys)
     {
     }
 
@@ -50,6 +52,7 @@ public:
     }
 
     const std::vector<std::pair<scalar, vector>>& table() const { return table_; }
+    const TableKeys& tableKeys() const { return keys_; }
 
     // the table is not mapped through a mesh change: refused by name there
     bool autoMapComplete() const override { return false; }
@@ -58,8 +61,36 @@ public:
     // + w1*y1 with w0 = (x1 - x)/(x1 - x0), w1 = 1 - w0 (linearInterpolationWeights.C:136-148)
     static vector tableValue(
         const std::vector<std::pair<scalar, vector>>& table,
-        scalar x)
+        scalar x,
+        const TableKeys& keys = TableKeys())
     {
+        if (!keys.defaults())
+        {
+            // another outOfBounds or the spline: the shared table rules (function1.cuh), TableBase.C:270-294
+            const int side = tableBound(keys.bounding, table.front().first, table.back().first, x, "uniformValue");
+            if (side != 0)
+            {
+                return side < 0 ? table.front().second : table.back().second;
+            }
+            std::vector<scalar> smp(table.size());
+            for (std::size_t i = 0; i < smp.size(); ++i)
+            {
+                smp[i] = table[i].first;
+            }
+            int idx[4];
+            scalar w[4];
+            const int n = tableWeights(smp, x, keys.spline, idx, w);
+            const vector& a = table[static_cast<std::size_t>(idx[0])].second;
+            vector v{w[0]*a.x, w[0]*a.y, w[0]*a.z};
+            for (int i = 1; i < n; ++i)
+            {
+                const vector& b = table[static_cast<std::size_t>(idx[i])].second;
+                v.x += w[i]*b.x;
+                v.y += w[i]*b.y;
+                v.z += w[i]*b.z;
+            }
+            return v;
+        }
         if (x <= table.front().first)
         {
             return table.front().second;
@@ -89,10 +120,11 @@ public:
 private:
     vector tableValue(scalar x) const
     {
-        return tableValue(table_, x);
+        return tableValue(table_, x, keys_);
     }
 
     std::vector<std::pair<scalar, vector>> table_;
+    TableKeys keys_;
 };
 
 // `[N] ( (t (x y z)) ... )` from a token list (ListIO.C, Tuple2's `(first second)`), or empty when the tokens are
@@ -146,6 +178,7 @@ struct ClaimedUniformFixedValue
 {
     std::size_t pi = 0;
     std::vector<std::pair<scalar, vector>> table;
+    TableKeys keys;
 };
 
 // U's uniformFixedValue patches whose uniformValue is a table, read from the start file and handed to the factory as
@@ -193,15 +226,18 @@ inline std::vector<ClaimedUniformFixedValue> claimUniformFixedValueTable(
             coeffs = pd->subDict("uniformValueCoeffs");
         }
         std::vector<std::pair<scalar, vector>> table;
+        // outOfBounds and interpolationScheme where TableBase reads them (TableBase.C:69-86): the dictionary the table is
+        // built on, the `{ type table; ... }` entry or uniformValueCoeffs, else the patch dictionary itself
+        // (Function1New.C:121-132). CONTROL BRAE_CONTROL_TABLE_KEYS_IGNORED=1: clamped and linear, as before
+        static const bool keysIgnored = std::getenv("BRAE_CONTROL_TABLE_KEYS_IGNORED") != nullptr;
+        const FoamDict* keysFrom = coeffs ? coeffs : pd;
+        TableKeys keys;
+        if (!keysIgnored)
+        {
+            keys = readTableKeys(keysFrom->wordOr("outOfBounds", ""), keysFrom->wordOr("interpolationScheme", ""), who);
+        }
         if (coeffs)
         {
-            if ((coeffs->find("outOfBounds") && coeffs->wordOr("outOfBounds", "clamp") != "clamp")
-                || (coeffs->find("interpolationScheme") && coeffs->wordOr("interpolationScheme", "linear") != "linear"))
-            {
-                throw std::runtime_error(who + " with outOfBounds `" + coeffs->wordOr("outOfBounds", "clamp")
-                                         + "` and interpolationScheme `" + coeffs->wordOr("interpolationScheme", "linear")
-                                         + "`; brae carries OpenFOAM's defaults, clamp and linear.");
-            }
             if (coeffs->find("file"))
             {
                 throw std::runtime_error(who + " read from a file; brae carries the table's own `values`.");
@@ -227,7 +263,7 @@ inline std::vector<ClaimedUniformFixedValue> claimUniformFixedValueTable(
                 throw std::runtime_error(who + " whose times do not increase; OpenFOAM's table stops on that.");
             }
         }
-        claimed.push_back(ClaimedUniformFixedValue{pi, table});
+        claimed.push_back(ClaimedUniformFixedValue{pi, table, keys});
     }
     for (auto& b : UData.boundary)
     {
@@ -246,7 +282,7 @@ inline std::vector<ClaimedUniformFixedValue> claimUniformFixedValueTable(
                 if (patches[c.pi].name == name || findPatchEntry(UData.boundary, patches[c.pi]) == &b)
                 {
                     b.valueUniform = true;
-                    b.uniformValue = UniformFixedValueTablePatchField::tableValue(c.table, startTime);
+                    b.uniformValue = UniformFixedValueTablePatchField::tableValue(c.table, startTime, c.keys);
                     b.values.clear();
                     b.hasValue = true;
                     break;
@@ -266,7 +302,10 @@ inline void installUniformFixedValueTable(
     {
         U.boundary[c.pi]->evaluate(U.internal);
         std::vector<vector> value = U.boundary[c.pi]->value();
-        U.boundary[c.pi] = std::make_unique<UniformFixedValueTablePatchField>(patches[c.pi], std::move(value), c.table);
+        U.boundary[c.pi] = std::make_unique<UniformFixedValueTablePatchField>(patches[c.pi],
+                                                                               std::move(value),
+                                                                               c.table,
+                                                                               c.keys);
     }
 }
 

@@ -68,6 +68,23 @@ inline CaseRefusals deriveCaseRefusals(const std::string& caseDir, const Primiti
             if (act == "false" || act == "no" || act == "off" || act == "0") continue;
             if (ty == "limitTemperature")
             {
+                // OpenFOAM reads the option's coefficients from limitTemperatureCoeffs when the option has it, else from
+                // the option's own dictionary (fvOption.C:69 optionalSubDict), and requires min and max there
+                // (limitTemperature.C:96-97). This walk reads the option's own level only, where a Coeffs-form case
+                // left it limiting between 0 and 0 (the user's decision of 2026-12-18: an opt-in path refuses what
+                // it does not carry). The default path reads both forms (fv_options.cuh)
+                if (o->subDict("limitTemperatureCoeffs") || !o->find("min") || !o->find("max"))
+                {
+                    throw std::runtime_error(
+                        "brae: rhoSimpleFoam (mirror, BRAE_RHOSIMPLEFOAM_MIRROR): fvOption '" + entry.first
+                        + "' (limitTemperature) gives its min and max "
+                        + (o->subDict("limitTemperatureCoeffs") ? std::string("in limitTemperatureCoeffs")
+                                                                : std::string("nowhere at the option's level"))
+                        + ", which OpenFOAM reads there (fvOption.C:69, limitTemperature.C:96-97); the mirror arm "
+                          "reads them at the option's level only. The default rhoSimpleFoam path "
+                          "(BRAE_RHOSIMPLEFOAM_MIRROR unset) runs it. Refusing rather than limiting between other "
+                          "bounds.");
+                }
                 const std::string sel = o->wordOr("selectionMode", "all");
                 if (sel != "all")
                     throw std::runtime_error(

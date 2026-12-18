@@ -9,6 +9,7 @@
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
 #include "foam_token_reader.cuh"
+#include "frozen_bc_guard.cuh"   // openFoamNeverReadsUseImplicit
 #include "brae_notice.cuh"
 #include "inter_phase_time.cuh"
 #include <charconv>
@@ -847,7 +848,9 @@ void baseEntries(
     const FoamDict& pd,
     const std::string& type)
 {
-    if (setsUseImplicit(pd))
+    // ...but for a type whose constructor never reads it (openFoamNeverReadsUseImplicit, frozen_bc_guard.cuh): its flag
+    // stays false, and fvPatchField::write writes no entry (fvPatchField.C:387-390)
+    if (setsUseImplicit(pd) && !openFoamNeverReadsUseImplicit(type))
     {
         refuseWrite(field, p, "it sets `useImplicit`, which brae does not honour");
     }
@@ -1104,7 +1107,8 @@ void volPatch(
                               || type == "pressurePIDControlInletVelocity" || type == "fixedMean"
                               || type == "fixedMeanOutletInlet" || type == "copiedFixedValue"
                               || type == "activeBaffleVelocity" || type == "activePressureForceBaffleVelocity";
-    if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || setsUseImplicit(*pd)))
+    const bool writesUseImplicit = pd && setsUseImplicit(*pd) && !openFoamNeverReadsUseImplicit(type);
+    if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || writesUseImplicit))
     {
         refuseWrite(field, p, "it sets `patchType` or `useImplicit`, which this condition's branch does not write");
     }
@@ -1711,7 +1715,8 @@ void volPatch(
         {
             refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
         }
-        if (setsUseImplicit(*pd) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
+        // fixedJumpAMI and uniformJumpAMI never read useImplicit (openFoamNeverReadsUseImplicit): no entry to write
+        if ((setsUseImplicit(*pd) && !openFoamNeverReadsUseImplicit(type)) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
         {
             refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
         }
@@ -1923,6 +1928,15 @@ void volPatch(
             os << "(" << fmt(e.first, precision) << " " << fmt(e.second, precision) << ")\n";
         }
         os << ")\n;\n";
+        // TableBase::writeEntries (TableBase.C:348-365): outOfBounds and interpolationScheme where not the defaults
+        if (tbl->tableKeys().bounding != TableBounding::clamp)
+        {
+            wordEntry(os, 12, "outOfBounds", tableBoundingName(tbl->tableKeys().bounding));
+        }
+        if (tbl->tableKeys().spline)
+        {
+            wordEntry(os, 12, "interpolationScheme", "spline");
+        }
         os << "        }\n";
         listEntry(os, 8, "value", value, precision);
     }
@@ -3123,15 +3137,35 @@ void volPatch(
         scalar gamma = 1;
         leafScalar(*pd, "gamma", gamma);
         scalarEntry(os, 8, "gamma", gamma, precision);
+        // an inline table's outOfBounds and interpolationScheme, read from the patch dictionary (Function1New.C:121-132,
+        // TableBase.C:69-86): echoed there, so a restart reads them again. Dropped, a restart from brae's write ran the
+        // table clamped where the start ran it repeated
+        const auto tableKeys = [&]()
+        {
+            for (const char* k : {"outOfBounds", "interpolationScheme"})
+            {
+                if (const std::vector<std::string>* v = leaf(*pd, k))
+                {
+                    std::string joined;
+                    for (const std::string& t : *v)
+                    {
+                        joined += (joined.empty() ? "" : " ") + t;
+                    }
+                    wordEntry(os, 8, k, joined);
+                }
+            }
+        };
         if (rotating)
         {
             listEntry(os, 8, "p0", bc.refValues(), precision);
             listEntry(os, 8, "value", value, precision);
             echo("omega");
+            tableKeys();
         }
         else
         {
             echo("p0");
+            tableKeys();
             listEntry(os, 8, "value", value, precision);
         }
     }
@@ -3327,6 +3361,9 @@ void volPatch(
                         echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                         echo("offset", offset);
                     }
+                    // ...and the AMI's requireMatch, which AMIInterpolation::write gives when it is false
+                    // (AMIInterpolation.C:1321-1339): left out, a restart from this file ran the AMI with requireMatch true
+                    echo("requireMatch", literalIn(*pd, "requireMatch"));
                 }
                 if (type == "mapped" || type == "mappedField" || type == "mappedFixedInternalValue"
                     || type == "mappedFixedPushedInternalValue" || type == "mappedMixed" || type == "mappedMixedField")

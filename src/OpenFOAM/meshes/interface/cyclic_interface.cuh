@@ -87,6 +87,26 @@ inline label firstNonConformingAmi(
     return -1;
 }
 
+// The same test on the patches as they stand (a coupled patch's AMI stencil, FvPatch::amiOffsets): the first coupled AMI
+// side that does not conform, by name, empty when every one does. A moving mesh rebuilds the stencil at every AMI update,
+// so this is the conformity of the mesh the next solve is on.
+inline std::string nonConformingAmiPatch(
+    const std::vector<FvPatch>& patches)
+{
+    for (const FvPatch& p : patches)
+    {
+        if (!p.coupled || p.amiOffsets.empty())
+        {
+            continue;
+        }
+        if (amiSideNonConforming(static_cast<std::size_t>(p.size), p.amiNbrCells.size()))
+        {
+            return p.name;
+        }
+    }
+    return std::string();
+}
+
 // Rodrigues rotation tensor R about a unit-normalised axis by `angle` (R & v rotates v right-handed).
 inline tensor rotationTensor(const vector& axis, scalar angle)
 {
