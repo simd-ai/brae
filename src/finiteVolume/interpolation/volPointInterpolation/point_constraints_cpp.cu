@@ -32,7 +32,8 @@ PointConstraints PointConstraints::build(
     const std::string&          fieldPath,
     const PrimitiveMesh&        m,
     const std::vector<FvPatch>& patches,
-    const std::vector<vector>&  Sf)
+    const std::vector<vector>&  Sf,
+    const FvGeometry*           g)
 {
     const FieldData<vector> fd = readField<vector>(fieldPath);
     PointConstraints pc;
@@ -54,6 +55,18 @@ PointConstraints PointConstraints::build(
                     "ported.");
             }
             c.kind = PointPatchConstraint::Kind::symmetryPlane;
+        }
+        else if (q.type == "empty" && g)
+        {
+            // pointPatchFieldNew.C:143-161, as for symmetryPlane: the empty type whatever the entry
+            if (entry && !entry->patchType.empty())
+            {
+                throw std::runtime_error(
+                    std::string(WHO) + fieldPath + ": patch `" + q.name + "` names `patchType "
+                    + entry->patchType + "`, which keeps the entry's own type on a constraint patch. Not "
+                    "ported.");
+            }
+            c.kind = PointPatchConstraint::Kind::empty;
         }
         else if (q.type == "patch" || q.type == "wall")
         {
@@ -109,9 +122,9 @@ PointConstraints PointConstraints::build(
         {
             throw std::runtime_error(
                 std::string(WHO) + "the mesh patch `" + q.name + "` is `" + q.type + "`. Only patch, wall and "
-                "symmetryPlane are ported: symmetry, wedge, empty and the cyclics apply constraints of their "
-                "own (or are coupled), and a mesh with an empty or wedge patch is corrected by "
-                "twoDPointCorrector as well (pointConstraints.C:419-423).");
+                "symmetryPlane (and empty, where the motion hands in the mesh's geometry) are ported: symmetry, "
+                "wedge and the cyclics apply constraints of their own (or are coupled), and a mesh with a wedge "
+                "patch is corrected by twoDPointCorrector as well (pointConstraints.C:419-423).");
         }
 
         const PrimitivePatchAddressing addr = primitivePatch(m, faceRange(q.start, q.size));
@@ -173,6 +186,8 @@ PointConstraints PointConstraints::build(
         std::sort(bp.begin(), bp.end());
         bp.erase(std::unique(bp.begin(), bp.end()), bp.end());
         const PointPatchConstraint& c = pc.patches_[pi];
+        // pointConstraints.C:59-63, :88-92: an emptyPointPatch takes no part
+        if (c.kind == PointPatchConstraint::Kind::empty) continue;
         for (const label lp : bp)
         {
             const label mp = c.meshPoints[static_cast<std::size_t>(lp)];
@@ -204,6 +219,15 @@ PointConstraints PointConstraints::build(
             pc.cornerPoints_.push_back(slotPoint[k]);
             pc.cornerTensors_.push_back(constraintTransformation(slotConstraint[k]));
             pc.cornerCounts_.push_back(slotConstraint[k].first);
+        }
+    }
+    // twoDPointCorrector::New(mesh): required where the mesh has two geometric directions (an empty patch)
+    for (const PointPatchConstraint& c : pc.patches_)
+    {
+        if (c.kind == PointPatchConstraint::Kind::empty)
+        {
+            pc.twoD_.build(m, *g, patches);
+            break;
         }
     }
     return pc;
@@ -262,10 +286,21 @@ void PointConstraints::constrainCorners(std::vector<vector>& d) const
 }
 
 
-void PointConstraints::constrainDisplacement(std::vector<vector>& d) const
+void PointConstraints::constrainDisplacement(
+    std::vector<vector>&       d,
+    const std::vector<vector>* meshPoints) const
 {
     evaluate(d);
     constrainCorners(d);
+    // pointConstraints.C:419-423, after the corners
+    if (twoD_.required())
+    {
+        if (!meshPoints)
+        {
+            throw std::logic_error(std::string(WHO) + "a 2-D mesh's displacement constrained without the mesh's points");
+        }
+        twoD_.correctDisplacement(*meshPoints, d);
+    }
 }
 
 } // namespace brae

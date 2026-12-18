@@ -248,7 +248,8 @@ void SixDoFMeshMotion::attach(
     const PointPatchDist pd = pointPatchDist(m, e, patches, bodyPatches_, points0_);
     scale_ = rigidBodyMeshMotionScale(pd.distance, innerDistance_, outerDistance_);
     pointDisplacement_.assign(points0_.size(), vector{0, 0, 0});
-    pointConstraints_ = PointConstraints::build(pointDisplacementPath_, m, patches, g.Sf());
+    // an empty patch (a 2-D mesh) is constrained by twoDPointCorrector, built from the geometry (pointConstraints.C:419-423)
+    pointConstraints_ = PointConstraints::build(pointDisplacementPath_, m, patches, g.Sf(), &g);
     attached_ = true;
 }
 
@@ -381,7 +382,7 @@ std::vector<vector> SixDoFMeshMotion::newPoints(
     {
         pointDisplacement_[i] = moved[i] - points0_[i];
     }
-    pointConstraints_.constrainDisplacement(pointDisplacement_);
+    pointConstraints_.constrainDisplacement(pointDisplacement_, &m.points());
 
     // curPoints() = points0 + pointDisplacement (.C:166-186; every cell moves)
     std::vector<vector> curPoints(points0_.size());
