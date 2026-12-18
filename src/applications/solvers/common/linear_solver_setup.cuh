@@ -574,6 +574,30 @@ inline void readLinearSolverControls(
                   ctl.tolP, ctl.relTolP, ctl.maxIterP, ctl.minIterP);
         readFinal("UFinal", ctl.UFinalMissing, ctl.tolUFinal, ctl.relTolUFinal, ctl.maxIterUFinal, ctl.minIterUFinal,
                   ctl.tolU, ctl.relTolU, ctl.maxIterU, ctl.minIterU);
+        // The Maxwell model's sigma (read whenever the case has the entry; only correctMaxwell takes it)
+        if (solvers && solvers->subDict("sigma"))
+        {
+            ctl.tolSigma = solverTol("sigma", kOpenFoamDefaultTolerance);
+            ctl.relTolSigma = solverRelTol("sigma");
+            ctl.maxIterSigma = solverMaxIter("sigma", 1000);
+            ctl.minIterSigma = solverMinIter("sigma", 0);
+            readFinal("sigmaFinal", ctl.sigmaFinalMissing, ctl.tolSigmaFinal, ctl.relTolSigmaFinal,
+                      ctl.maxIterSigmaFinal, ctl.minIterSigmaFinal,
+                      ctl.tolSigma, ctl.relTolSigma, ctl.maxIterSigma, ctl.minIterSigma);
+            // The stop rule is the entry's; the solver is not: correctMaxwell runs every sigma component on the
+            // scalar-transport Krylov path (gsSigma stays false), whatever the entry names.
+            const FoamDict* ss = solvers->subDict("sigma");
+            const std::string want = ss->wordOr("solver", "");
+            if (want != "PBiCGStab")
+            {
+                noticeApproximated("solvers/sigma solver",
+                                   "case asks '" + want
+                                       + (ss->wordOr("smoother", "").empty() ? std::string()
+                                                                             : "(" + ss->wordOr("smoother", "") + ")")
+                                       + "', brae solves each sigma component with its scalar-transport BiCGStab, "
+                                         "stopped by the entry's tolerance, relTol, maxIter and minIter");
+            }
+        }
     }
     if (!heName.empty())
     {

@@ -3998,6 +3998,14 @@ SimplecSnGrad simplecSnGrad(
     // Six scalar transports sharing one convection matrix and coupled only through the explicit P --
     // OF's fvSymmTensorMatrix is segregated in exactly the same way, so this is the same solve, not an
     // approximation of it. No laplacian: the stress equation has no diffusion term at all.
+    // CONTROL BRAE_CONTROL_SIGMA_SYMMETRY_PER_COMPONENT=1: each of sigma's six components takes its own patch value on a
+    // symmetry plane (the cell's, as for a scalar), as before.
+    static bool sigmaSymmetryPerComponent()
+    {
+        static const bool on = std::getenv("BRAE_CONTROL_SIGMA_SYMMETRY_PER_COMPONENT") != nullptr;
+        return on;
+    }
+
     void DeviceSimpleSolver::correctMaxwell()
     {
         const DeviceMesh& dm = dm_;
@@ -4018,23 +4026,55 @@ SimplecSnGrad simplecSnGrad(
         deviceMaxwellP(nC_, sig_, gradU, ctl_.maxwellNuM, rLambda, P);
 
         // div(phi,sigma) is `Gauss vanAlbada` in both tutorials: the NVDTVD ratio built from
-        // magSqr(sigma) (OF's limitFuncs::magSqr for a non-scalar type), so ONE limiter per face serves
-        // all six components -- which is also why the limiter field is built once, out here.
-        DeviceBuffer<scalar> magSig, mgx, mgy, mgz, magBnd;
+        // limitFuncs::magSqr(sigma), which for a symmTensor is tr(sigma) (LimitFuncs.C:54-62), so ONE limiter
+        // per face serves all six components -- which is also why the limiter field is built once, out here.
+        // tr(sigma)'s patch values are the trace of sigma's own, the symmetry planes' mirrored ones included.
+        // magSqr was used before: sigma_xx and sigma_yy 5% off at planarContraction's re-entrant corner at
+        // step 2, 2e-5 with `Gauss upwind` in both codes.
+        // CONTROL BRAE_CONTROL_SIGMA_LIMITER_MAGSQR=1: magSqr(sigma), with the cells' values on the patches, as before.
+        static const bool limiterMagSqr = std::getenv("BRAE_CONTROL_SIGMA_LIMITER_MAGSQR") != nullptr;
+        DeviceBuffer<scalar> trSig, mgx, mgy, mgz, trBnd;
         const bool vanAlbada = ctl_.divSigmaVanAlbada;
-        if (vanAlbada)
+        if (vanAlbada && limiterMagSqr)
         {
-            deviceSymmMagSqr(nC_, sig_, magSig);
-            deviceBCValue(dbExtrap_, magSig, magBnd);
-            deviceGaussGrad(dm, magSig, magBnd, mgx, mgy, mgz);
+            deviceSymmMagSqr(nC_, sig_, trSig);
+            deviceBCValue(dbExtrap_, trSig, trBnd);
+            deviceGaussGrad(dm, trSig, trBnd, mgx, mgy, mgz);
+        }
+        else if (vanAlbada)
+        {
+            deviceSymmTrace(sig_, trSig);
+            DeviceBuffer<scalar> sigBnd[6];
+            for (int q = 0; q < 6; ++q)
+            {
+                deviceBCValue(dbSig_[q], sig_[q], sigBnd[q]);
+            }
+            if (!sigmaSymmetryPerComponent())
+            {
+                deviceSymmTensorSymmetryValues(dm, dbU_.comp[0], sig_, sigBnd);
+            }
+            deviceSymmTrace(sigBnd, trBnd);
+            deviceGaussGrad(dm, trSig, trBnd, mgx, mgy, mgz);
         }
         const DdtCoeffs ddtc = ddtCoeffs(ddtScheme_, deltaT_, deltaT0_, ocCoeff_, cnWarm_);
         DeviceBuffer<scalar> zeroD(std::vector<scalar>(static_cast<std::size_t>(nC_), scalar(0)));
         DeviceBuffer<scalar> divU;
         deviceDiv(dm, phiInt_, phiBnd_, divU);
-        // sigma solves under the turbulence slot's tolerance and relTol, not its own entry's, and at the old
-        // cap (kUnreadEntryMaxIter): a known gap
-        const ScalarStopRule sigmaStop{ctl_.keTol(), ctl_.keRelTol(), kUnreadEntryMaxIter, 0};
+        // sigma stops where its own entry says (sigma, or sigmaFinal on PIMPLE's final iteration: fvMatrix.C:1536-1542).
+        // It solved on the turbulence slot's tolerance and relTol, never read in a laminar case, and the old cap: on
+        // planarContraction, two steps with every entry 1e-14, sigma stayed 3e-5 off OpenFOAM's after the limiter fix.
+        // CONTROL BRAE_CONTROL_SIGMA_STOP_FROM_TURBULENCE=1: the turbulence slot's figures, as before.
+        static const bool sigmaStopFromTurbulence = std::getenv("BRAE_CONTROL_SIGMA_STOP_FROM_TURBULENCE") != nullptr;
+        if (!sigmaStopFromTurbulence)
+        {
+            ctl_.requireFinalEntry(ctl_.finalIter, ctl_.sigmaFinalMissing, "sigmaFinal");
+        }
+        const ScalarStopRule sigmaStop = sigmaStopFromTurbulence
+                                             ? ScalarStopRule{ctl_.keTol(), ctl_.keRelTol(), kUnreadEntryMaxIter, 0}
+                                             : ScalarStopRule{ctl_.sigmaTol(),
+                                                              ctl_.sigmaRelTol(),
+                                                              ctl_.sigmaMaxIter(),
+                                                              ctl_.sigmaMinIter()};
         for (int k = 0; k < 6; ++k)
         {
             const ScalarDdt sDdt{ ddtc, &sigOld_[k],
@@ -4051,8 +4091,8 @@ SimplecSnGrad simplecSnGrad(
                 nullptr, nullptr, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, sDdt,
                 nullptr, scalar(0), /*boundPositive=*/false,   // sigma is NOT positive-definite: it has negative components
                 /*fvoSetMask=*/nullptr, /*fvoSetVal=*/nullptr,
-                // the shared magSqr(sigma) limiter -- one per face for all six components (OF limitFuncs)
-                vanAlbada ? &magSig : nullptr, vanAlbada ? &mgx : nullptr,
+                // the shared tr(sigma) limiter -- one per face for all six components (LimitFuncs.C:54-62)
+                vanAlbada ? &trSig : nullptr, vanAlbada ? &mgx : nullptr,
                 vanAlbada ? &mgy : nullptr, vanAlbada ? &mgz : nullptr);
         }
     }
@@ -6192,6 +6232,13 @@ SimplecSnGrad simplecSnGrad(
             deviceAxpy(-1.0, mZ, ddrZ);
             DeviceBuffer<scalar> sBnd[6];
             for (int q = 0; q < 6; ++q) deviceBCValue(dbSig_[q], sig_[q], sBnd[q]);
+            // a symmetry plane's value is the TENSOR mirrored, not each component's own extrapolation: sigma_xy is
+            // zero on planarPoiseuille's centreline (basicSymmetryFvPatchField.C:99-116). Per component, U was 2.75e-5
+            // out at step 2 in the three cells beside it, and 3e-12 with the centreline a plain patch in both codes.
+            if (!sigmaSymmetryPerComponent())
+            {
+                deviceSymmTensorSymmetryValues(dm, dbU_.comp[0], sig_, sBnd);
+            }
             DeviceBuffer<scalar> sX, sY, sZ;
             deviceDivSymmTensor(dm, sig_, sBnd, sX, sY, sZ);
             deviceAxpy(-1.0, sX, ddrX);
@@ -13435,9 +13482,16 @@ SimplecSnGrad simplecSnGrad(
         std::vector<vector> wallNormal;
         // `delta maxDeltaxyz`: OF's face-normal hmax, computed once (static geometry) and
         // shared by the sub-grid model, the DES length scale and DEShybrid.
-        // OF wallDist: `meshWave` (the default) or `exactDistance`. IDDES additionally needs
-        // the wall ORIGIN, which only the wave carries, so exactDistance is not offered there.
-        if (ctl_.exactWallDist && !ctl_.iddes)
+        // OF wallDist: `meshWave` (the default) or `exactDistance`, for IDDES too: IDDESDelta takes y and n from the
+        // case's method (IDDESDelta.C:54 and 92-104), and exactDistance's n is the surface normal at the hit point
+        // (exactPatchDistMethod.C, getNormal). Only the wall ORIGIN is the wave's alone, and only the
+        // BRAE_CONTROL_IDDES_HWN_VERTEX spacing reads it. IDDES on an exactDistance case was given meshWave's y and n
+        // silently: wallMountedHump's SA-IDDES at step 1, nuTilda 7.4e-2 off OpenFOAM's in the first cell layer of the
+        // bottom wall, as far as OpenFOAM's own meshWave run is from its exactDistance run.
+        // CONTROL BRAE_CONTROL_IDDES_EXACT_AS_WAVE=1: meshWave under IDDES, as before.
+        static const bool iddesExactAsWave = std::getenv("BRAE_CONTROL_IDDES_EXACT_AS_WAVE") != nullptr;
+        const bool exact = ctl_.exactWallDist && !(ctl_.iddes && (hwnVertex || iddesExactAsWave));
+        if (exact)
             y_.copyFrom(exactCellWallDist(m, g, fvp, needWallN ? &wallNormal : nullptr));
         else
             y_.copyFrom(cellWallDist(m, g, fvp, ctl_.iddes ? &wallOrigin : nullptr,

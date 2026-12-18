@@ -290,6 +290,16 @@ struct DeviceSimpleControls
     bool   foundDivAlphaRb  = false;
     scalar relaxSigma = 1.0;            // relaxationFactors/equations/sigma (OF sigmaEqn.relax(); absent -> none)
     bool   gsSigma = false;             // solvers/sigma smoothSolver + a GaussSeidel smoother
+    // sigma's own stop rule, from solvers/sigma and, on PIMPLE's final iteration, solvers/sigmaFinal (Maxwell.C:236
+    // solves sigmaEqn on fvMatrix::solverDict(), sigma.select(isFinalIteration()), fvMatrix.C:1536-1542), each key with
+    // lduMatrix::solver's default where the entry omits it. sigma solved on the turbulence slot's figures before.
+    scalar tolSigma = 1e-6, relTolSigma = 0.0, tolSigmaFinal = 1e-6, relTolSigmaFinal = 0.0;
+    int    maxIterSigma = 1000, minIterSigma = 0, maxIterSigmaFinal = 1000, minIterSigmaFinal = 0;
+    bool   sigmaFinalMissing = false;
+    scalar sigmaTol()     const { return finalIter ? tolSigmaFinal     : tolSigma; }
+    scalar sigmaRelTol()  const { return finalIter ? relTolSigmaFinal  : relTolSigma; }
+    int    sigmaMaxIter() const { return finalIter ? maxIterSigmaFinal : maxIterSigma; }
+    int    sigmaMinIter() const { return finalIter ? minIterSigmaFinal : minIterSigma; }
     bool   divULimitedV = false;
     scalar divUTwoBykV  = 2.0;   // OF limitedLinearLimiter twoByk_ = 2/max(k, SMALL); k = 1 -> 2
     // OF LUST.H's two shares: weights() = 0.75*linear + 0.25*linearUpwind::weights(), and
