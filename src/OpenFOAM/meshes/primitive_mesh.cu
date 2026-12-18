@@ -78,7 +78,9 @@ struct FastScan
     }
 };
 
-constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D36;   // "CFM6"
+constexpr unsigned BRAE_MESH_CACHE_MAGIC = 0x43464D37;   // "CFM7"
+// Bumped CFM6 -> CFM7 when the boundary reader took a mapped patch's `offsets` and `distance` (offsetMode nonuniform and
+// normal) and its AMI's keys (requireMatch, the first other at a non-default value), which the record now carries.
 // Bumped CFM5 -> CFM6 when the record gained what readBoundary keeps and the record dropped: the mapped patches' sampling
 // (sampleMode, sampleRegion, samplePatch, offsetMode, offset, the unread key) and coupleGroup, and a translational
 // cyclicAMI's separationVector. A warm run read a different boundary than the cold one that wrote the cache.
@@ -175,7 +177,13 @@ void PrimitiveMesh::writeBinary(const std::string& path) const
         wstr(f, q.mappedCoupleGroup);
         std::fwrite(&q.mappedOffset, sizeof(q.mappedOffset), 1, f);
         std::fwrite(&q.hasMappedOffset, sizeof(q.hasMappedOffset), 1, f);
+        wvec(f, q.mappedOffsets);
+        std::fwrite(&q.hasMappedOffsets, sizeof(q.hasMappedOffsets), 1, f);
+        std::fwrite(&q.mappedDistance, sizeof(q.mappedDistance), 1, f);
+        std::fwrite(&q.hasMappedDistance, sizeof(q.hasMappedDistance), 1, f);
         wstr(f, q.mappedOther);
+        std::fwrite(&q.mappedRequireMatch, sizeof(q.mappedRequireMatch), 1, f);
+        wstr(f, q.mappedAmiOther);
     }
     std::fclose(f);
 }
@@ -222,7 +230,13 @@ bool PrimitiveMesh::loadBinary(const std::string& path)
                  && rstr(f, p.mappedCoupleGroup)
                  && std::fread(&p.mappedOffset, sizeof(p.mappedOffset), 1, f) == 1
                  && std::fread(&p.hasMappedOffset, sizeof(p.hasMappedOffset), 1, f) == 1
-                 && rstr(f, p.mappedOther);
+                 && rvec(f, p.mappedOffsets)
+                 && std::fread(&p.hasMappedOffsets, sizeof(p.hasMappedOffsets), 1, f) == 1
+                 && std::fread(&p.mappedDistance, sizeof(p.mappedDistance), 1, f) == 1
+                 && std::fread(&p.hasMappedDistance, sizeof(p.hasMappedDistance), 1, f) == 1
+                 && rstr(f, p.mappedOther)
+                 && std::fread(&p.mappedRequireMatch, sizeof(p.mappedRequireMatch), 1, f) == 1
+                 && rstr(f, p.mappedAmiOther);
             if (!ok) break;
             readCyclicAlias(p);
         }
@@ -354,6 +368,8 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
         // codeInclude, localCode, codeOptions and codeLibs are collected so the coded object refuses them
         CodedPatchFunction1Spec acmiCoded;
         acmiCoded.name = "scale";
+        // `offsets uniform (x y z)`: one value, one per face once nFaces is read
+        bool offsetsUniform = false;
         pi.name = ts.next();
         ts.expect("{");
         while (ts.peek() != "}")
@@ -523,8 +539,141 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                 ts.expect(";");
                 pi.hasMappedOffset = true;
             }
-            else if ((key == "offsets" || key == "distance" || key == "sampleDatabase" || key == "sampleWorld")
-                     && ts.peek() != "{")
+            // offsetMode normal's `distance` and nonuniform's `offsets` (mappedPatchBase.C:1382-1411): a scalar, and a
+            // pointField entry -- `uniform (x y z)` or `nonuniform List<vector> N((x y z) ...)` (pointField("offsets",
+            // dict, size), Field.C's dictionary constructor), what blockMesh writes back (mappedPatchBase::write)
+            else if (key == "distance" && ts.peek() != "{")
+            {
+                pi.mappedDistance = ts.nextScalar();
+                ts.expect(";");
+                pi.hasMappedDistance = true;
+            }
+            else if (key == "offsets" && ts.peek() != "{")
+            {
+                const std::string form = ts.next();
+                auto readVector = [&]()
+                {
+                    ts.expect("(");
+                    const scalar x = ts.nextScalar();
+                    const scalar y = ts.nextScalar();
+                    const scalar z = ts.nextScalar();
+                    ts.expect(")");
+                    return vector{x, y, z};
+                };
+                if (form == "uniform")
+                {
+                    offsetsUniform = true;
+                    pi.mappedOffsets.assign(1, readVector());
+                }
+                else if (form == "nonuniform" && ts.peek() != "(")
+                {
+                    const std::string kind = ts.next();
+                    if (kind != "List<vector>")
+                    {
+                        throw std::runtime_error("brae: mapped patch '" + pi.name + "': `offsets nonuniform " + kind
+                                                 + "` is not a List<vector> (mappedPatchBase.C:1395, a pointField).");
+                    }
+                    if (ts.peek() != "(")
+                    {
+                        ts.next();
+                    }
+                    ts.expect("(");
+                    pi.mappedOffsets.clear();
+                    while (ts.peek() != ")")
+                    {
+                        pi.mappedOffsets.push_back(readVector());
+                    }
+                    ts.expect(")");
+                }
+                else
+                {
+                    throw std::runtime_error("brae: mapped patch '" + pi.name + "': `offsets " + form + " ...` is "
+                                             "neither `uniform` nor `nonuniform List<vector>`, the forms of a pointField "
+                                             "entry this reader takes (mappedPatchBase.C:1395). Refused.");
+                }
+                ts.expect(";");
+                pi.hasMappedOffsets = true;
+            }
+            // the AMI's (nearestPatchFaceAMI; mappedPatchBase.C:1344-1366, AMIInterpolation.C:562-564,
+            // advancingFrontAMI.C:496-523, faceAreaWeightAMI.C:599), as AMIInterpolation::write and its methods' write
+            // them back (AMIInterpolation.C:1321-1339, advancingFrontAMI.C:640-657, faceAreaWeightAMI.C:822-834): the
+            // method and the switches at their defaults pass, any other value is named
+            else if ((key == "requireMatch" || key == "AMIMethod" || key == "reverseTarget" || key == "flipNormals"
+                      || key == "lowWeightCorrection" || key == "maxDistance2" || key == "minCosAngle"
+                      || key == "triMode" || key == "areaNormalisationMode" || key == "restartUncoveredSourceFace")
+                     && (pi.type == "mappedPatch" || pi.type == "mappedWall") && ts.peek() != "{")
+            {
+                const std::string v = ts.next();
+                ts.expect(";");
+                auto isTrue = [&](const std::string& w)
+                {
+                    if (w == "true" || w == "yes" || w == "on" || w == "y" || w == "t" || w == "1")
+                    {
+                        return true;
+                    }
+                    if (w == "false" || w == "no" || w == "off" || w == "n" || w == "f" || w == "none" || w == "0")
+                    {
+                        return false;
+                    }
+                    throw std::runtime_error("brae: mapped patch '" + pi.name + "': `" + key + " " + w + "` is not a "
+                                             "switch.");
+                };
+                bool atDefault = true;
+                if (key == "requireMatch")
+                {
+                    pi.mappedRequireMatch = isTrue(v);
+                }
+                else if (key == "AMIMethod")
+                {
+                    atDefault = v == "faceAreaWeightAMI";
+                }
+                else if (key == "reverseTarget" || key == "flipNormals")
+                {
+                    atDefault = !isTrue(v);
+                }
+                else if (key == "restartUncoveredSourceFace")
+                {
+                    atDefault = isTrue(v);
+                }
+                else if (key == "lowWeightCorrection")
+                {
+                    atDefault = std::strtod(v.c_str(), nullptr) <= 0;
+                }
+                else if (key == "maxDistance2" || key == "minCosAngle")
+                {
+                    atDefault = std::strtod(v.c_str(), nullptr) == -1;
+                }
+                else if (key == "triMode")
+                {
+                    atDefault = v == "mesh";
+                }
+                else if (key == "areaNormalisationMode")
+                {
+                    atDefault = v == "project";
+                }
+                if (!atDefault && pi.mappedAmiOther.empty())
+                {
+                    pi.mappedAmiOther = key;
+                }
+            }
+            else if (key == "surface" && (pi.type == "mappedPatch" || pi.type == "mappedWall") && ts.peek() == "{")
+            {
+                // the AMI's projection surface (mappedPatchBase.C:1368, used by nearestPatchFaceAMI only): an empty
+                // dictionary is none
+                ts.expect("{");
+                bool empty = ts.peek() == "}";
+                for (int depth = 1; depth > 0; )
+                {
+                    const std::string t = ts.next();
+                    if (t == "{") ++depth;
+                    else if (t == "}") --depth;
+                }
+                if (!empty && pi.mappedAmiOther.empty())
+                {
+                    pi.mappedAmiOther = "surface";
+                }
+            }
+            else if ((key == "sampleDatabase" || key == "sampleWorld") && ts.peek() != "{")
             {
                 pi.mappedOther = key;
                 for (int depth = 0; !(depth == 0 && ts.peek() == ";"); )
@@ -562,6 +711,10 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
             else { while (ts.peek() != ";") ts.next(); ts.expect(";"); }  // skip remaining unsupported keys
         }
         ts.expect("}");
+        if (offsetsUniform)
+        {
+            pi.mappedOffsets.assign(static_cast<std::size_t>(pi.size), pi.mappedOffsets.front());
+        }
         // `scale` makes the interface's open area a prescribed function of time (TJunctionSwitching
         // closes a branch with it). Only the forms brae evaluates are accepted; anything else is
         // refused rather than run as a fixed-overlap interface, which would be a different case.

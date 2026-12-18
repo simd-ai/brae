@@ -147,6 +147,41 @@ void VolPointInterpolation::makeWeights(
             w /= sumWeights[static_cast<std::size_t>(pointi)];
         }
     }
+
+    // CONTROL BRAE_CONTROL_POINT_MAPPED_WALL_HELD=1: a mappedWall's points given no weights, so they interpolate to
+    // zero and a zeroGradient point patch keeps them there -- the floor held, the wrong form of
+    // tests/bc_rows/rows_map3.py's mappedWall-movingMesh row, whose gate has to see the mappedWall's points follow the
+    // cell motion (its fail-proof)
+    static const bool mappedWallHeld = std::getenv("BRAE_CONTROL_POINT_MAPPED_WALL_HELD") != nullptr;
+    if (mappedWallHeld)
+    {
+        std::vector<char> held(static_cast<std::size_t>(m.nPoints()), 0);
+        for (const FvPatch& pp : patches)
+        {
+            if (pp.meshType != "mappedWall")
+            {
+                continue;
+            }
+            for (label i = 0; i < pp.size; ++i)
+            {
+                const label f = pp.start + i;
+                for (label fp = 0; fp < m.faceSize(f); ++fp)
+                {
+                    held[static_cast<std::size_t>(m.faceVert(f, fp))] = 1;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < boundary_.meshPoints.size(); ++i)
+        {
+            if (held[static_cast<std::size_t>(boundary_.meshPoints[i])])
+            {
+                for (scalar& w : boundaryPointWeights_[i])
+                {
+                    w = 0;
+                }
+            }
+        }
+    }
 }
 
 namespace {

@@ -46,7 +46,8 @@
 // Other sampled types are refused by name. The valueFraction is neg(phi), 0 or 1, so either blend is one operand exactly.
 // A nearestCell interpolationScheme other than cell reads the boundary faces around its stencil's points the same way:
 // at the assembly their stored values, at a corrector a later pressureInletOutletVelocity's assignment (pEqn.H:58,
-// pressureInletOutletVelocityFvPatchVectorField.C:205-213); see resolveStencilFaces.
+// pressureInletOutletVelocityFvPatchVectorField.C:205-213), and an earlier one's evaluate in the same pass on the flux
+// as it stands (.C:170-184); see resolveStencilFaces.
 //
 // WRITES. The internal-value pair writes U's cells inside its update (UIndirectList over faceCells, the last face on a
 // cell leaving its value): a patch evaluated before this one would read those cells before the write in OpenFOAM and
@@ -165,7 +166,7 @@ public:
             }
             // the sampling: the mesh patch's (a mappedPatch), or the condition's own dictionary's
             // (mappedFieldFvPatchField.C:47-58, mappedMixedFieldFvPatchField.C:54-64)
-            PatchInfo info = m.patches()[pi];
+            PatchInfo info = mapped::samplingOf(m.patches()[pi]);
             if (mf)
             {
                 info = mapped::ownSampling(info, mf->sampling());
@@ -182,14 +183,23 @@ public:
             // a samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one (mappedPatchBase.C:524-529);
             // nearestPatchFaces refuses it by name
             const bool amiMode = info.mappedSampleMode == "nearestPatchFaceAMI";
-            const bool viaStencil = (mf && (amiMode || info.mappedSampleMode == "nearestFace"))
-                                 || (mm && mm->ownSampling() && amiMode);
+            // ...and mapped by them through its mesh patch, mappedMixed by nearestPatchFaceAMI through its mesh patch, the
+            // AMI's keys the mesh patch's (mapped::meshAmiKeys)
+            // The internal-value pair by either through its mesh patch too: its face values mappedFixedValue's (the same
+            // stencil), and mappedFixedInternalValue's cells the sampled patch's patchInternalField distributed by the same
+            // map (mappedFixedInternalValueFvPatchField.C:137-170: AMI's interpolateToSource, mappedPatchBaseTemplates.C:
+            // 36-46; nearestFace's every boundary face's cells). mappedVelocityFlux too: U and phi on the sampled patch (or
+            // every boundary face, nearestFace) distributed by the map (mappedVelocityFluxFixedValueFvPatchField.C:166-213)
+            const bool plainMapped = mp && !iv && !mf;
+            const bool viaStencil = ((mf || plainMapped || iv || fx) && (amiMode || info.mappedSampleMode == "nearestFace"))
+                                 || (mm && amiMode);
             auto sampleFaces = [&]()
             {
                 std::vector<label> sampled;
                 if (viaStencil)
                 {
-                    const MappedSampling& ms = mf ? mf->sampling() : mm->sampling();
+                    const bool own = mf || (mm && mm->ownSampling());
+                    const MappedSampling ms = own ? (mf ? mf->sampling() : mm->sampling()) : mapped::meshAmiKeys(info);
                     const mapped::Stencil st = amiMode
                                              ? mapped::amiStencil(m, p, info, fvp, ms.requireMatch, ms.amiOther)
                                              : mapped::nearestFaceStencil(m, g, p, info, fvp);
@@ -526,6 +536,10 @@ public:
             }
         }
         Writes w;
+        // a pass: the point field is made again at its first point-scheme update (cellSampled), and a
+        // pressureInletOutletVelocity before a sampler evaluates on this pass's flux (stencilFaceValues)
+        pointSnapValid_ = false;
+        phiNow_ = &phiB;
         for (Entry& e : entries_)
         {
             fvPatchField<vector>& b = *U.boundary[e.pi];
@@ -646,9 +660,14 @@ public:
                 }
                 continue;
             }
-            // the internal-value pair and mappedVelocityFlux: the sampled cells (nearestCell) or the sampled patch's values
+            // the internal-value pair and mappedVelocityFlux: the sampled cells (nearestCell) or the sampled patch's values,
+            // through a stencil summed into the faces'
             std::vector<vector> v = e.cellSampling ? cellSampled(U, e, atAssembly || sampledStored)
                                                    : sampledValues(e, atAssembly || sampledStored, U);
+            if (e.stencil)
+            {
+                v = summed(e, v);
+            }
             if (e.setAverage)
             {
                 mapped::setAverage(v, e.magSf, e.average, false);
@@ -657,9 +676,20 @@ public:
             std::vector<scalar> nbrPhi;
             if (e.kind == Kind::VelocityFlux)
             {
-                for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t i = 0; i < n && !e.stencil; ++i)
                 {
                     nbrPhi.push_back(phiB[static_cast<std::size_t>(e.si)][static_cast<std::size_t>(e.nbrFaces[i])]);
+                }
+                // through a stencil the entries' fluxes summed from zero (interpolateToSource)
+                for (std::size_t i = 0; i < n && e.stencil; ++i)
+                {
+                    scalar acc = 0;
+                    for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                    {
+                        const std::size_t a = static_cast<std::size_t>(q);
+                        acc += e.rowW[a]*phiB[static_cast<std::size_t>(e.si)][static_cast<std::size_t>(e.nbrFaces[a])];
+                    }
+                    nbrPhi.push_back(acc);
                 }
             }
             if ((e.kind == Kind::InternalValue || e.kind == Kind::Pushed) && !unwritten)
@@ -667,7 +697,8 @@ public:
                 // UIndirectList<Type>(intFld, faceCells) = nbrIntFld (mappedFixedInternalValueFvPatchField.C:181-183:
                 // the sampled patch's cells, taken before the write) or *this (mappedFixedPushedInternalValue
                 // FvPatchField.C:108-110: the values just set)
-                const std::vector<vector> src = e.kind == Kind::InternalValue ? gatherCells(U, e.nbrCells) : v;
+                const std::vector<vector> src = e.kind != Kind::InternalValue ? v
+                                              : (e.stencil ? summed(e, gatherCells(U, e.nbrCells)) : gatherCells(U, e.nbrCells));
                 for (std::size_t j = 0; j < e.writeCells.size(); ++j)
                 {
                     const vector x = src[static_cast<std::size_t>(e.writeFaces[j])];
@@ -729,6 +760,9 @@ private:
         mapped::SampleInterpolation interp;
         std::vector<char> stencilAssigned;
         std::vector<label> stencilFaceCell;
+        // the stencil's cell and face values as they stood at the pass's first point-scheme update (cellSampled)
+        std::vector<vector> snapCv;
+        std::vector<vector> snapFv;
         // nearestPatchFace: the sampled patch, each face's sampled face within it and that face's cell and deltaCoeffs
         label si = -1;
         std::vector<label> nbrFaces;
@@ -768,7 +802,7 @@ private:
     // before the first patch updates). Two kinds are ported:
     //   a fixed value (fixedValue and what derives from it, noSlip): its stored value, refused by name if it changes
     //     during the run (SampleInterpolation::values: a value its own updateCoeffs moves depends on the boundary's order);
-    //   pressureInletOutletVelocity AFTER this patch in the boundary: at the momentum assembly the value its last
+    //   pressureInletOutletVelocity after this patch in the boundary: at the momentum assembly the value its last
     //     evaluate left, the stored one (its own updateCoeffs, which ends in an evaluate,
     //     pressureInletOutletVelocityFvPatchVectorField.C:170-184, comes after this patch's in the constructor's loop);
     //     at a corrector's U.correctBoundaryConditions() the value pEqn.H:58's `U = HbyA + ...` has just assigned
@@ -778,10 +812,19 @@ private:
     //     call's flux reaches the patch. Its updateCoeffs runs at every evaluate, as its evaluate leaves it not
     //     updated() (directionMixedFvPatchField.C:157-175, fvPatchField.C:336-345), so that flux is the previous U
     //     call's.
-    // Refused by name: any other type, and a pressureInletOutletVelocity BEFORE this patch, whose own updateCoeffs and
-    // evaluate run first (on the new flux at a corrector, and at the assembly too), which is not gated here.
+    //   pressureInletOutletVelocity BEFORE this patch in the boundary: the value its own updateCoeffs has just left, in
+    //     the same pass -- at the assembly the fvMatrix constructor's loop and at a corrector correctBoundaryConditions'
+    //     reach it first, and its updateCoeffs forms valueFraction = neg(phi)*(I - nn) from the flux as it stands then
+    //     and ends in an evaluate (.C:170-184; directionMixedFvPatchField.C:157-175): transform(vf, refValue) +
+    //     transform(I - vf, the face cell's velocity), valueAt on this pass's flux (the update's phiB). At the run's
+    //     first assembly that is not the file's value.
+    // Which of the two a face is goes by the patch that is updating (`at`), not this one: a stencil taken for the pass's
+    // point field at an earlier patch's update (cellSampled) reads a pressureInletOutletVelocity between the two as one
+    // after it. Refused by name: any other type.
     // CONTROL BRAE_CONTROL_MAPPED_SAMPLED_STORED=1 (the sampled patch's control, above): at a corrector the stencil's
-    // pressureInletOutletVelocity faces read their stored value, the last evaluate's, not the assignment's
+    // pressureInletOutletVelocity faces after the updating patch read their stored value, the last evaluate's, not the
+    // assignment's. CONTROL BRAE_CONTROL_MAPPED_PIOV_BEFORE_STORED=1: one before it reads its stored value too, the
+    // evaluate of this pass not taken (the fail-proof of tests/bc_rows/rows_map3.py's mapped-piovBefore row)
     static void resolveStencilFaces(
         const GeometricField<vector>& U,
         Entry& e,
@@ -805,20 +848,12 @@ private:
             }
             if (dynamic_cast<const PressureInletOutletVelocityPatchField<vector>*>(b))
             {
-                if (qi < e.pi)
-                {
-                    throw std::runtime_error(who + "its interpolation reads patch '" + fvp[qi].name + "' "
-                                             "(pressureInletOutletVelocity), which comes before it in the boundary: "
-                                             "that patch's own updateCoeffs and evaluate have run when this one updates, "
-                                             "which is not ported for an interpolationScheme other than cell. Refused.");
-                }
                 e.stencilAssigned.push_back(1);
                 continue;
             }
             throw std::runtime_error(who + "its interpolation reads patch '" + fvp[qi].name + "', which is neither a "
-                                     "fixed value nor a pressureInletOutletVelocity after it in the boundary on U: the "
-                                     "value OpenFOAM holds there when this patch updates is not formed for its type. "
-                                     "Refused.");
+                                     "fixed value nor a pressureInletOutletVelocity on U: the value OpenFOAM holds there "
+                                     "when this patch updates is not formed for its type. Refused.");
         }
         e.interp.takeFaceValuesAsHeld(e.stencilAssigned);
     }
@@ -826,22 +861,73 @@ private:
     // a nearestCell sampler's values: the sampled cells' (interpolationScheme cell), or the scheme's at each sample point
     // from U's cells and its patches' values as OpenFOAM holds them at this update (mappedPatchFieldBase.C:637-683,
     // mapped_interpolation.cuh; resolveStencilFaces). stored: the assembly, where every stencil face holds its stored
-    // value
+    // value. The stencil's points are OpenFOAM's point field, made once a pass at its first point-scheme update
+    // (SampleInterpolation::values): every point-scheme sampler's stencil is taken then, and a later one's points read it.
+    // CONTROL BRAE_CONTROL_MAPPED_POINTS_PER_PATCH=1: each sampler's points from the values at its own update, as before
+    // (the fail-proof of tests/bc_rows/rows_map3.py's mapped-pointSnapshot rows)
     std::vector<vector> cellSampled(
         const GeometricField<vector>& U,
-        const Entry& e,
-        bool stored) const
+        Entry& e,
+        bool stored)
     {
+        static const bool perPatch = std::getenv("BRAE_CONTROL_MAPPED_POINTS_PER_PATCH") != nullptr;
         if (!e.interp.active())
         {
             return gatherCells(U, e.sampleCells);
         }
-        const std::vector<vector> cv = gatherCells(U, e.interp.stencilCells());
+        std::vector<vector> cv;
+        std::vector<vector> fv;
+        stencilValues(U, e, stored, e.pi, cv, fv);
+        int samplers = 0;
+        for (const Entry& x : entries_)
+        {
+            samplers += x.cellSampling && x.interp.active() ? 1 : 0;
+        }
+        if (samplers < 2 || perPatch)
+        {
+            return e.interp.values(cv, fv);
+        }
+        if (!pointSnapValid_)
+        {
+            for (Entry& x : entries_)
+            {
+                if (x.cellSampling && x.interp.active())
+                {
+                    stencilValues(U, x, stored, e.pi, x.snapCv, x.snapFv);
+                }
+            }
+            pointSnapValid_ = true;
+        }
+        return e.interp.values(cv, fv, &e.snapCv, &e.snapFv);
+    }
+
+    // U on a sampler's stencil cells and faces as they stand at the update of patch `at` (cellSampled;
+    // resolveStencilFaces)
+    std::vector<vector> stencilFaceValues(
+        const GeometricField<vector>& U,
+        const Entry& e,
+        bool stored,
+        std::size_t at) const
+    {
+        static const bool beforeStored = std::getenv("BRAE_CONTROL_MAPPED_PIOV_BEFORE_STORED") != nullptr;
         std::vector<vector> fv;
         for (std::size_t j = 0; j < e.interp.stencilPatches().size(); ++j)
         {
             const std::size_t pi = static_cast<std::size_t>(e.interp.stencilPatches()[j]);
             const std::size_t fi = static_cast<std::size_t>(e.interp.stencilPatchFaces()[j]);
+            if (e.stencilAssigned[j] && pi < at && !beforeStored)
+            {
+                // a pressureInletOutletVelocity before the updating patch: its evaluate of this pass, on this pass's flux
+                const auto& piov = dynamic_cast<const PressureInletOutletVelocityPatchField<vector>&>(*U.boundary[pi]);
+                if (!phiNow_ || (*phiNow_)[pi].size() != static_cast<std::size_t>(U.boundary[pi]->value().size()))
+                {
+                    throw std::runtime_error("brae interFoam: the pressureInletOutletVelocity patch a mapped U patch's "
+                                             "interpolation reads has no flux for this update.");
+                }
+                const vector& c = U.internal[static_cast<std::size_t>(e.stencilFaceCell[j])];
+                fv.push_back(piov.valueAt(static_cast<label>(fi), (*phiNow_)[pi][fi] < scalar(0), c));
+                continue;
+            }
             if (!e.stencilAssigned[j] || stored)
             {
                 fv.push_back(U.boundary[pi]->value()[fi]);
@@ -859,7 +945,19 @@ private:
             const vector& c = U.internal[static_cast<std::size_t>(e.stencilFaceCell[j])];
             fv.push_back(piov.valueAt(static_cast<label>(fi), phiLast[fi] < scalar(0), c));
         }
-        return e.interp.values(cv, fv);
+        return fv;
+    }
+
+    void stencilValues(
+        const GeometricField<vector>& U,
+        const Entry& e,
+        bool stored,
+        std::size_t at,
+        std::vector<vector>& cv,
+        std::vector<vector>& fv) const
+    {
+        cv = gatherCells(U, e.interp.stencilCells());
+        fv = stencilFaceValues(U, e, stored, at);
     }
 
     static std::vector<vector> gatherCells(
@@ -943,10 +1041,15 @@ private:
     }
 
     std::vector<Entry> entries_;
+    // the pass's point field taken (cellSampled); update() starts a pass
+    bool pointSnapValid_ = false;
     // per patch: an inletOutlet's valueFraction at the last noteFractions
     std::vector<std::vector<scalar>> vfPrev_;
     // per patch: a pressureInletOutletVelocity's flux at the last noteFractions, for a stencil that reads it
     std::vector<std::vector<scalar>> piovFluxPrev_;
+    // phi's patch values at the update under way (update's phiB), for a pressureInletOutletVelocity a stencil reads
+    // before the updating patch
+    const std::vector<std::vector<scalar>>* phiNow_ = nullptr;
 };
 
 } // namespace interFoam
