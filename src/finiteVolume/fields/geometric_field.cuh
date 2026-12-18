@@ -136,10 +136,15 @@ GeometricField<T> buildField(
         // (finiteVolume/fields/fvPatchFields/constraint, makePatchFields).
         // Only an entry a file wrote: a field brae makes up for itself is built the way OpenFOAM builds one from a type
         // name, the constraint's own patch field on a constraint patch, with no check.
-        if (!d->fileType.empty() && (d->patchType.empty() || d->patchType != p.type) && isConstraintPatchFieldType(p.type)
-            && d->fileType != p.type)
+        // The patch's type is the one its boundary file names (meshType): a cyclicSlip or a nonuniformTransformCyclic is
+        // RUN as a cyclic (isCyclicAliasType) but OpenFOAM's p.type() is still its own name, so its `cyclicSlip` entry is
+        // accepted and a `cyclic` one is not. Checked against `type`, the bc rows' cyclicSlip and
+        // nonuniformTransformCyclic pairs, which OpenFOAM runs, were refused (Arrhenius job 6919287).
+        const std::string& patchType = p.meshType.empty() ? p.type : p.meshType;
+        if (!d->fileType.empty() && (d->patchType.empty() || d->patchType != patchType)
+            && isConstraintPatchFieldType(patchType) && d->fileType != patchType)
         {
-            throw std::runtime_error("brae: inconsistent patch and patchField types for\n    patch type " + p.type
+            throw std::runtime_error("brae: inconsistent patch and patchField types for\n    patch type " + patchType
                                      + " and patchField type " + d->fileType + " (patch " + p.name + "): OpenFOAM stops on "
                                      "it too (fvPatchFieldNew.C:134-145).");
         }
