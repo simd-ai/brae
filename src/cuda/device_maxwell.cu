@@ -101,6 +101,88 @@ void symmMagSqrKernel(int nC,
     out[c] = sxx[c]*sxx[c] + syy[c]*syy[c] + szz[c]*szz[c]
            + scalar(2)*(sxy[c]*sxy[c] + sxz[c]*sxz[c] + syz[c]*syz[c]);
 }
+
+__global__
+void symmTraceKernel(int n,
+                     const scalar* __restrict__ sxx,
+                     const scalar* __restrict__ syy,
+                     const scalar* __restrict__ szz,
+                     scalar* __restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    // SymmTensorI.H tr(): xx + yy + zz, in that order
+    out[i] = sxx[i] + syy[i] + szz[i];
+}
+
+// basicSymmetryFvPatchField::evaluate (basicSymmetryFvPatchField.C:99-116) and symmetryPlaneFvPatchField's
+// (symmetryPlaneFvPatchField.C:134-151) on a symmTensor: (iF + transform(I - 2 nn, iF))/2, the cell value averaged
+// with its mirror image, in transform.H's expression for a SymmTensor. Per component it is NOT the cell value: on a
+// plane of normal y the xy and yz components are zero.
+__global__
+void symmTensorMirrorKernel(int nB,
+                            const label* __restrict__ fc,
+                            const label* __restrict__ mask,
+                            const scalar* __restrict__ nrm,
+                            int nC,
+                            const scalar* __restrict__ sxx,
+                            const scalar* __restrict__ sxy,
+                            const scalar* __restrict__ sxz,
+                            const scalar* __restrict__ syy,
+                            const scalar* __restrict__ syz,
+                            const scalar* __restrict__ szz,
+                            scalar* __restrict__ bxx,
+                            scalar* __restrict__ bxy,
+                            scalar* __restrict__ bxz,
+                            scalar* __restrict__ byy,
+                            scalar* __restrict__ byz,
+                            scalar* __restrict__ bzz)
+{
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= nB) return;
+    if (!mask[bi]) return;
+    const int c = fc[bi];
+    const scalar nx = nrm[3*bi + 0];
+    const scalar ny = nrm[3*bi + 1];
+    const scalar nz = nrm[3*bi + 2];
+    // I - 2.0*sqr(nHat)
+    const scalar txx = scalar(1) - 2.0*(nx*nx);
+    const scalar txy = -(2.0*(nx*ny));
+    const scalar txz = -(2.0*(nx*nz));
+    const scalar tyx = -(2.0*(ny*nx));
+    const scalar tyy = scalar(1) - 2.0*(ny*ny);
+    const scalar tyz = -(2.0*(ny*nz));
+    const scalar tzx = -(2.0*(nz*nx));
+    const scalar tzy = -(2.0*(nz*ny));
+    const scalar tzz = scalar(1) - 2.0*(nz*nz);
+    const scalar Sxx = sxx[c];
+    const scalar Sxy = sxy[c];
+    const scalar Sxz = sxz[c];
+    const scalar Syy = syy[c];
+    const scalar Syz = syz[c];
+    const scalar Szz = szz[c];
+    const scalar ax = txx*Sxx + txy*Sxy + txz*Sxz;
+    const scalar ay = txx*Sxy + txy*Syy + txz*Syz;
+    const scalar az = txx*Sxz + txy*Syz + txz*Szz;
+    const scalar by = tyx*Sxx + tyy*Sxy + tyz*Sxz;
+    const scalar bY = tyx*Sxy + tyy*Syy + tyz*Syz;
+    const scalar bz = tyx*Sxz + tyy*Syz + tyz*Szz;
+    const scalar cx = tzx*Sxx + tzy*Sxy + tzz*Sxz;
+    const scalar cy = tzx*Sxy + tzy*Syy + tzz*Syz;
+    const scalar cz = tzx*Sxz + tzy*Syz + tzz*Szz;
+    const scalar Txx = ax*txx + ay*txy + az*txz;
+    const scalar Txy = ax*tyx + ay*tyy + az*tyz;
+    const scalar Txz = ax*tzx + ay*tzy + az*tzz;
+    const scalar Tyy = by*tyx + bY*tyy + bz*tyz;
+    const scalar Tyz = by*tzx + bY*tzy + bz*tzz;
+    const scalar Tzz = cx*tzx + cy*tzy + cz*tzz;
+    bxx[bi] = (Sxx + Txx)/2.0;
+    bxy[bi] = (Sxy + Txy)/2.0;
+    bxz[bi] = (Sxz + Txz)/2.0;
+    byy[bi] = (Syy + Tyy)/2.0;
+    byz[bi] = (Syz + Tyz)/2.0;
+    bzz[bi] = (Szz + Tzz)/2.0;
+}
 } // namespace
 
 void deviceMaxwellP(int nC, const DeviceBuffer<scalar>* sigma, const DeviceBuffer<scalar>& gradU,
@@ -167,6 +249,43 @@ void deviceSymmMagSqr(int nC, const DeviceBuffer<scalar>* sigma, DeviceBuffer<sc
     symmMagSqrKernel<<<nBlocks(nC), TPB>>>(nC, sigma[0].data(), sigma[1].data(), sigma[2].data(),
                                            sigma[3].data(), sigma[4].data(), sigma[5].data(), out.data());
     cudaCheck(cudaGetLastError(), "symmMagSqr");
+}
+
+void deviceSymmTrace(const DeviceBuffer<scalar>* sigma, DeviceBuffer<scalar>& out)
+{
+    const int n = static_cast<int>(sigma[0].size());
+    out.resize(static_cast<std::size_t>(n));
+    if (n == 0) return;
+    symmTraceKernel<<<nBlocks(n), TPB>>>(n, sigma[0].data(), sigma[3].data(), sigma[5].data(), out.data());
+    cudaCheck(cudaGetLastError(), "symmTrace");
+}
+
+void deviceSymmTensorSymmetryValues(const DeviceMesh& dm,
+                                    const DeviceBoundary& geom,
+                                    const DeviceBuffer<scalar>* sigma,
+                                    DeviceBuffer<scalar>* sBnd)
+{
+    const int nB = dm.nBndFaces;
+    if (nB == 0) return;
+    if (!geom.gradSymMask.size()) return;   // no symmetry or symmetryPlane patch on this mesh
+    symmTensorMirrorKernel<<<nBlocks(nB), TPB>>>(nB,
+                                                 dm.bndCell.data(),
+                                                 geom.gradSymMask.data(),
+                                                 geom.gradSymN.data(),
+                                                 dm.nCells,
+                                                 sigma[0].data(),
+                                                 sigma[1].data(),
+                                                 sigma[2].data(),
+                                                 sigma[3].data(),
+                                                 sigma[4].data(),
+                                                 sigma[5].data(),
+                                                 sBnd[0].data(),
+                                                 sBnd[1].data(),
+                                                 sBnd[2].data(),
+                                                 sBnd[3].data(),
+                                                 sBnd[4].data(),
+                                                 sBnd[5].data());
+    cudaCheck(cudaGetLastError(), "symmTensor symmetry values");
 }
 
 } // namespace brae

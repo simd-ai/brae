@@ -1813,6 +1813,10 @@ private:
         std::string name;
         // the stencil's faces checked to hold a fixed value (interpolatedMappedU's first call)
         bool checked = false;
+        // where this sampler's stencil cells and faces start in the pass's point snapshot (pointSnapCells_,
+        // pointSnapFaces_)
+        label snapCellAt = -1;
+        label snapFaceAt = -1;
         bool active() const
         {
             return interp && interp->active();
@@ -1821,6 +1825,8 @@ private:
     // ...and the mapped (nearestCell) U patches: each face's sampled cell, found once on the start's mesh
     struct MappedInlet
     {
+        // the patch's index in the boundary: the family updates in boundary order (updateMappedFamilyU)
+        label patch = -1;
         label offset = 0;
         label count = 0;
         DeviceBuffer<label> cells;
@@ -1830,8 +1836,22 @@ private:
         MappedInterp interp;
     };
     std::vector<MappedInlet> mapped_;
-    void updateMappedInlets();
+    void updateMappedInlet(MappedInlet& in);
     std::vector<vector> interpolatedMappedU(MappedInterp& mi);
+    // THE PASS'S POINT FIELD: every point-scheme sampler's stencil values as they stood at the pass's first point-scheme
+    // update (mapped_interpolation.cuh, SampleInterpolation::values), each sampler's at its snapCellAt/snapFaceAt;
+    // updateMappedFamilyU starts a pass
+    DeviceBuffer<label> pointSnapCells_;
+    DeviceBuffer<label> pointSnapFaces_;
+    std::vector<vector> pointSnapCv_;
+    std::vector<vector> pointSnapFv_;
+    int  pointSamplers_ = -1;
+    bool pointSnapValid_ = false;
+    void stencilUValues(
+        const DeviceBuffer<label>& cells,
+        const DeviceBuffer<label>& faces,
+        std::vector<vector>& cv,
+        std::vector<vector>& fv);
     static MappedInlet mappedInletOf(
         const PrimitiveMesh& m,
         const FvGeometry& g,
@@ -1898,6 +1918,8 @@ private:
         };
         Kind kind = Mixed;
         std::string name;
+        // the patch's index in the boundary (updateMappedFamilyU)
+        label patch = -1;
         label offset = 0;
         label count = 0;
         // nearestPatchFace: the sampled faces on the uncoupled layout, their cells, unit normals and deltaCoeffs. nbrLater:
@@ -1952,7 +1974,11 @@ private:
         DeviceBuffer<scalar> values[3];
     };
     std::vector<CellsAsRead> cellsAsRead_;
-    void updateMapped2U(bool atAssembly);
+    void updateMapped2U(
+        bool atAssembly,
+        const std::function<void(label)>& before);
+    // the two lists above, mapped_ and mapped2U_, in one pass in boundary order
+    void updateMappedFamilyU(bool atAssembly);
     bool mapped2ReadsAssigned() const;
     void captureMapped2OldTerm(
         const DeviceBuffer<scalar>& drAtU,

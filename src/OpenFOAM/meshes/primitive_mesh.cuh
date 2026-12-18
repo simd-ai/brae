@@ -46,7 +46,7 @@ struct PatchInfo
     vector      separationVector{0, 0, 0};
     bool        hasSeparationVector = false;
     // mappedPatch (mappedPatchBase's dictionary, mappedPatchBase.C:1015-1140): how the patch samples. Empty strings are
-    // keys the file does not give; mappedOther names a key this reader does not interpret (offsets, distance, ...), so a
+    // keys the file does not give; mappedOther names a key this reader does not interpret (sampleDatabase, ...), so a
     // consumer can refuse it by name
     std::string mappedSampleMode;
     std::string mappedSampleRegion;
@@ -58,13 +58,18 @@ struct PatchInfo
     vector      mappedOffset{0, 0, 0};
     bool        hasMappedOffset = false;
     // ...and the other two offset forms (mappedPatchBase.C:1382-1420): offsetMode nonuniform's `offsets`, one per face,
-    // and offsetMode normal's `distance`. Set only by mapped::ownSampling, from a condition's own dictionary
-    // (mappedField, mappedMixedField): this reader names both in mappedOther, refused, so the mesh cache never carries them
+    // and offsetMode normal's `distance`, from the boundary file or a condition's own dictionary (mapped::ownSampling:
+    // mappedField, mappedMixedField)
     std::vector<vector> mappedOffsets;
     bool        hasMappedOffsets = false;
     scalar      mappedDistance = 0;
     bool        hasMappedDistance = false;
     std::string mappedOther;
+    // ...and the AMI's keys (nearestPatchFaceAMI, mapped::meshAmiKeys): requireMatch, and the first tuning key the file
+    // gives at other than its default (AMIInterpolation::write and its methods' write it only then, but
+    // restartUncoveredSourceFace, which faceAreaWeightAMI writes at its default true too), refused by name in amiStencil
+    bool        mappedRequireMatch = true;
+    std::string mappedAmiOther;
     // cyclicACMI `scale` (OF cyclicACMIPolyPatch: PatchFunction1<scalar>::NewIfPresent(*this, "scale")):
     // a PRESCRIBED open-area fraction multiplying the geometric overlap mask, re-evaluated every step:
     //     scaledMask = min(1 - tol, max(tol, scale(t)*mask))

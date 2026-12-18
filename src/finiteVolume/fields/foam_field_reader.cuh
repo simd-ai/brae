@@ -521,6 +521,9 @@ struct PatchFieldData
     // triangulates them (pointToPointPlanarInterpolation.C:215-221). OpenFOAM's default when the entry is absent,
     // MappedFile.C:48 getOrDefault 1e-5.
     scalar      mapPerturb = 1.0e-5;
+    // `points`: the name of the sample points file in constant/boundaryData/<patch> (MappedFile.C:50 getOrDefault
+    // "points", read at :497-503)
+    std::string mapPointsName = "points";
     scalar ablUref = 0, ablZref = 0, ablZ0 = 0.1, ablD = 0, ablKappa = 0.41, ablCmu = 0.09;
     // YGCJ curve-fit coefficients (atmBoundaryLayer.C:70-71 getOrDefault; .H:178-179). The DEFAULTS
     // make sqrt(C1*log(..)+C2) exactly 1, which is the only profile brae computed before these were
@@ -1374,7 +1377,10 @@ inline void readTimeVaryingMapped(
                 ". OpenFOAM fatals here (MappedFile.C:593-604); brae will not silently run before "
                 "the table starts.");
     }
-    p.mapPoints = readBoundaryDataList<vector>(bd + "/points");
+    // CONTROL BRAE_CONTROL_TVM_POINTS_DEFAULT=1: the default file `points` whatever the entry names (the fail-proof of
+    // tests/bc_rows/rows_map4.py's points row)
+    static const bool pointsDefault = std::getenv("BRAE_CONTROL_TVM_POINTS_DEFAULT") != nullptr;
+    p.mapPoints = readBoundaryDataList<vector>(bd + "/" + (pointsDefault ? std::string("points") : p.mapPointsName));
     p.mapValues = p.mapSetAverage ? readBoundaryDataList<T>(bd + "/" + best + "/" + field, p.mapAverage)
                                   : readBoundaryDataList<T>(bd + "/" + best + "/" + field);
     p.hasMapData = (p.mapPoints.size() == p.mapValues.size() && !p.mapPoints.empty());
@@ -2117,6 +2123,17 @@ inline void readPatchEntry(
         { p.mapFilterRadius = ts.nextScalar(); ts.expect(";"); }
         else if (key == "filterSweeps" && p.type == "timeVaryingMappedFixedValue")
         { p.mapFilterSweeps = ts.nextLabel(); ts.expect(";"); }
+        else if (key == "points" && p.type == "timeVaryingMappedFixedValue" && ts.peek() != "(")
+        {
+            // MappedFile.C:50: a word, the points file's name in constant/boundaryData/<patch> (:497-503)
+            std::string w = ts.next();
+            if (w.size() >= 2 && w.front() == '"' && w.back() == '"')
+            {
+                w = w.substr(1, w.size() - 2);
+            }
+            p.mapPointsName = w;
+            ts.expect(";");
+        }
         else if ((key == "sampleFormat" || key == "sampleFile" || key == "coordinateSystem"
                || key == "scale1" || key == "scale2" || key == "scale3"
                || key == "points" || key == "fieldTable")
