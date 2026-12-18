@@ -28,8 +28,16 @@
 # After (Arrhenius 6894871): 3 changes, 63 solves redone, the worst true final residual 0.989 of its tolerance (a
 # single BiCGStab leg, stopped on its recurrence residual, left pcorr redos at 2.9 times theirs: Arrhenius 6894616);
 # the flux through the pair within 2.1e-09 of OpenFOAM's; every file within 1.73e-07 of OpenFOAM's (p_rgh at 0.2;
-# 1.75e-07 on Arrhenius 6894616). OpenFOAM's own spread on this case, GAMG against PBiCGStab on p_rgh, is 2.7e-08 (U)
-# and 5.6e-09 (p_rgh), measured locally.
+# 1.75e-07 on Arrhenius 6894616).
+# THE BOUND IS OPENFOAM'S OWN SPREAD on this case: serial OpenFOAM with another valid solver at the case's tolerance and
+# relTol, judged against its run with the case's entries as FIELDS judges brae (Arrhenius 6896001, 6896128):
+#   p_rgh by GAMG 2.66e-08; p_rgh by PBiCGStab with the diagonal preconditioner 6.35e-08; pcorr by PBiCGStab with the
+#   diagonal preconditioner 9.42e-08 (0.2/p_rgh); both by it, brae's fallback method, 8.05e-08; pcorr by PBiCGStab with
+#   DIC 4.6e-09; one ulp of U in cell 192, 1.15e-09. PBiCGStab with DILU is refused by OpenFOAM on this symmetric
+#   matrix, and PCG with DIC stalls on it (above). The bound is twice the largest, 9.42e-08.
+# brae's excess over the GAMG spread is the fallback's method: the diagonal-preconditioned BiCGStab's stopping point
+# inside the tolerance, OpenFOAM's own arms with that method growing over the same last writes (0.19: 6.7e-08, 0.2:
+# 9.4e-08; brae 1.03e-07, 1.73e-07).
 #
 # CHECKS (the device loop, every pressure entry pinned at 1e-12, relTol 0, maxIter 5000; a write every step):
 #   CONFORMITY  the start mesh's notice says every side conforms, a later one that a side does not, and the run's
@@ -50,8 +58,8 @@
 . "$(dirname "$0")/../lib.sh"
 unset BRAE_PRESSURE_CASE_SOLVER
 [ $GPU -eq 1 ] || { echo "SKIP: no GPU for the device arm"; exit 77; }
-# the bound: one decade above the worst file measured (1.75e-07, the header)
-BOUND=${BOUND_AMI_CONFORMITY:-2e-06}
+# the bound: twice OpenFOAM's own largest spread on this case (9.42e-08, the header)
+BOUND=${BOUND_AMI_CONFORMITY:-1.88e-07}
 o="$W/ac_of"
 python3 - "$o" <<'PY'
 import math, os, sys

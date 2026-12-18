@@ -3866,13 +3866,23 @@ SimplecSnGrad simplecSnGrad(
         rule.oneSweep = simpleColourOneSweep();
     }
 
+    // U's smoothSolver on a mesh with a coupled pair: OpenFOAM's sweep carries the pair, its term moved to the right-hand
+    // side at the top of every sweep (deviceSymGaussSeidel). This took Jacobi-BiCGStab there, the case's smoother
+    // substituted: rotatingFanInRoom's U was 4.3e-05 and omega 7% off OpenFOAM's after one step (Arrhenius 6895528).
+    // CONTROL BRAE_CONTROL_INTERFACE_GS_BICGSTAB=1: Jacobi-BiCGStab on such a mesh, as before.
+    bool DeviceSimpleSolver::interfaceGsBicgstab() const
+    {
+        static const bool control = std::getenv("BRAE_CONTROL_INTERFACE_GS_BICGSTAB") != nullptr;
+        return control && (hasCyclic_ || hasAMI_);
+    }
+
     std::string DeviceSimpleSolver::momentumSolverName() const
     {
         if (colourU_)
         {
             return ctl_.gsUSym ? "smoothSolver[colourSymGaussSeidel]" : "smoothSolver[colourGaussSeidel]";
         }
-        if (ctl_.gsU && !hasCyclic_ && !hasAMI_)
+        if (ctl_.gsU && !interfaceGsBicgstab())
         {
             return ctl_.gsUSym ? "smoothSolver[symGaussSeidel]" : "smoothSolver[GaussSeidel]";
         }
@@ -6933,7 +6943,7 @@ SimplecSnGrad simplecSnGrad(
             // when the initial residual is already under the tolerance (smoothSolver.C:159-208).
             scalar ur;
             DeviceSolverPerf uperf;
-            if (ctl_.gsU && !hasCyclic_ && !hasAMI_)
+            if (ctl_.gsU && !interfaceGsBicgstab())
             {
                 const bool fixedCap = uFixedCapControl();
                 ur = deviceSymGaussSeidel(mv,
@@ -9065,6 +9075,8 @@ SimplecSnGrad simplecSnGrad(
                     cudaCheck(cudaGetLastError(), "amgFineCoeff");
                     amgGalerkin(amg_, diagCp_, amgFineUpper_, amgFineLower_);
                 }
+                // what ran, for the BRAE_SOLVER_DEBUG line (it said Jacobi-PCG where the AMG-PCG ran)
+                pSolvedBy_ = amiNonConforming_ ? "Jacobi-BiCGStab (non-conforming AMI)" : amgHere ? "AMG-PCG" : "Jacobi-PCG";
                 // across a side that does not conform, held to its TRUE final residual (deviceJacobiBiCGStabTrue)
                 int pLegs = 0;
                 pp = amiNonConforming_
@@ -9176,7 +9188,7 @@ SimplecSnGrad simplecSnGrad(
         res.pFinal = pp.finalResidual;
         res.pIters = pp.nIterations;
         if (std::getenv("BRAE_SOLVER_DEBUG")) std::printf("    p %s iters=%d  init=%.2e final=%.2e\n",
-                                                        (hasCyclic_||hasAMI_) ? (amiNonConforming_ ? "Jacobi-BiCGStab (non-conforming AMI)" : "Jacobi-PCG") : ((compressible_ && ctl_.transonic) ? "Jacobi-BiCGStab" : "AMG-PCG"), pp.nIterations, pp.initialResidual, pp.finalResidual);
+                                                        (hasCyclic_||hasAMI_) ? pSolvedBy_ : ((compressible_ && ctl_.transonic) ? "Jacobi-BiCGStab" : "AMG-PCG"), pp.nIterations, pp.initialResidual, pp.finalResidual);
         const DeviceLduView pview = deviceLduView(dm,diagCp_,pU_,pLower);
         DeviceBuffer<scalar> pfi;
         deviceMatrixFluxInternal(pview, dp_, pfi);

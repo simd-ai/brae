@@ -2746,6 +2746,7 @@ private:
     DeviceBuffer<label>  amgIfAmiSrc_;   // per appended AMI edge: its source face (index into ami_.ifCoeff)
     DeviceBuffer<scalar> amgIfAmiW_;     // per appended AMI edge: its stencil weight
     std::vector<label>   amgIfOwn_, amgIfNbr_;
+    const char*          pSolvedBy_ = "AMG-PCG";   // the coupled-mesh p solve's path, for the debug line
     // the hierarchy's inputs but the AMI's: the internal faces and the cyclic edges, kept for buildPressureAmg
     std::vector<label>   amgIntOwn_, amgIntNei_, amgCycOwn_, amgCycNbr_;
     std::vector<scalar>  amgIntFw_, amgCycFw_;
@@ -2783,6 +2784,7 @@ private:
     AmiRecord amiRecord_;
     // assesses every AMI pair's conformity (amiSideNonConforming) and sets amiNonConforming_: at start-up with t < 0,
     // and at every AMI rebuild of a moving mesh with the time, where a change is announced
+    bool interfaceGsBicgstab() const;
     void buildPressureAmg(
         const std::vector<AMIInterface>& amis,
         bool mayUseCache);
