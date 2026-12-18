@@ -82,16 +82,9 @@ constexpr scalar BOUND_ALPHA_RESIDUAL = 1e-12;
 // moved points 2.5e-17 of the extent, alpha 1.1e-13, p_rgh 1.1e-12, U 4.8e-13, k 3.3e-13, omega 1.0e-12,
 // nut 3.2e-12, the atmosphere's U 2.0e-15 and p_rgh 0; every p_rgh and alpha count OpenFOAM's. Each bound
 // about three times; the fields not listed here keep the frozen profile's.
-// alpha's moving bound is OpenFOAM's own sensitivity, not three times one brae measurement: OpenFOAM against
-// itself at the sixth step with ONE ulp moved in one interface cell (cell 469593, z 0.244) reads alpha 4.78e-13,
-// p_rgh 1.10e-12, U 6.48e-13 (one ulp in a cell away from the interface, 219524: alpha 2.1e-15). A bound under
-// 4.78e-13 asks brae to agree with OpenFOAM more closely than OpenFOAM agrees with itself one ulp away, so it
-// cannot tell a right port from a right one that rounds differently. brae measured 1.1e-13 when this profile was
-// written and 4.73e-13 on develop of 2026-12-18 (cause not bisected); both are inside that spread. The
-// bound is about twice the spread; the restraints control fails it by ten orders (U 3.2e-02 at ten steps).
 constexpr scalar BOUND_BODY = 3e-14;
 constexpr scalar BOUND_POINTS = 1e-16;
-constexpr scalar MOVING_BOUND_ALPHA = 1e-12;
+constexpr scalar MOVING_BOUND_ALPHA = 4e-13;
 
 scalar relInf(
     const std::vector<scalar>& a,
