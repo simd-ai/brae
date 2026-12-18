@@ -487,6 +487,8 @@ rhoCentralFoam/wallHeatTransfer	job 6783729 on c42c7be6: gate 1.118e-12 (p inter
 rhoCentralFoam/waveTransmissive	job 6788949 on 7b0709d1: gate 8.143e-14 (p internal) (worst of 2 arms), restart 8.076e-14
 rhoCentralFoam/zeroFixedValue	job 6783729 on c42c7be6: gate 3.058e-13 (p internal)
 rhoCentralFoam/zeroGradient	job 6737824 on b3bbe180: gate 1.818e-13 (p internal)
+rhoSimpleFoam/MarshakRadiation	job 6895860 on ad8803a3: gate 2.193e-13 (k bottom) (worst of 4 arms), restart 2.437e-13
+rhoSimpleFoam/MarshakRadiationFixedTemperature	job 6895860 on ad8803a3: gate 4.290e-13 (U internal) (worst of 2 arms), restart 1.899e-13
 rhoSimpleFoam/activeBaffleVelocity	job 6824070 on 56ad3eaa: gate 4.642e-13 (nut outlet), restart 4.751e-13
 rhoSimpleFoam/activePressureForceBaffleVelocity	job 6824070 on 56ad3eaa: gate 4.844e-13 (alphat outlet), restart 4.976e-13
 rhoSimpleFoam/atmBoundaryLayerInletEpsilon	job 6737824 on b3bbe180: gate 2.710e-12 (epsilon inlet)
@@ -551,6 +553,7 @@ rhoSimpleFoam/fanPressure-psi	job 6836959 on 69e491a7: gate 2.204e-12 (alphat in
 rhoSimpleFoam/fixedFluxExtrapolatedPressure	job 6737824 on b3bbe180: gate 2.919e-12 (p bottom), restart 8.517e-11
 rhoSimpleFoam/fixedFluxPressure	job 6737824 on b3bbe180: gate 7.265e-09 (U internal), restart 7.435e-09
 rhoSimpleFoam/fixedGradient	job 6737824 on b3bbe180: gate 2.921e-12 (p internal)
+rhoSimpleFoam/fixedIncidentRadiation	job 6895860 on ad8803a3: gate 2.257e-13 (U internal) (worst of 5 arms), restart 3.252e-13
 rhoSimpleFoam/fixedInternalValue	job 6740512 on c95406fe: gate 2.883e-12 (p internal)
 rhoSimpleFoam/fixedJump	job 6800861 on f2183bd5: gate 5.484e-12 (nut outlet), restart 5.494e-12
 rhoSimpleFoam/fixedJumpAMI	job 6800861 on f2183bd5: gate 4.805e-12 (nut outlet), restart 4.817e-12
@@ -630,6 +633,8 @@ rhoSimpleFoam/pressureInletUniformVelocity	job 6737824 on b3bbe180: gate 2.845e-
 rhoSimpleFoam/pressureInletVelocity	job 6737824 on b3bbe180: gate 2.931e-12 (p internal)
 rhoSimpleFoam/pressureNormalInletOutletVelocity	job 6737824 on b3bbe180: gate 2.931e-12 (p internal)
 rhoSimpleFoam/pressurePIDControlInletVelocity	job 6824070 on 56ad3eaa: gate 1.613e-13 (k bottom), restart 1.827e-13
+rhoSimpleFoam/radiationP1-coupling	job 6895860 on ad8803a3: gate 1.999e-13 (k bottom) (worst of 2 arms), restart 2.437e-13
+rhoSimpleFoam/radiationP1-laplacianScheme	job 6895860 on ad8803a3: gate 2.278e-13 (U internal) (worst of 2 arms)
 rhoSimpleFoam/relaxationFactors-default	job 6826694 on 08e80fbc: gate 2.013e-13 (U internal) (worst of 4 arms)
 rhoSimpleFoam/rotatingPressureInletOutletVelocity	job 6798080 on a8454e6a: gate 2.913e-12 (p internal)
 rhoSimpleFoam/rotatingTotalPressure	job 6737824 on b3bbe180: gate 2.979e-12 (p inlet), restart 5.884e-10
