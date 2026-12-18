@@ -115,6 +115,7 @@ ORACLE_MISSES=0
 MESH_HITS=0
 MESH_MISSES=0
 . "$ROOT/tests/of_oracle_cache.sh"
+. "$ROOT/tests/of_can_compile.sh"
 command -v oracleKey > /dev/null \
     || { echo "FAIL: of_oracle_cache.sh did not define oracleKey -- the gate would run uncached"; exit 1; }
 say() { printf '  %-86s %s\n' "$1" "$2"; [ "$2" = FAIL ] && fail=1 || true; }
@@ -142,6 +143,7 @@ stage()   # stage <src> <dir> <endTime> <writeControl> <writeInterval> <purgeWri
     # the tutorial's own mesh script when it ships one (waterChannel's extrusions, mixerVessel2D's m4,
     # topoSet and setsToZones), blockMesh otherwise -- serial tools either way
     if [ -x "$d/Allrun.pre" ]; then
+        ofCanCompile "$d/Allrun.pre" || return 1
         ( cd "$d" && ./Allrun.pre > log.allrunpre 2>&1 ) || return 1
         [ -d "$d/0" ] || cp -r "$d/0.orig" "$d/0"
     else
@@ -297,6 +299,7 @@ stage_allrun()   # stage_allrun <src> <dir> <deltaT or ""> -- mesh as the Allrun
             -e 's#^ls -d processor.*refinementHistory$#rm -f constant/polyMesh/refinementHistory#' \
             -e 's/runParallel/runApplication/' "$d/Allrun.pre" > "$d/Allrun.pre.mesh"
     fi
+    ofCanCompile "$d/Allrun.mesh" "$d/Allrun.pre.mesh" || return 1
     ( cd "$d" && bash ./Allrun.mesh > log.allrunmesh 2>&1 ) || return 1
     [ -d "$d/0" ] || cp -r "$d/0.orig" "$d/0"
     python3 - "$d" "$dtOverride" <<'PY'
