@@ -1146,7 +1146,14 @@ public:
     // faces [offset, offset+count) in the flat boundary order. Applied each step in solveMomentumPredictor (writes the
     // patch's dbU_ refValue on the device). setTime feeds the current time to the snippet's `t`.
     // target: 0=U (vector), 1=p, 2=k/nuTilda, 3=second (omega/epsilon). mixed=true -> codedMixed (also writes valueFraction).
-    void addCodedBC(const std::string& name, const std::string& code, int offset, int count, int target = 0, bool mixed = false);
+    void addCodedBC(
+        const std::string& name,
+        const std::string& code,
+        int offset,
+        int count,
+        int target = 0,
+        bool mixed = false,
+        const CodedBcExtras& extras = CodedBcExtras());
     void setTime(scalar t) { time_ = t; }
     // the patch a coded condition registered by addCodedBC is on, for codedMixedState: set on the last one added
     void setLastCodedPatch(const std::string& patch);
@@ -1327,6 +1334,45 @@ public:
         scalar gamma = 1;
     };
     void setTotalPressurePsi(const std::vector<TotalPressurePsi>& v);
+    // totalPressure, uniformTotalPressure, rotatingTotalPressure and fanPressure naming `rho thermo:rho`: the rho their
+    // update reads is the field of that name (totalPressureFvPatchScalarField.C:172 lookupPatchField(rhoName_),
+    // fanPressureFvPatchScalarField.C:169), heRhoThermo's thermo:rho (rhoThermo.C:50), not the solver's registered
+    // and relaxed rho. Their faces in DeviceBoundary order; setTotalPressureThermoRho keeps them
+    struct FaceRange
+    {
+        label start = 0;
+        label count = 0;
+    };
+    static std::vector<FaceRange> collectTotalPressureThermoRho(
+        const FieldData<scalar>& pFd,
+        const std::vector<FvPatch>& patches)
+    {
+        std::vector<FaceRange> out;
+        label start = 0;
+        for (const FvPatch& fp : patches)
+        {
+            if (isCoupledInterfaceType(fp.type))
+            {
+                continue;
+            }
+            for (const auto& b : pFd.boundary)
+            {
+                const bool total = b.type == "totalPressure" || b.type == "uniformTotalPressure"
+                                || b.type == "rotatingTotalPressure" || b.type == "fanPressure";
+                if (b.name == fp.name && total && b.flowRateRhoName == "thermo:rho")
+                {
+                    FaceRange r;
+                    r.start = start;
+                    r.count = fp.size;
+                    out.push_back(r);
+                    break;
+                }
+            }
+            start += fp.size;
+        }
+        return out;
+    }
+    void setTotalPressureThermoRho(std::vector<FaceRange> v) { tpThermoRho_ = std::move(v); }
     // syringePressure's and plenumPressure's clock: runTime.timeIndex() and deltaTValue() of this step (iteration), which
     // their updateCoeffs read (syringePressureFvPatchScalarField.C:194-199, plenumPressureFvPatchScalarField.C:194-205)
     void setPressureFamilyClock(
@@ -1547,6 +1593,15 @@ private:
     };
     std::vector<RotatingTotalP> rotTotalP_;
     DeviceBuffer<label>  tpPsiFaces_;   // totalPressure's psi-named faces (setTotalPressurePsi), empty for none
+    // the faces of the total-pressure family naming `rho thermo:rho` (setTotalPressureThermoRho), and the boundary rho
+    // their update reads: the registered rho with those faces taken from thermo:rho (totalPressureRho)
+    std::vector<FaceRange> tpThermoRho_;
+    DeviceBuffer<scalar>   tpRhoNamed_;
+    const DeviceBuffer<scalar>* totalPressureRho(const DeviceBuffer<scalar>* registered);
+    const DeviceBuffer<scalar>& withThermoRhoRuns(
+        const DeviceBuffer<scalar>& registered,
+        const std::vector<FaceRange>& runs,
+        DeviceBuffer<scalar>& out) const;
     DeviceBuffer<scalar> tpPsiGamma_;   // ...and each face's gamma
     std::vector<FanPressure>   fanP0_;  // fanPressure: p0 shifted by the fan curve each step
     std::vector<FixedMean>     fixedMean_;   // fixedMean: refValue re-derived from the adjacent cells each step
@@ -2408,6 +2463,9 @@ private:
     // in swTang_, n*avgU in swNormal_), for a compressible driver's update, refValue = swTang_ + swNormal_/rho_b
     // (updateSwirlFlowRateMassU). Empty without such a patch.
     bool hasSwirlFlowRateU_ = false;
+    // ...the faces of those naming `rho thermo:rho`, and the rho their update divides by (updateSwirlFlowRateMassU)
+    std::vector<FaceRange> swThermoRho_;
+    DeviceBuffer<scalar>   swRhoNamed_;
     DeviceBuffer<label>  swMask_;
     DeviceBuffer<scalar> swTang_[3];
     DeviceBuffer<scalar> swNormal_[3];
@@ -2534,8 +2592,20 @@ private:
         // value there until the first rho.relax() on a start with no rho file (revalidateAfterThermo); empty otherwise
         std::vector<scalar> pStart;
         std::vector<scalar> rhoStart;
+        // under SIMPLEC (`consistent yes`): rho's patch value on the owner side as pcEqn.H:1's `rho = thermo.rho()` leaves
+        // it before this iteration's pressure assembly, thermo's rho(p_b, T_b) (formPairRhoThermo); empty otherwise
+        std::vector<scalar> rhoThermo;
     };
     std::vector<FanPair>  fanPairs_;
+    // pcEqn.H:1 on a fan's and a porousBafflePressure's pair: rhoThermo from p's owner-side patch value and T's coupled
+    // evaluate as EEqn's thermo.correct() found them (heRhoThermo.C:102-140), at the top of each SIMPLEC pressure stage
+    void formPairRhoThermo();
+    label                 pairRhoThermoForms_ = 0;
+    // formPairRhoThermo's gather: the pairs' owner then neighbour cells, each pair's offset, and T's and p's values there
+    DeviceBuffer<label>      pairCells_;
+    std::vector<std::size_t> pairCellStart_;
+    DeviceBuffer<scalar>     pairT_;
+    DeviceBuffer<scalar>     pairP_;
     // rho.relax() has run (rhoSimpleStep): rho's patch value on a pair is now the coupled evaluate of its relaxed cells
     bool                  pairRhoRelaxed_ = false;
     // rho's patch value on a jump pair's owner faces, as a fan's and a porousBafflePressure's updateCoeffs read it under the

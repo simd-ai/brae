@@ -10,8 +10,26 @@
 #include "cf_types.cuh"
 #include "device_buffer.cuh"
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace brae {
+
+// The keys of a coded condition beside `code` that change what OpenFOAM compiles (dynamicCodeContext.C:166-177 reads
+// codeOptions, codeLibs, codeInclude, localCode and code; codedFixedValueFvPatchField.C:64-69 and :257-270 hand the
+// patch's codeContext to the compiled class):
+//   include  codeInclude's text, which OpenFOAM's template puts at file scope after its own #includes
+//            (fixedValueFvPatchFieldTemplate.C:37-39, mixedFvPatchFieldTemplate.C:37-39)
+//   defines  codeOptions' -D and -U, which reach the compile through Make/options' EXE_INC
+//            (codedFixedValueFvPatchField.C:111-123, codedMixedFvPatchField.C:111-123)
+//   context  codeContext's entries, key and value text, which the snippet reads through codeContext()
+//            (fixedValueFvPatchFieldTemplate.H:139-143)
+struct CodedBcExtras
+{
+    std::string include;
+    std::vector<std::string> defines;
+    std::vector<std::pair<std::string, std::string>> context;
+};
 
 // A compiled coded-BC kernel handle. module/func are opaque CUmodule/CUfunction (kept void* so cuda.h stays out of
 // headers). valid() == false means compilation was skipped/failed.
@@ -29,7 +47,10 @@ struct CodedBcKernel
 // per-face names: fx,fy,fz (face centre), t (time), cx,cy,cz (the adjacent internal-cell value of U), `out` (the
 // value, starting from the stored one). Throws std::runtime_error with the NVRTC compile log on a bad snippet, and
 // refuses a field reduction by name. Compiled ONCE; launch each step.
-CodedBcKernel compileCodedVectorBc(const std::string& name, const std::string& body);
+CodedBcKernel compileCodedVectorBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras = CodedBcExtras());
 
 // Launch a compiled vector coded BC over `count` faces starting at flat boundary index `offset`, updating refX/refY/refZ
 // (the boundary refValue components, each face starting from its stored value) from CfX/Y/Z (flat boundary face
@@ -55,7 +76,10 @@ void launchCodedVectorBc(
 // Compile `body` into a SCALAR-field boundary kernel `bc_<name>` (for p / k / omega / epsilon / nuTilda), with the same
 // context as the vector form; brae's own names are fx,fy,fz, t, cc (the adjacent internal-cell value of THIS field)
 // and `out` (a double).
-CodedBcKernel compileCodedScalarBc(const std::string& name, const std::string& body);
+CodedBcKernel compileCodedScalarBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras = CodedBcExtras());
 
 // Launch a compiled scalar coded BC over `count` faces from flat boundary index `offset`, updating `ref` (the scalar
 // boundary refValue) from CfX/Y/Z, the adjacent-cell own-field value fld[faceCell], t and deltaT. Device-resident.
@@ -76,8 +100,14 @@ void launchCodedScalarBc(
 // face's stored state (brae's own names: `out` is refValue, `vf` valueFraction). The kernel updates the boundary
 // refValue, refGrad AND valueFraction; the device mixed assembly blends
 // value = vf*refValue + (1-vf)*(internal + refGrad/deltaCoeffs).
-CodedBcKernel compileCodedMixedVectorBc(const std::string& name, const std::string& body);
-CodedBcKernel compileCodedMixedScalarBc(const std::string& name, const std::string& body);
+CodedBcKernel compileCodedMixedVectorBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras = CodedBcExtras());
+CodedBcKernel compileCodedMixedScalarBc(
+    const std::string& name,
+    const std::string& body,
+    const CodedBcExtras& extras = CodedBcExtras());
 
 void launchCodedMixedVectorBc(
     const CodedBcKernel& k,

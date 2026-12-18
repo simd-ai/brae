@@ -1728,6 +1728,13 @@ SimplecSnGrad simplecSnGrad(
                 if (swirl)
                 {
                     gi->swirlFlowRateTerms(tang, normal);
+                    if (gi->thermoRho() && fvp[pi].size > 0)
+                    {
+                        FaceRange r;
+                        r.start = static_cast<label>(mask.size());
+                        r.count = fvp[pi].size;
+                        swThermoRho_.push_back(r);
+                    }
                 }
                 for (label i = 0; i < fvp[pi].size; ++i)
                 {
@@ -3072,12 +3079,19 @@ SimplecSnGrad simplecSnGrad(
         validateTurbulence();                                    // OF turbulenceModel ctor bound() + simpleFoam.C:92 validate()
     }
 
-    void DeviceSimpleSolver::addCodedBC(const std::string& name, const std::string& code, int offset, int count, int target, bool mixed)
+    void DeviceSimpleSolver::addCodedBC(
+        const std::string& name,
+        const std::string& code,
+        int offset,
+        int count,
+        int target,
+        bool mixed,
+        const CodedBcExtras& extras)
     {
         SolverCodedBC cbc;
         const bool vec = (target == 0);   // U is vector; p/k/second are scalar
-        cbc.kernel = mixed ? (vec ? compileCodedMixedVectorBc(name, code) : compileCodedMixedScalarBc(name, code))
-                           : (vec ? compileCodedVectorBc(name, code)      : compileCodedScalarBc(name, code));
+        cbc.kernel = mixed ? (vec ? compileCodedMixedVectorBc(name, code, extras) : compileCodedMixedScalarBc(name, code, extras))
+                           : (vec ? compileCodedVectorBc(name, code, extras)      : compileCodedScalarBc(name, code, extras));
         cbc.offset = offset;
         cbc.count  = count;
         cbc.target = target;
@@ -5663,6 +5677,49 @@ SimplecSnGrad simplecSnGrad(
     }
     } // namespace
 
+    // the boundary rho the total-pressure family reads: `registered` (the solver's rho), but on the faces of a patch naming
+    // `rho thermo:rho`, thermo's (thermoRhoBoundary: the last EEqn's thermo.correct(), as OpenFOAM's registry holds it at
+    // the update). Two device copies per update, no host transfer. Before, those patches read the registered rho, the
+    // name dropped. CONTROL BRAE_CONTROL_TOTAL_PRESSURE_RHO_REGISTERED=1: the registered rho everywhere, as before
+    const DeviceBuffer<scalar>* DeviceSimpleSolver::totalPressureRho(const DeviceBuffer<scalar>* registered)
+    {
+        static const bool registeredOnly = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_RHO_REGISTERED") != nullptr;
+        if (!registered || tpThermoRho_.empty() || registeredOnly)
+        {
+            return registered;
+        }
+        return &withThermoRhoRuns(*registered, tpThermoRho_, tpRhoNamed_);
+    }
+
+    // `registered` on the boundary layout with the runs' faces taken from thermo:rho (thermoRhoBoundary), into `out`: two
+    // or more device copies, no host transfer
+    const DeviceBuffer<scalar>& DeviceSimpleSolver::withThermoRhoRuns(
+        const DeviceBuffer<scalar>& registered,
+        const std::vector<FaceRange>& runs,
+        DeviceBuffer<scalar>& out) const
+    {
+        const DeviceBuffer<scalar>& th = thermoRhoBoundary("(rho thermo:rho)");
+        const std::size_t n = registered.size();
+        if (out.size() != n)
+        {
+            out.resize(n);
+        }
+        cudaCheck(cudaMemcpyAsync(out.data(),
+                                  registered.data(),
+                                  n*sizeof(scalar),
+                                  cudaMemcpyDeviceToDevice),
+                  "rho thermo:rho (registered)");
+        for (const FaceRange& r : runs)
+        {
+            cudaCheck(cudaMemcpyAsync(out.data() + r.start,
+                                      th.data() + r.start,
+                                      static_cast<std::size_t>(r.count)*sizeof(scalar),
+                                      cudaMemcpyDeviceToDevice),
+                      "rho thermo:rho (runs)");
+        }
+        return out;
+    }
+
     void DeviceSimpleSolver::setTotalPressurePsi(const std::vector<TotalPressurePsi>& v)
     {
         if (v.empty())
@@ -5851,7 +5908,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 static const bool rhoThermoBnd = std::getenv("BRAE_CONTROL_RHO_THERMO_BOUNDARY") != nullptr;
                 const bool registered = ofUpdatePoints_ && !rhoThermoBnd && rhoBndP_.size() == rhoBnd_.size();
-                rhoh = registered ? rhoBndP_.host() : rhoBnd_.host();
+                rhoh = totalPressureRho(registered ? &rhoBndP_ : &rhoBnd_)->host();
             }
             std::vector<scalar> p0h = dbP_.p0.host();
             for (const auto& e : fanP0_)
@@ -5947,6 +6004,7 @@ SimplecSnGrad simplecSnGrad(
         if (compressible_)
         {
             tpRho = (ofUpdatePoints_ && !rhoThermoBoundary && rhoBndP_.size() == rhoBnd_.size()) ? &rhoBndP_ : &rhoBnd_;
+            tpRho = totalPressureRho(tpRho);
         }
         deviceUpdateTotalPressure(dbP_, phiBnd_, ubx, uby, ubz, tpRho);
         // ...and a psi-named patch's high-speed branch in place of that low-speed value (setTotalPressurePsi). Before it the
@@ -7341,6 +7399,17 @@ SimplecSnGrad simplecSnGrad(
         // assembly leaves the LAPLACIAN coefficient in the same buffer (see solveMomentumPredictor).
         if (hasCyclic_ && cycIfCoeffMom_.size() == cyc_.ifCoeff.size()) deviceCopy(cyc_.ifCoeff, cycIfCoeffMom_);
         if (hasAMI_    && amiIfCoeffMom_.size() == ami_.ifCoeff.size()) deviceCopy(ami_.ifCoeff, amiIfCoeffMom_);
+        // pcEqn.H:1, `rho = thermo.rho()`, before the assembly below reads rho's patch value on a jump pair; and a fan naming
+        // `rho thermo:rho` reads that field under SIMPLE as well
+        bool fanThermoRho = false;
+        for (const FanPair& f : fanPairs_)
+        {
+            fanThermoRho = fanThermoRho || (f.isFan && f.curve.thermoRho);
+        }
+        if (compressible_ && (ctl_.consistent || fanThermoRho) && !fanPairs_.empty())
+        {
+            formPairRhoThermo();
+        }
         // the fan's jump, as p's updateCoeffs at this corrector's assembly will compute it: from `phi` as the corrector
         // finds it (the previous corrector's, or the previous step's), before phiHbyA takes the pair's flux below
         computeFanJump();
@@ -12497,7 +12566,13 @@ SimplecSnGrad simplecSnGrad(
             throw std::runtime_error("brae: swirlFlowRateInletVelocity under a mass flux reached its update before the "
                                      "registered rho's patch values were set");
         }
-        deviceSetRefValuesOverRho(dbU_, swMask_, swTang_, swNormal_, rhoBndP_);
+        // a patch naming `rho thermo:rho` divides by that field's patch values (.C:181-184): rho's with those runs replaced.
+        // CONTROL BRAE_CONTROL_SWIRL_FLOW_RATE_RHO_REGISTERED=1: the registered rho everywhere, the name dropped
+        static const bool registeredOnly = std::getenv("BRAE_CONTROL_SWIRL_FLOW_RATE_RHO_REGISTERED") != nullptr;
+        const DeviceBuffer<scalar>& rho = (swThermoRho_.empty() || registeredOnly)
+                                        ? rhoBndP_
+                                        : withThermoRhoRuns(rhoBndP_, swThermoRho_, swRhoNamed_);
+        deviceSetRefValuesOverRho(dbU_, swMask_, swTang_, swNormal_, rho);
     }
 
     // The flow-rate outlets and flowRateInletVelocity's extrapolated profile (ScaledProfileVelocityPatchField): their
@@ -14403,7 +14478,9 @@ SimplecSnGrad simplecSnGrad(
             }
             const std::string what = std::string("brae: rhoSimpleFoam: ") + (f.isFan ? "fan" : "porousBafflePressure")
                                    + " on patch '" + fvp_[static_cast<std::size_t>(f.ownPatch)].name + "' ";
-            if (!tc.rhoFieldRelaxed)
+            // under SIMPLEC pcEqn.H:1 hands the pair thermo's rho(p_b, T_b) before every assembly (formPairRhoThermo), with
+            // or without a rho relaxation
+            if (!tc.rhoFieldRelaxed && !ctl_.consistent)
             {
                 throw std::runtime_error(what + "divides the pair's mass flux by rho's patch value there, which with no "
                                          "relaxationFactors/fields entry for rho (nor a default) is thermo's rho(p_b, T_b) "
@@ -17465,6 +17542,13 @@ SimplecSnGrad simplecSnGrad(
         // cyclicFvPatchField.C:75-78): the coupled evaluate of the cells, w rho_own + (1 - w) rho_nbr
         // (coupledFvPatchField.C:134-152). CONTROL BRAE_CONTROL_JUMP_PAIR_RHO_OWN_CELL=1: the owner cell's rho
         static const bool ownCell = std::getenv("BRAE_CONTROL_JUMP_PAIR_RHO_OWN_CELL") != nullptr;
+        // under SIMPLEC the pressure stage starts from pcEqn.H:1's `rho = thermo.rho()`, which copies thermo's patch values
+        // onto the pair (GeometricField::operator=), so both of this iteration's calcFanJump reads (the assembly's and,
+        // with a pressure limit, the evaluate after it) find thermo's rho(p_b, T_b), whatever rho.relax() left before
+        if (!f.rhoThermo.empty() && !ownCell)
+        {
+            return f.rhoThermo;
+        }
         if (!pairRhoRelaxed_ && !f.rhoStart.empty() && !ownCell)
         {
             return f.rhoStart;
@@ -17477,6 +17561,81 @@ SimplecSnGrad simplecSnGrad(
             r[i] = ownCell ? ro : f.ownW[i]*ro + (scalar(1) - f.ownW[i])*rn;
         }
         return r;
+    }
+
+    void DeviceSimpleSolver::formPairRhoThermo()
+    {
+        // pcEqn.H:1 copies heRhoThermo's rho_ onto the registered rho, patch values included, and heRhoThermo::calculate
+        // formed rho_ on the pair as rho(p_b, T_b) at this iteration's EEqn thermo.correct() (heRhoThermo.C:102-140):
+        // perfectGas, p_b/(R T_b) (setCompressible refuses the rest). T_b is T's coupled evaluate of the solved cells,
+        // w T_own + (1 - w) T_nbr (coupledFvPatchField.C:134-152; he_b's, inverted, for hConst). p_b is p's owner-side
+        // patch value as EEqn found it, untouched since the last pressure stage: on the first iteration the `value` the
+        // fan read at construction (nothing evaluates p before it); after a pressure stage the jump cyclic's evaluate,
+        // w p_own + (1 - w)(p_nbr - J) with J the owner's jump (jumpCyclicFvPatchField.C:95-128), which p.relax()'s blend
+        // replaces by the plain interpolation of the relaxed cells (GeometricField.C:1094, coupled re-evaluation) unless
+        // pressureControl's limit evaluates p again after it (pcEqn.H:96-104: true whenever pMin or pMax is set).
+        // CONTROL BRAE_CONTROL_SIMPLEC_PAIR_RHO_RELAXED=1: not formed, the coupled evaluate of the relaxed cells read under
+        // SIMPLEC as under SIMPLE (the release's reading)
+        // A fan naming `rho thermo:rho` reads that field itself (fanFvPatchFields.C:60-64), heRhoThermo's rho_ as the same
+        // EEqn thermo.correct() formed it, under SIMPLE too. CONTROL BRAE_CONTROL_FAN_RHO_REGISTERED=1: such a fan reads
+        // the registered rho, the name dropped (the release's reading)
+        static const bool relaxedRead = std::getenv("BRAE_CONTROL_SIMPLEC_PAIR_RHO_RELAXED") != nullptr;
+        static const bool fanRegistered = std::getenv("BRAE_CONTROL_FAN_RHO_REGISTERED") != nullptr;
+        const auto reads = [&](const FanPair& f)
+        {
+            return ctl_.consistent ? !relaxedRead : (f.isFan && f.curve.thermoRho && !fanRegistered);
+        };
+        const bool first = pairRhoThermoForms_ == 0;
+        ++pairRhoThermoForms_;
+        const bool carriesJump = !ctl_.relaxFieldPNamed || rc_.limitMaxP || rc_.limitMinP;
+        // only the pairs' owner and neighbour cells come down, gathered on the device: every pair's owner cells, then its
+        // neighbour cells, in fanPairs_ order (pairCellStart_ holds each pair's offset), listed once
+        if (first)
+        {
+            std::vector<label> cells;
+            pairCellStart_.clear();
+            for (const FanPair& f : fanPairs_)
+            {
+                pairCellStart_.push_back(cells.size());
+                cells.insert(cells.end(), f.ownCells.begin(), f.ownCells.begin() + f.n);
+                cells.insert(cells.end(), f.nbrCells.begin(), f.nbrCells.begin() + f.n);
+            }
+            pairCells_ = DeviceBuffer<label>(cells);
+        }
+        deviceGatherCells(th_.T, pairCells_, pairT_);
+        deviceGatherCells(dp_, pairCells_, pairP_);
+        const std::vector<scalar> Tg = pairT_.host();
+        const std::vector<scalar> pg = pairP_.host();
+        const bool applied = pJump_.size() > 0 && !pJumpHost_.empty();
+        for (std::size_t fi = 0; fi < fanPairs_.size(); ++fi)
+        {
+            FanPair& f = fanPairs_[fi];
+            if ((!f.isFan && f.spec.kind != JumpCyclicSpec::Kind::Porous) || !reads(f))
+            {
+                f.rhoThermo.clear();
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(f.n);
+            const std::size_t own0 = pairCellStart_[fi];
+            const std::size_t nbr0 = own0 + n;
+            f.rhoThermo.resize(n);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar Tb = f.ownW[i]*Tg[own0 + i] + (scalar(1) - f.ownW[i])*Tg[nbr0 + i];
+                scalar pb;
+                if (first && f.pStart.size() == n)
+                {
+                    pb = f.pStart[i];
+                }
+                else
+                {
+                    const scalar J = (applied && carriesJump) ? pJumpHost_[static_cast<std::size_t>(f.ownStart) + i]
+                                                              : scalar(0);
+                    pb = f.ownW[i]*pg[own0 + i] + (scalar(1) - f.ownW[i])*(pg[nbr0 + i] - J);
+                }
+                f.rhoThermo[i] = pb/(tc_.R*Tb);
+            }
+        }
     }
 
     void DeviceSimpleSolver::setJumpPairStartPressure(const std::vector<std::pair<label, std::vector<scalar>>>& byOwnerPatch)

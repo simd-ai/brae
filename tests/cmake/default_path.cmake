@@ -113,3 +113,16 @@ add_test(NAME total_pressure_p0_field_vs_openfoam
                  bash ${PROJECT_SOURCE_DIR}/tests/total_pressure_p0_field_vs_openfoam.sh)
 set_tests_properties(total_pressure_p0_field_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
                      LABELS "default-path;slow" ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# `useImplicit true` where OpenFOAM stops on it (tests/use_implicit_vs_openfoam.py): a solved field's patch on a patch or
+# wall polyPatch ("Not implemented", polyPatch.H:349-354) and a solved U ("Implicit option is not allowed for type:
+# vector", fvMatrixSolve.C:116-120), on all five solvers (interFoam: k, p_rgh, alpha.water): brae stops before any
+# step with OpenFOAM's message; one control per solver (BRAE_CONTROL_USE_IMPLICIT_IGNORED=1) runs (interFoam: to its
+# first write, where its writer refuses an entry it does not write back). Where OpenFOAM reads the flag past, the rows
+# of tests/bc_rows/rows_uimp.py gate the run.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME use_implicit_vs_openfoam
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/use_implicit_vs_openfoam.py)
+set_tests_properties(use_implicit_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+                     LABELS default-path)

@@ -81,7 +81,7 @@ inline void setupCodedBCs(DeviceSimpleSolver& solver,
                                          "(GeometricField::relax), which brae's mixed p patch does not store. Refusing "
                                          "rather than run the unrelaxed blend.");
             }
-            solver.addCodedBC(s.name, s.code, off, cnt, target, s.mixed);
+            solver.addCodedBC(s.name, s.code, off, cnt, target, s.mixed, s.extras);
             solver.setLastCodedPatch(s.patch);
             std::printf("%s: %s '%s' on '%s' (field %s) -> NVRTC device kernel (%d faces)\n",
                         logPrefix, s.mixed ? "codedMixed" : "codedFixedValue", s.name.c_str(), s.patch.c_str(), field.c_str(), cnt);

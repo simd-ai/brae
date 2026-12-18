@@ -1487,7 +1487,13 @@ Case readRhoCentralCase(const std::string& caseDir)
                     cs.tpP0.push_back(ref(d, i));
                     cs.tpGamma.push_back(d->gammaTP);
                     cs.tpRho.push_back(d->psiName == "none" ? 1 : 0);   // the rho form (milestone K)
+                    cs.tpRhoU.push_back(d->totalUName == "rhoU" ? 1 : 0);
                 }
+                // the velocity its dynamic head reads, by name: U or the registered rhoU; any other name OpenFOAM looks up
+                // and brae does not hand over
+                if (d->totalUName != "U" && d->totalUName != "rhoU")
+                    refuse("p patch '" + p.name + "' is `" + ptypes[pi] + "` on `U " + d->totalUName + "`; this solver "
+                           "hands the dynamic head U or its registered rhoU (totalPressureFvPatchScalarField.C:233).");
                 // U11: uniformTotalPressure's p0(t), rotatingTotalPressure's omega(t)
                 if (ptypes[pi] == "rotatingTotalPressure" && cs.motion)
                     refuse("p patch '" + p.name + "' is `rotatingTotalPressure` on a moving mesh; this solver forms the "

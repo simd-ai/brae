@@ -18,6 +18,7 @@
 #include "equation_of_state.cuh"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -364,9 +365,29 @@ RhoSimpleFields createFields(
     // is written against -- so every field read is checked here, the last place the dictionary type
     // still exists (frozen_bc_guard.cuh). The device arm builds its structures FROM these host fields,
     // so one guard covers both.
+    // ...and `useImplicit true` on any of them: OpenFOAM reads it on every patch field (fvPatchFieldBase.C:109) and
+    // assembles the patch into the solve of that field's matrix (fvMatrix.C:321-352, fvScalarMatrix.C:189-214); no
+    // file of the mirror carries it, so the flag was read and dropped (the user's decision of 2026-12-18: an opt-in
+    // path refuses what it does not carry). CONTROL BRAE_CONTROL_USE_IMPLICIT_IGNORED=1: unrefused, as before
     auto guardRead = [&](auto fd, const char* nm)
     {
         refuseFrozenPerStepBC(fd, nm, "rhoSimpleFoam (mirror)", false);
+        if (std::getenv("BRAE_CONTROL_USE_IMPLICIT_IGNORED") == nullptr)
+        {
+            for (const auto& b : fd.boundary)
+            {
+                if (!b.useImplicit)
+                {
+                    continue;
+                }
+                throw std::runtime_error(
+                    std::string("brae: rhoSimpleFoam (mirror, BRAE_RHOSIMPLEFOAM_MIRROR): ") + nm + " patch '" + b.name
+                    + "' (type `" + b.type + "`) sets `useImplicit true`, which OpenFOAM assembles into the solve of "
+                    + nm + "'s matrix (fvPatchFieldBase.C:109, fvMatrix.C:321-352, fvScalarMatrix.C:189-214); the "
+                    "mirror arm does not carry it. The default rhoSimpleFoam path (BRAE_RHOSIMPLEFOAM_MIRROR unset) "
+                    "runs it, or refuses it by name where it does not. Refusing rather than solving without it.");
+            }
+        }
         return fd;
     };
 

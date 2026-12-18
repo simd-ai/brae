@@ -6,14 +6,16 @@
 # never inline, so every restart from its output with a uniformTotalPressure patch carries it. The reader
 # expected `table (` and fell over the ';' with a raw tokeniser error (queue item 20); it now reads the
 # p0Coeffs entry (Function1New.C reads a table's coefficients from optionalSubDict(name + "Coeffs")),
-# accepts `values` with OpenFOAM's list size, and refuses `interpolationScheme` other than linear and
-# `outOfBounds` other than clamp (TableBase.C:76's default) by name rather than evaluating the default.
+# accepts `values` with OpenFOAM's list size, and takes `interpolationScheme` and `outOfBounds` from that dictionary
+# (TableBase.C:69-86): linear or spline, and clamp, warn, error or repeat. A scheme interpolationWeights does not have
+# is refused by name, as OpenFOAM stops on it.
 #
 #   ARM 1  restart: rhoTP with a constant-valued written table, real rhoSimpleFoam 0 -> 3 writing every
 #          step; both mirror arms restart FROM OpenFOAM's 1/ and must match its 3/ (fields at t=2 and 3).
 #   ARM 2  a RAMP in the written form (item 14's refusal, now reachable through OpenFOAM's spelling) is
-#          refused by name on both arms; a hand-edited `interpolationScheme cubic;` and `outOfBounds
-#          repeat;` likewise.
+#          refused by name on both arms; a hand-edited `interpolationScheme cubic;` likewise. A hand-edited
+#          `outOfBounds repeat;`, which this refused until the shared reader took the key, runs on both arms and
+#          must match OpenFOAM's own restart from the same edited 1/ at the field bounds.
 #   CONTROL  OpenFOAM's 1/ and 3/ must differ by >= 10x the bound (the restart is not a no-op).
 #
 # Measured floors on the restart (2026-09-03, both arms alike): p 2.9e-12, T 9.6e-13, U 1.3e-11, rho 2.6e-12.
@@ -92,10 +94,14 @@ for arm in 1 cuda; do
         && say "arm $arm restarts from OpenFOAM's 1/ with the written table" ok \
         || { tail -4 "$W/re_$arm/run.log"; say "arm $arm restarts from OpenFOAM's 1/ with the written table" FAIL; }
 done
-W="$W" P_BOUND="$P_BOUND" T_BOUND="$T_BOUND" U_BOUND="$U_BOUND" RHO_BOUND="$RHO_BOUND" python3 - <<'P0CMP' || fail=1
+compare()   # $1 OpenFOAM's run directory name under $W  $2 brae's run prefix under $W
+{
+W="$W" OFRUN="$1" RE="$2" P_BOUND="$P_BOUND" T_BOUND="$T_BOUND" U_BOUND="$U_BOUND" RHO_BOUND="$RHO_BOUND" python3 - <<'P0CMP'
 import os, re, sys
 import numpy as np
 W = os.environ['W']
+OFRUN = os.environ['OFRUN']
+RE = os.environ['RE']
 def read(p):
     s = open(p).read()
     m = re.search(r'internalField\s+nonuniform\s+List<(scalar|vector)>\s*\n?(\d+)\s*\n\(\n(.*?)\n\)\s*;', s, re.S)
@@ -110,23 +116,25 @@ def rel(a, b):
 bounds = {f: float(os.environ[k]) for f, k in (('p', 'P_BOUND'), ('T', 'T_BOUND'), ('U', 'U_BOUND'), ('rho', 'RHO_BOUND'))}
 ok = True
 for f, b in bounds.items():
-    of3 = read(os.path.join(W, 'of', '3', f))
+    of3 = read(os.path.join(W, OFRUN, '3', f))
     # CONTROL: OpenFOAM moved between 1/ and 3/, so a mirror that wrote its start state back would fail.
-    r0 = rel(read(os.path.join(W, 'of', '1', f)), of3)
+    r0 = rel(read(os.path.join(W, OFRUN, '1', f)), of3)
     if r0 < 10 * b:
         print('     %-4s OpenFOAM 1/ vs 3/ %.3e is inside 10x the bound -- vacuous   FAIL' % (f, r0)); ok = False
     for arm in ('1', 'cuda'):
         worst = 0.0
         for t in (2, 3):
-            p = os.path.join(W, 're_' + arm, str(t), f)
+            p = os.path.join(W, RE + arm, str(t), f)
             if not os.path.exists(p):
                 worst = float('inf'); continue
-            worst = max(worst, rel(read(p), read(os.path.join(W, 'of', str(t), f))))
+            worst = max(worst, rel(read(p), read(os.path.join(W, OFRUN, str(t), f))))
         good = worst < b
         print('     arm %-4s %-4s max over t=2..3 vs OpenFOAM %.4e   (bound %.1e)   %s' % (arm, f, worst, b, 'ok' if good else 'FAIL'))
         ok = ok and good
 sys.exit(0 if ok else 1)
 P0CMP
+}
+compare of re_ || fail=1
 say "both arms track OpenFOAM after restarting from its written table" "$([ $fail = 0 ] && echo ok || echo FAIL)"
 
 # ---- arm 2: refusals by name through the written form ---------------------------------------------
@@ -139,19 +147,41 @@ for arm in 1 cuda; do
         || { tail -3 "$W/ramp_$arm/run.log"; say "a written RAMP table is refused by name on restart (arm $arm)" FAIL; }
 done
 for mut in "interpolationScheme cubic" "outOfBounds repeat"; do
-    rm -rf "$W/mut"; cp -r "$W/of" "$W/mut"; rm -rf "$W/mut"/2 "$W/mut"/3
+    rm -rf "$W/mut"; cp -r "$W/of" "$W/mut"; rm -rf "$W/mut"/2 "$W/mut"/3 "$W/mut"/log.* "$W/mut"/run.log
     MUT="$mut" python3 - "$W/mut/1/p" <<'P0MUT'
 import os, re, sys
 p = sys.argv[1]; s = open(p).read()
 s, n = re.subn(r'(p0Coeffs\s*\{)', r'\1 %s;' % os.environ['MUT'], s, count=1); assert n == 1
 open(p, 'w').write(s)
 P0MUT
+    if [ "$mut" = "interpolationScheme cubic" ]; then
+        for arm in 1 cuda; do
+            restart "$W/mut" "$W/mut_$arm" $arm || true
+            grep -q "interpolationScheme \`cubic\`" "$W/mut_$arm/run.log" && ! grep -q "^Time = 2" "$W/mut_$arm/run.log" \
+                && say "a written table with \`$mut\` is refused by name (arm $arm)" ok \
+                || { tail -3 "$W/mut_$arm/run.log"; say "a written table with \`$mut\` is refused by name (arm $arm)" FAIL; }
+        done
+        continue
+    fi
+    # outOfBounds repeat: OpenFOAM restarts from the edited 1/ too, and both arms must track it
+    rm -rf "$W/of_rep"; cp -r "$W/mut" "$W/of_rep"
+    python3 - "$W/of_rep/system/controlDict" <<'P0OFREP'
+import re, sys
+c = sys.argv[1]; s = open(c).read()
+s = re.sub(r'\bstartTime\s+[^;]*;', 'startTime 1;', s); s = re.sub(r'\bendTime\s+[^;]*;', 'endTime 3;', s)
+open(c, 'w').write(s)
+P0OFREP
+    ( cd "$W/of_rep" && rhoSimpleFoam > run.log 2>&1 ) && [ -d "$W/of_rep/3" ] \
+        || { tail -5 "$W/of_rep/run.log"; echo "FAIL: OpenFOAM did not restart with \`$mut\`"; exit 1; }
     for arm in 1 cuda; do
-        restart "$W/mut" "$W/mut_$arm" $arm || true
-        grep -q "table $mut" "$W/mut_$arm/run.log" && ! grep -q "^Time = 2" "$W/mut_$arm/run.log" \
-            && say "a written table with \`$mut\` is refused by name (arm $arm)" ok \
-            || { tail -3 "$W/mut_$arm/run.log"; say "a written table with \`$mut\` is refused by name (arm $arm)" FAIL; }
+        restart "$W/mut" "$W/rep_$arm" $arm || true
+        grep -q "^Time = 2" "$W/rep_$arm/run.log" && [ -d "$W/rep_$arm/3" ] \
+            && say "a written table with \`$mut\` runs (arm $arm)" ok \
+            || { tail -3 "$W/rep_$arm/run.log"; say "a written table with \`$mut\` runs (arm $arm)" FAIL; }
     done
+    rep_fail=0
+    compare of_rep rep_ || rep_fail=1
+    say "both arms track OpenFOAM's restart with \`$mut\`" "$([ $rep_fail = 0 ] && echo ok || echo FAIL)"
 done
 
 [ $fail = 0 ] && echo PASS || { echo FAIL; exit 1; }

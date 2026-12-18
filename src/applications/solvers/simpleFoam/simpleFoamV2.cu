@@ -1631,6 +1631,45 @@ int runSimpleFoamV2(const std::string& caseDir)
                 relaxK   = eq->scalarOr("k", relaxK);
                 relaxEps = eq->scalarOr(secondField, relaxEps);   // `omega` under kOmegaSST
             }
+        // The factors above against the lookup OpenFOAM's fvMatrix::relax() makes (fvMatrix.C:1250-1263 with
+        // solution.C:379-418): the field's name, by regex, in equations{} (or in a flat relaxationFactors with neither
+        // fields{} nor equations{}, solution.C:62-104), else `default`, else none and the equation is not relaxed; a
+        // factor <= 0 is not applied either (fvMatrix.C:1102-1107). This opt-in path reads the name alone, 0.7 where it
+        // is absent, and nuTilda's from k's entry. Where the two give different factors the case is refused (the
+        // user's decision of 2026-12-18: an opt-in path refuses what it does not carry); the default simpleFoam path
+        // makes OpenFOAM's lookup (readRelaxationFactors)
+        {
+            const FoamDict* rf = fvSolution.subDict("relaxationFactors");
+            const FoamDict* eqs = rf ? rf->subDict("equations") : nullptr;
+            const FoamDict* src = eqs ? eqs : ((rf && !rf->subDict("fields")) ? rf : nullptr);
+            std::vector<std::pair<std::string, scalar>> slots;
+            slots.emplace_back(firstField, relaxK);
+            if (!saModel)
+            {
+                slots.emplace_back(secondField, relaxEps);
+            }
+            for (const auto& sl : slots)
+            {
+                const std::string key = !src ? std::string()
+                                             : (src->find(sl.first) ? sl.first
+                                                                    : (src->find("default") ? std::string("default")
+                                                                                            : std::string()));
+                const scalar of = key.empty() ? scalar(0) : src->scalarOr(key, 0);
+                if (!key.empty() && of > 0 && of == sl.second)
+                {
+                    continue;
+                }
+                throw std::runtime_error(
+                    "brae: simpleFoamV2 (BRAE_SIMPLEFOAM_V2=1): fvSolution relaxationFactors gives " + sl.first + " "
+                    + (key.empty() ? std::string("no factor, so OpenFOAM solves its equation unrelaxed")
+                                   : (of > 0 ? "the factor " + std::to_string(of) + " (entry `" + key + "`)"
+                                             : "a factor <= 0 (entry `" + key + "`), so OpenFOAM solves it unrelaxed"))
+                    + " (fvMatrix.C:1250-1263, solution.C:379-418), and this opt-in path would relax it by "
+                    + std::to_string(sl.second) + ": it reads `" + (saModel ? std::string("k") : sl.first)
+                    + "` alone and takes 0.7 where it is absent. The default simpleFoam path (BRAE_SIMPLEFOAM_V2 "
+                      "unset) runs it. Refusing rather than relaxing by another factor.");
+            }
+        }
 
         // div(phi,k) and div(phi,<second>) carry their own scheme; the envelope above has already
         // refused anything but upwind and limitedLinear. limitedLinear's device form takes
