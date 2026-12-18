@@ -47,6 +47,40 @@ inlet runs under k-epsilon. `electrostaticDeposition` is deferred.
 - The pressure equation is the one deliberate difference: whatever linear solver the case names for `p_rgh`,
   brae runs its own AMG-preconditioned conjugate gradient on the GPU and says so in a notice.
 
+## The pressure solver
+
+**Default.** `p_rgh` and `pcorr` are solved with brae's AMG-preconditioned conjugate gradient on the GPU,
+whether the case names `GAMG`, `PCG` with `DIC` or `PCG` with a `GAMG` preconditioner. The solve stops on the
+case's own `tolerance`, `relTol` and `maxIter`; brae never tightens them. The log says which entry was
+replaced.
+
+**The case's own solver.** `BRAE_PRESSURE_CASE_SOLVER=1` runs the entry the case names, as ported, in place
+of the default. It is a supported setting, not a test switch. Every exact gate against serial OpenFOAM in the
+test suite runs this way.
+
+**What has been established, and what has not** (19 tutorials, OpenFOAM v2412 serial as the reference,
+2026-12-18):
+
+- **At the tutorials' own pressure tolerances, equivalence with OpenFOAM is NOT established.** On all 19,
+  the default leaves OpenFOAM's own run-to-run envelope (one ulp of a start value, OpenFOAM against itself)
+  within the first writes. The case's own solver stays inside it on all 19.
+- **The reason is a loosely converged pressure solve, not a defect.** A different Krylov method stops at a
+  different point. With the pressure tolerance tightened to 1e-10 in both codes, the default is still outside
+  the envelope on 13 cases (damBreak, damBreakFine, weirOverflow, sloshingCylinder, cnoidal,
+  mangroveInteraction, stokesI, stokesII, stokesV, streamFunction, waveMakerMultiPaddlePiston,
+  waveMakerPiston, waveMakerSolitary). On the other 6 (mixerVessel2D, oscillatingBox, solitary,
+  solitaryGrimshaw, solitaryMcCowan, waveMakerFlap) it is inside. At that tolerance, OpenFOAM's own answer is
+  as far from a converged OpenFOAM run as brae's default is: on stokesII at t = 0.033, U is 1.4e-02 for
+  OpenFOAM against 3.9e-03 for brae's default.
+- **Converged, the default agrees.** With the pressure solved to 1e-13 in both codes, the default is as close
+  to the converged OpenFOAM answer as OpenFOAM's own switch from GAMG to PCG is, on all 12 cases measured.
+- No case showed unsupported solver semantics, and no case showed a fault in the default path.
+
+So: when OpenFOAM's exact trajectory at the case's own tolerance matters, run with
+`BRAE_PRESSURE_CASE_SOLVER=1`. With the default, the answer is that of the case's pressure tolerance; tighten
+that tolerance in the case if the difference matters. A run of the case's own solver passing is not a
+validation of the default; the default has its own gates (`tests/interfoam_write/amg_pcg/`).
+
 ## Speed
 
 Per time step against OpenFOAM on all 20 cores of the same NVIDIA GB10, as shipped, 30 steps (2026-10-07):
