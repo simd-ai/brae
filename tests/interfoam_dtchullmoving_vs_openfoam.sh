@@ -322,6 +322,23 @@ else
     tail -20 "$W/control.log"
     rc=1
 fi
+# The alpha bound's own control: brae with the interface compression assembled 0.1% wrong
+# (BRAE_CONTROL_ALPHA_CALPHA=0.999, cAlpha scaled in phic) must read MORE THAN 100x the moving profile's alpha bound.
+# The bound and the figure are both read off the binary's own line, so the constant lives in one place.
+BRAE_CONTROL_ALPHA_CALPHA=0.999 "$BIN" "$MB" "$MV" "$MSTEPS" "$MLAST" "$MV/log.interFoam" moving \
+    > "$W/control_calpha.log" 2>&1
+pair=$(sed -n -E 's/^ *(FAIL|ok): *alpha, relative to its largest value +([0-9.e+-]+) \(bound ([0-9.e+-]+)\).*/\2 \3/p' \
+    "$W/control_calpha.log" | head -1)
+what="control the interface compression 0.999x (BRAE_CONTROL_ALPHA_CALPHA): alpha ${pair%% *}"
+if grep -q "BRAE_CONTROL_ALPHA_CALPHA=0.999: the interface compression is assembled WRONG" "$W/control_calpha.log" \
+   && [ -n "$pair" ] \
+   && python3 -c "import sys; v, b = map(float, sys.argv[1:3]); sys.exit(0 if v > 100*b else 1)" $pair; then
+    echo "  ok:   $what, $(python3 -c "import sys; v, b = map(float, sys.argv[1:3]); print('%.0f' % (v/b))" $pair)x the bound ${pair##* }"
+else
+    echo "  FAIL: $what not more than 100x the bound ${pair##* } -- the bound cannot see a wrong alpha transport"
+    tail -20 "$W/control_calpha.log"
+    rc=1
+fi
 
 echo "interfoam_dtchullmoving_vs_openfoam: rc $rc"
 exit $rc
