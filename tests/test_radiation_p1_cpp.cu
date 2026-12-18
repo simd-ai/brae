@@ -11,6 +11,9 @@
 //   the energy source     Rp, Ru and the matrix Sh returns (diag, source), on OpenFOAM's G and T, he, Cpv
 // On the first iteration it also checks the G patch values its Marshak conditions are constructed with.
 //
+// THE DEVICE MODULE (device_P1.cu) runs the same solve from the same state: G on the cells and patches and qr on every
+// patch held to OpenFOAM's at the solve's bound, and its -Sh in the EEqn against the host's Sh on the device's G.
+//
 // CONTROLS, each of which must FAIL the bound its quantity is held to (a gate that cannot fail proves nothing):
 //   no emission           e = 0 in the G equation's right-hand side: the source moves
 //   one emissivity        the top wall's emissivity taken as 1: its valueFraction moves
@@ -19,6 +22,8 @@
 //
 // Regenerate the oracle with tests/radiation/p1_oracle.sh.
 #include "radiationP1_cpp.cuh"
+#include "device_P1.cuh"
+#include "thermo_parse.cuh"
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "primitive_mesh.cuh"
@@ -166,6 +171,8 @@ int main(
     g.build(m);
     const std::vector<FvPatch> patches = buildPatches(m, g);
     const label nC = m.nCells();
+    const DeviceMesh dm = buildDeviceMesh(m, g, patches);
+    const ThermoCoeffs thermo = readThermoCoeffs(caseDir);
 
     // Bounds. Every quantity below is computed by the same operations in the same order as OpenFOAM's line, so the
     // assembled numbers are held at the last bits of a double (4 ulp of the field's scale). The solve is not one
@@ -295,6 +302,62 @@ int main(
         // ...and on brae's own G
         const radiation::ShMatrix Sb = radiation::Sh(model, TSh, he, Cpv, g);
         check("Sh source (brae's G)", Sb.source, readList(D + "Sh_source"), solved);
+
+        // the device module from the same state
+        {
+            radiation::P1Model dh = freshModel();
+            const FieldData<scalar> Gfd = readField<scalar>(caseDir + "/0/G");
+            radiation::DeviceP1 dev(dh, Gfd, m, patches, dm);
+            std::vector<scalar> TBflat;
+            for (std::size_t pi = 0; pi < patches.size(); ++pi)
+            {
+                const std::size_t n = static_cast<std::size_t>(patches[pi].size);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    TBflat.push_back(TB[pi].size() == n ? TB[pi][i] : scalar(0));
+                }
+            }
+            const DeviceBuffer<scalar> Td(T);
+            const DeviceBuffer<scalar> TBd(TBflat);
+            dev.calculate(dm, Td, TBd);
+            std::printf("  device PCG: %d iterations, initial residual %.6e\n", dev.performance().nIterations,
+                        dev.performance().initialResidual);
+            check("device G (solved)", dev.GCells(), readList(D + "G"), solved);
+            const std::vector<scalar> Gb = dev.GPatchValues();
+            const std::vector<scalar> qrb = dev.qrPatchValues();
+            std::size_t off = 0;
+            for (std::size_t pi = 0; pi < patches.size(); ++pi)
+            {
+                const std::size_t n = static_cast<std::size_t>(patches[pi].size);
+                if (patches[pi].type != "empty")
+                {
+                    const std::vector<scalar> GbP(Gb.begin() + off, Gb.begin() + off + n);
+                    const std::vector<scalar> qrP(qrb.begin() + off, qrb.begin() + off + n);
+                    check("device G@" + patches[pi].name + " (solved)", GbP, patchList("G", pi), solved);
+                    check("device qr@" + patches[pi].name + " (solved)", qrP, patchList("qr", pi), solved);
+                }
+                off += n;
+            }
+            // -Sh into a zero matrix, on the dump's T and he (p does not enter a perfect gas's Cpv)
+            const DeviceBuffer<scalar> TShd(TSh);
+            const DeviceBuffer<scalar> hed(he);
+            const DeviceBuffer<scalar> pd(std::vector<scalar>(static_cast<std::size_t>(nC), scalar(1e5)));
+            DeviceBuffer<scalar> diag(std::vector<scalar>(static_cast<std::size_t>(nC), scalar(0)));
+            DeviceBuffer<scalar> source(std::vector<scalar>(static_cast<std::size_t>(nC), scalar(0)));
+            dev.subtractSh(dm, TShd, hed, pd, thermo, diag, source);
+            radiation::P1Model onDev = freshModel();
+            onDev.G.internal = dev.GCells();
+            const radiation::ShMatrix Sd = radiation::Sh(onDev, TSh, he, Cpv, g);
+            std::vector<scalar> negDiag = diag.host();
+            std::vector<scalar> negSource = source.host();
+            for (label c = 0; c < nC; ++c)
+            {
+                negDiag[c] = -negDiag[c];
+                negSource[c] = -negSource[c];
+            }
+            check("device Sh diag", negDiag, Sd.diag, exact);
+            check("device Sh source", negSource, Sd.source, exact);
+        }
 
         // CONTROLS
         {

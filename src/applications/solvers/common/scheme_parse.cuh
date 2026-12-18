@@ -1830,7 +1830,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 // not ported (fvSchemesStatement). Counted here, a moving wall's `uncorrected` motion entry beside a
                 // `corrected` default was refused as two schemes for the flow (job 6749113), and readSnGrad would
                 // have let it set the flow's flags.
-                bool motionLap = false;
+                bool ownEntryLap = false;
                 if (inLap)
                 {
                     std::istringstream words(ln);
@@ -1840,16 +1840,21 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                     {
                         kw = kw.substr(1, kw.size() - 2);
                     }
-                    motionLap = (kw == "laplacian(diffusivity,cellMotionU)"
-                                 || kw == "laplacian(diffusivity,cellDisplacement)");
+                    // ...and the P1 radiation model's G equation, fvm::laplacian(gammaRad, G_) (P1.C:224-231): the model
+                    // looks its own entry up named-then-default (radiationP1_cpp.cu, readLaplacianScheme) and refuses what
+                    // it has not ported. Counted here, a case naming `uncorrected` for G beside a `corrected` default was
+                    // refused as two schemes for the flow.
+                    ownEntryLap = (kw == "laplacian(diffusivity,cellMotionU)"
+                                 || kw == "laplacian(diffusivity,cellDisplacement)"
+                                 || kw == "laplacian(gammaRad,G)");
                 }
-                if (inLap && !motionLap)
+                if (inLap && !ownEntryLap)
                 {
                     const std::string sg = lapSnGradOf(ln);
                     if (!sg.empty())
                         lapSnGrads.insert(sg);
                 }
-                if (inLap && !motionLap)    readSnGrad(ln, ctl.nonOrth, ctl.nonOrthLimit, ctl.nonOrthCoeffs);
+                if (inLap && !ownEntryLap)    readSnGrad(ln, ctl.nonOrth, ctl.nonOrthLimit, ctl.nonOrthCoeffs);
                 if (inSnGrad)
                 {
                     // The block IS present, so its default is the file's, not OpenFOAM's `corrected`

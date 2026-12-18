@@ -5,6 +5,7 @@
 #include <functional>
 #include "les_delta_cpp.cuh"   // cubeRootVol (3-D and 2-D) for the device LES width
 #include "device_simple_foam.cuh"
+#include "device_P1.cuh"   // the radiation fvOption's P1 on the EEqn (enableRadiation)
 #include "swept_volume.cuh"   // meshPhi + makeRelative (OF fvcMeshPhi)
 #include "device_scalar_transport.cuh"   // deviceSolveScalarTransport: shared with k/epsilon/omega/energy
 #include "device_deshybrid.cuh"   // DEShybrid: per-face blend of linear and linearUpwind (DES sensor)
@@ -14865,18 +14866,28 @@ SimplecSnGrad simplecSnGrad(
         // 1.1e-03 off with T internal within 9.5e-13.
         // CONTROL BRAE_CONTROL_THERMAL_EWHF_HELD=1: those faces held as every other mixed T's
         static const bool ewhfHeld = std::getenv("BRAE_CONTROL_THERMAL_EWHF_HELD") != nullptr;
+        // fixedIncidentRadiation is a fixedGradient (fixedIncidentRadiationFvPatchScalarField.H), which does not fix T's
+        // value either (fvPatchField's fixesValue() false; fixedGradientFvPatchField.H overrides nothing there): its
+        // faces leave the hold too. MEASURED on the bc_rows radiation fixture's top wall (rows_radiation.py,
+        // fixedIncidentRadiation), iteration 1 with every iteration written: gradient and T internal within 1e-16 of
+        // OpenFOAM, T_b held at 301.979 on every face (the start's 300 plus gradient/deltaCoeffs) where OpenFOAM's is
+        // 301.985-301.996, T top 5.3e-05 off; 5.9e-06 on qr at iteration 20 (Arrhenius 6895744, 6895654).
+        // CONTROL BRAE_CONTROL_THERMAL_INCIDENT_HELD=1: those faces held as a mixed T's
+        static const bool incidentHeld = std::getenv("BRAE_CONTROL_THERMAL_INCIDENT_HELD") != nullptr;
         if (needMixed)
         {
             std::vector<label> hold = mixed;
             for (const ThermalPatch& tp : patches)
             {
-                if (tp.kind != ThermalPatchKind::externalPower
-                    && tp.kind != ThermalPatchKind::externalFlux
-                    && tp.kind != ThermalPatchKind::externalCoefficient)
+                const bool ewhf = tp.kind == ThermalPatchKind::externalPower
+                               || tp.kind == ThermalPatchKind::externalFlux
+                               || tp.kind == ThermalPatchKind::externalCoefficient;
+                const bool incident = tp.kind == ThermalPatchKind::fixedIncidentRadiation;
+                if (!(ewhf && !ewhfHeld) && !(incident && !incidentHeld))
                 {
                     continue;
                 }
-                for (label i = 0; i < tp.nFaces && !ewhfHeld; ++i)
+                for (label i = 0; i < tp.nFaces; ++i)
                 {
                     hold[static_cast<std::size_t>(tp.bndOffset + i)] = 0;
                 }
@@ -15145,6 +15156,7 @@ SimplecSnGrad simplecSnGrad(
             in.magSf = magSf.data();
             in.deltaT = pfDeltaT_;
             in.timeIndex = pfTimeIndex_;
+            in.time = time_;
             // the coupled conditions read the other patch of their pair, mapped face by face (mappedPatchBase::
             // distribute): its face cells' T (patchInternalField), its alphaEff and deltaCoeffs (its kappa(), KDelta),
             // and its T on the patch (thermalBaffle1D's nbrTp, thermalBaffle1DFvPatchScalarField.C:378-380). That last is
@@ -15245,6 +15257,10 @@ SimplecSnGrad simplecSnGrad(
             }
             ThermalPatchCoeffs c;
             thermalPatchCoeffs(tp, in, c);
+            if (tp.kind == ThermalPatchKind::fixedIncidentRadiation)
+            {
+                tp.lastGradient = c.refGrad;
+            }
             if (isCoupledThermalKind(tp.kind))
             {
                 evaluated[k] = thermalEvaluate(c, in, n);
@@ -15925,6 +15941,15 @@ SimplecSnGrad simplecSnGrad(
 
 
     // See the header for why the phases are ordered UEqn -> EEqn -> pEqn -> thermo -> turbulence.
+    void DeviceSimpleSolver::enableRadiation(
+        const radiation::P1Model& host,
+        const FieldData<scalar>& Gfd,
+        const PrimitiveMesh& m,
+        const std::vector<FvPatch>& patches)
+    {
+        radiation_ = std::make_shared<radiation::DeviceP1>(host, Gfd, m, patches, dm_);
+    }
+
     DeviceSimpleResidual DeviceSimpleSolver::rhoSimpleStep()
     {
         const DeviceMesh& dm = dm_;
@@ -16181,6 +16206,46 @@ SimplecSnGrad simplecSnGrad(
                 TioHeld_.data());
             cudaCheck(cudaGetLastError(), "inletOutletT");
         }
+        // the radiation fvOption (radiation.C:76-87): fv::option::addSup runs radiation_->correct() and then eqn += Sh, as
+        // the EEqn's right-hand side is evaluated -- after he's patches were updated by the LHS's fvMatrix constructor. An
+        // instrumented OpenFOAM P1 logged all 4 of 4 he patches updated before every radiation solve (tests/radiation/
+        // p1_oracle.sh, hook.txt). correct() reads T's patch values as that assembly evaluated them (Tw.evaluate() in he's
+        // updateCoeffs): deviceThermoTBoundary on he's updated coefficients and the pre-solve cells, the inletOutlet faces
+        // as inletOutletTK holds them above
+        std::function<void(DeviceBuffer<scalar>&, DeviceBuffer<scalar>&)> radiationSource;
+        if (radiation_)
+        {
+            if (!compressible_ || !dbHe_.n)
+            {
+                throw std::runtime_error("brae: the radiation fvOption needs rhoSimpleFoam's energy equation; refused.");
+            }
+            setHeldEnergyFresh(0);
+            deviceThermoTBoundary(dbP_, dp_, dbHe_, th_.he, tc_, &th_.T, &TFixMask_, &TFixBnd_, radTb_);
+            setHeldEnergyFresh(1);
+            if (tIoHold)
+            {
+                const bool haveInletValue = TFixBnd_.size() == static_cast<std::size_t>(dbHe_.n);
+                inletOutletTK<<<nBlocks(dbHe_.n), TPB>>>(
+                    dbHe_.n,
+                    dbHe_.ioMask.data(),
+                    dbHe_.bcType.data(),
+                    dbHe_.faceCell.data(),
+                    th_.T.data(),
+                    haveInletValue ? TFixBnd_.data() : nullptr,
+                    radTb_.data());
+                cudaCheck(cudaGetLastError(), "inletOutletT (radiation)");
+            }
+            radiation_->correct(radiationTimeIndex_, dm, th_.T, radTb_);
+            // CONTROL BRAE_CONTROL_RADIATION_NO_SH=1: the model solved and written, its source left out of the EEqn
+            static const bool noSh = std::getenv("BRAE_CONTROL_RADIATION_NO_SH") != nullptr;
+            if (!noSh)
+            {
+                radiationSource = [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& source)
+                {
+                    radiation_->subtractSh(dm, th_.T, th_.he, dp_, tc_, diag, source);
+                };
+            }
+        }
         deviceSolveEnergy(
             dm,
             dbHe_,
@@ -16206,7 +16271,8 @@ SimplecSnGrad simplecSnGrad(
             ctl_.gradHeLimitK,
             fixTActive_ ? &fixTMask_ : nullptr,   // fvOptions fixedTemperatureConstraint (OF eqn.setValues)
             fixTActive_ ? &fixTHe_   : nullptr,   // grad(he) cellLimited coeff, from the gradient linearUpwind names
-            heImplicitOut_.size() ? &heImplicitOut_ : nullptr);   // useImplicit's faces (setThermalPatches)
+            heImplicitOut_.size() ? &heImplicitOut_ : nullptr,   // useImplicit's faces (setThermalPatches)
+            radiationSource ? &radiationSource : nullptr);       // the radiation fvOption's -Sh
 
         // the EEqn solve's he.correctBoundaryConditions() evaluates a held T patch's energy face (holdEnergyStart)
         setHeldEnergyFresh(0);

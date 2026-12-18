@@ -147,7 +147,11 @@ bool isRhoCentralOwnType(const std::string& field, const std::string& t)
 // resolveThermalPairs)
 static bool sharedThermalT(const std::string& t)
 {
-    return (isThermalPatchType(t) && t != "totalTemperature" && t != "smoluchowskiJumpT") || isThermalCouplingType(t);
+    return (isThermalPatchType(t)
+            && t != "totalTemperature"
+            && t != "smoluchowskiJumpT"
+            && t != "fixedIncidentRadiation")
+        || isThermalCouplingType(t);
 }
 
 // The shared factory's conditions (patchFieldTypeNames, fv_patch_field.cuh) this solver runs on U, p and T, each in
@@ -340,6 +344,10 @@ std::string refusedSharedType(const std::string& t)
         {"acousticWaveTransmissive", "advective's update with a constant speed (acousticWaveTransmissiveFvPatchField.C:"
                                      "103-107), which this solver makes on p only, at p.correctBoundaryConditions() "
                                      "(rhoCentralFoam.C:287)"},
+        {"fixedIncidentRadiation", "its gradient reads the radiation model's emissivity (lookupObject<radiationModel>"
+                                   "(\"radiationProperties\"), fixedIncidentRadiationFvPatchScalarField.C:154-160), and "
+                                   "rhoCentralFoam.C constructs no radiation model and no fvOptions, so OpenFOAM's lookup "
+                                   "fails; brae carries the condition on rhoSimpleFoam"},
         {"calculated", "a primary field's calculated patch keeps whatever is assigned to it, and nothing in "
                        "rhoCentralFoam.C assigns U, p or T patches; its thermo.correct() branch is not verified"},
         {"extrapolatedCalculated", "not verified in rhoCentralFoam's update order on U, p or T"},

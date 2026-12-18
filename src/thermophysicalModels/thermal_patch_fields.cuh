@@ -38,6 +38,7 @@
 // (the shared reader keeps no slot for them) and refuses by name what is not carried.
 #include "fv_patch_field.cuh"
 #include "foam_dict.cuh"
+#include "function1.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -62,7 +63,8 @@ enum class ThermalPatchKind : int
     coupledBaffle,
     radCoupled,
     humidityCoupled,
-    baffle1D
+    baffle1D,
+    fixedIncidentRadiation
 };
 
 inline bool isCoupledThermalKind(ThermalPatchKind k)
@@ -92,6 +94,10 @@ struct ThermalPatch
     label              nFaces = 0;
     ThermalKappaMethod kappaMethod = ThermalKappaMethod::fluidThermo;
     std::vector<scalar> kappaValue;      // kappaMethod function, per face
+    // ...or, where the condition carries it (fixedIncidentRadiation), kappaValue as an inline `table` of time, which
+    // kappa() evaluates at runTime.timeOutputValue() at every update (temperatureCoupledBase.C:397-402)
+    bool                kappaTimeVarying = false;
+    Function1           kappaTable;
     std::string         kappaName;       // kappaMethod lookup: the field `kappa` names
     // turbulentTemperatureRadCoupledMixed's thermalInertia (:222, :569-644): the wall's heat capacity on both sides
     bool                thermalInertia = false;
@@ -100,6 +106,12 @@ struct ThermalPatch
     // solver, nothing takes its place (readThermalCoupledPatch has why). The driver reads it at its energy solve
     bool                useImplicit = false;
     std::vector<scalar> Tinf;            // wallHeatTransfer
+    // fixedIncidentRadiation: qrIncident (required, :78) and the radiation model's emissivity on the patch, the absorption-
+    // emission model's e() (:157-160), which the driver sets from the model (constantAbsorptionEmission: e, uniform)
+    std::vector<scalar> qrIncident;
+    scalar              radiationEmissivity = -1;
+    // ...and the gradient its last update set, which its write() emits (fixedGradientFvPatchField::write, :192)
+    std::vector<scalar> lastGradient;
     std::vector<scalar> alphaWall;
     scalar              Q = 0;           // externalWallHeatFluxTemperature: power
     std::vector<scalar> q;               // ...flux
@@ -171,6 +183,7 @@ struct ThermalPatchInputs
     const scalar* magSf = nullptr;
     scalar        deltaT = 0;
     long          timeIndex = 0;
+    scalar        time = 0;              // runTime.timeOutputValue(): a time-varying kappaValue's argument
     // the coupled conditions: the neighbour (its entry), and its face cells' T, alphaEff, deltaCoeffs and T patch values
     // as they stand at this update, each already mapped onto this patch's faces (value i = the neighbour's at nbrMap[i])
     const ThermalPatch* nbr = nullptr;
@@ -426,10 +439,50 @@ inline std::vector<scalar> thermalScalarList(
 // volScalarFields brae carries T, whose patch values the coupled update already holds on both sides (ThermalPatchInputs
 // Tb, TbNbr; unit VTP), and any other name as lookupField: the driver hands in the patch values of the names it carries
 // and refuses every other by name at the start (checkThermalKappaLookup; unit VFUT).
+// kappaValue's inline `table ((t0 v0) (t1 v1) ...)`: a PatchFunction1 of time (UniformValue over Function1's table,
+// PatchFunction1New.C), linear between entries and clamped outside them (TableBase.C:76, function1.cuh)
+inline Function1 thermalKappaTable(
+    const std::vector<std::string>& t,
+    const std::string& who)
+{
+    std::vector<scalar> numbers;
+    int depth = 0;
+    for (std::size_t i = 1; i < t.size(); ++i)
+    {
+        if (t[i] == "(")
+        {
+            ++depth;
+            continue;
+        }
+        if (t[i] == ")")
+        {
+            --depth;
+            continue;
+        }
+        if (depth != 2)
+        {
+            throw std::runtime_error(who + "kappaValue `" + thermalTokens(t) + "`: brae reads the inline table form "
+                                     "`table ((t v) ...)` here.");
+        }
+        numbers.push_back(thermalNumber(t[i], who, "kappaValue"));
+    }
+    if (depth != 0 || numbers.empty() || numbers.size() % 2 != 0)
+    {
+        throw std::runtime_error(who + "kappaValue `" + thermalTokens(t) + "` is not a table of (time value) pairs.");
+    }
+    std::vector<std::pair<scalar, scalar>> pts;
+    for (std::size_t i = 0; i < numbers.size(); i += 2)
+    {
+        pts.emplace_back(numbers[i], numbers[i + 1]);
+    }
+    return Function1::table(std::move(pts));
+}
+
 inline void readThermalKappa(
     ThermalPatch& tp,
     const FoamDict& e,
-    const std::string& who)
+    const std::string& who,
+    bool timeVaryingKappa = false)
 {
     const std::vector<std::string>* m = thermalEntry(e, "kappaMethod");
     if (!m || m->size() != 1)
@@ -445,7 +498,16 @@ inline void readThermalKappa(
     if (method == "function")
     {
         tp.kappaMethod = ThermalKappaMethod::function;
-        tp.kappaValue = thermalFieldEntry(e, "kappaValue", tp.nFaces, who, true);
+        const std::vector<std::string>* kv = thermalEntry(e, "kappaValue");
+        if (timeVaryingKappa && kv && !kv->empty() && kv->front() == "table")
+        {
+            tp.kappaTimeVarying = true;
+            tp.kappaTable = thermalKappaTable(*kv, who);
+        }
+        else
+        {
+            tp.kappaValue = thermalFieldEntry(e, "kappaValue", tp.nFaces, who, true);
+        }
         // alphaValue is required too (:177-182), though kappa() does not read it
         (void)thermalFieldEntry(e, "alphaValue", tp.nFaces, who, true);
         return;
@@ -777,6 +839,14 @@ inline ThermalPatch readThermalPatch(
         throw std::runtime_error(who + "it adds the radiative flux `" + qr + "` (qr), which no radiation model of this "
                                  "solver provides (OpenFOAM stops looking it up); brae carries qr none.");
     }
+    if (d.type == "fixedIncidentRadiation")
+    {
+        // its kappaValue may vary in time: rhoSimpleFoam's thermal update hands the iteration's time (in.time)
+        tp.kind = ThermalPatchKind::fixedIncidentRadiation;
+        readThermalKappa(tp, e, who, true);
+        tp.qrIncident = thermalFieldEntry(e, "qrIncident", p.size, who, false);
+        return tp;
+    }
     if (d.type == "wallHeatTransfer")
     {
         tp.kind = ThermalPatchKind::wallHeatTransfer;
@@ -964,7 +1034,7 @@ inline scalar thermalKappa(
 {
     if (tp.kappaMethod == ThermalKappaMethod::function && !thermalKappaFunctionAsFluid())
     {
-        return tp.kappaValue[i];
+        return tp.kappaTimeVarying ? tp.kappaTable.value(in.time) : tp.kappaValue[i];
     }
     // lookup of T: T's patch values as the registry holds them at this update, this patch's own before it moves
     // (patch_.patchField(*ptr), temperatureCoupledBase.C:355-364)
@@ -1067,6 +1137,24 @@ inline void thermalPatchCoeffs(
                 const scalar kappa = in.Cp*(in.alphaEff[i]/in.CpByCpv);
                 out.refValue[i] = tp.Tinf[i];
                 out.valueFraction[i] = 1.0/(1.0 + kappa*in.deltaCoeffs[i]/tp.alphaWall[i]);
+            }
+            break;
+        }
+        case ThermalPatchKind::fixedIncidentRadiation:
+        {
+            // gradient() = emissivity*(qrIncident_ - sigma*pow4(*this))/kappa(*this) (:162-167), *this T's patch value as
+            // it stands (the last thermo.correct()'s); fixedGradient's, valueFraction 0
+            if (tp.radiationEmissivity < 0)
+            {
+                throw std::logic_error("brae: fixedIncidentRadiation on '" + tp.name + "' reached its update without the "
+                                       "radiation model's emissivity.");
+            }
+            const scalar sigma = stefanBoltzmannOpenFOAM();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar T2 = in.Tb[i]*in.Tb[i];
+                out.refGrad[i] = tp.radiationEmissivity*(tp.qrIncident[i] - sigma*(T2*T2))/thermalKappa(tp, in, i);
+                out.refValue[i] = in.Tb[i];
             }
             break;
         }

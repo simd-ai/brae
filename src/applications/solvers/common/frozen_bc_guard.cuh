@@ -206,6 +206,18 @@ inline void refuseUseImplicit(
     {
         if (!b.useImplicit) continue;
         if (portedType && b.type == portedType) continue;
+        // the three radiation conditions never read the flag: their dictionary constructors bypass the base class's
+        // (mixedFvPatchScalarField(p, iF), MarshakRadiationFvPatchScalarField.C:77, MarshakRadiationFixedTemperature
+        // FvPatchScalarField.C:77; fixedGradientFvPatchScalarField(p, iF), fixedIncidentRadiationFvPatchScalarField.C:
+        // 76), so fvPatchFieldBase::readDict (fvPatchFieldBase.C:106-109) never runs and useImplicit_ stays false
+        // (fvPatchFieldBase.C:46-51). MEASURED, local OpenFOAM v2412 on the bc_rows channel: fixedIncidentRadiation
+        // with useImplicit true and false, every field identical (0.0) at iteration 20; the flag is not written back
+        // either (fvPatchField.C:387-390)
+        if (b.type == "MarshakRadiation" || b.type == "MarshakRadiationFixedTemperature"
+            || b.type == "fixedIncidentRadiation")
+        {
+            continue;
+        }
         if (inertWhy)
         {
             noticeEquivalent(std::string(driver) + ": " + fieldName + " patch '" + b.name + "'",

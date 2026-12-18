@@ -46,6 +46,9 @@
 #include "fv_options.cuh"       // OF fv::options: the SAME framework the incompressible driver uses
 #include "of_residual_log.cuh"   // BRAE_OF_LOG=1: OF-format per-solve residuals, for iteration-by-iteration diffing
 #include "scheme_parse.cuh"        // parseFvSchemesControls
+#include "radiationP1_cpp.cuh"      // the radiation fvOption's P1 model: read and refused here, run on the device
+#include "device_P1.cuh"
+#include "time_dict_writer.cuh"         // readUniformTimeIndex: the radiation model's runTime.timeIndex() at a restart
 #include "linear_solver_setup.cuh" // readLinearSolverControls + readEnergySolverControls (shared with gpuSimpleFoam)
 #include "coded_bc_setup.cuh"       // setupCodedBCs, codedMixedWriteEntries (shared with gpuSimpleFoam and gpuPimpleFoam)
 #include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam and gpuPimpleFoam)
@@ -421,9 +424,10 @@ int main(int argc, char** argv)
         // momentum solve runs whatever momentumPredictor says (UEqn.H:19) and stops on it (fvMatrixSolve.C:116-120); p,
         // whose pEqn/pcEqn solve assembles the patch (pEqn.H:44, :72, pcEqn.H:52, :83); T, whose flags he takes
         // (heThermo.C:86) for the EEqn's assembled solve (EEqn.H:26), but for turbulentTemperatureRadCoupledMixed, whose
-        // useImplicit this path carries (ThermalPatch::useImplicit, DeviceSimpleSolver::setThermalPatches). k, epsilon,
-        // omega and nut: readTurbulenceFields' guard. rho and alphat: below, where they are read. They were read past
-        // before (unit VFUI)
+        // useImplicit this path carries (ThermalPatch::useImplicit, DeviceSimpleSolver::setThermalPatches), and
+        // fixedIncidentRadiation, which never reads the flag (refuseUseImplicit). G: where the radiation model is read.
+        // k, epsilon, omega and nut: readTurbulenceFields' guard. rho and alphat: below, where they are read. They were
+        // read past before (unit VFUI)
         refuseUseImplicit(UFd, "U", frozenWho);
         refuseUseImplicit(pFd, "p", frozenWho);
         refuseUseImplicit(TFd, "T", frozenWho, "compressible::turbulentTemperatureRadCoupledMixed");
@@ -1021,7 +1025,14 @@ int main(int argc, char** argv)
             std::ifstream fa(caseDir + "/system/fvOptions"), fb(caseDir + "/constant/fvOptions");
             if (fa.good() || fb.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // takeRadiation: the `radiation` source is this driver's (enableRadiation below), not an unsupported one
+        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C(), true);
+        if (fvo.radiation.size() > 1)
+        {
+            throw std::runtime_error("brae: fvOptions names " + std::to_string(fvo.radiation.size()) + " radiation "
+                                     "sources; OpenFOAM would build a model for each and add each Sh to the energy. "
+                                     "This driver runs one. Refused.");
+        }
         if (!fvo.unsupported.empty())
         {
             std::string msg = "brae: fvOptions contains source(s) brae cannot apply (they would be SILENTLY "
@@ -1441,6 +1452,29 @@ int main(int argc, char** argv)
                 off += fvp[pi].size;
             }
             coupleThermalPatches(thermal, m, g, fvp, offsets);
+            // fixedIncidentRadiation looks the radiation model up (lookupObject<radiationModel>("radiationProperties"),
+            // fixedIncidentRadiationFvPatchScalarField.C:154-155) and takes its absorption-emission model's e() on the
+            // patch (:157-160): constantAbsorptionEmission's e, uniform (eDisp 0 + eCont). Without the radiation fvOption
+            // the lookup fails, and noRadiation has no absorption-emission model (unallocated autoPtr): OpenFOAM stops both
+            for (ThermalPatch& tp : thermal)
+            {
+                if (tp.kind != ThermalPatchKind::fixedIncidentRadiation)
+                {
+                    continue;
+                }
+                const radiation::RadiationProperties rp =
+                    radiation::readRadiationProperties(caseDir, !fvo.radiation.empty());
+                if (rp.model != "P1")
+                {
+                    const std::string why = fvo.radiation.empty()
+                        ? "the case has no radiation fvOption, and OpenFOAM's lookup of the model fails"
+                        : "its model is none, which has no absorption-emission model";
+                    throw std::runtime_error("brae: T patch '" + tp.name + "' is fixedIncidentRadiation, which reads the "
+                                             "radiation model's emissivity (fixedIncidentRadiationFvPatchScalarField.C:"
+                                             "154-160); " + why + ". Refused.");
+                }
+                tp.radiationEmissivity = rp.emissivity;
+            }
             // pPrevIter is registered where p is a relaxed field (solutionControlTemplates.C:36-53, solution.C:320-327),
             // which kappaMethod lookup may then name
             solver.setThermalPatches(std::move(thermal), fieldRelaxation(fvSolution, "p").on);
@@ -1552,6 +1586,32 @@ int main(int argc, char** argv)
                         fvo.limUActive ? " limitVelocity" : "");
         }
         solver.setEnergySolver(eSolve.tol, eSolve.relTol, eSolve.useGS);
+        // the radiation fvOption (radiation.C:48-63): radiationModel::New(T) on constant/radiationProperties; the case's
+        // `fields` is not read (fieldNames_ is thermo's he). P1 runs on the device; `none` (and an absent
+        // radiationProperties) is noRadiation, whose Sh is zero, so nothing is added. Every other model and submodel is
+        // refused by name by the reader (radiation_properties.cuh, radiationP1_cpp.cu).
+        bool radiationOn = false;
+        if (!fvo.radiation.empty())
+        {
+            const radiation::RadiationProperties radProps = radiation::readRadiationProperties(caseDir, true);
+            if (radProps.model == "P1")
+            {
+                const radiation::P1Model radHost = radiation::readP1Model(caseDir, t0, radProps, m, g, fvp);
+                const FieldData<scalar> Gfd = readField<scalar>(t0 + "/G");
+                // `useImplicit true` on G: the Marshak conditions never read it (refuseUseImplicit); a fixedValue or
+                // zeroGradient G patch does, and P1's G solve would assemble it (fvScalarMatrix.C:189-214)
+                refuseUseImplicit(Gfd, "G", "brae rhoSimpleFoam");
+                solver.enableRadiation(radHost, Gfd, m, fvp);
+                radiationOn = true;
+                std::printf("  radiation: fvOption '%s', P1 (solverFreq %d), G by PCG/DIC on the device\n",
+                            fvo.radiation.front().c_str(), radProps.solverFreq);
+            }
+            else
+            {
+                std::printf("  radiation: fvOption '%s', model none (noRadiation: no source)\n",
+                            fvo.radiation.front().c_str());
+            }
+        }
 
         // Seed the thermo: T from the case, he from T, then one thermo.correct() so rho/psi/mu/alpha are
         // consistent before the first momentum predictor, and rhoPrev so the first relax has a partner.
@@ -1873,8 +1933,29 @@ int main(int argc, char** argv)
             {
                 std::vector<scalar> Tout(nC);
                 th.T.copyTo(Tout);
-                writeVolField(wsrc + "T", outDir + "/T", Tout, fvp, volPrecision, solver.TBoundary(), nullptr, nullptr, nullptr,
-                              nullptr, amiT.empty() ? nullptr : &amiT);
+                // fixedIncidentRadiation writes the gradient its last update set (fixedGradientFvPatchField::write,
+                // fixedIncidentRadiationFvPatchScalarField.C:192), the start file's until the first update
+                std::map<std::string, std::string> TExtra;
+                for (const ThermalPatch& tp : solver.thermalPatches())
+                {
+                    if (tp.kind != ThermalPatchKind::fixedIncidentRadiation || tp.lastGradient.empty())
+                    {
+                        continue;
+                    }
+                    const std::vector<scalar>& gr = tp.lastGradient;
+                    bool uniform = true;
+                    for (const scalar v : gr)
+                    {
+                        uniform = uniform && v == gr.front();
+                    }
+                    std::ostringstream os;
+                    os << std::setprecision(volPrecision);
+                    os << "        gradient        ";
+                    writeFieldValue(os, uniform, uniform ? gr.front() : scalar(0), gr);
+                    TExtra[tp.name] = os.str();
+                }
+                writeVolField(wsrc + "T", outDir + "/T", Tout, fvp, volPrecision, solver.TBoundary(), nullptr,
+                              TExtra.empty() ? nullptr : &TExtra, nullptr, nullptr, amiT.empty() ? nullptr : &amiT);
             }
             {
                 // rho, so the gate can compare the EOS result directly rather than inferring it from p and T.
@@ -1944,6 +2025,22 @@ int main(int argc, char** argv)
                                   nullptr, nullptr, amiAlphat.empty() ? nullptr : &amiAlphat);
                 }
             }
+            // the P1 model's AUTO_WRITE fields (P1.C:53-93): G (its patches' values; the template keeps each patch's own
+            // entries), qr (READ_IF_PRESENT: the start's file as the template where there is one, calculated otherwise)
+            // and a_ (calculated, uniform a after the first calculate, zero before)
+            if (radiationOn)
+            {
+                const radiation::DeviceP1& rad = *solver.radiationModel();
+                writeVolField(wsrc + "G", outDir + "/G", rad.GCells(), fvp, volPrecision, rad.GPatchValues());
+                const bool qrTemplate = std::filesystem::exists(wsrc + "qr");
+                const DerivedFieldSpec qrSpec{"qr", "dimensions      [1 0 -3 0 0 0 0];", nullptr, nullptr};
+                writeVolField(qrTemplate ? wsrc + "qr" : wsrc + "G", outDir + "/qr", rad.qrCells(), fvp, volPrecision,
+                              rad.qrPatchValues(), qrTemplate ? nullptr : &qrSpec);
+                const DerivedFieldSpec aSpec{"a", "dimensions      [0 -1 0 0 0 0 0];", nullptr, nullptr};
+                const std::vector<scalar> aCells(static_cast<std::size_t>(nC), rad.a());
+                const std::vector<scalar> aPatch(rad.qrPatchValues().size(), rad.a());
+                writeVolField(wsrc + "G", outDir + "/a", aCells, fvp, volPrecision, aPatch, &aSpec);
+            }
             // phi, so a restart RESUMES the conservative mass flux instead of rebuilding it. OF's
             // compressibleCreatePhi.H pairs READ_IF_PRESENT with AUTO_WRITE; brae read it (see
             // read_surface_field.cuh) but never wrote it, so a brae->brae restart always fell back to
@@ -2007,6 +2104,13 @@ int main(int argc, char** argv)
         scalar cumulativeCont = 0;   // OF's "cumulative =" in the continuity-error line
         // `brae check --setup`: everything above is the run's own setup; stop before its first iteration
         if (cli::checkSetupDone("rhoSimpleFoam")) return 0;
+        // runTime.timeIndex() as OpenFOAM carries it across a restart, which the radiation model's solverFreq counts
+        // (radiationModel.C:235): the start's uniform/time index (Time.C:302-307) plus the iterations run; without that
+        // file, startTime/deltaT, the estimate brae's functionObjects take (brae_time.cuh, stepContext). brae's
+        // time.timeIndex() counts from the restart (1 at iteration 11), so under solverFreq 3 its solves fell on 13, 16 and
+        // 19 where OpenFOAM's fall on 12, 15 and 18: the solverFreq arm of tests/bc_rows/rows_radiation.py restarted at
+        // iteration 10 ended 5.9e-04 from OpenFOAM's restart on qr (Arrhenius 6894703)
+        const std::optional<long> startIndex = readUniformTimeIndex(t0);
         while (time.loop())
         {
             const int iter = time.timeIndex();
@@ -2027,6 +2131,9 @@ int main(int argc, char** argv)
             solver.setPressureFamilyClock(time.timeIndex(), time.deltaT());
             // ...and which the synthetic-turbulence inlets on U draw by, once an iteration (simpleControl::loop's runTime++)
             solver.setSteadyInletClock(time.timeIndex(), time.deltaT());
+            // ...and which the radiation model's solverFreq counts (radiationModel.C:235)
+            solver.setRadiationTimeIndex(startIndex ? *startIndex + static_cast<long>(iter)
+                                                    : std::llround(time.timeValue()/time.deltaT()));
             const DeviceSimpleResidual r = solver.rhoSimpleStep();
             // OF prints a cumulative continuity error; brae's residual carries the per-step one.
             cumulativeCont += r.contGlobal;

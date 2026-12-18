@@ -7857,7 +7857,7 @@ inline bool isThermalPatchType(const std::string& t)
 {
     return t == "wallHeatTransfer" || t == "externalWallHeatFluxTemperature" || t == "lumpedMassWallTemperature"
         || t == "totalFlowRateAdvectiveDiffusive" || t == "inletOutletTotalTemperature" || t == "totalTemperature"
-        || t == "smoluchowskiJumpT";
+        || t == "smoluchowskiJumpT" || t == "fixedIncidentRadiation";
 }
 
 // THE COUPLED THERMAL CONDITIONS OF UNIT TBAF on T: each samples the other side of a baffle pair at every update of T's
@@ -9644,6 +9644,7 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the thermal conditions on T (unit U09), built only where a driver recomputes them (thermalPatchesCarried);
         // externalWallHeatFluxTemperature is listed above
         "wallHeatTransfer", "lumpedMassWallTemperature", "totalFlowRateAdvectiveDiffusive", "inletOutletTotalTemperature",
+        "fixedIncidentRadiation",
         "totalTemperature",
         // the P1 radiation model's conditions on G, built only while the model reads G (radiationPatchesCarried)
         "MarshakRadiation", "MarshakRadiationFixedTemperature",
@@ -13873,6 +13874,43 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // OpenFOAM's dictionary constructors read (and the thermo is built on) until the first update (they do not evaluate
     // when the value is given). The coefficients they are built with stand only until that update, which replaces every
     // one before anything reads them; the driver sets them again at every update.
+    // fixedIncidentRadiation (fixedIncidentRadiationFvPatchScalarField.C:67-85): a fixedGradient whose gradient the radiation
+    // model's emissivity, qrIncident and kappa give at every update (:145-169). Built as a mixed condition of valueFraction 0,
+    // whose value and snGrad are fixedGradient's, holding its `value` and `gradient` when both are given (:80); without
+    // them OpenFOAM takes the face cells' values and a zero gradient at construction (:80-84), which brae does not
+    if (d.type == "fixedIncidentRadiation")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            if (!thermalPatchesCarried())
+            {
+                throw std::runtime_error(who + "its gradient follows the radiation model at every update of T's patches; "
+                                         "only rhoSimpleFoam's default device path carries it, on T. Refused.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue || !d.hasGradient)
+            {
+                throw std::runtime_error(who + "it gives no `value` and `gradient` pair; OpenFOAM then evaluates it from the "
+                                         "cells at construction (fixedIncidentRadiationFvPatchScalarField.C:80-84), which "
+                                         "brae does not. Give the patch both.");
+            }
+            std::vector<scalar> value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            std::vector<scalar> gradient = d.gradientUniform ? std::vector<scalar>(n, d.gradientUniformValue)
+                                                             : d.gradientValues;
+            if (value.size() != n || gradient.size() != n)
+            {
+                throw std::runtime_error(who + "its value or gradient has the wrong number of entries for " + std::to_string(n)
+                                         + " faces.");
+            }
+            auto mp = std::make_unique<NonFixingMixedPatchField>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                 /*freestream*/ false, value);
+            mp->seedValueFraction(scalar(0));
+            mp->setRefGrad(gradient);
+            mp->setStartValue(value);
+            return mp;
+        }
+    }
     if (d.type == "wallHeatTransfer" || d.type == "externalWallHeatFluxTemperature"
      || d.type == "lumpedMassWallTemperature" || d.type == "totalFlowRateAdvectiveDiffusive"
      || d.type == "inletOutletTotalTemperature" || d.type == "totalTemperature" || d.type == "smoluchowskiJumpT")
