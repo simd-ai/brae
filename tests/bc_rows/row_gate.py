@@ -25,6 +25,11 @@ EVERY ARM ASSERTS, in this order:
             write must carry the patch (asserted), so a restart that silently re-initialised the condition from 0/ is
             not compared against nothing.
 
+A REFUSAL ARM (`refused`, a regex) asserts instead that brae stops at start-up and its log names the setting: a setting
+brae does not honour, which it must not run on without. Only brae runs, on the case as OpenFOAM meshed it; the row's doc
+carries OpenFOAM's measured response to the setting. An arm's `boundary_edit` (a function of the boundary file's text)
+edits the mesh's boundary file after meshing, for an entry the mesher's write leaves out.
+
 THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
 (default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
 MEASURED figure beside it. A row that needs a looser bound says why in its spec, with the measurement.
@@ -196,6 +201,17 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     for k, utility in enumerate(spec.get('mesh_utils') or []):
         if not foam(case, utility, log='%s mesh %d' % (name, k + 1)):
             return case, False
+    # the arm's own edit of the boundary file as the mesher wrote it (a key OpenFOAM's write leaves out at the value the
+    # arm needs, such as restartUncoveredSourceFace false, faceAreaWeightAMI.C:826-833)
+    edit = arm.get('wrong_boundary_edit' if wrong else 'boundary_edit')
+    if edit:
+        path = os.path.join(case, 'constant', 'polyMesh', 'boundary')
+        text = open(path).read()
+        edited = edit(text)
+        if edited == text:
+            print('    %s: the arm\'s boundary edit changed nothing' % name)
+            return case, False
+        open(path, 'w').write(edited)
     for field, patch, fn in later:
         fields[field]['patches'][patch] = fn(fixtures.face_centres(case, patch))
     for field in sorted({x[0] for x in later}):
@@ -264,6 +280,23 @@ def main():
         print('   wrong form: %s' % show(arm['wrong']))
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
+        if arm.get('refused'):
+            # A REFUSAL ARM (`refused`, a regex on brae's log): a setting brae does not honour, which it must refuse at
+            # start-up by name rather than run on without it. OpenFOAM's runs, with it and without, are on record in the
+            # row's doc; here only brae runs, on the case as OpenFOAM meshed it
+            print('   refused: brae must stop and its log match /%s/' % arm['refused'])
+            if premise_only:
+                continue
+            ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
+            say('%s: OpenFOAM meshes the case' % tag, m3)
+            if not m3:
+                continue
+            ran = brae(ours, tag + ' brae')
+            text = open(os.path.join(ours, 'brae.log'), errors='replace').read()
+            hit = re.search(arm['refused'], text)
+            said = hit.group(0)[:300] if hit else ('brae ran to step %d' % steps if ran else 'brae stopped without it')
+            say('%s: REFUSAL brae stops and names it' % tag, not ran and hit is not None, said)
+            continue
         right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
         wrong, m2 = stage(A, 'of_wrong', fx, base, arm, spec, steps, write_at, dt, wrong=True)
         say('%s: OpenFOAM meshes both cases' % tag, m1 and m2)
