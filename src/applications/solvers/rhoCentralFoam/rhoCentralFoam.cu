@@ -375,7 +375,8 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
                const std::vector<scalar>* rDeltaT = nullptr, const Arm::TurbulenceOut* turb = nullptr,
                const std::vector<vector>* msRef = nullptr, const std::vector<scalar>* msVf = nullptr,
                const std::map<std::string, std::string>* pExtra = nullptr,
-               const std::map<std::string, std::string>* uMixed = nullptr)
+               const std::map<std::string, std::string>* uMixed = nullptr,
+               const std::map<std::string, std::string>* tMixed = nullptr)
 {
     const std::string& timeName = clock.timeName();
     const std::string src = cs.caseDir + "/" + cs.startName + "/";
@@ -408,6 +409,14 @@ void writeTime(const Case& cs, const State& s, const RunClock& clock, bool unifo
     writeVolField(src + "p", out + "/p", s.p, cs.patches, prec, s.pB, nullptr,
                   pExtra && !pExtra->empty() ? pExtra : nullptr, nullptr, fans.p.empty() ? nullptr : &fans.p,
                   hasAmi ? &ami.p : nullptr);
+    // ...and an externalWallHeatFluxTemperature patch's mixed state (Arm::mixedStateEntries)
+    if (tMixed)
+    {
+        for (const auto& e : *tMixed)
+        {
+            tExtra[e.first] += e.second;
+        }
+    }
     const JumpEntries tJumps = tJumpEntries(cs, s);
     writeVolField(src + "T", out + "/T", s.T, cs.patches, prec, s.TB, nullptr, tExtra.empty() ? nullptr : &tExtra,
                   nullptr, tJumps.empty() ? nullptr : &tJumps, hasAmi ? &ami.T : nullptr);
@@ -809,8 +818,9 @@ int runRhoCentralFoam(const std::string& caseDir, bool onDevice, int control)
                 pExtra[e.first] += e.second;
             }
             const std::map<std::string, std::string> uMixed = arm->mixedStateEntries("U", cs.writePrecision);
+            const std::map<std::string, std::string> tMixed = arm->mixedStateEntries("T", cs.writePrecision);
             writeTime(cs, s, clock, control != controlNoUniformTime, arm->rDeltaT(), turb ? &to : nullptr,
-                      ms ? &msRef : nullptr, ms ? &msVf : nullptr, &pExtra, &uMixed);
+                      ms ? &msRef : nullptr, ms ? &msVf : nullptr, &pExtra, &uMixed, &tMixed);
             purge.written(cs.caseDir, clock.timeName());
             std::printf("written %s\n", clock.timeName().c_str());
             interPhase::mark("loop: write");

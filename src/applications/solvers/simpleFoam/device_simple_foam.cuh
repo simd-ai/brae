@@ -97,6 +97,12 @@ struct PassiveScalarSolve
     bool              switchInletOutlet = true;
 };
 
+namespace radiation
+{
+class DeviceP1;
+struct P1Model;
+}
+
 class DeviceSimpleSolver
 {
 public:
@@ -456,6 +462,18 @@ public:
     // fvc::ddtCorr on a step without a second old level takes Euler's form only while it is below 2
     // (backwardDdtScheme.C:62-71), so that branch refuses to run without it.
     void setTimeIndex(long index) { timeIndex_ = index; }
+
+    // the radiation fvOption's P1 model (radiation.C:76-87): its correct() at this iteration's EEqn, after the thermal
+    // conditions' updateCoeffs, and its -Sh in the EEqn before the relaxation. Built here on the device mesh from the
+    // host model readP1Model left (G's file for its patch types). rhoSimpleStep only.
+    void enableRadiation(
+        const radiation::P1Model& host,
+        const FieldData<scalar>& Gfd,
+        const PrimitiveMesh& m,
+        const std::vector<FvPatch>& patches);
+    const radiation::DeviceP1* radiationModel() const { return radiation_.get(); }
+    // runTime.timeIndex() of the iteration, which radiationModel::correct's solverFreq counts (radiationModel.C:235)
+    void setRadiationTimeIndex(long index) { radiationTimeIndex_ = index; }
 
     // Maxwell: hand over the six components of the sigma field the driver read from 0/sigma (as six
     // scalar fields, which is how they are solved). Must be called before the first step when
@@ -1410,6 +1428,9 @@ public:
     // ...and their state as their write() emits it, per patch name, for the driver's writer (`extra`): ams
     // (syringePressure...C:241), plenumDensity and plenumTemperature (plenumPressure...C:313-314)
     std::map<std::string, std::string> pressureFamilyStateEntries() const;
+    // fixedIncidentRadiation's gradient as its last update set it, per T patch name, for the writer's `extra`
+    // (fixedIncidentRadiationFvPatchScalarField.C:187-196); empty before the first update
+    const std::vector<ThermalPatch>& thermalPatches() const { return thermal_; }
     static std::vector<TotalPressurePsi> collectTotalPressurePsi(
         const FieldData<scalar>& pFd,
         const std::vector<FvPatch>& patches)
@@ -2190,6 +2211,11 @@ private:
     // it -- OF heRhoThermo::calculate establishes T_b once per patch and then evaluates rho/mu/alphah
     // from it, rather than re-inverting he_b inside each one.
     DeviceBuffer<scalar> TBnd_;
+    // the radiation fvOption's model (enableRadiation), T's patch values as its correct() reads them, and the iteration's
+    // runTime.timeIndex()
+    std::shared_ptr<radiation::DeviceP1> radiation_;
+    DeviceBuffer<scalar> radTb_;
+    long radiationTimeIndex_ = 0;
     // OF's fvPatchField::fixesValue(), captured from the T boundary at set-up: 1 where T is PRESCRIBED,
     // with the prescribed value alongside. Those faces keep T_b exact and have he_b re-derived from the
     // live p_b every correct(), instead of inverting an he_b frozen at the initial pressure.
@@ -2336,6 +2362,9 @@ private:
     std::vector<ThermalPatch>        thermal_;
     DeviceBuffer<label>              thermalFaceCells_;   // every thermal face's cell, patch after patch, then the coupled
                                                           // conditions' neighbours' face cells
+    // the boundary faces whose qr the conditions naming it read (ThermalPatch::qrOff, qrNbrOff): gathered from the
+    // radiation model's qr beside thermalFaceCells_' T, in the same copy; empty when no condition names qr
+    DeviceBuffer<label>              thermalQrFaces_;
     DeviceBuffer<label>              fixedRhoFaces_;      // setFixedRho
     DeviceBuffer<scalar>             fixedRhoValues_;
     // rho_b on the fixedRho faces back to their values, where the registered rho is assigned from thermo's

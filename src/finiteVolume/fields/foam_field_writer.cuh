@@ -830,8 +830,29 @@ inline void writePressureFamilyInputs(
     // ...and the coupled ones of unit TBAF: temperatureCoupledBase::write's and each write()'s own (turbulentTemperature
     // CoupledBaffleMixedFvPatchScalarField.C:441-470, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:957-990,
     // humidityTemperatureCoupledMixedFvPatchScalarField.C:762-800, thermalBaffle1DFvPatchScalarField.C:423-440 with
-    // mappedPatchBase::write). None carries state (thermalBaffle1D's qrPrevious is 0 under qr none)
+    // mappedPatchBase::write). thermalBaffle1D's qrPrevious, its only state, is the solver's, in `extra`
     const std::vector<std::string> kappaKeys = {"kappaMethod", "kappa", "alpha", "alphaAni", "kappaValue", "alphaValue"};
+    // the P1 model's Marshak conditions on G: their write()s' own entries after mixed's (MarshakRadiationFvPatchScalarField.
+    // C:158-165, the T name where it is not T; MarshakRadiationFixedTemperatureFvPatchScalarField.C:181-188, Trad, which
+    // its reader requires: brae's restart from its own write stopped on "Required entry 'Trad' missing", Arrhenius
+    // 6895654). Their refValue, refGradient and valueFraction are not written: the readers set them from the value or
+    // from Trad (MarshakRadiationFvPatchScalarField.C:70-89, MarshakRadiationFixedTemperatureFvPatchScalarField.C:70-86)
+    // and the first update recomputes them
+    if (d.type == "MarshakRadiation")
+    {
+        keys = {"T"};
+    }
+    if (d.type == "MarshakRadiationFixedTemperature")
+    {
+        keys = {"Trad"};
+    }
+    // fixedIncidentRadiation: temperatureCoupledBase::write's and qrIncident (fixedIncidentRadiationFvPatchScalarField.C:
+    // 187-196); its gradient is the solver's, in `extra`
+    if (d.type == "fixedIncidentRadiation")
+    {
+        keys = kappaKeys;
+        keys.push_back("qrIncident");
+    }
     if (d.type == "compressible::turbulentTemperatureCoupledBaffleMixed")
     {
         keys = {"Tnbr", "thicknessLayers", "kappaLayers"};
@@ -866,6 +887,28 @@ inline void writePressureFamilyInputs(
     if (!e)
     {
         return;
+    }
+    // externalWallHeatFluxTemperature writes relaxation only in the coefficient mode and below 1 (:498-506), so a restart
+    // from its write runs the other modes at relaxation 1
+    if (d.type == "externalWallHeatFluxTemperature")
+    {
+        std::string mode;
+        std::string relaxation;
+        for (const auto& l : e->leaves)
+        {
+            if (l.first == "mode" && l.second.size() == 1)
+            {
+                mode = l.second.front();
+            }
+            if (l.first == "relaxation" && l.second.size() == 1)
+            {
+                relaxation = l.second.front();
+            }
+        }
+        if (mode != "coefficient" || relaxation.empty() || std::stod(relaxation) >= 1)
+        {
+            keys.erase(std::remove(keys.begin(), keys.end(), std::string("relaxation")), keys.end());
+        }
     }
     for (const std::string& key : keys)
     {
@@ -1913,7 +1956,8 @@ inline void writePatchEntry(
     // output back. The gradient is an input that the solve does not change, so echo what was read --
     // but for fixedFluxPressure, whose gradient the solver sets (constrainPressure), the solver hands the
     // entry over in `extra` and the file's is stale.
-    const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure");
+    const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure"
+                                          || d.type == "fixedIncidentRadiation");
     // (codedMixed's refGradient is read into the same slot, and written with its state in `extra`, below)
     // ...and directionMixed's is its refGradient, written above; the mapped mixed pair's with its state in `extra` (unit
     // MAP2)

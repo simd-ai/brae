@@ -41,6 +41,7 @@
 #include "frozen_bc_guard.cuh"
 #include "fan_pressure.cuh"   // fanPressure: the fan curve + direction, read where caseDir is known
 #include "brae_time.cuh"
+#include "time_dict_writer.cuh"   // uniform/time: written at each write, its index read back at a restart
 #include "forces_fo.cuh"   // OF functionObjects::forces and forceCoeffs, every step, on the device
 #include "wall_shear_stress_fo.cuh"   // OF functionObjects::wallShearStress, on the device
 #include "scalar_transport_fo.cuh"   // OF functionObjects::scalarTransport, on the device flux   // OF Time/functionObjectList lifecycle, owned centrally (not per solver)
@@ -333,6 +334,11 @@ int main(int argc, char** argv)
             }
         }
         const std::string fieldDir = caseDir + "/" + startStr;   // solver reads <startTime> exactly as in OpenFOAM
+        // runTime.timeIndex() at the start: the start's uniform/time index (Time.C:302-307), 0 without that file, as
+        // OpenFOAM keeps setTime(startTime_, 0)'s; Time takes it for writeControl timeStep's switch (writeIndex) and the
+        // functionObjects' index
+        const long startIndex = readUniformTimeIndex(fieldDir).value_or(0);
+        time.setStartIndex(startIndex);
 
         // Time owns the functionObject lifecycle, as OF's Foam::Time does: the loop below never mentions
         // functionObjects, which is what stops a solver from being able to forget them. Placed here --
@@ -1058,10 +1064,18 @@ int main(int argc, char** argv)
         // measured identical to the shared one over 8 controlDict cases x 40 steps (including
         // runTime float accumulation and a non-zero-startTime restart) before being removed.
         const std::string wsrc = fieldDir + "/";
+        // the write's time value and runTime.timeIndex(), which uniform/time records (set by each call below)
+        double writeValue = 0;
+        long writeIndexAbs = 0;
         auto writeTimeDirBody = [&](const std::string& tname, bool finalWrite)   // reconstruct + write one time directory
         {
             const std::string outDir = caseDir + "/" + tname;
             std::filesystem::create_directories(outDir);
+            // uniform/time first, as Time::writeTimeDict does before the objects (TimeIO.C:508-539): its index is what a
+            // restart from this write -- brae's or OpenFOAM's -- resumes runTime.timeIndex() from (Time.C:302-307). This
+            // driver wrote none. deltaT0 is deltaT: a steady run's step never changes
+            writeUniformTime(caseDir, tname, writeValue, writeIndexAbs, static_cast<double>(deltaT),
+                             static_cast<double>(deltaT), controlDict.intOr("writePrecision", 6));
             // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's
             // write() writes it, after its execute (:379-389), which ScalarTransportFO::write does. Here only at the
             // final write, after Time::end()'s last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, before
@@ -1512,8 +1526,11 @@ int main(int argc, char** argv)
             // a plausible-looking field set (simpleControl.C:51-57).
             converged = converged && rcChecked > 0;
             const scalar tval = startTimeVal + (scalar)iter * deltaT;               // OF time value at this step
-            if (!converged && iter != nSteps && time.writeControl().isWriteTime(iter, tval))
+            if (!converged && iter != nSteps
+                && time.writeControl().isWriteTime(static_cast<int>(time.writeIndex(iter)), tval))
             {
+                writeValue = static_cast<double>(tval);
+                writeIndexAbs = startIndex + iter;
                 writeTimeDir(WriteControl::timeName(tval), false);
                 time.write();   // OF splits write() from execute(); this driver owns its own cadence
             }
@@ -1524,7 +1541,7 @@ int main(int argc, char** argv)
         {
             const int last = converged ? time.timeIndex() : static_cast<int>(nSteps);
             const scalar tlast = startTimeVal + (scalar)last * deltaT;
-            if (converged || time.writeControl().isWriteTime(last, tlast)) time.write();
+            if (converged || time.writeControl().isWriteTime(static_cast<int>(time.writeIndex(last)), tlast)) time.write();
         }
         time.end();   // OF Time.C:790-802: a final execute() so the last step is seen, then end()
         if (RunTiming::on())
@@ -1622,6 +1639,8 @@ int main(int argc, char** argv)
         }
 
         // always write the final (converged / endTime) state; matches OF's writeAndEnd, and feeds purgeWrite
+        writeValue = static_cast<double>(startTimeVal + (scalar)nIter * deltaT);
+        writeIndexAbs = startIndex + nIter;
         writeTimeDir(WriteControl::timeName(startTimeVal + (scalar)nIter * deltaT), true);
         const std::vector<vector> Ug = solver.U();   // converged fields, reused by the force calculation below
         const std::vector<scalar> pg = solver.p();

@@ -1,0 +1,5 @@
+P1Dump::calculate timeIndex 1 he patches updated before the radiation solve: 4 of 4
+P1Dump::calculate timeIndex 2 he patches updated before the radiation solve: 4 of 4
+P1Dump::calculate timeIndex 3 he patches updated before the radiation solve: 4 of 4
+P1Dump::calculate timeIndex 4 he patches updated before the radiation solve: 4 of 4
+P1Dump::calculate timeIndex 5 he patches updated before the radiation solve: 4 of 4

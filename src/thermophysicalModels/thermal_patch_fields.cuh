@@ -38,6 +38,7 @@
 // (the shared reader keeps no slot for them) and refuses by name what is not carried.
 #include "fv_patch_field.cuh"
 #include "foam_dict.cuh"
+#include "function1.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -62,7 +63,8 @@ enum class ThermalPatchKind : int
     coupledBaffle,
     radCoupled,
     humidityCoupled,
-    baffle1D
+    baffle1D,
+    fixedIncidentRadiation
 };
 
 inline bool isCoupledThermalKind(ThermalPatchKind k)
@@ -92,6 +94,10 @@ struct ThermalPatch
     label              nFaces = 0;
     ThermalKappaMethod kappaMethod = ThermalKappaMethod::fluidThermo;
     std::vector<scalar> kappaValue;      // kappaMethod function, per face
+    // ...or, where the condition carries it (fixedIncidentRadiation), kappaValue as an inline `table` of time, which
+    // kappa() evaluates at runTime.timeOutputValue() at every update (temperatureCoupledBase.C:397-402)
+    bool                kappaTimeVarying = false;
+    Function1           kappaTable;
     std::string         kappaName;       // kappaMethod lookup: the field `kappa` names
     // turbulentTemperatureRadCoupledMixed's thermalInertia (:222, :569-644): the wall's heat capacity on both sides
     bool                thermalInertia = false;
@@ -100,6 +106,36 @@ struct ThermalPatch
     // solver, nothing takes its place (readThermalCoupledPatch has why). The driver reads it at its energy solve
     bool                useImplicit = false;
     std::vector<scalar> Tinf;            // wallHeatTransfer
+    // fixedIncidentRadiation: qrIncident (required, :78) and the radiation model's emissivity on the patch, the absorption-
+    // emission model's e() (:157-160), which the driver sets from the model (constantAbsorptionEmission: e, uniform)
+    std::vector<scalar> qrIncident;
+    scalar              radiationEmissivity = -1;
+    // ...and the gradient its last update set, which its write() emits (fixedGradientFvPatchField::write, :192)
+    std::vector<scalar> lastGradient;
+    // the radiative fluxes a condition adds, by the names its entry gives ("none" when absent): qr on its own patch
+    // (externalWallHeatFluxTemperature :98, thermalBaffle1D :111, turbulentTemperatureRadCoupledMixed :219,
+    // humidityTemperatureCoupledMixed :223) and qrNbr, the neighbour's, mapped (the last two, :218, :222). On
+    // rhoSimpleFoam the radiation model's qr (P1.C:66-77), read at the update from its patch values as the model's last
+    // calculate() left them; rhoCentralFoam refuses them by name. qrOff and qrNbrOff: where the driver's gathered qr
+    // values for this patch and for its neighbour's faces start (DeviceSimpleSolver::setThermalPatches)
+    std::string         qrName = "none";
+    std::string         qrNbrName = "none";
+    label               qrOff = -1;
+    label               qrNbrOff = -1;
+    // externalWallHeatFluxTemperature's and thermalBaffle1D's relaxation of qr and its state, qrPrevious: zero at the
+    // start unless the entry carries it, written and read back (externalWallHeatFluxTemperatureFvPatchScalarField.C:97,
+    // :139-149, :313-323, :524-530; thermalBaffle1DFvPatchScalarField.C:106-111, :125-128, :366-374, :435-437)
+    scalar              qrRelaxation = 1;
+    std::vector<scalar> qrPrevious;
+    // externalWallHeatFluxTemperature's relaxation (getOrDefault 1, :95): each update's refValue and valueFraction
+    // lerped from the last update's (:311-312, :455-456), in every mode. The state is the mixed condition's own,
+    // refValue, refGradient and valueFraction: the constructor's (refValue the `value` entry, refGrad 0, valueFraction 1)
+    // or, at a full restart, the entries (:151-162, mixedFvPatchField.C:34-80); each update leaves its result here,
+    // which the drivers write (:532-535)
+    scalar              relaxation = 1;
+    std::vector<scalar> mixedRefValue;
+    std::vector<scalar> mixedRefGrad;
+    std::vector<scalar> mixedValueFraction;
     std::vector<scalar> alphaWall;
     scalar              Q = 0;           // externalWallHeatFluxTemperature: power
     std::vector<scalar> q;               // ...flux
@@ -171,6 +207,7 @@ struct ThermalPatchInputs
     const scalar* magSf = nullptr;
     scalar        deltaT = 0;
     long          timeIndex = 0;
+    scalar        time = 0;              // runTime.timeOutputValue(): a time-varying kappaValue's argument
     // the coupled conditions: the neighbour (its entry), and its face cells' T, alphaEff, deltaCoeffs and T patch values
     // as they stand at this update, each already mapped onto this patch's faces (value i = the neighbour's at nbrMap[i])
     const ThermalPatch* nbr = nullptr;
@@ -191,6 +228,9 @@ struct ThermalPatchInputs
     const scalar* rhoThermoB = nullptr;
     const scalar* CpNbr = nullptr;
     const scalar* rhoThermoNbr = nullptr;
+    // the radiation model's qr on the boundary faces the conditions name it on, gathered (ThermalPatch::qrOff, qrNbrOff;
+    // the neighbour's in its own face order, which nbrMap reads)
+    const scalar* qr = nullptr;
 };
 
 // The coefficients in T (mixedEnergy turns them into he's, mixedEnergyFvPatchScalarField.C:118-129), or, for
@@ -426,10 +466,50 @@ inline std::vector<scalar> thermalScalarList(
 // volScalarFields brae carries T, whose patch values the coupled update already holds on both sides (ThermalPatchInputs
 // Tb, TbNbr; unit VTP), and any other name as lookupField: the driver hands in the patch values of the names it carries
 // and refuses every other by name at the start (checkThermalKappaLookup; unit VFUT).
+// kappaValue's inline `table ((t0 v0) (t1 v1) ...)`: a PatchFunction1 of time (UniformValue over Function1's table,
+// PatchFunction1New.C), linear between entries and clamped outside them (TableBase.C:76, function1.cuh)
+inline Function1 thermalKappaTable(
+    const std::vector<std::string>& t,
+    const std::string& who)
+{
+    std::vector<scalar> numbers;
+    int depth = 0;
+    for (std::size_t i = 1; i < t.size(); ++i)
+    {
+        if (t[i] == "(")
+        {
+            ++depth;
+            continue;
+        }
+        if (t[i] == ")")
+        {
+            --depth;
+            continue;
+        }
+        if (depth != 2)
+        {
+            throw std::runtime_error(who + "kappaValue `" + thermalTokens(t) + "`: brae reads the inline table form "
+                                     "`table ((t v) ...)` here.");
+        }
+        numbers.push_back(thermalNumber(t[i], who, "kappaValue"));
+    }
+    if (depth != 0 || numbers.empty() || numbers.size() % 2 != 0)
+    {
+        throw std::runtime_error(who + "kappaValue `" + thermalTokens(t) + "` is not a table of (time value) pairs.");
+    }
+    std::vector<std::pair<scalar, scalar>> pts;
+    for (std::size_t i = 0; i < numbers.size(); i += 2)
+    {
+        pts.emplace_back(numbers[i], numbers[i + 1]);
+    }
+    return Function1::table(std::move(pts));
+}
+
 inline void readThermalKappa(
     ThermalPatch& tp,
     const FoamDict& e,
-    const std::string& who)
+    const std::string& who,
+    bool timeVaryingKappa = false)
 {
     const std::vector<std::string>* m = thermalEntry(e, "kappaMethod");
     if (!m || m->size() != 1)
@@ -445,7 +525,16 @@ inline void readThermalKappa(
     if (method == "function")
     {
         tp.kappaMethod = ThermalKappaMethod::function;
-        tp.kappaValue = thermalFieldEntry(e, "kappaValue", tp.nFaces, who, true);
+        const std::vector<std::string>* kv = thermalEntry(e, "kappaValue");
+        if (timeVaryingKappa && kv && !kv->empty() && kv->front() == "table")
+        {
+            tp.kappaTimeVarying = true;
+            tp.kappaTable = thermalKappaTable(*kv, who);
+        }
+        else
+        {
+            tp.kappaValue = thermalFieldEntry(e, "kappaValue", tp.nFaces, who, true);
+        }
         // alphaValue is required too (:177-182), though kappa() does not read it
         (void)thermalFieldEntry(e, "alphaValue", tp.nFaces, who, true);
         return;
@@ -555,15 +644,12 @@ inline void readThermalCoupledPatch(
     const FoamDict& e,
     const std::string& who)
 {
-    // a radiative flux needs a radiation model, which these solvers do not carry (OpenFOAM stops looking the field up)
-    const auto noRadiation = [&](const char* key)
+    // the radiative fluxes' names (getOrDefault<word> "none"): the driver hands their patch values to the update, or
+    // refuses them where its solver has no radiation model (rhoCentralFoam)
+    const auto readQrNames = [&]()
     {
-        const std::string q = thermalWordOr(e, key, "none");
-        if (q != "none")
-        {
-            throw std::runtime_error(who + "it adds the radiative flux `" + q + "` (" + key + "), which no radiation model "
-                                     "of this solver provides; brae carries " + key + " none.");
-        }
+        tp.qrName = thermalWordOr(e, "qr", "none");
+        tp.qrNbrName = thermalWordOr(e, "qrNbr", "none");
     };
     if (d.type == "compressible::turbulentTemperatureCoupledBaffleMixed")
     {
@@ -585,8 +671,8 @@ inline void readThermalCoupledPatch(
         tp.kind = ThermalPatchKind::radCoupled;
         readThermalKappa(tp, e, who);
         thermalRequireWord(e, "Tnbr", "T", who);
-        noRadiation("qr");
-        noRadiation("qrNbr");
+        // qrNbr and qr (turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:218-219)
+        readQrNames();
         // thermalInertia takes T's old time and the thermo's Cp and rho on both sides (:569-644); useImplicit couples the
         // pair in one matrix (:653-662); verbose and logInterval write their own log (:668-776). The three are read as
         // OpenFOAM reads them, thermalInertia a Switch (:222), verbose a bool (:223) and useImplicit a bool
@@ -651,8 +737,8 @@ inline void readThermalCoupledPatch(
         tp.kind = ThermalPatchKind::humidityCoupled;
         readThermalKappa(tp, e, who);
         thermalRequireWord(e, "Tnbr", "T", who);
-        noRadiation("qr");
-        noRadiation("qrNbr");
+        // qrNbr and qr (humidityTemperatureCoupledMixedFvPatchScalarField.C:222-223)
+        readQrNames();
         // a mode makes the side a fluid with a liquid film (:254-305). constantMass reads its film density from the
         // entry `rho`, a scalarField (:272), which the constructor has already read as the density field's NAME
         // (getOrDefault<word>("rho", "rho"), :219): OpenFOAM v2412 stops there, "Entry 'rho' has 1 excess tokens in
@@ -684,7 +770,29 @@ inline void readThermalCoupledPatch(
     {
         throw std::runtime_error(who + x.what() + " (thermalBaffle1DFvPatchScalarField.C:101).");
     }
-    noRadiation("qr");
+    // qr (:111), qrRelaxation and qrPrevious (:106-110, :125-128): qrPrevious zero unless the entry carries it, whatever
+    // qr names. qrRelaxation is read as an INTEGER: getOrDefaultCompat's default is the literal 1 (:109), so the value is
+    // an int32, which accepts an integral float and stops on anything else, "Expected integral (int32), found
+    // non-integral value" (int32IO.C:126-155; MEASURED, OpenFOAM v2412 on qrRelaxation 0.3, Arrhenius 6896433). The
+    // compat name `relaxation` (version 1712) is read where qrRelaxation is absent
+    tp.qrName = thermalWordOr(e, "qr", "none");
+    {
+        const char* key = thermalEntry(e, "qrRelaxation") ? "qrRelaxation" : "relaxation";
+        if (thermalEntry(e, key))
+        {
+            const scalar v = thermalScalarOr(e, key, 1, who);
+            const scalar parsed = std::round(v);
+            if (std::fabs(v - parsed) > 1.0e-4)
+            {
+                throw std::runtime_error(who + "Expected integral (int32), found non-integral value " + std::to_string(v)
+                                         + " for " + key + " (thermalBaffle1DFvPatchScalarField.C:109, int32IO.C:150).");
+            }
+            tp.qrRelaxation = parsed;
+        }
+    }
+    tp.qrPrevious = thermalEntry(e, "qrPrevious")
+                  ? thermalFieldEntry(e, "qrPrevious", tp.nFaces, who, false)
+                  : std::vector<scalar>(static_cast<std::size_t>(tp.nFaces), scalar(0));
     tp.sampleRegion = thermalWordOr(e, "sampleRegion", "");
     tp.samplePatch = thermalWordOr(e, "samplePatch", "");
     tp.coupleGroup = thermalWordOr(e, "coupleGroup", "");
@@ -769,13 +877,21 @@ inline ThermalPatch readThermalPatch(
         }
         return tp;
     }
-    // radiation: these solvers carry no radiation model, so no qr field exists, and OpenFOAM's lookupPatchField of it stops
-    // the run (externalWallHeatFluxTemperatureFvPatchScalarField.C:313-322)
+    // radiation: externalWallHeatFluxTemperature reads qr (below); the conditions of this branch that do not read it are
+    // refused with it named, as they were before the radiation model was carried
     const std::string qr = thermalWordOr(e, "qr", "none");
-    if (qr != "none")
+    if (qr != "none" && d.type != "externalWallHeatFluxTemperature")
     {
         throw std::runtime_error(who + "it adds the radiative flux `" + qr + "` (qr), which no radiation model of this "
                                  "solver provides (OpenFOAM stops looking it up); brae carries qr none.");
+    }
+    if (d.type == "fixedIncidentRadiation")
+    {
+        // its kappaValue may vary in time: rhoSimpleFoam's thermal update hands the iteration's time (in.time)
+        tp.kind = ThermalPatchKind::fixedIncidentRadiation;
+        readThermalKappa(tp, e, who, true);
+        tp.qrIncident = thermalFieldEntry(e, "qrIncident", p.size, who, false);
+        return tp;
     }
     if (d.type == "wallHeatTransfer")
     {
@@ -787,14 +903,36 @@ inline ThermalPatch readThermalPatch(
     if (d.type == "externalWallHeatFluxTemperature")
     {
         readThermalKappa(tp, e, who);
-        const std::string mode = thermalWordOr(e, "mode", "");
-        // relaxation lerps the coefficients from the last update's (:455-456), state brae does not carry
-        const scalar relaxation = thermalScalarOr(e, "relaxation", 1, who);
-        if (relaxation != scalar(1))
+        // qrRelaxation (getOrDefault<scalar> 1, :97) and qr (:98); with qr named, qrPrevious from the entry, else zero
+        // (:139-149)
+        tp.qrName = qr;
+        tp.qrRelaxation = thermalScalarOr(e, "qrRelaxation", 1, who);
+        if (tp.qrName != "none")
         {
-            throw std::runtime_error(who + "relaxation " + std::to_string(relaxation) + " blends each update's "
-                                     "coefficients with the last update's (externalWallHeatFluxTemperatureFvPatchScalar"
-                                     "Field.C:455-456), which brae does not carry; it carries relaxation 1.");
+            tp.qrPrevious = thermalEntry(e, "qrPrevious")
+                          ? thermalFieldEntry(e, "qrPrevious", p.size, who, false)
+                          : std::vector<scalar>(static_cast<std::size_t>(p.size), scalar(0));
+        }
+        const std::string mode = thermalWordOr(e, "mode", "");
+        // relaxation (:95) and the mixed state it lerps from: readMixedEntries' (mixedFvPatchField.C:34-80: refValue
+        // present requires the other two), else refValue the value, refGrad 0, valueFraction 1 (:151-162)
+        tp.relaxation = thermalScalarOr(e, "relaxation", 1, who);
+        if (thermalEntry(e, "refValue"))
+        {
+            if (!thermalEntry(e, "refGradient") || !thermalEntry(e, "valueFraction"))
+            {
+                throw std::runtime_error(who + "refValue without refGradient and valueFraction: OpenFOAM requires all "
+                                         "three once refValue is there (mixedFvPatchField.C:44-64).");
+            }
+            tp.mixedRefValue = thermalFieldEntry(e, "refValue", p.size, who, false);
+            tp.mixedRefGrad = thermalFieldEntry(e, "refGradient", p.size, who, false);
+            tp.mixedValueFraction = thermalFieldEntry(e, "valueFraction", p.size, who, false);
+        }
+        else
+        {
+            tp.mixedRefValue = value;
+            tp.mixedRefGrad.assign(static_cast<std::size_t>(p.size), scalar(0));
+            tp.mixedValueFraction.assign(static_cast<std::size_t>(p.size), scalar(1));
         }
         if (mode == "power")
         {
@@ -964,7 +1102,7 @@ inline scalar thermalKappa(
 {
     if (tp.kappaMethod == ThermalKappaMethod::function && !thermalKappaFunctionAsFluid())
     {
-        return tp.kappaValue[i];
+        return tp.kappaTimeVarying ? tp.kappaTable.value(in.time) : tp.kappaValue[i];
     }
     // lookup of T: T's patch values as the registry holds them at this update, this patch's own before it moves
     // (patch_.patchField(*ptr), temperatureCoupledBase.C:355-364)
@@ -1044,6 +1182,57 @@ inline scalar thermalKappaLayered(
     return KDelta/dc;
 }
 
+// The radiation model's qr on this patch's faces (own) or on the neighbour's, mapped onto this patch's (nbrMap,
+// mappedPatchBase::distribute), as the update reads it by name (patch().lookupPatchField<volScalarField>(qrName_)); zero
+// where the name is none. CONTROL BRAE_CONTROL_THERMAL_QR_IGNORED=1: zero whatever the name, the radiation's flux left
+// out of every condition that names it (the rows' wrong form)
+inline std::vector<scalar> thermalQr(
+    const ThermalPatch& tp,
+    const ThermalPatchInputs& in,
+    bool neighbour)
+{
+    static const bool ignored = std::getenv("BRAE_CONTROL_THERMAL_QR_IGNORED") != nullptr;
+    const std::size_t n = static_cast<std::size_t>(tp.nFaces);
+    std::vector<scalar> qr(n, scalar(0));
+    const std::string& name = neighbour ? tp.qrNbrName : tp.qrName;
+    if (name == "none" || ignored)
+    {
+        return qr;
+    }
+    const label off = neighbour ? tp.qrNbrOff : tp.qrOff;
+    if (!in.qr || off < 0 || (neighbour && tp.nbrMap.size() != n))
+    {
+        throw std::logic_error("brae: T patch '" + tp.name + "' (" + tp.type + ") names the radiative flux `" + name
+                               + "` and reached its update without the radiation model's values.");
+    }
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const std::size_t j = neighbour ? static_cast<std::size_t>(tp.nbrMap[i]) : i;
+        qr[i] = in.qr[static_cast<std::size_t>(off) + j];
+    }
+    return qr;
+}
+
+// externalWallHeatFluxTemperature's qr (:313-323): lerp(qrPrevious, qr_b, qrRelaxation) = (1 - t) qrPrevious + t qr_b
+// (Scalar.H:326-329), which becomes qrPrevious; zero where qr is none, qrPrevious then untouched
+inline std::vector<scalar> thermalEwhfQr(
+    ThermalPatch& tp,
+    const ThermalPatchInputs& in)
+{
+    std::vector<scalar> qr = thermalQr(tp, in, false);
+    if (tp.qrName == "none")
+    {
+        return qr;
+    }
+    const scalar t = tp.qrRelaxation;
+    for (std::size_t i = 0; i < qr.size(); ++i)
+    {
+        qr[i] = (scalar(1) - t)*tp.qrPrevious[i] + t*qr[i];
+    }
+    tp.qrPrevious = qr;
+    return qr;
+}
+
 // updateCoeffs, the arithmetic of each condition in OpenFOAM's operation order. CONTROL controlSkipLayers drops the
 // coefficient mode's solid layers (a fail-proof of thicknessLayers alone); controlNoRadiation its radiation.
 inline void thermalPatchCoeffs(
@@ -1070,9 +1259,28 @@ inline void thermalPatchCoeffs(
             }
             break;
         }
+        case ThermalPatchKind::fixedIncidentRadiation:
+        {
+            // gradient() = emissivity*(qrIncident_ - sigma*pow4(*this))/kappa(*this) (:162-167), *this T's patch value as
+            // it stands (the last thermo.correct()'s); fixedGradient's, valueFraction 0
+            if (tp.radiationEmissivity < 0)
+            {
+                throw std::logic_error("brae: fixedIncidentRadiation on '" + tp.name + "' reached its update without the "
+                                       "radiation model's emissivity.");
+            }
+            const scalar sigma = stefanBoltzmannOpenFOAM();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const scalar T2 = in.Tb[i]*in.Tb[i];
+                out.refGrad[i] = tp.radiationEmissivity*(tp.qrIncident[i] - sigma*(T2*T2))/thermalKappa(tp, in, i);
+                out.refValue[i] = in.Tb[i];
+            }
+            break;
+        }
         case ThermalPatchKind::externalPower:
         {
             // :326-338: refGrad (Q/gSum(magSf) + qr)/kappa, refValue 293.15 "prevents FPE", valueFraction 0
+            const std::vector<scalar> qr = thermalEwhfQr(tp, in);
             scalar area = 0;
             for (std::size_t i = 0; i < n; ++i)
             {
@@ -1080,7 +1288,7 @@ inline void thermalPatchCoeffs(
             }
             for (std::size_t i = 0; i < n; ++i)
             {
-                out.refGrad[i] = (tp.Q/area + scalar(0))/thermalKappa(tp, in, i);
+                out.refGrad[i] = (tp.Q/area + qr[i])/thermalKappa(tp, in, i);
                 out.refValue[i] = 293.15;
             }
             break;
@@ -1088,16 +1296,18 @@ inline void thermalPatchCoeffs(
         case ThermalPatchKind::externalFlux:
         {
             // :339-349
+            const std::vector<scalar> qr = thermalEwhfQr(tp, in);
             for (std::size_t i = 0; i < n; ++i)
             {
-                out.refGrad[i] = (tp.q[i] + scalar(0))/thermalKappa(tp, in, i);
+                out.refGrad[i] = (tp.q[i] + qr[i])/thermalKappa(tp, in, i);
                 out.refValue[i] = 293.15;
             }
             break;
         }
         case ThermalPatchKind::externalCoefficient:
         {
-            // :350-452, qr 0 (the `qr >= 0` branch)
+            // :350-452
+            const std::vector<scalar> qr = thermalEwhfQr(tp, in);
             static const bool skipLayers = std::getenv("BRAE_CONTROL_THERMAL_NO_LAYERS") != nullptr;
             static const bool noRadiation = std::getenv("BRAE_CONTROL_THERMAL_NO_RADIATION") != nullptr;
             const scalar totalSolidRes = skipLayers ? scalar(0) : tp.totalSolidRes;
@@ -1137,8 +1347,19 @@ inline void thermalPatchCoeffs(
                 const scalar hp = 1/(1/(htc + hrad) + totalSolidRes);
                 const scalar hpTa = hp*Ta;
                 const scalar kappaDeltaCoeffs = thermalKappa(tp, in, i)*in.deltaCoeffs[i];
-                out.refValue[i] = (hpTa + scalar(0))/hp;
-                out.valueFraction[i] = hp/(hp + kappaDeltaCoeffs);
+                // :432-446: a flux out of the wall (qr < 0) joins hp as a coefficient, hp - qr/Tp; a flux into it the
+                // reference temperature
+                if (qr[i] < 0)
+                {
+                    const scalar hpmqr = hp - qr[i]/Tp;
+                    out.refValue[i] = hpTa/hpmqr;
+                    out.valueFraction[i] = hpmqr/(hpmqr + kappaDeltaCoeffs);
+                }
+                else
+                {
+                    out.refValue[i] = (hpTa + qr[i])/hp;
+                    out.valueFraction[i] = hp/(hp + kappaDeltaCoeffs);
+                }
             }
             break;
         }
@@ -1244,11 +1465,14 @@ inline void thermalPatchCoeffs(
         }
         case ThermalPatchKind::radCoupled:
         {
-            // turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:467-651, thermalInertia off, qr and qrNbr none:
+            // turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:467-651, thermalInertia off:
             // KDeltaC GREAT without layers, else 1/(sum thickness/kappa + SMALL); alpha = kappaTp (1 + KDeltaNbr/KDeltaC)
             // deltaCoeffs; valueFraction KDeltaNbr/(KDeltaNbr + alpha), refValue the neighbour's cells, refGrad
             // (qr + qrNbr)/kappaTp. CONTROL BRAE_CONTROL_THERMAL_NO_LAYERS=1: KDeltaC GREAT
             static const bool skipLayers = std::getenv("BRAE_CONTROL_THERMAL_NO_LAYERS") != nullptr;
+            // qr on this patch and qrNbr, the neighbour's mapped (:538-559), in refGrad on both branches (:643, :650)
+            const std::vector<scalar> qr = thermalQr(tp, in, false);
+            const std::vector<scalar> qrNbr = thermalQr(tp, in, true);
             const scalar GREAT = 1.0e+15;
             scalar KDeltaC = GREAT;
             if (!tp.thicknessLayers.empty() && !skipLayers)
@@ -1284,7 +1508,7 @@ inline void thermalPatchCoeffs(
                     out.valueFraction[i] = alpha/(alpha + KDelta);
                     const scalar c = KDeltaNbr*in.TcNbr[i] + (mCpDt + mCpDtNbr)*in.TpOld[i];
                     out.refValue[i] = c/alpha;
-                    out.refGrad[i] = (scalar(0) + scalar(0))/kappaTp;
+                    out.refGrad[i] = (qr[i] + qrNbr[i])/kappaTp;
                 }
                 break;
             }
@@ -1295,19 +1519,22 @@ inline void thermalPatchCoeffs(
                 const scalar alpha = kappaTp*(1 + KDeltaNbr/KDeltaC)*in.deltaCoeffs[i];
                 out.valueFraction[i] = KDeltaNbr/(KDeltaNbr + alpha);
                 out.refValue[i] = in.TcNbr[i];
-                out.refGrad[i] = (scalar(0) + scalar(0))/kappaTp;
+                out.refGrad[i] = (qr[i] + qrNbr[i])/kappaTp;
             }
             break;
         }
         case ThermalPatchKind::humidityCoupled:
         {
             // humidityTemperatureCoupledMixedFvPatchScalarField.C:446-730, neither side a fluid (no mode): mpCpdt and dmHfg
-            // are the neighbour's and this side's zeros (:695-705), qr and qrNbr none. myKDelta = K deltaCoeffs, harmonic
+            // are the neighbour's and this side's zeros (:695-705). myKDelta = K deltaCoeffs, harmonic
             // with this side's layers only; alpha = KDeltaNbr + mpCpdt - (qr + qrNbr)/Tp; refGrad stays the constructor's
             // 0. TpOld enters only times mpCpdt. CONTROL BRAE_CONTROL_THERMAL_NO_LAYERS=1: the layers dropped
             static const bool skipLayers = std::getenv("BRAE_CONTROL_THERMAL_NO_LAYERS") != nullptr;
             const scalar mpCpdt = scalar(0) + scalar(0);
             const scalar dmHfg = scalar(0) + scalar(0);
+            // qr on this patch and qrNbr, the neighbour's mapped (:707-719)
+            const std::vector<scalar> qr = thermalQr(tp, in, false);
+            const std::vector<scalar> qrNbr = thermalQr(tp, in, true);
             for (std::size_t i = 0; i < n; ++i)
             {
                 const scalar K = thermalKappa(tp, in, i);
@@ -1324,7 +1551,7 @@ inline void thermalPatchCoeffs(
                 }
                 const scalar Tp = in.Tb[i];
                 const scalar TpOld = in.Tb[i];
-                const scalar alpha = KDeltaNbr + mpCpdt - (scalar(0) + scalar(0))/Tp;
+                const scalar alpha = KDeltaNbr + mpCpdt - (qr[i] + qrNbr[i])/Tp;
                 out.valueFraction[i] = alpha/(alpha + myKDelta);
                 out.refValue[i] = (KDeltaNbr*in.TcNbr[i] + mpCpdt*TpOld + dmHfg)/alpha;
                 out.refGrad[i] = 0;
@@ -1333,7 +1560,7 @@ inline void thermalPatchCoeffs(
         }
         case ThermalPatchKind::baffle1D:
         {
-            // thermalBaffle1DFvPatchScalarField.C:356-396, qr none: myKDelta = deltaCoeffs kappaEff, the neighbour's T on
+            // thermalBaffle1DFvPatchScalarField.C:356-396: myKDelta = deltaCoeffs kappaEff, the neighbour's T on
             // its patch as it stands (its evaluate this assembly where it comes first, :378-380), the solid's kappa at
             // the walls' mean, KDeltaSolid = kappas/thickness; valueFraction alpha/(alpha + myKDelta), refValue
             // (KDeltaSolid nbrTp + qs/2)/alpha, alpha = KDeltaSolid - qr/Tp. refGrad stays the constructor's 0
@@ -1350,6 +1577,17 @@ inline void thermalPatchCoeffs(
             }
             // CONTROL BRAE_CONTROL_THERMAL_BAFFLE_NO_QS=1: the solid's heat source qs left out of refValue (unit VTP)
             static const bool noQs = std::getenv("BRAE_CONTROL_THERMAL_BAFFLE_NO_QS") != nullptr;
+            // qr (:366-374): qrRelaxation qr_b + (1 - qrRelaxation) qrPrevious, in that order, which becomes qrPrevious;
+            // only while the baffle is active
+            std::vector<scalar> qr = thermalQr(tp, in, false);
+            if (tp.qrName != "none")
+            {
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    qr[i] = tp.qrRelaxation*qr[i] + (1.0 - tp.qrRelaxation)*tp.qrPrevious[i];
+                }
+                tp.qrPrevious = qr;
+            }
             for (std::size_t i = 0; i < n; ++i)
             {
                 const scalar kappaw = thermalKappa(tp, in, i);
@@ -1359,13 +1597,32 @@ inline void thermalPatchCoeffs(
                 const scalar Tm = (Tp + nbrTp)/2.0;
                 const scalar kappas = tp.solidPower ? tp.solidKappa*std::pow(Tm/tp.solidTref, tp.solidN0) : tp.solidKappa;
                 const scalar KDeltaSolid = kappas/tp.thickness[i];
-                const scalar alpha = KDeltaSolid - scalar(0)/Tp;
+                const scalar alpha = KDeltaSolid - qr[i]/Tp;
                 out.valueFraction[i] = alpha/(alpha + myKDelta);
                 out.refValue[i] = (KDeltaSolid*nbrTp + (noQs ? scalar(0) : tp.qs[i])/2.0)/alpha;
                 out.refGrad[i] = 0;
             }
             break;
         }
+    }
+    // externalWallHeatFluxTemperature: valueFraction and refValue lerped from the last update's by relaxation
+    // (:455-456, lerp Scalar.H:326-329), in every mode; the result is the next update's state. CONTROL
+    // BRAE_CONTROL_THERMAL_NO_RELAXATION=1: relaxation taken as 1, the last update's coefficients ignored
+    const bool ewhf = tp.kind == ThermalPatchKind::externalPower
+                   || tp.kind == ThermalPatchKind::externalFlux
+                   || tp.kind == ThermalPatchKind::externalCoefficient;
+    if (ewhf)
+    {
+        static const bool noRelaxation = std::getenv("BRAE_CONTROL_THERMAL_NO_RELAXATION") != nullptr;
+        const scalar t = noRelaxation ? scalar(1) : tp.relaxation;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            out.valueFraction[i] = (scalar(1) - t)*tp.mixedValueFraction[i] + t*out.valueFraction[i];
+            out.refValue[i] = (scalar(1) - t)*tp.mixedRefValue[i] + t*out.refValue[i];
+        }
+        tp.mixedRefValue = out.refValue;
+        tp.mixedRefGrad = out.refGrad;
+        tp.mixedValueFraction = out.valueFraction;
     }
 }
 

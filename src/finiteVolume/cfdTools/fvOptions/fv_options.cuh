@@ -138,6 +138,10 @@ struct FvOptionsData
     // the single-GPU driver throws on a non-empty list so a valid-looking case never runs with wrong physics. The
     // parallel path (readFvOptions is shared) ignores this field, so its behaviour is unchanged.
     std::vector<std::string> unsupported;
+    // the `radiation` sources (fv::radiation, radiation.C:48-88), by name, when the caller takes them (readFvOptions'
+    // takeRadiation): rhoSimpleFoam's driver runs the model of constant/radiationProperties on its energy. Every other
+    // caller leaves them in `unsupported`, as before. They do not count in `count`: the model is not one of these sources
+    std::vector<std::string> radiation;
     bool empty() const { return count == 0; }
 };
 
@@ -223,7 +227,8 @@ inline FvOptionsData readFvOptions(
     const std::map<std::string, std::vector<label>>& zonesIn,
     const std::vector<scalar>& V,
     label nCells,
-    const std::vector<vector>& cellCentres = {})
+    const std::vector<vector>& cellCentres = {},
+    bool takeRadiation = false)
 {
     FvOptionsData fo;
     // Local copy: a cellSet resolved below is adopted into this map under its own name, so every
@@ -274,6 +279,11 @@ inline FvOptionsData readFvOptions(
             const scalar ts = opt.scalarOr("timeStart", -1e300);
             if (ts > -1e299 && ts >= scalar(0))
                 fo.windows.push_back({s.first, ts, opt.scalarOr("duration", 0.0)});
+        }
+        if (type == "radiation" && takeRadiation)
+        {
+            fo.radiation.push_back(s.first);
+            continue;
         }
         if (!isVec && !isSca && !isPor && !isMvf && !isLim && !isAd && !isRot && !isVdc && !isLimT && !isFixT && !isFixS)
         {

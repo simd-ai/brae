@@ -7901,6 +7901,31 @@ struct MaxwellSlipScope
     MaxwellSlipScope& operator=(const MaxwellSlipScope&) = delete;
 };
 
+// THE MARSHAK CONDITIONS ON G, the P1 radiation model's incident radiation: MarshakRadiation and
+// MarshakRadiationFixedTemperature (radiationModels' derivedFvPatchFields). Each recomputes refValue and valueFraction at
+// every update from the patch temperature (or its own Trad), the model's gammaRad and the patch emissivity
+// (MarshakRadiationFvPatchScalarField.C:121-165), which only the P1 model sets (radiationP1_cpp, which claims them while it
+// reads G). The factory refuses them by name everywhere else, where they would hold the values they were built with.
+inline bool& radiationPatchesCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct RadiationPatchScope
+{
+    RadiationPatchScope()
+    {
+        radiationPatchesCarried() = true;
+    }
+    ~RadiationPatchScope()
+    {
+        radiationPatchesCarried() = false;
+    }
+    RadiationPatchScope(const RadiationPatchScope&) = delete;
+    RadiationPatchScope& operator=(const RadiationPatchScope&) = delete;
+};
+
 // externalWallHeatFluxTemperature: a mixed T that does not fix its value (externalWallHeatFluxTemperatureFvPatchScalar
 // Field.H:255-258), so the thermo inverts its T_b from the solved energy (heRhoThermo.C:112-141, hePsiThermo.C the same)
 // where every other mixed T keeps the evaluate of the energy assembly
@@ -7964,7 +7989,7 @@ inline bool isThermalPatchType(const std::string& t)
 {
     return t == "wallHeatTransfer" || t == "externalWallHeatFluxTemperature" || t == "lumpedMassWallTemperature"
         || t == "totalFlowRateAdvectiveDiffusive" || t == "inletOutletTotalTemperature" || t == "totalTemperature"
-        || t == "smoluchowskiJumpT";
+        || t == "smoluchowskiJumpT" || t == "fixedIncidentRadiation";
 }
 
 // THE COUPLED THERMAL CONDITIONS OF UNIT TBAF on T: each samples the other side of a baffle pair at every update of T's
@@ -9803,7 +9828,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the thermal conditions on T (unit U09), built only where a driver recomputes them (thermalPatchesCarried);
         // externalWallHeatFluxTemperature is listed above
         "wallHeatTransfer", "lumpedMassWallTemperature", "totalFlowRateAdvectiveDiffusive", "inletOutletTotalTemperature",
+        "fixedIncidentRadiation",
         "totalTemperature",
+        // the P1 radiation model's conditions on G, built only while the model reads G (radiationPatchesCarried)
+        "MarshakRadiation", "MarshakRadiationFixedTemperature",
         // rhoCentralFoam's own temperature jump (its BCs, librhoCentralFoam), here for rhoSimpleFoam; rhoCentralFoam builds
         // its own (rhoCentralCreateFields_cpp.cu)
         "smoluchowskiJumpT",
@@ -13992,6 +14020,43 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // OpenFOAM's dictionary constructors read (and the thermo is built on) until the first update (they do not evaluate
     // when the value is given). The coefficients they are built with stand only until that update, which replaces every
     // one before anything reads them; the driver sets them again at every update.
+    // fixedIncidentRadiation (fixedIncidentRadiationFvPatchScalarField.C:67-85): a fixedGradient whose gradient the radiation
+    // model's emissivity, qrIncident and kappa give at every update (:145-169). Built as a mixed condition of valueFraction 0,
+    // whose value and snGrad are fixedGradient's, holding its `value` and `gradient` when both are given (:80); without
+    // them OpenFOAM takes the face cells' values and a zero gradient at construction (:80-84), which brae does not
+    if (d.type == "fixedIncidentRadiation")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            if (!thermalPatchesCarried())
+            {
+                throw std::runtime_error(who + "its gradient follows the radiation model at every update of T's patches; "
+                                         "only rhoSimpleFoam's default device path carries it, on T. Refused.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue || !d.hasGradient)
+            {
+                throw std::runtime_error(who + "it gives no `value` and `gradient` pair; OpenFOAM then evaluates it from the "
+                                         "cells at construction (fixedIncidentRadiationFvPatchScalarField.C:80-84), which "
+                                         "brae does not. Give the patch both.");
+            }
+            std::vector<scalar> value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            std::vector<scalar> gradient = d.gradientUniform ? std::vector<scalar>(n, d.gradientUniformValue)
+                                                             : d.gradientValues;
+            if (value.size() != n || gradient.size() != n)
+            {
+                throw std::runtime_error(who + "its value or gradient has the wrong number of entries for " + std::to_string(n)
+                                         + " faces.");
+            }
+            auto mp = std::make_unique<NonFixingMixedPatchField>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                 /*freestream*/ false, value);
+            mp->seedValueFraction(scalar(0));
+            mp->setRefGrad(gradient);
+            mp->setStartValue(value);
+            return mp;
+        }
+    }
     if (d.type == "wallHeatTransfer" || d.type == "externalWallHeatFluxTemperature"
      || d.type == "lumpedMassWallTemperature" || d.type == "totalFlowRateAdvectiveDiffusive"
      || d.type == "inletOutletTotalTemperature" || d.type == "totalTemperature" || d.type == "smoluchowskiJumpT")
@@ -14080,6 +14145,44 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         else
         {
             throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`, a condition of a scalar T.");
+        }
+    }
+    // THE MARSHAK CONDITIONS ON G (radiationPatchesCarried): built as the mixed condition their dictionary constructors
+    // make -- refGrad 0, valueFraction 1 -- holding the value OpenFOAM's constructor leaves: MarshakRadiation's `value`, 0
+    // without one (MarshakRadiationFvPatchScalarField.C:76-89). MarshakRadiationFixedTemperature's value is 4 sigma
+    // Trad^4 (MarshakRadiationFixedTemperatureFvPatchScalarField.C:77-86), which the P1 model sets as it reads Trad.
+    if (d.type == "MarshakRadiation" || d.type == "MarshakRadiationFixedTemperature")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            if (!radiationPatchesCarried())
+            {
+                throw std::runtime_error(who + "OpenFOAM recomputes it at every update of G from the temperature, the P1 "
+                                         "model's gammaRad and the patch emissivity (MarshakRadiationFvPatchScalarField.C:"
+                                         "121-165), and only the P1 radiation model of rhoSimpleFoam carries it, on its G; "
+                                         "this solver or field would hold the values it was built with. Refused.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            std::vector<scalar> value(n, scalar(0));
+            if (d.hasValue && d.type == "MarshakRadiation")
+            {
+                value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+                if (value.size() != n)
+                {
+                    throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
+                                             + std::to_string(n) + " faces.");
+                }
+            }
+            auto mp = std::make_unique<MixedPatchField<scalar>>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                /*freestream*/ false, value);
+            mp->seedValueFraction(scalar(1));
+            mp->setRefGrad(std::vector<scalar>(n, scalar(0)));
+            return mp;
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`, a condition of the scalar G.");
         }
     }
     if (d.type == "compressible::externalWallHeatFluxTemperature")
