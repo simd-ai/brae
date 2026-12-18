@@ -458,9 +458,21 @@ set_tests_properties(pimple_correctphi_static_vs_openfoam PROPERTIES SKIP_RETURN
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # fvc::ddtCorr under backward across a cyclic pair: periodicPlaneChannel as shipped, four steps (Euler's form, then backward's),
-# every entry of p, U and nut against OpenFOAM, a control.
+# every entry of p, U and nut against OpenFOAM within 1e-8 (Arrhenius 6903580: 1.5e-09), a control.
 add_test(NAME pimple_cyclic_backward_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# A backward restart across a cyclic pair with meanVelocityForce's gradient: periodicPlaneChannel restarted from OpenFOAM's 0.4
+# with and without U_0 and phi_0, and from brae's own 0.4, every entry of p, U and nut against OpenFOAM within 1e-8 (Arrhenius
+# 6902320, 6903580: worst 5.4e-10; controls 7.8e-4, 0.39 and 1.6e-5, the refusal by name).
+add_test(NAME pimple_cyclic_backward_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_restart_vs_openfoam.sh)
+set_tests_properties(pimple_cyclic_backward_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# LES/periodicHill/transient at 50 x 40 x 20 restarted from simpleFoam as the tutorial restarts it (SpalartAllmarasIDDES, cyclic
+# both ways, meanVelocityForce, backward): every entry of p, U, nuTilda and nut against OpenFOAM over 10 steps within 1e-7
+# (Arrhenius 6902320, 6903580: worst 2.6e-09; controls 1.0e-2, 7.6e-2 and 1.2e-6, the refusal by name).
+add_test(NAME pimple_periodic_hill_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_periodic_hill_vs_openfoam.sh)
+set_tests_properties(pimple_periodic_hill_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 # fvc::ddtCorr across a rotational cyclic under Euler, backward and CrankNicolson 0.9 and 1 (0.9 restarted both ways): a 30-degree
 # annular sector with a swirl, six steps, every entry of U, p and phi against OpenFOAM within 8e-12 (CrankNicolson 9e-12), premises
