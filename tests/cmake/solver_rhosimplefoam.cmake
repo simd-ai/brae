@@ -930,6 +930,13 @@ set_tests_properties(rho_run_to_run_identity PROPERTIES SKIP_RETURN_CODE 77 LABE
 add_test(NAME rho_nonfinite_refusal
          COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_nonfinite_refusal.sh)
 set_tests_properties(rho_nonfinite_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# Radiation with a GAMG entry on U, the energy or the turbulence is refused by name (brae runs that entry as PBiCGStab
+# with a diagonal preconditioner, which with radiation diverges where OpenFOAM's GAMG converges); the fixture as built
+# runs. The user's decision of 2026-12-18.
+add_test(NAME rho_radiation_gamg_refusal
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_radiation_gamg_refusal.sh)
+set_tests_properties(rho_radiation_gamg_refusal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+                     ENVIRONMENT "BUILD=${CMAKE_BINARY_DIR}")
 
 # FP-2 policy: a relaxed `preconditioner DILU` entry on k, omega/epsilon and the energy field takes the
 # Neumann series on the CUDA arm, announced, with BRAE_DILU_KE/HE=1 keeping DILU; held against OpenFOAM

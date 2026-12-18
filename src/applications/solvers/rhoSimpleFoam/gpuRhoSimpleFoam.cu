@@ -1076,7 +1076,16 @@ int main(int argc, char** argv)
         // fvSolution -> ctl, through the SHARED reader. This driver previously read only tolP/tolU/tolKE
         // by hand and silently dropped relTol{P,U,KE}, consistent (SIMPLEC), nNonOrthogonalCorrectors,
         // the smoothSolver selection and the perf knobs -- see linear_solver_setup.cuh.
-        readLinearSolverControls(fvSolution, second, ctl);
+        // A TRANSONIC pressure is solved by Jacobi-preconditioned BiCGStab (device_simple_foam.cu, the transonic
+        // branch of the pressure solve: the matrix is not symmetric), so the notice names that, not the PCG with
+        // GAMG the symmetric pressure runs. It used to name PCG/GAMG on squareBend, which brae does not run there.
+        SolverRunsAs runsAs;
+        if (rc.transonic)
+        {
+            runsAs.pSolver = "PBiCGStab";
+            runsAs.pPrecon = "diagonal";
+        }
+        readLinearSolverControls(fvSolution, second, ctl, "SIMPLE", "", runsAs);
         const EnergySolverControls eSolve = readEnergySolverControls(fvSolution, tc.internalEnergy);
 
         TurbulenceFields tf;
@@ -1632,6 +1641,33 @@ int main(int argc, char** argv)
                 // `useImplicit true` on G: the Marshak conditions never read it (refuseUseImplicit); a fixedValue or
                 // zeroGradient G patch does, and P1's G solve would assemble it (fvScalarMatrix.C:189-214)
                 refuseUseImplicit(Gfd, "G", "brae rhoSimpleFoam");
+                // RADIATION WITH A GAMG ENTRY ON U, THE ENERGY OR THE TURBULENCE IS REFUSED. brae runs such an entry
+                // as PBiCGStab with a diagonal preconditioner (readLinearSolverControls' notice), and with radiation
+                // that substitution is not a reliable stand-in for GAMG. MEASURED on squareBend with P1 and qr-coupled
+                // walls, the case's own tolerances: OpenFOAM v2412 with GAMG converges (50 iterations), and so does
+                // OpenFOAM with brae's transonic pressure form (PBiCGStab, diagonal) when U/e/k/epsilon keep GAMG;
+                // OpenFOAM itself with U/e/k/epsilon on PBiCGStab diagonal fails at iteration 17, and brae diverges
+                // the same way. With every solve tight the two codes agree to 2.6e-6, so the equations are not
+                // the cause. The stock squareBend, without radiation, keeps the substitution: it converges to
+                // OpenFOAM's answer (transonic_vs_openfoam). The user's decision of 2026-12-18: refuse what is not
+                // reliable.
+                {
+                    const FoamDict* sv = fvSolution.subDict("solvers");
+                    const std::vector<std::string> fields = {"U", tc.internalEnergy ? "e" : "h", "k", second};
+                    for (const std::string& f : fields)
+                    {
+                        const FoamDict* sf = sv ? sv->subDict(f) : nullptr;
+                        if (sf && sf->wordOr("solver", "") == "GAMG")
+                        {
+                            throw std::runtime_error(
+                                "brae rhoSimpleFoam: system/fvSolution solves " + f + " with GAMG, and the case "
+                                "runs radiation (P1). brae runs a GAMG entry on " + f + " as PBiCGStab with a "
+                                "diagonal preconditioner, and with radiation that substitution diverges where "
+                                "OpenFOAM's GAMG converges (OpenFOAM itself fails the same way with it). Name a "
+                                "solver brae carries for " + f + ": PBiCGStab, or smoothSolver.");
+                        }
+                    }
+                }
                 solver.enableRadiation(radHost, Gfd, m, fvp);
                 radiationOn = true;
                 std::printf("  radiation: fvOption '%s', P1 (solverFreq %d), G by PCG/DIC on the device\n",
