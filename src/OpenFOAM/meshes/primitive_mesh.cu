@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <regex>
+#include <sstream>
 #include <cctype>
 
 namespace brae {
@@ -68,7 +70,8 @@ static double amiScalar(
 // it passes. CONTROL BRAE_CONTROL_AMI_KEYS_SKIPPED=1: every key skipped, as before.
 static void refuseUnhonouredAmiKeys(
     const PatchInfo& pi,
-    const AmiKeys& keys)
+    const AmiKeys& keys,
+    bool staticMesh)
 {
     static const bool skipped = std::getenv("BRAE_CONTROL_AMI_KEYS_SKIPPED") != nullptr;
     if (skipped) return;
@@ -99,7 +102,10 @@ static void refuseUnhonouredAmiKeys(
         {
             // a cyclicACMI and a cyclicPeriodicAMI set it false whatever the entry says (cyclicACMIPolyPatch.C:641,
             // cyclicPeriodicAMIPolyPatch.C:587), which brae's do too (ami_interface.cuh); on a cyclicAMI false divides
-            // each face's weights by its area instead of by their sum (AMIInterpolation.C:178-206)
+            // each face's weights by its area instead of by their sum (AMIInterpolation.C:178-206). TRIED 2026-12-18:
+            // carried into brae's port of the walk with the rows left overlap/|Sf|, brae was 1.2e-02 (simpleFoam) and
+            // 2.1e-04 (rhoCentralFoam) off OpenFOAM with the key on tests/bc_rows/rows_ami.py's shifted cut (Arrhenius
+            // 6898114), so it stays refused
             if (pi.type == "cyclicAMI" && !amiSwitch(pi, key, v))
             {
                 refuse(kv, "a cyclicAMI then divides each face's weights by the face's area, not by their sum "
@@ -155,10 +161,13 @@ static void refuseUnhonouredAmiKeys(
         }
         else if (key == "restartUncoveredSourceFace")
         {
-            if (!amiSwitch(pi, key, v))
+            // carried (PatchInfo::amiRestartUncovered) where brae's weights are OpenFOAM's own walk (ami_interface.cuh, an
+            // untransformed or translational cyclicAMI): false leaves a face the front covered under 95% as it is
+            // (faceAreaWeightAMI.C:687)
+            if (!amiSwitch(pi, key, v) && (pi.type != "cyclicAMI" || pi.transform == "rotational"))
             {
                 refuse(kv, "OpenFOAM then leaves a face its advancing front covered in part as it is "
-                           "(faceAreaWeightAMI.C:599); brae searches such a face again, as the default does.");
+                           "(faceAreaWeightAMI.C:687); this pair's weights are not built by brae's port of that walk.");
             }
         }
         else if (key == "surface")
@@ -177,18 +186,52 @@ static void refuseUnhonouredAmiKeys(
         }
         else if (key == "createAMIFaces")
         {
-            if (amiSwitch(pi, key, v))
+            // the faces are made by a topology change (cyclicAMIPolyPatch::setTopology, called only by
+            // dynamicMotionSolverFvMeshAMI.C:202; setAMIFaces only when the mesh is topoChanging,
+            // cyclicAMIPolyPatch.C:577). On a static mesh none is made and the AMI is the patch's own (srcFaceIDs_ empty,
+            // cyclicAMIPolyPatch.C:401-411): OpenFOAM with it against without, 0 on every solver (Arrhenius 6892223)
+            if (amiSwitch(pi, key, v) && !staticMesh)
             {
-                refuse(kv, "the pair's faces are made by a topology change of the mesh "
-                           "(cyclicAMIPolyPatchTopologyChange.C), which brae does not make.");
+                refuse(kv, "on a moving mesh the pair's faces are made by a topology change of the mesh "
+                           "(cyclicAMIPolyPatchTopologyChange.C, dynamicMotionSolverFvMeshAMI), which brae does not make.");
             }
         }
     }
     const std::pair<std::string, std::string>* decides = reverseTarget ? reverseTarget : flipNormals;
     if (decides && amiSwitch(pi, decides->first, decides->second))
     {
-        refuse(*decides, "the AMI then reverses its target patch (AMIInterpolation.C:563).");
+        // OpenFOAM itself does not run it on a pair whose sides face each other, as a cyclicAMI's do: with it, every
+        // solver's run failed or went to a non-finite field on tests/bc_rows/rows_ami.py's shifted cut (Arrhenius 6892223)
+        refuse(*decides, "the AMI then reverses its target patch (AMIInterpolation.C:563), so the two sides face the "
+                         "same way; OpenFOAM's own run of such a pair fails.");
     }
+}
+
+// THE CASE'S MESH DOES NOT MOVE: no dynamicMeshDict beside the mesh's constant directory (constant/, or constant/<region>/
+// for a region's mesh), or one whose dynamicFvMesh is staticFvMesh (dynamicFvMeshNew.C reads that entry; staticFvMesh is
+// the type whose update() does nothing). A mesh read from a time directory looks in the case's constant/.
+static bool staticMeshCase(
+    const std::string& polyMeshDir)
+{
+    namespace fs = std::filesystem;
+    const fs::path meshParent = fs::path(polyMeshDir).lexically_normal().parent_path();
+    fs::path dict = meshParent / "dynamicMeshDict";
+    const bool underConstant = meshParent.filename() == "constant" || meshParent.parent_path().filename() == "constant";
+    if (!underConstant)
+    {
+        dict = meshParent.parent_path() / "constant" / "dynamicMeshDict";
+    }
+    std::ifstream in(dict);
+    if (!in)
+    {
+        return true;
+    }
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const std::string text = buffer.str();
+    static const std::regex entry("(^|\\n)\\s*dynamicFvMesh\\s+([A-Za-z0-9_]+)\\s*;");
+    std::smatch m;
+    return std::regex_search(text, m, entry) && m[2].str() == "staticFvMesh";
 }
 
 namespace {
@@ -948,8 +991,12 @@ void PrimitiveMesh::readBoundary(const std::string& dir)
                     pi.rotationAngle = amiScalar(pi, kv.first, kv.second);
                     pi.rotationAngleDefined = true;
                 }
+                if (kv.first == "restartUncoveredSourceFace")
+                {
+                    pi.amiRestartUncovered = amiSwitch(pi, kv.first, kv.second);
+                }
             }
-            refuseUnhonouredAmiKeys(pi, amiKeys);
+            refuseUnhonouredAmiKeys(pi, amiKeys, staticMeshCase(dir));
         }
         // `scale` makes the interface's open area a prescribed function of time (TJunctionSwitching
         // closes a branch with it). Only the forms brae evaluates are accepted; anything else is

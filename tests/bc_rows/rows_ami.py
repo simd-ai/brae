@@ -39,6 +39,16 @@ into the boundary file (the alias partialFaceAreaWeightAMI, flipNormals true ove
 createAMIFaces sizes without it, a rotationAngle on an untransformed pair, an empty surface) and gates brae against
 OpenFOAM on it, the wrong form AMIMethod nearestFaceAMI.
 
+TWO KEYS ARE NOW CARRIED where brae's weights are its port of OpenFOAM's walk (an untransformed or translational
+cyclicAMI, ami_interface.cuh), and their arms here are GATE arms against OpenFOAM with the key: restartUncoveredSourceFace
+false (no search again of a face the front left under 95% covered, faceAreaWeightAMI.C:687) and createAMIFaces true on a
+static mesh (no topology change is made, cyclicAMIPolyPatch.C:401-411, 577; refused on a moving one). Neither moves
+OpenFOAM on this cut (Arrhenius 6892223); their wrong form is the control arm's, AMIMethod nearestFaceAMI. MEASURED
+(Arrhenius 6898114), simpleFoam / pimpleFoam / rhoSimpleFoam / rhoCentralFoam, both within 1e-08 (6.8e-12 at most).
+requireMatch false stays refused: carried with the rows left overlap/|Sf| it was 1.2e-02 (simpleFoam) and 2.1e-04
+(rhoCentralFoam) off OpenFOAM (6898114), and OpenFOAM's rhoSimpleFoam does not run it. reverseTarget and flipNormals
+stay refused: OpenFOAM's own run of the pair fails. interFoam's own check still refuses both carried keys.
+
 THE MESH. rows_coupled's cut (the channel cut at x = 1 into blocks of 16 and 12 cells across, the cut an untransformed
 cyclicAMI pair, the flow crossing it from inlet to outlet), the upstream block raised by half its cell height (SHIFT),
 so the pair's two end faces are covered in part: ami_a's top face half, ami_b's bottom face 0.625. Every face keeps an
@@ -108,6 +118,20 @@ def refusal(base, name, keys, patch='ami_a', typ='cyclicAMI', arm=None, edit=Non
     return arm
 
 
+def carried(base, name, keys, wrong_keys):
+    """a GATE arm for a key brae now carries: `keys` set on both halves of the pair after meshing, brae against OpenFOAM
+    with them; the wrong form `wrong_keys` (None: AMIMethod nearestFaceAMI, the control arm's, for a key that does not
+    move OpenFOAM on this static flat cut)"""
+    arm = rows.arm(name, 'U', 'ami_a', values(base), [])
+    arm['system'] = {'blockMeshDict': cut_mesh('')}
+    arm['boundary_edit'] = set_keys(('ami_a', 'ami_b'), keys)
+    if wrong_keys is None:
+        arm['wrong_system'] = {'blockMeshDict': cut_mesh('AMIMethod nearestFaceAMI')}
+    else:
+        arm['wrong_boundary_edit'] = set_keys(('ami_a', 'ami_b'), wrong_keys)
+    return arm
+
+
 # every key at its default, as a case may write it (the control arm): each passes the reader and changes nothing
 DEFAULTS = (
     ('AMIMethod', 'partialFaceAreaWeightAMI'),
@@ -146,15 +170,14 @@ def b_ami_keys(fx, base):
         refusal(base, 'minCosAngle', (('minCosAngle', '0.5'),)),
         refusal(base, 'triMode', (('triMode', 'fan'),)),
         refusal(base, 'areaNormalisationMode', (('areaNormalisationMode', 'mag'),)),
-        refusal(base, 'restartUncoveredSourceFace', (('restartUncoveredSourceFace', 'false'),)),
+        carried(base, 'restartUncoveredSourceFace', (('restartUncoveredSourceFace', 'false'),), None),
         refusal(base, 'surface', (('surface', '{ type searchableCylinder; point1 (0.5 0.25 -1); point2 (0.5 0.25 1); '
                                               'radius 0.5; }'),)),
-        refusal(base, 'createAMIFaces', (('createAMIFaces', 'true'), ('srcSize', '16'), ('tgtSize', '12'))),
+        # the sizes first so that createAMIFaces, put in last, leads the entry (set_keys puts a new key first)
+        carried(base, 'createAMIFaces', (('srcSize', '16'), ('tgtSize', '12'), ('createAMIFaces', 'true')), None),
     ]
     # the surface refused by its type
     arms[10]['refused'] = r"AMI patch 'ami_a' \(cyclicAMI\) sets `surface searchableCylinder`"
-    # createAMIFaces is the key refused, its sizes beside it
-    arms[11]['refused'] = r"AMI patch 'ami_a' \(cyclicAMI\) sets `createAMIFaces true`"
     # (a rotational pair's rotationAngle is honoured: the row cyclicAMI-rotational gates it)
     # the other AMI pairs: a cyclicACMI's method, a cyclicPeriodicAMI's low-weight correction
     built = rows_coupled.b_cyclic_acmi(fx, base)
@@ -166,6 +189,11 @@ def b_ami_keys(fx, base):
     arms.append(refusal(base, 'cyclicPeriodicAMI_lowWeightCorrection', (('lowWeightCorrection', '0.2'),),
                         typ='cyclicPeriodicAMI', arm=per))
     if fx['fluid'] == 'twoPhase':
+        # interFoam's own check of the entry (cyclic_ami_cpp.cu) refuses the two keys the mesh reader now carries
+        arms[9] = refusal(base, 'restartUncoveredSourceFace', (('restartUncoveredSourceFace', 'false'),))
+        arms[9]['refused'] = r"brae cyclicAMI: patch `ami_a` sets `restartUncoveredSourceFace false`"
+        arms[11] = refusal(base, 'createAMIFaces', (('srcSize', '16'), ('tgtSize', '12'), ('createAMIFaces', 'true')))
+        arms[11]['refused'] = r"brae cyclicAMI: patch `ami_a` sets `createAMIFaces true`"
         for a in arms:
             a['internal'] = {'U': 'uniform (0 0 0)'}
         return arms, {'set_box': (-1, -1, 1.0, 0.6 * fixtures.H)}

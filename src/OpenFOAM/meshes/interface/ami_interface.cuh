@@ -1189,8 +1189,14 @@ inline std::vector<AMIInterface> buildAMIInterfaces(
                     }
                     nbrPoints = &shifted;
                 }
+                // the owner's restartUncoveredSourceFace (PatchInfo), as OpenFOAM's neighbour reads its owner's AMI
                 w = portedByOwner.emplace(own, cpu::ami::faceAreaWeight(portedPatch(fvp[own], &m.points()),
-                                                                         portedPatch(fvp[nbr], nbrPoints))).first;
+                                                                         portedPatch(fvp[nbr], nbrPoints),
+                                                                         nullptr,
+                                                                         nullptr,
+                                                                         false,
+                                                                         true,
+                                                                         pinfo[own].amiRestartUncovered)).first;
             }
             const bool isOwner = ai.patch == own;
             const auto& addr = isOwner ? w->second.srcAddress : w->second.tgtAddress;

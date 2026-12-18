@@ -90,13 +90,16 @@ vector faceAreaNormal(
 // `requireMatch`: AMIInterpolation's (AMIInterpolation.C:562, default true; a cyclicPeriodicAMI sets it false,
 // cyclicPeriodicAMIPolyPatch.C:321). False: a source face the walk cannot reach is left uncovered rather than refused, and
 // each row is its overlaps over the face's area, not over their sum. lowWeightCorrection is not ported.
+// `restartUncoveredSourceFace`: faceAreaWeightAMI's (faceAreaWeightAMI.C:597-600, default true); false leaves a face the
+// advancing front covered under 95% as it is (faceAreaWeightAMI.C:687)
 Weights faceAreaWeight(
     const Patch& src,
     const Patch& tgt,
     PatchTopology* srcKept = nullptr,
     PatchTopology* tgtKept = nullptr,
     bool reverseTarget = false,
-    bool requireMatch = true);
+    bool requireMatch = true,
+    bool restartUncoveredSourceFace = true);
 
 } // namespace ami
 } // namespace cpu

@@ -45,6 +45,9 @@ struct PatchInfo
     // rotational pair only); rotationAngleDefined says it was given, and the transform is then built from it
     scalar      rotationAngle = 0;
     bool        rotationAngleDefined = false;
+    // faceAreaWeightAMI's restartUncoveredSourceFace (faceAreaWeightAMI.C:597-600, default true): false leaves a face
+    // the advancing front covered under 95% as it is (faceAreaWeightAMI.C:687)
+    bool        amiRestartUncovered = true;
     // cyclicAMI translational: the dictionary's separationVector (cyclicAMIPolyPatch.C:733-735 reads it, MUST_READ), which
     // transformPosition subtracts from the neighbour's points; hasSeparationVector says it was given
     vector      separationVector{0, 0, 0};
