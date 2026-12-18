@@ -225,21 +225,9 @@ inline void selectNutWall(
                                               : (atmNutUBoundNut(pb.hasAtmBoundNut, pb.atmBoundNut, pb.name) ? 1 : 0);
                         nutWall = atmNut ? NutWall::AtmNut : NutWall::AtmNutU;
                     }
-                    const bool same = wallFnSeen != pb.type
-                                   || (nutLaw->Cmu25 == law.Cmu25 && nutLaw->kappa == law.kappa && nutLaw->E == law.E
-                                       && nutLaw->roughnessHeight == law.roughnessHeight
-                                       && nutLaw->roughnessConstant == law.roughnessConstant
-                                       && nutLaw->roughnessFactor == law.roughnessFactor
-                                       && nutLaw->maxIter == law.maxIter && nutLaw->tolerance == law.tolerance
-                                       && nutLaw->z0 == law.z0 && nutLaw->z0Min == law.z0Min
-                                       && nutLaw->boundNut == law.boundNut);
-                    if (!same)
-                    {
-                        throw std::runtime_error(
-                            "brae: 0/nut carries " + pb.type + " on more than one wall patch with different entries ('"
-                            + pb.name + "' differs). This driver applies ONE wall law to every wall; OpenFOAM honours "
-                            "each patch's own. Refusing rather than run one patch's entries on another.");
-                    }
+                    // a second wall with its own entries runs its own: DeviceSimpleSolver hands every boundary face its
+                    // patch's law (nutLawFace_, nutWallLawCaseOf), where this refused any difference between two walls.
+                    // nutLaw keeps the last wall's, for BRAE_CONTROL_WALL_COEFFS_MODEL=1 (one law on every wall)
                     *nutLaw = law;
                     printf("  nut wall function: %s (velocity-based, honoured on %s per the BC)\n",
                            pb.type.c_str(),
@@ -247,10 +235,12 @@ inline void selectNutWall(
                 }
                 else if (pb.type == "nutUSpaldingWallFunction") { nutWall = NutWall::Spalding; }
                 // nutUBlendedWallFunction's exponent is the patch's `n`, 4 by default (nutUBlendedWallFunctionFvPatchScalarField.C:
-                // 173); this driver's blendedNutValue takes 4, so another is refused rather than run as 4
+                // 173): DeviceSimpleSolver hands each face its patch's own (NutWallFaceCoeffs::blendedN), where this refused
+                // any n but 4. The refusal stays for a driver that does not carry the per-face list (nutLaw null: the
+                // drivers that hand none in run 4 on every face)
                 else if (pb.type == "nutUBlendedWallFunction")
                 {
-                    if (pb.hasWfBlendN && pb.wfBlendN != scalar(4))
+                    if (!nutLaw && pb.hasWfBlendN && pb.wfBlendN != scalar(4))
                     {
                         throw std::runtime_error(
                             "brae: nut patch '" + pb.name + "' is nutUBlendedWallFunction with n " + std::to_string(pb.wfBlendN)
@@ -495,9 +485,49 @@ inline void readLaminarModel(
 // way is how a coefficient ends up honoured on one path and defaulted on another: simpleFoamV2 read
 // `realizableKECoeffs` and never read this one at all, so a case naming `Cmu 0.12` ran 0.09 under its
 // own name. Returns the dict (or null) so a caller can say whether it came from the case.
+//
+// THE k-epsilon FAMILY'S DICTIONARY, as RASModel.C:72 finds it: coeffDict_ = RAS.optionalSubDict(type() + "Coeffs"), the
+// sub-dictionary when there is one, else RAS{} itself. brae took the sub-dictionary only, so coefficients written flat in
+// RAS{} ran at the defaults. CONTROL BRAE_CONTROL_RAS_COEFFS_SUBDICT_ONLY=1: the sub-dictionary or nothing, as before --
+// deliberately wrong. See tests/bc_rows/rows_wfcoeff.py
+inline const FoamDict* rasCoeffDict(const FoamDict* ras, const std::string& model)
+{
+    if (!ras)
+    {
+        return nullptr;
+    }
+    static const bool subDictOnly = std::getenv("BRAE_CONTROL_RAS_COEFFS_SUBDICT_ONLY") != nullptr;
+    if (subDictOnly)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("  *** CONTROL MODE: the k-epsilon models read their coefficients from <model>Coeffs only, not "
+                        "from RAS{} without one. This run is deliberately wrong. ***\n");
+        }
+        return ras->subDict(model + "Coeffs");
+    }
+    return ras->optionalSubDict(model + "Coeffs");
+}
+
+// kappa and E are not the model's: kEpsilon reads Cmu C1 C2 C3 sigmak sigmaEps alone (kEpsilon.C:104-155), and its wall
+// functions take their own patch's kappa and E (wallFunctionCoefficients.C:73-78). brae read both here and ran them at every
+// wall; a kappa or an E in this dictionary is dead text in OpenFOAM. CONTROL BRAE_CONTROL_WALL_COEFFS_MODEL=1: read and run
+// at the walls, as before -- deliberately wrong
+inline void readWallKappaEFromModel(const FoamDict* d, scalar& kappa, scalar& E)
+{
+    static const bool modelWide = std::getenv("BRAE_CONTROL_WALL_COEFFS_MODEL") != nullptr;
+    if (modelWide && d)
+    {
+        kappa = d->scalarOr("kappa", kappa);
+        E = d->scalarOr("E", E);
+    }
+}
+
 inline const FoamDict* readKEpsilonCoeffsDict(const FoamDict* ras, KEpsilonCoeffs& c)
 {
-    const FoamDict* kec = ras ? ras->subDict("kEpsilonCoeffs") : nullptr;
+    const FoamDict* kec = rasCoeffDict(ras, "kEpsilon");
     if (!kec) return nullptr;
     c.Cmu      = kec->scalarOr("Cmu",      c.Cmu);
     c.C1       = kec->scalarOr("C1",       c.C1);
@@ -505,8 +535,7 @@ inline const FoamDict* readKEpsilonCoeffsDict(const FoamDict* ras, KEpsilonCoeff
     c.C3       = kec->scalarOr("C3",       c.C3);
     c.sigmaK   = kec->scalarOr("sigmak",   c.sigmaK);
     c.sigmaEps = kec->scalarOr("sigmaEps", c.sigmaEps);
-    c.kappa    = kec->scalarOr("kappa",    c.kappa);
-    c.E        = kec->scalarOr("E",        c.E);
+    readWallKappaEFromModel(kec, c.kappa, c.E);
     return kec;
 }
 
@@ -865,7 +894,7 @@ inline void readTurbulenceModel(
                         static const bool desAsDdes = std::getenv("BRAE_CONTROL_DES_AS_DDES") != nullptr;
                         KOmegaSSTCoeffs& c = ctl.ksstCoeffs;
                         const KOmegaSSTCoeffs def;
-                        c.desKappa = c.kappa;   // readKOmegaSSTCoeffs above read the model dictionary's kappa
+                        // c.desKappa: readKOmegaSSTCoeffs above read the model dictionary's kappa into it
                         c.Cd1 = sdc->scalarOr("Cd1", def.Cd1);
                         c.Cd2 = sdc->scalarOr("Cd2", def.Cd2);
                         c.desShielded = (model == "kOmegaSSTDDES") || desAsDdes;
@@ -873,6 +902,8 @@ inline void readTurbulenceModel(
                         {
                             c.CDESkom = c.CDES1;
                             c.CDESkeps = c.CDES2;
+                            c.kappa = c.desKappa;
+                            c.E = sdc->scalarOr("E", def.E);
                         }
                         else
                         {
@@ -977,7 +1008,7 @@ inline void readTurbulenceModel(
             }
             else
             {
-                // k-eps coefficients: RAS.kEpsilonCoeffs (kappa/E wall-function coeffs accepted if present).
+                // k-eps coefficients from the model's coeffDict_ (rasCoeffDict); kappa and E stay the wall functions' own.
                 KEpsilonCoeffs& c = ctl.keCoeffs;
                 if (rke)   // realizableKE: variable Cmu + strain production; OF defaults A0=4, C2=1.9, sigmak=1, sigmaEps=1.2
                 {
@@ -986,14 +1017,15 @@ inline void readTurbulenceModel(
                     c.C2 = 1.9;
                     c.sigmaK = 1.0;
                     c.sigmaEps = 1.2;
-                    if (const FoamDict* rkc = ras ? ras->subDict("realizableKECoeffs") : nullptr)
+                    // realizableKE.C:151-182: A0 C2 sigmak sigmaEps from coeffDict_ (rasCoeffDict); no kappa, no E
+                    if (const FoamDict* rkc = rasCoeffDict(ras, "realizableKE"))
                     {
                         c.A0 = rkc->scalarOr("A0", c.A0);
                         c.C2 = rkc->scalarOr("C2", c.C2);
                         c.sigmaK = rkc->scalarOr("sigmak", c.sigmaK);
                         c.sigmaEps = rkc->scalarOr("sigmaEps", c.sigmaEps);
-                        c.kappa = rkc->scalarOr("kappa", c.kappa);
-                        c.E = rkc->scalarOr("E", c.E);
+                        readWallKappaEFromModel(rkc, c.kappa, c.E);
+                        ctl.realizableDictCmu = rkc->scalarOr("Cmu", scalar(-1));
                     }
                     std::printf("  realizableKECoeffs: A0=%.4g C2=%.4g sigmak=%.4g sigmaEps=%.4g kappa=%.4g E=%.4g (variable Cmu)\n",
                                 c.A0, c.C2, c.sigmaK, c.sigmaEps, c.kappa, c.E);
@@ -1007,10 +1039,22 @@ inline void readTurbulenceModel(
                     c.Cmu = 0.0845;
                     c.C1 = 1.42;
                     c.C2 = 1.68;
-                    c.C3 = -0.33;
+                    // C3 0, OpenFOAM v2412's default (RNGkEpsilon.C:129-137, getOrAddToDict "C3" 0). It was -0.33: C3 multiplies
+                    // divU in epsilon's SuSp (:287), zero on an incompressible flow, so simpleFoam and pimpleFoam never saw it;
+                    // rhoSimpleFoam's RNG rows were 6.6e-05 from OpenFOAM at the defaults (tests/bc_rows/rows_wfcoeff.py).
+                    // CONTROL BRAE_CONTROL_RNG_C3_DEFAULT=1: -0.33, as before. Deliberately wrong
+                    static const bool rngC3Old = std::getenv("BRAE_CONTROL_RNG_C3_DEFAULT") != nullptr;
+                    c.C3 = rngC3Old ? scalar(-0.33) : scalar(0);
+                    if (rngC3Old)
+                    {
+                        std::printf("  *** CONTROL MODE: RNGkEpsilon's C3 defaults to -0.33, not OpenFOAM's 0. This run is "
+                                    "deliberately wrong. ***\n");
+                    }
                     c.sigmaK = 0.71942;
                     c.sigmaEps = 0.71942;
-                    if (const FoamDict* rgc = ras ? ras->subDict("RNGkEpsilonCoeffs") : nullptr)
+                    // RNGkEpsilon.C:104-171: Cmu C1 C2 C3 sigmak sigmaEps eta0 beta from coeffDict_ (rasCoeffDict); no kappa,
+                    // no E
+                    if (const FoamDict* rgc = rasCoeffDict(ras, "RNGkEpsilon"))
                     {
                         c.Cmu = rgc->scalarOr("Cmu", c.Cmu);
                         c.C1 = rgc->scalarOr("C1", c.C1);
@@ -1020,8 +1064,7 @@ inline void readTurbulenceModel(
                         c.sigmaEps = rgc->scalarOr("sigmaEps", c.sigmaEps);
                         c.eta0 = rgc->scalarOr("eta0", c.eta0);
                         c.beta = rgc->scalarOr("beta", c.beta);
-                        c.kappa = rgc->scalarOr("kappa", c.kappa);
-                        c.E = rgc->scalarOr("E", c.E);
+                        readWallKappaEFromModel(rgc, c.kappa, c.E);
                     }
                     std::printf("  RNGkEpsilonCoeffs: Cmu=%.4g C1=%.4g C2=%.4g C3=%.4g sigmak=%.5g sigmaEps=%.5g "
                                 "eta0=%.4g beta=%.4g kappa=%.4g E=%.4g\n",
@@ -1105,6 +1148,17 @@ inline void readUPlusTable(
     table.dx = d.scalarOr("dx", 1);
     table.log10 = d.switchOr("log10", false) ? 1 : 0;
     table.bound = d.switchOr("bound", false) ? 1 : 0;
+    // CONTROL BRAE_CONTROL_UPLUS_TABLE_BOUND=1: the table is clamped inside its range (bound 2, uPlusTableValue) where
+    // OpenFOAM stops outside it (uniformInterpolationTable.C:150-170), so brae runs on past the stop. `bound true` itself
+    // would not do: its clamp rounds back to xMax, which brae refuses (measured on the outOfTable rows, Arrhenius 6892032).
+    // Deliberately wrong
+    static const bool boundControl = std::getenv("BRAE_CONTROL_UPLUS_TABLE_BOUND") != nullptr;
+    if (boundControl && !table.bound)
+    {
+        std::printf("  *** CONTROL MODE: the uPlusTable %s is clamped inside its range where OpenFOAM stops outside it. "
+                    "This run is deliberately wrong. ***\n", name.c_str());
+        table.bound = 2;
+    }
     table.n = static_cast<int>(data.size());
     if (table.n < 2)
     {
@@ -1159,6 +1213,15 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
         refuseFrozenExpressionBC(fd, nm, frozenGuardDriver ? frozenGuardDriver : "this solver's device path");
     };
     TurbulentInletMasks masks;
+    // EVERY WALL FUNCTION'S OWN Cmu, kappa and E are applied per patch on this path, as OpenFOAM applies them:
+    // epsilon's and omega's per wall face (fillEpsilonWallCoeffs), nut's per boundary face (DeviceSimpleSolver's
+    // NutWallFaceCoeffs), kLowRe's, nutkRough's and alphatJayatilleke's per patch, and the velocity laws' (nutURough, atmNut,
+    // atmNutU) as one law for every wall with two different ones refused by name (selectNutWall). So the reader no longer
+    // announces them as unhonoured
+    if (ctl.turbulent)
+    {
+        brae::perPatchWallCoeffsHonoured() = true;
+    }
         // Wall-function fidelity guard -- fail loud on a nut/epsilon/omega wall-function BC placed on a patch NOT typed
         // 'wall': brae gates the near-wall model on the geometric patch type, so the wall function would be SILENTLY
         // inert. The entry resolves to its patches through the SAME machinery buildField uses
@@ -1381,12 +1444,17 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             // the wall-function patches above, and OpenFOAM applies them to wall-type patches only as it does the base
             // classes (a non-wall patch is refused by guardWallFn)
             ctl.atmWallZ0.clear();
+            ctl.atmWallZ0Time.clear();
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
             {
                 const std::vector<scalar>* z0 = eps.boundary[pi]->atmWallZ0();
                 if (!z0)
                 {
                     continue;
+                }
+                if (const Function1* z0t = eps.boundary[pi]->atmZ0Time())
+                {
+                    ctl.atmWallZ0Time.emplace_back(pi, *z0t);
                 }
                 if (ctl.atmWallZ0.empty())
                 {
@@ -1400,6 +1468,32 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             ctl.epsWallCmu.clear();
             ctl.epsWallKappa.clear();
             ctl.epsWallE.clear();
+            ctl.omegaWallBeta1.clear();
+            // ...and each omegaWallFunction / atmOmegaWallFunction patch's own Cmu, kappa, E and beta1 (omegaWallFunction
+            // FvPatchScalarField.C:191-193, :408; atmOmegaWallFunctionFvPatchScalarField.C:58-60 through that base): the omega
+            // kernel took the model's (kappa and E from kOmegaSSTCoeffs, which OpenFOAM never reads there, Cmu 0.09, the
+            // model's beta1) on every wall, announced for the three and silent for beta1. See tests/bc_rows/rows_wfcoeff.py
+            if (secondName == "omega")
+            {
+                const WallFunctionCoeffs def;
+                ctl.epsWallCmu.assign(fvp.size(), def.Cmu);
+                ctl.epsWallKappa.assign(fvp.size(), def.kappa);
+                ctl.epsWallE.assign(fvp.size(), def.E);
+                ctl.omegaWallBeta1.assign(fvp.size(), def.beta1);
+                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+                {
+                    const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
+                    if (!pb || (pb->type != "omegaWallFunction" && pb->type != "atmOmegaWallFunction"))
+                    {
+                        continue;
+                    }
+                    const WallFunctionCoeffs& wc = eps.boundary[pi]->wallCoeffs();
+                    ctl.epsWallCmu[pi] = wc.Cmu;
+                    ctl.epsWallKappa[pi] = wc.kappa;
+                    ctl.epsWallE[pi] = wc.E;
+                    ctl.omegaWallBeta1[pi] = wc.beta1;
+                }
+            }
             if (secondName == "epsilon")
             {
                 ctl.epsWallCmu.assign(fvp.size(), ctl.keCoeffs.CmuWall);

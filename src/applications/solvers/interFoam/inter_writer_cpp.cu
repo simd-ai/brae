@@ -785,6 +785,59 @@ void constantFunction1Entry(
     os << "constant " << fmt(c, precision) << ";\n";
 }
 
+// An atmospheric wall function's z0 as its PatchFunction1 writes itself back, by the form the file used: a nonuniform list
+// as Field::writeEntry (ConstantField.C:314-331; `uniform` when every face holds one value), a table of time as
+// Table::writeData, `table;` with its points under z0Coeffs (Table.C:103-124), and the constant as before. faces is the
+// patch object's per-face z0, table its Function1 when it is one
+void atmZ0Entry(
+    std::ostringstream& os,
+    const std::string& field,
+    const FvPatch& p,
+    const FoamDict& pd,
+    const std::vector<scalar>* faces,
+    const Function1* table,
+    int precision)
+{
+    const std::vector<std::string>* toks = leaf(pd, "z0");
+    const std::string form = (toks && !toks->empty()) ? toks->front() : std::string();
+    if (table)
+    {
+        const std::vector<std::pair<scalar, scalar>>& e = table->entries();
+        keyword(os, 8, "z0");
+        os << "table;\n";
+        os << "        z0Coeffs\n        {\n";
+        keyword(os, 12, "values");
+        os << e.size() << "(";
+        for (std::size_t i = 0; i < e.size(); ++i)
+        {
+            os << (i ? " (" : "(") << fmt(e[i].first, precision) << ' ' << fmt(e[i].second, precision) << ')';
+        }
+        os << ");\n        }\n";
+        return;
+    }
+    if (form == "nonuniform")
+    {
+        if (!faces)
+        {
+            refuseWrite(field, p, "the patch object carries no z0");
+        }
+        listEntry(os, 8, "z0", *faces, precision);
+        return;
+    }
+    if (hasCoordinateScaling(pd, "z0"))
+    {
+        refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
+    }
+    constantFunction1Entry<scalar>(
+        os,
+        field,
+        p,
+        pd,
+        "z0",
+        true,
+        precision);
+}
+
 // fvPatchField::write (fvPatchField.C:379-391) for a condition whose dictionary constructor runs
 // fvPatchFieldBase::readDict (fvPatchFieldBase.C:106-110): the type, then `patchType` when the file set one.
 // `useImplicit` would follow; brae does not honour it, so it is refused.
@@ -1253,13 +1306,6 @@ void volPatch(
         {
             refuseWrite(field, p, "it is not built as the atmospheric wall function its entry names");
         }
-        for (const scalar z : *z0)
-        {
-            if (z != z0->front())
-            {
-                refuseWrite(field, p, "its z0 is not uniform, which this writer writes as a constant only");
-            }
-        }
         wordEntry(os, 8, "type", type);
         // lowReCorrection where true, as a bool is written (writeEntryIfDifferent<bool>,
         // atmEpsilonWallFunctionFvPatchScalarField.C:124); it was refused here, so a case setting it could not write
@@ -1267,8 +1313,7 @@ void volPatch(
         {
             wordEntry(os, 8, "lowReCorrection", "1");
         }
-        keyword(os, 8, "z0");
-        os << "constant " << fmt(z0->empty() ? scalar(0) : z0->front(), precision) << ";\n";
+        atmZ0Entry(os, field, p, *pd, z0, bc.atmZ0Time(), precision);
         wallCoefficientEntries(os, *pd, precision);
         listEntry(os, 8, "value", value, precision);
     }
@@ -2145,10 +2190,6 @@ void volPatch(
             refuseWrite(field, p, "the patch object carries no wall-function law");
         }
         const bool atm = type == "atmNutWallFunction" || type == "atmNutUWallFunction";
-        if (atm && hasCoordinateScaling(*pd, "z0"))
-        {
-            refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
-        }
         wordEntry(os, 8, "type", type);
         const std::string UName = leafWord(*pd, "U", "");
         if (!UName.empty())
@@ -2207,14 +2248,7 @@ void volPatch(
         }
         if (atm)
         {
-            constantFunction1Entry<scalar>(
-                os,
-                field,
-                p,
-                *pd,
-                "z0",
-                true,
-                precision);
+            atmZ0Entry(os, field, p, *pd, &law->z0, bc.atmZ0Time(), precision);
         }
         listEntry(os, 8, "value", value, precision);
     }
@@ -2228,10 +2262,6 @@ void volPatch(
         {
             refuseWrite(field, p, "the patch object carries no z0");
         }
-        if (hasCoordinateScaling(*pd, "z0"))
-        {
-            refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
-        }
         wordEntry(os, 8, "type", type);
         const std::string UName = leafWord(*pd, "U", "");
         if (!UName.empty())
@@ -2244,14 +2274,7 @@ void volPatch(
             keyword(os, 8, "boundNut");
             os << "1;\n";
         }
-        constantFunction1Entry<scalar>(
-            os,
-            field,
-            p,
-            *pd,
-            "z0",
-            true,
-            precision);
+        atmZ0Entry(os, field, p, *pd, bc.atmNutkZ0(), bc.atmZ0Time(), precision);
         listEntry(os, 8, "value", value, precision);
     }
     // fixedGradientFvPatchField.C:237-241: fvPatchField's write -- type, [patchType], the dictionary

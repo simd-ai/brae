@@ -25,6 +25,7 @@
 #include "kOmegaSST.cuh"
 #include "limitedSchemes_cpp.cuh"      // cpu::EqnDivScheme, EqnGradScheme
 #include "turbulence_transport.cuh"    // turbulence::SolveControls
+#include <limits>
 
 namespace brae {
 namespace gpu {
@@ -46,6 +47,9 @@ struct Flow
     scalar rDeltaT = 0;                             // Euler's 1/deltaT...
     const DeviceBuffer<scalar>* rDeltaTCells = nullptr;   // ...or localEuler's per-cell rDeltaT
     bool controlPhiUndivided = false;   // a NEGATIVE CONTROL, deliberately wrong: phi() = the mass flux itself
+    // the step's time, at which a z0 table of time is evaluated (atmNutkWallFunctionFvPatchScalarField.C:71-72); NaN until the
+    // caller sets it, which a case carrying such a z0 refuses
+    scalar time = std::numeric_limits<scalar>::quiet_NaN();
     // the thermo on the patch faces, which alphat's thermal conditions read (alphat_wall_function.cuh): alpha_ (the
     // laminar alphah), CpByCpv(p_b, T_b), Cp(p_b, T_b) and he's snGrad. Needed only where alphat carries one of them
     const DeviceBuffer<scalar>* alphaB = nullptr;
@@ -122,6 +126,11 @@ private:
     DeviceBuffer<label>  atmBoundNut_;
     // the nutURough / atmNut / atmNutU law per boundary face (Case::nutLaw)
     DeviceBuffer<NutWallLawCase> nutLaw_;
+    // the faces of the atmospheric wall functions whose z0 is a table of time, in wall_.wfAtmZ0 (atmOmega), atmZ0_ (atmNutk)
+    // and nutLaw_ (atmNut, atmNutU), rewritten at the step's time in correct()
+    std::vector<AtmZ0Slot> atmWallZ0Slots_;
+    std::vector<AtmZ0Slot> atmNutkZ0Slots_;
+    std::vector<AtmZ0Slot> nutLawZ0Slots_;
     // nutkWallFunction / nutUWallFunction's blender and exponent per boundary face, when some face runs one but stepwise
     DeviceBuffer<label>  nutBlend_;
     DeviceBuffer<scalar> nutBlendN_;

@@ -1448,6 +1448,12 @@ int runSimpleFoamV2(const std::string& caseDir)
         for (const PatchFieldData<scalar>& pb : nutFd.boundary)
         {
             if (pb.type != "atmNutkWallFunction") continue;
+            // one z0 for every face: a nonuniform list or a table of time (which the default driver runs per face and per
+            // step) is refused by name rather than run as the reader's uniform default
+            if (pb.unsupportedFunction1.rfind("z0", 0) == 0)
+                throw std::runtime_error(
+                    "brae: 0/nut patch " + pb.name + " is atmNutkWallFunction with `" + pb.unsupportedFunction1 + "`; this "
+                    "driver applies one uniform z0 to every rough wall. Refusing rather than run another roughness.");
             if (atmNutk.on && std::fabs(pb.ablZ0 - atmNutk.z0) > 1e-12*std::max<scalar>(atmNutk.z0, pb.ablZ0))
                 throw std::runtime_error(
                     "brae: 0/nut has atmNutkWallFunction patches with different roughness lengths (z0 "

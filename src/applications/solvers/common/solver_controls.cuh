@@ -8,6 +8,7 @@
 #include "komega_sst_coeffs.cuh"
 #include "spalart_coeffs.cuh"
 #include "smagorinsky_coeffs.cuh"
+#include "function1.cuh"   // atmWallZ0Time: a table-of-time z0
 #include "deshybrid_coeffs.cuh"
 #include <stdexcept>
 #include <string>
@@ -230,9 +231,19 @@ struct DeviceSimpleControls
     // FvPatchScalarField.C:192-195 and :417) and forms epsilon0 and G0 with them, not with the nut patch's or the model's.
     // EMPTY means the model-wide KEpsilonCoeffs values, for a caller that does not read epsilon's conditions.
     std::vector<scalar> epsWallCmu, epsWallKappa, epsWallE;
+    // ...the same three for EACH omegaWallFunction / atmOmegaWallFunction PATCH when the second field is omega
+    // (omegaWallFunctionFvPatchScalarField.C:191-193), in the same lists, and its own beta1 here (:408, default 0.075). EMPTY
+    // on an epsilon case
+    std::vector<scalar> omegaWallBeta1;
+    // the Cmu a case writes in realizableKE's coeffDict, which the model never reads (realizableKE.C:151-182) and the
+    // dissipation mixing-length inlet does, ahead of its own (turbulentMixingLengthDissipationRateInletFvPatchScalarField.C
+    // :149). -1: none written
+    scalar realizableDictCmu = -1;
     // EACH atmEpsilonWallFunction / atmOmegaWallFunction PATCH'S z0, one entry per fvPatch: the patch's per-face z0 where its
     // epsilon (omega) condition is one of the two, empty elsewhere (fillAtmWallZ0). EMPTY when no patch carries one.
     std::vector<std::vector<scalar>> atmWallZ0;
+    // (patch index, table) for each of them whose z0 is a table of time (atmZ0Time)
+    std::vector<std::pair<std::size_t, Function1>> atmWallZ0Time;
     // EACH PATCH'S epsilon (omega) CONDITION, one entry per fvPatch: its sublayer blender (wallFunctionBlenders, resolved by
     // the factory) and its lowReCorrection, for fillWallBlend; turbWallOmega says the field is omega. EMPTY when the caller
     // did not read them

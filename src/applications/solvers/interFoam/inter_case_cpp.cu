@@ -1125,10 +1125,11 @@ InterFields buildInterFields(const std::string&          caseDir,
     const label nC = m.nCells();
 
     // THIS SOLVER HONOURS Cmu/kappa/E PER PATCH on both closures -- kEpsilon has since its port
-    // (kEpsilon_cpp.cu:443, :912) and kOmegaSST does now -- so the reader must not announce those entries
+    // (kEpsilon_cpp.cu:443, :912) and kOmegaSST does -- so the reader must not announce those entries
     // as unhonoured. The flag was set by rhoSimpleFoam alone, so every interFoam case printed a notice
-    // saying brae applies a model-wide value where it does not. A patch `beta1` IS still model-wide on
-    // the DEVICE arm, and that is a refusal there rather than a notice here.
+    // saying brae applies a model-wide value where it does not. The device arm's omega kernel took the
+    // model's Cmu, kappa, E and beta1 on every wall while this flag said otherwise; it reads each wall
+    // face's own now (device_inter_turbulence.cu, deviceWallOmegaG0), see tests/bc_rows/rows_wfcoeff.py.
     brae::perPatchWallCoeffsHonoured() = true;
 
     // --- the dictionaries ---------------------------------------------------------------------

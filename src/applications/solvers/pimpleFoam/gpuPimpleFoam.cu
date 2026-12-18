@@ -1012,7 +1012,8 @@ try
     // OF re-evaluates the turbulent-inlet BCs every updateCoeffs; give the solver the per-face masks so it
     // refreshes them each iteration instead of freezing the set-up value.
     solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
-                              tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength);
+                              tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength,
+                                  tf.turbInletMasks.mlCmu);
     solver.setDdtScheme(ddtScheme, ddtOcCoeff);
     // an advective U patch forms its coefficients by the scheme U's own name looks up -- mesh.ddtScheme("U"), not the
     // ddt(U) the momentum equation's term asks for (advectiveFvPatchField.C:180-183) -- so it is resolved apart. On a moving

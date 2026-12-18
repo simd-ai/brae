@@ -1292,6 +1292,12 @@ std::string deviceOnlyTurbulencePatch(
         {
             return "k patch `" + patches[pi].name + "` is kLowReWallFunction";
         }
+        // a z0 table of time: the device closure writes its value at each step's time (deviceApplyAtmZ0); this one reads
+        // the patch's z0 as the field was read
+        if (pi < t.nut.boundary.size() && t.nut.boundary[pi]->atmZ0Time())
+        {
+            return "nut patch `" + patches[pi].name + "` carries a z0 table of time";
+        }
     }
     const GeometricField<scalar>& second = (t.model == InterRasModel::KOmegaSST) ? t.omega : t.epsilon;
     for (std::size_t pi = 0; pi < patches.size() && pi < second.boundary.size(); ++pi)
