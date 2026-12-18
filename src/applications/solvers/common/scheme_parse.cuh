@@ -783,8 +783,70 @@ inline DeviceDriverLeastSquares deviceDriverLeastSquares(
     return d;
 }
 
+// Why the driver does not compute a NON-least-squares gradSchemes entry as written, or "" when it does: its Gauss gradient
+// is `Gauss linear` (gaussGrad with linear interpolation), limited only by `cellLimited <k>` (minmod), 0 <= k <= 1, and at
+// grad(p) and grad(pcorr) not limited at all (DeviceSimpleControls has no limiter slot for either). Anything else --
+// another interpolation (`Gauss pointLinear`), another base (`fourth`, `iterativeGauss`, `pointCellsLeastSquares`),
+// cellMDLimited, faceLimited, faceMDLimited, cellLimited<cubic|Venkatakrishnan> -- ran as the plain or minmod-limited
+// Gauss linear gradient, cellMDLimited under a warning and the rest silently. MEASURED on simpleFoam pitzDaily, 50
+// iterations: grad(U) faceLimited, cellMDLimited and Gauss pointLinear, and grad(p) cellLimited, each gave fields
+// byte-identical to the run without the entry, where OpenFOAM's moved U by 2.4e-02, 2.1e-02, 1.0e-02 and 5.7e-03.
+inline std::string deviceDriverGaussUncomputed(
+    const std::string& val,
+    bool unlimitedSite)
+{
+    FieldGradScheme fg;
+    fg.raw = val;
+    classifyGradScheme(fg);
+    if (!fg.gaussLinear)
+    {
+        return "this driver takes that gradient as Gauss linear";
+    }
+    if (!fg.unsupportedLimiter.empty() || val.find("cellLimited<") != std::string::npos
+        || fg.cellLimitK < 0.0 || fg.cellLimitK > 1.0)
+    {
+        return "this driver limits a Gauss linear gradient with `cellLimited <k>`, 0 <= k <= 1, alone";
+    }
+    if (unlimitedSite && fg.cellLimitK > 0.0)
+    {
+        return "this driver applies no limiter to that gradient";
+    }
+    return "";
+}
+
+// Why DeviceSimpleSolver's momentum convection is not the scheme div(phi,U) resolves to, or "" when it is. OpenFOAM's
+// scalar `limitedLinear` on a vector is the NVDTVD limiter of magSqr(U) (limitedLinear.C:36, LimitedScheme.H:186-189);
+// no flag of parseFvSchemesControls selects it for this driver, so it ran as plain upwind under a warning that called it
+// a near-equivalent. MEASURED on simpleFoam pitzDaily, 50 iterations: `bounded Gauss limitedLinear 1` and `bounded Gauss
+// upwind` gave byte-identical fields in brae, where OpenFOAM's two differ by U 2.4e-01. The user's decision of
+// 2026-12-18: refuse what is not implemented.
+inline std::string deviceDriverDivURefused(
+    const std::string& caseDir)
+{
+    const std::string val = resolveGradSchemeEntry(fvSchemesStatements(caseDir, "divSchemes"), "div(phi,U)");
+    std::istringstream in(val);
+    std::vector<std::string> t;
+    for (std::string w; in >> w; )
+    {
+        t.push_back(w);
+    }
+    for (std::size_t k = 0; k + 1 < t.size(); ++k)
+    {
+        if (t[k] == "Gauss" && t[k + 1] == "limitedLinear")
+        {
+            return "fvSchemes divSchemes: div(phi,U) resolves to `" + val + "`. OpenFOAM limits limitedLinear on a vector "
+                   "by magSqr(U) (limitedLinear.C:36, LimitedScheme.H:186-189); this driver has no such limiter and "
+                   "ran plain upwind in its place. Refused rather than run another scheme: limitedLinearV, upwind, "
+                   "linearUpwind, linearUpwindV, LUST and linear are carried.";
+        }
+    }
+    return "";
+}
+
 // Every gradient the driver takes that the case resolves to leastSquares and the driver does not fit as the entry asks,
-// each `<name> resolves to `<entry>` (<why>)`.
+// each `<name> resolves to `<entry>` (<why>)`; and every momentum gradient -- grad(p), grad(U), grad(pcorr) where pcorr is
+// solved, the gradient div(phi,U)'s linearUpwind, linearUpwindV, LUST or DEShybrid names -- whose Gauss entry the driver
+// does not compute as written (deviceDriverGaussUncomputed).
 inline std::vector<std::string> deviceDriverLeastSquaresRefused(
     const std::string& caseDir,
     const DeviceDriverLeastSquares& d)
@@ -792,6 +854,8 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
     const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
     std::vector<std::string> computed = {"grad(p)", "grad(U)"};
     computed.insert(computed.end(), d.computed.begin(), d.computed.end());
+    std::vector<std::string> momentum = computed;
+    const std::vector<std::string> gaussUnlimited = {"grad(p)", "grad(pcorr)"};
     std::vector<std::string> portedDiv = {"div(phi,U)"};
     for (const std::string& f : d.fields)
     {
@@ -820,6 +884,10 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
             if (t[k] == "linearUpwind" || t[k] == "linearUpwindV" || t[k] == "LUST")
             {
                 (ported ? computed : gauss).push_back(t[k + 1]);
+                if (st.first == "div(phi,U)")
+                {
+                    momentum.push_back(t[k + 1]);
+                }
             }
         }
     }
@@ -848,6 +916,16 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
         const std::string val = resolveGradSchemeEntry(grads, n);
         if (!gradEntryIsLeastSquares(val))
         {
+            // CONTROL BRAE_CONTROL_GAUSS_GRAD_UNREFUSED=1: a momentum gradient's Gauss entry taken as Gauss linear, as before
+            static const bool gaussUnrefused = std::getenv("BRAE_CONTROL_GAUSS_GRAD_UNREFUSED") != nullptr;
+            if (!val.empty() && has(momentum, n) && !gaussUnrefused)
+            {
+                const std::string gaussWhy = deviceDriverGaussUncomputed(val, has(gaussUnlimited, n));
+                if (!gaussWhy.empty())
+                {
+                    hit.push_back(n + " resolves to `" + val + "` (" + gaussWhy + ")");
+                }
+            }
             continue;
         }
         std::string why;
@@ -917,6 +995,13 @@ inline void refuseDeviceDriverLeastSquares(
     const DeviceDriverLeastSquares& d,
     const char* driver)
 {
+    // the momentum convection first: the one call every DeviceSimpleSolver driver makes at start-up, and none of the
+    // rhoSimpleFoam OF-mirror arms, which compute limitedLinear on U
+    const std::string divU = deviceDriverDivURefused(caseDir);
+    if (!divU.empty())
+    {
+        throw std::runtime_error(std::string("brae: ") + driver + ": " + divU);
+    }
     const std::vector<std::string> hit = deviceDriverLeastSquaresRefused(caseDir, d);
     if (hit.empty())
     {
@@ -930,7 +1015,9 @@ inline void refuseDeviceDriverLeastSquares(
     throw std::runtime_error(std::string("brae: ") + driver + ": fvSchemes gradSchemes: " + names + ". This driver fits "
                              "grad(p), grad(U), its turbulence fields' gradients and the gradients their linearUpwind "
                              "entries name by least squares, each limited only where its Gauss gradient is, on a mesh with "
-                             "no coupled interface; it refuses the rest rather than run another gradient in its place.");
+                             "no coupled interface, and takes every other gradient as Gauss linear, limited by `cellLimited "
+                             "<k>` alone and grad(p) not at all; it refuses the rest rather than run another gradient in "
+                             "its place.");
 }
 
 
@@ -1249,6 +1336,9 @@ struct DivSchemeRule
 
 inline const std::vector<DivSchemeRule>& divSchemeRules()
 {
+    // U's scalar `limitedLinear` stays accepted here for the rhoSimpleFoam OF-mirror arms, which share this parse and
+    // compute it (rhoUEqn_cpp.cu); DeviceSimpleSolver's drivers have no such limiter and refuse it by name
+    // (deviceDriverDivURefused, from refuseDeviceDriverLeastSquares).
     static const std::vector<DivSchemeRule> rules = {
         {"U", {"upwind", "linearUpwind", "linearUpwindV", "LUST", "linear", "limitedLinearV"}, {"limitedLinear"}},
         {"k", {"upwind", "linearUpwind", "limitedLinear"}, {}},
@@ -1959,6 +2049,25 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
                 ctl.gradPLeastSq = gradEntryIsLeastSquares(resolveGradSchemeEntry(gradStmts, "grad(p)"));
                 ctl.gradPcorrLeastSq = gradEntryIsLeastSquares(resolveGradSchemeEntry(gradStmts, "grad(pcorr)"));
                 leastSquaresEntry("grad(U)", ctl.gradULeastSq, ctl.gradULimitK);
+                // A Gauss grad(U) takes its cellLimited coefficient from the entry OpenFOAM resolves too, not only from a
+                // statement that spells `grad(U)`: fvc::grad(U) looks up gradSchemes `grad(U)`, then a quoted pattern,
+                // then `default` (schemesLookupDetail.C:76-89). The statement scan above missed the last two, so
+                // `default cellLimited Gauss linear 1` with no grad(U) entry ran the unlimited gradient. MEASURED on
+                // simpleFoam pitzDaily, 20 and 50 iterations: OpenFOAM's run with the limiter given by `default` alone is
+                // byte-identical to its run with `grad(U) cellLimited Gauss linear 1` named; the release build's two runs
+                // differed (tests/simple_coeff_lookup_vs_openfoam.sh). CONTROL BRAE_CONTROL_GRADU_LIMIT_NAMED_ONLY=1: as
+                // before.
+                static const bool gradULimitNamedOnly = std::getenv("BRAE_CONTROL_GRADU_LIMIT_NAMED_ONLY") != nullptr;
+                if (!ctl.gradULeastSq && !gradULimitNamedOnly)
+                {
+                    FieldGradScheme gu;
+                    gu.raw = resolveGradSchemeEntry(gradStmts, "grad(U)");
+                    classifyGradScheme(gu);
+                    if (gu.gaussLinear)
+                    {
+                        ctl.gradULimitK = gu.cellLimitK;
+                    }
+                }
                 if (!uLUName.empty())
                 {
                     leastSquaresEntry(uLUName, ctl.gradULULeastSq, ctl.gradULULimitK);

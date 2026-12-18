@@ -59,6 +59,15 @@ set_tests_properties(frozen_bc_refusals PROPERTIES SKIP_RETURN_CODE 77)
 # useImplicit and limitTemperatureCoeffs; each with a negative control
 add_test(NAME silent_path_refusals COMMAND ${PROJECT_SOURCE_DIR}/tests/silent_path_refusals.sh)
 set_tests_properties(silent_path_refusals PROPERTIES SKIP_RETURN_CODE 77)
+# DeviceSimpleSolver's drivers: gradient entries it does not compute as written (grad(U), grad(p), the gradient
+# div(phi,U)'s LUST names), div(phi,U) limitedLinear and kOmegaSST's F3 and decayControl, refused by name on simpleFoam
+# and pimpleFoam; each with a control that the case without the setting runs
+add_test(NAME device_driver_scheme_refusals COMMAND ${PROJECT_SOURCE_DIR}/tests/device_driver_scheme_refusals.sh)
+set_tests_properties(device_driver_scheme_refusals PROPERTIES SKIP_RETURN_CODE 77)
+# grad(U)'s cellLimited coefficient through gradSchemes `default`, and kOmegaSSTLM's coefficients from
+# kOmegaSSTLMCoeffs: brae's arms in the relations OpenFOAM's show, byte for byte, with a control for each
+add_test(NAME simple_coeff_lookup_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_coeff_lookup_vs_openfoam.sh)
+set_tests_properties(simple_coeff_lookup_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
 # The default simpleFoam driver runs nSweeps 1 on U and the turbulence solves and symGaussSeidel on
 # nuTilda whatever the case names (kept by user decision 2026-10-15) -- and must SAY so: notices on
