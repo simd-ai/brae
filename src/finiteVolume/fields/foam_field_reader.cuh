@@ -189,6 +189,9 @@ struct PatchFieldData
     // replacing it by the constraint (pointPatchFieldNew.C:143-161, fvPatchFieldNew.C). Recorded so the
     // readers that honour the constraint can refuse it.
     std::string    patchType;
+    // the `type` as the file wrote it, before a reader or a driver rewrites `type` (empty on an entry no file wrote): what
+    // fvPatchField::New checks against a constraint patch's type (geometric_field.cuh, buildField)
+    std::string    fileType;
     // `useImplicit`, which fvPatchFieldBase::readDict reads for every patch field (readIfPresent<bool>,
     // fvPatchFieldBase.C:109): a coupled patch then joins its field's matrix implicitly (lduPrimitiveMeshAssembly)
     // instead of coupling through the interface. Recorded so the drivers that do not assemble it can refuse it.
@@ -1691,6 +1694,7 @@ inline void readPatchEntry(
         if (key == "type")
         {
             p.type = ts.next();
+            p.fileType = p.type;
             ts.expect(";");
             if (p.type.rfind("atmBoundaryLayer", 0) == 0) p.hasABL = true;
         }

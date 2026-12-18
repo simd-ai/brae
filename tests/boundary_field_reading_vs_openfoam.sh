@@ -15,6 +15,8 @@
 #      "TokenStream: expected '(' got '300'" before refusing the film condition by name.
 #   4. pimpleFoam looks for `fixedMean` on the turbulence fields the model reads, as OpenFOAM opens only those: a
 #      laminar case's 0/k was read and stopped brae.
+#   5. A constraint patch's entry of another type stops OpenFOAM, "inconsistent patch and patchField types" (fvPatchField
+#      New, fvPatchFieldNew.C:134-145), unless its `patchType` names the patch's type. brae ran the entry's condition.
 # ARMS (pimpleFoam/RAS/pitzDaily unless named; "runs" = 2 steps, exit 0; OpenFOAM's own run is the oracle where named):
 #   F   pimpleFoam/laminar/inclinedPlaneFilm as shipped: refused naming velocityFilmShell, no tokenizer error
 #   F2  the same with `T0 300;;` (filmPanel0's stray ';'): the same refusal
@@ -27,7 +29,9 @@
 #   G2  the same with a pattern "wal." that matches only the GROUP name: both run
 #   K   laminar, 0/k's outlet `fixedMean`: OpenFOAM and brae run
 #   K0  RAS as shipped with the same 0/k: brae refuses naming fixedMean (the refusal is still reached; control)
-# The release before these fixes fails F, F2, M, E, G, G2 and K.
+#   I   upperWall a symmetry patch, p's entry `zeroGradient`: OpenFOAM stops on it, and brae refuses naming both types
+#   I0  the same entry with `patchType symmetry;`: both run (control: the patchType escape is honoured)
+# The release before these fixes fails F, F2, M, E, G, G2 and K; before the inconsistent-types refusal, I.
 # Labels: fast. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -202,6 +206,17 @@ grep -q '^simulationType  laminar;' "$W/K/constant/turbulenceProperties" || { ec
 of_runs "K: laminar, 0/k's outlet fixedMean" "$W/K"
 brae_runs "K: laminar, 0/k's outlet fixedMean" "$W/K"
 brae_refuses "K0: RAS, the same 0/k (control)" "$W/K0" "fixedMean"
+
+# I, I0: a constraint patch's entry of another type
+cp -r "$W/M0" "$W/I"
+rm -rf "$W/I"/[1-9]* "$W/I"/0.0*
+edit "$W/I/0/p" upperWall 'upperWall|{|    type            zeroGradient;|}'
+cp -r "$W/I" "$W/I0"
+edit "$W/I0/0/p" upperWall 'upperWall|{|    type            zeroGradient;|    patchType       symmetry;|}'
+of_stops "I: p's upperWall (symmetry) entry zeroGradient" "$W/I" "inconsistent patch and patchField types"
+brae_refuses "I: p's upperWall (symmetry) entry zeroGradient" "$W/I" "inconsistent patch and patchField types for"
+of_runs "I0: the same with patchType symmetry" "$W/I0"
+brae_runs "I0: the same with patchType symmetry" "$W/I0"
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

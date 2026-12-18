@@ -62,6 +62,35 @@ const PatchFieldData<T>* findPatchEntry(
     return findPatchEntry(fd.boundary, p);
 }
 
+// The mesh patch types that have a patch field of their own name (OpenFOAM's finiteVolume constraint patch fields,
+// makePatchFields, and overset's, oversetFvPatchFields.C:39): on such a patch fvPatchField::New accepts no other field
+// type (fvPatchFieldNew.C:134-145).
+inline bool isConstraintPatchFieldType(const std::string& t)
+{
+    static const char* const types[] = {
+        "cyclic",
+        "cyclicACMI",
+        "cyclicAMI",
+        "cyclicSlip",
+        "empty",
+        "nonuniformTransformCyclic",
+        "overset",
+        "processor",
+        "processorCyclic",
+        "symmetry",
+        "symmetryPlane",
+        "wedge",
+    };
+    for (const char* c : types)
+    {
+        if (t == c)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Build a GeometricField from parsed file data + the mesh patches.
 template <typename T>
 GeometricField<T> buildField(
@@ -100,6 +129,19 @@ GeometricField<T> buildField(
                                             : " in " + fd.boundary.front().sourcePath)
                                      + ": OpenFOAM stops on it too, \"Cannot find patchField entry for " + p.name
                                      + "\" (GeometricBoundaryField.C:313-337).");
+        }
+        // A constraint patch takes a patch field of its own type unless the entry's `patchType` names the patch's type:
+        // fvPatchField::New stops on any other, "inconsistent patch and patchField types" (fvPatchFieldNew.C:134-145),
+        // where brae ran the entry's own condition. The types are those with a patch field of their own name
+        // (finiteVolume/fields/fvPatchFields/constraint, makePatchFields).
+        // Only an entry a file wrote: a field brae makes up for itself is built the way OpenFOAM builds one from a type
+        // name, the constraint's own patch field on a constraint patch, with no check.
+        if (!d->fileType.empty() && (d->patchType.empty() || d->patchType != p.type) && isConstraintPatchFieldType(p.type)
+            && d->fileType != p.type)
+        {
+            throw std::runtime_error("brae: inconsistent patch and patchField types for\n    patch type " + p.type
+                                     + " and patchField type " + d->fileType + " (patch " + p.name + "): OpenFOAM stops on "
+                                     "it too (fvPatchFieldNew.C:134-145).");
         }
         gf.boundary.push_back(makePatchField<T>(p, *d));
     }
