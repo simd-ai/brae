@@ -37,6 +37,7 @@
 #include "fvc.cuh"
 #include "forces.cuh"               // wallForces + forceCoeffs (shared with gpuSimpleFoam)
 #include "device_simple_foam.cuh"
+#include "inter_phase_time.cuh"   // BRAE_INTER_PHASE_TIME: the motion's host share (off by default)
 #include "coded_bc_setup.cuh"       // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuSimpleFoam)
 #include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam)
 #include "acmi_area_scaling.cuh"
@@ -1467,12 +1468,15 @@ try
     VolPointInterpolation vpi;
     std::vector<std::pair<label, scalar>> vclConstraints;
     std::unique_ptr<PimpleVclMotion> vclSolver;
+    // a moving body's faces for its load on the device (DeviceSimpleSolver::bodyForcePatchSums), kept across updates
+    DeviceForceFaces bodyFaces;
+    std::vector<label> bodySelected;
     if (vclMotion.active)
     {
         const std::string mpPath = fieldDir + "/" + vclMotion.fieldName;
         if (!std::filesystem::exists(mpPath) && !std::filesystem::exists(mpPath + ".gz"))
             throw std::runtime_error(
-                std::string("brae: ") + (vclMotion.vectorForm ? "velocityLaplacian" : "velocityComponentLaplacian") +
+                std::string("brae: ") + (vclMotion.solver.empty() ? "velocityComponentLaplacian" : vclMotion.solver) +
                 " needs the point-motion field '" + vclMotion.fieldName +
                 "' in " + fieldDir + " -- it carries the prescribed wall motion, which is the whole "
                 "boundary condition of the motion equation.");
@@ -1480,6 +1484,12 @@ try
         // fixedValue, uniformFixedValue, slip/symmetry/zeroGradient and empty by name, which stopped the shared solver's
         // timeVaryingUniformFixedValue and zeroFixedValue before it ran (tests/bc_rows/rows_point.py)
         static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
+        if (ownMotion && vclMotion.displacementForm)
+        {
+            throw std::runtime_error("brae: BRAE_CONTROL_VCL_MOTION_OWN runs the driver's own velocityComponentLaplacian, "
+                                     "which is not a displacement solver; " + vclMotion.solver + " runs the shared port "
+                                     "alone.");
+        }
         if (ownMotion && vclMotion.vectorForm)
         {
             throw std::runtime_error("brae: BRAE_CONTROL_VCL_MOTION_OWN runs the driver's own velocityComponentLaplacian, "
@@ -1505,7 +1515,14 @@ try
         {
             vclSolver = std::make_unique<PimpleVclMotion>(caseDir, fieldDir, m, g, fvp);
         }
-        if (vclMotion.vectorForm)
+        if (vclMotion.displacementForm)
+        {
+            // sixDoFRigidBodyMotionSolver.C:116-149 writes motionScale into the start time at its construction
+            vclSolver->writeConstructionFields(fieldDir, startStr, std::max(controlDict.intOr("writePrecision", 6), 1), fvp);
+            std::printf("  mesh motion: %s%s\n", vclMotion.solver.c_str(),
+                        vclSolver->needsBodyLoad() ? ", the body's load one reduction on the device per update" : "");
+        }
+        else if (vclMotion.vectorForm)
         {
             std::printf("  mesh motion: velocityLaplacian\n");
         }
@@ -2068,6 +2085,7 @@ try
         loopStart = RunTiming::now();
         if (timingMaster) std::printf("brae-timing startup %.6f\n", RunTiming::sinceProcessStart());
     }
+    interPhase::start();
     time.setReportTiming(timingMaster);
     // The loop's clock. A fixed deltaT: the time accumulated by this driver's own `t += deltaT`, stopping past endTime, as
     // before. adjustTimeStep: OpenFOAM's (pimpleFoam.C:121-139) -- Time::run, CourantNo.H on the flux the last step left,
@@ -2253,13 +2271,32 @@ try
             // OF pimpleFoam calls mesh.update() at the same place: the motion is SOLVED on the mesh as
             // it stands, then the points move, then everything geometric is rebuilt.
             const std::vector<vector> oldPoints = laterMove ? lastOldPoints : m.points();
+            // a body's load: forces::calcForcesMoments on the device, on the mesh as it stands (before this move), one
+            // reduction an update (sixDoFRigidBodyMotionSolver.C:238-247)
+            const PimpleBodySums bodySums = [&](const std::vector<label>& bodyPatches,
+                                                const vector&             CofR,
+                                                scalar                    pRef,
+                                                scalar                    rhoP,
+                                                scalar                    rhoV)
+            {
+                return solver.bodyForcePatchSums(bodyFaces, bodySelected, bodyPatches, fvp, rhoP, rhoV, pRef, CofR);
+            };
+            // BRAE_INTER_PHASE_TIME: the motion's host share of a step (the point displacement is solved on the host
+            // and the whole geometry uploaded at every move)
+            std::optional<interPhase::Nested> ph;
+            ph.emplace("motion: point displacement (host)");
             const std::vector<vector> newPoints = vclSolver
-                ? vclSolver->newPoints(t, deltaT, solver.motionFinalIteration(), m, g, fvp)
+                ? vclSolver->newPoints(t, deltaT, solver.motionFinalIteration(), updateIndex, bodySums, m, g, fvp)
                 : velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
+            ph.reset();
+            ph.emplace("motion: points and geometry (host)");
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);
             rebuildMovedPatches();
+            ph.reset();
+            ph.emplace("motion: moveMesh (geometry upload)");
             const std::vector<scalar> mpRaw = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            ph.reset();
             // fvc::meshPhi(U), the flux movingWallVelocity takes the wall's normal velocity from
             const std::vector<scalar> mp = solver.schemeMeshPhi();
             meshMoving = true;
@@ -2356,6 +2393,8 @@ try
                                 : controlFinalProduct ? timeName(startTime + deltaT * (scalar)timeIndex)
                                                       : timeName(tDone);
     time.end();   // OF Time.C:790-802: a final execute() so the last step is seen, then end()
+    interPhase::mark("pimpleFoam time loop, writes included");
+    interPhase::report(static_cast<long>(timeIndex));
     if (RunTiming::on())
     {
         RunTiming::drain();

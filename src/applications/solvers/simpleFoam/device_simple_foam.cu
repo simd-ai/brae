@@ -5421,6 +5421,66 @@ SimplecSnGrad simplecSnGrad(
         return sums;
     }
 
+    std::vector<double> DeviceSimpleSolver::bodyForcePatchSums(
+        DeviceForceFaces& faces,
+        std::vector<label>& selected,
+        const std::vector<label>& patches,
+        const std::vector<FvPatch>& fvp,
+        scalar rhoP,
+        scalar rhoV,
+        scalar pRef,
+        const vector& origin)
+    {
+        if (selected != patches || faces.patchOffset.size() != patches.size() + 1)
+        {
+            // a face's place in the boundary arrays counts every non-coupled patch, empty ones included (ForcesFO)
+            std::vector<label> slot(fvp.size(), -1);
+            label offset = 0;
+            for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+            {
+                if (isCoupledInterfaceType(fvp[pi].type)) continue;
+                slot[pi] = offset;
+                offset += fvp[pi].size;
+            }
+            std::vector<label> bnd;
+            faces.patchOffset.assign(1, 0);
+            for (const label pi : patches)
+            {
+                const std::size_t k = static_cast<std::size_t>(pi);
+                if (k >= fvp.size() || slot[k] < 0)
+                {
+                    throw std::runtime_error("brae pimpleFoam: a moving body's patch is not a non-coupled patch of the mesh");
+                }
+                for (label i = 0; i < fvp[k].size; ++i)
+                {
+                    bnd.push_back(slot[k] + i);
+                }
+                faces.patchOffset.push_back(static_cast<int>(bnd.size()));
+            }
+            faces.nFaces = static_cast<int>(bnd.size());
+            faces.bnd.copyFrom(bnd);
+            selected = patches;
+        }
+        // CONTROL BRAE_CONTROL_BODY_LOAD_GEOMETRY_STALE=1: the selection's Sf and Cf kept from the first update, where the mesh
+        // moves under them -- deliberately wrong
+        static const bool geometryStale = std::getenv("BRAE_CONTROL_BODY_LOAD_GEOMETRY_STALE") != nullptr;
+        if (!geometryStale || faces.Sf.size() != static_cast<std::size_t>(3)*faces.nFaces)
+        {
+            deviceForceFacesGeometry(faces, dm_);
+        }
+        else
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                std::printf("  *** CONTROL MODE: the body's load keeps the face geometry of its first update. This run is "
+                            "deliberately wrong. ***\n");
+            }
+        }
+        return forcePatchSums(faces, rhoP, rhoV, pRef, origin);
+    }
+
     // CONTROL BRAE_CONTROL_WSS_NU_ONLY=1: nu alone at the wall, nut left out of nuEff (the gate's witness that the turbulent
     // viscosity reaches the values)
     std::vector<double> DeviceSimpleSolver::wallShearStress(const DeviceForceFaces& faces)
@@ -10507,6 +10567,21 @@ SimplecSnGrad simplecSnGrad(
             deviceInterpolate(dm, Uk_[k], UfInt_[k]);
             deviceBCValue(dbU_.comp[k], Uk_[k], UfBnd_[k]);
             if (hasAMI_)    deviceAmiFaceValue(ami_, Uk_[k], UfAmi_[k]);
+        }
+        // ...whose patch values are U's stored ones (createUfIfPresent.H:42-56: the interpolate's boundary is
+        // U.boundaryField()), an inletOutlet face's the file's `value` (inletOutletFvPatchField.C:64-85), where the
+        // descriptor's construction seed gives the inletValue. correctPhi's first flux, Sf & Uf, switches the face on it.
+        // MEASURED on the wing (pimpleFoam/RAS/wingMotion2D, a developed start, inletOutlet outlet with inletValue 0):
+        // Sf & Uf 0 on the outlet where OpenFOAM's is 0.97 (tools/dumpPimpleFoam). CONTROL
+        // BRAE_CONTROL_CORRECTPHI_IO_UNSWITCHED=1: the seed, as before (and correctPhi's switch below left out).
+        static const bool ioUnswitched = std::getenv("BRAE_CONTROL_CORRECTPHI_IO_UNSWITCHED") != nullptr;
+        if (ioStoredU() && !ioUnswitched)
+        {
+            const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
+            deviceStoredInletOutletValues(dbU_, io, UfBnd_);
+        }
+        for (int k = 0; k < 3; ++k)
+        {
             deviceCopy(UfOldInt_[k], UfInt_[k]);        // oldTime() bootstraps to the field itself
             deviceCopy(UfOldBnd_[k], UfBnd_[k]);
             if (hasAMI_)    deviceCopy(UfOldAmi_[k], UfAmi_[k]);
@@ -10930,11 +11005,38 @@ SimplecSnGrad simplecSnGrad(
                                     UfAmi_[0], UfAmi_[1], UfAmi_[2], ami_.phi);
         if (hasCyclic_) deviceDotSf(cyc_.n, nullptr, cyc_.Sfx, cyc_.Sfy, cyc_.Sfz,
                                     UfCyc_[0], UfCyc_[1], UfCyc_[2], cyc_.phi);
+        // stage harness: the move's geometry and the flux at each point of the projection, against tools/dumpPimpleFoam's
+        const bool cpDump = stageDumpActive() && stageDumpFirstOnly("correctPhi");
+        if (cpDump)
+        {
+            stageDump3("stage_cp_Sf", dm.Sfx, dm.Sfy, dm.Sfz);
+            stageDump3("stage_cp_Cf", dm.Cfx, dm.Cfy, dm.Cfz);
+            stageDump3("stage_cp_C", dm.Cx, dm.Cy, dm.Cz);
+            stageDump3("stage_cp_corrVec", dm.corrVecX, dm.corrVecY, dm.corrVecZ);
+            stageDump("stage_cp_nonOrthDc", dm.nonOrthDc);
+            stageDump("stage_cp_weights", dm.w);
+            stageDump("stage_cp_V", dm.V);
+            stageDump3("stage_cp_UfPre", UfInt_[0], UfInt_[1], UfInt_[2]);
+            stageDump("stage_cp_phiSfUf", phiInt_);
+            stageDump("stage_cp_phiSfUfB", phiBnd_);
+        }
 
         // ---- correctUphiBCs: phi_b = U_b & Sf wherever U fixes its value ----------------------------
         // OF sets this BEFORE the projection so the prescribed wall/inlet flux is what pcorr has to work
         // around, not something it is free to correct away. adjustMask_ is already !fixesValue(), built
         // from the same patch order as phiBnd_.
+        // Its evaluate() runs each patch's updateCoeffs first (correctUphiBCs.C:45-61), and an inletOutlet's switches
+        // valueFraction = neg(phi_b) on phi as it stands, Sf & Uf (inletOutletFvPatchField.C:114-126); the face's stored
+        // value is that evaluate from here on, what UEqn's fvc::grad(U) reads. brae switched it at the momentum
+        // assembly only, so at the first move U_b was the construction seed, the inletValue: on the wing, the outlet's
+        // phi 0.93 after the projection where OpenFOAM's is 0.975, U 1.4e-04 from OpenFOAM after one step at
+        // nOuterCorrectors 1 and 1.9e-06 at 2 (Arrhenius 6912432, 6915491). CONTROL BRAE_CONTROL_CORRECTPHI_IO_UNSWITCHED=1
+        // (enableUf, above).
+        static const bool ioUnswitched = std::getenv("BRAE_CONTROL_CORRECTPHI_IO_UNSWITCHED") != nullptr;
+        if (!ioUnswitched)
+        {
+            deviceUpdateInletOutlet(dbU_, phiBnd_);
+        }
         {
             DeviceBuffer<scalar> ubx, uby, ubz, phiFix;
             deviceBCValue(dbU_.comp[0], Uk_[0], ubx);
@@ -10942,6 +11044,17 @@ SimplecSnGrad simplecSnGrad(
             deviceBCValue(dbU_.comp[2], Uk_[2], ubz);
             deviceBoundaryFlux(dm, ubx, uby, ubz, phiFix);
             deviceSelectFixedFlux(adjustMask_, phiFix, phiBnd_);
+            if (ioStoredU() && !ioUnswitched)
+            {
+                deviceCopy(UbIo_[0], ubx);
+                deviceCopy(UbIo_[1], uby);
+                deviceCopy(UbIo_[2], ubz);
+            }
+            if (cpDump)
+            {
+                stageDump("stage_cp_phiFixB", phiBnd_);
+                stageDump3("stage_cp_Ub", ubx, uby, ubz);
+            }
         }
 
         // ---- pcorr.needReference(): adjustPhi on the RELATIVE flux, as OF does ----------------------
@@ -11084,6 +11197,11 @@ SimplecSnGrad simplecSnGrad(
             }
         }
 
+        if (cpDump)
+        {
+            stageDump("stage_cp_phiAbs", phiInt_);
+            stageDump("stage_cp_phiAbsB", phiBnd_);
+        }
         // ---- pimpleFoam.C: make the flux relative to the mesh motion --------------------------------
         makeFluxRelative(fvp, dm.nInternalFaces);
         return pr.initialResidual;
