@@ -333,6 +333,7 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
                         "wrong. ***\n");
         }
         fillAtmWallZ0(wall_, patches, c.wfPatch, atmSmooth ? std::vector<std::vector<scalar>>{} : c.atmOmegaZ0);
+        atmWallZ0Slots_ = atmSmooth ? std::vector<AtmZ0Slot>{} : atmWallZ0Slots(patches, c.wfPatch, c.atmOmegaZ0Time);
     }
     // each omega wall's blender onto the wall data the omega wall treatment reads per face (fillWallBlend,
     // omegaWallFunctionFvPatchScalarField.C:236-342)
@@ -341,6 +342,24 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
         std::vector<char> lowRes;
         wallBlendLists(c.omega, true, blenders, lowRes);
         fillWallBlend(wall_, patches, c.wfPatch, true, blenders, lowRes);
+    }
+    // ...and each omega wall's own Cmu, kappa, E and beta1 (omegaWallFunctionFvPatchScalarField.C:191-193, :408; the atm one
+    // through that base), per wall face: the omega wall treatment took the model's kappa and E (from kOmegaSSTCoeffs, which
+    // OpenFOAM never reads there), Cmu 0.09 and the model's beta1 on every wall. See tests/bc_rows/rows_wfcoeff.py
+    {
+        std::vector<scalar> cmu;
+        std::vector<scalar> kappa;
+        std::vector<scalar> E;
+        std::vector<scalar> beta1;
+        for (std::size_t pi = 0; pi < patches.size(); ++pi)
+        {
+            const WallFunctionCoeffs& wc = c.omega.boundary[pi]->wallCoeffs();
+            cmu.push_back(wc.Cmu);
+            kappa.push_back(wc.kappa);
+            E.push_back(wc.E);
+            beta1.push_back(wc.beta1);
+        }
+        fillEpsilonWallCoeffs(wall_, patches, c.wfPatch, cmu, kappa, E, beta1);
     }
     // extrapolatedCalculated and nutTabulatedWallFunction on nut (correctNutPatches)
     if (c.anyNutExtrap || c.anyNutTab)
@@ -380,6 +399,8 @@ KOmegaSST::KOmegaSST(const brae::compressibleRAS::Case& c, const PrimitiveMesh& 
         atmZ0_.copyFrom(c.atmZ0);
         atmBoundNut_.copyFrom(c.atmBoundNut);
     }
+    atmNutkZ0Slots_ = c.atmNutkZ0Slots;
+    nutLawZ0Slots_ = c.nutLawZ0Slots;
     if (c.anyNutLaw)
     {
         nutLaw_.copyFrom(c.nutLaw);
@@ -552,6 +573,19 @@ void KOmegaSST::muEff(const DeviceBuffer<scalar>& rho, const DeviceBuffer<scalar
 
 void KOmegaSST::correct(const Flow& f, const DeviceVectorBoundary& dbU)
 {
+    // a z0 table of time at the step's time, before the wall update and correctNut read it
+    // (atmOmegaWallFunctionFvPatchScalarField.C:66-67, atmNutkWallFunctionFvPatchScalarField.C:71-72)
+    if (!atmWallZ0Slots_.empty() || !atmNutkZ0Slots_.empty() || !nutLawZ0Slots_.empty())
+    {
+        if (std::isnan(f.time))
+        {
+            throw std::runtime_error("brae: compressibleRAS: a z0 table of time needs the step's time, which the caller did "
+                                     "not supply.");
+        }
+        deviceApplyAtmZ0(wall_.wfAtmZ0, atmWallZ0Slots_, f.time);
+        deviceApplyAtmZ0(atmZ0_, atmNutkZ0Slots_, f.time);
+        deviceApplyAtmZ0(nutLaw_, nutLawZ0Slots_, f.time);
+    }
     fill(f);
     gpu::kOmegaSSTRAS::correct(k_, omega_, nut_, nutB_, &alphat_, &alphatB_, res_, dm_, dbU, dbK_, dbOmega_, wall_, in_);
     correctNutPatches(dbU);

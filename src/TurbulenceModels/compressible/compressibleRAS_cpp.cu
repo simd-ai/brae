@@ -236,6 +236,10 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
     c.Prt = (coeffs ? coeffs : ras)->scalarOr("Prt", 1.0);
     c.on = true;
 
+    // EVERY WALL FUNCTION'S OWN Cmu, kappa and E are applied per face on this closure: nut's (nutCmu25 .. nutYplLam below),
+    // omega's and its beta1 (CompressibleRAS's fillEpsilonWallCoeffs), kLowRe's and alphatJayatilleke's per face. So the
+    // reader no longer announces them as unhonoured, as it did on every rhoCentralFoam case that wrote one
+    brae::perPatchWallCoeffsHonoured() = true;
     // the fields, MUST_READ (kOmegaSSTBase.C's k_ and omega_, eddyViscosity's nut_, EddyDiffusivity's alphat_)
     const label nC = m.nCells();
     auto read = [&](const char* name) {
@@ -455,6 +459,10 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
             c.atmOmegaZ0.assign(patches.size(), std::vector<scalar>{});
         }
         c.atmOmegaZ0[pi] = *z0;
+        if (const Function1* z0t = c.omega.boundary[pi]->atmZ0Time())
+        {
+            c.atmOmegaZ0Time.emplace_back(pi, *z0t);
+        }
     }
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
     {
@@ -562,6 +570,15 @@ Case readCase(const std::string& caseDir, const std::string& startDir, const Pri
                        + nde->uPlusTable + "' on '" + p.name + "'); the closure carries one table.");
             c.nutTableName = nde->uPlusTable;
             c.anyNutTab = c.anyNutTab || p.size > 0;
+        }
+        // a table-of-time z0 on this nut patch: its boundary faces in atmNutk's z0 or in the laws, by the patch's type
+        if (const Function1* z0t = c.nut.boundary[pi]->atmZ0Time())
+        {
+            AtmZ0Slot sl;
+            sl.start = static_cast<label>(c.wfMask.size());
+            sl.count = p.size;
+            sl.fn = *z0t;
+            (nt == "atmNutkWallFunction" ? c.atmNutkZ0Slots : c.nutLawZ0Slots).push_back(std::move(sl));
         }
         for (label i = 0; i < p.size; ++i)
         {

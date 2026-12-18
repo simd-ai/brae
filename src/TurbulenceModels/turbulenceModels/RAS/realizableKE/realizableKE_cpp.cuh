@@ -75,14 +75,15 @@ inline void readRealizableKECoeffs(const FoamDict* ras, RealizableKECoeffs& c)
         c.kMin       = ras->scalarOr("kMin", c.kMin);
         c.epsilonMin = ras->scalarOr("epsilonMin", c.epsilonMin);
     }
-    const FoamDict* d = ras ? ras->subDict("realizableKECoeffs") : nullptr;
+    // coeffDict_ = RAS.optionalSubDict("realizableKECoeffs") (RASModel.C:72); A0 C2 sigmak sigmaEps alone
+    // (realizableKE.C:151-182): a kappa or an E there is read by nothing in OpenFOAM, the wall functions taking their
+    // own patch's (wallFunctionCoefficients.C:73-78)
+    const FoamDict* d = ras ? ras->optionalSubDict("realizableKECoeffs") : nullptr;
     if (!d) return;
     c.A0 = d->scalarOr("A0", c.A0);
     c.C2 = d->scalarOr("C2", c.C2);
     c.sigmak = d->scalarOr("sigmak", c.sigmak);
     c.sigmaEps = d->scalarOr("sigmaEps", c.sigmaEps);
-    c.kappa = d->scalarOr("kappa", c.kappa);
-    c.E = d->scalarOr("E", c.E);
 }
 
 namespace cpu {

@@ -1355,7 +1355,8 @@ int main(int argc, char** argv)
         // OF re-evaluates the turbulent-inlet BCs every updateCoeffs; give the solver the per-face
         // masks so it refreshes them each iteration instead of freezing the set-up value.
         solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
-                                  tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength);
+                                  tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength,
+                                  tf.turbInletMasks.mlCmu);
         // OF fvPatchField::fixesValue(), captured BEFORE any per-face inletOutlet resolution: bcType 1 is
         // fixedValue, and only there is T prescribed rather than derived. Those faces must keep T_b exact
         // and have he_b rebuilt from the live p_b every correct() -- for a liquid under

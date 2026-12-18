@@ -281,7 +281,9 @@ BRAE_HD inline scalar uPlusTableValue(
     const scalar xMax = t.x0 + t.dx * scalar(t.n - 1);
     if (t.bound)
     {
-        const scalar hi = xMax - scalar(1.0e-15) * t.dx;
+        // bound 2 is BRAE_CONTROL_UPLUS_TABLE_BOUND's clamp (readUPlusTable), inside the last interval so the run goes on
+        // where OpenFOAM stops: deliberately wrong
+        const scalar hi = xMax - (t.bound == 2 ? scalar(1.0e-6) : scalar(1.0e-15)) * t.dx;
         x = (x < t.x0) ? t.x0 : (hi < x) ? hi : x;
     }
     else if (x < t.x0)
@@ -667,6 +669,9 @@ struct AtmNutkWall
     bool   on = false;
     scalar z0 = 0;
     bool   boundNut = false;
+    // each boundary face's z0 on the device, where the driver hands them (a nonuniform list, a table of time): the boundary
+    // nut kernel reads z0Bnd[face] in place of z0. Null: z0 on every face
+    const scalar* z0Bnd = nullptr;
 };
 
 // Wall nut for the k-based family: atmNutkWallFunction (rough) on the walls that carry it, else nutkWallFunction (smooth
