@@ -84,6 +84,11 @@ add_test(NAME gs_host_smoother_identity
          COMMAND ${PROJECT_SOURCE_DIR}/tests/gs_host_smoother_identity.sh)
 set_tests_properties(gs_host_smoother_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
+# which of the two a matrix takes by default: the path rule (device_amg_gauss_seidel.cu), by cells a level
+add_test(NAME gs_path_rule
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/gs_path_rule.sh)
+set_tests_properties(gs_path_rule PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 add_test(NAME gradu_memo_identity
          COMMAND ${PROJECT_SOURCE_DIR}/tests/gradu_memo_identity.sh)
 # 161 s by itself; 635 s and then past 900 s in two full suites (2026-10-08), sharing the GPU with whatever ran

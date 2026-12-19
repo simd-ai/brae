@@ -702,10 +702,16 @@ scalar deviceSymGaussSeidel(const DeviceLduView& A, const DeviceBuffer<scalar>& 
                             const scalar* dNormFactor, scalar tol, scalar relTol, int maxIter,
                             DeviceSolverPerf* perf = nullptr, int minIter = 0, int nSweeps = 1, bool symmetric = true);
 
-// Which sweep deviceSymGaussSeidel runs in THIS process: OpenFOAM's sequential one on the CPU (the
-// default, by measurement) or the level-scheduled device loop (BRAE_GS_HOST_SMOOTHER=0). Both are the
-// same arithmetic; an identity gate needs to know which of them it compared.
-bool deviceGaussSeidelUsesHostSmoother();
+// Which sweep deviceSymGaussSeidel runs in THIS process for the matrix A: the level-scheduled device loop or
+// OpenFOAM's sequential one on the CPU. BRAE_GS_HOST_SMOOTHER=1 sends every matrix to the host, =0 every matrix
+// to the device; unset, a matrix with a cyclic or cyclicAMI pair takes the host (which carries the pair as
+// OpenFOAM's sweep does) and any other the device when its mesh averages enough cells a level
+// (device_amg_gauss_seidel.cu, the path rule), the host below that. Without a pair both are the same arithmetic; an identity gate needs to know which of
+// them it compared.
+bool deviceGaussSeidelUsesHostSmoother(const DeviceLduView& A);
+// ...and for every matrix with a coupled pair, which needs no matrix to answer: the host unless
+// BRAE_GS_HOST_SMOOTHER=0.
+bool deviceGaussSeidelCoupledUsesHostSmoother();
 
 // The components of ONE vector matrix, solved together (item 60a): their systems share topology, upper
 // and lower; each has its own folded diagonal, source, normFactor, residual, sweep count and stop. One

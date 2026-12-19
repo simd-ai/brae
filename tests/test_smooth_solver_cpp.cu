@@ -213,8 +213,6 @@ int main()
     }
     else
     {
-        check(!deviceGaussSeidelUsesHostSmoother(),
-              "the device arm runs the LEVEL-SCHEDULED GPU sweep, not the CPU one it defaults to");
         DeviceMesh dm = buildDeviceMesh(m, g, fvp);
         std::vector<scalar> diagC = M.diag, b = M.source;
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -232,6 +230,10 @@ int main()
         dL.copyFrom(M.lower);
         dB.copyFrom(b);
         const DeviceLduView A = deviceLduView(dm, dD, dU, dL);
+        // a box of 720 cells, far under the cells a level from which the default sweeps on the GPU: the
+        // BRAE_GS_HOST_SMOOTHER=0 main() set is what puts this matrix on the level-scheduled walk
+        check(!deviceGaussSeidelUsesHostSmoother(A),
+              "the device arm runs the LEVEL-SCHEDULED GPU sweep, not the CPU one");
 
         struct Case
         {

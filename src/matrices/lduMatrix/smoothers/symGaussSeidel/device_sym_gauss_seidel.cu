@@ -371,6 +371,69 @@ void schedule(const std::vector<std::vector<label>>& deps, label nCells,
 
 }   // namespace
 
+// schedule()'s levels for both walks, with the dependencies held as a CSR in place of a vector per cell. Going
+// up a cell's level is its depth (fwd in buildDeviceGaussSeidelLevels: nei[f] follows owner[f]); coming down it is
+// its height (bwd: owner[f] follows nei[f]), which is the depth of the renumbered DAG schedule() is given. Both
+// walks have the same number of levels, the longest chain; the widest is taken over both, as maxLevelWidth is.
+GSLevelShape gsLevelShape(
+    const std::vector<label>& owner,
+    const std::vector<label>& nei,
+    label nCells)
+{
+    GSLevelShape shape;
+    if (nCells <= 0) return shape;
+    const std::size_t n = (std::size_t)nCells;
+    std::vector<label> byNei(n + 1, 0);
+    std::vector<label> byOwner(n + 1, 0);
+    for (std::size_t f = 0; f < nei.size(); ++f)
+    {
+        ++byNei[(std::size_t)nei[f] + 1];
+        ++byOwner[(std::size_t)owner[f] + 1];
+    }
+    for (std::size_t c = 0; c < n; ++c)
+    {
+        byNei[c + 1] += byNei[c];
+        byOwner[c + 1] += byOwner[c];
+    }
+    std::vector<label> lowerOf((std::size_t)byNei[n]);
+    std::vector<label> upperOf((std::size_t)byOwner[n]);
+    {
+        std::vector<label> curN(byNei.begin(), byNei.end() - 1);
+        std::vector<label> curO(byOwner.begin(), byOwner.end() - 1);
+        for (std::size_t f = 0; f < nei.size(); ++f)
+        {
+            lowerOf[(std::size_t)curN[(std::size_t)nei[f]]++] = owner[f];
+            upperOf[(std::size_t)curO[(std::size_t)owner[f]]++] = nei[f];
+        }
+    }
+    std::vector<int> depth(n, 0);
+    int maxDepth = 0;
+    for (std::size_t c = 0; c < n; ++c)
+    {
+        int L = 0;
+        for (label k = byNei[c]; k < byNei[c + 1]; ++k) L = std::max(L, depth[(std::size_t)lowerOf[(std::size_t)k]] + 1);
+        depth[c] = L;
+        maxDepth = std::max(maxDepth, L);
+    }
+    std::vector<int> height(n, 0);
+    int maxHeight = 0;
+    for (std::size_t i = n; i-- > 0;)
+    {
+        int L = 0;
+        for (label k = byOwner[i]; k < byOwner[i + 1]; ++k) L = std::max(L, height[(std::size_t)upperOf[(std::size_t)k]] + 1);
+        height[i] = L;
+        maxHeight = std::max(maxHeight, L);
+    }
+    shape.levels = std::max(maxDepth, maxHeight) + 1;
+    std::vector<int> count((std::size_t)shape.levels, 0);
+    for (const int L : depth) ++count[(std::size_t)L];
+    for (const int w : count) shape.widest = std::max(shape.widest, w);
+    std::fill(count.begin(), count.end(), 0);
+    for (const int L : height) ++count[(std::size_t)L];
+    for (const int w : count) shape.widest = std::max(shape.widest, w);
+    return shape;
+}
+
 DeviceGaussSeidelLevels buildDeviceGaussSeidelLevels(const std::vector<label>& owner,
                                                      const std::vector<label>& nei,
                                                      label nCells,
@@ -427,6 +490,10 @@ bool gsSingleBlockWalk(const DeviceGaussSeidelLevels& lv)
     // walk. Measurement only -- tests/gs_ladder times both -- the numbers are identical either way.
     static const bool forcePerLevel = std::getenv("BRAE_GS_PER_LEVEL") != nullptr;
     return lv.maxLevelWidth <= TPB_SINGLE && !forcePerLevel;
+}
+int gsSingleBlockMaxWidth()
+{
+    return TPB_SINGLE;
 }
 
 bool gsLevelGatherEnabled(const DeviceGaussSeidelLevels& lv)

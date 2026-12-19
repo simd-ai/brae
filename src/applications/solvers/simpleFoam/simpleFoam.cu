@@ -24,6 +24,11 @@ DeviceLduView foldedView(const DeviceMesh& dm, const MomentumMatrix& M, const De
     A.owner = dm.owner.data(); A.nei = dm.nei.data();
     A.ownerStart = dm.ownerStart.data();
     A.losort = dm.losort.data(); A.losortStart = dm.losortStart.data();
+    // the addressing's identity, as deviceLduView stamps it: GaussSeidel's schedule caches are keyed on the owner
+    // pointer and checked against it, and the turbulence views carry it, so an unstamped U view threw the schedule
+    // away at every U solve and every k or epsilon solve and built it again (duct3d_cf, 72,000 cells, 200
+    // iterations: the device loop 9.8 s against the host smoother's 3.2 s; Arrhenius 6919629)
+    A.addressingId = dm.addressingId;
     return A;
 }
 
@@ -35,6 +40,7 @@ DeviceLduView foldedView(const DeviceMesh& dm, const PressureMatrix& P, const De
     A.owner = dm.owner.data(); A.nei = dm.nei.data();
     A.ownerStart = dm.ownerStart.data();
     A.losort = dm.losort.data(); A.losortStart = dm.losortStart.data();
+    A.addressingId = dm.addressingId;       // as the momentum view above
     return A;
 }
 
