@@ -37,6 +37,7 @@
 #include "fvc.cuh"
 #include "forces.cuh"               // wallForces + forceCoeffs (shared with gpuSimpleFoam)
 #include "device_simple_foam.cuh"
+#include "inter_phase_time.cuh"   // BRAE_INTER_PHASE_TIME: the motion's host share (off by default)
 #include "coded_bc_setup.cuh"       // CodedBCSpec + parseCodedBCs + setupCodedBCs (shared with gpuSimpleFoam)
 #include "expr_bc_setup.cuh"        // setupExprBCs: exprFixedValue / exprMixed (shared with gpuSimpleFoam)
 #include "acmi_area_scaling.cuh"
@@ -244,6 +245,15 @@ try
     // viscosityModel: TJunctionArrheniusBirdCarreauTransport's ArrheniusBirdCarreau) makes nu a field OpenFOAM
     // recomputes every step, and was run here at the constant nu instead -- the steady driver already refuses it
     // (gpuSimpleFoam.cu), so the same refusal stands here.
+    // OpenFOAM requires both entries: viscosityModel::New reads transportModel with dict.get (viscosityModelNew.C:43)
+    // and Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107). brae defaulted them to Newtonian
+    // and 1e-5, which ran a case without a viscosity at a viscosity it never named.
+    if (!transport.found("transportModel"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no transportModel entry -- OpenFOAM requires one and stops "
+            "(viscosityModelNew.C:43, dict.get<word>(\"transportModel\")); brae will not assume Newtonian.");
+    }
     {
         const std::string tModel = transport.wordOr("transportModel", "Newtonian");
         if (tModel != "Newtonian")
@@ -252,6 +262,12 @@ try
                 "constant/transportProperties transportModel '" + tModel + "' is not supported -- brae is "
                 "Newtonian-only and would silently use a constant nu. Only 'Newtonian' is supported.");
         }
+    }
+    if (!transport.found("nu"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no nu entry -- OpenFOAM's Newtonian model requires it and "
+            "stops (Newtonian.C:56 reads it MUST_READ, dimensionedType.C:102-107); brae will not assume a viscosity.");
     }
     const scalar nu = transport.scalarOr("nu", 1e-5);
 
@@ -882,6 +898,21 @@ try
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
         fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // meanVelocityForce's constructor reads its gradient from the start's uniform/<name>Properties when the file exists
+        // (meanVelocityForce.C:104-117), and correct() writes it there at every write time (:49-73, 186). brae read none and
+        // started from 0: on LES/periodicHill/transient, restarted from steadyState's 1500 (gradient 65.5961), the first
+        // step's Ux initial residual was 8.35e-05 against OpenFOAM's 5.71e-05, Uy and Uz agreeing to 4 digits. CONTROL
+        // BRAE_CONTROL_MVF_GRADIENT_UNREAD=1: the file is not read, the gradient starts from 0, as before
+        static const bool mvfGradientUnread = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
+        if (!mvfGradientUnread)
+        {
+            readMeanVelocityForceGradient(fieldDir, fvo);
+        }
+        if (mvfGradientUnread)
+        {
+            std::printf("  *** CONTROL MODE: meanVelocityForce's gradient not read from the start. This run is deliberately "
+                        "wrong. ***\n");
+        }
         if (!fvo.unsupported.empty())
         {
             std::string msg = "fvOptions contains source(s) brae cannot apply (they would be SILENTLY dropped -> wrong physics):";
@@ -1020,8 +1051,25 @@ try
         solver.setFanPressure(std::move(fans));
     }
     {
+        // fixedMean on a turbulence field is refused (collectFixedMean), on the fields the model READS and no others:
+        // OpenFOAM's model opens only its own (nut for an algebraic LES, eddyViscosity.C:64-67; nuTilda and nut for
+        // Spalart-Allmaras; k, its second field and nut for the two-equation models), so a laminar case's leftover 0/k,
+        // or an omega beside a kEpsilon, cannot stop it -- and was read, and could stop brae, here.
+        std::vector<std::string> modelRead;
+        if (ctl.turbulent && ctl.les)
+        {
+            modelRead = {"nut"};
+        }
+        else if (ctl.turbulent && ctl.sa)
+        {
+            modelRead = {"nuTilda", "nut"};
+        }
+        else if (ctl.turbulent)
+        {
+            modelRead = {"k", secondName, "nut"};
+        }
         std::vector<DeviceSimpleSolver::FixedMean> fm =
-            collectFixedMean(fieldDir, fvp, {"k", "epsilon", "omega", "nuTilda", "nut"});   // U's: updateFixedMeanU
+            collectFixedMean(fieldDir, fvp, modelRead);   // U's: updateFixedMeanU
         if (!fm.empty()) std::printf("  fixedMean: %zu pressure patch(es)\n", fm.size());
         solver.setFixedMean(std::move(fm));
     }
@@ -1488,12 +1536,15 @@ try
     VolPointInterpolation vpi;
     std::vector<std::pair<label, scalar>> vclConstraints;
     std::unique_ptr<PimpleVclMotion> vclSolver;
+    // a moving body's faces for its load on the device (DeviceSimpleSolver::bodyForcePatchSums), kept across updates
+    DeviceForceFaces bodyFaces;
+    std::vector<label> bodySelected;
     if (vclMotion.active)
     {
         const std::string mpPath = fieldDir + "/" + vclMotion.fieldName;
         if (!std::filesystem::exists(mpPath) && !std::filesystem::exists(mpPath + ".gz"))
             throw std::runtime_error(
-                std::string("brae: ") + (vclMotion.vectorForm ? "velocityLaplacian" : "velocityComponentLaplacian") +
+                std::string("brae: ") + (vclMotion.solver.empty() ? "velocityComponentLaplacian" : vclMotion.solver) +
                 " needs the point-motion field '" + vclMotion.fieldName +
                 "' in " + fieldDir + " -- it carries the prescribed wall motion, which is the whole "
                 "boundary condition of the motion equation.");
@@ -1501,6 +1552,12 @@ try
         // fixedValue, uniformFixedValue, slip/symmetry/zeroGradient and empty by name, which stopped the shared solver's
         // timeVaryingUniformFixedValue and zeroFixedValue before it ran (tests/bc_rows/rows_point.py)
         static const bool ownMotion = std::getenv("BRAE_CONTROL_VCL_MOTION_OWN") != nullptr;
+        if (ownMotion && vclMotion.displacementForm)
+        {
+            throw std::runtime_error("brae: BRAE_CONTROL_VCL_MOTION_OWN runs the driver's own velocityComponentLaplacian, "
+                                     "which is not a displacement solver; " + vclMotion.solver + " runs the shared port "
+                                     "alone.");
+        }
         if (ownMotion && vclMotion.vectorForm)
         {
             throw std::runtime_error("brae: BRAE_CONTROL_VCL_MOTION_OWN runs the driver's own velocityComponentLaplacian, "
@@ -1526,7 +1583,14 @@ try
         {
             vclSolver = std::make_unique<PimpleVclMotion>(caseDir, fieldDir, m, g, fvp);
         }
-        if (vclMotion.vectorForm)
+        if (vclMotion.displacementForm)
+        {
+            // sixDoFRigidBodyMotionSolver.C:116-149 writes motionScale into the start time at its construction
+            vclSolver->writeConstructionFields(fieldDir, startStr, std::max(controlDict.intOr("writePrecision", 6), 1), fvp);
+            std::printf("  mesh motion: %s%s\n", vclMotion.solver.c_str(),
+                        vclSolver->needsBodyLoad() ? ", the body's load one reduction on the device per update" : "");
+        }
+        else if (vclMotion.vectorForm)
         {
             std::printf("  mesh motion: velocityLaplacian\n");
         }
@@ -1992,6 +2056,14 @@ try
                 static_cast<double>(deltaT),
                 precision);
         }
+        // meanVelocityForce's state, <time>/uniform/<name>Properties with gradP0_ + dGradP_ (meanVelocityForce.C:49-73),
+        // which a restart reads (above). Written with the dictionary's ascii header as uniform/time is. CONTROL
+        // BRAE_CONTROL_MVF_GRADIENT_UNREAD=1 writes none either, as before
+        static const bool mvfGradientUnwritten = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
+        if (solver.mvfActive() && !mvfGradientUnwritten)
+        {
+            writeMeanVelocityForceGradient(outDir, tname, fvo.mvfName, solver.mvfGradP(), precision);
+        }
         time.writeControl().recordWritten(caseDir, tname);
     };
 
@@ -2089,6 +2161,7 @@ try
         loopStart = RunTiming::now();
         if (timingMaster) std::printf("brae-timing startup %.6f\n", RunTiming::sinceProcessStart());
     }
+    interPhase::start();
     time.setReportTiming(timingMaster);
     // The loop's clock. A fixed deltaT: the time accumulated by this driver's own `t += deltaT`, stopping past endTime, as
     // before. adjustTimeStep: OpenFOAM's (pimpleFoam.C:121-139) -- Time::run, CourantNo.H on the flux the last step left,
@@ -2274,13 +2347,32 @@ try
             // OF pimpleFoam calls mesh.update() at the same place: the motion is SOLVED on the mesh as
             // it stands, then the points move, then everything geometric is rebuilt.
             const std::vector<vector> oldPoints = laterMove ? lastOldPoints : m.points();
+            // a body's load: forces::calcForcesMoments on the device, on the mesh as it stands (before this move), one
+            // reduction an update (sixDoFRigidBodyMotionSolver.C:238-247)
+            const PimpleBodySums bodySums = [&](const std::vector<label>& bodyPatches,
+                                                const vector&             CofR,
+                                                scalar                    pRef,
+                                                scalar                    rhoP,
+                                                scalar                    rhoV)
+            {
+                return solver.bodyForcePatchSums(bodyFaces, bodySelected, bodyPatches, fvp, rhoP, rhoV, pRef, CofR);
+            };
+            // BRAE_INTER_PHASE_TIME: the motion's host share of a step (the point displacement is solved on the host
+            // and the whole geometry uploaded at every move)
+            std::optional<interPhase::Nested> ph;
+            ph.emplace("motion: point displacement (host)");
             const std::vector<vector> newPoints = vclSolver
-                ? vclSolver->newPoints(t, deltaT, solver.motionFinalIteration(), m, g, fvp)
+                ? vclSolver->newPoints(t, deltaT, solver.motionFinalIteration(), updateIndex, bodySums, m, g, fvp)
                 : velocityComponentLaplacianPoints(vclMotion, m, g, fvp, cellMotionU, vpi, vclConstraints, deltaT);
+            ph.reset();
+            ph.emplace("motion: points and geometry (host)");
             m.movePoints(newPoints);
             rebuildGeometryWithACMI(m, g, fvp, t);
             rebuildMovedPatches();
+            ph.reset();
+            ph.emplace("motion: moveMesh (geometry upload)");
             const std::vector<scalar> mpRaw = solver.moveMesh(m, g, fvp, oldPoints, newPoints, deltaT);
+            ph.reset();
             // fvc::meshPhi(U), the flux movingWallVelocity takes the wall's normal velocity from
             const std::vector<scalar> mp = solver.schemeMeshPhi();
             meshMoving = true;
@@ -2377,6 +2469,8 @@ try
                                 : controlFinalProduct ? timeName(startTime + deltaT * (scalar)timeIndex)
                                                       : timeName(tDone);
     time.end();   // OF Time.C:790-802: a final execute() so the last step is seen, then end()
+    interPhase::mark("pimpleFoam time loop, writes included");
+    interPhase::report(static_cast<long>(timeIndex));
     if (RunTiming::on())
     {
         RunTiming::drain();

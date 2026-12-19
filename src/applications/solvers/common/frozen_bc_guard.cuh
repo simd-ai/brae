@@ -212,7 +212,13 @@ inline bool openFoamNeverReadsUseImplicit(const std::string& type)
         "uniformJumpAMI", "freestreamPressure", "humidityTemperatureCoupledMixed", "interfaceCompression",
         "prghPermeableAlphaTotalPressure", "turbulentMixingLengthDissipationRateInlet",
         "turbulentMixingLengthFrequencyInlet", "wallHeatTransfer", "compressible::turbulentTemperatureCoupledBaffleMixed",
-        "smoluchowskiJumpT"};
+        "smoluchowskiJumpT",
+        // the three radiation conditions: their dictionary constructors bypass the base class's
+        // (mixedFvPatchScalarField(p, iF), MarshakRadiationFvPatchScalarField.C:77, MarshakRadiationFixedTemperature
+        // FvPatchScalarField.C:77; fixedGradientFvPatchScalarField(p, iF), fixedIncidentRadiationFvPatchScalarField.C:
+        // 76), so useImplicit_ stays false (fvPatchFieldBase.C:46-51). MEASURED, local OpenFOAM v2412 on the bc_rows
+        // channel: fixedIncidentRadiation with useImplicit true and false, every field identical (0.0) at iteration 20
+        "MarshakRadiation", "MarshakRadiationFixedTemperature", "fixedIncidentRadiation"};
     for (const char* n : never)
     {
         if (type == n) return true;

@@ -24,6 +24,8 @@ EVERY ARM ASSERTS, in this order:
             write, against OpenFOAM stopped and restarted the same way, at the end: within the bound. The restart's
             write must carry the patch (asserted), so a restart that silently re-initialised the condition from 0/ is
             not compared against nothing.
+  balance   (`balance` in the spec, the radiation rows) the P1 model's absorbed radiation over the cells and its net
+            flux through the patches (tests/radiation/energy_balance.py), brae's each within the bound of OpenFOAM's.
 
 A REFUSAL ARM (`refused`, a regex) asserts instead that brae stops at start-up and its log names the setting: a setting
 brae does not honour, which it must not run on without. Only brae runs, on the case as OpenFOAM meshed it; the row's doc
@@ -279,6 +281,8 @@ def main():
     dt = fixtures.time_step(fx) if fx['transient'] else 1
     bound = float(spec.get('bound') or BOUND)
     base = fixtures.base_fields(fx)
+    # a row's own fields beside the fixture's (the radiation model's G, which it reads MUST_READ)
+    base.update(spec.get('fields') or {})
     names = spec.get('compare') or sorted(base.keys())
     keep = os.environ.get('KEEP_W')
     W = keep or tempfile.mkdtemp(prefix='bc_row_')
@@ -356,6 +360,17 @@ def main():
         d, where, d_patch = compare(os.path.join(ours, t_end), os.path.join(right, t_end), names, arm['patch'])
         say('%s: GATE brae within the bound of OpenFOAM, every field and patch' % tag, d <= bound,
             'MEASURED %.3e (%s)%s' % (d, where, ', on %s %.3e' % (arm['patch'], d_patch) if arm['patch'] else ''))
+        if spec.get('balance'):
+            # a row's own integral check (tests/radiation/energy_balance.py: the P1 model's absorbed radiation S and the
+            # net radiative flux Q through the patches), brae's against OpenFOAM's at the row's bound
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'radiation'))
+            import energy_balance
+            Sb, Qb, _ = energy_balance.balance(ours, t_end)
+            So, Qo, _ = energy_balance.balance(right, t_end)
+            dS = abs(Sb - So) / abs(So)
+            dQ = abs(Qb - Qo) / abs(Qo)
+            say('%s: BALANCE brae\'s absorbed radiation and boundary flux within the bound of OpenFOAM\'s' % tag,
+                max(dS, dQ) <= bound, 'MEASURED S %.3e, Q %.3e (OpenFOAM\'s (S - Q)/|S| %.3e)' % (dS, dQ, (So - Qo) / abs(So)))
         dc, wc, _ = compare(os.path.join(ours, t_end), os.path.join(wrong, t_end), names)
         say('%s: CONTROL brae is not the wrong form (> %g from it)' % (tag, CONTROL_FACTOR * bound),
             dc > CONTROL_FACTOR * bound, 'MEASURED %.3e (%s)' % (dc, wc))

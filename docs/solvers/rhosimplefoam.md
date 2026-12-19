@@ -56,6 +56,22 @@ The default driver is not held to OpenFOAM on a turbulent case. Run as shipped t
 from its epsilon and 2.6e-04 from its U; the CUDA arm is within 7.4e-07 on every field. The cause is not localised.
 On aerofoilNACA0012 both drivers sit about 1e-05 (U) from OpenFOAM, which does not converge further itself.
 
+## Linear solvers
+
+- **The pressure** runs brae's AMG-preconditioned conjugate gradient, whatever solver the case names, with the
+  case's own `tolerance` and `relTol`. On a transonic case (`transonic yes`) the pressure matrix is not
+  symmetric, and the default driver runs BiCGStab with a diagonal preconditioner instead. A notice in the log
+  says which.
+- **A `GAMG` entry on U, the energy, k, epsilon or omega** runs as PBiCGStab with a diagonal preconditioner,
+  with a notice. On squareBend, the only stock rhoSimpleFoam tutorial that names one, the run converges to
+  OpenFOAM's answer (`transonic_vs_openfoam`).
+- **With radiation (P1), such an entry is refused at start-up.** Measured on squareBend with P1 and qr-coupled
+  walls, at the case's own tolerances:
+  - OpenFOAM's GAMG converges;
+  - the substitution diverges in brae;
+  - OpenFOAM itself, run with the substitution, stops at iteration 17.
+  Name PBiCGStab or smoothSolver for those fields.
+
 ## Performance
 
 One GH200 against all 64 Grace cores, 100 SIMPLE iterations, solver wall only:
@@ -104,5 +120,6 @@ Each of these **stops at start-up, named** rather than running something else:
 - fvOptions outside the four listed
 - tilted symmetry planes (the segregated model cannot carry them)
 - coupled patches on the mirror `createFields`
+- radiation together with a `GAMG` entry on U, the energy, k, epsilon or omega (see Linear solvers)
 - `limited 0` laplacians — a third regime that is neither `orthogonal` nor `corrected`
 - multi-GPU / distributed

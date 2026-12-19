@@ -172,11 +172,11 @@ private:
         std::vector<label> outletStart;
         std::vector<label> outletCount;
         std::vector<std::vector<scalar>> outletMagSf;
-        std::vector<scalar> fraction;
-        std::vector<vector> shift;
-        // each outlet's timeDelay and its history's key in outletMapHistories
-        std::vector<scalar> timeDelay;
+        // each outlet's Function1s (offset, fraction, timeDelay) and its history's key in outletMapHistories
+        std::vector<OutletMappedUniformInletPatchField::Outlet> outlet;
         std::vector<std::string> historyKey;
+        // the patch's uniformValue, null when absent
+        std::shared_ptr<const Function1Of<vector>> uniformValue;
         std::vector<char> outletLater;
         std::vector<DeviceBuffer<label>> outletCells;
         // timeVaryingMappedFixedValue: the patch field (PatchFields outlives the arm), its table or its one mapping

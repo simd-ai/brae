@@ -127,6 +127,34 @@ CASES = {
         'watches': 'as rhosimple_squarebend, at 896,000 cells',
         'why': 'squareBend refined 2 x 2 x 2, the size of the repository\'s rhoSimpleFoam benchmark',
     },
+    # the radiation port's cost: the P1 model on squareBend (G solved every iteration, MarshakRadiation on every
+    # patch) with the walls an externalWallHeatFluxTemperature coefficient condition that reads the model's qr, and the
+    # same case with `qr none`, whose difference is the qr gather and the condition's use of it
+    'rhosimple_squarebend_p1_qr': {
+        'solver': 'rhoSimpleFoam',
+        'tutorial': 'compressible/rhoSimpleFoam/squareBend',
+        'zero': '0.orig',
+        'steps': 300,
+        'dt': 1,
+        'warmup': 50,
+        'mesh': ['blockMesh'],
+        'radiation': 'qr',
+        'watches': 'the P1 model (G, PCG DIC, MarshakRadiation) and externalWallHeatFluxTemperature reading its qr on '
+                   'the walls (the qr gather in the thermal update)',
+        'why': 'rhosimple_squarebend with P1 radiation added and the walls at h 10 W/m2/K to 400 K, qr qr',
+    },
+    'rhosimple_squarebend_p1': {
+        'solver': 'rhoSimpleFoam',
+        'tutorial': 'compressible/rhoSimpleFoam/squareBend',
+        'zero': '0.orig',
+        'steps': 300,
+        'dt': 1,
+        'warmup': 50,
+        'mesh': ['blockMesh'],
+        'radiation': 'none',
+        'watches': 'as rhosimple_squarebend_p1_qr, with qr none: the same model and condition without the qr read',
+        'why': 'the reference rhosimple_squarebend_p1_qr is measured against',
+    },
     'inter_dambreak': {
         'solver': 'interFoam',
         'tutorial': 'multiphase/interFoam/laminar/damBreak/damBreak',
@@ -318,6 +346,72 @@ def edit_turbulence(case, spec, changes):
     raise RuntimeError('%s: no turbulenceProperties' % case)
 
 
+RADIATION_PROPERTIES = """FoamFile { version 2.0; format ascii; class dictionary; object radiationProperties; }
+radiation on;
+radiationModel P1;
+solverFreq 1;
+absorptionEmissionModel constantAbsorptionEmission;
+constantAbsorptionEmissionCoeffs
+{
+    absorptivity absorptivity [0 -1 0 0 0 0 0] 0.5;
+    emissivity emissivity [0 -1 0 0 0 0 0] 0.5;
+    E E [1 -1 -3 0 0 0 0] 0;
+}
+scatterModel none;
+sootModel none;
+"""
+
+BOUNDARY_RADIATION_PROPERTIES = """FoamFile { version 2.0; format ascii; class dictionary; object boundaryRadiationProperties; }
+inlet { type lookup; emissivity 1; absorptivity 0; }
+outlet { type lookup; emissivity 1; absorptivity 0; }
+walls { type lookup; emissivity 1; absorptivity 0; }
+"""
+
+FV_OPTIONS = """FoamFile { version 2.0; format ascii; class dictionary; object fvOptions; }
+radiation { type radiation; libs (radiationModels); }
+"""
+
+G_FIELD = """FoamFile { version 2.0; format ascii; class volScalarField; object G; }
+dimensions [1 0 -3 0 0 0 0];
+internalField uniform 0;
+boundaryField
+{
+    inlet { type MarshakRadiation; value uniform 0; }
+    outlet { type MarshakRadiation; value uniform 0; }
+    walls { type MarshakRadiation; value uniform 0; }
+}
+"""
+
+
+def add_radiation(case, spec, changes):
+    """the P1 model, its G field and solver, and the walls' T an externalWallHeatFluxTemperature naming spec['radiation']
+    as its qr"""
+    qr = spec.get('radiation')
+    if qr is None:
+        return
+    const = os.path.join(case, 'constant')
+    open(os.path.join(const, 'radiationProperties'), 'w').write(RADIATION_PROPERTIES)
+    open(os.path.join(const, 'boundaryRadiationProperties'), 'w').write(BOUNDARY_RADIATION_PROPERTIES)
+    open(os.path.join(const, 'fvOptions'), 'w').write(FV_OPTIONS)
+    open(os.path.join(case, '0', 'G'), 'w').write(G_FIELD)
+    f = os.path.join(case, 'system', 'fvSolution')
+    s = open(f).read()
+    m = re.search(r'(?m)^solvers\s*\{', s)
+    a = s.index('{', m.start())
+    s = s[:a + 1] + '\n    G { solver PCG; preconditioner DIC; tolerance 1e-05; relTol 0.1; }\n' + s[a + 1:]
+    open(f, 'w').write(s)
+    f = os.path.join(case, '0', 'T')
+    s = open(f).read()
+    walls = ('type externalWallHeatFluxTemperature; mode coefficient; h uniform 10; Ta constant 400; '
+             'kappaMethod fluidThermo; qr %s; value $internalField;' % qr)
+    s, n = re.subn(r'"\(\?i\)\.\*walls"\s*\{[^}]*\}', 'walls { %s }' % walls, s)
+    if n != 1:
+        raise RuntimeError('perf_cases: %s has no single walls entry' % f)
+    open(f, 'w').write(s)
+    changes.append('P1 radiation (G PCG DIC, MarshakRadiation); walls T externalWallHeatFluxTemperature h 10 Ta 400, '
+                   'qr %s' % qr)
+
+
 def n_cells(case):
     """nCells from the owner file's header note, as blockMesh and snappyHexMesh write it"""
     f = os.path.join(case, 'constant', 'polyMesh', 'owner')
@@ -370,6 +464,7 @@ def build(out, cid):
     edit_solution(case, changes)
     edit_blocks(case, spec, changes)
     edit_turbulence(case, spec, changes)
+    add_radiation(case, spec, changes)
     ran = []
     for command in spec['mesh']:
         if command == '@zero':

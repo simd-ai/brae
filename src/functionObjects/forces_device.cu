@@ -2,6 +2,7 @@
 #include "forces_device.cuh"
 
 #include "device_buffer.cuh"
+#include "device_mesh.cuh"
 
 #include <stdexcept>
 #include <string>
@@ -193,6 +194,79 @@ void wallShearStressKernel(
 }
 
 } // namespace
+
+namespace
+{
+
+__global__
+void forceFacesGeometryKernel(
+    int nFaces,
+    int nInternalFaces,
+    const label* __restrict__ bnd,
+    const label* __restrict__ bndCell,
+    const scalar* __restrict__ Sfx,
+    const scalar* __restrict__ Sfy,
+    const scalar* __restrict__ Sfz,
+    const scalar* __restrict__ Cx,
+    const scalar* __restrict__ Cy,
+    const scalar* __restrict__ Cz,
+    const scalar* __restrict__ dBndX,
+    const scalar* __restrict__ dBndY,
+    const scalar* __restrict__ dBndZ,
+    scalar* __restrict__ Sf,
+    scalar* __restrict__ Cf)
+{
+    const int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= nFaces)
+    {
+        return;
+    }
+    const label b = bnd[f];
+    const label c = bndCell[b];
+    const long long g = static_cast<long long>(nInternalFaces) + b;
+    Sf[3 * f] = Sfx[g];
+    Sf[3 * f + 1] = Sfy[g];
+    Sf[3 * f + 2] = Sfz[g];
+    Cf[3 * f] = Cx[c] + dBndX[b];
+    Cf[3 * f + 1] = Cy[c] + dBndY[b];
+    Cf[3 * f + 2] = Cz[c] + dBndZ[b];
+}
+
+} // namespace
+
+void deviceForceFacesGeometry(
+    DeviceForceFaces& faces,
+    const DeviceMesh& dm)
+{
+    if (faces.nFaces == 0)
+    {
+        return;
+    }
+    if (dm.dBndX.size() != static_cast<std::size_t>(dm.nBndFaces) || dm.bndCell.size() != static_cast<std::size_t>(dm.nBndFaces))
+    {
+        throw std::logic_error("deviceForceFacesGeometry: the device mesh carries no boundary offsets");
+    }
+    faces.Sf.resize(static_cast<std::size_t>(3) * faces.nFaces);
+    faces.Cf.resize(static_cast<std::size_t>(3) * faces.nFaces);
+    const int blocks = (faces.nFaces + kForceThreads - 1) / kForceThreads;
+    forceFacesGeometryKernel<<<blocks, kForceThreads, 0, cudaStreamPerThread>>>(
+        faces.nFaces,
+        dm.nInternalFaces,
+        faces.bnd.data(),
+        dm.bndCell.data(),
+        dm.Sfx.data(),
+        dm.Sfy.data(),
+        dm.Sfz.data(),
+        dm.Cx.data(),
+        dm.Cy.data(),
+        dm.Cz.data(),
+        dm.dBndX.data(),
+        dm.dBndY.data(),
+        dm.dBndZ.data(),
+        faces.Sf.data(),
+        faces.Cf.data());
+    cudaCheck(cudaGetLastError(), "forceFacesGeometryKernel");
+}
 
 std::vector<double> deviceForcePatchSums(
     const DeviceForceFaces& faces,

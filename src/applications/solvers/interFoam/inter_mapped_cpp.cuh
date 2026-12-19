@@ -378,6 +378,7 @@ public:
             else if (om)
             {
                 e.kind = Kind::OutletMean;
+                e.uniformValue = om->uniformValue();
                 for (const OutletMappedUniformInletPatchField::Outlet& o : om->outlets())
                 {
                     const label oi = patchIndex(o.name);
@@ -389,9 +390,7 @@ public:
                     requireValueType(oi, "outlet");
                     Outlet q;
                     q.pi = static_cast<std::size_t>(oi);
-                    q.fraction = o.fraction;
-                    q.offset = o.offset;
-                    q.timeDelay = o.timeDelay;
+                    q.f1 = o;
                     q.historyKey = outletMapKey(p.name, o.name);
                     const FvPatch& op = fvp[q.pi];
                     for (label i = 0; i < op.size; ++i)
@@ -608,16 +607,21 @@ public:
                     }
                     const std::vector<scalar>* const u[3] = {&c[0], &c[1], &c[2]};
                     const vector v = mapped::outletMappedValue(phiB[o.pi], u, 0, static_cast<label>(o.magSf.size()),
-                                                               o.magSf, o.fraction, o.offset);
+                                                               o.magSf, o.f1, time_);
                     if (delayIgnored)
                     {
                         inletFld = inletFld + v;
                         continue;
                     }
                     inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[o.historyKey], time_,
-                                                                      o.timeDelay, v,
+                                                                      o.f1.timeDelayAt(time_), v,
                                                                       "brae interFoam: outletMappedUniformInlet, outlet "
                                                                       "history " + o.historyKey);
+                }
+                // ...plus the uniformValue at t (.C:404-411)
+                if (e.uniformValue)
+                {
+                    inletFld = inletFld + e.uniformValue->value(time_);
                 }
                 b.setStoredValues(std::vector<vector>(n, inletFld));
                 e.updated = true;
@@ -738,11 +742,10 @@ private:
     struct Outlet
     {
         std::size_t pi = 0;
-        scalar fraction = 1;
-        vector offset{0, 0, 0};
+        // its Function1s (offset, fraction, timeDelay)
+        OutletMappedUniformInletPatchField::Outlet f1;
         std::vector<scalar> magSf;
-        // its timeDelay and its history's key in outletMapHistories
-        scalar timeDelay = 0;
+        // its history's key in outletMapHistories
         std::string historyKey;
     };
     struct Entry
@@ -787,6 +790,8 @@ private:
         std::vector<label> writeFaces;
         // outletMappedUniformInlet: its outlets, and the time index its last update was made at
         std::vector<Outlet> outlets;
+        // outletMappedUniformInlet's uniformValue, null when absent
+        std::shared_ptr<const Function1Of<vector>> uniformValue;
         bool updated = false;
         long timeIndex = 0;
     };

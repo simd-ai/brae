@@ -98,6 +98,7 @@ set +u
 set --
 # shellcheck disable=SC1091
 source "$OFBASHRC" > /dev/null 2>&1 || true
+. "$ROOT/tests/of_can_compile.sh"
 set -u
 command -v simpleFoam > /dev/null 2>&1 || { echo "SKIP: simpleFoam not on PATH"; exit 77; }
 
@@ -171,12 +172,14 @@ then
     # Allrun.pre and the solver are run SEPARATELY, not chained on &&: Allrun.pre ends with checkMesh,
     # which returns nonzero on a mesh it merely has warnings about, and turbulentFlatPlate's does. Chained,
     # that silently skipped simpleFoam and the gate reported "OpenFOAM never ran".
+    ofCanCompile "$W/of/Allrun.pre" || exit 1
     ( cd "$W/of" && timeout 2400 ./Allrun.pre > allrun.log 2>&1 ) || true
     ( cd "$W/of" && timeout 2400 simpleFoam > log.simpleFoam 2>&1 ) || true
 else
     # A tutorial need not ship an Allrun -- pitzDailyExptInlet is just 0/, constant/ and system/, meshed
     # by blockMesh and run directly. Falling back keeps the gate usable on those instead of skipping them.
     if [ -x "$W/of/Allrun" ]; then
+        ofCanCompile "$W/of/Allrun" || exit 1
         ( cd "$W/of" && timeout 2400 ./Allrun > allrun.log 2>&1 ) || true
     else
         ( cd "$W/of" && timeout 2400 blockMesh > log.blockMesh 2>&1 ) || true

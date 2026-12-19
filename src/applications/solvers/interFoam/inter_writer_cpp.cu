@@ -8,7 +8,9 @@
 #include "inter_uniform_fixed_value_cpp.cuh"
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
+#include "sixdof_rigid_body_displacement_point_patch_cpp.cuh"
 #include "foam_token_reader.cuh"
+#include "function1_new.cuh"   // a dictionary jumpTable, written as its Function1 writes itself
 #include "frozen_bc_guard.cuh"   // openFoamNeverReadsUseImplicit
 #include "brae_notice.cuh"
 #include "inter_phase_time.cuh"
@@ -1737,10 +1739,24 @@ void volPatch(
         if ((type == "uniformJump" || type == "fan" || type == "uniformJumpAMI") && p.owner)
         {
             const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
-            if (!toks)
+            if (!toks && pd->subDict("jumpTable"))
+            {
+                // a dictionary entry (`jumpTable { type tableFile; ... }`): written as Function1::writeData writes the
+                // Function1 it builds, `jumpTable <type>;` and its jumpTableCoeffs (Function1Of::write)
+                Function1Context ctx;
+                ctx.who = "boundaryField/" + p.name + " in " + sourcePath + ": ";
+                ctx.caseDir = std::filesystem::path(sourcePath).parent_path().parent_path().string();
+                function1New<scalar>("jumpTable", *pd, ctx, true)
+                    ->write(os, "jumpTable", "        ", [&](std::ostream& o, scalar v) { o << fmt(v, precision); });
+            }
+            else if (!toks)
             {
                 refuseWrite(field, p, "its `jumpTable` is in no form this writer echoes");
             }
+        }
+        if ((type == "uniformJump" || type == "fan" || type == "uniformJumpAMI") && p.owner && leaf(*pd, "jumpTable"))
+        {
+            const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
             std::string tokens;
             for (const std::string& t : *toks)
             {
@@ -2091,6 +2107,12 @@ void volPatch(
         for (const auto& kv : gi->function1s())
         {
             const Function1& f = kv.second;
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            if (const Function1Of<scalar>* g = f.generalForm())
+            {
+                g->write(os, kv.first, "        ", [&](std::ostream& o, scalar v) { o << fmt(v, precision); });
+                continue;
+            }
             keyword(os, 8, kv.first);
             const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
             if (!f.isPolynomial() && pts.size() == 1)
@@ -3421,21 +3443,29 @@ void volPatch(
                     {
                         refuseWrite(field, p, "its `outlets` dictionary is missing");
                     }
+                    // uniformValue, offset, fraction and timeDelay as their writeData writes them (.C:427-446), read
+                    // again from the entry by the shared parser (Function1Of::write)
+                    Function1Context ctx;
+                    ctx.who = "boundaryField/" + p.name + " in " + sourcePath + ": ";
+                    ctx.caseDir = std::filesystem::path(sourcePath).parent_path().parent_path().string();
+                    const auto num = [&](std::ostream& o, scalar v) { o << fmt(v, precision); };
+                    if (const auto uv = function1New<vector>("uniformValue", *pd, ctx, false))
+                    {
+                        uv->write(os, "uniformValue", "        ", num);
+                    }
                     os << "        outlets\n        {\n";
                     for (const auto& sub : outlets->subs)
                     {
                         os << "            " << sub.first << "\n            {\n";
-                        for (const char* k : {"offset", "fraction", "timeDelay"})
+                        if (const auto f = function1New<vector>("offset", sub.second, ctx, false))
                         {
-                            std::string v = literalIn(sub.second, k);
-                            if (v.rfind("constant ", 0) == 0)
+                            f->write(os, "offset", "                ", num);
+                        }
+                        for (const char* k : {"fraction", "timeDelay"})
+                        {
+                            if (const auto f = function1New<scalar>(k, sub.second, ctx, false))
                             {
-                                v = v.substr(9);
-                            }
-                            if (!v.empty())
-                            {
-                                os << "                " << k << std::string(16 - std::strlen(k), ' ') << "constant " << v
-                                   << ";\n";
+                                f->write(os, k, "                ", num);
                             }
                         }
                         // the outlet's history as the update left it (outletMapHistories), as UList::writeEntry writes
@@ -3949,6 +3979,38 @@ void InterWriter::writeFile(
     bool compressible) const
 {
     writeFileTo(path, text, compress_ && compressible);
+}
+
+// motionScale: a pointScalarField made with the default `calculated` patch type, which a constraint patch turns
+// into its own (pointPatchField::New), dimensionless, its internal field the cosine blend built on points0
+// (sixDoFRigidBodyMotionSolver.C:116-149). Written in the run's own format: a binary run is refused at its first
+// write (writeSixDoF), so nothing is written here for one.
+void InterWriter::writeMotionScale(const SixDoFMeshMotion& sb) const
+{
+    if (binary_)
+    {
+        return;
+    }
+    const std::vector<scalar>& scale = sb.scale();
+    const std::string location = fs::path(startDir_).filename().string();
+    std::ostringstream os;
+    os << header("pointScalarField", location, "motionScale");
+    keyword(os, 0, "dimensions");
+    os << "[0 0 0 0 0 0 0];\n\n";
+    listEntry(os, 0, "internalField", scale, precision_);
+    os << "\nboundaryField\n{\n";
+    for (const FvPatch& p : patches_)
+    {
+        // pointPatchDist refuses a coupled patch (point_patch_dist_cpp.cu), so the constraint types left are
+        // the uncoupled ones
+        const bool constraint = p.type == "empty" || p.type == "symmetryPlane" || p.type == "symmetry"
+                                || p.type == "wedge";
+        os << "    " << p.name << "\n    {\n";
+        wordEntry(os, 8, "type", constraint ? p.type : std::string("calculated"));
+        os << "    }\n";
+    }
+    os << "}\n\n\n// ************************************************************************* //\n";
+    writeFile(startDir_ + "/motionScale", os.str(), true);
 }
 
 // WHAT A WRITE LEAVES FOR THE OTHER THREAD: the files' text with a marker where each long list goes, the
@@ -4805,6 +4867,8 @@ void InterWriter::write(const InterWriteState& s)
             throw std::runtime_error("brae interFoam writer: the start time's pointDisplacement was not read");
         }
         std::ostringstream os;
+        // the condition whose entries are being written, for the one kind the writer asks it for (motionText)
+        const DisplacementPointPatchCondition* currentCondition = nullptr;
         // a point condition's own entries (PointPatchEntry), in the order its write() gives them
         auto writeEntries = [&](const std::vector<PointPatchEntry>& entries)
         {
@@ -4842,6 +4906,18 @@ void InterWriter::write(const InterWriteState& s)
                     case PointPatchEntry::Kind::block:
                     {
                         os << "        " << e.keyword << "\n        {\n" << e.text << "        }\n";
+                        break;
+                    }
+                    case PointPatchEntry::Kind::motionText:
+                    {
+                        // sixDoFRigidBodyMotion::write at the run's precision, two levels in
+                        const auto* six = dynamic_cast<const SixDoFRigidBodyDisplacementPointPatch*>(currentCondition);
+                        if (!six)
+                        {
+                            throw std::runtime_error("brae interFoam writer: a body's entries from a condition "
+                                                     "without a body");
+                        }
+                        os << six->motion().writeText(precision_, 2);
                         break;
                     }
                 }
@@ -4894,7 +4970,9 @@ void InterWriter::write(const InterWriteState& s)
                 {
                     listEntry(os, 8, "value", pp.value, precision_);
                 }
+                currentCondition = c;
                 writeEntries(c->entries());
+                currentCondition = nullptr;
                 if (!c->valueFirst())
                 {
                     listEntry(os, 8, "value", pp.value, precision_);
@@ -4993,14 +5071,19 @@ void InterWriter::write(const InterWriteState& s)
     // -- into an IOdictionary (rigidBodyMeshMotion.C:392-417): q, qDot, qDdot, t, deltaT
     // (rigidBodyModelStateIO.C:33-40), compressed as the run's writeCompression says (regIOobjectWrite.C:
     // 134-140). BRAE_CONTROL_RBSTATE_OLD=1 writes the state the step started from, for the gate's control.
-    if (rigidBody_)
+    // sixDoFRigidBodyMotionSolver is a displacementMotionSolver too: the same pointDisplacement, transform(points0,
+    // scale) - points0 after constrainDisplacement (sixDoFRigidBodyMotionSolver.C:286-294)
+    if (rigidBody_ || sixDoF_)
     {
         const RigidBodyMeshMotion* rb = s.rigidBody;
-        if (!rb)
+        const SixDoFMeshMotion* sb = s.sixDoF;
+        if ((rigidBody_ && !rb) || (sixDoF_ && !sb))
         {
-            throw std::runtime_error("brae interFoam writer: a rigidBodyMotion mesh handed no motion solver");
+            throw std::runtime_error("brae interFoam writer: a rigid body's mesh handed no motion solver");
         }
-        const auto& pcs = rb->pointConstraints().patchConstraints();
+        const PointConstraints& pcAll = rb ? rb->pointConstraints() : sb->pointConstraints();
+        const std::vector<vector>& pointDisplacement = rb ? rb->pointDisplacement() : sb->pointDisplacement();
+        const auto& pcs = pcAll.patchConstraints();
         if (pcs.size() != patches_.size())
         {
             throw std::runtime_error("brae interFoam writer: the point patches do not follow the mesh's patches");
@@ -5016,7 +5099,7 @@ void InterWriter::write(const InterWriteState& s)
         os << header("pointVectorField", name, "pointDisplacement");
         keyword(os, 0, "dimensions");
         os << pdt.dimensions << ";\n\n";
-        listEntry(os, 0, "internalField", rb->pointDisplacement(), precision_);
+        listEntry(os, 0, "internalField", pointDisplacement, precision_);
         os << "\nboundaryField\n{\n";
         for (std::size_t pi = 0; pi < pcs.size(); ++pi)
         {
@@ -5041,7 +5124,21 @@ void InterWriter::write(const InterWriteState& s)
         }
         os << "}\n\n\n// ************************************************************************* //\n";
         emit(dir + "/pointDisplacement", os.str(), true);
-
+    }
+    // uniform/sixDoFRigidBodyMotionState: sixDoFRigidBodyMotionSolver::writeObject writes motion_.state() -- the
+    // step's solved state, never motionState0_ -- into an IOdictionary in the run's own stream format
+    // (sixDoFRigidBodyMotionSolver.C:298-320; sixDoFRigidBodyMotionStateIO.C:33-41)
+    if (sixDoF_)
+    {
+        std::ostringstream ob;
+        ob << header("dictionary", name + "/uniform", "sixDoFRigidBodyMotionState");
+        ob << s.sixDoF->stateText(precision_);
+        ob << "\n// ************************************************************************* //\n";
+        emit(dir + "/uniform/sixDoFRigidBodyMotionState", ob.str(), true);
+    }
+    if (rigidBody_)
+    {
+        const RigidBodyMeshMotion* rb = s.rigidBody;
         const RBD::ModelState& st =
             std::getenv("BRAE_CONTROL_RBSTATE_OLD") != nullptr ? rb->state0() : rb->state();
         std::ostringstream ob;
@@ -5876,6 +5973,11 @@ void registerUnwritten(
         {
             w.writeMeshMotion();
             w.writeRigidBody();
+        }
+        else if (f.dynamicMesh && f.dynamicMesh->sixDoF())
+        {
+            w.writeMeshMotion();
+            w.writeSixDoF();
         }
         else
         {

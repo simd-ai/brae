@@ -207,6 +207,15 @@ set_tests_properties(pimple_turbulent_inlet_vs_openfoam PROPERTIES SKIP_RETURN_C
 # OpenFOAM's; the driver's own motion copy and the start's patches as the controls.
 add_test(NAME pimple_moving_mesh_motion_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_mesh_motion_vs_openfoam.sh)
 set_tests_properties(pimple_moving_mesh_motion_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# the sixDoF body coupled end to end in pimpleFoam (the stock wingMotion2D_pimpleFoam, its first twenty steps: the motion
+# solver and both point conditions): the fields, the moved points and the body's state against real OpenFOAM, both codes'
+# restarts, the frozen-body, no-moment and stale-load-geometry controls, and an unported motion solver refused by name
+add_test(NAME pimple_sixdof_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_sixdof_vs_openfoam.sh)
+set_tests_properties(pimple_sixdof_vs_openfoam PROPERTIES
+                     SKIP_RETURN_CODE 77
+                     LABELS slow
+                     TIMEOUT 3600
+                     ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR};BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 # mapped (nearestCell) on U (pisoFoam/LES/pitzDailyMapped's inlet, run by pimpleFoam): five steps, setAverage on and off, a
 # restart each way; two controls.
 add_test(NAME pimple_mapped_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mapped_inlet_vs_openfoam.sh)
@@ -263,6 +272,12 @@ set_tests_properties(pimple_periodic_ami_refusal PROPERTIES SKIP_RETURN_CODE 77 
 # interface tracking (interfaceTrackingFvMesh) and its free-surface conditions refused by name.
 add_test(NAME pimple_free_surface_refusals COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_free_surface_refusals.sh)
 set_tests_properties(pimple_free_surface_refusals PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600)
+# A field's boundaryField read as OpenFOAM reads it: the three passes that give each patch its entry (an empty patch takes
+# no pattern, a literal group beats a pattern, a pattern never matches a group name), a patch nothing covers refused, T0
+# on a vector field skipped, fixedMean looked for on the turbulence fields the model reads (the user's decision of
+# 2026-12-18)
+add_test(NAME boundary_field_reading_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/boundary_field_reading_vs_openfoam.sh)
+set_tests_properties(boundary_field_reading_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 900)
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
@@ -485,10 +500,27 @@ set_tests_properties(pimple_correctphi_static_vs_openfoam PROPERTIES SKIP_RETURN
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # fvc::ddtCorr under backward across a cyclic pair: periodicPlaneChannel as shipped, four steps (Euler's form, then backward's),
-# every entry of p, U and nut against OpenFOAM, a control.
+# every entry of p, U and nut against OpenFOAM within 1e-8 (Arrhenius 6903580: 1.5e-09), a control.
 add_test(NAME pimple_cyclic_backward_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# A backward restart across a cyclic pair with meanVelocityForce's gradient: periodicPlaneChannel restarted from OpenFOAM's 0.4
+# with and without U_0 and phi_0, and from brae's own 0.4, every entry of p, U and nut against OpenFOAM within 1e-8 (Arrhenius
+# 6902320, 6903580: worst 5.4e-10; controls 7.8e-4, 0.39 and 1.6e-5, the refusal by name).
+add_test(NAME pimple_cyclic_backward_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_restart_vs_openfoam.sh)
+set_tests_properties(pimple_cyclic_backward_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# LES/periodicHill/transient at 50 x 40 x 20 restarted from simpleFoam as the tutorial restarts it (SpalartAllmarasIDDES, cyclic
+# both ways, meanVelocityForce, backward): every entry of p, U, nuTilda and nut against OpenFOAM over 10 steps within 1e-7
+# (Arrhenius 6902320, 6903580: worst 2.6e-09; controls 1.0e-2, 7.6e-2 and 1.2e-6, the refusal by name).
+add_test(NAME pimple_periodic_hill_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_periodic_hill_vs_openfoam.sh)
+set_tests_properties(pimple_periodic_hill_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# SpalartAllmaras's grad(nuTilda) with a cyclicAMI pair's faces (gaussGrad.C:89-101): a 2-D channel through a non-matching
+# noOrdering AMI, six steps, every entry of U, p, phi, nuTilda and nut against OpenFOAM; control BRAE_CONTROL_SA_GRAD_AMI_OMITTED.
+add_test(NAME pimple_sa_ami_grad_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_sa_ami_grad_vs_openfoam.sh)
+set_tests_properties(pimple_sa_ami_grad_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 # fvc::ddtCorr across a rotational cyclic under Euler, backward and CrankNicolson 0.9 and 1 (0.9 restarted both ways): a 30-degree
 # annular sector with a swirl, six steps, every entry of U, p and phi against OpenFOAM within 8e-12 (CrankNicolson 9e-12), premises
 # and controls (Arrhenius 6210922, 6224989: 7.0e-13, CrankNicolson 8.6e-13; develop 56.1, CrankNicolson refused by name).

@@ -60,7 +60,10 @@ hist() { historical=$((historical + 1)); echo "hist $*"; }
 # OMPI_MCA_mpi_yield_when_idle: an MPI rank waiting on another yields its core (Open MPI's progress loop otherwise
 # spins). Under a loaded machine the spinning ranks starved each other: a 2-way biconic25-55Run35 reference ran 391
 # steps in 40 minutes (2026-11-18). Scheduling only; no arithmetic changes.
-of() { bash -c "set +u; source '$OFBASHRC' > /dev/null 2>&1; export OMPI_MCA_mpi_yield_when_idle=1; set -e; $*"; }
+# OMPI_MCA_hwloc_base_binding_policy: Open MPI binds each rank to a core by default, so the gates' concurrent `-np 2`
+# runs all landed on cores 0-1 (the GB10 after its reboot of 2026-12-12); unbound, they spread. Where it runs, not what
+# it computes. A caller's own setting is kept.
+of() { bash -c "set +u; source '$OFBASHRC' > /dev/null 2>&1; export OMPI_MCA_mpi_yield_when_idle=1; export OMPI_MCA_hwloc_base_binding_policy=\${OMPI_MCA_hwloc_base_binding_policy:-none}; set -e; $*"; }
 le() { python3 -c "import sys; sys.exit(0 if float('${1:-nan}') <= float('$2') else 1)" 2> /dev/null; }
 mx() { python3 -c "print('%.3e' % max(float('$1'), float('$2')))"; }
 copy() { rm -rf "$2"; mkdir -p "$2"; cp -r "$1/system" "$1/constant" "$1/0" "$2/"; }

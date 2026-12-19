@@ -11,15 +11,15 @@
 # its own deltaT, fixed, every solve tight: the first in Euler's form, three in backward's. Every entry of p, U and nut on the
 # larger of its own and its field's internal scale, rel <= BOUND.
 # CONTROL, which must exceed it: BRAE_CONTROL_CYCLIC_BACKWARD_EULER_FORM=1 (Euler's form across the pair at every step).
-# MEASURED (Arrhenius 5976091): B1 7.4e-05, so BOUND is 7e-4, a decade over it; the control 1.7e-01. Develop 50b54880 refuses
-# the case by name.
+# MEASURED (Arrhenius 5976091): B1 7.4e-05, the control 1.7e-01. Develop 50b54880 refuses the case by name. With
+# meanVelocityForce's correct after the momentum predictor (UEqn.H:23), B1 1.5e-09 (Arrhenius 6903580), so BOUND is 1e-8.
 # Labels: slow. Honours OFBASHRC; exits 77 without OpenFOAM, a GPU or the binary.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BRAE_BIN:-$ROOT/build/brae_pimpleFoam}"
 OFBASHRC=${OF_BASHRC:-${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}}
 CMP="$ROOT/tests/pimple_entry_compare.py"
-BOUND=7e-4
+BOUND=1e-8
 REPORT=${BRAE_CBD_REPORT:-}
 [ -x "$BIN" ] || { echo "SKIP: $BIN not built"; exit 77; }
 [ -f "$OFBASHRC" ] || { echo "SKIP: no OpenFOAM v2412 at $OFBASHRC"; exit 77; }

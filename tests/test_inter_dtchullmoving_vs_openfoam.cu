@@ -84,7 +84,18 @@ constexpr scalar BOUND_ALPHA_RESIDUAL = 1e-12;
 // about three times; the fields not listed here keep the frozen profile's.
 constexpr scalar BOUND_BODY = 3e-14;
 constexpr scalar BOUND_POINTS = 1e-16;
-constexpr scalar MOVING_BOUND_ALPHA = 4e-13;
+// ALPHA ON THE MOVING PROFILE: 2x OpenFOAM's own largest one-ulp response, frozen. Measured 2026-12-18 on a GH200
+// (job 6890089): OpenFOAM against itself at step 6, in 13 copies of the case each with ONE value moved by one ulp
+// (alpha down and up at ten interface cells, the hull's tangentialVelocity, U0), reads either 1.08e-13 (6 copies) or
+// 4.78e-13 to 4.86e-13 (7 copies), the largest 4.8573e-13; every p_rgh and alpha iteration count OpenFOAM's. brae's
+// host loop reads 4.7332e-13 built with GCC 14.3 and 15.2 (0.974x OpenFOAM's largest, bit-identical builds), 1.2279e-13
+// with GCC 12.3 and 1.09e-13 with GCC 13.3: the host compiler's rounding puts it in one or the other of OpenFOAM's two
+// one-ulp modes. The old 4e-13 (3x one GCC 13.3 figure) was below OpenFOAM's own one-ulp response and failed every
+// GCC 14.3 build. Every build measured is within 1x, so the factor is 2x (the user's decision of 2026-12-18). Its
+// control, BRAE_CONTROL_ALPHA_CALPHA=0.999 in the script, must read more than 100x this bound.
+// U keeps BOUND_U on this profile, but note: brae's U reads 6.83e-13, 1.02x OpenFOAM's own one-ulp U at step 6
+// (6.69e-13), and OpenFOAM's one-ulp U reaches 1.22e-12 at step 3 (only step 6 is compared).
+constexpr scalar MOVING_BOUND_ALPHA = 9.7e-13;
 
 scalar relInf(
     const std::vector<scalar>& a,

@@ -70,6 +70,23 @@ def b_ewhf_modes(fx, base):
     ]
 
 
+def b_ewhf_relaxation(fx, base):
+    """relaxation: each update's refValue and valueFraction lerped from the last update's (:311-312, :455-456), in every
+    mode, from the constructor's refValue (the value), valueFraction 1 (:151-162). The coefficient mode writes it below 1
+    (:498-506) beside refValue, refGradient and valueFraction (:532-535), which a restart reads back (:151-162,
+    mixedFvPatchField.C:34-80); the other modes do not write it, so their restart runs at relaxation 1. Wrong:
+    relaxation 1"""
+    p = 'top'
+    h = 2.0e4 if sup(fx) else 500.0
+    q = 2.0e5 if sup(fx) else 2.0e3
+    coeff = 'mode coefficient; h uniform %r; Ta constant 400;' % h
+    flux = 'mode flux; q uniform %r;' % q
+    return [
+        rows.arm('T_top_coefficient', 'T', p, [('T', p, ewhf(coeff + ' relaxation 0.2;'))], [('T', p, ewhf(coeff))]),
+        rows.arm('T_top_flux', 'T', p, [('T', p, ewhf(flux + ' relaxation 0.2;'))], [('T', p, ewhf(flux))]),
+    ]
+
+
 def b_ewhf_flux(fx, base):
     """a heat flux into the gas through the wall, kappa from the thermo (externalWallHeatFluxTemperature
     FvPatchScalarField.C:339-349). The subsonic fixture's flux: 2 kW/m2, the supersonic one's 200 kW/m2 (rows.py's
@@ -247,6 +264,7 @@ def b_maxwell_creep(fx, base):
 TYPES = {
     'externalWallHeatFluxTemperature-modes': ('any', b_ewhf_modes, 'rhoSimpleFoam rhoCentralFoam', False),
     'externalWallHeatFluxTemperature-flux': ('any', b_ewhf_flux, 'rhoSimpleFoam', False),
+    'externalWallHeatFluxTemperature-relaxation': ('any', b_ewhf_relaxation, 'rhoSimpleFoam rhoCentralFoam', True),
     'externalWallHeatFluxTemperature-kappaFunction': ('any', b_ewhf_kappa_function, 'rhoSimpleFoam rhoCentralFoam', False),
     'wallHeatTransfer': ('any', b_wall_heat_transfer, 'rhoSimpleFoam rhoCentralFoam', False),
     'lumpedMassWallTemperature': ('any', b_lumped_mass, 'rhoSimpleFoam rhoCentralFoam', True),

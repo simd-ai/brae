@@ -964,24 +964,6 @@ inline int checkCommand(int argc, char** argv)
         }
         const std::set<std::string> turbulenceNames = {"k", "epsilon", "omega", "nuTilda", "nut", "ReThetat", "gammaInt",
                                                        "kl", "kt", "f", "v2", "q", "zeta"};
-        // OpenFOAM's first two passes over a field's boundaryField (GeometricBoundaryField.C:206-268): the patch's own name,
-        // then a patch group written literally, the last such entry in the file winning
-        auto literalEntry = [](const auto& boundary, const CheckPatch& mp) {
-            using Entry = std::remove_reference_t<decltype(boundary.front())>;
-            const Entry* hit = nullptr;
-            for (const auto& b : boundary)
-            {
-                if (b.name == mp.name) return &b;
-            }
-            for (const auto& b : boundary)
-            {
-                for (const std::string& g : mp.inGroups)
-                {
-                    if (b.name == g) hit = &b;
-                }
-            }
-            return hit;
-        };
         for (const auto& e : std::filesystem::directory_iterator(dir))
         {
             if (!e.is_regular_file()) continue;
@@ -1011,7 +993,7 @@ inline int checkCommand(int argc, char** argv)
                     // field before any pattern is tried (GeometricBoundaryField.C:274-292); only another patch with no
                     // entry stops OpenFOAM (:314-336). pimpleFoam/laminar/movingCone's fields carry none for `axis`, and
                     // check refused the case its solver runs.
-                    if (mp.type == "empty" && !literalEntry(boundary, mp))
+                    if (mp.type == "empty" && !literalPatchEntry(boundary, mp))
                     {
                         types.emplace_back(mp.name, "empty");
                         continue;

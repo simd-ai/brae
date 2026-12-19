@@ -930,6 +930,13 @@ set_tests_properties(rho_run_to_run_identity PROPERTIES SKIP_RETURN_CODE 77 LABE
 add_test(NAME rho_nonfinite_refusal
          COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_nonfinite_refusal.sh)
 set_tests_properties(rho_nonfinite_refusal PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# Radiation with a GAMG entry on U, the energy or the turbulence is refused by name (brae runs that entry as PBiCGStab
+# with a diagonal preconditioner, which with radiation diverges where OpenFOAM's GAMG converges); the fixture as built
+# runs. The user's decision of 2026-12-18.
+add_test(NAME rho_radiation_gamg_refusal
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/rho_radiation_gamg_refusal.sh)
+set_tests_properties(rho_radiation_gamg_refusal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+                     ENVIRONMENT "BUILD=${CMAKE_BINARY_DIR}")
 
 # FP-2 policy: a relaxed `preconditioner DILU` entry on k, omega/epsilon and the energy field takes the
 # Neumann series on the CUDA arm, announced, with BRAE_DILU_KE/HE=1 keeping DILU; held against OpenFOAM
@@ -1312,3 +1319,16 @@ target_link_libraries(bcoeff_compare PRIVATE brae_core)
 # alphatWallFunction and totalPressure), three pinned iterations on squareBend, rhoTI and rhoTP against OpenFOAM v2412
 add_test(NAME rho_update_points_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/rho_update_points_vs_openfoam.sh)
 set_tests_properties(rho_update_points_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)
+
+# The P1 radiation model's host reference (radiationP1_cpp) against OpenFOAM's own intermediates: the model fields, the
+# Marshak update, the assembled G equation, the solve, qr and the energy source Sh, from an instrumented copy of P1
+# (tools/dumpP1) on two arms -- an orthogonal channel with the two Marshak conditions, and a skewed one with scatter and
+# a fixedValue G, which carries the non-orthogonal correction. Four controls must fail (the test's header).
+# Regenerate the oracle with tests/radiation/p1_oracle.sh.
+add_executable(test_radiation_p1_cpp ${PROJECT_SOURCE_DIR}/tests/test_radiation_p1_cpp.cu)
+target_include_directories(test_radiation_p1_cpp PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_radiation_p1_cpp PRIVATE brae_core)
+add_test(NAME radiation_p1_cpp_orth
+         COMMAND test_radiation_p1_cpp ${PROJECT_SOURCE_DIR}/validation/radiationP1/orth)
+add_test(NAME radiation_p1_cpp_skew
+         COMMAND test_radiation_p1_cpp ${PROJECT_SOURCE_DIR}/validation/radiationP1/skew)

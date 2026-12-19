@@ -28,6 +28,7 @@
 #include "point_constraints_cpp.cuh"
 #include "primitive_mesh.cuh"
 #include "rigid_body_motion_cpp.cuh"
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,6 +45,22 @@ struct BodyLoad
     const std::vector<std::vector<scalar>>* p = nullptr;
     const std::vector<std::vector<scalar>>* rho = nullptr;
     const std::vector<std::vector<scalar>>* nuEff = nullptr;
+    // forces::rho(p) (forces.C:340-359): a kinematic p (pimpleFoam) is scaled by rhoInf, which the body must name with
+    // `rho rhoInf`; a p in pressure units (interFoam, rhoCentralFoam) by 1
+    bool kinematicPressure = false;
+    // forces::devRhoReff's compressible branch, -muEff*devTwoSymm(gradU) (forces.C:236-242): `nuEff` then holds muEff
+    // and `rho` ones, and no reference density stands in for them
+    bool compressibleStress = false;
+    // THE SUMS FROM THE DEVICE, when the solver's fields live there: the body's patches, CofR, pRef, the pressure's
+    // density and the viscous stress's (0: the field's own rho at each face; else that uniform rhoInf) in,
+    // bodyForces' ForceResult out, as one reduction (forces_device.cuh deviceForcePatchSums). Set, it stands in for
+    // bodyForces on the host copies, and U, p, rho and nuEff above are not read.
+    std::function<ForceResult(
+        const std::vector<label>& bodyPatches,
+        const vector&             CofR,
+        scalar                    pRef,
+        scalar                    rhoRefP,
+        scalar                    rhoViscous)> deviceSums;
 };
 
 class RigidBodyMeshMotion

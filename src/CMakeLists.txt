@@ -52,6 +52,9 @@ add_library(brae_core STATIC
     dynamicMesh/pointPatchDist/point_patch_dist_cpp.cu
     rigidBodyDynamics/rigid_body_motion_cpp.cu
     rigidBodyMeshMotion/rigid_body_mesh_motion_cpp.cu
+    sixDoFRigidBodyMotion/sixDoFRigidBodyMotion/sixdof_rigid_body_motion_cpp.cu
+    sixDoFRigidBodyMotion/sixDoFRigidBodyMotionSolver/sixdof_rigid_body_motion_solver_cpp.cu
+    sixDoFRigidBodyMotion/pointPatchFields/derived/sixdof_rigid_body_displacement_point_patch_cpp.cu
     meshTools/twoDPointCorrector/two_d_point_corrector_cpp.cu
     finiteVolume/interpolation/volPointInterpolation/vol_point_interpolation_cpp.cu
     finiteVolume/interpolation/volPointInterpolation/point_constraints_cpp.cu
@@ -185,6 +188,8 @@ add_library(brae_core STATIC
     cuda/device_coded_bc.cu
     cuda/device_energy.cu
     thermophysicalModels/device_thermo.cu
+    thermophysicalModels/radiation/radiationModels/P1/radiationP1_cpp.cu
+    thermophysicalModels/radiation/radiationModels/P1/device_P1.cu
     finiteVolume/cfdTools/MRF/device_mrf.cu
     finiteVolume/cfdTools/fvOptions/device_fvoptions.cu
     finiteVolume/cfdTools/fvOptions/rotor_disk.cu

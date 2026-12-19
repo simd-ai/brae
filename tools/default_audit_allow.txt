@@ -8,11 +8,6 @@
 # An entry leaves when the field is wired, the site is folded into a builder, or the refusal that
 # makes it unreachable is lifted (then the field must be set and gated). A stale entry fails the gate.
 
-# start-up CorrectPhi (initCorrectPhi.H) runs before any mesh update: polyMesh::changing() is false and
-# there is no mesh flux; the mesh-update site sets both
-CorrectPhiInput cin meshChanging    # inter_driver_device.cu, start-up: OpenFOAM's mesh.changing() is false at t0
-CorrectPhiInput cin meshPhi         # inter_driver_cpp.cu + inter_driver_device.cu, start-up: no motion yet, makeRelative is a no-op
-
 # the instrument that runs the HOST closure inside the device loop (BRAE_INTER_HOST_CLOSURE): the four
 # inputs it does not set are each behind a refusal by name in inter_driver_device.cu
 InterTurbulenceStepInput ti V0      # a RAS closure on a moving mesh is refused on the device ("RAS closure AND moves its mesh") -- ARM device_moving_SST
@@ -523,6 +518,8 @@ Flow fv rDeltaT                # validate: no ddt term in correctNut
 Flow fv rDeltaTCells           # same, under localEuler
 Flow fv rhoOld                 # same: rho.oldTime() is fvm::ddt's, in correct() only
 Flow fv controlPhiUndivided    # a negative control of correct()'s phi(); validate reads no phi
+Flow fv time                   # validate reads no time: a z0 table of time holds its start-time value from the read (AtmZ0 in
+                               # fv_patch_field.cuh, OpenFOAM's start-up evaluation), and correct() alone applies it per step
 
 # ---- TurbScalarGradLimits at the rebuilt simpleFoam (simpleFoamV2.cu, v2GradLim) ----------------------------
 # The least-squares flags stay false, Gauss linear, because the rebuilt driver's envelope refuses by name every
@@ -566,6 +563,8 @@ NutWallLawSpec spec roughnessConstant  # same: read on NutURough (7) only
 NutWallLawSpec spec roughnessFactor  # same: read on NutURough (7) only
 NutWallLawSpec spec z0  # read on AtmNut (8) and AtmNutU (9) only
 NutWallLawSpec spec z0Min  # read on AtmNut (8) only (atmNutWallValue)
+NutWallLawSpec spec z0Time  # read through atmZ0Time() on AtmNut (8) and AtmNutU (9) only; nutUWallFunction, nutLowReWallFunction and nutUBlendedWallFunction read no z0 (no z0 in nutWallFunctions/{nutUWallFunction,nutLowReWallFunction,nutUBlendedWallFunction}/*.C)
+NutWallLawSpec spec z0Timed  # same: false is those three laws' value, and atmZ0Time() then answers no table
 
 # rhoCentralFoam's factory thermal patches (rhoCentralStep.cu, ThermalPatchInputs in): the solver takes every thermal
 # condition but totalTemperature and smoluchowskiJumpT from the factory (rhoCentralControls.cu, sharedThermalT),
@@ -574,3 +573,30 @@ NutWallLawSpec spec z0Min  # read on AtmNut (8) only (atmNutWallValue)
 ThermalPatchInputs in Pr  # read on ThermalPatchKind::smoluchowski only, which this site never holds
 ThermalPatchInputs in muB  # same
 ThermalPatchInputs in rhoB  # same
+ThermalPatchInputs in qr  # a condition naming a qr is refused at start-up (rhoCentralControls.cu, "no radiation model of this solver provides"): rhoCentralFoam.C constructs no radiation model
+ThermalPatchInputs in time  # read by a time-table kappaValue, which only fixedIncidentRadiation takes (readThermalKappa's timeVaryingKappa); rhoCentralFoam refuses that condition by name
+
+# DeviceForceFields fl: the forces' field set. device_simple_foam.cu's boundaryStressFields builds the fields every caller
+# shares and hands fl to the caller, whose lambda sets the rest; inter_driver_device.cu builds the sixDoF body's load
+DeviceForceFields fl origin  # boundaryStressFields: forcePatchSums' lambda sets it; deviceWallShearStress reads no origin
+DeviceForceFields fl pRef  # same
+DeviceForceFields fl rhoP  # same
+DeviceForceFields fl rhoV  # same
+DeviceForceFields fl rhoB  # simpleFoam is incompressible: null takes rhoV on every face, forces::rho(patchi) = rhoInf (forces.C)
+DeviceForceFields fl correctGrad  # inter_driver_device.cu, the sixDoF load: true is OpenFOAM's, devRhoReff from fvc::grad(U) with gaussGrad's boundary correction; false is only the forces gate's control BRAE_CONTROL_FORCES_GRAD_CELL
+
+# mapped::meshAmiKeys (mapped_patch_sampling.cuh): the AMI keys a mesh patch's dictionary gives, where the condition
+# carries no sampling of its own. Its three callers (inter_mapped_cpp.cuh, rhoCentralMappedBCs.cu, device_simple_foam.cu)
+# read ms.requireMatch and ms.amiOther alone, handed to amiStencil; the sample mode, region, patch and offsets come from
+# the mesh patch itself (PatchInfo), which amiStencil and nearestFaceStencil take whole
+MappedSampling ms mode  # never read from this site's struct (see above)
+MappedSampling ms region  # same
+MappedSampling ms patch  # same
+MappedSampling ms offsetMode  # same
+MappedSampling ms offset  # same
+MappedSampling ms hasOffset  # same
+MappedSampling ms offsets  # same
+MappedSampling ms hasOffsets  # same
+MappedSampling ms distance  # same
+MappedSampling ms hasDistance  # same
+MappedSampling ms other  # same

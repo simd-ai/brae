@@ -60,6 +60,8 @@
 #include "two_d_point_corrector_cpp.cuh"
 #include "vol_point_interpolation_cpp.cuh"
 #include "displacement_point_patch_fields_cpp.cuh"
+#include "sixdof_rigid_body_displacement_point_patch_cpp.cuh"
+#include "sixdof_rigid_body_motion_solver_cpp.cuh"
 #include "surface_displacement_cpp.cuh"
 #include "surface_slip_displacement_cpp.cuh"
 #include "wave_maker_point_patch_vector_field_cpp.cuh"
@@ -97,11 +99,15 @@ class DisplacementLaplacianFvMotionSolver
 {
 public:
     // the constructor, from the dictionaries alone: `coeffs` is displacementLaplacianCoeffs, and the
-    // rest is the start time's pointDisplacement, fvSolution, fvSchemes and constant/g
+    // rest is the start time's pointDisplacement, fvSolution, fvSchemes and constant/g. What the SOLVER registers, which
+    // a sixDoF body's point condition looks up: `gravityRegistered`, g on Time (interFoam's meshObjects::gravity), and
+    // `densityField`, a `rho` field for `rho rho` to name (interFoam and rhoCentralFoam; pimpleFoam has none)
     static std::unique_ptr<DisplacementLaplacianFvMotionSolver> New(
         const FoamDict& coeffs,
         const std::string& caseDir,
-        const std::string& startDir);
+        const std::string& startDir,
+        bool gravityRegistered,
+        bool densityField);
 
     // the mesh as it stands: points0, each point patch's points, the 2-D corrector
     // the wall-distance wave of the inverseDistance diffusivity run elsewhere (PatchWaveRunner): the device loop
@@ -124,6 +130,8 @@ public:
     // motionSolver::newPoints(): solve() at `time`, then curPoints(). deltaT is the step's (Time::deltaTValue,
     // which surfaceDisplacement's velocity limit reads). finalIteration selects the cellDisplacementFinal entry,
     // as fvMatrix::solverDict() does under PIMPLE's last iteration.
+    // `timeIndex` and `load` reach a sixDoF body's point condition: its state rolls once per time index, and the
+    // coupled one integrates the fluid's force on its patch (null where no condition needs it)
     std::vector<vector> newPoints(
         scalar time,
         scalar deltaT,
@@ -131,7 +139,12 @@ public:
         const PrimitiveMesh& m,
         const FvGeometry& g,
         const std::vector<FvPatch>& patches,
-        GamgAgglomerationCache& agglomeration);
+        GamgAgglomerationCache& agglomeration,
+        label timeIndex,
+        const BodyLoad* load);
+
+    // a sixDoFRigidBodyDisplacement patch: the solve needs the fluid's load
+    bool needsBodyLoad() const;
 
     const std::vector<vector>& pointDisplacement() const
     {
@@ -246,6 +259,12 @@ private:
     GamgControls controlsFinal_;
     vector g_{0, 0, 0};
     scalar startTime_ = 0;
+    bool gravityRegistered_ = false;
+    bool densityField_ = false;
+    // a sixDoF body's: Time's deltaT0, and what the current newPoints hands its updateCoeffs
+    SixDoFStepClock bodyClock_;
+    label bodyTimeIndex_ = -1;
+    const BodyLoad* bodyLoad_ = nullptr;
 
     std::vector<vector> points0_;
     std::vector<vector> pointDisplacement_;

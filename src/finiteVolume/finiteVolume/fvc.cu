@@ -444,7 +444,8 @@ void gaussGradInto(
     const PrimitiveMesh& m,
     const FvGeometry& g,
     const std::vector<FvPatch>& patches,
-    const GradSubset* at)
+    const GradSubset* at,
+    const std::vector<std::vector<vector>>* coupledNbr = nullptr)
 {
     const label nC = m.nCells(), nIf = m.nInternalFaces();
     const std::vector<label>& own = m.owner();
@@ -483,6 +484,18 @@ void gaussGradInto(
     {
         const FvPatch& fp = patches[pi];
         if (fp.type == "empty") continue;   // emptyFvPatch::size() == 0: never in OpenFOAM's sum (item 36c)
+        if (fp.coupled && coupledNbr && !(*coupledNbr)[pi].empty())
+        {
+            // the field's own neighbour half (a jump cyclic's less its jump), in coupledLinear's form
+            const std::vector<vector>& pnf = (*coupledNbr)[pi];
+            for (label i = 0; i < fp.size; ++i)
+            {
+                const std::size_t k = static_cast<std::size_t>(i);
+                const vector Uf = fp.weights[k]*internal[fp.faceCells[k]] + (scalar(1) - fp.weights[k])*pnf[k];
+                grad[fp.faceCells[i]] += outer(Sf[fp.start + i], Uf);
+            }
+            continue;
+        }
         if (fp.coupled)
         {
             for (label i = 0; i < fp.size; ++i)
@@ -536,6 +549,27 @@ std::vector<tensor> gaussGrad(
     std::vector<std::vector<vector>> bnd(patches.size());
     for (std::size_t pi = 0; pi < patches.size(); ++pi) bnd[pi] = U.boundary[pi]->value();
     return gaussGrad(U.internal, bnd, m, g, patches);
+}
+
+std::vector<tensor> gaussGradCoupledJump(
+    const GeometricField<vector>& U,
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    const std::vector<FvPatch>& patches)
+{
+    std::vector<std::vector<vector>> bnd(patches.size());
+    std::vector<std::vector<vector>> nbr(patches.size());
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        bnd[pi] = U.boundary[pi]->value();
+        if (patches[pi].coupled && U.boundary[pi]->coupledJump())
+        {
+            nbr[pi] = U.boundary[pi]->patchNeighbourField(U.internal);
+        }
+    }
+    std::vector<tensor> grad;
+    gaussGradInto(grad, U.internal, bnd, m, g, patches, nullptr, &nbr);
+    return grad;
 }
 
 // Array form. HbyA in pEqn.H is not a GeometricField in the _cpp reference -- it is an internal field

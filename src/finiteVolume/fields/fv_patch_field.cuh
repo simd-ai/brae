@@ -409,7 +409,12 @@ inline std::string swirlFanWriteTail(
     }
     key("origin");
     os << "(" << s.origin.x << " " << s.origin.y << " " << s.origin.z << ");\n";
-    if (s.hasRpm)
+    if (s.hasRpm && s.rpm.generalForm())
+    {
+        // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+        s.rpm.generalForm()->write(os, "rpm", "        ", [](std::ostream& o, scalar v) { o << v; });
+    }
+    else if (s.hasRpm)
     {
         const Function1& f = s.rpm;
         if (f.isPolynomial() || f.entries().size() > 1)
@@ -6280,38 +6285,59 @@ public:
 // outletMappedUniformInlet (outletMappedUniformInletFvPatchField, TypeName "outletMappedUniformInlet"): a fixedValue whose
 // updateCoeffs, once a time index, sets the patch uniform to the sum over its outlets of the outlet's flux-weighted mean
 // value times `fraction` plus `offset` (the face-area mean, without either, when the outlet's net flux is not positive),
-// plus `uniformValue` (.C:291-419). Carried on U, the outlets' fraction, offset and timeDelay constant, no uniformValue,
-// phi the solver's own; the solver keeps the value (DeviceSimpleSolver::updateOutletMappedU). Each outlet's history of
-// (time, value) pairs is process state (outletMapHistories), seeded here from the file's mapField and mapTime.
+// plus `uniformValue` (.C:291-419). Carried on U with phi the solver's own; the solver keeps the value
+// (DeviceSimpleSolver::updateOutletMappedU). Each outlet's history of (time, value) pairs is process state
+// (outletMapHistories), seeded here from the file's mapField and mapTime.
 class OutletMappedUniformInletPatchField : public FixedValuePatchField<vector>
 {
 public:
     struct Outlet
     {
         std::string name;
-        scalar      fraction = 1;
-        vector      offset{0, 0, 0};
-        // timeDelays_[i] (.C:140-150): absent is no delay (.C:328-332), and written back only when given (.C:443-446)
-        bool        hasTimeDelay = false;
-        scalar      timeDelay = 0;
+        // offsets_, fractions_ and timeDelays_ (.C:116-150, Function1::NewIfPresent), each evaluated at the update's
+        // time (.C:326-374); null when absent: no offset, fraction 1, no delay
+        std::shared_ptr<const Function1Of<scalar>> fraction;
+        std::shared_ptr<const Function1Of<vector>> offset;
+        std::shared_ptr<const Function1Of<scalar>> timeDelay;
+        scalar fractionAt(scalar t) const
+        {
+            return fraction ? fraction->value(t) : scalar(1);
+        }
+        vector offsetAt(scalar t) const
+        {
+            return offset ? offset->value(t) : vector{0, 0, 0};
+        }
+        scalar timeDelayAt(scalar t) const
+        {
+            return timeDelay ? timeDelay->value(t) : scalar(0);
+        }
     };
     OutletMappedUniformInletPatchField(
         const FvPatch& p,
         bool uniform,
         vector uval,
         std::vector<vector> vals,
-        std::vector<Outlet> outlets)
+        std::vector<Outlet> outlets,
+        std::shared_ptr<const Function1Of<vector>> uniformValue)
         : FixedValuePatchField<vector>(p, uniform, uval, std::move(vals)),
-          outlets_(std::move(outlets))
+          outlets_(std::move(outlets)),
+          uniformValue_(std::move(uniformValue))
     {
     }
     const std::vector<Outlet>& outlets() const
     {
         return outlets_;
     }
+    // uniformValuePtr_ (.C:68-76, PatchFunction1::NewIfPresent): added to the outlets' sum at the update (.C:404-411);
+    // null when absent
+    const std::shared_ptr<const Function1Of<vector>>& uniformValue() const
+    {
+        return uniformValue_;
+    }
 
 private:
     std::vector<Outlet> outlets_;
+    std::shared_ptr<const Function1Of<vector>> uniformValue_;
 };
 
 // mappedMixed (mappedMixedFvPatchField, TypeName "mappedMixed") and mappedMixedField (mappedMixedFieldFvPatchField,
@@ -7875,6 +7901,31 @@ struct MaxwellSlipScope
     MaxwellSlipScope& operator=(const MaxwellSlipScope&) = delete;
 };
 
+// THE MARSHAK CONDITIONS ON G, the P1 radiation model's incident radiation: MarshakRadiation and
+// MarshakRadiationFixedTemperature (radiationModels' derivedFvPatchFields). Each recomputes refValue and valueFraction at
+// every update from the patch temperature (or its own Trad), the model's gammaRad and the patch emissivity
+// (MarshakRadiationFvPatchScalarField.C:121-165), which only the P1 model sets (radiationP1_cpp, which claims them while it
+// reads G). The factory refuses them by name everywhere else, where they would hold the values they were built with.
+inline bool& radiationPatchesCarried()
+{
+    static bool carried = false;
+    return carried;
+}
+
+struct RadiationPatchScope
+{
+    RadiationPatchScope()
+    {
+        radiationPatchesCarried() = true;
+    }
+    ~RadiationPatchScope()
+    {
+        radiationPatchesCarried() = false;
+    }
+    RadiationPatchScope(const RadiationPatchScope&) = delete;
+    RadiationPatchScope& operator=(const RadiationPatchScope&) = delete;
+};
+
 // externalWallHeatFluxTemperature: a mixed T that does not fix its value (externalWallHeatFluxTemperatureFvPatchScalar
 // Field.H:255-258), so the thermo inverts its T_b from the solved energy (heRhoThermo.C:112-141, hePsiThermo.C the same)
 // where every other mixed T keeps the evaluate of the energy assembly
@@ -7938,7 +7989,7 @@ inline bool isThermalPatchType(const std::string& t)
 {
     return t == "wallHeatTransfer" || t == "externalWallHeatFluxTemperature" || t == "lumpedMassWallTemperature"
         || t == "totalFlowRateAdvectiveDiffusive" || t == "inletOutletTotalTemperature" || t == "totalTemperature"
-        || t == "smoluchowskiJumpT";
+        || t == "smoluchowskiJumpT" || t == "fixedIncidentRadiation";
 }
 
 // THE COUPLED THERMAL CONDITIONS OF UNIT TBAF on T: each samples the other side of a baffle pair at every update of T's
@@ -8859,57 +8910,38 @@ inline T genericProfileValue(
         return y;
     }
     const auto& tb = d.profileTable;
-    if (!d.profileKeys.defaults())
+    // TableBase::value (TableBase.C:270-294): the table's own outOfBounds or the spline (:69-86), read where TableBase
+    // reads them (applyTableKeys), then the interpolation's weights summed as OpenFOAM does -- w0*v0, then each further
+    // w*v added (Function1Ops::addProduct: fused, as the aarch64 GCC build of OpenFOAM v2412 fuses it for a scalar and
+    // for each component of a vector). The defaults' path this
+    // had, (1 - w)*v0 + w*v1 with w = (x - x0)/(x1 - x0), is not linearInterpolationWeights' w0 = (x1 - x)/(x1 - x0)
+    const int side = tableBound(d.profileKeys.bounding, tb.front().first, tb.back().first, x, "profile");
+    if (side != 0)
     {
-        // the table's own outOfBounds or the spline (TableBase.C:69-86, :270-294), read where TableBase reads them
-        // (applyTableKeys); the defaults keep the arithmetic below
-        const int side = tableBound(d.profileKeys.bounding, tb.front().first, tb.back().first, x, "profile");
-        if (side != 0)
-        {
-            return side < 0 ? tb.front().second : tb.back().second;
-        }
-        std::vector<scalar> smp(tb.size());
-        for (std::size_t i = 0; i < smp.size(); ++i)
-        {
-            smp[i] = tb[i].first;
-        }
-        int idx[4];
-        scalar w[4];
-        const int n = tableWeights(smp, x, d.profileKeys.spline, idx, w);
-        if constexpr (std::is_same_v<T, scalar> || std::is_same_v<T, vector>)
-        {
-            T y = w[0] * tb[static_cast<std::size_t>(idx[0])].second;
-            for (int i = 1; i < n; ++i)
-            {
-                y = y + w[i] * tb[static_cast<std::size_t>(idx[i])].second;
-            }
-            return y;
-        }
-        else
-        {
-            throw std::runtime_error("brae: fixedProfile's table on patch " + d.name + " is carried for scalar "
-                                     "and vector fields only.");
-        }
+        return side < 0 ? tb.front().second : tb.back().second;
     }
-    if (x <= tb.front().first) return tb.front().second;
-    if (x >= tb.back().first) return tb.back().second;
-    for (std::size_t i = 1; i < tb.size(); ++i)
+    std::vector<scalar> smp(tb.size());
+    for (std::size_t i = 0; i < smp.size(); ++i)
     {
-        if (x <= tb[i].first)
-        {
-            const scalar w = (x - tb[i - 1].first) / (tb[i].first - tb[i - 1].first);
-            if constexpr (std::is_same_v<T, scalar> || std::is_same_v<T, vector>)
-            {
-                return (scalar(1) - w) * tb[i - 1].second + w * tb[i].second;
-            }
-            else
-            {
-                throw std::runtime_error("brae: fixedProfile's table on patch " + d.name + " is carried for scalar "
-                                         "and vector fields only.");
-            }
-        }
+        smp[i] = tb[i].first;
     }
-    return tb.back().second;
+    int idx[4];
+    scalar w[4];
+    const int n = tableWeights(smp, x, d.profileKeys.spline, idx, w);
+    if constexpr (std::is_same_v<T, scalar> || std::is_same_v<T, vector>)
+    {
+        T y = w[0] * tb[static_cast<std::size_t>(idx[0])].second;
+        for (int i = 1; i < n; ++i)
+        {
+            Function1Ops<T>::addProduct(y, w[i], tb[static_cast<std::size_t>(idx[i])].second);
+        }
+        return y;
+    }
+    else
+    {
+        throw std::runtime_error("brae: fixedProfile's table on patch " + d.name + " is carried for scalar "
+                                 "and vector fields only.");
+    }
 }
 
 // fixedProfile: a fixedValue whose face values are profile((dir & Cf) - origin), dir normalised, at construction and
@@ -9798,7 +9830,10 @@ inline const std::vector<std::string>& patchFieldTypeNames()
         // the thermal conditions on T (unit U09), built only where a driver recomputes them (thermalPatchesCarried);
         // externalWallHeatFluxTemperature is listed above
         "wallHeatTransfer", "lumpedMassWallTemperature", "totalFlowRateAdvectiveDiffusive", "inletOutletTotalTemperature",
+        "fixedIncidentRadiation",
         "totalTemperature",
+        // the P1 radiation model's conditions on G, built only while the model reads G (radiationPatchesCarried)
+        "MarshakRadiation", "MarshakRadiationFixedTemperature",
         // rhoCentralFoam's own temperature jump (its BCs, librhoCentralFoam), here for rhoSimpleFoam; rhoCentralFoam builds
         // its own (rhoCentralCreateFields_cpp.cu)
         "smoluchowskiJumpT",
@@ -10348,12 +10383,16 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     if (d.type == "uniformFixedValue" && !d.unsupportedFunction1.empty())
     {
         // A non-constant uniformValue. Refusing rather than falling back to whatever `value` happens to
-        // be present, which would look like a converged run at the wrong boundary value.
+        // be present, which would look like a converged run at the wrong boundary value. "table" is also the mark the
+        // reader leaves on any form it parsed into uniformValueTable (a sine, a scale, a tableFile, ...) for the drivers
+        // that evaluate it at every update to clear: the refusal names the parsed form, not the mark
+        const std::string form = d.hasUniformValueTable && d.unsupportedFunction1 == "table"
+                                     ? std::string(d.uniformValueTable.typeName())
+                                     : d.unsupportedFunction1;
         throw std::runtime_error(
-            "brae: patch " + p.name + " has uniformFixedValue with a non-constant uniformValue ('"
-            + d.unsupportedFunction1 + "'). brae evaluates only `constant`/`uniform` Function1 entries. "
-            "Running would silently substitute the patch's `value` entry, so it is refused. Replace it "
-            "with a constant, or use codedFixedValue.");
+            "brae: patch " + p.name + " has uniformFixedValue with a non-constant uniformValue ('" + form
+            + "'), which this solver does not evaluate at every update. Running would silently substitute the patch's "
+            "`value` entry, so it is refused. Replace it with a constant, or use codedFixedValue.");
     }
     // THE GENERIC FAMILY (U14) in a form brae does not evaluate. Its constant forms never get here: the reader gives
     // them their base class's type (foam_field_reader.cuh, finishGenericEntry), which they are exactly at every time.
@@ -12857,9 +12896,10 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     }
     // outletMappedUniformInlet (outletMappedUniformInletFvPatchField.C:57-169): fixedValue's dictionary constructor, an
     // optional uniformValue PatchFunction1, `phi` (default phi) and the `outlets` dictionary, one sub-dictionary per outlet
-    // patch with optional Function1s offset, fraction and timeDelay and the stored mapField/mapTime lists. Carried: offset
-    // and fraction as constants; a timeDelay (the delayed history, .C:326-334, 378-401), a non-empty stored history and a
-    // uniformValue are refused by name
+    // patch with optional Function1s offset, fraction and timeDelay and the stored mapField/mapTime lists. The Function1s
+    // in every form the shared parser reads (function1New); uniformValue as a Function1 of time or a value
+    // (UniformValueField.C:33-53; ConstantField for `uniform v`), a `nonuniform` one or a PatchFunction1-only type refused
+    // by name; a `phi` other than phi refused
     if (d.type == "outletMappedUniformInlet")
     {
         if constexpr (!std::is_same_v<T, vector>)
@@ -12893,9 +12933,23 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 }
                 return hit;
             };
+            Function1Context f1ctx;
+            f1ctx.who = who;
+            f1ctx.caseDir = std::filesystem::path(d.sourcePath).parent_path().parent_path().string();
+            std::shared_ptr<const Function1Of<vector>> uniformValue;
             if (literalIn(*e, "uniformValue") || e->subDict("uniformValue"))
             {
-                throw std::runtime_error(who + "a `uniformValue` added to the mapped value (.C:404-407) is not ported.");
+                // PatchFunction1New.C:44-160: a value or `uniform v` is a ConstantField, a Function1 type a
+                // UniformValueField; both are one value over the faces at a time, which the shared parser reads
+                const std::string w = function1TypeWord(*e, "uniformValue");
+                if (!w.empty() && !sharedFunction1Type(w))
+                {
+                    throw std::runtime_error(who + "`uniformValue " + w + "` is not ported: brae reads a uniformValue "
+                                             "that is a Function1 of time or one value (" + std::string(w == "nonuniform"
+                                             ? "a nonuniform ConstantField varies over the faces" : "a PatchFunction1 "
+                                             "type of its own") + ").");
+                }
+                uniformValue = function1New<vector>("uniformValue", *e, f1ctx, true);
             }
             if (const std::vector<std::string>* ph = literalIn(*e, "phi"))
             {
@@ -12916,54 +12970,16 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "the outlets entry `" + outletsDict->leaves.front().first + "` is not a "
                                          "dictionary (outletMappedUniformInletFvPatchField.C:106-111).");
             }
-            // a constant Function1: `key v;` or `key constant v;`, a scalar or a (x y z)
-            auto constantTokens = [&](const FoamDict& od, const char* key, std::size_t n) -> std::vector<scalar>
-            {
-                if (od.subDict(key))
-                {
-                    throw std::runtime_error(who + "outlet `" + key + "` is a Function1 dictionary; only a constant is "
-                                             "ported.");
-                }
-                const std::vector<std::string>* t = literalIn(od, key);
-                std::vector<std::string> toks = t ? *t : std::vector<std::string>();
-                if (!toks.empty() && toks.front() == "constant")
-                {
-                    toks.erase(toks.begin());
-                }
-                std::vector<scalar> out;
-                for (const std::string& x : toks)
-                {
-                    if (x == "(" || x == ")")
-                    {
-                        continue;
-                    }
-                    char* end = nullptr;
-                    const double v = std::strtod(x.c_str(), &end);
-                    if (end == x.c_str() || *end != '\0')
-                    {
-                        throw std::runtime_error(who + "outlet `" + key + "` is `" + x + "`, not a constant; only a "
-                                                 "constant Function1 is ported.");
-                    }
-                    out.push_back(static_cast<scalar>(v));
-                }
-                if (out.size() != n)
-                {
-                    throw std::runtime_error(who + "outlet `" + key + "` does not read as a constant of "
-                                             + std::to_string(n) + " component(s).");
-                }
-                return out;
-            };
             std::vector<OutletMappedUniformInletPatchField::Outlet> outlets;
             for (const auto& sub : outletsDict->subs)
             {
                 const FoamDict& od = sub.second;
                 OutletMappedUniformInletPatchField::Outlet o;
                 o.name = sub.first;
-                if (literalIn(od, "timeDelay") || od.subDict("timeDelay"))
-                {
-                    o.hasTimeDelay = true;
-                    o.timeDelay = constantTokens(od, "timeDelay", 1)[0];
-                }
+                f1ctx.who = who + "outlet '" + o.name + "': ";
+                o.offset = function1New<vector>("offset", od, f1ctx, false);
+                o.fraction = function1New<scalar>("fraction", od, f1ctx, false);
+                o.timeDelay = function1New<scalar>("timeDelay", od, f1ctx, false);
                 // the stored history (.C:152-164, DynamicList's getOrDefault), which OpenFOAM writes for every outlet,
                 // empty or not (.C:447-454): `List<T> N(...)`, `N(...)` or `(...)`, the values scalars or (x y z)
                 auto historyTokens = [&](const char* k, std::size_t width) -> std::vector<scalar>
@@ -13042,15 +13058,6 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 // the first construction of the run's field from its file: a later one (a driver re-reading U) does not
                 // rewind the history the solver has advanced
                 outletMapHistories().emplace(outletMapKey(p.name, o.name), std::move(seed));
-                if (literalIn(od, "fraction") || od.subDict("fraction"))
-                {
-                    o.fraction = constantTokens(od, "fraction", 1)[0];
-                }
-                if (literalIn(od, "offset") || od.subDict("offset"))
-                {
-                    const std::vector<scalar> v = constantTokens(od, "offset", 3);
-                    o.offset = vector{v[0], v[1], v[2]};
-                }
                 outlets.push_back(std::move(o));
             }
             if (!d.hasValue)
@@ -13058,7 +13065,7 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
                 throw std::runtime_error(who + "Required entry 'value' : missing (fixedValueFvPatchField reads it).");
             }
             return std::make_unique<OutletMappedUniformInletPatchField>(p, d.valueUniform, d.uniformValue, d.values,
-                                                                        std::move(outlets));
+                                                                        std::move(outlets), std::move(uniformValue));
         }
     }
     // turbulentDFSEMInlet: the dictionary constructor (turbulentDFSEMInletFvPatchVectorField.C:655-698) reads the U, R and L
@@ -14015,6 +14022,43 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
     // OpenFOAM's dictionary constructors read (and the thermo is built on) until the first update (they do not evaluate
     // when the value is given). The coefficients they are built with stand only until that update, which replaces every
     // one before anything reads them; the driver sets them again at every update.
+    // fixedIncidentRadiation (fixedIncidentRadiationFvPatchScalarField.C:67-85): a fixedGradient whose gradient the radiation
+    // model's emissivity, qrIncident and kappa give at every update (:145-169). Built as a mixed condition of valueFraction 0,
+    // whose value and snGrad are fixedGradient's, holding its `value` and `gradient` when both are given (:80); without
+    // them OpenFOAM takes the face cells' values and a zero gradient at construction (:80-84), which brae does not
+    if (d.type == "fixedIncidentRadiation")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            if (!thermalPatchesCarried())
+            {
+                throw std::runtime_error(who + "its gradient follows the radiation model at every update of T's patches; "
+                                         "only rhoSimpleFoam's default device path carries it, on T. Refused.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            if (!d.hasValue || !d.hasGradient)
+            {
+                throw std::runtime_error(who + "it gives no `value` and `gradient` pair; OpenFOAM then evaluates it from the "
+                                         "cells at construction (fixedIncidentRadiationFvPatchScalarField.C:80-84), which "
+                                         "brae does not. Give the patch both.");
+            }
+            std::vector<scalar> value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+            std::vector<scalar> gradient = d.gradientUniform ? std::vector<scalar>(n, d.gradientUniformValue)
+                                                             : d.gradientValues;
+            if (value.size() != n || gradient.size() != n)
+            {
+                throw std::runtime_error(who + "its value or gradient has the wrong number of entries for " + std::to_string(n)
+                                         + " faces.");
+            }
+            auto mp = std::make_unique<NonFixingMixedPatchField>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                 /*freestream*/ false, value);
+            mp->seedValueFraction(scalar(0));
+            mp->setRefGrad(gradient);
+            mp->setStartValue(value);
+            return mp;
+        }
+    }
     if (d.type == "wallHeatTransfer" || d.type == "externalWallHeatFluxTemperature"
      || d.type == "lumpedMassWallTemperature" || d.type == "totalFlowRateAdvectiveDiffusive"
      || d.type == "inletOutletTotalTemperature" || d.type == "totalTemperature" || d.type == "smoluchowskiJumpT")
@@ -14103,6 +14147,44 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         else
         {
             throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`, a condition of a scalar T.");
+        }
+    }
+    // THE MARSHAK CONDITIONS ON G (radiationPatchesCarried): built as the mixed condition their dictionary constructors
+    // make -- refGrad 0, valueFraction 1 -- holding the value OpenFOAM's constructor leaves: MarshakRadiation's `value`, 0
+    // without one (MarshakRadiationFvPatchScalarField.C:76-89). MarshakRadiationFixedTemperature's value is 4 sigma
+    // Trad^4 (MarshakRadiationFixedTemperatureFvPatchScalarField.C:77-86), which the P1 model sets as it reads Trad.
+    if (d.type == "MarshakRadiation" || d.type == "MarshakRadiationFixedTemperature")
+    {
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            const std::string who = "brae: patch " + p.name + " is `" + d.type + "`: ";
+            if (!radiationPatchesCarried())
+            {
+                throw std::runtime_error(who + "OpenFOAM recomputes it at every update of G from the temperature, the P1 "
+                                         "model's gammaRad and the patch emissivity (MarshakRadiationFvPatchScalarField.C:"
+                                         "121-165), and only the P1 radiation model of rhoSimpleFoam carries it, on its G; "
+                                         "this solver or field would hold the values it was built with. Refused.");
+            }
+            const std::size_t n = static_cast<std::size_t>(p.size);
+            std::vector<scalar> value(n, scalar(0));
+            if (d.hasValue && d.type == "MarshakRadiation")
+            {
+                value = d.valueUniform ? std::vector<scalar>(n, d.uniformValue) : d.values;
+                if (value.size() != n)
+                {
+                    throw std::runtime_error(who + "its value has " + std::to_string(value.size()) + " entries for "
+                                             + std::to_string(n) + " faces.");
+                }
+            }
+            auto mp = std::make_unique<MixedPatchField<scalar>>(p, false, scalar(0), value, /*velocitySign*/ true,
+                                                                /*freestream*/ false, value);
+            mp->seedValueFraction(scalar(1));
+            mp->setRefGrad(std::vector<scalar>(n, scalar(0)));
+            return mp;
+        }
+        else
+        {
+            throw std::runtime_error("brae: patch " + p.name + " is `" + d.type + "`, a condition of the scalar G.");
         }
     }
     if (d.type == "compressible::externalWallHeatFluxTemperature")

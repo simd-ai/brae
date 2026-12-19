@@ -41,6 +41,7 @@
 #include "frozen_bc_guard.cuh"
 #include "fan_pressure.cuh"   // fanPressure: the fan curve + direction, read where caseDir is known
 #include "brae_time.cuh"
+#include "time_dict_writer.cuh"   // uniform/time: written at each write, its index read back at a restart
 #include "forces_fo.cuh"   // OF functionObjects::forces and forceCoeffs, every step, on the device
 #include "wall_shear_stress_fo.cuh"   // OF functionObjects::wallShearStress, on the device
 #include "scalar_transport_fo.cuh"   // OF functionObjects::scalarTransport, on the device flux   // OF Time/functionObjectList lifecycle, owned centrally (not per solver)
@@ -334,6 +335,11 @@ int main(int argc, char** argv)
             }
         }
         const std::string fieldDir = caseDir + "/" + startStr;   // solver reads <startTime> exactly as in OpenFOAM
+        // runTime.timeIndex() at the start: the start's uniform/time index (Time.C:302-307), 0 without that file, as
+        // OpenFOAM keeps setTime(startTime_, 0)'s; Time takes it for writeControl timeStep's switch (writeIndex) and the
+        // functionObjects' index
+        const long startIndex = readUniformTimeIndex(fieldDir).value_or(0);
+        time.setStartIndex(startIndex);
 
         // Time owns the functionObject lifecycle, as OF's Foam::Time does: the loop below never mentions
         // functionObjects, which is what stops a solver from being able to forget them. Placed here --
@@ -406,7 +412,15 @@ int main(int argc, char** argv)
             const bool amgCacheOff = amgCache && std::atoi(amgCache) == 0;
             ctl.writeCache = std::getenv("BRAE_MESH_CACHE") != nullptr || !amgCacheOff;
         }
-        ctl.nu = transport.scalarOr("nu", 1e-5);
+        // OpenFOAM requires both entries: viscosityModel::New reads transportModel with dict.get (viscosityModelNew.C:43)
+        // and Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107). brae defaulted them to Newtonian
+        // and 1e-5, which ran a case without a viscosity at a viscosity it never named.
+        if (!transport.found("transportModel"))
+        {
+            throw std::runtime_error(
+                "constant/transportProperties has no transportModel entry -- OpenFOAM requires one and stops "
+                "(viscosityModelNew.C:43, dict.get<word>(\"transportModel\")); brae will not assume Newtonian.");
+        }
         // brae is Newtonian-only; a non-Newtonian transportModel has no top-level nu, so it would silently run with
         // the default constant nu (the wrong viscosity for a shear-thinning/thickening fluid). Fail loud instead.
         {
@@ -415,6 +429,13 @@ int main(int argc, char** argv)
                 throw std::runtime_error("constant/transportProperties transportModel '" + tModel + "' is not"
                     " supported -- brae is Newtonian-only and would silently use a constant nu. Only 'Newtonian' is supported.");
         }
+        if (!transport.found("nu"))
+        {
+            throw std::runtime_error(
+                "constant/transportProperties has no nu entry -- OpenFOAM's Newtonian model requires it and "
+                "stops (Newtonian.C:56 reads it MUST_READ, dimensionedType.C:102-107); brae will not assume a viscosity.");
+        }
+        ctl.nu = transport.scalarOr("nu", 1e-5);
         // read schemes: div(phi,U) "bounded" -> -Sp(div(phi),.); "linearUpwind" -> deferred gradient correction;
         // laplacian/snGrad "corrected" -> non-orthogonal correction (nonOrthDeltaCoeffs implicit + corrVec.grad explicit).
         parseFvSchemesControls(caseDir, ctl);
@@ -905,7 +926,22 @@ int main(int argc, char** argv)
             std::ifstream a(caseDir + "/system/fvOptions"), b(caseDir + "/constant/fvOptions");
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // meanVelocityForce's gradient from the start's uniform/<name>Properties, as its constructor reads it whatever the
+        // solver (meanVelocityForce.C:104-117), and written at every write time below. simpleFoam read none and wrote none:
+        // pimpleFoam/LES/periodicHill/steadyState, which hands its gradient to the transient, wrote nothing to hand over, and
+        // a restart started from 0 (tests/simple_mvf_gradient_vs_openfoam.sh). CONTROL BRAE_CONTROL_MVF_GRADIENT_UNREAD=1:
+        // neither read nor written, as before
+        static const bool mvfGradientUnread = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
+        if (!mvfGradientUnread)
+        {
+            readMeanVelocityForceGradient(fieldDir, fvo);
+        }
+        else
+        {
+            std::printf("  *** CONTROL MODE: meanVelocityForce's gradient neither read nor written. This run is deliberately "
+                        "wrong. ***\n");
+        }
         if (!fvo.unsupported.empty())   // fail loud rather than run a valid-looking case with a silently-dropped source
         {
             std::string msg = "fvOptions contains source(s) brae cannot apply (they would be SILENTLY dropped -> wrong physics):";
@@ -1039,10 +1075,18 @@ int main(int argc, char** argv)
         // measured identical to the shared one over 8 controlDict cases x 40 steps (including
         // runTime float accumulation and a non-zero-startTime restart) before being removed.
         const std::string wsrc = fieldDir + "/";
+        // the write's time value and runTime.timeIndex(), which uniform/time records (set by each call below)
+        double writeValue = 0;
+        long writeIndexAbs = 0;
         auto writeTimeDirBody = [&](const std::string& tname, bool finalWrite)   // reconstruct + write one time directory
         {
             const std::string outDir = caseDir + "/" + tname;
             std::filesystem::create_directories(outDir);
+            // uniform/time first, as Time::writeTimeDict does before the objects (TimeIO.C:508-539): its index is what a
+            // restart from this write -- brae's or OpenFOAM's -- resumes runTime.timeIndex() from (Time.C:302-307). This
+            // driver wrote none. deltaT0 is deltaT: a steady run's step never changes
+            writeUniformTime(caseDir, tname, writeValue, writeIndexAbs, static_cast<double>(deltaT),
+                             static_cast<double>(deltaT), controlDict.intOr("writePrecision", 6));
             // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's
             // write() writes it, after its execute (:379-389), which ScalarTransportFO::write does. Here only at the
             // final write, after Time::end()'s last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, before
@@ -1188,6 +1232,10 @@ int main(int argc, char** argv)
                     writeVolField(wsrc + "ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision);
                     writeVolField(wsrc + "gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision);
                 }
+            }
+            if (solver.mvfActive() && !mvfGradientUnread)
+            {
+                writeMeanVelocityForceGradient(outDir, tname, fvo.mvfName, solver.mvfGradP(), precision);
             }
             std::printf("written %s/{U,p%s}\n", outDir.c_str(),
                         ctl.turbulent ? (ctl.sa ? ",nuTilda,nut" : ctl.sst ? ",k,omega,nut" : ",k,epsilon,nut") : "");
@@ -1489,8 +1537,11 @@ int main(int argc, char** argv)
             // a plausible-looking field set (simpleControl.C:51-57).
             converged = converged && rcChecked > 0;
             const scalar tval = startTimeVal + (scalar)iter * deltaT;               // OF time value at this step
-            if (!converged && iter != nSteps && time.writeControl().isWriteTime(iter, tval))
+            if (!converged && iter != nSteps
+                && time.writeControl().isWriteTime(static_cast<int>(time.writeIndex(iter)), tval))
             {
+                writeValue = static_cast<double>(tval);
+                writeIndexAbs = startIndex + iter;
                 writeTimeDir(WriteControl::timeName(tval), false);
                 time.write();   // OF splits write() from execute(); this driver owns its own cadence
             }
@@ -1501,7 +1552,7 @@ int main(int argc, char** argv)
         {
             const int last = converged ? time.timeIndex() : static_cast<int>(nSteps);
             const scalar tlast = startTimeVal + (scalar)last * deltaT;
-            if (converged || time.writeControl().isWriteTime(last, tlast)) time.write();
+            if (converged || time.writeControl().isWriteTime(static_cast<int>(time.writeIndex(last)), tlast)) time.write();
         }
         time.end();   // OF Time.C:790-802: a final execute() so the last step is seen, then end()
         if (RunTiming::on())
@@ -1599,6 +1650,8 @@ int main(int argc, char** argv)
         }
 
         // always write the final (converged / endTime) state; matches OF's writeAndEnd, and feeds purgeWrite
+        writeValue = static_cast<double>(startTimeVal + (scalar)nIter * deltaT);
+        writeIndexAbs = startIndex + nIter;
         writeTimeDir(WriteControl::timeName(startTimeVal + (scalar)nIter * deltaT), true);
         const std::vector<vector> Ug = solver.U();   // converged fields, reused by the force calculation below
         const std::vector<scalar> pg = solver.p();

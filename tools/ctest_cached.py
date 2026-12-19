@@ -41,7 +41,12 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-FORMAT = 'ctest-cached-2'
+# 3: a file's stamp holds its ctime, inode and device too, and a file changed within RACY_NS of being hashed is not
+# remembered (Inputs.fileHash); every pass recorded under the weaker stamp is run once more.
+FORMAT = 'ctest-cached-3'
+# A file whose mtime or ctime is this close to the moment it is hashed may still be being written: its digest is used
+# for this run and not remembered. 2 s covers the coarsest timestamp granularity of the filesystems the runners use.
+RACY_NS = 2 * 10**9
 # Directories of the repository that hold inputs. A script that reaches into one by a path it computes
 # (`$ROOT/validation/$f`) is given the whole directory.
 DATA_ROOTS = ('validation', 'demo', 'bench', 'manifest', 'factory', 'src', 'tests', 'tools', 'docs')
@@ -96,7 +101,8 @@ def loadedBytesHash(path):
 
 class Inputs:
     """File and directory fingerprints, each computed once a run and remembered across runs by
-    (path, size, mtime) -- a file rewritten with the bytes it had is hashed again and comes out the same."""
+    (path, size, mtime, ctime, inode, device) -- a file rewritten with the bytes it had is hashed again and comes out
+    the same."""
 
     def __init__(self, store):
         self.memoPath = os.path.join(store, 'file-memo.json')
@@ -111,8 +117,12 @@ class Inputs:
         self.embedded = {}
 
     def stamp(self, path):
+        # size and mtime alone let a stale digest stand: a file rewritten to the same size within one timestamp tick,
+        # or with its mtime put back (os.utime, cp -p, a checkout), kept its old stamp and so its old digest, and a
+        # test that read it was held as passed. ctime cannot be set from user space and moves on every write or
+        # utime; inode and device move when a file is replaced by a rename.
         st = os.stat(path)
-        return '%d:%d' % (st.st_size, st.st_mtime_ns)
+        return '%d:%d:%d:%d:%d' % (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev)
 
     def fileHash(self, path):
         path = os.path.realpath(path)
@@ -124,6 +134,7 @@ class Inputs:
         if old and old[0] == stamp:
             self.fresh[path] = old
             return old[1]
+        started = time.time_ns()
         digest = loadedBytesHash(path)
         if digest is None:
             h = hashlib.sha256()
@@ -131,7 +142,12 @@ class Inputs:
                 for block in iter(lambda: f.read(1 << 22), b''):
                     h.update(block)
             digest = h.hexdigest()
-        self.fresh[path] = [stamp, digest]
+        # remembered only when the file stood still while it was read and had been still for RACY_NS before: a file
+        # still being written when it was hashed would otherwise be held at a digest of bytes it no longer has
+        st = os.stat(path)
+        settled = max(st.st_mtime_ns, st.st_ctime_ns) < started - RACY_NS
+        if self.stamp(path) == stamp and settled:
+            self.fresh[path] = [stamp, digest]
         return digest
 
     def hashMany(self, paths):

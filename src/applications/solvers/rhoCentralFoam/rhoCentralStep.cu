@@ -2781,6 +2781,27 @@ public:
         int precision) const override
     {
         std::map<std::string, std::string> out;
+        // externalWallHeatFluxTemperature's on T, as its last update left it (thermalPatchCoeffs), which a restart's
+        // constructor reads back and its relaxation lerps from (externalWallHeatFluxTemperatureFvPatchScalarField.C
+        // :532-535, :151-162)
+        if (field == "T")
+        {
+            for (const ThermalPatch& tp : thermal_)
+            {
+                const bool ewhf = tp.kind == ThermalPatchKind::externalPower
+                               || tp.kind == ThermalPatchKind::externalFlux
+                               || tp.kind == ThermalPatchKind::externalCoefficient;
+                if (ewhf && !tp.mixedRefValue.empty())
+                {
+                    out[tp.name] = mixedStateWriteEntry<scalar>(tp.mixedRefValue,
+                                                                tp.mixedRefGrad,
+                                                                tp.mixedValueFraction,
+                                                                1,
+                                                                precision);
+                }
+            }
+            return out;
+        }
         const bool onU = field == "U";
         if (!onU && field != "p")
         {

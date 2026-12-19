@@ -40,6 +40,18 @@ jobs:
   ctest:
     name: gpu-full
     runs-on: [self-hosted, ARM64]        # matches the GB10 runner (self-hosted, Linux, ARM64)
+    # A stated limit, not GitHub's default 360 min, which a full uncached run reaches: 805 tests took 2 h 41 min on
+    # 2026-11-20, and a run whose OpenFOAM oracles all pile onto two cores (below) went past six hours.
+    timeout-minutes: 720
+    env:
+      # OpenFOAM's oracle runs are `mpirun -np 2`, and Open MPI binds each rank to a core by default: concurrent gates
+      # all landed on cores 0-1 after the GB10's reboot of 2026-12-12. No binding changes where ranks run, not what
+      # they compute (the Arrhenius suite runs with it, measured 2026-12-16).
+      OMPI_MCA_hwloc_base_binding_policy: none
+      # the tools stream a test's output as it comes; buffered, a step that times out shows nothing of where it was
+      PYTHONUNBUFFERED: '1'
+      # one lock for every workflow that uses this machine's GPU (gpu-smoke.yml takes it too)
+      BRAE_GPU_LOCK: /var/tmp/brae-gpu.lock
     steps:
       - uses: actions/checkout@v4
 
@@ -49,6 +61,21 @@ jobs:
           cmake --version | head -1
           /usr/local/cuda/bin/nvcc --version | tail -1
           nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader
+
+      - name: Host load before the tests (what else is running, and on which cores)
+        run: |
+          uptime
+          nproc
+          taskset -p $$ || true
+          ps -eo pid,psr,pcpu,etime,comm --sort=-pcpu | head -15
+          cat /proc/loadavg
+          # each core's busy share over two seconds, from /proc/stat (no sysstat on the runner)
+          grep '^cpu[0-9]' /proc/stat > /tmp/brae-stat.0
+          sleep 2
+          grep '^cpu[0-9]' /proc/stat | paste /tmp/brae-stat.0 - \
+              | awk '{ n = (NF - 2) / 2; t0 = 0; t1 = 0; for (i = 2; i <= n + 1; ++i) { t0 += $i; t1 += $(i + n + 1) }
+                       i0 = $5 + $6; i1 = $(5 + n + 1) + $(6 + n + 1); d = t1 - t0
+                       printf "%s %3.0f%%  ", $1, (d > 0 ? 100 * (1 - (i1 - i0) / d) : 0) } END { print "" }'
 
       - name: Configure
         run: cmake --preset dev -DCMAKE_CUDA_ARCHITECTURES=native   # the test suite is off by default
@@ -68,19 +95,26 @@ jobs:
         # -LE known-red: a test whose red is understood and decided (tests/cmake/ says which and why) is left out
         # here and judged by the next step. -LE diagnostic: a test whose result depends on the compiler or GPU target
         # by design runs in the last step instead. The same selection as `ctest --preset full-validation`.
+        # flock: no other workflow's GPU step runs beside this one (it waits up to an hour for the lock, then fails with
+        # exit 75 and says so).
         run: |
-          python3 tools/ctest_cached.py --test-dir build \
-              ${{ inputs.no_cache && '--no-cache' || '' }} --output-on-failure -j4 -LE 'known-red|diagnostic'
+          flock -E 75 -w 3600 "$BRAE_GPU_LOCK" python3 -u tools/ctest_cached.py --test-dir build \
+              ${{ inputs.no_cache && '--no-cache' || '' }} --output-on-failure -j4 -LE 'known-red|diagnostic' \
+            || { rc=$?; [ $rc = 75 ] && echo "::error::another workflow held the GPU lock for an hour"; exit $rc; }
 
       - name: Known-red rhoCentralFoam gates (red must be exactly the registered open checks)
         # The step above leaves `known-red` out. Six rhoCentralFoam gates carry it: they are red by decision, with 24
         # analysed FAILs registered in tests/data/rho_central_open_checks.tsv and printed by the gates as FAILs with
         # their category. This runs those six and fails on any difference from tests/data/rho_central_known_red.tsv:
         # a FAIL no registry row names, a registered row matching more or fewer FAILs, a gate passing a different
-        # number of checks. It changes no threshold and turns no FAIL into a pass; the gates' output is in the log.
-        # (tutorial_motorbike's known-red is not a registry item and stays out of both steps.)
+        # number of checks, a registered FAIL past its ceiling (tests/data/rho_central_known_red_ceilings.tsv). It
+        # changes no threshold and turns no FAIL into a pass; the gates' output is in the log.
+        # BRAE_GATE_JOBS: the OpenFOAM runs each of those gates starts at a time (8 to 10 by default, sized for a
+        # 72-core node); two gates at once on the GB10's 20 cores, so 5 each.
         if: ${{ !cancelled() }}
-        run: python3 tools/known_red_check.py --test-dir build -j 2
+        env:
+          BRAE_GATE_JOBS: '5'
+        run: flock -E 75 -w 3600 "$BRAE_GPU_LOCK" python3 -u tools/known_red_check.py --test-dir build -j 2
 
       - name: Diagnostic tests (reported, never failing the job)
         # The tests labelled `diagnostic` (tests/cmake/tiers.cmake): kept to show where two builds round differently,
@@ -89,5 +123,5 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
-          python3 tools/ctest_cached.py --test-dir build \
+          flock -E 75 -w 3600 "$BRAE_GPU_LOCK" python3 -u tools/ctest_cached.py --test-dir build \
               ${{ inputs.no_cache && '--no-cache' || '' }} --output-on-failure -L diagnostic

@@ -6,7 +6,9 @@
 # Arms, each the summary line's counts: (1) a first run runs all four, and beta's failure is the exit status;
 # (2) again: alpha and gamma are held, beta (it failed) and delta (its run changed its own inputs) run;
 # (3) beta mended: it runs and passes, (4) and is then held; (5) the helper alpha sources edited: alpha runs;
-# (6) a data file touched, same bytes: gamma is still held; (7) its bytes changed: gamma runs; (8) --no-cache
+# (6) a data file touched, same bytes: gamma is still held; (7) its bytes changed: gamma runs; (7a) its bytes changed
+# with its size and mtime kept (the stale-pass race): gamma runs; (7b) a file written just before a run is not
+# remembered in file-memo.json; (8) --no-cache
 # runs all four; (9) another BRAE_TEST_CACHE_SALT holds none; (10) an ENVIRONMENT_MODIFICATION given to alpha (the
 # default-path label's form, `NAME=unset:`): alpha runs, the others are held; (11) and is then held; (12) its unset
 # list grown by one: alpha runs again. No GPU, no solver.
@@ -80,6 +82,32 @@ arm data_touched 3 1 0
 echo "1 2 4" > "$P/data/values.txt"
 arm data_changed 2 2 0
 ran data_changed gamma || { echo "FAIL: data_changed -- gamma did not run"; fail=1; }
+# (7a) THE STALE-PASS RACE, reproduced deterministically: values.txt settles (3 s, then a run that remembers its digest),
+# is rewritten to the SAME SIZE with other bytes, and has its mtime put back to the nanosecond (os.utime). A stamp of
+# size and mtime alone still matches, so gamma was held on a digest of bytes the file no longer has; ctime moves on
+# every write and utime, so gamma must run.
+sleep 3
+arm data_settled 3 1 0
+python3 - "$P/data/values.txt" <<'PY' || { echo "FAIL: data_same_stamp -- the rewrite did not keep size and mtime"; fail=1; }
+import os, sys
+p = sys.argv[1]
+st = os.stat(p)
+open(p, 'w').write('1 2 5\n')
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+after = os.stat(p)
+sys.exit(0 if (after.st_size, after.st_mtime_ns) == (st.st_size, st.st_mtime_ns) else 1)
+PY
+arm data_same_stamp 2 2 0
+ran data_same_stamp gamma || { echo "FAIL: data_same_stamp -- gamma was held on a stale digest"; fail=1; }
+# (7b) a file written just before the run is used and NOT remembered: its digest may be of bytes still being written
+echo "fresh" > "$P/data/fresh.txt"
+arm data_racy 2 2 0
+python3 - "$WORK/store/file-memo.json" "$(cd "$P/data" && pwd -P)/fresh.txt" <<'PY' \
+    || { echo "FAIL: data_racy -- a file written within 2 s of being hashed was remembered"; fail=1; }
+import json, sys
+memo = json.load(open(sys.argv[1]))
+sys.exit(1 if sys.argv[2] in memo else 0)
+PY
 cp "$P/CMakeLists.txt" "$P/CMakeLists.plain"
 modify()   # modify <ENVIRONMENT_MODIFICATION value>: alpha gets it, and the project is configured again
 {

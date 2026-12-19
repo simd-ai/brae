@@ -57,6 +57,15 @@ target_include_directories(test_uniform_function1 PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_uniform_function1 PRIVATE brae_core)
 add_test(NAME uniform_function1 COMMAND test_uniform_function1)
 
+# The shared Function1 evaluator (function1_new.cuh) against OpenFOAM's own Function1<Type>::New, value() and integrate()
+# on every form makeFunction1s.C registers, scalar and vector (tools/evalFunction1/evalFunction1.H in a coded function
+# object as the oracle); the control changes one key of every form. The script carries the bound and what it claims.
+add_executable(test_function1_forms ${PROJECT_SOURCE_DIR}/tests/test_function1_forms.cu)
+target_include_directories(test_function1_forms PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_function1_forms PRIVATE brae_core)
+add_test(NAME function1_forms_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/function1_forms_vs_openfoam.sh)
+set_tests_properties(function1_forms_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 add_test(NAME overset_refused
          COMMAND test_overset_refused ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
 
