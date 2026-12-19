@@ -74,12 +74,12 @@ Below ~10<sup>5</sup> cells a GH200 is not the right tool. Full method: [perform
 
 | block | supported |
 |---|---|
-| `divSchemes` U | upwind, linearUpwind, linearUpwindV, LUST, linear, limitedLinear, limitedLinearV |
+| `divSchemes` U | upwind, linearUpwind, linearUpwindV, LUST, linear, limitedLinearV; limitedLinear on the OF-mirror arms (`BRAE_RHOSIMPLEFOAM_MIRROR`), refused by name on the default driver |
 | `divSchemes` h/e, K/Ekp | `Gauss upwind`, `Gauss linearUpwind <grad>`, `Gauss limitedLinear <k>` |
 | `divSchemes` k/epsilon/omega | upwind, linearUpwind, limitedLinear |
 | `laplacianSchemes` | `orthogonal`, `corrected`, `limited <psi>` |
 | `snGradSchemes` | read separately from `laplacianSchemes` — they govern different operators |
-| `gradSchemes` | Gauss linear, leastSquares, cellLimited |
+| `gradSchemes` | Gauss linear, `cellLimited <k>`; leastSquares and a limited grad(p) on the OF-mirror arms, refused by name on the default driver |
 
 `laplacianSchemes` and `snGradSchemes` are two blocks for two operators: an `fvm::laplacian` entry carries its own
 snGrad scheme, while `fvc::snGrad` takes the `snGradSchemes` block, which is optional and defaults to `corrected`.

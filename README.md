@@ -95,10 +95,14 @@ Type `brae`. It reads the `application` entry in your `controlDict` and runs the
 
 </details>
 
-Anything not in this matrix stops the run at start-up, and the message names it.
+The matrix is a summary: [boundary-conditions.md](docs/boundary-conditions.md) and each solver's page list what that
+solver takes. A model, scheme or boundary condition a solver does not implement stops the run at start-up, and the
+message names it; a setting it runs differently from OpenFOAM (the linear solvers below, a function object it does not
+run) is named in a NOTICE.
 
-² `fixedFluxPressure` runs in interFoam, and in simpleFoam with `BRAE_SIMPLEFOAM_V2=1`. The default simpleFoam,
-pimpleFoam and rhoSimpleFoam drivers refuse it at start-up and name it.
+² `fixedFluxPressure`: pimpleFoam and interFoam compare it against OpenFOAM
+([boundary-conditions.md](docs/boundary-conditions.md)); simpleFoam and rhoSimpleFoam run it too, and simpleFoam's
+written gradient is held to OpenFOAM's by `simple_fixed_flux_pressure_write_vs_openfoam`.
 
 ## Supported platforms
 
@@ -115,7 +119,8 @@ pimpleFoam and rhoSimpleFoam drivers refuse it at start-up and name it.
 - The matrices are OpenFOAM's LDU matrices, assembled one thread per cell. simpleFoam and rhoSimpleFoam write
   byte-identical fields run to run, and the test suite holds them to it.
 - Whatever linear solver the case names for the pressure equation, brae runs its own AMG-preconditioned conjugate
-  gradient there, and the log says so. Every other equation keeps the case's own solver settings.
+  gradient there, and the log says so. In simpleFoam, pimpleFoam and rhoSimpleFoam a U or turbulence entry keeps the case's own smoothSolver; any other solver
+  named there runs as brae's PBiCGStab to the entry's tolerance, relTol and maxIter, with a NOTICE [approximated].
 - The source mirrors OpenFOAM's own tree (`src/OpenFOAM`, `src/finiteVolume`, `src/TurbulenceModels`, ...), so each
   ported class sits where OpenFOAM keeps it. A solver ported on this layout keeps a host (`_cpp`) reference beside
   its CUDA arm; the two share the case reader, the loop and the writer.

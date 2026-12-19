@@ -567,6 +567,43 @@ inline bool listHas(const std::vector<std::string>& list, const std::string& w)
     return std::find(list.begin(), list.end(), w) != list.end();
 }
 
+// The two kOmegaSSTBase switches DeviceSimpleSolver's SST closure (device_komega_sst.cu) does not carry, refused by
+// name from the dictionary readKOmegaSSTCoeffs read. F3 multiplies F23 by F3 = 1 - tanh((min(150 nu/(omega y^2), 10))^4)
+// (kOmegaSSTBase.C:89-113), which reaches nut (:123) and GbyNu0 (:561-567); decayControl adds beta*sqr(omegaInf) to the
+// omega equation and betaStar*omegaInf*kInf to k's (:449-468, :584, :609). The closure takes F23 = F2 and neither
+// source, and readKOmegaSSTCoeffs consumed F3, so `F3 true` was not even reported unread. MEASURED on simpleFoam
+// pitzDaily with kOmegaSST, 50 iterations: OpenFOAM moves U by 1.9e-02 with F3 true and 8.4e-03 with decayControl
+// (kInf 0.1, omegaInf 100), while brae's fields were byte-identical to the run without either. interFoam
+// (inter_turbulence_cpp.cu) and rhoCentralFoam (compressibleRAS_cpp.cu) refuse them in their own readers.
+inline void refuseUncarriedSSTSwitches(
+    const FoamDict* parent,
+    const std::string& coeffsName,
+    const std::string& model)
+{
+    const FoamDict* kc = parent ? parent->optionalSubDict(coeffsName) : nullptr;
+    if (!kc) return;
+    // with no such sub-dictionary OpenFOAM reads the switches from the model's dictionary itself (RASModel.C:72)
+    const std::string where = parent->subDict(coeffsName) ? coeffsName : "the model's dictionary (no " + coeffsName + ")";
+    if (kc->switchOr("F3", false))
+    {
+        throw std::runtime_error("brae: " + model + ": " + where + " sets `F3 " + kc->wordOr("F3", "true")
+                                 + "`. OpenFOAM then multiplies F23 by F3 (kOmegaSSTBase.C:103-113), which reaches nut "
+                                 "and the production limiter; this driver's closure takes F23 = F2. Not ported; "
+                                 "refused rather than run without it.");
+    }
+    if (kc->switchOr("decayControl", false))
+    {
+        throw std::runtime_error("brae: " + model + ": " + where + " sets `decayControl "
+                                 + kc->wordOr("decayControl", "true") + "`. OpenFOAM then adds beta*sqr(omegaInf) to "
+                                 "the omega equation and betaStar*omegaInf*kInf to k's (kOmegaSSTBase.C:584, :609); "
+                                 "this driver's closure carries neither term. Not ported; refused rather than run "
+                                 "without them.");
+    }
+    // read (and zeroed) by OpenFOAM when decayControl is off (kOmegaSSTBase.C:463-467): consulted, not unread
+    kc->find("kInf");
+    kc->find("omegaInf");
+}
+
 // IDDESDelta's own entries (IDDESDelta.C:135-175). Read from the LES dictionary's IDDESDeltaCoeffs, or from the LES dictionary
 // itself when there is none (optionalSubDict) -- not from the model's coefficients, which neither SpalartAllmarasIDDES nor
 // kOmegaSSTIDDES reads Cw from. Returns Cw (default 0.15) and sets the hmax choice; any hmax but maxDeltaxyz and
@@ -870,6 +907,7 @@ inline void readTurbulenceModel(
                     // kOmegaSSTCoeffs, as before.
                     static const bool desCoeffsRasName = std::getenv("BRAE_CONTROL_SST_DES_COEFFS_RAS_NAME") != nullptr;
                     readKOmegaSSTCoeffs(les, ctl.ksstCoeffs, desCoeffsRasName ? std::string("kOmegaSSTCoeffs") : model + "Coeffs");
+                    refuseUncarriedSSTSwitches(les, model + "Coeffs", model);
                     if (dc) { ctl.ksstCoeffs.CDES1 = dc->scalarOr("CDES1", ctl.ksstCoeffs.CDES1);
                               ctl.ksstCoeffs.CDES2 = dc->scalarOr("CDES2", ctl.ksstCoeffs.CDES2); }
                     // useSigma rebuilds S2 and GbyNu0 from the sigma invariant and moves DDES's Cd1 to 22 (kOmegaSSTDES.C:193-200,
@@ -1000,8 +1038,16 @@ inline void readTurbulenceModel(
             }
             else if (ctl.sst)
             {
-                // kOmegaSST coefficients: OF turbulenceProperties RAS.kOmegaSSTCoeffs (absent keys keep OF defaults).
-                readKOmegaSSTCoeffs(ras, ctl.ksstCoeffs);
+                // kOmegaSST coefficients from the model's own dictionary, RAS.optionalSubDict(type() + "Coeffs") (RASModel.C:72),
+                // absent keys keeping OpenFOAM's defaults. For kOmegaSSTLM that is kOmegaSSTLMCoeffs: kOmegaSSTBase reads its
+                // constants from this->coeffDict_ (kOmegaSSTBase.C:260-430), the same dictionary kOmegaSSTLM's own ca1..
+                // maxLambdaIter come from (kOmegaSSTLM.C:372-427). brae read kOmegaSSTCoeffs for both, so an LM case's
+                // `kOmegaSSTLMCoeffs { a1 ...; }` was never read and a `kOmegaSSTCoeffs` OpenFOAM ignores ran.
+                // CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME=1: kOmegaSSTCoeffs for kOmegaSSTLM, as before.
+                static const bool lmCoeffsSstName = std::getenv("BRAE_CONTROL_SST_LM_COEFFS_SST_NAME") != nullptr;
+                const std::string sstCoeffsName = (ctl.lm && !lmCoeffsSstName) ? "kOmegaSSTLMCoeffs" : "kOmegaSSTCoeffs";
+                readKOmegaSSTCoeffs(ras, ctl.ksstCoeffs, sstCoeffsName);
+                refuseUncarriedSSTSwitches(ras, sstCoeffsName, ctl.lm ? "kOmegaSSTLM" : "kOmegaSST");
                 const KOmegaSSTCoeffs& c = ctl.ksstCoeffs;
                 std::printf("  kOmegaSSTCoeffs: a1=%.4g betaStar=%.4g alphaK1=%.4g alphaOmega1=%.4g gamma1=%.4g beta1=%.4g\n",
                             c.a1, c.betaStar, c.alphaK1, c.alphaOmega1, c.gamma1, c.beta1);
