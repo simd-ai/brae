@@ -1,5 +1,6 @@
 #include "primitive_mesh.cuh"
 #include "foam_dict.cuh"   // isCyclicAliasType
+#include "case_order.cuh"   // BRAE_RENUMBER: a mesh read where no driver renumbers it is refused
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1039,6 +1040,15 @@ void PrimitiveMesh::read(
     const std::string& facesDir,
     const std::string& boundaryDir)
 {
+    // BRAE_RENUMBER is taken by the drivers that renumber the mesh they read (applyCaseRenumbering), once: anywhere else,
+    // and a second mesh read after the renumbering, would solve or map in the case's order what the user asked to be
+    // renumbered
+    if (caseRenumberingRequested() && (!caseRenumberingTaken() || caseOrder().active))
+    {
+        throw std::runtime_error("brae: BRAE_RENUMBER=" + std::string(std::getenv("BRAE_RENUMBER")) + " is taken by brae's "
+                                 "simpleFoam and pimpleFoam (single GPU) on a static mesh only, and this run reads "
+                                 + facesDir + " elsewhere: unset BRAE_RENUMBER");
+    }
     // THE INSTANCES CAN DIFFER, and when they do neither half of the mesh cache applies: the cache holds one
     // mesh keyed on ONE directory, so a warm load would hand back the faces directory's points instead of
     // the points instance's, and a write would leave that for the next run.

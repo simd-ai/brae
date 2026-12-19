@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "../../../finiteVolume/finiteVolume/fvc.cuh"              // SurfaceScalarField
@@ -59,6 +60,11 @@ inline Field readSurfaceFieldImpl(const std::string& path, const std::vector<FvP
             + " internal faces (wrong mesh / decomposed phi).");
     else
         ssf.internal = fd.internalField;
+    // BRAE_RENUMBER: the internal faces in the run's order. Every surfaceScalarField brae reads through here is a flux
+    // (phi, meshPhi, their old levels, ddtCorrDdt0(phi)) and changes sign on a flipped face; a surfaceVectorField (Uf, its
+    // old level) is a value on the face and does not (MapFvSurfaceField.H negates an oriented field only). A uniform list
+    // is placed too: a flipped face's flux is the negated value.
+    facesToRunOrder(ssf.internal, std::is_same<T, scalar>::value, path);
 
     ssf.boundary.resize(patches.size());
     for (std::size_t pi = 0; pi < patches.size(); ++pi)

@@ -60,6 +60,7 @@
 #include <sstream>
 #include <vector>
 #include "start_time.cuh"   // openFoamNSteps: OF Time::run's own step count
+#include "case_renumbering.cuh"   // BRAE_RENUMBER
 
 using namespace brae;
 
@@ -555,8 +556,12 @@ int main(int argc, char** argv)
                 _tsClk = n;
             }
         };
+        // BRAE_RENUMBER: taken here, on the mesh refuseSimpleFoamMeshMotion left static
+        caseRenumberingTaken() = true;
         PrimitiveMesh m;
         m.read(caseDir + "/constant/polyMesh");
+        // ...put into BRAE_RENUMBER's cell order before anything is built from it (case_renumbering.cuh)
+        applyCaseRenumbering(m, caseDir + "/constant/polyMesh", "simpleFoam");
         // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
         m.runMappedWallsAsWalls();
         _tsLap("mesh read");
@@ -707,6 +712,12 @@ int main(int argc, char** argv)
             ctl.pRefValue = simple ? simple->scalarOr("pRefValue", 0.0) : 0.0;
             std::printf("  pressure needs reference (no fixedValue-p): pRefCell=%d pRefValue=%.4g\n",
                         (int)ctl.pRefCell, ctl.pRefValue);
+            // BRAE_RENUMBER: the case's cell as the run numbers it. CONTROL BRAE_CONTROL_RENUMBER_PREF_UNMAPPED=1: the file's label
+            // taken as the run's, for tests/renumber_restart.sh
+            if (std::getenv("BRAE_CONTROL_RENUMBER_PREF_UNMAPPED") == nullptr)
+            {
+                ctl.pRefCell = cellLabelToRunOrder(ctl.pRefCell);
+            }
         }
         // OF createPhi.H:45 builds phi with IOobject::READ_IF_PRESENT, so a restart RESUMES the stored
         // flux instead of rebuilding it. A converged SIMPLE phi is NOT fvc::flux(U): it carries the

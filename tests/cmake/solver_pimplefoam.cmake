@@ -101,6 +101,26 @@ add_test(NAME pimple_pressure_reference
                  ${PROJECT_BINARY_DIR}/pimple_pressure_reference_work)
 set_tests_properties(pimple_pressure_reference PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 900 LABELS diagnostic)
 
+# BRAE_RENUMBER (src/renumber/renumberMesh/case_renumbering.cuh): the renumbered mesh and the maps every read and write goes
+# through, without a solver, with OpenFOAM's writeCellCentres as the oracle of the files' order (renumber_mapping); and the
+# transient driver's renumbered run against its run of OpenFOAM's renumberMesh, its files, and restarts from either order's
+# files (renumber_restart). Each carries a control that skips the map and must fail.
+add_executable(test_renumber_mapping ${PROJECT_SOURCE_DIR}/tests/test_renumber_mapping.cu)
+target_include_directories(test_renumber_mapping PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_renumber_mapping PRIVATE brae_core)
+add_test(NAME renumber_mapping
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/renumber_mapping.sh
+                 $<TARGET_FILE:test_renumber_mapping>
+                 ${PROJECT_SOURCE_DIR}/validation/pitzDaily
+                 ${PROJECT_BINARY_DIR}/renumber_mapping_work)
+set_tests_properties(renumber_mapping PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 600)
+add_test(NAME renumber_restart
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/renumber_restart.sh
+                 $<TARGET_FILE:brae_pimpleFoam>
+                 ${PROJECT_SOURCE_DIR}/validation/pitzDaily
+                 ${PROJECT_BINARY_DIR}/renumber_restart_work)
+set_tests_properties(renumber_restart PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 1800)
+
 # PIMPLE/momentumPredictor: the same case with the switch on and off must give DIFFERENT fields (and the
 # default must equal `on`). See the header of the script for why the log line is not enough.
 add_test(NAME momentum_predictor
