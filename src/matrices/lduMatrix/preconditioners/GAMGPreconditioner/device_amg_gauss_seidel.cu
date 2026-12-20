@@ -1360,8 +1360,8 @@ void deviceSymGaussSeidelFused(
         deviceSymGaussSeidelGraphFused(nComp, comps, tol, relTol, maxIter, minIter, (nSweeps > 1) ? nSweeps : 1, symmetric, perf);
         gsReport(nComp, perf);
         return;
-#endif
     }
+#endif
     for (int k = 0; k < nComp; ++k)
     {
         if (comps[k].dNormFactor)
