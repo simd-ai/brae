@@ -430,8 +430,8 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("div scheme", "ReThetat|gammaInt upwind, limitedLinear 1, linearUpwind", "implemented", "simpleFoam",
                     "1 GPU", "kOmegaSSTLM: one scheme for the two, linearUpwind on an unlimited Gauss linear gradient; "
                     "anything else refused by name at start-up"));
-    v.push_back(cap("div scheme", "ReThetat|gammaInt", "approximated", "pimpleFoam", "1 GPU",
-                    "kOmegaSSTLM: both run upwind, `bounded` as div(phi,U) says, whatever their entries name"));
+    v.push_back(cap("div scheme", "ReThetat|gammaInt", "refused", "pimpleFoam", "1 GPU",
+                    "kOmegaSSTLM: both run `Gauss upwind`, `bounded` as div(phi,U) says; any other entry is refused at start-up"));
     // snGrad / laplacian: readSnGrad's four
     for (const char* s : {"corrected", "uncorrected", "orthogonal", "limited [corrected] <psi>"})
         v.push_back(cap("snGrad", s, "implemented", legacy3, "1 GPU",

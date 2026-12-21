@@ -525,6 +525,38 @@ def main():
     said = [l.strip() for l in text.splitlines() if 'div(phi,ReThetat) and div(phi,gammaInt)' in l]
     say('t3a refusal: ReThetat upwind with gammaInt linearUpwind stops at start-up, naming both entries',
         r != 0 and bool(said) and 'Time = 1' not in text, 'SAID %s' % (said[0][:200] if said else 'no named refusal'))
+    # LUST, linearUpwindV and limitedLinearV on a scalar: parseFieldDivScheme refuses them (scheme_parse.cuh, "on a SCALAR
+    # equation"), before transitionScalarScheme reads the flags; asserted here because that check does not look for them
+    c = stage(os.path.join(W, 't3a_refusal_lust'), t3a, None,
+              [(f, 'bounded Gauss LUST grad(%s)' % f) for f in ('ReThetat', 'gammaInt')], (), 1, 1)
+    r = brae(c, OF_ORDER)
+    text = open(os.path.join(c, 'log.brae'), errors='replace').read()
+    said = [l.strip() for l in text.splitlines() if '`div(phi,ReThetat)` names `LUST` on a SCALAR equation' in l]
+    say('t3a refusal: LUST on both transition scalars stops at start-up, naming the entry and LUST',
+        r != 0 and bool(said) and 'Time = 1' not in text, 'SAID %s' % (said[0][:200] if said else 'no named refusal'))
+
+    # pimpleFoam does not read the transition scalars' entries and transports both upwind (bounded as div(phi,U)):
+    # it refuses any other entry. The same T3A as pimpleFoam (Euler); the control names `bounded Gauss upwind`, what it
+    # runs, and must not be refused
+    def pimple_t3a(dst, div):
+        c = stage(dst, t3a, None, div, (), 1, 1)
+        edit(os.path.join(c, 'system', 'controlDict'),
+             lambda s: re.sub(r'(?m)^application\s+\w+;', 'application     pimpleFoam;', s))
+        edit(os.path.join(c, 'system', 'fvSchemes'), lambda s: set_entries(s, 'ddtSchemes', [('default', 'Euler')]))
+        return c
+    pim_said = 'brae: pimpleFoam: kOmegaSSTLM: fvSchemes div(phi,ReThetat)'
+    c = pimple_t3a(os.path.join(W, 't3a_pimple_refusal'), lu('ReThetat', 'gammaInt'))
+    r = brae(c, OF_ORDER)
+    text = open(os.path.join(c, 'log.brae'), errors='replace').read()
+    said = [l.strip() for l in text.splitlines() if pim_said in l]
+    say('t3a pimpleFoam refusal: linearUpwind on the transition scalars stops at start-up, naming the entry',
+        r != 0 and bool(said) and 'Time = ' not in text, 'SAID %s' % (said[0][:200] if said else 'no named refusal'))
+    c = pimple_t3a(os.path.join(W, 't3a_pimple_upwind'), upwind('ReThetat', 'gammaInt'))
+    brae(c, OF_ORDER)
+    text = open(os.path.join(c, 'log.brae'), errors='replace').read()
+    say('t3a pimpleFoam refusal: CONTROL `bounded Gauss upwind` on both, what it runs, is not refused',
+        pim_said not in text and 'kOmegaSSTLM' in text,
+        'LOG %s' % ' | '.join(l.strip() for l in text.splitlines()[-3:])[:300])
 
     # the refusal: each gradient the closures do not compute, named by k's linearUpwind
     for tag, g in (('cellMDLimited', 'cellMDLimited Gauss linear 1'), ('faceLimited', 'faceLimited Gauss linear 1'),
