@@ -13,7 +13,7 @@ only what is listed here, it should run and match OpenFOAM to under 1%.
 | **Algorithm** | steady incompressible SIMPLE / SIMPLEC |
 | **Turbulence (RAS)** | laminar, k-epsilon, k-omega SST, Spalart-Allmaras, realizable k-epsilon, k-omega SST-LM (transition) |
 | **Physics** | MRF, cyclic / cyclicAMI, porosity, rotor-disk & fvOptions, wall functions, force/moment coefficients |
-| **Schemes** | U: Gauss upwind / linearUpwind / linearUpwindV / LUST / linear / limitedLinearV; turbulence: upwind / limitedLinear; bounded div, corrected (non-orthogonal) laplacian |
+| **Schemes** | U: Gauss upwind / linearUpwind / linearUpwindV / LUST / linear / limitedLinearV; turbulence: upwind / limitedLinear / linearUpwind; bounded div, corrected (non-orthogonal) laplacian |
 | **BCs** | the standard incompressible set (fixedValue, zeroGradient, inletOutlet, freestream, slip, symmetry, wall functions, ...) |
 | **I/O** | standard OpenFOAM case in, standard time directories out; ASCII & binary mesh |
 
@@ -40,7 +40,7 @@ Legend: ✓ supported & validated · ✗ not yet.
 | **k-omega SST** | pitzDaily settled U 0.10% / p 0.18% / k 0.09% |
 | **Spalart-Allmaras** | NACA0012 airfoil; lift within ~1% of OF |
 | **k-omega SST-LM** (Langtry-Menter transition) | transitional airfoil; transition captured |
-| RNG k-epsilon | coefficients and R term (unit test against OpenFOAM's formulas); no end-to-end comparison yet |
+| RNG k-epsilon | coefficients and R term (unit test against OpenFOAM's formulas); pitzDaily from cold with linearUpwind, tight solves, within 1e-9 of OpenFOAM at every 25th iteration to 125 (`tests/simple_scalar_linearupwind_vs_openfoam.py`) |
 | plain k-omega, LaunderSharma, RSM, LES | ✗ refused by name at start-up |
 
 Model coefficients are read from `turbulenceProperties` (defaults match OpenFOAM exactly). Wall functions:
@@ -62,15 +62,16 @@ Every condition the stock simpleFoam tutorials use, 28 of 28, is compared agains
 | category | supported |
 |---|---|
 | `div(phi,U)` | Gauss upwind, linearUpwind, linearUpwindV, LUST, linear, limitedLinearV, `bounded` |
-| `div(phi,k\|epsilon\|omega\|nuTilda)` | upwind, limitedLinear; linearUpwind runs as upwind, with a brae WARNING (`BRAE_SCALAR_LINEARUPWIND=1` honours it) |
+| `div(phi,k\|epsilon\|omega\|nuTilda)` | upwind, limitedLinear, linearUpwind on the gradient its entry names (Gauss linear, `cellLimited Gauss linear <k>`, or leastSquares as below), `bounded` |
+| `div(phi,ReThetat\|gammaInt)` (kOmegaSSTLM) | one scheme for the two: upwind, limitedLinear 1, or linearUpwind on an unlimited Gauss linear gradient, `bounded`; anything else refused by name |
 | gradient | Gauss linear, `cellLimited Gauss linear <k>` (not on grad(p)); leastSquares, optionally cellLimited, on a mesh with no coupled interface |
 | laplacian / snGrad | Gauss linear `corrected` (non-orthogonal), `limited` |
 | interpolation | linear |
 
 Any other convection scheme on U (the scalar `limitedLinear`, `vanLeer`, `MUSCL`, ...) is refused by name, and so is any
-other gradient on grad(p) or grad(U), or on the gradient a `linearUpwind`/`LUST` entry names: another Gauss interpolation
-(`Gauss pointLinear`), `cellMDLimited`, `faceLimited`, `faceMDLimited`, a limiter on grad(p). The opt-in
-`BRAE_SIMPLEFOAM_V2=1` path has its own scheme set.
+other gradient on grad(p) or grad(U), or on the gradient a `linearUpwind`/`LUST` entry names, on U or on a turbulence
+field: another Gauss interpolation (`Gauss pointLinear`), `cellMDLimited`, `faceLimited`, `faceMDLimited`, a limiter on
+grad(p). The opt-in `BRAE_SIMPLEFOAM_V2=1` path has its own scheme set.
 
 The turbulence scalars' gradients come from each field's own `grad(k)`, `grad(epsilon|omega)` entry, falling back to
 `default` as OpenFOAM's lookup does: kOmegaSST's CDkOmega, the corrected laplacian's non-orthogonal correction and
@@ -103,5 +104,5 @@ is refused. CDkOmega's two gradients include the coupled faces of a cyclic or AM
 
 If you hit an unsupported model, BC, or scheme, brae stops with a clear message naming it. Where it runs a setting
 differently from OpenFOAM it says so in a NOTICE: the pressure solve (its AMG-preconditioned PCG for any p entry), U and
-turbulence solves other than smoothSolver (PBiCGStab to the entry's criteria), linearUpwind on the turbulence fields
-(upwind), and function objects it does not run. See [roadmap.md](../roadmap.md) for what is on the roadmap.
+turbulence solves other than smoothSolver (PBiCGStab to the entry's criteria), and function objects it does not run.
+See [roadmap.md](../roadmap.md) for what is on the roadmap.

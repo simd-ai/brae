@@ -239,6 +239,9 @@ inline const std::map<std::string, std::string>& validationGates()
         {"div scheme/k limitedLinear", "simple_ahmed_limited_vs_openfoam"},
         {"div scheme/epsilon|omega limitedLinear", "simple_ahmed_limited_vs_openfoam"},
         {"div scheme/nuTilda limitedLinear", "simple_ahmed_limited_vs_openfoam"},
+        {"div scheme/k linearUpwind", "simple_scalar_linearupwind_vs_openfoam"},
+        {"div scheme/epsilon|omega linearUpwind", "simple_scalar_linearupwind_vs_openfoam"},
+        {"div scheme/nuTilda linearUpwind", "simple_scalar_linearupwind_vs_openfoam"},
     };
     return g;
 }
@@ -423,6 +426,12 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("div scheme", "U limitedLinear", "refused", legacy3, "1 GPU",
                     "by name at start-up: no vector limitedLinear on these drivers (it ran as upwind); the rhoSimpleFoam "
                     "OF-mirror arms compute it"));
+    // kOmegaSSTLM's transition scalars: simpleFoam reads their entries (transitionScalarScheme), pimpleFoam does not
+    v.push_back(cap("div scheme", "ReThetat|gammaInt upwind, limitedLinear 1, linearUpwind", "implemented", "simpleFoam",
+                    "1 GPU", "kOmegaSSTLM: one scheme for the two, linearUpwind on an unlimited Gauss linear gradient; "
+                    "anything else refused by name at start-up"));
+    v.push_back(cap("div scheme", "ReThetat|gammaInt", "refused", "pimpleFoam", "1 GPU",
+                    "kOmegaSSTLM: both run `Gauss upwind`, `bounded` as div(phi,U) says; any other entry is refused at start-up"));
     // snGrad / laplacian: readSnGrad's four
     for (const char* s : {"corrected", "uncorrected", "orthogonal", "limited [corrected] <psi>"})
         v.push_back(cap("snGrad", s, "implemented", legacy3, "1 GPU",
@@ -451,7 +460,7 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("grad scheme", "any other base or limiter (cellMDLimited, faceLimited, faceMDLimited, Gauss pointLinear, ...)",
                     "refused", legacy3, "1 GPU",
                     "by name at start-up on grad(p), grad(U), grad(pcorr), the gradient div(phi,U)'s linearUpwind or LUST "
-                    "names and the turbulence fields' gradients"));
+                    "names, the turbulence fields' gradients and the gradient each turbulence field's linearUpwind names"));
     // mesh and parallel
     v.push_back(cap("mesh", "polyMesh ascii / binary / gzip", "implemented", "all", "1 GPU", "cellZones ascii and binary"));
     v.push_back(cap("mesh", "cyclic, cyclicAMI", "implemented", "all", "1 GPU", "simpleFoamV2 refuses coupled patches"));
@@ -470,8 +479,6 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("time", "startFrom startTime | latestTime | firstTime", "implemented", "all", "1 GPU",
                     "a restart reads phi when written (READ_IF_PRESENT); <startTime>.orig restored when <startTime> has no U"));
     // known numerical limitations that are not one table's entry
-    v.push_back(cap("limitation", "div(phi,k|epsilon|omega) linearUpwind on simpleFoam", "approximated", "simpleFoam", "1 GPU",
-                    "runs upwind (cold-start guard, brae WARNING); BRAE_SCALAR_LINEARUPWIND=1 honours it"));
     v.push_back(cap("limitation", "unread-entry audit", "implemented", "simpleFoam pimpleFoam rhoSimpleFoam", "1 GPU",
                     "interFoam and simpleFoamV2 print no [unread] report"));
     for (const Capability& c : mgpuCapabilities()) v.push_back(c);

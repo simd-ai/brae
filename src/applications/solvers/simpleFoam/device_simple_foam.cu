@@ -4558,14 +4558,13 @@ SimplecSnGrad simplecSnGrad(
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
                                              ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.epsRelax(),
-                                             ctl_.keTol(), ctl_.keRelTol(), ctl_.bicgCheckEvery, ctl_.bounded, ctl_.nonOrth,
+                                             ctl_.keTol(), ctl_.keRelTol(), ctl_.bicgCheckEvery,
+                                             ctl_.lmSchemeRead ? ctl_.boundedLM : ctl_.bounded, ctl_.nonOrth,
                                              ctl_.gsEps, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, reDdt, giDdt,   // LM transition ddt
-                                             // limitedLinear/linearUpwind were already defaulting off on
-                                             // this arm -- passing them explicitly changes nothing and is
-                                             // only here to reach gsSymmetric. That the LEGACY driver does
-                                             // not forward the case's div scheme to the two transition
-                                             // scalars is a separate gap, not one this line introduces.
-                                             /*limitedLinear*/false, /*linearUpwind*/false, ctl_.gsKESym,
+                                             // div(phi,ReThetat) and div(phi,gammaInt) as the case names them where
+                                             // the driver reads them (simpleFoam, transitionScalarScheme); upwind
+                                             // where it does not (pimpleFoam), as before
+                                             ctl_.lmSchemeRead && ctl_.limitedLM, ctl_.lmSchemeRead && ctl_.luLM, ctl_.gsKESym,
                                              lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on the two transition scalars
                                              ctl_.gradULeastSq);          // grad(U)'s base scheme
             }

@@ -100,6 +100,61 @@ static void refuseSimpleFoamMeshMotion(const std::string& caseDir)
                              "them.");
 }
 
+// kOmegaSSTLM's two transition scalars take the case's own convection scheme, each its own entry (kOmegaSSTLM.C:537
+// fvm::div(alphaRhoPhi, ReThetat_), :573 gammaInt_'s). This driver ran both upwind, `bounded` as div(phi,U) said,
+// whatever they named: on T3A's `bounded Gauss linearUpwind grad` k was 6.8e-03 from OpenFOAM by iteration 5 and
+// gammaInt 8.8e-03 by 60 (tight solves, OpenFOAM's sweep order), where with both upwind in both codes the fields are
+// 1.6e-08 apart through iteration 30. deviceKOmegaSSTLMCorrect transports the two with one scheme -- upwind, limitedLinear 1, or
+// linearUpwind on the field's unlimited Gauss linear gradient -- so anything else is refused by name.
+// CONTROL BRAE_CONTROL_LM_SCALARS_UPWIND=1: both upwind, `bounded` from div(phi,U), as before.
+static void transitionScalarScheme(
+    const std::string& caseDir,
+    DeviceSimpleControls& ctl)
+{
+    if (std::getenv("BRAE_CONTROL_LM_SCALARS_UPWIND") != nullptr)
+    {
+        return;
+    }
+    const FieldDivScheme re = parseFieldDivScheme(caseDir, "ReThetat");
+    const FieldDivScheme ga = parseFieldDivScheme(caseDir, "gammaInt");
+    std::string why;
+    if (re.bounded != ga.bounded || re.limited != ga.limited || re.linearUpwind != ga.linearUpwind
+        || (re.limited && re.coeff != ga.coeff))
+    {
+        why = "the two name different schemes, and this driver transports them with one";
+    }
+    else if (re.limited && re.coeff != 1.0)
+    {
+        why = "this driver's limitedLinear on them is `limitedLinear 1`";
+    }
+    else if (re.linearUpwind)
+    {
+        const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
+        for (const std::string& name : {re.luGradName, ga.luGradName})
+        {
+            FieldGradScheme fg;
+            fg.raw = resolveGradSchemeEntry(grads, name);
+            classifyGradScheme(fg);
+            if (why.empty() && (!fg.gaussLinear || fg.cellLimitK != 0.0 || !fg.unsupportedLimiter.empty()))
+            {
+                why = "their linearUpwind's gradient `" + name + "` resolves to `" + fg.raw + "`, and this driver "
+                      "takes it as Gauss linear, unlimited";
+            }
+        }
+    }
+    if (!why.empty())
+    {
+        throw std::runtime_error("brae: simpleFoam: kOmegaSSTLM: fvSchemes div(phi,ReThetat) and div(phi,gammaInt): "
+                                 + why + ". This driver transports ReThetat and gammaInt with one scheme, upwind, "
+                                 "limitedLinear 1 or linearUpwind on a Gauss linear gradient; name one of them, the "
+                                 "same, on both.");
+    }
+    ctl.lmSchemeRead = true;
+    ctl.boundedLM = re.bounded;
+    ctl.limitedLM = re.limited;
+    ctl.luLM = re.linearUpwind;
+}
+
 static void printUsage()
 {
     std::printf(
@@ -448,42 +503,33 @@ int main(int argc, char** argv)
         // reaches -- so it read the model, printed its coefficients and ran Stokes. Maxwell it does run
         // (:841 correctMaxwell, :1150, :1340-1352, none of them compressibility-guarded).
         readTurbulenceModel(turbProps, ctl, {"simpleFoam (legacy)", false, true});
-
-        // Scalar linearUpwind is gated OFF here as a COLD-START STABILITY guard, not for accuracy. The
-        // original comment claimed it "degrades turbulence accuracy vs OF"; that was measured with the old
-        // line-based fvSchemes parser (the one that leaked schemes between statements) and is wrong. What
-        // the re-measurement actually shows:
-        //   - discretisation is CORRECT: one iteration from OF's own converged pitzDaily state, tight
-        //     solvers, linearUpwind on k -> k agrees with OF to 1.6e-06 (omega 3.3e-05, p exact).
-        //   - the compressible duct converges to OF at k 2.0e-06 / nut 8.1e-07 with it honoured, and is
-        //     1.6e-02 off on nut with it downgraded -- so rhoSimpleFoam now HONOURS it.
-        //   - but from a COLD start pitzDaily SST diverges where OF converges. Bisected cleanly, with the
-        //     `div(phi,epsilon)` line pinned so it cannot leak into luEps (an earlier bisect was
-        //     contaminated by exactly that and wrongly blamed k alone):
-        //         luK=1 luEps=0  converges     luK=0 luEps=1  converges
-        //         luK=0 luEps=0  converges     luK=1 luEps=1  NaN
-        //     So it is a COUPLED k-omega instability -- neither correction destabilises anything by
-        //     itself. Ruled out by measurement: SIMPLEC, gradient limiting, regex relaxation, the Pk
-        //     limiter, k/omega bounding, constant preservation, the matrix assembly (diagonal and source
-        //     match OF's fvScalarMatrix to 1.8e-06), and the near-wall matrix manipulation.
-        //
-        // SPALART-ALLMARAS IS EXEMPT, and the reason is structural rather than empirical: SA transports ONE
-        // scalar. deviceSpalartAllmarasCorrect takes luK only and never reads luEps, so the luK=1,luEps=1
-        // state the divergence requires is unreachable. Downgrading SA was protecting it from a
-        // two-equation failure mode it cannot have, and the cost was large: airFoil2D nuTilda 1.67 upwind
-        // vs 3.6e-03 honoured, a factor of 460. gpuPimpleFoam never had this guard, so the same SA-IDDES
-        // case already ran linearUpwind there -- the steady path was giving a different answer to the
-        // transient one for identical input.
-        //
-        // The two-equation guard stays until the coupled divergence is understood.
-        if (!std::getenv("BRAE_SCALAR_LINEARUPWIND") && !ctl.sa)
+        if (ctl.lm)
         {
-            // Never silently honour-then-ignore: if fvSchemes asked for it, say that upwind is running.
-            if (ctl.luK || ctl.luEps)
-                std::fprintf(stderr, "brae WARNING: div(phi,k|epsilon|omega) requested 'linearUpwind' but brae is "
-                             "running UPWIND on the TWO-equation models (cold-start guard against a coupled "
-                             "k-omega divergence; the discretisation itself matches OF to 1.6e-06, and SA is "
-                             "unaffected and honours it). Set BRAE_SCALAR_LINEARUPWIND=1 to honour it anyway.\n");
+            transitionScalarScheme(caseDir, ctl);
+        }
+
+        // linearUpwind on k, epsilon and omega is HONOURED as the case names it, as it is on nuTilda, on pimpleFoam and
+        // on rhoSimpleFoam (the user's decision of 2026-12-21). It ran as upwind here, under a WARNING, as a guard against
+        // a cold-start NaN on pitzDaily kOmegaSST "where OpenFOAM converges". Localised against OpenFOAM's own
+        // iterations -- the stock pitzDaily from cold, linearUpwind on both scalars, tight solves in OpenFOAM's sweep
+        // order (tests/simple_scalar_linearupwind_vs_openfoam.py):
+        //   - brae follows OpenFOAM to 1e-11 per iteration on kEpsilon, RNGkEpsilon, realizableKE and kOmegaSST, and
+        //     INTO OpenFOAM's own blow-up where it has one: kEpsilon at iteration 17 (`bounding epsilon, min:
+        //     -4.47693865e+21` in both), RNGkEpsilon at 152 (`bounding k, min: -9.0554e+08` in both).
+        //   - kOmegaSST does not converge in OpenFOAM either: its residuals stall at ~1e-3 with omega bounded most
+        //     iterations, and OpenFOAM against itself with p's tolerance 1e-14 for 1e-13 parts at the same iteration
+        //     (~175) and at the same rate as brae and OpenFOAM do.
+        //   - the NaN the guard was written against was Foam::bound's average counting a 2-D mesh's empty faces
+        //     (fixed in boundField, kEpsilon.cu): with that defect back (BRAE_CONTROL_BOUND_EMPTY=1) the stock case
+        //     stops at iteration 400 where OpenFOAM converges at 357; without it brae converges at 362.
+        //   - the default path's colour sweeps take another trajectory, and on kOmegaSST it can reach a state OpenFOAM's
+        //     own iteration diverges from: pitzDaily refined to 1.76M cells, from cold, the tutorial's solves, stops at
+        //     iteration 4 (omega to 3.37e+21), and OpenFOAM's next iteration from brae's iteration-3 state goes to
+        //     3.36e+21; OpenFOAM's own trajectory does not pass there. The divergence detector stops such a run.
+        // CONTROL BRAE_CONTROL_SIMPLE_SCALAR_LU_AS_UPWIND=1: the two-equation models run upwind under the case's
+        // linearUpwind, as the release did (nuTilda keeps its scheme, as it did).
+        if (!ctl.sa && std::getenv("BRAE_CONTROL_SIMPLE_SCALAR_LU_AS_UPWIND") != nullptr)
+        {
             ctl.luK = false;
             ctl.luEps = false;
         }

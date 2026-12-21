@@ -305,6 +305,24 @@ try
         // has no consumer on the transient path.
         readTurbulenceModel(turbProps, ctl, {"pimpleFoam", false, true});
         secondName = ctl.sst ? "omega" : "epsilon";
+        // kOmegaSSTLM's ReThetat and gammaInt: this driver leaves lmSchemeRead unset, so deviceKOmegaSSTLMCorrect transports
+        // both upwind, `bounded` as div(phi,U) says (device_simple_foam.cu). Any other entry ran as that, without a word;
+        // simpleFoam reads them (gpuSimpleFoam.cu transitionScalarScheme), this driver has no gate for that, so it refuses
+        if (ctl.lm)
+        {
+            for (const char* field : {"ReThetat", "gammaInt"})
+            {
+                const FieldDivScheme fs = parseFieldDivScheme(caseDir, field);
+                // linearUpwindV, limitedLinearV and LUST on a scalar are refused inside parseFieldDivScheme
+                if (fs.linearUpwind || fs.limited || fs.bounded != ctl.bounded)
+                {
+                    throw std::runtime_error(std::string("brae: pimpleFoam: kOmegaSSTLM: fvSchemes div(phi,") + field
+                                             + ") is not what this driver transports it with: `" + (ctl.bounded ? "bounded " : "")
+                                             + "Gauss upwind` (bounded as div(phi,U) is). Name that on div(phi,ReThetat) and "
+                                             "div(phi,gammaInt); simpleFoam honours the other schemes on them.");
+                }
+            }
+        }
     }
 
     // fvSolution -> ctl, through the SHARED reader. Must come AFTER the turbulence model is read: it

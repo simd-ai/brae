@@ -365,6 +365,14 @@ struct DeviceSimpleControls
     scalar gradULimitK = 0.0;    // grad(U) "cellLimited Gauss linear <k>" coeff (OF cellLimitedGrad<minmod>); 0 = unlimited. Set from fvSchemes.
     bool   limitedK = false, limitedEps = false;  // div(phi,k|epsilon) "limitedLinear": implicit limited weight. Set from fvSchemes.
     bool   luK = false, luEps = false;             // div(phi,k|epsilon|nuTilda) "linearUpwind": deferred gradient correction. Set from fvSchemes.
+    // kOmegaSSTLM's ReThetat and gammaInt: div(phi,ReThetat) and div(phi,gammaInt) (kOmegaSSTLM.C:537, :573), one scheme for
+    // the two as deviceKOmegaSSTLMCorrect takes it. Set from fvSchemes by simpleFoam (gpuSimpleFoam.cu,
+    // transitionScalarScheme), which sets lmSchemeRead; a driver that does not read them (pimpleFoam) runs both upwind,
+    // `bounded` as div(phi,U) says, as before.
+    bool   lmSchemeRead = false;
+    bool   boundedLM = false;
+    bool   limitedLM = false;
+    bool   luLM = false;
     // "the case ASKED for smoothSolver + a GaussSeidel smoother", read from fvSolution
     // solvers.{k|nuTilda} / {epsilon|omega} / U. For `symGaussSeidel` brae now runs OpenFOAM's own
     // sweep (device_sym_gauss_seidel.cuh level-schedules symGaussSeidelSmoother.C without changing an
