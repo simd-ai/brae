@@ -561,6 +561,18 @@ set_tests_properties(bound_weak_solver_stress PROPERTIES SKIP_RETURN_CODE 77 TIM
 add_test(NAME simple_linearupwind_turbulence_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_linearupwind_turbulence_vs_openfoam.sh)
 set_tests_properties(simple_linearupwind_turbulence_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# linearUpwind on k, epsilon, omega and nuTilda honoured as the case names it (it ran as upwind under a WARNING): the stock
+# pitzDaily from cold on kEpsilon (into OpenFOAM's own blow-up at iteration 17), RNGkEpsilon, realizableKE and kOmegaSST,
+# named cellLimited and leastSquares gradients, a sheared mesh, a cyclic baffle, airFoil2D's nuTilda, within 1e-9 of
+# OpenFOAM at every written iteration; T3A's transition scalars (kOmegaSSTLM) within 5e-8, its closure's own floor; the
+# default path's colour sweeps; controls upwind, BRAE_CONTROL_SIMPLE_SCALAR_LU_AS_UPWIND=1 and
+# BRAE_CONTROL_LM_SCALARS_UPWIND=1 red; the gradients the closures do not compute refused by name,
+# BRAE_CONTROL_TURB_LU_GRAD_UNREFUSED=1 red.
+add_test(NAME simple_scalar_linearupwind_vs_openfoam
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/default_path_run.sh BRAE_BIN=$<TARGET_FILE:brae>
+                 python3 ${PROJECT_SOURCE_DIR}/tests/simple_scalar_linearupwind_vs_openfoam.py)
+set_tests_properties(simple_scalar_linearupwind_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400
+                     LABELS default-path)
 add_test(NAME motorbike_tight_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/motorbike_tight_vs_openfoam.sh)
 set_tests_properties(motorbike_tight_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)

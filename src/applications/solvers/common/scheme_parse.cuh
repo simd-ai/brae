@@ -844,9 +844,10 @@ inline std::string deviceDriverDivURefused(
 }
 
 // Every gradient the driver takes that the case resolves to leastSquares and the driver does not fit as the entry asks,
-// each `<name> resolves to `<entry>` (<why>)`; and every momentum gradient -- grad(p), grad(U), grad(pcorr) where pcorr is
-// solved, the gradient div(phi,U)'s linearUpwind, linearUpwindV, LUST or DEShybrid names -- whose Gauss entry the driver
-// does not compute as written (deviceDriverGaussUncomputed).
+// each `<name> resolves to `<entry>` (<why>)`; and every gradient whose Gauss entry the driver does not compute as written
+// (deviceDriverGaussUncomputed): the momentum's -- grad(p), grad(U), grad(pcorr) where pcorr is solved, the gradient
+// div(phi,U)'s linearUpwind, linearUpwindV, LUST or DEShybrid names -- and the gradient each transported turbulence
+// field's linearUpwind names.
 inline std::vector<std::string> deviceDriverLeastSquaresRefused(
     const std::string& caseDir,
     const DeviceDriverLeastSquares& d)
@@ -863,6 +864,13 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
         portedDiv.push_back("div(phi," + f + ")");
     }
     std::vector<std::string> gauss = d.gaussOnly;
+    // The gradient div(phi,k|epsilon|omega|nuTilda)'s linearUpwind names: linearUpwind.C:76-84 takes
+    // gradScheme::New(mesh.gradScheme(name)) whatever that entry is, and the closures compute Gauss linear, limited by
+    // `cellLimited <k>` alone (deviceSolveScalarTransport). grad(<field>) itself is refused where it is taken
+    // (gradTurbUncomputed), but a linearUpwind naming another entry -- rotorDisk's `linearUpwind limited` -- was not:
+    // `limited cellMDLimited Gauss linear 1` ran the unlimited gradient under a warning, `faceLimited` and `Gauss
+    // pointLinear` the plain one with nothing said. CONTROL BRAE_CONTROL_TURB_LU_GRAD_UNREFUSED=1 (below).
+    std::vector<std::string> turbulenceLU;
     // the gradient a linearUpwind, linearUpwindV, LUST or DEShybrid scheme names, the word after it (linearUpwind.H:
     // `linearUpwind grad(U)`): fitted for the entries above, Gauss for every other one (a `default`, a quoted entry,
     // the energy's, a tracer's)
@@ -887,6 +895,10 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
                 if (st.first == "div(phi,U)")
                 {
                     momentum.push_back(t[k + 1]);
+                }
+                else if (ported)
+                {
+                    turbulenceLU.push_back(t[k + 1]);
                 }
             }
         }
@@ -918,7 +930,10 @@ inline std::vector<std::string> deviceDriverLeastSquaresRefused(
         {
             // CONTROL BRAE_CONTROL_GAUSS_GRAD_UNREFUSED=1: a momentum gradient's Gauss entry taken as Gauss linear, as before
             static const bool gaussUnrefused = std::getenv("BRAE_CONTROL_GAUSS_GRAD_UNREFUSED") != nullptr;
-            if (!val.empty() && has(momentum, n) && !gaussUnrefused)
+            // CONTROL BRAE_CONTROL_TURB_LU_GRAD_UNREFUSED=1: the turbulence fields' linearUpwind gradients unchecked, as before
+            static const bool turbLUUnrefused = std::getenv("BRAE_CONTROL_TURB_LU_GRAD_UNREFUSED") != nullptr;
+            const bool checked = (has(momentum, n) && !gaussUnrefused) || (has(turbulenceLU, n) && !turbLUUnrefused);
+            if (!val.empty() && checked)
             {
                 const std::string gaussWhy = deviceDriverGaussUncomputed(val, has(gaussUnlimited, n));
                 if (!gaussWhy.empty())
