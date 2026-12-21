@@ -149,6 +149,16 @@ DeviceSimpleControls ctl writeCache
 # simpleFoam's colour rule (CLAUDE.md, user decision 2026-10-16) is the simpleFoam driver's alone: its `false`
 # at the pimpleFoam and rhoSimpleFoam sites IS OpenFOAM's own sweep order, what those drivers ran before.
 DeviceSimpleControls ctl colourWhereGaussSeidel
+# kOmegaSSTLM's div(phi,ReThetat) and div(phi,gammaInt) (solver_controls.cuh:368-375) are read by simpleFoam alone
+# (gpuSimpleFoam.cu:110 transitionScalarScheme, called at :508), which sets lmSchemeRead. Left unset, the closure
+# transports both upwind, `bounded` as div(phi,U) says (device_simple_foam.cu:4562-4567): what every driver ran
+# before the fields existed. pimpleFoam refuses any other entry on the two (gpuPimpleFoam.cu:308-325);
+# gpuRhoSimpleFoam refuses kOmegaSSTLM itself (gpuRhoSimpleFoam.cu:955); the legacy and slice rho drivers are
+# developer executables (tests/cmake/developer.cmake:165,176) that `brae` does not dispatch to.
+DeviceSimpleControls ctl lmSchemeRead
+DeviceSimpleControls ctl boundedLM
+DeviceSimpleControls ctl limitedLM
+DeviceSimpleControls ctl luLM
 
 # ---- Compressible (kEpsilon_cpp.cuh:138, the closures' optional compressible half) -------------------
 # Built at four interFoam sites (inter_turbulence_cpp.cu: `comp`/`sstComp` at 593 and 602 inside
