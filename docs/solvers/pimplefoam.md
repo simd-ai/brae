@@ -134,10 +134,16 @@ Shared with [`simpleFoam`](simplefoam.md): the same BC set (including `codedFixe
 the device at run time), the same `fvSchemes` div / laplacian / grad parse, the same ASCII-or-binary `polyMesh`
 reader and OpenFOAM writer. Anything unsupported is named at start-up.
 
-Every condition the stock pimpleFoam tutorials use, 28 of 28 in scope, is compared against OpenFOAM v2412, `fixedMean`
-and `outletInlet` on p included. The conditions of the finite-area and film tutorials (`freeSurfacePressure`,
-`freeSurfaceVelocity`, `fixedGradient`, `velocityFilmShell`) are deferred.
-[boundary-conditions.md](../boundary-conditions.md) lists each condition with its gates and supported variants.
+OpenFOAM v2412 offers pimpleFoam 150 boundary-condition types; 127 are in the approved scope. Two of them, the point
+conditions `exprValue` and `value`, are excluded: OpenFOAM v2412 stops on them under an fv motion solver. Of the other
+125, 123 are validated against OpenFOAM v2412, `fixedMean`, `outletInlet` on p, `fixedGradient` and
+`cyclicPeriodicAMI` with a translational period included. Two are partial: `cyclic` and `cyclicAMI` pass their own
+rows, but a U `smoothSolver` across a non-conforming cyclicAMI has no passing comparison yet. Outside the scope,
+`sixDoFRigidBodyDisplacement` and `uncoupledSixDoFRigidBodyDisplacement` are validated, and eight point-displacement
+conditions run through the displacementLaplacian motion solver with no OpenFOAM comparison yet. The conditions of the
+finite-area and film tutorials (`freeSurfacePressure`, `freeSurfaceVelocity`, `velocityFilmShell`) are outside the
+scope. [boundary-conditions.md](../boundary-conditions.md) lists each condition with its status, its tests and its
+supported variants.
 
 ## Validation
 

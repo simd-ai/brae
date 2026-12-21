@@ -31,7 +31,13 @@ cd yourTwoPhaseCase && brae
 A setting this solver does not carry stops the run at start-up and names itself; it is never replaced by a
 default.
 
-Every boundary condition the interFoam tutorials use, 29 of 29 in scope, is compared against OpenFOAM v2412; see
+OpenFOAM v2412 offers interFoam 163 boundary-condition types; 151 are in the approved scope. Five point-motion
+conditions are excluded: OpenFOAM v2412 stops on four of them under an fv motion solver, and the fifth,
+`lumpedPointDisplacement`, needs the lumpedPointMovement model, which is not ported. The other 146 are validated against
+OpenFOAM v2412, the 29 the tutorials use among them; eleven of them are compared with the case's own pressure
+solver rather than on the default path. Outside the scope, `sixDoFRigidBodyDisplacement` and
+`uncoupledSixDoFRigidBodyDisplacement` are compared with OpenFOAM only under the case's own linear solvers and a
+body-load switch that is not the default, so they are not counted. See
 [boundary-conditions.md](../boundary-conditions.md). One pairing is refused: `turbulentIntensityKineticEnergyInlet`
 on k under k-omega SST, which no tutorial uses and which sat 6.3e-05 off OpenFOAM in k at a wall/inlet corner; the
 inlet runs under k-epsilon. `electrostaticDeposition` is deferred.
