@@ -51,11 +51,16 @@ Model coefficients are read from `turbulenceProperties` (defaults match OpenFOAM
 The standard incompressible set: `fixedValue`, `zeroGradient`, `noSlip`, `slip`, `symmetry` / `symmetryPlane`,
 `inletOutlet`, `outletInlet`, `pressureInletOutletVelocity`, `freestream` / `freestreamPressure`,
 `fixedFluxPressure`, `uniformFixedValue`, `surfaceNormalFixedValue` (its time `ramp` included), the
-`atmBoundaryLayerInlet*` inlets with `atmNutkWallFunction`, and the wall-function BCs. `cyclic` and `cyclicAMI` are
-supported as coupled interfaces. Unsupported BCs are rejected by name at start-up.
+`atmBoundaryLayerInlet*` inlets with `atmNutkWallFunction`, and the wall-function BCs. `cyclic`, `cyclicAMI`,
+`cyclicACMI` and `cyclicPeriodicAMI` run as coupled interfaces. Unsupported BCs are rejected by name at start-up.
 
-Every condition the stock simpleFoam tutorials use, 28 of 28, is compared against OpenFOAM v2412 on this driver:
-[boundary-conditions.md](../boundary-conditions.md) lists each one with its gates and supported variants.
+OpenFOAM v2412 offers simpleFoam 148 boundary-condition types; 119 are in the approved scope. 117 of them are
+validated against OpenFOAM v2412 on this driver's default path, among them the 28 conditions the stock tutorials
+use (the coupled `cyclic` that pipeCyclic uses is one of the two partial rows).
+Two are partial: `cyclic` and `cyclicAMI` pass their own rows, but a U `smoothSolver` across a non-conforming
+cyclicAMI has no passing comparison yet. The other 29 are outside the scope.
+[boundary-conditions.md](../boundary-conditions.md) lists each one with its status, its tests and its supported
+variants.
 
 ## Discretization schemes (`fvSchemes`)
 

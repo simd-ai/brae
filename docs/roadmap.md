@@ -11,9 +11,8 @@
 
 Single GPU, single region. All six rhoSimpleFoam tutorials OpenFOAM v2412 ships run **as shipped**.
 
-Boundary conditions: every condition the stock OpenFOAM v2412 tutorials use with these five solvers, 116 of 116 with
-five deferred, is compared against OpenFOAM on each solver's default path; see
-[boundary-conditions.md](boundary-conditions.md).
+Boundary conditions: of the 668 solver-and-condition rows in scope, 657 are compared against OpenFOAM on each
+solver's default path and 11 are partial, each refusal named; see [boundary-conditions.md](boundary-conditions.md).
 
 ## Next
 
