@@ -103,11 +103,15 @@ brae honours both independently.
 
 ## Boundary conditions
 
-Every condition the six rhoSimpleFoam tutorials use, 19 of 19, is compared against OpenFOAM v2412 on the default
-driver. `inletOutlet`, `pressureInletOutletVelocity`, the turbulent inlets and `compressible::alphatWallFunction`
-are held iteration by iteration at OpenFOAM's update points, and so is an `expression` `uniformFixedValue` on T;
-`nutUWallFunction` is held converged. [boundary-conditions.md](../boundary-conditions.md) lists each condition with
-its gates and supported variants. The default driver writes `alphat` as OpenFOAM does, rho*nut/Prt in the cells and
+OpenFOAM v2412 offers rhoSimpleFoam 157 boundary-condition types; 139 are in the approved scope. 138 of them are
+validated against OpenFOAM v2412 on the default driver, the 19 the six tutorials use among them. One is
+partial: `cyclicAMI` passes its own rows, but a U `smoothSolver` across a non-conforming cyclicAMI has no passing
+comparison yet. Outside the scope, the P1 radiation conditions `MarshakRadiation`,
+`MarshakRadiationFixedTemperature` and `fixedIncidentRadiation` are validated. `inletOutlet`,
+`pressureInletOutletVelocity`, the turbulent inlets and `compressible::alphatWallFunction` are held iteration by
+iteration at OpenFOAM's update points, and so is an `expression` `uniformFixedValue` on T; `nutUWallFunction` is held
+converged. [boundary-conditions.md](../boundary-conditions.md) lists each condition with its status, its tests and its
+supported variants. The default driver writes `alphat` as OpenFOAM does, rho*nut/Prt in the cells and
 each patch's own condition on its faces, and the boundary-condition rows compare it with OpenFOAM's.
 
 ## Not supported yet
