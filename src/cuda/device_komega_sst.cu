@@ -875,8 +875,7 @@ void sstNutBoundaryK(
 // on every boundary face, so the laplacians' boundary diffusivities of k and omega were another blend: restarted on a 3-D duct
 // (simple_sst_start_vs_openfoam) k 1.55e-06, omega 7.51e-06 and nut 3.32e-05 from OpenFOAM, on pitzDailySST with
 // occDrivAerStaticMesh's numerics after 5 tight iterations k 2.6e-04 and omega 11 (of 1,900) at worst, each at round-off on the
-// face (Arrhenius 5116453: k 9.8e-12, omega 2.8e-07 of 29,000). The arithmetic is brae-mgpu's f1FaceKernel, text for text, which
-// the distributed driver has run since brief #10. BRAE_CONTROL_SST_F1_CELL=1, a gate's CONTROL, restores the cell's value.
+// face (k 9.8e-12, omega 2.8e-07 of 29,000). BRAE_CONTROL_SST_F1_CELL=1, a gate's CONTROL, restores the cell's value.
 __global__
 void f1FaceK(
     int nB,

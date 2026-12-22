@@ -3,7 +3,7 @@
 # (LUST.H: class LUST : public linearUpwind<Type>, built from the same scheme data), so its quarter of linearUpwind's correction uses
 # the gradSchemes entry the statement names (linearUpwind.C: mesh.gradScheme(gradSchemeName_)). The parser resolved that name only
 # after the word `linearUpwind` (scheme_parse.cuh, luGradLimit), so a LUST case under `grad(U) cellLimited Gauss linear 1` ran its
-# correction on the UNLIMITED gradient, nothing said. Found by brae-mgpu's DDES gate on a 3-D step: brae against OpenFOAM serial U
+# correction on the UNLIMITED gradient, nothing said. Found by a DDES comparison on a 3-D step: brae against OpenFOAM serial U
 # 3.7e-03 after four steps, 4.1e-02 after forty, 9.4e-14 with the named gradient taken.
 #
 # CASE validation/pitzDaily laminar from OpenFOAM simpleFoam laminar's own iteration 50 (fields varying everywhere), Euler, STEPS
