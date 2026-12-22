@@ -86,6 +86,15 @@ jobs:
         # compile-check does, and the same OOM is one busy runner away.
         run: cmake --build build -j "$(nproc)"   # all targets: the solvers + the ctest executables
 
+      - name: Record the binaries under test
+        # What the suite below ran: the version line and the SHA-256 of each solver executable. This is the dev
+        # preset's build (tests on, -arch native, commit from git), so its digests are not those of a production
+        # build of the same commit, whose --version names its own origin and architectures.
+        run: |
+          { echo '### Binaries under test'; echo '```'; build/brae --version
+            find build -maxdepth 1 -type f -name 'brae*' -perm -u+x -exec sha256sum {} + | sort -k2; echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Test (ctest, leaving out what already passed on the same inputs unless no_cache)
         # tools/ctest_cached.py fingerprints every test's inputs -- the loaded bytes of each binary it runs,
         # its scripts and fixtures, OpenFOAM, the GPU driver -- and hands ctest only the tests with no recorded
