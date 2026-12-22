@@ -13,7 +13,7 @@
 #   own       grad(U) cellLimited Gauss linear 1, div(phi,U) upwind: no linearUpwind gradient to share
 #   apart     grad(U) cellLimited Gauss linear 0.5, div(phi,U) linearUpwind limited, `limited` cellLimited Gauss linear 1: two limited gradients
 #   default   grad(U) Gauss linear, div(phi,U) linearUpwind limited: the correction takes the unlimited one (squareBendLiq's arrangement)
-# THE ORACLE: real OpenFOAM on the same bytes. On JUPITER use a build that passes brae-multigpu's scripts/jsc/of_oracle.sh.
+# THE ORACLE: real OpenFOAM on the same bytes. Check a cluster's OpenFOAM against a known run before trusting it.
 # THE BOUNDS: every field within 1e-10 relative L2; Ux, Uy, Uz and p first residuals within 5e-6, brae printing six digits.
 # CONTROLS, asserted red on `shared`: BRAE_CONTROL_LAP_CORR_DEFAULT_GRAD=1 (the correction unlimited) and BRAE_CONTROL_SST_NUT_UNLIMITED=1 (S2 on the calculated faces unlimited).
 set -u

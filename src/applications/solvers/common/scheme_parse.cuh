@@ -1528,7 +1528,7 @@ inline void parseFvSchemesControls(const std::string& caseDir, DeviceSimpleContr
             // scheme data), so `Gauss LUST grad(U)` names its gradient the same way and its quarter of
             // linearUpwind's correction takes that gradSchemes entry, cellLimited included. This looked for
             // the word `linearUpwind` alone, so a LUST statement kept gradULULimitK at 0 and its correction
-            // ran on the UNLIMITED gradient with nothing said. Measured by brae-mgpu's DDES gate on a 3-D
+            // ran on the UNLIMITED gradient with nothing said. Measured by a DDES comparison on a 3-D
             // step with `grad(U) cellLimited Gauss linear 1`: brae against OpenFOAM serial U 3.7e-03 after
             // four steps, 4.1e-02 after forty; 9.4e-14 with the named gradient taken.
             // ...the NAME it reads, empty when the statement is neither linearUpwind nor LUST
