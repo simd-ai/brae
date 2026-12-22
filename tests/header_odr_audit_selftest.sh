@@ -73,10 +73,13 @@ fi
 # (c) WHAT MUST NOT BE REPORTED. A declaration, a default argument whose value is braced, a template,
 # a class member and a `static`/`inline`/`constexpr` definition are all ordinary and all look a little
 # like a definition to a careless parser. alpha_eqn_cpp.cuh alone carries four of the five.
+# fv_patch_field.cuh comes with its families' files (patchFieldFamilies/<family>/*.cuh), which hold what it held.
 mkdir -p "$W/c"
+families=()
+for f in "$ROOT"/src/finiteVolume/fields/patchFieldFamilies/*/*.cuh; do [ -e "$f" ] && families+=("$f"); done
 cp "$ROOT/src/applications/solvers/interFoam/alpha_eqn_cpp.cuh" \
    "$ROOT/src/finiteVolume/finiteVolume/fvc.cuh" \
-   "$ROOT/src/finiteVolume/fields/fv_patch_field.cuh" \
+   "$ROOT/src/finiteVolume/fields/fv_patch_field.cuh" "${families[@]}" \
    "$ROOT/src/applications/solvers/interFoam/device_inter_turbulence.cuh" "$W/c/"
 if python3 "$AUDIT" "$W/c" > "$W/c.log" 2>&1; then
     echo "  ok:   declarations, braced default arguments, templates and class members are not reported"
