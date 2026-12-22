@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 // device_energy.cuh -- the sensible-enthalpy equation.
 //
 // This is a thin wrapper over deviceSolveScalarTransport, not a new solver. That scaffold already does
@@ -85,7 +86,10 @@ void deviceSolveEnergy(
     const DeviceBuffer<scalar>* fixTHe = nullptr,
     // the boundary faces of the T patches whose useImplicit leaves them out of the matrix's boundary diagonal and source
     // at the solve (1 on each, over dbHe's faces): deviceSolveScalarTransport's implicitOut. Null: none
-    const DeviceBuffer<label>* implicitOut = nullptr);
+    const DeviceBuffer<label>* implicitOut = nullptr,
+    // the equation's fvOptions source on he, added to (diag, source) after the LHS's own and before the relaxation, as
+    // `EEqn == fvOptions(rho, he)` places it (rhoSimpleFoam EEqn.H): the radiation fvOption's -Sh. Null: none
+    const std::function<void(DeviceBuffer<scalar>&, DeviceBuffer<scalar>&)>* fvOptionSource = nullptr);
 
 // V*div(phi, K) with K = 0.5|U|^2, upwind-interpolated and "bounded" exactly as OF's
 // div(phi,K) bounded Gauss upwind is. OF's rhoSimpleFoam EEqn.H carries this term next to div(phi,he);

@@ -74,6 +74,8 @@ inline std::vector<label> readCellSet(const std::string& polyMeshDir, const std:
             }
         }
     }
+    // BRAE_RENUMBER: the set's cells as the run numbers them
+    cellLabelsToRunOrder(cells, polyMeshDir);
     return cells;
 }
 

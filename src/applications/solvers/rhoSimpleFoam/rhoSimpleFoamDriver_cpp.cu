@@ -4,6 +4,7 @@
 
 #include "brae_notice.cuh"
 #include "brae_time.cuh"
+#include "time_dict_writer.cuh"   // readUniformTimeIndex: the start's runTime.timeIndex()
 #include "rhoScalarTransportFO.cuh"   // functionObjects::scalarTransport on this arm (item 15c)
 #include "dict_audit.cuh"
 #include <memory>   // DictAuditScope: every dictionary entry read off disk and never applied, reported on every exit
@@ -601,6 +602,9 @@ int runMirror(const std::string& caseDir)
     foTypes.emplace_back("scalarTransport", brae::tracer::rhoTracerHostFactory(caseDir, fvSolution, tracerCtx, tracers));
     Time time(caseDir, controlDict, foTypes);
     const std::string startName = time.startName();
+    // runTime.timeIndex() at the start: the start's uniform/time index (Time.C:302-307), 0 without that file, as
+    // OpenFOAM keeps setTime(startTime_, 0)'s. writeControl timeStep's switch (Time::writeTime) counts from it
+    time.setStartIndex(readUniformTimeIndex(caseDir + "/" + startName).value_or(0));
     WriteControl& wc = time.writeControl();
     tracerCtx.fieldDir = caseDir + "/" + startName;
     tracerCtx.caseDir = caseDir;

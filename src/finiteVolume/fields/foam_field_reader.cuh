@@ -13,9 +13,11 @@
 // WM_PRECISION_OPTION=SP decodes at the wrong stride -- see the note there.
 #include "cf_types.cuh"
 #include "function1.cuh"   // OF Function1: constant / table
+#include "function1_new.cuh"   // every other Function1 form, read from the patch dictionary (resolveFunction1Forms)
 #include "patchExprFunction1.cuh"   // OF PatchFunction1 `expression`: the spec the reader fills
 #include "foam_token_reader.cuh"
 #include "brae_notice.cuh"   // noticeApproximated: a per-patch wall-function coefficient brae applies model-wide
+#include "case_order.cuh"   // BRAE_RENUMBER: a field's values into the run's cell order as they are read
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -25,6 +27,7 @@
 #include <vector>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <memory>
 #include <utility>
 
@@ -160,6 +163,12 @@ struct PatchFieldData
     // "table" beside it, so the factory still refuses it on every driver that does not claim it.
     Function1      uniformValueTable;
     bool           hasUniformValueTable = false;
+    // a Function1 table's outOfBounds and interpolationScheme (the words, "" where absent), where TableBase reads them:
+    // the coefficients the table is built on, <key>Coeffs when the patch has that dictionary, else the patch dictionary
+    // itself (Function1New.C:121-132, TableBase.C:69-86). Key "" holds the patch's own; applyTableKeys hands them to
+    // every table of the patch once it is read
+    std::map<std::string, std::pair<std::string, std::string>> tableKeyWords;
+    std::set<std::string> tableCoeffsSeen;
     // pressureInletOutletVelocity's optional `tangentialVelocity`, read as OpenFOAM reads it:
     // vectorField("tangentialVelocity", dict, p.size()) (pressureInletOutletVelocityFvPatchVectorField.C:90),
     // `uniform`, `nonuniform` or `$internalField`. OpenFOAM turns it into refValue = tv - n*(n & tv) once,
@@ -189,6 +198,9 @@ struct PatchFieldData
     // replacing it by the constraint (pointPatchFieldNew.C:143-161, fvPatchFieldNew.C). Recorded so the
     // readers that honour the constraint can refuse it.
     std::string    patchType;
+    // the `type` as the file wrote it, before a reader or a driver rewrites `type` (empty on an entry no file wrote): what
+    // fvPatchField::New checks against a constraint patch's type (geometric_field.cuh, buildField)
+    std::string    fileType;
     // `useImplicit`, which fvPatchFieldBase::readDict reads for every patch field (readIfPresent<bool>,
     // fvPatchFieldBase.C:109): a coupled patch then joins its field's matrix implicitly (lduPrimitiveMeshAssembly)
     // instead of coupling through the interface. Recorded so the drivers that do not assemble it can refuse it.
@@ -295,6 +307,9 @@ struct PatchFieldData
     // p0 - 0.5*rho*neg(phi)*|U|^2; a NAMED psi -> the isentropic high-speed form with gamma, which brae
     // does not implement. Recorded so it can be refused by name instead of silently running low-speed.
     std::string    psiName      = "none";
+    // the total-pressure family's `U`, the velocity field its dynamic head looks up (totalPressureFvPatchScalarField.C:62
+    // UName_ default "U", :233 lookupPatchField(UName())); read for that family alone
+    std::string    totalUName   = "U";
     bool           psiGiven     = false;   // `psi` was in the dictionary (else the type's default, set after the entry)
     bool           hasP0        = false;   // a `p0` entry, in any of its forms (totalPressure, uniformTotalPressure, fanPressure)
     scalar         gammaTP      = 1.0;
@@ -456,6 +471,7 @@ struct PatchFieldData
     vector         swirlJumpUniformValue{0, 0, 0};
     std::vector<vector> swirlJumpValues;
     std::string    swirlUnsupported;
+    bool           swirlRpmGeneral = false;   // rpm in a form the shared parser reads (resolveFunction1Forms)
     bool           hasPrghP     = false;
     scalar         prghP        = 0.0;
     std::string    prghPUnsupported;
@@ -521,6 +537,9 @@ struct PatchFieldData
     // triangulates them (pointToPointPlanarInterpolation.C:215-221). OpenFOAM's default when the entry is absent,
     // MappedFile.C:48 getOrDefault 1e-5.
     scalar      mapPerturb = 1.0e-5;
+    // `points`: the name of the sample points file in constant/boundaryData/<patch> (MappedFile.C:50 getOrDefault
+    // "points", read at :497-503)
+    std::string mapPointsName = "points";
     scalar ablUref = 0, ablZref = 0, ablZ0 = 0.1, ablD = 0, ablKappa = 0.41, ablCmu = 0.09;
     // YGCJ curve-fit coefficients (atmBoundaryLayer.C:70-71 getOrDefault; .H:178-179). The DEFAULTS
     // make sqrt(C1*log(..)+C2) exactly 1, which is the only profile brae computed before these were
@@ -534,6 +553,17 @@ struct PatchFieldData
     // whether the entry named z0: atmNutkWallFunction's roughness has no default (PatchFunction1::New(p.patch(), "z0", dict),
     // atmNutkWallFunctionFvPatchScalarField.C:161), so the entry is refused without it and ablZ0's 0.1 never stands in
     bool   hasAblZ0 = false;
+    // z0's two other PatchFunction1 forms (PatchFunction1New.C:93-108, makePatchFunction1s.C): a nonuniform list, one value
+    // per face (ConstantField), and a table of time, one value on every face at a time (UniformValueField over Table), read as
+    // `z0 table (...)` or as OpenFOAM writes it back, `z0 table;` with `z0Coeffs { values (...); }` (Table.C:103-124). The
+    // five atmospheric wall functions evaluate them (atmZ0Faces, fv_patch_field.cuh); unsupportedFunction1 still names them
+    // ("z0 nonuniform", "z0 table"), so every other reader of z0 (atmBoundaryLayerInlet*) refuses them as before
+    std::vector<scalar> ablZ0Values;
+    bool   hasAblZ0Values = false;
+    Function1 ablZ0Table;
+    bool   hasAblZ0Table = false;
+    // `z0 table;` read, its z0Coeffs not yet
+    bool   ablZ0TablePending = false;
     // nutUSpaldingWallFunction's Newton controls, OpenFOAM's defaults when the entry is absent
     // (nutUSpaldingWallFunctionFvPatchScalarField.C:256-257, getOrDefault maxIter 10, tolerance 0.01). Recorded on every entry
     // that carries them; only the Spalding patch reads them. brae used to stop every Newton at these defaults whatever the case
@@ -579,6 +609,7 @@ struct PatchFieldData
     bool           profileIsPolynomial = false;
     std::vector<std::pair<scalar, T>> profileTable;
     std::vector<std::pair<T, T>>      profilePolynomial;
+    TableKeys      profileKeys;   // the table's outOfBounds and interpolationScheme (applyTableKeys)
     bool           hasProfileDirection = false;
     vector         profileDirection{0, 0, 0};
     bool           hasProfileOrigin = false;
@@ -689,6 +720,28 @@ inline bool isFoamNumber(const std::string& t)
 // accepts a bare value as shorthand for `constant <v>`. Consume the keyword so the caller sees the value.
 // Anything else (table / polynomial / sine / coded) IS time-varying: name it so dispatch can refuse,
 // because reading past it would leave the caller's scalar/vector at its default and look like a run.
+// A Function1 table's points, `N((x y) ...)` or `((x y) ...)`, the count optional (TableBase's List<Tuple2>), the cursor on
+// the count or the '('; left after the closing ')'
+inline std::vector<std::pair<scalar, scalar>> readScalarTablePoints(TokenStream& ts)
+{
+    if (ts.peek() != "(")
+    {
+        ts.next();   // the count
+    }
+    ts.expect("(");
+    std::vector<std::pair<scalar, scalar>> pts;
+    while (ts.peek() != ")")
+    {
+        ts.expect("(");
+        const scalar x = ts.nextScalar();
+        const scalar y = ts.nextScalar();
+        ts.expect(")");
+        pts.emplace_back(x, y);
+    }
+    ts.expect(")");
+    return pts;
+}
+
 inline bool takeConstantFunction1(TokenStream& ts, std::string& unsupported, const std::string& key)
 {
     const std::string m = ts.peek();
@@ -863,8 +916,25 @@ inline void readSwirlFanEntry(
         }
         else
         {
-            p.swirlUnsupported = "`rpm " + w + " ...`, a Function1 other than a constant, an inline table or a polynomial";
-            if (!skipToSemicolon(ts))
+            // any other Function1 form (a sine, a ramp, a table's dictionary or file forms, ...): read after the entry
+            // from the patch dictionary by the shared parser (resolveFunction1Forms), as Function1<scalar>::New reads it
+            p.swirlRpmGeneral = true;
+            if (w == "{")
+            {
+                for (int depth = 1; depth > 0;)
+                {
+                    const std::string t = ts.next();
+                    if (t == "{")
+                    {
+                        ++depth;
+                    }
+                    else if (t == "}")
+                    {
+                        --depth;
+                    }
+                }
+            }
+            else if (!skipToSemicolon(ts))
             {
                 ts.expect(";");
             }
@@ -1341,7 +1411,10 @@ inline void readTimeVaryingMapped(
                 ". OpenFOAM fatals here (MappedFile.C:593-604); brae will not silently run before "
                 "the table starts.");
     }
-    p.mapPoints = readBoundaryDataList<vector>(bd + "/points");
+    // CONTROL BRAE_CONTROL_TVM_POINTS_DEFAULT=1: the default file `points` whatever the entry names (the fail-proof of
+    // tests/bc_rows/rows_map4.py's points row)
+    static const bool pointsDefault = std::getenv("BRAE_CONTROL_TVM_POINTS_DEFAULT") != nullptr;
+    p.mapPoints = readBoundaryDataList<vector>(bd + "/" + (pointsDefault ? std::string("points") : p.mapPointsName));
     p.mapValues = p.mapSetAverage ? readBoundaryDataList<T>(bd + "/" + best + "/" + field, p.mapAverage)
                                   : readBoundaryDataList<T>(bd + "/" + best + "/" + field);
     p.hasMapData = (p.mapPoints.size() == p.mapValues.size() && !p.mapPoints.empty());
@@ -1666,10 +1739,206 @@ inline std::vector<scalar> readInternalScalarField(const std::string& path, std:
                 throw std::runtime_error("readInternalScalarField: " + path + " holds " + std::to_string(list.size())
                                          + " values for " + std::to_string(nCells) + " cells");
             }
+            // BRAE_RENUMBER: the cells in the run's order
+            cellsToRunOrder(list, path);
             return list;
         }
     }
     throw std::runtime_error("readInternalScalarField: " + path + " has no value entry");
+}
+
+// every Function1 table the patch carries takes its outOfBounds and interpolationScheme from where TableBase reads them:
+// its <key>Coeffs dictionary when the patch has one, else the patch dictionary (Function1New.C:121-132, TableBase.C:
+// 69-86). Before, an inline table's patch-level keys were skipped and the table ran clamped and linear (a table ending
+// before the run did held its last value where `outOfBounds repeat` wraps the time back). CONTROL
+// BRAE_CONTROL_TABLE_KEYS_IGNORED=1: every table clamped and linear, as before
+template <typename T>
+inline void applyTableKeys(
+    PatchFieldData<T>& p,
+    const std::string& path)
+{
+    static const bool ignored = std::getenv("BRAE_CONTROL_TABLE_KEYS_IGNORED") != nullptr;
+    if (ignored)
+    {
+        return;
+    }
+    const auto keysFor = [&](const std::string& key)
+    {
+        const std::string from = p.tableCoeffsSeen.count(key) ? key : std::string();
+        const auto it = p.tableKeyWords.find(from);
+        const std::string oob = it == p.tableKeyWords.end() ? std::string() : it->second.first;
+        const std::string interp = it == p.tableKeyWords.end() ? std::string() : it->second.second;
+        return readTableKeys(oob, interp, "boundaryField/" + p.name + " `" + key + "` in " + path);
+    };
+    const auto apply = [&](Function1& f, const std::string& key)
+    {
+        if (std::string(f.typeName()) == "table")
+        {
+            f.setTableKeys(keysFor(key));
+        }
+    };
+    if (p.hasP0Function1)
+    {
+        apply(p.p0Function1, "p0");
+    }
+    if (p.hasUniformValueTable)
+    {
+        apply(p.uniformValueTable, "uniformValue");
+    }
+    apply(p.rampFunction1, "ramp");
+    apply(p.fanJumpTable, "jumpTable");
+    apply(p.swirlRpm, "rpm");
+    if (p.hasProfile && !p.profileIsPolynomial)
+    {
+        p.profileKeys = keysFor("profile");
+    }
+    for (auto& kv : p.geomF1)
+    {
+        apply(kv.second, kv.first);
+    }
+}
+
+// The first word Function1<scalar>::New selects the type by for `key` in a patch dictionary (Function1New.C:46-99): the
+// `type` of a dictionary entry, the first token of a primitive one when it is a word, "" for a value or when absent
+inline std::string function1TypeWord(
+    const FoamDict& e,
+    const std::string& key)
+{
+    const FoamDict* sd = function1Detail::literalSub(e, key);
+    if (sd)
+    {
+        const std::vector<std::string>* t = function1Detail::literalLeaf(*sd, "type");
+        return (t && !t->empty()) ? t->front() : std::string();
+    }
+    const std::vector<std::string>* v = function1Detail::literalLeaf(e, key);
+    if (v && !v->empty() && function1Detail::isWordToken(v->front()))
+    {
+        return v->front();
+    }
+    return std::string();
+}
+
+// The Function1 types function1New builds (makeFunction1s.C's list less functionObjectValue, functionObjectTrigger and
+// coded, which it refuses by name): a word naming one of these selects a form the shared parser reads
+inline bool sharedFunction1Type(
+    const std::string& w)
+{
+    static const std::set<std::string> types = {
+        "constant", "uniform", "zero", "one", "none", "table", "tableFile", "csvFile", "polynomial", "sine", "cosine",
+        "square", "scale", "inputValueMapper", "linearRamp", "quadraticRamp", "halfCosineRamp", "quarterSineRamp",
+        "quarterCosineRamp", "step"};
+    return types.count(w) > 0;
+}
+
+// Function1 entries the token reader above leaves to the shared parser: every form of a fan's or fanPressure's rpm and
+// dm, of swirlInletVelocity's, cylindricalInletVelocity's and swirlFlowRateInletVelocity's Function1s (geomF1Unparsed)
+// and of swirlFanVelocity's rpm; and, on a scalar field, uniformFixedValue's uniformValue (a PatchFunction1 whose
+// Function1 types are wrapped as UniformValueField, which builds Function1<Type>::New(entryName, coeffs, type):
+// UniformValueField.C:36-54, PatchFunction1New.C:36-160), uniformTotalPressure's p0 and the normal conditions' ramp in
+// any form the token reader names unsupported. Each is read from the patch's own dictionary by function1New
+// (function1_new.cuh) the way Function1<scalar>::New reads it, and handed to the slot the drivers already evaluate at
+// every update for an inline table (uniformValueTable with the "table" mark, p0Function1, rampFunction1 with the
+// "ramp" mark), so a driver that runs a table runs every form and one that refuses a table refuses every form. A coded
+// entry stays where it was (its own readers and refusals). The dictionary is read again from the field file, as the
+// writer's echoes read it.
+template <typename T>
+inline void resolveFunction1Forms(
+    PatchFieldData<T>& p,
+    const std::string& path)
+{
+    bool any = p.swirlRpmGeneral;
+    for (const auto& kv : p.geomF1Unparsed)
+    {
+        any = any || kv.second != "coded";
+    }
+    const bool scalarField = std::is_same_v<T, scalar>;
+    const bool uvCandidate = scalarField && p.type == "uniformFixedValue" && !p.hasUniformValueTable
+                             && !p.hasUniformFn1 && !p.hasPatchExpr && !p.unsupportedFunction1.empty();
+    const bool p0Candidate = scalarField && p.type == "uniformTotalPressure" && !p.hasP0Function1
+                             && !p.unsupportedFunction1.empty();
+    const bool rampCandidate = (p.type == "surfaceNormalFixedValue" || p.type == "uniformNormalFixedValue")
+                               && !p.hasRamp && p.unsupportedFunction1.rfind("ramp", 0) == 0;
+    // fan's (and uniformJump's) jumpTable in a form the token reader names in fanUnsupported: a dictionary entry, a
+    // file table, `jumpTable <type>;` with jumpTableCoeffs (fanFvPatchField.C:111-115 builds it with Function1::New)
+    const bool jumpCandidate = (p.type == "fan" || p.type == "uniformJump" || p.type == "uniformJumpAMI")
+                               && !p.hasFanJumpTable && p.fanUnsupported.rfind("`jumpTable", 0) == 0;
+    any = any || uvCandidate || p0Candidate || rampCandidate || jumpCandidate;
+    if (!any)
+    {
+        return;
+    }
+    const FoamDict file = readDict(path);
+    const FoamDict* bf = file.subDict("boundaryField");
+    const FoamDict* e = bf ? bf->subDict(p.name) : nullptr;
+    if (!e)
+    {
+        throw std::runtime_error("brae: boundaryField/" + p.name + " in " + path + ": the entry could not be read again "
+                                 "for its Function1s");
+    }
+    Function1Context ctx;
+    ctx.who = "boundaryField/" + p.name + " in " + path + ": ";
+    ctx.caseDir = std::filesystem::path(path).parent_path().parent_path().string();
+    const auto general = [&](const std::string& key) -> bool
+    {
+        if (function1TypeWord(*e, key) == "coded")
+        {
+            return false;
+        }
+        return true;
+    };
+    for (auto it = p.geomF1Unparsed.begin(); it != p.geomF1Unparsed.end();)
+    {
+        if (!general(it->first))
+        {
+            ++it;
+            continue;
+        }
+        p.geomF1[it->first] = Function1::general(function1New<scalar>(it->first, *e, ctx, true));
+        it = p.geomF1Unparsed.erase(it);
+    }
+    if (p.swirlRpmGeneral && general("rpm"))
+    {
+        p.swirlRpm = Function1::general(function1New<scalar>("rpm", *e, ctx, true));
+        p.hasSwirlRpm = true;
+        p.swirlRpmGeneral = false;
+    }
+    else if (p.swirlRpmGeneral)
+    {
+        p.swirlUnsupported = "`rpm coded`, a coded Function1, which this condition does not compile";
+    }
+    if (uvCandidate && sharedFunction1Type(function1TypeWord(*e, "uniformValue")))
+    {
+        p.uniformValueTable = Function1::general(function1New<scalar>("uniformValue", *e, ctx, true));
+        p.hasUniformValueTable = true;
+        // the mark the drivers clear where they evaluate uniformValueTable at every update
+        p.unsupportedFunction1 = "table";
+    }
+    if (p0Candidate && sharedFunction1Type(function1TypeWord(*e, "p0")))
+    {
+        p.p0Function1 = Function1::general(function1New<scalar>("p0", *e, ctx, true));
+        p.hasP0Function1 = true;
+        if constexpr (std::is_same_v<T, scalar>)
+        {
+            // as setP0Table seeds it: the constant slot at t = 0 until a driver evaluates p0 at its time
+            p.inletUniformValue = p.p0Function1.value(0);
+            p.inletUniform = true;
+            p.hasInletValue = true;
+        }
+        p.unsupportedFunction1.clear();
+    }
+    if (jumpCandidate && sharedFunction1Type(function1TypeWord(*e, "jumpTable")))
+    {
+        p.fanJumpTable = Function1::general(function1New<scalar>("jumpTable", *e, ctx, true));
+        p.hasFanJumpTable = true;
+        p.fanUnsupported.clear();
+    }
+    if (rampCandidate && sharedFunction1Type(function1TypeWord(*e, "ramp")))
+    {
+        p.rampFunction1 = Function1::general(function1New<scalar>("ramp", *e, ctx, true));
+        p.hasRamp = true;
+        // the mark the drivers clear where they apply the ramp at every update
+        p.unsupportedFunction1 = "ramp";
+    }
 }
 
 // One patch entry of a boundaryField, `{ ... }`, read into p (whose name and sourcePath the caller sets): every key the
@@ -1691,6 +1960,7 @@ inline void readPatchEntry(
         if (key == "type")
         {
             p.type = ts.next();
+            p.fileType = p.type;
             ts.expect(";");
             if (p.type.rfind("atmBoundaryLayer", 0) == 0) p.hasABL = true;
         }
@@ -1723,6 +1993,81 @@ inline void readPatchEntry(
                 p.ablZref = ts.nextScalar();
                 ts.expect(";");
             }
+        }
+        else if (key == "z0" && ts.peek() == "nonuniform")
+        {
+            // ConstantField's nonuniform list (PatchFunction1New.C:93-108, Field.C:213-268)
+            p.hasAblZ0 = true;
+            ts.next();
+            ts.next();   // List<scalar>
+            const label n = ts.nextLabel();
+            ts.expect("(");
+            p.ablZ0Values.resize(static_cast<std::size_t>(n));
+            for (label i = 0; i < n; ++i)
+            {
+                p.ablZ0Values[static_cast<std::size_t>(i)] = ts.nextScalar();
+            }
+            ts.expect(")");
+            ts.expect(";");
+            p.hasAblZ0Values = true;
+            p.unsupportedFunction1 = "z0 nonuniform";
+        }
+        else if (key == "z0" && ts.peek() == "table")
+        {
+            // UniformValueField over Table: inline points, or `table;` with the points in z0Coeffs (Table.C:103-124)
+            p.hasAblZ0 = true;
+            ts.next();
+            p.unsupportedFunction1 = "z0 table";
+            if (ts.peek() == ";")
+            {
+                ts.next();
+                p.ablZ0TablePending = true;
+            }
+            else
+            {
+                p.ablZ0Table = Function1::table(readScalarTablePoints(ts));
+                p.hasAblZ0Table = true;
+                ts.expect(";");
+            }
+        }
+        else if (key == "z0Coeffs" && p.ablZ0TablePending)
+        {
+            // TableBase's entries: outOfBounds clamp and interpolationScheme linear, its defaults (TableBase.C:68-86), which
+            // Function1::table runs. Any other entry is named and refused: another bounding or scheme, Table's `file`, and
+            // PatchFunction1's coordinateSystem and scale1-3, which this dictionary would carry (coordinateScaling.C:40-62)
+            ts.expect("{");
+            while (ts.peek() != "}")
+            {
+                const std::string k = ts.next();
+                if (k == "values")
+                {
+                    p.ablZ0Table = Function1::table(readScalarTablePoints(ts));
+                    p.hasAblZ0Table = true;
+                    ts.expect(";");
+                }
+                else if ((k == "outOfBounds" && ts.peek() == "clamp")
+                         || (k == "interpolationScheme" && ts.peek() == "linear"))
+                {
+                    ts.next();
+                    ts.expect(";");
+                }
+                else
+                {
+                    p.unsupportedFunction1 = "z0 table with " + k;
+                    if (ts.peek() == "{")
+                    {
+                        ts.next();
+                        skipToSemicolon(ts, 1);
+                    }
+                    else
+                    {
+                        skipToSemicolon(ts);
+                        ts.expect(";");
+                    }
+                }
+            }
+            ts.expect("}");
+            p.ablZ0TablePending = false;
         }
         else if (key == "z0")
         {
@@ -1911,6 +2256,7 @@ inline void readPatchEntry(
         else if (key == "rampCoeffs" && (p.type == "surfaceNormalFixedValue"
                                       || p.type == "uniformNormalFixedValue"))
         {
+            p.tableCoeffsSeen.insert("ramp");
             // the written table (TableBase::writeEntries), read as the p0Coeffs entry is: `values`,
             // and interpolationScheme/outOfBounds only at their defaults (linear, clamp)
             ts.expect("{");
@@ -1938,10 +2284,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to the ramp's table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv) bad = "ramp table " + ck + " " + v;
+                    (ck == "outOfBounds" ? p.tableKeyWords["ramp"].first : p.tableKeyWords["ramp"].second) = v;
                 }
                 else
                 {
@@ -2009,6 +2355,17 @@ inline void readPatchEntry(
         { p.mapFilterRadius = ts.nextScalar(); ts.expect(";"); }
         else if (key == "filterSweeps" && p.type == "timeVaryingMappedFixedValue")
         { p.mapFilterSweeps = ts.nextLabel(); ts.expect(";"); }
+        else if (key == "points" && p.type == "timeVaryingMappedFixedValue" && ts.peek() != "(")
+        {
+            // MappedFile.C:50: a word, the points file's name in constant/boundaryData/<patch> (:497-503)
+            std::string w = ts.next();
+            if (w.size() >= 2 && w.front() == '"' && w.back() == '"')
+            {
+                w = w.substr(1, w.size() - 2);
+            }
+            p.mapPointsName = w;
+            ts.expect(";");
+        }
         else if ((key == "sampleFormat" || key == "sampleFile" || key == "coordinateSystem"
                || key == "scale1" || key == "scale2" || key == "scale3"
                || key == "points" || key == "fieldTable")
@@ -2135,6 +2492,7 @@ inline void readPatchEntry(
         }
         else if (key == "p0Coeffs")   // the written table: `p0 table;` + this sub-dictionary
         {
+            p.tableCoeffsSeen.insert("p0");
             // Function1New.C reads a table's coefficients from dict.optionalSubDict(name +
             // "Coeffs"): `values` (a List of (t v), written with its size), and optionally
             // `interpolationScheme` (linear is TableBase's default) and `outOfBounds`
@@ -2165,10 +2523,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to p0's table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv) bad = "table " + ck + " " + v;
+                    (ck == "outOfBounds" ? p.tableKeyWords["p0"].first : p.tableKeyWords["p0"].second) = v;
                 }
                 else
                 {
@@ -2467,6 +2825,7 @@ inline void readPatchEntry(
             // (clamp by default, TableBase.C:348-365). brae evaluates a values list, linear and clamped:
             // anything else is left unparsed, for the claim to refuse by name (unit VFUT)
             const std::string stem = key.substr(0, key.size() - 6);
+            p.tableCoeffsSeen.insert(stem);
             ts.expect("{");
             std::vector<std::pair<scalar, scalar>> pts;
             bool haveValues = false;
@@ -2495,13 +2854,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to the table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv)
-                    {
-                        bad = "table; with " + ck + " " + v;
-                    }
+                    (ck == "outOfBounds" ? p.tableKeyWords[stem].first : p.tableKeyWords[stem].second) = v;
                 }
                 else
                 {
@@ -2747,6 +3103,7 @@ inline void readPatchEntry(
         }
         else if (key == "jumpTableCoeffs" && ts.peek() == "{")   // the written table, as p0Coeffs above
         {
+            p.tableCoeffsSeen.insert("jumpTable");
             // `values` (a List of (t v), written with its size), and optionally interpolationScheme (linear,
             // TableBase's default) and outOfBounds (clamp, TableBase.C:76); anything else is named
             ts.expect("{");
@@ -2777,13 +3134,10 @@ inline void readPatchEntry(
                 }
                 else if (ck == "interpolationScheme" || ck == "outOfBounds")
                 {
+                    // TableBase reads both here (TableBase.C:69-86); applyTableKeys hands them to the table
                     const std::string v = ts.next();
                     ts.expect(";");
-                    const bool okv = (ck == "interpolationScheme") ? (v == "linear") : (v == "clamp");
-                    if (!okv)
-                    {
-                        bad = "`jumpTable` with " + ck + " " + v;
-                    }
+                    (ck == "outOfBounds" ? p.tableKeyWords["jumpTable"].first : p.tableKeyWords["jumpTable"].second) = v;
                 }
                 else
                 {
@@ -2972,7 +3326,12 @@ inline void readPatchEntry(
             p.fanDirection = ts.next();
             ts.expect(";");
         }
-        else if (key == "T0")   // totalTemperature reference T0 (the inletValue slot, as p0)
+        // totalTemperature's reference T0 (the inletValue slot, as p0), a field of a SCALAR T
+        // (totalTemperatureFvPatchScalarField.C:81, T0_("T0", dict, p.size())). On another field's patch a `T0` is
+        // another condition's own entry -- velocityFilmShell's film temperature, a scalar its liquidFilmModel reads
+        // (liquidFilmModel.C:240) -- and is skipped with the rest: read as a vector it stopped pimpleFoam/laminar/
+        // filmPanel0 and inclinedPlaneFilm on "TokenStream: expected '(' got '300'" before the condition was refused.
+        else if (key == "T0" && std::is_same_v<T, scalar>)
         {
             readValueOrInternal(ts, fd, p.inletUniform, p.inletUniformValue, p.inletValues);
             p.hasInletValue = true;
@@ -3296,6 +3655,12 @@ inline void readPatchEntry(
         }
         // translatingWallVelocity's wall velocity: `U constant (x y z);` or `U (x y z);`. Any other Function1
         // (table, sine, ...) is named and skipped whole, and the factory refuses it
+        else if (key == "U" && (p.type == "totalPressure" || p.type == "uniformTotalPressure"
+                                || p.type == "rotatingTotalPressure" || p.type == "fanPressure"))
+        {
+            p.totalUName = ts.next();
+            ts.expect(";");
+        }
         else if (key == "U" && p.type == "translatingWallVelocity")
         {
             if (ts.peek() == "constant")
@@ -3465,6 +3830,37 @@ inline void readPatchEntry(
                 }
             }
         }
+        else if ((key == "outOfBounds" || key == "interpolationScheme") && ts.peek() != "{")
+        {
+            // a Function1 table's keys at the patch's level: TableBase reads them from the patch dictionary when no
+            // <key>Coeffs dictionary is there (Function1New.C:121-132, TableBase.C:69-86); applyTableKeys hands them on
+            const std::string v = ts.next();
+            ts.expect(";");
+            (key == "outOfBounds" ? p.tableKeyWords[""].first : p.tableKeyWords[""].second) = v;
+        }
+        else if (key.size() > 6 && key.compare(key.size() - 6, 6, "Coeffs") == 0 && ts.peek() == "{")
+        {
+            // any other <key>Coeffs dictionary: where TableBase reads <key>'s table keys in its place
+            // (Function1New.C:121-132), whatever else it holds
+            const std::string stem = key.substr(0, key.size() - 6);
+            p.tableCoeffsSeen.insert(stem);
+            ts.expect("{");
+            while (!ts.eof() && ts.peek() != "}")
+            {
+                const std::string ck = ts.next();
+                if ((ck == "outOfBounds" || ck == "interpolationScheme") && ts.peek() != "{")
+                {
+                    const std::string v = ts.next();
+                    ts.expect(";");
+                    (ck == "outOfBounds" ? p.tableKeyWords[stem].first : p.tableKeyWords[stem].second) = v;
+                }
+                else if (!skipToSemicolon(ts))
+                {
+                    ts.expect(";");
+                }
+            }
+            ts.expect("}");
+        }
         else
         {
             // skip any other (unhandled) entry: a plain value up to its ';', or a whole
@@ -3473,6 +3869,8 @@ inline void readPatchEntry(
         }
     }
     ts.expect("}");
+    applyTableKeys(p, path);
+    resolveFunction1Forms(p, path);
     if (p.type == "timeVaryingMappedFixedValue")
     {
         // OF requires constant/boundaryData/<patch>; do NOT swallow a read failure into a silent
@@ -3490,10 +3888,12 @@ inline void readPatchEntry(
     // THE SUBLAYER BLENDER (`blending`, `n`) is checked and resolved where the patch is built, by the
     // factory's resolveWallBlender (fv_patch_field.cuh): it knows whether the driver's closures blend per
     // face (WallFunctionScope), which this reader does not.
-    // A per-patch wall-function coefficient the LEGACY drivers will NOT apply per patch:
-    // said so, with the value the case wrote and the one they run (item 16h). Silence here
-    // is what let turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at
-    // 0.41. The rhoSimpleFoam mirror honours them (16h-port) and says so before reading.
+    // A per-patch wall-function coefficient a driver will NOT apply per patch: said so, with
+    // the value the case wrote and the one it runs (item 16h). Silence here is what let
+    // turbineSiting's `kappa 0.4` on its terrain epsilonWallFunction run at 0.41. The drivers
+    // that honour them per face say so before reading (perPatchWallCoeffsHonoured): the
+    // rhoSimpleFoam mirror, interFoam, rhoCentralFoam's closure and the legacy
+    // simpleFoam/pimpleFoam/rhoSimpleFoam closure (turbulence_setup.cuh readTurbulenceFields).
     if (p.type.find("WallFunction") != std::string::npos && !brae::perPatchWallCoeffsHonoured()
         && !(p.type == "epsilonWallFunction" && brae::epsilonWallCoeffsHonoured()))
     {
@@ -3618,6 +4018,24 @@ inline FieldData<T> readField(const std::string& path)
             ts.expect("}");
         }
         // dimensions and other top-level entries are skipped token-by-token.
+    }
+    // BRAE_RENUMBER: a vol field's cells into the run's order. A surface field's internal faces are taken there by
+    // readSurfaceField, which knows whether the field is a flux; a point field's points keep their numbers. Any other
+    // list the run cannot place is refused rather than read in the files' order onto a renumbered mesh.
+    if (caseOrder().active && !fd.internalUniform)
+    {
+        // the header's class says what the values sit on (the token stream skips the header)
+        const std::string fieldClass = foamClass(path);
+        if (fieldClass.rfind("vol", 0) == 0)
+        {
+            cellsToRunOrder(fd.internalField, path);
+        }
+        else if (fieldClass.rfind("surface", 0) != 0 && fieldClass.rfind("point", 0) != 0)
+        {
+            throw std::runtime_error("brae: BRAE_RENUMBER=" + caseOrder().method + ": " + path + " is a '" + fieldClass
+                                     + "' with a nonuniform internalField, which brae cannot place in the renumbered "
+                                     "mesh: run without BRAE_RENUMBER");
+        }
     }
     return fd;
 }

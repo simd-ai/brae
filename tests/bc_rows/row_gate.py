@@ -24,6 +24,13 @@ EVERY ARM ASSERTS, in this order:
             write, against OpenFOAM stopped and restarted the same way, at the end: within the bound. The restart's
             write must carry the patch (asserted), so a restart that silently re-initialised the condition from 0/ is
             not compared against nothing.
+  balance   (`balance` in the spec, the radiation rows) the P1 model's absorbed radiation over the cells and its net
+            flux through the patches (tests/radiation/energy_balance.py), brae's each within the bound of OpenFOAM's.
+
+A REFUSAL ARM (`refused`, a regex) asserts instead that brae stops at start-up and its log names the setting: a setting
+brae does not honour, which it must not run on without. Only brae runs, on the case as OpenFOAM meshed it; the row's doc
+carries OpenFOAM's measured response to the setting. An arm's `boundary_edit` (a function of the boundary file's text)
+edits the mesh's boundary file after meshing, for an entry the mesher's write leaves out.
 
 THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
 (default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
@@ -186,8 +193,14 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     system.update(arm.get('system') or {})
     if wrong:
         system.update(arm.get('wrong_system') or {})
+    # constant/ files: the row's, the arm's, and (the wrong form) the arm's wrong ones over them -- for a condition that
+    # lives in a model dictionary (constant/turbulenceProperties) rather than on a patch
+    constant = dict(spec.get('constant') or {})
+    constant.update(arm.get('constant') or {})
+    if wrong:
+        constant.update(arm.get('wrong_constant') or {})
     fixtures.write_case(case, fx, fields, steps, write_at, dt, types, spec.get('schemes'), spec.get('solution'),
-                        spec.get('constant'), spec.get('libs'), spec.get('geometry'), spec.get('set_box'),
+                        constant, spec.get('libs'), spec.get('geometry'), spec.get('set_box'),
                         spec.get('p_solver'), system)
     if not foam(case, 'blockMesh', log=name + ' mesh'):
         return case, False
@@ -196,6 +209,17 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     for k, utility in enumerate(spec.get('mesh_utils') or []):
         if not foam(case, utility, log='%s mesh %d' % (name, k + 1)):
             return case, False
+    # the arm's own edit of the boundary file as the mesher wrote it (a key OpenFOAM's write leaves out at the value the
+    # arm needs, such as restartUncoveredSourceFace false, faceAreaWeightAMI.C:826-833)
+    edit = arm.get('wrong_boundary_edit' if wrong else 'boundary_edit')
+    if edit:
+        path = os.path.join(case, 'constant', 'polyMesh', 'boundary')
+        text = open(path).read()
+        edited = edit(text)
+        if edited == text:
+            print('    %s: the arm\'s boundary edit changed nothing' % name)
+            return case, False
+        open(path, 'w').write(edited)
     for field, patch, fn in later:
         fields[field]['patches'][patch] = fn(fixtures.face_centres(case, patch))
     for field in sorted({x[0] for x in later}):
@@ -203,6 +227,32 @@ def stage(W, name, fx, base, arm, spec, steps, write_at, dt, wrong=False):
     if fx['fluid'] == 'twoPhase':
         return case, foam(case, 'setFields', log=name + ' setFields')
     return case, True
+
+
+def stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only):
+    """an arm on which OpenFOAM stops (rows.arm's `stop`: the regex of OpenFOAM's FatalError message, and what it is):
+    PREMISE OpenFOAM stops on the case with that message; GATE brae stops too, with the message OpenFOAM gave, and the arm
+    fails where brae runs on or stops on another"""
+    pattern, what = arm['stop']
+    right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
+    say('%s: OpenFOAM meshes the case' % tag, m1)
+    if not m1:
+        return
+    ok_of = foam(right, fx['app'], log=tag + ' OpenFOAM (expected to stop)')
+    log_of = os.path.join(right, fx['app'] + '.log')
+    m_of = re.search(pattern, open(log_of, errors='replace').read()) if os.path.exists(log_of) else None
+    say('%s: PREMISE OpenFOAM stops: %s' % (tag, what), not ok_of and m_of is not None,
+        'MEASURED %s' % (('"%s"' % m_of.group(0)) if m_of else ('it ran to the end' if ok_of else 'another stop')))
+    if premise_only or m_of is None:
+        return
+    ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
+    ok_brae = m3 and brae(ours, tag + ' brae (expected to stop)')
+    log_br = os.path.join(ours, 'brae.log')
+    text = open(log_br, errors='replace').read() if os.path.exists(log_br) else ''
+    said = m_of.group(0) in text
+    say('%s: GATE brae stops where OpenFOAM stops, with its message' % tag, m3 and not ok_brae and said,
+        'MEASURED %s' % ('brae ran to the end' if ok_brae else ('"%s" in its log' % m_of.group(0)) if said
+                         else 'brae stopped on another message'))
 
 
 def main():
@@ -231,6 +281,8 @@ def main():
     dt = fixtures.time_step(fx) if fx['transient'] else 1
     bound = float(spec.get('bound') or BOUND)
     base = fixtures.base_fields(fx)
+    # a row's own fields beside the fixture's (the radiation model's G, which it reads MUST_READ)
+    base.update(spec.get('fields') or {})
     names = spec.get('compare') or sorted(base.keys())
     keep = os.environ.get('KEEP_W')
     W = keep or tempfile.mkdtemp(prefix='bc_row_')
@@ -264,6 +316,26 @@ def main():
         print('   wrong form: %s' % show(arm['wrong']))
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
+        if arm.get('refused'):
+            # A REFUSAL ARM (`refused`, a regex on brae's log): a setting brae does not honour, which it must refuse at
+            # start-up by name rather than run on without it. OpenFOAM's runs, with it and without, are on record in the
+            # row's doc; here only brae runs, on the case as OpenFOAM meshed it
+            print('   refused: brae must stop and its log match /%s/' % arm['refused'])
+            if premise_only:
+                continue
+            ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
+            say('%s: OpenFOAM meshes the case' % tag, m3)
+            if not m3:
+                continue
+            ran = brae(ours, tag + ' brae')
+            text = open(os.path.join(ours, 'brae.log'), errors='replace').read()
+            hit = re.search(arm['refused'], text)
+            said = hit.group(0)[:300] if hit else ('brae ran to step %d' % steps if ran else 'brae stopped without it')
+            say('%s: REFUSAL brae stops and names it' % tag, not ran and hit is not None, said)
+            continue
+        if arm.get('stop'):
+            stop_arm(A, tag, fx, base, arm, spec, steps, write_at, dt, premise_only)
+            continue
         right, m1 = stage(A, 'of', fx, base, arm, spec, steps, write_at, dt)
         wrong, m2 = stage(A, 'of_wrong', fx, base, arm, spec, steps, write_at, dt, wrong=True)
         say('%s: OpenFOAM meshes both cases' % tag, m1 and m2)
@@ -288,6 +360,17 @@ def main():
         d, where, d_patch = compare(os.path.join(ours, t_end), os.path.join(right, t_end), names, arm['patch'])
         say('%s: GATE brae within the bound of OpenFOAM, every field and patch' % tag, d <= bound,
             'MEASURED %.3e (%s)%s' % (d, where, ', on %s %.3e' % (arm['patch'], d_patch) if arm['patch'] else ''))
+        if spec.get('balance'):
+            # a row's own integral check (tests/radiation/energy_balance.py: the P1 model's absorbed radiation S and the
+            # net radiative flux Q through the patches), brae's against OpenFOAM's at the row's bound
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'radiation'))
+            import energy_balance
+            Sb, Qb, _ = energy_balance.balance(ours, t_end)
+            So, Qo, _ = energy_balance.balance(right, t_end)
+            dS = abs(Sb - So) / abs(So)
+            dQ = abs(Qb - Qo) / abs(Qo)
+            say('%s: BALANCE brae\'s absorbed radiation and boundary flux within the bound of OpenFOAM\'s' % tag,
+                max(dS, dQ) <= bound, 'MEASURED S %.3e, Q %.3e (OpenFOAM\'s (S - Q)/|S| %.3e)' % (dS, dQ, (So - Qo) / abs(So)))
         dc, wc, _ = compare(os.path.join(ours, t_end), os.path.join(wrong, t_end), names)
         say('%s: CONTROL brae is not the wrong form (> %g from it)' % (tag, CONTROL_FACTOR * bound),
             dc > CONTROL_FACTOR * bound, 'MEASURED %.3e (%s)' % (dc, wc))

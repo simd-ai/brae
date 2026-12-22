@@ -214,6 +214,19 @@ inline DeviceBoundary buildDeviceBoundary(
     return db;
 }
 
+struct DeviceMesh;
+// A MESH MOVE moves the patch geometry this descriptor copied at its construction: deltaCoeffs, 1/|nf & (Cf - C)|
+// (fvPatch.C:156-161, basicFvGeometryScheme's patch deltaCoeffs, as fv_patch.cu forms them), and |Sf|. Formed here
+// from the device mesh after its own refresh (dm.dBnd* = Cf - C, dm.Sf*, dm.magSf over [internal | boundary]), one
+// kernel, no transfer. The descriptor's faces are the device mesh's boundary slots (both skip the coupled patches in
+// patch order), which this asserts by count. MEASURED on interFoam RAS/floatingObject under displacementLaplacian
+// (tests/interfoam_sixdof_vs_openfoam.sh): with the closure's k and epsilon descriptors left at the construction's
+// geometry, the device arm's k read 4.6e-08 from OpenFOAM after one step and 2.0e-04 after ten, every differing cell
+// under one of the 58 atmosphere faces that flow in (inletOutlet's fixedValue faces, whose diffusion reads deltaCoeffs).
+void deviceRefreshBoundaryGeometry(
+    DeviceBoundary& db,
+    const DeviceMesh& dm);
+
 // inletOutlet: recompute the effective per-face bcType from the patch flux sign (OF valueFraction = neg(phi)):
 // inflow phiBnd<0 -> fixedValue(1, =inletValue), outflow phiBnd>=0 -> zeroGradient(0). Only ioMask=1 faces change.
 // Call at the start of each SIMPLE step (before assembly), with the previous step's boundary flux (matches OF).
@@ -520,8 +533,10 @@ void deviceSelectFixedFlux(const DeviceBuffer<label>& adjustable, const DeviceBu
 // second side 1 = epsilon, 2 = omega.
 void deviceUpdateTurbulentInletK(const DeviceVectorBoundary& dbU, const DeviceBuffer<label>& mask,
                                  const DeviceBuffer<scalar>& intensity, DeviceBoundary& dbK);
+// cmuFace: each face's own Cmu for the dissipation inlet (TurbulentInletMasks::mlCmu); null -> Cmu on every face
 void deviceUpdateTurbulentInletSecond(const DeviceBoundary& dbK, const DeviceBuffer<label>& mask,
-                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond);
+                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond,
+                                      const DeviceBuffer<scalar>* cmuFace = nullptr);
 // The same two from the PATCH VALUES OpenFOAM reads, `Up` and `kp` (lookupPatchField: what the field's last
 // evaluate left), one value per boundary face. The two above read the refValue arrays instead, which is the
 // patch value only on a face that is fixedValue: on a pressureInletOutletVelocity inlet U's refValue holds
@@ -530,7 +545,8 @@ void deviceUpdateTurbulentInletK(const DeviceBuffer<scalar>& Ubx, const DeviceBu
                                  const DeviceBuffer<scalar>& Ubz, const DeviceBuffer<label>& mask,
                                  const DeviceBuffer<scalar>& intensity, DeviceBoundary& dbK);
 void deviceUpdateTurbulentInletSecond(const DeviceBuffer<scalar>& kb, const DeviceBuffer<label>& mask,
-                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond);
+                                      const DeviceBuffer<scalar>& len, scalar Cmu, DeviceBoundary& dbSecond,
+                                      const DeviceBuffer<scalar>* cmuFace = nullptr);
 // BRAE_CONTROL_TURB_INLET_REFVALUE=1: the refValue form above where a caller has the patch values, as before (the
 // simpleFoam path, tests/pimple_tjunction_boundary_vs_openfoam.sh; the device kEpsilon and kOmegaSST closures,
 // tests/interfoam_write/turb_inlet/)

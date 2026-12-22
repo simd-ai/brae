@@ -527,6 +527,20 @@ __global__ void totalPressureRhoKernel(int n, const label* __restrict__ faces, c
     ref[k] = p0[i] - t;
 }
 
+// a total-pressure face naming `U rhoU`: rhoU's patch value, rho_b*U_b per component (rhoCentralFoam.C:233's
+// rho.boundaryField()*U.boundaryField()), in place of U_b
+__global__ void totalPressureRhoUKernel(int n, const label* __restrict__ faces, const char* __restrict__ named,
+                                        const scalar* __restrict__ rho, scalar* __restrict__ ux,
+                                        scalar* __restrict__ uy, scalar* __restrict__ uz)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n || !named[i]) return;
+    const label k = faces[i];
+    ux[k] = rho[k]*ux[k];
+    uy[k] = rho[k]*uy[k];
+    uz[k] = rho[k]*uz[k];
+}
+
 // uniformDensityHydrostaticPressure's updateCoeffs (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-142): the
 // formula's values on its faces, formed once on the host (rhoCentralControls.cu) on a static mesh
 __global__
@@ -1090,6 +1104,8 @@ public:
             tpGamma_.copyFrom(cs.tpGamma);
             tpRho_.copyFrom(cs.tpRho);
             for (char r : cs.tpRho) tpRhoAny_ = tpRhoAny_ || r;
+            tpRhoU_.copyFrom(cs.tpRhoU);
+            for (char r : cs.tpRhoU) tpRhoUAny_ = tpRhoUAny_ || r;
             ttFaces_.copyFrom(cs.ttFaces);
             ttT0_.copyFrom(cs.ttT0);
             ttGamma_.copyFrom(cs.ttGamma);
@@ -2765,6 +2781,27 @@ public:
         int precision) const override
     {
         std::map<std::string, std::string> out;
+        // externalWallHeatFluxTemperature's on T, as its last update left it (thermalPatchCoeffs), which a restart's
+        // constructor reads back and its relaxation lerps from (externalWallHeatFluxTemperatureFvPatchScalarField.C
+        // :532-535, :151-162)
+        if (field == "T")
+        {
+            for (const ThermalPatch& tp : thermal_)
+            {
+                const bool ewhf = tp.kind == ThermalPatchKind::externalPower
+                               || tp.kind == ThermalPatchKind::externalFlux
+                               || tp.kind == ThermalPatchKind::externalCoefficient;
+                if (ewhf && !tp.mixedRefValue.empty())
+                {
+                    out[tp.name] = mixedStateWriteEntry<scalar>(tp.mixedRefValue,
+                                                                tp.mixedRefGrad,
+                                                                tp.mixedValueFraction,
+                                                                1,
+                                                                precision);
+                }
+            }
+            return out;
+        }
         const bool onU = field == "U";
         if (!onU && field != "p")
         {
@@ -3170,9 +3207,38 @@ public:
             tpP0_.copyFrom(p0);
         }
         updateFanPressure();
+        // a patch naming `U rhoU` reads the registered rhoU's patch values (totalPressureFvPatchScalarField.C:233),
+        // which rhoCentralFoam keeps at rho_b*U_b: set after U's boundary update (rhoCentralFoam.C:232-233) and again by
+        // `rhoU = rho*U` after the viscous solve (:243), rho's patch values untouched until after p's update (:288). Formed here
+        // on the device, U's elsewhere; rotatingTotalPressure adds its rotation to it below (rotatingTotalPressureFvPatch
+        // ScalarField.C:115-121). CONTROL BRAE_CONTROL_TOTAL_PRESSURE_U_NAME_IGNORED=1: U read, the name dropped
+        static const bool uNameIgnored = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_U_NAME_IGNORED") != nullptr;
+        const bool rhoU = tpRhoUAny_ && !uNameIgnored;
+        if (rhoU)
+        {
+            const std::size_t nB = F_.UxB.size();
+            DeviceBuffer<scalar>* up[3] = {&upB_[0], &upB_[1], &upB_[2]};
+            const DeviceBuffer<scalar>* ub[3] = {&F_.UxB, &F_.UyB, &F_.UzB};
+            for (int c = 0; c < 3; ++c)
+            {
+                up[c]->resize(nB);
+                cudaCheck(cudaMemcpy(up[c]->data(), ub[c]->data(), nB*sizeof(scalar), cudaMemcpyDeviceToDevice),
+                          "totalPressure U_b");
+            }
+            const int n = static_cast<int>(cs_.tpFaces.size());
+            totalPressureRhoUKernel<<<blocksFor(n), kTPB>>>(
+                n,
+                tpFaces_.data(),
+                tpRhoU_.data(),
+                F_.rhoB.data(),
+                upB_[0].data(),
+                upB_[1].data(),
+                upB_[2].data());
+            cudaCheck(cudaGetLastError(), "totalPressure, U rhoU");
+        }
         if (cs_.tpRotating.empty() || noRotation)
         {
-            return false;
+            return rhoU;
         }
         std::vector<label> faces;
         std::vector<scalar> rx;
@@ -3195,7 +3261,7 @@ public:
         const std::size_t nB = F_.UxB.size();
         DeviceBuffer<scalar>* up[3] = {&upB_[0], &upB_[1], &upB_[2]};
         const DeviceBuffer<scalar>* ub[3] = {&F_.UxB, &F_.UyB, &F_.UzB};
-        for (int c = 0; c < 3; ++c)
+        for (int c = 0; c < 3 && !rhoU; ++c)
         {
             up[c]->resize(nB);
             cudaCheck(cudaMemcpy(up[c]->data(), ub[c]->data(), nB*sizeof(scalar), cudaMemcpyDeviceToDevice),
@@ -4457,6 +4523,8 @@ public:
         fl.rDeltaT = rDeltaT;
         fl.rDeltaTCells = cs_.lts ? &rDT_ : nullptr;
         fl.controlPhiUndivided = (control_ == controlRasPhiUndivided);
+        // the step's time, at which a z0 table of time is evaluated
+        fl.time = time_;
         patchThermo(fl);
         turb_->correct(fl, dbU_);
         const auto& r = turb_->residuals();
@@ -5177,6 +5245,8 @@ private:
     TurbulentInletDraws turbInlets_;                    // the synthetic-turbulence inlets on U (applyTurbulentInlets)
     bool turbInletsDrawn_ = false;
     bool tpRhoAny_ = false;
+    DeviceBuffer<char> tpRhoU_;                         // totalPressure's faces naming `U rhoU`
+    bool tpRhoUAny_ = false;
     DeviceBuffer<scalar> tpP0_, tpGamma_, ttT0_, ttGamma_, wtFieldInf_, wtLInf_, wtGamma_, pBold_, zeroB_, phiInv_;
     DeviceBuffer<scalar> divPhiEp_;
     DeviceBuffer<double> visIn_;

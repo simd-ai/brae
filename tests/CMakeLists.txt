@@ -20,6 +20,25 @@ endif()
 
 enable_testing()
 find_program(MPIEXEC_EXECUTABLE NAMES mpirun mpiexec REQUIRED)
+# Which MPI the launcher is decides its flags. Open MPI refuses more ranks than cores unless told --oversubscribe, and
+# binds ranks to cores by default (np <= 2 piles every concurrent test onto cores 0-1); MPICH's Hydra oversubscribes
+# without a flag and REJECTS --oversubscribe before any rank starts (measured: all 40 _np tests red on an MPICH 4.3.2
+# machine). An MPI neither names itself as is refused here, not guessed at.
+execute_process(COMMAND ${MPIEXEC_EXECUTABLE} --version
+                OUTPUT_VARIABLE _brae_mpiexec_version
+                ERROR_VARIABLE _brae_mpiexec_version
+                RESULT_VARIABLE _brae_mpiexec_rc)
+if(_brae_mpiexec_version MATCHES "Open MPI|OpenRTE")
+    set(BRAE_MPIEXEC_FLAGS --oversubscribe --bind-to none)
+    set(BRAE_MPI_FLAVOUR "Open MPI")
+elseif(_brae_mpiexec_version MATCHES "HYDRA|MPICH")
+    set(BRAE_MPIEXEC_FLAGS -bind-to none)
+    set(BRAE_MPI_FLAVOUR "MPICH")
+else()
+    message(FATAL_ERROR "${MPIEXEC_EXECUTABLE} --version names neither Open MPI nor MPICH (exit ${_brae_mpiexec_rc}): "
+                        "${_brae_mpiexec_version}")
+endif()
+message(STATUS "MPI tests launch with ${MPIEXEC_EXECUTABLE} (${BRAE_MPI_FLAVOUR}): ${BRAE_MPIEXEC_FLAGS}")
 
 # The registrations, one file per subsystem (tests/cmake/). They are include()d, not add_subdirectory()d: every
 # test stays in this directory, so the suite-wide properties below reach all of them.
@@ -39,6 +58,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/developer.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/default_path.cmake)
 # the boundary-condition row gates, default-path too
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/bc_rows.cmake)
+# the stock tutorials end to end, opt-in (-DBRAE_TUTORIAL_E2E=ON), default-path too
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tutorial_e2e.cmake)
 # Which tests each CI tier runs (labels only; it registers nothing)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tiers.cmake)
 

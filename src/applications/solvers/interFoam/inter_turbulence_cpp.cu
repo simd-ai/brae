@@ -66,6 +66,11 @@ GeometricField<scalar> readTurbulenceField(
     const FieldData<scalar> fd = readField<scalar>(path);
     // interFoam evaluates no `expression` uniformValue on its turbulence fields (frozen_bc_guard.cuh)
     refuseFrozenExpressionBC(fd, name, "interFoam");
+    // `useImplicit true`: k, epsilon and omega are their model's solved matrices, where OpenFOAM stops on a patch's flag
+    // (refuseUseImplicit; MEASURED, Arrhenius 6892426: kqRWallFunction, epsilonWallFunction, omegaWallFunction with it
+    // stopped interFoam, "Not implemented", polyPatch.H:352); nut never is
+    refuseUseImplicit(fd, name, "interFoam", nullptr,
+                      name == "nut" ? "nut is assigned by the model's correctNut, never solved" : nullptr);
     // ...nor a coded or expression condition: interFoam runs them on U and p_rgh (inter_coded_bc_cpp.cuh), and the
     // factory would build one here from its file state and hold it there for the run, where OpenFOAM runs the snippet or
     // the expressions at every updateCoeffs of the field (codedFixedValueFvPatchField.C:277-296, codedMixedFvPatchField.C:
@@ -1055,8 +1060,16 @@ void validateInterTurbulence(
     if (t.model == InterRasModel::KOmegaSST)
     {
         // eddyViscosity::validate -> kOmegaSSTBase::correctNut() (kOmegaSSTBase.C:129-133), which
-        // takes fvc::grad(U) by the case's own grad(U) scheme
+        // takes fvc::grad(U) by the case's own grad(U) scheme. A swirlFanVelocity pair's faces take the cell across
+        // LESS the jump (gaussGradCoupledJump), as OpenFOAM's interpolate does and as the device loop's grad(U) does
+        // at every step: at a restart the jump is the one the run wrote, not zero. Restarted at 0.1 and run one step,
+        // the swirlFanVelocity row's kOmegaSST arm was 2.8e-4 off OpenFOAM's restart in nut without the jump and
+        // 2.0e-9 with it (OpenFOAM's restart against its own continuous run: 1.4e-10).
+        // CONTROL (BRAE_CONTROL_VALIDATE_GRADU_NO_JUMP=1): the jump left out, as before.
+        const char* noJump = std::getenv("BRAE_CONTROL_VALIDATE_GRADU_NO_JUMP");
+        const bool withJump = !(noJump && noJump[0] == '1');
         std::vector<tensor> gradU = t.sstCoeffs.gradULeastSq ? fvc::leastSquaresGrad(U, m, g, patches)
+                                  : withJump                 ? fvc::gaussGradCoupledJump(U, m, g, patches)
                                                              : fvc::gaussGrad(U, m, g, patches);
         if (t.sstCoeffs.gradULimitK > 0)
         {
@@ -1286,6 +1299,12 @@ std::string deviceOnlyTurbulencePatch(
         if (t.k.boundary[pi]->kLowReWall())
         {
             return "k patch `" + patches[pi].name + "` is kLowReWallFunction";
+        }
+        // a z0 table of time: the device closure writes its value at each step's time (deviceApplyAtmZ0); this one reads
+        // the patch's z0 as the field was read
+        if (pi < t.nut.boundary.size() && t.nut.boundary[pi]->atmZ0Time())
+        {
+            return "nut patch `" + patches[pi].name + "` carries a z0 table of time";
         }
     }
     const GeometricField<scalar>& second = (t.model == InterRasModel::KOmegaSST) ? t.omega : t.epsilon;

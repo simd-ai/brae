@@ -200,6 +200,16 @@ const AmgPcgKnobs& amgPcgKnobs();
 // A SOLVE THE AMG-PCG LEFT SHORT: it ran out of iterations above both of its stopping tests -- the predicate
 // deviceAMGPCG stops on (device_amg_pcg.cu:700), read from what it returned. Across a non-conforming AMI such a solve
 // is redone with Jacobi-BiCGStab (DeviceInterPressureInput::nonConformingAmi).
+// a solve that met neither its tolerance nor its relTol, however it stopped: what the fallback's outcome is counted by
+// (a BiCGStab breakdown stops it before maxIter)
+inline bool solveMissed(
+    const DeviceSolverPerf& perf,
+    scalar tol,
+    scalar relTol)
+{
+    return !(perf.finalResidual < tol || (relTol > scalar(0) && perf.finalResidual < relTol*perf.initialResidual));
+}
+
 inline bool amgPcgStalled(
     const DeviceSolverPerf& perf,
     scalar tol,
@@ -210,6 +220,42 @@ inline bool amgPcgStalled(
                         || (relTol > scalar(0) && perf.finalResidual < relTol*perf.initialResidual);
     return !converged && perf.nIterations >= maxIter;
 }
+
+// THE NON-CONFORMING AMI RULE OVER A RUN (inter_driver_device.cu), explicit and observable as the user's decision of
+// 2026-12-18 asks: how many pressure solves took each path and why, and how often the pairs' conformity was assessed
+// (the start mesh and every AMI rebuild) and found otherwise than the time before. Index 0 is p_rgh's, 1 pcorr's.
+// The driver prints it at the end of a run on a mesh with an AMI pair (amiPressurePathsReport).
+struct AmiPressurePaths
+{
+    // the AMG-PCG's own result stands: it met a stopping test
+    long amgPcgConverged[2] = {0, 0};
+    // the AMG-PCG ran out of iterations with every AMI side conforming: it stands, as on any mesh
+    long amgPcgShortConforming[2] = {0, 0};
+    // ...across a non-conforming side: redone from the starting field with Jacobi-BiCGStab
+    long redone[2] = {0, 0};
+    // ...and the redo ran out of iterations too
+    long redoneShort[2] = {0, 0};
+    // conformity assessments, those that found a non-conforming side, and those that found otherwise than the last
+    long assessments = 0;
+    long nonConforming = 0;
+    long changes = 0;
+};
+AmiPressurePaths& amiPressurePaths();
+void amiPressurePathsReport();
+// THE TRUE RESIDUAL of psi on A: |b - A psi| summed over the cells, over the solve's norm factor, recomputed from the
+// matrix (deviceAmul on the field, so a jump pair's jump counts). A Krylov method reports the residual its recurrence
+// carries, which drifts from this one; each redo prints both.
+scalar deviceTrueResidual(
+    const DeviceLduView& A,
+    const DeviceBuffer<scalar>& b,
+    const DeviceBuffer<scalar>& psi,
+    scalar normFactor);
+// one solve's path into the record: `which` 0 for p_rgh, 1 for pcorr
+void amiPressurePathRecord(
+    int which,
+    bool stalled,
+    bool redone,
+    bool redoStalled);
 
 AMGData deviceAmgPcgHierarchy(
     const PrimitiveMesh& m,

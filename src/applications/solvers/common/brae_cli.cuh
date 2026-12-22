@@ -239,6 +239,9 @@ inline const std::map<std::string, std::string>& validationGates()
         {"div scheme/k limitedLinear", "simple_ahmed_limited_vs_openfoam"},
         {"div scheme/epsilon|omega limitedLinear", "simple_ahmed_limited_vs_openfoam"},
         {"div scheme/nuTilda limitedLinear", "simple_ahmed_limited_vs_openfoam"},
+        {"div scheme/k linearUpwind", "simple_scalar_linearupwind_vs_openfoam"},
+        {"div scheme/epsilon|omega linearUpwind", "simple_scalar_linearupwind_vs_openfoam"},
+        {"div scheme/nuTilda linearUpwind", "simple_scalar_linearupwind_vs_openfoam"},
     };
     return g;
 }
@@ -413,9 +416,22 @@ inline std::vector<Capability> capabilities()
             v.push_back(cap("div scheme", std::string(r.label) + " " + s, "implemented", legacy3, "1 GPU",
                             "div(phi," + std::string(r.label) + ") Gauss " + s + ", bounded or not"));
         for (const std::string& s : r.approximated)
+        {
+            // refused on the three drivers (deviceDriverDivURefused); accepted by the parse for the rhoSimpleFoam mirror
+            if (std::string(r.label) == "U" && s == "limitedLinear") continue;
             v.push_back(cap("div scheme", std::string(r.label) + " " + s, "approximated", legacy3, "1 GPU",
                             "run as a near-equivalent, with a brae WARNING (not OpenFOAM to the bit)"));
+        }
     }
+    v.push_back(cap("div scheme", "U limitedLinear", "refused", legacy3, "1 GPU",
+                    "by name at start-up: no vector limitedLinear on these drivers (it ran as upwind); the rhoSimpleFoam "
+                    "OF-mirror arms compute it"));
+    // kOmegaSSTLM's transition scalars: simpleFoam reads their entries (transitionScalarScheme), pimpleFoam does not
+    v.push_back(cap("div scheme", "ReThetat|gammaInt upwind, limitedLinear 1, linearUpwind", "implemented", "simpleFoam",
+                    "1 GPU", "kOmegaSSTLM: one scheme for the two, linearUpwind on an unlimited Gauss linear gradient; "
+                    "anything else refused by name at start-up"));
+    v.push_back(cap("div scheme", "ReThetat|gammaInt", "refused", "pimpleFoam", "1 GPU",
+                    "kOmegaSSTLM: both run `Gauss upwind`, `bounded` as div(phi,U) says; any other entry is refused at start-up"));
     // snGrad / laplacian: readSnGrad's four
     for (const char* s : {"corrected", "uncorrected", "orthogonal", "limited [corrected] <psi>"})
         v.push_back(cap("snGrad", s, "implemented", legacy3, "1 GPU",
@@ -435,12 +451,22 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("linear solver", "U, k, epsilon, omega, nuTilda: any other entry", "approximated", legacy3, "1 GPU",
                     "brae's PBiCGStab (DILU honoured) to the entry's criteria, with a NOTICE"));
     // gradients
-    v.push_back(cap("grad scheme", "Gauss linear, cellLimited Gauss linear <k>", "implemented", legacy3, "1 GPU", ""));
-    v.push_back(cap("grad scheme", "leastSquares", "approximated", legacy3, "1 GPU", "run as Gauss linear, with a brae WARNING"));
-    v.push_back(cap("grad scheme", "cellMDLimited", "approximated", legacy3, "1 GPU", "the limiter is not applied, with a brae WARNING"));
+    v.push_back(cap("grad scheme", "Gauss linear, cellLimited Gauss linear <k>", "implemented", legacy3, "1 GPU",
+                    "grad(p) and grad(pcorr) unlimited only: a limiter there is refused by name"));
+    v.push_back(cap("grad scheme", "leastSquares, cellLimited leastSquares <k>", "implemented", "simpleFoam pimpleFoam", "1 GPU",
+                    "fitted on grad(p), grad(U), the turbulence fields' and linearUpwind's named gradients, limited only "
+                    "where the Gauss one is, on a mesh with no coupled interface; refused by name elsewhere (coupled "
+                    "meshes, pure LES, kOmegaSSTLM) and on rhoSimpleFoam's default path"));
+    v.push_back(cap("grad scheme", "any other base or limiter (cellMDLimited, faceLimited, faceMDLimited, Gauss pointLinear, ...)",
+                    "refused", legacy3, "1 GPU",
+                    "by name at start-up on grad(p), grad(U), grad(pcorr), the gradient div(phi,U)'s linearUpwind or LUST "
+                    "names, the turbulence fields' gradients and the gradient each turbulence field's linearUpwind names"));
     // mesh and parallel
     v.push_back(cap("mesh", "polyMesh ascii / binary / gzip", "implemented", "all", "1 GPU", "cellZones ascii and binary"));
-    v.push_back(cap("mesh", "cyclic, cyclicAMI, cyclicACMI", "implemented", "all", "1 GPU", "simpleFoamV2 refuses coupled patches"));
+    v.push_back(cap("mesh", "cyclic, cyclicAMI", "implemented", "all", "1 GPU", "simpleFoamV2 refuses coupled patches"));
+    v.push_back(cap("mesh", "cyclicACMI", "refused", "all", "1 GPU",
+                    "by name at start-up (fv_patch.cu), except on a laminar Stokes case and on interFoam's host loop "
+                    "(a coincident pair)"));
     v.push_back(cap("parallel", "-parallel (processor patches, decomposition)", mgpuSibling().empty() ? "refused" : "implemented",
                     "", "multi-GPU", mgpuSibling().empty() ? "this install has no multi-GPU layer (brae-mgpu)"
                                                          : "handed to brae-mgpu; its entries follow"));
@@ -453,8 +479,6 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("time", "startFrom startTime | latestTime | firstTime", "implemented", "all", "1 GPU",
                     "a restart reads phi when written (READ_IF_PRESENT); <startTime>.orig restored when <startTime> has no U"));
     // known numerical limitations that are not one table's entry
-    v.push_back(cap("limitation", "div(phi,k|epsilon|omega) linearUpwind on simpleFoam", "approximated", "simpleFoam", "1 GPU",
-                    "runs upwind (cold-start guard, brae WARNING); BRAE_SCALAR_LINEARUPWIND=1 honours it"));
     v.push_back(cap("limitation", "unread-entry audit", "implemented", "simpleFoam pimpleFoam rhoSimpleFoam", "1 GPU",
                     "interFoam and simpleFoamV2 print no [unread] report"));
     for (const Capability& c : mgpuCapabilities()) v.push_back(c);
@@ -765,6 +789,7 @@ inline int checkCommand(int argc, char** argv)
     // the turbulence model, through readTurbulenceModel, as the solver's main calls it
     std::string second = "epsilon";
     DeviceSimpleControls turbCtl;   // the model as read, for the leastSquares refusal below
+    bool turbRead = false;          // ...and whether it was read: the boundary step skips no field on a model it could not read
     if (legacyFamily)
     {
         checkStep(r, "turbulence", [&]() {
@@ -779,6 +804,7 @@ inline int checkCommand(int argc, char** argv)
             readTurbulenceModel(tp, checkCtl, {app.c_str(), app == "rhoSimpleFoam", true});
             if (checkCtl.sst) second = "omega";
             turbCtl = checkCtl;
+            turbRead = true;
             return simType + (checkCtl.modelName.empty() ? std::string() : " " + checkCtl.modelName);
         });
     }
@@ -913,7 +939,38 @@ inline int checkCommand(int argc, char** argv)
         int fields = 0;
         int entries = 0;
         int unusedEntries = 0;
+        int unreadFields = 0;
         std::vector<std::string> refused;
+        // ONLY the turbulence fields the case's model reads. readTurbulenceFields (turbulence_setup.cuh) reads nut alone
+        // under an algebraic LES model, nuTilda and nut under the Spalart-Allmaras family, k, epsilon|omega and nut under
+        // a two-equation model (kOmegaSSTLM adds ReThetat and gammaInt), and none on a laminar case -- as OpenFOAM's models
+        // construct theirs MUST_READ (SpalartAllmarasBase.C:316-328 nuTilda_, eddyViscosity.C:60-72 nut_; no k_ in either).
+        // Check read every file in the start directory, so LES/surfaceMountedCube/fullCase (SpalartAllmarasIDDES) was
+        // refused on 0/k's timeVaryingMappedFixedValue inlet, whose boundaryData holds no k: a field neither code opens.
+        // Any other field is still checked.
+        std::set<std::string> turbulenceRead;
+        if (turbRead && turbCtl.turbulent)
+        {
+            if (turbCtl.les)
+            {
+                turbulenceRead = {"nut"};
+            }
+            else if (turbCtl.sa)
+            {
+                turbulenceRead = {"nuTilda", "nut"};
+            }
+            else
+            {
+                turbulenceRead = {"k", second, "nut"};
+                if (turbCtl.lm)
+                {
+                    turbulenceRead.insert("ReThetat");
+                    turbulenceRead.insert("gammaInt");
+                }
+            }
+        }
+        const std::set<std::string> turbulenceNames = {"k", "epsilon", "omega", "nuTilda", "nut", "ReThetat", "gammaInt",
+                                                       "kl", "kt", "f", "v2", "q", "zeta"};
         for (const auto& e : std::filesystem::directory_iterator(dir))
         {
             if (!e.is_regular_file()) continue;
@@ -921,10 +978,15 @@ inline int checkCommand(int argc, char** argv)
             const std::string cls = fieldClass(path);
             std::vector<std::pair<std::string, std::string>> types;
             const std::string field = e.path().filename().string();
+            if (turbRead && turbulenceNames.count(field) && !turbulenceRead.count(field))
+            {
+                ++unreadFields;
+                continue;
+            }
             // ONLY the entries a mesh patch resolves to, by the solver's own rule (findPatchEntry: name, group, regex): an
             // entry no patch takes is never built, by OpenFOAM or by brae. occDrivAerStaticMesh's fields #includeEtc
             // caseDicts/setConstraintTypes, whose cyclicSlip, processor, overset ... entries check refused on a mesh that has
-            // none of those patches. A patch no entry covers stops both codes.
+            // none of those patches. A patch no entry covers stops both codes -- but an empty one.
             auto resolve = [&](const auto& boundary) {
                 if (meshPatches.empty())
                 {
@@ -934,6 +996,15 @@ inline int checkCommand(int argc, char** argv)
                 std::set<const void*> taken;
                 for (const CheckPatch& mp : meshPatches)
                 {
+                    // an empty patch that no entry names, by its own name or a literal group, is given an empty patch
+                    // field before any pattern is tried (GeometricBoundaryField.C:274-292); only another patch with no
+                    // entry stops OpenFOAM (:314-336). pimpleFoam/laminar/movingCone's fields carry none for `axis`, and
+                    // check refused the case its solver runs.
+                    if (mp.type == "empty" && !literalPatchEntry(boundary, mp))
+                    {
+                        types.emplace_back(mp.name, "empty");
+                        continue;
+                    }
                     const auto* b = findPatchEntry(boundary, mp);
                     if (!b)
                     {
@@ -1063,7 +1134,9 @@ inline int checkCommand(int argc, char** argv)
         }
         return std::to_string(fields) + " fields at time " + start + ", " + std::to_string(entries) +
                " patch entries, every type one the factory implements" +
-               (unusedEntries ? " (" + std::to_string(unusedEntries) + " entries no patch takes, not built)" : std::string());
+               (unusedEntries ? " (" + std::to_string(unusedEntries) + " entries no patch takes, not built)" : std::string()) +
+               (unreadFields ? " (" + std::to_string(unreadFields) + " turbulence field(s) the model does not read, not built)"
+                             : std::string());
     });
 
     // the multi-GPU layer's own rules for the case, in its lines (brae-mgpu check: the solver, the decomposition, what the

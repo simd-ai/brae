@@ -8,7 +8,10 @@
 #include "inter_uniform_fixed_value_cpp.cuh"
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
 #include "dynamic_motion_solver_fv_mesh_cpp.cuh"
+#include "sixdof_rigid_body_displacement_point_patch_cpp.cuh"
 #include "foam_token_reader.cuh"
+#include "function1_new.cuh"   // a dictionary jumpTable, written as its Function1 writes itself
+#include "frozen_bc_guard.cuh"   // openFoamNeverReadsUseImplicit
 #include "brae_notice.cuh"
 #include "inter_phase_time.cuh"
 #include <charconv>
@@ -784,6 +787,59 @@ void constantFunction1Entry(
     os << "constant " << fmt(c, precision) << ";\n";
 }
 
+// An atmospheric wall function's z0 as its PatchFunction1 writes itself back, by the form the file used: a nonuniform list
+// as Field::writeEntry (ConstantField.C:314-331; `uniform` when every face holds one value), a table of time as
+// Table::writeData, `table;` with its points under z0Coeffs (Table.C:103-124), and the constant as before. faces is the
+// patch object's per-face z0, table its Function1 when it is one
+void atmZ0Entry(
+    std::ostringstream& os,
+    const std::string& field,
+    const FvPatch& p,
+    const FoamDict& pd,
+    const std::vector<scalar>* faces,
+    const Function1* table,
+    int precision)
+{
+    const std::vector<std::string>* toks = leaf(pd, "z0");
+    const std::string form = (toks && !toks->empty()) ? toks->front() : std::string();
+    if (table)
+    {
+        const std::vector<std::pair<scalar, scalar>>& e = table->entries();
+        keyword(os, 8, "z0");
+        os << "table;\n";
+        os << "        z0Coeffs\n        {\n";
+        keyword(os, 12, "values");
+        os << e.size() << "(";
+        for (std::size_t i = 0; i < e.size(); ++i)
+        {
+            os << (i ? " (" : "(") << fmt(e[i].first, precision) << ' ' << fmt(e[i].second, precision) << ')';
+        }
+        os << ");\n        }\n";
+        return;
+    }
+    if (form == "nonuniform")
+    {
+        if (!faces)
+        {
+            refuseWrite(field, p, "the patch object carries no z0");
+        }
+        listEntry(os, 8, "z0", *faces, precision);
+        return;
+    }
+    if (hasCoordinateScaling(pd, "z0"))
+    {
+        refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
+    }
+    constantFunction1Entry<scalar>(
+        os,
+        field,
+        p,
+        pd,
+        "z0",
+        true,
+        precision);
+}
+
 // fvPatchField::write (fvPatchField.C:379-391) for a condition whose dictionary constructor runs
 // fvPatchFieldBase::readDict (fvPatchFieldBase.C:106-110): the type, then `patchType` when the file set one.
 // `useImplicit` would follow; brae does not honour it, so it is refused.
@@ -794,7 +850,9 @@ void baseEntries(
     const FoamDict& pd,
     const std::string& type)
 {
-    if (setsUseImplicit(pd))
+    // ...but for a type whose constructor never reads it (openFoamNeverReadsUseImplicit, frozen_bc_guard.cuh): its flag
+    // stays false, and fvPatchField::write writes no entry (fvPatchField.C:387-390)
+    if (setsUseImplicit(pd) && !openFoamNeverReadsUseImplicit(type))
     {
         refuseWrite(field, p, "it sets `useImplicit`, which brae does not honour");
     }
@@ -1051,7 +1109,8 @@ void volPatch(
                               || type == "pressurePIDControlInletVelocity" || type == "fixedMean"
                               || type == "fixedMeanOutletInlet" || type == "copiedFixedValue"
                               || type == "activeBaffleVelocity" || type == "activePressureForceBaffleVelocity";
-    if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || setsUseImplicit(*pd)))
+    const bool writesUseImplicit = pd && setsUseImplicit(*pd) && !openFoamNeverReadsUseImplicit(type);
+    if (pd && !derived && !writesPatchType && (leaf(*pd, "patchType") || writesUseImplicit))
     {
         refuseWrite(field, p, "it sets `patchType` or `useImplicit`, which this condition's branch does not write");
     }
@@ -1249,13 +1308,6 @@ void volPatch(
         {
             refuseWrite(field, p, "it is not built as the atmospheric wall function its entry names");
         }
-        for (const scalar z : *z0)
-        {
-            if (z != z0->front())
-            {
-                refuseWrite(field, p, "its z0 is not uniform, which this writer writes as a constant only");
-            }
-        }
         wordEntry(os, 8, "type", type);
         // lowReCorrection where true, as a bool is written (writeEntryIfDifferent<bool>,
         // atmEpsilonWallFunctionFvPatchScalarField.C:124); it was refused here, so a case setting it could not write
@@ -1263,8 +1315,7 @@ void volPatch(
         {
             wordEntry(os, 8, "lowReCorrection", "1");
         }
-        keyword(os, 8, "z0");
-        os << "constant " << fmt(z0->empty() ? scalar(0) : z0->front(), precision) << ";\n";
+        atmZ0Entry(os, field, p, *pd, z0, bc.atmZ0Time(), precision);
         wallCoefficientEntries(os, *pd, precision);
         listEntry(os, 8, "value", value, precision);
     }
@@ -1666,7 +1717,8 @@ void volPatch(
         {
             refuseWrite(field, p, "the template names " + type + " but the patch object is not a coupled one");
         }
-        if (setsUseImplicit(*pd) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
+        // fixedJumpAMI and uniformJumpAMI never read useImplicit (openFoamNeverReadsUseImplicit): no entry to write
+        if ((setsUseImplicit(*pd) && !openFoamNeverReadsUseImplicit(type)) || leaf(*pd, "relax") || leaf(*pd, "minJump"))
         {
             refuseWrite(field, p, "useImplicit, relax or minJump is set; none is ported");
         }
@@ -1687,10 +1739,24 @@ void volPatch(
         if ((type == "uniformJump" || type == "fan" || type == "uniformJumpAMI") && p.owner)
         {
             const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
-            if (!toks)
+            if (!toks && pd->subDict("jumpTable"))
+            {
+                // a dictionary entry (`jumpTable { type tableFile; ... }`): written as Function1::writeData writes the
+                // Function1 it builds, `jumpTable <type>;` and its jumpTableCoeffs (Function1Of::write)
+                Function1Context ctx;
+                ctx.who = "boundaryField/" + p.name + " in " + sourcePath + ": ";
+                ctx.caseDir = std::filesystem::path(sourcePath).parent_path().parent_path().string();
+                function1New<scalar>("jumpTable", *pd, ctx, true)
+                    ->write(os, "jumpTable", "        ", [&](std::ostream& o, scalar v) { o << fmt(v, precision); });
+            }
+            else if (!toks)
             {
                 refuseWrite(field, p, "its `jumpTable` is in no form this writer echoes");
             }
+        }
+        if ((type == "uniformJump" || type == "fan" || type == "uniformJumpAMI") && p.owner && leaf(*pd, "jumpTable"))
+        {
+            const std::vector<std::string>* toks = leaf(*pd, "jumpTable");
             std::string tokens;
             for (const std::string& t : *toks)
             {
@@ -1878,6 +1944,15 @@ void volPatch(
             os << "(" << fmt(e.first, precision) << " " << fmt(e.second, precision) << ")\n";
         }
         os << ")\n;\n";
+        // TableBase::writeEntries (TableBase.C:348-365): outOfBounds and interpolationScheme where not the defaults
+        if (tbl->tableKeys().bounding != TableBounding::clamp)
+        {
+            wordEntry(os, 12, "outOfBounds", tableBoundingName(tbl->tableKeys().bounding));
+        }
+        if (tbl->tableKeys().spline)
+        {
+            wordEntry(os, 12, "interpolationScheme", "spline");
+        }
         os << "        }\n";
         listEntry(os, 8, "value", value, precision);
     }
@@ -2032,6 +2107,12 @@ void volPatch(
         for (const auto& kv : gi->function1s())
         {
             const Function1& f = kv.second;
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            if (const Function1Of<scalar>* g = f.generalForm())
+            {
+                g->write(os, kv.first, "        ", [&](std::ostream& o, scalar v) { o << fmt(v, precision); });
+                continue;
+            }
             keyword(os, 8, kv.first);
             const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
             if (!f.isPolynomial() && pts.size() == 1)
@@ -2131,10 +2212,6 @@ void volPatch(
             refuseWrite(field, p, "the patch object carries no wall-function law");
         }
         const bool atm = type == "atmNutWallFunction" || type == "atmNutUWallFunction";
-        if (atm && hasCoordinateScaling(*pd, "z0"))
-        {
-            refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
-        }
         wordEntry(os, 8, "type", type);
         const std::string UName = leafWord(*pd, "U", "");
         if (!UName.empty())
@@ -2193,14 +2270,7 @@ void volPatch(
         }
         if (atm)
         {
-            constantFunction1Entry<scalar>(
-                os,
-                field,
-                p,
-                *pd,
-                "z0",
-                true,
-                precision);
+            atmZ0Entry(os, field, p, *pd, &law->z0, bc.atmZ0Time(), precision);
         }
         listEntry(os, 8, "value", value, precision);
     }
@@ -2214,10 +2284,6 @@ void volPatch(
         {
             refuseWrite(field, p, "the patch object carries no z0");
         }
-        if (hasCoordinateScaling(*pd, "z0"))
-        {
-            refuseWrite(field, p, "its `z0` carries coordinate scaling or a Coeffs dictionary, not written");
-        }
         wordEntry(os, 8, "type", type);
         const std::string UName = leafWord(*pd, "U", "");
         if (!UName.empty())
@@ -2230,14 +2296,7 @@ void volPatch(
             keyword(os, 8, "boundNut");
             os << "1;\n";
         }
-        constantFunction1Entry<scalar>(
-            os,
-            field,
-            p,
-            *pd,
-            "z0",
-            true,
-            precision);
+        atmZ0Entry(os, field, p, *pd, bc.atmNutkZ0(), bc.atmZ0Time(), precision);
         listEntry(os, 8, "value", value, precision);
     }
     // fixedGradientFvPatchField.C:237-241: fvPatchField's write -- type, [patchType], the dictionary
@@ -3100,15 +3159,35 @@ void volPatch(
         scalar gamma = 1;
         leafScalar(*pd, "gamma", gamma);
         scalarEntry(os, 8, "gamma", gamma, precision);
+        // an inline table's outOfBounds and interpolationScheme, read from the patch dictionary (Function1New.C:121-132,
+        // TableBase.C:69-86): echoed there, so a restart reads them again. Dropped, a restart from brae's write ran the
+        // table clamped where the start ran it repeated
+        const auto tableKeys = [&]()
+        {
+            for (const char* k : {"outOfBounds", "interpolationScheme"})
+            {
+                if (const std::vector<std::string>* v = leaf(*pd, k))
+                {
+                    std::string joined;
+                    for (const std::string& t : *v)
+                    {
+                        joined += (joined.empty() ? "" : " ") + t;
+                    }
+                    wordEntry(os, 8, k, joined);
+                }
+            }
+        };
         if (rotating)
         {
             listEntry(os, 8, "p0", bc.refValues(), precision);
             listEntry(os, 8, "value", value, precision);
             echo("omega");
+            tableKeys();
         }
         else
         {
             echo("p0");
+            tableKeys();
             listEntry(os, 8, "value", value, precision);
         }
     }
@@ -3304,6 +3383,9 @@ void volPatch(
                         echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                         echo("offset", offset);
                     }
+                    // ...and the AMI's requireMatch, which AMIInterpolation::write gives when it is false
+                    // (AMIInterpolation.C:1321-1339): left out, a restart from this file ran the AMI with requireMatch true
+                    echo("requireMatch", literalIn(*pd, "requireMatch"));
                 }
                 if (type == "mapped" || type == "mappedField" || type == "mappedFixedInternalValue"
                     || type == "mappedFixedPushedInternalValue" || type == "mappedMixed" || type == "mappedMixedField")
@@ -3361,21 +3443,29 @@ void volPatch(
                     {
                         refuseWrite(field, p, "its `outlets` dictionary is missing");
                     }
+                    // uniformValue, offset, fraction and timeDelay as their writeData writes them (.C:427-446), read
+                    // again from the entry by the shared parser (Function1Of::write)
+                    Function1Context ctx;
+                    ctx.who = "boundaryField/" + p.name + " in " + sourcePath + ": ";
+                    ctx.caseDir = std::filesystem::path(sourcePath).parent_path().parent_path().string();
+                    const auto num = [&](std::ostream& o, scalar v) { o << fmt(v, precision); };
+                    if (const auto uv = function1New<vector>("uniformValue", *pd, ctx, false))
+                    {
+                        uv->write(os, "uniformValue", "        ", num);
+                    }
                     os << "        outlets\n        {\n";
                     for (const auto& sub : outlets->subs)
                     {
                         os << "            " << sub.first << "\n            {\n";
-                        for (const char* k : {"offset", "fraction", "timeDelay"})
+                        if (const auto f = function1New<vector>("offset", sub.second, ctx, false))
                         {
-                            std::string v = literalIn(sub.second, k);
-                            if (v.rfind("constant ", 0) == 0)
+                            f->write(os, "offset", "                ", num);
+                        }
+                        for (const char* k : {"fraction", "timeDelay"})
+                        {
+                            if (const auto f = function1New<scalar>(k, sub.second, ctx, false))
                             {
-                                v = v.substr(9);
-                            }
-                            if (!v.empty())
-                            {
-                                os << "                " << k << std::string(16 - std::strlen(k), ' ') << "constant " << v
-                                   << ";\n";
+                                f->write(os, k, "                ", num);
                             }
                         }
                         // the outlet's history as the update left it (outletMapHistories), as UList::writeEntry writes
@@ -3889,6 +3979,38 @@ void InterWriter::writeFile(
     bool compressible) const
 {
     writeFileTo(path, text, compress_ && compressible);
+}
+
+// motionScale: a pointScalarField made with the default `calculated` patch type, which a constraint patch turns
+// into its own (pointPatchField::New), dimensionless, its internal field the cosine blend built on points0
+// (sixDoFRigidBodyMotionSolver.C:116-149). Written in the run's own format: a binary run is refused at its first
+// write (writeSixDoF), so nothing is written here for one.
+void InterWriter::writeMotionScale(const SixDoFMeshMotion& sb) const
+{
+    if (binary_)
+    {
+        return;
+    }
+    const std::vector<scalar>& scale = sb.scale();
+    const std::string location = fs::path(startDir_).filename().string();
+    std::ostringstream os;
+    os << header("pointScalarField", location, "motionScale");
+    keyword(os, 0, "dimensions");
+    os << "[0 0 0 0 0 0 0];\n\n";
+    listEntry(os, 0, "internalField", scale, precision_);
+    os << "\nboundaryField\n{\n";
+    for (const FvPatch& p : patches_)
+    {
+        // pointPatchDist refuses a coupled patch (point_patch_dist_cpp.cu), so the constraint types left are
+        // the uncoupled ones
+        const bool constraint = p.type == "empty" || p.type == "symmetryPlane" || p.type == "symmetry"
+                                || p.type == "wedge";
+        os << "    " << p.name << "\n    {\n";
+        wordEntry(os, 8, "type", constraint ? p.type : std::string("calculated"));
+        os << "    }\n";
+    }
+    os << "}\n\n\n// ************************************************************************* //\n";
+    writeFile(startDir_ + "/motionScale", os.str(), true);
 }
 
 // WHAT A WRITE LEAVES FOR THE OTHER THREAD: the files' text with a marker where each long list goes, the
@@ -4745,6 +4867,8 @@ void InterWriter::write(const InterWriteState& s)
             throw std::runtime_error("brae interFoam writer: the start time's pointDisplacement was not read");
         }
         std::ostringstream os;
+        // the condition whose entries are being written, for the one kind the writer asks it for (motionText)
+        const DisplacementPointPatchCondition* currentCondition = nullptr;
         // a point condition's own entries (PointPatchEntry), in the order its write() gives them
         auto writeEntries = [&](const std::vector<PointPatchEntry>& entries)
         {
@@ -4782,6 +4906,18 @@ void InterWriter::write(const InterWriteState& s)
                     case PointPatchEntry::Kind::block:
                     {
                         os << "        " << e.keyword << "\n        {\n" << e.text << "        }\n";
+                        break;
+                    }
+                    case PointPatchEntry::Kind::motionText:
+                    {
+                        // sixDoFRigidBodyMotion::write at the run's precision, two levels in
+                        const auto* six = dynamic_cast<const SixDoFRigidBodyDisplacementPointPatch*>(currentCondition);
+                        if (!six)
+                        {
+                            throw std::runtime_error("brae interFoam writer: a body's entries from a condition "
+                                                     "without a body");
+                        }
+                        os << six->motion().writeText(precision_, 2);
                         break;
                     }
                 }
@@ -4834,7 +4970,9 @@ void InterWriter::write(const InterWriteState& s)
                 {
                     listEntry(os, 8, "value", pp.value, precision_);
                 }
+                currentCondition = c;
                 writeEntries(c->entries());
+                currentCondition = nullptr;
                 if (!c->valueFirst())
                 {
                     listEntry(os, 8, "value", pp.value, precision_);
@@ -4933,14 +5071,19 @@ void InterWriter::write(const InterWriteState& s)
     // -- into an IOdictionary (rigidBodyMeshMotion.C:392-417): q, qDot, qDdot, t, deltaT
     // (rigidBodyModelStateIO.C:33-40), compressed as the run's writeCompression says (regIOobjectWrite.C:
     // 134-140). BRAE_CONTROL_RBSTATE_OLD=1 writes the state the step started from, for the gate's control.
-    if (rigidBody_)
+    // sixDoFRigidBodyMotionSolver is a displacementMotionSolver too: the same pointDisplacement, transform(points0,
+    // scale) - points0 after constrainDisplacement (sixDoFRigidBodyMotionSolver.C:286-294)
+    if (rigidBody_ || sixDoF_)
     {
         const RigidBodyMeshMotion* rb = s.rigidBody;
-        if (!rb)
+        const SixDoFMeshMotion* sb = s.sixDoF;
+        if ((rigidBody_ && !rb) || (sixDoF_ && !sb))
         {
-            throw std::runtime_error("brae interFoam writer: a rigidBodyMotion mesh handed no motion solver");
+            throw std::runtime_error("brae interFoam writer: a rigid body's mesh handed no motion solver");
         }
-        const auto& pcs = rb->pointConstraints().patchConstraints();
+        const PointConstraints& pcAll = rb ? rb->pointConstraints() : sb->pointConstraints();
+        const std::vector<vector>& pointDisplacement = rb ? rb->pointDisplacement() : sb->pointDisplacement();
+        const auto& pcs = pcAll.patchConstraints();
         if (pcs.size() != patches_.size())
         {
             throw std::runtime_error("brae interFoam writer: the point patches do not follow the mesh's patches");
@@ -4956,7 +5099,7 @@ void InterWriter::write(const InterWriteState& s)
         os << header("pointVectorField", name, "pointDisplacement");
         keyword(os, 0, "dimensions");
         os << pdt.dimensions << ";\n\n";
-        listEntry(os, 0, "internalField", rb->pointDisplacement(), precision_);
+        listEntry(os, 0, "internalField", pointDisplacement, precision_);
         os << "\nboundaryField\n{\n";
         for (std::size_t pi = 0; pi < pcs.size(); ++pi)
         {
@@ -4981,7 +5124,21 @@ void InterWriter::write(const InterWriteState& s)
         }
         os << "}\n\n\n// ************************************************************************* //\n";
         emit(dir + "/pointDisplacement", os.str(), true);
-
+    }
+    // uniform/sixDoFRigidBodyMotionState: sixDoFRigidBodyMotionSolver::writeObject writes motion_.state() -- the
+    // step's solved state, never motionState0_ -- into an IOdictionary in the run's own stream format
+    // (sixDoFRigidBodyMotionSolver.C:298-320; sixDoFRigidBodyMotionStateIO.C:33-41)
+    if (sixDoF_)
+    {
+        std::ostringstream ob;
+        ob << header("dictionary", name + "/uniform", "sixDoFRigidBodyMotionState");
+        ob << s.sixDoF->stateText(precision_);
+        ob << "\n// ************************************************************************* //\n";
+        emit(dir + "/uniform/sixDoFRigidBodyMotionState", ob.str(), true);
+    }
+    if (rigidBody_)
+    {
+        const RigidBodyMeshMotion* rb = s.rigidBody;
         const RBD::ModelState& st =
             std::getenv("BRAE_CONTROL_RBSTATE_OLD") != nullptr ? rb->state0() : rb->state();
         std::ostringstream ob;
@@ -5816,6 +5973,11 @@ void registerUnwritten(
         {
             w.writeMeshMotion();
             w.writeRigidBody();
+        }
+        else if (f.dynamicMesh && f.dynamicMesh->sixDoF())
+        {
+            w.writeMeshMotion();
+            w.writeSixDoF();
         }
         else
         {

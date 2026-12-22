@@ -41,15 +41,18 @@ All rows below come from one NVIDIA GH200: brae on its GPU (96 GiB HBM3), OpenFO
 | simpleFoam | squareBend, kEpsilon | **43.7 M cells**, 88 GiB, 0.41 s an iteration | **7.3×** faster |
 | rhoSimpleFoam | aerofoilNACA0012, 2-D | **15.1 M cells**, 91 GiB | **15.1×** faster (at 10 M) |
 | interFoam | damBreakWithObstacle, VoF | **26.3 M cells**, 91 GiB | **5.5×** faster |
-| pimpleFoam | TJunction, kEpsilon | **28.3 M cells**, 93 GiB | **3.7×** faster with `BRAE_GS_HOST_SMOOTHER=0`¹ |
+| pimpleFoam | TJunction, kEpsilon | **28.3 M cells**, 93 GiB | **3.7×** faster¹ |
 
 <p align="center">
   <img src="docs/images/one-gh200-seconds-per-step.png" alt="Seconds per step against mesh size for the four solvers, brae on one GH200 GPU against OpenFOAM on its 72 Grace cores, log-log" width="100%">
 </p>
 
-¹ pimpleFoam's U, k and epsilon Gauss-Seidel solves run on the GPU only with `BRAE_GS_HOST_SMOOTHER=0`. The default
-on `main` still sweeps them on one CPU thread, which is 2.5× *slower* than OpenFOAM at 19.8 M cells. Both paths write
-the same fields, byte for byte.
+¹ pimpleFoam's U, k and epsilon Gauss-Seidel solves run on the GPU, in OpenFOAM's cell order; measured with
+`BRAE_GS_HOST_SMOOTHER=0`, which was the GPU sweep's opt-in before it became the default. The GPU sweep is the
+default on a mesh of at least 138 cells a level of its schedule, which every pimpleFoam mesh in the chart is; a
+narrower mesh, where it measured slower, and a matrix with a cyclic or cyclicAMI pair keep the CPU sweep.
+`BRAE_GS_HOST_SMOOTHER=1` sweeps every matrix on the CPU, 2.5× *slower* than OpenFOAM at 19.8 M cells; both sweeps
+write the same fields, byte for byte.
 
 How it was measured: [benchmarks →](docs/performance.md#one-gh200-four-solvers).
 
@@ -62,7 +65,7 @@ Type `brae`. It reads the `application` entry in your `controlDict` and runs the
 | [`simpleFoam`](docs/solvers/simplefoam.md) | steady incompressible, RANS | cell by cell, 5 RAS models; motorBike drag within 1.6 % |
 | [`pimpleFoam`](docs/solvers/pimplefoam.md) | transient incompressible: URANS, DES, LES | pitzDaily kOmegaSST, U within 0.07 % at t = 0.3 s |
 | [`rhoSimpleFoam`](docs/solvers/rhosimplefoam.md) | steady compressible, subsonic and transonic | 5 tutorials as shipped, worst field 5.5e-10 after one iteration |
-| [`interFoam`](docs/solvers/interfoam.md) | two-phase VoF: laminar, RAS, LES, moving and refining meshes, waves | all 42 tutorials run to their end time; steps held to serial OpenFOAM field by field |
+| [`interFoam`](docs/solvers/interfoam.md) | two-phase VoF: laminar, RAS, LES, moving and refining meshes, waves | all 42 tutorials start and run; steps held to serial OpenFOAM field by field over 2 to 520 steps (none yet compared at its end time) |
 | [`rhoCentralFoam`](src/applications/solvers/rhoCentralFoam/RELEASE.md) (**experimental**) | transient compressible, density-based (Kurganov/Tadmor central-upwind): inviscid, laminar, kOmegaSST | the seven v2412 tutorials as shipped, every field at every write; 14 gates, every check passing but 24 registered open checks on staged variants |
 
 <details>
@@ -95,10 +98,14 @@ Type `brae`. It reads the `application` entry in your `controlDict` and runs the
 
 </details>
 
-Anything not in this matrix stops the run at start-up, and the message names it.
+The matrix is a summary: [boundary-conditions.md](docs/boundary-conditions.md) and each solver's page list what that
+solver takes. A model, scheme or boundary condition a solver does not implement stops the run at start-up, and the
+message names it; a setting it runs differently from OpenFOAM (the linear solvers below, a function object it does not
+run) is named in a NOTICE.
 
-² `fixedFluxPressure` runs in interFoam, and in simpleFoam with `BRAE_SIMPLEFOAM_V2=1`. The default simpleFoam,
-pimpleFoam and rhoSimpleFoam drivers refuse it at start-up and name it.
+² `fixedFluxPressure`: pimpleFoam and interFoam compare it against OpenFOAM
+([boundary-conditions.md](docs/boundary-conditions.md)); simpleFoam and rhoSimpleFoam run it too, and simpleFoam's
+written gradient is held to OpenFOAM's by `simple_fixed_flux_pressure_write_vs_openfoam`.
 
 ## Supported platforms
 
@@ -115,7 +122,8 @@ pimpleFoam and rhoSimpleFoam drivers refuse it at start-up and name it.
 - The matrices are OpenFOAM's LDU matrices, assembled one thread per cell. simpleFoam and rhoSimpleFoam write
   byte-identical fields run to run, and the test suite holds them to it.
 - Whatever linear solver the case names for the pressure equation, brae runs its own AMG-preconditioned conjugate
-  gradient there, and the log says so. Every other equation keeps the case's own solver settings.
+  gradient there, and the log says so. In simpleFoam, pimpleFoam and rhoSimpleFoam a U or turbulence entry keeps the case's own smoothSolver; any other solver
+  named there runs as brae's PBiCGStab to the entry's tolerance, relTol and maxIter, with a NOTICE [approximated].
 - The source mirrors OpenFOAM's own tree (`src/OpenFOAM`, `src/finiteVolume`, `src/TurbulenceModels`, ...), so each
   ported class sits where OpenFOAM keeps it. A solver ported on this layout keeps a host (`_cpp`) reference beside
   its CUDA arm; the two share the case reader, the loop and the writer.

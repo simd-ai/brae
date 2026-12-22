@@ -1,0 +1,31 @@
+# Magnitude ceilings for the known-red rhoCentralFoam gates' registered open checks (tests/data/rho_central_open_checks.tsv,
+# counted by tests/data/rho_central_known_red.tsv). tools/known_red_check.py holds every registered FAIL line to the
+# ceiling row of its gate and registry glob whose sub-glob matches the message first: a registered check that gets
+# WORSE than its ceiling fails the check, as a new FAIL does. A message the checker cannot read fails too.
+# Rule (the user's decision of 2026-12-18): a ceiling is 2x the larger of the two uncached measurements -- the GB10's
+# nightly of 2026-12-12 (GCC 13.3, sm_121) and the GH200's of 2026-12-17 (GCC 14.3, sm_90), identical but for the
+# two rows noted -- and a field-time count may not grow. Where OpenFOAM's own one-ulp figure was measured and is
+# tighter than 2x but not below brae's figure, it is the ceiling instead (plate_sst).
+# Columns, tab-separated: gate, registry glob, sub-glob (on the FAIL message), kind, limits, lines (FAIL lines this
+# row accounts for in the registered state), example (a measured FAIL message, verbatim), note.
+#   kind fields    ratio=<max value/bound over the line's field-times>,count=<max field-times>
+#   kind courant   ratio=<max value/bound>
+#   kind timestep  steps=<max |steps - OpenFOAM's|>,same=<min steps with deltaT the same>,worst=<max deltaT difference>
+#   kind solves    differ=<max solves whose iteration count differs from OpenFOAM's>
+rho_central_restart_vs_openfoam	restart wedge17_0.06o (CUDA): fields above the bound at*	restart wedge17_0.06o (CUDA)*	fields	ratio=4.01,count=3	1	restart wedge17_0.06o (CUDA): fields above the bound at 0.12:U(5.939e-10>2.963e-10) 0.12:p(3.399e-10>2.284e-10) 0.12:rho(6.181e-10>3.437e-10)	measured 2.004 (U), 3 field-times, both machines
+rho_central_riemann_vs_openfoam	strong_* (*): fields above the bound at*	strong_vanAlbada (*	fields	ratio=3.40,count=4	2	strong_vanAlbada (CUDA): fields above the bound at 0.03:U(7.718e-12>4.534e-12) 0.03:p(5.666e-12>3.459e-12) 0.03:T(1.719e-12>1.021e-12) 0.03:rho(1.062e-12>8.044e-13)	measured 1.702 (U), 4 field-times, CUDA and host
+rho_central_riemann_vs_openfoam	strong_* (*): fields above the bound at*	strong_Minmod (*	fields	ratio=27.73,count=2	2	strong_Minmod (CUDA): fields above the bound at 0.03:p(2.158e-13>1.853e-13) 0.03:rho(1.109e-12>8.000e-14)	measured 13.86 (rho against the 8e-14 floor), 2 field-times
+rho_central_riemann_vs_openfoam	strong_* (*): fields above the bound at*	strong_MUSCL (*	fields	ratio=7.41,count=1	2	strong_MUSCL (CUDA): fields above the bound at 0.03:rho(1.577e-12>4.259e-13)	measured 3.703 (rho), 1 field-time
+rho_central_riemann_vs_openfoam	strong_* (*): fields above the bound at*	strong_SuperBee (*	fields	ratio=3.11,count=2	2	strong_SuperBee (CUDA): fields above the bound at 0.03:U(4.621e-13>4.262e-13) 0.03:rho(1.143e-12>7.355e-13)	measured 1.554 (rho), 2 field-times
+rho_central_riemann_vs_openfoam	strong_* (*): fields above the bound at*	strong_limitedLinear_1 (*	fields	ratio=14.60,count=4	2	strong_limitedLinear_1 (CUDA): fields above the bound at 0.03:U(1.961e-12>4.447e-13) 0.03:p(1.207e-12>3.558e-13) 0.03:T(4.318e-13>1.586e-13) 0.03:rho(1.072e-12>1.468e-13)	measured 7.302 (rho), 4 field-times
+rho_central_riemann_vs_openfoam	strong_* (*): fields above the bound at*	strong_vanAlbada_T (*	fields	ratio=33.61,count=6	2	strong_vanAlbada_T (CUDA): fields above the bound at 0.03:U(2.486e-12>4.064e-13) 0.03:p(1.882e-12>1.120e-13) 0.03:T(5.423e-13>8.000e-14) 0.03:rho(1.582e-12>2.025e-13) 0.06:rho(7.380e-12>4.882e-12) 0.12:rho(2.644e-11>1.647e-11)	measured 16.80 (p), 6 field-times
+rho_central_riemann_vs_openfoam	lax_SuperBee (*): * steps against *	lax_SuperBee (*	timestep	steps=0,same=1117,worst=2.92e-02	1	lax_SuperBee (CUDA): 1891 steps against 1891; names 1734; deltaT same 1619 (worst 1.459e-02 at 1827)	measured same 1619, worst 1.459e-02; the floor is OpenFOAM against itself one ulp apart (parts at 1117; 2-way 1582, 4-way 1396)
+rho_central_riemann_vs_openfoam	ob_MUSCL (*): * steps against *	ob_MUSCL (*	timestep	steps=0,same=738,worst=2.72e-02	1	ob_MUSCL (CUDA): 3252 steps against 3252; names 1609; deltaT same 1476 (worst 1.359e-02 at 2532)	measured same 1476, worst 1.359e-02
+rho_central_riemann_vs_openfoam	ob_SuperBee (*): * steps against *	ob_SuperBee (*	timestep	steps=2,same=392,worst=1.09e-01	2	ob_SuperBee (CUDA): 3289 steps against 3288; names 796; deltaT same 785 (worst 4.725e-02 at 3015)	measured: CUDA same 785 worst 4.725e-02; host same 788 / 785 worst 4.378e-02 / 5.442e-02 (GB10 / GH200); steps 1 apart
+rho_central_nozzle_vs_openfoam	ladenburg_long (CUDA): max Courant number *	ladenburg_long (CUDA)*	courant	ratio=14.05	1	ladenburg_long (CUDA): max Courant number 4.709e-11 at step 36355, above 6.701e-12	measured 7.027
+rho_central_nozzle_vs_openfoam	ladenburg_long (CUDA): fields above the bound at*	ladenburg_long (CUDA)*	fields	ratio=11.69,count=2	1	ladenburg_long (CUDA): fields above the bound at 8e-05:U(1.344e-11>6.721e-12) 0.0001:U(6.180e-11>1.057e-11)	measured 5.847 (U), 2 field-times
+rho_central_nozzle_vs_openfoam	reservoir_visc (CUDA): iteration counts differ from solve *	reservoir_visc (CUDA)*	solves	differ=2	1	reservoir_visc (CUDA): iteration counts differ from solve 5570 (9277 of 9278 the same)	measured 1 of 9278
+rho_central_turb_vs_openfoam	plate_sst (CUDA): iteration counts differ from solve *	plate_sst (CUDA)*	solves	differ=689	1	plate_sst (CUDA): iteration counts differ from solve 35 (107327 of 107925 the same)	measured 598 (GH200) / 495 (GB10) of 107925; the ceiling is OpenFOAM against itself one ulp apart (689), tighter than 2x
+rho_central_turb_vs_openfoam	plate_lts (CUDA): iteration counts differ from solve *	plate_lts (CUDA)*	solves	differ=2	1	plate_lts (CUDA): iteration counts differ from solve 290 (7499 of 7500 the same)	measured 1 of 7500
+rho_central_moving_vs_openfoam	mc_tight (CUDA): iteration counts differ from solve *	mc_tight (CUDA)*	solves	differ=2	1	mc_tight (CUDA): iteration counts differ from solve 1 (43264 of 43265 the same)	measured 1 of 43265
+rho_central_3d_vs_openfoam	duct_tp (CUDA): iteration counts differ from solve *	duct_tp (CUDA)*	solves	differ=2	1	duct_tp (CUDA): iteration counts differ from solve 76 (5619 of 5620 the same)	measured 1 of 5620

@@ -574,6 +574,48 @@ inline void readLinearSolverControls(
                   ctl.tolP, ctl.relTolP, ctl.maxIterP, ctl.minIterP);
         readFinal("UFinal", ctl.UFinalMissing, ctl.tolUFinal, ctl.relTolUFinal, ctl.maxIterUFinal, ctl.minIterUFinal,
                   ctl.tolU, ctl.relTolU, ctl.maxIterU, ctl.minIterU);
+        // The Maxwell model's sigma (read whenever the case has the entry; only correctMaxwell takes it)
+        if (solvers && solvers->subDict("sigma"))
+        {
+            ctl.tolSigma = solverTol("sigma", kOpenFoamDefaultTolerance);
+            ctl.relTolSigma = solverRelTol("sigma");
+            ctl.maxIterSigma = solverMaxIter("sigma", 1000);
+            ctl.minIterSigma = solverMinIter("sigma", 0);
+            readFinal("sigmaFinal", ctl.sigmaFinalMissing, ctl.tolSigmaFinal, ctl.relTolSigmaFinal,
+                      ctl.maxIterSigmaFinal, ctl.minIterSigmaFinal,
+                      ctl.tolSigma, ctl.relTolSigma, ctl.maxIterSigma, ctl.minIterSigma);
+            // ...and its solver: a smoothSolver with a GaussSeidel-family smoother runs that smoother (OpenFOAM's
+            // order, device_sym_gauss_seidel.cuh) with the entry's nSweeps, each component on its own as
+            // fvMatrix<symmTensor>::solveSegregated does; sigmaFinal's own on PIMPLE's final iteration. Anything else
+            // is solved by the scalar-transport BiCGStab, and said.
+            ctl.gsSigma = useSymGS("sigma");
+            ctl.gsSigmaSym = gsIsSymmetric("sigma");
+            ctl.nSweepsSigma = solverNSweeps("sigma", 1);
+            const bool finalFound = solvers->subDict("sigmaFinal") != nullptr;
+            const std::string finalName = finalFound ? "sigmaFinal" : "sigma";
+            ctl.gsSigmaFinal = useSymGS(finalName);
+            ctl.gsSigmaSymFinal = gsIsSymmetric(finalName);
+            ctl.nSweepsSigmaFinal = solverNSweeps(finalName, 1);
+            std::vector<std::string> sigmaEntries{"sigma"};
+            if (finalFound)
+            {
+                sigmaEntries.push_back("sigmaFinal");
+            }
+            for (const std::string& f : sigmaEntries)
+            {
+                const FoamDict* ss = solvers->subDict(f);
+                const std::string want = ss->wordOr("solver", "");
+                if (!useSymGS(f) && want != "PBiCGStab")
+                {
+                    noticeApproximated("solvers/" + f + " solver",
+                                       "case asks '" + want
+                                           + (ss->wordOr("smoother", "").empty() ? std::string()
+                                                                                 : "(" + ss->wordOr("smoother", "") + ")")
+                                           + "', brae solves each sigma component with its scalar-transport BiCGStab, "
+                                             "stopped by the entry's tolerance, relTol, maxIter and minIter");
+                }
+            }
+        }
     }
     if (!heName.empty())
     {
@@ -919,10 +961,13 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
         ctl.relaxPEqn = pEqn.factor;
     }
     const FoamDict* fld = rf ? rf->subDict("fields") : nullptr;
-    // OF accepts BOTH the modern nested {equations{} fields{}} and the legacy FLAT {p ..; U ..;} form. Fall
-    // back to the flat keys when a sub-dict is absent, so a legacy case isn't silently left un-relaxed
-    // (all factors 1.0 -> the steady SIMPLE loop typically diverges).
-    const FoamDict* eqSrc  = eqs ? eqs : rf;
+    // OF accepts BOTH the modern nested {equations{} fields{}} and the legacy FLAT {p ..; U ..;} form, the flat one
+    // only when NEITHER sub-dictionary is there: either switches the compatibility branch off, and a kind without its
+    // sub-dictionary then has no entries at all (solution.C:62-104). So `fields { p 0.3; }` beside a flat `U 0.7;`
+    // leaves U unrelaxed; the flat entries were read here as U's factor before. CONTROL
+    // BRAE_CONTROL_RELAX_FLAT_BESIDE_FIELDS=1: the flat entries read beside fields{}, as before
+    static const bool flatBesideFields = std::getenv("BRAE_CONTROL_RELAX_FLAT_BESIDE_FIELDS") != nullptr;
+    const FoamDict* eqSrc  = eqs ? eqs : ((fld && !flatBesideFields) ? nullptr : rf);
     const FoamDict* fldSrc = fld ? fld : rf;
 
     const char* kName    = ctl.sa ? "nuTilda" : "k";              // SA: relaxK carries the nuTilda relax
@@ -993,21 +1038,53 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
         ctl.relaxPFinal = fieldRelaxation(fvSolution, "pFinal").factor;
     }
 
-    // A relaxation factor <= 0 divides by zero in the diagonal-relaxation kernel (Inf diag -> NaN). OF's
-    // fvMatrix::relax skips relaxation for alpha <= 0; match that (treat as 1.0 = no under-relaxation) + warn.
-    auto fixRelax = [](scalar& a, const char* nm)
+    // An EQUATION factor <= 0: fvMatrix::relax(alpha) returns at once (fvMatrix.C:1102-1107), so the equation is solved
+    // as assembled, which is not relax(1): its diagonal-dominance step moves the matrix where a boundary's coefficients
+    // differ by component, a slip wall's (fvMatrix.C:1143-1149, :1225-1240). Such an equation is marked unrelaxed; its
+    // factor is set to 1 only so that nothing divides by it. Before, the factor became 1 and the equation was still
+    // relaxed, under a warning that said otherwise. CONTROL BRAE_CONTROL_RELAX_NONPOSITIVE_AS_ONE=1: relaxed with 1, as
+    // before
+    static const bool nonPositiveAsOne = std::getenv("BRAE_CONTROL_RELAX_NONPOSITIVE_AS_ONE") != nullptr;
+    auto fixEquationRelax = [](scalar& a, bool& relaxed, const std::string& nm)
+    {
+        if (relaxed && a <= 0.0)
+        {
+            std::fprintf(stderr,
+                         "brae NOTICE: relaxationFactors %s = %g <= 0: the equation is solved unrelaxed, as OpenFOAM's "
+                         "fvMatrix::relax does (fvMatrix.C:1102-1107)\n",
+                         nm.c_str(),
+                         (double)a);
+            a = 1.0;
+            relaxed = nonPositiveAsOne;
+        }
+    };
+    fixEquationRelax(ctl.relaxU, ctl.relaxEquationU, "U");
+    fixEquationRelax(ctl.relaxK, ctl.relaxEquationK, kName);
+    fixEquationRelax(ctl.relaxEps, ctl.relaxEquationEps, sName);
+    fixEquationRelax(ctl.relaxUFinal, ctl.relaxEquationUFinal, "UFinal");
+    fixEquationRelax(ctl.relaxKFinal, ctl.relaxEquationKFinal, kName + std::string("Final"));
+    fixEquationRelax(ctl.relaxEpsFinal, ctl.relaxEquationEpsFinal, sName + "Final");
+    // a factor read where no equation names one (the fallback 1 above) still divides nothing
+    auto fixRelax = [](scalar& a)
     {
         if (a <= 0.0)
         {
-            std::fprintf(stderr,
-                "brae WARNING: relaxationFactors %s = %g <= 0; using 1.0 (no under-relaxation)\n", nm, (double)a);
             a = 1.0;
         }
     };
-    fixRelax(ctl.relaxU, "U");
-    fixRelax(ctl.relaxK, kName);
-    fixRelax(ctl.relaxEps, sName.c_str());
-    fixRelax(ctl.relaxP, "p");
+    fixRelax(ctl.relaxU);
+    fixRelax(ctl.relaxK);
+    fixRelax(ctl.relaxEps);
+    // the p FIELD's factor is a blend, p = p_prev + alpha (p - p_prev) (GeometricField.C:1089-1095), which OpenFOAM
+    // applies for any alpha: at 0 p stays at its previous iterate. brae took 1 for a factor <= 0, without a word; such a
+    // case is refused by name instead
+    if (ctl.relaxP <= 0.0)
+    {
+        throw std::runtime_error("brae: fvSolution relaxationFactors gives the p field a factor "
+                                 + std::to_string(ctl.relaxP) + " <= 0; OpenFOAM's p.relax() then blends p_prev + "
+                                 "alpha (p - p_prev) with it (GeometricField.C:1089-1095), which leaves p at its "
+                                 "previous iterate or past it. brae does not run that; refused.");
+    }
     // whether p.relax() runs at all, whatever its factor (DeviceSimpleControls::relaxFieldPNamed): p or pFinal by name or
     // regex, or the fields sub-dictionary's `default` (solution.C:337-376; the flat form copies p-prefixed keys only), by
     // the one lookup every relaxation reader uses

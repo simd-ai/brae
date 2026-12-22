@@ -77,3 +77,12 @@ add_test(NAME bc_row_atmBoundaryLayerInlet_entries
                  ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/abl_inlet_entries.py)
 set_tests_properties(bc_row_atmBoundaryLayerInlet_entries PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                      LABELS "default-path;bc-row")
+
+# writeControl timeStep on runTime.timeIndex() at a restart (tests/bc_rows/write_index_restart.py): the start's
+# uniform/time index (Time.C:302-307) plus the iterations run, which `!(timeIndex_ % writeInterval_)` tests
+# (Time.C:1111-1112), on simpleFoam's and rhoSimpleFoam's default paths
+add_test(NAME bc_row_write_index_restart
+         COMMAND ${BRAE_DEFAULT_PATH_RUN} BRAE_BIN=$<TARGET_FILE:brae>
+                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/bc_rows/write_index_restart.py)
+set_tests_properties(bc_row_write_index_restart PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                     LABELS "default-path;bc-row")

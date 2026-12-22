@@ -136,6 +136,9 @@ private:
         std::shared_ptr<mapped::SampleInterpolation> interp;
         DeviceBuffer<label> stencilCells;
         DeviceBuffer<label> stencilFaces;
+        // where its stencil cells and faces start in the pass's point snapshot (pointSampled)
+        std::size_t snapCellAt = 0;
+        std::size_t snapFaceAt = 0;
         // nearestPatchFace: the sampled faces (flat boundary indices) and their cells; nbrLater: the sampled patch is
         // this one or comes after it, so at :232 its value is the step before's
         DeviceBuffer<label> nbrFaces;
@@ -169,11 +172,11 @@ private:
         std::vector<label> outletStart;
         std::vector<label> outletCount;
         std::vector<std::vector<scalar>> outletMagSf;
-        std::vector<scalar> fraction;
-        std::vector<vector> shift;
-        // each outlet's timeDelay and its history's key in outletMapHistories
-        std::vector<scalar> timeDelay;
+        // each outlet's Function1s (offset, fraction, timeDelay) and its history's key in outletMapHistories
+        std::vector<OutletMappedUniformInletPatchField::Outlet> outlet;
         std::vector<std::string> historyKey;
+        // the patch's uniformValue, null when absent
+        std::shared_ptr<const Function1Of<vector>> uniformValue;
         std::vector<char> outletLater;
         std::vector<DeviceBuffer<label>> outletCells;
         // timeVaryingMappedFixedValue: the patch field (PatchFields outlives the arm), its table or its one mapping
@@ -193,6 +196,17 @@ private:
     };
 
     std::vector<UPatch> u_;
+    // THE PASS'S POINT FIELD: every point-scheme sampler's stencil values as they stood at the pass's first point-scheme
+    // update, in one list (pointSampled); updateU starts a pass
+    DeviceBuffer<label> pointSnapCells_;
+    DeviceBuffer<label> pointSnapFaces_;
+    std::vector<vector> pointSnapCv_;
+    std::vector<vector> pointSnapFv_;
+    int  pointSamplers_ = -1;
+    bool pointSnapValid_ = false;
+    std::vector<vector> pointSampled(
+        const DeviceFields& F,
+        UPatch& e);
     std::vector<TPatch> t_;
     DeviceBuffer<label> heatFaces_;
     std::vector<Span> mixedSpans_;

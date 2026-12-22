@@ -148,8 +148,9 @@ struct SolveControls
     // COLOUR order through deviceColourGaussSeidelFused with one component over `colouring` -- the
     // momentum engine, the same stop rule, a different iterate after n sweeps, which the driver
     // announces per field. Off, or with no colouring, the sweep is OpenFOAM's own index order
-    // (deviceSymGaussSeidel: the CPU smoother by default, the level-scheduled device loop under
-    // BRAE_GS_HOST_SMOOTHER=0).
+    // (deviceSymGaussSeidel: the level-scheduled device loop on a mesh of enough cells a level, the CPU
+    // smoother on a narrower one, for a coupled pair or under BRAE_GS_HOST_SMOOTHER=1; the path rule in
+    // device_amg_gauss_seidel.cu).
     bool   gsColour = false;
     const DeviceCellColouring* colouring = nullptr;
 };

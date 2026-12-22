@@ -48,6 +48,10 @@
 using namespace brae;
 
 static int failures = 0;
+// The rhoBox mesh arms 8 and 9 read: argv[1] when given (CMake passes the source tree's validation/rhoBox, so a build
+// directory anywhere finds it), else validation/rhoBox from the working directory or its parent. A build tree that is
+// not beside its source (a shipped tree's build) failed both arms on "mesh reachable" before.
+static std::string rhoBoxRoot = "";
 
 static void check(const std::string& what, bool ok)
 {
@@ -78,8 +82,14 @@ static Result run(scalar massIn, scalar fixedOut, scalar adjOut, scalar internal
     return r;
 }
 
-int main()
+int main(
+    int argc,
+    char** argv)
 {
+    if (argc > 1)
+    {
+        rhoBoxRoot = argv[1];
+    }
     std::printf("deviceAdjustPhi: OpenFOAM's two guards (adjustPhi.C:90-119)\n");
 
     // ---- 1. THE ORDINARY CASE still behaves, and is the negative control for everything below. ----
@@ -190,8 +200,8 @@ int main()
     // every flux is hand-set, so the arithmetic is the same exact straddle as arm 7.
     std::printf("  8. the host twin normalises the same way\n");
     {
-        std::string root = "validation/rhoBox";
-        if (!std::ifstream(root + "/constant/polyMesh/boundary").good()) root = "../" + root;
+        std::string root = rhoBoxRoot.empty() ? std::string("validation/rhoBox") : rhoBoxRoot;
+        if (rhoBoxRoot.empty() && !std::ifstream(root + "/constant/polyMesh/boundary").good()) root = "../" + root;
         if (!std::ifstream(root + "/constant/polyMesh/boundary").good())
         {
             check("validation/rhoBox mesh reachable for the host arm", false);
@@ -246,8 +256,8 @@ int main()
     // did not stop where OpenFOAM does. Same mesh, same hand-set fluxes as arm 8.
     std::printf("  9. interFoam's host copy normalises the same way, and stops in OpenFOAM's words\n");
     {
-        std::string root = "validation/rhoBox";
-        if (!std::ifstream(root + "/constant/polyMesh/boundary").good()) root = "../" + root;
+        std::string root = rhoBoxRoot.empty() ? std::string("validation/rhoBox") : rhoBoxRoot;
+        if (rhoBoxRoot.empty() && !std::ifstream(root + "/constant/polyMesh/boundary").good()) root = "../" + root;
         if (!std::ifstream(root + "/constant/polyMesh/boundary").good())
         {
             check("validation/rhoBox mesh reachable for the interFoam arm", false);

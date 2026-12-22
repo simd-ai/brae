@@ -44,6 +44,10 @@ struct VelocityComponentLaplacianMotion
     std::string fieldName;              // pointMotionUx / ...Uy / ...Uz
     // velocityLaplacian: the vector form, every component (pointMotionU), run by the shared port alone
     bool   vectorForm = false;
+    // sixDoFRigidBodyMotion or displacementLaplacian: a displacement solver (pointDisplacement, from points0), run by
+    // the shared ports alone; `solver` names which
+    bool   displacementForm = false;
+    std::string solver;
 };
 
 // constant/dynamicMeshDict for this solver. Returns active=false when the dict names another solver,
@@ -60,6 +64,16 @@ inline VelocityComponentLaplacianMotion readVelocityComponentLaplacian(const Foa
         mm.active = true;
         mm.vectorForm = true;
         mm.fieldName = "pointMotionU";
+        mm.solver = solver;
+        return mm;
+    }
+    // the displacement solvers: displacementMotionSolver reads pointDisplacement MUST_READ (displacementMotionSolver.C:50-61)
+    if (solver == "sixDoFRigidBodyMotion" || solver == "displacementLaplacian")
+    {
+        mm.active = true;
+        mm.displacementForm = true;
+        mm.fieldName = "pointDisplacement";
+        mm.solver = solver;
         return mm;
     }
     if (solver != "velocityComponentLaplacian") return mm;

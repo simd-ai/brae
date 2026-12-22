@@ -1125,10 +1125,11 @@ InterFields buildInterFields(const std::string&          caseDir,
     const label nC = m.nCells();
 
     // THIS SOLVER HONOURS Cmu/kappa/E PER PATCH on both closures -- kEpsilon has since its port
-    // (kEpsilon_cpp.cu:443, :912) and kOmegaSST does now -- so the reader must not announce those entries
+    // (kEpsilon_cpp.cu:443, :912) and kOmegaSST does -- so the reader must not announce those entries
     // as unhonoured. The flag was set by rhoSimpleFoam alone, so every interFoam case printed a notice
-    // saying brae applies a model-wide value where it does not. A patch `beta1` IS still model-wide on
-    // the DEVICE arm, and that is a refusal there rather than a notice here.
+    // saying brae applies a model-wide value where it does not. The device arm's omega kernel took the
+    // model's Cmu, kappa, E and beta1 on every wall while this flag said otherwise; it reads each wall
+    // face's own now (device_inter_turbulence.cu, deviceWallOmegaG0), see tests/bc_rows/rows_wfcoeff.py.
     brae::perPatchWallCoeffsHonoured() = true;
 
     // --- the dictionaries ---------------------------------------------------------------------
@@ -1505,7 +1506,8 @@ InterFields buildInterFields(const std::string&          caseDir,
         // ...and an adaptive mesh's OWN motion, when its `solvers` list names one: the refinement is
         // InterAmr's below, the motion this object's, and the driver runs the change and then the move
         f.dynamicMesh = adaptive ? DynamicMotionSolverFvMesh::NewForRefine(caseDir, startDir)
-                                 : DynamicMotionSolverFvMesh::New(caseDir, startDir);
+                                 : DynamicMotionSolverFvMesh::New(caseDir, startDir, /*velocitySolvers=*/false,
+                                                                  /*gravityRegistered=*/true);
         // ...AND THE ADAPTIVE MESH ITSELF, BUILT HERE AND NOWHERE ELSE. It used to be built by the HOST
         // driver, which is why the device arm ran an adaptive case with no InterAmr at all: its branch
         // asks `f.amr && f.amr->active`, and a null pointer answered no. MEASURED on
@@ -1900,6 +1902,12 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(alphaData, f.alphaName, "interFoam", /*codedMaintained=*/false,
                           /*fluxVelocityMaintained=*/false, /*fanMaintained=*/false, /*fixedMeanMaintained=*/true);
     refuseFrozenExpressionBC(alphaData, f.alphaName, "interFoam");
+    // `useImplicit true` (refuseUseImplicit): alpha is a solved matrix only in the MULESCorr pre-solve
+    // (VoF/alphaEqn.H:99-122, alpha1Eqn.solve()); the explicit MULES solve builds none. MEASURED (Arrhenius 6892426):
+    // variableHeightFlowRate on the inlet with it stopped OpenFOAM's interFoam under MULESCorr yes, "Not implemented"
+    refuseUseImplicit(alphaData, f.alphaName, "interFoam", nullptr,
+                      f.alphaCtl.MULESCorr ? nullptr
+                                           : "with MULESCorr off interFoam solves no matrix of alpha (VoF/alphaEqn.H:99)");
     // the synthetic-turbulence inlets on U: both loops draw them once a time index at UEqn's assembly
     // (TurbulentInletDraws, turbulent_inlet_draws_cpp.cuh)
     // advective and acousticWaveTransmissive ARE maintained on U: the device loop's U hook rebuilds them where OpenFOAM's
@@ -1910,6 +1918,11 @@ InterFields buildInterFields(const std::string&          caseDir,
     refuseFrozenPerStepBC(UData, "U", "interFoam", /*codedMaintained=*/true, /*fluxVelocityMaintained=*/true,
                           /*fanMaintained=*/false, /*fixedMeanMaintained=*/false, /*mappedMaintained=*/true,
                           /*advectiveMaintained=*/true, /*turbulentInletMaintained=*/true);
+    // `useImplicit true` on U stops OpenFOAM only where U is solved, `if (pimple.momentumPredictor())` (UEqn.H:16-31).
+    // MEASURED (Arrhenius 6892426): freestream on U with it, momentumPredictor no: 0 from OpenFOAM without it
+    refuseUseImplicit(UData, "U", "interFoam", nullptr,
+                      f.momentumPredictorOn ? nullptr
+                                            : "with momentumPredictor off interFoam solves no matrix of U (UEqn.H:16-31)");
     // the samplers are resolved once, on the mesh as read (InterMappedU's constructor); mappedPatchBase re-resolves its map
     // when the mesh moves or changes (mappedPatchBase::map()), which is not ported
     for (const auto& b : UData.boundary)
@@ -2067,6 +2080,9 @@ InterFields buildInterFields(const std::string&          caseDir,
                           /*fanMaintained=*/true);
     refuseFreestreamPressureUName(prghData, startDir + "/p_rgh");
     refuseFrozenExpressionBC(prghData, "p_rgh", "interFoam");
+    // ...and `useImplicit true` on p_rgh, the pressure equation's solved field (pEqn.H:50). MEASURED (Arrhenius
+    // 6892426): prghPressure on the outlet with it stopped OpenFOAM's interFoam, "Not implemented" (polyPatch.H:352)
+    refuseUseImplicit(prghData, "p_rgh", "interFoam");
     {
         // rotatingTotalPressure's rotation on p_rgh is carried by both loops' totalPressure update (the patch object's
         // updateFromPatchVelocity, at the time setPressureFamilyTime gives it), so the factory is told this driver builds it
@@ -2373,6 +2389,20 @@ InterFields buildInterFields(const std::string&          caseDir,
     // reaching the closure either way. The measurement refuted the fix, not the cause.
     // fvSolution's cache block, before validate(): kOmegaSST's validate is the first to form grad(U)
     f.gradUCache.on = readCacheGradU(caseDir, fvSolution);
+    // ...and a swirlFanVelocity's `jump` on U handed from the owner to the other side before it: validate's grad(U)
+    // reads both halves' jump (fixedJumpFvPatchField::jump() on the other side is the owner's, at any time), and at a
+    // restart the file's jump is not zero
+    for (std::size_t pi = 0; pi < patches.size(); ++pi)
+    {
+        if (!patches[pi].coupled || !patches[pi].owner)
+        {
+            continue;
+        }
+        if (const std::vector<vector>* j = f.U.boundary[pi]->coupledJump())
+        {
+            f.U.boundary[static_cast<std::size_t>(patches[pi].nbrPatch)]->setOwnerJump(*j);
+        }
+    }
     validateInterTurbulence(f.turbulence, f.U, f.nu, f.nuBnd, f.phi, m, g, patches, f.gradUCache);
 
     // createMRF.H -> IOMRFZoneList (READ_IF_PRESENT); a zone is active unless it says otherwise

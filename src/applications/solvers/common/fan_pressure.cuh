@@ -14,6 +14,7 @@
 // only, so the file form is read here instead -- this runs in the DRIVER, which knows the case directory
 // and can expand `<constant>`; the field parser does not and must not need to.
 #include "foam_dict.cuh"
+#include "function1_new.cuh"   // rpm and dm in every Function1 form (function1New)
 #include "fv_patch.cuh"
 #include "device_simple_foam.cuh"
 #include <fstream>
@@ -78,22 +79,32 @@ inline std::vector<std::pair<scalar, scalar>> parseFanTableTokens(const std::vec
 }
 
 // A fan's Function1<scalar> of time from its patch dictionary (Function1<scalar>::New, Function1New.C): a bare value,
-// `constant <v>`, an inline `table [N]((x y) ...)` or `polynomial [N]((c e) ...)`; required (no default). Any other form
-// (a dictionary, a file, another type) is refused by name. `tokens` keeps the entry as read, for the writer
+// `constant <v>`, an inline `table [N]((x y) ...)` or `polynomial [N]((c e) ...)` read here as before; every other form
+// (a dictionary entry, `<key> <type>;` with its <key>Coeffs, a table's file forms, a sine, a ramp, ...) by the shared
+// parser (function1New) as Function1New.C:36-150 selects it; required (no default). `tokens` keeps the entry as read
 inline Function1 readFanFunction1(
     const FoamDict& b,
     const std::string& key,
     const std::string& who,
-    std::vector<std::string>& tokens)
+    std::vector<std::string>& tokens,
+    const std::string& caseDir)
 {
     const std::vector<std::string>* v = b.find(key);
+    const bool dictEntry = (!v || v->empty()) && b.subDict(key);
+    const bool typeWord = v && v->size() == 1 && function1Detail::isWordToken(v->front());
+    if (dictEntry || typeWord)
+    {
+        Function1Context ctx;
+        ctx.who = who;
+        ctx.caseDir = caseDir;
+        if (v)
+        {
+            tokens = *v;
+        }
+        return Function1::general(function1New<scalar>(key, b, ctx, true));
+    }
     if (!v || v->empty())
     {
-        if (b.subDict(key))
-        {
-            throw std::runtime_error(who + "`" + key + "` is a dictionary; brae reads a Function1 of time as `constant "
-                                     "<v>`, a bare value, an inline table or a polynomial.");
-        }
         throw std::runtime_error(who + "Required entry '" + key + "' missing (Function1<scalar>::New).");
     }
     tokens = *v;
@@ -190,8 +201,8 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
             if (nonDimensional)
             {
                 const std::string who = "brae: fanPressure on patch " + fp.name + " (nonDimensional): ";
-                e.nd.rpm = readFanFunction1(*b, "rpm", who, e.rpmTokens);
-                e.nd.dm = readFanFunction1(*b, "dm", who, e.dmTokens);
+                e.nd.rpm = readFanFunction1(*b, "rpm", who, e.rpmTokens, caseDir);
+                e.nd.dm = readFanFunction1(*b, "dm", who, e.dmTokens, caseDir);
             }
             // The curve as cases write it, `fanCurve { type table; file ...; }`, or as OpenFOAM writes it
             // (Function1::writeData): `fanCurve table;` + `fanCurveCoeffs { file ...; }` -- what a restart from

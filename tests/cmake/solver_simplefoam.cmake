@@ -41,7 +41,7 @@ endforeach()
 add_executable(test_adjust_phi_guards ${PROJECT_SOURCE_DIR}/tests/test_adjust_phi_guards.cu)
 target_include_directories(test_adjust_phi_guards PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_adjust_phi_guards PRIVATE brae_core)
-add_test(NAME adjust_phi_guards COMMAND test_adjust_phi_guards)
+add_test(NAME adjust_phi_guards COMMAND test_adjust_phi_guards ${PROJECT_SOURCE_DIR}/validation/rhoBox)
 
 add_executable(test_powerlaw_dict_guards ${PROJECT_SOURCE_DIR}/tests/test_powerlaw_dict_guards.cu)
 target_include_directories(test_powerlaw_dict_guards PRIVATE ${BRAE_HEADER_DIRS})
@@ -54,6 +54,20 @@ target_link_libraries(test_frozen_bc_guard PRIVATE brae_core)
 add_test(NAME frozen_bc_guard COMMAND test_frozen_bc_guard)
 add_test(NAME frozen_bc_refusals COMMAND ${PROJECT_SOURCE_DIR}/tests/frozen_bc_refusals.sh)
 set_tests_properties(frozen_bc_refusals PROPERTIES SKIP_RETURN_CODE 77)
+# settings OpenFOAM acts on that a path ran past silently, now refused by name where it does not carry them: simpleFoam's
+# moving mesh and p field factor <= 0, simpleFoamV2's turbulence relaxation lookup, the rhoSimpleFoam mirror's
+# useImplicit and limitTemperatureCoeffs; each with a negative control
+add_test(NAME silent_path_refusals COMMAND ${PROJECT_SOURCE_DIR}/tests/silent_path_refusals.sh)
+set_tests_properties(silent_path_refusals PROPERTIES SKIP_RETURN_CODE 77)
+# DeviceSimpleSolver's drivers: gradient entries it does not compute as written (grad(U), grad(p), the gradient
+# div(phi,U)'s LUST names), div(phi,U) limitedLinear and kOmegaSST's F3 and decayControl, refused by name on simpleFoam
+# and pimpleFoam; each with a control that the case without the setting runs
+add_test(NAME device_driver_scheme_refusals COMMAND ${PROJECT_SOURCE_DIR}/tests/device_driver_scheme_refusals.sh)
+set_tests_properties(device_driver_scheme_refusals PROPERTIES SKIP_RETURN_CODE 77)
+# grad(U)'s cellLimited coefficient through gradSchemes `default`, and kOmegaSSTLM's coefficients from
+# kOmegaSSTLMCoeffs: brae's arms in the relations OpenFOAM's show, byte for byte, with a control for each
+add_test(NAME simple_coeff_lookup_vs_openfoam COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_coeff_lookup_vs_openfoam.sh)
+set_tests_properties(simple_coeff_lookup_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
 # The default simpleFoam driver runs nSweeps 1 on U and the turbulence solves and symGaussSeidel on
 # nuTilda whatever the case names (kept by user decision 2026-10-15) -- and must SAY so: notices on
@@ -547,6 +561,18 @@ set_tests_properties(bound_weak_solver_stress PROPERTIES SKIP_RETURN_CODE 77 TIM
 add_test(NAME simple_linearupwind_turbulence_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/simple_linearupwind_turbulence_vs_openfoam.sh)
 set_tests_properties(simple_linearupwind_turbulence_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# linearUpwind on k, epsilon, omega and nuTilda honoured as the case names it (it ran as upwind under a WARNING): the stock
+# pitzDaily from cold on kEpsilon (into OpenFOAM's own blow-up at iteration 17), RNGkEpsilon, realizableKE and kOmegaSST,
+# named cellLimited and leastSquares gradients, a sheared mesh, a cyclic baffle, airFoil2D's nuTilda, within 1e-9 of
+# OpenFOAM at every written iteration; T3A's transition scalars (kOmegaSSTLM) within 5e-8, its closure's own floor; the
+# default path's colour sweeps; controls upwind, BRAE_CONTROL_SIMPLE_SCALAR_LU_AS_UPWIND=1 and
+# BRAE_CONTROL_LM_SCALARS_UPWIND=1 red; the gradients the closures do not compute refused by name,
+# BRAE_CONTROL_TURB_LU_GRAD_UNREFUSED=1 red.
+add_test(NAME simple_scalar_linearupwind_vs_openfoam
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/default_path_run.sh BRAE_BIN=$<TARGET_FILE:brae>
+                 python3 ${PROJECT_SOURCE_DIR}/tests/simple_scalar_linearupwind_vs_openfoam.py)
+set_tests_properties(simple_scalar_linearupwind_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400
+                     LABELS default-path)
 add_test(NAME motorbike_tight_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/motorbike_tight_vs_openfoam.sh)
 set_tests_properties(motorbike_tight_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600)
@@ -709,21 +735,18 @@ set_tests_properties(tutorial_turbulentflatplate_kepsilon PROPERTIES SKIP_RETURN
 
 # The two tutorials that had never been compared to OpenFOAM at all.
 #
-# motorBike is the big one -- 353700 cells from snappyHexMesh, kOmegaSST -- and the only tutorial here
-# whose OpenFOAM side runs IN PARALLEL (decomposePar, snappyHexMesh and simpleFoam on 6 processors, then
-# reconstructPar). Its ~5% on U is the LOOSEST agreement of any gated tutorial, and it is not a
-# convergence artefact: run both codes 5x longer, to 2500, and the comparison is the same (U 5.58e-02
-# against 5.00e-02, nut 9.56e-03 against 1.06e-02) while OpenFOAM's residual falls to 6.0e-05 and brae's
-# to 1.4e-04. That is why the steady-state threshold is passed as 3e-04 here -- the extra iterations move
-# the residual and not the answer -- and why the case is gated AS SHIPPED at its own endTime of 500.
-# OpenFOAM's run is also potentialFoam-initialised and brae's is not, which is in the bounds too.
+# motorBike is the big one -- 353,730 cells from snappyHexMesh, kOmegaSST. It was compared at iteration 500 of a cold
+# start against a parallel, potentialFoam-started OpenFOAM and labelled known-red, so it ran nowhere. The coarse
+# motorBike is not steady at 500 and the case's own choice of pressure solver moves it as far as brae differs, so the
+# gate is now a HOLD against serial OpenFOAM (tests/motorbike_hold_vs_openfoam.sh has the measurements): brae restarted
+# from OpenFOAM's state at 500 stays within 1.5x OpenFOAM's own pressure-solver multiplicity over 100 iterations, its
+# control red on every field; the cold start is reported, not bounded. 435 s on a GH200 (the mesh, serial OpenFOAM's 500
+# iterations and two 100-iteration holds), 84 s with them restored from the oracle cache; `motorbike` lets a tier leave
+# it out (ctest -LE motorbike). The user's decision of 2026-12-18.
 add_test(NAME tutorial_motorbike
-         COMMAND ${PROJECT_SOURCE_DIR}/tests/tutorial_vs_openfoam.sh
-                 motorBike U=8e-02,p=9e-02,k=1.7e-01,omega=1.0e-01,nut=2e-02 3e-04)
-# known-red (2026-11-08, the user's decision): on the coarse mesh the cold start's pressure solver picks one of two steady states
-# 9-10 % apart that both codes hold, OpenFOAM's GAMG one and brae's AMG-PCG the other (SIM-24, 2026-11-03), so the bounds are
-# not met and stay as they are. The GB10 CI leaves the label out (.github/workflows/gpu-test.yml); ctest -L known-red runs it
-set_tests_properties(tutorial_motorbike PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;known-red" TIMEOUT 5400)
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/motorbike_hold_vs_openfoam.sh)
+set_tests_properties(tutorial_motorbike PROPERTIES SKIP_RETURN_CODE 77 LABELS "slow;motorbike" TIMEOUT 3600
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae>")
 
 # pitzDailyExptInlet ships no Allrun at all (blockMesh + simpleFoam) and its residualControl is very loose
 # -- p 1e-2, U 1e-3. That looseness is most of the gap: at the case's own settings brae reads U 2.866e-02
@@ -869,6 +892,13 @@ target_include_directories(test_fvoptions_sources_key PRIVATE ${BRAE_HEADER_DIRS
 target_link_libraries(test_fvoptions_sources_key PRIVATE brae_core)
 add_test(NAME fvoptions_sources_key COMMAND test_fvoptions_sources_key)
 
+# meanVelocityForce's Ubar, fields and cell selection read as OpenFOAM's constructor reads them: a missing or short Ubar, a
+# cellZone not in the mesh, a missing selectionMode or fields, refused by name where brae dropped the source or took every cell
+add_executable(test_mvf_selection ${PROJECT_SOURCE_DIR}/tests/test_mvf_selection.cu)
+target_include_directories(test_mvf_selection PRIVATE ${BRAE_HEADER_DIRS} ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(test_mvf_selection PRIVATE brae_core)
+add_test(NAME mvf_selection COMMAND test_mvf_selection)
+
 # MRF increment M1: MRFZone frame flux + Coriolis source (serial)
 add_executable(test_mrf_zone ${PROJECT_SOURCE_DIR}/tests/test_mrf_zone.cu)
 target_include_directories(test_mrf_zone PRIVATE ${BRAE_HEADER_DIRS})
@@ -980,6 +1010,12 @@ set_tests_properties(simple_realizableke_nut_vs_openfoam PROPERTIES SKIP_RETURN_
 # restarts from those writes in both directions, on validation/pipeCyclicAMI.
 add_test(NAME simple_ami_write_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_ami_write_vs_openfoam.sh)
 set_tests_properties(simple_ami_write_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# meanVelocityForce's uniform/<name>Properties read at a restart and written at every write time by simpleFoam
+# (meanVelocityForce.C:49-73, 104-117): a periodic 2-D channel under SIMPLEC, from 0 and restarted from OpenFOAM's write;
+# control BRAE_CONTROL_MVF_GRADIENT_UNREAD.
+add_test(NAME simple_mvf_gradient_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/simple_mvf_gradient_vs_openfoam.sh)
+set_tests_properties(simple_mvf_gradient_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae>")
 
 # `useImplicit true` refused by name by the simpleFoam and pimpleFoam drivers (implicitAMI as shipped, pitzDaily with it on p),
 # and by rhoSimpleFoam's and rhoCentralFoam's but on turbulentTemperatureRadCoupledMixed, which they carry, and on a field

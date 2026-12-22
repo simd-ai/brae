@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# linearUpwind honoured on k, omega and epsilon (BRAE_SCALAR_LINEARUPWIND=1) on a 2-D case from cold, every iteration against real OpenFOAM.
-# The legacy driver runs these upwind by default, with a warning, because honoured they diverged on pitzDaily "coupled k-omega" (gpuSimpleFoam.cu). MEASURED: omega
+# linearUpwind honoured on k, omega and epsilon on a 2-D case from cold, every iteration against real OpenFOAM.
+# The legacy driver ran these upwind, with a warning, because honoured they diverged on pitzDaily "coupled k-omega"; it honours them now
+# (gpuSimpleFoam.cu, tests/simple_scalar_linearupwind_vs_openfoam.py). MEASURED: omega
 # 0.16% out in the outlet column and 23% out in one inlet cell after iteration 1 with U and p at 1e-13, 3.6% out by iteration 40 (job 4844884), and blow-ups to omega
 # 1e14 to 1e27 (jobs 4835375, 4845077). Neither is the scheme: linearUpwind's own numbers are exact once these two are.
 #   the average in Foam::bound counted a 2-D mesh's `empty` faces, whose patches have no faces in OpenFOAM: a bounded cell 816.4 against 1059.2. This is the blow-up: reverted
@@ -61,7 +62,7 @@ s = re.sub(r'functions\s*\{.*?\n\}', 'functions\n{\n}', s, flags=re.S)
 open(p, 'w').write(s)
 PYEOF
 }
-br() { local c=$1; shift; (cd "$c" && env BRAE_AMG_CACHE=0 BRAE_SIMPLE_CASE_SOLVER=1 BRAE_SCALAR_LINEARUPWIND=1 "$@" "$BRAE" -case . > log 2>&1 < /dev/null; echo $? > rc); }
+br() { local c=$1; shift; (cd "$c" && env BRAE_AMG_CACHE=0 BRAE_SIMPLE_CASE_SOLVER=1 "$@" "$BRAE" -case . > log 2>&1 < /dev/null; echo $? > rc); }
 cat > "$W/cmp.py" <<'PYEOF'
 import re, sys
 import numpy as np

@@ -301,6 +301,46 @@ inline void writeFoamListEntry(
     os << ")\n;\n";
 }
 
+// An atmospheric wall function's z0 as OpenFOAM writes the PatchFunction1 back, so a restart reads the same function: a
+// ConstantField as `constant <v>` when uniform and as its nonuniform list otherwise (ConstantField.C:314-331), a table of time
+// as Table::writeData, `table;` and the points under z0Coeffs (Table.C:103-124; clamp and linear, the only ones read, are
+// TableBase's defaults and not written, TableBase.C:348-366)
+template <typename T>
+inline void writeAtmZ0(
+    std::ostream& os,
+    const PatchFieldData<T>& d)
+{
+    if (d.hasAblZ0Values && d.unsupportedFunction1 == "z0 nonuniform")
+    {
+        // Field::writeEntry: `uniform` when every face holds one value
+        const std::vector<scalar>& v = d.ablZ0Values;
+        if (!v.empty() && std::all_of(v.begin(), v.end(), [&](scalar x) { return x == v.front(); }))
+        {
+            os << "        z0              uniform " << v.front() << ";\n";
+            return;
+        }
+        os << "        z0              nonuniform List<scalar>";
+        writeFoamListEntry(os, v.data(), v.size());
+        return;
+    }
+    if (d.hasAblZ0Table && d.unsupportedFunction1 == "z0 table")
+    {
+        const std::vector<std::pair<scalar, scalar>>& e = d.ablZ0Table.entries();
+        os << "        z0              table;\n"
+           << "        z0Coeffs\n"
+           << "        {\n"
+           << "            values          " << e.size() << "(";
+        for (std::size_t i = 0; i < e.size(); ++i)
+        {
+            os << (i ? " (" : "(") << e[i].first << ' ' << e[i].second << ')';
+        }
+        os << ");\n"
+           << "        }\n";
+        return;
+    }
+    os << "        z0              constant " << d.ablZ0 << ";\n";
+}
+
 // Write "uniform <v>;" or "nonuniform List<...> N (...);" for a boundary entry field.
 // OpenFOAM's FoamFile `location` is the TIME DIRECTORY NAME -- `location "269";` -- never a path. brae's
 // surface writer put the whole output path there, so two otherwise identical runs in different
@@ -437,9 +477,16 @@ inline void writeWallFunctionEntries(
     }
     const bool omega = d.type == "omegaWallFunction";
     const bool epsilon = d.type == "epsilonWallFunction";
-    // atmNutWallFunction and atmNutUWallFunction write nutWallFunction's entries too (their write() calls it first,
-    // atmNutWallFunctionFvPatchScalarField.C:235-240, atmNutUWallFunctionFvPatchScalarField.C:214-219)
-    const bool nut = d.type.compare(0, 3, "nut") == 0 || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction";
+    // atmNutWallFunction, atmNutUWallFunction and atmNutkWallFunction write nutWallFunction's entries too (their write()
+    // calls it first, atmNutWallFunctionFvPatchScalarField.C:235-240, atmNutUWallFunctionFvPatchScalarField.C:214-219,
+    // atmNutkWallFunctionFvPatchScalarField.C:222-227; writeLocalEntries is not virtual, so nutWallFunction's own, the wall
+    // coefficients, nutWallFunctionFvPatchScalarField.C:73-80, :188-195). atmNutk's were dropped: a restart from brae's own
+    // write ran 0.09 and 0.41 where the wall had said 0.085 and 0.40 (RESTART 5.760e-02 from OpenFOAM's, pimpleFoam
+    // atmNutkWallFunction-coeffs, the arm's own run, 2026-12-18). CONTROL BRAE_CONTROL_ATMNUTK_COEFFS_DROPPED=1: not
+    // written, as before
+    static const bool atmNutkDropped = std::getenv("BRAE_CONTROL_ATMNUTK_COEFFS_DROPPED") != nullptr;
+    const bool nut = d.type.compare(0, 3, "nut") == 0 || d.type == "atmNutWallFunction" || d.type == "atmNutUWallFunction"
+                     || (d.type == "atmNutkWallFunction" && !atmNutkDropped);
     const bool blended = omega || epsilon || d.type == "nutkWallFunction" || d.type == "nutUWallFunction";
     auto coefficients = [&]()
     {
@@ -534,7 +581,7 @@ inline void writeWallFunctionEntries(
         {
             os << "        lowReCorrection 1;\n";
         }
-        os << "        z0              constant " << d.ablZ0 << ";\n";
+        writeAtmZ0(os, d);
         coefficients();
         return;
     }
@@ -574,6 +621,25 @@ inline void writeWallFunctionEntries(
     if (omega || epsilon || d.type == "kLowReWallFunction")
     {
         coefficients();
+    }
+}
+
+// a table's outOfBounds and interpolationScheme where they are not TableBase's defaults (TableBase::writeEntries,
+// TableBase.C:348-365), at `indent`: inside the <key>Coeffs a table is written with, or at the patch's level after an
+// inline table, where the reader takes them back from (Function1New.C:121-132)
+inline void writeTableKeys(
+    std::ostream& os,
+    const TableKeys& k,
+    int indent)
+{
+    const std::string pad(static_cast<std::size_t>(indent), ' ');
+    if (k.bounding != TableBounding::clamp)
+    {
+        os << pad << "outOfBounds     " << tableBoundingName(k.bounding) << ";\n";
+    }
+    if (k.spline)
+    {
+        os << pad << "interpolationScheme spline;\n";
     }
 }
 
@@ -647,6 +713,7 @@ inline void writeGenericEntries(
             }
         }
         os << ");\n";
+        writeTableKeys(os, d.profileKeys, 8);
         os << "        direction       ";
         formatFoamValue(os, d.profileDirection);
         os << ";\n        origin          " << d.profileOrigin << ";\n";
@@ -661,6 +728,11 @@ inline void writeFanFunction1(
     const Function1& f)
 {
     std::string pad(16 > key.size() ? 16 - key.size() : 1, ' ');
+    if (const Function1Of<scalar>* g = f.generalForm())
+    {
+        g->write(os, key, "        ", [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        return;
+    }
     if (f.isPolynomial() || f.entries().size() > 1)
     {
         const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
@@ -702,7 +774,8 @@ inline void writePressureFamilyInputs(
     }
     if (d.type == "rotatingTotalPressure")
     {
-        keys = {"omega"};
+        // ...and an inline omega table's patch-level outOfBounds and interpolationScheme (Function1New.C:121-132)
+        keys = {"omega", "outOfBounds", "interpolationScheme"};
     }
     if (d.type == "syringePressure")
     {
@@ -757,8 +830,29 @@ inline void writePressureFamilyInputs(
     // ...and the coupled ones of unit TBAF: temperatureCoupledBase::write's and each write()'s own (turbulentTemperature
     // CoupledBaffleMixedFvPatchScalarField.C:441-470, turbulentTemperatureRadCoupledMixedFvPatchScalarField.C:957-990,
     // humidityTemperatureCoupledMixedFvPatchScalarField.C:762-800, thermalBaffle1DFvPatchScalarField.C:423-440 with
-    // mappedPatchBase::write). None carries state (thermalBaffle1D's qrPrevious is 0 under qr none)
+    // mappedPatchBase::write). thermalBaffle1D's qrPrevious, its only state, is the solver's, in `extra`
     const std::vector<std::string> kappaKeys = {"kappaMethod", "kappa", "alpha", "alphaAni", "kappaValue", "alphaValue"};
+    // the P1 model's Marshak conditions on G: their write()s' own entries after mixed's (MarshakRadiationFvPatchScalarField.
+    // C:158-165, the T name where it is not T; MarshakRadiationFixedTemperatureFvPatchScalarField.C:181-188, Trad, which
+    // its reader requires: brae's restart from its own write stopped on "Required entry 'Trad' missing", Arrhenius
+    // 6895654). Their refValue, refGradient and valueFraction are not written: the readers set them from the value or
+    // from Trad (MarshakRadiationFvPatchScalarField.C:70-89, MarshakRadiationFixedTemperatureFvPatchScalarField.C:70-86)
+    // and the first update recomputes them
+    if (d.type == "MarshakRadiation")
+    {
+        keys = {"T"};
+    }
+    if (d.type == "MarshakRadiationFixedTemperature")
+    {
+        keys = {"Trad"};
+    }
+    // fixedIncidentRadiation: temperatureCoupledBase::write's and qrIncident (fixedIncidentRadiationFvPatchScalarField.C:
+    // 187-196); its gradient is the solver's, in `extra`
+    if (d.type == "fixedIncidentRadiation")
+    {
+        keys = kappaKeys;
+        keys.push_back("qrIncident");
+    }
     if (d.type == "compressible::turbulentTemperatureCoupledBaffleMixed")
     {
         keys = {"Tnbr", "thicknessLayers", "kappaLayers"};
@@ -793,6 +887,28 @@ inline void writePressureFamilyInputs(
     if (!e)
     {
         return;
+    }
+    // externalWallHeatFluxTemperature writes relaxation only in the coefficient mode and below 1 (:498-506), so a restart
+    // from its write runs the other modes at relaxation 1
+    if (d.type == "externalWallHeatFluxTemperature")
+    {
+        std::string mode;
+        std::string relaxation;
+        for (const auto& l : e->leaves)
+        {
+            if (l.first == "mode" && l.second.size() == 1)
+            {
+                mode = l.second.front();
+            }
+            if (l.first == "relaxation" && l.second.size() == 1)
+            {
+                relaxation = l.second.front();
+            }
+        }
+        if (mode != "coefficient" || relaxation.empty() || std::stod(relaxation) >= 1)
+        {
+            keys.erase(std::remove(keys.begin(), keys.end(), std::string("relaxation")), keys.end());
+        }
     }
     for (const std::string& key : keys)
     {
@@ -877,6 +993,12 @@ inline void writePatchEntry(
     {
         if (d.type == "waveTransmissive" && !d.advFieldName.empty())
             os << "        field           " << d.advFieldName << ";\n";
+        // U where it is not U (totalPressureFvPatchScalarField.C:241, writeEntryIfDifferent): a restart reads the same
+        // velocity field again
+        if (d.type != "totalTemperature" && d.type != "waveTransmissive" && d.totalUName != "U")
+        {
+            os << "        U               " << d.totalUName << ";\n";
+        }
         if (d.phiName != "phi") os << "        phi             " << d.phiName << ";\n";
         if (d.type != "totalTemperature") os << "        rho             " << d.flowRateRhoName << ";\n";
         os << "        psi             " << d.psiName << ";\n";
@@ -1074,7 +1196,13 @@ inline void writePatchEntry(
         writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
         // ...and its `ramp`, as OpenFOAM writes it after refValue (ramp_->writeData: a table as `ramp table;` and
         // `rampCoeffs { values ...; }`, the form the reader takes back). Dropped, a restart ran without it.
-        if (d.hasRamp)
+        if (d.hasRamp && d.rampFunction1.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            d.rampFunction1.generalForm()->write(os, "ramp", "        ",
+                                                 [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (d.hasRamp)
         {
             const auto& pts = d.rampFunction1.entries();
             if (pts.size() > 1)
@@ -1082,7 +1210,9 @@ inline void writePatchEntry(
                 os << "        ramp            table;\n        rampCoeffs\n        {\n            values          "
                    << pts.size() << "\n(\n";
                 for (const auto& e : pts) os << '(' << e.first << ' ' << e.second << ")\n";
-                os << ")\n;\n        }\n";
+                os << ")\n;\n";
+                writeTableKeys(os, d.rampFunction1.tableKeys(), 12);
+                os << "        }\n";
             }
             else
             {
@@ -1095,12 +1225,20 @@ inline void writePatchEntry(
         // Function1::writeData: a table as `p0 table;` + `p0Coeffs { values ...; }` (TableBase::writeEntries), which the
         // reader takes back (its p0Coeffs entry); any other p0 the reader accepts for this type is a constant
         const auto& pts = d.p0Function1.entries();
-        if (d.hasP0Function1 && !d.p0Function1.isCoded() && pts.size() > 1)
+        if (d.hasP0Function1 && d.p0Function1.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            d.p0Function1.generalForm()->write(os, "p0", "        ",
+                                               [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (d.hasP0Function1 && !d.p0Function1.isCoded() && pts.size() > 1)
         {
             os << "        p0              table;\n        p0Coeffs\n        {\n            values          "
                << pts.size() << "\n(\n";
             for (const auto& e : pts) os << '(' << e.first << ' ' << e.second << ")\n";
-            os << ")\n;\n        }\n";
+            os << ")\n;\n";
+            writeTableKeys(os, d.p0Function1.tableKeys(), 12);
+            os << "        }\n";
         }
         else
         {
@@ -1250,7 +1388,7 @@ inline void writePatchEntry(
     // sampleRegion -- its own region's name when the entry gave none, region0 --, samplePatch, then offsetMode and offset
     // unless a nearestPatchFace sample is collocated) and mappedPatchFieldBase::write as mapped's above;
     // mappedFlowRateFvPatchVectorField::write (.C:185-195) nbrPhi (phi and rho are refused when they differ from their
-    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) the outlets with their constant offset,
+    // defaults); outletMappedUniformInletFvPatchField::write (.C:423-461) uniformValue, the outlets with their offset,
     // fraction and timeDelay and the two history lists as the solver left them (outletMapHistories), empty without a
     // timeDelay (.C:388-396)
     if ((d.type == "mappedField" || d.type == "mappedFlowRate" || d.type == "outletMappedUniformInlet")
@@ -1313,6 +1451,13 @@ inline void writePatchEntry(
                 os << "        offsetMode      " << (offsetMode.empty() ? "uniform" : offsetMode) << ";\n";
                 os << "        offset          " << offset << ";\n";
             }
+            // ...and the AMI's requireMatch, which AMIInterpolation::write gives when it is false (AMIInterpolation.C:
+            // 1321-1339): left out, a restart from this file ran the AMI with requireMatch true
+            const std::string requireMatch = literalIn(e, "requireMatch");
+            if (!requireMatch.empty())
+            {
+                os << "        requireMatch    " << requireMatch << ";\n";
+            }
             if (literalIn(e, "setAverage") == "true" || literalIn(e, "setAverage") == "yes"
                 || literalIn(e, "setAverage") == "on")
             {
@@ -1333,23 +1478,34 @@ inline void writePatchEntry(
         if (d.type == "outletMappedUniformInlet")
         {
             const FoamDict* outlets = e ? e->subDict("outlets") : nullptr;
+            // uniformValue, offset, fraction and timeDelay as their writeData writes them (.C:427-446), read again from
+            // the entry by the shared parser (Function1Of::write)
+            Function1Context ctx;
+            ctx.who = "boundaryField/" + d.name + " in " + d.sourcePath + ": ";
+            ctx.caseDir = std::filesystem::path(d.sourcePath).parent_path().parent_path().string();
+            const auto num = [](std::ostream& o, scalar v) { formatFoamValue(o, v); };
+            if (e)
+            {
+                if (const auto uv = function1New<vector>("uniformValue", *e, ctx, false))
+                {
+                    uv->write(os, "uniformValue", "        ", num);
+                }
+            }
             os << "        outlets\n        {\n";
             if (outlets)
             {
                 for (const auto& sub : outlets->subs)
                 {
                     os << "            " << sub.first << "\n            {\n";
-                    for (const char* k : {"offset", "fraction", "timeDelay"})
+                    if (const auto f = function1New<vector>("offset", sub.second, ctx, false))
                     {
-                        std::string v = literalIn(&sub.second, k);
-                        if (v.rfind("constant ", 0) == 0)
+                        f->write(os, "offset", "                ", num);
+                    }
+                    for (const char* k : {"fraction", "timeDelay"})
+                    {
+                        if (const auto f = function1New<scalar>(k, sub.second, ctx, false))
                         {
-                            v = v.substr(9);
-                        }
-                        if (!v.empty())
-                        {
-                            os << "                " << k << std::string(16 - std::strlen(k), ' ') << "constant " << v
-                               << ";\n";
+                            f->write(os, k, "                ", num);
                         }
                     }
                     // the outlet's history as the solver left it (outletMapHistories), as UList::writeEntry writes it
@@ -1496,6 +1652,8 @@ inline void writePatchEntry(
                 echo("offsetMode", offsetMode.empty() ? std::string("uniform") : offsetMode);
                 echo("offset", offset);
             }
+            // the AMI's requireMatch, as mappedField's above
+            echo("requireMatch", literal("requireMatch"));
         }
         if (d.type == "mappedMixed" || d.type == "mappedMixedField" || d.type == "mappedFixedInternalValue"
             || d.type == "mappedFixedPushedInternalValue")
@@ -1683,6 +1841,12 @@ inline void writePatchEntry(
         }
         for (const auto& kv : d.geomF1)
         {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            if (const Function1Of<scalar>* g = kv.second.generalForm())
+            {
+                g->write(os, kv.first, "        ", [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+                continue;
+            }
             os << "        " << kv.first << std::string(kv.first.size() < 16 ? 16 - kv.first.size() : 1, ' ');
             const Function1& f = kv.second;
             const std::vector<std::pair<scalar, scalar>>& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
@@ -1705,6 +1869,36 @@ inline void writePatchEntry(
                 os << ')';
             }
             os << ";\n";
+        }
+        // the tables' outOfBounds and interpolationScheme at the patch's level, where the restart reads them back for
+        // the inline tables written above (Function1New.C:121-132); tables that disagree cannot share that one place
+        const Function1* keyed = nullptr;
+        for (const auto& kv : d.geomF1)
+        {
+            if (std::string(kv.second.typeName()) != "table" || kv.second.tableKeys().defaults())
+            {
+                continue;
+            }
+            if (keyed && !(keyed->tableKeys() == kv.second.tableKeys()))
+            {
+                throw std::runtime_error("brae: patch '" + d.name + "' carries Function1 tables with different "
+                                         "outOfBounds or interpolationScheme, which brae's inline write cannot keep "
+                                         "apart; not written.");
+            }
+            keyed = &kv.second;
+        }
+        for (const auto& kv : d.geomF1)
+        {
+            if (keyed && std::string(kv.second.typeName()) == "table" && !(keyed->tableKeys() == kv.second.tableKeys()))
+            {
+                throw std::runtime_error("brae: patch '" + d.name + "' carries Function1 tables with different "
+                                         "outOfBounds or interpolationScheme, which brae's inline write cannot keep "
+                                         "apart; not written.");
+            }
+        }
+        if (keyed)
+        {
+            writeTableKeys(os, keyed->tableKeys(), 8);
         }
     }
     // the wall velocities of unit U12 (half B), with the entries their dictionary constructors require, as their write()
@@ -1762,7 +1956,8 @@ inline void writePatchEntry(
     // output back. The gradient is an input that the solve does not change, so echo what was read --
     // but for fixedFluxPressure, whose gradient the solver sets (constrainPressure), the solver hands the
     // entry over in `extra` and the file's is stale.
-    const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure");
+    const bool solvedGradient = extra && (d.type == "fixedFluxPressure" || d.type == "fixedFluxExtrapolatedPressure"
+                                          || d.type == "fixedIncidentRadiation");
     // (codedMixed's refGradient is read into the same slot, and written with its state in `extra`, below)
     // ...and directionMixed's is its refGradient, written above; the mapped mixed pair's with its state in `extra` (unit
     // MAP2)
@@ -1798,7 +1993,14 @@ inline void writePatchEntry(
     }
     // ...and a `table` uniformValue the same way, its points as they were read (uniformFixedValueFvPatchField::write
     // writes the PatchFunction1, uniformFixedValueFvPatchField.C:186-195), so a restart re-reads the same table
-    if (d.hasUniformValueTable && !d.hasUniformFn1)
+    if (d.hasUniformValueTable && !d.hasUniformFn1 && d.uniformValueTable.generalForm())
+    {
+        // a form the shared parser read: written as the PatchFunction1's Function1 writes it (UniformValueField::
+        // writeData, Function1Of::write)
+        d.uniformValueTable.generalForm()->write(os, "uniformValue", "        ",
+                                                 [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+    }
+    else if (d.hasUniformValueTable && !d.hasUniformFn1)
     {
         os << "        uniformValue    table (";
         for (const auto& e : d.uniformValueTable.entries())
@@ -1806,6 +2008,7 @@ inline void writePatchEntry(
             os << "(" << e.first << " " << e.second << ") ";
         }
         os << ");\n";
+        writeTableKeys(os, d.uniformValueTable.tableKeys(), 8);
     }
     if (d.hasPatchExpr) writePatchExprDict(os, d.patchExpr);
     // atmBoundaryLayerInlet{Velocity,K,Epsilon,Omega}: OF builds flowDir, zDir, Uref, Zref, z0 and d as
@@ -1847,8 +2050,8 @@ inline void writePatchEntry(
         static const bool boundNutAlways = std::getenv("BRAE_CONTROL_ATM_BOUNDNUT_ALWAYS") != nullptr;
         if (boundNutAlways)
         {
-            os << "        z0              constant " << d.ablZ0 << ";\n"
-               << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
+            writeAtmZ0(os, d);
+            os << "        boundNut        " << (d.atmBoundNut ? "true" : "false") << ";\n";
         }
         else
         {
@@ -1856,7 +2059,7 @@ inline void writePatchEntry(
             {
                 os << "        boundNut        1;\n";
             }
-            os << "        z0              constant " << d.ablZ0 << ";\n";
+            writeAtmZ0(os, d);
         }
     }
     // atmNutWallFunction and atmNutUWallFunction: z0, which OpenFOAM requires on reading, and the entry each writes where it
@@ -1872,7 +2075,7 @@ inline void writePatchEntry(
         {
             os << "        boundNut        0;\n";
         }
-        os << "        z0              constant " << d.ablZ0 << ";\n";
+        writeAtmZ0(os, d);
     }
     if (d.hasFlowRate)
     {
@@ -2117,7 +2320,13 @@ inline void writeFanPatchEntry(
     if (owner && d.hasFanJumpTable)
     {
         const Function1& f = d.fanJumpTable;
-        if (f.isPolynomial() || f.entries().size() > 1)
+        if (f.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            f.generalForm()->write(os, "jumpTable", "        ",
+                                   [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (f.isPolynomial() || f.entries().size() > 1)
         {
             const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
             os << "        jumpTable       " << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size() << "(";
@@ -2130,6 +2339,10 @@ inline void writeFanPatchEntry(
                 os << ')';
             }
             os << ");\n";
+            if (!f.isPolynomial())
+            {
+                writeTableKeys(os, f.tableKeys(), 8);
+            }
         }
         else
         {
@@ -2256,7 +2469,13 @@ inline void writeJumpCyclicPatchEntry(
     if (owner && (d.type == "uniformJump" || d.type == "uniformJumpAMI") && d.hasFanJumpTable)
     {
         const Function1& f = d.fanJumpTable;
-        if (f.isPolynomial() || f.entries().size() > 1)
+        if (f.generalForm())
+        {
+            // a form the shared parser read: written as Function1::writeData writes it (Function1Of::write)
+            f.generalForm()->write(os, "jumpTable", "        ",
+                                   [](std::ostream& o, scalar v) { formatFoamValue(o, v); });
+        }
+        else if (f.isPolynomial() || f.entries().size() > 1)
         {
             const auto& pts = f.isPolynomial() ? f.polynomialCoeffs() : f.entries();
             os << "        jumpTable       " << (f.isPolynomial() ? "polynomial" : "table") << "\n        " << pts.size()
@@ -2270,6 +2489,10 @@ inline void writeJumpCyclicPatchEntry(
                 os << ')';
             }
             os << ");\n";
+            if (!f.isPolynomial())
+            {
+                writeTableKeys(os, f.tableKeys(), 8);
+            }
         }
         else
         {
@@ -2462,6 +2685,9 @@ inline void writeVolField(
     // amiPatchValues), which cyclicAMIFvPatchField::write writes; a coupled patch not named keeps the template's, as before
     const std::map<std::string, std::vector<typename FieldWriterNoDeduce<T>::type>>* coupledValues = nullptr)
 {
+    // BRAE_RENUMBER: the cells in the case's order (a patch's values sit on boundary faces, which keep their numbers)
+    std::vector<T> fileOrderScratch;
+    const std::vector<T>& fileValues = cellsToFileOrder(values, fileOrderScratch);
     const FieldWriteFormat& wf = fieldWriteFormat();
     FieldWriteStats& stats = fieldWriteStats();
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -2527,13 +2753,13 @@ inline void writeVolField(
     if (wf.binary)
     {
         out << "internalField   nonuniform " << foamListType(T{});
-        writeFoamBinaryList(out, values.data(), values.size());
+        writeFoamBinaryList(out, fileValues.data(), fileValues.size());
         out << ";\n\n";
     }
     else
     {
-        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << values.size() << "\n(\n";
-        writeFoamValues(out, values.data(), values.size(), '\n');
+        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << fileValues.size() << "\n(\n";
+        writeFoamValues(out, fileValues.data(), fileValues.size(), '\n');
         out << ")\n;\n\n";
     }
     out << "boundaryField\n{\n";
@@ -2699,6 +2925,9 @@ inline void writeSurfaceField(
     // the header's `object`: phi, or an old time level of it (phi_0, written under backward)
     const std::string& objectName = "phi")
 {
+    // BRAE_RENUMBER: the internal faces in the case's order, the flux negated where the run holds a face the other way round
+    std::vector<scalar> fileOrderScratch;
+    const std::vector<scalar>& filePhi = facesToFileOrder(phiInternal, true, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -2717,7 +2946,7 @@ inline void writeSurfaceField(
         << "\n\n";
     out << "dimensions      " << dimensions << ";\n\n";
     out << "internalField   nonuniform List<scalar>";
-    writeFoamListEntry(out, phiInternal.data(), phiInternal.size());
+    writeFoamListEntry(out, filePhi.data(), filePhi.size());
     out << "\n";
     out << "boundaryField\n{\n";
     std::size_t off = 0;
@@ -2770,6 +2999,9 @@ inline void writeSurfaceVectorField(
     const std::string& dimensions,
     const std::string& objectName)
 {
+    // BRAE_RENUMBER: the internal faces in the case's order; a face velocity keeps its sign on a flipped face
+    std::vector<vector> fileOrderScratch;
+    const std::vector<vector>& fileInternal = facesToFileOrder(internal, false, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -2788,7 +3020,7 @@ inline void writeSurfaceVectorField(
         << "\n\n";
     out << "dimensions      " << dimensions << ";\n\n";
     out << "internalField   nonuniform List<vector>";
-    writeFoamListEntry(out, internal.data(), internal.size());
+    writeFoamListEntry(out, fileInternal.data(), fileInternal.size());
     out << "\n";
     out << "boundaryField\n{\n";
     for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -2826,6 +3058,9 @@ inline void writeInternalScalarFieldRaw(
     const std::vector<scalar>& values,
     int precision = 16)
 {
+    // BRAE_RENUMBER: the cells in the case's order
+    std::vector<scalar> fileOrderScratch;
+    const std::vector<scalar>& fileValues = cellsToFileOrder(values, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -2848,13 +3083,13 @@ inline void writeInternalScalarFieldRaw(
     if (fieldWriteFormat().binary)
     {
         out << "value           nonuniform " << foamListType(scalar{});
-        writeFoamBinaryList(out, values.data(), values.size());
+        writeFoamBinaryList(out, fileValues.data(), fileValues.size());
         out << ";\n";
     }
     else
     {
-        out << "value           nonuniform " << foamListType(scalar{}) << "\n" << values.size() << "\n(\n";
-        writeFoamValues(out, values.data(), values.size(), '\n');
+        out << "value           nonuniform " << foamListType(scalar{}) << "\n" << fileValues.size() << "\n(\n";
+        writeFoamValues(out, fileValues.data(), fileValues.size(), '\n');
         out << ")\n;\n";
     }
     out << "\n\n// ************************************************************************* //\n";
@@ -2877,6 +3112,9 @@ inline void writeVolFieldRaw(
     // DeviceBoundary uses, so a solver buffer can be handed over unchanged. Empty -> echo the input.
     const std::vector<T>& computedBoundary = {})
 {
+    // BRAE_RENUMBER: the cells in the case's order
+    std::vector<T> fileOrderScratch;
+    const std::vector<T>& fileValues = cellsToFileOrder(values, fileOrderScratch);
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     const bool inMemory = fieldWriteFormat().fast || fieldWriteFormat().binary;
     FoamFileBuffer buffer;
@@ -2896,13 +3134,13 @@ inline void writeVolFieldRaw(
     if (fieldWriteFormat().binary)
     {
         out << "internalField   nonuniform " << foamListType(T{});
-        writeFoamBinaryList(out, values.data(), values.size());
+        writeFoamBinaryList(out, fileValues.data(), fileValues.size());
         out << ";\n\n";
     }
     else
     {
-        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << values.size() << "\n(\n";
-        writeFoamValues(out, values.data(), values.size(), '\n');
+        out << "internalField   nonuniform " << foamListType(T{}) << "\n" << fileValues.size() << "\n(\n";
+        writeFoamValues(out, fileValues.data(), fileValues.size(), '\n');
         out << ")\n;\n\n";
     }
     out << "boundaryField\n{\n";

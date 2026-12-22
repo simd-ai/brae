@@ -172,7 +172,8 @@ inline ForceResult bodyForces(
     const std::vector<FvPatch>&             patches,
     const std::vector<label>&               bodyPatches,
     const vector&                           CofR,
-    scalar                                  pRef)
+    scalar                                  pRef,
+    scalar                                  rhoRefP)
 {
     const std::vector<tensor> gradC = fvc::gaussGrad(U, m, g, patches);
     const std::vector<std::vector<tensor>> gradB = fvc::gradUBoundary(U, gradC, m, g, patches);
@@ -191,7 +192,9 @@ inline ForceResult bodyForces(
             const vector Sf = g.Sf()[wp.start + i];
             const vector Md = g.Cf()[wp.start + i] - CofR;
             const tensor devReff = (-rhoB[k][f]*nuEffB[k][f])*devTwoSymm(gradB[k][f]);
-            const vector fP = (pB[k][f] - pRef)*Sf;
+            // forces.C:738, rhoRef*Sf*(p - pRef): rhoRef is forces::rho(p) -- 1 for a pressure in pressure units,
+            // rhoInf for a kinematic one (forces.C:340-359) -- and 1*Sf is Sf exactly
+            const vector fP = (rhoRefP*Sf)*(pB[k][f] - pRef);
             const vector fV = dot(Sf, devReff);
             sfP = sfP + fP;
             sfV = sfV + fV;

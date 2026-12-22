@@ -35,7 +35,7 @@ Measured 2026-11-18 with brae `main` at df3cd8cb, on one NVIDIA GH200 superchip 
 
 | | |
 |---|---|
-| **brae** | the GPU, with the shell pinned to the same superchip's Grace cores; defaults, and pimpleFoam with `BRAE_GS_HOST_SMOOTHER=0` (the GPU sweeps; opt-in on `main`, see below) |
+| **brae** | the GPU, with the shell pinned to the same superchip's Grace cores; defaults, and pimpleFoam with `BRAE_GS_HOST_SMOOTHER=0` (the GPU sweeps; opt-in on `main` then, the default on these meshes since, see below) |
 | **OpenFOAM** | v2412, 72 MPI ranks on the 72 Grace cores, scotch decomposition, the case's own linear solvers |
 | **cases** | stock v2412 tutorials, scaled by multiplying every block's cell counts in `blockMeshDict` by one factor |
 | **both codes** | function objects removed, `residualControl` removed, no writes, fixed `deltaT` (the tutorial's, divided by the scale factor, so the Courant number stays the tutorial's), interFoam's mesh refinement off (`staticFvMesh`) |
@@ -45,12 +45,16 @@ Measured 2026-11-18 with brae `main` at df3cd8cb, on one NVIDIA GH200 superchip 
 ![Seconds per step against mesh size for the four solvers](images/one-gh200-seconds-per-step.png)
 
 - **pimpleFoam** sweeps its U, k and epsilon Gauss-Seidel solves on the GPU, level by level, in OpenFOAM's cell
-  order. It was measured on df3cd8cb with `BRAE_GS_HOST_SMOOTHER=0`, which `main` still leaves opt-in; the branch
-  that makes it the default (`feat/device-gauss-seidel`) re-timed it at 0.148 s at 4.1 M cells and 0.466 s at
-  19.8 M. Below about 2 M cells OpenFOAM is still ahead (1.8× at 0.25 M, 1.2× at 1 M).
-- The default on `main` (`BRAE_GS_HOST_SMOOTHER` unset or `1`) runs the same sweeps on one CPU thread: 4.48 s a
-  step at 19.8 M cells, 2.5× slower than OpenFOAM. After 40 steps at 4 M cells it wrote the same U, p, k, epsilon,
-  nut and phi, byte for byte, as the GPU sweeps.
+  order. It was measured on df3cd8cb with `BRAE_GS_HOST_SMOOTHER=0`, then opt-in. It is now the default on a mesh
+  of at least 138 cells a level of the sweep's schedule (400 where a level is too wide for one block and the sweep
+  launches level by level), which every size here is: TJunction has 541 at 0.25 M cells. A re-timing gave 0.148 s
+  at 4.1 M cells and 0.466 s at 19.8 M. Below about 2 M cells OpenFOAM is still ahead (1.8× at 0.25 M, 1.2× at
+  1 M).
+- `BRAE_GS_HOST_SMOOTHER=1` (the default on df3cd8cb) runs the same sweeps on one CPU thread: 4.48 s a step at
+  19.8 M cells, 2.5× slower than OpenFOAM. After 40 steps at 4 M cells it wrote the same U, p, k, epsilon, nut and
+  phi, byte for byte, as the GPU sweeps. By default the CPU sweep stays where the GPU one measured slower, on a
+  mesh of fewer cells a level (TJunction's tutorial mesh has 34 and was 1.5× slower on the GPU), and on a matrix
+  with a cyclic or cyclicAMI pair, which it carries as OpenFOAM's sweep does.
 - **rhoSimpleFoam** is the aerofoil, a 2-D mesh one cell thick. On the transonic squareBend, OpenFOAM with 72 ranks
   went to negative temperature within five iterations at every scaled size tried except ×3, where the two codes
   were level (0.272 s and 0.273 s at 3.0 M cells).
@@ -133,6 +137,41 @@ full-residency peer. Two rows are blank because SPUMA was not run at that mesh s
 | timing asymmetry | **brae's wall includes its start-up; OpenFOAM's excludes `decomposePar`** |
 
 Per-case tables: [rhoSimpleFoam on a GH200](../bench/results/rhoSimpleFoam/rhoSimpleFoam_gh200.md).
+
+## Mesh renumbering
+
+`BRAE_RENUMBER=cm` solves the case in OpenFOAM's CuthillMcKee cell order. `BRAE_RENUMBER=rcm` uses its reverse.
+`BRAE_RENUMBER=none`, the default, keeps the case's order. Any other value is refused by name.
+
+- The mesh is put in the order `renumberMesh -overwrite` would write: the same algorithm and the same ties.
+  This happens after the polyMesh is read and before anything is built from it.
+- The case on disk is not changed. Every field is mapped in on read and mapped back on write. A restart, a
+  function object's file and a later OpenFOAM run all see the case's own numbering.
+- Supported: simpleFoam and pimpleFoam on one GPU, static meshes.
+- Refused by name: moving meshes, cyclicAMI, cyclicACMI, processor patches and the other solvers.
+
+What it buys is the Gauss-Seidel sweep: memory locality when the sweep runs on a host thread, and fewer
+level-schedule steps when it runs on the device. The other kernels take the same time in either order. GPU memory
+does not change. Measured on one GH200 (Arrhenius jobs 6918926 and 6919622):
+
+| case | case order | CuthillMcKee | renumbering at start-up |
+|---|---|---|---|
+| pimpleFoam, 1M cells, 2-D, host sweep | 255 ms/step | 116 ms/step (2.2x) | 8 s |
+| pimpleFoam, 19.8M cells, 3-D, host sweep | 4,458 ms/step | 1,915 ms/step (2.3x) | 18 s |
+| pimpleFoam, 19.8M cells, device sweep | 461 ms/step | no change: the case's order already has the fewest levels | |
+| simpleFoam, 12k to 1.9M cells | | 0.96x to 1.10x | |
+
+Why it is not the default:
+
+- A different order gives a different Gauss-Seidel sweep, DILU factorisation and pressure agglomeration. The
+  answer moves by what the solvers leave unconverged, as OpenFOAM's own run of a renumbered case does. On pitzDaily
+  the run differs from the case-order run by 3.296232e-8; OpenFOAM's two orders differ by 3.296226e-8
+  (`renumber_restart`).
+- It does not always help: on motorBike the CuthillMcKee order has more levels than the case's, 266 against 93.
+
+Use `cm` on pimpleFoam cases whose order has many levels. The notice at start-up prints the level count before and
+after renumbering. A case decomposed for several GPUs is renumbered once, with OpenFOAM's `renumberMesh`, before
+`decomposePar`.
 
 ## Accuracy is not traded for speed
 

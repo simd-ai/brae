@@ -1260,7 +1260,8 @@ Weights faceAreaWeight(
     PatchTopology* srcKept,
     PatchTopology* tgtKept,
     bool reverseTarget,
-    bool requireMatch)
+    bool requireMatch,
+    bool restartUncoveredSourceFace)
 {
     std::optional<interPhase::Nested> part;
     part.emplace("ami weights: the walk's set-up (geometry, the patches' face neighbours)");
@@ -1327,7 +1328,7 @@ Weights faceAreaWeight(
     // the target face nearest each of its points, its partners so far excluded
     part.emplace("ami weights: the uncovered faces searched again");
     const scalar minWeight = 0.95;
-    for (std::size_t si = 0; si < nS; ++si)
+    for (std::size_t si = 0; si < nS && restartUncoveredSourceFace; ++si)
     {
         scalar sum = 0;
         for (const scalar a : W.srcWeights[si])

@@ -18,6 +18,7 @@
 #include "interface_properties_cpp.cuh"
 #include "time_controls.cuh"
 #include "foam_field_reader.cuh"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,61 @@ void updateMovingWallVelocity(
 }   // namespace
 
 
+bool startMeshPhi(
+    InterFields& f,
+    const DynamicMotionSolverFvMesh* dyn,
+    const std::string& startDir,
+    const PrimitiveMesh& m,
+    const FvGeometry& g,
+    const std::vector<FvPatch>& patches,
+    SurfaceScalarField& meshPhi)
+{
+    const std::string path = startDir + "/meshPhi";
+    if (!std::filesystem::exists(path) && !std::filesystem::exists(path + ".gz"))
+    {
+        return false;
+    }
+    if (!dyn)
+    {
+        throw std::runtime_error(
+            "brae interFoam: the start time holds meshPhi on a mesh with no motion. OpenFOAM reads it and treats the "
+            "mesh as moving from the start (fvMesh.C:327-363); a static mesh here carries no mesh flux to put it in.");
+    }
+    // a CONTROL, deliberately wrong: the start's meshPhi not seen, so the mesh is not moving at the start-up
+    // CorrectPhi and the value-fixing U patches keep the file's values -- the form this port had before
+    if (std::getenv("BRAE_CONTROL_START_MESHPHI_UNREAD") != nullptr)
+    {
+        std::printf("  *** CONTROL MODE: the start time's meshPhi is not read. This run is deliberately wrong. ***\n");
+        return false;
+    }
+    // THE FILE MAKES THE MESH MOVING; ITS VALUES DO NOT REACH THE START. fvMesh::init finds meshPhi and calls
+    // moving(true) (fvMesh.C:329-363), so the start-up CorrectPhi re-evaluates every value-fixing U patch
+    // (correctUphiBCs.C:40-62) and a movingWallVelocity takes Up + n*(Un - (n & Up))
+    // (movingWallVelocityFvPatchVectorField.C:131-147) -- with oldPoints() the current points (polyMesh.C:1135-1153,
+    // so Up is the two face-centre algorithms' difference over deltaT) and the mesh flux ZERO. MEASURED with
+    // OpenFOAM's own interFoam on RAS/floatingObject restarted from 0.025 (tests/interfoam_sixdof_vs_openfoam.sh),
+    // the flux taken through fvMesh::setPhi() right after the mesh is constructed: |meshPhi| summed over every face
+    // 0, where the file holds 0.0125 (the same IOobject constructed again later reads 0.0125); the body's
+    // movingWallVelocity faces then summed to 1e-12 after the start-up CorrectPhi, the body's first load read
+    // F_y -0.941387213749584 by an instrumented copy and by this port, and the file's flux in its place gave
+    // -0.938968819797 -- the restart arm's 9.1e-06 in meshPhi. The flux is zero under every ddt scheme here:
+    // Euler's meshPhi is mesh().phi() (EulerDdtScheme.C:759-765), backward's blends it with its own old level, a
+    // copy of the same zero (backwardDdtScheme.C:989-1030), and CrankNicolson's is -offCentre(meshPhiCN_0)
+    // (CrankNicolsonDdtScheme.C:1627-1662), zero unless meshPhiCN_0 is in the start directory -- which is refused
+    // by name (inter_case_cpp.cu, a CrankNicolson start holding meshPhiCN_0).
+    meshPhi = unitFaceField(m, patches);
+    for (scalar& v : meshPhi.internal)
+    {
+        v = scalar(0);
+    }
+    for (std::vector<scalar>& b : meshPhi.boundary)
+    {
+        std::fill(b.begin(), b.end(), scalar(0));
+    }
+    updateMovingWallVelocity(f, *dyn, meshPhi, m, g, patches, f.deltaT);
+    return true;
+}
+
 const SurfaceScalarField& fvcMeshPhi(
     const DynamicMotionSolverFvMesh& dyn,
     const InterFields& f)
@@ -164,7 +220,8 @@ void interMeshUpdate(
     label                                  nOuterCorrectors,
     const fv::CrankNicolsonClock*          cn,
     std::vector<scalar>*                   correctPhiDivOut,
-    const PatchWaveRunner*                 waveRunner)
+    const PatchWaveRunner*                 waveRunner,
+    const decltype(BodyLoad::deviceSums)*  bodySums)
 {
     if (!dyn) return;
     // interFoam.C:118: on the first outer corrector, or on every one under
@@ -183,8 +240,9 @@ void interMeshUpdate(
         f.meshPhiPrev = dyn->meshPhi();
         f.meshPhiPrevIndex = timeIndex;
     }
-    // THE FLUID LOAD ON THE BODY, for a rigidBodyMotion mesh alone. OpenFOAM builds a `forces`
-    // function object inside rigidBodyMeshMotion::solve (rigidBodyMeshMotion.C:299-307) and it looks
+    // THE FLUID LOAD ON THE BODY, for a rigidBodyMotion or sixDoFRigidBodyMotion mesh alone. OpenFOAM builds a
+    // `forces` function object inside the motion's solve (rigidBodyMeshMotion.C:299-307,
+    // sixDoFRigidBodyMotionSolver.C:238-247) and it looks
     // the fields up in the registry, which is to say it takes them AS THEY STAND at the moment the
     // mesh is moved -- the previous outer corrector's, or the previous step's on the first. They are
     // gathered here, where the solver has them, rather than given to the mesh to own.
@@ -198,8 +256,12 @@ void interMeshUpdate(
     std::vector<std::vector<scalar>> bodyP, bodyNuEff;
     std::vector<scalar> bodyNuEffCells;
     BodyLoad load;
-    const bool needLoad = (dyn->rigidBody() != nullptr);
-    if (needLoad)
+    const bool needLoad = dyn->needsBodyLoad();
+    if (needLoad && bodySums)
+    {
+        load.deviceSums = *bodySums;
+    }
+    else if (needLoad)
     {
         bodyP.resize(patches.size());
         for (std::size_t pi = 0; pi < patches.size(); ++pi)
@@ -599,6 +661,11 @@ RunReport runInterFoam(
                 "the fields were built against. Moving a copy would leave every field on the old mesh.");
         }
         dyn->attach(*mutableMesh->m, *mutableMesh->g, *mutableMesh->patches);
+        // OpenFOAM writes the sixDoF solver's motionScale at the solver's construction; the blend exists from here
+        if (writer && dyn->sixDoF())
+        {
+            writer->writeMotionScale(*dyn->sixDoF());
+        }
     }
     // A cyclicACMI pair whose `scale` moves with time is rescaled at every step, in place, on the
     // caller's mutable objects -- the same check as for a moving mesh
@@ -719,7 +786,12 @@ RunReport runInterFoam(
         const SurfaceScalarField rAUfStart = f.correctPhi ? fvc::interpolate(f.rAU, m, g, patches) : one;
         CorrectPhiInput cin;
         cin.rAUf = &rAUfStart;
-        cin.meshChanging = false;
+        SurfaceScalarField startPhiMesh;
+        cin.meshChanging = startMeshPhi(f, dyn, startDir, m, g, patches, startPhiMesh);
+        if (cin.meshChanging)
+        {
+            cin.meshPhi = &startPhiMesh;
+        }
         cin.rhoPhi = &f.rhoPhi;
         cin.solveLog = &rep.pcorrSolves;
         correctPhi(f.U, f.phi, f.p_rgh, cin, cpc, m, g, patches);
@@ -2082,6 +2154,7 @@ RunReport runInterFoam(
                         ws.points = &m.points();
                         ws.displacement = f.dynamicMesh ? f.dynamicMesh->displacement() : nullptr;
                         ws.rigidBody = f.dynamicMesh ? f.dynamicMesh->rigidBody() : nullptr;
+                        ws.sixDoF = f.dynamicMesh ? f.dynamicMesh->sixDoF() : nullptr;
                         ws.rAU = &f.rAU;
                         // CrankNicolson on a moving mesh: the scheme's registry state, as the step left it.
                         // UOld is still THIS step's old level here -- the rotation follows the write.

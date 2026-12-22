@@ -130,6 +130,18 @@ printf 'FoamFile { version 2.0; format ascii; class dictionary; object transport
     > "$WORK/nonnewtonian/constant/transportProperties"
 refuses transport_model_non_newtonian "$WORK/nonnewtonian" "transportModel 'ArrheniusBirdCarreau' is not supported"
 
+# 8. A transportProperties with no transportModel, or with no nu. OpenFOAM stops on both: viscosityModel::New reads the
+#    model with dict.get (viscosityModelNew.C:43), Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107).
+#    brae ran them as Newtonian at nu 1e-5. The clean case above carries both and gets past every guard.
+mkcase "$WORK/no_transport_model"
+printf 'FoamFile { version 2.0; format ascii; class dictionary; object transportProperties; }\nnu 1e-05;\n' \
+    > "$WORK/no_transport_model/constant/transportProperties"
+refuses transport_model_missing "$WORK/no_transport_model" "has no transportModel entry"
+mkcase "$WORK/no_nu"
+printf 'FoamFile { version 2.0; format ascii; class dictionary; object transportProperties; }\ntransportModel Newtonian;\n' \
+    > "$WORK/no_nu/constant/transportProperties"
+refuses nu_missing "$WORK/no_nu" "has no nu entry"
+
 # 6. --help is part of the CLI surface: it must work without a case and exit 0.
 if "$BIN" --help > "$WORK/help.log" 2>&1 && grep -qF "brae_pimpleFoam" "$WORK/help.log"; then
     echo "ok:   help"

@@ -56,6 +56,22 @@ The default driver is not held to OpenFOAM on a turbulent case. Run as shipped t
 from its epsilon and 2.6e-04 from its U; the CUDA arm is within 7.4e-07 on every field. The cause is not localised.
 On aerofoilNACA0012 both drivers sit about 1e-05 (U) from OpenFOAM, which does not converge further itself.
 
+## Linear solvers
+
+- **The pressure** runs brae's AMG-preconditioned conjugate gradient, whatever solver the case names, with the
+  case's own `tolerance` and `relTol`. On a transonic case (`transonic yes`) the pressure matrix is not
+  symmetric, and the default driver runs BiCGStab with a diagonal preconditioner instead. A notice in the log
+  says which.
+- **A `GAMG` entry on U, the energy, k, epsilon or omega** runs as PBiCGStab with a diagonal preconditioner,
+  with a notice. On squareBend, the only stock rhoSimpleFoam tutorial that names one, the run converges to
+  OpenFOAM's answer (`transonic_vs_openfoam`).
+- **With radiation (P1), such an entry is refused at start-up.** Measured on squareBend with P1 and qr-coupled
+  walls, at the case's own tolerances:
+  - OpenFOAM's GAMG converges;
+  - the substitution diverges in brae;
+  - OpenFOAM itself, run with the substitution, stops at iteration 17.
+  Name PBiCGStab or smoothSolver for those fields.
+
 ## Performance
 
 One GH200 against all 64 Grace cores, 100 SIMPLE iterations, solver wall only:
@@ -74,12 +90,12 @@ Below ~10<sup>5</sup> cells a GH200 is not the right tool. Full method: [perform
 
 | block | supported |
 |---|---|
-| `divSchemes` U | upwind, linearUpwind, linearUpwindV, LUST, linear, limitedLinear, limitedLinearV |
+| `divSchemes` U | upwind, linearUpwind, linearUpwindV, LUST, linear, limitedLinearV; limitedLinear on the OF-mirror arms (`BRAE_RHOSIMPLEFOAM_MIRROR`), refused by name on the default driver |
 | `divSchemes` h/e, K/Ekp | `Gauss upwind`, `Gauss linearUpwind <grad>`, `Gauss limitedLinear <k>` |
 | `divSchemes` k/epsilon/omega | upwind, linearUpwind, limitedLinear |
 | `laplacianSchemes` | `orthogonal`, `corrected`, `limited <psi>` |
 | `snGradSchemes` | read separately from `laplacianSchemes` — they govern different operators |
-| `gradSchemes` | Gauss linear, leastSquares, cellLimited |
+| `gradSchemes` | Gauss linear, `cellLimited <k>`; leastSquares and a limited grad(p) on the OF-mirror arms, refused by name on the default driver |
 
 `laplacianSchemes` and `snGradSchemes` are two blocks for two operators: an `fvm::laplacian` entry carries its own
 snGrad scheme, while `fvc::snGrad` takes the `snGradSchemes` block, which is optional and defaults to `corrected`.
@@ -104,5 +120,6 @@ Each of these **stops at start-up, named** rather than running something else:
 - fvOptions outside the four listed
 - tilted symmetry planes (the segregated model cannot carry them)
 - coupled patches on the mirror `createFields`
+- radiation together with a `GAMG` entry on U, the energy, k, epsilon or omega (see Linear solvers)
 - `limited 0` laplacians — a third regime that is neither `orthogonal` nor `corrected`
 - multi-GPU / distributed

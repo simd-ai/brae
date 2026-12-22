@@ -159,6 +159,9 @@ def base_fields(fx):
     return f
 
 
+# geometry 'skew': the top edge's shift downstream
+SKEW = 0.3
+
 # the wedge: the channel's height turned into a radius from R0 to R0 + H about the x axis, 5 degrees wide, its two
 # sides the patches `back` and `front` (a wedge patch must be planar, so the two are separate)
 R0 = 0.25
@@ -191,6 +194,10 @@ def block_mesh(patch_types, geometry=None):
         if geometry == 'xz':
             # (x, y, z) -> (x, -z, y), a proper rotation, so every face keeps its outward orientation
             corners = [(x, -z, y) for x, y, z in corners]
+        if geometry == 'skew':
+            # the channel sheared into a parallelogram, its top edge SKEW m downstream, so every internal face between
+            # two rows of cells is non-orthogonal (a corrected laplacian's correction is not zero)
+            corners = [(x + SKEW if y == H else x, y, z) for x, y, z in corners]
     extra = {name: t[name] for name in faces}
     pts = '\n'.join('    (%r %r %r)' % p for p in corners)
     bnd = ''

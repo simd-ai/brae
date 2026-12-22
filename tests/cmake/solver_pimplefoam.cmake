@@ -101,6 +101,26 @@ add_test(NAME pimple_pressure_reference
                  ${PROJECT_BINARY_DIR}/pimple_pressure_reference_work)
 set_tests_properties(pimple_pressure_reference PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 900 LABELS diagnostic)
 
+# BRAE_RENUMBER (src/renumber/renumberMesh/case_renumbering.cuh): the renumbered mesh and the maps every read and write goes
+# through, without a solver, with OpenFOAM's writeCellCentres as the oracle of the files' order (renumber_mapping); and the
+# transient driver's renumbered run against its run of OpenFOAM's renumberMesh, its files, and restarts from either order's
+# files (renumber_restart). Each carries a control that skips the map and must fail.
+add_executable(test_renumber_mapping ${PROJECT_SOURCE_DIR}/tests/test_renumber_mapping.cu)
+target_include_directories(test_renumber_mapping PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_renumber_mapping PRIVATE brae_core)
+add_test(NAME renumber_mapping
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/renumber_mapping.sh
+                 $<TARGET_FILE:test_renumber_mapping>
+                 ${PROJECT_SOURCE_DIR}/validation/pitzDaily
+                 ${PROJECT_BINARY_DIR}/renumber_mapping_work)
+set_tests_properties(renumber_mapping PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 600)
+add_test(NAME renumber_restart
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/renumber_restart.sh
+                 $<TARGET_FILE:brae_pimpleFoam>
+                 ${PROJECT_SOURCE_DIR}/validation/pitzDaily
+                 ${PROJECT_BINARY_DIR}/renumber_restart_work)
+set_tests_properties(renumber_restart PROPERTIES SKIP_RETURN_CODE 125 TIMEOUT 1800)
+
 # PIMPLE/momentumPredictor: the same case with the switch on and off must give DIFFERENT fields (and the
 # default must equal `on`). See the header of the script for why the log line is not enough.
 add_test(NAME momentum_predictor
@@ -187,6 +207,15 @@ set_tests_properties(pimple_turbulent_inlet_vs_openfoam PROPERTIES SKIP_RETURN_C
 # OpenFOAM's; the driver's own motion copy and the start's patches as the controls.
 add_test(NAME pimple_moving_mesh_motion_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_mesh_motion_vs_openfoam.sh)
 set_tests_properties(pimple_moving_mesh_motion_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800)
+# the sixDoF body coupled end to end in pimpleFoam (the stock wingMotion2D_pimpleFoam, its first twenty steps: the motion
+# solver and both point conditions): the fields, the moved points and the body's state against real OpenFOAM, both codes'
+# restarts, the frozen-body, no-moment and stale-load-geometry controls, and an unported motion solver refused by name
+add_test(NAME pimple_sixdof_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_sixdof_vs_openfoam.sh)
+set_tests_properties(pimple_sixdof_vs_openfoam PROPERTIES
+                     SKIP_RETURN_CODE 77
+                     LABELS slow
+                     TIMEOUT 3600
+                     ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR};BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 # mapped (nearestCell) on U (pisoFoam/LES/pitzDailyMapped's inlet, run by pimpleFoam): five steps, setAverage on and off, a
 # restart each way; two controls.
 add_test(NAME pimple_mapped_inlet_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mapped_inlet_vs_openfoam.sh)
@@ -243,6 +272,12 @@ set_tests_properties(pimple_periodic_ami_refusal PROPERTIES SKIP_RETURN_CODE 77 
 # interface tracking (interfaceTrackingFvMesh) and its free-surface conditions refused by name.
 add_test(NAME pimple_free_surface_refusals COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_free_surface_refusals.sh)
 set_tests_properties(pimple_free_surface_refusals PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 600)
+# A field's boundaryField read as OpenFOAM reads it: the three passes that give each patch its entry (an empty patch takes
+# no pattern, a literal group beats a pattern, a pattern never matches a group name), a patch nothing covers refused, T0
+# on a vector field skipped, fixedMean looked for on the turbulence fields the model reads (the user's decision of
+# 2026-12-18)
+add_test(NAME boundary_field_reading_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/boundary_field_reading_vs_openfoam.sh)
+set_tests_properties(boundary_field_reading_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS fast TIMEOUT 900)
 add_test(NAME pimple_fixed_flux_pressure_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_fixed_flux_pressure_vs_openfoam.sh)
 set_tests_properties(pimple_fixed_flux_pressure_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
@@ -438,6 +473,13 @@ add_test(NAME pimple_ami_coupling_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}
 set_tests_properties(pimple_ami_coupling_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
+# NOT REGISTERED WHILE RED: tests/pimple_ami_fan_shipped_vs_openfoam.sh, rotatingFanInRoom as shipped (U, k and omega by
+# the case's smoothSolver symGaussSeidel across the AMI, nine steps, the first five judged). k, omega and nut pass
+# (3.78e-05, within 3.86e-04); p and U are 2.39e-04 against 2.08e-04, each bound twice OpenFOAM's own largest spread
+# (Arrhenius 6896514, 6896794), the worst p on the desk patch at the second write, where brae's p is Jacobi-BiCGStab
+# across the non-conforming AMI1. Localised to the p solves' stopping point: solved tight in both codes, 6.1e-10
+# (Arrhenius 6897463). Register it here once it is within its bound.
+
 # The LES width and vanDriest's wall distance recomputed on a moving mesh: movingCone under Smagorinsky with vanDriest and
 # with cubeRootVol deltaCoeff 2, every entry of U, p, phi and nut over six steps against OpenFOAM, a control on each.
 add_test(NAME pimple_les_moving_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_les_moving_vs_openfoam.sh)
@@ -458,10 +500,27 @@ set_tests_properties(pimple_correctphi_static_vs_openfoam PROPERTIES SKIP_RETURN
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # fvc::ddtCorr under backward across a cyclic pair: periodicPlaneChannel as shipped, four steps (Euler's form, then backward's),
-# every entry of p, U and nut against OpenFOAM, a control.
+# every entry of p, U and nut against OpenFOAM within 1e-8 (Arrhenius 6903580: 1.5e-09), a control.
 add_test(NAME pimple_cyclic_backward_ddtcorr_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_ddtcorr_vs_openfoam.sh)
 set_tests_properties(pimple_cyclic_backward_ddtcorr_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# A backward restart across a cyclic pair with meanVelocityForce's gradient: periodicPlaneChannel restarted from OpenFOAM's 0.4
+# with and without U_0 and phi_0, and from brae's own 0.4, every entry of p, U and nut against OpenFOAM within 1e-8 (Arrhenius
+# 6902320, 6903580: worst 5.4e-10; controls 7.8e-4, 0.39 and 1.6e-5, the refusal by name).
+add_test(NAME pimple_cyclic_backward_restart_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_cyclic_backward_restart_vs_openfoam.sh)
+set_tests_properties(pimple_cyclic_backward_restart_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# LES/periodicHill/transient at 50 x 40 x 20 restarted from simpleFoam as the tutorial restarts it (SpalartAllmarasIDDES, cyclic
+# both ways, meanVelocityForce, backward): every entry of p, U, nuTilda and nut against OpenFOAM over 10 steps within 1e-7
+# (Arrhenius 6902320, 6903580: worst 2.6e-09; controls 1.0e-2, 7.6e-2 and 1.2e-6, the refusal by name).
+add_test(NAME pimple_periodic_hill_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_periodic_hill_vs_openfoam.sh)
+set_tests_properties(pimple_periodic_hill_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+# SpalartAllmaras's grad(nuTilda) with a cyclicAMI pair's faces (gaussGrad.C:89-101): a 2-D channel through a non-matching
+# noOrdering AMI, six steps, every entry of U, p, phi, nuTilda and nut against OpenFOAM; control BRAE_CONTROL_SA_GRAD_AMI_OMITTED.
+add_test(NAME pimple_sa_ami_grad_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_sa_ami_grad_vs_openfoam.sh)
+set_tests_properties(pimple_sa_ami_grad_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 # fvc::ddtCorr across a rotational cyclic under Euler, backward and CrankNicolson 0.9 and 1 (0.9 restarted both ways): a 30-degree
 # annular sector with a swirl, six steps, every entry of U, p and phi against OpenFOAM within 8e-12 (CrankNicolson 9e-12), premises
 # and controls (Arrhenius 6210922, 6224989: 7.0e-13, CrankNicolson 8.6e-13; develop 56.1, CrankNicolson refused by name).
@@ -484,6 +543,13 @@ set_tests_properties(pimple_rotational_pair_gradient_vs_openfoam PROPERTIES SKIP
 
 # A translational cyclicAMI, its separationVector read: a channel graded differently at its inlet and outlet, every entry of p
 # and U (the AMI patches' own included) against OpenFOAM over three steps; the control (the centroid difference) is refused.
+# A cyclicAMI pair whose conformity changes during the run (a rotor annulus turning inside a stator, faceted alike): the
+# pressure's path assessed at every AMI rebuild, p by Jacobi-BiCGStab once a side stops conforming, pcorr's Jacobi-PCG left
+# short there redone by it; the run's record, every true residual below tolerance, U p phi at every write, the flux through
+# the pair and a restart against OpenFOAM (PBiCGStab), and the start's assessment kept as the control.
+add_test(NAME pimple_ami_conformity_changes_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_conformity_changes_vs_openfoam.sh)
+set_tests_properties(pimple_ami_conformity_changes_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
 add_test(NAME pimple_ami_translational_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_ami_translational_vs_openfoam.sh)
 set_tests_properties(pimple_ami_translational_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
                      ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
@@ -556,3 +622,22 @@ set_tests_properties(pimple_mesh_update_interval_vs_openfoam PROPERTIES SKIP_RET
 add_test(NAME pimple_mesh_update_controls_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_mesh_update_controls_vs_openfoam.sh)
 set_tests_properties(pimple_mesh_update_controls_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 3600
                      RESOURCE_LOCK brae_gpu ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>")
+
+# A case's own 0/cellMotionUx: OpenFOAM builds the cell motion field's patches from it (GeometricField.C:245-258), brae
+# runs the types the point patches give it (fvMotionSolverTemplates.C:37-60) and refuses a file naming another, by
+# name, on pimpleFoam's and rhoCentralFoam's movingCone; the premise is OpenFOAM's own run with and without the file
+add_test(NAME cell_motion_file_types COMMAND ${PROJECT_SOURCE_DIR}/tests/cell_motion_file_types.sh)
+set_tests_properties(cell_motion_file_types PROPERTIES SKIP_RETURN_CODE 77)
+
+# The Maxwell model's sigma against OpenFOAM: planarPoiseuille's symmetryPlane takes the tensor's mirror average, planar
+# Contraction's vanAlbada limiter is built from tr(sigma), and sigma stops on its own solver entry; two steps each, every
+# solve tight, 1e-8; three controls.
+add_test(NAME pimple_maxwell_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_maxwell_vs_openfoam.sh)
+set_tests_properties(pimple_maxwell_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
+
+# IDDESDelta's y and wall normal from the case's wallDist method: exactDistance on a box over a sloped wall, y, hmax and
+# delta per cell against OpenFOAM's own SpalartAllmarasIDDES (tools/dumpSAIDDES) at 1e-8; control meshWave.
+add_test(NAME pimple_iddes_exact_distance_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_iddes_exact_distance_vs_openfoam.sh)
+set_tests_properties(pimple_iddes_exact_distance_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1800
+                     ENVIRONMENT "BRAE_BIN=$<TARGET_FILE:brae_pimpleFoam>;BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")

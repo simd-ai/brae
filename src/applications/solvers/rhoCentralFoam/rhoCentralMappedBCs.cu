@@ -113,6 +113,22 @@ std::vector<vector> cellSampled(
     return interp->values(cv, fv);
 }
 
+// U on a sampler's stencil cells and faces as they stand
+void stencilValues(
+    const DeviceFields& F,
+    const DeviceBuffer<label>& stencilCells,
+    const DeviceBuffer<label>& stencilFaces,
+    std::vector<vector>& cv,
+    std::vector<vector>& fv)
+{
+    cv = gatherU(F.Ux, F.Uy, F.Uz, stencilCells);
+    fv.clear();
+    if (stencilFaces.size() > 0)
+    {
+        fv = gatherU(F.UxB, F.UyB, F.UzB, stencilFaces);
+    }
+}
+
 void putSlice(
     DeviceBuffer<scalar>& b,
     label first,
@@ -228,7 +244,7 @@ MappedPatches::MappedPatches(
         }
         // the sampling: the mesh patch's (a mappedPatch), or the condition's own dictionary's (mappedFieldFvPatchField.C:
         // 47-58, mappedMixedFieldFvPatchField.C:54-64)
-        PatchInfo info = cs.m.patches()[pi];
+        PatchInfo info = mapped::samplingOf(cs.m.patches()[pi]);
         if (mf)
         {
             info = mapped::ownSampling(info, mf->sampling());
@@ -246,15 +262,24 @@ MappedPatches::MappedPatches(
         // samplePatch (mappedPatchBaseI.H:70-78), and nearestFace stops with one (mappedPatchBase.C:524-529);
         // nearestPatchFaces refuses it by name
         const bool amiMode = info.mappedSampleMode == "nearestPatchFaceAMI";
-        const bool viaStencil = (mf && (amiMode || info.mappedSampleMode == "nearestFace"))
-                             || (mm && mm->ownSampling() && amiMode);
+        // ...and mapped by them through its mesh patch, mappedMixed by nearestPatchFaceAMI through its mesh patch, the AMI's
+        // keys the mesh patch's (mapped::meshAmiKeys)
+        // The internal-value pair by either through its mesh patch too: its face values mappedFixedValue's (the same
+        // stencil), and mappedFixedInternalValue's cells the sampled patch's patchInternalField distributed by the same map
+        // (mappedFixedInternalValueFvPatchField.C:137-170: AMI's interpolateToSource, mappedPatchBaseTemplates.C:36-46;
+        // nearestFace's every boundary face's cells). mappedVelocityFlux too: U and phi on the sampled patch (or every
+        // boundary face, nearestFace) distributed by the map (mappedVelocityFluxFixedValueFvPatchField.C:166-213)
+        const bool plainMapped = mp && !iv && !mf;
+        const bool viaStencil = ((mf || plainMapped || iv || fx) && (amiMode || info.mappedSampleMode == "nearestFace"))
+                             || (mm && amiMode);
         auto sampleFaces = [&]() -> label
         {
             std::vector<label> sampled;
             label si = -1;
             if (viaStencil)
             {
-                const MappedSampling& ms = mf ? mf->sampling() : mm->sampling();
+                const bool own = mf || (mm && mm->ownSampling());
+                const MappedSampling ms = own ? (mf ? mf->sampling() : mm->sampling()) : mapped::meshAmiKeys(info);
                 const mapped::Stencil st = amiMode
                                          ? mapped::amiStencil(cs.m, p, info, fvp, ms.requireMatch, ms.amiOther)
                                          : mapped::nearestFaceStencil(cs.m, cs.g, p, info, fvp);
@@ -530,6 +555,7 @@ MappedPatches::MappedPatches(
         else if (om)
         {
             e.kind = UPatch::OutletMean;
+            e.uniformValue = om->uniformValue();
             for (const OutletMappedUniformInletPatchField::Outlet& o : om->outlets())
             {
                 const label oi = patchIndex(o.name);
@@ -547,9 +573,7 @@ MappedPatches::MappedPatches(
                     a.push_back(cs.g.magSf()[op.start + i]);
                 }
                 e.outletMagSf.push_back(std::move(a));
-                e.fraction.push_back(o.fraction);
-                e.shift.push_back(o.offset);
-                e.timeDelay.push_back(o.timeDelay);
+                e.outlet.push_back(o);
                 e.historyKey.push_back(outletMapKey(p.name, o.name));
                 const bool later = oi >= static_cast<label>(pi);
                 e.outletLater.push_back(later ? 1 : 0);
@@ -639,6 +663,68 @@ MappedPatches::MappedPatches(
     }
 }
 
+// a nearestCell sampler's values (cellSampled), the stencil's points OpenFOAM's point field, made once a pass at its first
+// point-scheme update (mapped::SampleInterpolation::values): every point-scheme sampler's stencil is taken then, and a later
+// one's points read it, its cell and face values live. CONTROL BRAE_CONTROL_MAPPED_POINTS_PER_PATCH=1: each sampler's points
+// from the values at its own update, as before (the fail-proof of tests/bc_rows/rows_map3.py's mapped-pointSnapshot rows)
+std::vector<vector> MappedPatches::pointSampled(
+    const DeviceFields& F,
+    UPatch& e)
+{
+    static const bool perPatch = std::getenv("BRAE_CONTROL_MAPPED_POINTS_PER_PATCH") != nullptr;
+    const mapped::SampleInterpolation* interp = e.interp.get();
+    if (!interp || !interp->active())
+    {
+        return cellSampled(F, e.sampleCells, interp, e.stencilCells, e.stencilFaces);
+    }
+    if (pointSamplers_ < 0)
+    {
+        std::vector<label> cells;
+        std::vector<label> faces;
+        pointSamplers_ = 0;
+        for (UPatch& x : u_)
+        {
+            if (!(x.cellSampling && x.interp && x.interp->active()))
+            {
+                continue;
+            }
+            x.snapCellAt = cells.size();
+            x.snapFaceAt = faces.size();
+            const std::vector<label> c = x.stencilCells.host();
+            cells.insert(cells.end(), c.begin(), c.end());
+            if (x.stencilFaces.size() > 0)
+            {
+                const std::vector<label> f = x.stencilFaces.host();
+                faces.insert(faces.end(), f.begin(), f.end());
+            }
+            ++pointSamplers_;
+        }
+        pointSnapCells_.copyFrom(cells);
+        pointSnapFaces_.copyFrom(faces);
+    }
+    if (pointSamplers_ < 2 || perPatch)
+    {
+        return cellSampled(F, e.sampleCells, interp, e.stencilCells, e.stencilFaces);
+    }
+    const std::size_t nc = e.stencilCells.size();
+    const std::size_t nf = e.stencilFaces.size();
+    if (!pointSnapValid_)
+    {
+        // the pass's first point-scheme update: the snapshot is what it reads
+        stencilValues(F, pointSnapCells_, pointSnapFaces_, pointSnapCv_, pointSnapFv_);
+        pointSnapValid_ = true;
+        const std::vector<vector> cv(pointSnapCv_.begin() + e.snapCellAt, pointSnapCv_.begin() + e.snapCellAt + nc);
+        const std::vector<vector> fv(pointSnapFv_.begin() + e.snapFaceAt, pointSnapFv_.begin() + e.snapFaceAt + nf);
+        return interp->values(cv, fv);
+    }
+    std::vector<vector> cv;
+    std::vector<vector> fv;
+    stencilValues(F, e.stencilCells, e.stencilFaces, cv, fv);
+    const std::vector<vector> pc(pointSnapCv_.begin() + e.snapCellAt, pointSnapCv_.begin() + e.snapCellAt + nc);
+    const std::vector<vector> pf(pointSnapFv_.begin() + e.snapFaceAt, pointSnapFv_.begin() + e.snapFaceAt + nf);
+    return interp->values(cv, fv, &pc, &pf);
+}
+
 // CONTROLS, the fail-proofs of the rows (tests/bc_rows/rows_map.py), read where this solver makes each update:
 //   BRAE_CONTROL_MAPPED_FROZEN=1                 mapped and mappedField never sampled, the file's `value` held
 //   BRAE_CONTROL_MAPPED_SHIFT_ONLY=1             their setAverage always shifts, never scales
@@ -681,6 +767,8 @@ void MappedPatches::updateU(
             phi = phiB.host();
         }
     };
+    // a pass: the point field is made again at its first point-scheme update (pointSampled)
+    pointSnapValid_ = false;
     for (UPatch& e : u_)
     {
         const std::size_t n = static_cast<std::size_t>(e.count);
@@ -696,7 +784,7 @@ void MappedPatches::updateU(
             std::vector<vector> v;
             if (e.cellSampling)
             {
-                v = cellSampled(F, e.sampleCells, e.interp.get(), e.stencilCells, e.stencilFaces);
+                v = pointSampled(F, e);
             }
             else if (!atConstruction && !e.nbrLater)
             {
@@ -778,16 +866,21 @@ void MappedPatches::updateU(
             for (std::size_t o = 0; o < e.outletStart.size(); ++o)
             {
                 const vector v = mapped::outletMappedValue(phi, u, e.outletStart[o], e.outletCount[o], e.outletMagSf[o],
-                                                           e.fraction[o], e.shift[o]);
+                                                           e.outlet[o], time);
                 if (delayIgnored)
                 {
                     inletFld = inletFld + v;
                     continue;
                 }
                 inletFld = inletFld + mapped::outletMappedDelayed(outletMapHistories()[e.historyKey[o]], time,
-                                                                  e.timeDelay[o], v,
+                                                                  e.outlet[o].timeDelayAt(time), v,
                                                                   "brae rhoCentralFoam: outletMappedUniformInlet patch '"
                                                                   + e.name + "'");
+            }
+            // ...plus the uniformValue at t (.C:404-411)
+            if (e.uniformValue)
+            {
+                inletFld = inletFld + e.uniformValue->value(time);
             }
             putRefValue(dbU, e.first, std::vector<vector>(n, inletFld), "outletMappedUniformInlet values");
             continue;
@@ -865,7 +958,7 @@ void MappedPatches::updateU(
             std::vector<vector> v;
             if (e.cellSampling)
             {
-                v = cellSampled(F, e.sampleCells, e.interp.get(), e.stencilCells, e.stencilFaces);
+                v = pointSampled(F, e);
             }
             else if (!atConstruction && !e.nbrLater)
             {
@@ -874,6 +967,10 @@ void MappedPatches::updateU(
             else
             {
                 v = gatherU(F.UxB, F.UyB, F.UzB, e.nbrFaces);
+            }
+            if (e.stencil)
+            {
+                v = stencilSum(e, v);
             }
             if (e.setAverage)
             {
@@ -884,8 +981,9 @@ void MappedPatches::updateU(
             {
                 // UIndirectList<Type>(intFld, faceCells) = nbrIntFld (mappedFixedInternalValueFvPatchField.C:181-183, the
                 // sampled patch's cells) or *this (mappedFixedPushedInternalValueFvPatchField.C:108-110)
-                const std::vector<vector> c = e.kind == UPatch::InternalValue ? gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells)
-                                                                              : v;
+                const std::vector<vector> c = e.kind != UPatch::InternalValue ? v
+                                            : (e.stencil ? stencilSum(e, gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells))
+                                                         : gatherU(F.Ux, F.Uy, F.Uz, e.nbrCells));
                 DeviceBuffer<scalar>* u[3] = {&F.Ux, &F.Uy, &F.Uz};
                 for (int k = 0; k < 3 && !e.writeFaces.empty(); ++k)
                 {
@@ -907,10 +1005,19 @@ void MappedPatches::updateU(
             // phi.boundaryFieldRef()[patch().index()] == newPhiValues (mappedVelocityFluxFixedValueFvPatchField.C:224):
             // the sampled patch's flux, read whole before it is written
             needPhi();
-            std::vector<scalar> nbrPhi(n);
-            for (std::size_t i = 0; i < n; ++i)
+            std::vector<scalar> nbrPhi(n, scalar(0));
+            for (std::size_t i = 0; i < n && !e.stencil; ++i)
             {
                 nbrPhi[i] = phi[static_cast<std::size_t>(e.nbrFacesHost[i])];
+            }
+            // through a stencil the entries' fluxes summed from zero (interpolateToSource)
+            for (std::size_t i = 0; i < n && e.stencil; ++i)
+            {
+                for (label q = e.rowStart[i]; q < e.rowStart[i + 1]; ++q)
+                {
+                    const std::size_t a = static_cast<std::size_t>(q);
+                    nbrPhi[i] += e.rowW[a]*phi[static_cast<std::size_t>(e.nbrFacesHost[a])];
+                }
             }
             for (std::size_t i = 0; i < n; ++i)
             {

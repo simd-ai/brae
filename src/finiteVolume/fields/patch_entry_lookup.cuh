@@ -1,9 +1,13 @@
 #pragma once
 // patch_entry_lookup.cuh -- find the boundaryField entry that applies to a mesh patch, OF's way.
 //
-// OpenFOAM resolves a boundaryField key against a patch in three steps: exact name, then literal group
-// membership, then REGEX against the patch name or any of its group names, with the LAST matching pattern
-// winning. Cases lean on this constantly -- `"(?i).*walls"`, `".*"`, `"(inlet|outlet)"`.
+// OpenFOAM resolves a boundaryField against its patches in three passes (GeometricBoundaryField::readField,
+// GeometricBoundaryField.C:206-308): the entry whose keyword IS the patch name; else a LITERAL keyword naming one of
+// the patch's groups, the last such entry in the file winning; else, for an EMPTY patch, nothing more -- it is given an
+// empty patch field whatever pattern would match it -- and for any other patch the PATTERNS matched against the patch's
+// NAME (dictionary::findDict), the last pattern winning. A pattern is never tried against a group name, and a literal
+// group entry beats every pattern wherever it is written. Cases lean on this constantly -- `"(?i).*walls"`, `".*"`,
+// `"(inlet|outlet)"`, and caseDicts/setConstraintTypes' literal group entries.
 //
 // buildField (geometric_field.cuh) has always done this correctly. Several other places did NOT: they
 // compared `entry.name == patch.name` and silently fell back to a default when a case used a regex key.
@@ -46,32 +50,70 @@ inline std::vector<const Patch*> patchesResolvingTo(
     return out;
 }
 
-// The entry that applies to `p`, or nullptr. Entries must expose `.name`; any PatchFieldData<T> does.
+// A keyword OpenFOAM reads as a pattern rather than a word. brae's tokenizer drops the quotes that make one, so a
+// keyword with a regular-expression character is taken for a pattern; a plain name compiles to itself either way.
+inline bool isPatternKeyword(const std::string& k)
+{
+    return k.find_first_of(".*+?()[]{}|^$\\") != std::string::npos;
+}
+
+// The groups OpenFOAM gives a patch: those its boundary entry lists, and its own type when that is a constraint type
+// (polyPatch.C:100-103 and :152-155, addGroup(patchType)), so a mesh whose boundary file leaves `inGroups` out still
+// takes setConstraintTypes' `symmetryPlane { type symmetryPlane; }` by group.
+template <typename Patch>
+inline bool patchInGroup(const Patch& p, const std::string& g)
+{
+    for (const std::string& x : p.inGroups)
+        if (x == g) return true;
+    return g == p.type && isConstraintPatchType(p.type);
+}
+
+// OpenFOAM's first two passes (GeometricBoundaryField.C:206-268): the entry named after the patch, else the last
+// literal keyword in the file that names one of its groups. Null when neither.
+template <typename Entry, typename Patch>
+inline const Entry* literalPatchEntry(const std::vector<Entry>& entries, const Patch& p)
+{
+    for (const Entry& b : entries)
+        if (b.name == p.name) return &b;
+    const Entry* hit = nullptr;
+    for (const Entry& b : entries)
+        if (!isPatternKeyword(b.name) && patchInGroup(p, b.name)) hit = &b;
+    return hit;
+}
+
+// The empty patch field OpenFOAM gives an empty patch no entry names (GeometricBoundaryField.C:279-292,
+// PatchField<Type>::New(emptyPolyPatch::typeName, ...)): one shared entry of type `empty`, so a caller that resolves
+// through findPatchEntry sees the type OpenFOAM builds and never a pattern's.
+template <typename Entry>
+inline const Entry& emptyPatchEntry()
+{
+    static const Entry e = []
+    {
+        Entry x;
+        x.type = "empty";
+        return x;
+    }();
+    return e;
+}
+
+// The entry that applies to `p` (OpenFOAM's three passes, above), or nullptr where OpenFOAM stops with "Cannot find
+// patchField entry for <patch>" (GeometricBoundaryField.C:313-337). Entries must expose `.name` and `.type`; patches
+// `.name`, `.type` and `.inGroups`.
 template <typename Entry, typename Patch>
 inline const Entry* findPatchEntry(const std::vector<Entry>& entries, const Patch& p)
 {
-    for (const Entry& b : entries)                       // 1. exact name wins outright
-        if (b.name == p.name) return &b;
+    if (const Entry* lit = literalPatchEntry(entries, p)) return lit;
+    if (p.type == "empty") return &emptyPatchEntry<Entry>();
 
-    const Entry* hit = nullptr;                          // 2./3. group, then regex; LAST match wins (OF)
+    const Entry* hit = nullptr;                          // 3. patterns on the patch's NAME; the LAST match wins
     for (const Entry& b : entries)
     {
-        bool match = false;
-        for (const std::string& g : p.inGroups)
-            if (b.name == g) { match = true; break; }
-        if (!match)
+        if (!isPatternKeyword(b.name)) continue;
+        try
         {
-            try
-            {
-                const std::regex re = compileFoamRegex(b.name);
-                if (std::regex_match(p.name, re)) match = true;
-                else
-                    for (const std::string& g : p.inGroups)
-                        if (std::regex_match(g, re)) { match = true; break; }
-            }
-            catch (const std::regex_error&) {}
+            if (std::regex_match(p.name, compileFoamRegex(b.name))) hit = &b;
         }
-        if (match) hit = &b;
+        catch (const std::regex_error&) {}
     }
     return hit;
 }

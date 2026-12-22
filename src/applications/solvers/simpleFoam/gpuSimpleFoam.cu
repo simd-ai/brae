@@ -41,6 +41,7 @@
 #include "frozen_bc_guard.cuh"
 #include "fan_pressure.cuh"   // fanPressure: the fan curve + direction, read where caseDir is known
 #include "brae_time.cuh"
+#include "time_dict_writer.cuh"   // uniform/time: written at each write, its index read back at a restart
 #include "forces_fo.cuh"   // OF functionObjects::forces and forceCoeffs, every step, on the device
 #include "wall_shear_stress_fo.cuh"   // OF functionObjects::wallShearStress, on the device
 #include "scalar_transport_fo.cuh"   // OF functionObjects::scalarTransport, on the device flux   // OF Time/functionObjectList lifecycle, owned centrally (not per solver)
@@ -60,8 +61,99 @@
 #include <sstream>
 #include <vector>
 #include "start_time.cuh"   // openFoamNSteps: OF Time::run's own step count
+#include "case_renumbering.cuh"   // BRAE_RENUMBER
 
 using namespace brae;
+
+// simpleFoam builds its mesh as a dynamicFvMesh (simpleFoam.C:87, createDynamicFvMesh.H) and moves it at the top of
+// every iteration (simpleFoam.C:103, mesh.controlledUpdate()). A constant/dynamicMeshDict selects the class by its
+// `dynamicFvMesh` word (dynamicFvMeshNew.C:53-57); without the file the mesh is a staticFvMesh (:112). brae's
+// simpleFoam does not move a mesh: on the boundary-row channel turned at 0.01 rad/s by solidBody rotatingMotion it
+// solved on the unmoved mesh, p 1.03 from OpenFOAM's at iteration 20 (measured 2026-12-18). Refused by name until the
+// motion is ported. CONTROL BRAE_CONTROL_SIMPLE_MOTION_IGNORED=1: unrefused, as before
+static void refuseSimpleFoamMeshMotion(const std::string& caseDir)
+{
+    if (std::getenv("BRAE_CONTROL_SIMPLE_MOTION_IGNORED") != nullptr)
+    {
+        return;
+    }
+    const std::string path = caseDir + "/constant/dynamicMeshDict";
+    if (!std::filesystem::exists(path))
+    {
+        return;
+    }
+    const FoamDict dict = readDict(path);
+    const std::string type = dict.wordOr("dynamicFvMesh", "");
+    if (type == "staticFvMesh")
+    {
+        return;
+    }
+    if (type.empty())
+    {
+        throw std::runtime_error("brae: simpleFoam: constant/dynamicMeshDict has no `dynamicFvMesh` entry, which "
+                                 "OpenFOAM stops on (dynamicFvMeshNew.C:57).");
+    }
+    throw std::runtime_error("brae: simpleFoam: constant/dynamicMeshDict selects `dynamicFvMesh " + type + "`, which "
+                             "OpenFOAM's simpleFoam moves at the top of every iteration (simpleFoam.C:87, :103); brae's "
+                             "simpleFoam does not move the mesh. Refusing rather than solving on the unmoved mesh: "
+                             "remove the file, or select `dynamicFvMesh staticFvMesh;`, in both codes' case to compare "
+                             "them.");
+}
+
+// kOmegaSSTLM's two transition scalars take the case's own convection scheme, each its own entry (kOmegaSSTLM.C:537
+// fvm::div(alphaRhoPhi, ReThetat_), :573 gammaInt_'s). This driver ran both upwind, `bounded` as div(phi,U) said,
+// whatever they named: on T3A's `bounded Gauss linearUpwind grad` k was 6.8e-03 from OpenFOAM by iteration 5 and
+// gammaInt 8.8e-03 by 60 (tight solves, OpenFOAM's sweep order), where with both upwind in both codes the fields are
+// 1.6e-08 apart through iteration 30. deviceKOmegaSSTLMCorrect transports the two with one scheme -- upwind, limitedLinear 1, or
+// linearUpwind on the field's unlimited Gauss linear gradient -- so anything else is refused by name.
+// CONTROL BRAE_CONTROL_LM_SCALARS_UPWIND=1: both upwind, `bounded` from div(phi,U), as before.
+static void transitionScalarScheme(
+    const std::string& caseDir,
+    DeviceSimpleControls& ctl)
+{
+    if (std::getenv("BRAE_CONTROL_LM_SCALARS_UPWIND") != nullptr)
+    {
+        return;
+    }
+    const FieldDivScheme re = parseFieldDivScheme(caseDir, "ReThetat");
+    const FieldDivScheme ga = parseFieldDivScheme(caseDir, "gammaInt");
+    std::string why;
+    if (re.bounded != ga.bounded || re.limited != ga.limited || re.linearUpwind != ga.linearUpwind
+        || (re.limited && re.coeff != ga.coeff))
+    {
+        why = "the two name different schemes, and this driver transports them with one";
+    }
+    else if (re.limited && re.coeff != 1.0)
+    {
+        why = "this driver's limitedLinear on them is `limitedLinear 1`";
+    }
+    else if (re.linearUpwind)
+    {
+        const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
+        for (const std::string& name : {re.luGradName, ga.luGradName})
+        {
+            FieldGradScheme fg;
+            fg.raw = resolveGradSchemeEntry(grads, name);
+            classifyGradScheme(fg);
+            if (why.empty() && (!fg.gaussLinear || fg.cellLimitK != 0.0 || !fg.unsupportedLimiter.empty()))
+            {
+                why = "their linearUpwind's gradient `" + name + "` resolves to `" + fg.raw + "`, and this driver "
+                      "takes it as Gauss linear, unlimited";
+            }
+        }
+    }
+    if (!why.empty())
+    {
+        throw std::runtime_error("brae: simpleFoam: kOmegaSSTLM: fvSchemes div(phi,ReThetat) and div(phi,gammaInt): "
+                                 + why + ". This driver transports ReThetat and gammaInt with one scheme, upwind, "
+                                 "limitedLinear 1 or linearUpwind on a Gauss linear gradient; name one of them, the "
+                                 "same, on both.");
+    }
+    ctl.lmSchemeRead = true;
+    ctl.boundedLM = re.bounded;
+    ctl.limitedLM = re.limited;
+    ctl.luLM = re.linearUpwind;
+}
 
 static void printUsage()
 {
@@ -228,6 +320,10 @@ int main(int argc, char** argv)
         // read or CUDA init. -partition is solver-agnostic prep (mesh + AMG cache) and always runs here.
         // Registry + rules: solvers/common/solver_dispatch.cuh.
         if (!partition) dispatchSolver(caseDir, argc, argv);
+        if (!partition)
+        {
+            refuseSimpleFoamMeshMotion(caseDir);
+        }
 
         // The REBUILT simpleFoam (UEqn.cu + pEqn.cu + simpleFoam.cu), selected with BRAE_SIMPLEFOAM_V2=1.
         // It covers a strict subset of what the code below runs, so it is opt-in -- but once selected it
@@ -294,6 +390,11 @@ int main(int argc, char** argv)
             }
         }
         const std::string fieldDir = caseDir + "/" + startStr;   // solver reads <startTime> exactly as in OpenFOAM
+        // runTime.timeIndex() at the start: the start's uniform/time index (Time.C:302-307), 0 without that file, as
+        // OpenFOAM keeps setTime(startTime_, 0)'s; Time takes it for writeControl timeStep's switch (writeIndex) and the
+        // functionObjects' index
+        const long startIndex = readUniformTimeIndex(fieldDir).value_or(0);
+        time.setStartIndex(startIndex);
 
         // Time owns the functionObject lifecycle, as OF's Foam::Time does: the loop below never mentions
         // functionObjects, which is what stops a solver from being able to forget them. Placed here --
@@ -366,7 +467,15 @@ int main(int argc, char** argv)
             const bool amgCacheOff = amgCache && std::atoi(amgCache) == 0;
             ctl.writeCache = std::getenv("BRAE_MESH_CACHE") != nullptr || !amgCacheOff;
         }
-        ctl.nu = transport.scalarOr("nu", 1e-5);
+        // OpenFOAM requires both entries: viscosityModel::New reads transportModel with dict.get (viscosityModelNew.C:43)
+        // and Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107). brae defaulted them to Newtonian
+        // and 1e-5, which ran a case without a viscosity at a viscosity it never named.
+        if (!transport.found("transportModel"))
+        {
+            throw std::runtime_error(
+                "constant/transportProperties has no transportModel entry -- OpenFOAM requires one and stops "
+                "(viscosityModelNew.C:43, dict.get<word>(\"transportModel\")); brae will not assume Newtonian.");
+        }
         // brae is Newtonian-only; a non-Newtonian transportModel has no top-level nu, so it would silently run with
         // the default constant nu (the wrong viscosity for a shear-thinning/thickening fluid). Fail loud instead.
         {
@@ -375,6 +484,13 @@ int main(int argc, char** argv)
                 throw std::runtime_error("constant/transportProperties transportModel '" + tModel + "' is not"
                     " supported -- brae is Newtonian-only and would silently use a constant nu. Only 'Newtonian' is supported.");
         }
+        if (!transport.found("nu"))
+        {
+            throw std::runtime_error(
+                "constant/transportProperties has no nu entry -- OpenFOAM's Newtonian model requires it and "
+                "stops (Newtonian.C:56 reads it MUST_READ, dimensionedType.C:102-107); brae will not assume a viscosity.");
+        }
+        ctl.nu = transport.scalarOr("nu", 1e-5);
         // read schemes: div(phi,U) "bounded" -> -Sp(div(phi),.); "linearUpwind" -> deferred gradient correction;
         // laplacian/snGrad "corrected" -> non-orthogonal correction (nonOrthDeltaCoeffs implicit + corrVec.grad explicit).
         parseFvSchemesControls(caseDir, ctl);
@@ -387,42 +503,33 @@ int main(int argc, char** argv)
         // reaches -- so it read the model, printed its coefficients and ran Stokes. Maxwell it does run
         // (:841 correctMaxwell, :1150, :1340-1352, none of them compressibility-guarded).
         readTurbulenceModel(turbProps, ctl, {"simpleFoam (legacy)", false, true});
-
-        // Scalar linearUpwind is gated OFF here as a COLD-START STABILITY guard, not for accuracy. The
-        // original comment claimed it "degrades turbulence accuracy vs OF"; that was measured with the old
-        // line-based fvSchemes parser (the one that leaked schemes between statements) and is wrong. What
-        // the re-measurement actually shows:
-        //   - discretisation is CORRECT: one iteration from OF's own converged pitzDaily state, tight
-        //     solvers, linearUpwind on k -> k agrees with OF to 1.6e-06 (omega 3.3e-05, p exact).
-        //   - the compressible duct converges to OF at k 2.0e-06 / nut 8.1e-07 with it honoured, and is
-        //     1.6e-02 off on nut with it downgraded -- so rhoSimpleFoam now HONOURS it.
-        //   - but from a COLD start pitzDaily SST diverges where OF converges. Bisected cleanly, with the
-        //     `div(phi,epsilon)` line pinned so it cannot leak into luEps (an earlier bisect was
-        //     contaminated by exactly that and wrongly blamed k alone):
-        //         luK=1 luEps=0  converges     luK=0 luEps=1  converges
-        //         luK=0 luEps=0  converges     luK=1 luEps=1  NaN
-        //     So it is a COUPLED k-omega instability -- neither correction destabilises anything by
-        //     itself. Ruled out by measurement: SIMPLEC, gradient limiting, regex relaxation, the Pk
-        //     limiter, k/omega bounding, constant preservation, the matrix assembly (diagonal and source
-        //     match OF's fvScalarMatrix to 1.8e-06), and the near-wall matrix manipulation.
-        //
-        // SPALART-ALLMARAS IS EXEMPT, and the reason is structural rather than empirical: SA transports ONE
-        // scalar. deviceSpalartAllmarasCorrect takes luK only and never reads luEps, so the luK=1,luEps=1
-        // state the divergence requires is unreachable. Downgrading SA was protecting it from a
-        // two-equation failure mode it cannot have, and the cost was large: airFoil2D nuTilda 1.67 upwind
-        // vs 3.6e-03 honoured, a factor of 460. gpuPimpleFoam never had this guard, so the same SA-IDDES
-        // case already ran linearUpwind there -- the steady path was giving a different answer to the
-        // transient one for identical input.
-        //
-        // The two-equation guard stays until the coupled divergence is understood.
-        if (!std::getenv("BRAE_SCALAR_LINEARUPWIND") && !ctl.sa)
+        if (ctl.lm)
         {
-            // Never silently honour-then-ignore: if fvSchemes asked for it, say that upwind is running.
-            if (ctl.luK || ctl.luEps)
-                std::fprintf(stderr, "brae WARNING: div(phi,k|epsilon|omega) requested 'linearUpwind' but brae is "
-                             "running UPWIND on the TWO-equation models (cold-start guard against a coupled "
-                             "k-omega divergence; the discretisation itself matches OF to 1.6e-06, and SA is "
-                             "unaffected and honours it). Set BRAE_SCALAR_LINEARUPWIND=1 to honour it anyway.\n");
+            transitionScalarScheme(caseDir, ctl);
+        }
+
+        // linearUpwind on k, epsilon and omega is HONOURED as the case names it, as it is on nuTilda, on pimpleFoam and
+        // on rhoSimpleFoam (the user's decision of 2026-12-21). It ran as upwind here, under a WARNING, as a guard against
+        // a cold-start NaN on pitzDaily kOmegaSST "where OpenFOAM converges". Localised against OpenFOAM's own
+        // iterations -- the stock pitzDaily from cold, linearUpwind on both scalars, tight solves in OpenFOAM's sweep
+        // order (tests/simple_scalar_linearupwind_vs_openfoam.py):
+        //   - brae follows OpenFOAM to 1e-11 per iteration on kEpsilon, RNGkEpsilon, realizableKE and kOmegaSST, and
+        //     INTO OpenFOAM's own blow-up where it has one: kEpsilon at iteration 17 (`bounding epsilon, min:
+        //     -4.47693865e+21` in both), RNGkEpsilon at 152 (`bounding k, min: -9.0554e+08` in both).
+        //   - kOmegaSST does not converge in OpenFOAM either: its residuals stall at ~1e-3 with omega bounded most
+        //     iterations, and OpenFOAM against itself with p's tolerance 1e-14 for 1e-13 parts at the same iteration
+        //     (~175) and at the same rate as brae and OpenFOAM do.
+        //   - the NaN the guard was written against was Foam::bound's average counting a 2-D mesh's empty faces
+        //     (fixed in boundField, kEpsilon.cu): with that defect back (BRAE_CONTROL_BOUND_EMPTY=1) the stock case
+        //     stops at iteration 400 where OpenFOAM converges at 357; without it brae converges at 362.
+        //   - the default path's colour sweeps take another trajectory, and on kOmegaSST it can reach a state OpenFOAM's
+        //     own iteration diverges from: pitzDaily refined to 1.76M cells, from cold, the tutorial's solves, stops at
+        //     iteration 4 (omega to 3.37e+21), and OpenFOAM's next iteration from brae's iteration-3 state goes to
+        //     3.36e+21; OpenFOAM's own trajectory does not pass there. The divergence detector stops such a run.
+        // CONTROL BRAE_CONTROL_SIMPLE_SCALAR_LU_AS_UPWIND=1: the two-equation models run upwind under the case's
+        // linearUpwind, as the release did (nuTilda keeps its scheme, as it did).
+        if (!ctl.sa && std::getenv("BRAE_CONTROL_SIMPLE_SCALAR_LU_AS_UPWIND") != nullptr)
+        {
             ctl.luK = false;
             ctl.luEps = false;
         }
@@ -516,8 +623,12 @@ int main(int argc, char** argv)
                 _tsClk = n;
             }
         };
+        // BRAE_RENUMBER: taken here, on the mesh refuseSimpleFoamMeshMotion left static
+        caseRenumberingTaken() = true;
         PrimitiveMesh m;
         m.read(caseDir + "/constant/polyMesh");
+        // ...put into BRAE_RENUMBER's cell order before anything is built from it (case_renumbering.cuh)
+        applyCaseRenumbering(m, caseDir + "/constant/polyMesh", "simpleFoam");
         // a mappedWall is a wall (PrimitiveMesh::runMappedWallsAsWalls)
         m.runMappedWallsAsWalls();
         _tsLap("mesh read");
@@ -556,7 +667,11 @@ int main(int argc, char** argv)
         // db().sortedNames("volScalarField"))
         registeredScalarFields() = {"(1|A(U))", "k", "nu", "nut", "omega", "p"};
         FieldData<vector> UFd = readField<vector>(fieldDir + "/U");
-        refuseUseImplicit(UFd, "U", "gpuSimpleFoam");
+        // U's flag stops OpenFOAM only where U is solved, `if (simple.momentumPredictor())` (UEqn.H:19-21)
+        refuseUseImplicit(UFd, "U", "gpuSimpleFoam", nullptr,
+                          ctl.momentumPredictor ? nullptr
+                                                : "with momentumPredictor off simpleFoam solves no matrix of U "
+                                                  "(UEqn.H:19-21)");
         // fixedMean on U: DeviceSimpleSolver::updateFixedMeanU at U's updateCoeffs
         // the mapped family on U: DeviceSimpleSolver re-samples it at every updateCoeffs OpenFOAM runs (updateMappedInlets,
         // updateOutletMappedU), as on pimpleFoam's path. CONTROL BRAE_CONTROL_MAPPED_UNMAINTAINED=1: refused, as before
@@ -664,6 +779,12 @@ int main(int argc, char** argv)
             ctl.pRefValue = simple ? simple->scalarOr("pRefValue", 0.0) : 0.0;
             std::printf("  pressure needs reference (no fixedValue-p): pRefCell=%d pRefValue=%.4g\n",
                         (int)ctl.pRefCell, ctl.pRefValue);
+            // BRAE_RENUMBER: the case's cell as the run numbers it. CONTROL BRAE_CONTROL_RENUMBER_PREF_UNMAPPED=1: the file's label
+            // taken as the run's, for tests/renumber_restart.sh
+            if (std::getenv("BRAE_CONTROL_RENUMBER_PREF_UNMAPPED") == nullptr)
+            {
+                ctl.pRefCell = cellLabelToRunOrder(ctl.pRefCell);
+            }
         }
         // OF createPhi.H:45 builds phi with IOobject::READ_IF_PRESENT, so a restart RESUMES the stored
         // flux instead of rebuilding it. A converged SIMPLE phi is NOT fvc::flux(U): it carries the
@@ -851,7 +972,22 @@ int main(int argc, char** argv)
             std::ifstream a(caseDir + "/system/fvOptions"), b(caseDir + "/constant/fvOptions");
             if (a.good() || b.good()) fvoZones = readCellZones(caseDir + "/constant/polyMesh");
         }
-        const FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        FvOptionsData fvo = readFvOptions(caseDir, fvoZones, g.V(), nC, g.C());
+        // meanVelocityForce's gradient from the start's uniform/<name>Properties, as its constructor reads it whatever the
+        // solver (meanVelocityForce.C:104-117), and written at every write time below. simpleFoam read none and wrote none:
+        // pimpleFoam/LES/periodicHill/steadyState, which hands its gradient to the transient, wrote nothing to hand over, and
+        // a restart started from 0 (tests/simple_mvf_gradient_vs_openfoam.sh). CONTROL BRAE_CONTROL_MVF_GRADIENT_UNREAD=1:
+        // neither read nor written, as before
+        static const bool mvfGradientUnread = std::getenv("BRAE_CONTROL_MVF_GRADIENT_UNREAD") != nullptr;
+        if (!mvfGradientUnread)
+        {
+            readMeanVelocityForceGradient(fieldDir, fvo);
+        }
+        else
+        {
+            std::printf("  *** CONTROL MODE: meanVelocityForce's gradient neither read nor written. This run is deliberately "
+                        "wrong. ***\n");
+        }
         if (!fvo.unsupported.empty())   // fail loud rather than run a valid-looking case with a silently-dropped source
         {
             std::string msg = "fvOptions contains source(s) brae cannot apply (they would be SILENTLY dropped -> wrong physics):";
@@ -871,7 +1007,8 @@ int main(int argc, char** argv)
         // the 0.0038-0.0067 the 5% intensity implies: a 200x inlet that fed the entrance region and
         // decayed only by the pipe exit (wall-cell k 31x OpenFOAM's at x<1.3, 1.02x at x>8.7).
         solver.setTurbulentInlets(tf.turbInletMasks.tiMask, tf.turbInletMasks.tiIntensity,
-                                  tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength);
+                                  tf.turbInletMasks.mlMask, tf.turbInletMasks.mlLength,
+                                  tf.turbInletMasks.mlCmu);
         if (!fvo.empty())
         {
             solver.setFvOptions(fvo);
@@ -984,10 +1121,18 @@ int main(int argc, char** argv)
         // measured identical to the shared one over 8 controlDict cases x 40 steps (including
         // runTime float accumulation and a non-zero-startTime restart) before being removed.
         const std::string wsrc = fieldDir + "/";
+        // the write's time value and runTime.timeIndex(), which uniform/time records (set by each call below)
+        double writeValue = 0;
+        long writeIndexAbs = 0;
         auto writeTimeDirBody = [&](const std::string& tname, bool finalWrite)   // reconstruct + write one time directory
         {
             const std::string outDir = caseDir + "/" + tname;
             std::filesystem::create_directories(outDir);
+            // uniform/time first, as Time::writeTimeDict does before the objects (TimeIO.C:508-539): its index is what a
+            // restart from this write -- brae's or OpenFOAM's -- resumes runTime.timeIndex() from (Time.C:302-307). This
+            // driver wrote none. deltaT0 is deltaT: a steady run's step never changes
+            writeUniformTime(caseDir, tname, writeValue, writeIndexAbs, static_cast<double>(deltaT),
+                             static_cast<double>(deltaT), controlDict.intOr("writePrecision", 6));
             // scalarTransport tracers: OpenFOAM's field is NO_WRITE (scalarTransport.C:66-67) and only the object's
             // write() writes it, after its execute (:379-389), which ScalarTransportFO::write does. Here only at the
             // final write, after Time::end()'s last execute. BRAE_CONTROL_TRACER_WRITE_BEFORE_SOLVE: every write, before
@@ -1133,6 +1278,10 @@ int main(int argc, char** argv)
                     writeVolField(wsrc + "ReThetat", outDir + "/ReThetat", solver.ReThetat(), fvp, precision);
                     writeVolField(wsrc + "gammaInt", outDir + "/gammaInt", solver.gammaInt(), fvp, precision);
                 }
+            }
+            if (solver.mvfActive() && !mvfGradientUnread)
+            {
+                writeMeanVelocityForceGradient(outDir, tname, fvo.mvfName, solver.mvfGradP(), precision);
             }
             std::printf("written %s/{U,p%s}\n", outDir.c_str(),
                         ctl.turbulent ? (ctl.sa ? ",nuTilda,nut" : ctl.sst ? ",k,omega,nut" : ",k,epsilon,nut") : "");
@@ -1434,8 +1583,11 @@ int main(int argc, char** argv)
             // a plausible-looking field set (simpleControl.C:51-57).
             converged = converged && rcChecked > 0;
             const scalar tval = startTimeVal + (scalar)iter * deltaT;               // OF time value at this step
-            if (!converged && iter != nSteps && time.writeControl().isWriteTime(iter, tval))
+            if (!converged && iter != nSteps
+                && time.writeControl().isWriteTime(static_cast<int>(time.writeIndex(iter)), tval))
             {
+                writeValue = static_cast<double>(tval);
+                writeIndexAbs = startIndex + iter;
                 writeTimeDir(WriteControl::timeName(tval), false);
                 time.write();   // OF splits write() from execute(); this driver owns its own cadence
             }
@@ -1446,7 +1598,7 @@ int main(int argc, char** argv)
         {
             const int last = converged ? time.timeIndex() : static_cast<int>(nSteps);
             const scalar tlast = startTimeVal + (scalar)last * deltaT;
-            if (converged || time.writeControl().isWriteTime(last, tlast)) time.write();
+            if (converged || time.writeControl().isWriteTime(static_cast<int>(time.writeIndex(last)), tlast)) time.write();
         }
         time.end();   // OF Time.C:790-802: a final execute() so the last step is seen, then end()
         if (RunTiming::on())
@@ -1544,6 +1696,8 @@ int main(int argc, char** argv)
         }
 
         // always write the final (converged / endTime) state; matches OF's writeAndEnd, and feeds purgeWrite
+        writeValue = static_cast<double>(startTimeVal + (scalar)nIter * deltaT);
+        writeIndexAbs = startIndex + nIter;
         writeTimeDir(WriteControl::timeName(startTimeVal + (scalar)nIter * deltaT), true);
         const std::vector<vector> Ug = solver.U();   // converged fields, reused by the force calculation below
         const std::vector<scalar> pg = solver.p();
@@ -1564,13 +1718,25 @@ int main(int argc, char** argv)
                 const scalar wCmu   = ctl.sst ? ctl.ksstCoeffs.betaStar : ctl.keCoeffs.Cmu;
                 const scalar wKappa = ctl.sst ? ctl.ksstCoeffs.kappa    : ctl.keCoeffs.kappa;
                 const scalar wE     = ctl.sst ? ctl.ksstCoeffs.E        : ctl.keCoeffs.E;
-                // Velocity-based wall nut (SA-Spalding, or nutUSpalding/nutUBlended on kEps/kOmegaSST): use the device
-                // wall nut for the viscous force, not the k-based one, matching the BC. nutk cases keep nwb=nullptr.
+                // the wall nut the device closure made last (nutBndAll_, every wall function under its own patch's
+                // coefficients), the value the forces functionObject reads (forcePatchSums): forces.C:219-233 takes
+                // devRhoReff from the model's nuEff on the patch, its solved nut. The host nutkWallFunction under the model's Cmu, kappa and E
+                // printed another force where a wall wrote its own coefficients, or was atmNutk's rough law. Velocity
+                // wall laws (SA-Spalding, nutUSpalding/nutUBlended) went through the device's own wall nut before.
+                // CONTROL BRAE_CONTROL_FORCES_PRINT_HOST_NUT=1: the host nutk law under the model's coefficients again
+                const bool hostNutControl = std::getenv("BRAE_CONTROL_FORCES_PRINT_HOST_NUT") != nullptr;
                 const bool velNutWall = ctl.sa || ctl.nutWall != NutWall::Nutk;
-                const std::vector<scalar> saNutWall = velNutWall ? solver.nutWall() : std::vector<scalar>();
-                const std::vector<scalar>* nwb = velNutWall ? &saNutWall : nullptr;
-                // the k-based wall nut under the walls' own blender, as the device closure ran it (selectNutWall,
-                // turbulence_setup.cuh): without it a `blending binomial` case printed forces from the stepwise nut
+                const std::vector<scalar> devNutWall = hostNutControl ? (velNutWall ? solver.nutWall()
+                                                                                    : std::vector<scalar>())
+                                                                      : solver.nutBoundary();
+                const std::vector<scalar>* nwb = devNutWall.empty() ? nullptr : &devNutWall;
+                if (hostNutControl)
+                {
+                    std::printf("*** CONTROL MODE: the end-of-run forces print takes the host nutkWallFunction under the "
+                                "model's Cmu, kappa and E, not the device's wall nut. This print is deliberately wrong. ***\n");
+                }
+                // the control's k-based wall nut under the walls' own blender, as the device closure ran it
+                // (selectNutWall, turbulence_setup.cuh): without it a `blending binomial` case printed the stepwise nut
                 const ForceResult F = wallForces(U,
                                                  p,
                                                  solver.k(),

@@ -480,7 +480,8 @@ add_test(NAME interfoam_ras_dambreak_vs_openfoam
 
 # ...and kOmegaSST, on RAS/waterChannel as shipped: the ordinary incompressible model handed the
 # mixture's nu, the cell wall distance, omega and nutk wall functions, and a convection scheme named
-# through a pattern key. The control is OpenFOAM's own laminar run; the device loop must refuse by name.
+# through a pattern key. The control is OpenFOAM's own laminar run. The device loop runs it too, the wallCoeffs profile's
+# own beta1 on omega's walls included (fail-proof BRAE_CONTROL_WALL_COEFFS_MODEL=1).
 add_executable(test_inter_waterchannel_vs_openfoam ${PROJECT_SOURCE_DIR}/tests/test_inter_waterchannel_vs_openfoam.cu)
 target_include_directories(test_inter_waterchannel_vs_openfoam PRIVATE ${BRAE_HEADER_DIRS}
                            ${PROJECT_SOURCE_DIR}/tests)
@@ -691,6 +692,26 @@ target_link_libraries(test_rigid_body_dynamics_vs_openfoam PRIVATE brae_core)
 add_test(NAME rigid_body_dynamics_vs_openfoam
          COMMAND ${PROJECT_SOURCE_DIR}/tests/rigid_body_dynamics_vs_openfoam.sh)
 set_tests_properties(rigid_body_dynamics_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77)
+
+# brae's sixDoFRigidBodyMotion library against real OpenFOAM's own, driven by a prescribed force and moment history:
+# every solver, constraint and restraint, the relaxation, write() and status(), and both callers' restarts. Shared by
+# interFoam, pimpleFoam and rhoCentralFoam; registered here beside the rigidBodyMotion library's gates.
+add_executable(test_sixdof_motion_vs_openfoam ${PROJECT_SOURCE_DIR}/tests/test_sixdof_motion_vs_openfoam.cu)
+target_include_directories(test_sixdof_motion_vs_openfoam PRIVATE ${BRAE_HEADER_DIRS}
+                           ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(test_sixdof_motion_vs_openfoam PRIVATE brae_core)
+add_test(NAME sixdof_motion_vs_openfoam
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/sixdof_motion_vs_openfoam.sh)
+set_tests_properties(sixdof_motion_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77)
+
+# the sixDoF body coupled end to end in interFoam (floatingObject, the motion solver and both point conditions): every
+# written file against real OpenFOAM, both codes' restarts, the device arm, the frozen-body and no-moment controls, and the
+# patch condition's missing `value` refused as OpenFOAM refuses it
+add_test(NAME interfoam_sixdof_vs_openfoam
+         COMMAND ${PROJECT_SOURCE_DIR}/tests/interfoam_sixdof_vs_openfoam.sh)
+set_tests_properties(interfoam_sixdof_vs_openfoam PROPERTIES
+                     SKIP_RETURN_CODE 77
+                     ENVIRONMENT "BUILD=${PROJECT_BINARY_DIR};BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 
 # brae's Newmark integrator and acceleration relaxation against real OpenFOAM's own joint state.
 add_executable(test_rigid_body_newmark_vs_openfoam ${PROJECT_SOURCE_DIR}/tests/test_rigid_body_newmark_vs_openfoam.cu)

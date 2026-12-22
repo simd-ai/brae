@@ -48,6 +48,32 @@ inline PatchInfo ownSampling(
     return info;
 }
 
+// A mappedWall IS a mappedPatchBase: mappedWallPolyPatch derives from wallPolyPatch and mappedPatchBase
+// (mappedWallPolyPatch.H:60-63), reads the same sampling entries (mappedPatchBase.C:1322-1421) and every mapped condition
+// samples through it as through a mappedPatch (refCast<const mappedPatchBase>, mappedPatchFieldBase.C). The solvers run it
+// as a wall (PrimitiveMesh::runMappedWallsAsWalls: type `wall`, meshType `mappedWall`); the sampling reads it as the
+// mappedPatch it samples like, the copy returned here, the mesh's own patch left the wall it is
+inline PatchInfo samplingOf(PatchInfo info)
+{
+    const std::string named = info.meshType.empty() ? info.type : info.meshType;
+    if (named == "mappedWall")
+    {
+        info.type = "mappedPatch";
+    }
+    return info;
+}
+
+// The AMI's keys a mesh patch's dictionary gives (PatchInfo::mappedRequireMatch, mappedAmiOther, read by
+// PrimitiveMesh::readBoundary), as a condition's own dictionary gives them (MappedSampling): requireMatch, and the first
+// tuning key not at its default, refused by name in amiStencil
+inline MappedSampling meshAmiKeys(const PatchInfo& info)
+{
+    MappedSampling ms;
+    ms.requireMatch = info.mappedRequireMatch;
+    ms.amiOther = info.mappedAmiOther;
+    return ms;
+}
+
 // mappedPatchBase's sample points: each face centre plus the offset its offsetMode reads (mappedPatchBase.C:1382-1420)
 // and samplePoints applies (.C:1763-1795): uniform adds `offset`, nonuniform each face's entry of `offsets`, normal
 // `distance` times the face's outward unit normal (faceAreas/mag). With no offsetMode the dictionary's `offset` makes it
@@ -113,6 +139,12 @@ inline std::vector<vector> samplePoints(
         }
         else if (mode == "nonuniform")
         {
+            if (info.mappedOffsets.size() != static_cast<std::size_t>(p.size))
+            {
+                throw std::runtime_error(who + "`offsets` holds " + std::to_string(info.mappedOffsets.size())
+                                         + " values for " + std::to_string(p.size) + " faces (pointField(\"offsets\", "
+                                         "dict, size), mappedPatchBase.C:1395).");
+            }
             d = control ? mean : info.mappedOffsets[static_cast<std::size_t>(i)];
         }
         else if (mode == "normal" && !control)
@@ -883,15 +915,16 @@ constexpr scalar kSmall = 1.0e-15;
 // its patch values u on the faces [start, start + count) of a flat boundary layout, gSum(phi*U_b)/gSum(phi)*fraction +
 // offset when gSum(phi) > SMALL, else gSum(magSf*U_b)/gSum(magSf), magSf the outlet's own; the sums in face order as
 // gSum's. With no timeDelay the stored history is that one value at t, which interpolateXY returns as it is
-// (interpolateXY.C:106-109)
+// (interpolateXY.C:106-109). offset and fraction are the outlet's Function1s at t, evaluated in that order and only
+// where OpenFOAM evaluates them, under a positive net flux (.C:350-360)
 inline vector outletMappedValue(
     const std::vector<scalar>& phi,
     const std::vector<scalar>* const u[3],
     label start,
     label count,
     const std::vector<scalar>& magSf,
-    scalar fraction,
-    const vector& offset)
+    const OutletMappedUniformInletPatchField::Outlet& outlet,
+    scalar t)
 {
     scalar sumPhi = 0;
     for (label i = 0; i < count; ++i)
@@ -907,6 +940,8 @@ inline vector outletMappedValue(
             const vector pu{phi[f]*(*u[0])[f], phi[f]*(*u[1])[f], phi[f]*(*u[2])[f]};
             acc = acc + pu;
         }
+        const vector offset = outlet.offsetAt(t);
+        const scalar fraction = outlet.fractionAt(t);
         const vector mean{acc.x/sumPhi, acc.y/sumPhi, acc.z/sumPhi};
         return mean*fraction + offset;
     }
@@ -1030,7 +1065,8 @@ inline vector outletMappedDelayed(
 // with the outlet's net flux above SMALL, the flux-weighted mean of the outlet's T values plus Q/(gSum(phi)*gAverage(Cp)),
 // clamped to [TMin, TMax] (clamp is min(max(x, TMin), TMax)); otherwise the area-weighted mean. phi and Tb on the
 // outlet's faces [start, start + count) of a flat boundary layout, Cp and magSf the outlet's own, per face; the sums in
-// face order as gSum's
+// face order as gSum's. CONTROL BRAE_CONTROL_HEAT_ADDITION_DEFAULT_CLIP=1: the clamp at the dictionary's defaults
+// (TMin 0, TMax 5000, .C:82-83) whatever the case says (the fail-proof of tests/bc_rows/rows_map4.py's clip row)
 inline scalar heatAdditionT(
     const std::vector<scalar>& phi,
     const std::vector<scalar>& Tb,
@@ -1064,7 +1100,10 @@ inline scalar heatAdditionT(
             sumCp += Cp[i];
         }
         const scalar totalPhiCp = sumPhi*(sumCp/static_cast<scalar>(m));
-        return std::min(std::max(average + Q/totalPhiCp, TMin), TMax);
+        static const bool defaultClip = std::getenv("BRAE_CONTROL_HEAT_ADDITION_DEFAULT_CLIP") != nullptr;
+        const scalar lo = defaultClip ? scalar(0) : TMin;
+        const scalar hi = defaultClip ? scalar(5000) : TMax;
+        return std::min(std::max(average + Q/totalPhiCp, lo), hi);
     }
     scalar acc = 0;
     scalar area = 0;

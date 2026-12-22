@@ -353,22 +353,43 @@ int main()
         eqScalar("legacy flat relaxEps", ctl.relaxEps, 0.5);
     }
 
-    // ---- 7. alpha <= 0 -> 1.0, matching OF's fvMatrix::relax ----
-    // Without this a factor of 0 makes the diagonal-relaxation kernel divide by zero: Inf diag, NaN field.
+    // ---- 7. an EQUATION's alpha <= 0 -> 1.0, matching OF's fvMatrix::relax; the p FIELD's is refused ----
+    // Without the first a factor of 0 makes the diagonal-relaxation kernel divide by zero: Inf diag, NaN field.
+    // The p field's factor is a blend OpenFOAM applies at any alpha (GeometricField.C:1089-1095; at 0, p stays at its
+    // previous iterate), so it is not an equation's: brae refuses it by name (linear_solver_setup.cuh) where it took 1.
     {
-        const std::string d = base + "/relaxzero";
-        std::filesystem::create_directories(d + "/system");
-        {
+        auto relaxCase = [&](const std::string& tag, const char* factors) {
+            const std::string d = base + "/relaxzero_" + tag;
+            std::filesystem::create_directories(d + "/system");
             std::ofstream f(d + "/system/fvSolution");
             f << "FoamFile { version 2.0; format ascii; class dictionary; object fvSolution; }\n"
               << "solvers { }\n"
-              << "relaxationFactors { equations { U 0; k -0.5; } fields { p 0; } }\n";
-        }
+              << "relaxationFactors { " << factors << " }\n";
+            return d;
+        };
         DeviceSimpleControls ctl;   ctl.turbulent = true;
-        readRelaxationFactors(readDict(d + "/system/fvSolution"), ctl);   // warns on stderr, by design
+        readRelaxationFactors(readDict(relaxCase("eq", "equations { U 0; k -0.5; } fields { p 0.3; }")
+                                       + "/system/fvSolution"),
+                              ctl);   // warns on stderr, by design
         eqScalar("relaxU 0 -> 1.0", ctl.relaxU, 1.0);
         eqScalar("relaxK -0.5 -> 1.0", ctl.relaxK, 1.0);
-        eqScalar("relaxP 0 -> 1.0", ctl.relaxP, 1.0);
+        eqScalar("relaxP 0.3 is p's own", ctl.relaxP, 0.3);
+
+        std::string err;
+        DeviceSimpleControls zp;   zp.turbulent = true;
+        try
+        {
+            readRelaxationFactors(readDict(relaxCase("p", "equations { U 0.7; } fields { p 0; }") + "/system/fvSolution"),
+                                  zp);
+        }
+        catch (const std::exception& e)
+        {
+            err = e.what();
+        }
+        check("a p field factor of 0 is refused, naming p",
+              err.find("gives the p field a factor") != std::string::npos,
+              err.empty() ? "accepted" : err,
+              "refused");
     }
 
     // ---- 8. THE `Final` VARIANTS, through OpenFOAM's own $macro idiom ----

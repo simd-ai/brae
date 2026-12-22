@@ -13,7 +13,17 @@ if (dumpHere)
 
 if (pimple.ddtCorr())
 {
-    phiHbyA += MRF.zeroFilter(fvc::interpolate(rAU)*fvc::ddtCorr(U, phi, Uf));
+    tmp<surfaceScalarField> tDdtCorrTerm(fvc::interpolate(rAU)*fvc::ddtCorr(U, phi, Uf));
+    if (dumpHere)
+    {
+        dumpPimple::scalars(runTime, "of_ddtCorrTerm", tDdtCorrTerm().primitiveField());
+        dumpPimple::bscalars(runTime, "of_ddtCorrTermB", tDdtCorrTerm());
+        if (Uf)
+        {
+            dumpPimple::vectors(runTime, "of_Uf0", Uf().oldTime().primitiveField());
+        }
+    }
+    phiHbyA += MRF.zeroFilter(tDdtCorrTerm);
 }
 
 

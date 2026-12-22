@@ -37,6 +37,14 @@
 
 namespace brae {
 
+// volPointInterpolation/vol_point_interpolation_cpp.cuh defines another class brae::VolPointInterpolation (the motion
+// solvers'), so the two shared one mangled name and their implicit destructors were one weak symbol: the linker kept
+// one copy, and brae_pimpleFoam destroyed the velocityComponentLaplacian solver's interpolation with this class's
+// layout (MEASURED: munmap_chunk(): invalid pointer at exit, in ~VolPointInterpolation under
+// ~VelocityComponentLaplacianFvMotionSolver, on movingCone). The inline namespace gives this one its own symbols and
+// leaves its name in the source as it was.
+inline namespace driverVolPoint {
+
 class VolPointInterpolation
 {
 public:
@@ -58,8 +66,13 @@ public:
         {
             // a cyclicSlip or nonuniformTransformCyclic runs as a cyclic in the finite-volume solve, but its POINT patch is
             // its own: cyclicSlipPointPatch.H applies a slip constraint (pointConstraints) that a cyclic does not, and
-            // brae ports neither
-            if (p.meshType != p.type && !p.meshType.empty())
+            // brae ports neither. A mappedWall run as the wall it derives from is a wall here too: its point patch is
+            // mappedWallPointPatch, a wallPointPatch with no constraint of its own (mappedWallPointPatch.H:52-72), and
+            // its faces are real patch faces (volPointInterpolation.C:103-121); refused before, as any meshType that
+            // differed, and pimpleFoam builds this interpolation whenever the mesh moves by a velocity Laplacian, so a
+            // moving case with a mappedWall stopped here (tests/bc_rows/rows_map3.py's mappedWall-movingMesh row)
+            const bool wallAsWall = p.meshType == "mappedWall" && p.type == "wall";
+            if (p.meshType != p.type && !p.meshType.empty() && !wallAsWall)
             {
                 throw std::runtime_error(
                     "brae volPointInterpolation: patch `" + p.name + "` is " + p.meshType + ", which interpolates to its "
@@ -179,4 +192,5 @@ private:
     label               nBndFaces_ = 0;
 };
 
+}   // namespace driverVolPoint
 } // namespace brae

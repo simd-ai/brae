@@ -9,6 +9,7 @@
 #include "fv_geometry.cuh"
 #include "fv_patch.cuh"
 #include "mrf_zone.cuh"
+#include "case_order.cuh"   // BRAE_RENUMBER: a zone's cells as the run numbers them
 #include <fstream>
 #include <map>
 #include <memory>
@@ -33,7 +34,10 @@ inline std::map<std::string, std::vector<label>> readCellZones(const std::string
     if (foamFormat(path) == "binary")
     {
         for (auto& zp : readBinaryCellZones(path))
+        {
+            cellLabelsToRunOrder(zp.second, polyMeshDir);
             zones[zp.first] = std::move(zp.second);
+        }
         return zones;
     }
     TokenStream ts(path);
@@ -66,6 +70,7 @@ inline std::map<std::string, std::vector<label>> readCellZones(const std::string
             }
         }
         ts.expect("}");
+        cellLabelsToRunOrder(cells, polyMeshDir);
         zones[name] = std::move(cells);
     }
     return zones;

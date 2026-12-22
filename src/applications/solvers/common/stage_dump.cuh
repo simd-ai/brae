@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <map>
 #include <set>
@@ -39,6 +40,11 @@ inline const std::string& stageDumpDir()
     {
         const char* e = std::getenv("BRAE_DUMP_STAGE");
         if (!e || !*e) return {};
+        // the dumps are the run's lists in the run's order, which under BRAE_RENUMBER is not the case's
+        const char* r = std::getenv("BRAE_RENUMBER");
+        if (r && *r && std::string(r) != "none")
+            throw std::runtime_error("brae: BRAE_DUMP_STAGE writes the run's lists unmapped, and BRAE_RENUMBER=" + std::string(r)
+                                     + " renumbers them: unset one");
         std::error_code ec;
         std::filesystem::create_directories(e, ec);
         return std::string(e);

@@ -493,7 +493,8 @@ void deviceSolveEnergy(
     scalar gradLimitK,
     const DeviceWallData* fixT,
     const DeviceBuffer<scalar>* fixTHe,
-    const DeviceBuffer<label>* implicitOut)
+    const DeviceBuffer<label>* implicitOut,
+    const std::function<void(DeviceBuffer<scalar>&, DeviceBuffer<scalar>&)>* fvOptionSource)
 {
     if (th.n == 0) return;
 
@@ -528,9 +529,13 @@ void deviceSolveEnergy(
         heStop,
         checkEvery,
         useGS,
-        [&](DeviceBuffer<scalar>&, DeviceBuffer<scalar>& source)
+        [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& source)
         {
             if (kineticSrc && kineticSrc->size()) deviceAxpy(-1.0, *kineticSrc, source);
+            if (fvOptionSource && *fvOptionSource)
+            {
+                (*fvOptionSource)(diag, source);
+            }
         },
         fixT,        // fixedTemperatureConstraint -> setValues, as the eps wall constraint does
         fixTHe,

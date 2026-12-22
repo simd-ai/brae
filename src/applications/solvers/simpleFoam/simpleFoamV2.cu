@@ -820,6 +820,26 @@ int runSimpleFoamV2(const std::string& caseDir)
     const FoamDict fvSolution  = readDict(caseDir + "/system/fvSolution");
     const FoamDict transport   = readDict(caseDir + "/constant/transportProperties");
 
+    // OpenFOAM requires both entries: viscosityModel::New reads transportModel with dict.get (viscosityModelNew.C:43)
+    // and Newtonian reads nu MUST_READ (Newtonian.C:56, dimensionedType.C:102-107). brae defaulted them to Newtonian
+    // and 1e-5, which ran a case without a viscosity at a viscosity it never named.
+    if (!transport.found("transportModel"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no transportModel entry -- OpenFOAM requires one and stops "
+            "(viscosityModelNew.C:43, dict.get<word>(\"transportModel\")); brae will not assume Newtonian.");
+    }
+    if (transport.wordOr("transportModel", "") != "Newtonian")
+    {
+        throw std::runtime_error("constant/transportProperties transportModel '" + transport.wordOr("transportModel", "")
+                                 + "' is not supported -- brae is Newtonian-only. Only 'Newtonian' is supported.");
+    }
+    if (!transport.found("nu"))
+    {
+        throw std::runtime_error(
+            "constant/transportProperties has no nu entry -- OpenFOAM's Newtonian model requires it and "
+            "stops (Newtonian.C:56 reads it MUST_READ, dimensionedType.C:102-107); brae will not assume a viscosity.");
+    }
     const scalar nu = transport.scalarOr("nu", 1e-5);
     const FoamDict* simpleDict = fvSolution.subDict("SIMPLE");
 
@@ -1448,6 +1468,12 @@ int runSimpleFoamV2(const std::string& caseDir)
         for (const PatchFieldData<scalar>& pb : nutFd.boundary)
         {
             if (pb.type != "atmNutkWallFunction") continue;
+            // one z0 for every face: a nonuniform list or a table of time (which the default driver runs per face and per
+            // step) is refused by name rather than run as the reader's uniform default
+            if (pb.unsupportedFunction1.rfind("z0", 0) == 0)
+                throw std::runtime_error(
+                    "brae: 0/nut patch " + pb.name + " is atmNutkWallFunction with `" + pb.unsupportedFunction1 + "`; this "
+                    "driver applies one uniform z0 to every rough wall. Refusing rather than run another roughness.");
             if (atmNutk.on && std::fabs(pb.ablZ0 - atmNutk.z0) > 1e-12*std::max<scalar>(atmNutk.z0, pb.ablZ0))
                 throw std::runtime_error(
                     "brae: 0/nut has atmNutkWallFunction patches with different roughness lengths (z0 "
@@ -1625,6 +1651,45 @@ int runSimpleFoamV2(const std::string& caseDir)
                 relaxK   = eq->scalarOr("k", relaxK);
                 relaxEps = eq->scalarOr(secondField, relaxEps);   // `omega` under kOmegaSST
             }
+        // The factors above against the lookup OpenFOAM's fvMatrix::relax() makes (fvMatrix.C:1250-1263 with
+        // solution.C:379-418): the field's name, by regex, in equations{} (or in a flat relaxationFactors with neither
+        // fields{} nor equations{}, solution.C:62-104), else `default`, else none and the equation is not relaxed; a
+        // factor <= 0 is not applied either (fvMatrix.C:1102-1107). This opt-in path reads the name alone, 0.7 where it
+        // is absent, and nuTilda's from k's entry. Where the two give different factors the case is refused (the
+        // user's decision of 2026-12-18: an opt-in path refuses what it does not carry); the default simpleFoam path
+        // makes OpenFOAM's lookup (readRelaxationFactors)
+        {
+            const FoamDict* rf = fvSolution.subDict("relaxationFactors");
+            const FoamDict* eqs = rf ? rf->subDict("equations") : nullptr;
+            const FoamDict* src = eqs ? eqs : ((rf && !rf->subDict("fields")) ? rf : nullptr);
+            std::vector<std::pair<std::string, scalar>> slots;
+            slots.emplace_back(firstField, relaxK);
+            if (!saModel)
+            {
+                slots.emplace_back(secondField, relaxEps);
+            }
+            for (const auto& sl : slots)
+            {
+                const std::string key = !src ? std::string()
+                                             : (src->find(sl.first) ? sl.first
+                                                                    : (src->find("default") ? std::string("default")
+                                                                                            : std::string()));
+                const scalar of = key.empty() ? scalar(0) : src->scalarOr(key, 0);
+                if (!key.empty() && of > 0 && of == sl.second)
+                {
+                    continue;
+                }
+                throw std::runtime_error(
+                    "brae: simpleFoamV2 (BRAE_SIMPLEFOAM_V2=1): fvSolution relaxationFactors gives " + sl.first + " "
+                    + (key.empty() ? std::string("no factor, so OpenFOAM solves its equation unrelaxed")
+                                   : (of > 0 ? "the factor " + std::to_string(of) + " (entry `" + key + "`)"
+                                             : "a factor <= 0 (entry `" + key + "`), so OpenFOAM solves it unrelaxed"))
+                    + " (fvMatrix.C:1250-1263, solution.C:379-418), and this opt-in path would relax it by "
+                    + std::to_string(sl.second) + ": it reads `" + (saModel ? std::string("k") : sl.first)
+                    + "` alone and takes 0.7 where it is absent. The default simpleFoam path (BRAE_SIMPLEFOAM_V2 "
+                      "unset) runs it. Refusing rather than relaxing by another factor.");
+            }
+        }
 
         // div(phi,k) and div(phi,<second>) carry their own scheme; the envelope above has already
         // refused anything but upwind and limitedLinear. limitedLinear's device form takes

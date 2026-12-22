@@ -32,6 +32,10 @@ add_test(NAME manifest_rhocentralfoam_not_drifted
          COMMAND python3 ${PROJECT_SOURCE_DIR}/tools/of_manifest.py rhoCentralFoam
                  --check ${PROJECT_SOURCE_DIR}/manifest/rhoCentralFoam.yaml)
 set_tests_properties(manifest_rhocentralfoam_not_drifted PROPERTIES SKIP_RETURN_CODE 77)
+# tools/of_manifest.py takes its OpenFOAM tree from FOAM_ROOT, else WM_PROJECT_DIR, else the default install; a tree
+# that does not hold the curated paths must still stop the check (exit 2, PROVENANCE ERROR), not skip or pass.
+add_test(NAME manifest_root_missing_refused
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/manifest_root_selftest.sh ${PROJECT_SOURCE_DIR})
 # Defaults left over from porting, in the interFoam mirror: a controls struct built by hand at several
 # sites with a field set at some and not at others runs the default where the case said otherwise --
 # the device's start-up CorrectPhi ran grad(pcorr) as Gauss linear that way, and its closure would have
@@ -135,6 +139,14 @@ add_test(NAME brae_cli
                  $<TARGET_FILE:brae> ${PROJECT_BINARY_DIR}/brae_cli_work ${PROJECT_SOURCE_DIR}
                  ${PROJECT_BINARY_DIR})
 set_tests_properties(brae_cli PROPERTIES TIMEOUT 900)
+# `brae check` on two stock pimpleFoam tutorials it refused while their solver reads them: movingCone (an empty patch no
+# entry names, GeometricBoundaryField.C:274-292) and surfaceMountedCube/fullCase (0/k, which SpalartAllmarasIDDES never
+# reads), each with the control OpenFOAM itself refuses (a plain patch with no entry; a model that reads k)
+add_test(NAME brae_check_tutorial_fields
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/brae_check_tutorial_fields.sh
+                 $<TARGET_FILE:brae> ${PROJECT_BINARY_DIR}/brae_check_tutorial_fields_work)
+set_tests_properties(brae_check_tutorial_fields PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
+                     ENVIRONMENT "BRAE_OF_TUTORIALS=${BRAE_OF_TUTORIALS}")
 # patchFieldTypeNames (what `brae capabilities` lists and `brae check` consults) is the boundary-condition factory's branches,
 # with its own mutation control
 add_test(NAME brae_patch_types_vs_factory
@@ -262,6 +274,12 @@ set_tests_properties(solver_dispatch PROPERTIES TIMEOUT 120)
 add_test(NAME gate_record_selftest
          COMMAND bash ${PROJECT_SOURCE_DIR}/tests/gate_record_selftest.sh ${PROJECT_SOURCE_DIR}/tools/gate_record.py)
 set_tests_properties(gate_record_selftest PROPERTIES TIMEOUT 120)
+
+# tests/mpi_ranks_run.sh, which every _np<N> test runs through (tests/cmake/distributed.cmake): it must fail a run that
+# was not on N ranks, singletons included, and keep the launcher's own exit code.
+add_test(NAME mpi_ranks_run_selftest
+         COMMAND bash ${PROJECT_SOURCE_DIR}/tests/mpi_ranks_run_selftest.sh ${PROJECT_SOURCE_DIR}/tests/mpi_ranks_run.sh)
+set_tests_properties(mpi_ranks_run_selftest PROPERTIES TIMEOUT 60)
 
 # tools/tutorial_sweep.py -- which OpenFOAM tutorials `brae check --setup` takes, through each tutorial's own
 # scripts -- on a fake tutorials tree with a fake brae and fake OpenFOAM commands: set up, refused with its text,

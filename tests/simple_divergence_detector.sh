@@ -133,7 +133,7 @@ for tw in dn - up dn2 up2
 do
     c=$W/natural-$tw
     stage "$c" 3000 3000 lu "$tw"
-    run "$c" BRAE_SIMPLE_CASE_SOLVER=1 BRAE_SCALAR_LINEARUPWIND=1 BRAE_CONTROL_BOUND_EMPTY=1 BRAE_CONTROL_TURB_GRAD_LIVE=1 BRAE_HEALTH_LOG=1
+    run "$c" BRAE_SIMPLE_CASE_SOLVER=1 BRAE_CONTROL_BOUND_EMPTY=1 BRAE_CONTROL_TURB_GRAD_LIVE=1 BRAE_HEALTH_LOG=1
     stop=$(replay_detector "$c/log")
     its=$(grep -a -c '^Time = ' "$c/log")
     if [ "$(cat "$c/rc")" != 0 ] && grep -aq 'solution diverged' "$c/log" && [ ! -d "$c/3000" ]
@@ -156,7 +156,7 @@ case $natural in
     *) say "natural: a frozen blow-up (inlet $natural) stops by itself and writes nothing" ok ;;
 esac
 stage "$W/healthy" 1000 1000 lu -
-run "$W/healthy" BRAE_SIMPLE_CASE_SOLVER=1 BRAE_SCALAR_LINEARUPWIND=1 BRAE_SST_F1_PATCH=1 BRAE_HEALTH_LOG=1
+run "$W/healthy" BRAE_SIMPLE_CASE_SOLVER=1 BRAE_SST_F1_PATCH=1 BRAE_HEALTH_LOG=1
 [ "$(cat "$W/healthy/rc")" = 0 ] && [ -d "$W/healthy/1000" ] && say "healthy: the same run with both fixes in reaches its end" ok || say "healthy: the same run with both fixes in reaches its end (exit $(cat "$W/healthy/rc"))" FAIL
 python3 - "$W/healthy/log" <<'PYEOF' && say "...and read the limit every iteration (premise)" ok || say "...and read the limit every iteration (premise)" FAIL
 import re, sys
