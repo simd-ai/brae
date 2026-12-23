@@ -13,7 +13,8 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       HbyA's outlet value is the file's. Wrong: `value` at the outletValue
   outletInlet-UInflow the channel's flow reversed (the inlet at minus the speed, the cells too), so every outlet face is
                       inflow, where U's stored value is the cell's after the momentum solve and HbyA takes it, not its
-                      own cell value. Wrong: zeroGradient, which is assignable and keeps HbyA's own
+                      own cell value. Wrong: zeroGradient, which is assignable and keeps HbyA's own. Not
+                      rhoSimpleFoam: its fixture cannot tell the condition from the wrong form
   fixedMeanOutletInlet-UStart  U's outlet fixedMeanOutletInlet at the inlet speed, `value` (0 0 0) (it must have one):
                       the same stored-value rule (outletInletFvPatchField is its base). Wrong: `value` at the meanValue
   outletInlet-kStart, outletInlet-kStartKE, outletInlet-epsilonStart  k (kOmegaSST, kEpsilon) or epsilon on the outlet
@@ -100,7 +101,7 @@ def under(model, builder):
 TYPES = {
     'outletInlet-UStart': ('any', b_outlet_inlet_ustart, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'outletInlet-UStartNoPredictor': ('any', b_outlet_inlet_ustart_no_predictor, 'simpleFoam pimpleFoam', False),
-    'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
+    'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam', False),
     'fixedMeanOutletInlet-UStart': ('any', b_fixed_mean_outlet_inlet_ustart, 'simpleFoam pimpleFoam', False),
     'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
