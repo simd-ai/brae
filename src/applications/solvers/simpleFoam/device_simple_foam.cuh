@@ -170,6 +170,7 @@ public:
     void boundaryNuEff(const DeviceBuffer<scalar>& nuEff, DeviceBuffer<scalar>& nuEffBnd);
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
+    void realizableCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
     // epsilonWallFunction's own coefficients onto wall_ (fillEpsilonWallCoeffs), after every wall-data build
     void applyEpsilonWallCoeffs();
@@ -195,6 +196,9 @@ public:
     // releaseHeldStart lets the faces evaluate from the cells at the evaluate -- once each
     void holdStartUpdate(int field);
     void releaseHeldStart(int field);
+    // ...and p's first prevIter, which OpenFOAM's first storePrevIter makes by copying p, whose held patches evaluate in the
+    // copy while p keeps the file's value: prev's held faces set to that evaluate -- once
+    void heldStartPrevIter(DeviceBuffer<scalar>& prev);
     // PIMPLE-foundation composable phase 1: the momentum predictor -- assemble div(phi,U) - laplacian(nuEff,U)
     // - fvc::div(nuEff dev2(grad U)^T) + fvOptions/MRF/limiters + body force, relax, and solve each U component
     // (BiCGStab/GaussSeidel). Fills Uk_ + the shared members mDiagR/mUp/mLo/iC/bCb/relaxSrc (the relaxed matrix
@@ -2553,6 +2557,7 @@ private:
     std::vector<scalar> heldStartFrac_[2][3];
     bool heldStartUpdatePending_[2] = {false, false};
     bool heldStartValuePending_[2] = {false, false};
+    bool heldStartPrevIterPending_ = false;   // p's held faces, until the first prevIter store (heldStartPrevIter)
     // holdEnergyStart's faces, released after the first energy solve
     std::vector<label> heldEnergyIdx_;
     // ...and p's, for freestreamPressure: what p's last evaluate left and p.relax() then relaxed with the field
@@ -2615,7 +2620,7 @@ private:
     bool ioStoredU() const { return UbIo_[0].size() > 0; }
     // ...and U's outletInlet faces read the same copy (dbU_.comp[0].oioMask) at every assembly and in HbyA
     bool oiStoredU_ = false;
-    // U's patch values as read, for kOmegaSST's validate() alone: empty once the first iteration begins
+    // U's patch values as read, for validate() under kOmegaSST, LES and realizableKE: empty once the first iteration begins
     DeviceBuffer<scalar> UbRead_[3];
     // ...and, per face, the value whose difference from the cell is the patch's snGrad() under its constructor's coefficients
     DeviceBuffer<scalar> UbReadSn_[3];

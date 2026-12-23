@@ -276,9 +276,11 @@ pimpleFoam/atmEpsilonWallFunction-z0	job 6892276 on 917e923f: gate 2.678e-11 (p 
 pimpleFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 1.905e-11 (p internal)
 pimpleFoam/atmNutUWallFunction-boundNut	job 6836959 on 69e491a7: gate 2.988e-12 (p internal), restart 2.988e-12
 pimpleFoam/atmNutUWallFunction-coeffs	job 6891030 on 57187676: gate 2.511e-11 (p internal) (worst of 2 arms)
+pimpleFoam/atmNutUWallFunction-realizableKE	job 7206062 on ff82753e: gate 7.697e-12 (p internal)
 pimpleFoam/atmNutUWallFunction-z0	job 6892276 on 917e923f: gate 1.742e-11 (p internal) (worst of 2 arms), restart 1.740e-11
 pimpleFoam/atmNutWallFunction	job 6740512 on c95406fe: gate 6.114e-12 (p internal)
 pimpleFoam/atmNutWallFunction-coeffs	job 6891030 on 57187676: gate 7.224e-12 (p internal) (worst of 2 arms)
+pimpleFoam/atmNutWallFunction-realizableKE	job 7206062 on ff82753e: gate 1.077e-11 (p internal)
 pimpleFoam/atmNutWallFunction-z0	job 6892276 on 917e923f: gate 1.003e-11 (p internal) (worst of 2 arms), restart 9.952e-12
 pimpleFoam/atmNutkWallFunction	job 6737824 on b3bbe180: gate 9.348e-10 (p internal)
 pimpleFoam/atmNutkWallFunction-boundNut	job 6737824 on b3bbe180: gate 1.018e-11 (p internal), restart 1.018e-11
@@ -355,6 +357,9 @@ pimpleFoam/freestream	job 6737824 on b3bbe180: gate 1.825e-11 (p internal)
 pimpleFoam/freestream-freestreamBC	job 6844279 on f62ebfdc: gate 2.563e-11 (p internal) (worst of 3 arms), restart 1.632e-11
 pimpleFoam/freestream-freestreamBCtable	job 6844279 on f62ebfdc: gate 2.007e-11 (p internal), restart 9.526e-12
 pimpleFoam/freestream-restart	job 6844279 on f62ebfdc: gate 1.825e-11 (p internal), restart 1.862e-11
+pimpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 7.456e-12 (p internal), restart 1.279e-11
+pimpleFoam/inletOutlet-UStartRealizableKE	job 7206062 on ff82753e: gate 1.507e-12 (p internal) (worst of 2 arms)
+pimpleFoam/inletOutlet-UStartRealizableKE-nutU	job 7206062 on ff82753e: gate 7.869e-12 (p internal) (worst of 2 arms)
 pimpleFoam/kEpsilonCoeffs-flat	job 6891030 on 57187676: gate 5.843e-12 (p internal)
 pimpleFoam/kEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 2.431e-12 (p internal)
 pimpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 6.409e-12 (p internal)
@@ -394,14 +399,19 @@ pimpleFoam/nonuniformTransformCyclic	job 6737824 on b3bbe180: gate 2.170e-13 (p 
 pimpleFoam/nutLowReWallFunction	job 6737824 on b3bbe180: gate 1.018e-11 (p internal)
 pimpleFoam/nutTabulatedWallFunction	job 6798080 on a8454e6a: gate 2.442e-12 (p internal)
 pimpleFoam/nutTabulatedWallFunction-outOfTable	job 6892276 on 917e923f: brae stops where OpenFOAM stops, with its message "Supplied value is greater than maximum table value"
+pimpleFoam/nutTabulatedWallFunction-realizableKE	job 7206062 on ff82753e: gate 7.767e-12 (p internal)
 pimpleFoam/nutUBlendedWallFunction-coeffs	job 6891030 on 57187676: gate 6.987e-12 (p internal) (worst of 2 arms), restart 6.292e-12
+pimpleFoam/nutUBlendedWallFunction-realizableKE	job 7206062 on ff82753e: gate 1.962e-12 (p internal)
 pimpleFoam/nutURoughWallFunction	job 6740512 on c95406fe: gate 3.514e-12 (p internal)
 pimpleFoam/nutURoughWallFunction-coeffs	job 6891030 on 57187676: gate 3.400e-12 (p internal) (worst of 5 arms)
+pimpleFoam/nutURoughWallFunction-realizableKE	job 7206062 on ff82753e: gate 9.820e-12 (p internal)
 pimpleFoam/nutUSpaldingWallFunction-coeffs	job 6891030 on 57187676: gate 1.015e-11 (p internal), restart 9.064e-12
 pimpleFoam/nutUSpaldingWallFunction-newton	job 6891030 on 57187676: gate 1.018e-11 (p internal) (worst of 2 arms)
+pimpleFoam/nutUSpaldingWallFunction-realizableKE	job 7206062 on ff82753e: gate 3.639e-12 (p internal)
 pimpleFoam/nutUWallFunction	job 6737824 on b3bbe180: gate 4.424e-12 (p internal)
 pimpleFoam/nutUWallFunction-blending	job 6836959 on 69e491a7: gate 2.915e-11 (p internal) (worst of 5 arms), restart 2.915e-11
 pimpleFoam/nutUWallFunction-coeffs	job 6891030 on 57187676: gate 3.562e-12 (p internal), restart 3.562e-12
+pimpleFoam/nutUWallFunction-realizableKE	job 7206062 on ff82753e: gate 6.815e-12 (p internal)
 pimpleFoam/nutkRoughWallFunction	job 6798080 on a8454e6a: gate 7.018e-12 (p internal), restart 7.018e-12
 pimpleFoam/nutkRoughWallFunction-coeffs	job 6891030 on 57187676: gate 7.129e-12 (p internal)
 pimpleFoam/nutkWallFunction	job 6737824 on b3bbe180: gate 1.698e-11 (p internal)
@@ -430,6 +440,8 @@ pimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 3.258e-12 (p internal)
 pimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 9.153e-12 (p internal)
 pimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 9.423e-12 (p internal), restart 9.428e-12
 pimpleFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 1.405e-12 (p internal), restart 1.414e-12
+pimpleFoam/plenumPressure_skew_tight	job 7186232 on c1281022: gate 1.196e-09 (U internal)
+pimpleFoam/plenumPressure_skew_tight_lam	job 7186232 on c1281022: gate 3.410e-10 (U internal)
 pimpleFoam/porousBafflePressure	job 6746091 on f73ba727: gate 3.091e-12 (nut internal), restart 2.838e-12
 pimpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 3.072e-12 (nut internal), restart 2.910e-12
 pimpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 1.628e-12 (p internal)
@@ -465,6 +477,8 @@ pimpleFoam/swirlInletVelocity-tableBounds	job 6892295 on 858c3670: gate 3.539e-1
 pimpleFoam/symmetry	job 6737824 on b3bbe180: gate 8.298e-12 (p internal)
 pimpleFoam/symmetryPlane	job 6737824 on b3bbe180: gate 8.298e-12 (p internal)
 pimpleFoam/syringePressure	job 6737824 on b3bbe180: gate 2.832e-12 (p internal), restart 2.839e-12
+pimpleFoam/syringePressure_skew_tight	job 7186232 on c1281022: gate 2.204e-09 (nut outlet)
+pimpleFoam/syringePressure_skew_tight_lam	job 7186232 on c1281022: gate 6.821e-10 (U internal)
 pimpleFoam/timeVaryingMappedFixedValue	job 6748860 on 89097929: gate 1.450e-11 (p internal), restart 1.490e-11
 pimpleFoam/timeVaryingMappedFixedValue-perturb	job 6891473 on 69ab7d32: gate 1.418e-11 (p internal), restart 1.450e-11
 pimpleFoam/timeVaryingMappedFixedValue-pointsName	job 6891473 on 69ab7d32: gate 1.834e-11 (p internal), restart 1.836e-11
@@ -484,6 +498,7 @@ pimpleFoam/uncoupledSixDoFRigidBodyDisplacement-linearSpringDamper	job 6917157 o
 pimpleFoam/uniformDensityHydrostaticPressure	job 6737824 on b3bbe180: gate 1.056e-11 (p internal)
 pimpleFoam/uniformDensityHydrostaticPressure_skew	GB10 on 8fc6a99f: gate 3.215e-10 (nut internal)
 pimpleFoam/uniformFixedGradient	job 6737824 on b3bbe180: gate 1.287e-11 (p internal)
+pimpleFoam/uniformFixedGradient-UHeldRealizableKE	job 7206062 on ff82753e: gate 5.462e-12 (p internal), restart 5.675e-12
 pimpleFoam/uniformFixedValue-forms	job 6898941 on 60e8ff02: gate 1.841e-12 (p internal) (worst of 2 arms), restart 1.840e-12
 pimpleFoam/uniformFixedValue-tableBounds	job 6892295 on 858c3670: gate 6.126e-11 (p internal), restart 6.085e-11
 pimpleFoam/uniformFixedValuePTable	job 6740512 on c95406fe: gate 2.675e-13 (p internal), restart 2.278e-13
@@ -492,6 +507,10 @@ pimpleFoam/uniformJump	job 6746091 on f73ba727: gate 3.072e-12 (nut internal), r
 pimpleFoam/uniformJump-tableBounds	job 6892295 on 858c3670: gate 8.073e-12 (p internal), restart 1.010e-10
 pimpleFoam/uniformJumpAMI	job 6798080 on a8454e6a: gate 1.490e-11 (p internal), restart 6.672e-12
 pimpleFoam/uniformMixed	job 6737824 on b3bbe180: gate 1.287e-11 (p internal)
+pimpleFoam/uniformMixed-UHeld	job 7185027 on ae0ba7e6: gate 1.714e-11 (p internal) (worst of 2 arms), restart 3.655e-11
+pimpleFoam/uniformMixed-UHeldRealizableKE	job 7206062 on ff82753e: gate 3.454e-11 (p internal) (worst of 2 arms), restart 5.500e-11
+pimpleFoam/uniformMixed-UHeldRealizableKE-nutU	job 7206062 on ff82753e: gate 4.503e-11 (p internal) (worst of 2 arms), restart 7.834e-11
+pimpleFoam/uniformMixed-pRelaxed	job 7183590 on 08d36d44: gate 6.042e-11 (p internal) (worst of 2 arms), restart 6.042e-11
 pimpleFoam/uniformNormalFixedValue	job 6737824 on b3bbe180: gate 1.056e-11 (p internal)
 pimpleFoam/uniformNormalFixedValue-restart	job 7181186 on 0f1ee2c3: worst 1.056e-11 (p internal)
 pimpleFoam/uniformTotalPressure-p0Sine	job 6898941 on 60e8ff02: gate 7.236e-13 (p internal), restart 7.205e-13
@@ -1047,6 +1066,8 @@ rhoSimpleFoam/uniformJump	job 6800861 on f2183bd5: gate 4.403e-12 (nut outlet), 
 rhoSimpleFoam/uniformJump-tableBounds	job 6892295 on 858c3670: gate 8.215e-12 (nut outlet), restart 7.862e-12
 rhoSimpleFoam/uniformJumpAMI	job 6800861 on f2183bd5: gate 4.690e-12 (nut outlet), restart 4.694e-12
 rhoSimpleFoam/uniformMixed	job 6737824 on b3bbe180: gate 2.810e-12 (p internal)
+rhoSimpleFoam/uniformMixed-UHeld	job 7185027 on ae0ba7e6: gate 1.807e-13 (U outlet) (worst of 2 arms), restart 4.159e-13
+rhoSimpleFoam/uniformMixed-pRelaxed	job 7183590 on 08d36d44: gate 1.190e-12 (alphat inlet) (worst of 2 arms), restart 2.992e-12
 rhoSimpleFoam/uniformNormalFixedValue	job 6737824 on b3bbe180: gate 2.727e-12 (p internal)
 rhoSimpleFoam/uniformNormalFixedValue-restart	job 7181186 on 0f1ee2c3: worst 2.321e-13 (U internal)
 rhoSimpleFoam/uniformTotalPressure-p0Sine	job 6898941 on 60e8ff02: gate 1.358e-13 (k internal), restart 1.900e-13
@@ -1080,9 +1101,11 @@ simpleFoam/atmEpsilonWallFunction-z0	job 6892276 on 917e923f: gate 3.500e-11 (p 
 simpleFoam/atmNutUWallFunction	job 6740512 on c95406fe: gate 1.035e-12 (p internal)
 simpleFoam/atmNutUWallFunction-boundNut	job 6836959 on 69e491a7: gate 1.231e-11 (p internal), restart 1.231e-11
 simpleFoam/atmNutUWallFunction-coeffs	job 6891030 on 57187676: gate 3.340e-12 (p internal) (worst of 2 arms)
+simpleFoam/atmNutUWallFunction-realizableKE	job 7206062 on ff82753e: gate 1.145e-11 (p internal)
 simpleFoam/atmNutUWallFunction-z0	job 6892276 on 917e923f: gate 3.021e-11 (p internal) (worst of 2 arms), restart 3.021e-11
 simpleFoam/atmNutWallFunction	job 6740512 on c95406fe: gate 3.204e-12 (p internal)
 simpleFoam/atmNutWallFunction-coeffs	job 6891030 on 57187676: gate 2.953e-12 (p internal) (worst of 2 arms)
+simpleFoam/atmNutWallFunction-realizableKE	job 7206062 on ff82753e: gate 9.826e-12 (p internal)
 simpleFoam/atmNutWallFunction-z0	job 6892276 on 917e923f: gate 2.249e-12 (p internal) (worst of 2 arms), restart 2.249e-12
 simpleFoam/atmNutkWallFunction	job 6737824 on b3bbe180: gate 7.666e-10 (p internal)
 simpleFoam/atmNutkWallFunction-boundNut	job 6737824 on b3bbe180: gate 4.193e-11 (p internal), restart 4.193e-11
@@ -1162,7 +1185,10 @@ simpleFoam/freestream-freestreamBC	job 6844279 on f62ebfdc: gate 1.161e-11 (p in
 simpleFoam/freestream-freestreamBCtable	job 6844279 on f62ebfdc: gate 1.062e-11 (p internal), restart 1.022e-11
 simpleFoam/freestream-restart	job 6844279 on f62ebfdc: gate 2.628e-11 (p internal), restart 1.299e-11
 simpleFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 1.588e-11 (p internal)
+simpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 1.276e-11 (p internal), restart 1.435e-11
 simpleFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 1.588e-11 (p internal), restart 1.883e-11
+simpleFoam/inletOutlet-UStartRealizableKE	job 7206062 on ff82753e: gate 1.551e-11 (p internal) (worst of 2 arms)
+simpleFoam/inletOutlet-UStartRealizableKE-nutU	job 7206062 on ff82753e: gate 4.173e-12 (p internal) (worst of 2 arms)
 simpleFoam/kEpsilonCoeffs-flat	job 6891030 on 57187676: gate 3.512e-11 (p internal)
 simpleFoam/kEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 1.259e-11 (p internal)
 simpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 9.565e-12 (p internal)
@@ -1201,15 +1227,20 @@ simpleFoam/nonuniformTransformCyclic	job 6737824 on b3bbe180: gate 2.313e-11 (p 
 simpleFoam/nutLowReWallFunction	job 6737824 on b3bbe180: gate 4.193e-11 (p internal)
 simpleFoam/nutTabulatedWallFunction	job 6798080 on a8454e6a: gate 1.247e-11 (p internal)
 simpleFoam/nutTabulatedWallFunction-outOfTable	job 6892276 on 917e923f: brae stops where OpenFOAM stops, with its message "Supplied value is greater than maximum table value"
+simpleFoam/nutTabulatedWallFunction-realizableKE	job 7206062 on ff82753e: gate 3.934e-12 (p internal)
 simpleFoam/nutUBlendedWallFunction	job 6737824 on b3bbe180: gate 1.270e-11 (p internal)
 simpleFoam/nutUBlendedWallFunction-coeffs	job 6891030 on 57187676: gate 1.272e-11 (p internal) (worst of 2 arms), restart 1.239e-11
+simpleFoam/nutUBlendedWallFunction-realizableKE	job 7206062 on ff82753e: gate 2.744e-12 (p internal)
 simpleFoam/nutURoughWallFunction	job 6740512 on c95406fe: gate 7.335e-12 (p internal)
 simpleFoam/nutURoughWallFunction-coeffs	job 6891030 on 57187676: gate 1.264e-11 (p internal) (worst of 5 arms)
+simpleFoam/nutURoughWallFunction-realizableKE	job 7206062 on ff82753e: gate 1.837e-11 (p internal)
 simpleFoam/nutUSpaldingWallFunction-coeffs	job 6891030 on 57187676: gate 2.687e-12 (p internal), restart 2.741e-12
 simpleFoam/nutUSpaldingWallFunction-newton	job 6891030 on 57187676: gate 4.193e-11 (p internal) (worst of 2 arms)
+simpleFoam/nutUSpaldingWallFunction-realizableKE	job 7206062 on ff82753e: gate 2.727e-12 (p internal)
 simpleFoam/nutUWallFunction	job 6737824 on b3bbe180: gate 1.256e-11 (p internal)
 simpleFoam/nutUWallFunction-blending	job 6836959 on 69e491a7: gate 1.026e-11 (p internal) (worst of 5 arms), restart 1.026e-11
 simpleFoam/nutUWallFunction-coeffs	job 6891030 on 57187676: gate 1.320e-11 (p internal), restart 1.320e-11
+simpleFoam/nutUWallFunction-realizableKE	job 7206062 on ff82753e: gate 3.914e-12 (p internal)
 simpleFoam/nutkRoughWallFunction	job 6798080 on a8454e6a: gate 2.710e-12 (p internal), restart 2.710e-12
 simpleFoam/nutkRoughWallFunction-coeffs	job 6891030 on 57187676: gate 4.293e-12 (p internal)
 simpleFoam/nutkWallFunction	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
@@ -1237,12 +1268,15 @@ simpleFoam/partialSlip	job 6737824 on b3bbe180: gate 8.144e-12 (p internal)
 simpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 3.251e-09 (U internal)
 simpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 1.576e-11 (p internal), restart 1.578e-11
 simpleFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 1.141e-11 (p internal), restart 1.141e-11
+simpleFoam/plenumPressure_skew_tight	job 7186232 on c1281022: gate 4.232e-11 (nut inlet)
+simpleFoam/plenumPressure_skew_tight_lam	job 7186232 on c1281022: gate 8.391e-11 (U inlet)
 simpleFoam/porousBafflePressure	job 6746091 on f73ba727: gate 6.712e-11 (k internal), restart 9.899e-11
 simpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 6.733e-12 (nut outlet), restart 3.085e-12
 simpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 2.879e-12 (p internal)
 simpleFoam/pressureDirectedInletVelocity	job 6737824 on b3bbe180: gate 4.182e-12 (p internal)
 simpleFoam/pressureInletOutletParSlipVelocity	job 6737824 on b3bbe180: gate 1.441e-11 (p internal)
 simpleFoam/pressureInletOutletVelocity	job 6824070 on 56ad3eaa: gate 1.457e-11 (nut outlet)
+simpleFoam/pressureInletOutletVelocity-realizableKE	job 7206062 on ff82753e: gate 2.860e-11 (p internal) (worst of 2 arms), restart 1.425e-11
 simpleFoam/pressureInletUniformVelocity	job 6737824 on b3bbe180: gate 1.654e-11 (p internal)
 simpleFoam/pressureInletVelocity	job 6737824 on b3bbe180: gate 1.578e-11 (p internal)
 simpleFoam/pressureNormalInletOutletVelocity	job 6737824 on b3bbe180: gate 1.578e-11 (p internal)
@@ -1272,6 +1306,8 @@ simpleFoam/symmetry	job 6737824 on b3bbe180: gate 4.980e-12 (p internal)
 simpleFoam/symmetryPlane	job 6737824 on b3bbe180: gate 4.980e-12 (p internal)
 simpleFoam/syringePressure	job 6737824 on b3bbe180: gate 2.419e-11 (p internal), restart 2.415e-11
 simpleFoam/syringePressure_skew	job 7184943 on f0ffd21c: gate 6.099e-11 (k internal)
+simpleFoam/syringePressure_skew_tight	job 7186232 on c1281022: gate 3.755e-12 (k internal)
+simpleFoam/syringePressure_skew_tight_lam	job 7186232 on c1281022: gate 3.977e-10 (U inlet)
 simpleFoam/timeVaryingMappedFixedValue	job 6748860 on 89097929: gate 1.438e-11 (p internal), restart 1.438e-11
 simpleFoam/timeVaryingMappedFixedValue-perturb	job 6891473 on 69ab7d32: gate 1.518e-11 (p internal), restart 1.518e-11
 simpleFoam/timeVaryingMappedFixedValue-pointsName	job 6891473 on 69ab7d32: gate 2.072e-12 (p internal), restart 2.072e-12
@@ -1289,6 +1325,7 @@ simpleFoam/turbulentMixingLengthFrequencyInlet	job 6737824 on b3bbe180: gate 6.7
 simpleFoam/uniformDensityHydrostaticPressure	job 6737824 on b3bbe180: gate 1.545e-11 (p internal)
 simpleFoam/uniformDensityHydrostaticPressure_skew	GB10 on 8fc6a99f: gate 1.111e-11 (p internal) (worst of 2 arms)
 simpleFoam/uniformFixedGradient	job 6737824 on b3bbe180: gate 7.365e-12 (p internal)
+simpleFoam/uniformFixedGradient-UHeldRealizableKE	job 7206062 on ff82753e: gate 2.106e-12 (p internal), restart 1.459e-11
 simpleFoam/uniformFixedValue-forms	job 6898941 on 60e8ff02: gate 5.672e-13 (p internal) (worst of 2 arms), restart 5.672e-13
 simpleFoam/uniformFixedValue-tableBounds	job 6892295 on 858c3670: gate 1.060e-10 (p internal), restart 1.060e-10
 simpleFoam/uniformFixedValuePTable	job 6740512 on c95406fe: gate 1.208e-13 (p internal), restart 1.208e-13
@@ -1298,6 +1335,10 @@ simpleFoam/uniformJump	job 6746091 on f73ba727: gate 1.383e-11 (p baffle_slave),
 simpleFoam/uniformJump-tableBounds	job 6892295 on 858c3670: gate 1.875e-10 (p internal), restart 4.869e-11
 simpleFoam/uniformJumpAMI	job 6798080 on a8454e6a: gate 1.100e-11 (p ami_b), restart 6.349e-12
 simpleFoam/uniformMixed	job 6737824 on b3bbe180: gate 3.758e-11 (p internal)
+simpleFoam/uniformMixed-UHeld	job 7185027 on ae0ba7e6: gate 5.103e-12 (p internal) (worst of 2 arms), restart 5.130e-12
+simpleFoam/uniformMixed-UHeldRealizableKE	job 7206062 on ff82753e: gate 5.095e-12 (p internal) (worst of 2 arms), restart 4.555e-12
+simpleFoam/uniformMixed-UHeldRealizableKE-nutU	job 7206062 on ff82753e: gate 3.224e-12 (p internal) (worst of 2 arms), restart 3.615e-12
+simpleFoam/uniformMixed-pRelaxed	job 7183590 on 08d36d44: gate 3.524e-11 (p internal) (worst of 2 arms), restart 3.527e-11
 simpleFoam/uniformNormalFixedValue	job 6737824 on b3bbe180: gate 4.317e-12 (p internal)
 simpleFoam/uniformNormalFixedValue-restart	job 7181186 on 0f1ee2c3: worst 4.317e-12 (p internal)
 simpleFoam/uniformTotalPressure	job 6737824 on b3bbe180: gate 9.479e-12 (p internal), restart 9.473e-12
