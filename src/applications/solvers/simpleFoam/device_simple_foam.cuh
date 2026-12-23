@@ -170,6 +170,7 @@ public:
     void boundaryNuEff(const DeviceBuffer<scalar>& nuEff, DeviceBuffer<scalar>& nuEffBnd);
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
+    void realizableCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
     // epsilonWallFunction's own coefficients onto wall_ (fillEpsilonWallCoeffs), after every wall-data build
     void applyEpsilonWallCoeffs();
@@ -2617,7 +2618,7 @@ private:
     // (the freestream faces' UbStored_, for the flux-switched family). Empty without an inletOutlet U patch.
     DeviceBuffer<scalar> UbIo_[3];
     bool ioStoredU() const { return UbIo_[0].size() > 0; }
-    // U's patch values as read, for kOmegaSST's validate() alone: empty once the first iteration begins
+    // U's patch values as read, for validate() under kOmegaSST, LES and realizableKE: empty once the first iteration begins
     DeviceBuffer<scalar> UbRead_[3];
     // ...and, per face, the value whose difference from the cell is the patch's snGrad() under its constructor's coefficients
     DeviceBuffer<scalar> UbReadSn_[3];
