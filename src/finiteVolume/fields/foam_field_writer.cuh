@@ -1982,6 +1982,17 @@ inline void writePatchEntry(
         formatFoamValue(os, d.twU);
         os << ";\n";
     }
+    // rotatingWallVelocityFvPatchVectorField.C:140-147: origin, axis and omega's writeData (a constant: `omega constant
+    // <v>;`, Constant.C:116-122), which its dictionary constructor requires (:59-61). This wrote type and value alone, and
+    // a restart from it stopped in both codes ("Entry 'origin' not found"; brae: "needs `origin`, a non-zero `axis`")
+    if (d.type == "rotatingWallVelocity" && d.hasRwOmega)
+    {
+        os << "        origin          ";
+        formatFoamValue(os, d.rwOrigin);
+        os << ";\n        axis            ";
+        formatFoamValue(os, d.rwAxis);
+        os << ";\n        omega           constant " << d.rwOmega << ";\n";
+    }
     // fixedGradient's gradient is REQUIRED by OF's reader, not optional like value: omitting it made
     // OF abort with "Required entry 'gradient' : missing for patch ..." on any attempt to read brae's
     // output back. The gradient is an input that the solve does not change, so echo what was read --
