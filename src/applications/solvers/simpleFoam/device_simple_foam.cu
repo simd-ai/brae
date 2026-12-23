@@ -9130,9 +9130,12 @@ SimplecSnGrad simplecSnGrad(
         // <solver>/uniformDensityHydrostaticPressure_skew: simpleFoam 3.7e-03 (p relaxed 0.3: 1.6e-04), pimpleFoam 7.4e-06
         // and rhoSimpleFoam 5.4e-07 from OpenFOAM with the predictor's gradient; 5.8e-12 (1.1e-11), 3.2e-10 (the sheared
         // pimpleFoam fixture's own floor is 2.6e-10) and 2.0e-13 with this one. The control above restores the predictor's
-        // gradient.
+        // gradient. syringePressure's the same way: its updateCoeffs writes the new pressure with operator==(ps)
+        // (syringePressureFvPatchScalarField.C:223-225), which updatePressureFamilyState above does here. MEASURED on the
+        // bc row simpleFoam/syringePressure_skew: 1.4e-02 from OpenFOAM with the predictor's gradient, 6.1e-11 with this
+        // one (the sheared fixture's own floor, a fixedValue p on the same inlet, is 6.0e-11).
         if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure
-             || pTablesAtPressure || codedPMoved || !outletMachP_.empty() || !uhFacesP_.empty())
+             || pTablesAtPressure || codedPMoved || !outletMachP_.empty() || !uhFacesP_.empty() || !syringeP_.empty())
             && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;
