@@ -417,8 +417,12 @@ pimpleFoam/outletInlet-UInflow	job 7207078 on f1d28680: gate 2.518e-11 (p intern
 pimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 7.285e-11 (p internal) (worst of 2 arms)
 pimpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 2.189e-11 (p internal) (worst of 2 arms)
 pimpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 1.480e-11 (p internal)
+pimpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 3.630e-11 (p internal)
+pimpleFoam/outletInlet-epsilonStartRealizableKE	job 7211858 on dd8ecb2b: gate 3.886e-12 (p internal)
 pimpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 3.160e-12 (p internal)
 pimpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 9.224e-12 (p internal)
+pimpleFoam/outletInlet-kStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 5.506e-11 (p internal)
+pimpleFoam/outletInlet-kStartRealizableKE	job 7211858 on dd8ecb2b: gate 8.473e-12 (p internal)
 pimpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 1.503e-12 (p internal)
 pimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 1.827e-11 (p internal), restart 1.827e-11
 pimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.221e-11 (p internal) (worst of 3 arms), restart 1.219e-11
@@ -1221,8 +1225,11 @@ simpleFoam/outletInlet-UInflow	job 7207078 on f1d28680: gate 1.226e-10 (p intern
 simpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 1.269e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 9.741e-12 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 4.832e-11 (p internal)
+simpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 4.300e-11 (p internal)
 simpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 2.730e-12 (p internal)
 simpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 2.709e-11 (nut outlet)
+simpleFoam/outletInlet-kStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 6.352e-11 (nut outlet)
+simpleFoam/outletInlet-kStartRealizableKE	job 7211858 on dd8ecb2b: gate 3.626e-12 (p internal)
 simpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 3.068e-12 (nut outlet)
 simpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 2.919e-11 (p internal), restart 2.919e-11
 simpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.813e-11 (p internal) (worst of 3 arms), restart 1.813e-11
