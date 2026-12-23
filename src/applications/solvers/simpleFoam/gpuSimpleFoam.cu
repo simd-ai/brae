@@ -893,6 +893,8 @@ int main(int argc, char** argv)
                                   phiWasRead);
         // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
         solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
+        // p's faces that p.relax() leaves at its blend until the next solve, and a fixedFluxPressure's `value` until the first
+        solver.setHeldPressureFaces(pFd, fvp);
         // ...and a restart's cyclic interface flux, as gpuPimpleFoam puts it back: the constructor rebuilds the pair's flux
         // from U (right for a fresh start), where OpenFOAM's createPhi reads the written one (READ_IF_PRESENT), the
         // conservative flux the previous run ended with. MEASURED on the bc rows' cyclic baffle, simpleFoam restarted at

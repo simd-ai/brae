@@ -392,11 +392,12 @@ void wallNutDispatchKernel(
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nB || !wfMask[i]) return;
-    const scalar kappa  = wfKappa  ? wfKappa[i]  : scalar(0.41);
-    const scalar E      = wfE      ? wfE[i]      : scalar(9.8);
-    const scalar Cmu25  = wfCmu25  ? wfCmu25[i]  : scalar(0.5477225575051661);
-    const scalar yplLam = wfYplLam ? wfYplLam[i] : scalar(11.53);
-    const int kind = wfKind ? static_cast<int>(wfKind[i]) : static_cast<int>(NutWall::Nutk);
+    // the face's own law and coefficients, as its nut patch read them; correctNut refuses a call without all five
+    const scalar kappa  = wfKappa[i];
+    const scalar E      = wfE[i];
+    const scalar Cmu25  = wfCmu25[i];
+    const scalar yplLam = wfYplLam[i];
+    const int kind = static_cast<int>(wfKind[i]);
     if (kind == static_cast<int>(NutWall::LowRe)) { nutBnd[i] = scalar(0); return; }
     if (kind == static_cast<int>(NutWall::NutkRough))
     {
@@ -1237,6 +1238,17 @@ void correctNut(
                 // a rough face limits against the wall nut as this call was entered, which nutBnd no longer
                 // holds -- deviceSSTNutBoundary has just written every calculated face -- so it reads the
                 // caller's entry snapshot, nutBndFace
+                // each face's law, Cmu25, kappa, E and yPlusLam, as its nut patch read them (the patch's
+                // wallFunctionCoefficients, nutWallFunctionFvPatchScalarField.C:124; wallFunctionCoefficients.C:70-79).
+                // The kernel took kappa 0.41, E 9.8, Cmu 0.09, yPlusLam 11.53 and the stepwise nutk law where one was
+                // not supplied, whatever the face's patch gave; every caller supplies all five, so the fallback could
+                // only hide a caller that did not
+                const auto perFace = [&](const auto* b) { return b && static_cast<int>(b->size()) == nB; };
+                if (!perFace(in.nutWfKindBnd) || !perFace(in.nutWfCmu25Bnd) || !perFace(in.nutWfKappaBnd)
+                    || !perFace(in.nutWfEBnd) || !perFace(in.nutWfYplLamBnd))
+                    throw std::runtime_error(
+                        "kOmegaSST(cuda): a nut wall-function face needs its law, Cmu25, kappa, E and yPlusLam, one per "
+                        "boundary face; the caller supplied fewer.");
                 const bool rough = in.nutWfKsBnd != nullptr;
                 if (rough && (!in.nutWfCsBnd || !in.nutWfRoughCmu25Bnd || !in.nutBndFace
                            || static_cast<int>(in.nutBndFace->size()) != nB
@@ -1288,11 +1300,11 @@ void correctNut(
                 wallNutDispatchKernel<<<nBlk(nB), TPB>>>(
                     nB, in.wfBndMask->data(), dm.bndCell.data(), in.wallYBndFace->data(),
                     k.data(), in.nuBndFace->data(),
-                    in.nutWfKindBnd   ? in.nutWfKindBnd->data()   : nullptr,
-                    in.nutWfCmu25Bnd  ? in.nutWfCmu25Bnd->data()  : nullptr,
-                    in.nutWfKappaBnd  ? in.nutWfKappaBnd->data()  : nullptr,
-                    in.nutWfEBnd      ? in.nutWfEBnd->data()      : nullptr,
-                    in.nutWfYplLamBnd ? in.nutWfYplLamBnd->data() : nullptr,
+                    in.nutWfKindBnd->data(),
+                    in.nutWfCmu25Bnd->data(),
+                    in.nutWfKappaBnd->data(),
+                    in.nutWfEBnd->data(),
+                    in.nutWfYplLamBnd->data(),
                     in.Ux->data(), in.Uy->data(), in.Uz->data(),
                     uBx.data(), uBy.data(), uBz.data(),
                     rough ? in.nutBndFace->data() : nullptr,

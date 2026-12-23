@@ -1,9 +1,11 @@
 // ===================================================================================================
-// LEGACY SNAPSHOT -- frozen 2026-08-10. DO NOT DELETE, DO NOT "FIX".
+// LEGACY SNAPSHOT -- taken 2026-08-10. DO NOT DELETE, DO NOT "FIX".
 //
-// This is the GPU-first rhoSimpleFoam as it stood when the ground-truth rewrite was decided. It is
+// This was the GPU-first rhoSimpleFoam as it stood when the ground-truth rewrite was decided. It is
 // kept building and runnable as brae_rhoSimpleFoam_legacy so the new CPU-first path always has
-// something to diff against, and so the five validated tutorials keep a working reference.
+// something to diff against, and so the five validated tutorials keep a working reference. It is not
+// a frozen copy: the shared code it calls has changed under it, and it has been edited since to keep
+// building and to follow shared changes (its git log), so it is not the solver as it stood then.
 //
 // It validates on squareBend (~1e-06), angledDuct, squareBendLiq, squareBendLiqNoNewtonian, naca0012.
 // It DIVERGES on gasMixing/injectorPipe. The cause is NOT known: the boundary-muEff defect that once

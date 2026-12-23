@@ -19,6 +19,7 @@
 #include "device_simple_foam.cuh"
 #include <fstream>
 #include <sstream>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -50,12 +51,12 @@ inline std::vector<std::pair<scalar, scalar>> parseFanTable(const std::string& t
     while (is >> v) nums.push_back(v);
     std::vector<std::pair<scalar, scalar>> out;
     for (std::size_t i = 0; i + 1 < nums.size(); i += 2) out.push_back({nums[i], nums[i+1]});
-    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     return out;
 }
 
 // An inline table entry's tokens, `table [N] ( (x y) ... )` (Table.C:44-56, ListIO.C): the leading word and a
-// list size are not data. Sorted by x as parseFanTable sorts.
+// list size are not data. In the order given, as parseFanTable keeps it: TableBase::initialise stops on a rate that does
+// not increase (fanCurveInOrder), where these two sorted the points and ran.
 inline std::vector<std::pair<scalar, scalar>> parseFanTableTokens(const std::vector<std::string>& toks)
 {
     std::size_t k = 0;
@@ -74,8 +75,24 @@ inline std::vector<std::pair<scalar, scalar>> parseFanTableTokens(const std::vec
     }
     std::vector<std::pair<scalar, scalar>> out;
     for (std::size_t i = 0; i + 1 < nums.size(); i += 2) out.push_back({nums[i], nums[i+1]});
-    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     return out;
+}
+
+// TableBase::initialise (TableBase.C:110-137): every rate after the first above the one before it, or OpenFOAM stops with
+// "out-of-order value: <x> at index <i>"
+inline void fanCurveInOrder(const std::vector<std::pair<scalar, scalar>>& curve, const std::string& patch)
+{
+    for (std::size_t i = 1; i < curve.size(); ++i)
+    {
+        if (curve[i].first <= curve[i - 1].first)
+        {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", static_cast<double>(curve[i].first));
+            throw std::runtime_error("brae: fanPressure on patch " + patch + ": its fan curve has an out-of-order value: "
+                                     + buf + " at index " + std::to_string(i) + " (TableBase.C:110-137, OpenFOAM stops "
+                                     "on it).");
+        }
+    }
 }
 
 // A fan's Function1<scalar> of time from its patch dictionary (Function1<scalar>::New, Function1New.C): a bare value,
@@ -204,34 +221,55 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 e.nd.rpm = readFanFunction1(*b, "rpm", who, e.rpmTokens, caseDir);
                 e.nd.dm = readFanFunction1(*b, "dm", who, e.dmTokens, caseDir);
             }
-            // The curve as cases write it, `fanCurve { type table; file ...; }`, or as OpenFOAM writes it
-            // (Function1::writeData): `fanCurve table;` + `fanCurveCoeffs { file ...; }` -- what a restart from
-            // OpenFOAM's output, or brae's, carries. The second was refused here as having no fanCurve entry.
-            const FoamDict* fc = b->subDict("fanCurve");
+            // The curve: Function1<scalar>::New("fanCurve", dict) (fanPressureFvPatchScalarField.C:106) builds the table
+            // on its coefficients -- fanCurve's own dictionary (`fanCurve { type table; file ...; }`, as cases write it),
+            // fanCurveCoeffs beside `fanCurve table;` (as OpenFOAM writes it, Function1::writeData), and beside an inline
+            // `fanCurve table ((0 0) (0.01 20));` fanCurveCoeffs when the patch has one, else the patch dictionary
+            // (Function1New.C:123-132). Table takes its points from there: the inline list (Table.C:44-56, from the
+            // patch dictionary only), else `file`, else `values` (:57-80); and the table's outOfBounds and
+            // interpolationScheme too (TableBase.C:69-86). A `file` in the patch dictionary is the older form: a tableFile
+            // built on the patch dictionary, fanCurve unread (fanPressureFvPatchScalarField.C:96-104). This read the
+            // inline list beside a fanCurveCoeffs, fanCurve beside a patch `file`, and neither key.
+            const FoamDict* coeffs = nullptr;
+            const std::vector<std::string>* inlineCurve = nullptr;
             std::string ftype;
-            // ...or inline, `fanCurve table ((0 0) (0.01 20));`: Table.C:44-56 skips the leading word and reads
-            // the list from the same entry
-            const std::vector<std::string>* inlineCurve = fc ? nullptr : b->find("fanCurve");
-            const bool inlineTable = inlineCurve && inlineCurve->size() > 1 && inlineCurve->front() == "table";
-            if (fc) ftype = fc->wordOr("type", "table");
-            else if (inlineTable) ftype = "table";
-            else
+            if (b->find("file"))
             {
-                ftype = b->wordOr("fanCurve", "");
-                fc = ftype.empty() ? nullptr : b->subDict("fanCurveCoeffs");
+                coeffs = b;
+                ftype = "tableFile";
             }
-            if (inlineTable)
+            else if (const FoamDict* fd = b->subDict("fanCurve"))
             {
-                e.curve = parseFanTableTokens(*inlineCurve);
+                // its `type` is mandatory (Function1New.C:56-66, no redirect type); this took a table without one
+                if (!fd->find("type"))
+                    throw std::runtime_error("brae: fanPressure on patch " + fp.name + ": its fanCurve dictionary has "
+                                             "no `type`: Entry 'type' not found (Function1New.C:56-66), and OpenFOAM "
+                                             "stops on it.");
+                coeffs = fd;
+                ftype = fd->wordOr("type", "table");
             }
-            else if (!fc)
+            else if (const std::vector<std::string>* v = b->find("fanCurve"); v && !v->empty())
+            {
+                ftype = v->front();
+                coeffs = b->subDict("fanCurveCoeffs");
+                if (!coeffs && v->size() > 1)
+                {
+                    coeffs = b;
+                    inlineCurve = v;
+                }
+            }
+            if (!coeffs)
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has no `fanCurve` entry (neither "
                                          "`fanCurve { ... }` nor `fanCurve <type>;` with `fanCurveCoeffs { ... }`).");
             if (ftype != "table" && ftype != "tableFile")
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name + " has fanCurve type '"
                                          + ftype + "'; only `table` is implemented.");
-            std::string file = fc ? fc->wordOr("file", "") : std::string();
-            if (!inlineTable && !file.empty())
+            std::string file = inlineCurve ? std::string() : coeffs->wordOr("file", "");
+            if (inlineCurve)
+            {
+                e.curve = parseFanTableTokens(*inlineCurve);
+            }
+            else if (!file.empty())
             {
                 for (char& c : file) if (c == '"') c = ' ';
                 const std::size_t a = file.find_first_not_of(" \t");
@@ -247,19 +285,24 @@ inline std::vector<DeviceSimpleSolver::FanPressure> collectFanPressure(
                 const std::string txt((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
                 e.curve = parseFanTable(txt);
             }
-            else if (!inlineTable)
+            else
             {
                 // `values ((0 20) (0.0023 10) ...)`, or `values N (...)` as OpenFOAM writes it (Table.C:116,
                 // a List's size first). scalarListOr returned EVERY number, the size included, so a restart from
                 // OpenFOAM's own write read `values 2 ((0 0) (0.01 20))` as the points (2 0) (0 0.01).
-                const std::vector<std::string>* v = fc->find("values");
-                if (v)
-                {
-                    std::vector<std::string> toks{"table"};
-                    toks.insert(toks.end(), v->begin(), v->end());
-                    e.curve = parseFanTableTokens(toks);
-                }
+                const std::vector<std::string>* v = coeffs->find("values");
+                if (!v || ftype == "tableFile")
+                    throw std::runtime_error("brae: fanPressure on patch " + fp.name + ": its fan curve has no `"
+                                             + std::string(ftype == "tableFile" ? "file" : "values") + "` where "
+                                             "OpenFOAM reads the table (Table.C:57-80; TableFile.C: `file`), and "
+                                             "OpenFOAM stops on it.");
+                std::vector<std::string> toks{"table"};
+                toks.insert(toks.end(), v->begin(), v->end());
+                e.curve = parseFanTableTokens(toks);
             }
+            fanCurveInOrder(e.curve, fp.name);
+            e.keys = readTableKeys(coeffs->wordOr("outOfBounds", ""), coeffs->wordOr("interpolationScheme", ""),
+                                   "fanPressure on patch " + fp.name);
 
             if (e.curve.size() < 2)
                 throw std::runtime_error("brae: fanPressure on patch " + fp.name

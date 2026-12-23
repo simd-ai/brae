@@ -903,6 +903,7 @@ public:
         DeviceBuffer<scalar> b;
         deviceBCValue(dbP_, dp_, b);
         if (freestreamStored() && !evaluated) deviceStoredFreestreamValues(dbP_, pbStored_, b);
+        if (!evaluated) heldPressureFaces(b);
         return b.host();
     }
     std::vector<scalar> phiBoundary() const { return phiBnd_.host(); }
@@ -972,6 +973,13 @@ public:
     static std::vector<std::pair<label, std::vector<scalar>>> jumpPatchStartValues(
         const FieldData<scalar>& pFd,
         const std::vector<FvPatch>& fvp);
+    // p's faces that p.relax() leaves at prevIter + alpha*(p - prevIter) and that nothing evaluates again before the next
+    // pEqn.solve() (GeometricField.C:1089-1095, operator== at :1408-1421 assigns the patches, fvPatchField.C:552-568; mixed
+    // overrides operator= but not operator==, mixedFvPatchField.H:303-317): the fixedFluxPressure family's and p's
+    // inletOutlet and outletInlet faces, in an incompressible run. With p relaxed somewhere in the run, a fixedFluxPressure
+    // patch that read both `value` and `gradient` keeps the file's value until the first solve
+    // (fixedFluxPressureFvPatchScalarField.C:56-63). From p's file, before the first iteration
+    void setHeldPressureFaces(const FieldData<scalar>& pFd, const std::vector<FvPatch>& fvp);
     // A swirlFanVelocity pair's written entries (swirlFanVelocityFvPatchField::write): per patch name its `value` -- the jump
     // cyclic's evaluate of U's cells (jumpCyclicFvPatchField.C:95-128) -- and the owner's jump (empty on the other side).
     // Empty without such a pair.
@@ -1232,38 +1240,38 @@ public:
     //   volFlowRate = dir*sum(phi_patch),  dir = -1 for `direction in`, +1 for `out`
     //   p0_eff      = p0 - dir*fanCurve(max(volFlowRate, 0))
     // (fanPressureFvPatchScalarField::updateCoeffs, which then defers to totalPressure with that p0.)
-    // The curve is (flowRate, deltaP) pairs, linearly interpolated and CLAMPED outside its range, which is
-    // OF's `outOfBounds clamp` default for a table.
+    // The curve is (flowRate, deltaP) pairs, a TableBase: its outOfBounds and interpolationScheme (keys, clamp and
+    // linear when the case gives neither, TableBase.C:69-86) as the dictionary it is built on gives them.
     struct FanPressure
     {
         label  start = 0, count = 0;
         scalar p0 = 0, dir = -1;
         std::vector<std::pair<scalar, scalar>> curve;
+        TableKeys keys;
         // nonDimensional: the rate and the rise scaled by rpm and dm (FanNonDimensional; fanPressureFvPatchScalarField.C:
         // 184-212), as fanPressure's write echoes them (:229-234)
         bool nonDimensional = false;
         FanNonDimensional nd;
         std::vector<std::string> rpmTokens;
         std::vector<std::string> dmTokens;
+        // TableBase::value (TableBase.C:270-294): checkMinBounds and checkMaxBounds under the curve's outOfBounds
+        // (tableBound), then the interpolator's weights (tableWeights: linearInterpolationWeights.C:88-150, or
+        // splineInterpolationWeights.C:89-218) summed as w0*v0 and then each further w*v in one fused multiply-add, as
+        // the aarch64 GCC build of OpenFOAM v2412 computes it (TableBase<double>::value's fmadd,
+        // Function1Ops<scalar>::addProduct in function1.cuh). For clamp and linear these are the bits this computed before
         scalar dp(scalar q) const
         {
             if (curve.empty()) return 0;
-            if (q <= curve.front().first) return curve.front().second;
-            if (q >= curve.back().first)  return curve.back().second;
-            // TableBase::value's linear weights (linearInterpolationWeights.C:88-150) and sum (TableBase.C:287-291),
-            // w0*v0 and then w1*v1 in one fused multiply-add, as the aarch64 GCC build of OpenFOAM v2412 computes it
-            // (TableBase<double>::value's fmadd, Function1Ops<scalar>::addProduct in function1.cuh); this had
-            // v0 + (v1 - v0)*(q - q0)/(q1 - q0), another last bit
-            for (std::size_t i = 1; i < curve.size(); ++i)
-            {
-                if (q <= curve[i].first)
-                {
-                    const scalar w0 = (curve[i].first - q)/(curve[i].first - curve[i - 1].first);
-                    const scalar w1 = scalar(1) - w0;
-                    return std::fma(w1, curve[i].second, w0*curve[i - 1].second);
-                }
-            }
-            return curve.back().second;
+            const int side = tableBound(keys.bounding, curve.front().first, curve.back().first, q, "fanPressure fanCurve");
+            if (side != 0) return side < 0 ? curve.front().second : curve.back().second;
+            std::vector<scalar> s(curve.size());
+            for (std::size_t i = 0; i < s.size(); ++i) s[i] = curve[i].first;
+            int idx[4];
+            scalar w[4];
+            const int n = tableWeights(s, q, keys.spline, idx, w);
+            scalar y = w[0]*curve[static_cast<std::size_t>(idx[0])].second;
+            for (int i = 1; i < n; ++i) y = std::fma(w[i], curve[static_cast<std::size_t>(idx[i])].second, y);
+            return y;
         }
     };
     void setFanPressure(std::vector<FanPressure> v) { fanP0_ = std::move(v); }
@@ -2582,6 +2590,17 @@ private:
     // p's boundary values at storePrevIterFields, every face; the fixedFluxPressure faces' are the prevIter that
     // p.relax() blends the corrector's boundary value with (correctPressureVelocity)
     DeviceBuffer<scalar> ffpPrev_;
+    // ...and the held faces of setHeldPressureFaces: their mask, the value each holds while pHeldValid_ (from p.relax() to
+    // the next p solve, or from the file to the first), and their prevIter (every face, the held ones as held)
+    DeviceBuffer<label>  pHeldMask_;
+    DeviceBuffer<scalar> pHeld_;
+    DeviceBuffer<scalar> pHeldPrev_;
+    bool pHeldValid_ = false;
+    // ...and, from the file to the first p solve, the fixedFluxPressure faces alone that hold the file's value
+    DeviceBuffer<label>  pHeldStartMask_;
+    bool pHeldStart_ = false;
+    // pb's held faces set to what they hold, while they hold it (a no-op otherwise)
+    void heldPressureFaces(DeviceBuffer<scalar>& pb) const;
     DeviceBuffer<scalar> pbPrev_;
     // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result
