@@ -183,10 +183,26 @@ void deviceScatterCells(
 // variants run kOmegaSSTBase::correct as it is (kOmegaSSTBase.C:541, 600; kOmegaSSTDES overrides correctNut only), and the
 // SpalartAllmaras family, whose nuTilda switches in nuTildaEqn's first fvMatrix (fvMatrix.C:396; SpalartAllmarasBase.C:466;
 // its DES, DDES and IDDES variants override dTilda only). See tests/pimple_tjunction_sa_vs_openfoam.sh for the measurement.
-// RNGkEpsilon, realizableKE and kOmegaSSTLM keep the momentum assembly's switch, unmeasured with this one.
+// RNGkEpsilon, realizableKE (RNGkEpsilon.C:275, 303; realizableKE.C:270, 312) and kOmegaSSTLM (kOmegaSSTLM.C:608) too.
+// CONTROLS BRAE_CONTROL_KE_VARIANTS_SWITCH_AT_MOMENTUM=1, BRAE_CONTROL_LM_SWITCH_AT_MOMENTUM=1: the momentum assembly's, as before
 bool switchesAtTurbulenceCorrection(const DeviceSimpleControls& c)
 {
-    return c.turbulent && !c.les && (c.modelName == "kEpsilon" || (c.sst && !c.lm) || c.sa);
+    const bool variant = c.modelName == "RNGkEpsilon" || c.modelName == "realizableKE";
+    const char* control = variant ? "BRAE_CONTROL_KE_VARIANTS_SWITCH_AT_MOMENTUM"
+                                  : (c.sst && c.lm) ? "BRAE_CONTROL_LM_SWITCH_AT_MOMENTUM" : nullptr;
+    const bool atMomentum = control && std::getenv(control) != nullptr;
+    if (atMomentum)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("CONTROL %s INJECTED: %s's k and %s switch at the momentum assembly; this run's numbers are "
+                        "deliberately wrong\n", control, c.modelName.c_str(), c.sst ? "omega" : "epsilon");
+            std::fflush(stdout);
+        }
+    }
+    return c.turbulent && !c.les && !atMomentum && (c.modelName == "kEpsilon" || variant || c.sst || c.sa);
 }
 
 // The Cmu of the mixing-length inlets. turbulentMixingLengthFrequencyInlet takes turbModel.coeffDict().getOrDefault("Cmu",
@@ -4355,7 +4371,7 @@ SimplecSnGrad simplecSnGrad(
         // them in more places: CDkOmega's fvc::grad(k) and fvc::grad(omega) and F1's patch half (kOmegaSSTBase.C:557-562)
         // as well as the two equations' limiters and non-orthogonal corrections. omegaWallFunction's own faces are the
         // exception: its updateCoeffs sets them (omegaWallFunctionFvPatchScalarField.C:167-177), and the closure keeps
-        // that. RNGkEpsilon and realizableKE share kEpsilon's closure, unmeasured with this. CONTROL
+        // that. RNGkEpsilon and realizableKE share kEpsilon's closure. CONTROL
         // BRAE_CONTROL_TURB_GRAD_AFTER_UPDATE=1: the closure's own values, as before.
         static const bool gradAfterUpdate = std::getenv("BRAE_CONTROL_TURB_GRAD_AFTER_UPDATE") != nullptr;
         const bool storedGrad = switchHere && !gradAfterUpdate;
