@@ -22,7 +22,8 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       rhoSimpleFoam: its fixture tells the start from the wrong form by 3.5e-07 only
   outletInlet-kStartRealizableKE, outletInlet-epsilonStartRealizableKE, outletInlet-kStartRNGkEpsilon,
   outletInlet-epsilonStartRNGkEpsilon  kStartKE and epsilonStart under the two models, which switch k and epsilon where
-                      kEpsilon does (realizableKE.C:270, 312; RNGkEpsilon.C:275, 303)
+                      kEpsilon does (realizableKE.C:270, 312; RNGkEpsilon.C:275, 303). epsilonStartRealizableKE not on
+                      simpleFoam: its fixture tells the start from the wrong form by 3.9e-07 only
 
 rows.py reads TYPES here (unit_types).
 """
@@ -105,8 +106,7 @@ TYPES = {
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
-    'outletInlet-epsilonStartRealizableKE': ('ke', under('realizableKE', scalar_start('epsilon', 2)), 'simpleFoam pimpleFoam',
-                                             False),
+    'outletInlet-epsilonStartRealizableKE': ('ke', under('realizableKE', scalar_start('epsilon', 2)), 'pimpleFoam', False),
     'outletInlet-kStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('epsilon', 2)), 'simpleFoam pimpleFoam',
                                             False),
