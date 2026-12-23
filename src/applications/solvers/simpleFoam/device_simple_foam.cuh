@@ -903,6 +903,7 @@ public:
         DeviceBuffer<scalar> b;
         deviceBCValue(dbP_, dp_, b);
         if (freestreamStored() && !evaluated) deviceStoredFreestreamValues(dbP_, pbStored_, b);
+        if (!evaluated) heldPressureFaces(b);
         return b.host();
     }
     std::vector<scalar> phiBoundary() const { return phiBnd_.host(); }
@@ -972,6 +973,13 @@ public:
     static std::vector<std::pair<label, std::vector<scalar>>> jumpPatchStartValues(
         const FieldData<scalar>& pFd,
         const std::vector<FvPatch>& fvp);
+    // p's faces that p.relax() leaves at prevIter + alpha*(p - prevIter) and that nothing evaluates again before the next
+    // pEqn.solve() (GeometricField.C:1089-1095, operator== at :1408-1421 assigns the patches, fvPatchField.C:552-568; mixed
+    // overrides operator= but not operator==, mixedFvPatchField.H:303-317): the fixedFluxPressure family's and p's
+    // inletOutlet and outletInlet faces, in an incompressible run. With p relaxed somewhere in the run, a fixedFluxPressure
+    // patch that read both `value` and `gradient` keeps the file's value until the first solve
+    // (fixedFluxPressureFvPatchScalarField.C:56-63). From p's file, before the first iteration
+    void setHeldPressureFaces(const FieldData<scalar>& pFd, const std::vector<FvPatch>& fvp);
     // A swirlFanVelocity pair's written entries (swirlFanVelocityFvPatchField::write): per patch name its `value` -- the jump
     // cyclic's evaluate of U's cells (jumpCyclicFvPatchField.C:95-128) -- and the owner's jump (empty on the other side).
     // Empty without such a pair.
@@ -2582,6 +2590,17 @@ private:
     // p's boundary values at storePrevIterFields, every face; the fixedFluxPressure faces' are the prevIter that
     // p.relax() blends the corrector's boundary value with (correctPressureVelocity)
     DeviceBuffer<scalar> ffpPrev_;
+    // ...and the held faces of setHeldPressureFaces: their mask, the value each holds while pHeldValid_ (from p.relax() to
+    // the next p solve, or from the file to the first), and their prevIter (every face, the held ones as held)
+    DeviceBuffer<label>  pHeldMask_;
+    DeviceBuffer<scalar> pHeld_;
+    DeviceBuffer<scalar> pHeldPrev_;
+    bool pHeldValid_ = false;
+    // ...and, from the file to the first p solve, the fixedFluxPressure faces alone that hold the file's value
+    DeviceBuffer<label>  pHeldStartMask_;
+    bool pHeldStart_ = false;
+    // pb's held faces set to what they hold, while they hold it (a no-op otherwise)
+    void heldPressureFaces(DeviceBuffer<scalar>& pb) const;
     DeviceBuffer<scalar> pbPrev_;
     // ...and the cells' prevIter, taken at the same point. Every corrector's p.relax() blends with it, so the second
     // corrector of an outer iteration relaxes toward the iteration's start, not toward the first corrector's result

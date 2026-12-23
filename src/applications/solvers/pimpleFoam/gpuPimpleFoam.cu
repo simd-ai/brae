@@ -876,6 +876,8 @@ try
                               ctl.turbulent ? &tf.nut : nullptr, ctl.lm ? &tf.ReThetat : nullptr, ctl.lm ? &tf.gammaInt : nullptr);
     // swirlFanVelocity's first calcFanJump reads p's pair as constructed: a jump cyclic's `value` from the file
     solver.setSwirlStartPressure(DeviceSimpleSolver::jumpPatchStartValues(pFd, fvp));
+    // p's faces that p.relax() leaves at its blend until the next solve, and a fixedFluxPressure's `value` until the first
+    solver.setHeldPressureFaces(pFd, fvp);
     solver.setDdtCorr(ddtCorrOn);
 
     // Maxwell viscoelastic stress: sigma is a TRANSPORTED symmTensor field with its own initial

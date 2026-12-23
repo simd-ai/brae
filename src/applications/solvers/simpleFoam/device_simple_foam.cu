@@ -5259,6 +5259,17 @@ SimplecSnGrad simplecSnGrad(
     }
     } // namespace
 
+    void DeviceSimpleSolver::heldPressureFaces(DeviceBuffer<scalar>& pb) const
+    {
+        const DeviceBuffer<label>& mask = pHeldStart_ ? pHeldStartMask_ : pHeldMask_;
+        if (!pHeldValid_ || pHeld_.size() != pb.size() || mask.size() != pb.size())
+        {
+            return;
+        }
+        takeMaskedK<<<nBlocks(dbP_.n), TPB>>>(dbP_.n, mask.data(), pHeld_.data(), pb.data());
+        cudaCheck(cudaGetLastError(), "p held faces");
+    }
+
     // A mixed T patch fixes its value (mixedFvPatchField.H:197), so thermo's calculate() keeps T_b there and makes he, psi,
     // rho, mu and alpha from it (hePsiThermo.C:73-85; heRhoThermo.C the same): an inletOutlet T keeps what the EEqn's assembly
     // evaluated (mixedEnergyFvPatchScalarField::updateCoeffs -> Tw.evaluate(): the inletValue on inflow, the PRE-solve cell on
@@ -5372,6 +5383,7 @@ SimplecSnGrad simplecSnGrad(
         for (int k = 0; k < 3; ++k) deviceBCValue(dbU_.comp[k], Uk_[k], UB[k]);
         DeviceBuffer<scalar> pB;
         deviceBCValue(dbP_, dp_, pB);
+        heldPressureFaces(pB);
         // nuEff at the boundary faces: nu + the boundary nut the step made last (refreshNutBoundary: correctNut's, after the
         // turbulence correction), boundaryNuEff's own sum. NOT boundaryNuEff called again: the iterative wall functions
         // (nutUSpalding, nutU, nutUBlended) start their Newton from the last value, so a second evaluation here would change
@@ -6199,6 +6211,12 @@ SimplecSnGrad simplecSnGrad(
         if (!pTables_.empty()) deviceCopy(ptPrev_, dbP_.refValue);
         // ...and a fixedFluxPressure face's: p_c + gradient/deltaCoeffs, the last evaluate's
         if (dbP_.nSnGradFaces > 0) deviceBCValue(dbP_, dp_, ffpPrev_);
+        // ...and the held faces' (setHeldPressureFaces): what they hold, where the last p.relax() left them
+        if (pHeldMask_.size())
+        {
+            deviceBCValue(dbP_, dp_, pHeldPrev_);
+            heldPressureFaces(pHeldPrev_);
+        }
         // mixed freestreamVelocity: updateCoeffs inside the momentum fvMatrix constructor rebuilds its
         // valueFraction from the STORED patch velocity (UbStored_, what the last evaluate left). Its pressure
         // partner moves at the pressure assembly instead (correctPressureVelocity). The control re-derives
@@ -6258,6 +6276,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceStoredFreestreamValues(dbP_, pbStored_, pbNow);
             }
+            heldPressureFaces(pbNow);
             updateSupersonicFreestreamU(pbNow);
         }
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
@@ -6536,6 +6555,7 @@ SimplecSnGrad simplecSnGrad(
         deviceBCValue(dbP_, dp_, pbv);
         // fvc::grad(p) reads p's patch values as they stand: on the freestream faces the stored, relaxed ones
         if (freestreamStored()) deviceStoredFreestreamValues(dbP_, pbStored_, pbv);
+        heldPressureFaces(pbv);   // ...and on the held faces what p.relax() left (setHeldPressureFaces)
         // gx/gy/gz are members (shared with the pressure phase). fvc::grad(p) under gradSchemes grad(p) at every site of
         // the step: leastSquares where it resolves so (leastSquaresGrad.C), else Gauss linear; no limiter follows it here
         deviceGradOf(dm, dp_, pbv, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
@@ -8768,6 +8788,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 DeviceBuffer<scalar> pbvS;
                 deviceBCValue(dbP_, dp_, pbvS);
+                heldPressureFaces(pbvS);   // the last corrector's p.relax() blend on the held faces
                 deviceGradOf(dm, dp_, pbvS, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
                 if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
@@ -9114,6 +9135,7 @@ SimplecSnGrad simplecSnGrad(
             {
                 deviceStoredFreestreamValues(dbP_, pbStored_, pbvTp);
             }
+            heldPressureFaces(pbvTp);   // no solve yet in this iteration: the held faces as p.relax() left them
             deviceGradOf(dm, dp_, pbvTp, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
             if (hasCyclic_)
             {
@@ -9196,6 +9218,7 @@ SimplecSnGrad simplecSnGrad(
                 {
                     deviceStoredFreestreamValues(dbP_, pbStored_, pbvN);
                 }
+                heldPressureFaces(pbvN);   // held only before this corrector's first solve (pass0Stale)
                 deviceGradOf(dm, dp_, pbvN, ctl_.gradPLeastSq, scalar(0), gx, gy, gz);
                 if (hasCyclic_) deviceCyclicAddGrad(cyc_, dp_, dm.V, gx, gy, gz, pJumpPtr());
                 if (hasAMI_)    interfaceAddGrad(ami_, dp_, dm.V, gx, gy, gz, pAmiJumpPtr());
@@ -9546,6 +9569,8 @@ SimplecSnGrad simplecSnGrad(
             if (nonOrthPass == 0) pp0 = pp;   // SIMPLE residualControl uses the FIRST pass's initial residual (OF convention)
             // the solve's p.correctBoundaryConditions() (fvMatrix::solve) evaluates a held face
             releaseHeldStart(1);
+            pHeldValid_ = false;   // ...and the faces setHeldPressureFaces holds
+            pHeldStart_ = false;
             // ...and a coded p patch (codedUpdate)
             if (codedPAtPressure())
             {
@@ -9720,6 +9745,24 @@ SimplecSnGrad simplecSnGrad(
                            && ctl_.pRelax() < 1
                            && dbP_.nSnGradFaces > 0
                            && ffpPrev_.size() == static_cast<std::size_t>(dbP_.n);
+        // ...and, in an incompressible run, the held faces (setHeldPressureFaces): the fixedFluxPressure family's and p's
+        // inletOutlet and outletInlet faces keep the blend until the next p solve, which the corrector's grad(p), the next
+        // momentum predictor's, prevIter and the write read (pEqn.H:44-47). CONTROL BRAE_CONTROL_P_HELD_FACES_UNRELAXED=1:
+        // their evaluate from the relaxed cells, as before
+        static const bool heldUnrelaxed = std::getenv("BRAE_CONTROL_P_HELD_FACES_UNRELAXED") != nullptr;
+        const bool heldRelax = !compressible_
+                            && !heldUnrelaxed
+                            && ctl_.pRelax() < 1
+                            && pHeldMask_.size() == static_cast<std::size_t>(dbP_.n)
+                            && pHeldPrev_.size() == static_cast<std::size_t>(dbP_.n);
+        if (heldRelax)
+        {
+            // GeometricField::relax's order of operations: prevIter + alpha*(this - prevIter), on the solve's evaluate
+            deviceBCValue(dbP_, dp_, pHeld_);
+            deviceAxpy(-1.0, pHeldPrev_, pHeld_);
+            deviceScale(pHeld_, ctl_.pRelax());
+            deviceAxpy(1.0, pHeldPrev_, pHeld_);
+        }
         DeviceBuffer<scalar> ffpBlend;
         if (ffpRelax)
         {
@@ -9744,6 +9787,12 @@ SimplecSnGrad simplecSnGrad(
                 ffpBlend.data(),
                 pbv2.data());
             cudaCheck(cudaGetLastError(), "fixedFluxPressure relaxed boundary");
+        }
+        if (heldRelax)
+        {
+            pHeldValid_ = true;
+            pHeldStart_ = false;
+            heldPressureFaces(pbv2);
         }
         if (pTraceActive()) pTraceDump("P5_pBoundary", pTraceIt_, pbv2);   // after BC evaluation
         DeviceBuffer<scalar> gnx,gny,gnz;
@@ -12626,6 +12675,7 @@ SimplecSnGrad simplecSnGrad(
         }
         DeviceBuffer<scalar> pb;
         deviceBCValue(dbP_, dp_, pb);
+        heldPressureFaces(pb);
         const std::vector<scalar> pbh = pb.host();
         for (Mapped2U& e : mapped2U_)
         {
@@ -18431,6 +18481,101 @@ SimplecSnGrad simplecSnGrad(
             }
         }
         return out;
+    }
+
+    void DeviceSimpleSolver::setHeldPressureFaces(const FieldData<scalar>& pFd, const std::vector<FvPatch>& fvp)
+    {
+        if (compressible_ || dbP_.n == 0)
+        {
+            return;
+        }
+        std::vector<label> mask(static_cast<std::size_t>(dbP_.n), 0);
+        std::vector<scalar> start;
+        bool anyHeld = false, anyStart = false;
+        // p relaxed in some iteration of the run: only then can a held face differ from its evaluate
+        const bool relaxed = ctl_.relaxP < 1 || ctl_.relaxPFinal < 1;
+        label off = 0;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (isCoupledInterfaceType(fvp[pi].type))
+            {
+                continue;
+            }
+            const std::size_t n = static_cast<std::size_t>(fvp[pi].size);
+            for (const PatchFieldData<scalar>& pd : pFd.boundary)
+            {
+                if (pd.name != fvp[pi].name)
+                {
+                    continue;
+                }
+                const bool snGrad = pd.type == "fixedFluxPressure" || pd.type == "fixedFluxExtrapolatedPressure";
+                if (!snGrad && pd.type != "inletOutlet" && pd.type != "outletInlet")
+                {
+                    break;
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    mask[static_cast<std::size_t>(off) + i] = 1;
+                }
+                anyHeld = true;
+                if (snGrad && relaxed && pd.hasValue && pd.hasGradient)
+                {
+                    const std::vector<scalar> v = pd.valueUniform ? std::vector<scalar>(n, pd.uniformValue) : pd.values;
+                    if (v.size() != n)
+                    {
+                        throw std::runtime_error("brae: p's `value` on patch '" + pd.name + "' gives "
+                                                 + std::to_string(v.size()) + " values for " + std::to_string(n)
+                                                 + " faces.");
+                    }
+                    if (start.empty())
+                    {
+                        DeviceBuffer<scalar> pb;
+                        deviceBCValue(dbP_, dp_, pb);
+                        start = pb.host();
+                    }
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        start[static_cast<std::size_t>(off) + i] = v[i];
+                    }
+                    anyStart = true;
+                }
+                break;
+            }
+            off += fvp[pi].size;
+        }
+        if (off != dbP_.n)
+        {
+            throw std::runtime_error("brae: p's held faces do not span the device boundary");
+        }
+        if (!anyHeld)
+        {
+            return;
+        }
+        pHeldMask_.copyFrom(mask);
+        if (anyStart)
+        {
+            // only the fixedFluxPressure faces that read a value differ from their evaluate here
+            std::vector<label> startMask(mask.size(), 0);
+            const std::vector<label> sg = dbP_.snGradMask.host();
+            for (std::size_t j = 0; j < mask.size(); ++j)
+            {
+                startMask[j] = (mask[j] && j < sg.size() && sg[j]) ? 1 : 0;
+            }
+            DeviceBuffer<scalar> pb;
+            deviceBCValue(dbP_, dp_, pb);
+            std::vector<scalar> held = pb.host();
+            for (std::size_t j = 0; j < held.size(); ++j)
+            {
+                if (startMask[j])
+                {
+                    held[j] = start[j];
+                }
+            }
+            pHeld_.copyFrom(held);
+            pHeldStartMask_.copyFrom(startMask);
+            pHeldStart_ = true;
+            pHeldValid_ = true;
+        }
     }
 
     void DeviceSimpleSolver::evaluateSwirlPressure()
