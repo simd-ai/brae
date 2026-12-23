@@ -368,3 +368,15 @@ add_executable(test_gpu_fvm ${PROJECT_SOURCE_DIR}/tests/test_gpu_fvm.cu)
 target_include_directories(test_gpu_fvm PRIVATE ${BRAE_HEADER_DIRS})
 target_link_libraries(test_gpu_fvm PRIVATE brae_core)
 add_test(NAME gpu_fvm COMMAND test_gpu_fvm ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
+
+# The boundary-condition update interface (src/finiteVolume/fields/bc_update/): with no backend, the identity bit for
+# bit against today's reductions, geometry, random draws and case path; the stage model against the drivers'
+# hand-written updated() rules; the same kernels through the schedule. Its control must fail every arm.
+add_executable(test_bc_update_interface ${PROJECT_SOURCE_DIR}/tests/test_bc_update_interface.cu)
+target_include_directories(test_bc_update_interface PRIVATE ${BRAE_HEADER_DIRS})
+target_link_libraries(test_bc_update_interface PRIVATE brae_core)
+add_test(NAME bc_update_interface
+         COMMAND test_bc_update_interface ${PROJECT_SOURCE_DIR}/validation/pitzDaily)
+add_test(NAME bc_update_interface_control
+         COMMAND test_bc_update_interface ${PROJECT_SOURCE_DIR}/validation/pitzDaily --control)
+set_tests_properties(bc_update_interface_control PROPERTIES PASS_REGULAR_EXPRESSION "CONTROL STRONG")
