@@ -308,7 +308,9 @@ inline std::vector<Capability> capabilities()
     {
         const bool refused = listHas(patchFieldTypesAlwaysRefused(), t);
         std::string note = "one factory for every solver (fv_patch_field.cuh)";
-        if (t == "fixedMean" || t == "fanPressure") note = "refused by simpleFoam (built once, never updated per step)";
+        // simpleFoam updates fanPressure and fixedMean on U per step, and refuses fixedMean on p (gpuSimpleFoam.cu's
+        // refuseFrozenPerStepBC calls)
+        if (t == "fixedMean") note = "refused by simpleFoam on p (built once, never updated per step); updated on U";
         if (refused) note = "named so its refusal can say why; not implemented";
         // advective: rebuilt every updateCoeffs from the old-time patch values, which gpuPimpleFoam's device path does, and
         // interFoam's device loop for advective and acousticWaveTransmissive (rhoCentralFoam runs both on p, its own list)
@@ -1027,7 +1029,9 @@ inline int checkCommand(int argc, char** argv)
                 ++entries;
                 const bool known = isPatchFieldTypeName(t.second);
                 const bool always = listHas(patchFieldTypesAlwaysRefused(), t.second);
-                const bool frozen = (app == "simpleFoam") && (t.second == "fixedMean" || t.second == "fanPressure");
+                // simpleFoam refuses fixedMean on p alone: it updates fixedMean on U and fanPressure per step
+                // (gpuSimpleFoam.cu's refuseFrozenPerStepBC calls)
+                const bool frozen = (app == "simpleFoam") && t.second == "fixedMean" && field == "p";
                 // the advective pair: on U under pimpleFoam and interFoam, on p under rhoCentralFoam (rhoCentralControls.cu)
                 const bool advPair = t.second == "advective" || t.second == "acousticWaveTransmissive";
                 const bool advPairRun = ((app == "pimpleFoam" || app == "interFoam") && field == "U")
