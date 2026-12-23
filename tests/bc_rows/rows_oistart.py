@@ -20,11 +20,15 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
                       outletInlet at its inlet value, `value` ten times (kOmegaSST's k) or twice that: the stored value is
                       what the calculated nut patch and the first assembly read. Wrong: `value` at the outletValue. Not
                       rhoSimpleFoam: its fixture tells the start from the wrong form by 3.5e-07 only
+  outletInlet-kStartRealizableKE, outletInlet-epsilonStartRealizableKE, outletInlet-kStartRNGkEpsilon,
+  outletInlet-epsilonStartRNGkEpsilon  kStartKE and epsilonStart under the two models, which switch k and epsilon where
+                      kEpsilon does (realizableKE.C:270, 312; RNGkEpsilon.C:275, 303)
 
 rows.py reads TYPES here (unit_types).
 """
 import fixtures
 import rows
+import rows_wfcoeff
 
 
 def b_outlet_inlet_ustart(fx, base):
@@ -85,6 +89,13 @@ def scalar_start(field, factor):
     return b
 
 
+def under(model, builder):
+    def b(fx, base):
+        return builder(fx, base), {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties(model, '')}}
+    b.__doc__ = builder.__doc__ + '. Under ' + model
+    return b
+
+
 TYPES = {
     'outletInlet-UStart': ('any', b_outlet_inlet_ustart, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'outletInlet-UStartNoPredictor': ('any', b_outlet_inlet_ustart_no_predictor, 'simpleFoam pimpleFoam', False),
@@ -93,4 +104,10 @@ TYPES = {
     'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
+    'outletInlet-epsilonStartRealizableKE': ('ke', under('realizableKE', scalar_start('epsilon', 2)), 'simpleFoam pimpleFoam',
+                                             False),
+    'outletInlet-kStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
+    'outletInlet-epsilonStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('epsilon', 2)), 'simpleFoam pimpleFoam',
+                                            False),
 }
