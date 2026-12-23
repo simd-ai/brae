@@ -2610,9 +2610,11 @@ private:
     void pBoundaryHeld(DeviceBuffer<scalar>& pb);
     // U's inletOutlet faces as the last evaluate left them -- the file's value until the first momentum solve -- for the
     // momentum assembly's fvc::grad(U), which reads them after the assembly's updateCoeffs has switched the valueFraction
-    // (the freestream faces' UbStored_, for the flux-switched family). Empty without an inletOutlet U patch.
+    // (the freestream faces' UbStored_, for the flux-switched family). Empty without an inletOutlet or outletInlet U patch.
     DeviceBuffer<scalar> UbIo_[3];
     bool ioStoredU() const { return UbIo_[0].size() > 0; }
+    // ...and U's outletInlet faces read the same copy (dbU_.comp[0].oioMask): set with an outletInlet U patch
+    bool oiStoredU_ = false;
     // U's patch values as read, for kOmegaSST's validate() alone: empty once the first iteration begins
     DeviceBuffer<scalar> UbRead_[3];
     // ...and, per face, the value whose difference from the cell is the patch's snGrad() under its constructor's coefficients

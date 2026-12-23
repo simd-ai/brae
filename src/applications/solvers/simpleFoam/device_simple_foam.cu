@@ -2519,7 +2519,18 @@ SimplecSnGrad simplecSnGrad(
         // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
         // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
         // re-derived from the valueFraction the assembly has just switched, as before.
-        if (hasInletOutletU_ && std::getenv("BRAE_CONTROL_IO_GRAD_REDERIVED") == nullptr)
+        // ...and its outletInlet faces, kept the same way (outletInletFvPatchField.C:71-84) where the device seeds
+        // fixedValue(outletValue): U 3.1e-03 off OpenFOAM in the outlet cells after one iteration from a (0 0 0) value.
+        // CONTROL BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED=1: those faces re-derived, as before.
+        static const bool oiRederived = std::getenv("BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED") != nullptr;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (U.boundary[pi]->bcCategory() == 4 && !oiRederived)
+            {
+                oiStoredU_ = true;
+            }
+        }
+        if ((hasInletOutletU_ || oiStoredU_) && std::getenv("BRAE_CONTROL_IO_GRAD_REDERIVED") == nullptr)
         {
             std::vector<scalar> ub[3];
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -6503,6 +6514,11 @@ SimplecSnGrad simplecSnGrad(
             {
                 const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
                 deviceStoredInletOutletValues(dbU_, io, gradUBnd);
+                // ...and the outletInlet faces', from the same copy
+                if (oiStoredU_)
+                {
+                    deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, gradUBnd);
+                }
             }
         }
         deviceDivDevReff(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], ddrNuCell, ctl_.maxwell ? ddrNuBnd : nuEffBnd,
@@ -7495,6 +7511,10 @@ SimplecSnGrad simplecSnGrad(
         {
             const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
             deviceStoredInletOutletValues(dbU_, io, ub);
+            if (oiStoredU_)
+            {
+                deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, ub);
+            }
         }
         DeviceBuffer<scalar> sfUBnd;
         DeviceBuffer<scalar> rAtUBnd;
@@ -10810,6 +10830,10 @@ SimplecSnGrad simplecSnGrad(
         {
             const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
             deviceStoredInletOutletValues(dbU_, io, UfBnd_);
+            if (oiStoredU_)
+            {
+                deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, UfBnd_);
+            }
         }
         for (int k = 0; k < 3; ++k)
         {
