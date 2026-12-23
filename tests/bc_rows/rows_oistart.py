@@ -100,7 +100,7 @@ def under(model, builder):
 TYPES = {
     'outletInlet-UStart': ('any', b_outlet_inlet_ustart, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'outletInlet-UStartNoPredictor': ('any', b_outlet_inlet_ustart_no_predictor, 'simpleFoam pimpleFoam', False),
-    'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam', False),
+    'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fixedMeanOutletInlet-UStart': ('any', b_fixed_mean_outlet_inlet_ustart, 'simpleFoam pimpleFoam', False),
     'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
