@@ -908,6 +908,7 @@ void f1FaceK(
     const scalar* __restrict__ nuFace,
     scalar betaStar,
     scalar alphaOmega2,
+    int lm,
     scalar* __restrict__ F1b)
 {
     const int bi = blockIdx.x * blockDim.x + threadIdx.x;
@@ -941,7 +942,15 @@ void f1FaceK(
     const scalar cc = (4.0 * alphaOmega2) * kk / (CDplus * yy * yy);
     const scalar arg1 = fmin(fmin(fmax(a, b), cc), (scalar)10.0);
     const scalar a2 = arg1 * arg1;
-    F1b[bi] = tanh(a2 * a2);
+    scalar f1 = tanh(a2 * a2);
+    if (lm)
+    {
+        // kOmegaSSTLM's F1 = max(F1, F3) on the patch too, F3 from y's, k's and nu's patch values (kOmegaSSTLM.C:42-52)
+        const scalar r = yy * sqrt(kk) / nuf / 120.0;
+        const scalar r2 = r * r, r4 = r2 * r2;
+        f1 = fmax(f1, exp(-(r4 * r4)));
+    }
+    F1b[bi] = f1;
 }
 
 void deviceF1OnPatch(
@@ -964,7 +973,8 @@ void deviceF1OnPatch(
     const KOmegaSSTCoeffs& co,
     const DeviceBuffer<label>& wallFace,
     DeviceBuffer<scalar>& F1b,
-    const DeviceBuffer<scalar>* nuFace)
+    const DeviceBuffer<scalar>* nuFace,
+    bool lm)
 {
     static const bool cellF1 = std::getenv("BRAE_CONTROL_SST_F1_CELL") != nullptr;
     static bool said = false;
@@ -996,7 +1006,7 @@ void deviceF1OnPatch(
                                   yCell.data(), k.data(), omega.data(), gkx.data(), gky.data(), gkz.data(), gox.data(), goy.data(),
                                   goz.data(), dbU.nx.data(), dbU.ny.data(), dbU.nz.data(), dbOmega.deltaCoeffs.data(), nu,
                                   nuFace ? nuFace->data() : nullptr,
-                                  co.betaStar, co.alphaOmega2, F1b.data());
+                                  co.betaStar, co.alphaOmega2, lm ? 1 : 0, F1b.data());
     cudaCheck(cudaGetLastError(), "F1 on the boundary faces");
 }
 
@@ -1598,7 +1608,7 @@ void deviceKOmegaSSTCorrect(
         F1b.resize(nB);
         gatherCellToFaceK<<<nBlocks(nB), TPB>>>(nB, dbOmega.faceCell.data(), F1.data(), F1b.data());
         cudaCheck(cudaGetLastError(), "F1b");
-        // kOmegaSST (DES, DDES and IDDES with it), incompressible and compressible; kOmegaSSTLM keeps the cell's F1 there. The
+        // kOmegaSST (DES, DDES, IDDES and kOmegaSSTLM with it), incompressible and compressible. The
         // compressible closure took the cell's F1 on every boundary face: F1's 500 nu/(y^2 omega) is this->mu()/this->rho_ there,
         // mu_b/rho_b per face, which the kernel took as one scalar. The rhoSimpleFoam mirror's closure measured what that costs
         // (kOmegaSST_cpp.cuh, F1Boundary): on rhoSST's inlet OpenFOAM's patch F1 0.5220 against the cells' 0.5291, the seed of a
@@ -1616,8 +1626,8 @@ void deviceKOmegaSSTCorrect(
             nuFromMuRhoK<<<nBlocks(nB), TPB>>>(nB, muBnd->data(), rhoBnd->data(), nuFace.data());
             cudaCheck(cudaGetLastError(), "nu on the boundary faces");
         }
-        if (!gammaIntEff) deviceF1OnPatch(dbK, dbOmega, dbU, kbv, obv, y, k, omega, kgx, kgy, kgz, ogx, ogy, ogz, F1, nu, co,
-                                          wall.isWallFace, F1b, rho ? &nuFace : nullptr);
+        deviceF1OnPatch(dbK, dbOmega, dbU, kbv, obv, y, k, omega, kgx, kgy, kgz, ogx, ogy, ogz, F1, nu, co, wall.isWallFace, F1b,
+                        rho ? &nuFace : nullptr, gammaIntEff != nullptr);
         if (stageDumpActive() && stageDumpFirstOnly("sstF1b"))
         {
             stageDump("stage_sstF1", F1);
@@ -2047,7 +2057,8 @@ void deviceKOmegaSSTLMCorrect(
     bool linearUpwind,
     bool gsSymmetric,
     scalar lapLimit,
-    bool gradULeastSq)
+    bool gradULeastSq,
+    const DeviceBuffer<scalar>* nutBnd)
 {
     const int nC = dm.nCells;
     // ReThetat and gammaInt solve under the pair's tolerance and relTol that the caller hands in, not their own
@@ -2066,10 +2077,39 @@ void deviceKOmegaSSTLMCorrect(
     lmLaunchReThetatPrep(nC, gradU, Ux, Uy, Uz, k, omega, y, ReThetat, gammaInt, nu, lm, Fth, spR, suR);
     DeviceBuffer<scalar> DRe(nC);
     lmReDiffKernel<<<nBlocks(nC), TPB>>>(nC, nut.data(), lm.sigmaThetat, nu, DRe.data());   // sigmaThetat*(nut+nu)
+    // the two diffusivities' patch values from nut's (fvmLaplacian takes gamma's boundaryField); CONTROL
+    // BRAE_CONTROL_LM_BOUNDARY_D_CELL=1: the adjacent cells'
+    static const bool dCell = std::getenv("BRAE_CONTROL_LM_BOUNDARY_D_CELL") != nullptr;
+    if (dCell)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("CONTROL BRAE_CONTROL_LM_BOUNDARY_D_CELL INJECTED: ReThetat's and gammaInt's boundary diffusivity is "
+                        "the adjacent cell's; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+    }
+    DeviceBuffer<scalar> DReB, DgIB;
+    if (nutBnd && !dCell)
+    {
+        if (nutBnd->size() != static_cast<std::size_t>(dbReThetat.n) || dbGammaInt.n != dbReThetat.n)
+        {
+            throw std::runtime_error("brae: kOmegaSSTLM was handed " + std::to_string(nutBnd->size())
+                                     + " boundary nut values for " + std::to_string(dbReThetat.n) + " boundary faces");
+        }
+        const int nB = dbReThetat.n;
+        DReB.resize(nB);
+        DgIB.resize(nB);
+        lmReDiffKernel<<<nBlocks(nB), TPB>>>(nB, nutBnd->data(), lm.sigmaThetat, nu, DReB.data());
+        depsKernel<<<nBlocks(nB), TPB>>>(nB, nutBnd->data(), 1.0, nu, DgIB.data());
+        cudaCheck(cudaGetLastError(), "kOmegaSSTLM boundary diffusivities");
+    }
     deviceSolveScalarTransport(dm, dbReThetat, ReThetat, "ReThetat", DRe, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
                                relax, transitionStop, keCheckEvery, gsEps,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spR.data(), suR.data(), diag.data(), src.data()); },
-                               nullptr, nullptr, ami, cyc, reDdt, /*DBnd*/nullptr, /*gradLimitK*/0.0,
+                               nullptr, nullptr, ami, cyc, reDdt, DReB.size() ? &DReB : nullptr, /*gradLimitK*/0.0,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, /*nSweeps*/1, gsSymmetric,
@@ -2085,7 +2125,7 @@ void deviceKOmegaSSTLMCorrect(
     deviceSolveScalarTransport(dm, dbGammaInt, gammaInt, "gammaInt", DgI, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
                                relax, transitionStop, keCheckEvery, gsEps,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spG.data(), suG.data(), diag.data(), src.data()); },
-                               nullptr, nullptr, ami, cyc, giDdt, /*DBnd*/nullptr, /*gradLimitK*/0.0,
+                               nullptr, nullptr, ami, cyc, giDdt, DgIB.size() ? &DgIB : nullptr, /*gradLimitK*/0.0,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, /*nSweeps*/1, gsSymmetric,

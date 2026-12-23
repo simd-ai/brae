@@ -1055,7 +1055,10 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               scalar lapLimit = 1,
                               // the case's `grad(U)` resolves to leastSquares: the model's fvc::grad(U)
                               // (kOmegaSSTLM.C:517) is then the least-squares tensor (deviceGradU). False is Gauss.
-                              bool gradULeastSq = false);
+                              bool gradULeastSq = false,
+                              // nut's patch values as correctNut left them, for DReThetatEff's and DgammaIntEff's
+                              // patch values (kOmegaSSTLM.H:266-289); null takes the adjacent cells'
+                              const DeviceBuffer<scalar>* nutBnd = nullptr);
 
 // Spalart-Allmaras (one-equation): solve the nuTilda transport (div - laplacian(DnuTildaEff) + Sp(destruction) ==
 // production + Cb2 grad^2) via the shared scaffold, then nut = nuTilda*fv1. Mirrors SpalartAllmarasBase::correct()
