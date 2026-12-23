@@ -1232,38 +1232,38 @@ public:
     //   volFlowRate = dir*sum(phi_patch),  dir = -1 for `direction in`, +1 for `out`
     //   p0_eff      = p0 - dir*fanCurve(max(volFlowRate, 0))
     // (fanPressureFvPatchScalarField::updateCoeffs, which then defers to totalPressure with that p0.)
-    // The curve is (flowRate, deltaP) pairs, linearly interpolated and CLAMPED outside its range, which is
-    // OF's `outOfBounds clamp` default for a table.
+    // The curve is (flowRate, deltaP) pairs, a TableBase: its outOfBounds and interpolationScheme (keys, clamp and
+    // linear when the case gives neither, TableBase.C:69-86) as the dictionary it is built on gives them.
     struct FanPressure
     {
         label  start = 0, count = 0;
         scalar p0 = 0, dir = -1;
         std::vector<std::pair<scalar, scalar>> curve;
+        TableKeys keys;
         // nonDimensional: the rate and the rise scaled by rpm and dm (FanNonDimensional; fanPressureFvPatchScalarField.C:
         // 184-212), as fanPressure's write echoes them (:229-234)
         bool nonDimensional = false;
         FanNonDimensional nd;
         std::vector<std::string> rpmTokens;
         std::vector<std::string> dmTokens;
+        // TableBase::value (TableBase.C:270-294): checkMinBounds and checkMaxBounds under the curve's outOfBounds
+        // (tableBound), then the interpolator's weights (tableWeights: linearInterpolationWeights.C:88-150, or
+        // splineInterpolationWeights.C:89-218) summed as w0*v0 and then each further w*v in one fused multiply-add, as
+        // the aarch64 GCC build of OpenFOAM v2412 computes it (TableBase<double>::value's fmadd,
+        // Function1Ops<scalar>::addProduct in function1.cuh). For clamp and linear these are the bits this computed before
         scalar dp(scalar q) const
         {
             if (curve.empty()) return 0;
-            if (q <= curve.front().first) return curve.front().second;
-            if (q >= curve.back().first)  return curve.back().second;
-            // TableBase::value's linear weights (linearInterpolationWeights.C:88-150) and sum (TableBase.C:287-291),
-            // w0*v0 and then w1*v1 in one fused multiply-add, as the aarch64 GCC build of OpenFOAM v2412 computes it
-            // (TableBase<double>::value's fmadd, Function1Ops<scalar>::addProduct in function1.cuh); this had
-            // v0 + (v1 - v0)*(q - q0)/(q1 - q0), another last bit
-            for (std::size_t i = 1; i < curve.size(); ++i)
-            {
-                if (q <= curve[i].first)
-                {
-                    const scalar w0 = (curve[i].first - q)/(curve[i].first - curve[i - 1].first);
-                    const scalar w1 = scalar(1) - w0;
-                    return std::fma(w1, curve[i].second, w0*curve[i - 1].second);
-                }
-            }
-            return curve.back().second;
+            const int side = tableBound(keys.bounding, curve.front().first, curve.back().first, q, "fanPressure fanCurve");
+            if (side != 0) return side < 0 ? curve.front().second : curve.back().second;
+            std::vector<scalar> s(curve.size());
+            for (std::size_t i = 0; i < s.size(); ++i) s[i] = curve[i].first;
+            int idx[4];
+            scalar w[4];
+            const int n = tableWeights(s, q, keys.spline, idx, w);
+            scalar y = w[0]*curve[static_cast<std::size_t>(idx[0])].second;
+            for (int i = 1; i < n; ++i) y = std::fma(w[i], curve[static_cast<std::size_t>(idx[i])].second, y);
+            return y;
         }
     };
     void setFanPressure(std::vector<FanPressure> v) { fanP0_ = std::move(v); }

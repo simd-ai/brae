@@ -1527,7 +1527,10 @@ Case readRhoCentralCase(const std::string& caseDir)
                     {
                         if (f.start == k0 && f.count == p.size)
                         {
-                            cs.tpFans.push_back(Case::TpFan{first, p.size, k0, f.dir, Function1::table(f.curve),
+                            // the curve's outOfBounds and interpolationScheme with it (TableBase.C:69-86)
+                            Function1 curve = Function1::table(f.curve);
+                            curve.setTableKeys(f.keys);
+                            cs.tpFans.push_back(Case::TpFan{first, p.size, k0, f.dir, std::move(curve),
                                                             f.nonDimensional, f.nd});
                             found = true;
                         }

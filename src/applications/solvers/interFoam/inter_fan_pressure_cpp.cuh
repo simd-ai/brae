@@ -262,12 +262,28 @@ inline std::vector<ClaimedFanPressure> claimFanPressure(
                                      + std::to_string(d->fanCurveValues.size()) + " points; brae's interFoam "
                                      "carries a `table` of two or more.");
         }
-        if ((!d->fanCurveOutOfBounds.empty() && d->fanCurveOutOfBounds != "clamp")
-            || (!d->fanCurveInterpolation.empty() && d->fanCurveInterpolation != "linear"))
+        // the table's outOfBounds and interpolationScheme are read from the dictionary it is built on (TableBase.C:69-86):
+        // for an inline `fanCurve table (...)`, fanCurveCoeffs when the patch has one, the inline list then unread, else the
+        // patch dictionary itself (Function1New.C:123-132, Table.C:44-80). The reader keeps the keys of fanCurve's and
+        // fanCurveCoeffs' dictionaries only, so an inline table's ran as clamp and linear whatever the patch gave
+        std::string outOfBounds = d->fanCurveOutOfBounds;
+        std::string scheme = d->fanCurveInterpolation;
+        const std::vector<std::string>* inlineCurve = pd->subDict("fanCurve") ? nullptr : pd->find("fanCurve");
+        if (inlineCurve && inlineCurve->size() > 1)
         {
-            throw std::runtime_error(who + " with outOfBounds `" + d->fanCurveOutOfBounds + "` and "
-                                     "interpolationScheme `" + d->fanCurveInterpolation + "`; brae carries "
-                                     "OpenFOAM's defaults, clamp and linear.");
+            if (pd->subDict("fanCurveCoeffs"))
+            {
+                throw std::runtime_error(who + " with an inline table beside a `fanCurveCoeffs` dictionary, which "
+                                         "OpenFOAM builds the table from, the inline list unread (Function1New.C:123-132, "
+                                         "Table.C:44-80); brae's interFoam carries one or the other.");
+            }
+            outOfBounds = pd->wordOr("outOfBounds", "");
+            scheme = pd->wordOr("interpolationScheme", "");
+        }
+        if ((!outOfBounds.empty() && outOfBounds != "clamp") || (!scheme.empty() && scheme != "linear"))
+        {
+            throw std::runtime_error(who + " with outOfBounds `" + outOfBounds + "` and interpolationScheme `" + scheme
+                                     + "`; brae carries OpenFOAM's defaults, clamp and linear.");
         }
         for (std::size_t k = 1; k < d->fanCurveValues.size(); ++k)
         {

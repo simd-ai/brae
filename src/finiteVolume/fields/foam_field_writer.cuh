@@ -1710,20 +1710,51 @@ inline void writePatchEntry(
     if (d.type == "fanPressure")
     {
         // fanCurve_->writeData (`fanCurve table;` + `fanCurveCoeffs`) and `direction`, which pimpleFoam reads back from
-        // the start time's p (fan_pressure.cuh) as OpenFOAM's constructor does (.C:91-107)
-        if (!d.fanCurveType.empty() || !d.fanCurveFile.empty() || !d.fanCurveValues.empty())
+        // the start time's p (fan_pressure.cuh) as OpenFOAM's constructor does (.C:91-107). The table's outOfBounds and
+        // interpolationScheme go into fanCurveCoeffs (TableBase::writeEntries) from the dictionary the table was built on
+        // (collectFanPressure): for an inline list without fanCurveCoeffs, and for a `file` in the patch dictionary (a
+        // tableFile, written `fanCurve tableFile;` with the file in fanCurveCoeffs), the patch's own. As local OpenFOAM
+        // v2412 writes both; this wrote the inline list's without the keys, and the inline list in place of the file
+        std::string curveType = d.fanCurveType;
+        std::string curveFile = d.fanCurveFile;
+        std::string outOfBounds = d.fanCurveOutOfBounds;
+        std::string scheme = d.fanCurveInterpolation;
+        bool fromFile = false;
+        if (!d.sourcePath.empty())
         {
-            os << "        fanCurve        " << (d.fanCurveType.empty() ? "table" : d.fanCurveType) << ";\n"
+            const FoamDict src = readDict(d.sourcePath);
+            const FoamDict* bf = src.subDict("boundaryField");
+            const FoamDict* e = bf ? bf->subDict(d.name) : nullptr;
+            const std::vector<std::string>* inlineCurve = e && !e->subDict("fanCurve") ? e->find("fanCurve") : nullptr;
+            fromFile = e && e->find("file");
+            if (fromFile || (inlineCurve && inlineCurve->size() > 1 && !e->subDict("fanCurveCoeffs")))
+            {
+                outOfBounds = e->wordOr("outOfBounds", "");
+                scheme = e->wordOr("interpolationScheme", "");
+            }
+            if (fromFile)
+            {
+                curveType = "tableFile";
+                curveFile = e->wordOr("file", "");
+                for (char& c : curveFile) if (c == '"') c = ' ';
+                const std::size_t a = curveFile.find_first_not_of(' ');
+                const std::size_t z = curveFile.find_last_not_of(' ');
+                curveFile = a == std::string::npos ? std::string() : curveFile.substr(a, z - a + 1);
+            }
+        }
+        if (!curveType.empty() || !curveFile.empty() || !d.fanCurveValues.empty())
+        {
+            os << "        fanCurve        " << (curveType.empty() ? "table" : curveType) << ";\n"
                << "        fanCurveCoeffs\n        {\n";
-            if (!d.fanCurveFile.empty()) os << "            file            \"" << d.fanCurveFile << "\";\n";
-            if (!d.fanCurveValues.empty())
+            if (!curveFile.empty()) os << "            file            \"" << curveFile << "\";\n";
+            if (!d.fanCurveValues.empty() && !fromFile)
             {
                 os << "            values          " << d.fanCurveValues.size() << "\n(\n";
                 for (const auto& e : d.fanCurveValues) os << '(' << e.first << ' ' << e.second << ")\n";
                 os << ")\n;\n";
             }
-            if (!d.fanCurveOutOfBounds.empty())   os << "            outOfBounds     " << d.fanCurveOutOfBounds << ";\n";
-            if (!d.fanCurveInterpolation.empty()) os << "            interpolationScheme " << d.fanCurveInterpolation << ";\n";
+            if (!outOfBounds.empty()) os << "            outOfBounds     " << outOfBounds << ";\n";
+            if (!scheme.empty())      os << "            interpolationScheme " << scheme << ";\n";
             os << "        }\n";
         }
         if (!d.fanDirection.empty()) os << "        direction       " << d.fanDirection << ";\n";
