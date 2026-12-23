@@ -2519,9 +2519,8 @@ SimplecSnGrad simplecSnGrad(
         // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
         // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
         // re-derived from the valueFraction the assembly has just switched, as before.
-        // ...and its outletInlet faces, kept the same way (outletInletFvPatchField.C:71-84) where the device seeds
-        // fixedValue(outletValue): U 3.1e-03 off OpenFOAM in the outlet cells after one iteration from a (0 0 0) value.
-        // CONTROL BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED=1: those faces re-derived, as before.
+        // ...and its outletInlet faces, kept the same way (outletInletFvPatchField.C:71-84), refreshed at each evaluate.
+        // CONTROL BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED=1: those faces re-derived from the descriptor, as before.
         static const bool oiRederived = std::getenv("BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED") != nullptr;
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
@@ -7845,6 +7844,21 @@ SimplecSnGrad simplecSnGrad(
             deviceCopy(hb3[1], hyb);
             deviceCopy(hb3[2], hzb);
             deviceStoredFreestreamValues(dbU_, stored, hb3);
+            deviceCopy(hxb, hb3[0]);
+            deviceCopy(hyb, hb3[1]);
+            deviceCopy(hzb, hb3[2]);
+        }
+        // ...and at outletInlet, not assignable either (mixedFvPatchField.H:200): U's stored values, the cell on an inflow face
+        // CONTROL BRAE_CONTROL_OUTLETINLET_HBYA_DESCRIPTOR=1: through U's descriptor, as before
+        static const bool oiHbyADescriptor = std::getenv("BRAE_CONTROL_OUTLETINLET_HBYA_DESCRIPTOR") != nullptr;
+        if (oiStoredU_ && ioStoredU() && !oiHbyADescriptor)
+        {
+            const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
+            DeviceBuffer<scalar> hb3[3];
+            deviceCopy(hb3[0], hxb);
+            deviceCopy(hb3[1], hyb);
+            deviceCopy(hb3[2], hzb);
+            deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, hb3);
             deviceCopy(hxb, hb3[0]);
             deviceCopy(hyb, hb3[1]);
             deviceCopy(hzb, hb3[2]);
