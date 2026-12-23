@@ -14,11 +14,12 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
   outletInlet-UInflow the channel's flow reversed (the inlet at minus the speed, the cells too), so every outlet face is
                       inflow, where U's stored value is the cell's after the momentum solve and HbyA takes it, not its
                       own cell value. Wrong: zeroGradient, which is assignable and keeps HbyA's own
-  fixedMeanOutletInlet-UStart  U's outlet fixedMeanOutletInlet at the inlet speed, `value` (0 0 0) and no `value`: the
-                      same stored-value rule (outletInletFvPatchField is its base). Wrong: `value` at the meanValue
+  fixedMeanOutletInlet-UStart  U's outlet fixedMeanOutletInlet at the inlet speed, `value` (0 0 0) (it must have one):
+                      the same stored-value rule (outletInletFvPatchField is its base). Wrong: `value` at the meanValue
   outletInlet-kStart, outletInlet-kStartKE, outletInlet-epsilonStart  k (kOmegaSST, kEpsilon) or epsilon on the outlet
-                      outletInlet at its inlet value, `value` twice that: the stored value is what the calculated nut
-                      patch and the first assembly read. Wrong: `value` at the outletValue
+                      outletInlet at its inlet value, `value` ten times (kOmegaSST's k) or twice that: the stored value is
+                      what the calculated nut patch and the first assembly read. Wrong: `value` at the outletValue. Not
+                      rhoSimpleFoam: its fixture tells the start from the wrong form by 3.5e-07 only
 
 rows.py reads TYPES here (unit_types).
 """
@@ -65,23 +66,22 @@ def b_outlet_inlet_uinflow(fx, base):
 
 
 def b_fixed_mean_outlet_inlet_ustart(fx, base):
-    """U's outlet fixedMeanOutletInlet at the inlet speed, starting at (0 0 0) and at the cells'. Wrong: the start at the
-    meanValue"""
+    """U's outlet fixedMeanOutletInlet at the inlet speed, starting at (0 0 0). Wrong: the start at the meanValue"""
     u = rows.u_speed(fx)
     fm = 'type fixedMeanOutletInlet; meanValue constant (%r 0 0);' % u
-    wrong = [('U', 'outlet', fm + ' value uniform (%r 0 0);' % u)]
-    return [rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', fm + ' value uniform (0 0 0);')], wrong),
-            rows.arm('U_outlet_novalue', 'U', 'outlet', [('U', 'outlet', fm)], wrong)]
+    return [rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', fm + ' value uniform (0 0 0);')],
+                     [('U', 'outlet', fm + ' value uniform (%r 0 0);' % u)])]
 
 
-def scalar_start(field):
+def scalar_start(field, factor):
     def b(fx, base):
-        """the field's outlet outletInlet at its inlet value, starting at twice it. Wrong: the start at the outletValue"""
+        """the field's outlet outletInlet at its inlet value, starting at factor times it. Wrong: the start at the
+        outletValue"""
         k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
         v = {'k': k, 'epsilon': epsilon}[field]
         oi = 'type outletInlet; outletValue uniform %r;' % v
-        return [rows.arm(field + '_outlet', field, 'outlet', [(field, 'outlet', oi + ' value uniform %r;' % (2 * v))],
-                         [(field, 'outlet', oi + ' value uniform %r;' % v)])]
+        start = [(field, 'outlet', oi + ' value uniform %r;' % (factor * v))]
+        return [rows.arm(field + '_outlet', field, 'outlet', start, [(field, 'outlet', oi + ' value uniform %r;' % v)])]
     return b
 
 
@@ -90,7 +90,7 @@ TYPES = {
     'outletInlet-UStartNoPredictor': ('any', b_outlet_inlet_ustart_no_predictor, 'simpleFoam pimpleFoam', False),
     'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam', False),
     'fixedMeanOutletInlet-UStart': ('any', b_fixed_mean_outlet_inlet_ustart, 'simpleFoam pimpleFoam', False),
-    'outletInlet-kStart': ('ras', scalar_start('k'), 'simpleFoam pimpleFoam rhoSimpleFoam', False),
-    'outletInlet-kStartKE': ('ke', scalar_start('k'), 'simpleFoam pimpleFoam', False),
-    'outletInlet-epsilonStart': ('ke', scalar_start('epsilon'), 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
+    'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
 }
