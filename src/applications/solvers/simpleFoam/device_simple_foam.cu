@@ -7453,6 +7453,20 @@ SimplecSnGrad simplecSnGrad(
         {
             updateFluxCorrectedU();
         }
+        // ...and a held uniformFixedGradient or uniformMixed face, whose file value that evaluate replaces (fvMatrixSolve.C
+        // :242, mixedFvPatchField.C:232-250), before the stored copies below take the faces: deviceBCValue reads the file's
+        // value while the face is held. A uniformMixed U face is mixed, not assignable (mixedFvPatchField.H:200), so the
+        // first corrector's HbyA takes U's patch value there (constrainHbyA.C:58-69), which is UbStored_: taken before the
+        // release it kept the file's value through that corrector where OpenFOAM's is the blend of the solved cells. MEASURED
+        // on the bc_rows simple channel, U's outlet uniformMixed (5 0 0), gradient 0, fraction 0.3, value (0 0 0): U written
+        // at iteration 1 4.5 off OpenFOAM's in the outlet's cells and 3.15 on the outlet's faces, p 5.4; 1.1e-13 with no
+        // `value` in both codes. CONTROL BRAE_CONTROL_HELD_U_STORED_FILE_VALUE=1: the release after the stored copies, as
+        // before
+        static const bool heldStoredFileValue = std::getenv("BRAE_CONTROL_HELD_U_STORED_FILE_VALUE") != nullptr;
+        if (ctl_.momentumPredictor && !heldStoredFileValue)
+        {
+            releaseHeldStart(0);
+        }
         // the momentum solve's U.correctBoundaryConditions(): the freestream faces' stored value is now the
         // blend of the solved cells under the valueFraction this assembly built
         if (freestreamStored() && ctl_.momentumPredictor)
@@ -7467,9 +7481,10 @@ SimplecSnGrad simplecSnGrad(
                 deviceBCValue(dbU_.comp[k], Uk_[k], UbIo_[k]);
             }
         }
-        // ...and a held uniformFixedGradient or uniformMixed face, whose file value that evaluate replaces
-        if (ctl_.momentumPredictor)
+        if (ctl_.momentumPredictor && heldStoredFileValue && heldStartValuePending_[0])
         {
+            std::printf("  *** CONTROL MODE (BRAE_CONTROL_HELD_U_STORED_FILE_VALUE): U's stored patch values keep the file's "
+                        "value on the held faces until the first velocity correction. This run is deliberately wrong. ***\n");
             releaseHeldStart(0);
         }
         // ...and a coded U patch's evaluate (codedUpdate)
