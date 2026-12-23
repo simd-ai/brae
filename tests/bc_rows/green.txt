@@ -412,6 +412,7 @@ pimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 2.079e-11 (p
 pimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 2.010e-11 (p internal), restart 2.010e-11
 pimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 5.305e-12 (p internal), restart 5.305e-12
 pimpleFoam/oscillatingVelocity	job 6783729 on c42c7be6: gate 1.292e-11 (p internal), restart 1.292e-11
+pimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 7.285e-11 (p internal) (worst of 2 arms)
 pimpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 1.503e-12 (p internal)
 pimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 1.827e-11 (p internal), restart 1.827e-11
 pimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.221e-11 (p internal) (worst of 3 arms), restart 1.219e-11
@@ -957,6 +958,7 @@ rhoSimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 6.742e-13
 rhoSimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 4.954e-13 (k bottom), restart 4.644e-13
 rhoSimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 2.134e-13 (k internal), restart 3.510e-13
 rhoSimpleFoam/outletInlet	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
+rhoSimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 2.083e-13 (k top) (worst of 2 arms)
 rhoSimpleFoam/outletMachNumberPressure	job 6824070 on 56ad3eaa: gate 2.235e-13 (nut internal) (worst of 2 arms), restart 2.347e-13
 rhoSimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 4.292e-12 (U inlet), restart 2.571e-11
 rhoSimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 5.601e-12 (U internal) (worst of 3 arms), restart 5.154e-12
@@ -1208,6 +1210,7 @@ simpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 5.451e-12 (p
 simpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 1.334e-11 (p internal), restart 1.334e-11
 simpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 6.472e-12 (p internal), restart 6.472e-12
 simpleFoam/outletInlet	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
+simpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 1.269e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 3.068e-12 (nut outlet)
 simpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 2.919e-11 (p internal), restart 2.919e-11
 simpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.813e-11 (p internal) (worst of 3 arms), restart 1.813e-11
