@@ -323,6 +323,16 @@ def b_syringe(fx, base):
     return [rows.arm(pf + '_' + patch, pf, patch, edits, [(pf, patch, 'type fixedValue; value uniform %r;' % ps)])]
 
 
+def b_syringe_skew(fx, base):
+    """b_syringe's arm on the sheared channel (fixtures geometry 'skew'), whose internal faces are non-orthogonal. The
+    momentum predictor's grad(p) reads the patch's stored value; the pressure fvMatrix's constructor then runs
+    updateCoeffs (fvMatrix.C:396), which writes the syringe's new pressure over it (syringePressureFvPatchScalarField.C:
+    223-225), before fvm::laplacian takes its corrected snGrad's explicit part from fvc::grad(p) (gaussLaplacianSchemes.C),
+    so the first corrector's non-orthogonal correction reads the new pressure on the patch. Wrong: fixedValue at its
+    starting pressure, the state frozen"""
+    return b_syringe(fx, base), {'geometry': 'skew'}
+
+
 TYPES = {
     'uniformDensityHydrostaticPressure': ('any', b_hydrostatic,
                                           'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
@@ -337,4 +347,5 @@ TYPES = {
     'rotatingTotalPressure_psi': ('any', b_rotating_total_psi, 'rhoSimpleFoam rhoCentralFoam', True),
     'plenumPressure': ('any', b_plenum, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', True),
     'syringePressure': ('any', b_syringe, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', True),
+    'syringePressure_skew': ('any', b_syringe_skew, 'simpleFoam pimpleFoam', False),
 }
