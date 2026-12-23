@@ -429,6 +429,8 @@ pimpleFoam/partialSlip	job 6737824 on b3bbe180: gate 3.258e-12 (p internal)
 pimpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 9.153e-12 (p internal)
 pimpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 9.423e-12 (p internal), restart 9.428e-12
 pimpleFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 1.405e-12 (p internal), restart 1.414e-12
+pimpleFoam/plenumPressure_skew_tight	job 7186232 on c1281022: gate 1.196e-09 (U internal)
+pimpleFoam/plenumPressure_skew_tight_lam	job 7186232 on c1281022: gate 3.410e-10 (U internal)
 pimpleFoam/porousBafflePressure	job 6746091 on f73ba727: gate 3.091e-12 (nut internal), restart 2.838e-12
 pimpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 3.072e-12 (nut internal), restart 2.910e-12
 pimpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 1.628e-12 (p internal)
@@ -464,6 +466,8 @@ pimpleFoam/swirlInletVelocity-tableBounds	job 6892295 on 858c3670: gate 3.539e-1
 pimpleFoam/symmetry	job 6737824 on b3bbe180: gate 8.298e-12 (p internal)
 pimpleFoam/symmetryPlane	job 6737824 on b3bbe180: gate 8.298e-12 (p internal)
 pimpleFoam/syringePressure	job 6737824 on b3bbe180: gate 2.832e-12 (p internal), restart 2.839e-12
+pimpleFoam/syringePressure_skew_tight	job 7186232 on c1281022: gate 2.204e-09 (nut outlet)
+pimpleFoam/syringePressure_skew_tight_lam	job 7186232 on c1281022: gate 6.821e-10 (U internal)
 pimpleFoam/timeVaryingMappedFixedValue	job 6748860 on 89097929: gate 1.450e-11 (p internal), restart 1.490e-11
 pimpleFoam/timeVaryingMappedFixedValue-perturb	job 6891473 on 69ab7d32: gate 1.418e-11 (p internal), restart 1.450e-11
 pimpleFoam/timeVaryingMappedFixedValue-pointsName	job 6891473 on 69ab7d32: gate 1.834e-11 (p internal), restart 1.836e-11
@@ -1242,6 +1246,8 @@ simpleFoam/partialSlip	job 6737824 on b3bbe180: gate 8.144e-12 (p internal)
 simpleFoam/permeableAlphaPressureInletOutletVelocity	job 6737824 on b3bbe180: gate 3.251e-09 (U internal)
 simpleFoam/plenumPressure	job 6737824 on b3bbe180: gate 1.576e-11 (p internal), restart 1.578e-11
 simpleFoam/plenumPressure-rho	job 6836959 on 69e491a7: gate 1.141e-11 (p internal), restart 1.141e-11
+simpleFoam/plenumPressure_skew_tight	job 7186232 on c1281022: gate 4.232e-11 (nut inlet)
+simpleFoam/plenumPressure_skew_tight_lam	job 7186232 on c1281022: gate 8.391e-11 (U inlet)
 simpleFoam/porousBafflePressure	job 6746091 on f73ba727: gate 6.712e-11 (k internal), restart 9.899e-11
 simpleFoam/porousBafflePressure-uniformJump	job 6836959 on 69e491a7: gate 6.733e-12 (nut outlet), restart 3.085e-12
 simpleFoam/pressureDirectedInletOutletVelocity	job 6737824 on b3bbe180: gate 2.879e-12 (p internal)
@@ -1278,6 +1284,8 @@ simpleFoam/symmetry	job 6737824 on b3bbe180: gate 4.980e-12 (p internal)
 simpleFoam/symmetryPlane	job 6737824 on b3bbe180: gate 4.980e-12 (p internal)
 simpleFoam/syringePressure	job 6737824 on b3bbe180: gate 2.419e-11 (p internal), restart 2.415e-11
 simpleFoam/syringePressure_skew	job 7184943 on f0ffd21c: gate 6.099e-11 (k internal)
+simpleFoam/syringePressure_skew_tight	job 7186232 on c1281022: gate 3.755e-12 (k internal)
+simpleFoam/syringePressure_skew_tight_lam	job 7186232 on c1281022: gate 3.977e-10 (U inlet)
 simpleFoam/timeVaryingMappedFixedValue	job 6748860 on 89097929: gate 1.438e-11 (p internal), restart 1.438e-11
 simpleFoam/timeVaryingMappedFixedValue-perturb	job 6891473 on 69ab7d32: gate 1.518e-11 (p internal), restart 1.518e-11
 simpleFoam/timeVaryingMappedFixedValue-pointsName	job 6891473 on 69ab7d32: gate 2.072e-12 (p internal), restart 2.072e-12

@@ -9258,9 +9258,15 @@ SimplecSnGrad simplecSnGrad(
         // gradient. syringePressure's the same way: its updateCoeffs writes the new pressure with operator==(ps)
         // (syringePressureFvPatchScalarField.C:223-225), which updatePressureFamilyState above does here. MEASURED on the
         // bc row simpleFoam/syringePressure_skew: 1.4e-02 from OpenFOAM with the predictor's gradient, 6.1e-11 with this
-        // one (the sheared fixture's own floor, a fixedValue p on the same inlet, is 6.0e-11).
+        // one (the sheared fixture's own floor, a fixedValue p on the same inlet, is 6.0e-11). plenumPressure's too:
+        // its updateCoeffs writes operator==(lerp(p_old, p_new, fraction)) (plenumPressureFvPatchScalarField.C:300),
+        // p_new from the plenum's new state and U's patch values, which updatePressureFamilyState above does here.
+        // MEASURED on the sheared simpleFoam kOmegaSST plenum: 9.8e-03 from OpenFOAM with the predictor's gradient and
+        // 2.5e-09 with this one at the fixture's tolerances, where OpenFOAM against itself at 1e-15 moves 2.7e-09;
+        // 4.5e-11 with every linear-solver tolerance at 1e-13 in both codes (simpleFoam/plenumPressure_skew_tight).
         if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure
-             || pTablesAtPressure || codedPMoved || !outletMachP_.empty() || !uhFacesP_.empty() || !syringeP_.empty())
+             || pTablesAtPressure || codedPMoved || !outletMachP_.empty() || !uhFacesP_.empty() || !syringeP_.empty()
+             || !plenumP_.empty())
             && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;
