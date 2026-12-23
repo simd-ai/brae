@@ -607,6 +607,11 @@ set_tests_properties(pimple_deshybrid_blend_vs_openfoam PROPERTIES SKIP_RETURN_C
 add_test(NAME pimple_moving_cone_flow_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_moving_cone_flow_vs_openfoam.sh)
 set_tests_properties(pimple_moving_cone_flow_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
 
+# movingCone's dynamicMeshDict with staticFvMesh selected beside its motion solver's entries: the mesh stays put, as in OpenFOAM;
+# U, p and phi at three steps against OpenFOAM, the motion solver read as before as the control.
+add_test(NAME pimple_static_mesh_motion_entries_vs_openfoam COMMAND bash ${PROJECT_SOURCE_DIR}/tests/pimple_static_mesh_motion_entries_vs_openfoam.sh)
+set_tests_properties(pimple_static_mesh_motion_entries_vs_openfoam PROPERTIES SKIP_RETURN_CODE 77 LABELS slow TIMEOUT 1200)
+
 # a moving mesh's restart in every direction against OpenFOAM (movingCone, velocityComponentLaplacian, Euler): brae from its own
 # write and from OpenFOAM's, OpenFOAM from brae's, and brae's written moving state; the unread points, the unread Uf and the
 # unwritten state as the controls.
