@@ -9124,9 +9124,15 @@ SimplecSnGrad simplecSnGrad(
         // BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE=1: the momentum predictor's gradient, as before.
         static const bool pass0GradBeforeTp = std::getenv("BRAE_CONTROL_PASS0_GRAD_BEFORE_TOTAL_PRESSURE") != nullptr;
         // a fan's new jump moves the gradient on the pair's cells the same way, and so does a p table's new value or a
-        // coded p's update
+        // coded p's update, and uniformDensityHydrostaticPressure's: its updateCoeffs in that constructor (fvMatrix.C:396)
+        // writes the formula (uniformDensityHydrostaticPressureFvPatchScalarField.C:126-130) over the value the momentum
+        // predictor read, the `value` entry at the first iteration and p.relax()'s blend after it. MEASURED on the bc rows
+        // <solver>/uniformDensityHydrostaticPressure_skew: simpleFoam 3.7e-03 (p relaxed 0.3: 1.6e-04), pimpleFoam 7.4e-06
+        // and rhoSimpleFoam 5.4e-07 from OpenFOAM with the predictor's gradient; 5.8e-12 (1.1e-11), 3.2e-10 (the sheared
+        // pimpleFoam fixture's own floor is 2.6e-10) and 2.0e-13 with this one. The control above restores the predictor's
+        // gradient.
         if (((hasTotalP_ && ofUpdatePoints_ && !totalPAtMomentum) || fanJumpMoved || fixedMeanAtPressure
-             || pTablesAtPressure || codedPMoved || !outletMachP_.empty())
+             || pTablesAtPressure || codedPMoved || !outletMachP_.empty() || !uhFacesP_.empty())
             && ctl_.nonOrth && ctl_.innerCorrector == 0 && !pass0GradBeforeTp)
         {
             DeviceBuffer<scalar> pbvTp;

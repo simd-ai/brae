@@ -73,6 +73,29 @@ def b_hydrostatic(fx, base):
     return [a], {'constant': {'g': g_file()}}
 
 
+def b_hydrostatic_skew(fx, base):
+    """b_hydrostatic's arm on the sheared channel (fixtures geometry 'skew'), whose internal faces are non-orthogonal.
+    The momentum predictor's grad(p) reads the patch's stored value (the `value` entry at the first iteration, p.relax()'s
+    blend after it); the pressure fvMatrix's constructor then runs updateCoeffs, which sets the formula (fvMatrix.C:396),
+    before fvm::laplacian takes its corrected snGrad's explicit part from fvc::grad(p) (gaussLaplacianSchemes.C), so
+    the first corrector's non-orthogonal correction reads the formula on the patch. simpleFoam: also with p relaxed 0.3
+    under SIMPLE, where the stored value is the blend at every iteration. Wrong: fixedValue at pRefValue, the rho*g term
+    left out"""
+    arms, extra = b_hydrostatic(fx, base)
+    extra['geometry'] = 'skew'
+    if fx['app'] == 'simpleFoam':
+        a = arms[0]
+        r = rows.arm(a['name'] + '_relaxed', a['field'], a['patch'], a['edits'], a['wrong'])
+        s = fixtures.solution(fx, None)
+        for old, new in (('consistent yes;', 'consistent no;'),
+                         ('relaxationFactors {', 'relaxationFactors { fields { p 0.3; }')):
+            assert old in s
+            s = s.replace(old, new)
+        r['system'] = {'fvSolution': s}
+        arms = arms + [r]
+    return arms, extra
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # fixedFluxExtrapolatedPressure: fixedFluxPressure in every member (fixedFluxExtrapolatedPressureFvPatchScalarField.C),
 # but constrainHbyA leaves HbyA's extrapolated value on its patches where U fixes its own (constrainHbyA.C:56-67), so
@@ -303,6 +326,7 @@ def b_syringe(fx, base):
 TYPES = {
     'uniformDensityHydrostaticPressure': ('any', b_hydrostatic,
                                           'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'uniformDensityHydrostaticPressure_skew': ('any', b_hydrostatic_skew, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'fixedFluxExtrapolatedPressure': ('any', b_ffep, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam', True),
     'totalPressure_rcf': ('any', b_total_rcf, 'rhoCentralFoam', False),
     'totalPressure_psi': ('any', b_total_psi, 'rhoSimpleFoam rhoCentralFoam', False),
