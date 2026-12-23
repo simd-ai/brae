@@ -10128,11 +10128,14 @@ SimplecSnGrad simplecSnGrad(
         makeFluxRelative(fvp_, dm_.nInternalFaces);
     }
 
-    // 1 on an inletOutlet face of f whose dictionary constructor leaves valueFraction 0, on the uncoupled boundary layout
+    // 1 on an inletOutlet or outletInlet face of f whose dictionary constructor leaves valueFraction 0, on the uncoupled
+    // boundary layout. outletInlet keeps the file's value too (outletInletFvPatchField.C:71-84).
+    // CONTROL BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED=1: outletInlet faces seeded fixedValue(outletValue), as before
     std::vector<label> DeviceSimpleSolver::ioFreshAtConstruction(
         const GeometricField<scalar>& f,
         const std::vector<FvPatch>& fvp)
     {
+        static const bool oiSeeded = std::getenv("BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED") != nullptr;
         std::vector<label> fresh;
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
@@ -10140,7 +10143,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 continue;
             }
-            const bool isFresh = f.boundary[pi]->bcCategory() == 3 && !f.boundary[pi]->constructedFullyFixed();
+            const int cat = f.boundary[pi]->bcCategory();
+            const bool isFresh = (cat == 3 || (cat == 4 && !oiSeeded)) && !f.boundary[pi]->constructedFullyFixed();
             for (label i = 0; i < fvp[pi].size; ++i)
             {
                 fresh.push_back(isFresh ? 1 : 0);

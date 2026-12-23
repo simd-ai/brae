@@ -147,7 +147,7 @@ inline DeviceBoundary buildDeviceBoundary(
         const std::vector<scalar> val = f.boundary[pi]->refValues();   // totalPressure: p0
         // totalPressure's initial device VALUE is the patch value -- the written `value` on a restart from
         // OpenFOAM's output, p0 on a cold start -- while its p0 buffer takes the reference (queue 20).
-        const std::vector<scalar> cur = (cat == 7 || cat == 3) ? f.boundary[pi]->value() : std::vector<scalar>{};
+        const std::vector<scalar> cur = (cat == 7 || cat == 3 || cat == 4) ? f.boundary[pi]->value() : std::vector<scalar>{};
         const std::vector<scalar>* vfp = f.boundary[pi]->valueFractionPtr();   // mixed (cat 5): per-face vf seed
         const std::vector<scalar>* rgp = f.boundary[pi]->refGradPtr();         // fixedGradient: per-face g
         const label sgm = f.boundary[pi]->updateableSnGrad() ? 1 : 0;   // fixedFluxPressure
@@ -167,7 +167,7 @@ inline DeviceBoundary buildDeviceBoundary(
             // outlet's k/epsilon are inletOutlet, all 461 faces outflow, OpenFOAM's written value equal to
             // the owner cell on every one), while from rest (inletValue == internalField) nothing showed.
             ty.push_back((cat == 3 || cat == 4 || cat == 7 || cat == 9) ? 1 : cat);   // 5 stays mixed
-            iost.push_back((cat == 3 && i < (label)cur.size()) ? cur[i] : 0.0);
+            iost.push_back(((cat == 3 || cat == 4) && i < (label)cur.size()) ? cur[i] : 0.0);
             iofr.push_back((cat == 3 && storedIoSeed && ioStoredEnabled()) ? 1 : 0);
             asg.push_back(f.boundary[pi]->assignable() ? 1 : 0);
             wfm.push_back(f.boundary[pi]->isTurbulenceWallFunction() ? 1 : 0);
