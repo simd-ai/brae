@@ -1018,6 +1018,7 @@ SimplecSnGrad simplecSnGrad(
                                                         heldStartFrac_[1]);
             heldStartValuePending_[0] = heldStartUpdatePending_[0];
             heldStartValuePending_[1] = heldStartUpdatePending_[1];
+            heldStartPrevIterPending_ = heldStartUpdatePending_[1];
         }
         // swirlFanVelocity on U (SwirlFanSpec): the pair, its two runs in cyc_'s face order, the geometry calcFanJump reads,
         // and p's patch values on the pair as p was constructed. CONTROL BRAE_CONTROL_SWIRL_JUMP_IGNORED=1: the jump never
@@ -5601,6 +5602,71 @@ SimplecSnGrad simplecSnGrad(
         }
     }
 
+    // ...and p's first prevIter. The first storePrevIter (GeometricField.C:995-1013) copy-constructs p's prevIter
+    // (:646-669), which clones every patch onto the copy, and the clone of a held patch evaluates on the copy's own
+    // coefficients: uniformMixed's (uniformMixedFvPatchField.C:151-168) runs updateCoeffs first, a clone starting with
+    // updated_ false (fvPatchFieldBase.C:94-101), so the case's refValue, refGrad and valueFraction (:174-216) and then
+    // lerp(cell + refGrad/deltaCoeffs, refValue, valueFraction) (mixedFvPatchField.C:232-250); uniformFixedGradient's
+    // (uniformFixedGradientFvPatchField.C:110-125) cell + gradient/deltaCoeffs. p keeps the file's value on its own faces, and
+    // a later store assigns (:1011) and evaluates nothing. p.relax() blends with this prevIter on the boundary as well
+    // (GeometricField.C:1089-1095), which on a mixed face is the stored blend (pbStored_, pbPrev_), so prevIter holding the
+    // file's value there moved U's correction, the next momentum assembly's grad(p) and the written p. A fixedGradient face
+    // is evaluated from the relaxed cells, which is the blend already (the evaluate is affine in the cell). MEASURED on the
+    // bc_rows channel (uniformMixed-pRelaxed: p's inlet uniformValue 30, uniformValueFraction 0.3, value 30; and
+    // uniformGradient 100 alone, value 0; p relaxed 0.3), 20 iterations: simpleFoam 6.034e-01 and 1.656e-01 from OpenFOAM
+    // with the file's value in prevIter, 3.524e-11 and 2.018e-12 with this; pimpleFoam 7.199e-03 and 8.340e-06, 1.233e-11
+    // and 6.042e-11; rhoSimpleFoam (100050, 2000 about 100000) 1.164e-03 and 1.207e-03, 1.190e-12 and 1.997e-13. On a channel
+    // whose outlet p is uniformMixed with value 0, the outlet's p written at iteration 1 was OpenFOAM's less (1 - 0.3) x the
+    // formula's start value on every face, to 2e-16. uniformFixedGradient under the same relaxation, p's and U's, matched
+    // OpenFOAM to 6e-11 without this. prev: p's prevIter boundary just stored, whose held faces become that evaluate from
+    // dp_, the cells the iteration starts from. CONTROL BRAE_CONTROL_PREV_ITER_HELD_VALUE=1: prevIter keeps the file's value
+    // on them, as before
+    void DeviceSimpleSolver::heldStartPrevIter(DeviceBuffer<scalar>& prev)
+    {
+        if (!heldStartPrevIterPending_)
+        {
+            return;
+        }
+        heldStartPrevIterPending_ = false;
+        static const bool heldValue = std::getenv("BRAE_CONTROL_PREV_ITER_HELD_VALUE") != nullptr;
+        if (heldValue)
+        {
+            std::printf("  *** CONTROL MODE (BRAE_CONTROL_PREV_ITER_HELD_VALUE): p's first prevIter keeps the file's value on "
+                        "the held uniformMixed and uniformFixedGradient faces. This run is deliberately wrong. ***\n");
+            return;
+        }
+        const std::size_t n = static_cast<std::size_t>(dbP_.n);
+        if (prev.size() != n || dbP_.bcType.size() != n || dbP_.faceCell.size() != n || dbP_.deltaCoeffs.size() != n)
+        {
+            throw std::runtime_error("brae: p's prevIter store does not span the device boundary");
+        }
+        const std::vector<label> type = dbP_.bcType.host();
+        const std::vector<label> fc = dbP_.faceCell.host();
+        const std::vector<scalar> dc = dbP_.deltaCoeffs.host();
+        const std::vector<scalar> cells = dp_.host();
+        std::vector<scalar> pv = prev.host();
+        const std::vector<label>& idx = heldStartIdx_[1];
+        for (std::size_t i = 0; i < idx.size(); ++i)
+        {
+            const std::size_t j = static_cast<std::size_t>(idx[i]);
+            const scalar inner = cells[static_cast<std::size_t>(fc[j])] + heldStartGrad_[1][0][i] / dc[j];
+            if (type[j] == 5)
+            {
+                const scalar w = heldStartFrac_[1][0][i];
+                pv[j] = (1.0 - w) * inner + w * heldStartRef_[1][0][i];
+            }
+            else if (type[j] == 0)
+            {
+                pv[j] = inner;
+            }
+            else
+            {
+                throw std::logic_error("brae: a held p face is neither mixed nor fixedGradient on the device boundary");
+            }
+        }
+        prev.copyFrom(pv);
+    }
+
     void DeviceSimpleSolver::applyMappedStart(int field)
     {
         holdStartUpdate(field);
@@ -6204,7 +6270,11 @@ SimplecSnGrad simplecSnGrad(
         // simple.loop()'s storePrevIterFields: p's prevIter, boundary included (pimpleControl.C:243, 259: once an outer
         // iteration, before the momentum predictor)
         deviceCopy(pPrevIter_, dp_);
-        if (freestreamStored()) deviceCopy(pbPrev_, pbStored_);
+        if (freestreamStored())
+        {
+            deviceCopy(pbPrev_, pbStored_);
+            heldStartPrevIter(pbPrev_);   // ...whose first store evaluates the held faces, where p keeps the file's value
+        }
         if (hasTotalP_) deviceCopy(tpPrev_, dbP_.refValue);
         if (!fixedMean_.empty()) deviceCopy(fmPrev_, dbP_.refValue);
         if (!relaxFacesP_.empty()) deviceCopy(uhPrev_, dbP_.refValue);

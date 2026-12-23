@@ -195,6 +195,9 @@ public:
     // releaseHeldStart lets the faces evaluate from the cells at the evaluate -- once each
     void holdStartUpdate(int field);
     void releaseHeldStart(int field);
+    // ...and p's first prevIter, which OpenFOAM's first storePrevIter makes by copying p, whose held patches evaluate in the
+    // copy while p keeps the file's value: prev's held faces set to that evaluate -- once
+    void heldStartPrevIter(DeviceBuffer<scalar>& prev);
     // PIMPLE-foundation composable phase 1: the momentum predictor -- assemble div(phi,U) - laplacian(nuEff,U)
     // - fvc::div(nuEff dev2(grad U)^T) + fvOptions/MRF/limiters + body force, relax, and solve each U component
     // (BiCGStab/GaussSeidel). Fills Uk_ + the shared members mDiagR/mUp/mLo/iC/bCb/relaxSrc (the relaxed matrix
@@ -2553,6 +2556,7 @@ private:
     std::vector<scalar> heldStartFrac_[2][3];
     bool heldStartUpdatePending_[2] = {false, false};
     bool heldStartValuePending_[2] = {false, false};
+    bool heldStartPrevIterPending_ = false;   // p's held faces, until the first prevIter store (heldStartPrevIter)
     // holdEnergyStart's faces, released after the first energy solve
     std::vector<label> heldEnergyIdx_;
     // ...and p's, for freestreamPressure: what p's last evaluate left and p.relax() then relaxed with the field
