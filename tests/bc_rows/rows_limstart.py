@@ -5,7 +5,8 @@ holds it (cellLimitedGrad.C:145-155), the value its Gauss gradient took. At the 
 outlet as read: inletOutlet's and freestreamVelocity's updateCoeffs set the valueFraction and leave the value
 (inletOutletFvPatchField.C:114-127, freestreamVelocityFvPatchVectorField.C:97-109). The start is the stream sheared
 across the channel, U = U0 (0.9 + 0.2 y/H), where a uniform one limits the outlet cells' gradient to zero whatever the
-outlet holds. Each row has two arms, the outlet's nut calculated (the fixture's) and zeroGradient:
+outlet holds. The scheme sits in the fixture's one gradSchemes block: OpenFOAM merges a repeated block, brae reads the
+first. Each row has two arms, the outlet's nut calculated (the fixture's) and zeroGradient:
 
   inletOutlet-UStartLimited          U's outlet inletOutlet, inletValue 0, `value` the flow coming back at a fifth of the
                                      speed. Wrong: the value read as the inletValue
@@ -17,7 +18,14 @@ import fixtures
 import rows
 import rows_rkeheld
 
-LIMITED = 'gradSchemes { grad(U) cellLimited Gauss linear 1; }\n'
+GRAD = 'gradSchemes { default Gauss linear; }'
+LIMITED = 'gradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; }'
+
+
+def limited_schemes(fx):
+    s = fixtures.schemes(fx, None)
+    assert s.count(GRAD) == 1
+    return s.replace(GRAD, LIMITED)
 
 
 def sheared(fx):
@@ -36,7 +44,7 @@ def limited(builder):
             a['internal'] = {'U': start}
             zg = dict(a, name=a['name'] + '_nutzg', edits=list(a['edits']) + [('nut', 'outlet', 'type zeroGradient;')])
             out += [a, zg]
-        return out, {'schemes': LIMITED}
+        return out, {'system': {'fvSchemes': limited_schemes(fx)}}
     b.__doc__ = (builder.__doc__ or '') + '. grad(U) cellLimited from a sheared start; the outlet nut calculated, then ' \
         'zeroGradient'
     return b
