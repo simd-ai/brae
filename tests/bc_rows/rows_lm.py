@@ -1,0 +1,77 @@
+"""kOmegaSSTLM's fixture and rows (unit LM). The kOmegaSST channel made kOmegaSSTLM: ReThetat and gammaInt fixed at the
+inlet, zeroGradient on the walls and the outlet; div(phi,ReThetat) and div(phi,gammaInt) upwind, `bounded` as div(phi,U)
+is (pimpleFoam's driver takes no other); their solves the other fields' tight ones.
+
+kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equations (kOmegaSSTLM.C:608-611).
+
+  kOmegaSSTLM-inlet   the two transition scalars fixed at the inlet. Their laplacians take DReThetatEff's and
+                      DgammaIntEff's patch values there, sigmaThetat (nut + nu) and nut + nu from nut's patch value
+                      (kOmegaSSTLM.C:538, :574; kOmegaSSTLM.H:266-289). Wrong: both zeroGradient at the inlet
+  outletInlet-kStartLM  k's and omega's outlet outletInlet at twice their inlet values, no `value` (the cells'). F1 is
+                      evaluated on the patch as max(F1, F3) (kOmegaSSTLM.C:42-52), its CDkOmega from k's snGrad under the
+                      coefficients k's last updateCoeffs left, which runs at kEqn after omega's solve (kOmegaSSTBase.C:557-562,
+                      :600). Wrong: k zeroGradient at the outlet
+
+rows.py reads TYPES here (unit_types).
+"""
+import fixtures
+import rows
+import rows_wfcoeff
+
+RE_IN = 100.0
+GAMMA_IN = 1.0
+
+
+def lm_fields(fx):
+    out = {}
+    for name, v in (('ReThetat', RE_IN), ('gammaInt', GAMMA_IN)):
+        out[name] = dict(cls='volScalarField', dims='[0 0 0 0 0 0 0]', internal='uniform %r' % v, patches={
+            'inlet': 'type fixedValue; value uniform %r;' % v, 'outlet': 'type zeroGradient;',
+            'top': 'type zeroGradient;', 'bottom': 'type zeroGradient;', 'frontAndBack': 'type empty;'})
+    return out
+
+
+def lm_system(fx):
+    s = fixtures.schemes(fx, None)
+    line = '    div(phi,omega) bounded Gauss upwind;\n'
+    if s.count(line) != 1:
+        raise SystemExit('rows_lm: the fixture\'s fvSchemes has %d `%s` lines, not 1' % (s.count(line), line.strip()))
+    scheme = 'bounded Gauss upwind' if not fx['transient'] else 'Gauss upwind'
+    s = s.replace(line, line + '    div(phi,ReThetat) %s;\n    div(phi,gammaInt) %s;\n' % (scheme, scheme))
+    v = fixtures.solution(fx, None)
+    key = '"(U|k|omega|epsilon)(|Final)"'
+    if v.count(key) != 1:
+        raise SystemExit('rows_lm: the fixture\'s fvSolution has %d `%s` entries, not 1' % (v.count(key), key))
+    v = v.replace(key, '"(U|k|omega|epsilon|ReThetat|gammaInt)(|Final)"')
+    return {'fvSchemes': s, 'fvSolution': v}
+
+
+def under_lm(builder):
+    def b(fx, base):
+        return builder(fx, base), {
+            'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties('kOmegaSSTLM', '')},
+            'fields': lm_fields(fx), 'system': lm_system(fx)}
+    b.__doc__ = builder.__doc__ + '. Under kOmegaSSTLM'
+    return b
+
+
+def b_lm_inlet(fx, base):
+    """ReThetat and gammaInt fixed at the inlet. Wrong: both zeroGradient there"""
+    edits = [('ReThetat', 'inlet', 'type fixedValue; value uniform %r;' % RE_IN),
+             ('gammaInt', 'inlet', 'type fixedValue; value uniform %r;' % GAMMA_IN)]
+    wrong = [('ReThetat', 'inlet', 'type zeroGradient;'), ('gammaInt', 'inlet', 'type zeroGradient;')]
+    return [rows.arm('ReThetat_inlet', 'ReThetat', 'inlet', edits, wrong)]
+
+
+def b_k_start_lm(fx, base):
+    """k's and omega's outlet outletInlet at twice their inlet values, no `value`. Wrong: k zeroGradient there"""
+    k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
+    edits = [('k', 'outlet', 'type outletInlet; outletValue uniform %r;' % (2 * k)),
+             ('omega', 'outlet', 'type outletInlet; outletValue uniform %r;' % (2 * omega))]
+    return [rows.arm('k_outlet', 'k', 'outlet', edits, [('k', 'outlet', 'type zeroGradient;')])]
+
+
+TYPES = {
+    'kOmegaSSTLM-inlet': ('ras', under_lm(b_lm_inlet), 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStartLM': ('ras', under_lm(b_k_start_lm), 'simpleFoam pimpleFoam', False),
+}
