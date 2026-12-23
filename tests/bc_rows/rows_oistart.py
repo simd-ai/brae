@@ -17,13 +17,13 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
   fixedMeanOutletInlet-UStart  U's outlet fixedMeanOutletInlet at the inlet speed, `value` (0 0 0) (it must have one):
                       the same stored-value rule (outletInletFvPatchField is its base). Wrong: `value` at the meanValue
   outletInlet-kStart, outletInlet-kStartKE, outletInlet-epsilonStart  k (kOmegaSST, kEpsilon) or epsilon on the outlet
-                      outletInlet at its inlet value, `value` ten times (kOmegaSST's k) or twice that: the stored value is
-                      what the calculated nut patch and the first assembly read. Wrong: `value` at the outletValue. Not
-                      rhoSimpleFoam: its fixture tells the start from the wrong form by 3.5e-07 only
+                      outletInlet at its inlet value, `value` ten times it (kOmegaSST's k) or twice it: the stored value
+                      is what the calculated nut patch and the first assembly read. Wrong: `value` at the outletValue. Not
+                      rhoSimpleFoam: its fixture cannot tell the start from the wrong form
   outletInlet-kStartRealizableKE, outletInlet-epsilonStartRealizableKE, outletInlet-kStartRNGkEpsilon,
   outletInlet-epsilonStartRNGkEpsilon  kStartKE and epsilonStart under the two models, which switch k and epsilon where
                       kEpsilon does (realizableKE.C:270, 312; RNGkEpsilon.C:275, 303). epsilonStartRealizableKE not on
-                      simpleFoam: its fixture tells the start from the wrong form by 3.9e-07 only
+                      simpleFoam: its fixture cannot tell the start from the wrong form
 
 rows.py reads TYPES here (unit_types).
 """

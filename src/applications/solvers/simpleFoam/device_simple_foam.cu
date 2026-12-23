@@ -184,7 +184,7 @@ void deviceScatterCells(
 // SpalartAllmaras family, whose nuTilda switches in nuTildaEqn's first fvMatrix (fvMatrix.C:396; SpalartAllmarasBase.C:466;
 // its DES, DDES and IDDES variants override dTilda only). See tests/pimple_tjunction_sa_vs_openfoam.sh for the measurement.
 // RNGkEpsilon, realizableKE (RNGkEpsilon.C:275, 303; realizableKE.C:270, 312) and kOmegaSSTLM (kOmegaSSTLM.C:608) too.
-// CONTROLS BRAE_CONTROL_KE_VARIANTS_SWITCH_AT_MOMENTUM=1, BRAE_CONTROL_LM_SWITCH_AT_MOMENTUM=1: the momentum assembly's, as before
+// CONTROLS BRAE_CONTROL_KE_VARIANTS_SWITCH_AT_MOMENTUM=1, BRAE_CONTROL_LM_SWITCH_AT_MOMENTUM=1: these switch at the momentum assembly
 bool switchesAtTurbulenceCorrection(const DeviceSimpleControls& c)
 {
     const bool variant = c.modelName == "RNGkEpsilon" || c.modelName == "realizableKE";
@@ -2537,7 +2537,7 @@ SimplecSnGrad simplecSnGrad(
         // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
         // re-derived from the valueFraction the assembly has just switched, as before.
         // ...and its outletInlet faces, kept the same way (outletInletFvPatchField.C:71-84), refreshed at each evaluate.
-        // CONTROL BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED=1: those faces re-derived from the descriptor, as before.
+        // CONTROL BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED=1: those faces re-derived from the descriptor.
         static const bool oiRederived = std::getenv("BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED") != nullptr;
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
@@ -7990,7 +7990,7 @@ SimplecSnGrad simplecSnGrad(
             deviceCopy(hzb, hb3[2]);
         }
         // ...and at outletInlet, not assignable either (mixedFvPatchField.H:200): U's stored values, the cell on an inflow face
-        // CONTROL BRAE_CONTROL_OUTLETINLET_HBYA_DESCRIPTOR=1: through U's descriptor, as before
+        // CONTROL BRAE_CONTROL_OUTLETINLET_HBYA_DESCRIPTOR=1: through U's descriptor
         static const bool oiHbyADescriptor = std::getenv("BRAE_CONTROL_OUTLETINLET_HBYA_DESCRIPTOR") != nullptr;
         if (oiStoredU_ && ioStoredU() && !oiHbyADescriptor)
         {
@@ -10275,9 +10275,8 @@ SimplecSnGrad simplecSnGrad(
         makeFluxRelative(fvp_, dm_.nInternalFaces);
     }
 
-    // 1 on an inletOutlet or outletInlet face of f whose dictionary constructor leaves valueFraction 0, on the uncoupled
-    // boundary layout. outletInlet keeps the file's value too (outletInletFvPatchField.C:71-84).
-    // CONTROL BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED=1: outletInlet faces seeded fixedValue(outletValue), as before
+    // 1 on an inletOutlet or outletInlet face of f (uncoupled layout) whose constructor leaves valueFraction 0
+    // (outletInletFvPatchField.C:71-84). CONTROL BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED=1 leaves outletInlet out
     std::vector<label> DeviceSimpleSolver::ioFreshAtConstruction(
         const GeometricField<scalar>& f,
         const std::vector<FvPatch>& fvp)
