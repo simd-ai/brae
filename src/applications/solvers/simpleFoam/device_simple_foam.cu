@@ -5038,7 +5038,8 @@ SimplecSnGrad simplecSnGrad(
     // value (under the velocity-based wall functions), at zero (SpalartAllmaras under nutLowReWallFunction) or at the cell's
     // value (the k-based one, an inletOutlet's inflow faces included). The inletOutlet family switches on phiBnd_ as it stands:
     // the last corrector's flux after the turbulence correction (refreshNutBoundary), as correctNut's own evaluate does.
-    // realizableKE's calculated faces are the branch's own too (deviceRealizableNutBoundary).
+    // realizableKE's calculated faces are the k-based branch's own; under the velocity-based ones they are made here
+    // (realizableCalculatedNut).
     // MEASURED (pimpleFoam/RAS/TJunction, every entry against OpenFOAM v2412 serial at steps 1-3, Arrhenius 5845340, before):
     // kEpsilon under nutkWallFunction with an inletOutlet outlet 9.0e-01 (nut), under nutUSpaldingWallFunction 1.0 (the
     // calculated inlet held at the file's 0), kOmegaSST the same 9.2e-01 and 1.0, SpalartAllmaras with a zeroGradient outlet
@@ -5046,6 +5047,9 @@ SimplecSnGrad simplecSnGrad(
     void DeviceSimpleSolver::nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone)
     {
         static const bool ignored = std::getenv("BRAE_CONTROL_NUT_PATCH_TYPES_IGNORED") != nullptr;
+        // CONTROL BRAE_CONTROL_REALIZABLE_CALC_NUT_FILE=1: realizableKE's calculated faces keep the file's nut under a
+        // velocity-law wall, as before (1.0 off OpenFOAM on the wall-function channel's inlet)
+        static const bool rkeCalcNutFile = std::getenv("BRAE_CONTROL_REALIZABLE_CALC_NUT_FILE") != nullptr;
         if (ignored || !nutPatchKind_.size()) return;
         DeviceBuffer<scalar> calc;
         bool haveCalc = false;
@@ -5078,6 +5082,13 @@ SimplecSnGrad simplecSnGrad(
                 deviceBCValue(dbK_, dk_, kB);
                 deviceBCValue(dbEps_, de_, eB);
                 deviceNutKEpsilonBoundary(kB, eB, ctl_.keCoeffs.Cmu, dbU_.comp[0].faceCell, dnut_, calc);
+                haveCalc = true;
+            }
+            else if (!rkeCalcNutFile)
+            {
+                // realizableKE under a velocity-law wall nut: rCmu*k_b^2/eps_b, as the k-based branch makes it
+                deviceCopy(calc, nutBnd);
+                realizableCalculatedNut(calc);
                 haveCalc = true;
             }
         }
