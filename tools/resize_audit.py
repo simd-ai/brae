@@ -32,6 +32,42 @@ import re
 import sys
 
 
+# CODE INCLUDED IN PLACE. A `#include "<file>.H"` names a region of the including translation unit kept in a file of
+# its own -- as OpenFOAM's solvers include UEqn.H inside main() -- not a header. The audit reads it where it compiles,
+# not alone (a function, or a kernel and its launches, can run across it): its text replaces the include line, and
+# WHERE[file] gives, for each line of the result, the file and line it came from, which is what a report names.
+IN_PLACE = re.compile(r'^[ \t]*#include "([\w./-]+\.H)"')
+WHERE = {}
+
+
+def read_in_place(path, errors):
+    """`path`'s text with its in-place includes expanded; records WHERE[path]."""
+    with open(path, errors=errors) as fh:
+        lines = fh.read().split('\n')
+    out, where = [], []
+    for k, line in enumerate(lines):
+        m = IN_PLACE.match(line)
+        frag = os.path.join(os.path.dirname(path), m.group(1)) if m else None
+        if frag and os.path.isfile(frag):
+            body = read_in_place(frag, errors).split('\n')
+            if body and body[-1] == '' and len(body) > 1:
+                body.pop()
+            out.extend(body)
+            where.extend(WHERE[frag][:len(body)])
+        else:
+            out.append(line)
+            where.append((path, k + 1))
+    WHERE[path] = where
+    return '\n'.join(out)
+
+
+def at(path, line):
+    """(file relative to the working directory, line) a line of `path`'s expanded text came from."""
+    w = WHERE.get(path)
+    f, n = w[line - 1] if w and 0 < line <= len(w) else (path, line)
+    return os.path.relpath(f), n
+
+
 def strip_comments(text):
     """Comments out, LENGTHS AND LINES KEPT (blanks in their place), so a reported line number is the
     file's own. This is not cosmetic: the audit's first run reported exactly one hit and it was the
@@ -203,7 +239,7 @@ def main(argv):
     local = {}
     texts = {}
     for f in files:
-        t = strip_comments(open(f, errors='ignore').read())
+        t = strip_comments(read_in_place(f, 'ignore'))
         texts[f] = t
         local[f] = kernels_of(t)
         for k, v in local[f].items():
@@ -254,14 +290,14 @@ def main(argv):
             line = t[:m.start()].count('\n') + 1
             if len(args) != len(names):
                 # a launch the audit cannot line up with its kernel is a site it did not check: say so
-                unmapped.append((os.path.relpath(f), t[:m.start()].count('\n') + 1, kname, len(args), len(names)))
+                unmapped.append(at(f, t[:m.start()].count('\n') + 1) + (kname, len(args), len(names)))
                 continue
             for pn in sorted(acc):
                 arg = args[names.index(pn)]
                 bm = re.search(r'([\w.\->\[\]]+)\s*\.\s*data\s*\(\)\s*$', arg)
                 if not bm:
                     # a raw pointer, nullptr or a call: no buffer this audit can follow
-                    untraced.append((os.path.relpath(f), t[:m.start()].count('\n') + 1, kname, pn, arg))
+                    untraced.append(at(f, t[:m.start()].count('\n') + 1) + (kname, pn, arg))
                     continue
                 buf = bm.group(1)
                 base = re.escape(buf)
@@ -274,17 +310,17 @@ def main(argv):
                         _, _, assign2 = table[k2]
                         if assign2:
                             zeroed = True
-                rel = os.path.relpath(f)
+                rel, here = at(f, line)
                 key = '%s %s %s' % (os.path.basename(f), kname, buf)
                 if zeroed:
                     continue
                 if resized:
-                    hits.append((rel, line, kname, pn, buf, key))
+                    hits.append((rel, here, kname, pn, buf, key))
                 else:
                     fname, fparams = function_at(t, m.start())
-                    carried.append((rel, line, kname, pn, buf, key))
+                    carried.append((rel, here, kname, pn, buf, key))
                     if fname and buf in fparams:
-                        risky.setdefault((fname, fparams.index(buf)), []).append((rel, line, kname, buf))
+                        risky.setdefault((fname, fparams.index(buf)), []).append((rel, here, kname, buf))
 
     print('resize_audit: %d files, %d accumulating kernels' % (len(files), sum(1 for v in table.values() if v[1])))
     unlisted = [h for h in hits if h[5] not in allow]
@@ -353,16 +389,15 @@ def main(argv):
                         break
                 if assigned:
                     continue
-                rel = os.path.relpath(f)
-                line = t[:c.start()].count('\n') + 1
-                crossed.append((rel, line, fname, buf, sites[0][0], sites[0][1]))
+                rel, line = at(f, t[:c.start()].count('\n') + 1)
+                crossed.append((rel, line, fname, buf, sites[0][0], sites[0][1], os.path.basename(f)))
     unlisted_cross = [c for c in crossed
-                      if '%s %s %s' % (os.path.basename(c[0]), c[2], c[3]) not in allow]
+                      if '%s %s %s' % (c[6], c[2], c[3]) not in allow]
     print('accumulated into a buffer the function only carries (owner decides): %d' % len(carried))
     print('...of those, a CALLER that resized the buffer and did not zero it: %d (%d unlisted)'
           % (len(crossed), len(unlisted_cross)))
-    for rel, line, fname, buf, site, sline in crossed:
-        mark = ' ' if '%s %s %s' % (os.path.basename(rel), fname, buf) in allow else '*'
+    for rel, line, fname, buf, site, sline, base in crossed:
+        mark = ' ' if '%s %s %s' % (base, fname, buf) in allow else '*'
         print('  %s %s:%d  %s(%s) -- accumulated at %s:%d' % (mark, rel, line, fname, buf, site, sline))
     if show_carried:
         for rel, line, kname, pn, buf, _ in carried:
@@ -375,7 +410,7 @@ def main(argv):
         for rel, line, kname, pn, arg in untraced:
             print('    %s:%d  %s += %s (%s)' % (rel, line, kname, pn, arg))
     keys = set(h[5] for h in hits)
-    keys |= set('%s %s %s' % (os.path.basename(c[0]), c[2], c[3]) for c in crossed)
+    keys |= set('%s %s %s' % (c[6], c[2], c[3]) for c in crossed)
     stale = [a for a in allow if a not in keys]
     for a in sorted(stale):
         print('STALE ledger entry, no such site: %s' % a)

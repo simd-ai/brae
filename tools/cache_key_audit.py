@@ -30,6 +30,43 @@ import os
 import re
 import sys
 
+
+# CODE INCLUDED IN PLACE. A `#include "<file>.H"` names a region of the including translation unit kept in a file of
+# its own -- as OpenFOAM's solvers include UEqn.H inside main() -- not a header. The audit reads it where it compiles,
+# not alone (a function, or a kernel and its launches, can run across it): its text replaces the include line, and
+# WHERE[file] gives, for each line of the result, the file and line it came from, which is what a report names.
+IN_PLACE = re.compile(r'^[ \t]*#include "([\w./-]+\.H)"')
+WHERE = {}
+
+
+def read_in_place(path, errors):
+    """`path`'s text with its in-place includes expanded; records WHERE[path]."""
+    with open(path, errors=errors) as fh:
+        lines = fh.read().split('\n')
+    out, where = [], []
+    for k, line in enumerate(lines):
+        m = IN_PLACE.match(line)
+        frag = os.path.join(os.path.dirname(path), m.group(1)) if m else None
+        if frag and os.path.isfile(frag):
+            body = read_in_place(frag, errors).split('\n')
+            if body and body[-1] == '' and len(body) > 1:
+                body.pop()
+            out.extend(body)
+            where.extend(WHERE[frag][:len(body)])
+        else:
+            out.append(line)
+            where.append((path, k + 1))
+    WHERE[path] = where
+    return '\n'.join(out)
+
+
+def at(path, line):
+    """(file relative to the working directory, line) a line of `path`'s expanded text came from."""
+    w = WHERE.get(path)
+    f, n = w[line - 1] if w and 0 < line <= len(w) else (path, line)
+    return os.path.relpath(f), n
+
+
 # a comparison against a device pointer: `c.key != psi.data()`, `gc.key != A.diag`, `c.owner != A.owner`
 POINTER_CMP = re.compile(
     r'(\w+)\s*\.\s*(\w+)\s*!=\s*(?:\(const\s+void\s*\*\)\s*)?[\w.\->]*\b(diag|owner|nei|upper|lower|psi|data\(\))')
@@ -84,7 +121,7 @@ def main(argv):
 
     guards, hits = 0, []
     for f in files:
-        t = strip_comments(open(f, errors='ignore').read())
+        t = strip_comments(read_in_place(f, 'ignore'))
         # a guard is one `if (...)` or one `= ... ;` condition; take the whole statement around the
         # comparison so a condition spread over five lines is read as one
         for m in POINTER_CMP.finditer(t):
@@ -113,8 +150,7 @@ def main(argv):
             guards += 1
             if any(s in stmt for s in SURVIVORS):
                 continue
-            rel = os.path.relpath(f)
-            line = t[:m.start()].count('\n') + 1
+            rel, line = at(f, t[:m.start()].count('\n') + 1)
             key = '%s %s.%s' % (os.path.basename(f), m.group(1), m.group(2))
             hits.append((rel, line, key, m.group(3)))
 

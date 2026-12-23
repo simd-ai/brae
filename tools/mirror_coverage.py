@@ -37,11 +37,34 @@ EXT = ('.cu', '.cuh')
 TESTPATH = re.compile(r'\b(tests/[\w./-]+\.(?:sh|cu|py))')
 
 
+# CODE INCLUDED IN PLACE. A `#include "<file>.H"` names a region of the including file kept in a file of its own -- as
+# OpenFOAM's solvers include UEqn.H inside main() -- not a component of its own. The file is read as it compiles: the
+# included text replaces the include line.
+IN_PLACE = re.compile(r'^[ \t]*#include "([\w./-]+\.H)"')
+
+
+def read_in_place(path, errors):
+    """`path`'s text with its in-place includes expanded."""
+    with open(path, errors=errors) as fh:
+        lines = fh.read().split('\n')
+    out = []
+    for line in lines:
+        m = IN_PLACE.match(line)
+        frag = os.path.join(os.path.dirname(path), m.group(1)) if m else None
+        if frag and os.path.isfile(frag):
+            body = read_in_place(frag, errors).split('\n')
+            if body and body[-1] == '' and len(body) > 1:
+                body.pop()
+            out.extend(body)
+        else:
+            out.append(line)
+    return '\n'.join(out)
+
+
 def provenance_tests(path):
     """(has_block, [test paths]) from the file's provenance block."""
     try:
-        with open(path, errors='ignore') as fh:
-            head = fh.read(20000)
+        head = read_in_place(path, 'ignore')[:20000]
     except OSError:
         return False, []
     i = head.find('// provenance:')

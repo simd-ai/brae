@@ -55,7 +55,12 @@ rc=$?
 python3 - "$WORK/caps.json" "$SRC" "$BUILD" > "$WORK/caps.check" 2>&1 << 'PY'
 import json, re, subprocess, sys
 caps = json.load(open(sys.argv[1]))['capabilities']
-src = open(sys.argv[2] + '/src/finiteVolume/fields/fv_patch_field.cuh').read()
+# fv_patch_field.cuh with its families' files (patchFieldFamilies/<family>/*.H) read in at their #includes: the type table is
+# in one of them
+hdr = sys.argv[2] + '/src/finiteVolume/fields/fv_patch_field.cuh'
+src = ''.join(open(sys.argv[2] + '/src/finiteVolume/fields/' + m.group(1)).read() if m else ln
+              for ln in open(hdr).read().splitlines(True)
+              for m in [re.match(r'#include "(patchFieldFamilies/[^"]+)"', ln)])
 a = src.index('inline const std::vector<std::string>& patchFieldTypeNames()')
 table = re.findall(r'"([^"]+)"', src[a:src.index('return names;', a)])
 listed = {c['name'] for c in caps if c['category'] == 'boundary condition'}

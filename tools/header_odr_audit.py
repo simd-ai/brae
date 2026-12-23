@@ -31,6 +31,41 @@ KEYWORDS = (r'(if|for|while|switch|return|else|catch|namespace|class|struct|enum
             r'typedef|template|static_assert|extern|friend|do|try|public|private|protected|operator)')
 
 
+# CODE INCLUDED IN PLACE. A `#include "<file>.H"` names a region of the including file kept in a file of its own -- as
+# OpenFOAM's solvers include UEqn.H inside main() -- not a header. The audit reads it where it is included, not alone (a
+# header's namespace scope, or a function, runs across it): its text replaces the include line, and WHERE[file] gives,
+# for each line of the result, the file and line it came from, which is what a report names.
+IN_PLACE = re.compile(r'^[ \t]*#include "([\w./-]+\.H)"')
+WHERE = {}
+
+
+def read_in_place(path, errors):
+    """`path`'s text with its in-place includes expanded; records WHERE[path]."""
+    with open(path, errors=errors) as fh:
+        lines = fh.read().split('\n')
+    out, where = [], []
+    for k, line in enumerate(lines):
+        m = IN_PLACE.match(line)
+        frag = os.path.join(os.path.dirname(path), m.group(1)) if m else None
+        if frag and os.path.isfile(frag):
+            body = read_in_place(frag, errors).split('\n')
+            if body and body[-1] == '' and len(body) > 1:
+                body.pop()
+            out.extend(body)
+            where.extend(WHERE[frag][:len(body)])
+        else:
+            out.append(line)
+            where.append((path, k + 1))
+    WHERE[path] = where
+    return '\n'.join(out)
+
+
+def at(path, line):
+    """(file, line) a line of `path`'s expanded text came from; the file is named as `path` is."""
+    w = WHERE.get(path)
+    return w[line - 1] if w and 0 < line <= len(w) else (path, line)
+
+
 def strip_comments(src):
     src = re.sub(r'/\*.*?\*/', lambda m: "\n" * m.group(0).count("\n"), src, flags=re.S)
     return re.sub(r'//[^\n]*', '', src)
@@ -38,7 +73,7 @@ def strip_comments(src):
 
 def scan(path):
     """Namespace-scope function definitions in `path` that have external linkage."""
-    lines = strip_comments(open(path, errors="replace").read()).split("\n")
+    lines = strip_comments(read_in_place(path, "replace")).split("\n")
     out = []
     stack = []      # 'ns' for a namespace body, 'blk' for anything else
     par = 0         # a brace inside a parameter list is a default argument, not a body
@@ -125,7 +160,7 @@ def main(argv):
                     if key in allow:
                         continue
                     print("EXTERNAL  %s:%d  `%s` is defined here with external linkage -- "
-                          "one strong symbol per including object" % (path, line, name))
+                          "one strong symbol per including object" % (at(path, line) + (name,)))
                     print("          %s" % sig)
                     reported += 1
 
