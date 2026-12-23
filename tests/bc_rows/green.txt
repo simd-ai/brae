@@ -429,6 +429,7 @@ pimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 5.305e
 pimpleFoam/oscillatingVelocity	job 6783729 on c42c7be6: gate 1.292e-11 (p internal), restart 1.292e-11
 pimpleFoam/outletInlet-UInflow	job 7207078 on f1d28680: gate 2.518e-11 (p internal)
 pimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 7.285e-11 (p internal) (worst of 2 arms)
+pimpleFoam/outletInlet-UStartLimited	job 7225028 on f6474871: gate 1.561e-10 (p internal) (worst of 2 arms)
 pimpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 2.189e-11 (p internal) (worst of 2 arms)
 pimpleFoam/outletInlet-UStartRealizableKE	job 7217548 on 7fdfd83c: gate 2.470e-11 (p internal) (worst of 2 arms)
 pimpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 1.480e-11 (p internal)
@@ -1263,6 +1264,7 @@ simpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 6.472e
 simpleFoam/outletInlet	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/outletInlet-UInflow	job 7207078 on f1d28680: gate 1.226e-10 (p internal)
 simpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 1.269e-11 (p internal) (worst of 2 arms)
+simpleFoam/outletInlet-UStartLimited	job 7225028 on f6474871: gate 2.836e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 9.741e-12 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-UStartRealizableKE	job 7217548 on 7fdfd83c: gate 1.242e-11 (p internal) (worst of 2 arms)
 simpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 4.832e-11 (p internal)
