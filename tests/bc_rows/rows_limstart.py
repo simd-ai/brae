@@ -13,6 +13,9 @@ arms, the outlet's nut calculated (the fixture's) and zeroGradient:
                                      Wrong: the value read as the inletValue
   freestreamVelocity-UStartLimited   U's outlet freestreamVelocity at 0.8 of the speed, `value` at 1.2 times it. Wrong:
                                      the value read as the freestreamValue (freestreamVelocityFvPatchVectorField.C:57-60)
+  outletInlet-UStartLimited          U's outlet outletInlet at 0.8 of the speed, `value` at 1.2 times it: the
+                                     constructor keeps the value read (outletInletFvPatchField.C:71-84). Wrong: the
+                                     value at the outletValue
   ...RealizableKE                    the two under realizableKE
 """
 import math
@@ -75,10 +78,19 @@ def b_freestream_velocity(fx, base):
                      [('U', 'outlet', fs % (0.8 * u, 0.8 * u))])]
 
 
+def b_outlet_inlet(fx, base):
+    """U's outlet outletInlet at 0.8 of the speed, its `value` at 1.2 times it. Wrong: the value at the outletValue"""
+    u = rows.u_speed(fx)
+    oi = 'type outletInlet; outletValue uniform (%r 0 0); value uniform (%r 0 0);'
+    return [rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', oi % (0.8 * u, 1.2 * u))],
+                     [('U', 'outlet', oi % (0.8 * u, 0.8 * u))])]
+
+
 S = 'simpleFoam pimpleFoam'
 TYPES = {
     'inletOutlet-UStartLimited': ('ras', limited(b_inlet_outlet), S, False),
     'freestreamVelocity-UStartLimited': ('ras', limited(b_freestream_velocity), S, False),
+    'outletInlet-UStartLimited': ('ras', limited(b_outlet_inlet), S, False),
     'inletOutlet-UStartLimitedRealizableKE': ('ke', rows_rkeheld.with_rke(limited(b_inlet_outlet)), S, False),
     'freestreamVelocity-UStartLimitedRealizableKE': ('ke', rows_rkeheld.with_rke(limited(b_freestream_velocity)), S,
                                                      False),
