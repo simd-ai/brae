@@ -450,6 +450,7 @@ pimpleFoam/uniformJump	job 6746091 on f73ba727: gate 3.072e-12 (nut internal), r
 pimpleFoam/uniformJump-tableBounds	job 6892295 on 858c3670: gate 8.073e-12 (p internal), restart 1.010e-10
 pimpleFoam/uniformJumpAMI	job 6798080 on a8454e6a: gate 1.490e-11 (p internal), restart 6.672e-12
 pimpleFoam/uniformMixed	job 6737824 on b3bbe180: gate 1.287e-11 (p internal)
+pimpleFoam/uniformMixed-UHeld	job 7185027 on ae0ba7e6: gate 1.714e-11 (p internal) (worst of 2 arms), restart 3.655e-11
 pimpleFoam/uniformMixed-pRelaxed	job 7183590 on 08d36d44: gate 6.042e-11 (p internal) (worst of 2 arms), restart 6.042e-11
 pimpleFoam/uniformNormalFixedValue	job 6737824 on b3bbe180: gate 1.056e-11 (p internal)
 pimpleFoam/uniformTotalPressure-p0Sine	job 6898941 on 60e8ff02: gate 7.236e-13 (p internal), restart 7.205e-13
@@ -964,6 +965,7 @@ rhoSimpleFoam/uniformJump	job 6800861 on f2183bd5: gate 4.403e-12 (nut outlet), 
 rhoSimpleFoam/uniformJump-tableBounds	job 6892295 on 858c3670: gate 8.215e-12 (nut outlet), restart 7.862e-12
 rhoSimpleFoam/uniformJumpAMI	job 6800861 on f2183bd5: gate 4.690e-12 (nut outlet), restart 4.694e-12
 rhoSimpleFoam/uniformMixed	job 6737824 on b3bbe180: gate 2.810e-12 (p internal)
+rhoSimpleFoam/uniformMixed-UHeld	job 7185027 on ae0ba7e6: gate 1.807e-13 (U outlet) (worst of 2 arms), restart 4.159e-13
 rhoSimpleFoam/uniformMixed-pRelaxed	job 7183590 on 08d36d44: gate 1.190e-12 (alphat inlet) (worst of 2 arms), restart 2.992e-12
 rhoSimpleFoam/uniformNormalFixedValue	job 6737824 on b3bbe180: gate 2.727e-12 (p internal)
 rhoSimpleFoam/uniformTotalPressure-p0Sine	job 6898941 on 60e8ff02: gate 1.358e-13 (k internal), restart 1.900e-13
@@ -1188,6 +1190,7 @@ simpleFoam/uniformJump	job 6746091 on f73ba727: gate 1.383e-11 (p baffle_slave),
 simpleFoam/uniformJump-tableBounds	job 6892295 on 858c3670: gate 1.875e-10 (p internal), restart 4.869e-11
 simpleFoam/uniformJumpAMI	job 6798080 on a8454e6a: gate 1.100e-11 (p ami_b), restart 6.349e-12
 simpleFoam/uniformMixed	job 6737824 on b3bbe180: gate 3.758e-11 (p internal)
+simpleFoam/uniformMixed-UHeld	job 7185027 on ae0ba7e6: gate 5.103e-12 (p internal) (worst of 2 arms), restart 5.130e-12
 simpleFoam/uniformMixed-pRelaxed	job 7183590 on 08d36d44: gate 3.524e-11 (p internal) (worst of 2 arms), restart 3.527e-11
 simpleFoam/uniformNormalFixedValue	job 6737824 on b3bbe180: gate 4.317e-12 (p internal)
 simpleFoam/uniformTotalPressure	job 6737824 on b3bbe180: gate 9.479e-12 (p internal), restart 9.473e-12
