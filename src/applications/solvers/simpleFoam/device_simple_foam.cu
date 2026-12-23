@@ -2559,7 +2559,11 @@ SimplecSnGrad simplecSnGrad(
         // takes the old value.
         static const bool sstStartEvaluate = std::getenv("BRAE_CONTROL_SST_START_EVALUATE") != nullptr;
         static const bool lesStartEvaluate = std::getenv("BRAE_CONTROL_LES_START_EVALUATE") != nullptr;
-        if (ctl_.turbulent && ((ctl_.sst && !sstStartEvaluate) || (ctl_.les && !lesStartEvaluate)))
+        // realizableKE's validate() is the same correctNut on fvc::grad(U) (realizableKE.C:92-98), internal and patch half.
+        // CONTROL BRAE_CONTROL_REALIZABLE_START_EVALUATE=1: the evaluated values, as before
+        static const bool rkeStartEvaluate = std::getenv("BRAE_CONTROL_REALIZABLE_START_EVALUATE") != nullptr;
+        const bool rkeStart = ctl_.keCoeffs.realizable && !ctl_.sst && !ctl_.sa && !ctl_.les && !rkeStartEvaluate;
+        if (ctl_.turbulent && ((ctl_.sst && !sstStartEvaluate) || (ctl_.les && !lesStartEvaluate) || rkeStart))
         {
             std::vector<scalar> ub[3];
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -5012,22 +5016,29 @@ SimplecSnGrad simplecSnGrad(
         DeviceBuffer<scalar> kBr, eBr, gradUr;
         deviceBCValue(dbK_, dk_, kBr);
         deviceBCValue(dbEps_, de_, eBr);
+        // validate()'s correctNut, until the first assembly clears them: U's patch values as read in fvc::grad(U), and
+        // the constructor's snGrad (UbReadSn_), as sstCalculatedNut reads them
+        const DeviceBuffer<scalar>* read[3] = {&UbRead_[0], &UbRead_[1], &UbRead_[2]};
+        const DeviceBuffer<scalar>* const* asRead = UbRead_[0].size() ? read : nullptr;
         deviceGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr,
-                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
+                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, asRead, ctl_.gradULeastSq);
         if (ctl_.gradULimitK > 0.0)
         {
             deviceCellLimitGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr, ctl_.gradULimitK,
-                                 hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+                                 hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr, asRead);
         }
+        const DeviceBuffer<scalar>* readSn[3] = {&UbReadSn_[0], &UbReadSn_[1], &UbReadSn_[2]};
+        const DeviceBuffer<scalar>* const* asReadSn = (asRead && UbReadSn_[0].size()) ? readSn : asRead;
         // a fluxCorrectedVelocity face's snGrad is zero, as in sstCalculatedNut
         DeviceBuffer<scalar> fcUb[3];
         const DeviceBuffer<scalar>* fcRead[3] = {&fcUb[0], &fcUb[1], &fcUb[2]};
-        if (hasFluxCorrectedU_)
+        if (hasFluxCorrectedU_ && !asReadSn)
         {
             fluxCorrectedSnGradValuesU(fcUb);
+            asReadSn = fcRead;
         }
         deviceRealizableNutBoundary(dbU_, kBr, eBr, gradUr, nC_, Uk_[0], Uk_[1], Uk_[2], nutCalcMask_,
-                                    ctl_.keCoeffs.A0, nutBnd, hasFluxCorrectedU_ ? fcRead : nullptr);
+                                    ctl_.keCoeffs.A0, nutBnd, asReadSn);
     }
 
     // correctNut's nut_.correctBoundaryConditions() on the faces of every patch that is not a wall: each face takes what its
