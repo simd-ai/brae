@@ -513,8 +513,25 @@ def main():
     os.makedirs(os.path.dirname(junit), exist_ok=True)
     if os.path.exists(junit):
         os.remove(junit)
-    pattern = '^(' + '|'.join(re.escape(t['name']) for t in toRun) + ')$'
-    run = subprocess.run([ctest, '--test-dir', build, '-R', pattern, '--output-junit', junit] + rest)
+    # Select the tests to run by their numbers, not by one regex of their names: CMake's regex compiler refuses an
+    # expression of a few thousand names ("Expression too big"), and ctest then runs nothing and exits 0. A test's
+    # number is its position in the unfiltered list (ctest -I counts that list); the file form keeps the command
+    # line short. --tests-from-file would read names, but needs CMake 3.29.
+    everything = subprocess.run([ctest, '--test-dir', build, '--show-only=json-v1'], capture_output=True, text=True)
+    if everything.returncode != 0:
+        sys.stderr.write(everything.stderr)
+        return everything.returncode
+    number = dict((t['name'], i + 1) for i, t in enumerate(json.loads(everything.stdout)['tests']))
+    unnumbered = [t['name'] for t in toRun if t['name'] not in number]
+    if unnumbered:
+        sys.stderr.write('ctest_cached: %d selected tests are not in the unfiltered list: %s\n'
+                         % (len(unnumbered), ' '.join(unnumbered[:6])))
+        return 1
+    selection = os.path.join(build, 'Testing', 'ctest_cached_selection.txt')
+    numbers = [number[t['name']] for t in toRun]
+    with open(selection, 'w') as f:  # Start,End,Stride, then single numbers: the first test as a range of one
+        f.write('%d,%d,1,%s\n' % (numbers[0], numbers[0], ','.join(str(n) for n in numbers[1:])))
+    run = subprocess.run([ctest, '--test-dir', build, '-I', selection, '--output-junit', junit] + rest)
 
     passed, other = [], []
     try:
@@ -553,6 +570,12 @@ def main():
             json.dump({'test': n, 'when': time.strftime('%Y-%m-%d %H:%M'), 'head': head}, f)
     print('ctest_cached: ran %d: %d passed, %d did not; %d held from earlier runs'
           % (len(passed) + len(other), len(passed), len(other), len(held)))
+    # Every test chosen to run must have a result: one that left none did not pass, whatever ctest's exit status.
+    reported = set(passed) | set(other)
+    missing = sorted(t['name'] for t in toRun if t['name'] not in reported)
+    if missing:
+        print('ctest_cached: %d of the %d tests to run left no result: %s'
+              % (len(missing), len(toRun), ' '.join(missing[:12]) + (' ...' if len(missing) > 12 else '')))
     # Each input that moved, with the tests it moved under: a fixture a test writes into (a cache beside a mesh,
     # a time directory) names itself here instead of leaving only the list of tests behind.
     movedInputs = {}
@@ -587,9 +610,11 @@ def main():
                   % (shown, (': ' + ', '.join(inside[:6]) + (' ...' if len(inside) > 6 else '')) if inside else '',
                      len(names), ' '.join(sorted(names)[:4]) + (' ...' if len(names) > 4 else '')))
     json.dump({'selected': len(tests), 'held': len(held), 'ran': len(passed) + len(other),
-               'passed': len(passed), 'notPassed': sorted(other), 'notRecorded': sorted(moved),
+               'passed': len(passed), 'notPassed': sorted(other), 'noResult': missing, 'notRecorded': sorted(moved),
                'changedInputs': dict((p, sorted(n)) for p, n in sorted(movedInputs.items()))},
               open(os.path.join(build, 'Testing', 'ctest_cached_last.json'), 'w'))
+    if missing or other:
+        return run.returncode or 1
     return run.returncode
 
 
