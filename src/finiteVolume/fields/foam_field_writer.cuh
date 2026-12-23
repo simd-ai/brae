@@ -1190,10 +1190,28 @@ inline void writePatchEntry(
     // reads it with the patch dictionary's get, and writes it before value), and so does brae's reader ("surfaceNormalFixedValue without
     // the refValue entry OpenFOAM requires"). It is an input the solve does not change, so it is echoed as read. Without it neither code
     // started from brae's own write: the 66 M AutoCFD5 DrivAer's inlet, from brae's steady write (Arrhenius job 5495841, 2026-11-19)
-    if (d.hasNormalRef && d.type == "surfaceNormalFixedValue")
+    // uniformNormalFixedValue's uniformValue the same way, which its dictionary constructor requires (PatchFunction1::New,
+    // uniformNormalFixedValueFvPatchVectorField.C:57) and its write gives before the ramp and the value (:172-181), as
+    // ConstantField writes itself: `constant v`, or the per-face list (ConstantField.C:314-331). This wrote type and value
+    // alone, and a restart from it stopped in both codes
+    if (d.hasNormalRef && (d.type == "surfaceNormalFixedValue" || d.type == "uniformNormalFixedValue"))
     {
-        os << "        refValue        ";
-        writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+        if (d.type == "surfaceNormalFixedValue")
+        {
+            os << "        refValue        ";
+            writeFieldValue(os, d.normalRefUniform, d.normalRefUniformValue, d.normalRefValues);
+        }
+        else if (d.normalRefUniform)
+        {
+            os << "        uniformValue    constant ";
+            formatFoamValue(os, d.normalRefUniformValue);
+            os << ";\n";
+        }
+        else
+        {
+            os << "        uniformValue    ";
+            writeFieldValue(os, false, d.normalRefUniformValue, d.normalRefValues);
+        }
         // ...and its `ramp`, as OpenFOAM writes it after refValue (ramp_->writeData: a table as `ramp table;` and
         // `rampCoeffs { values ...; }`, the form the reader takes back). Dropped, a restart ran without it.
         if (d.hasRamp && d.rampFunction1.generalForm())
@@ -1862,6 +1880,12 @@ inline void writePatchEntry(
             formatFoamValue(os, v);
             os << ";\n";
         };
+        // swirlFlowRate's rho where it is not `rho` (writeEntryIfDifferent, swirlFlowRateInletVelocityFvPatchVectorField.C:
+        // 208): dropped, a restart went back to `rho`
+        if (d.type == "swirlFlowRateInletVelocity" && d.flowRateRhoName != "rho")
+        {
+            os << "        rho             " << d.flowRateRhoName << ";\n";
+        }
         if (d.hasGeomOrigin)
         {
             vec("origin", d.geomOrigin);
