@@ -13736,21 +13736,28 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         pf->seedValueFraction(1.0);
         return pf;
     };
+    // atmBoundaryLayer::flowDir() and zDir() (atmBoundaryLayer.C:129-162): the direction over its magnitude, OpenFOAM
+    // stopping on a magnitude below SMALL. zDir was taken as given, so a zDir of (0 0 2) measured heights twice over
+    const auto ablUnitDir = [](const vector& v, const char* key, const std::string& patch)
+    {
+        const scalar m = std::sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
+        if (m < scalar(1e-15))
+        {
+            throw std::runtime_error("brae: patch '" + patch + "': magnitude of " + key + " = " + std::to_string(m)
+                                     + " vector must be greater than zero (atmBoundaryLayer.C:129-162, OpenFOAM stops "
+                                     "on it).");
+        }
+        return vector{v.x / m, v.y / m, v.z / m};
+    };
     if (d.type == "atmBoundaryLayerInletVelocity")
     {
         if constexpr (std::is_same_v<T, vector>)
         {
             const scalar kap = d.ablKappa, z0 = d.ablZ0;
-            const scalar Ustar = kap * std::fabs(d.ablUref) / std::log((d.ablZref + z0) / z0);
-            vector fh = d.ablFlowDir;
-            const scalar fm = std::sqrt(fh.x*fh.x + fh.y*fh.y + fh.z*fh.z);
-            if (fm > 0)
-            {
-                fh.x /= fm;
-                fh.y /= fm;
-                fh.z /= fm;
-            }
-            const vector zh = d.ablZDir;
+            // Uref signed, as OpenFOAM takes it (atmBoundaryLayer.C:165-180); this took its magnitude
+            const scalar Ustar = kap * d.ablUref / std::log((d.ablZref + z0) / z0);
+            const vector fh = ablUnitDir(d.ablFlowDir, "flowDir", p.name);
+            const vector zh = ablUnitDir(d.ablZDir, "zDir", p.name);
             // OF measures the profile from the PATCH's own lowest point, not from z = 0:
             //   Un = (Ustar/kappa)*log(((zDir & Cf) - groundMin - d + z0)/z0),  groundMin = zDir & ppMin
             // (atmBoundaryLayer.C:218-224). turbineSiting's terrain sits near z = 1000 m, so leaving
@@ -13775,8 +13782,8 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         if constexpr (std::is_same_v<T, scalar>)
         {
             const scalar kap = d.ablKappa, z0 = d.ablZ0, Cmu = d.ablCmu;
-            const scalar Ustar = kap * std::fabs(d.ablUref) / std::log((d.ablZref + z0) / z0);
-            const vector zh = d.ablZDir;
+            const scalar Ustar = kap * d.ablUref / std::log((d.ablZref + z0) / z0);   // signed (atmBoundaryLayer.C:165-180)
+            const vector zh = ablUnitDir(d.ablZDir, "zDir", p.name);
             const bool isK = (d.type == "atmBoundaryLayerInletK"), isEps = (d.type == "atmBoundaryLayerInletEpsilon");
             // Same origin as the velocity above: zDir & boundBox(patch points).min().
             const scalar groundMin = p.ppMin.x*zh.x + p.ppMin.y*zh.y + p.ppMin.z*zh.z;
