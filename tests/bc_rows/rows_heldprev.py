@@ -16,6 +16,17 @@ prevIter and the written p read prevIter + alpha*(evaluate - prevIter) on the fa
                          Restarted at step 10: each code reads its own write, the held value its blend, and the restart's
                          first store evaluates again
 
+U's held `value` has its own first reader. The momentum solve's U.correctBoundaryConditions() (fvMatrixSolve.C:242)
+replaces it with the blend of the solved cells (mixedFvPatchField.C:232-250), and uniformMixed is not assignable
+(mixedFvPatchField.H:200), so the first corrector's HbyA takes that blend on the patch (constrainHbyA.C:58-69) and with it
+phiHbyA's flux through the patch. The single-phase fixtures' U is fixedValue at the inlet and zeroGradient at the outlet, and
+rows_gen.py's uniformMixed row puts the patch on p, so no row held a U value.
+
+  uniformMixed-UHeld     uniformMixed on U's outlet, `value uniform (0 0 0)` over cells at the fixture's speed: all three
+                         entries (half the speed, gradient 0, fraction 0.3), wrong form fixedValue at half the speed; and
+                         the gradient alone (a fifth of the speed), wrong form zeroGradient. The fixture's own relaxation.
+                         Restarted at step 10: each code reads its own write, the held value its blend
+
 rows.py reads TYPES here (unit_types).
 """
 import rows
@@ -39,6 +50,21 @@ def b_uniform_mixed_relaxed(fx, base):
     return [three, grad]
 
 
+def b_uniform_mixed_u(fx, base):
+    """uniformMixed on U's outlet with `value uniform (0 0 0)`, the formula's start value 0.85 and 1.005 of the speed"""
+    u = rows.u_speed(fx)
+    three = rows.arm('U_outlet', 'U', 'outlet',
+                     [('U', 'outlet', 'type uniformMixed; uniformValue constant (%r 0 0); uniformGradient constant (0 0 0); '
+                                      'uniformValueFraction constant 0.3; value uniform (0 0 0);' % (0.5 * u))],
+                     [('U', 'outlet', 'type fixedValue; value uniform (%r 0 0);' % (0.5 * u))])
+    grad = rows.arm('U_outlet_gradient', 'U', 'outlet',
+                    [('U', 'outlet', 'type uniformMixed; uniformGradient constant (%r 0 0); value uniform (0 0 0);'
+                      % (0.2 * u))],
+                    [('U', 'outlet', 'type zeroGradient;')])
+    return [three, grad]
+
+
 TYPES = {
     'uniformMixed-pRelaxed': ('any', b_uniform_mixed_relaxed, 'simpleFoam pimpleFoam rhoSimpleFoam', True),
+    'uniformMixed-UHeld': ('any', b_uniform_mixed_u, 'simpleFoam pimpleFoam rhoSimpleFoam', True),
 }
