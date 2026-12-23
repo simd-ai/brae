@@ -22,6 +22,42 @@ import sys
 from collections import defaultdict
 
 
+# CODE INCLUDED IN PLACE. A `#include "<file>.H"` names a region of the including translation unit kept in a file of
+# its own -- as OpenFOAM's solvers include UEqn.H inside main() -- not a header. The audit reads it where it compiles,
+# not alone (a function, or a kernel and its launches, can run across it): its text replaces the include line, and
+# WHERE[file] gives, for each line of the result, the file and line it came from, which is what a report names.
+IN_PLACE = re.compile(r'^[ \t]*#include "([\w./-]+\.H)"')
+WHERE = {}
+
+
+def read_in_place(path, errors):
+    """`path`'s text with its in-place includes expanded; records WHERE[path]."""
+    with open(path, errors=errors) as fh:
+        lines = fh.read().split('\n')
+    out, where = [], []
+    for k, line in enumerate(lines):
+        m = IN_PLACE.match(line)
+        frag = os.path.join(os.path.dirname(path), m.group(1)) if m else None
+        if frag and os.path.isfile(frag):
+            body = read_in_place(frag, errors).split('\n')
+            if body and body[-1] == '' and len(body) > 1:
+                body.pop()
+            out.extend(body)
+            where.extend(WHERE[frag][:len(body)])
+        else:
+            out.append(line)
+            where.append((path, k + 1))
+    WHERE[path] = where
+    return '\n'.join(out)
+
+
+def at(path, line):
+    """(file relative to the working directory, line) a line of `path`'s expanded text came from."""
+    w = WHERE.get(path)
+    f, n = w[line - 1] if w and 0 < line <= len(w) else (path, line)
+    return os.path.relpath(f), n
+
+
 def parse_structs(text):
     """{name: [(file, [(field, defaulted)]), ...]} for structs with >= 3 data members and a default.
 
@@ -248,7 +284,7 @@ def main(argv):
     for root in dirs:
         for dp, _, fs in os.walk(root):
             files.extend(os.path.join(dp, f) for f in fs if f.endswith(('.cu', '.cuh')))
-    text = {f: open(f, errors='replace').read() for f in files}
+    text = {f: read_in_place(f, 'replace') for f in files}
 
     allow = {}
     if allow_path and os.path.exists(allow_path):
@@ -303,9 +339,9 @@ def main(argv):
                         used.add(key)
                     elif star in allow:
                         used.add(star)
-                    elif (qual, os.path.relpath(f), line, var, missing) not in seen:
-                        seen.add((qual, os.path.relpath(f), line, var, missing))
-                        unlisted.append((qual, os.path.relpath(f), line, var, missing, len(sites)))
+                    elif (qual,) + at(f, line) + (var, missing) not in seen:
+                        seen.add((qual,) + at(f, line) + (var, missing))
+                        unlisted.append((qual,) + at(f, line) + (var, missing, len(sites)))
 
     for name, f, line, var, missing, n in unlisted:
         print("UNLISTED  %-40s %s:%d  %-10s field `%s` set at another of the %d sites, not here"

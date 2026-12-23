@@ -7,7 +7,9 @@ must be that list exactly:
   every name in the table has a branch (a name with none would be listed as implemented and refused at the chain's end);
   and the factory's first statement refuses a type outside the table.
 CONTROL (the gate's own fail-proof, run every time): the same comparison on two mutated copies of the source, one with a table
-name removed and one with a name added that has no branch, must each FAIL."""
+name removed and one with a name added that has no branch, must each FAIL.
+fv_patch_field.cuh includes its families' files (patchFieldFamilies/<family>/*.H), the type table and the factory's branches
+among them: it is read with each of those #includes replaced by the file, the one text they make up."""
 import os
 import re
 import sys
@@ -15,6 +17,15 @@ import sys
 ROOT = sys.argv[1]
 FACTORY = os.path.join(ROOT, 'src/finiteVolume/fields/fv_patch_field.cuh')
 COUPLED = os.path.join(ROOT, 'src/OpenFOAM/db/foam_dict.cuh')
+
+
+def read_with_families(path):
+    """fv_patch_field.cuh with each `#include "patchFieldFamilies/..."` line replaced by that file"""
+    out = []
+    for line in open(path).read().splitlines(True):
+        m = re.match(r'#include "(patchFieldFamilies/[^"]+)"', line)
+        out.append(open(os.path.join(os.path.dirname(path), m.group(1))).read() if m else line)
+    return ''.join(out)
 
 
 def table(src):
@@ -51,7 +62,7 @@ def compare(src, coupled_src):
     return t, br, problems
 
 
-src = open(FACTORY).read()
+src = read_with_families(FACTORY)
 coupled_src = open(COUPLED).read()
 t, br, problems = compare(src, coupled_src)
 fail = 0

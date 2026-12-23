@@ -73,7 +73,12 @@ fi
 # (c) WHAT MUST NOT BE REPORTED. A declaration, a default argument whose value is braced, a template,
 # a class member and a `static`/`inline`/`constexpr` definition are all ordinary and all look a little
 # like a definition to a careless parser. alpha_eqn_cpp.cuh alone carries four of the five.
+# fv_patch_field.cuh comes with its families' files (patchFieldFamilies/<family>/*.H), which hold what it held: they
+# are copied beside it, where its #includes find them, and the audit reads them there, in place.
 mkdir -p "$W/c"
+if [ -d "$ROOT/src/finiteVolume/fields/patchFieldFamilies" ]; then
+    cp -r "$ROOT/src/finiteVolume/fields/patchFieldFamilies" "$W/c/"
+fi
 cp "$ROOT/src/applications/solvers/interFoam/alpha_eqn_cpp.cuh" \
    "$ROOT/src/finiteVolume/finiteVolume/fvc.cuh" \
    "$ROOT/src/finiteVolume/fields/fv_patch_field.cuh" \
