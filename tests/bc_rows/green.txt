@@ -340,6 +340,7 @@ pimpleFoam/fixedJump	job 6746091 on f73ba727: gate 3.792e-12 (p baffle_slave), r
 pimpleFoam/fixedJumpAMI	job 6798080 on a8454e6a: gate 9.800e-12 (p internal), restart 9.800e-12
 pimpleFoam/fixedMean	job 6746091 on f73ba727: gate 1.486e-11 (p internal)
 pimpleFoam/fixedMeanOutletInlet	job 6746091 on f73ba727: gate 3.332e-12 (p internal)
+pimpleFoam/fixedMeanOutletInlet-UStart	job 7207078 on f1d28680: gate 3.898e-12 (p internal)
 pimpleFoam/fixedNormalInletOutletVelocity	job 6737824 on b3bbe180: gate 1.517e-11 (p internal)
 pimpleFoam/fixedNormalSlip	job 6737824 on b3bbe180: gate 5.370e-12 (p internal)
 pimpleFoam/fixedProfile	job 6737824 on b3bbe180: gate 4.976e-12 (p internal)
@@ -426,6 +427,17 @@ pimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 2.079e-11 (p
 pimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 2.010e-11 (p internal), restart 2.010e-11
 pimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 5.305e-12 (p internal), restart 5.305e-12
 pimpleFoam/oscillatingVelocity	job 6783729 on c42c7be6: gate 1.292e-11 (p internal), restart 1.292e-11
+pimpleFoam/outletInlet-UInflow	job 7207078 on f1d28680: gate 2.518e-11 (p internal)
+pimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 7.285e-11 (p internal) (worst of 2 arms)
+pimpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 2.189e-11 (p internal) (worst of 2 arms)
+pimpleFoam/outletInlet-UStartRealizableKE	job 7217548 on 7fdfd83c: gate 2.470e-11 (p internal) (worst of 2 arms)
+pimpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 1.480e-11 (p internal)
+pimpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 3.630e-11 (p internal)
+pimpleFoam/outletInlet-epsilonStartRealizableKE	job 7211858 on dd8ecb2b: gate 3.886e-12 (p internal)
+pimpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 3.160e-12 (p internal)
+pimpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 9.224e-12 (p internal)
+pimpleFoam/outletInlet-kStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 5.506e-11 (p internal)
+pimpleFoam/outletInlet-kStartRealizableKE	job 7211858 on dd8ecb2b: gate 8.473e-12 (p internal)
 pimpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 1.503e-12 (p internal)
 pimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 1.827e-11 (p internal), restart 1.827e-11
 pimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.221e-11 (p internal) (worst of 3 arms), restart 1.219e-11
@@ -980,6 +992,7 @@ rhoSimpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 6.742e-13
 rhoSimpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 4.954e-13 (k bottom), restart 4.644e-13
 rhoSimpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 2.134e-13 (k internal), restart 3.510e-13
 rhoSimpleFoam/outletInlet	job 6737824 on b3bbe180: gate 2.860e-12 (p internal)
+rhoSimpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 2.083e-13 (k top) (worst of 2 arms)
 rhoSimpleFoam/outletMachNumberPressure	job 6824070 on 56ad3eaa: gate 2.235e-13 (nut internal) (worst of 2 arms), restart 2.347e-13
 rhoSimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 4.292e-12 (U inlet), restart 2.571e-11
 rhoSimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 5.601e-12 (U internal) (worst of 3 arms), restart 5.154e-12
@@ -1158,6 +1171,7 @@ simpleFoam/fixedJumpAMI	job 6798080 on a8454e6a: gate 6.921e-12 (p internal), re
 simpleFoam/fixedJumpAMI-useImplicit	job 6893220 on ba50bd17: gate 6.921e-12 (p internal), restart 6.921e-12
 simpleFoam/fixedMean	job 6746091 on f73ba727: gate 3.373e-12 (p internal)
 simpleFoam/fixedMeanOutletInlet	job 6746091 on f73ba727: gate 1.378e-12 (p internal)
+simpleFoam/fixedMeanOutletInlet-UStart	job 7207078 on f1d28680: gate 3.293e-12 (p internal)
 simpleFoam/fixedNormalInletOutletVelocity	job 6737824 on b3bbe180: gate 2.760e-11 (p internal)
 simpleFoam/fixedNormalSlip	job 6737824 on b3bbe180: gate 9.566e-13 (p internal)
 simpleFoam/fixedProfile	job 6737824 on b3bbe180: gate 1.261e-11 (p internal)
@@ -1247,6 +1261,16 @@ simpleFoam/omegaWallFunction-blending	job 6836959 on 69e491a7: gate 5.451e-12 (p
 simpleFoam/omegaWallFunction-coeffs	job 6891030 on 57187676: gate 1.334e-11 (p internal), restart 1.334e-11
 simpleFoam/omegaWallFunction-coeffsStepwise	job 6891030 on 57187676: gate 6.472e-12 (p internal), restart 6.472e-12
 simpleFoam/outletInlet	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
+simpleFoam/outletInlet-UInflow	job 7207078 on f1d28680: gate 1.226e-10 (p internal)
+simpleFoam/outletInlet-UStart	job 7198013 on 03b7b344: gate 1.269e-11 (p internal) (worst of 2 arms)
+simpleFoam/outletInlet-UStartNoPredictor	job 7207078 on f1d28680: gate 9.741e-12 (p internal) (worst of 2 arms)
+simpleFoam/outletInlet-UStartRealizableKE	job 7217548 on 7fdfd83c: gate 1.242e-11 (p internal) (worst of 2 arms)
+simpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 4.832e-11 (p internal)
+simpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 4.300e-11 (p internal)
+simpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 2.730e-12 (p internal)
+simpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 2.709e-11 (nut outlet)
+simpleFoam/outletInlet-kStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 6.352e-11 (nut outlet)
+simpleFoam/outletInlet-kStartRealizableKE	job 7211858 on dd8ecb2b: gate 3.626e-12 (p internal)
 simpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 3.068e-12 (nut outlet)
 simpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 2.919e-11 (p internal), restart 2.919e-11
 simpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.813e-11 (p internal) (worst of 3 arms), restart 1.813e-11
