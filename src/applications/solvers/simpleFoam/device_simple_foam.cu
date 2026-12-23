@@ -2563,6 +2563,11 @@ SimplecSnGrad simplecSnGrad(
         // CONTROL BRAE_CONTROL_REALIZABLE_START_EVALUATE=1: the evaluated values, as before
         static const bool rkeStartEvaluate = std::getenv("BRAE_CONTROL_REALIZABLE_START_EVALUATE") != nullptr;
         const bool rkeStart = ctl_.keCoeffs.realizable && !ctl_.sst && !ctl_.sa && !ctl_.les && !rkeStartEvaluate;
+        if (ctl_.turbulent && ctl_.keCoeffs.realizable && !ctl_.sst && !ctl_.sa && !ctl_.les && rkeStartEvaluate)
+        {
+            std::fprintf(stderr, "brae: CONTROL BRAE_CONTROL_REALIZABLE_START_EVALUATE INJECTED: realizableKE's validate "
+                                 "reads U's evaluated patch values\n");
+        }
         if (ctl_.turbulent && ((ctl_.sst && !sstStartEvaluate) || (ctl_.les && !lesStartEvaluate) || rkeStart))
         {
             std::vector<scalar> ub[3];
@@ -5057,7 +5062,7 @@ SimplecSnGrad simplecSnGrad(
     {
         static const bool ignored = std::getenv("BRAE_CONTROL_NUT_PATCH_TYPES_IGNORED") != nullptr;
         // CONTROL BRAE_CONTROL_REALIZABLE_CALC_NUT_FILE=1: realizableKE's calculated faces keep the file's nut under a
-        // velocity-law wall, as before (1.0 off OpenFOAM on the wall-function channel's inlet)
+        // velocity-law wall, as before
         static const bool rkeCalcNutFile = std::getenv("BRAE_CONTROL_REALIZABLE_CALC_NUT_FILE") != nullptr;
         if (ignored || !nutPatchKind_.size()) return;
         DeviceBuffer<scalar> calc;
@@ -5099,6 +5104,16 @@ SimplecSnGrad simplecSnGrad(
                 deviceCopy(calc, nutBnd);
                 realizableCalculatedNut(calc);
                 haveCalc = true;
+            }
+            else
+            {
+                static bool said = false;
+                if (!said)
+                {
+                    said = true;
+                    std::fprintf(stderr, "brae: CONTROL BRAE_CONTROL_REALIZABLE_CALC_NUT_FILE INJECTED: realizableKE's "
+                                         "calculated patch nut kept at the file's value\n");
+                }
             }
         }
         deviceNutPatchEvaluate(nutPatchKind_, nutPatchRef_, dbU_.comp[0].faceCell, phiBnd_, dnut_,
