@@ -1,7 +1,9 @@
-// SLICE 0 -- the vertical slice's driver, and for now a byte-faithful COPY of the shared one.
+// SLICE 0 -- the vertical slice's driver, made as a byte-faithful COPY of the shared one. It is no longer one.
 //
-// COPIED FROM src/applications/solvers/rhoSimpleFoam/gpuRhoSimpleFoam.cu -- identical to the donor, verified by tools/slice_provenance.py (a diff, not a sha -- a sha goes
-// stale the moment the donor is touched and a stale one looks exactly like a current one). Tier C (to be re-ported, host first).
+// COPIED FROM src/applications/solvers/rhoSimpleFoam/gpuRhoSimpleFoam.cu -- and since drifted from the donor: the two
+// have been edited apart, and tools/slice_provenance.py (a diff, not a sha -- a sha goes stale the moment the donor is
+// touched and a stale one looks exactly like a current one) reports this copy DRIFTED.
+// Tier C (to be re-ported, host first).
 //
 // Nothing is transcribed yet, deliberately. Slice 0's only job is to prove the SEAM: that this folder
 // builds as its own target, links the Tier-A infrastructure it is supposed to share (AMG-PCG, LDU, mesh,

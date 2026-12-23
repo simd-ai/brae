@@ -549,8 +549,10 @@ void frUpdateKernel(
 // a kernel argument costs a blocking copy per inlet patch per iteration -- measured on squareBend as
 // one gap of 463 us between the reduction and this kernel, with the GPU idle across it. Nothing here
 // needs the number on the host: the reduction writes a device scalar, a one-thread kernel turns it
-// into avgU, and this kernel reads it. Slot 1 carries the validity OpenFOAM's `continue` expressed:
-// a non-positive sum leaves the patch untouched rather than writing zeros into it.
+// into avgU, and this kernel reads it. Slot 1 carries the validity the host path's `continue` expresses
+// (DeviceSimpleSolver's flow-rate update, `sumRhoA <= 0`): a non-positive sum leaves the patch untouched
+// rather than writing zeros into it. That guard is brae's own: OpenFOAM divides by the sum as it is
+// (flowRateInletVelocityFvPatchVectorField.C:195).
 __global__
 void frAvgUKernel(scalar mdot, const scalar* __restrict__ sum, scalar* __restrict__ out)
 {

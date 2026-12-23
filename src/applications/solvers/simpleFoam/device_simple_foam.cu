@@ -6262,12 +6262,15 @@ SimplecSnGrad simplecSnGrad(
         }
         if (hasSym_)   deviceUpdateSymmetry(dbU_, Uk_[0], Uk_[1], Uk_[2]);
         if (hasWedge_) deviceUpdateWedge(dbU_, Uk_[0], Uk_[1], Uk_[2]);   // axisymmetric: the rotated cell velocity
-        // totalPressure p, on rhoSimpleStep: here, from U's patch values as the start of the iteration left them.
-        // pimpleStep and step() move it to the pressure assembly (ofUpdatePoints_), where OpenFOAM's pEqn.H constructs
-        // fvm::laplacian(rAtU, p) and the patch's updateCoeffs reads U_b and phi.
+        // totalPressure p: here, from U's patch values as the start of the iteration left them, off OpenFOAM's update
+        // points only (ofUpdatePoints_ false, as rhoSimpleStep under BRAE_CONTROL_RHO_UPDATE_POINTS_LEGACY=1 leaves it)
+        // or under the control below. pimpleStep, step() and rhoSimpleStep move it to the pressure assembly
+        // (enterOpenFoamUpdatePoints), where OpenFOAM's pEqn.H constructs fvm::laplacian(rAtU, p) and the patch's
+        // updateCoeffs reads U_b and phi.
         static const bool totalPAtMomentumCtl = std::getenv("BRAE_CONTROL_TOTAL_PRESSURE_AT_MOMENTUM") != nullptr;
         if (hasTotalP_ && (!ofUpdatePoints_ || totalPAtMomentumCtl)) updateTotalPressure();
-        // fixedMean p: pimpleStep and step() move it to the pressure assembly (ofUpdatePoints_), as totalPressure above
+        // fixedMean p: pimpleStep, step() and rhoSimpleStep move it to the pressure assembly (ofUpdatePoints_), as
+        // totalPressure above
         static const bool fixedMeanAtMomentumCtl = std::getenv("BRAE_CONTROL_FIXED_MEAN_AT_MOMENTUM") != nullptr;
         if (!fixedMean_.empty() && (!ofUpdatePoints_ || fixedMeanAtMomentumCtl))
         {
