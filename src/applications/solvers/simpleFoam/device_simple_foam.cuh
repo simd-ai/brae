@@ -170,6 +170,7 @@ public:
     void boundaryNuEff(const DeviceBuffer<scalar>& nuEff, DeviceBuffer<scalar>& nuEffBnd);
     void nonWallNutPatches(DeviceBuffer<scalar>& nutBnd, bool calculatedDone);
     void sstCalculatedNut(DeviceBuffer<scalar>& nutBnd);
+    void realizableCalculatedNut(DeviceBuffer<scalar>& nutBnd);
     void refreshNutBoundary();
     // epsilonWallFunction's own coefficients onto wall_ (fillEpsilonWallCoeffs), after every wall-data build
     void applyEpsilonWallCoeffs();

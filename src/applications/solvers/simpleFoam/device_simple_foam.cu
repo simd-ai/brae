@@ -4905,34 +4905,11 @@ SimplecSnGrad simplecSnGrad(
                 // expression from kEpsilon's, needing boundary F2 and S2. Overwrites those faces only.
                 if (hasNutCalc_ && ctl_.sst)
                     sstCalculatedNut(nutBnd);
-                // realizableKE: the 'calculated' patches carry rCmu*k_b^2/eps_b, rCmu from the patch's own grad(U), k and
-                // epsilon (realizableKE.C:46-71, 83: correctNut's nut_ assignment is field arithmetic). They were left at the
-                // cell's value: MEASURED on validation/pitzDailyRKE, nut on the inlet 2.2 from OpenFOAM's after two iterations
-                // with the cells' nut fixed (Arrhenius 6099961). CONTROL BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL=1: as before.
+                // realizableKE: the 'calculated' patches carry rCmu*k_b^2/eps_b (realizableCalculatedNut).
+                // CONTROL BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL=1: left at the cell's value, as before.
                 static const bool rkeCalcNutCell = std::getenv("BRAE_CONTROL_REALIZABLE_CALC_NUT_CELL") != nullptr;
                 if (hasNutCalc_ && !ctl_.sst && !ctl_.sa && ctl_.keCoeffs.realizable && !rkeCalcNutCell)
-                {
-                    const DeviceMesh& dmR = dm_;
-                    DeviceBuffer<scalar> kBr, eBr, gradUr;
-                    deviceBCValue(dbK_, dk_, kBr);
-                    deviceBCValue(dbEps_, de_, eBr);
-                    deviceGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr,
-                                hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
-                    if (ctl_.gradULimitK > 0.0)
-                    {
-                        deviceCellLimitGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr, ctl_.gradULimitK,
-                                             hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
-                    }
-                    // a fluxCorrectedVelocity face's snGrad is zero, as in sstCalculatedNut
-                    DeviceBuffer<scalar> fcUb[3];
-                    const DeviceBuffer<scalar>* fcRead[3] = {&fcUb[0], &fcUb[1], &fcUb[2]};
-                    if (hasFluxCorrectedU_)
-                    {
-                        fluxCorrectedSnGradValuesU(fcUb);
-                    }
-                    deviceRealizableNutBoundary(dbU_, kBr, eBr, gradUr, nC_, Uk_[0], Uk_[1], Uk_[2], nutCalcMask_,
-                                                ctl_.keCoeffs.A0, nutBnd, hasFluxCorrectedU_ ? fcRead : nullptr);
-                }
+                    realizableCalculatedNut(nutBnd);
                 // nutLowReWallFunction: calcNut() is Zero UNCONDITIONALLY
                 // (nutLowReWallFunctionFvPatchScalarField.C:38-42 is the whole function). It differs from
                 // the k-based branch ONLY in the wall value, so the branch above runs in full -- the
@@ -5025,6 +5002,32 @@ SimplecSnGrad simplecSnGrad(
                              compressible_ ? &nuWallBnd_ : nullptr, ctl_.nu,
                              gradUs, nC_, Uk_[0], Uk_[1], Uk_[2],
                              nutCalcMask_, ctl_.ksstCoeffs, dnut_, nutBnd, asReadSn);
+    }
+
+    // correctNut's nut_ = rCmu*sqr(k)/epsilon is field arithmetic, so the calculated faces (nutCalcMask_) take it from
+    // their own grad(U), k and epsilon (realizableKE.C:46-71, 83); the other faces of nutBnd are left as they are
+    void DeviceSimpleSolver::realizableCalculatedNut(DeviceBuffer<scalar>& nutBnd)
+    {
+        const DeviceMesh& dmR = dm_;
+        DeviceBuffer<scalar> kBr, eBr, gradUr;
+        deviceBCValue(dbK_, dk_, kBr);
+        deviceBCValue(dbEps_, de_, eBr);
+        deviceGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr,
+                    hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, nullptr, ctl_.gradULeastSq);
+        if (ctl_.gradULimitK > 0.0)
+        {
+            deviceCellLimitGradU(dmR, dbU_, Uk_[0], Uk_[1], Uk_[2], gradUr, ctl_.gradULimitK,
+                                 hasCyclic_ ? &cyc_ : nullptr, hasAMI_ ? &ami_ : nullptr);
+        }
+        // a fluxCorrectedVelocity face's snGrad is zero, as in sstCalculatedNut
+        DeviceBuffer<scalar> fcUb[3];
+        const DeviceBuffer<scalar>* fcRead[3] = {&fcUb[0], &fcUb[1], &fcUb[2]};
+        if (hasFluxCorrectedU_)
+        {
+            fluxCorrectedSnGradValuesU(fcUb);
+        }
+        deviceRealizableNutBoundary(dbU_, kBr, eBr, gradUr, nC_, Uk_[0], Uk_[1], Uk_[2], nutCalcMask_,
+                                    ctl_.keCoeffs.A0, nutBnd, hasFluxCorrectedU_ ? fcRead : nullptr);
     }
 
     // correctNut's nut_.correctBoundaryConditions() on the faces of every patch that is not a wall: each face takes what its
