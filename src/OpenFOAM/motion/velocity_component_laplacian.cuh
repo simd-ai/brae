@@ -29,6 +29,8 @@
 #include "fvm.cuh"
 #include "pcg.cuh"
 #include "vol_point_interpolation.cuh"
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -55,6 +57,16 @@ struct VelocityComponentLaplacianMotion
 inline VelocityComponentLaplacianMotion readVelocityComponentLaplacian(const FoamDict& d)
 {
     VelocityComponentLaplacianMotion mm;
+    // dynamicFvMesh::New selects the mesh by its `dynamicFvMesh` word alone (dynamicFvMeshNew.C:57). A staticFvMesh builds no
+    // motion solver and never moves (staticFvMesh.C:74-77), so the motion entries beside it are not read. Read here whatever the
+    // mesh type, movingCone's dictionary with staticFvMesh selected moved the piston, where OpenFOAM's mesh stays put
+    // (tests/pimple_static_mesh_motion_entries_vs_openfoam.sh). CONTROL BRAE_CONTROL_STATIC_MESH_MOVES=1: read, as before.
+    if (d.wordOr("dynamicFvMesh", "") == "staticFvMesh")
+    {
+        static const bool staticMoves = std::getenv("BRAE_CONTROL_STATIC_MESH_MOVES") != nullptr;
+        if (!staticMoves) return mm;
+        std::printf("brae: CONTROL BRAE_CONTROL_STATIC_MESH_MOVES INJECTED: staticFvMesh's motion solver entries are read\n");
+    }
     std::string solver = d.wordOr("motionSolver", "");
     if (solver.empty()) solver = d.wordOr("solver", "");   // OF getCompat: `solver` is the older key
     // velocityLaplacian: the shared port reads its own dictionary (velocityLaplacianFvMotionSolver.C); this says only

@@ -127,6 +127,20 @@ int main()
         const std::string e = readMotion("dynamicFvMesh   staticFvMesh;\n");
         check(e.empty(), "staticFvMesh is accepted as `no motion`, not refused as unimplemented");
     }
+    // ...and it moves nothing, whatever motion entries sit beside it: OpenFOAM's dynamicFvMesh::New selects the mesh by the
+    // `dynamicFvMesh` word alone (dynamicFvMeshNew.C:57), and a staticFvMesh reads no motion solver. movingCone's dictionary
+    // with only that word changed moved the piston through the velocityComponentLaplacian reader.
+    {
+        const std::string dir = writeCase(
+            "dynamicFvMesh   staticFvMesh;\n"
+            "motionSolver    velocityComponentLaplacian;\n"
+            "component       x;\n"
+            "diffusivity     directional (1 200 0);\n");
+        const bool solid = readMeshMotion(dir).active;
+        const bool vcl = readVelocityComponentLaplacian(readDict(dir + "/constant/dynamicMeshDict")).active;
+        std::filesystem::remove_all(dir);
+        check(!solid && !vcl, "staticFvMesh beside a velocityComponentLaplacian entry moves nothing, as in OpenFOAM");
+    }
 
     // ---- Leg 5: the diffusivity is part of the contract ---------------------------------------------
     // It decides HOW the prescribed motion spreads, so an unimplemented one deforms the mesh differently
