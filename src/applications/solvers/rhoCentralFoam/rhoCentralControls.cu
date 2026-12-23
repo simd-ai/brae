@@ -1739,6 +1739,10 @@ Case readRhoCentralCase(const std::string& caseDir)
             if (Ttypes[pi] == "totalTemperature")
             {
                 const PatchFieldData<scalar>* d = findPatchEntry(Tfd, p);
+                // gamma is required (totalTemperatureFvPatchScalarField.C:80, dict.get): the reader's default 1 ran here
+                if (!d->gammaGiven)
+                    refuse("T patch '" + p.name + "' is `totalTemperature`: Required entry 'gamma' missing "
+                           "(totalTemperatureFvPatchScalarField.C:80, dict.get); OpenFOAM stops on it.");
                 for (label i = 0; i < p.size; ++i)
                 {
                     cs.ttFaces.push_back(k0 + i);

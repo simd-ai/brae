@@ -2328,13 +2328,15 @@ namespace {
 constexpr int kTPBn = 256;
 inline int blocksN(int n) { return (n + kTPBn - 1)/kTPBn; }
 
-// 0.5*psi*gM1ByG*neg(phi)*magSqr(U), each field product rounded alone; gM1ByG < 0 marks gamma <= 1 (no gM1ByG factor)
-__device__ __forceinline__ scalar totalHead(scalar psi, scalar gM1ByG, scalar phi, scalar ux, scalar uy, scalar uz)
+// 0.5*psi*gM1ByG*neg(phi)*magSqr(U), each field product rounded alone; without the gM1ByG factor when `factor` is false,
+// totalPressure's form for gamma <= 1 (totalPressureFvPatchScalarField.C:183-200)
+__device__ __forceinline__ scalar totalHead(scalar psi, scalar gM1ByG, bool factor, scalar phi, scalar ux, scalar uy,
+                                            scalar uz)
 {
     const scalar ng = (phi < 0) ? scalar(1) : scalar(0);   // Foam::neg
     const scalar m = ux*ux + uy*uy + uz*uz;               // magSqr
     scalar t = __dmul_rn(scalar(0.5), psi);
-    if (gM1ByG > 0) t = __dmul_rn(t, gM1ByG);
+    if (factor) t = __dmul_rn(t, gM1ByG);
     t = __dmul_rn(t, ng);
     return __dmul_rn(t, m);
 }
@@ -2351,10 +2353,11 @@ __global__ void totalPressurePsiKernel(int n, const label* __restrict__ faces, c
     if (g > 1)
     {
         const scalar gM1ByG = (g - 1)/g;
-        ref[k] = p0[i]/pow(scalar(1.0) + totalHead(psi[k], gM1ByG, phi[k], ux[k], uy[k], uz[k]), scalar(1.0)/gM1ByG);
+        ref[k] = p0[i]/pow(scalar(1.0) + totalHead(psi[k], gM1ByG, true, phi[k], ux[k], uy[k], uz[k]),
+                           scalar(1.0)/gM1ByG);
     }
     else
-        ref[k] = p0[i]/(scalar(1.0) + totalHead(psi[k], scalar(-1), phi[k], ux[k], uy[k], uz[k]));
+        ref[k] = p0[i]/(scalar(1.0) + totalHead(psi[k], scalar(0), false, phi[k], ux[k], uy[k], uz[k]));
 }
 __global__ void totalTemperatureKernel(int n, const label* __restrict__ faces, const scalar* __restrict__ T0,
                                        const scalar* __restrict__ gamma, const scalar* __restrict__ phi,
@@ -2366,8 +2369,11 @@ __global__ void totalTemperatureKernel(int n, const label* __restrict__ faces, c
     if (i >= n) return;
     const label k = faces[i];
     const scalar g = gamma[i];
+    // totalTemperatureFvPatchScalarField.C:162-166: the factor (gamma - 1)/gamma for every gamma. This passed it through
+    // totalPressure's marker, so a gamma of 1 or below ran without it: T0/(1 + 0.5 psi neg(phi) |U|^2) where OpenFOAM
+    // has T0 at gamma 1
     const scalar gM1ByG = (g - scalar(1.0))/g;
-    ref[k] = T0[i]/(scalar(1.0) + totalHead(psi[k], gM1ByG, phi[k], ux[k], uy[k], uz[k]));
+    ref[k] = T0[i]/(scalar(1.0) + totalHead(psi[k], gM1ByG, true, phi[k], ux[k], uy[k], uz[k]));
 }
 // the advective family's updateCoeffs (advectiveFvPatchField.C:171-319, Euler's form) on each face of `faces`, its
 // advectionSpeed() by the face's kind: 0 waveTransmissive, phi_b/rho_b then /|Sf|, plus sqrt(gamma/psi_b)
