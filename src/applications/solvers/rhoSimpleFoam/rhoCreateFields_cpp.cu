@@ -437,6 +437,7 @@ RhoSimpleFields createFields(
     f.p = buildField<scalar>(pFd, patches, nC);
     f.p.evaluateBoundary();
     const FieldData<scalar> tFd = guardRead(readField<scalar>(timeDir + "/T"), "T");
+    refuseEnergyTypeOnT(tFd, "rhoSimpleFoam createFields");
     f.T = buildField<scalar>(tFd, patches, nC);
     f.T.evaluateBoundary();
 

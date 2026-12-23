@@ -148,6 +148,28 @@ inline void refuseFrozenPerStepBC(
     }
 }
 
+// fixedEnergy, gradientEnergy and mixedEnergy are the energy's conditions, the types basicThermo::heBoundaryTypes gives he
+// from T's (basicThermo.C:197-231), each updateCoeffs evaluating T's patch first (Tw.evaluate(),
+// fixedEnergyFvPatchScalarField.C:108, gradientEnergyFvPatchScalarField.C:109, mixedEnergyFvPatchScalarField.C:118). On T
+// itself, T's patch is that condition, whose evaluate calls its own updateCoeffs again before it is updated
+// (fvPatchField.C:328): OpenFOAM recurses until the stack is gone (local OpenFOAM v2412 on a rhoSimpleFoam channel: a
+// segmentation fault at the first EEqn, no message). The factory built the three as their base classes, a fixedValue, a
+// fixedGradient and a mixed, and the solver ran on. So T's read sites call this and refuse them by name.
+inline void refuseEnergyTypeOnT(const FieldData<scalar>& fd, const char* driver)
+{
+    for (const auto& b : fd.boundary)
+    {
+        if (b.type == "fixedEnergy" || b.type == "gradientEnergy" || b.type == "mixedEnergy")
+        {
+            throw std::runtime_error(
+                std::string("brae: ") + driver + ": T patch '" + b.name + "' is `" + b.type + "`, the energy's "
+                "condition for a T patch, not T's own: its updateCoeffs evaluates T's patch first (Tw.evaluate()), "
+                "which is itself, and OpenFOAM recurses until it crashes. Give T the condition the energy's is derived "
+                "from (fixedValue, fixedGradient, mixed).");
+        }
+    }
+}
+
 // An `expression` PatchFunction1 -- uniformFixedValue's `uniformValue { type expression; ... }` -- is evaluated by
 // uniformFixedValueFvPatchField::updateCoeffs at every assembly of its field (uniformFixedValueFvPatchField.C:171-182,
 // `operator==(refValueFunc_->value(t))`). The factory builds the patch (UniformFixedValueExprPatchField), and only
