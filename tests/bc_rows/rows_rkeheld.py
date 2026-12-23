@@ -19,9 +19,22 @@ under realizableKE:
   freestreamVelocity-realizableKE  rows.py's free stream through the top, freestreamVelocity's constructor valueFraction 1
                                    (freestreamVelocityFvPatchVectorField.C:55). Restarted at step 10, where the value read
                                    is the last evaluate's blend
+  uniformFixedGradient-UHeldRealizableKE   rows_gen.py's U arm: the outlet's `value uniform (0 0 0)` read, its gradient
+                                   zero until the first update (uniformFixedGradientFvPatchField.C:66-80). Restarted at
+                                   step 10
+  fluxCorrectedVelocity-realizableKE   rows_vin.py's inlet arm and the same with `value uniform (0 0 0)`: zeroGradient's
+                                   dictionary constructor starts the face at the cells whatever value is read
+                                   (zeroGradientFvPatchField.C:53-56), and its snGrad is zero. Restarted at step 10
+  outletInlet-UStartRealizableKE   U's outlet outletInlet at 0.8 of the speed, `value uniform (0 0 0)` and, second arm, no
+                                   value; the constructor leaves valueFraction 0 and the value read
+                                   (outletInletFvPatchField.C:71-84). Wrong: the start at the outletValue
+  uniformMixed-UHeldRealizableKE-nutU, inletOutlet-UStartRealizableKE-nutU   the two rows above with nutUWallFunction on
+                                   both walls, so the calculated faces' nut comes from a velocity-law wall's closure
 """
 import rows
+import rows_gen
 import rows_heldprev
+import rows_vin
 import rows_vrow
 import rows_wfcoeff
 
@@ -49,10 +62,52 @@ def b_inlet_outlet_start(fx, base):
             rows.arm('U_outlet_backflow', 'U', 'outlet', [('U', 'outlet', io % (-0.2 * u))], w)]
 
 
+def with_rke_nutu(builder):
+    inner = with_rke(builder)
+
+    def b(fx, base):
+        arms, extra = inner(fx, base)
+        wall = [('nut', p, 'type nutUWallFunction; value uniform 0;') for p in rows.walls(fx)]
+        for a in arms:
+            a['edits'] = wall + list(a['edits'])
+        return arms, extra
+    b.__doc__ = inner.__doc__ + ', nutUWallFunction on both walls'
+    return b
+
+
+def b_uniform_fixed_gradient_u(fx, base):
+    """rows_gen.py's uniformFixedGradient U arm: the outlet held at `value uniform (0 0 0)`, gradient a fifth of the
+    speed. Wrong: zeroGradient"""
+    return [a for a in rows_gen.b_uniform_fixed_gradient(fx, base) if a['field'] == 'U']
+
+
+def b_flux_corrected_value(fx, base):
+    """rows_vin.py's fluxCorrectedVelocity inlet and the same with `value uniform (0 0 0)`, which the constructor does
+    not keep. Wrong: zeroGradient"""
+    s, _ = rows_vin.site(fx)
+    e = rows_vin.pin(fx) + [('U', s, 'type fluxCorrectedVelocity; value uniform (0 0 0);')]
+    return rows_vin.b_flux_corrected(fx, base) + [rows.arm('U_%s_value0' % s, 'U', s, e, [('U', s, 'type zeroGradient;')])]
+
+
+def b_outlet_inlet_start(fx, base):
+    """U's outlet outletInlet at 0.8 of the speed, starting at (0 0 0) and, without a `value`, at the cells'. Wrong: the
+    start at the outletValue"""
+    u = 0.8 * rows.u_speed(fx)
+    oi = 'type outletInlet; outletValue uniform (%r 0 0);' % u
+    wrong = [('U', 'outlet', oi + ' value uniform (%r 0 0);' % u)]
+    return [rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', oi + ' value uniform (0 0 0);')], wrong),
+            rows.arm('U_outlet_novalue', 'U', 'outlet', [('U', 'outlet', oi)], wrong)]
+
+
 RKE = 'simpleFoam pimpleFoam'
 TYPES = {
     'uniformMixed-UHeldRealizableKE': ('ke', with_rke(rows_heldprev.b_uniform_mixed_u), RKE, True),
     'inletOutlet-UStartRealizableKE': ('ke', with_rke(b_inlet_outlet_start), RKE, False),
     'pressureInletOutletVelocity-realizableKE': ('ke', with_rke(rows_vrow.b_piov), RKE, True),
     'freestreamVelocity-realizableKE': ('ke', with_rke(rows.b_freestream_velocity), RKE, True),
+    'uniformFixedGradient-UHeldRealizableKE': ('ke', with_rke(b_uniform_fixed_gradient_u), RKE, True),
+    'fluxCorrectedVelocity-realizableKE': ('ke', with_rke(b_flux_corrected_value), RKE, True),
+    'outletInlet-UStartRealizableKE': ('ke', with_rke(b_outlet_inlet_start), RKE, False),
+    'uniformMixed-UHeldRealizableKE-nutU': ('ke', with_rke_nutu(rows_heldprev.b_uniform_mixed_u), RKE, True),
+    'inletOutlet-UStartRealizableKE-nutU': ('ke', with_rke_nutu(b_inlet_outlet_start), RKE, False),
 }
