@@ -563,6 +563,7 @@ struct DeviceSimpleControls
     // "kEpsilon" -- a wrong statement in the run log about which equations are being solved.
     std::string modelName = "laminar";
     KOmegaSSTCoeffs ksstCoeffs;                    // kOmegaSST coeffs (default = OF); read from RAS.kOmegaSSTCoeffs.
+    KOmegaSSTLMCoeffs lmCoeffs;                    // kOmegaSSTLM's transition constants (default = OF), from kOmegaSSTLMCoeffs.
     bool   sa = false;                             // RASModel SpalartAllmaras (one-equation: the "k" slot holds nuTilda; no 2nd scalar).
     bool   des = false;                            // SpalartAllmarasDDES/kOmegaSSTDDES (simulationType LES): DES length-scale limiter; needs sa/sst=true.
     bool   iddes = false;                          // SpalartAllmarasIDDES: the improved (WMLES-capable) length scale on the SA DES path; implies des+sa.

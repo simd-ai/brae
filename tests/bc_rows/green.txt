@@ -376,6 +376,7 @@ pimpleFoam/freestream-freestreamBC	job 6844279 on f62ebfdc: gate 2.563e-11 (p in
 pimpleFoam/freestream-freestreamBCtable	job 6844279 on f62ebfdc: gate 2.007e-11 (p internal), restart 9.526e-12
 pimpleFoam/freestream-restart	job 6844279 on f62ebfdc: gate 1.825e-11 (p internal), restart 1.862e-11
 pimpleFoam/freestreamVelocity-UStartLimited	job 7218715 on 41e13e2a: gate 2.792e-12 (p internal) (worst of 2 arms)
+pimpleFoam/freestreamVelocity-UStartLimitedKEpsilon	job 7269001 on adef34e5: gate 4.665e-12 (p internal) (worst of 2 arms)
 pimpleFoam/freestreamVelocity-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 2.360e-12 (p internal) (worst of 2 arms)
 pimpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 7.456e-12 (p internal), restart 1.279e-11
 pimpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 6.483e-12 (p internal) (worst of 2 arms)
@@ -388,13 +389,17 @@ pimpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 6.409e-12 (p interna
 pimpleFoam/kLowReWallFunction-coeffs	job 6891030 on 57187676: gate 4.407e-12 (p internal)
 pimpleFoam/kLowReWallFunction-coeffsViscous	job 6891030 on 57187676: gate 2.004e-11 (p internal)
 pimpleFoam/kOmegaSSTCoeffs-wallKappaE	job 6891030 on 57187676: gate 1.698e-11 (p internal)
+pimpleFoam/kOmegaSSTLM-ReThetatCoeffs	job 7269001 on adef34e5: gate 1.059e-11 (p internal) (worst of 3 arms)
+pimpleFoam/kOmegaSSTLM-gammaIntCoeffs	job 7269001 on adef34e5: gate 1.693e-11 (p internal) (worst of 7 arms)
 pimpleFoam/kOmegaSSTLM-inlet	job 7236457 on d3dc70c3: gate 5.928e-12 (p internal)
+pimpleFoam/kOmegaSSTLM-lambdaErr	job 7269001 on adef34e5: gate 7.623e-11 (p internal) (worst of 2 arms)
 pimpleFoam/kOmegaSSTLM-limitedGradU	job 7250055 on 04383184: gate 3.079e-12 (p internal)
 pimpleFoam/kOmegaSSTLM-limitedScalarGradSkew	job 7257721 on 3718a83b: gate 3.182e-10 (p internal)
 pimpleFoam/kOmegaSSTLM-scalarGradRefused	job 7257721 on 3718a83b: 1 refusal arm, brae stops and names it
 pimpleFoam/kOmegaSSTLM-solverEntries	job 7257721 on 3718a83b: gate 1.517e-11 (p internal) (worst of 7 arms)
 pimpleFoam/kOmegaSSTLM-solverEntryMissing	job 7257721 on 3718a83b: brae stops where OpenFOAM stops, with its messages "Entry 'ReThetatFinal' not found in dictionary" and "Entry 'solver' not found in dictionary"
 pimpleFoam/kOmegaSSTLM-solverRefused	job 7257721 on 3718a83b: 5 refusal arms, brae stops and names each
+pimpleFoam/kOmegaSSTLM-sstCoeffs	job 7269001 on adef34e5: gate 1.565e-11 (p internal) (worst of 2 arms)
 pimpleFoam/kqRWallFunction	job 6737824 on b3bbe180: gate 1.698e-11 (p internal)
 pimpleFoam/mapped	job 6748860 on 89097929: gate 6.734e-13 (p internal), restart 6.734e-13
 pimpleFoam/mapped-boundaryOrder	job 6891473 on 69ab7d32: gate 1.556e-11 (p internal) (worst of 2 arms)
@@ -1239,6 +1244,7 @@ simpleFoam/freestream-freestreamBCtable	job 6844279 on f62ebfdc: gate 1.062e-11 
 simpleFoam/freestream-restart	job 6844279 on f62ebfdc: gate 2.628e-11 (p internal), restart 1.299e-11
 simpleFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 1.588e-11 (p internal)
 simpleFoam/freestreamVelocity-UStartLimited	job 7218715 on 41e13e2a: gate 5.889e-12 (p internal) (worst of 2 arms)
+simpleFoam/freestreamVelocity-UStartLimitedKEpsilon	job 7269001 on adef34e5: gate 5.379e-12 (p internal) (worst of 2 arms)
 simpleFoam/freestreamVelocity-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 2.811e-12 (p internal) (worst of 2 arms)
 simpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 1.276e-11 (p internal), restart 1.435e-11
 simpleFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 1.588e-11 (p internal), restart 1.883e-11
@@ -1252,7 +1258,10 @@ simpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 9.565e-12 (p interna
 simpleFoam/kLowReWallFunction-coeffs	job 6891030 on 57187676: gate 9.638e-12 (p internal)
 simpleFoam/kLowReWallFunction-coeffsViscous	job 6891030 on 57187676: gate 6.432e-12 (p internal)
 simpleFoam/kOmegaSSTCoeffs-wallKappaE	job 6891030 on 57187676: gate 7.893e-12 (p internal)
+simpleFoam/kOmegaSSTLM-ReThetatCoeffs	job 7269001 on adef34e5: gate 6.414e-12 (p internal) (worst of 3 arms)
+simpleFoam/kOmegaSSTLM-gammaIntCoeffs	job 7269001 on adef34e5: gate 9.367e-12 (p internal) (worst of 7 arms)
 simpleFoam/kOmegaSSTLM-inlet	job 7236457 on d3dc70c3: gate 1.912e-12 (p internal)
+simpleFoam/kOmegaSSTLM-lambdaErr	job 7269001 on adef34e5: gate 8.154e-12 (p internal) (worst of 2 arms)
 simpleFoam/kOmegaSSTLM-limitedGradU	job 7250055 on 04383184: gate 4.278e-12 (p internal)
 simpleFoam/kOmegaSSTLM-limitedScalarGrad	job 7257721 on 3718a83b: gate 6.518e-12 (p internal) (worst of 6 arms)
 simpleFoam/kOmegaSSTLM-limitedScalarGradSkew	job 7257721 on 3718a83b: gate 7.907e-13 (p internal)
@@ -1262,6 +1271,7 @@ simpleFoam/kOmegaSSTLM-scalarGradRefused	job 7257721 on 3718a83b: 4 refusal arms
 simpleFoam/kOmegaSSTLM-solverEntries	job 7250055 on 04383184: gate 6.798e-12 (p internal) (worst of 5 arms)
 simpleFoam/kOmegaSSTLM-solverEntryMissing	job 7257721 on 3718a83b: brae stops where OpenFOAM stops, with its messages "Entry 'ReThetat' not found in dictionary" and "Entry 'solver' not found in dictionary"
 simpleFoam/kOmegaSSTLM-solverRefused	job 7257721 on 3718a83b: 5 refusal arms, brae stops and names each
+simpleFoam/kOmegaSSTLM-sstCoeffs	job 7269001 on adef34e5: gate 1.525e-11 (p internal) (worst of 2 arms)
 simpleFoam/kqRWallFunction	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/mapped	job 6748860 on 89097929: gate 1.362e-11 (p internal), restart 1.362e-11
 simpleFoam/mapped-boundaryOrder	job 6891473 on 69ab7d32: gate 5.761e-11 (p internal) (worst of 2 arms)

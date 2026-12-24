@@ -1747,8 +1747,7 @@ void deviceKOmegaSSTCorrect(
 }
 
 
-// kOmegaSSTLM (Langtry-Menter gamma-ReThetat transition)
-// LM coeffs (OF defaults): ca1=2, ca2=0.06, ce1=1, ce2=50, cThetat=0.03, sigmaThetat=2; lambdaErr=1e-6, maxIter=10.
+// kOmegaSSTLM (Langtry-Menter gamma-ReThetat transition); its constants are the case's (KOmegaSSTLMCoeffs).
 namespace {
 // OpenFOAM's SMALL (doubleScalar.H: 1.0e-15), which is what kOmegaSSTLM's deltaU_ and deltaMin are built
 // from -- NOT VSMALL (1e-300) and not an arbitrary tiny number. Us appears SQUARED in a denominator and
@@ -1757,11 +1756,6 @@ constexpr scalar LM_SMALL = 1.0e-15;
 // A hang guard, not the model: OpenFOAM iterates lambda without a cap.
 constexpr int LM_LAMBDA_HARD_CAP = 1000;
 }
-
-// kOmegaSSTLM's coeffDict, OpenFOAM's defaults. maxLambdaIter is a WARNING threshold, not a cap -- see
-// lmLaunchReThetatPrep.
-namespace { struct LMCoeffs { scalar ca1=2.0, ca2=0.06, ce1=1.0, ce2=50.0, cThetat=0.03, sigmaThetat=2.0, lambdaErr=1e-6; int maxLambdaIter=10; }; }
-
 
 // DReThetatEff = sigmaThetat*(nut + nu)  (NOT nut/sigma + nu, depsKernel can't express this).
 __global__
@@ -2013,7 +2007,7 @@ void lmLaunchReThetatPrep(
     const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega, const DeviceBuffer<scalar>& y,
     const DeviceBuffer<scalar>& ReThetat, const DeviceBuffer<scalar>& gammaInt, scalar nu,
-    const LMCoeffs& lm,
+    const KOmegaSSTLMCoeffs& lm,
     DeviceBuffer<scalar>& Fth, DeviceBuffer<scalar>& spR, DeviceBuffer<scalar>& suR)
 {
     Fth.resize(nC); spR.resize(nC); suR.resize(nC);
@@ -2058,6 +2052,7 @@ void deviceKOmegaSSTLMCorrect(
     const DeviceBuffer<scalar>& phiInt,
     const DeviceBuffer<scalar>& phiBnd,
     scalar nu,
+    const KOmegaSSTLMCoeffs& lm,
     scalar relaxReThetat,
     scalar relaxGammaInt,
     scalar tol,
@@ -2094,7 +2089,6 @@ void deviceKOmegaSSTLMCorrect(
     const ScalarSolveSettings pairSolve{ScalarStopRule{tol, relTolKE, kUnreadEntryMaxIter, 0}, gsEps, gsSymmetric, 1};
     const ScalarSolveSettings& reS = reThetatSolve ? *reThetatSolve : pairSolve;
     const ScalarSolveSettings& giS = gammaIntSolve ? *gammaIntSolve : pairSolve;
-    const LMCoeffs lm;
     DeviceBuffer<scalar> gradU;
     deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradULeastSq);   // kOmegaSSTLM.C:517, the case's base scheme
     // ...and its limiter. CONTROL BRAE_CONTROL_LM_GRADU_UNLIMITED=1: the transition sources on an unlimited grad(U)
@@ -2181,12 +2175,12 @@ void deviceKOmegaSSTLMCorrect(
 }
 
 // ---- Exported LM (kOmegaSSTLM transition) source-prep wrappers ----------------------------------------------
-// The transition kernels + LMCoeffs are cell-local (only gradU needs the halo, which the DISTRIBUTED SST correct
+// The transition kernels are cell-local (only gradU needs the halo, which the DISTRIBUTED SST correct
 // already builds). These thin wrappers expose them so parallelDeviceKOmegaSSTLMCorrect can reuse the exact same
 // physics + coefficients, feeding the distributed scalar-transport core -- the realizableKE pattern, two equations.
-void deviceLMReDiff(const DeviceBuffer<scalar>& nut, scalar nu, DeviceBuffer<scalar>& D)
+void deviceLMReDiff(const DeviceBuffer<scalar>& nut, scalar nu, DeviceBuffer<scalar>& D, const KOmegaSSTLMCoeffs& lm)
 {
-    const int nC = static_cast<int>(nut.size()); const LMCoeffs lm; D.resize(nC);
+    const int nC = static_cast<int>(nut.size()); D.resize(nC);
     lmReDiffKernel<<<nBlocks(nC), TPB>>>(nC, nut.data(), lm.sigmaThetat, nu, D.data());   // sigmaThetat*(nut+nu)
     cudaCheck(cudaGetLastError(), "deviceLMReDiff");
 }
@@ -2194,18 +2188,18 @@ void deviceLMReThetatPrep(const DeviceMesh& dm, const DeviceBuffer<scalar>& grad
     const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega, const DeviceBuffer<scalar>& y,
     const DeviceBuffer<scalar>& ReThetat, const DeviceBuffer<scalar>& gammaInt, scalar nu,
-    DeviceBuffer<scalar>& Fth, DeviceBuffer<scalar>& spR, DeviceBuffer<scalar>& suR)
+    DeviceBuffer<scalar>& Fth, DeviceBuffer<scalar>& spR, DeviceBuffer<scalar>& suR, const KOmegaSSTLMCoeffs& lm)
 {
-    const int nC = dm.nCells; const LMCoeffs lm;
+    const int nC = dm.nCells;
     lmLaunchReThetatPrep(nC, gradU, Ux, Uy, Uz, k, omega, y, ReThetat, gammaInt, nu, lm, Fth, spR, suR);
 }
 void deviceLMGammaPrep(const DeviceMesh& dm, const DeviceBuffer<scalar>& gradU,
     const DeviceBuffer<scalar>& Ux, const DeviceBuffer<scalar>& Uy, const DeviceBuffer<scalar>& Uz,
     const DeviceBuffer<scalar>& k, const DeviceBuffer<scalar>& omega, const DeviceBuffer<scalar>& y,
     const DeviceBuffer<scalar>& ReThetat, const DeviceBuffer<scalar>& gammaInt, scalar nu,
-    DeviceBuffer<scalar>& spG, DeviceBuffer<scalar>& suG)
+    DeviceBuffer<scalar>& spG, DeviceBuffer<scalar>& suG, const KOmegaSSTLMCoeffs& lm)
 {
-    const int nC = dm.nCells; const LMCoeffs lm; spG.resize(nC); suG.resize(nC);
+    const int nC = dm.nCells; spG.resize(nC); suG.resize(nC);
     lmGammaPrepKernel<<<nBlocks(nC), TPB>>>(nC, gradU.data(), Ux.data(), Uy.data(), Uz.data(), k.data(), omega.data(),
         y.data(), ReThetat.data(), gammaInt.data(), nu, lm.ca1, lm.ca2, lm.ce1, lm.ce2, LM_SMALL, spG.data(), suG.data());
     cudaCheck(cudaGetLastError(), "deviceLMGammaPrep");
