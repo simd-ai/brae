@@ -884,6 +884,8 @@ void f1FaceK(
     const label* __restrict__ typeO,
     const label* __restrict__ ioK,
     const label* __restrict__ ioO,
+    const label* __restrict__ oioK,
+    const label* __restrict__ oioO,
     const label* __restrict__ freshK,
     const label* __restrict__ freshO,
     const scalar* __restrict__ refK,
@@ -919,8 +921,11 @@ void f1FaceK(
     const int c = fc[bi];
     const bool zeroK = typeK[bi] == 0 || (freshK && freshK[bi]);
     const bool zeroO = typeO[bi] == 0 || (freshO && freshO[bi]);
-    const scalar snK = zeroK ? scalar(0) : (((ioK && ioK[bi]) ? refK[bi] : kb[bi]) - kc[c]) * dc[bi];
-    const scalar snO = zeroO ? scalar(0) : (((ioO && ioO[bi]) ? refO[bi] : ob[bi]) - oc[c]) * dc[bi];
+    // an outletInlet face's too: valueFraction (refValue - cell) dc, not its stored value (outletInletFvPatchField.C:124)
+    const bool refKf = (ioK && ioK[bi]) || (oioK && oioK[bi]);
+    const bool refOf = (ioO && ioO[bi]) || (oioO && oioO[bi]);
+    const scalar snK = zeroK ? scalar(0) : ((refKf ? refK[bi] : kb[bi]) - kc[c]) * dc[bi];
+    const scalar snO = zeroO ? scalar(0) : ((refOf ? refO[bi] : ob[bi]) - oc[c]) * dc[bi];
     const scalar nK = nx[bi]*gkx[c] + ny[bi]*gky[c] + nz[bi]*gkz[c];
     const scalar nO = nx[bi]*gox[c] + ny[bi]*goy[c] + nz[bi]*goz[c];
     const scalar kbx = gkx[c] + nx[bi]*(snK - nK);
@@ -998,8 +1003,21 @@ void deviceF1OnPatch(
     static const bool freshSnGrad = std::getenv("BRAE_CONTROL_SST_F1_FRESH_SNGRAD") != nullptr;
     const label* freshK = (!freshSnGrad && dbK.ioFresh.size() == F1b.size()) ? dbK.ioFresh.data() : nullptr;
     const label* freshO = (!freshSnGrad && dbOmega.ioFresh.size() == F1b.size()) ? dbOmega.ioFresh.data() : nullptr;
+    // CONTROL BRAE_CONTROL_SST_F1_OUTLETINLET_STORED=1: an outletInlet face's stored value, as before
+    static const bool oiStored = std::getenv("BRAE_CONTROL_SST_F1_OUTLETINLET_STORED") != nullptr;
+    static bool saidOi = false;
+    if (oiStored && !saidOi)
+    {
+        saidOi = true;
+        std::printf("CONTROL BRAE_CONTROL_SST_F1_OUTLETINLET_STORED INJECTED: F1's patch half reads an outletInlet face's "
+                    "stored value; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    const label* oioK = (!oiStored && dbK.oioMask.size() == F1b.size()) ? dbK.oioMask.data() : nullptr;
+    const label* oioO = (!oiStored && dbOmega.oioMask.size() == F1b.size()) ? dbOmega.oioMask.data() : nullptr;
     f1FaceK<<<nBlocks(nB), TPB>>>(nB, dbOmega.faceCell.data(), dbK.bcType.data(), dbOmega.bcType.data(),
                                   dbK.ioMask.size() ? dbK.ioMask.data() : nullptr, dbOmega.ioMask.size() ? dbOmega.ioMask.data() : nullptr,
+                                  oioK, oioO,
                                   freshK,
                                   freshO,
                                   dbK.refValue.data(), dbOmega.refValue.data(), kBnd.data(), omegaBnd.data(), wallFace.data(),
