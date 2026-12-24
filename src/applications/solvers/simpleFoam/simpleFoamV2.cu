@@ -759,8 +759,25 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
             // kOmegaSSTLM's ReThetat and gammaInt go through div(phi,omega)'s scheme, limitedLinear at 1, on Gauss linear
             // gradients with no limiter. CONTROL BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED=1: unchecked, as before
             static const bool lmSchemesUnchecked = std::getenv("BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED") != nullptr;
+            if (model == "kOmegaSSTLM" && lmSchemesUnchecked)
+            {
+                static bool said = false;
+                if (!said)
+                {
+                    said = true;
+                    std::printf("CONTROL BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED INJECTED: ReThetat's and gammaInt's "
+                                "fvSchemes are not checked; this run's numbers are deliberately wrong\n");
+                    std::fflush(stdout);
+                }
+            }
             if (model == "kOmegaSSTLM" && !lmSchemesUnchecked && !schemesText.empty())
             {
+                const auto spelt = [](const TurbDivScheme& s)
+                {
+                    char c[32];
+                    std::snprintf(c, sizeof(c), " %g", (double)s.coeff);
+                    return (s.bounded ? "bounded " : "") + s.scheme + (s.scheme == "limitedLinear" ? c : "");
+                };
                 const TurbDivScheme om = divTurbScheme(caseDir, "div(phi,omega)");
                 const bool corrected = laplacianScheme(caseDir).corrected;
                 const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
@@ -771,9 +788,10 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                     if (ts.scheme != om.scheme || ts.bounded != om.bounded
                         || (ts.scheme == "limitedLinear" && ts.coeff != 1.0))
                     {
-                        r.blockers.push_back("`" + key + "` is `" + (ts.bounded ? "bounded " : "") + ts.scheme
-                                             + "`; the rebuilt kOmegaSSTLM transports " + f + " with div(phi,omega)'s `"
-                                             + (om.bounded ? "bounded " : "") + om.scheme + "`, limitedLinear at 1.");
+                        r.blockers.push_back("`" + key + "` is `" + spelt(ts) + "`; the rebuilt kOmegaSSTLM transports "
+                                             + f + " with div(phi,omega)'s `" + (om.bounded ? "bounded " : "")
+                                             + om.scheme + "`"
+                                             + (om.scheme == "limitedLinear" ? " at coefficient 1." : "."));
                     }
                     // grad(<f>) for limitedLinear's limiter and the corrected laplacian, and the one its linearUpwind names
                     std::vector<std::pair<std::string, std::string>> taken;

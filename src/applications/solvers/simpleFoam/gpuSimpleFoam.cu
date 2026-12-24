@@ -113,6 +113,8 @@ static void transitionScalarScheme(
 {
     if (std::getenv("BRAE_CONTROL_LM_SCALARS_UPWIND") != nullptr)
     {
+        std::printf("CONTROL BRAE_CONTROL_LM_SCALARS_UPWIND INJECTED: ReThetat and gammaInt are transported upwind; "
+                    "this run's numbers are deliberately wrong\n");
         return;
     }
     const FieldDivScheme re = parseFieldDivScheme(caseDir, "ReThetat");
