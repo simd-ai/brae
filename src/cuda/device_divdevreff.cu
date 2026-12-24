@@ -14,7 +14,7 @@ constexpr int TPB = 256;
 inline int nBlocks(int n) { return (n + TPB - 1) / TPB; }
 
 // cellLimitedGrad's range takes the patch values its base gradient took (cellLimitedGrad.C:145-155).
-// CONTROL BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE=1: the limiter evaluates U's patches, as before
+// CONTROL BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE=1: the limiter evaluates U's patches instead
 const DeviceBuffer<scalar>* const* limiterPatchValues(const DeviceBuffer<scalar>* const* UbStored, int nB)
 {
     static const bool evaluate = std::getenv("BRAE_CONTROL_DIVDEVREFF_LIMITER_EVALUATE") != nullptr;
