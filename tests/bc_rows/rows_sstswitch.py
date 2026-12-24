@@ -1,5 +1,6 @@
-"""kOmegaSSTBase's F3 and decayControl (unit SSTSW), which simpleFoam's and pimpleFoam's closures do not carry: refused by
-name at start-up on the default path and under BRAE_SIMPLEFOAM_V2, whose closure is the default path's. F3 multiplies F23
+"""kOmegaSSTBase's F3 and decayControl (unit SSTSW), which no driver's closure carries: refused by name at start-up, by
+the shared reader on simpleFoam, pimpleFoam and rhoSimpleFoam (and under BRAE_SIMPLEFOAM_V2 and rhoSimpleFoam's
+BRAE_RHOSIMPLEFOAM_MIRROR), by interFoam's and rhoCentralFoam's own (rhoCentralFoam's F3 by its closure). F3 multiplies F23
 by 1 - tanh(min(150 nu/(omega y^2), 10)^4) in nut and in omega's production limiter (kOmegaSSTBase.C:89-113, :123, :561);
 decayControl adds beta*sqr(omegaInf) to omega's equation and betaStar*omegaInf*kInf to k's (:584, :609), and both vanish
 when omegaInf is 0, its default, or when decayControl is off, where OpenFOAM zeroes kInf and omegaInf (:449-468). Both are
@@ -10,8 +11,8 @@ kOmegaSSTLMCoeffs under kOmegaSSTLM, RAS{} itself without the sub-dictionary.
                       kOmegaSSTCoeffs and flat. Run, each against decayControl with omegaInf 100 or F3 applied: decayControl
                       with omegaInf 0 and with no omegaInf; both switches off with kInf and omegaInf written; F3 in
                       kOmegaSSTLMCoeffs, which kOmegaSST never opens
-  kOmegaSSTLM-uncarriedSwitches  (simpleFoam) the same under kOmegaSSTLM from kOmegaSSTLMCoeffs; run: decayControl with
-                      omegaInf 0, and F3 in kOmegaSSTCoeffs, which kOmegaSSTLM never opens
+  kOmegaSSTLM-uncarriedSwitches  the same under kOmegaSSTLM from kOmegaSSTLMCoeffs; run: decayControl with omegaInf 0,
+                      and F3 in kOmegaSSTCoeffs, which kOmegaSSTLM never opens
 
 MEASURED, OpenFOAM v2412 after 20 steps: decayControl at omegaInf 100 against omegaInf 0, 7.364e-01 (nut outlet) on
 simpleFoam's fixture and 6.117e-01 on pimpleFoam's; F3 against none, 1.603e-05 (nut inlet) on both.
@@ -36,10 +37,11 @@ def switch_arm(name, model, body, wrong_body):
 
 
 def refused_arm(fx, name, model, body, said):
-    """a switch brae refuses by name: `said`, the refusal's opening, on the default path and (simpleFoam) in V2's blocker
-    list"""
+    """a switch brae refuses by name: `said`, the shared reader's opening, on the default path and (simpleFoam) in V2's
+    blocker list; interFoam's and rhoCentralFoam's own messages in OWN"""
     a = switch_arm(name, model, body, '')
-    a['refused'] = r'brae: %s: %s' % (model, said)
+    own = OWN.get(fx['app'])
+    a['refused'] = own[name.split('_')[0]] if own else r'brae: %s: %s' % (model, said)
     if fx['app'] == 'simpleFoam':
         a['refused_under'] = ('BRAE_SIMPLEFOAM_V2', V2 + a['refused'])
     return a
@@ -48,6 +50,14 @@ def refused_arm(fx, name, model, body, said):
 F3_SAID = r'%s sets `F3 true`\. OpenFOAM then multiplies F23 by F3'
 DECAY_SAID = r'%s sets `decayControl true`\. OpenFOAM then adds beta\*sqr\(omegaInf\)'
 FLAT = r"the model's dictionary \(no %sCoeffs\)"
+# interFoam's reader (inter_turbulence_cpp.cu), rhoCentralFoam's reader for decayControl and its closure for F3
+# (compressibleRAS_cpp.cu, kOmegaSST.cu)
+OWN = {
+    'interFoam': {'F3': r'sets `F3 yes`\. kOmegaSSTBase multiplies F23 by F3',
+                  'decayControl': r'sets `decayControl true`\. It adds beta\*sqr\(omegaInf\)'},
+    'rhoCentralFoam': {'F3': r'the F3 near-wall switch is set\. kOmegaSSTBase multiplies F23 by F3',
+                       'decayControl': r'kOmegaSSTCoeffs sets `decayControl true`\. OpenFOAM then adds beta\*sqr\(omegaInf\)'},
+}
 
 
 def b_sst(fx, base):
@@ -79,6 +89,6 @@ def b_lm(fx, base):
 
 
 TYPES = {
-    'kOmegaSST-uncarriedSwitches': ('ras', b_sst, 'simpleFoam pimpleFoam', False),
-    'kOmegaSSTLM-uncarriedSwitches': ('ras', rows_lm.under_lm(b_lm), 'simpleFoam', False),
+    'kOmegaSST-uncarriedSwitches': ('ras', b_sst, 'simpleFoam pimpleFoam rhoSimpleFoam interFoam rhoCentralFoam', False),
+    'kOmegaSSTLM-uncarriedSwitches': ('ras', rows_lm.under_lm(b_lm), 'simpleFoam pimpleFoam', False),
 }

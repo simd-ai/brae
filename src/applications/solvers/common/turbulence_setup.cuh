@@ -574,7 +574,8 @@ inline bool listHas(const std::vector<std::string>& list, const std::string& w)
 // source, and readKOmegaSSTCoeffs consumed F3, so `F3 true` was not even reported unread. MEASURED on simpleFoam
 // pitzDaily with kOmegaSST, 50 iterations: OpenFOAM moves U by 1.9e-02 with F3 true and 8.4e-03 with decayControl
 // (kInf 0.1, omegaInf 100), while brae's fields were byte-identical to the run without either. interFoam
-// (inter_turbulence_cpp.cu) and rhoCentralFoam (compressibleRAS_cpp.cu) refuse them in their own readers.
+// (inter_turbulence_cpp.cu) and rhoCentralFoam (compressibleRAS_cpp.cu) refuse them in their own readers; rhoSimpleFoam's
+// mirror calls this one (rhoCreateFields_cpp.cu).
 inline void refuseUncarriedSSTSwitches(
     const FoamDict* parent,
     const std::string& coeffsName,
@@ -591,17 +592,8 @@ inline void refuseUncarriedSSTSwitches(
                                  "and the production limiter; this driver's closure takes F23 = F2. Not ported; "
                                  "refused rather than run without it.");
     }
-    // omegaInf 0, its default, zeroes both sources (kOmegaSSTBase.C:449-468), so the closure is OpenFOAM's there.
-    // CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED=1: refused whatever omegaInf is
-    static const bool decayZeroRefused = std::getenv("BRAE_CONTROL_SST_DECAY_ZERO_REFUSED") != nullptr;
-    const bool decayOn = kc->switchOr("decayControl", false);
-    if (decayOn && decayZeroRefused)
-    {
-        std::printf("CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED INJECTED: decayControl is refused at any omegaInf; "
-                    "this run refuses a case OpenFOAM runs\n");
-        std::fflush(stdout);
-    }
-    if (decayOn && (decayZeroRefused || kc->scalarOr("omegaInf", 0) != 0))
+    // omegaInf 0, its default, zeroes both sources (kOmegaSSTBase.C:584, :609), so the closure is OpenFOAM's there
+    if (sstDecayUncarried(*kc))
     {
         throw std::runtime_error("brae: " + model + ": " + where + " sets `decayControl "
                                  + kc->wordOr("decayControl", "true") + "`. OpenFOAM then adds beta*sqr(omegaInf) to "
@@ -1240,6 +1232,57 @@ inline void readUPlusTable(
     }
 }
 
+// Each wall function patch's own Cmu, kappa and E per patch, and on omega its beta1, for fillEpsilonWallCoeffs
+// (omegaWallFunctionFvPatchScalarField.C:191-193, :408; epsilonWallFunctionFvPatchScalarField.C:192-195; the atm ones
+// through these bases). Other patches: the defaults on omega, the model's on epsilon. sFD is s's file, for the type
+inline void wallFunctionPatchCoeffs(
+    const std::vector<FvPatch>& fvp,
+    const FieldData<scalar>& sFD,
+    const GeometricField<scalar>& s,
+    const std::string& secondName,
+    const KEpsilonCoeffs& ke,
+    std::vector<scalar>& cmu,
+    std::vector<scalar>& kappa,
+    std::vector<scalar>& E,
+    std::vector<scalar>& beta1)
+{
+    cmu.clear();
+    kappa.clear();
+    E.clear();
+    beta1.clear();
+    const bool omega = secondName == "omega";
+    if (!omega && secondName != "epsilon")
+    {
+        return;
+    }
+    const WallFunctionCoeffs def;
+    cmu.assign(fvp.size(), omega ? def.Cmu : ke.CmuWall);
+    kappa.assign(fvp.size(), omega ? def.kappa : ke.kappa);
+    E.assign(fvp.size(), omega ? def.E : ke.E);
+    if (omega)
+    {
+        beta1.assign(fvp.size(), def.beta1);
+    }
+    for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+    {
+        const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
+        const bool own = pb && (omega ? (pb->type == "omegaWallFunction" || pb->type == "atmOmegaWallFunction")
+                                      : (pb->type == "epsilonWallFunction" || pb->type == "atmEpsilonWallFunction"));
+        if (!own)
+        {
+            continue;
+        }
+        const WallFunctionCoeffs& wc = s.boundary[pi]->wallCoeffs();
+        cmu[pi] = wc.Cmu;
+        kappa[pi] = wc.kappa;
+        E[pi] = wc.E;
+        if (omega)
+        {
+            beta1[pi] = wc.beta1;
+        }
+    }
+}
+
 // The turbulence start fields, read from fieldDir with the nut wall function + turbulent-inlet BCs applied.
 struct TurbulenceFields { GeometricField<scalar> k, eps, nut, ReThetat, gammaInt;     TurbulentInletMasks turbInletMasks;
 };
@@ -1535,55 +1578,12 @@ inline TurbulenceFields readTurbulenceFields(const std::string& fieldDir, const 
             // each epsilonWallFunction patch's own coefficients (the built patch field carries what its dictionary
             // wrote, defaults 0.09, 0.41, 9.8): turbineSiting's terrain writes `kappa 0.4`, which the model-wide 0.41
             // replaced -- epsilon 2.4e-02 from OpenFOAM in every terrain cell at iteration 1 (Arrhenius, 2026-12-07)
-            ctl.epsWallCmu.clear();
-            ctl.epsWallKappa.clear();
-            ctl.epsWallE.clear();
-            ctl.omegaWallBeta1.clear();
             // ...and each omegaWallFunction / atmOmegaWallFunction patch's own Cmu, kappa, E and beta1 (omegaWallFunction
             // FvPatchScalarField.C:191-193, :408; atmOmegaWallFunctionFvPatchScalarField.C:58-60 through that base): the omega
             // kernel took the model's (kappa and E from kOmegaSSTCoeffs, which OpenFOAM never reads there, Cmu 0.09, the
             // model's beta1) on every wall, announced for the three and silent for beta1. See tests/bc_rows/rows_wfcoeff.py
-            if (secondName == "omega")
-            {
-                const WallFunctionCoeffs def;
-                ctl.epsWallCmu.assign(fvp.size(), def.Cmu);
-                ctl.epsWallKappa.assign(fvp.size(), def.kappa);
-                ctl.epsWallE.assign(fvp.size(), def.E);
-                ctl.omegaWallBeta1.assign(fvp.size(), def.beta1);
-                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
-                {
-                    const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
-                    if (!pb || (pb->type != "omegaWallFunction" && pb->type != "atmOmegaWallFunction"))
-                    {
-                        continue;
-                    }
-                    const WallFunctionCoeffs& wc = eps.boundary[pi]->wallCoeffs();
-                    ctl.epsWallCmu[pi] = wc.Cmu;
-                    ctl.epsWallKappa[pi] = wc.kappa;
-                    ctl.epsWallE[pi] = wc.E;
-                    ctl.omegaWallBeta1[pi] = wc.beta1;
-                }
-            }
-            if (secondName == "epsilon")
-            {
-                ctl.epsWallCmu.assign(fvp.size(), ctl.keCoeffs.CmuWall);
-                ctl.epsWallKappa.assign(fvp.size(), ctl.keCoeffs.kappa);
-                ctl.epsWallE.assign(fvp.size(), ctl.keCoeffs.E);
-                for (std::size_t pi = 0; pi < fvp.size(); ++pi)
-                {
-                    const auto* pb = findPatchEntry(sFD.boundary, fvp[pi]);
-                    // atmEpsilonWallFunction reads epsilonWallFunction's coefficients (its base class's wallCoeffs_,
-                    // atmEpsilonWallFunctionFvPatchScalarField.C:63-66)
-                    if (!pb || (pb->type != "epsilonWallFunction" && pb->type != "atmEpsilonWallFunction"))
-                    {
-                        continue;
-                    }
-                    const WallFunctionCoeffs& wc = eps.boundary[pi]->wallCoeffs();
-                    ctl.epsWallCmu[pi] = wc.Cmu;
-                    ctl.epsWallKappa[pi] = wc.kappa;
-                    ctl.epsWallE[pi] = wc.E;
-                }
-            }
+            wallFunctionPatchCoeffs(fvp, sFD, eps, secondName, ctl.keCoeffs, ctl.epsWallCmu, ctl.epsWallKappa, ctl.epsWallE,
+                                    ctl.omegaWallBeta1);
             // each patch's epsilon (omega) condition's blender and lowReCorrection, per patch (fillWallBlend): the factory
             // resolved the blender (resolveWallBlender)
             ctl.turbWallOmega = (secondName == "omega");

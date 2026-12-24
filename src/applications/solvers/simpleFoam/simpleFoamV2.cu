@@ -1593,6 +1593,7 @@ int runSimpleFoamV2(const std::string& caseDir)
         refuseFrozenExpressionBC(kFd, firstField, "simpleFoamV2");
         refuseUnmaintainedTurbulentInlets(kFd, firstField);
         kF   = buildField<scalar>(kFd, fvp, nC);
+        std::vector<scalar> wallCmu, wallKappa, wallE, wallBeta1;   // each wall function patch's own, for the wall data
         if (!saModel)
         {
             const FieldData<scalar> eFd = readField<scalar>(caseDir + "/" + startTime + "/" + secondField);
@@ -1600,6 +1601,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             refuseFrozenExpressionBC(eFd, secondField, "simpleFoamV2");
             refuseUnmaintainedTurbulentInlets(eFd, secondField);
             epsF = buildField<scalar>(eFd, fvp, nC);
+            wallFunctionPatchCoeffs(fvp, eFd, epsF, secondField, keCoeffs, wallCmu, wallKappa, wallE, wallBeta1);
         }
         const FieldData<scalar> nutFd = readField<scalar>(caseDir + "/" + startTime + "/nut");
         refuseFrozenPerStepBC(nutFd, "nut", "simpleFoamV2", false);
@@ -1715,6 +1717,18 @@ int runSimpleFoamV2(const std::string& caseDir)
         std::vector<std::vector<vector>> wallU(fvp.size());
         for (std::size_t pi = 0; pi < fvp.size(); ++pi) wallU[pi] = f.U.boundary[pi]->value();
         wall = buildDeviceWallData(m, g, fvp, wallU);
+        // the walls' own coefficients, as the default path fills them; without, the omega wall function took the model's
+        // beta1 (omegaWallFunctionFvPatchScalarField.C:222, :408). CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL=1: without
+        if (std::getenv("BRAE_CONTROL_V2_WALL_COEFFS_MODEL"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_V2_WALL_COEFFS_MODEL INJECTED: the wall functions take the model's Cmu, kappa, "
+                        "E and beta1, not their patch's; this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+        else
+        {
+            fillEpsilonWallCoeffs(wall, fvp, {}, wallCmu, wallKappa, wallE, wallBeta1);
+        }
 
         if (sstModel)
         {

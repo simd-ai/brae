@@ -339,6 +339,17 @@ def b_model_wall_coeffs(model, second):
     return b
 
 
+def b_model_beta1(fx, base):
+    """kOmegaSSTCoeffs' beta1 0.09, the walls' omegaWallFunction at their own beta1, default 0.075: omegaVis = 6 nuw/(beta1
+    y^2) takes the patch's (omegaWallFunctionFvPatchScalarField.C:222, :408), the model's reaches the omega equation alone.
+    On the viscous fixture (the module's docstring) so that omegaVis carries weight. Wrong: beta1 0.09 on every wall too,
+    what a port runs that hands the walls the model's beta1"""
+    constant = rows_wfvar.viscous(fx)
+    constant['turbulenceProperties'] = turbulence_properties('kOmegaSST', 'kOmegaSSTCoeffs { beta1 0.09; }')
+    w = on_walls(fx, 'omega', 'type omegaWallFunction; beta1 0.09; value uniform 1;')
+    return [rows.arm('model_beta1', 'omega', rows.walls(fx)[0], [], w)], {'constant': constant}
+
+
 # each key alone against RAS{} without it (local serial OpenFOAM v2412, simpleFoam, 2026-12-18): kEpsilon Cmu 1.111e-01,
 # C1 1.455e-03, C2 2.849e-02, sigmak 1.015e-02, sigmaEps 1.275e-02; realizableKE A0 1.092e-01, C2 3.963e-02, sigmak
 # 1.054e-02, sigmaEps 1.780e-02; RNGkEpsilon Cmu 6.509e-02, C1 3.928e-04, C2 8.278e-03, sigmak 1.321e-02, sigmaEps
@@ -477,6 +488,7 @@ TYPES = {
     'compressible::alphatJayatillekeWallFunction-coeffs': ('ras', b_alphat_jayatilleke_coeffs,
                                                            'rhoSimpleFoam rhoCentralFoam', False),
     'kOmegaSSTCoeffs-wallKappaE': ('ras', b_model_wall_coeffs('kOmegaSST', 'omega'), ALL, False),
+    'kOmegaSSTCoeffs-wallBeta1': ('ras', b_model_beta1, LEGACY, False),
     'kEpsilonCoeffs-wallKappaE': ('ke', b_model_wall_coeffs('kEpsilon', 'epsilon'), KE, False),
     'realizableKECoeffs-wallKappaE': ('ke', b_model_wall_coeffs('realizableKE', 'epsilon'), RKE, False),
     'RNGkEpsilonCoeffs-wallKappaE': ('ke', b_model_wall_coeffs('RNGkEpsilon', 'epsilon'), RNG, False),
