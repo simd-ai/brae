@@ -13766,15 +13766,15 @@ std::unique_ptr<fvPatchField<T>> makePatchFieldImpl(const FvPatch& p, const Patc
         scalar zr = c.x*zh.x + c.y*zh.y + c.z*zh.z - groundMin - d.ablD;
         if (clampCtl && zr < 0) zr = 0;
         const scalar h = zr + d.ablZ0;
-        // at or below d - z0 the profile's log((z - d + z0)/z0) has no value. CONTROL
-        // BRAE_CONTROL_ABL_HEIGHT_UNREFUSED=1: runs on there
+        // at or below d - z0 OpenFOAM's U, k and epsilon are NaN (the log of h <= 0) and its omega is negative, which
+        // brae's nut does not follow. CONTROL BRAE_CONTROL_ABL_HEIGHT_UNREFUSED=1: runs on there
         static const bool unrefusedCtl = std::getenv("BRAE_CONTROL_ABL_HEIGHT_UNREFUSED") != nullptr;
         if (h <= 0 && !unrefusedCtl)
         {
             throw std::runtime_error("brae: " + d.type + " on patch '" + p.name + "': face " + std::to_string(i)
                                      + " lies at or below d - z0 (z - d + z0 = " + std::to_string(h) + "), where "
-                                     "OpenFOAM's profile takes the log of a non-positive number (atmBoundaryLayer.C:"
-                                     "223-265). Refused.");
+                                     "OpenFOAM's profile takes the log of a non-positive number for U, k and epsilon "
+                                     "and gives a negative omega (atmBoundaryLayer.C:218-265). Refused.");
         }
         if (h <= 0)
         {
