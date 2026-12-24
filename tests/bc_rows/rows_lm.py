@@ -48,7 +48,7 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
                       fvc::grad(U) under that scheme (kOmegaSSTLM.C:517). Wrong: grad(U) unlimited
   kOmegaSSTLM-limitedScalarGrad  (simpleFoam) ReThetat and gammaInt from a start with extrema inside the channel, their
                       gradients cellLimited: limitedLinear 1's limiter takes grad(ReThetat) and grad(gammaInt)
-                      (LimitedScheme.C:54), named, by a quoted pattern or by `default`, and grad(gammaInt) alone at 0.5;
+                      (LimitedScheme.C:54), named, by a quoted pattern or by `default`, and each alone at 0.9;
                       linearUpwind takes the gradient it names (linearUpwind.C:70-82). Wrong: those gradients unlimited.
                       3 steps
   kOmegaSSTLM-limitedScalarGradSkew  the same start on the sheared channel, upwind, grad(ReThetat) and grad(gammaInt)
@@ -339,8 +339,11 @@ def b_limited_scalar_grad(fx, base):
                             'default Gauss linear;'),
             scalar_grad_arm(fx, 'default', LIMITED_LINEAR, 'default cellLimited Gauss linear 1; ' + OTHERS,
                             'default Gauss linear; ' + OTHERS),
-            scalar_grad_arm(fx, 'gammaInt_half', LIMITED_LINEAR,
-                            'default Gauss linear; grad(gammaInt) cellLimited Gauss linear 0.5;', 'default Gauss linear;'),
+            # each alone at 0.9: at 0.5 the widened range clips no face of this start, OpenFOAM's fields identical
+            scalar_grad_arm(fx, 'ReThetat_09', LIMITED_LINEAR,
+                            'default Gauss linear; grad(ReThetat) cellLimited Gauss linear 0.9;', 'default Gauss linear;'),
+            scalar_grad_arm(fx, 'gammaInt_09', LIMITED_LINEAR,
+                            'default Gauss linear; grad(gammaInt) cellLimited Gauss linear 0.9;', 'default Gauss linear;'),
             scalar_grad_arm(fx, 'linearUpwind', LINEAR_UPWIND, 'default Gauss linear; limitedLM cellLimited Gauss linear 1;',
                             'default Gauss linear; limitedLM Gauss linear;')]
 
