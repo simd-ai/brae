@@ -4620,6 +4620,33 @@ SimplecSnGrad simplecSnGrad(
                             std::fflush(stdout);
                         }
                     }
+                    // CONTROL BRAE_CONTROL_LM_SOLVE_KE=1: both on k's and omega's merged rule and omega's solver, unrefused
+                    static const bool lmSolveKE = std::getenv("BRAE_CONTROL_LM_SOLVE_KE") != nullptr;
+                    if (lmSolveKE)
+                    {
+                        static bool said = false;
+                        if (!said)
+                        {
+                            said = true;
+                            std::printf("CONTROL BRAE_CONTROL_LM_SOLVE_KE INJECTED: ReThetat and gammaInt are solved on k's and "
+                                        "omega's rule; this run's numbers are deliberately wrong\n");
+                            std::fflush(stdout);
+                        }
+                    }
+                    ScalarSolveSettings lmSolve[2];
+                    const DeviceSimpleControls::TransitionSolve* lmEntry[2] = {
+                        ctl_.finalIter ? &ctl_.reThetatSolveFinal : &ctl_.reThetatSolve,
+                        ctl_.finalIter ? &ctl_.gammaIntSolveFinal : &ctl_.gammaIntSolve};
+                    for (int q = 0; q < 2; ++q)
+                    {
+                        const DeviceSimpleControls::TransitionSolve& t = *lmEntry[q];
+                        if (!lmSolveKE && !t.refused.empty())
+                        {
+                            throw std::runtime_error("brae: kOmegaSSTLM: " + t.refused + "; refused rather than solved otherwise");
+                        }
+                        lmSolve[q] = ScalarSolveSettings{ScalarStopRule{t.tol, t.relTol, t.maxIter, t.minIter}, t.gs,
+                                                         t.gsSymmetric, t.nSweeps};
+                    }
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
                                              ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu,
                                              lmRelaxOmega ? ctl_.epsRelax() : ctl_.reThetatRelaxEqn(),
@@ -4633,7 +4660,12 @@ SimplecSnGrad simplecSnGrad(
                                              ctl_.lmSchemeRead && ctl_.limitedLM, ctl_.lmSchemeRead && ctl_.luLM, ctl_.gsKESym,
                                              lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on the two transition scalars
                                              ctl_.gradULeastSq,           // grad(U)'s base scheme
-                                             nutBndAll_.size() ? &nutBndAll_ : nullptr);
+                                             nutBndAll_.size() ? &nutBndAll_ : nullptr,
+                                             lmSolveKE ? nullptr : &lmSolve[0], lmSolveKE ? nullptr : &lmSolve[1],
+                                             ctl_.gradULimitK,
+                                             // grad(ReThetat), grad(gammaInt) and their linearUpwind's, each its own entry
+                                             ctl_.gradReThetatLimitK, ctl_.gradGammaIntLimitK,
+                                             ctl_.gradReThetatLULimitK, ctl_.gradGammaIntLULimitK);
                 }
             }
             else

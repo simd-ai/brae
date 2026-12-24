@@ -430,8 +430,8 @@ inline std::vector<Capability> capabilities()
                     "OF-mirror arms compute it"));
     // kOmegaSSTLM's transition scalars: simpleFoam reads their entries (transitionScalarScheme), pimpleFoam does not
     v.push_back(cap("div scheme", "ReThetat|gammaInt upwind, limitedLinear 1, linearUpwind", "implemented", "simpleFoam",
-                    "1 GPU", "kOmegaSSTLM: one scheme for the two, linearUpwind on an unlimited Gauss linear gradient; "
-                    "anything else refused by name at start-up"));
+                    "1 GPU", "kOmegaSSTLM: one scheme for the two, linearUpwind on a Gauss linear gradient, cellLimited "
+                    "or not; anything else refused by name at start-up"));
     v.push_back(cap("div scheme", "ReThetat|gammaInt", "refused", "pimpleFoam", "1 GPU",
                     "kOmegaSSTLM: both run `Gauss upwind`, `bounded` as div(phi,U) says; any other entry is refused at start-up"));
     // snGrad / laplacian: readSnGrad's four
@@ -462,7 +462,8 @@ inline std::vector<Capability> capabilities()
     v.push_back(cap("grad scheme", "any other base or limiter (cellMDLimited, faceLimited, faceMDLimited, Gauss pointLinear, ...)",
                     "refused", legacy3, "1 GPU",
                     "by name at start-up on grad(p), grad(U), grad(pcorr), the gradient div(phi,U)'s linearUpwind or LUST "
-                    "names, the turbulence fields' gradients and the gradient each turbulence field's linearUpwind names"));
+                    "names, the turbulence fields' gradients (kOmegaSSTLM's ReThetat and gammaInt included) and the "
+                    "gradient each turbulence field's linearUpwind names"));
     // mesh and parallel
     v.push_back(cap("mesh", "polyMesh ascii / binary / gzip", "implemented", "all", "1 GPU", "cellZones ascii and binary"));
     v.push_back(cap("mesh", "cyclic, cyclicAMI", "implemented", "all", "1 GPU", "simpleFoamV2 refuses coupled patches"));

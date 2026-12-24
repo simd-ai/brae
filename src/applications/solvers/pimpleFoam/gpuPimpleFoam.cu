@@ -322,6 +322,14 @@ try
                                              "div(phi,gammaInt); simpleFoam honours the other schemes on them.");
                 }
             }
+            // ...and grad(ReThetat), grad(gammaInt), which the corrected laplacian takes (transitionFieldGradRefused)
+            const std::string gradWhy = transitionFieldGradRefused(caseDir, /*limited*/false, ctl);
+            if (!gradWhy.empty())
+            {
+                throw std::runtime_error("brae: pimpleFoam: kOmegaSSTLM: fvSchemes gradSchemes: " + gradWhy + ". This driver "
+                                         "takes them as Gauss linear, optionally cellLimited <k> (minmod), and computes "
+                                         "nothing else; refused rather than run another gradient under the case's name.");
+            }
         }
     }
 

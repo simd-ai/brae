@@ -51,6 +51,17 @@ struct DeviceSimpleControls
     scalar relaxReThetat = 0.7, relaxReThetatFinal = 0.7, relaxGammaInt = 0.7, relaxGammaIntFinal = 0.7;
     bool relaxEquationReThetat = true, relaxEquationReThetatFinal = true;
     bool relaxEquationGammaInt = true, relaxEquationGammaIntFinal = true;
+    // ...each solved on its own fvSolution entry, the Final one in PIMPLE's final iteration (kOmegaSSTLM.C:546, :583;
+    // fvMatrix.C:1536-1541). `refused` says why this driver cannot solve on the entry as written; empty when it can.
+    struct TransitionSolve
+    {
+        scalar tol = 1e-6, relTol = 0.0;
+        int maxIter = 1000, minIter = 0;
+        bool gs = false, gsSymmetric = true;
+        int nSweeps = 1;
+        std::string refused;
+    };
+    TransitionSolve reThetatSolve, reThetatSolveFinal, gammaIntSolve, gammaIntSolveFinal;
     vector bodyForce{0, 0, 0};                     // constant momentum source (drives periodic/cyclic channels). +V*g.
     // lduMatrix::defaultTolerance is 1e-6 for every field (lduMatrix.C:45, read at lduMatrixSolver.C:199);
     // these were 1e-8 / 1e-7 / 1e-8, which a driver bypassing the reader would have run in silence.
@@ -119,7 +130,7 @@ struct DeviceSimpleControls
     // minIter -- which the device closures took until 2026-10-22: with k staged at 1e-13 beside omega at
     // 1e-15, k ran to its sweep cap at every solve on motorBike. They stay for the callers that still carry
     // one rule for the pair or take the pair's for a field of their own: the rho mirror drivers' host
-    // closures, kOmegaSSTLM's transition scalars, Maxwell's sigma, a scalarTransport object's relTol.
+    // closures, Maxwell's sigma, a scalarTransport object's relTol.
     scalar tolK = 1e-6, relTolK = 0.0, tolKFinal = 1e-6, relTolKFinal = 0.0;
     int    maxIterK = 1000, minIterK = 0, maxIterKFinal = 1000, minIterKFinal = 0;
     scalar tolEps = 1e-6, relTolEps = 0.0, tolEpsFinal = 1e-6, relTolEpsFinal = 0.0;
@@ -387,6 +398,10 @@ struct DeviceSimpleControls
     bool   boundedLM = false;
     bool   limitedLM = false;
     bool   luLM = false;
+    // ...and their gradients' cellLimited coefficients, 0 unlimited: grad(ReThetat) and grad(gammaInt), each its own entry
+    // (transitionFieldGradRefused), and the gradient each one's linearUpwind names (transitionScalarScheme)
+    scalar gradReThetatLimitK = 0.0, gradGammaIntLimitK = 0.0;
+    scalar gradReThetatLULimitK = 0.0, gradGammaIntLULimitK = 0.0;
     // "the case ASKED for smoothSolver + a GaussSeidel smoother", read from fvSolution
     // solvers.{k|nuTilda} / {epsilon|omega} / U. For `symGaussSeidel` brae now runs OpenFOAM's own
     // sweep (device_sym_gauss_seidel.cuh level-schedules symGaussSeidelSmoother.C without changing an

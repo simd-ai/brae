@@ -828,6 +828,59 @@ inline void readLinearSolverControls(
                 ctl.diluKE = kc.dilu || sc.dilu;
                 ctl.polyDegKE = ctl.diluKE ? 1 : std::max(kc.polyDeg, sc.polyDeg);
             }
+            // kOmegaSSTLM's two scalars, each on the entry fvMatrix::solve() looks up (solution.C:474-478, mandatory),
+            // with lduMatrix::solver's defaults (lduMatrixSolver.C:193-207); its `norm` (:203) is not read
+            auto transition = [&](const std::string& f, DeviceSimpleControls::TransitionSolve& t)
+            {
+                t = DeviceSimpleControls::TransitionSolve{};
+                const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
+                if (!s)
+                {
+                    t.refused = "Entry '" + f + "' not found in dictionary system/fvSolution/solvers, where OpenFOAM "
+                                "looks up the entry it solves this field on (solution.C:474-478)";
+                    return;
+                }
+                t.tol = solverTol(f, kOpenFoamDefaultTolerance);
+                t.relTol = solverRelTol(f);
+                t.maxIter = solverMaxIter(f, 1000);
+                t.minIter = solverMinIter(f, 0);
+                t.gs = useSymGS(f) && runsAs.smoothSolverOnTurbulence;
+                t.gsSymmetric = gsIsSymmetric(f);
+                const std::string solver = s->wordOr("solver", "");
+                const std::string prec = s->wordOr("preconditioner", "");
+                // the Krylov path's preconditioner is k's and omega's (turbPrecon), DILU or the diagonal
+                const bool krylov = solver == "PBiCGStab" && prec == (ctl.diluKE ? "DILU" : "diagonal");
+                if (t.gs)
+                {
+                    t.nSweeps = s->found("nSweeps") ? static_cast<int>(s->scalarOr("nSweeps", 1)) : 1;
+                    if (t.nSweeps < 1)
+                        t.refused = "solvers/" + f + " nSweeps " + std::to_string(t.nSweeps) + ": this driver's smoothSolver "
+                                    "evaluates the residual between sweeps; OpenFOAM's fixed-count or endless branch "
+                                    "(smoothSolver.C:95-119, :202-209) is not run here";
+                }
+                else if (solver.empty())
+                {
+                    t.refused = "Entry 'solver' not found in dictionary system/fvSolution/solvers/" + f + ", which "
+                                "lduMatrix::solver::New reads (lduMatrixSolver.C:148)";
+                }
+                else if (!krylov)
+                {
+                    const std::string smoother = s->wordOr("smoother", "");
+                    t.refused = "solvers/" + f + " asks `solver " + solver
+                              + (smoother.empty() ? std::string() : "; smoother " + smoother)
+                              + (prec.empty() ? std::string() : "; preconditioner " + prec)
+                              + "`; this driver solves it with smoothSolver and a GaussSeidel-family smoother, or with "
+                                "PBiCGStab preconditioned as k and " + secondName + " are ("
+                              + (ctl.diluKE ? "DILU" : "diagonal") + ")";
+                }
+            };
+            if (ctl.lm)
+            {
+                transition("ReThetat", ctl.reThetatSolve);
+                transition("ReThetatFinal", ctl.reThetatSolveFinal);
+                transition("gammaInt", ctl.gammaIntSolve);
+                transition("gammaIntFinal", ctl.gammaIntSolveFinal);
+            }
         }
     }
 

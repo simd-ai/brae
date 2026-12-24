@@ -734,8 +734,8 @@ inline DeviceDriverLeastSquares deviceDriverLeastSquares(
             d.fields = {"k", ctl.sst ? "omega" : "epsilon"};
         }
     }
-    // grad(U) where no limiter follows it: the LES models' nut, kOmegaSSTLM's transition terms, the generalized-
-    // Newtonian strain rate
+    // grad(U) where no limiter follows it (the LES models' nut, the generalized-Newtonian strain rate), and kOmegaSSTLM's
+    // transition terms, whose cellLimited least-squares grad(U) no gate has run
     if (ctl.les || ctl.lm || ctl.gnPowerLaw)
     {
         d.unlimited.push_back("grad(U)");
@@ -812,6 +812,56 @@ inline std::string deviceDriverGaussUncomputed(
         return "this driver applies no limiter to that gradient";
     }
     return "";
+}
+
+// CONTROL BRAE_CONTROL_LM_SCALAR_GRAD_UNLIMITED=1: kOmegaSSTLM's ReThetat and gammaInt take every gradient as Gauss linear,
+// unlimited and unrefused, whatever grad(ReThetat), grad(gammaInt) and their linearUpwind's named entries say
+inline bool transitionGradUnlimited()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_LM_SCALAR_GRAD_UNLIMITED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_LM_SCALAR_GRAD_UNLIMITED INJECTED: kOmegaSSTLM's ReThetat and gammaInt take their "
+                    "gradients unlimited; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
+// grad(ReThetat) and grad(gammaInt) where the equations take them (LimitedScheme.C:54, correctedSnGrad.C:52-56): sets
+// their cellLimited coefficients in ctl, returns "" or why one cannot be computed. `limited`: they run limitedLinear.
+inline std::string transitionFieldGradRefused(
+    const std::string& caseDir,
+    bool limited,
+    DeviceSimpleControls& ctl)
+{
+    ctl.gradReThetatLimitK = 0.0;
+    ctl.gradGammaIntLimitK = 0.0;
+    if (transitionGradUnlimited() || !(limited || ctl.nonOrth))
+    {
+        return "";
+    }
+    const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
+    std::string why;
+    for (const std::string f : {"ReThetat", "gammaInt"})
+    {
+        const std::string name = "grad(" + f + ")";
+        const std::string val = resolveGradSchemeEntry(grads, name);
+        const std::string bad = val.empty() ? "no entry and no `default`, where OpenFOAM's lookup stops"
+                                            : deviceDriverGaussUncomputed(val, false);
+        if (!bad.empty())
+        {
+            why += (why.empty() ? "" : "; ") + name + " resolves to `" + val + "` (" + bad + ")";
+            continue;
+        }
+        FieldGradScheme fg;
+        fg.raw = val;
+        classifyGradScheme(fg);
+        (f == "ReThetat" ? ctl.gradReThetatLimitK : ctl.gradGammaIntLimitK) = fg.cellLimitK;
+    }
+    return why;
 }
 
 // Why DeviceSimpleSolver's momentum convection is not the scheme div(phi,U) resolves to, or "" when it is. OpenFOAM's

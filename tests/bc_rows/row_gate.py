@@ -29,8 +29,10 @@ EVERY ARM ASSERTS, in this order:
 
 A REFUSAL ARM (`refused`, a regex) asserts instead that brae stops at start-up and its log names the setting: a setting
 brae does not honour, which it must not run on without. Only brae runs, on the case as OpenFOAM meshed it; the row's doc
-carries OpenFOAM's measured response to the setting. An arm's `boundary_edit` (a function of the boundary file's text)
-edits the mesh's boundary file after meshing, for an entry the mesher's write leaves out.
+carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex) makes it a refusal
+arm when the gate runs with that variable at 1, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
+`boundary_edit` (a function of the boundary file's text) edits the mesh's boundary file after meshing, for an entry the
+mesher's write leaves out.
 
 THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
 (default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
@@ -316,11 +318,15 @@ def main():
         print('   wrong form: %s' % show(arm['wrong']))
         A = os.path.join(W, tag)
         os.makedirs(A, exist_ok=True)
-        if arm.get('refused'):
+        refused = arm.get('refused')
+        under = arm.get('refused_under')
+        if under and os.environ.get(under[0]) == '1':
+            refused = under[1]
+        if refused:
             # A REFUSAL ARM (`refused`, a regex on brae's log): a setting brae does not honour, which it must refuse at
             # start-up by name rather than run on without it. OpenFOAM's runs, with it and without, are on record in the
             # row's doc; here only brae runs, on the case as OpenFOAM meshed it
-            print('   refused: brae must stop and its log match /%s/' % arm['refused'])
+            print('   refused: brae must stop and its log match /%s/' % refused)
             if premise_only:
                 continue
             ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
@@ -329,7 +335,7 @@ def main():
                 continue
             ran = brae(ours, tag + ' brae')
             text = open(os.path.join(ours, 'brae.log'), errors='replace').read()
-            hit = re.search(arm['refused'], text)
+            hit = re.search(refused, text)
             said = hit.group(0)[:300] if hit else ('brae ran to step %d' % steps if ran else 'brae stopped without it')
             say('%s: REFUSAL brae stops and names it' % tag, not ran and hit is not None, said)
             continue
