@@ -1968,13 +1968,18 @@ int runSimpleFoamV2(const std::string& caseDir)
             // SECOND, so k and omega always advance on the PREVIOUS iteration's gammaIntEff. Reversing
             // these two lines is a different (more implicit) scheme.
             if (lmModel)
+            {
+                // nut's patch values as correctNut leaves them, for the transition diffusivities (kOmegaSSTLM.C:538, :574)
+                refreshBoundaryNut();
                 deviceKOmegaSSTLMCorrect(dm, dbU, dbReThetat, dbGammaInt, gf.Ux, gf.Uy, gf.Uz,
                                          dK, dEps, dNut, dY, dReThetat, dGammaInt, dGammaIntEff,
                                          gf.phiInt, gf.phiBnd, nu, relaxEps, relaxEps, tolKE, relTolKE,
                                          /*keCheckEvery*/1, boundedEps, nonOrthLaplacian, gsKE,
                                          /*ami*/nullptr, /*cyc*/nullptr, /*reDdt*/{}, /*giDdt*/{},
                                          limitedEps, linearUpwindEps, gsKESym,
-                                         closureLapLimit);   // `limited corrected <psi>` on ReThetat and gammaInt
+                                         closureLapLimit,   // `limited corrected <psi>` on ReThetat and gammaInt
+                                         /*gradULeastSq*/false, &nb);
+            }
             }
             else
             deviceKEpsilonCorrect(dm, wall, dbEps, dbK, dbU, gf.Ux, gf.Uy, gf.Uz,
@@ -2042,7 +2047,11 @@ int runSimpleFoamV2(const std::string& caseDir)
             // nuEff for the NEXT iteration: nu + nut, with the boundary value from the wall function --
             // NOT the owner cell's. That distinction is the defect that once made boundary viscosity
             // 2000x too small; deviceBoundaryNut is what applies the wall function per face.
-            refreshBoundaryNut();
+            // kOmegaSSTLM made it before its transition solve, and nothing since has moved nut, k or U
+            if (!lmModel)
+            {
+                refreshBoundaryNut();
+            }
 
             // nuEff = nu + nut on the DEVICE, where nut already lives. This used to pull nut and its
             // boundary to the host, add nu in a CPU loop, interpolate to the faces on the host and
