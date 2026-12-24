@@ -1478,9 +1478,8 @@ int main(int argc, char** argv)
                 {
                     kSolv = "Jacobi-BiCGStab";
                 }
-                // ReThetat and gammaInt solve on their own entries (DeviceSimpleControls::TransitionSolve), Krylov ones
-                // preconditioned as k is, a sweep in colour order under the colour rule; under BRAE_CONTROL_LM_SOLVE_KE
-                // on omega's rule
+                // ReThetat and gammaInt on their own entries (TransitionSolve), Krylov ones preconditioned as k is, a
+                // sweep in colour order under the colour rule; under BRAE_CONTROL_LM_SOLVE_KE on omega's rule
                 static const bool lmSolveKE = std::getenv("BRAE_CONTROL_LM_SOLVE_KE") != nullptr;
                 auto transitionSolv = [&](const DeviceSimpleControls::TransitionSolve& t) -> const char*
                 {

@@ -830,9 +830,8 @@ inline bool transitionGradUnlimited()
     return on;
 }
 
-// grad(ReThetat) and grad(gammaInt), each its own entry (resolveGradSchemeEntry), where the two equations take them:
-// limitedLinear's limiter (LimitedScheme.C:54) and the corrected laplacian (correctedSnGrad.C:52-56). Sets their cellLimited
-// coefficients in ctl; returns "" or why the driver cannot compute one. `limited`: the two run limitedLinear.
+// grad(ReThetat) and grad(gammaInt) where the equations take them (LimitedScheme.C:54, correctedSnGrad.C:52-56): sets
+// their cellLimited coefficients in ctl, returns "" or why one cannot be computed. `limited`: they run limitedLinear.
 inline std::string transitionFieldGradRefused(
     const std::string& caseDir,
     bool limited,
