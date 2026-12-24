@@ -829,7 +829,7 @@ inline void readLinearSolverControls(
                 ctl.polyDegKE = ctl.diluKE ? 1 : std::max(kc.polyDeg, sc.polyDeg);
             }
             // kOmegaSSTLM's two scalars, each on the entry fvMatrix::solve() looks up (solution.C:474-478, mandatory),
-            // with lduMatrix::solver's defaults (lduMatrixSolver.C:193-207)
+            // with lduMatrix::solver's defaults (lduMatrixSolver.C:193-207); its `norm` (:203) is not read
             auto transition = [&](const std::string& f, DeviceSimpleControls::TransitionSolve& t)
             {
                 t = DeviceSimpleControls::TransitionSolve{};
@@ -860,7 +860,8 @@ inline void readLinearSolverControls(
                 }
                 else if (solver.empty())
                 {
-                    t.refused = "the solvers entry that matches '" + f + "' names no `solver` (lduMatrixSolver.C:148)";
+                    t.refused = "Entry 'solver' not found in dictionary system/fvSolution/solvers/" + f + ", which "
+                                "lduMatrix::solver::New reads (lduMatrixSolver.C:148)";
                 }
                 else if (!krylov)
                 {

@@ -398,6 +398,10 @@ struct DeviceSimpleControls
     bool   boundedLM = false;
     bool   limitedLM = false;
     bool   luLM = false;
+    // ...and their gradients' cellLimited coefficients, 0 unlimited: grad(ReThetat) and grad(gammaInt), each its own entry
+    // (transitionFieldGradRefused), and the gradient each one's linearUpwind names (transitionScalarScheme)
+    scalar gradReThetatLimitK = 0.0, gradGammaIntLimitK = 0.0;
+    scalar gradReThetatLULimitK = 0.0, gradGammaIntLULimitK = 0.0;
     // "the case ASKED for smoothSolver + a GaussSeidel smoother", read from fvSolution
     // solvers.{k|nuTilda} / {epsilon|omega} / U. For `symGaussSeidel` brae now runs OpenFOAM's own
     // sweep (device_sym_gauss_seidel.cuh level-schedules symGaussSeidelSmoother.C without changing an

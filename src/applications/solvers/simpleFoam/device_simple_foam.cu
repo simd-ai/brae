@@ -4662,7 +4662,10 @@ SimplecSnGrad simplecSnGrad(
                                              ctl_.gradULeastSq,           // grad(U)'s base scheme
                                              nutBndAll_.size() ? &nutBndAll_ : nullptr,
                                              lmSolveKE ? nullptr : &lmSolve[0], lmSolveKE ? nullptr : &lmSolve[1],
-                                             ctl_.gradULimitK);
+                                             ctl_.gradULimitK,
+                                             // grad(ReThetat), grad(gammaInt) and their linearUpwind's, each its own entry
+                                             ctl_.gradReThetatLimitK, ctl_.gradGammaIntLimitK,
+                                             ctl_.gradReThetatLULimitK, ctl_.gradGammaIntLULimitK);
                 }
             }
             else

@@ -2081,7 +2081,11 @@ void deviceKOmegaSSTLMCorrect(
     const DeviceBuffer<scalar>* nutBnd,
     const ScalarSolveSettings* reThetatSolve,
     const ScalarSolveSettings* gammaIntSolve,
-    scalar gradULimitK)
+    scalar gradULimitK,
+    scalar reThetatGradLimitK,
+    scalar gammaIntGradLimitK,
+    scalar reThetatLULimitK,
+    scalar gammaIntLULimitK)
 {
     const int nC = dm.nCells;
     // a caller that hands no entry: the pair's tolerance and relTol, capped at kUnreadEntryMaxIter. The colour rule
@@ -2148,11 +2152,11 @@ void deviceKOmegaSSTLMCorrect(
     deviceSolveScalarTransport(dm, dbReThetat, ReThetat, "ReThetat", DRe, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
                                relaxReThetat, reS.stop, keCheckEvery, reS.gs,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spR.data(), suR.data(), diag.data(), src.data()); },
-                               nullptr, nullptr, ami, cyc, reDdt, DReB.size() ? &DReB : nullptr, /*gradLimitK*/0.0,
+                               nullptr, nullptr, ami, cyc, reDdt, DReB.size() ? &DReB : nullptr, reThetatLULimitK,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, reS.nSweeps, reS.gsSymmetric,
-                               /*boundFloor*/scalar(0.0), /*fieldGradLimitK*/0.0, /*storedBnd*/nullptr, lapLimit);
+                               /*boundFloor*/scalar(0.0), reThetatGradLimitK, /*storedBnd*/nullptr, lapLimit);
 
     // gammaInt: DgammaIntEff = nut+nu; reaction = Pgamma+Egamma - Sp(ce1*Pgamma+ce2*Egamma).
     DeviceBuffer<scalar> spG(nC), suG(nC);
@@ -2164,11 +2168,11 @@ void deviceKOmegaSSTLMCorrect(
     deviceSolveScalarTransport(dm, dbGammaInt, gammaInt, "gammaInt", DgI, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
                                relaxGammaInt, giS.stop, keCheckEvery, giS.gs,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spG.data(), suG.data(), diag.data(), src.data()); },
-                               nullptr, nullptr, ami, cyc, giDdt, DgIB.size() ? &DgIB : nullptr, /*gradLimitK*/0.0,
+                               nullptr, nullptr, ami, cyc, giDdt, DgIB.size() ? &DgIB : nullptr, gammaIntLULimitK,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
                                /*limGradZ*/nullptr, /*precon*/nullptr, giS.nSweeps, giS.gsSymmetric,
-                               /*boundFloor*/scalar(0.0), /*fieldGradLimitK*/0.0, /*storedBnd*/nullptr, lapLimit);
+                               /*boundFloor*/scalar(0.0), gammaIntGradLimitK, /*storedBnd*/nullptr, lapLimit);
     gammaIntEff.resize(nC);
     lmGammaEffKernel<<<nBlocks(nC), TPB>>>(nC, gradU.data(), Ux.data(), Uy.data(), Uz.data(), k.data(), omega.data(),
         y.data(), ReThetat.data(), gammaInt.data(), Fth.data(), nu, LM_SMALL, gammaIntEff.data());

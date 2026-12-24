@@ -814,6 +814,57 @@ inline std::string deviceDriverGaussUncomputed(
     return "";
 }
 
+// CONTROL BRAE_CONTROL_LM_SCALAR_GRAD_UNLIMITED=1: kOmegaSSTLM's ReThetat and gammaInt take every gradient as Gauss linear,
+// unlimited and unrefused, whatever grad(ReThetat), grad(gammaInt) and their linearUpwind's named entries say
+inline bool transitionGradUnlimited()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_LM_SCALAR_GRAD_UNLIMITED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_LM_SCALAR_GRAD_UNLIMITED INJECTED: kOmegaSSTLM's ReThetat and gammaInt take their "
+                    "gradients unlimited; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
+// grad(ReThetat) and grad(gammaInt), each its own entry (resolveGradSchemeEntry), where the two equations take them:
+// limitedLinear's limiter (LimitedScheme.C:54) and the corrected laplacian (correctedSnGrad.C:52-56). Sets their cellLimited
+// coefficients in ctl; returns "" or why the driver cannot compute one. `limited`: the two run limitedLinear.
+inline std::string transitionFieldGradRefused(
+    const std::string& caseDir,
+    bool limited,
+    DeviceSimpleControls& ctl)
+{
+    ctl.gradReThetatLimitK = 0.0;
+    ctl.gradGammaIntLimitK = 0.0;
+    if (transitionGradUnlimited() || !(limited || ctl.nonOrth))
+    {
+        return "";
+    }
+    const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
+    std::string why;
+    for (const std::string f : {"ReThetat", "gammaInt"})
+    {
+        const std::string name = "grad(" + f + ")";
+        const std::string val = resolveGradSchemeEntry(grads, name);
+        const std::string bad = val.empty() ? "no entry and no `default`, where OpenFOAM's lookup stops"
+                                            : deviceDriverGaussUncomputed(val, false);
+        if (!bad.empty())
+        {
+            why += (why.empty() ? "" : "; ") + name + " resolves to `" + val + "` (" + bad + ")";
+            continue;
+        }
+        FieldGradScheme fg;
+        fg.raw = val;
+        classifyGradScheme(fg);
+        (f == "ReThetat" ? ctl.gradReThetatLimitK : ctl.gradGammaIntLimitK) = fg.cellLimitK;
+    }
+    return why;
+}
+
 // Why DeviceSimpleSolver's momentum convection is not the scheme div(phi,U) resolves to, or "" when it is. OpenFOAM's
 // scalar `limitedLinear` on a vector is the NVDTVD limiter of magSqr(U) (limitedLinear.C:36, LimitedScheme.H:186-189);
 // no flag of parseFvSchemesControls selects it for this driver, so it ran as plain upwind under a warning that called it

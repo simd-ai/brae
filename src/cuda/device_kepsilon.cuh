@@ -1074,7 +1074,11 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               const ScalarSolveSettings* reThetatSolve = nullptr,
                               const ScalarSolveSettings* gammaIntSolve = nullptr,
                               // grad(U)'s cellLimited coefficient, which limits the model's fvc::grad(U); 0 is unlimited
-                              scalar gradULimitK = 0.0);
+                              scalar gradULimitK = 0.0,
+                              // grad(ReThetat)'s and grad(gammaInt)'s, for limitedLinear's limiter and the corrected
+                              // laplacian, then those of the gradients their linearUpwind names; 0 is unlimited
+                              scalar reThetatGradLimitK = 0.0, scalar gammaIntGradLimitK = 0.0,
+                              scalar reThetatLULimitK = 0.0, scalar gammaIntLULimitK = 0.0);
 
 // Spalart-Allmaras (one-equation): solve the nuTilda transport (div - laplacian(DnuTildaEff) + Sp(destruction) ==
 // production + Cb2 grad^2) via the shared scaffold, then nut = nuTilda*fv1. Mirrors SpalartAllmarasBase::correct()
