@@ -2313,7 +2313,7 @@ InterFields buildInterFields(const std::string&          caseDir,
                              fvc::flux(f.U, m, g, patches), &f.phiWasRead);
     // ...AND EVERY PATCH THAT DECIDES INFLOW FROM OUTFLOW BY IT LEARNS IT. See pushFluxToPatches.
     // U's only at the closing push: validate()'s grad(U) takes the constructor's valueFraction
-    // (atmBoundaryLayerInletVelocityFvPatchVectorField.C:69, inletOutletFvPatchField.C:78)
+    // (atmBoundaryLayerInletVelocityFvPatchVectorField.C:69, inletOutletFvPatchField.C:79)
     static const bool uToldEarly = std::getenv("BRAE_CONTROL_INTER_VALIDATE_U_TOLD") != nullptr;
     if (uToldEarly)
     {
