@@ -21,7 +21,9 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             its `}` stops OpenFOAM with "Unexpected '}' while reading dictionary entry" (entryIO.C:152-158)
   fvSchemes-include         the repeatedBlock arms' second block in system/fvSchemesExtra, #included at the end of the
                             file. Wrong: the first alone. inputMode: `#inputMode protect` in the included file, the
-                            protect arm's second block after the #include. Wrong: the included file empty
+                            protect arm's second block after the #include. Wrong: the included file empty. sincludeEtc:
+                            `#sincludeEtc` of a file the etc tree lacks, skipped (includeEtcEntry.C:66-80), before the
+                            second block. Wrong: the first alone
   fvSolution-repeatedBlock  a second relaxationFactors { equations { U 0.5; } } (pimpleFoam U 0.9, its first `".*" 0.8`),
                             merged into the first's equations: k and omega (rhoSimpleFoam e) keep ".*". Wrong: the second
                             alone. dimensioned: the same, and gasMixing/injectorPipe's `rhoMin rhoMin [1 -3 0 0 0 0 0] 0.5;`
@@ -32,7 +34,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   fvSolution-directiveRefused  `#ifeq 1 1 ... #endif` around a second relaxationFactors in fvSolution, and `#if 1 ... #endif`
                             around a second divSchemes in fvSchemes: directives OpenFOAM runs while it reads, which brae
                             does not, refused by name. OpenFOAM's foamDictionary -expand reads each as its true branch.
-                            Refused under BRAE_SIMPLEFOAM_V2 too
+                            Refused under BRAE_SIMPLEFOAM_V2 too. bareInclude: `#include fvSchemesExtra` unquoted, which
+                            OpenFOAM reads as the file name (includeEntry.C:146), refused by name
   fvSolution-unfollowedRefused  forms brae's reading of the file does not follow, refused by name. scopedRemove: a
                             second relaxationFactors { fields { p 0.3; } } and `#remove relaxationFactors/fields`, where
                             OpenFOAM's word ends at the `/` (wordI.H:66): it removes relaxationFactors and stops at the `/`
@@ -165,7 +168,9 @@ def b_include(fx, base):
     """the second block in an #included file. Wrong: the first alone"""
     s = schemes(fx)
     inc = '#include "fvSchemesExtra"\n'
-    arms = [system_arm('extra', 'U', {'fvSchemes': s + inc, 'fvSchemesExtra': second_block(fx)}, {'fvSchemes': s})]
+    arms = [system_arm('extra', 'U', {'fvSchemes': s + inc, 'fvSchemesExtra': second_block(fx)}, {'fvSchemes': s}),
+            system_arm('sincludeEtc', 'U', {'fvSchemes': s + '#sincludeEtc "caseDicts/noSuchFile"\n' + second_block(fx)},
+                       {'fvSchemes': s})]
     if fx['fluid'] != 'supersonic':
         key, lu, up = div_u(fx)
         first = upwind_first(fx) + inc + 'divSchemes { %s %s; }\n' % (key, lu)
@@ -212,7 +217,7 @@ def b_solution_mode(fx, base):
 
 
 def b_directive_refused(fx, base):
-    """#ifeq in fvSolution and #if in fvSchemes: refused by name"""
+    """#ifeq in fvSolution, #if and an unquoted #include in fvSchemes: refused by name"""
     key, lu, up = div_u(fx)
     a = rows.arm('ifeq', 'k', None, [], [])
     a['system'] = {'fvSolution': solution(fx) + '#ifeq 1 1\nrelaxationFactors { equations { U 0.5; } }\n#endif\n'}
@@ -222,7 +227,10 @@ def b_directive_refused(fx, base):
     b['system'] = {'fvSchemes': schemes(fx) + '#if 1\ndivSchemes { %s %s; }\n#endif\n' % (key, up)}
     b['refused'] = r'`#if` is a directive OpenFOAM runs while it reads'
     b['refused_under'] = ('BRAE_SIMPLEFOAM_V2', b['refused'])
-    return [a, b]
+    c = rows.arm('bareInclude', 'U', None, [], [])
+    c['system'] = {'fvSchemes': schemes(fx) + '#include fvSchemesExtra\n', 'fvSchemesExtra': second_block(fx)}
+    c['refused'] = r'`#include fvSchemesExtra`: brae expands an #include whose file name is quoted only'
+    return [a, b, c]
 
 
 def refusal_arm(name, system, refused):
