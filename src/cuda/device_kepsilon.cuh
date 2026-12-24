@@ -792,7 +792,7 @@ struct ScalarStopRule
 };
 // The cap every scalar transport solve took before each field's own maxIter was handed down, and minIter 0 beside
 // it. Still taken by the solves whose maxIter and minIter no driver hands down yet -- the energy, Maxwell's sigma, a
-// scalarTransport object, the V2 driver's pair and its kOmegaSSTLM ReThetat and gammaInt -- each a known gap:
+// scalarTransport object, the V2 driver's pair -- each a known gap:
 // OpenFOAM stops them at their own entry's maxIter, 1000 by default (lduMatrix.H:125).
 constexpr int kUnreadEntryMaxIter = 3000;
 // A scalar's solve as its own fvSolution entry gives it: the stop rule and, on the smoothSolver path, the smoother and

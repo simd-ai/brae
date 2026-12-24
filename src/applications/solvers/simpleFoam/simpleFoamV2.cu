@@ -475,6 +475,36 @@ bool switchOn(const FoamDict& d, const std::string& key, bool def)
     return def;
 }
 
+// kOmegaSSTLM's ReThetat or gammaInt on its own entry (kOmegaSSTLM.C:546, :583; solution.C:474-478), lduMatrix::solver's
+// defaults where it names none (lduMatrixSolver.C:193-207): "" or why this driver does not solve on the entry as written
+std::string v2TransitionSolve(const FoamDict* solvers, const std::string& f, bool diluKE, int polyDegKE,
+                              ScalarSolveSettings& out)
+{
+    const FoamDict* s = solvers ? solvers->subDict(f) : nullptr;
+    if (!s)
+        return "Entry '" + f + "' not found in dictionary system/fvSolution/solvers (solution.C:474-478)";
+    out.stop = ScalarStopRule{s->scalarOr("tolerance", 1e-6), s->scalarOr("relTol", 0.0),
+                              static_cast<int>(s->scalarOr("maxIter", 1000)), static_cast<int>(s->scalarOr("minIter", 0))};
+    const std::string solver = s->wordOr("solver", "");
+    const std::string smoother = s->wordOr("smoother", "");
+    const std::string prec = s->wordOr("preconditioner", "");
+    out.gs = solver == "smoothSolver" && (smoother == "symGaussSeidel" || smoother == "GaussSeidel");
+    out.gsSymmetric = smoother != "GaussSeidel";
+    out.nSweeps = out.gs ? static_cast<int>(s->scalarOr("nSweeps", 1)) : 1;
+    if (out.gs)
+        return out.nSweeps >= 1 ? "" : "solvers/" + f + " nSweeps " + std::to_string(out.nSweeps) + ": this driver's "
+                                      "smoothSolver evaluates the residual between sweeps (smoothSolver.C:95-119, :202-209)";
+    if (solver.empty())
+        return "Entry 'solver' not found in dictionary system/fvSolution/solvers/" + f + " (lduMatrixSolver.C:148)";
+    // the Krylov path takes k's preconditioner (turbPrecon, turbPolyDeg): DILU, or the diagonal where k's is Jacobi
+    const std::string runs = diluKE ? "DILU" : (polyDegKE == 1 ? "diagonal" : "");
+    if (solver == "PBiCGStab" && !runs.empty() && prec == runs)
+        return "";
+    return "solvers/" + f + " asks `solver " + solver + (smoother.empty() ? "" : "; smoother " + smoother)
+         + (prec.empty() ? "" : "; preconditioner " + prec) + "`; this driver solves it with smoothSolver and a "
+           "GaussSeidel-family smoother, or with PBiCGStab preconditioned as k is";
+}
+
 } // namespace
 
 
@@ -723,6 +753,46 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                                              gradField + "` resolves to " + std::to_string((double)kField) +
                                              "; the rebuilt turbulence transport applies grad(" + field +
                                              ")'s coefficient to both.");
+                    }
+                }
+            }
+            // kOmegaSSTLM's ReThetat and gammaInt go through div(phi,omega)'s scheme, limitedLinear at 1, on Gauss linear
+            // gradients with no limiter. CONTROL BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED=1: unchecked, as before
+            static const bool lmSchemesUnchecked = std::getenv("BRAE_CONTROL_V2_LM_SCHEMES_UNCHECKED") != nullptr;
+            if (model == "kOmegaSSTLM" && !lmSchemesUnchecked && !schemesText.empty())
+            {
+                const TurbDivScheme om = divTurbScheme(caseDir, "div(phi,omega)");
+                const bool corrected = laplacianScheme(caseDir).corrected;
+                const auto grads = fvSchemesStatements(caseDir, "gradSchemes");
+                for (const std::string f : {"ReThetat", "gammaInt"})
+                {
+                    const std::string key = "div(phi," + f + ")";
+                    const TurbDivScheme ts = divTurbScheme(caseDir, key);
+                    if (ts.scheme != om.scheme || ts.bounded != om.bounded
+                        || (ts.scheme == "limitedLinear" && ts.coeff != 1.0))
+                    {
+                        r.blockers.push_back("`" + key + "` is `" + (ts.bounded ? "bounded " : "") + ts.scheme
+                                             + "`; the rebuilt kOmegaSSTLM transports " + f + " with div(phi,omega)'s `"
+                                             + (om.bounded ? "bounded " : "") + om.scheme + "`, limitedLinear at 1.");
+                    }
+                    // grad(<f>) for limitedLinear's limiter and the corrected laplacian, and the one its linearUpwind names
+                    std::vector<std::pair<std::string, std::string>> taken;
+                    if (corrected || ts.scheme == "limitedLinear")
+                    {
+                        taken.emplace_back("grad(" + f + ")", "grad(" + f + ")");
+                    }
+                    if (ts.scheme == "linearUpwind")
+                    {
+                        taken.emplace_back(ts.gradName, "linearUpwind's gradient `" + ts.gradName + "`");
+                    }
+                    for (const auto& [g, said] : taken)
+                    {
+                        const std::string val = resolveGradSchemeEntry(grads, g);
+                        if (val.empty() || !deviceDriverGaussUncomputed(val, true).empty())
+                        {
+                            r.blockers.push_back("kOmegaSSTLM's " + f + ": " + said + " resolves to `" + val + "`; the "
+                                                 "rebuilt kOmegaSSTLM takes it as Gauss linear, unlimited.");
+                        }
                     }
                 }
             }
@@ -1101,6 +1171,10 @@ int runSimpleFoamV2(const std::string& caseDir)
     // outer loop, by which time they are set.
     scalar tolKE = 1e-10, relTolKE = 0.0;
     bool   gsKE  = false;
+    // kOmegaSSTLM's ReThetat and gammaInt, each on its own entry (v2TransitionSolve); null runs k's rule
+    ScalarSolveSettings v2ReThetatSolve{}, v2GammaIntSolve{};
+    const ScalarSolveSettings* v2ReThetatEntry = nullptr;
+    const ScalarSolveSettings* v2GammaIntEntry = nullptr;
     // div(phi,k) / div(phi,<second>): scheme, its coefficient as the device's twoByk, and `bounded`.
     bool   limitedK = false, limitedEps = false;
     bool   boundedK = false, boundedEps = false;
@@ -1980,8 +2054,7 @@ int runSimpleFoamV2(const std::string& caseDir)
                                          limitedEps, linearUpwindEps, gsKESym,
                                          closureLapLimit,   // `limited corrected <psi>` on ReThetat and gammaInt
                                          /*gradULeastSq*/false, &nb,
-                                         // known gap: both on k's entry, at kUnreadEntryMaxIter (kOmegaSSTLM.C:546, :583)
-                                         /*reThetatSolve*/nullptr, /*gammaIntSolve*/nullptr, gradUSchemeLimit);
+                                         v2ReThetatEntry, v2GammaIntEntry, gradUSchemeLimit);
             }
             }
             else
@@ -2183,6 +2256,26 @@ int runSimpleFoamV2(const std::string& caseDir)
                                            + std::to_string(polyDegKE)
                                            + " truncated Neumann series (the case names none)").c_str()
                                         : "diagonalPBiCGStab"));
+        }
+        // CONTROL BRAE_CONTROL_LM_SOLVE_KE=1: both on k's rule, at kUnreadEntryMaxIter, unrefused
+        if (lmModel && std::getenv("BRAE_CONTROL_LM_SOLVE_KE"))
+        {
+            std::printf("CONTROL BRAE_CONTROL_LM_SOLVE_KE INJECTED: ReThetat and gammaInt are solved on k's rule; this "
+                        "run's numbers are deliberately wrong\n");
+        }
+        else if (lmModel)
+        {
+            const char* names[2] = {"ReThetat", "gammaInt"};
+            ScalarSolveSettings* settings[2] = {&v2ReThetatSolve, &v2GammaIntSolve};
+            const ScalarSolveSettings** entries[2] = {&v2ReThetatEntry, &v2GammaIntEntry};
+            for (int q = 0; q < 2; ++q)
+            {
+                const std::string why = v2TransitionSolve(solvers, names[q], diluKE, polyDegKE, *settings[q]);
+                if (!why.empty())
+                    throw std::runtime_error("brae: simpleFoam (V2): kOmegaSSTLM: " + why + "; refused rather than "
+                                             "solved otherwise");
+                *entries[q] = settings[q];
+            }
         }
         if (const FoamDict* su = solvers->subDict("U"))
         {
