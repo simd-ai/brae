@@ -29,6 +29,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             around a second divSchemes in fvSchemes: directives OpenFOAM runs while it reads, which brae
                             does not, refused by name. OpenFOAM's foamDictionary -expand reads each as its true branch
 
+Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row goes red;
+BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1 lets the directives through, and brae runs on.
 rows.py reads TYPES here (unit_types).
 """
 import re

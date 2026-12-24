@@ -110,6 +110,9 @@ interFoam/freestreamPressure-restart	job 6844279 on f62ebfdc: gate 1.015e-09 (U 
 interFoam/freestreamPressure-useImplicit	job 6893220 on ba50bd17: gate 1.015e-09 (U top)
 interFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 1.015e-09 (U top)
 interFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 1.015e-09 (U top), restart 9.732e-10
+interFoam/fvSchemes-include	job 7270052 on 46f72381: gate 6.480e-10 (U outlet) (worst of 2 arms)
+interFoam/fvSchemes-repeatedBlock	job 7270052 on 46f72381: gate 6.480e-10 (U outlet)
+interFoam/fvSchemes-repeatedKeyword	job 7270052 on 46f72381: gate 6.480e-10 (U outlet)
 interFoam/inletOutlet	job 6737824 on b3bbe180: gate 3.253e-10 (U outlet)
 interFoam/interfaceCompression	job 6737824 on b3bbe180: gate 1.892e-09 (U top)
 interFoam/interstitialInletVelocity	job 6793774 on d0a1464f: gate 3.633e-10 (p_rgh inlet), restart 3.638e-10
@@ -360,6 +363,11 @@ pimpleFoam/freestream-restart	job 6844279 on f62ebfdc: gate 1.825e-11 (p interna
 pimpleFoam/freestreamVelocity-UStartLimited	job 7218715 on 41e13e2a: gate 2.792e-12 (p internal) (worst of 2 arms)
 pimpleFoam/freestreamVelocity-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 2.360e-12 (p internal) (worst of 2 arms)
 pimpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 7.456e-12 (p internal), restart 1.279e-11
+pimpleFoam/fvSchemes-include	job 7270052 on 46f72381: gate 3.359e-12 (p internal) (worst of 2 arms)
+pimpleFoam/fvSchemes-inputMode	job 7270052 on 46f72381: gate 3.359e-12 (p internal) (worst of 6 arms), brae stops with OpenFOAM's "duplicate entry: divSchemes"
+pimpleFoam/fvSchemes-repeatedBlock	job 7270052 on 46f72381: gate 3.359e-12 (p internal) (worst of 2 arms)
+pimpleFoam/fvSchemes-repeatedKeyword	job 7270052 on 46f72381: gate 3.359e-12 (p internal)
+pimpleFoam/fvSolution-repeatedBlock	job 7270052 on 46f72381: gate 6.481e-13 (p internal)
 pimpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 6.483e-12 (p internal) (worst of 2 arms)
 pimpleFoam/inletOutlet-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 4.305e-12 (p internal) (worst of 2 arms)
 pimpleFoam/inletOutlet-UStartRealizableKE	job 7206062 on ff82753e: gate 1.507e-12 (p internal) (worst of 2 arms)
@@ -650,6 +658,8 @@ rhoCentralFoam/freestreamPressure	job 6737824 on b3bbe180: gate 3.753e-14 (p int
 rhoCentralFoam/freestreamPressure-restart	job 6844279 on f62ebfdc: gate 3.753e-14 (p internal), restart 4.337e-14
 rhoCentralFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 3.753e-14 (p internal)
 rhoCentralFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 3.753e-14 (p internal), restart 4.337e-14
+rhoCentralFoam/fvSchemes-include	job 7270052 on 46f72381: gate 1.027e-15 (p internal)
+rhoCentralFoam/fvSchemes-repeatedBlock	job 7270052 on 46f72381: gate 1.027e-15 (p internal)
 rhoCentralFoam/gradientEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoCentralFoam/humidityTemperatureCoupledMixed	job 6826694 on 08e80fbc: gate 9.402e-13 (p internal) (worst of 2 arms)
 rhoCentralFoam/humidityTemperatureCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 4.090e-13 (p internal)
@@ -935,6 +945,10 @@ rhoSimpleFoam/freestreamPressure-restart	job 6844279 on f62ebfdc: gate 2.494e-13
 rhoSimpleFoam/freestreamPressure-useImplicit	job 6893220 on ba50bd17: gate 4.418e-13 (nut outlet)
 rhoSimpleFoam/freestreamVelocity	job 6737824 on b3bbe180: gate 2.191e-12 (k internal)
 rhoSimpleFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 4.134e-13 (alphat outlet), restart 4.000e-13
+rhoSimpleFoam/fvSchemes-include	job 7270052 on 46f72381: gate 1.393e-13 (k internal) (worst of 2 arms)
+rhoSimpleFoam/fvSchemes-repeatedBlock	job 7270052 on 46f72381: gate 1.393e-13 (k internal)
+rhoSimpleFoam/fvSchemes-repeatedKeyword	job 7270052 on 46f72381: gate 1.393e-13 (k internal)
+rhoSimpleFoam/fvSolution-repeatedBlock	job 7270052 on 46f72381: gate 9.267e-14 (k internal)
 rhoSimpleFoam/gradientEnergy-T	job 7181186 on 0f1ee2c3: brae refuses it by name where OpenFOAM refuses it
 rhoSimpleFoam/humidityTemperatureCoupledMixed	job 6808693 on c501a1ee: gate 2.342e-13 (k plate_master) (worst of 2 arms)
 rhoSimpleFoam/humidityTemperatureCoupledMixed-kappaFunction	job 6836959 on 69e491a7: gate 1.991e-13 (k bottom)
@@ -1207,6 +1221,13 @@ simpleFoam/freestreamVelocity-UStartLimited	job 7218715 on 41e13e2a: gate 5.889e
 simpleFoam/freestreamVelocity-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 2.811e-12 (p internal) (worst of 2 arms)
 simpleFoam/freestreamVelocity-realizableKE	job 7206062 on ff82753e: gate 1.276e-11 (p internal), restart 1.435e-11
 simpleFoam/freestreamVelocity-restart	job 6844279 on f62ebfdc: gate 1.588e-11 (p internal), restart 1.883e-11
+simpleFoam/fvSchemes-include	job 7270052 on 46f72381: gate 1.324e-11 (p internal) (worst of 2 arms)
+simpleFoam/fvSchemes-inputMode	job 7270052 on 46f72381: gate 1.324e-11 (p internal) (worst of 6 arms), brae stops with OpenFOAM's "duplicate entry: divSchemes"
+simpleFoam/fvSchemes-repeatedBlock	job 7270052 on 46f72381: gate 1.324e-11 (p internal)
+simpleFoam/fvSchemes-repeatedKeyword	job 7270052 on 46f72381: gate 1.324e-11 (p internal)
+simpleFoam/fvSolution-directiveRefused	job 7270052 on 46f72381: 2 refusal arms, brae stops and names each directive
+simpleFoam/fvSolution-inputMode	job 7270052 on 46f72381: gate 7.893e-12 (p internal) (worst of 2 arms), brae stops with OpenFOAM's "duplicate entry: relaxationFactors"
+simpleFoam/fvSolution-repeatedBlock	job 7270052 on 46f72381: gate 1.683e-12 (p internal)
 simpleFoam/inletOutlet-UStartLimited	job 7218715 on 41e13e2a: gate 3.329e-12 (p internal) (worst of 2 arms)
 simpleFoam/inletOutlet-UStartLimitedRealizableKE	job 7218715 on 41e13e2a: gate 4.981e-12 (p internal) (worst of 2 arms)
 simpleFoam/inletOutlet-UStartRealizableKE	job 7206062 on ff82753e: gate 1.551e-11 (p internal) (worst of 2 arms)
