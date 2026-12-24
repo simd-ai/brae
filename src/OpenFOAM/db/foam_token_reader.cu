@@ -295,7 +295,7 @@ std::string expandEnvVars(const std::string& s)
 //   resolveFile: expand $vars/env; if the (expanded) name is absolute use it as-is, else <includingDir>/name.
 //   resolveEtcFile (#includeEtc): findEtcFile over the OF etc tree.
 //   #include / #includeEtc are MANDATORY, a missing file is a hard error (OF FatalIOError). Only the optional
-//   forms #sinclude / #includeIfPresent skip a missing file silently. Bounded recursion.
+//   forms #sinclude / #includeIfPresent / #sincludeEtc skip a missing file silently. Bounded recursion.
 std::string expandIncludes(const std::string& text, const std::string& baseDir, int depth)
 {
     if (depth > 20 || text.find('#') == std::string::npos) return text;
@@ -409,7 +409,8 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                 i = adv;
                 continue;
             }
-            if (dir == "include" || dir == "sinclude" || dir == "includeIfPresent" || dir == "includeEtc")
+            if (dir == "include" || dir == "sinclude" || dir == "includeIfPresent" || dir == "includeEtc"
+                || dir == "sincludeEtc")
             {
                 std::size_t k = j;
                 while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) ++k;
@@ -419,8 +420,9 @@ std::string expandIncludes(const std::string& text, const std::string& baseDir, 
                     if (e != std::string::npos)
                     {
                         const std::string rel = expandEnvVars(text.substr(k + 1, e - k - 1));
-                        const bool isEtc    = (dir == "includeEtc");
-                        const bool optional = (dir == "sinclude" || dir == "includeIfPresent");
+                        // #sincludeEtc: #includeEtc's optional form (includeEtcEntry.C:66-80)
+                        const bool isEtc    = (dir == "includeEtc" || dir == "sincludeEtc");
+                        const bool optional = (dir == "sinclude" || dir == "includeIfPresent" || dir == "sincludeEtc");
                         std::string path = isEtc ? resolveEtc(rel)
                                          : (!rel.empty() && rel[0] == '/') ? rel        // absolute (fName.isAbsolute())
                                          : (baseDir + "/" + rel);                       // relative -> dir/fName
@@ -925,14 +927,16 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     // Verbatim blocks first -- see captureVerbatim -- and once more after the includes, for a block that
     // arrives inside an included fragment.
     std::string txt = captureVerbatim(readWhole(path), verbatim_);
+    const bool fv = isFvDictionaryFile(path);
+    const bool included = fv && hasIncludeDirective(txt);
     // Expand #include directives at the text level (no-op unless a '#' is present, polyMesh stays untouched/fast).
     txt = captureVerbatim(expandIncludes(txt, dirOf(path), 0), verbatim_);
     // Then in-file $variable macros, if requested (field reader). Done AFTER includes so a var defined in an included
     // fragment is visible. expandDictVariables strips comments + substitutes $name/${name}; stripComments below is then
     // a no-op. polyMesh/non-field reads skip this entirely (expandVars=false).
-    if (expandVars) txt = expandDictVariables(txt);
+    if (expandVars) txt = expandDictVariables(txt, fv && !dictEntriesAsWritten() ? path : std::string());
     // one entry per keyword, as OpenFOAM's dictionary holds them
-    if (isFvDictionaryFile(path)) txt = resolveDictEntries(txt, path);
+    if (fv) txt = resolveDictEntries(txt, path, included);
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
     std::vector<std::size_t> uniformOpen;
     std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen);
