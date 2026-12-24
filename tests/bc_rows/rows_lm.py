@@ -22,9 +22,15 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
                       value with no `value`: at the first iteration omega's snGrad in F1's CDkOmega is (outletValue -
                       omega_c) deltaCoeffs, its coefficients updated at the top of correct() (kOmegaSSTBase.C:541), while
                       its stored value is still the cells'. Wrong: omega zeroGradient at the outlet
+  zeroGradient-inflowLM  (pimpleFoam) ReThetat, then gammaInt, zeroGradient at the inlet, every face inflow, in a case
+                      that names no relaxation factor. fvMatrix::relax() then leaves each transition equation as assembled
+                      (fvMatrix.C:1250-1263); relax(1) would not, the inflow face's convective coefficient being negative
+                      (fvMatrix.C:1150, :1238, :1245). Wrong: fixed at the inlet value
 
 rows.py reads TYPES here (unit_types).
 """
+import re
+
 import fixtures
 import rows
 import rows_wfcoeff
@@ -101,9 +107,24 @@ def b_omega_sngrad_lm(fx, base):
     return [rows.arm('omega_outlet', 'omega', 'outlet', edits, [('omega', 'outlet', 'type zeroGradient;')])]
 
 
+def b_inflow_zero_gradient_lm(fx, base):
+    """ReThetat, then gammaInt, zeroGradient at the inlet, no relaxationFactors. Wrong: fixed at the inlet value"""
+    v, n = re.subn(r'relaxationFactors \{.*\}\n', '', lm_system(fx)['fvSolution'])
+    if n != 1:
+        raise SystemExit('rows_lm: the fixture\'s fvSolution has %d relaxationFactors lines, not 1' % n)
+    arms = []
+    for name, value in (('ReThetat', RE_IN), ('gammaInt', GAMMA_IN)):
+        a = rows.arm(name + '_inlet', name, 'inlet', [(name, 'inlet', 'type zeroGradient;')],
+                     [(name, 'inlet', 'type fixedValue; value uniform %r;' % value)])
+        a['system'] = {'fvSolution': v}
+        arms.append(a)
+    return arms
+
+
 TYPES = {
     'kOmegaSSTLM-inlet': ('ras', under_lm(b_lm_inlet), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartLM': ('ras', under_lm(b_k_start_lm), 'simpleFoam pimpleFoam', False),
     'turbulentIntensityKineticEnergyInlet-LM': ('ras', under_lm(b_k_intensity_lm), 'simpleFoam pimpleFoam', False),
     'outletInlet-omegaSnGradLM': ('ras', under_lm(b_omega_sngrad_lm), 'simpleFoam pimpleFoam', False),
+    'zeroGradient-inflowLM': ('ras', under_lm(b_inflow_zero_gradient_lm), 'pimpleFoam', False),
 }
