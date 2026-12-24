@@ -1055,12 +1055,26 @@ inline void readTurbulenceModel(
                 // `kOmegaSSTLMCoeffs { a1 ...; }` was never read and a `kOmegaSSTCoeffs` OpenFOAM ignores ran.
                 // CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME=1: kOmegaSSTCoeffs for kOmegaSSTLM, as before.
                 static const bool lmCoeffsSstName = std::getenv("BRAE_CONTROL_SST_LM_COEFFS_SST_NAME") != nullptr;
+                if (ctl.lm && lmCoeffsSstName)
+                {
+                    std::printf("CONTROL BRAE_CONTROL_SST_LM_COEFFS_SST_NAME INJECTED: kOmegaSSTLM's SST constants come from "
+                                "kOmegaSSTCoeffs; this run's numbers are deliberately wrong\n");
+                    std::fflush(stdout);
+                }
                 const std::string sstCoeffsName = (ctl.lm && !lmCoeffsSstName) ? "kOmegaSSTLMCoeffs" : "kOmegaSSTCoeffs";
                 readKOmegaSSTCoeffs(ras, ctl.ksstCoeffs, sstCoeffsName);
                 refuseUncarriedSSTSwitches(ras, sstCoeffsName, ctl.lm ? "kOmegaSSTLM" : "kOmegaSST");
                 const KOmegaSSTCoeffs& c = ctl.ksstCoeffs;
                 std::printf("  kOmegaSSTCoeffs: a1=%.4g betaStar=%.4g alphaK1=%.4g alphaOmega1=%.4g gamma1=%.4g beta1=%.4g\n",
                             c.a1, c.betaStar, c.alphaK1, c.alphaOmega1, c.gamma1, c.beta1);
+                if (ctl.lm)
+                {
+                    readKOmegaSSTLMCoeffs(ras, ctl.lmCoeffs);
+                    const KOmegaSSTLMCoeffs& l = ctl.lmCoeffs;
+                    std::printf("  kOmegaSSTLMCoeffs: ca1=%.4g ca2=%.4g ce1=%.4g ce2=%.4g cThetat=%.4g sigmaThetat=%.4g "
+                                "lambdaErr=%.4g maxLambdaIter=%d\n",
+                                l.ca1, l.ca2, l.ce1, l.ce2, l.cThetat, l.sigmaThetat, l.lambdaErr, l.maxLambdaIter);
+                }
             }
             else
             {

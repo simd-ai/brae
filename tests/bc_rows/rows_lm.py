@@ -66,6 +66,23 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
   kOmegaSSTLM-scalarDivScheme  (simpleFoam) div(phi,ReThetat) and div(phi,gammaInt) limitedLinear 1 beside an upwind
                       omega, Gauss linear gradients: the default path runs it (wrong: both upwind); BRAE_SIMPLEFOAM_V2,
                       which transports them with div(phi,omega)'s scheme, refuses each by name. 3 steps
+  kOmegaSSTLM-gammaIntCoeffs  (from lm_scalar_start's transition start, as the rows below) ca1, ca2, ce1 and ce2 each
+                      from kOmegaSSTLMCoeffs, the model's coeffDict (RASModel.C:72, kOmegaSSTLM.C:367-428); ca1 and ca2
+                      flat in RAS, where optionalSubDict falls back; ca1 in kOmegaSSTCoeffs, which kOmegaSSTLM never
+                      opens. Wrong: the defaults (the last: ca1 from kOmegaSSTLMCoeffs). ca2, and a second ce2 arm,
+                      from omega at RT = k/(nu omega) = 2: at the fixture's RT, about 1.2e3, Fturb = exp(-(RT/4)^4) is 0
+                      and ca2 moves nothing. 3 steps: by 20 simpleFoam's gammaInt sits at a fixed point ca1 and ce2
+                      barely move (5.8e-06, 3.3e-09)
+  kOmegaSSTLM-ReThetatCoeffs  cThetat and sigmaThetat each from kOmegaSSTLMCoeffs, then both flat in RAS. Wrong: the
+                      defaults. 3 steps
+  kOmegaSSTLM-lambdaErr  lambdaErr 1e-2, then 1e-3, from kOmegaSSTLMCoeffs, at 1 % intensity from a developing U: at
+                      the fixture's 5 % exp(-(Tu/1.5)^1.5) leaves the lambda loop a 1.2e-06 effect on the fields. Wrong:
+                      1e-6. maxLambdaIter only sets where OpenFOAM warns (kOmegaSSTLM.C:303-308) and moved no field, so
+                      it has no row. 3 steps
+  kOmegaSSTLM-sstCoeffs  kOmegaSST's betaStar from kOmegaSSTLMCoeffs, then from kOmegaSSTCoeffs, which kOmegaSSTLM never
+                      reads. Wrong: the default (the second: betaStar from kOmegaSSTLMCoeffs). 3 steps
+
+The four coefficient rows also run under BRAE_SIMPLEFOAM_V2 (simpleFoam).
 
 rows.py reads TYPES here (unit_types).
 """
@@ -423,6 +440,68 @@ def b_scalar_div_scheme(fx, base):
     return [a]
 
 
+
+
+NU = 1e-5   # the incompressible fixture's nu (fixtures.py)
+
+
+def coeffs_arm(fx, name, body, wrong_body='', tu=None, rt=None, developing_u=False):
+    """lm_scalar_start's transition start, the RAS dictionary carrying `body`. Wrong: `wrong_body`, by default nothing,
+    OpenFOAM's defaults. `tu`: k at that intensity, inlet and cells, omega at the fixture's mixing length; `rt`: omega
+    at that RT = k/(nu omega) instead; `developing_u`: U starts as `developing`"""
+    a = rows.arm(name, 'gammaInt', None, [], [])
+    a['internal'] = lm_scalar_start(fx)
+    a['constant'] = {'turbulenceProperties': rows_wfcoeff.turbulence_properties('kOmegaSSTLM', body)}
+    a['wrong_constant'] = {'turbulenceProperties': rows_wfcoeff.turbulence_properties('kOmegaSSTLM', wrong_body)}
+    if developing_u:
+        a['internal']['U'] = developing(fx)
+    if tu or rt:
+        k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
+        if tu:
+            k = 1.5 * (tu * rows.u_speed(fx)) ** 2
+            omega = k ** 0.5 / (0.09 ** 0.25 * 0.07 * fixtures.H)
+        if rt:
+            omega = k / (rt * NU)
+        a['internal'].update(k='uniform %r' % k, omega='uniform %r' % omega)
+        a['edits'] = [('k', 'inlet', 'type fixedValue; value uniform %r;' % k),
+                      ('omega', 'inlet', 'type fixedValue; value uniform %r;' % omega)]
+    return a
+
+
+LM_COEFFS = 'kOmegaSSTLMCoeffs { %s }'
+
+
+def b_gamma_int_coeffs(fx, base):
+    """ca1, ca2, ce1 and ce2 each from kOmegaSSTLMCoeffs; ca1 and ca2 flat in RAS; ca1 in kOmegaSSTCoeffs, which
+    kOmegaSSTLM never reads. Wrong: the defaults; for the last, ca1 from kOmegaSSTLMCoeffs"""
+    return [coeffs_arm(fx, 'ca1', LM_COEFFS % 'ca1 1;'),
+            coeffs_arm(fx, 'ca2', LM_COEFFS % 'ca2 0.12;', rt=2),
+            coeffs_arm(fx, 'ce1', LM_COEFFS % 'ce1 1.5;'),
+            coeffs_arm(fx, 'ce2', LM_COEFFS % 'ce2 25;'),
+            coeffs_arm(fx, 'ce2_lowRT', LM_COEFFS % 'ce2 25;', rt=2),
+            coeffs_arm(fx, 'flat', 'ca1 1; ca2 0.12;'),
+            coeffs_arm(fx, 'sstDict', 'kOmegaSSTCoeffs { ca1 1; }', LM_COEFFS % 'ca1 1;')]
+
+
+def b_re_thetat_coeffs(fx, base):
+    """cThetat and sigmaThetat each from kOmegaSSTLMCoeffs, then both flat in RAS. Wrong: the defaults"""
+    return [coeffs_arm(fx, 'cThetat', LM_COEFFS % 'cThetat 0.06;'),
+            coeffs_arm(fx, 'sigmaThetat', LM_COEFFS % 'sigmaThetat 1;'),
+            coeffs_arm(fx, 'flat', 'cThetat 0.06; sigmaThetat 1;')]
+
+
+def b_lambda_err(fx, base):
+    """lambdaErr 1e-2, then 1e-3, from kOmegaSSTLMCoeffs, at 1 % intensity from a developing start. Wrong: 1e-6"""
+    return [coeffs_arm(fx, 'lambdaErr_1e-2', LM_COEFFS % 'lambdaErr 1e-2;', tu=0.01, developing_u=True),
+            coeffs_arm(fx, 'lambdaErr_1e-3', LM_COEFFS % 'lambdaErr 1e-3;', tu=0.01, developing_u=True)]
+
+
+def b_sst_coeffs(fx, base):
+    """kOmegaSST's betaStar from kOmegaSSTLMCoeffs, then in kOmegaSSTCoeffs, which kOmegaSSTLM never reads. Wrong: the
+    default; for the second, betaStar from kOmegaSSTLMCoeffs"""
+    return [coeffs_arm(fx, 'betaStar', LM_COEFFS % 'betaStar 0.1;'),
+            coeffs_arm(fx, 'sstDict', 'kOmegaSSTCoeffs { betaStar 0.1; }', LM_COEFFS % 'betaStar 0.1;')]
+
 TYPES = {
     'kOmegaSSTLM-inlet': ('ras', under_lm(b_lm_inlet), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartLM': ('ras', under_lm(b_k_start_lm), 'simpleFoam pimpleFoam', False),
@@ -439,4 +518,8 @@ TYPES = {
     'kOmegaSSTLM-scalarGradRefused': ('ras', under_lm(b_scalar_grad_refused), 'simpleFoam pimpleFoam', False),
     'kOmegaSSTLM-relaxation': ('ras', steps(under_lm(b_lm_relaxation), 3), 'simpleFoam', False),
     'kOmegaSSTLM-scalarDivScheme': ('ras', steps(under_lm(b_scalar_div_scheme), 3), 'simpleFoam', False),
+    'kOmegaSSTLM-gammaIntCoeffs': ('ras', steps(under_lm(b_gamma_int_coeffs), 3), 'simpleFoam pimpleFoam', False),
+    'kOmegaSSTLM-ReThetatCoeffs': ('ras', steps(under_lm(b_re_thetat_coeffs), 3), 'simpleFoam pimpleFoam', False),
+    'kOmegaSSTLM-lambdaErr': ('ras', steps(under_lm(b_lambda_err), 3), 'simpleFoam pimpleFoam', False),
+    'kOmegaSSTLM-sstCoeffs': ('ras', steps(under_lm(b_sst_coeffs), 3), 'simpleFoam pimpleFoam', False),
 }
