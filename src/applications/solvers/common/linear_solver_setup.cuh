@@ -1017,6 +1017,17 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     ctl.relaxEquationUFinal   = relaxEquationNamed(eqSrc, "UFinal", ctl.relaxUFinal);
     ctl.relaxEquationKFinal   = relaxEquationNamed(eqSrc, kName + std::string("Final"), ctl.relaxKFinal);
     ctl.relaxEquationEpsFinal = relaxEquationNamed(eqSrc, sName + "Final", ctl.relaxEpsFinal);
+    if (ctl.lm)
+    {
+        ctl.relaxReThetat = 1.0;      relaxLookup(eqSrc, "ReThetat", ctl.relaxReThetat);
+        ctl.relaxGammaInt = 1.0;      relaxLookup(eqSrc, "gammaInt", ctl.relaxGammaInt);
+        ctl.relaxReThetatFinal = 1.0; relaxLookup(eqSrc, "ReThetatFinal", ctl.relaxReThetatFinal);
+        ctl.relaxGammaIntFinal = 1.0; relaxLookup(eqSrc, "gammaIntFinal", ctl.relaxGammaIntFinal);
+        ctl.relaxEquationReThetat      = relaxEquationNamed(eqSrc, "ReThetat", ctl.relaxReThetat);
+        ctl.relaxEquationGammaInt      = relaxEquationNamed(eqSrc, "gammaInt", ctl.relaxGammaInt);
+        ctl.relaxEquationReThetatFinal = relaxEquationNamed(eqSrc, "ReThetatFinal", ctl.relaxReThetatFinal);
+        ctl.relaxEquationGammaIntFinal = relaxEquationNamed(eqSrc, "gammaIntFinal", ctl.relaxGammaIntFinal);
+    }
     // Control: relax every equation the case does not name with factor 1, as brae did before.
     if (const char* c = std::getenv("BRAE_CONTROL_RELAX_UNNAMED_AS_ONE"); c && c[0] == '1')
     {
@@ -1026,6 +1037,10 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
         ctl.relaxEquationUFinal = true;
         ctl.relaxEquationKFinal = true;
         ctl.relaxEquationEpsFinal = true;
+        ctl.relaxEquationReThetat = true;
+        ctl.relaxEquationGammaInt = true;
+        ctl.relaxEquationReThetatFinal = true;
+        ctl.relaxEquationGammaIntFinal = true;
     }
     // the last corrector's p.relax() asks for pFinal (GeometricField.C:1099-1114), a `default` answering it as any name
     ctl.relaxPFinal = 1.0;
@@ -1064,6 +1079,13 @@ inline void readRelaxationFactors(const FoamDict& fvSolution, DeviceSimpleContro
     fixEquationRelax(ctl.relaxUFinal, ctl.relaxEquationUFinal, "UFinal");
     fixEquationRelax(ctl.relaxKFinal, ctl.relaxEquationKFinal, kName + std::string("Final"));
     fixEquationRelax(ctl.relaxEpsFinal, ctl.relaxEquationEpsFinal, sName + "Final");
+    if (ctl.lm)
+    {
+        fixEquationRelax(ctl.relaxReThetat, ctl.relaxEquationReThetat, "ReThetat");
+        fixEquationRelax(ctl.relaxGammaInt, ctl.relaxEquationGammaInt, "gammaInt");
+        fixEquationRelax(ctl.relaxReThetatFinal, ctl.relaxEquationReThetatFinal, "ReThetatFinal");
+        fixEquationRelax(ctl.relaxGammaIntFinal, ctl.relaxEquationGammaIntFinal, "gammaIntFinal");
+    }
     // a factor read where no equation names one (the fallback 1 above) still divides nothing
     auto fixRelax = [](scalar& a)
     {

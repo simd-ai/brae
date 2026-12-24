@@ -2787,14 +2787,12 @@ SimplecSnGrad simplecSnGrad(
                 {
                     throw std::runtime_error("brae: kLowReWallFunction on the coupled patch " + fvp[pi].name + ".");
                 }
-                // kOmegaSSTLM updates k's patches before F1, not at kEqn (correctTurbulence's kUpdateAtKEqn), which the
-                // low-Re value would then miss by one omega solve
+                // no gate compares it with OpenFOAM under kOmegaSSTLM
                 if (ctl.lm)
                 {
                     throw std::runtime_error("brae: kLowReWallFunction on patch " + fvp[pi].name + " under kOmegaSSTLM, "
-                                             "whose closure here updates k's patches before F1 rather than at kEqn "
-                                             "(kOmegaSSTBase.C:600). Refusing rather than set the wall k one omega solve "
-                                             "early.");
+                                             "which brae has not compared with OpenFOAM under this model. Refusing rather "
+                                             "than run it unmeasured.");
                 }
                 const WallFunctionCoeffs& wc = k->boundary[pi]->wallCoeffs();
                 KLowReWallCase co;
@@ -4419,6 +4417,17 @@ SimplecSnGrad simplecSnGrad(
         // tests/simple_sst_inlet_order_vs_openfoam.sh. The other closures read nothing of k's boundary before their k (or
         // nuTilda) equation and keep the switch here. CONTROL BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1=1: the switch here, as before.
         static const bool kUpdateBeforeF1 = std::getenv("BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1") != nullptr;
+        if (kUpdateBeforeF1 && ctl_.sst)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                std::printf("CONTROL BRAE_CONTROL_SST_K_UPDATE_BEFORE_F1 INJECTED: %s's k patches update before F1; this "
+                            "run's numbers are deliberately wrong\n", ctl_.lm ? "kOmegaSSTLM" : "kOmegaSST");
+                std::fflush(stdout);
+            }
+        }
         const std::function<void()> kUpdate = [&]()
         {
             updateCopiedK();
@@ -4448,7 +4457,8 @@ SimplecSnGrad simplecSnGrad(
             }
         };
         // (not under BRAE_CONTROL_TURB_INLET_REFVALUE, whose refValue form below updates k's inlet and reads it at once)
-        const bool kUpdateAtKEqn = ctl_.turbulent && !ctl_.les && ctl_.sst && !ctl_.lm && !kUpdateBeforeF1
+        // kOmegaSSTLM too: its correct() runs kOmegaSST's first (kOmegaSSTLM.C:608)
+        const bool kUpdateAtKEqn = ctl_.turbulent && !ctl_.les && ctl_.sst && !kUpdateBeforeF1
                                    && (patchValues || !hasTurbInlet_);
         if (!kUpdateAtKEqn)
         {
@@ -4592,8 +4602,28 @@ SimplecSnGrad simplecSnGrad(
                                        absoluteDivU(divUAbs) ? &divUAbs : nullptr,
                                        omegaFivMask_.size() ? &omegaFivMask_ : nullptr);
                 if (ctl_.lm)   // Langtry-Menter: transport ReThetat + gammaInt, update gammaIntEff for next iter
+                {
+                    // nut's patch values as correctNut leaves them, which the transition diffusivities read (kOmegaSSTLM.C:538,
+                    // :574); the step's own refresh after this correction is then skipped
+                    refreshNutBoundary();
+                    nutBoundaryRefreshed_ = true;
+                    // CONTROL BRAE_CONTROL_LM_RELAX_OMEGA=1: relaxes both with omega's factor, named or not
+                    static const bool lmRelaxOmega = std::getenv("BRAE_CONTROL_LM_RELAX_OMEGA") != nullptr;
+                    if (lmRelaxOmega)
+                    {
+                        static bool said = false;
+                        if (!said)
+                        {
+                            said = true;
+                            std::printf("CONTROL BRAE_CONTROL_LM_RELAX_OMEGA INJECTED: ReThetat and gammaInt are relaxed with "
+                                        "omega's factor; this run's numbers are deliberately wrong\n");
+                            std::fflush(stdout);
+                        }
+                    }
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
-                                             ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.epsRelax(),
+                                             ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu,
+                                             lmRelaxOmega ? ctl_.epsRelax() : ctl_.reThetatRelaxEqn(),
+                                             lmRelaxOmega ? ctl_.epsRelax() : ctl_.gammaIntRelaxEqn(),
                                              ctl_.keTol(), ctl_.keRelTol(), ctl_.bicgCheckEvery,
                                              ctl_.lmSchemeRead ? ctl_.boundedLM : ctl_.bounded, ctl_.nonOrth,
                                              ctl_.gsEps, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, reDdt, giDdt,   // LM transition ddt
@@ -4602,7 +4632,9 @@ SimplecSnGrad simplecSnGrad(
                                              // where it does not (pimpleFoam), as before
                                              ctl_.lmSchemeRead && ctl_.limitedLM, ctl_.lmSchemeRead && ctl_.luLM, ctl_.gsKESym,
                                              lapLimit(ctl_, "closure"),   // `limited corrected <psi>` on the two transition scalars
-                                             ctl_.gradULeastSq);          // grad(U)'s base scheme
+                                             ctl_.gradULeastSq,           // grad(U)'s base scheme
+                                             nutBndAll_.size() ? &nutBndAll_ : nullptr);
+                }
             }
             else
                 deviceKEpsilonCorrect(dm, wall_, dbEps_, dbK_, dbU_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_,
@@ -5220,6 +5252,12 @@ SimplecSnGrad simplecSnGrad(
 
     void DeviceSimpleSolver::refreshNutBoundary()
     {
+        // made already in this correction (kOmegaSSTLM's, before its transition scalars): once per correctNut
+        if (nutBoundaryRefreshed_)
+        {
+            nutBoundaryRefreshed_ = false;
+            return;
+        }
         static const bool lag = std::getenv("BRAE_CONTROL_NUT_BOUNDARY_LAG") != nullptr;
         // `turbulence off`: correct() returns before correctNut (Smagorinsky.C:145, kOmegaSSTBase.C:502, ...), so nut's patch
         // values stay what validate() made, which the first assembly holds (nuEffBndHeld_). Evaluated again here, a wall

@@ -1519,6 +1519,8 @@ private:
     // refreshNutBoundary's nuEff at the boundary faces, for the next momentum assembly to take once
     DeviceBuffer<scalar> nuEffBndHeld_;
     bool nuEffBndHeldValid_ = false;
+    // refreshNutBoundary has run inside this turbulence correction (kOmegaSSTLM), so the step's own call is skipped
+    bool nutBoundaryRefreshed_ = false;
     // rhoSimpleStep's nut at the boundary faces from the last correctNut (holdRhoNutBnd), every patch's
     DeviceBuffer<scalar> rhoNutBndHeld_;
     bool rhoNutBndHeldValid_ = false;
