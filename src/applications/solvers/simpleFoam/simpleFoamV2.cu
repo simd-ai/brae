@@ -512,6 +512,19 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
 {
     EnvelopeReport r;
 
+    // fvSchemes' refusals and stops (resolveDictEntries) are raised here: the scheme helpers below fall back on any
+    // exception. CONTROL BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1: not read here, as before
+    if (std::getenv("BRAE_CONTROL_V2_FVSCHEMES_UNREAD"))
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_FVSCHEMES_UNREAD INJECTED: fvSchemes' refusals fall to the scheme helpers' "
+                    "fallbacks; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    else
+    {
+        (void)readFvSchemesText(caseDir);
+    }
+
     const FoamDict fvSolution = readDict(caseDir + "/system/fvSolution");
     const FoamDict turbProps  = readDict(caseDir + "/constant/turbulenceProperties");
 
