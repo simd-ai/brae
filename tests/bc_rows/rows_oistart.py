@@ -25,6 +25,11 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
   outletInlet-epsilonStartRNGkEpsilon  kStartKE and epsilonStart under the two models, which switch k and epsilon where
                       kEpsilon does (realizableKE.C:270, 312; RNGkEpsilon.C:275, 303). epsilonStartRealizableKE not on
                       simpleFoam: its fixture cannot tell the start from the wrong form
+  outletInlet-omegaSnGrad  (kOmegaSST) k fixed on the outlet at twice its inlet value, omega's outlet outletInlet at twice
+                      its inlet value with no `value`. At the first iteration F1's patch value reads omega's snGrad there
+                      as (outletValue - omega_c) deltaCoeffs, its coefficients updated at the top of correct()
+                      (kOmegaSSTBase.C:541, outletInletFvPatchField.C:124), while its stored value is still the cells'.
+                      Wrong: omega zeroGradient on the outlet
 
 rows.py reads TYPES here (unit_types).
 """
@@ -91,6 +96,15 @@ def scalar_start(field, factor):
     return b
 
 
+def b_omega_sngrad(fx, base):
+    """k fixed on the outlet at twice its inlet value, omega's outlet outletInlet at twice its inlet value, no `value`.
+    Wrong: omega zeroGradient there"""
+    k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
+    edits = [('k', 'outlet', 'type fixedValue; value uniform %r;' % (2 * k)),
+             ('omega', 'outlet', 'type outletInlet; outletValue uniform %r;' % (2 * omega))]
+    return [rows.arm('omega_outlet', 'omega', 'outlet', edits, [('omega', 'outlet', 'type zeroGradient;')])]
+
+
 def under(model, builder):
     def b(fx, base):
         return builder(fx, base), {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties(model, '')}}
@@ -104,6 +118,7 @@ TYPES = {
     'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam', False),
     'fixedMeanOutletInlet-UStart': ('any', b_fixed_mean_outlet_inlet_ustart, 'simpleFoam pimpleFoam', False),
     'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam', False),
+    'outletInlet-omegaSnGrad': ('ras', b_omega_sngrad, 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
