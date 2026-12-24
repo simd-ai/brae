@@ -4,11 +4,21 @@ centre below d but above d - z0 gives log((z - d + z0)/z0) < 0, a negative veloc
 value at z = d. brae's factory clamped z - d at 0, so such a face held the profile's value at z = d. The rows' channel
 has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.01.
 
-  atmBoundaryLayerInlet*-belowD    rows.py's atmospheric inlet with d 0.02 on every field, the lowest face's z - d + z0
-                                   0.005625: U -1.77 there, omega and epsilon 1.78 times the value at z = d; k with
-                                   C1 0.5 (the YGCJ factor sqrt(C1 log((z - d + z0)/z0) + C2), :238-254), as k is
-                                   height-constant at C1 0. Wrong: the field's profile with z - d clamped at 0, an
-                                   inletOutlet on those values
+  atmBoundaryLayerInlet*-belowD    rows.py's atmospheric inlet with d 0.02 on the field's entry (the others at d 0), the
+                                   lowest face's z - d + z0 0.005625: U -1.77 there, omega and epsilon 1.78 times the
+                                   value at z = d; k with C1 0.5 (the YGCJ factor sqrt(C1 log((z - d + z0)/z0) + C2),
+                                   :238-254), as k is height-constant at C1 0. Wrong: the field's profile with z - d
+                                   clamped at 0, an inletOutlet on those values. The velocity's row runs kEpsilon, and
+                                   kOmegaSST on pimpleFoam only (-belowDSST): once the lowest face flows out, simpleFoam's
+                                   kOmegaSST run amplifies round-off: OpenFOAM against itself started 1e-12 apart is
+                                   2.4e-09 apart at step 20 (1.0e-13 at d 0, 4.4e-13 under kEpsilon)
+  atmBoundaryLayerInlet*-belowDminusZ0
+                                   refusal: the field's entry with d 0.03, the lowest face's z - d + z0 -0.004375, the
+                                   others at d 0. OpenFOAM v2412 measured there: U, k and epsilon NaN on the face (the
+                                   log of a negative number; trapFpe traps nothing on aarch64), so simpleFoam writes nan
+                                   in every field and pimpleFoam stops reading nan back from its solver data; omega alone
+                                   runs, -2338 on the face and nut there 359 (simpleFoam) and 391 (pimpleFoam) at step
+                                   20, where brae run on under the control gives 0.0064. brae refuses the face by name
   atmBoundaryLayerInlet*-initABLFalse
                                    rows.py's atmospheric inlet with the field's entry initABL false and its value the
                                    fixture's uniform inlet value: each constructor keeps the file's value until the
@@ -60,13 +70,15 @@ def clamped(field, uref, d, c1):
 
 def b_below(field):
     def b(fx, base):
-        """the inlet's atmospheric profile with d 0.02, the lowest face below d (k with C1 0.5). Wrong: the field's
-        profile with z - d clamped at 0"""
+        """the field's atmospheric profile with d 0.02, the lowest face below d (k with C1 0.5), the others at d 0.
+        Wrong: the field's profile with z - d clamped at 0"""
         uref = rows.u_speed(fx)
         c1 = C1_K if field == 'k' else 0.0
-        abl = UREF_ZREF_Z0 % (uref, D_BELOW, ' C1 %r;' % c1 if c1 else '')
-        e = [(f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet')))
-             for f, t in KIND.items() if f in base]
+        e = []
+        for f, t in KIND.items():
+            if f in base:
+                abl = UREF_ZREF_Z0 % ((uref, D_BELOW, ' C1 %r;' % c1 if c1 else '') if f == field else (uref, 0.0, ''))
+                e.append((f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet'))))
         return [rows.arm(field + '_inlet', field, 'inlet', e, [(field, 'inlet', clamped(field, uref, D_BELOW, c1))])]
     return b
 
@@ -86,13 +98,35 @@ def b_init_false(field):
     return b
 
 
+D_REFUSED = 0.03
+
+
+def b_refused(field):
+    def b(fx, base):
+        """the field's atmospheric profile with d 0.03, its lowest face below d - z0, refused. Wrong: the profile with
+        z - d clamped at 0"""
+        uref = rows.u_speed(fx)
+        e = [(f, 'inlet', 'type %s; %s value %s;' % (t, UREF_ZREF_Z0 % (uref, D_REFUSED if f == field else 0.0, ''),
+                                                    rows.base_value(base, f, 'inlet')))
+             for f, t in KIND.items() if f in base]
+        a = rows.arm(field + '_inlet', field, 'inlet', e, [(field, 'inlet', clamped(field, uref, D_REFUSED, 0.0))])
+        a['refused'] = r"%s on patch 'inlet': face 0 lies at or below d - z0" % KIND[field]
+        return [a]
+    return b
+
+
 SP = 'simpleFoam pimpleFoam'
 
 TYPES = {
-    'atmBoundaryLayerInletVelocity-belowD': ('ras', b_below('U'), SP, False),
+    'atmBoundaryLayerInletVelocity-belowD': ('ke', b_below('U'), SP, False),
+    'atmBoundaryLayerInletVelocity-belowDSST': ('ras', b_below('U'), 'pimpleFoam', False),
     'atmBoundaryLayerInletK-belowD': ('ras', b_below('k'), SP, False),
     'atmBoundaryLayerInletOmega-belowD': ('ras', b_below('omega'), SP, False),
     'atmBoundaryLayerInletEpsilon-belowD': ('ke', b_below('epsilon'), SP, False),
+    'atmBoundaryLayerInletVelocity-belowDminusZ0': ('ras', b_refused('U'), SP, False),
+    'atmBoundaryLayerInletK-belowDminusZ0': ('ras', b_refused('k'), SP, False),
+    'atmBoundaryLayerInletOmega-belowDminusZ0': ('ras', b_refused('omega'), SP, False),
+    'atmBoundaryLayerInletEpsilon-belowDminusZ0': ('ke', b_refused('epsilon'), SP, False),
     'atmBoundaryLayerInletVelocity-initABLFalse': ('ke', b_init_false('U'), SP, False),
     'atmBoundaryLayerInletK-initABLFalse': ('ke', b_init_false('k'), SP, False),
     'atmBoundaryLayerInletEpsilon-initABLFalse': ('ke', b_init_false('epsilon'), SP, False),
