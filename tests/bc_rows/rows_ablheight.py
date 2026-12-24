@@ -9,7 +9,8 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    value at z = d; k with C1 0.5 (the YGCJ factor sqrt(C1 log((z - d + z0)/z0) + C2),
                                    :238-254), as k is height-constant at C1 0. Wrong: the field's profile with z - d
                                    clamped at 0, an inletOutlet on those values. The velocity's row runs kEpsilon, and
-                                   kOmegaSST as -belowDSST, simpleFoam's with p solved tighter (TIGHT_P, below)
+                                   kOmegaSST as -belowDSST (interFoam too), simpleFoam's with p solved tighter (TIGHT_P,
+                                   below)
   atmBoundaryLayerInletK-belowDAll every entry with d 0.02, k's with C1 0.5. Wrong: every profile clamped as above.
                                    simpleFoam's row runs TIGHT_P and stops at step STEPS_ALL (below)
   atmBoundaryLayerInlet*-belowDminusZ0
@@ -200,7 +201,7 @@ SP = 'simpleFoam pimpleFoam'
 
 TYPES = {
     'atmBoundaryLayerInletVelocity-belowD': ('ke', b_below('U'), SP, False),
-    'atmBoundaryLayerInletVelocity-belowDSST': ('ras', b_below_sst, SP, False),
+    'atmBoundaryLayerInletVelocity-belowDSST': ('ras', b_below_sst, SP + ' interFoam', False),
     'atmBoundaryLayerInletK-belowD': ('ras', b_below('k'), SP, False),
     'atmBoundaryLayerInletK-belowDAll': ('ras', b_below_all, SP, False),
     'atmBoundaryLayerInletOmega-belowD': ('ras', b_below('omega'), SP, False),
