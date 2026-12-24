@@ -10,12 +10,14 @@ kOmegaSSTLMCoeffs under kOmegaSSTLM, RAS{} itself without the sub-dictionary.
   kOmegaSST-uncarriedSwitches  refused: F3 in kOmegaSSTCoeffs and flat in RAS{}; decayControl (kInf 0.1, omegaInf 100) in
                       kOmegaSSTCoeffs and flat. Run, each against decayControl with omegaInf 100 or F3 applied: decayControl
                       with omegaInf 0 and with no omegaInf; both switches off with kInf and omegaInf written; F3 in
-                      kOmegaSSTLMCoeffs, which kOmegaSST never opens
+                      kOmegaSSTLMCoeffs, which kOmegaSST never opens, where the fixture tells F3 from none (F3_SEEN)
   kOmegaSSTLM-uncarriedSwitches  the same under kOmegaSSTLM from kOmegaSSTLMCoeffs; run: decayControl with omegaInf 0,
                       and F3 in kOmegaSSTCoeffs, which kOmegaSSTLM never opens
 
-MEASURED, OpenFOAM v2412 after 20 steps: decayControl at omegaInf 100 against omegaInf 0, 7.364e-01 (nut outlet) on
-simpleFoam's fixture and 6.117e-01 on pimpleFoam's; F3 against none, 1.603e-05 (nut inlet) on both.
+MEASURED, OpenFOAM v2412: decayControl at omegaInf 100 against omegaInf 0, 7.364e-01 (nut outlet) on simpleFoam's
+fixture, 6.117e-01 on pimpleFoam's, 5.183e-01 on rhoSimpleFoam's, 5.945e+02 (k bottom) on interFoam's, 8.280e-04 (alphat
+outlet) on rhoCentralFoam's; F3 against none, 1.603e-05 (nut inlet) on simpleFoam's and pimpleFoam's, 2.778e-01 (nut
+outlet) on interFoam's, and below the arm's 1e-05 on rhoSimpleFoam's (5.829e-06) and rhoCentralFoam's (2.373e-11).
 
 rows.py reads TYPES here (unit_types).
 """
@@ -74,7 +76,11 @@ def b_sst(fx, base):
             switch_arm('off', m, 'kOmegaSSTCoeffs { F3 false; decayControl false; kInf 0.1; omegaInf 100; }',
                        'kOmegaSSTCoeffs { %s }' % DECAY),
             switch_arm('F3_otherModel', m, 'kOmegaSSTLMCoeffs { F3 true; }', 'kOmegaSSTCoeffs { F3 true; }')]
-    return arms
+    return [a for a in arms if a['name'] != 'F3_otherModel' or fx['app'] in F3_SEEN]
+
+
+# the fixtures on which F3 moves a field past the premise (the module's MEASURED)
+F3_SEEN = ('simpleFoam', 'pimpleFoam', 'interFoam')
 
 
 def b_lm(fx, base):
