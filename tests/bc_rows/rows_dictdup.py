@@ -66,7 +66,8 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             that `relaxationFactors { $_defaults; }` names: the directive reads one word (inputMode.C:119,
                             removeEntry.C:60). Wrong: the block not found and the reference dropped
 
-Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row goes red;
+Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
+repeatedBlock, repeatedKeyword, inputMode and include types goes red;
 BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1 lets the directives through, and brae runs on; BRAE_CONTROL_DICT_UNFOLLOWED_
 UNREFUSED=1 reads the unfollowed forms as before, and brae runs on; BRAE_CONTROL_DICT_NUMBER_GLUED=1 reads `0]` as one
 word, and the dimensioned arm is refused; BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1 under BRAE_SIMPLEFOAM_V2=1 lets the rebuilt
