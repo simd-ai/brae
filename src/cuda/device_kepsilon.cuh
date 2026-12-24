@@ -789,6 +789,8 @@ struct ScalarStopRule
     scalar relTol;
     int maxIter;
     int minIter;
+    // the entry's `norm none` (solver_norm.cuh): the solve's normFactor is 1
+    bool noNorm = false;
 };
 // The cap every scalar transport solve took before each field's own maxIter was handed down, and minIter 0 beside
 // it. Still taken by the solves whose maxIter and minIter no driver hands down yet -- the energy, Maxwell's sigma, a

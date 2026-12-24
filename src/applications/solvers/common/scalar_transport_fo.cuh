@@ -242,7 +242,7 @@ private:
         // sEqn.solve(schemesField_)'s controls (solvers/<schemesField>) and sEqn.relax(relaxCoeff)'s factor
         const tracer::TracerSolverControls& sc = spec_.sc;
         ps_.relax = tracer::tracerRelaxCoeffKey() ? spec_.keyRelax : sc.relax;
-        ps_.stop = ScalarStopRule{sc.tol, sc.relTol, sc.maxIter, sc.minIter};
+        ps_.stop = ScalarStopRule{sc.tol, sc.relTol, sc.maxIter, sc.minIter, sc.norm.noNorm()};
         ps_.gs = sc.gs;
         ps_.gsSymmetric = sc.gsSym;
         ps_.nSweeps = sc.nSweeps;

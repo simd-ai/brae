@@ -2211,6 +2211,27 @@ int runSimpleFoamV2(const std::string& caseDir)
     // about brae's pressure step, not a fidelity fix, and it is not applied here.
     if (const FoamDict* solvers = fvSolution.subDict("solvers"))
     {
+        // every solve here divides by the normFactor, so `norm none` on a field it solves is refused by name
+        {
+            std::vector<std::string> solved{"p", "U"};
+            if (ras && turbulenceOn)
+            {
+                solved.push_back(saModel ? "nuTilda" : "k");
+                if (!saModel)
+                {
+                    solved.push_back(sstModel ? "omega" : "epsilon");
+                }
+                if (lmModel)
+                {
+                    solved.push_back("ReThetat");
+                    solved.push_back("gammaInt");
+                }
+            }
+            for (const std::string& f : solved)
+            {
+                refuseSolverNormNone(solvers->subDict(f), f, "simpleFoam (V2)");
+            }
+        }
         // subDict resolves OpenFOAM regex keys, so `"(U|k|epsilon|omega|f|v2)"` is found by "U".
         if (const FoamDict* sp = solvers->subDict("p"))
         {

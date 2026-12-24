@@ -1,4 +1,5 @@
 #include "velocity_component_laplacian_fv_motion_solver_cpp.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "inter_phase_time.cuh"   // BRAE_INTER_PHASE_TIME (off by default)
 #include <cstdlib>
 #include <optional>
@@ -171,6 +172,7 @@ std::unique_ptr<VelocityComponentLaplacianFvMotionSolver> VelocityComponentLapla
                 return std::string(WHO) + "system/fvSolution solves `" + name + "` with `solver " + solver +
                        "; preconditioner " + pre + "`. Only PCG with DIC is ported for this equation.";
             }
+            refuseSolverNormNone(d, name, std::string(WHO) + "the motion equation");
             e.tolerance = d->scalarOr("tolerance", scalar(1e-6));
             e.relTol = d->scalarOr("relTol", scalar(0));
             e.maxIter = static_cast<int>(d->scalarOr("maxIter", scalar(1000)));

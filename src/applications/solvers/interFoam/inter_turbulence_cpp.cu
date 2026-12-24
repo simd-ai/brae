@@ -9,6 +9,7 @@
 #include "kEpsilon_cpp.cuh"
 #include "kOmegaSST_cpp.cuh"
 #include "near_wall_dist.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "nut_wall_function.cuh"
 #include "patch_entry_lookup.cuh"
 #include "scheme_parse.cuh"
@@ -114,6 +115,10 @@ SmoothLinearSolve readClosureSolve(
             "runs on the final outer corrector, where fvMatrix::solve() selects the Final entry, and "
             "OpenFOAM stops without it.");
     SmoothLinearSolve s = SmoothLinearSolve::read(*d);
+    if (required)
+    {
+        refuseSolverNormNone(d, name, "brae interFoam's turbulence closure");
+    }
     if (!s.gaussSeidel() && !(allowPBiCG && s.pbicgDILU()))
         throw std::runtime_error(
             std::string(WHO) + "`solvers/" + name + "` names `solver " + s.solver + "; smoother "

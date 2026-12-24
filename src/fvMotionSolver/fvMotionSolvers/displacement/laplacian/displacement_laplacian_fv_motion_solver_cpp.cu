@@ -1,4 +1,5 @@
 #include "inter_phase_time.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
 #include "uniform_interpolated_displacement_cpp.cuh"
 #include "face_cpp.cuh"
@@ -156,6 +157,7 @@ GamgControls readSolverEntry(
             std::string(WHO) + "system/fvSolution solves `" + name + "` with `solver " + solver + "`. Only "
             "GAMG is ported for the displacement equation.");
     }
+    refuseSolverNormNone(d, name, std::string(WHO) + "the displacement equation");
     return readGamgControls(
         *d,
         d->scalarOr("tolerance", scalar(1e-6)),

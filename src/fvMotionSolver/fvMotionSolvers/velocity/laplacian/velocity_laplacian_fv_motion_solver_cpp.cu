@@ -1,4 +1,5 @@
 #include "velocity_laplacian_fv_motion_solver_cpp.cuh"
+#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "inter_phase_time.cuh"   // BRAE_INTER_PHASE_TIME (off by default)
 #include "face_cpp.cuh"
 #include "cell_motion_file_types.cuh"   // refuseCellMotionFileTypes: the cell motion file's own patch types
@@ -194,6 +195,7 @@ std::unique_ptr<VelocityLaplacianFvMotionSolver> VelocityLaplacianFvMotionSolver
                 return std::string(WHO) + "system/fvSolution's `" + name + "` says `maxIter 0`, under which OpenFOAM "
                        "does not solve; not ported.";
             }
+            refuseSolverNormNone(d, name, std::string(WHO) + "the motion equation");
             e.tolerance = d->scalarOr("tolerance", scalar(1e-6));
             e.relTol = d->scalarOr("relTol", scalar(0));
             e.maxIter = static_cast<int>(d->scalarOr("maxIter", scalar(1000)));
