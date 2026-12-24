@@ -505,6 +505,36 @@ std::string v2TransitionSolve(const FoamDict* solvers, const std::string& f, boo
            "GaussSeidel-family smoother, or with PBiCGStab preconditioned as k is";
 }
 
+// OpenFOAM rebuilds these inlets' refValue from U or k, and the model's Cmu, at every updateCoeffs; this driver never
+// updates them. CONTROL BRAE_CONTROL_V2_TURB_INLET_UNREFUSED=1: run on the file's value
+void refuseUnmaintainedTurbulentInlets(const FieldData<scalar>& fd, const std::string& field)
+{
+    if (std::getenv("BRAE_CONTROL_V2_TURB_INLET_UNREFUSED"))
+    {
+        std::printf("CONTROL BRAE_CONTROL_V2_TURB_INLET_UNREFUSED INJECTED: %s's turbulent inlets hold the file's value; "
+                    "this run's numbers are deliberately wrong\n", field.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    for (const PatchFieldData<scalar>& b : fd.boundary)
+    {
+        const char* where = b.type == "turbulentIntensityKineticEnergyInlet"
+                                ? "turbulentIntensityKineticEnergyInletFvPatchScalarField.C:142"
+                          : b.type == "turbulentMixingLengthFrequencyInlet"
+                                ? "turbulentMixingLengthFrequencyInletFvPatchScalarField.C:137-148"
+                          : b.type == "turbulentMixingLengthDissipationRateInlet"
+                                ? "turbulentMixingLengthDissipationRateInletFvPatchScalarField.C:149-159"
+                                : nullptr;
+        if (where)
+        {
+            throw std::runtime_error("brae: simpleFoamV2 (BRAE_SIMPLEFOAM_V2=1): " + field + " patch '" + b.name
+                                     + "' is " + b.type + ", whose inflow value OpenFOAM rebuilds at every updateCoeffs ("
+                                     + where + "); this driver holds the file's value. Refused rather than run on it; "
+                                     "the default simpleFoam path updates it.");
+        }
+    }
+}
+
 } // namespace
 
 
@@ -642,6 +672,26 @@ EnvelopeReport simpleFoamV2Envelope(const std::string& caseDir)
                                      "OpenFOAM "
                                      "registers 26 incompressible turbulence models (ofscan: impls "
                                      "incompressible::turbulenceModel).");
+            // kOmegaSSTBase's F3 and decayControl (kOmegaSSTBase.C:103-113, :584, :609): this closure carries neither, so
+            // they are refused as on the default path. CONTROL BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED=1: run as off
+            const bool sstFamily = (model == "kOmegaSST" || model == "kOmegaSSTLM");
+            if (sstFamily && std::getenv("BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED"))
+            {
+                std::printf("CONTROL BRAE_CONTROL_V2_SST_SWITCHES_UNREFUSED INJECTED: F3 and decayControl run as off; "
+                            "this run's numbers are deliberately wrong\n");
+                std::fflush(stdout);
+            }
+            else if (sstFamily)
+            {
+                try
+                {
+                    refuseUncarriedSSTSwitches(ras, model + "Coeffs", model);
+                }
+                catch (const std::runtime_error& e)
+                {
+                    r.blockers.push_back(e.what());
+                }
+            }
         }
         else if (simType != "laminar")
         {
@@ -1541,12 +1591,14 @@ int runSimpleFoamV2(const std::string& caseDir)
         const FieldData<scalar> kFd = readField<scalar>(caseDir + "/" + startTime + "/" + firstField);
         refuseFrozenPerStepBC(kFd, firstField, "simpleFoamV2", false);
         refuseFrozenExpressionBC(kFd, firstField, "simpleFoamV2");
+        refuseUnmaintainedTurbulentInlets(kFd, firstField);
         kF   = buildField<scalar>(kFd, fvp, nC);
         if (!saModel)
         {
             const FieldData<scalar> eFd = readField<scalar>(caseDir + "/" + startTime + "/" + secondField);
             refuseFrozenPerStepBC(eFd, secondField, "simpleFoamV2", false);
             refuseFrozenExpressionBC(eFd, secondField, "simpleFoamV2");
+            refuseUnmaintainedTurbulentInlets(eFd, secondField);
             epsF = buildField<scalar>(eFd, fvp, nC);
         }
         const FieldData<scalar> nutFd = readField<scalar>(caseDir + "/" + startTime + "/nut");

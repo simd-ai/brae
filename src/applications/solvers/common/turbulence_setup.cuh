@@ -591,7 +591,17 @@ inline void refuseUncarriedSSTSwitches(
                                  "and the production limiter; this driver's closure takes F23 = F2. Not ported; "
                                  "refused rather than run without it.");
     }
-    if (kc->switchOr("decayControl", false))
+    // omegaInf 0, its default, zeroes both sources (kOmegaSSTBase.C:449-468), so the closure is OpenFOAM's there.
+    // CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED=1: refused whatever omegaInf is
+    static const bool decayZeroRefused = std::getenv("BRAE_CONTROL_SST_DECAY_ZERO_REFUSED") != nullptr;
+    const bool decayOn = kc->switchOr("decayControl", false);
+    if (decayOn && decayZeroRefused)
+    {
+        std::printf("CONTROL BRAE_CONTROL_SST_DECAY_ZERO_REFUSED INJECTED: decayControl is refused at any omegaInf; "
+                    "this run refuses a case OpenFOAM runs\n");
+        std::fflush(stdout);
+    }
+    if (decayOn && (decayZeroRefused || kc->scalarOr("omegaInf", 0) != 0))
     {
         throw std::runtime_error("brae: " + model + ": " + where + " sets `decayControl "
                                  + kc->wordOr("decayControl", "true") + "`. OpenFOAM then adds beta*sqr(omegaInf) to "

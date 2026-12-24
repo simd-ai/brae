@@ -373,7 +373,9 @@ def b_mixing_length_cmu_rke(fx, base):
     e = [('epsilon', 'inlet', 'type turbulentMixingLengthDissipationRateInlet; mixingLength 0.05; Cmu 0.12; '
                               'value uniform 1;')]
     w = [('epsilon', 'inlet', 'type turbulentMixingLengthDissipationRateInlet; mixingLength 0.05; value uniform 1;')]
-    return [rows.arm('epsilon_inlet', 'epsilon', 'inlet', e, w)], {'constant': {'turbulenceProperties': tp}}
+    a = rows.v2_turbulent_inlet(fx, rows.arm('epsilon_inlet', 'epsilon', 'inlet', e, w), 'epsilon',
+                                'turbulentMixingLengthDissipationRateInlet')
+    return [a], {'constant': {'turbulenceProperties': tp}}
 
 
 # THE RELEASE BINARY ON THESE ROWS (develop f89a1ac1, the GH200 build, Arrhenius job 6890692; 6890483 before the arms
