@@ -25,7 +25,8 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
   zeroGradient-inflowLM  (pimpleFoam) ReThetat, then gammaInt, zeroGradient at the inlet, every face inflow, in a case
                       that names no relaxation factor. fvMatrix::relax() then leaves each transition equation as assembled
                       (fvMatrix.C:1250-1263); relax(1) would not, the inflow face's convective coefficient being negative
-                      (fvMatrix.C:1150, :1238, :1245). Wrong: fixed at the inlet value
+                      (fvMatrix.C:1150, :1238, :1245). gammaInt's cells start at half its inlet value: from that value
+                      the fixture cannot tell its two forms apart. Wrong: fixed at the inlet value
 
 rows.py reads TYPES here (unit_types).
 """
@@ -117,6 +118,8 @@ def b_inflow_zero_gradient_lm(fx, base):
         a = rows.arm(name + '_inlet', name, 'inlet', [(name, 'inlet', 'type zeroGradient;')],
                      [(name, 'inlet', 'type fixedValue; value uniform %r;' % value)])
         a['system'] = {'fvSolution': v}
+        if name == 'gammaInt':
+            a['internal'] = {'gammaInt': 'uniform %r' % (0.5 * value)}
         arms.append(a)
     return arms
 
