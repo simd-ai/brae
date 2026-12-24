@@ -15,7 +15,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRAE="${BRAE_BIN:-${BUILD:-$ROOT/build}/brae_rhoSimpleFoam}"
 OFBASHRC=${OFBASHRC:-/usr/lib/openfoam/openfoam2412/etc/bashrc}
 [ -x "$BRAE" ] || { echo "SKIP: $BRAE not built"; exit 77; }
+set +u
+# shellcheck disable=SC1091
 source "$OFBASHRC" > /dev/null 2>&1 || true
+set -u
 command -v blockMesh > /dev/null 2>&1 || { echo "SKIP: OpenFOAM's meshers not on PATH"; exit 77; }
 command -v nvidia-smi > /dev/null 2>&1 || { echo "SKIP: no GPU"; exit 77; }
 W=$(mktemp -d)
