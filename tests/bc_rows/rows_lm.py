@@ -56,8 +56,16 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
                       unlimited. 3 steps
   kOmegaSSTLM-scalarGradRefused  limiters and bases this driver does not compute on those gradients, refused by name:
                       cellMDLimited on grad(ReThetat), faceLimited on grad(gammaInt) and Gauss pointLinear under limitedLinear
-                      (simpleFoam), cellMDLimited on the gradient linearUpwind names (simpleFoam), faceLimited on the
-                      sheared channel's corrected laplacian (pimpleFoam)
+                      (simpleFoam), cellMDLimited on the gradient linearUpwind names (simpleFoam; a guard only, the
+                      linearUpwind gradient check refuses it as well), faceLimited on the sheared channel's corrected
+                      laplacian (pimpleFoam)
+  kOmegaSSTLM-relaxation  (simpleFoam) ReThetat and gammaInt each relaxed under its own name, by regex or `default`, or
+                      not at all when nothing names it (kOmegaSSTLM.C:544, :581; solution.C:379-410): their own factors
+                      beside omega's 0.9, only k and omega named, and `default 0.7`. Wrong: both at omega's factor. Run
+                      under BRAE_SIMPLEFOAM_V2 too. 3 steps
+  kOmegaSSTLM-scalarDivScheme  (simpleFoam) div(phi,ReThetat) and div(phi,gammaInt) limitedLinear 1 beside an upwind
+                      omega, Gauss linear gradients: the default path runs it (wrong: both upwind); BRAE_SIMPLEFOAM_V2,
+                      which transports them with div(phi,omega)'s scheme, refuses each by name. 3 steps
 
 rows.py reads TYPES here (unit_types).
 """
@@ -376,6 +384,44 @@ def b_scalar_grad_refused(fx, base):
     return arms, {'geometry': 'skew'}
 
 
+RELAX = 'relaxationFactors { equations { U 0.9; ".*" 0.9; } }\n'
+
+
+def relax_arm(fx, name, equations):
+    """lm_scalar_start's transition start, relaxationFactors' equations `equations`; wrong: the fixture's, all 0.9"""
+    v = lm_system(fx)['fvSolution']
+    if v.count(RELAX) != 1:
+        raise SystemExit('rows_lm: the fixture\'s fvSolution has %d `%s`, not 1' % (v.count(RELAX), RELAX.strip()))
+    a = rows.arm(name, 'gammaInt', None, [], [])
+    a['internal'] = lm_scalar_start(fx)
+    a['system'] = {'fvSolution': v.replace(RELAX, 'relaxationFactors { equations { %s } }\n' % equations)}
+    a['wrong_system'] = {'fvSolution': v}
+    return a
+
+
+def b_lm_relaxation(fx, base):
+    """ReThetat and gammaInt relaxed under their own names. Wrong: both at omega's factor"""
+    return [relax_arm(fx, 'own', 'U 0.9; ".*" 0.9; ReThetat 0.5; gammaInt 0.6;'),
+            relax_arm(fx, 'unnamed', 'U 0.9; "(k|omega)" 0.9;'),
+            relax_arm(fx, 'default', 'U 0.9; k 0.9; omega 0.9; default 0.7;')]
+
+
+V2_DIV = (r"`div\(phi,ReThetat\)` is `bounded limitedLinear 1`; the rebuilt kOmegaSSTLM transports ReThetat with "
+          r"div\(phi,omega\)'s `bounded upwind`\.\n[\s\S]*`div\(phi,gammaInt\)` is `bounded limitedLinear 1`; the "
+          r"rebuilt kOmegaSSTLM transports gammaInt with div\(phi,omega\)'s `bounded upwind`\.\n")
+
+
+def b_scalar_div_scheme(fx, base):
+    """div(phi,ReThetat) and div(phi,gammaInt) limitedLinear 1 beside an upwind omega. Wrong: both upwind. Refused under
+    BRAE_SIMPLEFOAM_V2"""
+    a = rows.arm('limitedLinear', 'gammaInt', None, [], [])
+    a['internal'] = lm_scalar_start(fx)
+    a['system'] = {'fvSchemes': lm_schemes(fx, LIMITED_LINEAR, 'default Gauss linear;')}
+    a['wrong_system'] = {'fvSchemes': lm_system(fx)['fvSchemes']}
+    a['refused_under'] = ('BRAE_SIMPLEFOAM_V2', V2_DIV)
+    return [a]
+
+
 TYPES = {
     'kOmegaSSTLM-inlet': ('ras', under_lm(b_lm_inlet), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartLM': ('ras', under_lm(b_k_start_lm), 'simpleFoam pimpleFoam', False),
@@ -390,4 +436,6 @@ TYPES = {
     'kOmegaSSTLM-limitedScalarGradSkew': ('ras', steps(under_lm(b_limited_scalar_grad_skew), 3),
                                           'simpleFoam pimpleFoam', False),
     'kOmegaSSTLM-scalarGradRefused': ('ras', under_lm(b_scalar_grad_refused), 'simpleFoam pimpleFoam', False),
+    'kOmegaSSTLM-relaxation': ('ras', steps(under_lm(b_lm_relaxation), 3), 'simpleFoam', False),
+    'kOmegaSSTLM-scalarDivScheme': ('ras', steps(under_lm(b_scalar_div_scheme), 3), 'simpleFoam', False),
 }
