@@ -4648,7 +4648,7 @@ SimplecSnGrad simplecSnGrad(
                                                          t.gsSymmetric, t.nSweeps};
                     }
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
-                                             ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu,
+                                             ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.lmCoeffs,
                                              lmRelaxOmega ? ctl_.epsRelax() : ctl_.reThetatRelaxEqn(),
                                              lmRelaxOmega ? ctl_.epsRelax() : ctl_.gammaIntRelaxEqn(),
                                              ctl_.keTol(), ctl_.keRelTol(), ctl_.bicgCheckEvery,
