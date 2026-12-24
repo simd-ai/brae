@@ -2078,15 +2078,34 @@ void deviceKOmegaSSTLMCorrect(
     bool gsSymmetric,
     scalar lapLimit,
     bool gradULeastSq,
-    const DeviceBuffer<scalar>* nutBnd)
+    const DeviceBuffer<scalar>* nutBnd,
+    const ScalarSolveSettings* reThetatSolve,
+    const ScalarSolveSettings* gammaIntSolve,
+    scalar gradULimitK)
 {
     const int nC = dm.nCells;
-    // ReThetat and gammaInt solve under the pair's tolerance and relTol that the caller hands in, not their own
-    // entries, and at the old cap: a known gap (kUnreadEntryMaxIter). The colour rule does not take this model.
-    const ScalarStopRule transitionStop{tol, relTolKE, kUnreadEntryMaxIter, 0};
+    // a caller that hands no entry: the pair's tolerance and relTol, capped at kUnreadEntryMaxIter. The colour rule
+    // does not take this model.
+    const ScalarSolveSettings pairSolve{ScalarStopRule{tol, relTolKE, kUnreadEntryMaxIter, 0}, gsEps, gsSymmetric, 1};
+    const ScalarSolveSettings& reS = reThetatSolve ? *reThetatSolve : pairSolve;
+    const ScalarSolveSettings& giS = gammaIntSolve ? *gammaIntSolve : pairSolve;
     const LMCoeffs lm;
     DeviceBuffer<scalar> gradU;
     deviceGradU(dm, dbU, Ux, Uy, Uz, gradU, ami, cyc, nullptr, gradULeastSq);   // kOmegaSSTLM.C:517, the case's base scheme
+    // ...and its limiter. CONTROL BRAE_CONTROL_LM_GRADU_UNLIMITED=1: the transition sources on an unlimited grad(U)
+    static const bool gradUUnlimited = std::getenv("BRAE_CONTROL_LM_GRADU_UNLIMITED") != nullptr;
+    if (gradUUnlimited)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("CONTROL BRAE_CONTROL_LM_GRADU_UNLIMITED INJECTED: kOmegaSSTLM's transition sources take an "
+                        "unlimited grad(U); this run's numbers are deliberately wrong\n");
+            std::fflush(stdout);
+        }
+    }
+    if (gradULimitK > 0.0 && !gradUUnlimited) deviceCellLimitGradU(dm, dbU, Ux, Uy, Uz, gradU, gradULimitK, cyc, ami);
     DeviceBuffer<scalar> divU;
     deviceDiv(dm, phiInt, phiBnd, divU);
     if (ami && ami->n) interfaceAddDiv(*ami, dm.V, divU);
@@ -2127,12 +2146,12 @@ void deviceKOmegaSSTLMCorrect(
         cudaCheck(cudaGetLastError(), "kOmegaSSTLM boundary diffusivities");
     }
     deviceSolveScalarTransport(dm, dbReThetat, ReThetat, "ReThetat", DRe, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
-                               relaxReThetat, transitionStop, keCheckEvery, gsEps,
+                               relaxReThetat, reS.stop, keCheckEvery, reS.gs,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spR.data(), suR.data(), diag.data(), src.data()); },
                                nullptr, nullptr, ami, cyc, reDdt, DReB.size() ? &DReB : nullptr, /*gradLimitK*/0.0,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
-                               /*limGradZ*/nullptr, /*precon*/nullptr, /*nSweeps*/1, gsSymmetric,
+                               /*limGradZ*/nullptr, /*precon*/nullptr, reS.nSweeps, reS.gsSymmetric,
                                /*boundFloor*/scalar(0.0), /*fieldGradLimitK*/0.0, /*storedBnd*/nullptr, lapLimit);
 
     // gammaInt: DgammaIntEff = nut+nu; reaction = Pgamma+Egamma - Sp(ce1*Pgamma+ce2*Egamma).
@@ -2143,12 +2162,12 @@ void deviceKOmegaSSTLMCorrect(
     DeviceBuffer<scalar> DgI(nC);
     depsKernel<<<nBlocks(nC), TPB>>>(nC, nut.data(), 1.0, nu, DgI.data());   // nut/1 + nu
     deviceSolveScalarTransport(dm, dbGammaInt, gammaInt, "gammaInt", DgI, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
-                               relaxGammaInt, transitionStop, keCheckEvery, gsEps,
+                               relaxGammaInt, giS.stop, keCheckEvery, giS.gs,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spG.data(), suG.data(), diag.data(), src.data()); },
                                nullptr, nullptr, ami, cyc, giDdt, DgIB.size() ? &DgIB : nullptr, /*gradLimitK*/0.0,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
                                /*limField*/nullptr, /*limGradX*/nullptr, /*limGradY*/nullptr,
-                               /*limGradZ*/nullptr, /*precon*/nullptr, /*nSweeps*/1, gsSymmetric,
+                               /*limGradZ*/nullptr, /*precon*/nullptr, giS.nSweeps, giS.gsSymmetric,
                                /*boundFloor*/scalar(0.0), /*fieldGradLimitK*/0.0, /*storedBnd*/nullptr, lapLimit);
     gammaIntEff.resize(nC);
     lmGammaEffKernel<<<nBlocks(nC), TPB>>>(nC, gradU.data(), Ux.data(), Uy.data(), Uz.data(), k.data(), omega.data(),

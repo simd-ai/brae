@@ -1979,7 +1979,9 @@ int runSimpleFoamV2(const std::string& caseDir)
                                          /*ami*/nullptr, /*cyc*/nullptr, /*reDdt*/{}, /*giDdt*/{},
                                          limitedEps, linearUpwindEps, gsKESym,
                                          closureLapLimit,   // `limited corrected <psi>` on ReThetat and gammaInt
-                                         /*gradULeastSq*/false, &nb);
+                                         /*gradULeastSq*/false, &nb,
+                                         // known gap: both on k's entry, at kUnreadEntryMaxIter (kOmegaSSTLM.C:546, :583)
+                                         /*reThetatSolve*/nullptr, /*gammaIntSolve*/nullptr, gradUSchemeLimit);
             }
             }
             else

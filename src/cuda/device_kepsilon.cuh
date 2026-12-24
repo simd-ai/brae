@@ -791,10 +791,19 @@ struct ScalarStopRule
     int minIter;
 };
 // The cap every scalar transport solve took before each field's own maxIter was handed down, and minIter 0 beside
-// it. Still taken by the solves whose maxIter and minIter no driver hands down yet -- kOmegaSSTLM's ReThetat and
-// gammaInt, the energy, Maxwell's sigma, a scalarTransport object, the V2 driver's pair -- each a known gap:
+// it. Still taken by the solves whose maxIter and minIter no driver hands down yet -- the energy, Maxwell's sigma, a
+// scalarTransport object, the V2 driver's pair and its kOmegaSSTLM ReThetat and gammaInt -- each a known gap:
 // OpenFOAM stops them at their own entry's maxIter, 1000 by default (lduMatrix.H:125).
 constexpr int kUnreadEntryMaxIter = 3000;
+// A scalar's solve as its own fvSolution entry gives it: the stop rule and, on the smoothSolver path, the smoother and
+// its sweep count
+struct ScalarSolveSettings
+{
+    ScalarStopRule stop;
+    bool gs;
+    bool gsSymmetric;
+    int nSweeps;
+};
 
 // The cellLimited coefficients (0 = unlimited) of the gradients a two-equation closure takes of its own two scalars,
 // each from its OWN fvSchemes entry. OpenFOAM looks up four: gradSchemes `grad(k)` and `grad(epsilon|omega)`, which
@@ -1059,7 +1068,13 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               bool gradULeastSq = false,
                               // nut's patch values as correctNut left them, for DReThetatEff's and DgammaIntEff's
                               // patch values (kOmegaSSTLM.H:266-289); null takes the adjacent cells'
-                              const DeviceBuffer<scalar>* nutBnd = nullptr);
+                              const DeviceBuffer<scalar>* nutBnd = nullptr,
+                              // ReThetat's and gammaInt's own entries; null solves both on tol, relTolKE, gsEps and
+                              // gsSymmetric above, one sweep at a time, capped at kUnreadEntryMaxIter
+                              const ScalarSolveSettings* reThetatSolve = nullptr,
+                              const ScalarSolveSettings* gammaIntSolve = nullptr,
+                              // grad(U)'s cellLimited coefficient, which limits the model's fvc::grad(U); 0 is unlimited
+                              scalar gradULimitK = 0.0);
 
 // Spalart-Allmaras (one-equation): solve the nuTilda transport (div - laplacian(DnuTildaEff) + Sp(destruction) ==
 // production + Cb2 grad^2) via the shared scaffold, then nut = nuTilda*fv1. Mirrors SpalartAllmarasBase::correct()
