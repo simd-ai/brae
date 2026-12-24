@@ -488,7 +488,7 @@ TYPES = {
     'compressible::alphatJayatillekeWallFunction-coeffs': ('ras', b_alphat_jayatilleke_coeffs,
                                                            'rhoSimpleFoam rhoCentralFoam', False),
     'kOmegaSSTCoeffs-wallKappaE': ('ras', b_model_wall_coeffs('kOmegaSST', 'omega'), ALL, False),
-    'kOmegaSSTCoeffs-wallBeta1': ('ras', b_model_beta1, LEGACY, False),
+    'kOmegaSSTCoeffs-wallBeta1': ('ras', b_model_beta1, ALL, False),
     'kEpsilonCoeffs-wallKappaE': ('ke', b_model_wall_coeffs('kEpsilon', 'epsilon'), KE, False),
     'realizableKECoeffs-wallKappaE': ('ke', b_model_wall_coeffs('realizableKE', 'epsilon'), RKE, False),
     'RNGkEpsilonCoeffs-wallKappaE': ('ke', b_model_wall_coeffs('RNGkEpsilon', 'epsilon'), RNG, False),
