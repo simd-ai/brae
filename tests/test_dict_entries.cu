@@ -10,8 +10,10 @@
 // kept after it. Under warn the read stops at the repeat, the rest of the file dropped (dictionary.C:700-707); a repeat
 // inside a sub-dictionary stops OpenFOAM at that sub-dictionary's `}` (entryIO.C:152-158). A dimension set's `0]` is a
 // number and a bracket (ISstream.C:711-790). Refused by name: a `$` reference OpenFOAM resolves otherwise (to an entry
-// written twice, written after it, in another instance of a repeated block, or in no open dictionary), a warn stop in a
-// file that #includes another, and a form the resolver does not follow in a file that repeats a keyword.
+// written twice, written after it, in another instance of a repeated block, in no open dictionary, dropped by an
+// earlier #remove), a block substituted with a directive or under #inputMode overwrite, a warn stop in a file that #includes another, and a form the resolver does not follow in a file that
+// repeats a keyword. `${_${FOAM_EXECUTABLE}}` is read with the solver's name (entryIO.C:222-236), `${/name}` and
+// `$:name` name the top level's entry (dictionarySearch.C:185-193, 335-347).
 //
 // CONTROL: the binary re-runs itself with BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 (the files as before: repeats left in
 // place, the text readers' #include unexpanded) and requires every check marked `resolves` red there.
@@ -511,6 +513,53 @@ void readerLegs()
           "#remove _simpleFoam\n"}});
     refused("p26 an unexpanded `${_${FOAM_EXECUTABLE}}` in a repeated block",
             [&]() { readDict(lumped + "/system/fvSolution"); }, "`${_${FOAM_EXECUTABLE}}`, a `$` reference brae could not");
+    // the solver's name in FOAM_EXECUTABLE, as the run sets it: simpleFoam merges `_simpleFoam`, pimpleFoam drops it
+    for (const char* app : {"simpleFoam", "pimpleFoam"})
+    {
+        setenv("FOAM_EXECUTABLE", app, 1);
+        guarded(std::string("p26b `${_${FOAM_EXECUTABLE}}` read as ") + app, false, [&]()
+        {
+            const FoamDict d = readDict(lumped + "/system/fvSolution");
+            const FoamDict* eq = d.subDict("relaxationFactors")->subDict("equations");
+            return eq->scalarOr("k", -1) == (std::string(app) == "simpleFoam" ? 0.7 : 0.9) && !d.subDict("_simpleFoam");
+        });
+        unsetenv("FOAM_EXECUTABLE");
+    }
+    const std::string rooted = caseWith("p29", {{"fvSolution", SOLUTION
+        + "relaxU 0.5;\nrelaxationFactors { relaxU 0.7; equations { U ${/relaxU}; k $:relaxU; } }\n"}});
+    guarded("p29 `${/relaxU}` and `$:relaxU` take the top level's relaxU", false, [&]()
+    {
+        const FoamDict* eq = readDict(rooted + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations");
+        return eq->scalarOr("U", -1) == 0.5 && eq->scalarOr("k", -1) == 0.5;
+    });
+    const std::string removed = caseWith("p30", {{"fvSolution", SOLUTION
+        + "_defaults { equations { U 0.5; } }\n#remove _defaults\nrelaxationFactors { $_defaults; }\n"}});
+    refused("p30 `$_defaults` after `#remove _defaults`",
+            [&]() { readDict(removed + "/system/fvSolution"); }, "which `#remove _defaults` drops before the reference");
+    const std::string carried = caseWith("p32", {{"fvSolution", SOLUTION
+        + "_defaults { equations { k 0.5; } #remove equations }\n"
+          "relaxationFactors { equations { U 0.5; } $_defaults; }\n"}});
+    refused("p32 `$_defaults` holding `#remove`, after the dictionary's own entries",
+            [&]() { readDict(carried + "/system/fvSolution"); }, "substitutes a block whose body holds a directive, after");
+    const std::string first = caseWith("p32b", {{"fvSolution", SOLUTION
+        + "_defaults { equations { k 0.5; } #remove equations }\nrelaxationFactors { $_defaults; }\n"}});
+    guarded("p32b `$_defaults` holding `#remove`, first in a repeated block", false, [&]()
+    {
+        const FoamDict* eq = readDict(first + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations");
+        return eq && eq->scalarOr("k", -1) == 0.9 && eq->scalarOr("U", -1) == 0.9;
+    });
+    const std::string over = caseWith("p33", {{"fvSolution", SOLUTION
+        + "#inputMode overwrite\n_defaults { equations { k 0.5; } }\n"
+          "relaxationFactors { equations { U 0.5; } $_defaults; }\n"}});
+    refused("p33 `$_defaults` merging a dictionary the target writes, under #inputMode overwrite",
+            [&]() { readDict(over + "/system/fvSolution"); }, "whose dictionary equations the dictionary it is copied");
+    const std::string after = caseWith("p31", {{"fvSolution", "#inputMode merge\n_defaults { equations { k 0.5; } }\n"
+        + SOLUTION + "relaxationFactors { $_defaults; }\n"}});
+    guarded("p31 `$_defaults` naming the entry after an #inputMode line", false, [&]()
+    {
+        return readDict(after + "/system/fvSolution").subDict("relaxationFactors")->subDict("equations")
+            ->scalarOr("k", -1) == 0.5;
+    });
     const std::string bare = caseWith("p27", {{"fvSchemes", SCHEMES + "#include p27_extra\n"},
                                               {"p27_extra", "divSchemes { div(phi,U) bounded Gauss upwind; }\n"}});
     refused("p27 an #include whose name is not quoted",

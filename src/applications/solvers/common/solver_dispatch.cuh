@@ -188,6 +188,12 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
 {
     SolverDecision out;
     const std::string application = controlDict.wordOr("application", "");
+    // the solver's name, which a dictionary's `${_${FOAM_EXECUTABLE}}` reads: OpenFOAM's argList sets it unless the
+    // environment has one (argList.C:895-896)
+    if (!application.empty())
+    {
+        setenv("FOAM_EXECUTABLE", application.c_str(), 0);
+    }
     const std::string ddt = readDdtSchemeWord(caseDir + "/system/fvSchemes");
     const bool transientCase = !ddt.empty() && ddt != "steadyState";
 
@@ -240,6 +246,7 @@ inline SolverDecision decideSolver(const std::string& caseDir, const FoamDict& c
         why = "no controlDict application, ddtSchemes.default = " + (ddt.empty() ? std::string("(none)") : ddt);
     }
 
+    setenv("FOAM_EXECUTABLE", chosen->application, 0);
     out.row = chosen;
     return out;
 }

@@ -45,16 +45,35 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             solvers block and `pFinal { $p; }` in a third, which OpenFOAM reads as a new dictionary
                             (entryIO.C:364-370). unscoped: `U $uRelax;` in relaxationFactors and uRelax in SIMPLE: in no
                             open dictionary nor the environment, where OpenFOAM stops (primitiveEntry.C:139-167).
-                            unexpanded: lumpedPointMotion's `relaxationFactors { ${_${FOAM_EXECUTABLE}}; }` beside a
-                            `_simpleFoam` block, which OpenFOAM run as simpleFoam merges in (entryIO.C:220-236).
-                            warnInclude: `#inputMode warn` and a second relaxationFactors in an #included file, where
-                            OpenFOAM's stop ends the included file's read only (includeEntry.C:166)
+                            unexpanded: `relaxationFactors { ${_${solverName}}; }` beside `solverName simpleFoam;` and a
+                            `_simpleFoam` block, which OpenFOAM expands from the dictionary and merges in (entryIO.C:220-
+                            236). removed: `$_defaults` after `#remove _defaults`, which OpenFOAM drops as a keyword it
+                            cannot find (removeEntry.C:54-87, entryIO.C:274). carried: `$_defaults` holding `#remove
+                            equations`, which OpenFOAM ran inside the block, after relaxationFactors' own equations, which
+                            the copy would drop. overwrite: `$_defaults` holding equations, after relaxationFactors' own,
+                            under #inputMode overwrite, where OpenFOAM merges the two (entryIO.C:265-274). warnInclude: `#inputMode warn` and a second
+                            relaxationFactors in an #included file, where OpenFOAM's stop ends the included file's read
+                            only (includeEntry.C:166)
+  fvSolution-executableBlock  lumpedPointMotion's `relaxationFactors { ${_${FOAM_EXECUTABLE}}; }` and `#remove`, read with
+                            the solver's name (argList.C:895-896, entryIO.C:222-236). own: a `_<solver>` block of this
+                            solver's name, `".*" 0.8`, merged. Wrong: the first alone. other: a block of the other solver's
+                            name, which OpenFOAM drops, as its transient run drops `_simpleFoam`. Wrong: merged
+  fvSchemes-executableBlock own: the top-level `${_${FOAM_EXECUTABLE}};` and a `_<solver>` block holding divSchemes, the
+                            momentum entry upwind, merged. Wrong: the first alone
+  fvSolution-rootReference  slash: `${/relaxU}`, colon: `$:relaxU`, in a second relaxationFactors that writes its own relaxU
+                            0.7: the top level's 0.5 (dictionarySearch.C:185-193, 335-347). Wrong: the nearer 0.7
+  fvSolution-directiveScope inputMode: `#inputMode merge`, remove: `#remove _unused`, on the line before a `_defaults` block
+                            that `relaxationFactors { $_defaults; }` names: the directive reads one word (inputMode.C:119,
+                            removeEntry.C:60). Wrong: the block not found and the reference dropped
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row goes red;
 BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1 lets the directives through, and brae runs on; BRAE_CONTROL_DICT_UNFOLLOWED_
 UNREFUSED=1 reads the unfollowed forms as before, and brae runs on; BRAE_CONTROL_DICT_NUMBER_GLUED=1 reads `0]` as one
 word, and the dimensioned arm is refused; BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1 under BRAE_SIMPLEFOAM_V2=1 lets the rebuilt
-path's scheme helpers fall back past the #if refusal.
+path's scheme helpers fall back past the #if refusal; BRAE_CONTROL_DICT_NESTED_UNEXPANDED=1 leaves `${_${FOAM_EXECUTABLE}}`
+unexpanded, and the executableBlock rows are refused; BRAE_CONTROL_DICT_ROOT_REF_NEAREST=1 takes the nearer relaxU, and
+rootReference goes red; BRAE_CONTROL_DICT_DIRECTIVE_SWALLOWS=1 reads a directive line with the entry after it, and
+directiveScope goes red.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -242,8 +261,8 @@ def refusal_arm(name, system, refused):
 
 def b_unfollowed_refused(fx, base):
     """`#remove a/b`, a `$` reference OpenFOAM resolves otherwise (to an entry written twice, written after it, in another
-    instance of a repeated block, or in no open dictionary), an unexpanded `${...}` and a warn stop in an #included file:
-    refused by name"""
+    instance of a repeated block, in no open dictionary, or dropped by #remove), a block substituted with a directive
+    or under #inputMode overwrite, an unexpanded `${...}` and a warn stop in an #included file: refused by name"""
     v = solution(fx)
     p = 'p { solver GAMG; smoother GaussSeidel; %s }' % fixtures.PTIGHT
     return [refusal_arm('scopedRemove', {'fvSolution': v + 'relaxationFactors { fields { p 0.3; } }\n'
@@ -259,12 +278,73 @@ def b_unfollowed_refused(fx, base):
             refusal_arm('unscoped', {'fvSolution': v + 'SIMPLE { uRelax 0.5; }\n'
                                                       'relaxationFactors { equations { U $uRelax; } }\n'},
                         r'`\$uRelax` names no entry of the dictionaries open where it is read'),
-            refusal_arm('unexpanded', {'fvSolution': v + '_simpleFoam { equations { U 0.5; } }\n'
-                                                        'relaxationFactors { ${_${FOAM_EXECUTABLE}}; }\n#remove _simpleFoam\n'},
-                        r'`\$\{_\$\{FOAM_EXECUTABLE\}\}`, a `\$` reference brae could not expand, is a form'),
+            refusal_arm('unexpanded', {'fvSolution': v + 'solverName simpleFoam;\n_simpleFoam { equations { U 0.5; } }\n'
+                                                        'relaxationFactors { ${_${solverName}}; }\n#remove _simpleFoam\n'},
+                        r'`\$\{_\$\{solverName\}\}`, a `\$` reference brae could not expand, is a form'),
+            refusal_arm('removed', {'fvSolution': v + '_defaults { equations { U 0.5; } }\n#remove _defaults\n'
+                                                     'relaxationFactors { $_defaults; }\n'},
+                        r'`\$_defaults` names _defaults, which `#remove _defaults` drops before the reference'),
+            refusal_arm('carried', {'fvSolution': v + '_defaults { equations { k 1; } #remove equations }\n'
+                                                     'relaxationFactors { equations { ".*" 0.5; } $_defaults; }\n'},
+                        r'`\$_defaults` substitutes a block whose body holds a directive, after entries'),
+            refusal_arm('overwrite', {'fvSolution': v + '#inputMode overwrite\n_defaults { equations { ".*" 0.5; } }\n'
+                                                       'relaxationFactors { equations { U 0.9; } $_defaults; }\n'},
+                        r'`\$_defaults` substitutes a block whose dictionary equations the dictionary it is copied '
+                        r'into also writes, under #inputMode overwrite'),
             refusal_arm('warnInclude', {'fvSolution': v + '#include "fvSolutionExtra"\n',
                                         'fvSolutionExtra': '#inputMode warn\nrelaxationFactors { equations { U 0.5; } }\n'},
                         r'#inputMode warn stops the read at the repeated `relaxationFactors` in a file that #includes')]
+
+
+def other_app(fx):
+    return 'pimpleFoam' if fx['app'] == 'simpleFoam' else 'simpleFoam'
+
+
+def b_executable_solution(fx, base):
+    """lumpedPointMotion's `relaxationFactors { ${_${FOAM_EXECUTABLE}}; }`: own, a `_<solver>` block of this solver's name,
+    merged. Wrong: the first alone. other, a block of the other solver's name, which OpenFOAM drops. Wrong: merged"""
+    v = solution(fx)
+    first = [l for l in v.splitlines() if l.startswith('relaxationFactors')][0]
+    merged = v.replace(first, re.sub(r'"\.\*" [0-9.]+;', '".*" 0.8;', first))
+    if merged == v:
+        raise SystemExit('rows_dictdup: the fixture\'s relaxation has no ".*" entry')
+    def lumped(app):
+        return v + ('_%s { equations { ".*" 0.8; } }\nrelaxationFactors { ${_${FOAM_EXECUTABLE}}; }\n#remove _%s\n'
+                    % (app, app))
+    return [system_arm('own', 'k', {'fvSolution': lumped(fx['app'])}, {'fvSolution': v}),
+            system_arm('other', 'k', {'fvSolution': lumped(other_app(fx))}, {'fvSolution': merged})]
+
+
+def b_executable_schemes(fx, base):
+    """lumpedPointMotion's top-level `${_${FOAM_EXECUTABLE}};` beside a `_<solver>` block of this solver's name holding
+    divSchemes, the momentum entry upwind, merged. Wrong: the first alone"""
+    key, lu, up = div_u(fx)
+    s = schemes(fx)
+    own = s + ('_%s { divSchemes { %s %s; } }\n${_${FOAM_EXECUTABLE}};\n#remove _%s\n' % (fx['app'], key, up, fx['app']))
+    return [system_arm('own', 'U', {'fvSchemes': own}, {'fvSchemes': s})]
+
+
+def b_root_reference(fx, base):
+    """`${/relaxU}` (slash) and `$:relaxU` (colon) in a second relaxationFactors that writes its own relaxU: OpenFOAM takes
+    the top level's 0.5 (dictionarySearch.C:185-193, 335-347). Wrong: the nearer 0.7"""
+    v = one(solution(fx), 'solvers\n{', 'relaxU 0.5;\nsolvers\n{')
+    arms = []
+    for name, ref in (('slash', '${/relaxU}'), ('colon', '$:relaxU')):
+        text = v + 'relaxationFactors { relaxU 0.7; equations { ".*" %s; } }\n'
+        arms.append(system_arm(name, 'k', {'fvSolution': text % ref}, {'fvSolution': text % '0.7'}))
+    return arms
+
+
+def b_directive_scope(fx, base):
+    """`#inputMode merge` (inputMode) or `#remove` (remove) on the line before a `_defaults` block, and
+    `relaxationFactors { $_defaults; }`: the directive reads one word, so `$_defaults` names that block. Wrong: dropped"""
+    v = solution(fx)
+    arms = []
+    for name, line in (('inputMode', '#inputMode merge\n'), ('remove', '_unused 1;\n#remove _unused\n')):
+        text = one(v, 'solvers\n{', line + '_defaults { equations { ".*" 0.5; } }\nsolvers\n{')
+        arms.append(system_arm(name, 'k', {'fvSolution': text + 'relaxationFactors { $_defaults; }\n'},
+                               {'fvSolution': text}))
+    return arms
 
 
 TYPES = {
@@ -277,4 +357,8 @@ TYPES = {
     'fvSolution-inputMode': ('any', b_solution_mode, 'simpleFoam', False),
     'fvSolution-directiveRefused': ('any', b_directive_refused, 'simpleFoam', False),
     'fvSolution-unfollowedRefused': ('any', b_unfollowed_refused, 'simpleFoam', False),
+    'fvSolution-executableBlock': ('any', b_executable_solution, 'simpleFoam pimpleFoam', False),
+    'fvSchemes-executableBlock': ('any', b_executable_schemes, 'simpleFoam pimpleFoam', False),
+    'fvSolution-rootReference': ('any', b_root_reference, 'simpleFoam pimpleFoam', False),
+    'fvSolution-directiveScope': ('any', b_directive_scope, 'simpleFoam pimpleFoam', False),
 }
