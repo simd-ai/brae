@@ -79,11 +79,16 @@ int main(int argc, char** argv)
     const std::vector<scalar> y = cellWallDist(m, g, patches);
 
     cpu::kOmegaSSTLM::Coeffs co;
+    KOmegaSSTLMCoeffs dco;   // the same dictionary as the drivers read it
     {
         std::string tp = caseDir + "/constant/momentumTransport";
         { std::ifstream probe(tp); if (!probe.good()) tp = caseDir + "/constant/turbulenceProperties"; }
         const FoamDict turbProps = readDict(tp);
-        if (const FoamDict* ras = turbProps.subDict("RAS")) cpu::kOmegaSSTLM::readCoeffs(ras, co);
+        if (const FoamDict* ras = turbProps.subDict("RAS"))
+        {
+            cpu::kOmegaSSTLM::readCoeffs(ras, co);
+            readKOmegaSSTLMCoeffs(ras, dco);
+        }
     }
 
     // ---- the SHARED input: one gradU, computed once on the host and uploaded, so the stage comparison
@@ -116,7 +121,7 @@ int main(int argc, char** argv)
         cpu::kOmegaSSTLM::reThetatPrep(st, k.internal, omega.internal, y,
                                        ReThetat.internal, gammaInt.internal, nu, co);
     DeviceBuffer<scalar> dFth, dSpR, dSuR;
-    deviceLMReThetatPrep(dm, dGradU, dUx, dUy, dUz, dK, dOm, dY, dRe, dGi, nu, dFth, dSpR, dSuR);
+    deviceLMReThetatPrep(dm, dGradU, dUx, dUy, dUz, dK, dOm, dY, dRe, dGi, nu, dFth, dSpR, dSuR, dco);
     rc |= report("Fthetat",            rp.Fthetat, dFth.host(), 1e-12);
     rc |= report("ReThetat sp",        rp.sp,      dSpR.host(), 1e-12);
     rc |= report("ReThetat su",        rp.su,      dSuR.host(), 1e-12);
@@ -126,7 +131,7 @@ int main(int argc, char** argv)
         cpu::kOmegaSSTLM::gammaPrep(st, k.internal, omega.internal, y,
                                     ReThetat.internal, gammaInt.internal, nu, co);
     DeviceBuffer<scalar> dSpG, dSuG;
-    deviceLMGammaPrep(dm, dGradU, dUx, dUy, dUz, dK, dOm, dY, dRe, dGi, nu, dSpG, dSuG);
+    deviceLMGammaPrep(dm, dGradU, dUx, dUy, dUz, dK, dOm, dY, dRe, dGi, nu, dSpG, dSuG, dco);
     rc |= report("gammaInt sp",        gp.sp,      dSpG.host(), 1e-12);
     rc |= report("gammaInt su",        gp.su,      dSuG.host(), 1e-12);
 
@@ -143,7 +148,7 @@ int main(int argc, char** argv)
     for (label c = 0; c < nC; ++c) DRe[c] = co.sigmaThetat * (nut.internal[c] + nu);
     DeviceBuffer<scalar> dNut, dDRe;
     dNut.copyFrom(nut.internal);
-    deviceLMReDiff(dNut, nu, dDRe);
+    deviceLMReDiff(dNut, nu, dDRe, dco);
     rc |= report("DReThetatEff",       DRe,        dDRe.host(), 1e-12);
 
     // ---- MODULE 5: the two transport equations, end to end (deviceKOmegaSSTLMCorrect vs
@@ -200,7 +205,7 @@ int main(int argc, char** argv)
             dPhiBnd.copyFrom(flat);
         }
         deviceKOmegaSSTLMCorrect(dm, dbU, dbRe, dbGi, dUx, dUy, dUz, dK, dOm, dNut2, dY,
-                                 dRe2, dGi2, dGe2, dPhiInt, dPhiBnd, nu,
+                                 dRe2, dGi2, dGe2, dPhiInt, dPhiBnd, nu, dco,
                                  /*relaxReThetat*/0.9, /*relaxGammaInt*/0.9, /*tol*/1e-12, /*relTolKE*/0.0, /*keCheckEvery*/1,
                                  /*bounded*/true, /*nonOrth*/true, /*gsEps*/false,
                                  nullptr, nullptr, {}, {},
