@@ -6,6 +6,7 @@
 // default-constructed struct reproduces the OF defaults exactly, so callers that don't read a dict stay faithful.
 #include "cf_types.cuh"
 #include "foam_dict.cuh"
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -123,6 +124,38 @@ inline void readKOmegaSSTCoeffs(const FoamDict* ras, KOmegaSSTCoeffs& c, const s
     }
     c.CmuInDict = kc->found("Cmu");
     c.Cmu = kc->scalarOr("Cmu", c.Cmu);
+}
+
+// kOmegaSSTLM's transition constants, OpenFOAM's defaults (kOmegaSSTLM.C:367-428). maxLambdaIter only sets
+// where the lambda loop warns (kOmegaSSTLM.C:303-308).
+struct KOmegaSSTLMCoeffs
+{
+    scalar ca1 = 2.0, ca2 = 0.06, ce1 = 1.0, ce2 = 50.0, cThetat = 0.03, sigmaThetat = 2.0, lambdaErr = 1e-6;
+    int    maxLambdaIter = 10;
+};
+
+// From the model's coeffDict_, RAS.optionalSubDict("kOmegaSSTLMCoeffs") (RASModel.C:72), absent keys at the defaults.
+// CONTROL BRAE_CONTROL_LM_COEFFS_DEFAULT=1: the defaults whatever the case writes
+inline void readKOmegaSSTLMCoeffs(const FoamDict* ras, KOmegaSSTLMCoeffs& c)
+{
+    static const bool defaults = std::getenv("BRAE_CONTROL_LM_COEFFS_DEFAULT") != nullptr;
+    if (defaults)
+    {
+        std::printf("CONTROL BRAE_CONTROL_LM_COEFFS_DEFAULT INJECTED: kOmegaSSTLM's transition constants are OpenFOAM's "
+                    "defaults whatever kOmegaSSTLMCoeffs says; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+        return;
+    }
+    const FoamDict* d = ras ? ras->optionalSubDict("kOmegaSSTLMCoeffs") : nullptr;
+    if (!d) return;
+    c.ca1 = d->scalarOr("ca1", c.ca1);
+    c.ca2 = d->scalarOr("ca2", c.ca2);
+    c.ce1 = d->scalarOr("ce1", c.ce1);
+    c.ce2 = d->scalarOr("ce2", c.ce2);
+    c.cThetat = d->scalarOr("cThetat", c.cThetat);
+    c.sigmaThetat = d->scalarOr("sigmaThetat", c.sigmaThetat);
+    c.lambdaErr = d->scalarOr("lambdaErr", c.lambdaErr);
+    c.maxLambdaIter = d->intOr("maxLambdaIter", c.maxLambdaIter);
 }
 
 } // namespace brae
