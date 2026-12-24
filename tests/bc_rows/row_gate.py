@@ -32,7 +32,8 @@ brae does not honour, which it must not run on without. Only brae runs, on the c
 carries OpenFOAM's measured response to the setting. An arm's `refused_under` (a variable, a regex) makes it a refusal
 arm when the gate runs with that variable at 1, an opt-in driver's own refusal, and an ordinary arm otherwise. An arm's
 `boundary_edit` (a function of the boundary file's text) edits the mesh's boundary file after meshing, for an entry the
-mesher's write leaves out.
+mesher's write leaves out. An arm's `brae_first` (an option, -partition) has brae run the case with it before the gate's
+run, which must exit 0 too.
 
 THE BOUND. Both codes solve every linear system tight (fixtures.py), so they follow one trajectory; the spec's bound
 (default BOUND below) is the fixture's, set from what the fixture's rows measured, and every arm prints its
@@ -116,10 +117,14 @@ def foam(case, *commands, log):
 CASE_SOLVER_VAR = None
 
 
-def brae(case, log):
+def brae(case, log, first=None):
     """the front door on the case, as a customer runs it; OpenFOAM's environment for #includeEtc. None of the suite's
-    case-solver variables reaches brae but the row's own, if it names one"""
-    script = 'source "%s" > /dev/null 2>&1; cd "%s" && "%s" -case . > brae.log 2>&1' % (OFBASHRC, case, BRAE)
+    case-solver variables reaches brae but the row's own, if it names one. `first`: an option brae runs the case with
+    before (an arm's `brae_first`, -partition), into the same log"""
+    run = '"%s" -case . > brae.log 2>&1' % BRAE
+    if first:
+        run = '"%s" %s -case . > brae.log 2>&1 && "%s" -case . >> brae.log 2>&1' % (BRAE, first, BRAE)
+    script = 'source "%s" > /dev/null 2>&1; cd "%s" && %s' % (OFBASHRC, case, run)
     env = {k: v for k, v in os.environ.items() if k not in rows.CASE_SOLVER_VARS}
     if CASE_SOLVER_VAR:
         env[CASE_SOLVER_VAR] = '1'
@@ -359,7 +364,7 @@ def main():
         if premise_only:
             continue
         ours, m3 = stage(A, 'brae', fx, base, arm, spec, steps, write_at, dt)
-        ok_brae = m3 and brae(ours, tag + ' brae')
+        ok_brae = m3 and brae(ours, tag + ' brae', arm.get('brae_first'))
         say('%s: brae runs the case to step %d' % (tag, steps), ok_brae)
         if not ok_brae:
             continue

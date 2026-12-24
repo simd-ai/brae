@@ -30,7 +30,9 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             in SIMPLE (pimpleFoam at the top level: its PIMPLE takes no unread entry), whose `0]` is a
                             number and a bracket (ISstream.C:711-790)
   fvSolution-inputMode      overwrite: the same second block under `#inputMode overwrite`. Wrong: merged. protect: under
-                            `#inputMode protect`, the first kept. Wrong: merged. error: OpenFOAM stops
+                            `#inputMode protect`, the first kept. Wrong: merged. error: OpenFOAM stops. warnComment: under
+                            `#inputMode warn` after a commented `// #include`, which is no directive: the first kept and
+                            the read ended. Wrong: merged
   fvSolution-directiveRefused  `#ifeq 1 1 ... #endif` around a second relaxationFactors in fvSolution, and `#if 1 ... #endif`
                             around a second divSchemes in fvSchemes: directives OpenFOAM runs while it reads, which brae
                             does not, refused by name. OpenFOAM's foamDictionary -expand reads each as its true branch.
@@ -51,13 +53,30 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
                             cannot find (removeEntry.C:54-87, entryIO.C:274). carried: `$_defaults` holding `#remove
                             equations`, which OpenFOAM ran inside the block, after relaxationFactors' own equations, which
                             the copy would drop. overwrite: `$_defaults` holding equations, after relaxationFactors' own,
-                            under #inputMode overwrite, where OpenFOAM merges the two (entryIO.C:265-274). warnInclude: `#inputMode warn` and a second
-                            relaxationFactors in an #included file, where OpenFOAM's stop ends the included file's read
-                            only (includeEntry.C:166)
+                            under #inputMode overwrite, where OpenFOAM merges the two (entryIO.C:265-274). warnInclude:
+                            `#inputMode warn` and a second relaxationFactors in an #included file, where OpenFOAM's stop
+                            ends the included file's read only (includeEntry.C:166). patternTwice: `"(k|epsilon)"` written
+                            twice in one solvers and `"(k|epsilon)Final" { $k; }`, which OpenFOAM substitutes as merged.
+                            patternInstance: `"(k|epsilon)"` in a second solvers and `$k` in a third, which OpenFOAM reads
+                            as a new dictionary and drops. warnSubstitution: under `#inputMode warn`, a top-level `$_d;`
+                            whose solvers the file holds, before relaxationFactors; warnSubstitutionBlock: the same inside
+                            a second relaxationFactors, its equations; errorSubstitution: under `#inputMode error`, its
+                            relaxationFactors: OpenFOAM adds a substitution's entries without merging there, keeps the
+                            first with "Attempt to add entry ... which already exists" and reads on (entryIO.C:265-274,
+                            dictionary.C:701-707), where brae's read of the copy stops. oneEntrySubstitution: `#default
+                            $_d;` after equations, `_d` holding fields and equations: OpenFOAM keeps the equations there
+                            (inputMode.C:139-146), where brae's copy is read under #default for its first entry only.
+                            definedProtect: `_d` writing equations twice under `#inputMode protect`, `$_d` after
+                            `#inputMode merge`: OpenFOAM substitutes the first equations, as it read `_d`
   fvSolution-executableBlock  lumpedPointMotion's `relaxationFactors { ${_${FOAM_EXECUTABLE}}; }` and `#remove`, read with
                             the solver's name (argList.C:895-896, entryIO.C:222-236). own: a `_<solver>` block of this
                             solver's name, `".*" 0.8`, merged. Wrong: the first alone. other: a block of the other solver's
-                            name, which OpenFOAM drops, as its transient run drops `_simpleFoam`. Wrong: merged
+                            name, which OpenFOAM drops, as its transient run drops `_simpleFoam`. Wrong: merged.
+                            afterRemove: a top-level `${_${FOAM_EXECUTABLE}};` on the line after `#remove _unused`,
+                            afterInputMode: one after `#inputMode merge` inside a second relaxationFactors, each `_<solver>`
+                            `".*" 0.8` merged: the directive reads one word (inputMode.C:119, removeEntry.C:60). Wrong: the
+                            first alone. partition (simpleFoam): own, with `brae -partition` run on the case first, which
+                            reads fvSolution with the solver's name too
   fvSchemes-executableBlock own: the top-level `${_${FOAM_EXECUTABLE}};` and a `_<solver>` block holding divSchemes, the
                             momentum entry upwind, merged. Wrong: the first alone
   fvSolution-rootReference  slash: `${/relaxU}`, colon: `$:relaxU`, in a second relaxationFactors that writes its own relaxU
@@ -65,6 +84,9 @@ entry after them (inputMode.C); #remove drops an entry (removeEntry.C); an #incl
   fvSolution-directiveScope inputMode: `#inputMode merge`, remove: `#remove _unused`, on the line before a `_defaults` block
                             that `relaxationFactors { $_defaults; }` names: the directive reads one word (inputMode.C:119,
                             removeEntry.C:60). Wrong: the block not found and the reference dropped
+  fvSolution-substitutedEntry top: `$_common;` at the top level, `_common` holding `kRelax 0.5`, then `".*" $kRelax` in
+                            relaxationFactors; block: `$_common;` inside relaxationFactors: OpenFOAM finds kRelax where the
+                            substitution put it (dictionary.C:428-436, primitiveEntry.C:127-139). Wrong: 0.7
 
 Fail-proof: BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 hands every reader the two files as written, and each row of the
 repeatedBlock, repeatedKeyword, inputMode and include types goes red;
@@ -74,7 +96,10 @@ word, and the dimensioned arm is refused; BRAE_CONTROL_V2_FVSCHEMES_UNREAD=1 und
 path's scheme helpers fall back past the #if refusal; BRAE_CONTROL_DICT_NESTED_UNEXPANDED=1 leaves `${_${FOAM_EXECUTABLE}}`
 unexpanded, and the executableBlock rows are refused; BRAE_CONTROL_DICT_ROOT_REF_NEAREST=1 takes the nearer relaxU, and
 rootReference goes red; BRAE_CONTROL_DICT_DIRECTIVE_SWALLOWS=1 reads a directive line with the entry after it, and
-directiveScope goes red.
+directiveScope and executableBlock's afterRemove and afterInputMode go red; BRAE_CONTROL_DICT_SUBSTITUTED_UNRECORDED=1
+leaves a substitution's entries unfound, and substitutedEntry is refused; BRAE_CONTROL_PARTITION_EXECUTABLE_UNSET=1 runs
+-partition without the solver's name, and executableBlock's partition arm is refused there;
+BRAE_CONTROL_DICT_COMMENTED_INCLUDE=1 takes a commented #include for one, and inputMode's warnComment is refused.
 rows.py reads TYPES here (unit_types).
 """
 import re
@@ -228,7 +253,9 @@ def b_solution_mode(fx, base):
     v, first, eq = relaxation(fx)
     second = 'relaxationFactors { equations { %s } }\n' % eq
     arms = [system_arm('overwrite', 'k', {'fvSolution': v + '#inputMode overwrite\n' + second}, {'fvSolution': v + second}),
-            system_arm('protect', 'k', {'fvSolution': v + '#inputMode protect\n' + second}, {'fvSolution': v + second})]
+            system_arm('protect', 'k', {'fvSolution': v + '#inputMode protect\n' + second}, {'fvSolution': v + second}),
+            system_arm('warnComment', 'k', {'fvSolution': v + '// #include "fvSolutionExtra"\n#inputMode warn\n' + second},
+                       {'fvSolution': v + second})]
     a = rows.arm('error', 'k', None, [], [])
     a['system'] = {'fvSolution': v + '#inputMode error\n' + second}
     a['stop'] = (r'duplicate entry: relaxationFactors', 'entry::New stops on the repeat under #inputMode error')
@@ -261,11 +288,14 @@ def refusal_arm(name, system, refused):
 
 
 def b_unfollowed_refused(fx, base):
-    """`#remove a/b`, a `$` reference OpenFOAM resolves otherwise (to an entry written twice, written after it, in another
-    instance of a repeated block, in no open dictionary, or dropped by #remove), a block substituted with a directive
-    or under #inputMode overwrite, an unexpanded `${...}` and a warn stop in an #included file: refused by name"""
+    """`#remove a/b`, a `$` reference OpenFOAM resolves otherwise (to an entry or a pattern written twice, written after
+    it, in another instance of a repeated block, in no open dictionary, or dropped by #remove), a block substituted with
+    a directive, under #inputMode overwrite, warn or error or #default where the copy repeats a key, or under another
+    mode than it was written in, an unexpanded `${...}` and a warn stop in an #included file: refused by name"""
     v = solution(fx)
     p = 'p { solver GAMG; smoother GaussSeidel; %s }' % fixtures.PTIGHT
+    ke = '"(k|epsilon)" { solver smoothSolver; smoother symGaussSeidel; nSweeps 1; %s }' % fixtures.TIGHT
+    relax = [l for l in v.splitlines() if l.startswith('relaxationFactors')][0]
     return [refusal_arm('scopedRemove', {'fvSolution': v + 'relaxationFactors { fields { p 0.3; } }\n'
                                                           '#remove relaxationFactors/fields\n'},
                         r'`#remove relaxationFactors/fields`: OpenFOAM reads the word before the `/`'),
@@ -294,7 +324,39 @@ def b_unfollowed_refused(fx, base):
                         r'into also writes, under #inputMode overwrite'),
             refusal_arm('warnInclude', {'fvSolution': v + '#include "fvSolutionExtra"\n',
                                         'fvSolutionExtra': '#inputMode warn\nrelaxationFactors { equations { U 0.5; } }\n'},
-                        r'#inputMode warn stops the read at the repeated `relaxationFactors` in a file that #includes')]
+                        r'#inputMode warn stops the read at the repeated `relaxationFactors` in a file that #includes'),
+            refusal_arm('patternTwice', {'fvSolution': v + 'solvers { %s "(k|epsilon)" { nSweeps 2; } '
+                                                          '"(k|epsilon)Final" { $k; relTol 0; } }\n' % ke},
+                        r'`\$k` names solvers/"\(k\|epsilon\)", which the file defines more than once'),
+            refusal_arm('patternInstance', {'fvSolution': v + 'solvers { %s }\nsolvers { "(k|epsilon)Final" { $k; } }\n'
+                                                             % ke},
+                        r'`\$k` names solvers/"\(k\|epsilon\)", which another instance of a block written more than '
+                        r'once defines'),
+            refusal_arm('warnSubstitution', {'fvSolution': v.replace(relax + '\n', '') + '#inputMode warn\n'
+                                                              '_d { solvers { pFinal { solver PCG; preconditioner DIC; } } '
+                                                              '}\n$_d;\n' + relax + '\n'},
+                        r'`\$_d` substitutes a block whose solvers the dictionary it is copied into holds already, '
+                        r'under #inputMode warn'),
+            refusal_arm('warnSubstitutionBlock', {'fvSolution': v + '_d { equations { ".*" 0.5; } }\n'
+                                                                   'relaxationFactors { #inputMode warn\n'
+                                                                   'equations { U 0.9; } $_d; }\n'},
+                        r'`\$_d` substitutes a block whose equations the dictionary it is copied into holds already, '
+                        r'under #inputMode warn'),
+            refusal_arm('errorSubstitution', {'fvSolution': v + '#inputMode error\n'
+                                                               '_d { relaxationFactors { equations { ".*" 0.5; } } }\n'
+                                                               '$_d;\n'},
+                        r'`\$_d` substitutes a block whose relaxationFactors the dictionary it is copied into holds '
+                        r'already, under #inputMode error'),
+            refusal_arm('oneEntrySubstitution', {'fvSolution': v + '_d { fields { p 1; } equations { ".*" 0.5; } }\n'
+                                                                  'relaxationFactors { equations { U 0.9; } '
+                                                                  '#default $_d; }\n'},
+                        r'`\$_d` substitutes a block whose equations the dictionary it is copied into holds already, '
+                        r'under #default'),
+            refusal_arm('definedProtect', {'fvSolution': v + '#inputMode protect\n'
+                                                            '_d { equations { ".*" 0.5; } equations { ".*" 0.7; } }\n'
+                                                            '#inputMode merge\nrelaxationFactors { $_d; }\n'},
+                        r'`\$_d` substitutes a block that writes equations twice, resolved under #inputMode protect '
+                        r'where the block is written')]
 
 
 def other_app(fx):
@@ -312,8 +374,18 @@ def b_executable_solution(fx, base):
     def lumped(app):
         return v + ('_%s { equations { ".*" 0.8; } }\nrelaxationFactors { ${_${FOAM_EXECUTABLE}}; }\n#remove _%s\n'
                     % (app, app))
-    return [system_arm('own', 'k', {'fvSolution': lumped(fx['app'])}, {'fvSolution': v}),
-            system_arm('other', 'k', {'fvSolution': lumped(other_app(fx))}, {'fvSolution': merged})]
+    after_remove = v + ('_%s { relaxationFactors { equations { ".*" 0.8; } } }\n_unused 1;\n#remove _unused\n'
+                        '${_${FOAM_EXECUTABLE}};\n' % fx['app'])
+    after_mode = v + ('_%s { equations { ".*" 0.8; } }\nrelaxationFactors\n{\n    #inputMode merge\n'
+                      '    ${_${FOAM_EXECUTABLE}};\n}\n' % fx['app'])
+    arms = [system_arm('own', 'k', {'fvSolution': lumped(fx['app'])}, {'fvSolution': v}),
+            system_arm('other', 'k', {'fvSolution': lumped(other_app(fx))}, {'fvSolution': merged}),
+            system_arm('afterRemove', 'k', {'fvSolution': after_remove}, {'fvSolution': v}),
+            system_arm('afterInputMode', 'k', {'fvSolution': after_mode}, {'fvSolution': v})]
+    if fx['app'] == 'simpleFoam':
+        arms.append(system_arm('partition', 'k', {'fvSolution': lumped(fx['app'])}, {'fvSolution': v}))
+        arms[-1]['brae_first'] = '-partition'
+    return arms
 
 
 def b_executable_schemes(fx, base):
@@ -333,6 +405,17 @@ def b_root_reference(fx, base):
     for name, ref in (('slash', '${/relaxU}'), ('colon', '$:relaxU')):
         text = v + 'relaxationFactors { relaxU 0.7; equations { ".*" %s; } }\n'
         arms.append(system_arm(name, 'k', {'fvSolution': text % ref}, {'fvSolution': text % '0.7'}))
+    return arms
+
+
+def b_substituted_entry(fx, base):
+    """`$kRelax` in relaxationFactors after `$_common;` brought `kRelax 0.5` into the top level (top) or into
+    relaxationFactors (block): OpenFOAM finds it there (dictionary.C:428-436, primitiveEntry.C:127-139). Wrong: 0.7"""
+    v = solution(fx)
+    arms = []
+    for name, text in (('top', '_common { kRelax 0.5; }\n$_common;\nrelaxationFactors { equations { ".*" %s; } }\n'),
+                       ('block', '_common { kRelax 0.5; }\nrelaxationFactors { $_common; equations { ".*" %s; } }\n')):
+        arms.append(system_arm(name, 'k', {'fvSolution': v + text % '$kRelax'}, {'fvSolution': v + text % '0.7'}))
     return arms
 
 
@@ -362,4 +445,5 @@ TYPES = {
     'fvSchemes-executableBlock': ('any', b_executable_schemes, 'simpleFoam pimpleFoam', False),
     'fvSolution-rootReference': ('any', b_root_reference, 'simpleFoam pimpleFoam', False),
     'fvSolution-directiveScope': ('any', b_directive_scope, 'simpleFoam pimpleFoam', False),
+    'fvSolution-substitutedEntry': ('any', b_substituted_entry, 'simpleFoam pimpleFoam', False),
 }

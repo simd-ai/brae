@@ -11,9 +11,10 @@
 // inside a sub-dictionary stops OpenFOAM at that sub-dictionary's `}` (entryIO.C:152-158). A dimension set's `0]` is a
 // number and a bracket (ISstream.C:711-790). Refused by name: a `$` reference OpenFOAM resolves otherwise (to an entry
 // written twice, written after it, in another instance of a repeated block, in no open dictionary, dropped by an
-// earlier #remove), a block substituted with a directive or under #inputMode overwrite, a warn stop in a file that #includes another, and a form the resolver does not follow in a file that
-// repeats a keyword. `${_${FOAM_EXECUTABLE}}` is read with the solver's name (entryIO.C:222-236), `${/name}` and
-// `$:name` name the top level's entry (dictionarySearch.C:185-193, 335-347).
+// earlier #remove), a block substituted with a directive or under #inputMode overwrite, a warn stop in a file that
+// #includes another, and a form the resolver does not follow in a file that repeats a keyword.
+// `${_${FOAM_EXECUTABLE}}` is read with the solver's name (entryIO.C:222-236), `${/name}` and `$:name` name the top
+// level's entry (dictionarySearch.C:185-193, 335-347).
 //
 // CONTROL: the binary re-runs itself with BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 (the files as before: repeats left in
 // place, the text readers' #include unexpanded) and requires every check marked `resolves` red there.
