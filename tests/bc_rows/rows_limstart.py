@@ -4,10 +4,10 @@ With grad(U) cellLimited Gauss linear 1, cellLimitedGrad's range takes each unco
 holds it (cellLimitedGrad.C:145-155), the value its Gauss gradient took. At the first momentum assembly that is U's
 outlet as read: inletOutlet's and freestreamVelocity's updateCoeffs set the valueFraction and leave the value
 (inletOutletFvPatchField.C:114-127, freestreamVelocityFvPatchVectorField.C:97-109). Here the outlet's value is above the
-cells and leaving, so an evaluate would give the cells' values (zeroGradient) and the range would lose it. The start
-varies along the channel, so the outlet cells' upstream faces do not set the limit on both readings alike. The scheme
-sits in the fixture's one gradSchemes block: OpenFOAM merges a repeated block, brae reads the first. Each row has two
-arms, the outlet's nut calculated (the fixture's) and zeroGradient:
+cells and leaving, so on inletOutlet and freestreamVelocity an evaluate would give the cells' values (zeroGradient) and
+the range would lose it. The start varies along the channel, so the outlet cells' upstream faces do not set the limit
+on both readings alike. The scheme sits in the fixture's one gradSchemes block: OpenFOAM merges a repeated block, brae
+reads the first. Each row has two arms, the outlet's nut calculated (the fixture's) and zeroGradient:
 
   inletOutlet-UStartLimited          U's outlet inletOutlet, inletValue 0, `value` the flow leaving at 1.2 times the speed.
                                      Wrong: the value read as the inletValue
@@ -16,7 +16,7 @@ arms, the outlet's nut calculated (the fixture's) and zeroGradient:
   outletInlet-UStartLimited          U's outlet outletInlet at 0.8 of the speed, `value` at 1.2 times it: the
                                      constructor keeps the value read (outletInletFvPatchField.C:71-84). Wrong: the
                                      value at the outletValue
-  ...RealizableKE                    the two under realizableKE
+  ...RealizableKE                    the inletOutlet and freestreamVelocity rows under realizableKE
 """
 import math
 
