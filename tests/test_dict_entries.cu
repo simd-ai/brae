@@ -7,7 +7,11 @@
 // a repeated block merged into the first, recursively, a repeated keyword replaced where the first stood (entryIO.C:345-
 // 372, dictionary.C:632-708, :806-848); #inputMode overwrite, protect, warn and error and the one-entry #default, #merge,
 // #overwrite, #warn and #error (inputMode.C); #remove (removeEntry.C); an #include read where it stands, its #inputMode
-// kept after it. Under warn the read stops at the repeat, the rest of the file dropped (dictionary.C:700-707).
+// kept after it. Under warn the read stops at the repeat, the rest of the file dropped (dictionary.C:700-707); a repeat
+// inside a sub-dictionary stops OpenFOAM at that sub-dictionary's `}` (entryIO.C:152-158). A dimension set's `0]` is a
+// number and a bracket (ISstream.C:711-790). Refused by name: a `$` reference OpenFOAM resolves otherwise (to an entry
+// written twice, written after it, in another instance of a repeated block, or in no open dictionary), a warn stop in a
+// file that #includes another, and a form the resolver does not follow in a file that repeats a keyword.
 //
 // CONTROL: the binary re-runs itself with BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1 (the files as before: repeats left in
 // place, the text readers' #include unexpanded) and requires every check marked `resolves` red there.
@@ -162,22 +166,39 @@ void probe(
     });
 }
 
+// whether `run` throws a message holding `message`
+bool throwsWith(
+    const std::string& name,
+    const std::function<void()>& run,
+    const std::string& message)
+{
+    try
+    {
+        run();
+    }
+    catch (const std::exception& e)
+    {
+        std::printf("     (%s: %s)\n", name.c_str(), e.what());
+        return std::string(e.what()).find(message) != std::string::npos;
+    }
+    return false;
+}
+
 void stops(
     const std::string& name,
     const std::string& body,
     const std::string& message)
 {
-    bool said = false;
-    try
-    {
-        resolveDictEntries(HEAD + body, name);
-    }
-    catch (const std::exception& e)
-    {
-        said = std::string(e.what()).find(message) != std::string::npos;
-        std::printf("     (%s: %s)\n", name.c_str(), e.what());
-    }
+    const bool said = throwsWith(name, [&]() { resolveDictEntries(HEAD + body, name); }, message);
     check(said, true, name + ": stops with OpenFOAM's `" + message + "`");
+}
+
+void refused(
+    const std::string& name,
+    const std::function<void()>& run,
+    const std::string& message)
+{
+    check(throwsWith(name, run, message), true, name + ": refused, naming `" + message + "`");
 }
 
 void write(
@@ -301,6 +322,32 @@ void dictionaryLegs()
     probe("p20 an unknown #inputMode is merge",
           "divSchemes { div(phi,U) A; }\n#inputMode protect\n#inputMode bogus\ndivSchemes { div(phi,U) C; }\n",
           {"divSchemes/", "divSchemes/div(phi,U) C"});
+    probe("p21 dimension sets before a repeated block",
+          "SIMPLE { nNonOrthogonalCorrectors 0; rhoMin rhoMin [1 -3 0 0 0 0 0] 0.5; nuMax nuMax [m^2 s^-1] 1; }\n"
+          "relaxationFactors { equations { U 0.9; \".*\" 0.9; } }\nrelaxationFactors { equations { U 0.5; } }\n",
+          {"SIMPLE/", "SIMPLE/nNonOrthogonalCorrectors 0", "SIMPLE/rhoMin rhoMin [ 1 -3 0 0 0 0 0 ] 0.5",
+           "SIMPLE/nuMax nuMax [ m^2 s^-1 ] 1", "relaxationFactors/", "relaxationFactors/equations/",
+           "relaxationFactors/equations/U 0.5", "relaxationFactors/equations/\".*\" 0.9"});
+    // the rest of gradSchemes goes to the top level under warn, and its `}` stops OpenFOAM there
+    stops("p22 #inputMode warn on a repeat inside a block",
+          "divSchemes { div(phi,U) A; }\n#inputMode warn\ngradSchemes { default X; default Y; grad(U) Z; }\n"
+          "laplacianSchemes { default L; }\n",
+          "Unexpected '}' while reading dictionary entry");
+    // OpenFOAM's #remove word ends at the `/`: it removes relaxationFactors, then stops at the `/`
+    refused("p25 `#remove a/b`, unquoted",
+            [&]()
+            {
+                resolveDictEntries(HEAD + "relaxationFactors { equations { U 0.9; } fields { p 0.3; } }\n"
+                                          "relaxationFactors { equations { U 0.5; } }\n#remove relaxationFactors/fields\n",
+                                   "p25");
+            },
+            "`#remove relaxationFactors/fields`: OpenFOAM reads the word before the `/`");
+    // quoted, it is a pattern on this level's keywords (wordRe.C:73-78), here matching none
+    probe("p25b `#remove \"a/b\"`, quoted",
+          "relaxationFactors { equations { U 0.9; } fields { p 0.3; } }\nrelaxationFactors { equations { U 0.5; } }\n"
+          "#remove \"relaxationFactors/fields\"\n",
+          {"relaxationFactors/", "relaxationFactors/equations/", "relaxationFactors/equations/U 0.5",
+           "relaxationFactors/fields/", "relaxationFactors/fields/p 0.3"});
     guarded("a file with no repeat or directive is left byte for byte", false, [&]()
     {
         return resolveDictEntries(SCHEMES, "fvSchemes") == SCHEMES && resolveDictEntries(SOLUTION, "fvSolution") == SOLUTION;
@@ -417,6 +464,62 @@ void readerLegs()
         const FoamDict* r = d.subDict("relaxationFactors");
         return r && !r->subDict("equations") && r->subDict("fields") && r->subDict("fields")->scalarOr("p", -1) == 0.3
             && d.subDict("SIMPLE") != nullptr;
+    });
+    const std::string warnInc = caseWith("p23", {
+        {"fvSchemes", HEAD + "divSchemes { div(phi,U) A; }\n#include \"p23_extra\"\ngradSchemes { default G; }\n"},
+        {"p23_extra", "#inputMode warn\ndivSchemes { div(phi,U) C; }\nsnGradSchemes { default S; }\n"}});
+    refused("p23 #inputMode warn stopping in a file with an #include",
+            [&]() { readFileExpanded(warnInc + "/system/fvSchemes"); }, "in a file that #includes another");
+    const std::string ref = caseWith("p24", {{"fvSolution", HEAD
+        + "solvers { p { solver GAMG; tolerance 1e-6; } }\nsolvers { p { tolerance 1e-8; } }\n"
+          "solvers { pFinal { $p; relTol 0; } }\n"}});
+    refused("p24 `$p` naming a block the file writes twice (text reader)",
+            [&]() { readFileExpanded(ref + "/system/fvSolution"); }, "names solvers/p, which the file defines more than once");
+    refused("p24 `$p` naming a block the file writes twice (readDict)",
+            [&]() { readDict(ref + "/system/fvSolution"); }, "names solvers/p, which the file defines more than once");
+    // a repeated block is a new dictionary while it is read: `$p` there does not see the first block's p
+    const std::string other = caseWith("p24c", {{"fvSolution", HEAD
+        + "solvers { p { solver GAMG; tolerance 1e-6; } }\nsolvers { pFinal { $p; relTol 0; } }\n"}});
+    refused("p24c `$p` in a repeated block, naming the first block's p",
+            [&]() { readDict(other + "/system/fvSolution"); }, "names solvers/p, which another instance of a block");
+    const std::string later = caseWith("p24d", {{"fvSolution", HEAD
+        + "solvers { pFinal { $p; relTol 0; } p { solver GAMG; tolerance 1e-6; } }\n"
+          "relaxationFactors { equations { U 0.5; } }\nrelaxationFactors { equations { k 0.5; } }\n"}});
+    refused("p24d `$p` before p is written",
+            [&]() { readDict(later + "/system/fvSolution"); }, "names solvers/p, which the file defines only after");
+    const std::string unscoped = caseWith("p24e", {{"fvSolution", HEAD
+        + "SIMPLE { uRelax 0.5; }\nrelaxationFactors { equations { U $uRelax; } }\n"}});
+    refused("p24e `$uRelax` naming an entry of a block that is not open",
+            [&]() { readDict(unscoped + "/system/fvSolution"); }, "`$uRelax` names no entry of the dictionaries open");
+    const std::string top = caseWith("p24f", {{"fvSolution", HEAD
+        + "tol 1e-06;\nsolvers { p { solver GAMG; tolerance $tol; } }\n"}});
+    guarded("p24f `$tol` naming a top-level entry", false, [&]()
+    {
+        return readDict(top + "/system/fvSolution").subDict("solvers")->subDict("p")->scalarOr("tolerance", -1) == 1e-6;
+    });
+    const std::string once = caseWith("p24b", {{"fvSolution", HEAD
+        + "solvers { p { solver GAMG; tolerance 1e-6; } pFinal { $p; relTol 0; } }\n"
+          "relaxationFactors { equations { U 0.9; \".*\" 0.9; } }\nrelaxationFactors { equations { U 0.5; } }\n"}});
+    guarded("p24b `$p` naming a block written once, in a file with a repeated block", true, [&]()
+    {
+        const FoamDict d = readDict(once + "/system/fvSolution");
+        return d.subDict("solvers")->subDict("pFinal")->wordOr("solver", "") == "GAMG"
+            && d.subDict("relaxationFactors")->subDict("equations")->scalarOr("k", -1) == 0.9;
+    });
+    const std::string lumped = caseWith("p26", {{"fvSolution", SOLUTION
+        + "_simpleFoam { equations { \"(U|k|epsilon)\" 0.7; } }\nrelaxationFactors { ${_${FOAM_EXECUTABLE}}; }\n"
+          "#remove _simpleFoam\n"}});
+    refused("p26 an unexpanded `${_${FOAM_EXECUTABLE}}` in a repeated block",
+            [&]() { readDict(lumped + "/system/fvSolution"); }, "`${_${FOAM_EXECUTABLE}}`, a `$` reference brae could not");
+    const std::string bare = caseWith("p27", {{"fvSchemes", SCHEMES + "#include p27_extra\n"},
+                                              {"p27_extra", "divSchemes { div(phi,U) bounded Gauss upwind; }\n"}});
+    refused("p27 an #include whose name is not quoted",
+            [&]() { readFileExpanded(bare + "/system/fvSchemes"); }, "`#include p27_extra`: brae expands an #include");
+    const std::string etc = caseWith("p28", {{"fvSchemes", HEAD + "#sincludeEtc \"caseDicts/none\"\n"
+                                                                   "divSchemes { div(phi,U) A; }\n"}});
+    guarded("p28 #sincludeEtc of a file not there is skipped", true, [&]()
+    {
+        return same(listing(readFileExpanded(etc + "/system/fvSchemes")), {"divSchemes/", "divSchemes/div(phi,U) A"});
     });
     const std::string ifeq = caseWith("ifeq", {{"fvSolution", SOLUTION
         + "#ifeq 1 1\nrelaxationFactors { equations { U 0.5; } }\n#endif\n"}});
