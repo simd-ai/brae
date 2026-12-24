@@ -23,11 +23,20 @@ has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.
                                    rows.py's atmospheric inlet with the field's entry initABL false and its value the
                                    fixture's uniform inlet value: each constructor keeps the file's value until the
                                    first evaluate (atmBoundaryLayerInlet*FvPatchField.C, readValueEntry MUST_READ),
-                                   the profile only its refValue. Wrong: initABL true, the value the profile
+                                   the profile only its refValue. Wrong: initABL true, the value the profile. The
+                                   velocity's row runs kOmegaSST only (-initABLFalseSST): validate()'s grad(U) reads the
+                                   patch's snGrad, (refValue - U_c) deltaCoeffs at valueFraction 1
+  atmBoundaryLayerInlet*-initABLFalseRestart
+                                   rows.py's atmospheric inlet run to step 10 and restarted, each code from its own write,
+                                   that write's field patch (initABL false) set to the fixture's uniform inlet value
+                                   (the velocity's under kOmegaSST, -initABLFalseRestartSST). Wrong: fixedValue at that
+                                   value
 
 rows.py reads TYPES here (unit_types).
 """
 import math
+import os
+import re
 
 import fixtures
 import rows
@@ -115,6 +124,32 @@ def b_refused(field):
     return b
 
 
+def patch_value(field, patch, value):
+    """a restart_edit: the field's patch entry in the restart step's directory with `value` in place of its own"""
+    def edit(tdir):
+        path = os.path.join(tdir, field)
+        text = open(path).read()
+        m = re.compile(r'\b%s\s*\{' % re.escape(patch)).search(text, text.index('boundaryField'))
+        end = text.index('}', m.end())
+        block = re.sub(r'(?<![A-Za-z])value\s[^;]*;', 'value %s;' % value, text[m.end():end], count=1)
+        open(path, 'w').write(text[:m.end()] + block + text[end:])
+    return edit
+
+
+def b_restart_off(field):
+    def b(fx, base):
+        """the inlet's atmospheric profile, restarted at step 10 with the field's patch value the fixture's uniform
+        inlet value. Wrong: fixedValue at that value"""
+        abl = UREF_ZREF_Z0 % (rows.u_speed(fx), 0.0, '')
+        v = rows.base_value(base, field, 'inlet')
+        e = [(f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet')))
+             for f, t in KIND.items() if f in base]
+        a = rows.arm(field + '_inlet', field, 'inlet', e, [(field, 'inlet', 'type fixedValue; value %s;' % v)])
+        a['restart_edit'] = patch_value(field, 'inlet', v)
+        return [a]
+    return b
+
+
 SP = 'simpleFoam pimpleFoam'
 
 TYPES = {
@@ -127,10 +162,13 @@ TYPES = {
     'atmBoundaryLayerInletK-belowDminusZ0': ('ras', b_refused('k'), SP, False),
     'atmBoundaryLayerInletOmega-belowDminusZ0': ('ras', b_refused('omega'), SP, False),
     'atmBoundaryLayerInletEpsilon-belowDminusZ0': ('ke', b_refused('epsilon'), SP, False),
-    'atmBoundaryLayerInletVelocity-initABLFalse': ('ke', b_init_false('U'), SP, False),
     'atmBoundaryLayerInletK-initABLFalse': ('ke', b_init_false('k'), SP, False),
     'atmBoundaryLayerInletEpsilon-initABLFalse': ('ke', b_init_false('epsilon'), SP, False),
     'atmBoundaryLayerInletOmega-initABLFalse': ('ras', b_init_false('omega'), SP, False),
+    'atmBoundaryLayerInletVelocity-initABLFalseRestartSST': ('ras', b_restart_off('U'), SP, True),
+    'atmBoundaryLayerInletK-initABLFalseRestart': ('ke', b_restart_off('k'), SP, True),
+    'atmBoundaryLayerInletEpsilon-initABLFalseRestart': ('ke', b_restart_off('epsilon'), SP, True),
+    'atmBoundaryLayerInletOmega-initABLFalseRestart': ('ras', b_restart_off('omega'), SP, True),
     'atmBoundaryLayerInletVelocity-initABLFalseSST': ('ras', b_init_false('U'), SP, False),
     'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP, False),
 }
