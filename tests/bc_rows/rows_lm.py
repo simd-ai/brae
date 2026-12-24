@@ -11,16 +11,17 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
                       evaluated on the patch as max(F1, F3) (kOmegaSSTLM.C:42-52). Wrong: k zeroGradient at the outlet. It
                       cannot see where k's updateCoeffs runs: its stored value is the cells', so F1's snGrad of k is 0 there
                       whether k switched before F1 or at kEqn
-  turbulentIntensityKineticEnergyInlet-LM, outletInlet-kStartValueLM  the two that can. F1's patch half reads k's snGrad
-                      under the coefficients k's last updateCoeffs left, which runs at kEqn after omega's solve
-                      (kOmegaSSTBase.C:557-562, :600): at the first iteration the constructor's valueFraction 0, so 0
-                      (turbulentIntensityKineticEnergyInletFvPatchScalarField.C:96-98, outletInletFvPatchField.C:77-79).
-                      Switched before F1, it reads (refValue - k_c) or (value - k_c) times deltaCoeffs. CDkOmega is that
-                      times omega's snGrad, 0 from the uniform start, so omega's face is set off the cells' value too.
-                      The first: k's inlet the kOmegaSST row's turbulentIntensityKineticEnergyInlet, omega's inlet fixed at
-                      twice the cells'; wrong: k fixed at the fixture's inlet k. The second: k's outlet outletInlet at its
-                      inlet value with `value` ten times it, omega's outlet outletInlet at twice its inlet value; wrong: k
-                      zeroGradient at the outlet
+  turbulentIntensityKineticEnergyInlet-LM  k's inlet the kOmegaSST row's turbulentIntensityKineticEnergyInlet, omega's
+                      inlet fixed at twice the cells', so that F1 reads k's snGrad there. F1's patch half takes it under the
+                      coefficients k's last updateCoeffs left, which runs at kEqn after omega's solve (kOmegaSSTBase.C:557-562,
+                      :600): at the first iteration the constructor's valueFraction 0, so 0
+                      (turbulentIntensityKineticEnergyInletFvPatchScalarField.C:96-98). CDkOmega is that times omega's
+                      snGrad, 0 from the uniform start unless omega's face is off the cells' value. Wrong: k fixed at the
+                      fixture's inlet k
+  outletInlet-omegaSnGradLM  k fixed at the outlet at twice its inlet value, omega's outlet outletInlet at twice its inlet
+                      value with no `value`: at the first iteration omega's snGrad in F1's CDkOmega is (outletValue -
+                      omega_c) deltaCoeffs, its coefficients updated at the top of correct() (kOmegaSSTBase.C:541), while
+                      its stored value is still the cells'. Wrong: omega zeroGradient at the outlet
 
 rows.py reads TYPES here (unit_types).
 """
@@ -91,18 +92,18 @@ def b_k_intensity_lm(fx, base):
                      [('k', 'inlet', 'type fixedValue; value %s;' % rows.base_value(base, 'k', 'inlet'))])]
 
 
-def b_k_start_value_lm(fx, base):
-    """k's outlet outletInlet at its inlet value starting at ten times it, omega's outlet outletInlet at twice its inlet
-    value. Wrong: k zeroGradient there"""
+def b_omega_sngrad_lm(fx, base):
+    """k fixed at the outlet at twice its inlet value, omega's outlet outletInlet at twice its inlet value, no `value`.
+    Wrong: omega zeroGradient there"""
     k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
-    edits = [('k', 'outlet', 'type outletInlet; outletValue uniform %r; value uniform %r;' % (k, 10 * k)),
+    edits = [('k', 'outlet', 'type fixedValue; value uniform %r;' % (2 * k)),
              ('omega', 'outlet', 'type outletInlet; outletValue uniform %r;' % (2 * omega))]
-    return [rows.arm('k_outlet', 'k', 'outlet', edits, [('k', 'outlet', 'type zeroGradient;')])]
+    return [rows.arm('omega_outlet', 'omega', 'outlet', edits, [('omega', 'outlet', 'type zeroGradient;')])]
 
 
 TYPES = {
     'kOmegaSSTLM-inlet': ('ras', under_lm(b_lm_inlet), 'simpleFoam pimpleFoam', False),
     'outletInlet-kStartLM': ('ras', under_lm(b_k_start_lm), 'simpleFoam pimpleFoam', False),
     'turbulentIntensityKineticEnergyInlet-LM': ('ras', under_lm(b_k_intensity_lm), 'simpleFoam pimpleFoam', False),
-    'outletInlet-kStartValueLM': ('ras', under_lm(b_k_start_value_lm), 'simpleFoam pimpleFoam', False),
+    'outletInlet-omegaSnGradLM': ('ras', under_lm(b_omega_sngrad_lm), 'simpleFoam pimpleFoam', False),
 }
