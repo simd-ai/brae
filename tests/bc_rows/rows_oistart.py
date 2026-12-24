@@ -1,0 +1,114 @@
+"""outletInlet's stored values (unit OISTART). outletInlet's dictionary constructor leaves valueFraction 0 and the
+file's `value`, or the cells' without one (outletInletFvPatchField.C:71-84). The first momentum assembly's fvc::grad(U),
+linearUpwind's (linearUpwind.C:190) and divDevReff's (linearViscousStress.C:114), reads that stored value as the patch's
+face value (surfaceInterpolationScheme.C:194, gaussGrad.C:100), although the assembly's first fvMatrix has already
+switched the face to fixedValue (fvMatrix.C:396, outletInletFvPatchField.C:124). And outletInlet is not assignable
+(mixedFvPatchField.H:200), so constrainHbyA takes U's stored values for HbyA there (constrainHbyA.C:56-69). The bc rows'
+outletInlet row puts it on p, and every U start there equals its outletValue.
+
+  outletInlet-UStart  U's outlet outletInlet at 0.8 of the inlet speed, every outlet face outflow. Arm U_outlet: `value`
+                      (0 0 0). Arm U_outlet_novalue: no `value`, so the cells' (the inlet speed). Wrong: `value` at the
+                      outletValue, the start the device's fixedValue(outletValue) seed gives
+  outletInlet-UStartNoPredictor  the same with momentumPredictor off: nothing evaluates U before the first corrector, so
+                      HbyA's outlet value is the file's. Wrong: `value` at the outletValue
+  outletInlet-UInflow the channel's flow reversed (the inlet at minus the speed, the cells too), so every outlet face is
+                      inflow, where U's stored value is the cell's after the momentum solve and HbyA takes it, not its
+                      own cell value. Wrong: zeroGradient, which is assignable and keeps HbyA's own. Not
+                      rhoSimpleFoam: its fixture cannot tell the condition from the wrong form
+  fixedMeanOutletInlet-UStart  U's outlet fixedMeanOutletInlet at the inlet speed, `value` (0 0 0) (it must have one):
+                      the same stored-value rule (outletInletFvPatchField is its base). Wrong: `value` at the meanValue
+  outletInlet-kStart, outletInlet-kStartKE, outletInlet-epsilonStart  k (kOmegaSST, kEpsilon) or epsilon on the outlet
+                      outletInlet at its inlet value, `value` ten times it (kOmegaSST's k) or twice it: the stored value
+                      is what the calculated nut patch and the first assembly read. Wrong: `value` at the outletValue. Not
+                      rhoSimpleFoam: its fixture cannot tell the start from the wrong form
+  outletInlet-kStartRealizableKE, outletInlet-epsilonStartRealizableKE, outletInlet-kStartRNGkEpsilon,
+  outletInlet-epsilonStartRNGkEpsilon  kStartKE and epsilonStart under the two models, which switch k and epsilon where
+                      kEpsilon does (realizableKE.C:270, 312; RNGkEpsilon.C:275, 303). epsilonStartRealizableKE not on
+                      simpleFoam: its fixture cannot tell the start from the wrong form
+
+rows.py reads TYPES here (unit_types).
+"""
+import fixtures
+import rows
+import rows_wfcoeff
+
+
+def b_outlet_inlet_ustart(fx, base):
+    """U's outlet outletInlet at 0.8 of the inlet speed, starting at (0 0 0) and, without a `value`, at the cells'. Wrong:
+    the start at the outletValue"""
+    u = 0.8 * rows.u_speed(fx)
+    oi = 'type outletInlet; outletValue uniform (%r 0 0);' % u
+    wrong = [('U', 'outlet', oi + ' value uniform (%r 0 0);' % u)]
+    return [rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', oi + ' value uniform (0 0 0);')], wrong),
+            rows.arm('U_outlet_novalue', 'U', 'outlet', [('U', 'outlet', oi)], wrong)]
+
+
+def no_predictor(fx):
+    """the fixture's fvSolution with momentumPredictor off"""
+    text = fixtures.solution(fx, None)
+    key = 'PIMPLE { ' if fx['transient'] else 'SIMPLE { '
+    if text.count(key) != 1:
+        raise SystemExit('rows_oistart: the fixture\'s fvSolution has %d `%s` lines, not 1' % (text.count(key), key))
+    return text.replace(key, key + 'momentumPredictor no; ')
+
+
+def b_outlet_inlet_ustart_no_predictor(fx, base):
+    """outletInlet-UStart's arms with momentumPredictor off. Wrong: the start at the outletValue"""
+    arms = b_outlet_inlet_ustart(fx, base)
+    for a in arms:
+        a['system'] = {'fvSolution': no_predictor(fx)}
+    return arms
+
+
+def b_outlet_inlet_uinflow(fx, base):
+    """U's outlet outletInlet with every face inflow: the flow reversed. Wrong: zeroGradient on the outlet"""
+    u = rows.u_speed(fx)
+    rev = 'uniform (%r 0 0)' % -u
+    edits = [('U', 'inlet', 'type fixedValue; value %s;' % rev),
+             ('U', 'outlet', 'type outletInlet; outletValue uniform (%r 0 0); value %s;' % (u, rev))]
+    a = rows.arm('U_outlet', 'U', 'outlet', edits, [('U', 'outlet', 'type zeroGradient;')])
+    a['internal'] = {'U': rev}
+    return [a]
+
+
+def b_fixed_mean_outlet_inlet_ustart(fx, base):
+    """U's outlet fixedMeanOutletInlet at the inlet speed, starting at (0 0 0). Wrong: the start at the meanValue"""
+    u = rows.u_speed(fx)
+    fm = 'type fixedMeanOutletInlet; meanValue constant (%r 0 0);' % u
+    return [rows.arm('U_outlet', 'U', 'outlet', [('U', 'outlet', fm + ' value uniform (0 0 0);')],
+                     [('U', 'outlet', fm + ' value uniform (%r 0 0);' % u)])]
+
+
+def scalar_start(field, factor):
+    def b(fx, base):
+        """the field's outlet outletInlet at its inlet value, starting at factor times it. Wrong: the start at the
+        outletValue"""
+        k, omega, epsilon = fixtures.turbulence_inlet(fx['fluid'])
+        v = {'k': k, 'epsilon': epsilon}[field]
+        oi = 'type outletInlet; outletValue uniform %r;' % v
+        start = [(field, 'outlet', oi + ' value uniform %r;' % (factor * v))]
+        return [rows.arm(field + '_outlet', field, 'outlet', start, [(field, 'outlet', oi + ' value uniform %r;' % v)])]
+    return b
+
+
+def under(model, builder):
+    def b(fx, base):
+        return builder(fx, base), {'constant': {'turbulenceProperties': rows_wfcoeff.turbulence_properties(model, '')}}
+    b.__doc__ = builder.__doc__ + '. Under ' + model
+    return b
+
+
+TYPES = {
+    'outletInlet-UStart': ('any', b_outlet_inlet_ustart, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
+    'outletInlet-UStartNoPredictor': ('any', b_outlet_inlet_ustart_no_predictor, 'simpleFoam pimpleFoam', False),
+    'outletInlet-UInflow': ('lam', b_outlet_inlet_uinflow, 'simpleFoam pimpleFoam', False),
+    'fixedMeanOutletInlet-UStart': ('any', b_fixed_mean_outlet_inlet_ustart, 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStart': ('ras', scalar_start('k', 10), 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStartKE': ('ke', scalar_start('k', 2), 'simpleFoam pimpleFoam', False),
+    'outletInlet-epsilonStart': ('ke', scalar_start('epsilon', 2), 'simpleFoam pimpleFoam', False),
+    'outletInlet-kStartRealizableKE': ('ke', under('realizableKE', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
+    'outletInlet-epsilonStartRealizableKE': ('ke', under('realizableKE', scalar_start('epsilon', 2)), 'pimpleFoam', False),
+    'outletInlet-kStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('k', 2)), 'simpleFoam pimpleFoam', False),
+    'outletInlet-epsilonStartRNGkEpsilon': ('ke', under('RNGkEpsilon', scalar_start('epsilon', 2)), 'simpleFoam pimpleFoam',
+                                            False),
+}

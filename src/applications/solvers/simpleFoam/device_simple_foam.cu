@@ -183,10 +183,26 @@ void deviceScatterCells(
 // variants run kOmegaSSTBase::correct as it is (kOmegaSSTBase.C:541, 600; kOmegaSSTDES overrides correctNut only), and the
 // SpalartAllmaras family, whose nuTilda switches in nuTildaEqn's first fvMatrix (fvMatrix.C:396; SpalartAllmarasBase.C:466;
 // its DES, DDES and IDDES variants override dTilda only). See tests/pimple_tjunction_sa_vs_openfoam.sh for the measurement.
-// RNGkEpsilon, realizableKE and kOmegaSSTLM keep the momentum assembly's switch, unmeasured with this one.
+// RNGkEpsilon, realizableKE (RNGkEpsilon.C:275, 303; realizableKE.C:270, 312) and kOmegaSSTLM (kOmegaSSTLM.C:608) too.
+// CONTROLS BRAE_CONTROL_KE_VARIANTS_SWITCH_AT_MOMENTUM=1, BRAE_CONTROL_LM_SWITCH_AT_MOMENTUM=1: these switch at the momentum assembly
 bool switchesAtTurbulenceCorrection(const DeviceSimpleControls& c)
 {
-    return c.turbulent && !c.les && (c.modelName == "kEpsilon" || (c.sst && !c.lm) || c.sa);
+    const bool variant = c.modelName == "RNGkEpsilon" || c.modelName == "realizableKE";
+    const char* control = variant ? "BRAE_CONTROL_KE_VARIANTS_SWITCH_AT_MOMENTUM"
+                                  : (c.sst && c.lm) ? "BRAE_CONTROL_LM_SWITCH_AT_MOMENTUM" : nullptr;
+    const bool atMomentum = control && std::getenv(control) != nullptr;
+    if (atMomentum)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            std::printf("CONTROL %s INJECTED: %s's k and %s switch at the momentum assembly; this run's numbers are "
+                        "deliberately wrong\n", control, c.modelName.c_str(), c.sst ? "omega" : "epsilon");
+            std::fflush(stdout);
+        }
+    }
+    return c.turbulent && !c.les && !atMomentum && (c.modelName == "kEpsilon" || variant || c.sst || c.sa);
 }
 
 // The Cmu of the mixing-length inlets. turbulentMixingLengthFrequencyInlet takes turbModel.coeffDict().getOrDefault("Cmu",
@@ -2520,7 +2536,17 @@ SimplecSnGrad simplecSnGrad(
         // U's inletOutlet faces as read (InletOutletPatchField keeps the file's value until a flux reaches it): what the first
         // momentum assembly's fvc::grad(U) reads. CONTROL BRAE_CONTROL_IO_GRAD_REDERIVED=1: no stored copy, the faces
         // re-derived from the valueFraction the assembly has just switched, as before.
-        if (hasInletOutletU_ && std::getenv("BRAE_CONTROL_IO_GRAD_REDERIVED") == nullptr)
+        // ...and its outletInlet faces, kept the same way (outletInletFvPatchField.C:71-84), refreshed at each evaluate.
+        // CONTROL BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED=1: those faces re-derived from the descriptor.
+        static const bool oiRederived = std::getenv("BRAE_CONTROL_OUTLETINLET_GRAD_REDERIVED") != nullptr;
+        for (std::size_t pi = 0; pi < fvp.size(); ++pi)
+        {
+            if (U.boundary[pi]->bcCategory() == 4 && !oiRederived)
+            {
+                oiStoredU_ = true;
+            }
+        }
+        if ((hasInletOutletU_ || oiStoredU_) && std::getenv("BRAE_CONTROL_IO_GRAD_REDERIVED") == nullptr)
         {
             std::vector<scalar> ub[3];
             for (std::size_t pi = 0; pi < fvp.size(); ++pi)
@@ -4355,7 +4381,7 @@ SimplecSnGrad simplecSnGrad(
         // them in more places: CDkOmega's fvc::grad(k) and fvc::grad(omega) and F1's patch half (kOmegaSSTBase.C:557-562)
         // as well as the two equations' limiters and non-orthogonal corrections. omegaWallFunction's own faces are the
         // exception: its updateCoeffs sets them (omegaWallFunctionFvPatchScalarField.C:167-177), and the closure keeps
-        // that. RNGkEpsilon and realizableKE share kEpsilon's closure, unmeasured with this. CONTROL
+        // that. RNGkEpsilon and realizableKE share kEpsilon's closure. CONTROL
         // BRAE_CONTROL_TURB_GRAD_AFTER_UPDATE=1: the closure's own values, as before.
         static const bool gradAfterUpdate = std::getenv("BRAE_CONTROL_TURB_GRAD_AFTER_UPDATE") != nullptr;
         const bool storedGrad = switchHere && !gradAfterUpdate;
@@ -6613,6 +6639,11 @@ SimplecSnGrad simplecSnGrad(
             {
                 const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
                 deviceStoredInletOutletValues(dbU_, io, gradUBnd);
+                // ...and the outletInlet faces', from the same copy
+                if (oiStoredU_)
+                {
+                    deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, gradUBnd);
+                }
             }
         }
         deviceDivDevReff(dm, dbU_, Uk_[0], Uk_[1], Uk_[2], ddrNuCell, ctl_.maxwell ? ddrNuBnd : nuEffBnd,
@@ -7620,6 +7651,10 @@ SimplecSnGrad simplecSnGrad(
         {
             const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
             deviceStoredInletOutletValues(dbU_, io, ub);
+            if (oiStoredU_)
+            {
+                deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, ub);
+            }
         }
         DeviceBuffer<scalar> sfUBnd;
         DeviceBuffer<scalar> rAtUBnd;
@@ -7950,6 +7985,21 @@ SimplecSnGrad simplecSnGrad(
             deviceCopy(hb3[1], hyb);
             deviceCopy(hb3[2], hzb);
             deviceStoredFreestreamValues(dbU_, stored, hb3);
+            deviceCopy(hxb, hb3[0]);
+            deviceCopy(hyb, hb3[1]);
+            deviceCopy(hzb, hb3[2]);
+        }
+        // ...and at outletInlet, not assignable either (mixedFvPatchField.H:200): U's stored values, the cell on an inflow face
+        // CONTROL BRAE_CONTROL_OUTLETINLET_HBYA_DESCRIPTOR=1: through U's descriptor
+        static const bool oiHbyADescriptor = std::getenv("BRAE_CONTROL_OUTLETINLET_HBYA_DESCRIPTOR") != nullptr;
+        if (oiStoredU_ && ioStoredU() && !oiHbyADescriptor)
+        {
+            const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
+            DeviceBuffer<scalar> hb3[3];
+            deviceCopy(hb3[0], hxb);
+            deviceCopy(hb3[1], hyb);
+            deviceCopy(hb3[2], hzb);
+            deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, hb3);
             deviceCopy(hxb, hb3[0]);
             deviceCopy(hyb, hb3[1]);
             deviceCopy(hzb, hb3[2]);
@@ -10225,11 +10275,13 @@ SimplecSnGrad simplecSnGrad(
         makeFluxRelative(fvp_, dm_.nInternalFaces);
     }
 
-    // 1 on an inletOutlet face of f whose dictionary constructor leaves valueFraction 0, on the uncoupled boundary layout
+    // 1 on an inletOutlet or outletInlet face of f (uncoupled layout) whose constructor leaves valueFraction 0
+    // (outletInletFvPatchField.C:71-84). CONTROL BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED=1 leaves outletInlet out
     std::vector<label> DeviceSimpleSolver::ioFreshAtConstruction(
         const GeometricField<scalar>& f,
         const std::vector<FvPatch>& fvp)
     {
+        static const bool oiSeeded = std::getenv("BRAE_CONTROL_OUTLETINLET_TURB_START_SEEDED") != nullptr;
         std::vector<label> fresh;
         for (std::size_t pi = 0; pi < fvp.size(); ++pi)
         {
@@ -10237,7 +10289,8 @@ SimplecSnGrad simplecSnGrad(
             {
                 continue;
             }
-            const bool isFresh = f.boundary[pi]->bcCategory() == 3 && !f.boundary[pi]->constructedFullyFixed();
+            const int cat = f.boundary[pi]->bcCategory();
+            const bool isFresh = (cat == 3 || (cat == 4 && !oiSeeded)) && !f.boundary[pi]->constructedFullyFixed();
             for (label i = 0; i < fvp[pi].size; ++i)
             {
                 fresh.push_back(isFresh ? 1 : 0);
@@ -10941,6 +10994,10 @@ SimplecSnGrad simplecSnGrad(
         {
             const DeviceBuffer<scalar>* io[3] = {&UbIo_[0], &UbIo_[1], &UbIo_[2]};
             deviceStoredInletOutletValues(dbU_, io, UfBnd_);
+            if (oiStoredU_)
+            {
+                deviceStoredMaskedValues(dbU_.comp[0].oioMask, io, UfBnd_);
+            }
         }
         for (int k = 0; k < 3; ++k)
         {
