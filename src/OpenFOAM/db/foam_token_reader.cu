@@ -843,6 +843,11 @@ std::string stripFoamComments(const std::string& s)
     return stripComments(s);
 }
 
+std::string expandDictIncludes(const std::string& text, const std::string& path)
+{
+    return expandIncludes(text, dirOf(path), 0);
+}
+
 // #eval{...} / #calc "..." -- OF src/OpenFOAM/expressions. Run AFTER $macro expansion, because the
 // bodies reference macros. An expression that cannot be evaluated exactly THROWS from evalExpression;
 // it is never defaulted, since an #eval that quietly became 0 is a silently wrong control value.
@@ -926,6 +931,8 @@ TokenStream::TokenStream(const std::string& path, bool expandVars)
     // fragment is visible. expandDictVariables strips comments + substitutes $name/${name}; stripComments below is then
     // a no-op. polyMesh/non-field reads skip this entirely (expandVars=false).
     if (expandVars) txt = expandDictVariables(txt);
+    // one entry per keyword, as OpenFOAM's dictionary holds them
+    if (isFvDictionaryFile(path)) txt = resolveDictEntries(txt, path);
     txt = expandEvalDirectives(txt);   // after $macros: #eval bodies reference them
     std::vector<std::size_t> uniformOpen;
     std::vector<std::string> all = tokenize(stripComments(txt), uniformOpen);

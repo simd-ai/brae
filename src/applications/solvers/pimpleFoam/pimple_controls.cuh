@@ -54,7 +54,10 @@ inline DdtScheme parsePimpleDdtScheme(const std::string& fvSchemesPath, scalar& 
     }
     std::ifstream f(fvSchemesPath);
     if (!f) throw std::runtime_error("cannot read " + fvSchemesPath);
-    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    // as the other readers take the file: #include, $macros and repeated entries resolved
+    const std::string text = dictEntriesAsWritten()
+                           ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
+                           : readFileExpanded(fvSchemesPath);
     const std::size_t blk = text.find("ddtSchemes");
     if (blk == std::string::npos)
         throw std::runtime_error("fvSchemes has no ddtSchemes block (transient pimpleFoam needs Euler|backward).");

@@ -5,10 +5,13 @@
 // Foam::dictionary::lookupEntry handling of wildcard keywords like "(k|epsilon)" and ".*").
 // Sufficient for reading controlDict / fvSolution / transportProperties / turbulenceProperties.
 #include "foam_token_reader.cuh"
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -874,12 +877,619 @@ inline std::string expandDictVariables(const std::string& rawIn)
     }
     return text;
 }
+
+// CONTROL BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN=1: fvSchemes and fvSolution read as written, repeats and #inputMode
+// unresolved and fvSchemes' #include unexpanded for the text readers, as before
+inline bool dictEntriesAsWritten()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_DICT_ENTRIES_AS_WRITTEN INJECTED: fvSchemes and fvSolution are read as written; "
+                    "this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
+// CONTROL BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED=1: a directive the resolver does not evaluate leaves the text as written
+inline bool dictDirectiveUnrefused()
+{
+    static const bool on = std::getenv("BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED") != nullptr;
+    static bool said = false;
+    if (on && !said)
+    {
+        said = true;
+        std::printf("CONTROL BRAE_CONTROL_DICT_DIRECTIVE_UNREFUSED INJECTED: a dictionary directive brae does not evaluate "
+                    "is read as written; this run's numbers are deliberately wrong\n");
+        std::fflush(stdout);
+    }
+    return on;
+}
+
+// A dictionary's entries as OpenFOAM v2412 holds them once read: a repeated keyword resolved under the input mode
+// (merge by default, entry.C:42), so that every reader of the text finds one entry per keyword.
+namespace dictEntries
+{
+
+enum class Mode
+{
+    merge,
+    overwrite,
+    protect,
+    warn,
+    error
+};
+
+struct Token
+{
+    std::string text;
+    std::size_t begin;
+    std::size_t end;
+};
+
+struct Node;
+
+struct Entry
+{
+    std::string keyText;   // as written, quotes kept
+    std::string key;       // the keyword OpenFOAM hashes the entry under: the quotes removed
+    bool pattern = false;  // a quoted keyword is a regex (keyType)
+    bool isDict = false;
+    bool opaque = false;   // a `$` substitution the expansion left: written back as it stands
+    std::string value;     // the value's text as written
+    std::shared_ptr<Node> dict;
+};
+
+struct Node
+{
+    std::vector<Entry> entries;
+};
+
+// a form this reader does not follow: the text is then left as written
+struct ParseError
+{
+};
+
+// OpenFOAM's tokens, as far as entries need them: strings, verbatim blocks, punctuation, and words whose parentheses
+// balance (ISstream.C:820-860), so div((nuEff*dev2(T(grad(U))))) is one keyword
+inline std::vector<Token> tokens(const std::string& s)
+{
+    std::vector<Token> out;
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+    while (i < n)
+    {
+        const char c = s[i];
+        if (std::isspace(static_cast<unsigned char>(c)))
+        {
+            ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '/')
+        {
+            while (i < n && s[i] != '\n')
+            {
+                ++i;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*')
+        {
+            const std::size_t e = s.find("*/", i + 2);
+            i = (e == std::string::npos) ? n : e + 2;
+            continue;
+        }
+        std::size_t j = i + 1;
+        if (c == '"')
+        {
+            while (j < n && s[j] != '"')
+            {
+                j += (s[j] == '\\' && j + 1 < n) ? 2 : 1;
+            }
+            j = std::min(j + 1, n);
+        }
+        else if (c == '#' && i + 1 < n && s[i + 1] == '{')
+        {
+            const std::size_t e = s.find("#}", i + 2);
+            j = (e == std::string::npos) ? n : e + 2;
+        }
+        else if (c != '{' && c != '}' && c != ';' && c != '(' && c != ')' && c != '[' && c != ']')
+        {
+            int depth = 0;
+            for (j = i; j < n; ++j)
+            {
+                const char d = s[j];
+                if (std::isspace(static_cast<unsigned char>(d)) || d == '"' || d == ';' || d == '{' || d == '}')
+                {
+                    break;
+                }
+                if (d == '(')
+                {
+                    ++depth;
+                }
+                else if (d == ')')
+                {
+                    if (depth == 0)
+                    {
+                        break;
+                    }
+                    --depth;
+                }
+            }
+        }
+        out.push_back({s.substr(i, j - i), i, j});
+        i = j;
+    }
+    return out;
+}
+
+inline void sayOnce(const std::string& what)
+{
+    static std::set<std::string> said;
+    if (said.insert(what).second)
+    {
+        std::fprintf(stderr, "%s\n", what.c_str());
+    }
+}
+
+class Reader
+{
+public:
+    Reader(const std::string& text, const std::string& name)
+        : s_(text), name_(name), t_(tokens(text))
+    {
+    }
+
+    // the text itself when nothing in it repeats or directs, else the entries written out once each
+    std::string resolve()
+    {
+        Node root;
+        body(root, true);
+        if (!needed_)
+        {
+            return s_;
+        }
+        std::string out;
+        write(root, out, 0);
+        return out;
+    }
+
+private:
+    const std::string& s_;
+    const std::string& name_;
+    std::vector<Token> t_;
+    std::size_t p_ = 0;
+    // entry::globalInputMode: set by #inputMode, kept across sub-dictionaries and #include (dictionaryIO.C:77-119)
+    Mode mode_ = Mode::merge;
+    bool needed_ = false;
+
+    const std::string& at(std::size_t i) const
+    {
+        if (i >= t_.size())
+        {
+            throw ParseError();
+        }
+        return t_[i].text;
+    }
+
+    void body(Node& node, bool top)
+    {
+        while (p_ < t_.size())
+        {
+            const std::string& w = t_[p_].text;
+            if (w == "}")
+            {
+                if (top)
+                {
+                    throw ParseError();
+                }
+                ++p_;
+                return;
+            }
+            if (w == ";")
+            {
+                ++p_;
+                continue;
+            }
+            // false: OpenFOAM's read loop ends here (dictionaryIO.C:113-118), the rest left to the enclosing dictionary
+            const bool more = (w.size() > 1 && w[0] == '#' && w[1] != '{') ? directive(node) : entry(node, mode_);
+            if (!more)
+            {
+                return;
+            }
+        }
+        if (!top)
+        {
+            throw ParseError();
+        }
+    }
+
+    // a primitive entry's value: to its `;` outside brackets, or to the `}` that closes the dictionary
+    std::string value()
+    {
+        const std::size_t first = p_;
+        std::size_t last = std::string::npos;
+        int depth = 0;
+        while (p_ < t_.size())
+        {
+            const std::string& w = t_[p_].text;
+            if (depth == 0 && (w == ";" || w == "}"))
+            {
+                break;
+            }
+            if (w == "(" || w == "[" || w == "{")
+            {
+                ++depth;
+            }
+            else if (w == ")" || w == "]" || w == "}")
+            {
+                if (--depth < 0)
+                {
+                    throw ParseError();
+                }
+            }
+            last = p_;
+            ++p_;
+        }
+        if (depth != 0)
+        {
+            throw ParseError();
+        }
+        if (p_ < t_.size() && t_[p_].text == ";")
+        {
+            ++p_;
+        }
+        return last == std::string::npos ? std::string()
+                                         : s_.substr(t_[first].begin, t_[last].end - t_[first].begin);
+    }
+
+    // past a discarded sub-dictionary's closing `}`, its directives not run (entryIO.C:317-333)
+    void skipDict()
+    {
+        int depth = 1;
+        while (depth > 0)
+        {
+            const std::string& w = at(p_++);
+            if (w == "{")
+            {
+                ++depth;
+            }
+            else if (w == "}")
+            {
+                --depth;
+            }
+        }
+    }
+
+    static long find(const Node& node, const std::string& key)
+    {
+        for (std::size_t i = 0; i < node.entries.size(); ++i)
+        {
+            if (!node.entries[i].opaque && node.entries[i].key == key)
+            {
+                return static_cast<long>(i);
+            }
+        }
+        return -1;
+    }
+
+    // a pattern replaced goes to the front of patterns_ (dictionary.C:659-663), searched first: last in the text, where
+    // FoamDict and the text readers take the last pattern that matches
+    static void replace(Node& node, std::size_t i, Entry e)
+    {
+        node.entries[i] = std::move(e);
+        if (node.entries[i].pattern)
+        {
+            std::rotate(node.entries.begin() + static_cast<std::ptrdiff_t>(i),
+                        node.entries.begin() + static_cast<std::ptrdiff_t>(i) + 1, node.entries.end());
+        }
+    }
+
+    // dictionary::merge (dictionary.C:806-848): sub-dictionaries merged recursively, any other entry replaced
+    static void merge(Node& dst, const Node& src)
+    {
+        for (const Entry& e : src.entries)
+        {
+            const long i = e.opaque ? -1 : find(dst, e.key);
+            if (i < 0)
+            {
+                dst.entries.push_back(e);
+            }
+            else if (dst.entries[static_cast<std::size_t>(i)].isDict && e.isDict)
+            {
+                merge(*dst.entries[static_cast<std::size_t>(i)].dict, *e.dict);
+            }
+            else
+            {
+                replace(dst, static_cast<std::size_t>(i), e);
+            }
+        }
+    }
+
+    bool entry(Node& node, Mode mode)
+    {
+        const Token k = t_[p_++];
+        const std::string& w = k.text;
+        const bool label = w.find_first_not_of("0123456789") == std::string::npos;
+        // a list where a keyword belongs (dictionaryListEntry), or punctuation: not followed here
+        if (label || w == "{" || w == "(" || w == ")" || w == "[" || w == "]")
+        {
+            throw ParseError();
+        }
+        if (w[0] == '$')
+        {
+            if (at(p_) == "{")
+            {
+                throw ParseError();
+            }
+            Entry e;
+            e.opaque = true;
+            const std::string v = value();
+            e.value = v.empty() ? w : w + " " + v;
+            node.entries.push_back(std::move(e));
+            return true;
+        }
+        Entry e;
+        e.keyText = w;
+        e.pattern = w.size() >= 2 && w.front() == '"' && w.back() == '"';
+        e.key = e.pattern ? w.substr(1, w.size() - 2) : w;
+        e.isDict = at(p_) == "{";
+        const long i = find(node, e.key);
+        if (i >= 0)
+        {
+            needed_ = true;
+            // entryIO.C:317-343: the first one kept (protect, warn, and always FoamFile), or a stop (error). Under warn
+            // the failed add returns false and the read loop stops there (dictionary.C:700-707)
+            const bool warn = mode == Mode::warn && e.key != "FoamFile";
+            if (e.key == "FoamFile" || mode == Mode::protect || mode == Mode::warn)
+            {
+                if (warn)
+                {
+                    sayOnce("brae: " + name_ + ": attempt to add entry " + e.key + " which already exists; the first is "
+                            "kept and the dictionary read no further, as OpenFOAM does (#inputMode warn)");
+                }
+                if (e.isDict)
+                {
+                    ++p_;
+                    skipDict();
+                }
+                else
+                {
+                    value();
+                }
+                return !warn;
+            }
+            if (mode == Mode::error)
+            {
+                throw std::runtime_error("brae: " + name_ + ": duplicate entry: " + e.key + " (#inputMode error; "
+                                         "OpenFOAM stops here, entryIO.C:339-344)");
+            }
+        }
+        if (e.isDict)
+        {
+            ++p_;
+            e.dict = std::make_shared<Node>();
+            body(*e.dict, false);
+        }
+        else
+        {
+            e.value = value();
+        }
+        if (i < 0)
+        {
+            node.entries.push_back(std::move(e));
+            return true;
+        }
+        Entry& x = node.entries[static_cast<std::size_t>(i)];
+        // the repeat takes the first one's keyword (entryIO.C:313); overwrite clears a sub-dictionary first (:352-359)
+        e.keyText = x.keyText;
+        e.pattern = x.pattern;
+        if (mode == Mode::overwrite && x.isDict)
+        {
+            x.dict->entries.clear();
+        }
+        if (x.isDict && e.isDict)
+        {
+            merge(*x.dict, *e.dict);
+        }
+        else
+        {
+            replace(node, static_cast<std::size_t>(i), std::move(e));
+        }
+        return true;
+    }
+
+    bool directive(Node& node)
+    {
+        const std::string name = t_[p_++].text.substr(1);
+        needed_ = true;
+        if (name == "inputMode")
+        {
+            const std::string m = at(p_++);
+            if (m == "merge" || m == "default")
+            {
+                mode_ = Mode::merge;
+            }
+            else if (m == "overwrite")
+            {
+                mode_ = Mode::overwrite;
+            }
+            else if (m == "protect")
+            {
+                mode_ = Mode::protect;
+            }
+            else if (m == "warn")
+            {
+                mode_ = Mode::warn;
+            }
+            else if (m == "error")
+            {
+                mode_ = Mode::error;
+            }
+            else
+            {
+                sayOnce("brae: " + name_ + ": unsupported inputMode '" + m + "' ... defaulting to 'merge', as OpenFOAM "
+                        "does (inputMode.C:126-133)");
+                mode_ = Mode::merge;
+            }
+            return true;
+        }
+        // the next entry alone under that mode (inputMode.C:148-200)
+        if (name == "default" || name == "merge" || name == "overwrite" || name == "warn" || name == "error")
+        {
+            const Mode m = name == "default" ? Mode::protect
+                         : name == "merge" ? Mode::merge
+                         : name == "overwrite" ? Mode::overwrite
+                         : name == "warn" ? Mode::warn
+                                          : Mode::error;
+            return entry(node, m);
+        }
+        if (name == "remove")
+        {
+            remove(node);
+            return true;
+        }
+        if (name == "message")
+        {
+            // messageDirective.C:62-110: a string, a word or a { block } printed, no entry made
+            std::string m;
+            if (at(p_) == "{")
+            {
+                const std::size_t from = t_[p_].end;
+                ++p_;
+                skipDict();
+                m = s_.substr(from, t_[p_ - 1].begin - from);
+            }
+            else
+            {
+                m = t_[p_++].text;
+                if (m.size() >= 2 && m.front() == '"' && m.back() == '"')
+                {
+                    m = m.substr(1, m.size() - 2);
+                }
+            }
+            sayOnce(m + " (file: \"" + name_ + "\")");
+            return true;
+        }
+        if (dictDirectiveUnrefused())
+        {
+            throw ParseError();
+        }
+        throw std::runtime_error("brae: " + name_ + ": `#" + name + "` is a directive OpenFOAM runs while it reads the "
+                                 "dictionary (functionEntry.C:105-131); brae does not run it here, so the entries it "
+                                 "selects or makes would be read otherwise. Refused.");
+    }
+
+    // removeEntry.C:53-90: every entry of this dictionary the word or the quoted pattern (or a list of them) names
+    void remove(Node& node)
+    {
+        std::vector<std::string> keys;
+        if (at(p_) == "(")
+        {
+            ++p_;
+            while (at(p_) != ")")
+            {
+                keys.push_back(t_[p_++].text);
+            }
+            ++p_;
+        }
+        else
+        {
+            keys.push_back(t_[p_++].text);
+        }
+        for (const std::string& k : keys)
+        {
+            const bool quoted = k.size() >= 2 && k.front() == '"' && k.back() == '"';
+            if (!quoted && k.find('/') != std::string::npos)
+            {
+                throw ParseError();
+            }
+            std::regex re;
+            if (quoted)
+            {
+                try
+                {
+                    re = compileFoamRegex(k.substr(1, k.size() - 2));
+                }
+                catch (...)
+                {
+                    throw ParseError();
+                }
+            }
+            auto& es = node.entries;
+            es.erase(std::remove_if(es.begin(), es.end(), [&](const Entry& e)
+                                    {
+                                        return !e.opaque && (quoted ? std::regex_match(e.key, re) : e.key == k);
+                                    }),
+                     es.end());
+        }
+    }
+
+    static void write(const Node& node, std::string& out, int depth)
+    {
+        const std::string pad(static_cast<std::size_t>(4 * depth), ' ');
+        for (const Entry& e : node.entries)
+        {
+            if (e.opaque)
+            {
+                out += pad + e.value + ";\n";
+            }
+            else if (e.isDict)
+            {
+                out += pad + e.keyText + "\n" + pad + "{\n";
+                write(*e.dict, out, depth + 1);
+                out += pad + "}\n";
+            }
+            else
+            {
+                out += pad + e.keyText + (e.value.empty() ? "" : " " + e.value) + ";\n";
+            }
+        }
+    }
+};
+
+} // namespace dictEntries
+
+// The text of a dictionary file with its repeated keywords and its #inputMode, #default, #merge, #overwrite, #warn,
+// #error and #remove directives resolved as OpenFOAM reads them; `name` is the file, for messages
+inline std::string resolveDictEntries(const std::string& text, const std::string& name)
+{
+    if (dictEntriesAsWritten())
+    {
+        return text;
+    }
+    try
+    {
+        return dictEntries::Reader(text, name).resolve();
+    }
+    catch (const dictEntries::ParseError&)
+    {
+        return text;
+    }
+}
+
+// the dictionaries whose repeats are resolved before any reader sees them: fvSchemes and fvSolution
+inline bool isFvDictionaryFile(const std::string& path)
+{
+    const std::size_t s = path.find_last_of('/');
+    const std::string base = (s == std::string::npos) ? path : path.substr(s + 1);
+    return base == "fvSchemes" || base == "fvSolution";
+}
+
 inline std::string readFileExpanded(const std::string& path)
 {
     std::ifstream f(path);
     std::stringstream ss;
     ss << f.rdbuf();
-    return expandDictVariables(ss.str());
+    if (!isFvDictionaryFile(path) || dictEntriesAsWritten())
+    {
+        return expandDictVariables(ss.str());
+    }
+    // an #include is read where it stands (includeEntry.C:130-187), its entries then resolved with the file's own
+    return resolveDictEntries(expandDictVariables(expandDictIncludes(ss.str(), path)), path);
 }
 
 } // namespace brae
