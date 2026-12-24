@@ -921,7 +921,8 @@ void f1FaceK(
     const int c = fc[bi];
     const bool zeroK = typeK[bi] == 0 || (freshK && freshK[bi]);
     const bool zeroO = typeO[bi] == 0 || (freshO && freshO[bi]);
-    // an outletInlet face's too: valueFraction (refValue - cell) dc, not its stored value (outletInletFvPatchField.C:124)
+    // an outletInlet face's too: valueFraction (refValue - cell) dc, not its stored value (mixedFvPatchField.C:255-262,
+    // outletInletFvPatchField.C:124)
     const bool refKf = (ioK && ioK[bi]) || (oioK && oioK[bi]);
     const bool refOf = (ioO && ioO[bi]) || (oioO && oioO[bi]);
     const scalar snK = zeroK ? scalar(0) : ((refKf ? refK[bi] : kb[bi]) - kc[c]) * dc[bi];
@@ -1003,7 +1004,7 @@ void deviceF1OnPatch(
     static const bool freshSnGrad = std::getenv("BRAE_CONTROL_SST_F1_FRESH_SNGRAD") != nullptr;
     const label* freshK = (!freshSnGrad && dbK.ioFresh.size() == F1b.size()) ? dbK.ioFresh.data() : nullptr;
     const label* freshO = (!freshSnGrad && dbOmega.ioFresh.size() == F1b.size()) ? dbOmega.ioFresh.data() : nullptr;
-    // CONTROL BRAE_CONTROL_SST_F1_OUTLETINLET_STORED=1: an outletInlet face's stored value, as before
+    // CONTROL BRAE_CONTROL_SST_F1_OUTLETINLET_STORED=1: reads an outletInlet face's stored value instead
     static const bool oiStored = std::getenv("BRAE_CONTROL_SST_F1_OUTLETINLET_STORED") != nullptr;
     static bool saidOi = false;
     if (oiStored && !saidOi)

@@ -1969,7 +1969,8 @@ int runSimpleFoamV2(const std::string& caseDir)
             // these two lines is a different (more implicit) scheme.
             if (lmModel)
             {
-                // nut's patch values as correctNut leaves them, for the transition diffusivities (kOmegaSSTLM.C:538, :574)
+                // nut's patch values as correctNut leaves them, for the transition diffusivities (kOmegaSSTLM.C:538, :574).
+                // Known gap: both take omega's relaxation; OpenFOAM relaxes each under its own name (kOmegaSSTLM.C:544, :581)
                 refreshBoundaryNut();
                 deviceKOmegaSSTLMCorrect(dm, dbU, dbReThetat, dbGammaInt, gf.Ux, gf.Uy, gf.Uz,
                                          dK, dEps, dNut, dY, dReThetat, dGammaInt, dGammaIntEff,

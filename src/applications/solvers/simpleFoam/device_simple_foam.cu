@@ -4607,7 +4607,7 @@ SimplecSnGrad simplecSnGrad(
                     // :574); the step's own refresh after this correction is then skipped
                     refreshNutBoundary();
                     nutBoundaryRefreshed_ = true;
-                    // CONTROL BRAE_CONTROL_LM_RELAX_OMEGA=1: both relaxed with omega's factor, named or not, as before
+                    // CONTROL BRAE_CONTROL_LM_RELAX_OMEGA=1: relaxes both with omega's factor, named or not
                     static const bool lmRelaxOmega = std::getenv("BRAE_CONTROL_LM_RELAX_OMEGA") != nullptr;
                     if (lmRelaxOmega)
                     {

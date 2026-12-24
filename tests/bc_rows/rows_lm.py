@@ -8,9 +8,9 @@ kOmegaSSTLM::correct() runs kOmegaSST's correct() first, then the transition equ
                       DgammaIntEff's patch values there, sigmaThetat (nut + nu) and nut + nu from nut's patch value
                       (kOmegaSSTLM.C:538, :574; kOmegaSSTLM.H:266-289). Wrong: both zeroGradient at the inlet
   outletInlet-kStartLM  k's and omega's outlet outletInlet at twice their inlet values, no `value` (the cells'). F1 is
-                      evaluated on the patch as max(F1, F3) (kOmegaSSTLM.C:42-52). Wrong: k zeroGradient at the outlet. It
-                      cannot see where k's updateCoeffs runs: its stored value is the cells', so F1's snGrad of k is 0 there
-                      whether k switched before F1 or at kEqn
+                      evaluated on the patch as max(F1, F3) (kOmegaSSTLM.C:42-52). Wrong: k zeroGradient at the outlet. F1's
+                      patch half reads k's refValue there (mixedFvPatchField.C:255-262), so it also sees whether k switched
+                      before F1 or at kEqn
   turbulentIntensityKineticEnergyInlet-LM  k's inlet the kOmegaSST row's turbulentIntensityKineticEnergyInlet, omega's
                       inlet fixed at twice the cells', so that F1 reads k's snGrad there. F1's patch half takes it under the
                       coefficients k's last updateCoeffs left, which runs at kEqn after omega's solve (kOmegaSSTBase.C:557-562,

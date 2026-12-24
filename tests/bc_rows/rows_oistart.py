@@ -28,7 +28,8 @@ outletInlet row puts it on p, and every U start there equals its outletValue.
   outletInlet-omegaSnGrad  (kOmegaSST) k fixed on the outlet at twice its inlet value, omega's outlet outletInlet at twice
                       its inlet value with no `value`. At the first iteration F1's patch value reads omega's snGrad there
                       as (outletValue - omega_c) deltaCoeffs, its coefficients updated at the top of correct()
-                      (kOmegaSSTBase.C:541, outletInletFvPatchField.C:124), while its stored value is still the cells'.
+                      (kOmegaSSTBase.C:541, mixedFvPatchField.C:255-262, outletInletFvPatchField.C:124), while its stored
+                      value is still the cells'.
                       Wrong: omega zeroGradient on the outlet
 
 rows.py reads TYPES here (unit_types).
