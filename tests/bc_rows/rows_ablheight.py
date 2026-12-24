@@ -1,0 +1,102 @@
+"""The atmospheric boundary layer's height below the displacement d, and its start value (unit ABLHEIGHT).
+atmBoundaryLayer measures the profile from z - groundMin - d + z0 with no clamp (atmBoundaryLayer.C:218-265): a face
+centre below d but above d - z0 gives log((z - d + z0)/z0) < 0, a negative velocity and an omega or epsilon above the
+value at z = d. brae's factory clamped z - d at 0, so such a face held the profile's value at z = d. The rows' channel
+has its lowest inlet face centre at y = 0.015625 (16 cells over 0.5 m) and z0 0.01.
+
+  atmBoundaryLayerInlet*-belowD    rows.py's atmospheric inlet with d 0.02 on every field, the lowest face's z - d + z0
+                                   0.005625: U -1.77 there, omega and epsilon 1.78 times the value at z = d; k with
+                                   C1 0.5 (the YGCJ factor sqrt(C1 log((z - d + z0)/z0) + C2), :238-254), as k is
+                                   height-constant at C1 0. Wrong: the field's profile with z - d clamped at 0, an
+                                   inletOutlet on those values
+  atmBoundaryLayerInlet*-initABLFalse
+                                   rows.py's atmospheric inlet with the field's entry initABL false and its value the
+                                   fixture's uniform inlet value: each constructor keeps the file's value until the
+                                   first evaluate (atmBoundaryLayerInlet*FvPatchField.C, readValueEntry MUST_READ),
+                                   the profile only its refValue. Wrong: initABL true, the value the profile
+
+rows.py reads TYPES here (unit_types).
+"""
+import math
+
+import fixtures
+import rows
+
+UREF_ZREF_Z0 = 'flowDir (1 0 0); zDir (0 1 0); Uref %r; Zref 0.25; z0 uniform 0.01; d uniform %r;%s'
+Z0 = 0.01
+ZREF = 0.25
+KAPPA = 0.41
+CMU = 0.09
+D_BELOW = 0.02
+C1_K = 0.5
+KIND = {'U': 'atmBoundaryLayerInletVelocity', 'k': 'atmBoundaryLayerInletK', 'omega': 'atmBoundaryLayerInletOmega',
+        'epsilon': 'atmBoundaryLayerInletEpsilon'}
+
+
+def profile(field, uref, d, c1, y, clamp):
+    """OpenFOAM's profile at height y (atmBoundaryLayer.C:165-265, groundMin 0: the inlet's lowest point), z - d
+    clamped at 0 when `clamp`"""
+    zr = y - d
+    if clamp and zr < 0:
+        zr = 0.0
+    h = zr + Z0
+    ustar = KAPPA * uref / math.log((ZREF + Z0) / Z0)
+    ygcj = math.sqrt(c1 * math.log(h / Z0) + 1.0)
+    if field == 'U':
+        return (ustar / KAPPA * math.log(h / Z0), 0.0, 0.0)
+    if field == 'k':
+        return ustar * ustar / math.sqrt(CMU) * ygcj
+    if field == 'epsilon':
+        return ustar ** 3 / (KAPPA * h) * ygcj
+    return ustar / (KAPPA * math.sqrt(CMU) * h)
+
+
+def clamped(field, uref, d, c1):
+    def entry(centres):
+        v = fixtures.nonuniform([profile(field, uref, d, c1, c[1], True) for c in centres])
+        return 'type inletOutlet; inletValue %s; value %s;' % (v, v)
+    return entry
+
+
+def b_below(field):
+    def b(fx, base):
+        """the inlet's atmospheric profile with d 0.02, the lowest face below d (k with C1 0.5). Wrong: the field's
+        profile with z - d clamped at 0"""
+        uref = rows.u_speed(fx)
+        c1 = C1_K if field == 'k' else 0.0
+        abl = UREF_ZREF_Z0 % (uref, D_BELOW, ' C1 %r;' % c1 if c1 else '')
+        e = [(f, 'inlet', 'type %s; %s value %s;' % (t, abl, rows.base_value(base, f, 'inlet')))
+             for f, t in KIND.items() if f in base]
+        return [rows.arm(field + '_inlet', field, 'inlet', e, [(field, 'inlet', clamped(field, uref, D_BELOW, c1))])]
+    return b
+
+
+def b_init_false(field):
+    def b(fx, base):
+        """the inlet's atmospheric profile, the field's entry initABL false with the fixture's uniform inlet value.
+        Wrong: initABL true, the value the profile"""
+        abl = UREF_ZREF_Z0 % (rows.u_speed(fx), 0.0, '')
+        e = []
+        for f, t in KIND.items():
+            if f in base:
+                init = ' initABL false;' if f == field else ''
+                e.append((f, 'inlet', 'type %s; %s%s value %s;' % (t, abl, init, rows.base_value(base, f, 'inlet'))))
+        w = [(field, 'inlet', 'type %s; %s value %s;' % (KIND[field], abl, rows.base_value(base, field, 'inlet')))]
+        return [rows.arm(field + '_inlet', field, 'inlet', e, w)]
+    return b
+
+
+SP = 'simpleFoam pimpleFoam'
+
+TYPES = {
+    'atmBoundaryLayerInletVelocity-belowD': ('ras', b_below('U'), SP, False),
+    'atmBoundaryLayerInletK-belowD': ('ras', b_below('k'), SP, False),
+    'atmBoundaryLayerInletOmega-belowD': ('ras', b_below('omega'), SP, False),
+    'atmBoundaryLayerInletEpsilon-belowD': ('ke', b_below('epsilon'), SP, False),
+    'atmBoundaryLayerInletVelocity-initABLFalse': ('ke', b_init_false('U'), SP, False),
+    'atmBoundaryLayerInletK-initABLFalse': ('ke', b_init_false('k'), SP, False),
+    'atmBoundaryLayerInletEpsilon-initABLFalse': ('ke', b_init_false('epsilon'), SP, False),
+    'atmBoundaryLayerInletOmega-initABLFalse': ('ras', b_init_false('omega'), SP, False),
+    'atmBoundaryLayerInletVelocity-initABLFalseSST': ('ras', b_init_false('U'), SP, False),
+    'atmBoundaryLayerInletK-initABLFalseSST': ('ras', b_init_false('k'), SP, False),
+}
