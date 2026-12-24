@@ -369,6 +369,7 @@ pimpleFoam/kEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 2.431e-12 (p 
 pimpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 6.409e-12 (p internal)
 pimpleFoam/kLowReWallFunction-coeffs	job 6891030 on 57187676: gate 4.407e-12 (p internal)
 pimpleFoam/kLowReWallFunction-coeffsViscous	job 6891030 on 57187676: gate 2.004e-11 (p internal)
+pimpleFoam/kOmegaSST-uncarriedSwitches	job 7277206 on b004306c: gate 1.698e-11 (p internal) (worst of 4 arms), 4 refusal arms name F3 and decayControl
 pimpleFoam/kOmegaSSTCoeffs-wallKappaE	job 6891030 on 57187676: gate 1.698e-11 (p internal)
 pimpleFoam/kOmegaSSTLM-inlet	job 7236457 on d3dc70c3: gate 5.928e-12 (p internal)
 pimpleFoam/kOmegaSSTLM-limitedGradU	job 7250055 on 04383184: gate 3.079e-12 (p internal)
@@ -1216,6 +1217,7 @@ simpleFoam/kEpsilonCoeffs-wallKappaE	job 6891030 on 57187676: gate 1.259e-11 (p 
 simpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 9.565e-12 (p internal)
 simpleFoam/kLowReWallFunction-coeffs	job 6891030 on 57187676: gate 9.638e-12 (p internal)
 simpleFoam/kLowReWallFunction-coeffsViscous	job 6891030 on 57187676: gate 6.432e-12 (p internal)
+simpleFoam/kOmegaSST-uncarriedSwitches	job 7277206 on b004306c: gate 7.893e-12 (p internal) (worst of 4 arms), 4 refusal arms name F3 and decayControl
 simpleFoam/kOmegaSSTCoeffs-wallKappaE	job 6891030 on 57187676: gate 7.893e-12 (p internal)
 simpleFoam/kOmegaSSTLM-inlet	job 7236457 on d3dc70c3: gate 1.912e-12 (p internal)
 simpleFoam/kOmegaSSTLM-limitedGradU	job 7250055 on 04383184: gate 4.278e-12 (p internal)
@@ -1227,6 +1229,7 @@ simpleFoam/kOmegaSSTLM-scalarGradRefused	job 7257721 on 3718a83b: 4 refusal arms
 simpleFoam/kOmegaSSTLM-solverEntries	job 7250055 on 04383184: gate 6.798e-12 (p internal) (worst of 5 arms)
 simpleFoam/kOmegaSSTLM-solverEntryMissing	job 7257721 on 3718a83b: brae stops where OpenFOAM stops, with its messages "Entry 'ReThetat' not found in dictionary" and "Entry 'solver' not found in dictionary"
 simpleFoam/kOmegaSSTLM-solverRefused	job 7257721 on 3718a83b: 5 refusal arms, brae stops and names each
+simpleFoam/kOmegaSSTLM-uncarriedSwitches	job 7277206 on b004306c: gate 1.912e-12 (p internal) (worst of 2 arms), 3 refusal arms name F3 and decayControl
 simpleFoam/kqRWallFunction	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/mapped	job 6748860 on 89097929: gate 1.362e-11 (p internal), restart 1.362e-11
 simpleFoam/mapped-boundaryOrder	job 6891473 on 69ab7d32: gate 5.761e-11 (p internal) (worst of 2 arms)
