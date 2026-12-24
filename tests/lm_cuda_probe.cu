@@ -201,7 +201,7 @@ int main(int argc, char** argv)
         }
         deviceKOmegaSSTLMCorrect(dm, dbU, dbRe, dbGi, dUx, dUy, dUz, dK, dOm, dNut2, dY,
                                  dRe2, dGi2, dGe2, dPhiInt, dPhiBnd, nu,
-                                 /*relax*/0.9, /*tol*/1e-12, /*relTolKE*/0.0, /*keCheckEvery*/1,
+                                 /*relaxReThetat*/0.9, /*relaxGammaInt*/0.9, /*tol*/1e-12, /*relTolKE*/0.0, /*keCheckEvery*/1,
                                  /*bounded*/true, /*nonOrth*/true, /*gsEps*/false,
                                  nullptr, nullptr, {}, {},
                                  /*limitedLinear*/false, /*linearUpwind*/true);

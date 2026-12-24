@@ -2056,7 +2056,8 @@ void deviceKOmegaSSTLMCorrect(
     const DeviceBuffer<scalar>& phiInt,
     const DeviceBuffer<scalar>& phiBnd,
     scalar nu,
-    scalar relax,
+    scalar relaxReThetat,
+    scalar relaxGammaInt,
     scalar tol,
     scalar relTolKE,
     int keCheckEvery,
@@ -2125,7 +2126,7 @@ void deviceKOmegaSSTLMCorrect(
         cudaCheck(cudaGetLastError(), "kOmegaSSTLM boundary diffusivities");
     }
     deviceSolveScalarTransport(dm, dbReThetat, ReThetat, "ReThetat", DRe, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
-                               relax, transitionStop, keCheckEvery, gsEps,
+                               relaxReThetat, transitionStop, keCheckEvery, gsEps,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spR.data(), suR.data(), diag.data(), src.data()); },
                                nullptr, nullptr, ami, cyc, reDdt, DReB.size() ? &DReB : nullptr, /*gradLimitK*/0.0,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,
@@ -2141,7 +2142,7 @@ void deviceKOmegaSSTLMCorrect(
     DeviceBuffer<scalar> DgI(nC);
     depsKernel<<<nBlocks(nC), TPB>>>(nC, nut.data(), 1.0, nu, DgI.data());   // nut/1 + nu
     deviceSolveScalarTransport(dm, dbGammaInt, gammaInt, "gammaInt", DgI, phiInt, phiBnd, divU, bounded, limitedLinear, linearUpwind, nonOrth, 2.0,
-                               relax, transitionStop, keCheckEvery, gsEps,
+                               relaxGammaInt, transitionStop, keCheckEvery, gsEps,
                                [&](DeviceBuffer<scalar>& diag, DeviceBuffer<scalar>& src){ lmAddReactionKernel<<<nBlocks(nC), TPB>>>(nC, dm.V.data(), spG.data(), suG.data(), diag.data(), src.data()); },
                                nullptr, nullptr, ami, cyc, giDdt, DgIB.size() ? &DgIB : nullptr, /*gradLimitK*/0.0,
                                /*bound*/true, /*fvoMask*/nullptr, /*fvoVal*/nullptr,

@@ -47,6 +47,10 @@ struct DeviceSimpleControls
     // keeps relaxing with the factors above, as before.
     bool relaxEquationU = true, relaxEquationK = true, relaxEquationEps = true;
     bool relaxEquationUFinal = true, relaxEquationKFinal = true, relaxEquationEpsFinal = true;
+    // kOmegaSSTLM's two equations, each relaxed under its own name (kOmegaSSTLM.C:544, :581)
+    scalar relaxReThetat = 0.7, relaxReThetatFinal = 0.7, relaxGammaInt = 0.7, relaxGammaIntFinal = 0.7;
+    bool relaxEquationReThetat = true, relaxEquationReThetatFinal = true;
+    bool relaxEquationGammaInt = true, relaxEquationGammaIntFinal = true;
     vector bodyForce{0, 0, 0};                     // constant momentum source (drives periodic/cyclic channels). +V*g.
     // lduMatrix::defaultTolerance is 1e-6 for every field (lduMatrix.C:45, read at lduMatrixSolver.C:199);
     // these were 1e-8 / 1e-7 / 1e-8, which a driver bypassing the reader would have run in silence.
@@ -159,6 +163,16 @@ struct DeviceSimpleControls
     // matrix as assembled for alpha <= 0 (deviceSolveScalarTransport): 0 when the case names none.
     scalar kRelaxEqn()   const { return (finalIter ? relaxEquationKFinal : relaxEquationK) ? kRelax() : scalar(0); }
     scalar epsRelaxEqn() const { return (finalIter ? relaxEquationEpsFinal : relaxEquationEps) ? epsRelax() : scalar(0); }
+    scalar reThetatRelaxEqn() const
+    {
+        return (finalIter ? relaxEquationReThetatFinal : relaxEquationReThetat)
+            ? (finalIter ? relaxReThetatFinal : relaxReThetat) : scalar(0);
+    }
+    scalar gammaIntRelaxEqn() const
+    {
+        return (finalIter ? relaxEquationGammaIntFinal : relaxEquationGammaInt)
+            ? (finalIter ? relaxGammaIntFinal : relaxGammaInt) : scalar(0);
+    }
     scalar pRelax()   const { return finalIter  ? relaxPFinal   : relaxP; }
     scalar kRelax()   const { return finalIter  ? relaxKFinal   : relaxK; }
     scalar epsRelax() const { return finalIter  ? relaxEpsFinal : relaxEps; }

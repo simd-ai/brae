@@ -4607,8 +4607,23 @@ SimplecSnGrad simplecSnGrad(
                     // :574); the step's own refresh after this correction is then skipped
                     refreshNutBoundary();
                     nutBoundaryRefreshed_ = true;
+                    // CONTROL BRAE_CONTROL_LM_RELAX_OMEGA=1: both relaxed with omega's factor, named or not, as before
+                    static const bool lmRelaxOmega = std::getenv("BRAE_CONTROL_LM_RELAX_OMEGA") != nullptr;
+                    if (lmRelaxOmega)
+                    {
+                        static bool said = false;
+                        if (!said)
+                        {
+                            said = true;
+                            std::printf("CONTROL BRAE_CONTROL_LM_RELAX_OMEGA INJECTED: ReThetat and gammaInt are relaxed with "
+                                        "omega's factor; this run's numbers are deliberately wrong\n");
+                            std::fflush(stdout);
+                        }
+                    }
                     deviceKOmegaSSTLMCorrect(dm, dbU_, dbReThetat_, dbGammaInt_, Uk_[0], Uk_[1], Uk_[2], dk_, de_, dnut_, y_,
-                                             ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu, ctl_.epsRelax(),
+                                             ReThetat_, gammaInt_, gammaIntEff_, phiInt_, phiBnd_, ctl_.nu,
+                                             lmRelaxOmega ? ctl_.epsRelax() : ctl_.reThetatRelaxEqn(),
+                                             lmRelaxOmega ? ctl_.epsRelax() : ctl_.gammaIntRelaxEqn(),
                                              ctl_.keTol(), ctl_.keRelTol(), ctl_.bicgCheckEvery,
                                              ctl_.lmSchemeRead ? ctl_.boundedLM : ctl_.bounded, ctl_.nonOrth,
                                              ctl_.gsEps, hasAMI_ ? &ami_ : nullptr, hasCyclic_ ? &cyc_ : nullptr, reDdt, giDdt,   // LM transition ddt

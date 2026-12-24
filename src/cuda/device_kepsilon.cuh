@@ -1042,7 +1042,8 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               const DeviceBuffer<scalar>& nut, const DeviceBuffer<scalar>& y,
                               DeviceBuffer<scalar>& ReThetat, DeviceBuffer<scalar>& gammaInt, DeviceBuffer<scalar>& gammaIntEff,
                               const DeviceBuffer<scalar>& phiInt, const DeviceBuffer<scalar>& phiBnd, scalar nu,
-                              scalar relax, scalar tol, scalar relTolKE, int keCheckEvery, bool bounded, bool nonOrth,
+                              scalar relaxReThetat, scalar relaxGammaInt, scalar tol, scalar relTolKE, int keCheckEvery,
+                              bool bounded, bool nonOrth,
                               bool gsEps = false, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,
                               const ScalarDdt& reDdt = {}, const ScalarDdt& giDdt = {},   // transient fvm::ddt(ReThetat)/ddt(gammaInt)
                               // div(phi,ReThetat) / div(phi,gammaInt) scheme, from the case's fvSchemes.

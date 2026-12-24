@@ -1970,7 +1970,7 @@ int runSimpleFoamV2(const std::string& caseDir)
             if (lmModel)
                 deviceKOmegaSSTLMCorrect(dm, dbU, dbReThetat, dbGammaInt, gf.Ux, gf.Uy, gf.Uz,
                                          dK, dEps, dNut, dY, dReThetat, dGammaInt, dGammaIntEff,
-                                         gf.phiInt, gf.phiBnd, nu, relaxEps, tolKE, relTolKE,
+                                         gf.phiInt, gf.phiBnd, nu, relaxEps, relaxEps, tolKE, relTolKE,
                                          /*keCheckEvery*/1, boundedEps, nonOrthLaplacian, gsKE,
                                          /*ami*/nullptr, /*cyc*/nullptr, /*reDdt*/{}, /*giDdt*/{},
                                          limitedEps, linearUpwindEps, gsKESym,
