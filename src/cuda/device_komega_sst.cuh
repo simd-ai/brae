@@ -26,7 +26,9 @@ void deviceF1OnPatch(const DeviceBoundary& dbK,
                      const DeviceBuffer<scalar>& gox, const DeviceBuffer<scalar>& goy, const DeviceBuffer<scalar>& goz, const DeviceBuffer<scalar>& F1, scalar nu, const KOmegaSSTCoeffs& co,
                      const DeviceBuffer<label>& wallFace, DeviceBuffer<scalar>& F1b,
                      // compressible: mu_b/rho_b per boundary face, F1's this->mu()/this->rho_ there; null takes nu
-                     const DeviceBuffer<scalar>* nuFace = nullptr);
+                     const DeviceBuffer<scalar>* nuFace = nullptr,
+                     // kOmegaSSTLM: F1 = max(F1, F3) on the face as well
+                     bool lm = false);
 
 // S2 = 2*magSqr(symm(gradU)). gradU is the 9*nC tensor [q*nC+c], q=0..8 (same layout as deviceGbyNu).
 void deviceS2(const DeviceBuffer<scalar>& gradU, int nC, DeviceBuffer<scalar>& S2);

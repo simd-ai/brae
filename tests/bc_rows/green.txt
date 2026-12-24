@@ -370,6 +370,7 @@ pimpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 6.409e-12 (p interna
 pimpleFoam/kLowReWallFunction-coeffs	job 6891030 on 57187676: gate 4.407e-12 (p internal)
 pimpleFoam/kLowReWallFunction-coeffsViscous	job 6891030 on 57187676: gate 2.004e-11 (p internal)
 pimpleFoam/kOmegaSSTCoeffs-wallKappaE	job 6891030 on 57187676: gate 1.698e-11 (p internal)
+pimpleFoam/kOmegaSSTLM-inlet	job 7236457 on d3dc70c3: gate 5.928e-12 (p internal)
 pimpleFoam/kqRWallFunction	job 6737824 on b3bbe180: gate 1.698e-11 (p internal)
 pimpleFoam/mapped	job 6748860 on 89097929: gate 6.734e-13 (p internal), restart 6.734e-13
 pimpleFoam/mapped-boundaryOrder	job 6891473 on 69ab7d32: gate 1.556e-11 (p internal) (worst of 2 arms)
@@ -437,8 +438,11 @@ pimpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 3.6
 pimpleFoam/outletInlet-epsilonStartRealizableKE	job 7211858 on dd8ecb2b: gate 3.886e-12 (p internal)
 pimpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 3.160e-12 (p internal)
 pimpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 9.224e-12 (p internal)
+pimpleFoam/outletInlet-kStartLM	job 7236457 on d3dc70c3: gate 1.248e-11 (p internal)
 pimpleFoam/outletInlet-kStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 5.506e-11 (p internal)
 pimpleFoam/outletInlet-kStartRealizableKE	job 7211858 on dd8ecb2b: gate 8.473e-12 (p internal)
+pimpleFoam/outletInlet-omegaSnGrad	job 7236457 on d3dc70c3: gate 8.700e-12 (p internal)
+pimpleFoam/outletInlet-omegaSnGradLM	job 7236457 on d3dc70c3: gate 1.194e-11 (p internal)
 pimpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 1.503e-12 (p internal)
 pimpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 1.827e-11 (p internal), restart 1.827e-11
 pimpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.221e-11 (p internal) (worst of 3 arms), restart 1.219e-11
@@ -497,6 +501,7 @@ pimpleFoam/translatingWallVelocity	job 6737824 on b3bbe180: gate 7.337e-12 (p in
 pimpleFoam/turbulentDFSEMInlet	job 6824070 on 56ad3eaa: gate 1.029e-10 (p internal), restart 1.073e-10
 pimpleFoam/turbulentDigitalFilterInlet	job 6824070 on 56ad3eaa: gate 1.688e-11 (p internal) (worst of 3 arms), restart 3.647e-12
 pimpleFoam/turbulentInlet	job 6824070 on 56ad3eaa: gate 1.362e-11 (p internal), restart 3.855e-11
+pimpleFoam/turbulentIntensityKineticEnergyInlet-LM	job 7236457 on d3dc70c3: gate 9.403e-12 (p internal)
 pimpleFoam/turbulentMixingLengthDissipationRateInlet	job 6737824 on b3bbe180: gate 1.220e-11 (p internal)
 pimpleFoam/turbulentMixingLengthDissipationRateInlet-CmuRealizableKE	job 6891030 on 57187676: gate 3.926e-12 (p internal)
 pimpleFoam/uncoupledSixDoFRigidBodyDisplacement	job 6917157 on c6e4d742: gate 1.970e-11 (p internal) (worst of 11 arms), restart 1.970e-11
@@ -522,6 +527,7 @@ pimpleFoam/uniformNormalFixedValue-restart	job 7181186 on 0f1ee2c3: worst 1.056e
 pimpleFoam/uniformTotalPressure-p0Sine	job 6898941 on 60e8ff02: gate 7.236e-13 (p internal), restart 7.205e-13
 pimpleFoam/uniformTotalPressure-tableBounds	job 6892295 on 858c3670: gate 2.232e-12 (p internal), restart 2.227e-12
 pimpleFoam/zeroFixedValue	job 6783729 on c42c7be6: gate 3.822e-12 (p internal)
+pimpleFoam/zeroGradient-inflowLM	job 7236634 on 955bf8a6: gate 6.914e-12 (p internal) (worst of 2 arms)
 rhoCentralFoam/acousticWaveTransmissive	job 6788949 on 7b0709d1: gate 1.396e-13 (p internal) (worst of 2 arms), restart 1.399e-13
 rhoCentralFoam/activeBaffleVelocity	job 6826694 on 08e80fbc: gate 1.382e-13 (p internal), restart 1.589e-13
 rhoCentralFoam/activePressureForceBaffleVelocity	job 6826694 on 08e80fbc: gate 1.209e-13 (p internal), restart 1.066e-13
@@ -1205,6 +1211,7 @@ simpleFoam/kLowReWallFunction	job 6798080 on a8454e6a: gate 9.565e-12 (p interna
 simpleFoam/kLowReWallFunction-coeffs	job 6891030 on 57187676: gate 9.638e-12 (p internal)
 simpleFoam/kLowReWallFunction-coeffsViscous	job 6891030 on 57187676: gate 6.432e-12 (p internal)
 simpleFoam/kOmegaSSTCoeffs-wallKappaE	job 6891030 on 57187676: gate 7.893e-12 (p internal)
+simpleFoam/kOmegaSSTLM-inlet	job 7236457 on d3dc70c3: gate 1.912e-12 (p internal)
 simpleFoam/kqRWallFunction	job 6737824 on b3bbe180: gate 7.893e-12 (p internal)
 simpleFoam/mapped	job 6748860 on 89097929: gate 1.362e-11 (p internal), restart 1.362e-11
 simpleFoam/mapped-boundaryOrder	job 6891473 on 69ab7d32: gate 5.761e-11 (p internal) (worst of 2 arms)
@@ -1271,8 +1278,11 @@ simpleFoam/outletInlet-epsilonStart	job 7207078 on f1d28680: gate 4.832e-11 (p i
 simpleFoam/outletInlet-epsilonStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 4.300e-11 (p internal)
 simpleFoam/outletInlet-kStart	job 7207078 on f1d28680: gate 2.730e-12 (p internal)
 simpleFoam/outletInlet-kStartKE	job 7207078 on f1d28680: gate 2.709e-11 (nut outlet)
+simpleFoam/outletInlet-kStartLM	job 7236457 on d3dc70c3: gate 9.121e-12 (p internal)
 simpleFoam/outletInlet-kStartRNGkEpsilon	job 7211858 on dd8ecb2b: gate 6.352e-11 (nut outlet)
 simpleFoam/outletInlet-kStartRealizableKE	job 7211858 on dd8ecb2b: gate 3.626e-12 (p internal)
+simpleFoam/outletInlet-omegaSnGrad	job 7236457 on d3dc70c3: gate 5.337e-12 (p internal)
+simpleFoam/outletInlet-omegaSnGradLM	job 7236457 on d3dc70c3: gate 8.468e-12 (p internal)
 simpleFoam/outletInlet-pRelaxed	job 7181186 on 0f1ee2c3: worst 3.068e-12 (nut outlet)
 simpleFoam/outletMappedUniformInlet	job 6748860 on 89097929: gate 2.919e-11 (p internal), restart 2.919e-11
 simpleFoam/outletMappedUniformInlet-forms	job 6899829 on 60e8ff02: gate 1.813e-11 (p internal) (worst of 3 arms), restart 1.813e-11
@@ -1331,6 +1341,7 @@ simpleFoam/turbulentDFSEMInlet	job 6788949 on 7b0709d1: gate 7.913e-12 (p intern
 simpleFoam/turbulentDigitalFilterInlet	job 6788949 on 7b0709d1: gate 7.933e-12 (p internal) (worst of 3 arms), restart 1.269e-11
 simpleFoam/turbulentInlet	job 6788949 on 7b0709d1: gate 8.464e-11 (p internal), restart 6.240e-11
 simpleFoam/turbulentIntensityKineticEnergyInlet	job 6737824 on b3bbe180: gate 1.358e-12 (p internal)
+simpleFoam/turbulentIntensityKineticEnergyInlet-LM	job 7236457 on d3dc70c3: gate 3.594e-12 (p internal)
 simpleFoam/turbulentMixingLengthDissipationRateInlet	job 6737824 on b3bbe180: gate 1.207e-11 (p internal)
 simpleFoam/turbulentMixingLengthDissipationRateInlet-CmuRealizableKE	job 6891030 on 57187676: gate 5.290e-12 (p internal)
 simpleFoam/turbulentMixingLengthFrequencyInlet	job 6737824 on b3bbe180: gate 6.776e-12 (p internal)

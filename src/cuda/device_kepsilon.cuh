@@ -1042,7 +1042,8 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               const DeviceBuffer<scalar>& nut, const DeviceBuffer<scalar>& y,
                               DeviceBuffer<scalar>& ReThetat, DeviceBuffer<scalar>& gammaInt, DeviceBuffer<scalar>& gammaIntEff,
                               const DeviceBuffer<scalar>& phiInt, const DeviceBuffer<scalar>& phiBnd, scalar nu,
-                              scalar relax, scalar tol, scalar relTolKE, int keCheckEvery, bool bounded, bool nonOrth,
+                              scalar relaxReThetat, scalar relaxGammaInt, scalar tol, scalar relTolKE, int keCheckEvery,
+                              bool bounded, bool nonOrth,
                               bool gsEps = false, DeviceAMI* ami = nullptr, DeviceCyclic* cyc = nullptr,
                               const ScalarDdt& reDdt = {}, const ScalarDdt& giDdt = {},   // transient fvm::ddt(ReThetat)/ddt(gammaInt)
                               // div(phi,ReThetat) / div(phi,gammaInt) scheme, from the case's fvSchemes.
@@ -1055,7 +1056,10 @@ void deviceKOmegaSSTLMCorrect(const DeviceMesh& dm, const DeviceVectorBoundary& 
                               scalar lapLimit = 1,
                               // the case's `grad(U)` resolves to leastSquares: the model's fvc::grad(U)
                               // (kOmegaSSTLM.C:517) is then the least-squares tensor (deviceGradU). False is Gauss.
-                              bool gradULeastSq = false);
+                              bool gradULeastSq = false,
+                              // nut's patch values as correctNut left them, for DReThetatEff's and DgammaIntEff's
+                              // patch values (kOmegaSSTLM.H:266-289); null takes the adjacent cells'
+                              const DeviceBuffer<scalar>* nutBnd = nullptr);
 
 // Spalart-Allmaras (one-equation): solve the nuTilda transport (div - laplacian(DnuTildaEff) + Sp(destruction) ==
 // production + Cb2 grad^2) via the shared scaffold, then nut = nuTilda*fv1. Mirrors SpalartAllmarasBase::correct()
