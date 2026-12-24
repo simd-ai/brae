@@ -1,5 +1,4 @@
 #include "inter_phase_time.cuh"
-#include "solver_norm.cuh"   // refuseSolverNormNone
 #include "displacement_laplacian_fv_motion_solver_cpp.cuh"
 #include "uniform_interpolated_displacement_cpp.cuh"
 #include "face_cpp.cuh"
@@ -157,7 +156,6 @@ GamgControls readSolverEntry(
             std::string(WHO) + "system/fvSolution solves `" + name + "` with `solver " + solver + "`. Only "
             "GAMG is ported for the displacement equation.");
     }
-    refuseSolverNormNone(d, name, std::string(WHO) + "the displacement equation");
     return readGamgControls(
         *d,
         d->scalarOr("tolerance", scalar(1e-6)),
@@ -301,6 +299,8 @@ std::unique_ptr<DisplacementLaplacianFvMotionSolver> DisplacementLaplacianFvMoti
     {
         s->controlsFinal_.smoother.clear();
     }
+    s->norm_ = readSolverNorm(solvers->subDict("cellDisplacement"), "cellDisplacement");
+    s->normFinal_ = readSolverNorm(solvers->subDict("cellDisplacementFinal"), "cellDisplacementFinal");
 
     // the schemes on the equation's path
     const FoamDict fvSchemes = readDict(caseDir + "/system/fvSchemes");
@@ -1071,6 +1071,8 @@ void DisplacementLaplacianFvMotionSolver::solve(
             std::string(WHO) + "the last PIMPLE iteration solves with the `cellDisplacementFinal` entry, "
             "and system/fvSolution has none.");
     }
+    refuseSolverNormNone(finalIteration ? normFinal_ : norm_, finalIteration ? "cellDisplacementFinal" : "cellDisplacement",
+                         std::string(WHO) + "the displacement equation");
     timedPart.emplace("motion: the GAMG agglomeration of the moved mesh");
     const GamgAgglomeration& a = agglomeration.get(m, g, controls.nCellsInCoarsestLevel);
     timedPart.reset();

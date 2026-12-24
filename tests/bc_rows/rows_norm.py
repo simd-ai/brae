@@ -19,12 +19,19 @@ residual never asks for an iteration, or PIMPLE's outer residualControl.
                         not in enumeration`
   solverNorm-refused    interFoam's p_rghFinal, alpha, pcorr and kFinal, rhoCentralFoam's U, e and k: these solves
                         divide by the normFactor, so `norm none` is refused by name. OpenFOAM reads it and runs
+  solverNorm-refused-motion, -velocityMotion, -P1
+                        the same for the mesh-motion equation (cellDisplacement on interFoam's tank, cellMotionUy and
+                        cellMotionU on the channel), at the solve that takes the entry, and for P1's G on rhoSimpleFoam
 
 rows.py reads TYPES here (unit_types).
 """
+import re
+
 import fixtures
 import rows
 import rows_lm
+import rows_point
+import rows_radiation
 
 SMOOTH = 'solver smoothSolver; smoother symGaussSeidel; nSweeps 1;'
 GAMG = 'solver GAMG; smoother GaussSeidel;'
@@ -159,6 +166,37 @@ def b_norm_refused(fx, base):
     return [arm(f, f, f, gs) for f in ('U', 'e', 'k')]
 
 
+def with_norm_none(solution, keys):
+    """a row's solvers text with `norm none;` on each entry in keys"""
+    for k in keys:
+        solution, n = re.subn(r'(\n\s*%s \{[^}]*?)\s*\}' % re.escape(k), r'\1 norm none; }', solution)
+        if n != 1:
+            raise SystemExit('rows_norm: %d `%s` entries in the row\'s solvers, not 1' % (n, k))
+    return solution
+
+
+def refused_motion(builder, keys, name):
+    """the builder's first arm with `norm none` on the motion equation's entries: refused at its first solve"""
+    def b(fx, base):
+        arms, extra = builder(fx, base)
+        a = dict(arms[0], name=name)
+        a['refused'] = r'solvers/(%s)(Final)? norm none: ' % '|'.join(keys(fx))
+        extra = dict(extra)
+        extra['solution'] = with_norm_none(extra['solution'], [k + f for k in keys(fx) for f in ('', 'Final')])
+        return [a], extra
+    b.__doc__ = '`norm none` on the motion equation\'s entries, which this solve divides by the normFactor: refused by name'
+    return b
+
+
+def b_norm_refused_p1(fx, base):
+    """`norm none` on G's entry, which P1 solves with the normFactor: refused by name"""
+    a = rows.arm('G', 'G', None, [], [])
+    a['refused'] = r'solvers/G norm none: '
+    extra = rows_radiation.extra(fx)
+    extra['solution'] = with_norm_none(extra['solution'], ['G'])
+    return [a], extra
+
+
 TYPES = {
     'solverNorm': ('ras', b_norm, 'simpleFoam pimpleFoam rhoSimpleFoam', False),
     'solverNorm-pFinal': ('ras', b_norm_pfinal, 'pimpleFoam', False),
@@ -166,4 +204,11 @@ TYPES = {
     'solverNorm-LM': ('ras', rows_lm.steps(rows_lm.under_lm(b_norm_lm), 3), 'simpleFoam pimpleFoam', False),
     'solverNorm-unknown': ('ras', b_norm_unknown, 'simpleFoam pimpleFoam', False),
     'solverNorm-refused': ('ras', b_norm_refused, 'interFoam rhoCentralFoam', False),
+    'solverNorm-refused-motion': ('lam', refused_motion(rows_point.b_time_varying_uniform_fixed_value, lambda fx: [
+        'cellDisplacement' if fx['app'] == 'interFoam' else 'cellMotionUy'], 'motion'),
+        'interFoam pimpleFoam rhoCentralFoam', False),
+    'solverNorm-refused-velocityMotion': ('lam', refused_motion(rows_point.b_oscillating_velocity,
+                                                                lambda fx: ['cellMotionU'], 'motion'),
+                                          'pimpleFoam rhoCentralFoam', False),
+    'solverNorm-refused-P1': ('ras', b_norm_refused_p1, 'rhoSimpleFoam', False),
 }
